@@ -43,9 +43,16 @@ def test_benign_feed_drift_folds_into_matched_never_findings():
 
 
 def test_gate_suppression_and_perfect_match_fold_into_matched():
-    cats = _cats(A_MATCH=4, C_FLAT_GATE=2, D_RISK_GATE=3, G_DATA_QUALITY=1, LIVE_NO_BT=1)
+    cats = _cats(
+        A_MATCH=4,
+        B_COPY_TRADE_VARIANCE=2,
+        C_FLAT_GATE=2,
+        D_RISK_GATE=3,
+        G_DATA_QUALITY=1,
+        LIVE_NO_BT=1,
+    )
     r = M.summarize_category_rollup(cats)
-    assert r["acceptable_variance"] == 11
+    assert r["acceptable_variance"] == 13
     assert r["findings"] == 0
 
 
@@ -90,11 +97,11 @@ def test_buckets_cover_the_full_category_roster():
     # Guards against a future category being added to main()'s all_cats roster
     # without a bucket assignment — which would silently drop it from every subtotal.
     roster = {
-        "A_MATCH", "B_DATA_SOURCE", "B_DATA_SOURCE_DRIFT", "C_FLAT_GATE",
-        "D_RISK_GATE", "E_DEDUP", "F_BUG_PHANTOM_TRADES",
-        "F_BUG_DIRECTION_MISMATCH", "F_BUG_EXTRA_TRADES", "G_DATA_QUALITY",
-        "G_DATA_QUALITY_DEGRADED", "H_PARAMETER_RACE", "I_SUPPRESSION_DIVERGENCE",
-        "LIVE_NO_BT", "UNKNOWN", "ERROR",
+        "A_MATCH", "B_COPY_TRADE_VARIANCE", "B_DATA_SOURCE", "B_DATA_SOURCE_DRIFT",
+        "C_FLAT_GATE", "D_RISK_GATE", "E_DEDUP", "F_COPY_TRADE_PNL_DIVERGENCE",
+        "F_BUG_PHANTOM_TRADES", "F_BUG_DIRECTION_MISMATCH", "F_BUG_EXTRA_TRADES",
+        "G_DATA_QUALITY", "G_DATA_QUALITY_DEGRADED", "H_PARAMETER_RACE",
+        "I_SUPPRESSION_DIVERGENCE", "LIVE_NO_BT", "UNKNOWN", "ERROR",
     }
     union = M.ACCEPTABLE_VARIANCE_CATS | M.FINDING_CATS | M.NEEDS_REVIEW_CATS
     assert union == roster, f"unbucketed: {roster ^ union}"
