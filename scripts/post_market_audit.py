@@ -4206,23 +4206,60 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             f"strategies={len(bench)} (excluded from Category I + HARD alerts)"
         )
 
+    gate_rank = {name: idx for idx, name in enumerate(SUPPRESSION_GATE_ORDER)}
+
     def _expected_gap_explainable_gate(r: dict) -> str | None:
         if r.get("expected_gap_explainable") is True:
-            for name in SUPPRESSION_GATE_ORDER:
-                if name in EXPLAINABLE_GATES and r["suppression_gates_fired"].get(name, 0) > 0:
-                    return name
-            return r.get("top_gate")
+            gates = r.get("suppression_gates_fired") or {}
+            candidates = [
+                (name, int(gates.get(name, 0)))
+                for name in EXPLAINABLE_GATES
+                if int(gates.get(name, 0)) > 0
+            ]
+            if not candidates:
+                return r.get("top_gate")
+            return max(
+                candidates,
+                key=lambda kv: (kv[1], -gate_rank.get(kv[0], 999)),
+            )[0]
         if r.get("expected_gap_explainable") is False:
             return None
         if r["expected_but_not_emitted"] < 1:
             return None
-        hits = sum(r["suppression_gates_fired"].get(name, 0) for name in EXPLAINABLE_GATES)
-        if hits < r["expected_but_not_emitted"]:
+        gates = r.get("suppression_gates_fired") or {}
+        hits = sum(gates.get(name, 0) for name in EXPLAINABLE_GATES)
+        total_gap = (
+            r.get("emitted_but_not_executed", 0)
+            + r["expected_but_not_emitted"]
+        )
+        if hits < total_gap:
             return None
-        for name in SUPPRESSION_GATE_ORDER:
-            if name in EXPLAINABLE_GATES and r["suppression_gates_fired"].get(name, 0) > 0:
-                return name
-        return r.get("top_gate")
+        candidates = [
+            (name, int(gates.get(name, 0)))
+            for name in EXPLAINABLE_GATES
+            if int(gates.get(name, 0)) > 0
+        ]
+        if not candidates:
+            return r.get("top_gate")
+        return max(
+            candidates,
+            key=lambda kv: (kv[1], -gate_rank.get(kv[0], 999)),
+        )[0]
+
+    def _chronic_firm_floor_contributor(r: dict) -> dict | None:
+        chronic = [
+            b for b in (r.get("firm_floor_blocks") or [])
+            if b.get("chronic") and int(b.get("count", 0)) > 0
+        ]
+        if not chronic:
+            return None
+        return sorted(
+            chronic,
+            key=lambda b: (
+                -float(b.get("span_secs", 0.0)),
+                str(b.get("reason", "")),
+            ),
+        )[0]
 
     # Build Category I findings — ONLY for non-bench, non-explainable rows.
     for r in non_bench:
@@ -4276,23 +4313,24 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             else:
                 expected_gate = _expected_gap_explainable_gate(r)
                 if expected_gate:
-                    # #969 — chronic firm-floor: a protective firm-floor
-                    # reason whose same-reason span clears the 1800s session
-                    # coverage threshold. Stays routed to D_RISK_GATE (never
-                    # hard I_SUPPRESSION_DIVERGENCE) but earns a distinct
-                    # subkind + operator-visible warning + chronic metadata.
-                    ff_blocks = r.get("firm_floor_blocks") or []
-                    chronic_entry = next(
-                        (
-                            b for b in ff_blocks
-                            if b.get("reason") == expected_gate and b.get("chronic")
-                        ),
-                        None,
-                    )
+                    chronic_entry = _chronic_firm_floor_contributor(r)
                     ff_chronic = bool(chronic_entry)
                     ff_span_secs = (
                         float(chronic_entry["span_secs"])
                         if chronic_entry else 0.0
+                    )
+                    ff_reason = (
+                        str(chronic_entry["reason"])
+                        if chronic_entry else str(expected_gate)
+                    )
+                    gate_count = r["suppression_gates_fired"].get(expected_gate, 0)
+                    explainable_hits = sum(
+                        r["suppression_gates_fired"].get(name, 0)
+                        for name in EXPLAINABLE_GATES
+                    )
+                    total_gap = (
+                        r.get("emitted_but_not_executed", 0)
+                        + r["expected_but_not_emitted"]
                     )
                     # Distinct subkind for downstream consumers (Telegram
                     # routing, JSONL filtering, roll-ups). Transient keeps
@@ -4306,21 +4344,22 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                         {
                             "firm_floor_chronic": True,
                             "firm_floor_span_secs": ff_span_secs,
-                            "firm_floor_reason": str(expected_gate),
+                            "firm_floor_reason": ff_reason,
                         }
                         if ff_chronic else {}
                     )
                     lines.append(
                         f"  ℹ #949 demoted Category I (expected_but_not_emitted) "
                         f"→ D_RISK_GATE for strategy_id={r['strategy_id']}: "
-                        f"gate `{expected_gate}` covered the expected gap "
-                        f"(gap={r['expected_but_not_emitted']}, "
-                        f"gate_count={r['suppression_gates_fired'].get(expected_gate, 0)})."
+                        f"aggregate explainable gates covered the expected gap "
+                        f"(expected_gap={r['expected_but_not_emitted']}, "
+                        f"total_gap={total_gap}, explainable_hits={explainable_hits}); "
+                        f"dominant gate `{expected_gate}` count={gate_count}."
                     )
                     if ff_chronic:
                         lines.append(
                             f"  ⚠ #969 chronic firm-floor: strategy_id={r['strategy_id']} "
-                            f"reason=`{expected_gate}` duration={ff_span_secs:.0f}s "
+                            f"reason=`{ff_reason}` duration={ff_span_secs:.0f}s "
                             f"(>= {RISK_GATE_SESSION_COVERAGE_SECONDS}s session-coverage "
                             f"threshold). Lower-urgency operator warning — gate is "
                             f"protective, but the block has covered the session."
@@ -4336,11 +4375,13 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                         "detail": (
                             f"Backtest produced {r['backtest_signals_today']} signal(s) "
                             f"but live emitted {r['signals_emitted_today']}; "
-                            f"gate `{expected_gate}` covered the expected gap "
-                            f"({r['expected_but_not_emitted']} signal(s)). "
+                            f"aggregate explainable gates covered the expected gap "
+                            f"({r['expected_but_not_emitted']} signal(s)); "
+                            f"dominant gate `{expected_gate}` count={gate_count}. "
                             f"Classified D_RISK_GATE (#949), not Category I."
                             + (
                                 f" CHRONIC: same-reason span {ff_span_secs:.0f}s "
+                                f"for `{ff_reason}` "
                                 f">= {RISK_GATE_SESSION_COVERAGE_SECONDS}s "
                                 f"session-coverage threshold (#969)."
                                 if ff_chronic else ""
@@ -4515,6 +4556,7 @@ def write_signal_parity_jsonl(
                 # silently inheriting "stale → HARD gate closed".
                 "data_freshness": r.get("data_freshness", "stale"),
                 "data_fresh_reason": r.get("data_fresh_reason"),
+                "firm_floor_blocks": r.get("firm_floor_blocks") or [],
             }
             for r in records
         ],
