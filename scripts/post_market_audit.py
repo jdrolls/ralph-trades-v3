@@ -4246,20 +4246,20 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             key=lambda kv: (kv[1], -gate_rank.get(kv[0], 999)),
         )[0]
 
-    def _chronic_firm_floor_contributor(r: dict) -> dict | None:
+    def _chronic_firm_floor_contributors(r: dict) -> list[dict]:
         chronic = [
             b for b in (r.get("firm_floor_blocks") or [])
             if b.get("chronic") and int(b.get("count", 0)) > 0
         ]
         if not chronic:
-            return None
+            return []
         return sorted(
             chronic,
             key=lambda b: (
                 -float(b.get("span_secs", 0.0)),
                 str(b.get("reason", "")),
             ),
-        )[0]
+        )
 
     # Build Category I findings — ONLY for non-bench, non-explainable rows.
     for r in non_bench:
@@ -4313,8 +4313,20 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             else:
                 expected_gate = _expected_gap_explainable_gate(r)
                 if expected_gate:
-                    chronic_entry = _chronic_firm_floor_contributor(r)
+                    chronic_entries = _chronic_firm_floor_contributors(r)
+                    representative_chronic_entry = next(
+                        (
+                            b for b in chronic_entries
+                            if str(b.get("reason")) == str(expected_gate)
+                        ),
+                        None,
+                    )
+                    chronic_entry = (
+                        representative_chronic_entry
+                        or (chronic_entries[0] if chronic_entries else None)
+                    )
                     ff_chronic = bool(chronic_entry)
+                    ff_is_representative_gate = bool(representative_chronic_entry)
                     ff_span_secs = (
                         float(chronic_entry["span_secs"])
                         if chronic_entry else 0.0
@@ -4322,6 +4334,10 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                     ff_reason = (
                         str(chronic_entry["reason"])
                         if chronic_entry else str(expected_gate)
+                    )
+                    ff_count = (
+                        int(chronic_entry.get("count", 0))
+                        if chronic_entry else 0
                     )
                     gate_count = r["suppression_gates_fired"].get(expected_gate, 0)
                     explainable_hits = sum(
@@ -4335,9 +4351,13 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                     # Distinct subkind for downstream consumers (Telegram
                     # routing, JSONL filtering, roll-ups). Transient keeps
                     # the pre-#969 "demoted_to_risk_gate" so #581/#949
-                    # consumers are unchanged.
+                    # consumers are unchanged. A mixed-gate row only gets the
+                    # chronic subkind when the representative explainable gate
+                    # is the same firm-floor reason; otherwise the chronic
+                    # firm-floor block is contributor metadata, not the cause
+                    # assigned to the whole covered gap.
                     finding_subkind = (
-                        "chronic_firm_floor_gate" if ff_chronic
+                        "chronic_firm_floor_gate" if ff_is_representative_gate
                         else "demoted_to_risk_gate"
                     )
                     finding_extra = (
@@ -4345,6 +4365,7 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                             "firm_floor_chronic": True,
                             "firm_floor_span_secs": ff_span_secs,
                             "firm_floor_reason": ff_reason,
+                            "firm_floor_count": ff_count,
                         }
                         if ff_chronic else {}
                     )
@@ -4357,11 +4378,19 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                         f"dominant gate `{expected_gate}` count={gate_count}."
                     )
                     if ff_chronic:
+                        ff_context = (
+                            "representative gate for this covered gap"
+                            if ff_is_representative_gate
+                            else (
+                                f"separate chronic contributor; dominant gate "
+                                f"was `{expected_gate}`"
+                            )
+                        )
                         lines.append(
                             f"  ⚠ #969 chronic firm-floor: strategy_id={r['strategy_id']} "
                             f"reason=`{ff_reason}` duration={ff_span_secs:.0f}s "
                             f"(>= {RISK_GATE_SESSION_COVERAGE_SECONDS}s session-coverage "
-                            f"threshold). Lower-urgency operator warning — gate is "
+                            f"threshold; {ff_context}). Lower-urgency operator warning — gate is "
                             f"protective, but the block has covered the session."
                         )
                     findings.append({
@@ -4380,10 +4409,20 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                             f"dominant gate `{expected_gate}` count={gate_count}. "
                             f"Classified D_RISK_GATE (#949), not Category I."
                             + (
-                                f" CHRONIC: same-reason span {ff_span_secs:.0f}s "
-                                f"for `{ff_reason}` "
-                                f">= {RISK_GATE_SESSION_COVERAGE_SECONDS}s "
-                                f"session-coverage threshold (#969)."
+                                (
+                                    f" CHRONIC: same-reason span {ff_span_secs:.0f}s "
+                                    f"for `{ff_reason}` "
+                                    f">= {RISK_GATE_SESSION_COVERAGE_SECONDS}s "
+                                    f"session-coverage threshold (#969)."
+                                )
+                                if ff_is_representative_gate else (
+                                    f" Separate chronic firm-floor contributor "
+                                    f"`{ff_reason}` count={ff_count} span "
+                                    f"{ff_span_secs:.0f}s >= "
+                                    f"{RISK_GATE_SESSION_COVERAGE_SECONDS}s "
+                                    f"session-coverage threshold (#969); "
+                                    f"not the dominant cause of the covered gap."
+                                )
                                 if ff_chronic else ""
                             )
                         ),

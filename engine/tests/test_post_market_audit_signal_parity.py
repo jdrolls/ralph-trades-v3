@@ -18,6 +18,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import urllib.parse
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -547,6 +548,46 @@ def test_send_hard_telegram_alert_no_findings_returns_false():
     assert result is False
 
 
+def test_send_daily_signal_parity_summary_body_includes_chronic_suffix(monkeypatch):
+    mod = load_post_market_audit_module()
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "real_bot_token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
+    requests = []
+
+    records = [{
+        "strategy_id": 969, "is_bench": False,
+        "matched": 0, "signals_emitted_today": 0,
+        "backtest_signals_today": 3, "signals_executed_today": 0,
+        "suppression_gates_fired": {"firm_floor_stale_snapshot": 3},
+        "firm_floor_blocks": [{
+            "reason": "firm_floor_stale_snapshot",
+            "count": 3,
+            "span_secs": 3600.0,
+            "chronic": True,
+        }],
+    }]
+
+    def _capture_transport(req, timeout=None):
+        requests.append(req)
+        return _StubResponse(status=200, body=b"{}")
+
+    result = mod.send_daily_signal_parity_summary(
+        records, date(2026, 7, 8), transport=_capture_transport
+    )
+
+    assert result is True
+    assert len(requests) == 1
+    body = urllib.parse.parse_qs(requests[0].data.decode("utf-8"))
+    assert body["chat_id"] == ["123"]
+    text = body["text"][0]
+    assert "POST-MARKET AUDIT — 2026-07-08" in text
+    assert "🎯 Signal parity: 0/0/3" in text
+    assert "firm-floor chronic: 1 strategy/reason" in text
+    assert "longest sid=969" in text
+    assert "reason=firm_floor_stale_snapshot" in text
+    assert "duration=3600s" in text
+
+
 # ────────────────────────────────────────────────────────────────────────
 # Issue #581: session-long risk-gate soft-block demotes Category I → D_RISK_GATE
 # ────────────────────────────────────────────────────────────────────────
@@ -1061,6 +1102,32 @@ def test_969_parse_captures_per_reason_span(monkeypatch):
     assert gates["firm_floor_no_snapshot"] == 1
 
 
+def test_969_parse_firm_floor_span_preserves_earliest_latest_out_of_order(monkeypatch):
+    """#969 — journal lines can arrive non-chronologically; the parser must
+    preserve the true earliest/latest timestamps for the same firm-floor
+    reason rather than trusting arrival order."""
+    mod = load_post_market_audit_module()
+    fixture = (
+        _ff_line("2026-07-08 15:40:00", 364, "firm_floor_stale_snapshot")
+        + _ff_line("2026-07-08 15:21:00", 364, "firm_floor_stale_snapshot")
+        + _ff_line("2026-07-08 15:30:00", 364, "firm_floor_stale_snapshot")
+    )
+    _patch_journalctl_fixture(monkeypatch, mod, fixture)
+    patterns = mod.parse_executor_logs("2026-07-08", target_date=date(2026, 7, 8))
+
+    span = patterns["firm_floor_span_by_strategy_reason"][
+        (364, "firm_floor_stale_snapshot")
+    ]
+    assert span[0] == datetime(2026, 7, 8, 15, 21, 0)
+    assert span[1] == datetime(2026, 7, 8, 15, 40, 0)
+    assert (span[1] - span[0]).total_seconds() == 1140.0
+    assert (
+        patterns["suppression_gates_by_strategy"][364]
+        ["firm_floor_stale_snapshot"]
+        == 3
+    )
+
+
 def test_969_record_firm_floor_span_ignores_timeless_input():
     """#969 — timeless lines cannot bound a firm-floor span."""
     mod = load_post_market_audit_module()
@@ -1255,6 +1322,40 @@ def test_974_mixed_explainable_gates_preserve_chronic_metadata(
     assert "gate `daily_loss_limit` covered the expected gap" not in demotion
     warn = next(ln for ln in lines if "⚠ #969 chronic firm-floor" in ln)
     assert f"reason=`{chronic_reason}`" in warn
+
+
+def test_969_mixed_unrelated_dominant_gate_keeps_demoted_subkind_with_chronic_metadata():
+    mod = load_post_market_audit_module()
+    rec = _record(
+        969,
+        {"startup_no_daily_loss_limit": 5, "firm_floor_stale_snapshot": 1},
+        ff_blocks=[{
+            "reason": "firm_floor_stale_snapshot",
+            "count": 1,
+            "span_secs": 3600.0,
+            "chronic": True,
+        }],
+    )
+
+    lines, findings = mod.render_signal_parity([rec])
+
+    demoted = [f for f in findings if f["kind"] == "I_DEMOTED_RISK_GATE"]
+    assert len(demoted) == 1
+    f = demoted[0]
+    assert f["subkind"] == "demoted_to_risk_gate"
+    assert f["top_gate"] == "startup_no_daily_loss_limit"
+    assert f["firm_floor_chronic"] is True
+    assert f["firm_floor_reason"] == "firm_floor_stale_snapshot"
+    assert f["firm_floor_span_secs"] == 3600.0
+    assert f["firm_floor_count"] == 1
+    assert "Separate chronic firm-floor contributor" in f["detail"]
+    assert "not the dominant cause of the covered gap" in f["detail"]
+    assert not any(f["kind"] == "I_SUPPRESSION_DIVERGENCE" for f in findings)
+
+    warn = next(ln for ln in lines if "⚠ #969 chronic firm-floor" in ln)
+    assert "reason=`firm_floor_stale_snapshot`" in warn
+    assert "separate chronic contributor" in warn
+    assert "dominant gate was `startup_no_daily_loss_limit`" in warn
 
 
 def test_969_transient_render_keeps_pre_969_shape():
@@ -1495,20 +1596,30 @@ def test_974_fixture_parse_compute_render_summary_jsonl(tmp_path, monkeypatch):
             bt_entry_counts={sid: 4},
         )
     lines, findings = mod.render_signal_parity(records)
+    true_category_i = [
+        f for f in findings if f.get("kind") == "I_SUPPRESSION_DIVERGENCE"
+    ]
     demoted = [f for f in findings if f["kind"] == "I_DEMOTED_RISK_GATE"]
     summary = mod.build_daily_signal_parity_summary_line(records)
 
     _redirect_signal_parity_jsonl(tmp_path, monkeypatch)
     out = mod.write_signal_parity_jsonl(
-        records, [], date(2026, 7, 8), demoted_findings=demoted
+        records, true_category_i, date(2026, 7, 8), demoted_findings=demoted
     )
     payload = json.loads(Path(out).read_text().splitlines()[-1])
 
+    assert true_category_i == []
+    assert not any(f.get("kind") == "I_SUPPRESSION_DIVERGENCE" for f in findings)
     assert len(demoted) == 1
     assert demoted[0]["subkind"] == "chronic_firm_floor_gate"
     assert demoted[0]["top_gate"] == "firm_floor_stale_snapshot"
     assert demoted[0]["firm_floor_reason"] == "firm_floor_stale_snapshot"
     assert any("aggregate explainable gates covered" in ln for ln in lines)
     assert "firm-floor chronic" in summary
+    assert payload["category_i_findings"] == []
+    assert not any(
+        f.get("kind") == "I_SUPPRESSION_DIVERGENCE"
+        for f in payload["demoted_to_risk_gate"]
+    )
     assert payload["signal_parity"][0]["firm_floor_blocks"] == records[0]["firm_floor_blocks"]
     assert payload["demoted_to_risk_gate"] == demoted
