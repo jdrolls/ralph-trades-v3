@@ -1464,6 +1464,29 @@ def _record_softblock_span(patterns: dict, sid: int, line: str) -> None:
             span[1] = ts
 
 
+def _record_firm_floor_span(patterns: dict, sid: int, reason: str, line: str) -> None:
+    """#969 — per (sid, reason) first/last parseable timestamps. Reasons are
+    tracked independently (the chronic check must attribute the span to the
+    SAME reason that produced the count). Timeless lines are ignored for
+    span-bounding (they still bump the count via parse_executor_logs)."""
+    tm = _LOG_TIMESTAMP_RE.match(line)
+    if not tm:
+        return
+    try:
+        ts = datetime.strptime(f"{tm.group(1)} {tm.group(2)}", "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return
+    span_map = patterns["firm_floor_span_by_strategy_reason"]
+    span = span_map.get((sid, reason))
+    if span is None:
+        span_map[(sid, reason)] = [ts, ts]
+    else:
+        if ts < span[0]:
+            span[0] = ts
+        if ts > span[1]:
+            span[1] = ts
+
+
 def _record_risk_gate_cutoff(patterns: dict, sid: int, line: str) -> None:
     """#761 A2 — record the EARLIEST timestamp at which a HARD risk gate
     (daily_loss_limit hit / max_drawdown emergency-disable) fired for a strategy.
@@ -1583,6 +1606,10 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         "risk_gate_softblock_by_strategy": defaultdict(lambda: defaultdict(int)),
         "risk_gate_softblock_persistent_strategy_ids": set(),
         "risk_gate_softblock_span_by_strategy": {},
+        # #969 — per (sid, reason) span map for firm-floor markers. Chronic
+        # detection only consults the three PROTECTIVE reasons (#965 keeps
+        # config_missing / config_error loud Category I).
+        "firm_floor_span_by_strategy_reason": {},
         # #761 A2 — earliest UTC timestamp a HARD risk gate (daily_loss_limit /
         # max_drawdown emergency-disable) fired per strategy. The BT counterfactual
         # suppresses entries AFTER this cutoff so it declines the same trades live's
@@ -1867,23 +1894,33 @@ def parse_executor_logs(ssh_date_str, target_date=None):
             elif "firm_floor_config_missing" in line:
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
-                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["firm_floor_config_missing"] += 1
+                    sid_ff = int(m.group(1))
+                    patterns["suppression_gates_by_strategy"][sid_ff]["firm_floor_config_missing"] += 1
+                    _record_firm_floor_span(patterns, sid_ff, "firm_floor_config_missing", line)
             elif "firm_floor_no_snapshot" in line:
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
-                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["firm_floor_no_snapshot"] += 1
+                    sid_ff = int(m.group(1))
+                    patterns["suppression_gates_by_strategy"][sid_ff]["firm_floor_no_snapshot"] += 1
+                    _record_firm_floor_span(patterns, sid_ff, "firm_floor_no_snapshot", line)
             elif "firm_floor_stale_snapshot" in line:
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
-                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["firm_floor_stale_snapshot"] += 1
+                    sid_ff = int(m.group(1))
+                    patterns["suppression_gates_by_strategy"][sid_ff]["firm_floor_stale_snapshot"] += 1
+                    _record_firm_floor_span(patterns, sid_ff, "firm_floor_stale_snapshot", line)
             elif "firm_floor_config_error" in line:
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
-                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["firm_floor_config_error"] += 1
+                    sid_ff = int(m.group(1))
+                    patterns["suppression_gates_by_strategy"][sid_ff]["firm_floor_config_error"] += 1
+                    _record_firm_floor_span(patterns, sid_ff, "firm_floor_config_error", line)
             elif "firm_floor_snapshot_breaker" in line:
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
-                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["firm_floor_snapshot_breaker"] += 1
+                    sid_ff = int(m.group(1))
+                    patterns["suppression_gates_by_strategy"][sid_ff]["firm_floor_snapshot_breaker"] += 1
+                    _record_firm_floor_span(patterns, sid_ff, "firm_floor_snapshot_breaker", line)
             elif "startup_no_daily_loss_limit" in line:
                 # Session-wide marker — strategy_ids=[a,b,c] list, not a single id.
                 ids = re.findall(r"\b(\d+)\b", line.split("strategy_ids=", 1)[-1] if "strategy_ids=" in line else "")
@@ -3717,6 +3754,19 @@ EXPLAINABLE_GATES = frozenset({
     "startup_no_daily_loss_limit",
 })
 
+# #969 — the three PROTECTIVE firm-floor reasons (snapshot-freshness
+# protection). A chronic run (span >= RISK_GATE_SESSION_COVERAGE_SECONDS)
+# stays routed to D_RISK_GATE but earns a distinct lower-urgency
+# operator-visible warning. config_missing / config_error are EXCLUDED
+# (kept loud Category I per #965). Alphabetically-sorted tuple for
+# deterministic iteration in compute_signal_parity → firm_floor_blocks →
+# daily summary / JSONL.
+FIRM_FLOOR_PROTECTIVE_GATES = (
+    "firm_floor_no_snapshot",
+    "firm_floor_snapshot_breaker",
+    "firm_floor_stale_snapshot",
+)
+
 # Issue #384 — execution cross-check tolerance for the `expected_but_not_emitted`
 # HARD alert. A strategy that EXECUTED approximately its backtest count is NOT a
 # real non-emission; the `signals_emitted_today` counter is a broken telemetry
@@ -3867,6 +3917,13 @@ def compute_signal_parity(
     stale_move_reject_counts = (
         log_info.get("stale_signal_move_reject_by_strategy", {}) if log_info else {}
     )
+    # #969 — (sid, reason) firm-floor first/last timestamps captured at
+    # parse time. A protective reason's span clearing the 1800s session
+    # coverage threshold elevates an explainable count-demoted finding to
+    # a chronic (lower-urgency) operator-visible warning.
+    ff_span_map = (
+        log_info.get("firm_floor_span_by_strategy_reason", {}) if log_info else {}
+    )
 
     records: list[dict] = []
     for s in strats:
@@ -3907,6 +3964,27 @@ def compute_signal_parity(
             if gates.get(name, 0) > 0:
                 top_gate = name
                 break
+
+        # #969 — per-strategy protective firm-floor evidence. Only the
+        # three PROTECTIVE reasons (config_missing/error excluded per #965).
+        # A reason with no parseable span pair gets span_secs=0.0 /
+        # chronic=False (timeless lines cannot bound a span).
+        firm_floor_blocks: list[dict] = []
+        for ff_name in FIRM_FLOOR_PROTECTIVE_GATES:
+            ff_count = int(gates.get(ff_name, 0))
+            if ff_count <= 0:
+                continue
+            span_pair = ff_span_map.get((sid, ff_name))
+            ff_span_secs = (
+                (span_pair[1] - span_pair[0]).total_seconds()
+                if span_pair else 0.0
+            )
+            firm_floor_blocks.append({
+                "reason": ff_name,
+                "count": ff_count,
+                "span_secs": round(ff_span_secs, 1),
+                "chronic": ff_span_secs >= RISK_GATE_SESSION_COVERAGE_SECONDS,
+            })
 
         data_freshness, data_reason = _is_data_fresh_for_strategy(s, target_date)
         # Backwards-compatibility: existing JSONL consumers + the
@@ -4004,6 +4082,7 @@ def compute_signal_parity(
             "emitted_gap_explainable": emitted_gap_explainable,
             "expected_gap_explainable": expected_gap_explainable,
             "risk_gate_softblock": risk_gate_softblock,  # #581
+            "firm_floor_blocks": firm_floor_blocks,  # #969
         })
 
     return records
@@ -4197,6 +4276,40 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             else:
                 expected_gate = _expected_gap_explainable_gate(r)
                 if expected_gate:
+                    # #969 — chronic firm-floor: a protective firm-floor
+                    # reason whose same-reason span clears the 1800s session
+                    # coverage threshold. Stays routed to D_RISK_GATE (never
+                    # hard I_SUPPRESSION_DIVERGENCE) but earns a distinct
+                    # subkind + operator-visible warning + chronic metadata.
+                    ff_blocks = r.get("firm_floor_blocks") or []
+                    chronic_entry = next(
+                        (
+                            b for b in ff_blocks
+                            if b.get("reason") == expected_gate and b.get("chronic")
+                        ),
+                        None,
+                    )
+                    ff_chronic = bool(chronic_entry)
+                    ff_span_secs = (
+                        float(chronic_entry["span_secs"])
+                        if chronic_entry else 0.0
+                    )
+                    # Distinct subkind for downstream consumers (Telegram
+                    # routing, JSONL filtering, roll-ups). Transient keeps
+                    # the pre-#969 "demoted_to_risk_gate" so #581/#949
+                    # consumers are unchanged.
+                    finding_subkind = (
+                        "chronic_firm_floor_gate" if ff_chronic
+                        else "demoted_to_risk_gate"
+                    )
+                    finding_extra = (
+                        {
+                            "firm_floor_chronic": True,
+                            "firm_floor_span_secs": ff_span_secs,
+                            "firm_floor_reason": str(expected_gate),
+                        }
+                        if ff_chronic else {}
+                    )
                     lines.append(
                         f"  ℹ #949 demoted Category I (expected_but_not_emitted) "
                         f"→ D_RISK_GATE for strategy_id={r['strategy_id']}: "
@@ -4204,19 +4317,34 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                         f"(gap={r['expected_but_not_emitted']}, "
                         f"gate_count={r['suppression_gates_fired'].get(expected_gate, 0)})."
                     )
+                    if ff_chronic:
+                        lines.append(
+                            f"  ⚠ #969 chronic firm-floor: strategy_id={r['strategy_id']} "
+                            f"reason=`{expected_gate}` duration={ff_span_secs:.0f}s "
+                            f"(>= {RISK_GATE_SESSION_COVERAGE_SECONDS}s session-coverage "
+                            f"threshold). Lower-urgency operator warning — gate is "
+                            f"protective, but the block has covered the session."
+                        )
                     findings.append({
                         "kind": "I_DEMOTED_RISK_GATE",
                         "strategy_id": r["strategy_id"],
-                        "subkind": "demoted_to_risk_gate",
+                        "subkind": finding_subkind,
                         "count": r["expected_but_not_emitted"],
                         "top_gate": expected_gate,
                         "gates": dict(r["suppression_gates_fired"]),
+                        **finding_extra,
                         "detail": (
                             f"Backtest produced {r['backtest_signals_today']} signal(s) "
                             f"but live emitted {r['signals_emitted_today']}; "
                             f"gate `{expected_gate}` covered the expected gap "
                             f"({r['expected_but_not_emitted']} signal(s)). "
                             f"Classified D_RISK_GATE (#949), not Category I."
+                            + (
+                                f" CHRONIC: same-reason span {ff_span_secs:.0f}s "
+                                f">= {RISK_GATE_SESSION_COVERAGE_SECONDS}s "
+                                f"session-coverage threshold (#969)."
+                                if ff_chronic else ""
+                            )
                         ),
                     })
                     continue
@@ -4539,9 +4667,11 @@ def send_daily_signal_parity_summary(
         gate_cell = f" (gates: {top_gate}={top_count})"
     else:
         gate_cell = ""
+    # #969 — chronic firm-floor suffix; "" on clean/transient days.
+    ff_suffix = _firm_floor_chronic_summary_suffix(parity_records)
 
     summary_line = (
-        f"🎯 Signal parity: {matched}/{emitted}/{backtest_cell}{gate_cell}"
+        f"🎯 Signal parity: {matched}/{emitted}/{backtest_cell}{gate_cell}{ff_suffix}"
     )
     text_body = (
         f"POST-MARKET AUDIT — {target_date.isoformat()}\n{summary_line}"
@@ -4585,6 +4715,42 @@ def build_suspect_pnl_line(pos_map) -> str | None:
     )
 
 
+def _firm_floor_chronic_summary_suffix(parity_records: list[dict]) -> str:
+    """#969 — optional chronic-firm-floor suffix for the daily Telegram
+    summary. Returns "" when no chronic block exists so clean/transient
+    output is byte-identical to pre-#969 builds. When at least one
+    chronic block exists, renders `(firm-floor chronic: <N> strategy/reason;
+    longest sid=<id> reason=<gate> duration=<X>s)`. The "longest" entry
+    names strategy/reason/duration from a single Telegram line
+    (#969 acceptance criterion). Deterministic on ties (sid, reason)."""
+    chronic: list[tuple[int, dict]] = []
+    for r in parity_records:
+        if r.get("is_bench"):
+            continue
+        sid = r.get("strategy_id")
+        for entry in (r.get("firm_floor_blocks") or []):
+            if entry.get("chronic"):
+                chronic.append((sid, entry))
+    if not chronic:
+        return ""
+    # Deterministic: longest span wins; tiebreak by (sid, reason).
+    chosen_sid, chosen_entry = max(
+        chronic,
+        key=lambda item: (
+            float(item[1].get("span_secs", 0.0)),
+            int(item[0]) if item[0] is not None else -1,
+            str(item[1].get("reason", "")),
+        ),
+    )
+    span_secs = float(chosen_entry.get("span_secs", 0.0))
+    return (
+        f" (firm-floor chronic: {len(chronic)} strategy/reason; "
+        f"longest sid={chosen_sid} "
+        f"reason={chosen_entry.get('reason', '')} "
+        f"duration={span_secs:.0f}s)"
+    )
+
+
 def build_daily_signal_parity_summary_line(parity_records: list[dict]) -> str | None:
     """Pure-function variant of the daily summary line — returns the
     `🎯 Signal parity: ...` string for non-bench-only runs, or None for
@@ -4617,8 +4783,10 @@ def build_daily_signal_parity_summary_line(parity_records: list[dict]) -> str | 
         gate_cell = f" (gates: {top_gate}={top_count})"
     else:
         gate_cell = ""
+    # #969 — chronic firm-floor suffix (shared with send_daily_…_summary).
+    ff_suffix = _firm_floor_chronic_summary_suffix(parity_records)
 
-    return f"🎯 Signal parity: {matched}/{emitted}/{backtest_cell}{gate_cell}"
+    return f"🎯 Signal parity: {matched}/{emitted}/{backtest_cell}{gate_cell}{ff_suffix}"
 
 
 def send_hard_telegram_alert(
