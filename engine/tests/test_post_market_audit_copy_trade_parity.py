@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
-from datetime import datetime, timezone
+import inspect
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 
@@ -551,6 +552,220 @@ def test_adjacent_position_entry_fill_is_not_stolen_as_prior_exit():
     assert [fill["price"] for fill in by_id[8502]["fills"]] == [62.020, 62.040]
 
 
+def test_adjacent_same_direction_position_exit_is_not_stolen_by_prior_unclosed_position():
+    audit = load_post_market_audit_module()
+    positions = [
+        _position(8511, _utc(2026, 7, 9, 14, 0), _utc(2026, 7, 9, 14, 1), 0.0),
+        _position(8512, _utc(2026, 7, 9, 14, 2), _utc(2026, 7, 9, 14, 3), -100.0),
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 9, 14, 0, 5)),
+        _fill("Long", 62.100, _utc(2026, 7, 9, 14, 2, 5)),
+        # This closes position 8512 and must not be allocated to 8511.
+        _fill("Short", 62.080, _utc(2026, 7, 9, 14, 2, 55)),
+    ]
+
+    findings = audit.build_copy_trade_parity_findings(positions, mirror_fills)
+
+    assert len(findings) == 1
+    by_id = {p["position_id"]: p for p in findings[0]["positions"]}
+    assert [fill["price"] for fill in by_id[8511]["fills"]] == [62.000]
+    assert by_id[8511]["warnings"] == ["unclosed mirror quantity 1 after replay"]
+    assert [fill["price"] for fill in by_id[8512]["fills"]] == [62.100, 62.080]
+    assert by_id[8512]["warnings"] == []
+
+
+def test_adjacent_same_direction_unlinked_source_exit_is_not_stolen_by_prior_unclosed_position():
+    audit = load_post_market_audit_module()
+    positions = [
+        _position(8521, _utc(2026, 7, 9, 14, 0), _utc(2026, 7, 9, 14, 1), 0.0),
+        _position(8522, _utc(2026, 7, 9, 14, 2), _utc(2026, 7, 9, 14, 3), -100.0),
+    ]
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 9, 14, 0, 5), account=SOURCE, classification="matched_order"),
+        _fill("Long", 62.100, _utc(2026, 7, 9, 14, 2, 5), account=SOURCE, classification="matched_order"),
+        # This closes 8522 and must not be consumed by 8521's source fallback.
+        _fill("Short", 62.080, _utc(2026, 7, 9, 14, 2, 55), account=SOURCE, classification="matched_position_exit"),
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 9, 14, 0, 6)),
+        _fill("Short", 62.000, _utc(2026, 7, 9, 14, 0, 55)),
+        _fill("Long", 62.100, _utc(2026, 7, 9, 14, 2, 6)),
+        _fill("Short", 62.080, _utc(2026, 7, 9, 14, 2, 56)),
+    ]
+
+    records = audit.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+    by_id = {p["position_id"]: p for p in records[0]["positions"]}
+    assert [fill["price"] for fill in by_id[8521]["source_fills"]] == [62.000]
+    assert by_id[8521]["source_warnings"] == ["unclosed mirror quantity 1 after replay"]
+    assert by_id[8521]["actionable"] is True
+    assert [fill["price"] for fill in by_id[8522]["source_fills"]] == [62.100, 62.080]
+    assert by_id[8522]["source_warnings"] == []
+
+
+def test_adjacent_opposite_direction_mirror_boundary_uses_distinct_same_side_fills():
+    audit = load_post_market_audit_module()
+    positions = [
+        _position(8531, _utc(2026, 7, 9, 14, 0), _utc(2026, 7, 9, 14, 1), 100.0, entry_suspect=True),
+        {
+            **_position(
+                8532,
+                _utc(2026, 7, 9, 14, 2),
+                _utc(2026, 7, 9, 14, 3),
+                100.0,
+                entry_suspect=True,
+            ),
+            "quantity": -1,
+        },
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 9, 14, 0, 5)),
+        # 8531's Short exit, just before the 8532 entry boundary.
+        _fill("Short", 62.020, _utc(2026, 7, 9, 14, 1, 55)),
+        # 8532's Short entry. Same side as the prior exit, but distinct.
+        _fill("Short", 62.030, _utc(2026, 7, 9, 14, 2, 5)),
+        _fill("Long", 62.010, _utc(2026, 7, 9, 14, 2, 55)),
+    ]
+
+    findings = audit.build_copy_trade_parity_findings(positions, mirror_fills)
+
+    assert len(findings) == 1
+    by_id = {p["position_id"]: p for p in findings[0]["positions"]}
+    assert [fill["price"] for fill in by_id[8531]["fills"]] == [62.000, 62.020]
+    assert by_id[8531]["warnings"] == []
+    assert [fill["price"] for fill in by_id[8532]["fills"]] == [62.030, 62.010]
+    assert by_id[8532]["warnings"] == []
+
+
+def test_shared_mirror_roundtrip_is_not_reused_across_strategy_ids():
+    audit = load_post_market_audit_module()
+    positions = [
+        {**_position(8541, _utc(2026, 7, 9, 14, 0), _utc(2026, 7, 9, 14, 1), 102.0), "live_strategy_id": 901},
+        {**_position(8542, _utc(2026, 7, 9, 14, 1, 5), _utc(2026, 7, 9, 14, 2), 100.0), "live_strategy_id": 902},
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 9, 14, 0, 5)),
+        _fill("Short", 62.020, _utc(2026, 7, 9, 14, 0, 55)),
+    ]
+
+    records = audit.build_copy_trade_parity_records(positions, mirror_fills)
+
+    by_sid = {record["live_strategy_id"]: record for record in records}
+    assert set(by_sid) == {901, 902}
+    complete_pos = by_sid[901]["positions"][0]
+    missing_pos = by_sid[902]["positions"][0]
+    assert by_sid[901]["kind"] == "B_COPY_TRADE_VARIANCE"
+    assert [fill["price"] for fill in complete_pos["fills"]] == [62.000, 62.020]
+    assert complete_pos["warnings"] == []
+    assert complete_pos["actionable"] is False
+    assert by_sid[902]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+    assert missing_pos["fills"] == []
+    assert missing_pos["actionable"] is True
+
+
+def test_shared_source_roundtrip_is_not_reused_across_strategy_ids():
+    audit = load_post_market_audit_module()
+    positions = [
+        {**_position(8543, _utc(2026, 7, 9, 14, 0), _utc(2026, 7, 9, 14, 1), 100.0), "live_strategy_id": 903},
+        {**_position(8544, _utc(2026, 7, 9, 14, 1, 30), _utc(2026, 7, 9, 14, 2, 30), 100.0), "live_strategy_id": 904},
+    ]
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 9, 14, 0, 1), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 9, 14, 0, 59), account=SOURCE, classification="matched_position_exit"),
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 9, 14, 0, 5)),
+        _fill("Short", 62.015, _utc(2026, 7, 9, 14, 0, 55)),
+        _fill("Long", 62.100, _utc(2026, 7, 9, 14, 1, 35)),
+        _fill("Short", 62.120, _utc(2026, 7, 9, 14, 2, 25)),
+    ]
+
+    records = audit.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
+
+    by_sid = {record["live_strategy_id"]: record for record in records}
+    assert set(by_sid) == {903, 904}
+    assert by_sid[903]["kind"] == "B_COPY_TRADE_VARIANCE"
+    assert by_sid[904]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+    complete_pos = by_sid[903]["positions"][0]
+    missing_pos = by_sid[904]["positions"][0]
+    assert [fill["price"] for fill in complete_pos["source_fills"]] == [62.000, 62.020]
+    assert complete_pos["source_warnings"] == []
+    assert complete_pos["source_missing_diagnostics"] is False
+    assert [fill["price"] for fill in missing_pos["fills"]] == [62.100, 62.120]
+    assert missing_pos["source_fills"] == []
+    assert missing_pos["source_missing_diagnostics"] is True
+    assert missing_pos["actionable"] is True
+
+
+def test_source_split_exit_with_matched_position_and_partial_fill_reconstructs_cleanly():
+    audit = load_post_market_audit_module()
+    positions = [
+        {**_position(8551, _utc(2026, 7, 9, 14, 0), _utc(2026, 7, 9, 14, 1), 100.0), "quantity": 2},
+    ]
+    source_fills = [
+        _fill(
+            "Long",
+            62.000,
+            _utc(2026, 7, 9, 14, 0, 1),
+            account=SOURCE,
+            classification="matched_order",
+            quantity=2,
+            matched_position_id=8551,
+        ),
+        _fill(
+            "Short",
+            62.010,
+            _utc(2026, 7, 9, 14, 0, 59),
+            account=SOURCE,
+            classification="matched_position_exit",
+            quantity=1,
+            matched_position_id=8551,
+        ),
+        _fill(
+            "Short",
+            62.010,
+            _utc(2026, 7, 9, 14, 1),
+            account=SOURCE,
+            classification="partial_fill",
+            quantity=1,
+            matched_position_id=8551,
+        ),
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 9, 14, 0, 5), quantity=2),
+        _fill("Short", 62.009, _utc(2026, 7, 9, 14, 0, 55), quantity=2),
+    ]
+
+    records = audit.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
+    findings = audit.build_copy_trade_parity_findings(positions, mirror_fills, source_fills)
+
+    assert findings == []
+    assert len(records) == 1
+    assert records[0]["kind"] == "B_COPY_TRADE_VARIANCE"
+    pos = records[0]["positions"][0]
+    assert [fill["classification"] for fill in pos["source_fills"]] == [
+        "matched_order",
+        "matched_position_exit",
+        "partial_fill",
+    ]
+    assert round(pos["source_fill_pnl"], 2) == 100.00
+    assert round(pos["mirror_pnl"], 2) == 90.00
+    assert pos["source_warnings"] == []
+    assert pos["warnings"] == []
+    assert pos["actionable"] is False
+
+
+def test_loader_sql_includes_linked_source_partial_fills():
+    audit = load_post_market_audit_module()
+    source = inspect.getsource(audit.load_copy_trade_parity_records)
+
+    assert "classification = 'partial_fill'" in source
+    assert "matched_position_id IS NOT NULL" in source
+
+
 def test_mirror_entry_tie_break_is_deterministic_when_fills_are_equally_close():
     audit = load_post_market_audit_module()
     positions = [
@@ -663,3 +878,108 @@ def test_source_diagnostics_leg_also_uses_extended_window_fallback():
     assert len(pos["fill_window_notes"]) == 1
     assert "exit leg matched" in pos["fill_window_notes"][0]
     assert "201s" in pos["fill_window_notes"][0]
+
+
+def test_print_copy_trade_parity_includes_source_warnings_and_missing_diagnostics(capsys):
+    audit = load_post_market_audit_module()
+    audit.print_copy_trade_parity([
+        {
+            "kind": "F_COPY_TRADE_PNL_DIVERGENCE",
+            "live_strategy_id": 228,
+            "source_account": SOURCE,
+            "mirror_account": MIRROR,
+            "instrument": "SI",
+            "source_pnl": 100.0,
+            "source_fill_pnl": 0.0,
+            "mirror_pnl": 100.0,
+            "copy_slippage_pnl": -100.0,
+            "diff": 0.0,
+            "entry_suspect_count": 0,
+            "positions": [
+                {
+                    "position_id": 8601,
+                    "source_pnl": 100.0,
+                    "source_fill_pnl": 0.0,
+                    "mirror_pnl": 100.0,
+                    "copy_slippage_pnl": -100.0,
+                    "entry_suspect": False,
+                    "fills": [],
+                    "warnings": [],
+                    "source_warnings": ["unclosed mirror quantity 1 after replay"],
+                    "source_missing_diagnostics": True,
+                    "fill_window_notes": [],
+                }
+            ],
+        }
+    ])
+
+    out = capsys.readouterr().out
+    assert "source_warnings=unclosed mirror quantity 1 after replay" in out
+    assert "source_missing_diagnostics=true" in out
+
+
+def test_load_copy_trade_parity_findings_filters_mocked_records_to_actionable_f_only(monkeypatch):
+    audit = load_post_market_audit_module()
+
+    def fake_records(db, target_date):
+        return [
+            {"kind": "B_COPY_TRADE_VARIANCE", "live_strategy_id": 193},
+            {"kind": "F_COPY_TRADE_PNL_DIVERGENCE", "live_strategy_id": 228},
+            {"kind": "F_BUG_EXTRA_TRADES", "live_strategy_id": 999},
+            {"kind": "F_COPY_TRADE_PNL_DIVERGENCE", "live_strategy_id": 278},
+        ]
+
+    monkeypatch.setattr(audit, "load_copy_trade_parity_records", fake_records)
+
+    findings = audit.load_copy_trade_parity_findings(object(), date(2026, 7, 9))
+
+    assert [f["live_strategy_id"] for f in findings] == [228, 278]
+    assert {f["kind"] for f in findings} == {"F_COPY_TRADE_PNL_DIVERGENCE"}
+
+
+def test_2026_07_09_copy_trade_fixture_pins_one_f_and_four_b_records():
+    audit = load_post_market_audit_module()
+    positions = []
+    source_fills = []
+    mirror_fills = []
+
+    # Strategy 228: delayed mirror lifecycle remains actionable F while preserving
+    # the proven +$1,100 mirror P&L recovery.
+    positions.append({**_position(8700, _utc(2026, 7, 9, 14, 0), _utc(2026, 7, 9, 14, 5), 1100.0), "live_strategy_id": 228})
+    source_fills.extend([
+        _fill("Long", 60.50, _utc(2026, 7, 9, 14, 0, 5), account=SOURCE, classification="matched_order", matched_position_id=8700),
+        _fill("Short", 60.72, _utc(2026, 7, 9, 14, 5, 0), account=SOURCE, classification="matched_position_exit", matched_position_id=8700),
+    ])
+    mirror_fills.extend([
+        _fill("Long", 60.50, _utc(2026, 7, 9, 14, 0, 6)),
+        _fill("Short", 60.72, _utc(2026, 7, 9, 14, 11, 0)),
+    ])
+
+    for offset, sid in enumerate([193, 278, 363, 364], start=1):
+        position_id = 8700 + offset
+        opened = _utc(2026, 7, 9, 15, offset, 0)
+        closed = _utc(2026, 7, 9, 15, offset, 50)
+        positions.append({
+            **_position(position_id, opened, closed, 100.0),
+            "live_strategy_id": sid,
+        })
+        source_fills.extend([
+            _fill("Long", 62.000, _utc(2026, 7, 9, 15, offset, 1), account=SOURCE, classification="matched_order", matched_position_id=position_id),
+            _fill("Short", 62.020, _utc(2026, 7, 9, 15, offset, 49), account=SOURCE, classification="matched_position_exit", matched_position_id=position_id),
+        ])
+        mirror_fills.extend([
+            _fill("Long", 62.000, _utc(2026, 7, 9, 15, offset, 2)),
+            _fill("Short", 62.015, _utc(2026, 7, 9, 15, offset, 48)),
+        ])
+
+    records = audit.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
+    kind_to_ids = {}
+    for record in records:
+        kind_to_ids.setdefault(record["kind"], []).append(record["live_strategy_id"])
+
+    assert kind_to_ids == {
+        "F_COPY_TRADE_PNL_DIVERGENCE": [228],
+        "B_COPY_TRADE_VARIANCE": [193, 278, 363, 364],
+    }
+    f_record = next(record for record in records if record["live_strategy_id"] == 228)
+    assert round(f_record["mirror_pnl"], 2) == 1100.00

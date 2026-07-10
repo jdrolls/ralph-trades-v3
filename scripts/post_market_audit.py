@@ -110,6 +110,26 @@ NEEDS_REVIEW_CATS = frozenset({
     "UNKNOWN",
     "ERROR",
 })
+CATEGORY_ROSTER = (
+    "A_MATCH",
+    "B_COPY_TRADE_VARIANCE",
+    "B_DATA_SOURCE",
+    "B_DATA_SOURCE_DRIFT",
+    "C_FLAT_GATE",
+    "D_RISK_GATE",
+    "E_DEDUP",
+    "F_COPY_TRADE_PNL_DIVERGENCE",
+    "F_BUG_PHANTOM_TRADES",
+    "F_BUG_DIRECTION_MISMATCH",
+    "F_BUG_EXTRA_TRADES",
+    "G_DATA_QUALITY",
+    "G_DATA_QUALITY_DEGRADED",
+    "H_PARAMETER_RACE",
+    "I_SUPPRESSION_DIVERGENCE",
+    "LIVE_NO_BT",
+    "UNKNOWN",
+    "ERROR",
+)
 
 COPY_TRADE_WINDOW_PADDING_SECS = 120
 COPY_TRADE_EXTENDED_WINDOW_PADDING_SECS = 300
@@ -147,13 +167,36 @@ def summarize_category_rollup(categories: dict) -> dict:
     ignored (never silently counted as a finding). Returns a dict with integer
     subtotals: ``acceptable_variance``, ``findings``, ``needs_review``.
     """
-    def _count(cats: frozenset) -> int:
-        return sum(len(categories.get(c, [])) for c in cats)
+    bucket_by_cat = {}
+    for cat in ACCEPTABLE_VARIANCE_CATS:
+        bucket_by_cat[cat] = "acceptable_variance"
+    for cat in NEEDS_REVIEW_CATS:
+        bucket_by_cat[cat] = "needs_review"
+    for cat in FINDING_CATS:
+        bucket_by_cat[cat] = "findings"
+
+    # Supplemental copy-trade categories can coexist with the primary A-H row.
+    # Count each strategy once, at the highest-precedence bucket it reached.
+    precedence = {"acceptable_variance": 1, "needs_review": 2, "findings": 3}
+    bucket_by_strategy_id = {}
+    for cat, rows in (categories or {}).items():
+        bucket = bucket_by_cat.get(cat)
+        if bucket is None:
+            continue
+        for row in rows or []:
+            strategy_id = row.get("id") if isinstance(row, dict) else None
+            if strategy_id is None:
+                continue
+            current = bucket_by_strategy_id.get(strategy_id)
+            if current is None or precedence[bucket] > precedence[current]:
+                bucket_by_strategy_id[strategy_id] = bucket
+
+    counts = Counter(bucket_by_strategy_id.values())
 
     return {
-        "acceptable_variance": _count(ACCEPTABLE_VARIANCE_CATS),
-        "findings": _count(FINDING_CATS),
-        "needs_review": _count(NEEDS_REVIEW_CATS),
+        "acceptable_variance": counts.get("acceptable_variance", 0),
+        "findings": counts.get("findings", 0),
+        "needs_review": counts.get("needs_review", 0),
     }
 
 
@@ -2772,7 +2815,14 @@ def reconstruct_copy_trade_mirror_pnl(fills: list[dict], instrument_root: str | 
 
 def _copy_trade_source_fill_classification(fill: dict) -> bool:
     classification = str(fill.get("classification") or "").lower()
-    return classification == "matched_order" or classification.startswith("matched_position")
+    return (
+        classification == "matched_order"
+        or classification.startswith("matched_position")
+        or (
+            classification == "partial_fill"
+            and _copy_trade_fill_matched_position_id(fill) is not None
+        )
+    )
 
 
 def _copy_trade_fill_matched_position_id(fill: dict) -> int | None:
@@ -2839,6 +2889,8 @@ def build_copy_trade_parity_records(
         padding_secs: int,
         *,
         only_unlinked: bool = False,
+        not_before: pd.Timestamp | None = None,
+        before: pd.Timestamp | None = None,
     ) -> list[tuple[int, dict]]:
         center_ts = _ts_naive(center)
         candidates = []
@@ -2850,6 +2902,10 @@ def build_copy_trade_parity_records(
             if str(fill.get("side") or "").strip().lower() != expected_side.lower():
                 continue
             fill_ts = _ts_naive(fill.get("nt_time"))
+            if not_before is not None and fill_ts < not_before:
+                continue
+            if before is not None and fill_ts >= before:
+                continue
             delta = abs((fill_ts - center_ts).total_seconds())
             if delta <= padding_secs:
                 candidates.append((delta, fill_ts, fill_idx, fill))
@@ -2871,7 +2927,8 @@ def build_copy_trade_parity_records(
         pos: dict,
         opened: pd.Timestamp,
         closed: pd.Timestamp,
-    ) -> tuple[list[dict], list[str]]:
+        next_entry_anchor: pd.Timestamp | None = None,
+    ) -> tuple[list[dict], list[str], pd.Timestamp | None, pd.Timestamp | None]:
         expected_entry_side = "Long" if float(pos.get("quantity") or 0) > 0 else "Short"
         expected_exit_side = "Short" if expected_entry_side == "Long" else "Long"
         needed_qty = abs(float(pos.get("quantity") or 0)) or 1.0
@@ -2909,25 +2966,34 @@ def build_copy_trade_parity_records(
         selected_entry = _select_exact_leg(expected_entry_side)
         selected_exit = _select_exact_leg(expected_exit_side)
         reserved_indices = used_indices | {fill_idx for fill_idx, _ in [*selected_entry, *selected_exit]}
+        exact_entry_anchor = (
+            max(_ts_naive(fill.get("nt_time")) for _, fill in selected_entry)
+            if selected_entry else None
+        )
+        entry_floor = exact_entry_anchor or opened
 
         def _select_leg_with_fallback(
             center,
             expected_side: str,
             leg_name: str,
             leg_needed_qty: float,
+            not_before: pd.Timestamp | None = None,
         ) -> list[tuple[int, dict]]:
             # Legacy source nt_executions rows did not always carry
             # matched_position_id. Exact links win per leg; only truly
-            # unlinked legacy rows can supplement the still-missing quantity.
+            # unlinked legacy rows can supplement the still-missing quantity,
+            # bounded before the next source position's entry anchor.
             strict = _select_time_window_leg(
                 all_fills, reserved_indices, center, expected_side, leg_needed_qty,
                 window_padding_secs, only_unlinked=True,
+                not_before=not_before, before=next_entry_anchor,
             )
             if _leg_qty(strict) >= leg_needed_qty or extended_window_padding_secs <= window_padding_secs:
                 return strict
             extended = _select_time_window_leg(
                 all_fills, reserved_indices, center, expected_side, leg_needed_qty,
                 extended_window_padding_secs, only_unlinked=True,
+                not_before=not_before, before=next_entry_anchor,
             )
             if _leg_qty(extended) <= _leg_qty(strict):
                 return strict
@@ -2960,10 +3026,17 @@ def build_copy_trade_parity_records(
                 *selected_entry,
                 *_select_leg_with_fallback(opened, expected_entry_side, "entry", missing_entry_qty),
             ]
+            entry_floor = (
+                max(_ts_naive(fill.get("nt_time")) for _, fill in selected_entry)
+                if selected_entry else opened
+            )
         if missing_exit_qty > 0:
             selected_exit = [
                 *selected_exit,
-                *_select_leg_with_fallback(closed, expected_exit_side, "exit", missing_exit_qty),
+                *_select_leg_with_fallback(
+                    closed, expected_exit_side, "exit", missing_exit_qty,
+                    not_before=entry_floor,
+                ),
             ]
         selected_pairs = sorted(
             {fill_idx: fill for fill_idx, fill in [*selected_entry, *selected_exit]}.items(),
@@ -2971,7 +3044,11 @@ def build_copy_trade_parity_records(
         )
         for fill_idx, _ in selected_pairs:
             used_indices.add(fill_idx)
-        return [fill for _, fill in selected_pairs], notes
+        source_entry_anchor = (
+            max(_ts_naive(fill.get("nt_time")) for _, fill in selected_entry)
+            if selected_entry else None
+        )
+        return [fill for _, fill in selected_pairs], notes, source_entry_anchor, exact_entry_anchor
 
     def _mirror_position_fills(
         all_fills: list[tuple[int, dict]],
@@ -2979,8 +3056,8 @@ def build_copy_trade_parity_records(
         pos: dict,
         opened: pd.Timestamp,
         closed: pd.Timestamp,
-        next_opened: pd.Timestamp | None = None,
-        next_entry_side: str | None = None,
+        selected_entry: list[tuple[int, dict]],
+        next_entry_anchor: pd.Timestamp | None = None,
     ) -> tuple[list[dict], list[str], bool]:
         expected_entry_side = "Long" if float(pos.get("quantity") or 0) > 0 else "Short"
         expected_exit_side = "Short" if expected_entry_side == "Long" else "Long"
@@ -2988,10 +3065,6 @@ def build_copy_trade_parity_records(
         notes: list[str] = []
         delayed_lifecycle = False
 
-        selected_entry = _select_time_window_leg(
-            all_fills, used_indices, opened, expected_entry_side, needed_qty,
-            extended_window_padding_secs,
-        )
         if selected_entry:
             max_entry_delta = max(
                 abs((_ts_naive(fill.get("nt_time")) - opened).total_seconds())
@@ -3017,13 +3090,7 @@ def build_copy_trade_parity_records(
                 fill_ts = _ts_naive(fill.get("nt_time"))
                 if fill_ts < entry_anchor:
                     continue
-                if (
-                    next_opened is not None
-                    and next_entry_side is not None
-                    and expected_exit_side.lower() == next_entry_side.lower()
-                    and fill_ts >= next_opened - pd.Timedelta(seconds=window_padding_secs)
-                    and abs((fill_ts - next_opened).total_seconds()) <= extended_window_padding_secs
-                ):
+                if next_entry_anchor is not None and fill_ts >= next_entry_anchor:
                     continue
                 candidates.append((fill_ts, fill_idx, fill))
             qty_seen = 0.0
@@ -3067,7 +3134,7 @@ def build_copy_trade_parity_records(
 
         selected_pairs = sorted(
             {fill_idx: fill for fill_idx, fill in [*selected_entry, *selected_exit]}.items(),
-            key=lambda item: _ts_naive(item[1].get("nt_time")),
+            key=lambda item: (_ts_naive(item[1].get("nt_time")), item[0]),
         )
         for fill_idx, _ in selected_pairs:
             used_indices.add(fill_idx)
@@ -3086,13 +3153,146 @@ def build_copy_trade_parity_records(
             pos,
         ))
 
-    sorted_positions = sorted(sortable_positions, key=lambda x: x[:5])
-    next_position_by_idx = {}
+    sorted_positions = sorted(sortable_positions, key=lambda x: (x[3], x[4], x[0], x[1], x[2]))
+    source_stream_sorted_indices: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    mirror_stream_sorted_indices: dict[tuple[str, str], list[int]] = defaultdict(list)
     for idx, current in enumerate(sorted_positions):
-        for later in sorted_positions[idx + 1:]:
-            if later[:3] == current[:3]:
-                next_position_by_idx[idx] = later[5]
+        _, mirror_account, root = current[:3]
+        pos = current[5]
+        source_account = pos.get("source_account")
+        if source_account and mirror_account and root:
+            source_stream_sorted_indices[(source_account, root, mirror_account)].append(idx)
+        if mirror_account and root:
+            mirror_stream_sorted_indices[(mirror_account, root)].append(idx)
+
+    def _position_entry_side(pos: dict) -> str:
+        return "Long" if float(pos.get("quantity") or 0) > 0 else "Short"
+
+    def _position_needed_qty(pos: dict) -> float:
+        return abs(float(pos.get("quantity") or 0)) or 1.0
+
+    def _position_opened(sorted_idx: int) -> pd.Timestamp:
+        return _ts_naive(sorted_positions[sorted_idx][5].get("opened_at"))
+
+    def _exact_source_entry_anchor(pos: dict, all_fills: list[tuple[int, dict]]) -> pd.Timestamp | None:
+        try:
+            position_id_int = int(pos.get("position_id"))
+        except (TypeError, ValueError):
+            return None
+        expected_side = _position_entry_side(pos)
+        candidates = [
+            (fill_idx, fill)
+            for fill_idx, fill in all_fills
+            if _copy_trade_fill_matched_position_id(fill) == position_id_int
+            and str(fill.get("side") or "").strip().lower() == expected_side.lower()
+        ]
+        selected = []
+        qty_seen = 0.0
+        for fill_idx, fill in sorted(candidates, key=lambda item: (_ts_naive(item[1].get("nt_time")), item[0])):
+            selected.append((fill_idx, fill))
+            qty_seen += _copy_trade_fill_qty(fill)
+            if qty_seen >= _position_needed_qty(pos):
                 break
+        if not selected:
+            return None
+        return max(_ts_naive(fill.get("nt_time")) for _, fill in selected)
+
+    source_diag_by_sorted_idx: dict[int, list[dict]] = {}
+    source_notes_by_sorted_idx: dict[int, list[str]] = {}
+    source_entry_anchor_by_sorted_idx: dict[int, pd.Timestamp] = {}
+    exact_source_entry_anchor_by_sorted_idx: dict[int, pd.Timestamp] = {}
+    if source_fills is not None:
+        for stream_key, sorted_indices in source_stream_sorted_indices.items():
+            source_account, root, _mirror_account = stream_key
+            stream_fills = source_by_account_root.get((source_account, root), [])
+            used_source_indices = used_fill_indices_by_leg[stream_key]
+            exact_anchor_by_idx = {
+                sorted_idx: _exact_source_entry_anchor(sorted_positions[sorted_idx][5], stream_fills)
+                for sorted_idx in sorted_indices
+            }
+            for sorted_idx, exact_anchor in exact_anchor_by_idx.items():
+                if exact_anchor is not None:
+                    exact_source_entry_anchor_by_sorted_idx[sorted_idx] = exact_anchor
+            for pos_idx, sorted_idx in enumerate(sorted_indices):
+                pos = sorted_positions[sorted_idx][5]
+                opened_at = pos.get("opened_at")
+                closed_at = pos.get("closed_at")
+                if opened_at is None or closed_at is None:
+                    continue
+                next_entry_anchor = None
+                if pos_idx + 1 < len(sorted_indices):
+                    next_sorted_idx = sorted_indices[pos_idx + 1]
+                    next_entry_anchor = exact_anchor_by_idx.get(next_sorted_idx) or _position_opened(next_sorted_idx)
+                fills, notes, source_entry_anchor, exact_entry_anchor = _source_position_fills(
+                    stream_fills,
+                    used_source_indices,
+                    pos,
+                    _ts_naive(opened_at),
+                    _ts_naive(closed_at),
+                    next_entry_anchor,
+                )
+                source_diag_by_sorted_idx[sorted_idx] = fills
+                source_notes_by_sorted_idx[sorted_idx] = notes
+                if source_entry_anchor is not None:
+                    source_entry_anchor_by_sorted_idx[sorted_idx] = source_entry_anchor
+                if exact_entry_anchor is not None:
+                    exact_source_entry_anchor_by_sorted_idx[sorted_idx] = exact_entry_anchor
+
+    mirror_entry_by_sorted_idx: dict[int, list[tuple[int, dict]]] = {}
+    mirror_fills_by_sorted_idx: dict[int, list[dict]] = {}
+    mirror_notes_by_sorted_idx: dict[int, list[str]] = {}
+    mirror_delayed_by_sorted_idx: dict[int, bool] = {}
+    for stream_key, sorted_indices in mirror_stream_sorted_indices.items():
+        mirror_account, root = stream_key
+        stream_fills = mirror_by_account_root.get((mirror_account, root), [])
+        used_mirror_indices = used_fill_indices_by_leg[stream_key]
+        for pos_idx, sorted_idx in enumerate(sorted_indices):
+            pos = sorted_positions[sorted_idx][5]
+            opened_at = pos.get("opened_at")
+            closed_at = pos.get("closed_at")
+            mirror_entry_by_sorted_idx[sorted_idx] = []
+            if opened_at is None or closed_at is None:
+                continue
+            next_entry_anchor = None
+            if pos_idx + 1 < len(sorted_indices):
+                next_sorted_idx = sorted_indices[pos_idx + 1]
+                next_entry_anchor = (
+                    exact_source_entry_anchor_by_sorted_idx.get(next_sorted_idx)
+                    or _position_opened(next_sorted_idx)
+                )
+            entry_anchor = source_entry_anchor_by_sorted_idx.get(sorted_idx) or _ts_naive(opened_at)
+            expected_entry_side = _position_entry_side(pos)
+            needed_qty = _position_needed_qty(pos)
+            entry_candidates = []
+            for fill_idx, fill in stream_fills:
+                if fill_idx in used_mirror_indices:
+                    continue
+                if str(fill.get("side") or "").strip().lower() != expected_entry_side.lower():
+                    continue
+                fill_ts = _ts_naive(fill.get("nt_time"))
+                if next_entry_anchor is not None and fill_ts >= next_entry_anchor:
+                    continue
+                delta = abs((fill_ts - entry_anchor).total_seconds())
+                if delta <= extended_window_padding_secs:
+                    entry_candidates.append((delta, fill_ts, fill_idx, fill))
+            qty_seen = 0.0
+            for _, _, fill_idx, fill in sorted(entry_candidates, key=lambda x: (x[0], x[1], x[2])):
+                mirror_entry_by_sorted_idx[sorted_idx].append((fill_idx, fill))
+                qty_seen += _copy_trade_fill_qty(fill)
+                if qty_seen >= needed_qty:
+                    break
+            fills, notes, delayed = _mirror_position_fills(
+                stream_fills,
+                used_mirror_indices,
+                pos,
+                entry_anchor,
+                _ts_naive(closed_at),
+                mirror_entry_by_sorted_idx.get(sorted_idx, []),
+                next_entry_anchor,
+            )
+            mirror_fills_by_sorted_idx[sorted_idx] = fills
+            mirror_notes_by_sorted_idx[sorted_idx] = notes
+            mirror_delayed_by_sorted_idx[sorted_idx] = delayed
 
     for sorted_idx, (_, _, _, _, _, pos) in enumerate(sorted_positions):
         closed_at = pos.get("closed_at")
@@ -3109,39 +3309,18 @@ def build_copy_trade_parity_records(
         if not mirror_account or not root:
             continue
 
-        opened = _ts_naive(opened_at)
-        closed = _ts_naive(closed_at)
-        next_pos = next_position_by_idx.get(sorted_idx)
-        next_opened = None
-        next_entry_side = None
-        if next_pos is not None and next_pos.get("opened_at") is not None:
-            next_opened = _ts_naive(next_pos.get("opened_at"))
-            next_entry_side = "Long" if float(next_pos.get("quantity") or 0) > 0 else "Short"
-        fills, fill_window_notes, delayed_mirror_lifecycle = _mirror_position_fills(
-            mirror_by_account_root.get((mirror_account, root), []),
-            used_fill_indices_by_leg[(sid, mirror_account, root)],
-            pos,
-            opened,
-            closed,
-            next_opened,
-            next_entry_side,
-        )
+        fills = mirror_fills_by_sorted_idx.get(sorted_idx, [])
+        fill_window_notes = mirror_notes_by_sorted_idx.get(sorted_idx, [])
+        delayed_mirror_lifecycle = mirror_delayed_by_sorted_idx.get(sorted_idx, False)
         source_diag_fills = []
         source_reconstructed = None
         source_fill_pnl = None
         copy_slippage_pnl = None
         source_warnings = []
-        source_window_notes = []
-        source_all_fills = source_by_account_root.get((source_account, root), [])
+        source_window_notes = source_notes_by_sorted_idx.get(sorted_idx, [])
         source_missing_diagnostics = False
         if source_fills is not None and source_account:
-            source_diag_fills, source_window_notes = _source_position_fills(
-                source_all_fills,
-                used_fill_indices_by_leg[(sid, source_account, root, mirror_account)],
-                pos,
-                opened,
-                closed,
-            )
+            source_diag_fills = source_diag_by_sorted_idx.get(sorted_idx, [])
             source_reconstructed = reconstruct_copy_trade_mirror_pnl(source_diag_fills, root)
             source_fill_pnl = float(source_reconstructed["pnl"])
             source_warnings = source_reconstructed["warnings"]
@@ -3383,9 +3562,13 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
             WHERE account IN :accounts
               AND nt_time >= :start
               AND nt_time < :end_dt
-              AND (
+                  AND (
                     classification = 'matched_order'
                     OR classification LIKE 'matched_position%'
+                    OR (
+                        classification = 'partial_fill'
+                        AND matched_position_id IS NOT NULL
+                    )
                   )
             ORDER BY account, instrument, nt_time
         """).bindparams(bindparam("accounts", expanding=True))
@@ -3454,6 +3637,14 @@ def print_copy_trade_parity(records: list[dict]) -> None:
                 for fill in p.get("fills", [])[:4]
             ) or "no mirror fills"
             warn = f" warnings={'; '.join(p['warnings'])}" if p.get("warnings") else ""
+            source_warn = (
+                f" source_warnings={'; '.join(p['source_warnings'])}"
+                if p.get("source_warnings") else ""
+            )
+            source_diag = (
+                " source_missing_diagnostics=true"
+                if p.get("source_missing_diagnostics") else ""
+            )
             source_fill_part = (
                 f" source_fill=${p['source_fill_pnl']:,.2f}"
                 if p.get("source_fill_pnl") is not None else ""
@@ -3470,7 +3661,7 @@ def print_copy_trade_parity(records: list[dict]) -> None:
                 f"    pos={p.get('position_id')} source=${p['source_pnl']:,.2f} "
                 f"mirror=${p['mirror_pnl']:,.2f}{source_fill_part}{slippage_part} "
                 f"suspect={str(p.get('entry_suspect')).lower()} "
-                f"fills=[{fills_desc}]{warn}{window_note}"
+                f"fills=[{fills_desc}]{warn}{source_warn}{source_diag}{window_note}"
             )
 
 
@@ -4945,16 +5136,7 @@ def main() -> int:
         )
 
     # Summary
-    all_cats = [
-        "A_MATCH", "B_COPY_TRADE_VARIANCE", "B_DATA_SOURCE", "B_DATA_SOURCE_DRIFT",
-        "C_FLAT_GATE", "D_RISK_GATE", "E_DEDUP",
-        "F_COPY_TRADE_PNL_DIVERGENCE",
-        "F_BUG_PHANTOM_TRADES", "F_BUG_DIRECTION_MISMATCH", "F_BUG_EXTRA_TRADES",
-        "G_DATA_QUALITY", "G_DATA_QUALITY_DEGRADED", "H_PARAMETER_RACE",
-        "I_SUPPRESSION_DIVERGENCE",
-        "LIVE_NO_BT", "UNKNOWN", "ERROR",
-    ]
-    for cat in all_cats:
+    for cat in CATEGORY_ROSTER:
         count = len(categories.get(cat, []))
         if count > 0:
             marker = (

@@ -29,7 +29,12 @@ M = load_post_market_audit_module()
 
 def _cats(**counts):
     """Build a categories dict (cat -> list of N placeholder strategy dicts)."""
-    return {cat: [{"id": i} for i in range(n)] for cat, n in counts.items()}
+    next_id = 1
+    out = {}
+    for cat, n in counts.items():
+        out[cat] = [{"id": i} for i in range(next_id, next_id + n)]
+        next_id += n
+    return out
 
 
 def test_benign_feed_drift_folds_into_matched_never_findings():
@@ -86,6 +91,24 @@ def test_unknown_category_key_is_ignored_never_a_finding():
     assert r["needs_review"] == 0
 
 
+def test_rollup_dedupes_strategy_ids_with_bucket_precedence():
+    cats = {
+        "A_MATCH": [{"id": 101}, {"id": 102}, {"id": 103}],
+        "B_COPY_TRADE_VARIANCE": [{"id": 101}, {"id": 104}],
+        "F_COPY_TRADE_PNL_DIVERGENCE": [{"id": 101}, {"id": 105}],
+        "G_DATA_QUALITY_DEGRADED": [{"id": 102}, {"id": 106}],
+        "SOME_FUTURE_CATEGORY": [{"id": 107}],
+    }
+
+    r = M.summarize_category_rollup(cats)
+
+    assert r == {
+        "acceptable_variance": 2,  # 103 and 104
+        "findings": 2,            # 101 promoted over A/B, plus 105
+        "needs_review": 2,        # 102 promoted over A, plus 106
+    }
+
+
 def test_bucket_frozensets_are_pairwise_disjoint():
     a, f, n = M.ACCEPTABLE_VARIANCE_CATS, M.FINDING_CATS, M.NEEDS_REVIEW_CATS
     assert a & f == frozenset()
@@ -93,16 +116,33 @@ def test_bucket_frozensets_are_pairwise_disjoint():
     assert f & n == frozenset()
 
 
+def test_category_roster_contract_lists_current_18_categories():
+    assert M.CATEGORY_ROSTER == (
+        "A_MATCH",
+        "B_COPY_TRADE_VARIANCE",
+        "B_DATA_SOURCE",
+        "B_DATA_SOURCE_DRIFT",
+        "C_FLAT_GATE",
+        "D_RISK_GATE",
+        "E_DEDUP",
+        "F_COPY_TRADE_PNL_DIVERGENCE",
+        "F_BUG_PHANTOM_TRADES",
+        "F_BUG_DIRECTION_MISMATCH",
+        "F_BUG_EXTRA_TRADES",
+        "G_DATA_QUALITY",
+        "G_DATA_QUALITY_DEGRADED",
+        "H_PARAMETER_RACE",
+        "I_SUPPRESSION_DIVERGENCE",
+        "LIVE_NO_BT",
+        "UNKNOWN",
+        "ERROR",
+    )
+
+
 def test_buckets_cover_the_full_category_roster():
     # Guards against a future category being added to main()'s all_cats roster
     # without a bucket assignment — which would silently drop it from every subtotal.
-    roster = {
-        "A_MATCH", "B_COPY_TRADE_VARIANCE", "B_DATA_SOURCE", "B_DATA_SOURCE_DRIFT",
-        "C_FLAT_GATE", "D_RISK_GATE", "E_DEDUP", "F_COPY_TRADE_PNL_DIVERGENCE",
-        "F_BUG_PHANTOM_TRADES", "F_BUG_DIRECTION_MISMATCH", "F_BUG_EXTRA_TRADES",
-        "G_DATA_QUALITY", "G_DATA_QUALITY_DEGRADED", "H_PARAMETER_RACE",
-        "I_SUPPRESSION_DIVERGENCE", "LIVE_NO_BT", "UNKNOWN", "ERROR",
-    }
+    roster = set(M.CATEGORY_ROSTER)
     union = M.ACCEPTABLE_VARIANCE_CATS | M.FINDING_CATS | M.NEEDS_REVIEW_CATS
     assert union == roster, f"unbucketed: {roster ^ union}"
 
