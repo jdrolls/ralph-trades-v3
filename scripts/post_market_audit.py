@@ -1467,8 +1467,9 @@ def _record_softblock_span(patterns: dict, sid: int, line: str) -> None:
 def _record_firm_floor_span(patterns: dict, sid: int, reason: str, line: str) -> None:
     """#969 — per (sid, reason) first/last parseable timestamps. Reasons are
     tracked independently (the chronic check must attribute the span to the
-    SAME reason that produced the count). Timeless lines are ignored for
-    span-bounding (they still bump the count via parse_executor_logs)."""
+    SAME reason that produced the count). A direct helper input without a
+    parseable timestamp is ignored because it cannot safely bound a target-day
+    span."""
     tm = _LOG_TIMESTAMP_RE.match(line)
     if not tm:
         return
@@ -3754,6 +3755,11 @@ EXPLAINABLE_GATES = frozenset({
     "startup_no_daily_loss_limit",
 })
 
+FIRM_FLOOR_LOUD_CONFIG_GATES = frozenset({
+    "firm_floor_config_missing",
+    "firm_floor_config_error",
+})
+
 # #969 — the three PROTECTIVE firm-floor reasons (snapshot-freshness
 # protection). A chronic run (span >= RISK_GATE_SESSION_COVERAGE_SECONDS)
 # stays routed to D_RISK_GATE but earns a distinct lower-urgency
@@ -4002,15 +4008,20 @@ def compute_signal_parity(
         explainable_gate_hits = sum(
             gates.get(name, 0) for name in EXPLAINABLE_GATES
         )
+        loud_config_gate_fired = any(
+            gates.get(name, 0) > 0 for name in FIRM_FLOOR_LOUD_CONFIG_GATES
+        )
         emitted_gap_explainable = (
             emitted_but_not_executed >= 1
             and explainable_gate_hits >= emitted_but_not_executed
+            and not loud_config_gate_fired
         )
         expected_gap_explainable = (
             expected_but_not_emitted >= 1
             and explainable_gate_hits >= (
                 emitted_but_not_executed + expected_but_not_emitted
             )
+            and not loud_config_gate_fired
         )
         explainable = emitted_gap_explainable or expected_gap_explainable
 
@@ -4081,6 +4092,7 @@ def compute_signal_parity(
             "explainable": explainable,
             "emitted_gap_explainable": emitted_gap_explainable,
             "expected_gap_explainable": expected_gap_explainable,
+            "loud_config_gate_fired": loud_config_gate_fired,
             "risk_gate_softblock": risk_gate_softblock,  # #581
             "firm_floor_blocks": firm_floor_blocks,  # #969
         })
@@ -4209,8 +4221,13 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
     gate_rank = {name: idx for idx, name in enumerate(SUPPRESSION_GATE_ORDER)}
 
     def _expected_gap_explainable_gate(r: dict) -> str | None:
+        gates = r.get("suppression_gates_fired") or {}
+        if any(
+            int(gates.get(name, 0)) > 0
+            for name in FIRM_FLOOR_LOUD_CONFIG_GATES
+        ):
+            return None
         if r.get("expected_gap_explainable") is True:
-            gates = r.get("suppression_gates_fired") or {}
             candidates = [
                 (name, int(gates.get(name, 0)))
                 for name in EXPLAINABLE_GATES
@@ -4226,7 +4243,6 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             return None
         if r["expected_but_not_emitted"] < 1:
             return None
-        gates = r.get("suppression_gates_fired") or {}
         hits = sum(gates.get(name, 0) for name in EXPLAINABLE_GATES)
         total_gap = (
             r.get("emitted_but_not_executed", 0)
@@ -4502,20 +4518,38 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
 
 
 def route_demoted_risk_gate(categories: dict, strat_tuple, finding: dict) -> None:
-    """Route a #581 I_DEMOTED_RISK_GATE finding into categories['D_RISK_GATE'].
+    """Route an I_DEMOTED_RISK_GATE finding into categories['D_RISK_GATE'].
 
     De-dupes against the base classification: a 0-trade seat is ALREADY
     classified D_RISK_GATE (classify_strategy_log_based / classify_divergence
     BT>Live), so a blind append would double-count D_RISK_GATE roll-ups +
     compute_audit_degradation (Forge MEDIUM, PR #711). When the seat already has
     a D_RISK_GATE row, enrich its explanation with the specific gate reason
-    (satisfies the "name the gate" goal of #581); otherwise append a fresh row.
+    (satisfies the "name the gate" goal of #949/#581); otherwise append a
+    fresh row.
     """
     s = strat_tuple
-    reason_note = (
-        f"risk-gate soft-block `{finding.get('top_gate')}` covered the "
-        f"session — demoted from Category I (#581)"
-    )
+    if finding.get("firm_floor_chronic") is True:
+        reason = finding.get("firm_floor_reason") or finding.get("top_gate")
+        span = finding.get("firm_floor_span_secs")
+        count = finding.get("firm_floor_count", finding.get("count"))
+        if finding.get("subkind") == "chronic_firm_floor_gate":
+            role = "representative gate"
+        else:
+            role = (
+                f"separate chronic contributor; top_gate="
+                f"`{finding.get('top_gate')}`"
+            )
+        reason_note = (
+            f"chronic firm-floor `{reason}` covered the session "
+            f"(span={span}s, count={count}, {role}) — demoted from "
+            f"Category I (#969)"
+        )
+    else:
+        reason_note = (
+            f"risk gate `{finding.get('top_gate')}` covered the expected "
+            f"gap/session — demoted from Category I (#949/#581)"
+        )
     existing = next(
         (row for row in categories["D_RISK_GATE"]
          if int(row.get("id", -1)) == int(s[0])),

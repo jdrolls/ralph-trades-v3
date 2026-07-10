@@ -991,13 +991,18 @@ def test_route_demoted_risk_gate_appends_when_absent():
     finding = {
         "kind": "I_DEMOTED_RISK_GATE", "strategy_id": 300,
         "subkind": "demoted_to_risk_gate", "count": 4,
-        "top_gate": "max_drawdown_real_balance_unloaded",
+        "top_gate": "startup_no_daily_loss_limit",
     }
     mod.route_demoted_risk_gate(categories, _strategy_tuple(300), finding)
     rows = categories["D_RISK_GATE"]
     assert len(rows) == 1
     assert rows[0]["id"] == 300
-    assert "max_drawdown_real_balance_unloaded" in rows[0]["explanation"]
+    explanation = rows[0]["explanation"]
+    assert "startup_no_daily_loss_limit" in explanation
+    assert "covered the expected gap/session" in explanation
+    assert "#949/#581" in explanation
+    assert "soft-block" not in explanation
+    assert "(#581)" not in explanation
 
 
 _SOFTBLOCK_FIXTURE = """\
@@ -1129,7 +1134,7 @@ def test_969_parse_firm_floor_span_preserves_earliest_latest_out_of_order(monkey
 
 
 def test_969_record_firm_floor_span_ignores_timeless_input():
-    """#969 — timeless lines cannot bound a firm-floor span."""
+    """#969 — direct timeless helper input cannot bound a firm-floor span."""
     mod = load_post_market_audit_module()
     patterns = {"firm_floor_span_by_strategy_reason": {}}
     mod._record_firm_floor_span(
@@ -1137,6 +1142,11 @@ def test_969_record_firm_floor_span_ignores_timeless_input():
         "src.live.risk 🚨 firm_floor_no_snapshot: strategy_id=400 — BLOCKING",
     )
     assert patterns["firm_floor_span_by_strategy_reason"] == {}
+    assert mod._line_within_mt_day(
+        "src.live.risk 🚨 firm_floor_no_snapshot: strategy_id=400 — BLOCKING",
+        datetime(2026, 7, 8, 6, 0, tzinfo=timezone.utc),
+        datetime(2026, 7, 9, 5, 59, tzinfo=timezone.utc),
+    ) is False
 
     mod._record_firm_floor_span(
         patterns, 400, "firm_floor_no_snapshot",
@@ -1470,6 +1480,90 @@ def test_969_config_loud_stays_category_i(config_gate):
     assert not any("⚠ #969 chronic firm-floor" in ln for ln in lines)
 
 
+@pytest.mark.parametrize("config_gate", ["firm_floor_config_missing", "firm_floor_config_error"])
+def test_969_config_loud_mixed_with_protective_counts_stays_category_i(config_gate):
+    """#969 review: config_missing/config_error stay loud even when
+    protective firm-floor counts would otherwise cover the expected gap."""
+    mod = load_post_market_audit_module()
+    sid = 969
+    log_info = {
+        "signal_emit_by_strategy": {sid: 0},
+        "suppression_gates_by_strategy": {
+            sid: {
+                "firm_floor_stale_snapshot": 3,
+                config_gate: 1,
+            },
+        },
+        "firm_floor_span_by_strategy_reason": {
+            (sid, "firm_floor_stale_snapshot"): [
+                datetime(2026, 7, 8, 14, 30, 0),
+                datetime(2026, 7, 8, 15, 30, 0),
+            ],
+            (sid, config_gate): [
+                datetime(2026, 7, 8, 14, 30, 0),
+                datetime(2026, 7, 8, 15, 30, 0),
+            ],
+        },
+    }
+    with mock.patch.object(
+        mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")
+    ):
+        records = mod.compute_signal_parity(
+            strats=[_strategy_tuple(sid, "MGC.v.0")],
+            pos_map={},
+            log_info=log_info,
+            bench_strategy_ids=set(),
+            target_date=date(2026, 7, 8),
+            run_backtests=True,
+            bt_entry_counts={sid: 3},
+        )
+
+    assert records[0]["expected_but_not_emitted"] == 3
+    assert records[0]["loud_config_gate_fired"] is True
+    assert records[0]["expected_gap_explainable"] is False
+    assert records[0]["firm_floor_blocks"] == [{
+        "reason": "firm_floor_stale_snapshot",
+        "count": 3,
+        "span_secs": 3600.0,
+        "chronic": True,
+    }]
+
+    lines, findings = mod.render_signal_parity(records)
+    hard = [f for f in findings if f["kind"] == "I_SUPPRESSION_DIVERGENCE"]
+    assert len(hard) == 1
+    assert hard[0]["subkind"] == "expected_but_not_emitted"
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+    assert not any("⚠ #969 chronic firm-floor" in ln for ln in lines)
+
+
+@pytest.mark.parametrize("config_gate", ["firm_floor_config_missing", "firm_floor_config_error"])
+def test_969_render_legacy_mixed_config_record_stays_category_i(config_gate):
+    """Render fallback must not trust legacy explainable=True when a loud
+    firm-floor config gate is present beside chronic protective metadata."""
+    mod = load_post_market_audit_module()
+    rec = _record(
+        970,
+        {"firm_floor_stale_snapshot": 3, config_gate: 1},
+        ff_blocks=[{
+            "reason": "firm_floor_stale_snapshot",
+            "count": 3,
+            "span_secs": 3600.0,
+            "chronic": True,
+        }],
+        explainable=True,
+    )
+    rec["expected_but_not_emitted"] = 3
+    rec["backtest_signals_today"] = 3
+
+    lines, findings = mod.render_signal_parity([rec])
+
+    hard = [f for f in findings if f["kind"] == "I_SUPPRESSION_DIVERGENCE"]
+    assert len(hard) == 1
+    assert hard[0]["subkind"] == "expected_but_not_emitted"
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+    assert not any("⚠ #969 chronic firm-floor" in ln for ln in lines)
+
+
 def test_969_route_demoted_risk_gate_dedupes_and_enriches():
     """#969 — chronic and transient demoted findings share kind=
     I_DEMOTED_RISK_GATE so route_demoted_risk_gate dedupes them into one
@@ -1495,7 +1589,37 @@ def test_969_route_demoted_risk_gate_dedupes_and_enriches():
     rows = [r for r in categories["D_RISK_GATE"] if r["id"] == 364]
     assert len(rows) == 1
     assert "firm_floor_stale_snapshot" in rows[0]["explanation"]
+    assert "span=3600.0s" in rows[0]["explanation"]
+    assert "count=3" in rows[0]["explanation"]
+    assert "representative gate" in rows[0]["explanation"]
+    assert "#969" in rows[0]["explanation"]
+    assert "#581" not in rows[0]["explanation"]
     assert "no trades" in rows[0]["explanation"]
+
+
+def test_969_route_demoted_risk_gate_preserves_chronic_contributor_context():
+    from collections import defaultdict
+    mod = load_post_market_audit_module()
+    categories = defaultdict(list)
+    finding = {
+        "kind": "I_DEMOTED_RISK_GATE", "strategy_id": 365,
+        "subkind": "demoted_to_risk_gate", "count": 5,
+        "top_gate": "startup_no_daily_loss_limit",
+        "firm_floor_chronic": True, "firm_floor_span_secs": 3600.0,
+        "firm_floor_reason": "firm_floor_stale_snapshot",
+        "firm_floor_count": 1,
+    }
+
+    mod.route_demoted_risk_gate(categories, _strategy_tuple(365, "MGC.v.0"), finding)
+
+    explanation = categories["D_RISK_GATE"][0]["explanation"]
+    assert "firm_floor_stale_snapshot" in explanation
+    assert "span=3600.0s" in explanation
+    assert "count=1" in explanation
+    assert "separate chronic contributor" in explanation
+    assert "top_gate=`startup_no_daily_loss_limit`" in explanation
+    assert "#969" in explanation
+    assert "#581" not in explanation
 
 
 def test_969_jsonl_preserves_chronic_metadata(tmp_path, monkeypatch):
