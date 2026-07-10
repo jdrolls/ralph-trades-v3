@@ -3331,16 +3331,21 @@ def build_copy_trade_parity_records(
         if source_fill_pnl is not None:
             copy_slippage_pnl = source_fill_pnl - mirror_pnl
         diff = source_pnl - mirror_pnl
-        sign_mismatch = (
-            abs(source_pnl) > pnl_tolerance
-            and abs(mirror_pnl) > pnl_tolerance
-            and ((source_pnl > 0) != (mirror_pnl > 0))
-        )
         entry_suspect = bool(pos.get("entry_suspect"))
         missing_or_bad_mirror_fills = len(fills) < 2 or bool(reconstructed["warnings"])
         missing_or_bad_source_fills = (
             source_missing_diagnostics
             or (source_reconstructed is not None and (len(source_diag_fills) < 2 or bool(source_warnings)))
+        )
+        source_sign_pnl = (
+            source_fill_pnl
+            if source_fill_pnl is not None and not missing_or_bad_source_fills
+            else source_pnl
+        )
+        sign_mismatch = (
+            abs(source_sign_pnl) > pnl_tolerance
+            and abs(mirror_pnl) > pnl_tolerance
+            and ((source_sign_pnl > 0) != (mirror_pnl > 0))
         )
         actionable = (
             entry_suspect

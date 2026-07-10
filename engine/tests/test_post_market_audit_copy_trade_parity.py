@@ -239,6 +239,59 @@ def test_copy_trade_parity_reports_source_accounting_drift_as_b_context():
     assert records[0]["positions"][0]["warnings"] == []
 
 
+def test_clean_source_fill_sign_prevents_accounting_drift_from_forcing_f():
+    """Clean source/mirror fills agree; live_positions.realized_pnl sign drift is B only."""
+    audit = load_post_market_audit_module()
+    positions = [
+        _position(8365, _utc(2026, 7, 9, 14, 0), _utc(2026, 7, 9, 14, 1), -100.0),
+    ]
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 9, 14, 0, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 9, 14, 1, 0), account=SOURCE, classification="matched_position_exit"),
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 9, 14, 0, 5)),
+        _fill("Short", 62.020, _utc(2026, 7, 9, 14, 0, 55)),
+    ]
+
+    records = audit.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
+    findings = audit.build_copy_trade_parity_findings(positions, mirror_fills, source_fills)
+
+    assert findings == []
+    assert len(records) == 1
+    assert records[0]["kind"] == "B_COPY_TRADE_VARIANCE"
+    assert round(records[0]["source_pnl"], 2) == -100.00
+    assert round(records[0]["source_fill_pnl"], 2) == 100.00
+    assert round(records[0]["mirror_pnl"], 2) == 100.00
+    assert records[0]["positions"][0]["actionable"] is False
+    assert records[0]["positions"][0]["variance"] is True
+
+
+def test_clean_source_fill_sign_flip_against_mirror_remains_f():
+    """Authoritative source fills win while mirror fills lose, so this remains actionable."""
+    audit = load_post_market_audit_module()
+    positions = [
+        _position(8366, _utc(2026, 7, 9, 14, 0), _utc(2026, 7, 9, 14, 1), 100.0),
+    ]
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 9, 14, 0, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 9, 14, 1, 0), account=SOURCE, classification="matched_position_exit"),
+    ]
+    mirror_fills = [
+        _fill("Long", 62.020, _utc(2026, 7, 9, 14, 0, 5)),
+        _fill("Short", 62.000, _utc(2026, 7, 9, 14, 0, 55)),
+    ]
+
+    records = audit.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+    assert round(records[0]["source_pnl"], 2) == 100.00
+    assert round(records[0]["source_fill_pnl"], 2) == 100.00
+    assert round(records[0]["mirror_pnl"], 2) == -100.00
+    assert records[0]["positions"][0]["actionable"] is True
+
+
 def test_copy_trade_parity_ignores_pnl_dust_within_tolerance():
     audit = load_post_market_audit_module()
     positions = [
