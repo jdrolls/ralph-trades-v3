@@ -2881,32 +2881,52 @@ def build_copy_trade_parity_records(
         except (TypeError, ValueError):
             position_id_int = None
 
+        notes: list[str] = []
+
         exact = [
             (fill_idx, fill)
             for fill_idx, fill in all_fills
             if position_id_int is not None
+            and fill_idx not in used_indices
             and _copy_trade_fill_matched_position_id(fill) == position_id_int
         ]
-        if exact:
-            selected_pairs = sorted(exact, key=lambda item: _ts_naive(item[1].get("nt_time")))
-            for fill_idx, _ in selected_pairs:
-                used_indices.add(fill_idx)
-            return [fill for _, fill in selected_pairs], []
 
-        notes: list[str] = []
+        def _select_exact_leg(expected_side: str) -> list[tuple[int, dict]]:
+            selected = []
+            qty_seen = 0.0
+            candidates = (
+                (fill_idx, fill)
+                for fill_idx, fill in exact
+                if str(fill.get("side") or "").strip().lower() == expected_side.lower()
+            )
+            for fill_idx, fill in sorted(candidates, key=lambda item: (_ts_naive(item[1].get("nt_time")), item[0])):
+                selected.append((fill_idx, fill))
+                qty_seen += _copy_trade_fill_qty(fill)
+                if qty_seen >= needed_qty:
+                    break
+            return selected
 
-        def _select_leg_with_fallback(center, expected_side: str, leg_name: str) -> list[tuple[int, dict]]:
+        selected_entry = _select_exact_leg(expected_entry_side)
+        selected_exit = _select_exact_leg(expected_exit_side)
+        reserved_indices = used_indices | {fill_idx for fill_idx, _ in [*selected_entry, *selected_exit]}
+
+        def _select_leg_with_fallback(
+            center,
+            expected_side: str,
+            leg_name: str,
+            leg_needed_qty: float,
+        ) -> list[tuple[int, dict]]:
             # Legacy source nt_executions rows did not always carry
-            # matched_position_id. Exact links win above; only truly unlinked
-            # legacy rows are allowed to fall back to proximity ownership.
+            # matched_position_id. Exact links win per leg; only truly
+            # unlinked legacy rows can supplement the still-missing quantity.
             strict = _select_time_window_leg(
-                all_fills, used_indices, center, expected_side, needed_qty,
+                all_fills, reserved_indices, center, expected_side, leg_needed_qty,
                 window_padding_secs, only_unlinked=True,
             )
-            if _leg_qty(strict) >= needed_qty or extended_window_padding_secs <= window_padding_secs:
+            if _leg_qty(strict) >= leg_needed_qty or extended_window_padding_secs <= window_padding_secs:
                 return strict
             extended = _select_time_window_leg(
-                all_fills, used_indices, center, expected_side, needed_qty,
+                all_fills, reserved_indices, center, expected_side, leg_needed_qty,
                 extended_window_padding_secs, only_unlinked=True,
             )
             if _leg_qty(extended) <= _leg_qty(strict):
@@ -2915,7 +2935,7 @@ def build_copy_trade_parity_records(
                 abs((_ts_naive(fill.get("nt_time")) - _ts_naive(center)).total_seconds())
                 for _, fill in extended
             )
-            if _leg_qty(extended) >= needed_qty:
+            if _leg_qty(extended) >= leg_needed_qty:
                 notes.append(
                     f"{leg_name} leg matched {max_delta:.0f}s from anchor (beyond the strict "
                     f"{window_padding_secs}s window) — likely source/mirror fill-recording skew, "
@@ -2928,16 +2948,26 @@ def build_copy_trade_parity_records(
                 # below; this note must not contradict it.
                 notes.append(
                     f"{leg_name} leg partially recovered at {max_delta:.0f}s from anchor "
-                    f"(found {_leg_qty(extended):g} of {needed_qty:g} needed) — still short; "
+                    f"(found {_leg_qty(extended):g} of {leg_needed_qty:g} needed) — still short; "
                     "treat as a genuine divergence, not fully explained by fill-recording skew"
                 )
             return extended
 
-        selected_entry = _select_leg_with_fallback(opened, expected_entry_side, "entry")
-        selected_exit = _select_leg_with_fallback(closed, expected_exit_side, "exit")
+        missing_entry_qty = max(0.0, needed_qty - _leg_qty(selected_entry))
+        missing_exit_qty = max(0.0, needed_qty - _leg_qty(selected_exit))
+        if missing_entry_qty > 0:
+            selected_entry = [
+                *selected_entry,
+                *_select_leg_with_fallback(opened, expected_entry_side, "entry", missing_entry_qty),
+            ]
+        if missing_exit_qty > 0:
+            selected_exit = [
+                *selected_exit,
+                *_select_leg_with_fallback(closed, expected_exit_side, "exit", missing_exit_qty),
+            ]
         selected_pairs = sorted(
             {fill_idx: fill for fill_idx, fill in [*selected_entry, *selected_exit]}.items(),
-            key=lambda item: _ts_naive(item[1].get("nt_time")),
+            key=lambda item: (_ts_naive(item[1].get("nt_time")), item[0]),
         )
         for fill_idx, _ in selected_pairs:
             used_indices.add(fill_idx)

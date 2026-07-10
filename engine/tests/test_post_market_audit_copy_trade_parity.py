@@ -355,6 +355,57 @@ def test_exact_matched_position_id_takes_precedence_over_nearby_source_fills():
     assert round(findings[0]["positions"][0]["source_fill_pnl"], 2) == 100.00
 
 
+def test_exact_source_exit_supplements_missing_legacy_unlinked_entry_as_b_variance():
+    """#970 production shape: position 7966 had only the exact linked Long exit;
+    its Short entry was a nearby legacy source fill with no matched_position_id."""
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 7, 9, 14, 0)
+    closed = _utc(2026, 7, 9, 14, 1)
+    positions = [
+        {**_position(7966, opened, closed, 200.0), "live_strategy_id": 364, "quantity": -2},
+    ]
+    source_fills = [
+        _fill(
+            "Short",
+            62.100,
+            _utc(2026, 7, 9, 14, 0, 1),
+            account=SOURCE,
+            classification="matched_order",
+            quantity=2,
+        ),
+        _fill(
+            "Long",
+            62.080,
+            _utc(2026, 7, 9, 14, 1, 0),
+            account=SOURCE,
+            classification="matched_position_exit",
+            quantity=2,
+            matched_position_id=7966,
+        ),
+    ]
+    mirror_fills = [
+        _fill("Short", 62.100, _utc(2026, 7, 9, 14, 0, 5), quantity=2),
+        _fill("Long", 62.085, _utc(2026, 7, 9, 14, 0, 55), quantity=2),
+    ]
+
+    records = audit.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
+
+    assert audit.build_copy_trade_parity_findings(positions, mirror_fills, source_fills) == []
+    assert len(records) == 1
+    assert records[0]["kind"] == "B_COPY_TRADE_VARIANCE"
+    assert records[0]["live_strategy_id"] == 364
+    pos = records[0]["positions"][0]
+    assert [fill["side"] for fill in pos["source_fills"]] == ["Short", "Long"]
+    assert [fill.get("matched_position_id") for fill in pos["source_fills"]] == [None, 7966]
+    assert round(pos["source_fill_pnl"], 2) == 200.00
+    assert round(pos["mirror_pnl"], 2) == 150.00
+    assert pos["source_warnings"] == []
+    assert pos["warnings"] == []
+    assert pos["source_missing_diagnostics"] is False
+    assert pos["actionable"] is False
+    assert pos["variance"] is True
+
+
 def test_copy_trade_source_diagnostics_reusable_across_multiple_mirrors():
     """One source fill stream can diagnose each prop mirror independently."""
     audit = load_post_market_audit_module()
