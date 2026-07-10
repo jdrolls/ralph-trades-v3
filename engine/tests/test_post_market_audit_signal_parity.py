@@ -676,6 +676,8 @@ def test_render_signal_parity_expected_gap_no_top_gate_remains_category_i():
     assert hard[0]["strategy_id"] == 363
     assert hard[0]["kind"] == "I_SUPPRESSION_DIVERGENCE"
     assert hard[0]["top_gate"] is None
+    assert hard[0]["gates"] == {}
+    assert "Loud firm-floor config failure" not in hard[0]["detail"]
     assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
 
 
@@ -1486,12 +1488,18 @@ def test_969_config_loud_mixed_with_protective_counts_stays_category_i(config_ga
     protective firm-floor counts would otherwise cover the expected gap."""
     mod = load_post_market_audit_module()
     sid = 969
+    other_config_gate = (
+        "firm_floor_config_error"
+        if config_gate == "firm_floor_config_missing"
+        else "firm_floor_config_missing"
+    )
     log_info = {
         "signal_emit_by_strategy": {sid: 0},
         "suppression_gates_by_strategy": {
             sid: {
                 "firm_floor_stale_snapshot": 3,
-                config_gate: 1,
+                config_gate: 2,
+                other_config_gate: 1,
             },
         },
         "firm_floor_span_by_strategy_reason": {
@@ -1527,11 +1535,21 @@ def test_969_config_loud_mixed_with_protective_counts_stays_category_i(config_ga
         "span_secs": 3600.0,
         "chronic": True,
     }]
+    assert records[0]["top_gate"] == "firm_floor_stale_snapshot"
 
     lines, findings = mod.render_signal_parity(records)
     hard = [f for f in findings if f["kind"] == "I_SUPPRESSION_DIVERGENCE"]
     assert len(hard) == 1
     assert hard[0]["subkind"] == "expected_but_not_emitted"
+    assert hard[0]["top_gate"] == config_gate
+    assert hard[0]["gates"] == {
+        "firm_floor_stale_snapshot": 3,
+        config_gate: 2,
+        other_config_gate: 1,
+    }
+    assert f"Loud firm-floor config failure `{config_gate}`" in hard[0]["detail"]
+    assert "record top_gate remains `firm_floor_stale_snapshot`" in hard[0]["detail"]
+    assert "intentionally prevented protective-count D_RISK_GATE demotion" in hard[0]["detail"]
     assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
     assert not any("⚠ #969 chronic firm-floor" in ln for ln in lines)
 
