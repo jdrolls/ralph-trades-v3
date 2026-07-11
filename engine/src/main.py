@@ -16,6 +16,7 @@ import random
 import signal
 import sys
 import uuid
+from collections import OrderedDict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional, Any
@@ -203,8 +204,10 @@ class RalphEngine:
         self.strategy_types: list[dict] = []
         self.regimes: dict[str, int] = {}  # name -> id
 
-        # V3.4: Cache for optimizer saved states loaded from DB
-        self.optimizer_saved_states: dict[tuple, bytes] = {}
+        # V3.4: Bounded LRU for lazily loaded optimizer saved states from DB.
+        self.optimizer_saved_states: OrderedDict[
+            tuple[str, str, int], Optional[bytes]
+        ] = OrderedDict()
 
         # Missing data blacklist (instrument_id -> valid_after_datetime)
         self.missing_data_blacklist: dict[str, datetime] = {}
@@ -335,13 +338,11 @@ class RalphEngine:
             self.bandit.load_from_db(weight_dicts)
             log.info("loaded_bandit_weights", count=len(weight_dicts), mode=self.mode)
 
-            # V5.1: Load optimizer states filtered by mode
-            optimizer_states = db.query(OptimizerState).filter(OptimizerState.mode == self.mode).all()
-            for state in optimizer_states:
-                if state.model_pickle:
-                    key = (state.strategy_type_id, state.instrument_id, state.regime_id)
-                    self.optimizer_saved_states[key] = state.model_pickle
-            log.info("loaded_optimizer_states", count=len(self.optimizer_saved_states), mode=self.mode)
+            log.info(
+                "optimizer_state_lazy_loading_enabled",
+                cache_capacity=256,
+                mode=self.mode,
+            )
 
             # V5.1: Bulk-load pair trial counts filtered by mode
             pair_counts = (
@@ -360,6 +361,40 @@ class RalphEngine:
                     self._instrument_trial_cache.get(inst_id, 0) + count
                 )
             log.info("loaded_instrument_trial_cache", instruments=len(self._instrument_trial_cache))
+
+    def _get_optimizer_saved_state(
+        self, optimizer_key: tuple[str, str, int]
+    ) -> Optional[bytes]:
+        """Return a mode-scoped optimizer checkpoint from the bounded LRU or database."""
+        if optimizer_key in self.optimizer_saved_states:
+            self.optimizer_saved_states.move_to_end(optimizer_key)
+            return self.optimizer_saved_states[optimizer_key]
+
+        strategy_type_id, instrument_id, regime_id = optimizer_key
+        try:
+            with get_db() as db:
+                saved_state = (
+                    db.query(OptimizerState.model_pickle)
+                    .filter(
+                        OptimizerState.strategy_type_id == strategy_type_id,
+                        OptimizerState.instrument_id == instrument_id,
+                        OptimizerState.regime_id == regime_id,
+                        OptimizerState.mode == self.mode,
+                    )
+                    .scalar()
+                )
+        except Exception as exc:
+            raise RuntimeError(
+                "Failed to lazily load optimizer state for "
+                f"strategy_type_id={strategy_type_id}, instrument_id={instrument_id}, "
+                f"regime_id={regime_id}, mode={self.mode}"
+            ) from exc
+
+        self.optimizer_saved_states[optimizer_key] = saved_state
+        if len(self.optimizer_saved_states) > 256:
+            self.optimizer_saved_states.popitem(last=False)
+
+        return saved_state
 
     def refresh_bandit_from_db(self):
         """
@@ -2058,7 +2093,7 @@ class RalphEngine:
 
                 # 4. Get or create optimizer (V3.4: with saved state)
                 optimizer_key = (strategy_type_id, instrument["id"], regime_id)
-                saved_state = self.optimizer_saved_states.get(optimizer_key)
+                saved_state = self._get_optimizer_saved_state(optimizer_key)
                 optimizer = self.optimizer_cache.get_or_create(
                     strategy_type_id=strategy_type_id,
                     instrument_id=instrument["id"],
