@@ -1164,6 +1164,9 @@ class StrategyExecutor:
         # Issue #658: strong references to in-flight emergency flatten tasks so
         # asyncio.create_task results are not GC'd mid-execution.
         self._sl_reject_tasks: set["asyncio.Task[None]"] = set()
+        # Issue #975: retain post-close follower checks through both delayed
+        # divergence probes so their tasks cannot be GC'd mid-execution.
+        self._post_close_follower_check_tasks: set["asyncio.Task[None]"] = set()
         # #575: strong references to in-flight naked-bracket alert/flatten tasks
         # (bracket filled but TP/SL never became Working orders). Same GC guard.
         self._naked_bracket_tasks: set["asyncio.Task[None]"] = set()
@@ -9357,7 +9360,9 @@ class StrategyExecutor:
 
         check = self._post_close_follower_check(strategy)
         try:
-            loop.create_task(check)
+            task = loop.create_task(check)
+            self._post_close_follower_check_tasks.add(task)
+            task.add_done_callback(self._post_close_follower_check_tasks.discard)
         except Exception as e:  # noqa: BLE001 — never let observability block P&L persistence
             check.close()  # Avoid an un-awaited coroutine if task creation fails.
             log.warning(

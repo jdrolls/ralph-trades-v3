@@ -15,7 +15,9 @@ from src.live.executor import StrategyExecutor
 
 
 def _executor() -> StrategyExecutor:
-    return StrategyExecutor.__new__(StrategyExecutor)
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    executor._post_close_follower_check_tasks = set()
+    return executor
 
 
 def _strategy(*, followers: list[str] | None = None) -> SimpleNamespace:
@@ -60,12 +62,27 @@ def _close_successfully(executor: StrategyExecutor, strategy: SimpleNamespace) -
 async def test_successful_close_with_followers_schedules_post_close_check() -> None:
     executor = _executor()
     strategy = _strategy(followers=["APEX2573690000057"])
-    executor._post_close_follower_check = AsyncMock()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def post_close_check(_: SimpleNamespace) -> None:
+        started.set()
+        await release.wait()
+
+    executor._post_close_follower_check = post_close_check
 
     _close_successfully(executor, strategy)
+    await started.wait()
+
+    assert len(executor._post_close_follower_check_tasks) == 1
+    task = next(iter(executor._post_close_follower_check_tasks))
+    assert not task.done()
+
+    release.set()
+    await task
     await asyncio.sleep(0)
 
-    executor._post_close_follower_check.assert_awaited_once_with(strategy)
+    assert executor._post_close_follower_check_tasks == set()
 
 
 @pytest.mark.asyncio
