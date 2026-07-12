@@ -654,6 +654,10 @@ def main():
     parser.add_argument("--strategy-id", type=int, default=None, help="Single live_strategy.id")
     parser.add_argument("--winner-id", type=str, default=None, help="Single winner UUID")
     parser.add_argument("--limit", type=int, default=None, help="Max winners to process")
+    parser.add_argument("--before-vintage", type=str, default=None,
+                        help="Only winners whose fresh_score_at < this timestamp (e.g. '2026-07-02 05:29') — drains the stale-ruler C1 backlog")
+    parser.add_argument("--stale-first", action="store_true",
+                        help="Order by fresh_score_at ASC NULLS FIRST (oldest re-score first) instead of apex_potential_score DESC")
     parser.add_argument("--trigger", type=str, default="manual",
                         choices=["weekly", "manual", "post_backfill", "pre_enable"])
     parser.add_argument("--no-telegram", action="store_true", help="Skip Telegram")
@@ -687,27 +691,45 @@ def main():
             """)
             rows = db.execute(query, {"sid": args.strategy_id}).fetchall()
         elif args.live:
+            live_where = "WHERE ls.is_enabled = true AND w.status != 'archived'"
+            if args.before_vintage:
+                live_where += " AND (w.fresh_score_at IS NULL OR w.fresh_score_at < CAST(:before_vintage AS timestamp))"
+            live_order_by = (
+                "ORDER BY w.fresh_score_at ASC NULLS FIRST"
+                if args.stale_first
+                else "ORDER BY w.apex_potential_score DESC NULLS LAST"
+            )
             query = text("""
                 SELECT DISTINCT w.id, w.strategy_type_id, w.instrument_id, w.parameters,
-                                w.apex_potential_score, w.created_at, w.status
+                                w.apex_potential_score, w.created_at, w.status, w.fresh_score_at
                 FROM winners w
                 JOIN live_strategies ls ON ls.winner_id = w.id
-                WHERE ls.is_enabled = true AND w.status != 'archived'
-                ORDER BY w.apex_potential_score DESC NULLS LAST
-            """)
-            rows = db.execute(query).fetchall()
+            """ + live_where + "\n                " + live_order_by)
+            rows = (
+                db.execute(query, {"before_vintage": args.before_vintage}).fetchall()
+                if args.before_vintage else db.execute(query).fetchall()
+            )
         else:
+            all_where = "WHERE status != 'archived'"
+            if args.before_vintage:
+                all_where += " AND (fresh_score_at IS NULL OR fresh_score_at < CAST(:before_vintage AS timestamp))"
+            all_order_by = (
+                "ORDER BY fresh_score_at ASC NULLS FIRST"
+                if args.stale_first
+                else "ORDER BY apex_potential_score DESC NULLS LAST"
+            )
             query = text("""
                 SELECT id, strategy_type_id, instrument_id, parameters,
-                       apex_potential_score, created_at, status
+                       apex_potential_score, created_at, status, fresh_score_at
                 FROM winners
-                WHERE status != 'archived'
-                ORDER BY apex_potential_score DESC NULLS LAST
-            """)
-            rows = db.execute(query).fetchall()
+            """ + all_where + "\n                " + all_order_by)
+            rows = (
+                db.execute(query, {"before_vintage": args.before_vintage}).fetchall()
+                if args.before_vintage else db.execute(query).fetchall()
+            )
 
         cols = ["id", "strategy_type_id", "instrument_id", "parameters",
-                "apex_potential_score", "created_at", "status"]
+                "apex_potential_score", "created_at", "status", "fresh_score_at"]
         winners = [dict(zip(cols, row)) for row in rows]
 
         if args.limit:
