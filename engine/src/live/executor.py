@@ -9323,6 +9323,48 @@ class StrategyExecutor:
                     strategy.id, str(e),
                 )
 
+    async def _post_close_follower_check(self, strategy: "LiveStrategy") -> None:
+        """Two-shot follower divergence check after a confirmed position close.
+
+        Fires at T+5s and T+15s relative to the close.  This deliberately
+        reuses the tracked check so its broker re-read, anti-flap confirmation,
+        alert deduplication, and resolution acknowledgement remain intact.
+        """
+        for delay in (5.0, 10.0):  # absolute T+5s, then T+15s
+            try:
+                await asyncio.sleep(delay)
+                await self._check_and_track_follower_divergences(strategy)
+            except Exception as e:
+                log.warning(
+                    "post_close_follower_check_error: strategy_id=%d error=%s",
+                    strategy.id, str(e),
+                )
+
+    def _schedule_post_close_follower_check(self, strategy: "LiveStrategy") -> None:
+        """Schedule the post-close check without ever disturbing a position close."""
+        if not strategy.follower_accounts:
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            log.debug(
+                "post_close_follower_check_not_scheduled: strategy_id=%d "
+                "reason=no_running_event_loop",
+                strategy.id,
+            )
+            return
+
+        check = self._post_close_follower_check(strategy)
+        try:
+            loop.create_task(check)
+        except Exception as e:  # noqa: BLE001 — never let observability block P&L persistence
+            check.close()  # Avoid an un-awaited coroutine if task creation fails.
+            log.warning(
+                "post_close_follower_check_not_scheduled: strategy_id=%d error=%s",
+                strategy.id, str(e),
+            )
+
     async def _check_and_track_follower_divergences(
         self, strategy: "LiveStrategy"
     ) -> None:
@@ -10773,6 +10815,11 @@ class StrategyExecutor:
                 "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f exit_source=%s",
                 strategy.id, entry_price, exit_price, realized_pnl, exit_source,
             )
+
+        # Issue #975: a follower can partially fill a source-position exit after
+        # the source has already closed. Check at T+5/T+15 without changing the
+        # default alert-only (no auto-flatten) divergence behavior.
+        self._schedule_post_close_follower_check(strategy)
 
         # #564: loud alarm + best-effort suspect MARK, AFTER the critical close
         # (the early `return` on a 0-row UPDATE above means we only reach here on a
