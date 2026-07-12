@@ -50,7 +50,8 @@
 # Testable seams (all overridable so the stub-harness can drive the gate/rollback
 # without touching a live box): box_git, probe_remote_head, probe_db_open_positions,
 # probe_crosstrade_flat, probe_working_orders, run_service_deploy,
-# restart_ralph_live, now_epoch, and the AUTODEPLOY_DB_CMD / AUTODEPLOY_CT_CMD /
+# restart_ralph_live, box_ssh, list_expected_timers, changed_unit_files,
+# sleep_between, now_epoch, and the AUTODEPLOY_DB_CMD / AUTODEPLOY_CT_CMD /
 # AUTODEPLOY_ORDERS_CMD / AUTODEPLOY_LOG env knobs.
 # =============================================================================
 
@@ -78,6 +79,8 @@ AUTODEPLOY_CT_CMD="${AUTODEPLOY_CT_CMD:-}"
 AUTODEPLOY_ORDERS_CMD="${AUTODEPLOY_ORDERS_CMD:-}"
 
 AUTODEPLOY_LOG="${AUTODEPLOY_LOG:-$HOME/Library/Logs/ralph-autodeploy.log}"
+AUTODEPLOY_VERIFY_ATTEMPTS="${AUTODEPLOY_VERIFY_ATTEMPTS:-15}"
+AUTODEPLOY_VERIFY_INTERVAL="${AUTODEPLOY_VERIFY_INTERVAL:-3}"
 
 SSH_OPTS=(-o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o BatchMode=yes)
 
@@ -166,6 +169,22 @@ box_git() {
   ssh "${SSH_OPTS[@]}" "$host" "cd $REPO_LIVE && git $*"
 }
 
+# box_ssh <host> <command> — general remote command seam for unit deployment.
+box_ssh() {
+  local host="$1" command="$2"
+  ssh "${SSH_OPTS[@]}" "$host" "$command"
+}
+
+# list_expected_timers <live|discovery> — query the timer ownership manifest
+# without contacting either box. Kept behind a seam for the stub harness.
+list_expected_timers() {
+  local box="$1"
+  bash "$(dirname "${BASH_SOURCE[0]}")/smoke-audit-timers.sh" "$box" --list-expected
+}
+
+# sleep_between <seconds> — verify polling seam; tests redefine this to a no-op.
+sleep_between() { sleep "$1"; }
+
 # probe_remote_head <host> — print the box's current HEAD sha.
 probe_remote_head() { box_git "$1" rev-parse HEAD; }
 
@@ -228,13 +247,18 @@ restart_ralph_live() {
 # the target service tokens (space-sep) / "docs-only" / "none". Pure (no git):
 # unit-testable with a synthetic file list.
 classify_paths() {
-  local want_dashboard=0 want_api=0 want_live=0 want_engine=0 want_sync=0 non_doc=0 seen=0
+  local want_dashboard=0 want_api=0 want_live=0 want_engine=0 want_sync=0 want_units=0 non_doc=0 seen=0
   local f
   while IFS= read -r f; do
     [ -z "$f" ] && continue
     seen=1
     case "$f" in
       docs/*|*.md) : ;;                        # documentation — no service
+      # Test/spec files sync to both boxes but never restart a service. This
+      # precedes owned service paths so a test below api/ or dashboard/ cannot
+      # become a money-path restart; a real path in the same merge still wins.
+      *.test.ts|*.test.tsx|*.spec.ts|*.spec.tsx|*/__tests__/*|test_*.py|*/test_*.py|*_test.py|*.test.sh)
+                   want_sync=1;      non_doc=1 ;;
       dashboard/*) want_dashboard=1; non_doc=1 ;;
       api/*)       want_api=1;       non_doc=1 ;;
       engine/src/live/*|engine/src/crosstrade/*|engine/src/tradovate/*)
@@ -244,6 +268,8 @@ classify_paths() {
       # audits) — a scripts-only merge previously classified "none" (zero pulls), stranding
       # timer code until the daily parity self-heal AND tripping the orchestrator's no-marker
       # money-path assert (the 2026-07-05 #907 false SHA-MISMATCH halt, issue #918).
+      scripts/systemd/*.timer|scripts/systemd/*.service)
+                   want_sync=1;      want_units=1; non_doc=1 ;;
       scripts/*)   want_sync=1;      non_doc=1 ;;
       *)           non_doc=1 ;;                 # other code — no owned service
     esac
@@ -258,6 +284,7 @@ classify_paths() {
   [ "$want_live" -eq 1 ]      && out+=" ralph-live"
   [ "$want_engine" -eq 1 ]    && out+=" ralph-engine"
   [ "$want_sync" -eq 1 ]      && out+=" code-sync"
+  [ "$want_units" -eq 1 ]     && out+=" systemd-units"
   # Trim; if only non-owned code changed, there is nothing to deploy.
   out="$(echo "$out" | sed 's/^ *//;s/ *$//')"
   [ -z "$out" ] && out="none"
@@ -279,6 +306,19 @@ classify_services() {
     files="$(git diff-tree --no-commit-id --name-only -r "$sha" 2>/dev/null)" || files=""
   fi
   printf '%s\n' "$files" | classify_paths
+}
+
+# changed_unit_files <merge_sha> — list first-parent changed systemd timer and
+# service files. A service change is included so its paired timer can be
+# reinstalled/verified too; a timer is the only unit ever enabled.
+changed_unit_files() {
+  local sha="$1" files
+  if git rev-parse --verify -q "${sha}^1" >/dev/null 2>&1; then
+    files="$(git diff --name-only "${sha}^1" "$sha" 2>/dev/null)" || files=""
+  else
+    files="$(git diff-tree --no-commit-id --name-only -r "$sha" 2>/dev/null)" || files=""
+  fi
+  printf '%s\n' "$files" | grep -E '^scripts/systemd/.*\.(timer|service)$' || true
 }
 
 # ---- ralph-live restart safety gate ----------------------------------------
@@ -376,16 +416,43 @@ rollback_box() {
   return 0
 }
 
-# verify_web_service <host> <systemd-unit> <health-url|-> — is-active + health
-# curl + journal error scan. Returns 0 healthy, 1 unhealthy.
+# verify_web_service <host> <systemd-unit> <health-url|-> — bounded is-active +
+# health polling, then journal error scan. Returns 0 healthy, 1 unhealthy. Both
+# required checks must pass on the same attempt; retries absorb startup lag.
 verify_web_service() {
-  local host="$1" unit="$2" health="$3" ec=0
-  ssh "${SSH_OPTS[@]}" "$host" "systemctl --user is-active $unit" >/dev/null 2>&1 || ec=$?
-  if [ "$ec" -ne 0 ]; then log "✗ [$host] $unit not active"; return 1; fi
-  if [ "$health" != "-" ]; then
+  local host="$1" unit="$2" health="$3" ec=0 attempt active=0 healthy=0 ok=0
+  local attempts="$AUTODEPLOY_VERIFY_ATTEMPTS" interval="$AUTODEPLOY_VERIFY_INTERVAL"
+  if [[ ! "$attempts" =~ ^[1-9][0-9]*$ ]] || [[ ! "$interval" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    log "✗ [$host] invalid verify retry settings: attempts=$attempts interval=$interval"
+    return 1
+  fi
+  for ((attempt = 1; attempt <= attempts; attempt++)); do
+    active=0
+    healthy=0
     ec=0
-    ssh "${SSH_OPTS[@]}" "$host" "curl -fsS $health" >/dev/null 2>&1 || ec=$?
-    if [ "$ec" -ne 0 ]; then log "✗ [$host] health check failed: $health"; return 1; fi
+    box_ssh "$host" "systemctl --user is-active $unit" >/dev/null 2>&1 || ec=$?
+    if [ "$ec" -eq 0 ]; then active=1; fi
+    if [ "$health" != "-" ]; then
+      ec=0
+      box_ssh "$host" "curl -fsS $health" >/dev/null 2>&1 || ec=$?
+      if [ "$ec" -eq 0 ]; then healthy=1; fi
+    fi
+    if [ "$active" -eq 1 ] && { [ "$health" = "-" ] || [ "$healthy" -eq 1 ]; }; then
+      ok=1
+      break
+    fi
+    if [ "$attempt" -lt "$attempts" ]; then
+      ec=0
+      sleep_between "$interval" || ec=$?
+      if [ "$ec" -ne 0 ]; then
+        log "✗ [$host] verify retry sleep failed (rc=$ec)"
+        return 1
+      fi
+    fi
+  done
+  if [ "$ok" -eq 0 ]; then
+    log "✗ [$host] $unit failed active/health verification after $attempts attempts"
+    return 1
   fi
   # Journal error scan (ERROR/Traceback in the last 60s fails). If the journal
   # ssh itself flakes we must NOT silently fall through to "healthy" (that would
@@ -393,7 +460,7 @@ verify_web_service() {
   # + health checks above, which already passed.
   ec=0
   local errs
-  errs="$(ssh "${SSH_OPTS[@]}" "$host" \
+  errs="$(box_ssh "$host" \
     "journalctl --user -u $unit --since -60s --no-pager 2>/dev/null | grep -cE 'ERROR|Traceback' || true")" || ec=$?
   if [ "$ec" -ne 0 ]; then
     log "⚠ [$host] $unit journal scan unavailable (ssh rc=$ec) — relying on is-active+health"
@@ -403,6 +470,123 @@ verify_web_service() {
   fi
   log "✓ [$host] $unit healthy"
   return 0
+}
+
+# timer_list_contains <timer-basename> <newline-delimited-name<TAB>class-list>
+# — exact first-field membership, kept local because list_expected_timers is
+# the external seam.
+timer_list_contains() {
+  local timer="$1" list="$2" listed class
+  while IFS=$'\t' read -r listed class; do
+    [ "$listed" = "$timer" ] && return 0
+  done <<< "$list"
+  return 1
+}
+
+# timer_class_for <timer-basename> <newline-delimited-name<TAB>class-list> —
+# print the exact class for a first-field match, or an empty line when absent.
+timer_class_for() {
+  local timer="$1" list="$2" listed class
+  while IFS=$'\t' read -r listed class; do
+    if [ "$listed" = "$timer" ]; then
+      printf '%s\n' "$class"
+      return 0
+    fi
+  done <<< "$list"
+  echo ""
+}
+
+# install_and_verify_systemd_unit <host> <name> <enable-mode> — install the
+# repo copies only when changed, daemon-reload after an install, and optionally
+# enable the classified timer. Modes: none (install only), now (enable --now +
+# active assertion), or schedule (enable without --now). Never enable a service:
+# enabling a timer schedules work; enabling a service could start a money-path
+# executor.
+install_and_verify_systemd_unit() {
+  local host="$1" name="$2" enable_mode="$3" remote ec=0
+  remote="repo=$REPO_LIVE; unit=$name; installed=0; unit_dir=\$HOME/.config/systemd/user; mkdir -p \"\$unit_dir\"; for suffix in timer service; do src=\"\$repo/scripts/systemd/\$unit.\$suffix\"; dst=\"\$unit_dir/\$unit.\$suffix\"; if [ -f \"\$src\" ]; then if [ ! -f \"\$dst\" ] || ! diff -q \"\$src\" \"\$dst\" >/dev/null 2>&1; then install -m 644 \"\$src\" \"\$dst\" || exit 1; installed=1; fi; fi; done; if [ \"\$installed\" -eq 1 ]; then systemctl --user daemon-reload || exit 1; fi; repo_timer=\"\$repo/scripts/systemd/\$unit.timer\"; repo_service=\"\$repo/scripts/systemd/\$unit.service\"; installed_timer=\"\$unit_dir/\$unit.timer\"; installed_service=\"\$unit_dir/\$unit.service\""
+  case "$enable_mode" in
+    none) ;;
+    now)
+      remote+="; [ -f \"\$repo_timer\" ] && [ -f \"\$installed_timer\" ] || exit 1; systemctl --user enable --now \"\$unit.timer\" || exit 1; [ \"\$(systemctl --user is-enabled \"\$unit.timer\")\" = enabled ] || exit 1; [ \"\$(systemctl --user is-active \"\$unit.timer\")\" = active ] || exit 1"
+      ;;
+    schedule)
+      remote+="; [ -f \"\$repo_timer\" ] && [ -f \"\$installed_timer\" ] || exit 1; systemctl --user enable \"\$unit.timer\" || exit 1; [ \"\$(systemctl --user is-enabled \"\$unit.timer\")\" = enabled ] || exit 1"
+      ;;
+    *)
+      log "✗ [$host] $name invalid systemd enable mode: $enable_mode"
+      return 1
+      ;;
+  esac
+  remote+="; if [ -f \"\$repo_timer\" ]; then [ -f \"\$installed_timer\" ] || exit 1; repo_oncalendar=\"\$(grep -E '^[[:space:]]*OnCalendar=' \"\$repo_timer\" || true)\"; installed_oncalendar=\"\$(grep -E '^[[:space:]]*OnCalendar=' \"\$installed_timer\" || true)\"; if [ -n \"\$repo_oncalendar\" ]; then [ \"\$repo_oncalendar\" = \"\$installed_oncalendar\" ] || exit 1; fi; fi; if [ -f \"\$repo_service\" ]; then [ -f \"\$installed_service\" ] || exit 1; repo_execstart=\"\$(grep -E '^[[:space:]]*ExecStart=' \"\$repo_service\" || true)\"; installed_execstart=\"\$(grep -E '^[[:space:]]*ExecStart=' \"\$installed_service\" || true)\"; if [ -n \"\$repo_execstart\" ]; then [ \"\$repo_execstart\" = \"\$installed_execstart\" ] || exit 1; fi; fi"
+  box_ssh "$host" "$remote" || ec=$?
+  if [ "$ec" -ne 0 ]; then
+    log "✗ [$host] $name systemd unit install/verify failed"
+    return 1
+  fi
+  case "$enable_mode" in
+    now)      log "✓ [$host] $name.timer installed, enabled, active, and matches repo" ;;
+    schedule) log "✓ [$host] $name.timer installed, enabled (not started — deferred to next safe window), and matches repo" ;;
+    none)     log "✓ [$host] $name unit file(s) installed and match repo (not enabled)" ;;
+  esac
+  return 0
+}
+
+# deploy_systemd_units — install changed user units after code-sync. Timer
+# ownership comes solely from smoke-audit's manifest. Unknown units install on
+# both boxes but are intentionally not enabled: #1017's dormant-timer fix must
+# not guess an owner. SAFE timers are enabled immediately; HEAVY/DENY timers
+# defer --now until a safe market window to avoid Persistent=true catch-up runs.
+deploy_systemd_units() {
+  local units live_timers discovery_timers ec=0 unit file name processed="" host class enable_mode nw units_failed=0
+  units="$(changed_unit_files "$MERGE_SHA")" || ec=$?
+  if [ "$ec" -ne 0 ]; then log "✗ [systemd-units] cannot derive changed unit files"; return 1; fi
+  [ -n "$units" ] || { log "= [systemd-units] no changed timer/service files"; return 0; }
+  ec=0
+  live_timers="$(list_expected_timers live)" || ec=$?
+  if [ "$ec" -ne 0 ]; then log "✗ [systemd-units] cannot list live timer ownership"; return 1; fi
+  ec=0
+  discovery_timers="$(list_expected_timers discovery)" || ec=$?
+  if [ "$ec" -ne 0 ]; then log "✗ [systemd-units] cannot list discovery timer ownership"; return 1; fi
+  for unit in $units; do
+    file="${unit##*/}"; name="${file%.*}"
+    case " $processed " in *" $name "*) continue ;; esac
+    processed+=" $name"
+    if timer_list_contains "$name" "$live_timers" && timer_list_contains "$name" "$discovery_timers"; then
+      log "✗ [systemd-units] timer ownership conflict: $name is listed on live and discovery"
+      return 1
+    elif timer_list_contains "$name" "$live_timers"; then
+      host="$LIVE_HOST"
+      class="$(timer_class_for "$name" "$live_timers")"
+    elif timer_list_contains "$name" "$discovery_timers"; then
+      host="$DISCOVERY_HOST"
+      class="$(timer_class_for "$name" "$discovery_timers")"
+    else
+      log "✗ [systemd-units] $name not registered in smoke-audit-timers.sh (no owning box) — installed but NOT enabled; register its box + redeploy"
+      install_and_verify_systemd_unit "$LIVE_HOST" "$name" none || return 1
+      install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" none || return 1
+      units_failed=1
+      continue
+    fi
+    case "$class" in
+      SAFE) enable_mode=now ;;
+      HEAVY|DENY)
+        if window_ok; then enable_mode=now; else enable_mode=schedule; fi
+        ;;
+      *)
+        log "✗ [systemd-units] timer $name has invalid ownership class: ${class:-missing}"
+        return 1
+        ;;
+    esac
+    install_and_verify_systemd_unit "$host" "$name" "$enable_mode" || return 1
+    if [ "$enable_mode" = schedule ]; then
+      DEPLOY_QUEUED=1
+      nw="$(next_window_ts)"
+      echo "QUEUED: systemd-unit $name enable --now deferred ($class, unsafe window) next_window=$nw"
+      log "QUEUED: systemd-unit $name enable --now deferred ($class, unsafe window) next_window=$nw"
+    fi
+  done
+  return "$units_failed"
 }
 
 # deploy_web_service <service> — ralph-api or ralph-dashboard on ralph-live.
@@ -556,6 +740,8 @@ print_plan() {
         fi ;;
       code-sync)
         log "  [code-sync] would: box_git $LIVE_HOST + $DISCOVERY_HOST fetch+pull --ff-only; assert containment; NO restart (timers load on next fire)" ;;
+      systemd-units)
+        log "  [systemd-units] would: install changed unit files; daemon-reload if changed; enable --now owned .timer only (never a .service, no --allow-restart gate)" ;;
       ralph-live)
         log "  [ralph-live] would: box_git $LIVE_HOST fetch+pull --ff-only; assert HEAD==$MERGE_SHA;"
         if [ "$ALLOW_RESTART" -eq 1 ]; then
@@ -626,6 +812,7 @@ main() {
       ralph-engine)              deploy_engine       || failed=1 ;;
       ralph-live)                deploy_live         || failed=1 ;;
       code-sync)                 deploy_code_sync    || failed=1 ;;
+      systemd-units)             deploy_systemd_units || failed=1 ;;
     esac
   done
 
@@ -634,7 +821,7 @@ main() {
     exit 1
   fi
   if [ "${DEPLOY_QUEUED:-0}" -eq 1 ]; then
-    log "deploy partial — code on box(es), a ralph-live restart is queued (exit 42)."
+    log "deploy partial — code on box(es); a restart or timer-enable is queued for the next safe window (exit 42)."
     exit 42
   fi
   log "✓ deploy complete + verified."
