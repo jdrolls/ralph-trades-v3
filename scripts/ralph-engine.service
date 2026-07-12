@@ -2,6 +2,7 @@
 Description=Ralph Trades V3 Engine - Self-learning Strategy Discovery
 After=network.target postgresql.service
 Wants=postgresql.service
+OnFailure=ralph-engine-onfailure.service
 
 [Service]
 Type=simple

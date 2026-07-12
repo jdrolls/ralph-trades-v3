@@ -4,8 +4,8 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3
-ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/health-check.sh
+WorkingDirectory=/root/live/ralph-trades-v3
+ExecStart=/bin/bash /root/live/ralph-trades-v3/scripts/health-check.sh
 TimeoutStartSec=60
 
 [Install]

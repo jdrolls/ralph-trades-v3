@@ -61,17 +61,33 @@ NEW_WINNERS=$(run_query "SELECT COUNT(*) FROM winners WHERE created_at > NOW() -
 # 8. Refinements completed in last 24h
 COMPLETED_24H=$(run_query "SELECT COUNT(*) FROM winners WHERE refinement_status = 'completed' AND refinement_claimed_at > NOW() - INTERVAL '24 hours'")
 
-# 9. Memory usage
-MEM_INFO=$(systemctl --user status ralph-engine 2>/dev/null | grep -oP 'Memory: \K[0-9.]+G' | head -1 || echo "?")
-MEM_MAX=$(systemctl --user status ralph-engine 2>/dev/null | grep -oP 'max: \K[0-9.]+G' | head -1 || echo "?")
+# 9. Memory usage and pressure
+MC=$(systemctl --user show ralph-engine -p MemoryCurrent --value 2>/dev/null || echo "")
+MM=$(systemctl --user show ralph-engine -p MemoryMax --value 2>/dev/null || echo "")
+MEM_INFO="?"
+MEM_MAX="?"
+MEMORY_PRESSURE_PCT=""
+if [[ "$MC" =~ ^[0-9]+$ && "$MM" =~ ^[0-9]+$ && "$MM" -gt 0 ]]; then
+    MEM_INFO=$(awk -v bytes="$MC" 'BEGIN {printf "%.1fG", bytes / 1024 / 1024 / 1024}' || echo "?")
+    MEM_MAX=$(awk -v bytes="$MM" 'BEGIN {printf "%.1fG", bytes / 1024 / 1024 / 1024}' || echo "?")
+    MEMORY_PRESSURE_PCT=$(( MC * 100 / MM ))
+fi
 
-# 10. Current mode
+# 10. Engine failure history
+NR=$(systemctl --user show ralph-engine -p NRestarts --value 2>/dev/null || echo "")
+RESULT=$(systemctl --user show ralph-engine -p Result --value 2>/dev/null || echo "")
+OOM_COUNT=$(journalctl --user -u ralph-engine --since "24 hours ago" -o cat 2>/dev/null | { grep -ci "out of memory\|oom-kill" || true; } || true)
+OOM_COUNT="${OOM_COUNT:-0}"
+NRESTARTS_STATE_FILE="$ENGINE_DIR/state/.health_last_nrestarts"
+LAST_NR=$(cat "$NRESTARTS_STATE_FILE" 2>/dev/null || echo "")
+
+# 11. Current mode
 MODE=$(python3 -c "import json; print(json.load(open('$ENGINE_DIR/state/mode.json')).get('mode','unknown'))" 2>/dev/null || echo "unknown")
 
-# 11. Current task
+# 12. Current task
 CURRENT_TASK=$(python3 -c "import json; print(json.load(open('$ENGINE_DIR/state/status.json')).get('current_task','unknown'))" 2>/dev/null || echo "unknown")
 
-# 12. Top grid size from current task (detect explosion)
+# 13. Top grid size from current task (detect explosion)
 GRID_CURRENT=""
 if [[ "$CURRENT_TASK" == *"/"* ]]; then
     GRID_CURRENT=$(echo "$CURRENT_TASK" | grep -oP '\d+/\d+' | tail -1 || true)
@@ -104,6 +120,25 @@ if [[ "${ACTIVE_WORKERS:-0}" -lt 10 ]]; then
     ALERTS="${ALERTS}WORKER IMBALANCE - only ${ACTIVE_WORKERS} worker(s) active (expect 16)\n"
 fi
 
+if [[ "$NR" =~ ^[0-9]+$ ]]; then
+    if [[ "$LAST_NR" =~ ^[0-9]+$ && "$NR" -gt "$LAST_NR" ]]; then
+        ALERTS="${ALERTS}ENGINE RESTARTS - NRestarts rose ${LAST_NR} -> ${NR} since last check\n"
+    fi
+    printf '%s\n' "$NR" > "$NRESTARTS_STATE_FILE"
+fi
+
+if [[ "$RESULT" == "oom-kill" ]]; then
+    ALERTS="${ALERTS}ENGINE OOM-KILLED - systemd Result=oom-kill\n"
+fi
+
+if [[ "${OOM_COUNT:-0}" =~ ^[0-9]+$ && "${OOM_COUNT:-0}" -gt 0 ]]; then
+    ALERTS="${ALERTS}ENGINE OOM EVENTS - ${OOM_COUNT} cgroup-oom kills in 24h\n"
+fi
+
+if [[ -n "$MEMORY_PRESSURE_PCT" && "$MEMORY_PRESSURE_PCT" -ge 85 ]]; then
+    ALERTS="${ALERTS}MEMORY PRESSURE - ${MEMORY_PRESSURE_PCT}% of MemoryMax (${MEM_INFO}/${MEM_MAX})\n"
+fi
+
 # Check if grid size is exploding (> 100K)
 if [[ -n "$GRID_CURRENT" ]]; then
     GRID_TOTAL=$(echo "$GRID_CURRENT" | cut -d'/' -f2)
@@ -112,7 +147,7 @@ if [[ -n "$GRID_CURRENT" ]]; then
     fi
 fi
 
-# 13. Parquet cache staleness (3-day threshold)
+# 14. Parquet cache staleness (3-day threshold)
 PARQUET_STALE_COUNT=0
 PARQUET_STALE_DETAIL=""
 PARQUET_CACHE_DIR="$ENGINE_DIR/data/nt_exports/cache"
