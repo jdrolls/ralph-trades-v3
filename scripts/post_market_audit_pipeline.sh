@@ -126,6 +126,7 @@ PMAUDIT_GH_CMD="${PMAUDIT_GH_CMD:-gh}"
 PMAUDIT_TELEGRAM_CMD="${PMAUDIT_TELEGRAM_CMD:-bash $SCRIPT_DIR/send_post_market_telegram.sh}"
 PMAUDIT_LOG_CMD_DEFAULT="ssh ralph-live bash ~/live/ralph-trades-v3/scripts/log_audit_run.sh"
 PMAUDIT_LOG_CMD="${PMAUDIT_LOG_CMD:-$PMAUDIT_LOG_CMD_DEFAULT}"
+ARMING_REGISTRY="${PMAUDIT_ARMING_REGISTRY:-$HOME/.claude/skills/PostMarketCheck/State/detector_arming.jsonl}"
 
 # DB probe command. Receives SQL on stdin, returns two integers separated
 # by '|' on a single line: ORPHAN_COUNT|PHANTOM_COUNT.
@@ -149,6 +150,101 @@ log() {
 abort() {
   log "ABORT: $*"
   exit 1
+}
+
+# Return FILE, SOAK <n>, or ARM for a Category F detector. The registry is an
+# append-only JSONL log: the last valid row for a detector is authoritative.
+arming_decision() {
+  local finding_kind="$1"
+  local audit_date="$2"
+  local grandfathered="F_BUG_ACCOUNT_COLLISION F_BUG_DIRECTION_MISMATCH F_BUG_EXTRA_TRADES F_BUG_PHANTOM_DB_FILL F_BUG_PHANTOM_TRADES F_BUG_RACE_FILL_MISS F_COPY_TRADE_PNL_DIVERGENCE"
+  local registry_line parsed_line last_row="" status n sessions_json new_n new_sessions first_seen new_row
+
+  # A missing registry preserves the pre-#980 filing behavior exactly.
+  if [[ ! -f "$ARMING_REGISTRY" ]]; then
+    echo "FILE"
+    return
+  fi
+
+  while IFS= read -r registry_line || [[ -n "$registry_line" ]]; do
+    [[ -z "$registry_line" ]] && continue
+    parsed_line="$(printf '%s\n' "$registry_line" | /usr/bin/jq -ce \
+      'select((.finding_type? | type) == "string" and
+              (.status? == "soak" or .status? == "armed") and
+              (.first_seen? | type) == "string" and
+              (.sessions_seen? | type) == "number" and
+              (.sessions_seen >= 0 and .sessions_seen == (.sessions_seen | floor)) and
+              (.sessions? | type) == "array")' 2>/dev/null)"
+    if [[ $? -ne 0 || -z "$parsed_line" ]]; then
+      log "arming: skipped malformed registry line: ${registry_line:0:200}"
+      continue
+    fi
+
+    if [[ "$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.finding_type')" == "$finding_kind" ]]; then
+      last_row="$parsed_line"
+    fi
+  done < "$ARMING_REGISTRY"
+
+  # Mature detectors never enter observe-only mode, regardless of any stale
+  # or corrupt state that may have been recorded for them.
+  if [[ " $grandfathered " == *" $finding_kind "* ]]; then
+    echo "FILE"
+    return
+  fi
+
+  if [[ -n "$last_row" ]]; then
+    status="$(printf '%s\n' "$last_row" | /usr/bin/jq -r '.status')"
+    if [[ "$status" == "armed" ]]; then
+      echo "FILE"
+      return
+    fi
+
+    # The parse guard above restricts status to soak|armed, so this is the
+    # explicit soak state required before any finding can be suppressed.
+    n="$(printf '%s\n' "$last_row" | /usr/bin/jq -r '.sessions_seen')"
+    sessions_json="$(printf '%s\n' "$last_row" | /usr/bin/jq -c '.sessions')"
+    if printf '%s\n' "$sessions_json" | /usr/bin/jq -e --arg date "$audit_date" 'index($date) != null' >/dev/null 2>&1; then
+      echo "SOAK $n"
+      return
+    fi
+
+    new_n=$((n + 1))
+    new_sessions="$(printf '%s\n' "$sessions_json" | /usr/bin/jq -c --arg date "$audit_date" '. + [$date]')"
+    first_seen="$(printf '%s\n' "$last_row" | /usr/bin/jq -r '.first_seen')"
+    if [[ "$new_n" -ge 3 ]]; then
+      new_row="$(/usr/bin/jq -nc --arg finding_type "$finding_kind" --arg first_seen "$first_seen" \
+        --arg status "armed" --argjson sessions_seen "$new_n" --argjson sessions "$new_sessions" \
+        --arg armed_on "$audit_date" '{finding_type:$finding_type, first_seen:$first_seen, status:$status, sessions_seen:$sessions_seen, sessions:$sessions, armed_on:$armed_on}')"
+      if ! mkdir -p "$(dirname "$ARMING_REGISTRY")" || ! printf '%s\n' "$new_row" >> "$ARMING_REGISTRY"; then
+        log "arming: failed to append armed registry row for $finding_kind"
+        echo "FILE"
+        return
+      fi
+      echo "ARM"
+      return
+    fi
+
+    new_row="$(/usr/bin/jq -nc --arg finding_type "$finding_kind" --arg first_seen "$first_seen" \
+      --arg status "soak" --argjson sessions_seen "$new_n" --argjson sessions "$new_sessions" \
+      --argjson armed_on null '{finding_type:$finding_type, first_seen:$first_seen, status:$status, sessions_seen:$sessions_seen, sessions:$sessions, armed_on:$armed_on}')"
+    if ! mkdir -p "$(dirname "$ARMING_REGISTRY")" || ! printf '%s\n' "$new_row" >> "$ARMING_REGISTRY"; then
+      log "arming: failed to append soak registry row for $finding_kind"
+      echo "FILE"
+      return
+    fi
+    echo "SOAK $new_n"
+    return
+  fi
+
+  new_row="$(/usr/bin/jq -nc --arg finding_type "$finding_kind" --arg first_seen "$audit_date" \
+    --arg status "soak" --argjson sessions_seen 1 --argjson sessions "[\"$audit_date\"]" \
+    --argjson armed_on null '{finding_type:$finding_type, first_seen:$first_seen, status:$status, sessions_seen:$sessions_seen, sessions:$sessions, armed_on:$armed_on}')"
+  if ! mkdir -p "$(dirname "$ARMING_REGISTRY")" || ! printf '%s\n' "$new_row" >> "$ARMING_REGISTRY"; then
+    log "arming: failed to append initial soak registry row for $finding_kind"
+    echo "FILE"
+    return
+  fi
+  echo "SOAK 1"
 }
 
 # ────────────────────────────────────────────────────────────────────────
@@ -358,6 +454,7 @@ log "verdict=$VERDICT bug_count=$BUG_COUNT db_probe_ok=$DB_PROBE_OK"
 # Step 5 — File a gh issue per Cat F finding (Mac-local, dedup-guarded)
 # ────────────────────────────────────────────────────────────────────────
 ISSUE_LIST=""
+SOAK_LINES=""
 GH_FAILED=0
 
 if [[ "$CAT_F_COUNT" -gt 0 && "$DRY_RUN" != "1" ]]; then
@@ -388,6 +485,16 @@ if [[ "$CAT_F_COUNT" -gt 0 && "$DRY_RUN" != "1" ]]; then
       INSTRUMENT="${INSTRUMENT:-unknown}"
 
       [[ -z "$FINDING_KIND" || -z "$STRATEGY_ID" ]] && continue
+
+      DECISION="$(arming_decision "$FINDING_KIND" "$AUDIT_DATE")"
+      if [[ "$DECISION" == SOAK\ * ]]; then
+        SOAK_N="${DECISION#SOAK }"
+        SOAK_LINES="${SOAK_LINES:+$SOAK_LINES$'\n'}[SOAK $SOAK_N/3] $line"
+        continue
+      fi
+      if [[ "$DECISION" == "ARM" ]]; then
+        bash "$HOME/.claude/PAI/TOOLS/notify.sh" "🔫 [PMC arming] $FINDING_KIND auto-armed after 3 clean sessions — now auto-filing." || true
+      fi
 
       TITLE="[Post-Market $AUDIT_DATE] $FINDING_KIND: Strategy $STRATEGY_ID $INSTRUMENT"
 
@@ -508,6 +615,12 @@ else
   BUGS_BLOCK="None — clean day."
 fi
 
+if [[ -z "$SOAK_LINES" ]]; then
+  SOAK_COUNT=0
+else
+  SOAK_COUNT="$(printf '%s\n' "$SOAK_LINES" | wc -l | tr -d ' ')"
+fi
+
 # Use a heredoc but escape the audit output to keep it inside the <details>
 # block. mktemp + heredoc keeps the substitution loud-fail if something is
 # unset.
@@ -529,6 +642,10 @@ fi
   printf '| NT phantom DB fills | %s | %s |\n' "$PHANTOM_COUNT" "$P_VERDICT"
   printf '| **Overall** | | **%s** |\n\n' "$VERDICT_ICON"
   printf '### Bugs Found\n\n%s\n\n' "$BUGS_BLOCK"
+  if [[ -n "$SOAK_LINES" ]]; then
+    printf '### Soaking (observe-only, not yet filed)\n\n'
+    printf '%s\n\n' "$SOAK_LINES" | sed 's/^/- /'
+  fi
   printf '### GitHub Issues Filed\n\n'
   if [[ -n "$ISSUE_LIST" ]]; then
     printf '%s\n\n' "$ISSUE_LIST" | tr ' ' '\n' | grep -v '^$' | sed 's|^|- https://github.com/'"$REPO"'/issues/|; s|#||'
@@ -588,6 +705,9 @@ if [[ "$DRY_RUN" != "1" ]]; then
 
   TELEGRAM_ISSUES="$ISSUE_LIST"
   [[ -z "$TELEGRAM_ISSUES" ]] && TELEGRAM_ISSUES="none"
+  if [[ "$SOAK_COUNT" -gt 0 ]]; then
+    TELEGRAM_ISSUES="${TELEGRAM_ISSUES}; ${SOAK_COUNT} soaking"
+  fi
 
   if "${TG_CMD_ARRAY[@]}" "$VERDICT" "$BUG_COUNT" "$TELEGRAM_ISSUES" "$STRATEGY_COUNT" "$TRADE_COUNT" "$AUDIT_DATE" 1>&2; then
     TELEGRAM_SENT=true
@@ -657,6 +777,7 @@ audit_date=$AUDIT_DATE
 strategies=$STRATEGY_COUNT
 trades=$TRADE_COUNT
 cat_f_bugs=$CAT_F_COUNT
+soaking=$SOAK_COUNT
 orphans=$ORPHAN_COUNT
 phantoms=$PHANTOM_COUNT
 db_probe_ok=$DB_PROBE_OK
