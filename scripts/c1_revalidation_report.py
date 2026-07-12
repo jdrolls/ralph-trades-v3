@@ -137,26 +137,19 @@ def fetch_post_c1_trade_rates(db: Any) -> List[Optional[float]]:
 
 
 def fetch_live_actual_weekly_rate(db: Any) -> Dict[str, Any]:
-    """Try known live fill sources; an unavailable source never aborts the report."""
+    """Per-seat live round-trip trade rate (trailing 90d), comparable in grain to the
+    per-winner backtest rate.
+
+    A "trade" is ONE ``live_positions`` round-trip (a strategy entering and exiting),
+    NOT a fill leg — so this matches the backtest ``total_trades`` unit. Counting is
+    per enabled non-1m seat, then aggregated (median/mean) across seats, so the
+    resulting ``backtest_median / live_median`` ratio is a like-for-like per-strategy
+    comparison. (An earlier version summed fleet-wide fill legs and divided by weeks,
+    which mixed grain and unit and produced a meaningless ratio.) An unavailable
+    source never aborts the report."""
     probes = [
-        ("fills", text("""
-            SELECT count(*) AS fills
-            FROM fills
-            WHERE filled_at >= CURRENT_TIMESTAMP - INTERVAL '90 days'
-        """)),
-        ("live_fills", text("""
-            SELECT count(*) AS fills
-            FROM live_fills lf
-            JOIN live_orders lo ON lo.id = lf.live_order_id
-            JOIN live_strategies ls ON ls.id = lo.live_strategy_id
-            JOIN winners w ON w.id = ls.winner_id
-            WHERE lf.filled_at >= CURRENT_TIMESTAMP - INTERVAL '90 days'
-              AND ls.is_enabled = true
-              AND w.status <> 'archived'
-              AND COALESCE(w.base_timeframe, 'unknown') <> '1m'
-        """)),
         ("live_positions", text("""
-            SELECT count(*) AS fills
+            SELECT lp.live_strategy_id AS seat, count(*) AS trades
             FROM live_positions lp
             JOIN live_strategies ls ON ls.id = lp.live_strategy_id
             JOIN winners w ON w.id = ls.winner_id
@@ -164,9 +157,10 @@ def fetch_live_actual_weekly_rate(db: Any) -> Dict[str, Any]:
               AND ls.is_enabled = true
               AND w.status <> 'archived'
               AND COALESCE(w.base_timeframe, 'unknown') <> '1m'
+            GROUP BY lp.live_strategy_id
         """)),
         ("nt_executions", text("""
-            SELECT count(*) AS fills
+            SELECT lp.live_strategy_id AS seat, count(DISTINCT lp.id) AS trades
             FROM nt_executions ne
             JOIN live_positions lp ON lp.id = ne.matched_position_id
             JOIN live_strategies ls ON ls.id = lp.live_strategy_id
@@ -175,6 +169,7 @@ def fetch_live_actual_weekly_rate(db: Any) -> Dict[str, Any]:
               AND ls.is_enabled = true
               AND w.status <> 'archived'
               AND COALESCE(w.base_timeframe, 'unknown') <> '1m'
+            GROUP BY lp.live_strategy_id
         """)),
     ]
     errors = []
@@ -187,12 +182,18 @@ def fetch_live_actual_weekly_rate(db: Any) -> Dict[str, Any]:
                 errors.append(f"{source}: missing table")
                 print(f"[live actual probe unavailable: {source} (missing table)]")
                 continue
-            fills = db.execute(query).scalar_one()
+            rows = db.execute(query).fetchall()
+            per_seat_rates = [int(r[1]) / 90 * 7 for r in rows if r[1] is not None]
+            if not per_seat_rates:
+                errors.append(f"{source}: no rows in window")
+                continue
             return {
                 "status": "AVAILABLE",
                 "source": source,
-                "fills_90d": int(fills or 0),
-                "weekly_rate": (int(fills or 0) / 90 * 7),
+                "grain": "per_seat_round_trip",
+                "n_seats": len(per_seat_rates),
+                "weekly_rate": statistics.median(per_seat_rates),
+                "mean_per_seat": statistics.mean(per_seat_rates),
             }
         except Exception as exc:
             errors.append(f"{source}: {exc.__class__.__name__}")
@@ -233,9 +234,11 @@ def print_report(report: Dict[str, Any]) -> None:
     print(f"backtest mean={rates['backtest_mean']} median={rates['backtest_median']} "
           f"n={rates['backtest_winners']}")
     if rates["live_actual"]["status"] == "AVAILABLE":
-        print(f"live actual={rates['live_actual']['weekly_rate']} "
-              f"source={rates['live_actual']['source']} "
-              f"backtest_ewt/live_actual_ewt={rates['ratio']}")
+        la = rates["live_actual"]
+        print(f"live actual median={la['weekly_rate']} mean={la.get('mean_per_seat')} "
+              f"per-seat (n_seats={la.get('n_seats')}) source={la['source']} "
+              f"grain={la.get('grain')}")
+        print(f"backtest_ewt/live_actual_ewt (median/median) = {rates['ratio']}")
         if rates["ratio"] is None:
             print("[ewt ratio unavailable: no valid backtest rate or live actual rate is zero]")
     else:
@@ -271,7 +274,8 @@ def main() -> None:
     if not rates:
         print("[backtest weekly rate unavailable: no post-C1 rows have data_days > 0]")
     live_rate = live_actual["weekly_rate"]
-    ratio = backtest_mean / live_rate if backtest_mean is not None and live_rate else None
+    # median/median keeps grain consistent: per-winner backtest vs per-seat live.
+    ratio = backtest_median / live_rate if backtest_median is not None and live_rate else None
     report = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "c1_fix_ts": C1_FIX_TS,
