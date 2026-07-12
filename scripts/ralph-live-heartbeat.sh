@@ -78,14 +78,25 @@ BOOT_GRACE_SEC=900
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENGINE_DIR="$(dirname "$SCRIPT_DIR")/engine"
-ENV_FILE="$ENGINE_DIR/.env"
+ENV_FILE="${RALPH_LIVE_HEARTBEAT_ENV_FILE:-$ENGINE_DIR/.env}"
+
+# CrossTrade bridge liveness pager (issue #977).  This is intentionally
+# independent of the executor watchdog: it observes the REST bridge and pages
+# after two failed reads, but it never restarts NinjaTrader or ralph-live.
+CROSSTRADE_API_URL="https://app.crosstrade.io/v1/api/positions"
+CROSSTRADE_PROBE_TIMEOUT_SEC=10
+CROSSTRADE_STATE_DIR="${RALPH_CROSSTRADE_HEARTBEAT_STATE_DIR:-$ENGINE_DIR/state/ralph-live-heartbeat-crosstrade}"
+CROSSTRADE_FAILURE_FILE="$CROSSTRADE_STATE_DIR/consecutive_failures"
+CROSSTRADE_ALERTED_FILE="$CROSSTRADE_STATE_DIR/alerted"
 
 # Telegram credentials (best-effort — if absent, run silently)
 TELEGRAM_BOT_TOKEN=""
 TELEGRAM_CHAT_ID=""
+CROSSTRADE_SECRET_KEY=""
 if [[ -f "$ENV_FILE" ]]; then
     TELEGRAM_BOT_TOKEN=$(grep '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | cut -d= -f2- || true)
     TELEGRAM_CHAT_ID=$(grep '^TELEGRAM_CHAT_ID=' "$ENV_FILE" | cut -d= -f2- || true)
+    CROSSTRADE_SECRET_KEY=$(grep '^CROSSTRADE_SECRET_KEY=' "$ENV_FILE" | cut -d= -f2- || true)
 fi
 
 send_telegram() {
@@ -100,9 +111,114 @@ send_telegram() {
         > /dev/null 2>&1 || true
 }
 
+# The existing watchdog notifications deliberately remain best-effort: their
+# callers must not change behavior just because Telegram is unavailable.  The
+# CrossTrade pager is different: it owns persistent dedup/recovery state, so
+# it needs a delivery result before consuming that state transition.
+send_telegram_checked() {
+    local msg="$1"
+    local http_code
+
+    [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] || return 1
+
+    http_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+        -d chat_id="$TELEGRAM_CHAT_ID" \
+        -d parse_mode="HTML" \
+        --data-urlencode "text=${msg}" \
+        --max-time 30 2>/dev/null) || return 1
+    [[ "$http_code" == "200" ]]
+}
+
 log() {
     if [[ "$VERBOSE" == true ]]; then
         echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"
+    fi
+}
+
+read_crosstrade_failure_count() {
+    local count="0"
+    if [[ -f "$CROSSTRADE_FAILURE_FILE" ]]; then
+        count=$(<"$CROSSTRADE_FAILURE_FILE")
+    fi
+    [[ "$count" =~ ^[0-9]+$ ]] || count="0"
+    printf '%s\n' "$count"
+}
+
+write_crosstrade_state() {
+    local path="$1"
+    local value="$2"
+    local tmp="${path}.$$"
+
+    (umask 077; printf '%s\n' "$value" > "$tmp") && mv -f "$tmp" "$path"
+}
+
+escape_telegram_html() {
+    sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+}
+
+check_crosstrade_bridge_liveness() {
+    local response status detail failure_count
+
+    # A missing key is a configuration condition, not evidence that the bridge
+    # is down. Leave any existing pager state intact and keep heartbeat behavior
+    # unchanged; --verbose makes the deterministic skip visible to operators.
+    if [[ -z "$CROSSTRADE_SECRET_KEY" ]]; then
+        log "CrossTrade bridge liveness skipped — CROSSTRADE_SECRET_KEY missing from $ENV_FILE"
+        return 0
+    fi
+
+    if ! (umask 077; mkdir -p "$CROSSTRADE_STATE_DIR") 2>/dev/null; then
+        log "CrossTrade bridge liveness skipped — cannot create state directory $CROSSTRADE_STATE_DIR"
+        return 0
+    fi
+
+    # Keep curl's body and HTTP status together so the alert gives the operator
+    # the bridge's actual failure detail (for example, NT disconnected / HTTP 408).
+    response=$(curl -sS --max-time "$CROSSTRADE_PROBE_TIMEOUT_SEC" \
+        -w $'\n%{http_code}' \
+        -H "Authorization: Bearer ${CROSSTRADE_SECRET_KEY}" \
+        "$CROSSTRADE_API_URL" 2>&1 || true)
+    status="${response##*$'\n'}"
+    detail="${response%$'\n'*}"
+    [[ "$status" =~ ^[0-9]{3}$ ]] || status="000"
+
+    if [[ "$status" =~ ^2[0-9]{2}$ ]]; then
+        if [[ -f "$CROSSTRADE_ALERTED_FILE" ]]; then
+            if send_telegram_checked "✅ <b>CrossTrade broker bridge recovered</b>%0Apositions probe: HTTP ${status}%0AThe alert-only pager cleared its failure state."; then
+                rm -f "$CROSSTRADE_FAILURE_FILE" "$CROSSTRADE_ALERTED_FILE"
+            else
+                log "CrossTrade bridge recovered but recovery Telegram was not delivered; pager state retained for retry"
+            fi
+        else
+            rm -f "$CROSSTRADE_FAILURE_FILE"
+        fi
+        log "CrossTrade bridge positions probe: HTTP ${status}"
+        return 0
+    fi
+
+    detail=$(printf '%s' "$detail" | tr '\r\n' ' ' | cut -c1-300)
+    [[ -n "$detail" ]] || detail="no response body"
+    detail=$(printf '%s' "$detail" | escape_telegram_html)
+    failure_count=$(read_crosstrade_failure_count)
+    failure_count=$((failure_count + 1))
+    write_crosstrade_state "$CROSSTRADE_FAILURE_FILE" "$failure_count" || {
+        log "CrossTrade bridge liveness skipped — cannot persist failure state in $CROSSTRADE_STATE_DIR"
+        return 0
+    }
+
+    log "CrossTrade bridge positions probe failed: HTTP ${status} (consecutive failures=${failure_count}; detail=${detail})"
+
+    # Ignore one transient failure.  Once the threshold is crossed, persist the
+    # alert marker so a two-minute watchdog cannot repeatedly page an ongoing
+    # NinjaTrader/CrossTrade disconnect.
+    if [[ "$failure_count" -ge 2 && ! -f "$CROSSTRADE_ALERTED_FILE" ]]; then
+        if send_telegram_checked "🚨 <b>URGENT: CrossTrade broker bridge unavailable</b>%0Apositions probe: HTTP ${status}%0Adetail: ${detail}%0ANo auto-restart was attempted; this pager is alert-only."; then
+            write_crosstrade_state "$CROSSTRADE_ALERTED_FILE" "1" || \
+                log "CrossTrade bridge alert delivered but could not persist dedup state in $CROSSTRADE_STATE_DIR"
+        else
+            log "CrossTrade bridge alert Telegram was not delivered; pager remains eligible to retry"
+        fi
     fi
 }
 
@@ -165,6 +281,11 @@ if [[ "$LIVE_ACTIVE" != "active" ]]; then
         exit 0
     fi
 fi
+
+# Issue #977: check the cloud-to-NinjaTrader bridge separately from the local
+# executor heartbeat. This function is alert-only and cannot restart either
+# process; the existing heartbeat behavior below remains authoritative.
+check_crosstrade_bridge_liveness
 
 # Failure mode 2: service is active, but heartbeat is stale.
 # `executor_heartbeat: strategies=N loop_age=Ms` is logged every 30s by the
