@@ -102,10 +102,13 @@ Engine (Python) ──writes──> PostgreSQL <──reads── API (Bun/Hono)
 
 ## VPS Operations
 
+**⚠️ Resolve the ssh alias before ANY ops on a 'ralph' box — aliases have drifted (issue #675).** `ssh dora` now points at the **money-path box** (`ralph-live` = `100.92.182.40`, user `ubuntu`), NOT the engine. The engine is `ralph-discovery` = `100.127.125.6`, user `root`. Before any start/stop/deploy/edit, confirm the target: `ssh -G <alias> | grep -iE '^hostname|^user '`. A stale memory note once re-enabled a retired engine on the live box before revert (dora-cc #675, ralph #993) — verify the host, don't trust the alias name.
+
 ```bash
-# SSH access
-ssh ralph-live        # money path: DB, live executor, api, dashboard, IBKR, webhook
-ssh ralph-discovery   # discovery engine: coordinator + 16 workers
+# SSH access — ⚠️ `ssh dora` resolves to ralph-live (money path), NOT the engine (issue #675).
+#              Verify any alias before ops: ssh -G <alias> | grep -iE '^hostname|^user '
+ssh ralph-live        # money path: DB, live executor, api, dashboard, IBKR, webhook  (= `dora` alias · 100.92.182.40 · ubuntu)
+ssh ralph-discovery   # discovery engine: coordinator + 16 workers  (100.127.125.6 · root)
 
 # Engine control (user-level systemd - NO sudo) — on ralph-discovery
 systemctl --user start ralph-engine
