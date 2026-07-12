@@ -2024,6 +2024,31 @@ function benchSeatVerified(sql: Sql) {
       )`;
 }
 
+// #987 — "the bench seat's CURRENT winner is actively ACCRUING matched-trade evidence toward the
+// execution_verify floor and is on pace to reach it soon." Used ONLY by the rotation eviction paths as
+// `AND NOT (${benchSeatAccruing(sql)} ...)`. Same winner_id+is_enabled scoping as benchSeatVerified (#799
+// lesson: seats are reused; read only THIS enabled winner's row). GUARDS baked in: execution_status must be
+// actively-accruing ('pending'/'verifying') — this positively EXCLUDES exec_failed, quarantined,
+// execution_verified, grandfathered, test; t0_count=0 excludes quarantine signal. On-pace = current accrual
+// rate (matched/days_since_enrolled) extrapolated over HORIZON_DAYS reaches TARGET_MATCHED. enrolled_at is the
+// outer forward_test_bench column (present; used elsewhere in ORDER BY). GREATEST(1, days) avoids div-by-zero.
+export function benchSeatAccruing(sql: Sql) {
+  return sql`EXISTS (
+        SELECT 1 FROM live_strategies ls
+         WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+           AND ls.role = 'bench'
+           AND ls.winner_id = forward_test_bench.winner_id
+           AND ls.is_enabled = true
+           AND ls.execution_status IN ('pending','verifying')
+           AND COALESCE(ls.t0_count, 0) = 0
+           AND COALESCE(ls.matched_trades, 0) >= ${ROTATE_ACCRUE_MIN_MATCHED}
+           AND COALESCE(ls.matched_trades, 0)::numeric
+                 * (1 + ${ROTATE_ACCRUE_HORIZON_DAYS}::numeric
+                        / GREATEST(1, (CURRENT_DATE - forward_test_bench.enrolled_at::date)))
+               >= ${ROTATE_ACCRUE_TARGET_MATCHED}
+      )`;
+}
+
 export async function predicateRetireEdgeRejectedPostVerify(sql: Sql, opts: CliOptions): Promise<RetirePredicateRow[]> {
   // Issue #870 — #798 correctly protects execution_verified seats from performance/age churn,
   // but if the winner's edge gate later decays to edge_rejected, that protection turns the
@@ -3961,11 +3986,40 @@ async function findFreeBenchSeat(sql: Sql): Promise<number | null> {
   return rows[0]?.id ?? null;
 }
 
+// #987 — read-only reconciliation for slow verifying seats whose 90-day matched-trade window
+// has fully rolled. This function intentionally issues only SELECT and records operator-facing notes.
+async function reportMatchStalenessImpact(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  const rows = await sql<{ firm: string; n: number }[]>`
+    SELECT forward_test_bench.firm, COUNT(*)::int AS n
+      FROM forward_test_bench
+      JOIN live_strategies ls
+        ON ls.sim_account_id = forward_test_bench.sim_account_id
+       AND ls.role = 'bench'
+       AND ls.winner_id = forward_test_bench.winner_id
+       AND ls.is_enabled = true
+     WHERE forward_test_bench.status IN ('testing','graduated')
+       AND ls.execution_status = 'verifying'
+       AND COALESCE(ls.t0_count, 0) = 0
+       AND COALESCE(ls.matched_trades, 0) < ${ROTATE_ACCRUE_TARGET_MATCHED}
+       AND (CURRENT_DATE - forward_test_bench.enrolled_at::date) > 90
+       ${opts.firm ? sql`AND forward_test_bench.firm = ${opts.firm}` : sql``}
+     GROUP BY forward_test_bench.firm
+     ORDER BY forward_test_bench.firm
+  `;
+  const total = rows.reduce((count, row) => count + row.n, 0);
+  for (const row of rows) {
+    summary.rowErrors.push(`#987 match staleness firm=${row.firm}: ${row.n} slow verifying seat(s) are beyond the 90d matched-trade window`);
+  }
+  summary.rowErrors.push(total > 0
+    ? `#987 match staleness: ${total} slow verifying seat(s) appear to be resetting under the 90d window — consider widening the window`
+    : '#987 match staleness: no slow verifying seats appear to be resetting under the 90d window');
+}
+
 // ============================================================================
 // STEP 4: ROTATE — replace worst-scoring testing row when better candidate exists
 // ============================================================================
 
-async function runRotate(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+export async function runRotate(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
   const cfgs = await loadConfig(sql, opts.firm);
   const crossFirmEnrolledWinnerIds = await loadCrossFirmEnrolledWinnerIds(sql);
   // Issue #630 — gate the rotation candidate pool too, so under --session-aware a stale
@@ -3980,12 +4034,21 @@ async function runRotate(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
       pushRowError(summary, `rotate(${cfg.firm})`, e);
     }
   }
+  await reportMatchStalenessImpact(sql, opts, summary);
 }
 
 // PRD §9 ROTATE_THRESHOLD — candidate's backtest-projected score must beat the worst
 // bench row's forward score by at least this delta before rotation fires. Prevents
 // noisy rotation when scores are functionally tied.
 const ROTATE_THRESHOLD = 0.15;
+
+// #987 — accruing-seat rotation immunity. A bench seat that is actively accruing matched
+// trades toward the execution_verify floor (DEFAULT_MIN_MATCHED=20 in execution_verify.py)
+// must not be rotated out mid-accrual, or its work-in-progress fidelity evidence is destroyed.
+const ROTATE_ACCRUE_MIN_MATCHED = 10; // #987 accruing floor: seat must have at least this many matched trades.
+const ROTATE_ACCRUE_TARGET_MATCHED = 20; // #987 mirrors execution_verify.py DEFAULT_MIN_MATCHED verdict floor.
+const ROTATE_ACCRUE_HORIZON_DAYS = 21; // #987 on-pace projection horizon.
+const ROTATE_IMMUNE_SHARE_CAP = 0.60; // #987 freeze guard: at most 60% of a firm's testing bench is immune.
 
 export function filterRotateCandidates(
   cands: Candidate[],
@@ -4013,6 +4076,44 @@ async function rotateFirm(
   const total = active[0]?.n ?? 0;
   if (total < cfg.target_bench_size) return;
 
+  // #987 pressure valve: at most ROTATE_IMMUNE_SHARE_CAP of a firm's testing bench may be
+  // accruing-immune, else immunity could freeze the whole bench and starve rotation. Compute the
+  // accruing-immune testing seats oldest-first; the oldest overflow above the cap lose immunity.
+  // The cap denominator is the TESTING-only count (the rotatable pool), NOT `total` above (which
+  // includes graduated seats for the capacity gate): graduated seats are not rotation candidates,
+  // so counting them would inflate the cap and let 100% of the *testing* bench stay immune for a
+  // cycle — the exact freeze this valve exists to prevent (money-path review #1005, low-1).
+  const testing = await sql<{ n: number }[]>`
+    SELECT COUNT(*)::int AS n
+    FROM forward_test_bench
+    WHERE firm = ${cfg.firm}
+      AND status = 'testing'
+  `;
+  const testingTotal = testing[0]?.n ?? 0;
+  const immuneAccruing = await sql<{ id: number }[]>`
+    SELECT id
+      FROM forward_test_bench
+     WHERE firm = ${cfg.firm}
+       AND status = 'testing'
+       AND verification_pin = false
+       AND NOT ${benchSeatVerified(sql)}
+       AND ${benchSeatAccruing(sql)}
+     ORDER BY enrolled_at ASC
+  `;
+  const immuneCap = Math.floor(ROTATE_IMMUNE_SHARE_CAP * testingTotal);
+  const pressureValveIds = immuneAccruing.length > immuneCap
+    ? immuneAccruing.slice(0, immuneAccruing.length - immuneCap).map((r) => r.id)
+    : [];
+  if (pressureValveIds.length > 0) {
+    summary.rowErrors.push(`rotate(${cfg.firm}): accruing-immune share ${immuneAccruing.length}/${testingTotal} testing seat(s) exceeds cap ${immuneCap} — releasing ${pressureValveIds.length} oldest immune seat(s) as pressure valve`);
+  }
+
+  // #987 — emit the same pressure-valve truth table in both rotation predicates. The explicit
+  // empty branch is plain NOT accruing; with ids, only valve rows lose immunity.
+  const accruingRotationGuard = (query: Sql) => pressureValveIds.length === 0
+    ? query`AND NOT ${benchSeatAccruing(query)}`
+    : query`AND NOT (${benchSeatAccruing(query)} AND forward_test_bench.id <> ALL(${pressureValveIds}::int8[]))`;
+
   // Find the worst testing row.
   // #798 AC#4 — ROTATE runs BEFORE GRADUATE in the same cycle (L5009 order). With the volume floor
   // gone, graduation is keyed to the bench seat's execution_verified verdict, and forward_score_pa
@@ -4027,6 +4128,7 @@ async function rotateFirm(
       AND status = 'testing'
       AND verification_pin = false
       AND NOT ${benchSeatVerified(sql)}
+      ${accruingRotationGuard(sql)}
     ORDER BY forward_score_pa ASC NULLS LAST
     LIMIT 1
   `;
@@ -4082,6 +4184,8 @@ async function rotateFirm(
          -- #798 AC#4 (belt-and-suspenders): never rotate out an execution_verified seat,
          -- even if it was selected before becoming verified mid-run. Mirrors the worst-row exclusion.
          AND NOT ${benchSeatVerified(tx as unknown as Sql)}
+         -- #987: re-check accruing immunity atomically; the fixed valve set preserves this run's cap decision.
+         ${accruingRotationGuard(tx as unknown as Sql)}
          AND NOT EXISTS (
                SELECT 1 FROM live_positions lp
                  JOIN live_strategies ls ON lp.live_strategy_id = ls.id
@@ -4731,6 +4835,8 @@ export async function applyAutoBumpEvictions(
            -- #798 AC#4: the auto-bump eviction path must also never retire an execution_verified
            -- seat — a graduation-eligible seat selected for eviction here defers (rowcount 0 below).
            AND NOT ${benchSeatVerified(sql)}
+           -- #987: auto-bump must also never evict an actively-accruing seat (defers, rowcount 0 below).
+           AND NOT ${benchSeatAccruing(sql)}
            AND NOT EXISTS (
                  SELECT 1 FROM live_positions lp
                    JOIN live_strategies ls ON lp.live_strategy_id = ls.id
@@ -4741,7 +4847,7 @@ export async function applyAutoBumpEvictions(
          RETURNING id
       `;
       if (retired.length === 0) {
-        summary.rowErrors.push(`auto_bump evict deferred bench_row=${benchRowId}: race-protection blocked retire`);
+        summary.rowErrors.push(`auto_bump evict deferred bench_row=${benchRowId}: protected (accruing-immune or open bench position)`);
         continue;
       }
       summary.retirements.push({ bench_row_id: benchRowId, reason: 'rotated_out', was_graduated: false });
@@ -5104,6 +5210,10 @@ async function runFull(sql: Sql, opts: CliOptions): Promise<RefreshSummary> {
     await runUpdate(sql, opts, summary);
     await runRetire(sql, opts, summary);
     await runEnroll(sql, opts, summary);
+    // #987: reportMatchStalenessImpact already runs at the end of runRotate() itself (so the
+    // single-step `rotate` command gets it too) — do NOT call it again here, or the `full`
+    // pipeline double-reports (duplicate rowErrors/Telegram-digest lines) since runFull calls
+    // runRotate above.
     await runRotate(sql, opts, summary);
     await runGraduate(sql, opts, summary);
     await runPromote(sql, opts, summary);
