@@ -169,12 +169,68 @@ def compute_rth_aggregates(trades_df, session) -> dict:
     return {"rth_net_profit": net, "rth_total_trades": total, "rth_score": score}
 
 
+def build_fresh_trades_payload(trades_df, fresh_data_end, window_days: int = 30) -> dict:
+    """Serialize trailing ``window_days`` of FRESH backtest trades into the
+    RawBacktestTrade wire shape consumed by ``filterBacktestWindow()`` (#1013).
+
+    The floor is anchored to the latest exit, matching the consumer, so this
+    persisted set is a superset-safe match for the consumer's re-window.
+    ``data_end`` is the FRESH backtest bar-window end (``winners.fresh_data_end``).
+    Returns ``{"trades": [...], "data_start": <ts|None>, "data_end": <ts|None>,
+    "window_days": int}``; Profit remains unchanged per-1-contract dollars.
+    Empty or None data frames produce an empty ``trades`` list.
+    """
+    if trades_df is None or trades_df.empty:
+        return {
+            "trades": [],
+            "data_start": None,
+            "data_end": fresh_data_end,
+            "window_days": window_days,
+        }
+
+    latest_exit = trades_df["ExitTime"].max()
+    if pd.isna(latest_exit):
+        sliced = trades_df.iloc[0:0]
+    else:
+        floor = latest_exit - pd.Timedelta(days=window_days)
+        sliced = trades_df[trades_df["ExitTime"] >= floor]
+
+    trades = []
+    for _, row in sliced.iterrows():
+        entry_time = row["EntryTime"]
+        exit_time = row["ExitTime"]
+        entry_price = row["EntryPrice"]
+        exit_price = row["ExitPrice"]
+        direction = row["Direction"]
+        exit_reason = row["ExitReason"]
+        profit = row["Profit"]
+        trades.append({
+            "EntryTime": entry_time.isoformat() if pd.notna(entry_time) else None,
+            "ExitTime": exit_time.isoformat() if pd.notna(exit_time) else None,
+            "CloseTime": exit_time.isoformat() if pd.notna(exit_time) else None,
+            "Direction": str(direction) if pd.notna(direction) else None,
+            "EntryPrice": float(entry_price) if pd.notna(entry_price) else None,
+            "ExitPrice": float(exit_price) if pd.notna(exit_price) else None,
+            "ExitReason": str(exit_reason) if pd.notna(exit_reason) else None,
+            "Profit": float(profit) if pd.notna(profit) else None,
+        })
+
+    data_start = sliced["EntryTime"].min() if not sliced.empty else None
+    return {
+        "trades": trades,
+        "data_start": data_start if pd.notna(data_start) else None,
+        "data_end": fresh_data_end,
+        "window_days": window_days,
+    }
+
+
 def run_backtest_on_window(
     strategy_type_id: str,
     instrument_id: str,
     params: dict,
     data_start: Optional[datetime] = None,
     data_end: Optional[datetime] = None,
+    return_trades: bool = False,
 ) -> dict:
     """Run a backtest within an optional date window.
 
@@ -298,7 +354,7 @@ def run_backtest_on_window(
 
     rth = compute_rth_aggregates(trades_df, get_session_config())
 
-    return {
+    result = {
         "total_trades": total_trades,
         "net_profit": net_profit,
         "win_rate": win_rate,
@@ -312,9 +368,14 @@ def run_backtest_on_window(
         "data_end": df_1m_filtered.index[-1],
         "data_days": (df_1m_filtered.index[-1] - df_1m_filtered.index[0]).days,
     }
+    if return_trades:
+        result["trades_df"] = trades_df
+    return result
 
 
-def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
+def compute_winner_scores(
+    winner: dict, trigger: str, run_ts: datetime, persist_fresh_trades: bool = False
+) -> dict:
     """Compute fresh/forward/recent scores for a single winner."""
     wid = str(winner["id"])
     stype = winner["strategy_type_id"]
@@ -335,7 +396,10 @@ def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
 
     try:
         # 1. FRESH — all available data
-        fresh = run_backtest_on_window(stype, instrument, params)
+        if persist_fresh_trades:
+            fresh = run_backtest_on_window(stype, instrument, params, return_trades=True)
+        else:
+            fresh = run_backtest_on_window(stype, instrument, params)
         if "error" in fresh:
             result["error"] = f"fresh: {fresh['error']}"
             return result
@@ -399,6 +463,10 @@ def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
             "rth_total_trades": rth_total_trades,
             "rth_net_ratio": rth_net_ratio,
         })
+        if persist_fresh_trades:
+            result["fresh_trades_payload"] = build_fresh_trades_payload(
+                fresh.get("trades_df"), fresh["data_end"], window_days=30
+            )
         return result
     except Exception as e:
         result["error"] = str(e)
@@ -480,6 +548,29 @@ def persist_winner_scores(db, winner: dict, computed: dict) -> dict:
         "trigger_type": computed["trigger"],
     })
 
+    payload = computed.get("fresh_trades_payload")
+    if payload is not None:
+        db.execute(text("""
+            INSERT INTO winner_fresh_trades (
+                winner_id, computed_at, data_start, data_end, window_days, trades
+            ) VALUES (
+                :winner_id, :computed_at, :data_start, :data_end, :window_days,
+                CAST(:trades AS jsonb)
+            ) ON CONFLICT (winner_id) DO UPDATE SET
+                computed_at = EXCLUDED.computed_at,
+                data_start = EXCLUDED.data_start,
+                data_end = EXCLUDED.data_end,
+                window_days = EXCLUDED.window_days,
+                trades = EXCLUDED.trades
+        """), {
+            "winner_id": wid,
+            "computed_at": now,
+            "data_start": payload["data_start"],
+            "data_end": payload["data_end"],
+            "window_days": payload["window_days"],
+            "trades": json.dumps(payload["trades"]),
+        })
+
     return {
         "winner_id": computed["winner_id"],
         "strategy_type": computed["strategy_type"],
@@ -558,7 +649,8 @@ def preload_bars(winners: list[dict]) -> None:
 
 
 def compute_all_winner_scores(
-    winners: list[dict], trigger: str, run_ts: datetime, workers: int
+    winners: list[dict], trigger: str, run_ts: datetime, workers: int,
+    persist_fresh_trades: bool = False,
 ) -> list[dict]:
     """Compute scores in INPUT ORDER, optionally across worker processes.
 
@@ -578,11 +670,21 @@ def compute_all_winner_scores(
     """
     n = len(winners)
     if workers <= 1:
-        return [compute_winner_scores(w, trigger, run_ts) for w in winners]
+        return [
+            compute_winner_scores(
+                w, trigger, run_ts, persist_fresh_trades=persist_fresh_trades
+            )
+            for w in winners
+        ]
 
     # Never oversubscribe the box (defensive; the orchestrator passes a sane N).
     eff = max(1, min(workers, os.cpu_count() or 1))
-    compute_one = partial(compute_winner_scores, trigger=trigger, run_ts=run_ts)
+    compute_one = partial(
+        compute_winner_scores,
+        trigger=trigger,
+        run_ts=run_ts,
+        persist_fresh_trades=persist_fresh_trades,
+    )
     results: list = [None] * n
     mp_ctx = multiprocessing.get_context(_MP_START_METHOD)
 
@@ -624,7 +726,8 @@ def compute_all_winner_scores(
 
 
 def compute_winner_results(
-    winners: list[dict], trigger: str, run_ts: datetime, workers: int
+    winners: list[dict], trigger: str, run_ts: datetime, workers: int,
+    persist_fresh_trades: bool = False,
 ) -> list[dict]:
     """Compute ALL winner scores BEFORE any persist transaction opens (#533/#531).
 
@@ -645,7 +748,9 @@ def compute_winner_results(
     if workers > 1:
         sync_engine.dispose()
         preload_bars(winners)
-    return compute_all_winner_scores(winners, trigger, run_ts, workers)
+    return compute_all_winner_scores(
+        winners, trigger, run_ts, workers, persist_fresh_trades=persist_fresh_trades
+    )
 
 
 def main():
@@ -665,6 +770,7 @@ def main():
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be >= 1")
+    persist_fresh_trades = bool(args.live) or (args.strategy_id is not None)
 
     run_ts = datetime.now(tz=None).replace(tzinfo=None)
 
@@ -754,7 +860,7 @@ def main():
     # pile-blocks DDL on the live tables. compute_winner_results does the fork
     # dispose/preload for workers>1 (PRD §4.4) and computes inline for workers==1.
     computed_results = compute_winner_results(
-        winners, args.trigger, run_ts, args.workers
+        winners, args.trigger, run_ts, args.workers, persist_fresh_trades
     )
 
     # Second DB session: persist the precomputed scores (fast INSERT/UPDATE only —
