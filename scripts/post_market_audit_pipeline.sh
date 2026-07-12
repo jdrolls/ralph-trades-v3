@@ -455,6 +455,8 @@ log "verdict=$VERDICT bug_count=$BUG_COUNT db_probe_ok=$DB_PROBE_OK"
 # ────────────────────────────────────────────────────────────────────────
 ISSUE_LIST=""
 SOAK_LINES=""
+SOAK_NL=$'\n'   # explicit newline for the SOAK_LINES join — shell-independent
+                # (bash expands $'\n' inside "" but zsh does not; this removes the ambiguity)
 GH_FAILED=0
 
 if [[ "$CAT_F_COUNT" -gt 0 && "$DRY_RUN" != "1" ]]; then
@@ -489,7 +491,7 @@ if [[ "$CAT_F_COUNT" -gt 0 && "$DRY_RUN" != "1" ]]; then
       DECISION="$(arming_decision "$FINDING_KIND" "$AUDIT_DATE")"
       if [[ "$DECISION" == SOAK\ * ]]; then
         SOAK_N="${DECISION#SOAK }"
-        SOAK_LINES="${SOAK_LINES:+$SOAK_LINES$'\n'}[SOAK $SOAK_N/3] $line"
+        SOAK_LINES="${SOAK_LINES:+$SOAK_LINES$SOAK_NL}[SOAK $SOAK_N/3] $line"
         continue
       fi
       if [[ "$DECISION" == "ARM" ]]; then

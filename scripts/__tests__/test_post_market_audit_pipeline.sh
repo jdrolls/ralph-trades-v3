@@ -911,6 +911,54 @@ assert "T16.corrupt.stderr warning" "grep -q 'skipped malformed registry line' \
 cleanup_tmp
 
 # ────────────────────────────────────────────────────────────────────────
+# Test 17: TWO distinct new types soaking in one run — exercises the
+# SOAK_LINES multi-line join, which the single-finding soak tests never
+# reach. Locks in correct soaking= count + one report bullet per finding,
+# and guards the join against a shell-dependent separator regression.
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 17: multiple simultaneous soaking findings ==="
+setup_tmp
+SAMPLE_TWO_NEWTYPES_OUTPUT='Auditing 2026-05-19
+
+SESSION SUMMARY
+  Enabled strategies: 30
+  Strategies with trades: 25
+  Total live trades: 79
+  Total live P&L: $441.25
+
+DIVERGENCE CLASSIFICATION
+   A_MATCH                        7 strategies
+ ⚠ F_BUG_TEST_NEWTYPE             1 strategies
+ ⚠ F_BUG_TEST_OTHERTYPE          1 strategies
+
+EXECUTION-LOGIC BUGS (CATEGORY F) — REQUIRES FIX
+  [F_BUG_TEST_NEWTYPE] Strategy 85 (trend_mtf on ES.v.0, SimRalph-7)
+    BT 6 trades, Live 10 — 4 extras
+  [F_BUG_TEST_OTHERTYPE] Strategy 90 (bb_squeeze on NQ.v.0, SimRalph-2)
+    BT 3 trades, Live 5 — 2 extras
+
+NT EXECUTION CROSS-REFERENCE
+  Source: /tmp/nt.csv
+  Phantom DB fills (Ralph Filled, no NT exec): 0
+  Race-condition misses (NT exec, no Ralph row): 0
+'
+write_mock_audit SAMPLE_TWO_NEWTYPES_OUTPUT
+write_mock_db 0 0
+write_mock_gh
+write_mock_telegram
+write_mock_log
+
+OUTPUT_TWO="$(bash "$PIPELINE" 2026-06-06 2>"$TMPDIR/stderr.log")"
+EXIT_TWO=$?
+assert "T17.two.exit==0" "[ $EXIT_TWO -eq 0 ]"
+assert "T17.two.soaking=2 (not undercounted)" "printf '%s' \"\$OUTPUT_TWO\" | grep -q '^soaking=2$'"
+assert "T17.two.no gh create" "! grep -q 'issue create' \"$PMAUDIT_GH_LOG\""
+assert "T17.two.report has 2 distinct SOAK bullets" "[ \$(grep -c '^- \[SOAK 1/3\]' \"$PMAUDIT_REPORT_DIR/2026-06-06.md\") -eq 2 ]"
+assert "T17.two.telegram says 2 soaking" "grep -q '2 soaking' \"$PMAUDIT_TG_LOG\""
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
 # Summary
 # ────────────────────────────────────────────────────────────────────────
 echo
