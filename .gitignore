@@ -121,6 +121,7 @@ dashboard/.next/
 # via `git rm --cached` in #743 (retires the prior `--assume-unchanged` mask on
 # dora). The dir itself is kept by engine/state/.gitkeep so fresh clones have it.
 engine/state/*.json
+engine/state/.health_last_nrestarts
 
 # Secrets (DO NOT COMMIT)
 **/credentials.json
