@@ -677,7 +677,7 @@ Options:
                                unscored). OFF by default (today's behavior; reversible).
   --exclude-asia               Issue #630/#629 — with --session-aware, skip best_session='ASIA'
                                winners for new enrollment. OFF by default (#629 ASIA keying merged).
-  --emit-telegram              Emit Telegram digest (cron path uses this; manual path does not)
+  --emit-telegram              Emit Telegram alerts and digest (cron path uses this; manual path does not)
   --wipe-bench                 Issue #375 — REQUIRED to disable more than ${MASS_DISABLE_THRESHOLD} live_strategies
                                rows in one run. Without it, any disable path may only disable rows it is
                                actively replacing, scoped by role='bench' AND specific sim_account_id values
@@ -1533,11 +1533,22 @@ async function assertNoContractRoll(sql: Sql, instrumentId: string, allowOverrid
 }
 
 // ============================================================================
-// TELEGRAM EMIT — silent no-op if env absent. Loud stderr if token missing but
-// chat_id present (per Cato hardening #7). 10s timeout via AbortController.
+// TELEGRAM EMIT — silent unless the CLI explicitly opted in with --emit-telegram.
+// This is deliberately independent of credential presence: developer/test shells may
+// inherit production Telegram credentials. Loud stderr if the opted-in path has only
+// one credential (per Cato hardening #7). 10s timeout via AbortController.
 // ============================================================================
 
-async function postTelegram(html: string): Promise<void> {
+let telegramEmissionEnabled = false;
+
+export function configureTelegramEmission(enabled: boolean): void {
+  telegramEmissionEnabled = enabled;
+}
+
+export async function postTelegram(html: string): Promise<void> {
+  if (!telegramEmissionEnabled) {
+    return;
+  }
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
   if (!token && !chatId) {
@@ -5444,6 +5455,7 @@ export function installWatchdog(
 
 async function main(): Promise<number> {
   const opts = parseCli(process.argv.slice(2));
+  configureTelegramEmission(opts.emitTelegram);
 
   if (opts.help) {
     process.stdout.write(USAGE);

@@ -135,7 +135,7 @@ def stub_db_layer(monkeypatch):
 # Import the module under test. The lazy imports inside its functions will
 # resolve against whatever sys.modules looks like at CALL time (which the
 # fixture controls), so this top-level import is harmless.
-from src.live._alert_dedup import should_fire, acknowledge  # noqa: E402
+from src.live._alert_dedup import acknowledge, has_fired_once, record_fired_once, should_fire  # noqa: E402
 
 
 def _reset_state() -> None:
@@ -203,6 +203,26 @@ def test_second_call_after_window_returns_true():
     assert len(_state["executed_sqls"]) == 1, (
         "race-fix regression: should_fire emitted a second UPDATE statement"
     )
+
+
+def test_terminal_delivery_dedup_reads_before_and_records_after_send():
+    """Terminal callers can avoid persisting a suppression key before delivery."""
+    _reset_state()
+    _state["next_upsert_row"] = (True,)
+    assert _run(has_fired_once("orphan_recovery_exhausted", "42:incident")) is True
+    assert "SELECT EXISTS" in _state["executed_sqls"][0]
+
+    _reset_state()
+    _run(record_fired_once("orphan_recovery_exhausted", "42:incident"))
+    assert "INSERT INTO alert_dedup" in _state["executed_sqls"][0]
+    assert "DO NOTHING" in _state["executed_sqls"][0]
+
+
+def test_terminal_delivery_dedup_fails_open_on_db_error():
+    _reset_state()
+    _state["raise_on_execute"] = True
+    assert _run(has_fired_once("orphan_recovery_exhausted", "42:incident")) is False
+    _run(record_fired_once("orphan_recovery_exhausted", "42:incident"))
 
 
 def test_single_statement_invariant_holds_for_all_paths():

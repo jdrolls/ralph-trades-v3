@@ -111,6 +111,22 @@ def clear_in_db(strategy_id: int) -> tuple[int, int]:
                 realized_pnl = COALESCE(realized_pnl, NULL)
             WHERE live_strategy_id = :id AND closed_at IS NULL
         """), {"id": strategy_id})
+        # Keep the terminal recovery-alert contract incident-scoped: a
+        # manual clear resolves this orphan just as an automatic recovery
+        # does, so a later quarantine of the same strategy may page again.
+        try:
+            # A savepoint keeps a pre-alert_dedup schema from poisoning the
+            # enclosing manual-clear transaction after the DELETE fails.
+            with db.begin_nested():
+                db.execute(text("""
+                    DELETE FROM alert_dedup
+                    WHERE alert_type IN ('orphan_quarantine', 'orphan_recovery_exhausted')
+                      AND (subject_id = :id OR subject_id LIKE :prefix)
+                """), {"id": str(strategy_id), "prefix": f"{strategy_id}:%"})
+        except Exception as exc:
+            # Clearing a known-flat orphan must never be blocked by optional
+            # alert bookkeeping (including a pre-alert_dedup installation).
+            log.warning("clear_orphan_alert_dedup_ack_failed: strategy_id=%d error=%s", strategy_id, exc)
         return (ls_res.rowcount or 0, lp_res.rowcount or 0)
 
 

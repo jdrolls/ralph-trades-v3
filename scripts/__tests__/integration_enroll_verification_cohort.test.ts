@@ -35,7 +35,13 @@ const seededRunIds: string[] = [];
 
 function runBun(args: string[], env: Record<string, string> = {}): { stdout: string; stderr: string; code: number } {
   const r = spawnSync('bun', [REFRESH_BENCH, ...args], {
-    env: { ...process.env, DATABASE_URL: TEST_DB_URL, ...env },
+    env: {
+      ...process.env,
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DATABASE_URL: TEST_DB_URL,
+      ...env,
+    },
     encoding: 'utf8',
     timeout: 60_000,
   });
