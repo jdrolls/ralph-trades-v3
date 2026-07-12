@@ -3,13 +3,16 @@
 # smoke-audit-timers.sh   (issue #882, split from #867 remaining-work item 2)
 #
 # Smoke-audit every migrated systemd --user timer on a Ralph box: prove each
-# timer's service is WIRED (its wrapper resolves + parses) and that it has
-# EXITED 0 — either from a fresh run (safe units) or from its last real
-# scheduled invocation (market-sensitive units). Catches post-cutover
+# timer's service is WIRED (its wrapper resolves + parses), that it has EXITED
+# 0, and that every known/expected timer is ENABLED — either from a fresh run
+# (safe units) or from its last real scheduled invocation (market-sensitive
+# units). Catches post-cutover
 # regressions at cutover instead of days later:
 #   - #867  forward-test-bench-refresh bun exit-127 (dora-hardcoded BUN_BIN)
 #   - #813  four ralph-live backfill/stats/watchdog timers inactive/dead
 #   - #821  ralph-nightly-batch.timer disabled / never-fired
+# The expected-manifest assertion below closes these cases even when a disabled
+# timer is absent from systemctl's --state=enabled listing.
 #
 # SAFETY (this runs on a REAL-MONEY box) — explicit per-box ALLOWLIST, fail-safe:
 #   Force-running the wrong unit is dangerous, so anything not PROVEN safe is
@@ -39,8 +42,9 @@
 #   (box auto-detected from hostname when omitted)
 #
 # EXIT: 0 = every audited timer wired + last-exit 0 (and fresh runs 0 under
-#       --run); 1 = any failure (unwired wrapper, non-zero exit, or never-fired
-#       enabled timer — the #813/#821 class). Fail-loud, names the unit.
+#       --run), and every classified timer enabled; 1 = any failure (unwired
+#       wrapper, non-zero exit, never-fired enabled timer, or an expected timer
+#       disabled/masked/missing — the #813/#821 class). Fail-loud, names unit.
 # =============================================================================
 set -euo pipefail
 
@@ -96,6 +100,7 @@ else # live
         ralph-fill-parity-check ralph-nt-reconciler ralph-reconcile-realized-pnl
         ralph-overnight-follower-heartbeat ralph-prop-farm-balance
         ralph-winner-reeval ralph-live-eval ralph-canary-live-strategies
+        ralph-post-market-audit # (#821) money-path post-market audit, co-located on ralph-live
     )
     DENY_UNIT=(  ralph-eval-threshold-monitor   ralph-daily-ibkr-backfill        ralph-sunday-ibkr-backfill )
     DENY_REASON=("auto-flattens live accounts (#336)" "IBKR gateway contention w/ live executor (#813)" "IBKR gateway contention w/ live executor (#813)")
@@ -117,8 +122,18 @@ send_tg() {
     [ "$DO_TELEGRAM" -eq 1 ] || return 0
     [ -z "$TELEGRAM_BOT_TOKEN" ] && return 0
     [ -z "$TELEGRAM_CHAT_ID" ]  && return 0
-    curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=$1" >/dev/null || true
+    local http_code telegram_rc
+    http_code=""
+    telegram_rc=0
+    # --max-time bounds a hung call (feedback_curl_silent_telegram_failure).
+    http_code="$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' -X POST \
+        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+        -d "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=$1")" || telegram_rc=$?
+    if [ "$telegram_rc" -ne 0 ]; then
+        echo "WARN: smoke-audit Telegram transport failed (rc=$telegram_rc)" >&2
+    elif [[ ! "$http_code" =~ ^2[0-9][0-9]$ ]]; then
+        echo "WARN: smoke-audit Telegram returned HTTP ${http_code:-missing}" >&2
+    fi
 }
 
 # ---- unit helpers -----------------------------------------------------------
@@ -299,9 +314,33 @@ for svc in $enabled_timers; do
     fi
 done
 
+# EXPECTED is derived from the classification manifest, not a second list: an
+# expected timer that is disabled/masked/missing would otherwise be invisible to
+# the enabled-only loop above — exactly the #813/#821 recurrence class.
+EXPECTED=(
+    ${SAFE[@]+"${SAFE[@]}"}
+    ${HEAVY[@]+"${HEAVY[@]}"}
+    ${DENY_UNIT[@]+"${DENY_UNIT[@]}"}
+)
+for svc in "${EXPECTED[@]+"${EXPECTED[@]}"}"; do
+    state="$(uctl is-enabled "${svc}.timer" 2>/dev/null || true)"
+    if [ "$state" = "enabled" ]; then
+        echo "  ✓ $svc  expected+enabled"
+        continue
+    fi
+
+    case "$state" in
+        disabled) state_label="DISABLED" ;;
+        masked)   state_label="MASKED" ;;
+        *)        state_label="MISSING-OR-UNKNOWN" ;;
+    esac
+    echo "  ✗ $svc  EXPECTED-BUT-${state_label} — #813/#821 class: timer known to this box but not enabled"
+    fail "$svc(EXPECTED-BUT-${state_label}: #813/#821 class — timer known to this box but not enabled)"
+done
+
 echo "------------------------------------------------------------------"
 if [ "$FAILURES" -eq 0 ]; then
-    echo "  RESULT: PASS — all enabled timers on box=$BOX wired + exit 0 (${PENDING} pending/armed)"
+    echo "  RESULT: PASS — all enabled + expected timers on box=$BOX wired + exit 0 (${PENDING} pending/armed)"
     send_tg "✅ smoke-audit-timers box=$BOX PASS (${PENDING} pending)"
     exit 0
 else
