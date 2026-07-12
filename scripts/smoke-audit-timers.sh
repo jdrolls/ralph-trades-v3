@@ -39,6 +39,7 @@
 #
 # USAGE
 #   bash scripts/smoke-audit-timers.sh [discovery|live] [--run] [--include-heavy] [--telegram]
+#   bash scripts/smoke-audit-timers.sh <discovery|live> --list-expected
 #   (box auto-detected from hostname when omitted)
 #
 # EXIT: 0 = every audited timer wired + last-exit 0 (and fresh runs 0 under
@@ -53,6 +54,7 @@ BOX=""
 DO_RUN=0
 INCLUDE_HEAVY=0
 DO_TELEGRAM=0
+LIST_EXPECTED=0
 for a in "$@"; do
     case "$a" in
         discovery|ralph-discovery) BOX="discovery" ;;
@@ -60,6 +62,7 @@ for a in "$@"; do
         --run)                     DO_RUN=1 ;;
         --include-heavy)           INCLUDE_HEAVY=1 ;;
         --telegram)                DO_TELEGRAM=1 ;;
+        --list-expected)           LIST_EXPECTED=1 ;;
         -h|--help)
             sed -n '2,52p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0 ;;
@@ -68,6 +71,10 @@ for a in "$@"; do
 done
 
 if [ -z "$BOX" ]; then
+    if [ "$LIST_EXPECTED" -eq 1 ]; then
+        echo "ERROR: --list-expected requires 'live' or 'discovery'" >&2
+        exit 2
+    fi
     h="$(hostname -s 2>/dev/null || hostname)"
     case "$h" in
         *discovery*) BOX="discovery" ;;
@@ -104,6 +111,14 @@ else # live
     )
     DENY_UNIT=(  ralph-eval-threshold-monitor   ralph-daily-ibkr-backfill        ralph-sunday-ibkr-backfill )
     DENY_REASON=("auto-flattens live accounts (#336)" "IBKR gateway contention w/ live executor (#813)" "IBKR gateway contention w/ live executor (#813)")
+fi
+
+# Pure ownership query for autodeploy's systemd-units rail: no systemctl, ssh,
+# Telegram, hostname inference, or other side effects. The hardcoded per-box
+# classification above is the single source of truth for timer placement.
+if [ "$LIST_EXPECTED" -eq 1 ]; then
+    printf '%s\n' "${SAFE[@]+"${SAFE[@]}"}" "${HEAVY[@]+"${HEAVY[@]}"}" "${DENY_UNIT[@]+"${DENY_UNIT[@]}"}"
+    exit 0
 fi
 
 # membership check that is safe when the array is empty under `set -u`

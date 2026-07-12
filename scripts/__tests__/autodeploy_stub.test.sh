@@ -51,10 +51,10 @@ chmod +x "$STUB/ssh"
 
 # Hermetic SHA: a real ANCESTOR commit that touches an OWNED service path, so
 # classification is deterministically service-bearing regardless of the branch
-# tip. (The PR's own tip is scripts-only → 'none' → would print no plan and this
-# test would be red on the very commit that introduces it — the Engineer/Anvil
-# HIGH.) `git log -n1 -- <paths>` from HEAD always finds a service ancestor.
-SVC_SHA="$(git -C "$REPO_ROOT" log --format=%H -n1 -- engine/ api/ dashboard/)"
+# tip. Test/spec-only files are deliberately code-sync after #1018a, so select
+# an executable service subtree rather than a broad directory that may end in a
+# test fixture. `git log -n1 -- <paths>` from HEAD finds a runtime ancestor.
+SVC_SHA="$(git -C "$REPO_ROOT" log --format=%H -n1 -- engine/src/live/ api/src/routes/ dashboard/src/app/)"
 [ -n "$SVC_SHA" ] || die "Case1 — no service-bearing ancestor commit found"
 OUT="$(cd "$REPO_ROOT" && PATH="$STUB:$PATH" bash "$SCRIPT" "$SVC_SHA" --dry-run 2>&1)"; RC=$?
 [ "$RC" -eq 0 ] || die "Case1 — dry-run should exit 0 (got $RC)"
@@ -293,5 +293,111 @@ rollback_box() { ROLLED+=" $1:$2"; }
 deploy_code_sync && die "Case12c — failed pull with PRIOR_SHA set must still fail"
 [ "$ROLLED" = " $DISCOVERY_HOST:cafe1234" ] || die "Case12c — rollback target: got '$ROLLED' (want failing host only, its own prior sha)"
 ok "Case12c (#918) — code-sync rollback fires for the failing host only, with its own prior SHA"
+
+# ── Case 13 (#1018a): tests/specs code-sync, while runtime files still own
+# their service and therefore win when both appear in one merge. ──
+resource
+[ "$(printf 'api/src/lib/backtest-window.test.ts\n' | classify_paths)" = "code-sync" ] \
+  || die "Case13 — api test must be code-sync, not ralph-api"
+[ "$(printf 'dashboard/x.spec.tsx\n' | classify_paths)" = "code-sync" ] \
+  || die "Case13 — dashboard spec must be code-sync, not ralph-dashboard"
+[ "$(printf 'api/src/routes/live.ts\n' | classify_paths)" = "ralph-api" ] \
+  || die "Case13 — real api runtime file must remain ralph-api"
+[ "$(printf 'api/foo.test.ts\napi/src/routes/live.ts\n' | classify_paths)" = "ralph-api code-sync" ] \
+  || die "Case13 — real api file must win in a mixed test/runtime merge"
+ok "Case13 (#1018a) — test/spec paths code-sync; real runtime files retain service ownership"
+
+# ── Case 14 (#1018b): is-active settles within a bounded retry window; health
+# can override a lag; both failing through the window remains fail-closed. ──
+resource
+AUTODEPLOY_VERIFY_ATTEMPTS=3; AUTODEPLOY_VERIFY_INTERVAL=0
+WEB_ACTIVE_CALLS=0; WEB_SLEEP_CALLS=0
+sleep_between() { WEB_SLEEP_CALLS=$((WEB_SLEEP_CALLS+1)); }
+box_ssh() {
+  case "$2" in
+    *"systemctl --user is-active ralph-api"*) WEB_ACTIVE_CALLS=$((WEB_ACTIVE_CALLS+1)); [ "$WEB_ACTIVE_CALLS" -ge 3 ] ;;
+    *"curl -fsS"*) return 1 ;;
+    *"journalctl"*) echo 0; return 0 ;;
+    *) die "Case14a — unexpected box command: $2" ;;
+  esac
+}
+verify_web_service live ralph-api localhost:4000/api/health \
+  || die "Case14a — is-active should pass within retry window"
+[ "$WEB_ACTIVE_CALLS" -eq 3 ] && [ "$WEB_SLEEP_CALLS" -eq 2 ] \
+  || die "Case14a — retries/sleeps got active=$WEB_ACTIVE_CALLS sleep=$WEB_SLEEP_CALLS"
+ok "Case14a (#1018b) — is-active retries until active within the bounded window"
+
+resource
+AUTODEPLOY_VERIFY_ATTEMPTS=2; AUTODEPLOY_VERIFY_INTERVAL=0
+sleep_between() { :; }
+box_ssh() {
+  case "$2" in
+    *"systemctl --user is-active ralph-api"*) return 1 ;;
+    *"curl -fsS"*) return 0 ;;
+    *"journalctl"*) echo 0; return 0 ;;
+    *) die "Case14b — unexpected box command: $2" ;;
+  esac
+}
+verify_web_service live ralph-api localhost:4000/api/health \
+  || die "Case14b — health-200 must override is-active lag"
+ok "Case14b (#1018b) — health-200 overrides an is-active lag"
+
+resource
+AUTODEPLOY_VERIFY_ATTEMPTS=2; AUTODEPLOY_VERIFY_INTERVAL=0
+WEB_ACTIVE_CALLS=0
+sleep_between() { :; }
+box_ssh() {
+  case "$2" in
+    *"systemctl --user is-active ralph-api"*) WEB_ACTIVE_CALLS=$((WEB_ACTIVE_CALLS+1)); return 1 ;;
+    *"curl -fsS"*) return 1 ;;
+    *) die "Case14c — unexpected box command: $2" ;;
+  esac
+}
+if verify_web_service live ralph-api localhost:4000/api/health; then
+  die "Case14c — both failed checks must remain unhealthy"
+fi
+[ "$WEB_ACTIVE_CALLS" -eq 2 ] || die "Case14c — bounded attempts got $WEB_ACTIVE_CALLS (want 2)"
+ok "Case14c (#1018b) — both checks failing through the window returns unhealthy"
+
+# ── Case 15 (#1017): systemd classification/ownership and the unit rail. ──
+resource
+UNITS_CLASS="$(printf 'scripts/systemd/ralph-post-market-audit.timer\n' | classify_paths)"
+[ "$UNITS_CLASS" = "code-sync systemd-units" ] \
+  || die "Case15a — timer classification got '$UNITS_CLASS'"
+LIVE_EXPECTED="$(bash "$REPO_ROOT/scripts/smoke-audit-timers.sh" live --list-expected)"; LRC=$?
+[ "$LRC" -eq 0 ] || die "Case15a — live --list-expected failed ($LRC)"
+printf '%s\n' "$LIVE_EXPECTED" | grep -Fxq ralph-post-market-audit \
+  || die "Case15a — live expected list misses ralph-post-market-audit"
+DISCOVERY_EXPECTED="$(bash "$REPO_ROOT/scripts/smoke-audit-timers.sh" discovery --list-expected)"; DRC=$?
+[ "$DRC" -eq 0 ] || die "Case15a — discovery --list-expected failed ($DRC)"
+if printf '%s\n' "$DISCOVERY_EXPECTED" | grep -Fxq ralph-post-market-audit; then
+  die "Case15a — discovery must not own ralph-post-market-audit"
+fi
+ok "Case15a (#1017) — systemd timer classifies code-sync+units; pure ownership query selects live"
+
+resource
+MERGE_SHA="units-sha"
+UNIT_CALLS=""
+changed_unit_files() { printf '%s\n' scripts/systemd/ralph-post-market-audit.timer scripts/systemd/unknown.timer; }
+list_expected_timers() {
+  case "$1" in
+    live) printf '%s\n' ralph-post-market-audit ;;
+    discovery) : ;;
+    *) die "Case15b — unexpected ownership box: $1" ;;
+  esac
+}
+box_ssh() { UNIT_CALLS+="$1|$2\n"; return 0; }
+deploy_systemd_units || die "Case15b — systemd units rail should succeed with stubs"
+printf '%b' "$UNIT_CALLS" | grep -Fq "$LIVE_HOST|repo=~/live/ralph-trades-v3; unit=ralph-post-market-audit" \
+  || die "Case15b — live timer was not installed on live: $UNIT_CALLS"
+printf '%b' "$UNIT_CALLS" | grep -Fq 'systemctl --user enable --now "$unit.timer"' \
+  || die "Case15b — owned timer did not enable --now its timer"
+printf '%b' "$UNIT_CALLS" | grep -Fq "$LIVE_HOST|repo=~/live/ralph-trades-v3; unit=unknown" \
+  || die "Case15b — unknown unit not install-only on live"
+printf '%b' "$UNIT_CALLS" | grep -Fq "$DISCOVERY_HOST|repo=~/live/ralph-trades-v3; unit=unknown" \
+  || die "Case15b — unknown unit not install-only on discovery"
+printf '%b' "$UNIT_CALLS" | grep -Fq 'if [ "0" -eq 1 ]; then' \
+  || die "Case15b — unknown unit must remain install-only (no enable branch)"
+ok "Case15b (#1017) — units rail enables owned timer on live; unknown unit installs only"
 
 echo "═══ stub-harness PASSED ($PASS checks) ═══"
