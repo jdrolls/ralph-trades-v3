@@ -92,4 +92,42 @@ describe('filterBacktestWindow', () => {
     expect(t.exit_price).toBe(0);
     expect(t.pnl).toBe(12);
   });
+
+  test('consumes the fresh-trades producer wire shape with windowing and contract scaling', () => {
+    const raw: RawBacktestTrade[] = [
+      {
+        EntryTime: '2026-01-01T14:30:00Z', ExitTime: '2026-01-02T15:00:00Z',
+        CloseTime: '2026-01-02T15:00:00Z', Direction: 'Long', EntryPrice: 100,
+        ExitPrice: 101, ExitReason: 'TP', Profit: 10,
+      },
+      {
+        EntryTime: '2026-02-10T14:30:00Z', ExitTime: '2026-02-11T15:00:00Z',
+        CloseTime: '2026-02-11T15:00:00Z', Direction: 'Short', EntryPrice: 200,
+        ExitPrice: 198, ExitReason: 'SL', Profit: 25,
+      },
+      {
+        EntryTime: '2026-03-10T14:30:00Z', ExitTime: '2026-03-12T15:00:00Z',
+        CloseTime: '2026-03-12T15:00:00Z', Direction: 'Long', EntryPrice: 300,
+        ExitPrice: 303, ExitReason: 'TP', Profit: 30,
+      },
+    ];
+
+    const result = filterBacktestWindow(raw, 30, 2);
+
+    expect(result.trades).toHaveLength(2);
+    expect(result.trades.map((trade) => trade.direction)).toEqual(['Long', 'Short']);
+    expect(result.trades.map((trade) => trade.pnl)).toEqual([60, 50]);
+    for (const trade of result.trades) {
+      expect(trade).toEqual(expect.objectContaining({
+        id: expect.any(Number),
+        direction: expect.any(String),
+        entry_price: expect.any(Number),
+        exit_price: expect.any(Number),
+        pnl: expect.any(Number),
+        exit_reason: expect.any(String),
+        entry_time: expect.any(String),
+        exit_time: expect.any(String),
+      }));
+    }
+  });
 });
