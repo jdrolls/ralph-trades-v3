@@ -97,6 +97,19 @@ async def test_successful_close_without_followers_does_not_schedule_check() -> N
     executor._post_close_follower_check.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_successful_close_without_follower_accounts_does_not_schedule_check() -> None:
+    executor = _executor()
+    strategy = _strategy()
+    del strategy.follower_accounts
+    executor._post_close_follower_check = AsyncMock()
+
+    _close_successfully(executor, strategy)
+    await asyncio.sleep(0)
+
+    executor._post_close_follower_check.assert_not_called()
+
+
 def test_close_without_running_loop_does_not_raise_or_create_coroutine(caplog) -> None:
     executor = _executor()
     strategy = _strategy(followers=["APEX2573690000057"])

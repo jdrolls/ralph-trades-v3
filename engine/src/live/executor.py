@@ -9345,7 +9345,7 @@ class StrategyExecutor:
 
     def _schedule_post_close_follower_check(self, strategy: "LiveStrategy") -> None:
         """Schedule the post-close check without ever disturbing a position close."""
-        if not strategy.follower_accounts:
+        if not bool(getattr(strategy, "follower_accounts", []) or []):
             return
 
         try:
