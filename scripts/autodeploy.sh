@@ -467,39 +467,73 @@ verify_web_service() {
   return 0
 }
 
-# timer_list_contains <timer-basename> <newline-delimited-list> — exact
-# membership, kept local because list_expected_timers is the external seam.
+# timer_list_contains <timer-basename> <newline-delimited-name<TAB>class-list>
+# — exact first-field membership, kept local because list_expected_timers is
+# the external seam.
 timer_list_contains() {
-  local timer="$1" list="$2"
-  printf '%s\n' "$list" | grep -Fqx "$timer"
+  local timer="$1" list="$2" listed class
+  while IFS=$'\t' read -r listed class; do
+    [ "$listed" = "$timer" ] && return 0
+  done <<< "$list"
+  return 1
 }
 
-# install_and_verify_systemd_unit <host> <name> <enable-timer> — install the
-# repo copies only when changed, daemon-reload after an install, and (only for
-# a classified owner) enable+verify the timer. Never enable a service: enabling
-# a timer schedules work; enabling a service could start a money-path executor.
+# timer_class_for <timer-basename> <newline-delimited-name<TAB>class-list> —
+# print the exact class for a first-field match, or an empty line when absent.
+timer_class_for() {
+  local timer="$1" list="$2" listed class
+  while IFS=$'\t' read -r listed class; do
+    if [ "$listed" = "$timer" ]; then
+      printf '%s\n' "$class"
+      return 0
+    fi
+  done <<< "$list"
+  echo ""
+}
+
+# install_and_verify_systemd_unit <host> <name> <enable-mode> — install the
+# repo copies only when changed, daemon-reload after an install, and optionally
+# enable the classified timer. Modes: none (install only), now (enable --now +
+# active assertion), or schedule (enable without --now). Never enable a service:
+# enabling a timer schedules work; enabling a service could start a money-path
+# executor.
 install_and_verify_systemd_unit() {
-  local host="$1" name="$2" enable_timer="$3" remote ec=0
-  remote="repo=$REPO_LIVE; unit=$name; installed=0; unit_dir=\$HOME/.config/systemd/user; mkdir -p \"\$unit_dir\"; for suffix in timer service; do src=\"\$repo/scripts/systemd/\$unit.\$suffix\"; dst=\"\$unit_dir/\$unit.\$suffix\"; if [ -f \"\$src\" ]; then if [ ! -f \"\$dst\" ] || ! diff -q \"\$src\" \"\$dst\" >/dev/null 2>&1; then install -m 644 \"\$src\" \"\$dst\" || exit 1; installed=1; fi; fi; done; if [ \"\$installed\" -eq 1 ]; then systemctl --user daemon-reload || exit 1; fi; repo_timer=\"\$repo/scripts/systemd/\$unit.timer\"; repo_service=\"\$repo/scripts/systemd/\$unit.service\"; installed_timer=\"\$unit_dir/\$unit.timer\"; installed_service=\"\$unit_dir/\$unit.service\"; if [ \"$enable_timer\" -eq 1 ]; then [ -f \"\$repo_timer\" ] && [ -f \"\$installed_timer\" ] || exit 1; systemctl --user enable --now \"\$unit.timer\" || exit 1; [ \"\$(systemctl --user is-enabled \"\$unit.timer\")\" = enabled ] || exit 1; [ \"\$(systemctl --user is-active \"\$unit.timer\")\" = active ] || exit 1; fi; if [ -f \"\$repo_timer\" ]; then [ -f \"\$installed_timer\" ] || exit 1; repo_oncalendar=\"\$(grep -E '^[[:space:]]*OnCalendar=' \"\$repo_timer\" || true)\"; installed_oncalendar=\"\$(grep -E '^[[:space:]]*OnCalendar=' \"\$installed_timer\" || true)\"; [ -n \"\$repo_oncalendar\" ] && [ \"\$repo_oncalendar\" = \"\$installed_oncalendar\" ] || exit 1; fi; if [ -f \"\$repo_service\" ]; then [ -f \"\$installed_service\" ] || exit 1; repo_execstart=\"\$(grep -E '^[[:space:]]*ExecStart=' \"\$repo_service\" || true)\"; installed_execstart=\"\$(grep -E '^[[:space:]]*ExecStart=' \"\$installed_service\" || true)\"; [ -n \"\$repo_execstart\" ] && [ \"\$repo_execstart\" = \"\$installed_execstart\" ] || exit 1; fi"
+  local host="$1" name="$2" enable_mode="$3" remote ec=0
+  remote="repo=$REPO_LIVE; unit=$name; installed=0; unit_dir=\$HOME/.config/systemd/user; mkdir -p \"\$unit_dir\"; for suffix in timer service; do src=\"\$repo/scripts/systemd/\$unit.\$suffix\"; dst=\"\$unit_dir/\$unit.\$suffix\"; if [ -f \"\$src\" ]; then if [ ! -f \"\$dst\" ] || ! diff -q \"\$src\" \"\$dst\" >/dev/null 2>&1; then install -m 644 \"\$src\" \"\$dst\" || exit 1; installed=1; fi; fi; done; if [ \"\$installed\" -eq 1 ]; then systemctl --user daemon-reload || exit 1; fi; repo_timer=\"\$repo/scripts/systemd/\$unit.timer\"; repo_service=\"\$repo/scripts/systemd/\$unit.service\"; installed_timer=\"\$unit_dir/\$unit.timer\"; installed_service=\"\$unit_dir/\$unit.service\""
+  case "$enable_mode" in
+    none) ;;
+    now)
+      remote+="; [ -f \"\$repo_timer\" ] && [ -f \"\$installed_timer\" ] || exit 1; systemctl --user enable --now \"\$unit.timer\" || exit 1; [ \"\$(systemctl --user is-enabled \"\$unit.timer\")\" = enabled ] || exit 1; [ \"\$(systemctl --user is-active \"\$unit.timer\")\" = active ] || exit 1"
+      ;;
+    schedule)
+      remote+="; [ -f \"\$repo_timer\" ] && [ -f \"\$installed_timer\" ] || exit 1; systemctl --user enable \"\$unit.timer\" || exit 1; [ \"\$(systemctl --user is-enabled \"\$unit.timer\")\" = enabled ] || exit 1"
+      ;;
+    *)
+      log "✗ [$host] $name invalid systemd enable mode: $enable_mode"
+      return 1
+      ;;
+  esac
+  remote+="; if [ -f \"\$repo_timer\" ]; then [ -f \"\$installed_timer\" ] || exit 1; repo_oncalendar=\"\$(grep -E '^[[:space:]]*OnCalendar=' \"\$repo_timer\" || true)\"; installed_oncalendar=\"\$(grep -E '^[[:space:]]*OnCalendar=' \"\$installed_timer\" || true)\"; [ -n \"\$repo_oncalendar\" ] && [ \"\$repo_oncalendar\" = \"\$installed_oncalendar\" ] || exit 1; fi; if [ -f \"\$repo_service\" ]; then [ -f \"\$installed_service\" ] || exit 1; repo_execstart=\"\$(grep -E '^[[:space:]]*ExecStart=' \"\$repo_service\" || true)\"; installed_execstart=\"\$(grep -E '^[[:space:]]*ExecStart=' \"\$installed_service\" || true)\"; [ -n \"\$repo_execstart\" ] && [ \"\$repo_execstart\" = \"\$installed_execstart\" ] || exit 1; fi"
   box_ssh "$host" "$remote" || ec=$?
   if [ "$ec" -ne 0 ]; then
     log "✗ [$host] $name systemd unit install/verify failed"
     return 1
   fi
-  if [ "$enable_timer" -eq 1 ]; then
-    log "✓ [$host] $name.timer installed, enabled, active, and matches repo"
-  else
-    log "✓ [$host] $name unit file(s) installed and match repo (not enabled)"
-  fi
+  case "$enable_mode" in
+    now)      log "✓ [$host] $name.timer installed, enabled, active, and matches repo" ;;
+    schedule) log "✓ [$host] $name.timer installed, enabled (not started — deferred to next safe window), and matches repo" ;;
+    none)     log "✓ [$host] $name unit file(s) installed and match repo (not enabled)" ;;
+  esac
   return 0
 }
 
 # deploy_systemd_units — install changed user units after code-sync. Timer
 # ownership comes solely from smoke-audit's manifest. Unknown units install on
 # both boxes but are intentionally not enabled: #1017's dormant-timer fix must
-# not guess an owner, while known timers are enabled without --allow-restart.
+# not guess an owner. SAFE timers are enabled immediately; HEAVY/DENY timers
+# defer --now until a safe market window to avoid Persistent=true catch-up runs.
 deploy_systemd_units() {
-  local units live_timers discovery_timers ec=0 unit file name processed=""
+  local units live_timers discovery_timers ec=0 unit file name processed="" host class enable_mode nw
   units="$(changed_unit_files "$MERGE_SHA")" || ec=$?
   if [ "$ec" -ne 0 ]; then log "✗ [systemd-units] cannot derive changed unit files"; return 1; fi
   [ -n "$units" ] || { log "= [systemd-units] no changed timer/service files"; return 0; }
@@ -517,13 +551,33 @@ deploy_systemd_units() {
       log "✗ [systemd-units] timer ownership conflict: $name is listed on live and discovery"
       return 1
     elif timer_list_contains "$name" "$live_timers"; then
-      install_and_verify_systemd_unit "$LIVE_HOST" "$name" 1 || return 1
+      host="$LIVE_HOST"
+      class="$(timer_class_for "$name" "$live_timers")"
     elif timer_list_contains "$name" "$discovery_timers"; then
-      install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" 1 || return 1
+      host="$DISCOVERY_HOST"
+      class="$(timer_class_for "$name" "$discovery_timers")"
     else
       log "WARN: no box owns $name — installed, enable manually"
-      install_and_verify_systemd_unit "$LIVE_HOST" "$name" 0 || return 1
-      install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" 0 || return 1
+      install_and_verify_systemd_unit "$LIVE_HOST" "$name" none || return 1
+      install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" none || return 1
+      continue
+    fi
+    case "$class" in
+      SAFE) enable_mode=now ;;
+      HEAVY|DENY)
+        if window_ok; then enable_mode=now; else enable_mode=schedule; fi
+        ;;
+      *)
+        log "✗ [systemd-units] timer $name has invalid ownership class: ${class:-missing}"
+        return 1
+        ;;
+    esac
+    install_and_verify_systemd_unit "$host" "$name" "$enable_mode" || return 1
+    if [ "$enable_mode" = schedule ]; then
+      DEPLOY_QUEUED=1
+      nw="$(next_window_ts)"
+      echo "QUEUED: systemd-unit $name enable --now deferred ($class, unsafe window) next_window=$nw"
+      log "QUEUED: systemd-unit $name enable --now deferred ($class, unsafe window) next_window=$nw"
     fi
   done
   return 0

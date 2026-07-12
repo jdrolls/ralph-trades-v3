@@ -366,13 +366,21 @@ UNITS_CLASS="$(printf 'scripts/systemd/ralph-post-market-audit.timer\n' | classi
   || die "Case15a — timer classification got '$UNITS_CLASS'"
 LIVE_EXPECTED="$(bash "$REPO_ROOT/scripts/smoke-audit-timers.sh" live --list-expected)"; LRC=$?
 [ "$LRC" -eq 0 ] || die "Case15a — live --list-expected failed ($LRC)"
-printf '%s\n' "$LIVE_EXPECTED" | grep -Fxq ralph-post-market-audit \
+printf '%s\n' "$LIVE_EXPECTED" | grep -Fxq $'ralph-post-market-audit\tSAFE' \
   || die "Case15a — live expected list misses ralph-post-market-audit"
+printf '%s\n' "$LIVE_EXPECTED" | grep -Fxq $'ralph-daily-ibkr-backfill\tDENY' \
+  || die "Case15a — live expected list misses DENY classification"
 DISCOVERY_EXPECTED="$(bash "$REPO_ROOT/scripts/smoke-audit-timers.sh" discovery --list-expected)"; DRC=$?
 [ "$DRC" -eq 0 ] || die "Case15a — discovery --list-expected failed ($DRC)"
-if printf '%s\n' "$DISCOVERY_EXPECTED" | grep -Fxq ralph-post-market-audit; then
+if printf '%s\n' "$DISCOVERY_EXPECTED" | grep -Fq $'ralph-post-market-audit\t'; then
   die "Case15a — discovery must not own ralph-post-market-audit"
 fi
+printf '%s\n' "$DISCOVERY_EXPECTED" | grep -Fxq $'ralph-nightly-batch\tHEAVY' \
+  || die "Case15a — discovery expected list misses HEAVY classification"
+timer_list_contains ralph-post-market-audit $'ralph-post-market-audit\tSAFE' \
+  || die "Case15a — first-field timer match must find the exact name"
+timer_list_contains ralph-post $'ralph-post-market-audit\tSAFE' \
+  && die "Case15a — first-field timer match must not accept a prefix"
 ok "Case15a (#1017) — systemd timer classifies code-sync+units; pure ownership query selects live"
 
 resource
@@ -381,7 +389,7 @@ UNIT_CALLS=""
 changed_unit_files() { printf '%s\n' scripts/systemd/ralph-post-market-audit.timer scripts/systemd/unknown.timer; }
 list_expected_timers() {
   case "$1" in
-    live) printf '%s\n' ralph-post-market-audit ;;
+    live) printf '%s\n' $'ralph-post-market-audit\tSAFE' ;;
     discovery) : ;;
     *) die "Case15b — unexpected ownership box: $1" ;;
   esac
@@ -396,8 +404,91 @@ printf '%b' "$UNIT_CALLS" | grep -Fq "$LIVE_HOST|repo=~/live/ralph-trades-v3; un
   || die "Case15b — unknown unit not install-only on live"
 printf '%b' "$UNIT_CALLS" | grep -Fq "$DISCOVERY_HOST|repo=~/live/ralph-trades-v3; unit=unknown" \
   || die "Case15b — unknown unit not install-only on discovery"
-printf '%b' "$UNIT_CALLS" | grep -Fq 'if [ "0" -eq 1 ]; then' \
-  || die "Case15b — unknown unit must remain install-only (no enable branch)"
+UNKNOWN_CALLS="$(printf '%b' "$UNIT_CALLS" | grep -F 'unit=unknown' || true)"
+printf '%s\n' "$UNKNOWN_CALLS" | grep -Fq 'systemctl --user enable' \
+  && die "Case15b — unknown unit must remain install-only (no enable command)"
 ok "Case15b (#1017) — units rail enables owned timer on live; unknown unit installs only"
+
+# ── Case 16: HEAVY/DENY timer --now is gated by the market-safe window. ──
+resource
+MERGE_SHA="units-sha"; DEPLOY_QUEUED=0
+changed_unit_files() { printf '%s\n' scripts/systemd/ralph-daily-ibkr-backfill.timer; }
+list_expected_timers() {
+  case "$1" in
+    live) printf '%s\n' $'ralph-daily-ibkr-backfill\tDENY' ;;
+    discovery) : ;;
+    *) die "Case16a — unexpected ownership box: $1" ;;
+  esac
+}
+window_ok() { return 1; }
+next_window_ts() { echo '2030-01-01T16:00-0600'; }
+box_ssh() { printf '%s' "$2" > "$WORK/case16a.remote"; return 0; }
+DRC=0; deploy_systemd_units > "$WORK/case16a.out" || DRC=$?
+[ "$DRC" -eq 0 ] || die "Case16a — unsafe DENY deploy must queue successfully (got $DRC)"
+[ "$DEPLOY_QUEUED" -eq 1 ] || die "Case16a — unsafe DENY deploy must set DEPLOY_QUEUED"
+grep -Fxq 'QUEUED: systemd-unit ralph-daily-ibkr-backfill enable --now deferred (DENY, unsafe window) next_window=2030-01-01T16:00-0600' "$WORK/case16a.out" \
+  || die "Case16a — exact QUEUED line missing: $(cat "$WORK/case16a.out")"
+grep -Fq 'systemctl --user enable "$unit.timer"' "$WORK/case16a.remote" \
+  || die "Case16a — schedule command must use bare enable"
+grep -Fq 'systemctl --user enable --now' "$WORK/case16a.remote" \
+  && die "Case16a — schedule command must never contain enable --now"
+grep -Fq 'systemctl --user is-active' "$WORK/case16a.remote" \
+  && die "Case16a — schedule command must not assert is-active"
+ok "Case16a — unsafe DENY timer schedules without --now, queues successfully, and omits is-active"
+
+resource
+MERGE_SHA="units-sha"; DEPLOY_QUEUED=0
+changed_unit_files() { printf '%s\n' scripts/systemd/ralph-nightly-batch.timer; }
+list_expected_timers() {
+  case "$1" in
+    live) : ;;
+    discovery) printf '%s\n' $'ralph-nightly-batch\tHEAVY' ;;
+    *) die "Case16b — unexpected ownership box: $1" ;;
+  esac
+}
+window_ok() { return 0; }
+box_ssh() { printf '%s' "$2" > "$WORK/case16b.remote"; return 0; }
+deploy_systemd_units || die "Case16b — safe-window HEAVY deploy must succeed"
+[ "$DEPLOY_QUEUED" -eq 0 ] || die "Case16b — safe-window HEAVY deploy must not queue"
+grep -Fq 'systemctl --user enable --now "$unit.timer"' "$WORK/case16b.remote" \
+  || die "Case16b — safe-window HEAVY timer must enable --now"
+grep -Fq 'systemctl --user is-active "$unit.timer"' "$WORK/case16b.remote" \
+  || die "Case16b — now mode must assert is-active"
+ok "Case16b — safe-window HEAVY timer enables --now and asserts active without queueing"
+
+resource
+MERGE_SHA="units-sha"; DEPLOY_QUEUED=0
+changed_unit_files() { printf '%s\n' scripts/systemd/ralph-post-market-audit.timer; }
+list_expected_timers() {
+  case "$1" in
+    live) printf '%s\n' $'ralph-post-market-audit\tSAFE' ;;
+    discovery) : ;;
+    *) die "Case16c — unexpected ownership box: $1" ;;
+  esac
+}
+window_ok() { return 1; }
+box_ssh() { printf '%s' "$2" > "$WORK/case16c.remote"; return 0; }
+deploy_systemd_units || die "Case16c — unsafe-window SAFE deploy must succeed"
+[ "$DEPLOY_QUEUED" -eq 0 ] || die "Case16c — SAFE deploy must not queue"
+grep -Fq 'systemctl --user enable --now "$unit.timer"' "$WORK/case16c.remote" \
+  || die "Case16c — SAFE timer must enable --now even outside safe window"
+ok "Case16c — SAFE timer always enables --now, including outside the safe window"
+
+# ── Case 17: literal remote command capture protects schedule-mode semantics. ──
+resource
+CAPTURE_MODE=now
+box_ssh() { printf '%s' "$2" > "$WORK/capture-$CAPTURE_MODE.remote"; return 0; }
+install_and_verify_systemd_unit capture-host capture-timer now || die "Case17 — now command capture failed"
+CAPTURE_MODE=schedule
+install_and_verify_systemd_unit capture-host capture-timer schedule || die "Case17 — schedule command capture failed"
+grep -Fq 'systemctl --user enable --now "$unit.timer"' "$WORK/capture-now.remote" \
+  || die "Case17 — captured now command misses enable --now"
+grep -Fq 'systemctl --user enable "$unit.timer"' "$WORK/capture-schedule.remote" \
+  || die "Case17 — captured schedule command misses bare enable"
+grep -Fq 'systemctl --user enable --now' "$WORK/capture-schedule.remote" \
+  && die "Case17 — captured schedule command contains --now"
+grep -Fq 'systemctl --user is-active' "$WORK/capture-schedule.remote" \
+  && die "Case17 — captured schedule command contains is-active assertion"
+ok "Case17 — literal now/schedule remote captures prove enable and active assertions are mode-correct"
 
 echo "═══ stub-harness PASSED ($PASS checks) ═══"

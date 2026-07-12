@@ -40,6 +40,8 @@
 # USAGE
 #   bash scripts/smoke-audit-timers.sh [discovery|live] [--run] [--include-heavy] [--telegram]
 #   bash scripts/smoke-audit-timers.sh <discovery|live> --list-expected
+#       prints one pure-query record per timer: <timer-name><TAB><CLASS>, where
+#       CLASS is SAFE, HEAVY, or DENY
 #   (box auto-detected from hostname when omitted)
 #
 # EXIT: 0 = every audited timer wired + last-exit 0 (and fresh runs 0 under
@@ -117,7 +119,15 @@ fi
 # Telegram, hostname inference, or other side effects. The hardcoded per-box
 # classification above is the single source of truth for timer placement.
 if [ "$LIST_EXPECTED" -eq 1 ]; then
-    printf '%s\n' "${SAFE[@]+"${SAFE[@]}"}" "${HEAVY[@]+"${HEAVY[@]}"}" "${DENY_UNIT[@]+"${DENY_UNIT[@]}"}"
+    for timer in ${SAFE[@]+"${SAFE[@]}"}; do
+        printf '%s\tSAFE\n' "$timer"
+    done
+    for timer in ${HEAVY[@]+"${HEAVY[@]}"}; do
+        printf '%s\tHEAVY\n' "$timer"
+    done
+    for timer in ${DENY_UNIT[@]+"${DENY_UNIT[@]}"}; do
+        printf '%s\tDENY\n' "$timer"
+    done
     exit 0
 fi
 
