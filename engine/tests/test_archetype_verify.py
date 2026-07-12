@@ -38,6 +38,7 @@ def _seat(**overrides):
         "execution_status": "verifying",
         "edge_status": "edge_validated",
         "matched": 5,
+        "regimes": 1,
         "t0": 0,
         "t1": 5,
     }
@@ -48,6 +49,37 @@ def _seat(**overrides):
 class _BadStr:
     def __str__(self):
         raise RuntimeError("bad str")
+
+
+class _FakeResult:
+    def __init__(self, row):
+        self._row = row
+
+    def fetchone(self):
+        return self._row
+
+
+class _DemotionFakeDB:
+    def __init__(self, row=None, raises=False):
+        self.row = row
+        self.raises = raises
+        self.function_calls = []
+        self.commits = 0
+        self.rollbacks = 0
+
+    def execute(self, stmt, params=None):
+        if "demote_inherited_bench_strategy(" in str(stmt):
+            self.function_calls.append(params)
+            if self.raises:
+                raise RuntimeError("simulated inherited-bench demotion failure")
+            return _FakeResult(self.row)
+        raise AssertionError(f"unexpected SQL: {stmt}")
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
 
 
 def test_instrument_root_branches():
@@ -252,6 +284,128 @@ def test_decide_inheritance_own_t1_rate_below_floor_pending():
     status, reason = av.decide_inheritance(_seat(matched=5, t1=4), "archetype_verified", False)
     assert status == "inherit_pending"
     assert "own t1_rate 0.800 < 0.9" in reason
+
+
+def test_decide_inheritance_zero_regime_rejected_even_when_archetype_verified():
+    status, reason = av.decide_inheritance(
+        _seat(regimes=0), "archetype_verified", False
+    )
+    assert status == "inherit_pending"
+    assert "regime floor" in reason
+
+
+def test_decide_inheritance_regime_floor_independent_of_pooled():
+    pooled = av.pool_archetype_evidence(
+        _contributors(matched_each=7, t1_each=7, regimes_each=2, count=3)
+    )
+    assert pooled["status"] == "archetype_verified", pooled["reason"]
+    status, reason = av.decide_inheritance(
+        _seat(regimes=0), pooled["status"], False
+    )
+    assert status == "inherit_pending"
+    assert "regime floor" in reason
+
+
+def test_decide_demotion_t0_quarantines():
+    status, reason = av.decide_demotion({"t0": 2, "pnl_gap": 0})
+    assert status == "quarantined"
+    assert "fatal fill-timing divergence" in reason
+
+
+def test_decide_demotion_pnl_gap_breach_reverifies():
+    status, reason = av.decide_demotion({"t0": 0, "pnl_gap": -100})
+    assert status == "verifying"
+    assert "P&L-gap breach" in reason
+
+
+def test_decide_demotion_clean_no_action():
+    status, reason = av.decide_demotion({"t0": 0, "pnl_gap": -1.0})
+    assert status is None
+    assert reason == "no divergence"
+
+
+def test_decide_demotion_none_pnl_gap_safe():
+    status, reason = av.decide_demotion({"t0": 0, "pnl_gap": None})
+    assert status is None
+    assert reason == "no divergence"
+
+
+def test_apply_inherited_demotions_armed_calls_fn_scoped():
+    db = _DemotionFakeDB(row=(417, True, "demoted to quarantined"))
+    counts = av.apply_inherited_demotions(
+        db,
+        [{"id": 417, "winner_id": "winner-1", "t0_count": 2, "pnl_gap": 0}],
+        dry_run=False,
+        armed=True,
+    )
+    assert len(db.function_calls) == 1
+    assert db.function_calls[0]["id"] == 417
+    assert db.function_calls[0]["ts"] == "quarantined"
+    assert counts["demoted"] == 1
+    assert counts["write_failures"] == 0
+
+
+def test_apply_inherited_demotions_observe_mode_no_writes():
+    db = _DemotionFakeDB()
+    counts = av.apply_inherited_demotions(
+        db,
+        [{"id": 418, "winner_id": "winner-2", "t0_count": 1, "pnl_gap": None}],
+        dry_run=False,
+        armed=False,
+    )
+    assert db.function_calls == []
+    assert db.commits == 0
+    assert counts["observed"] == 1
+
+
+def test_apply_inherited_demotions_idempotent_second_call_skipped():
+    db = _DemotionFakeDB(row=(419, False, "skipped: already demoted"))
+    counts = av.apply_inherited_demotions(
+        db,
+        [{"id": 419, "winner_id": "winner-3", "t0_count": 0, "pnl_gap": -100}],
+        dry_run=False,
+        armed=True,
+    )
+    assert len(db.function_calls) == 1
+    assert db.function_calls[0]["id"] == 419
+    assert counts["skipped"] == 1
+    assert counts["demoted"] == 0
+
+
+def test_apply_inherited_demotions_write_failure_rolls_back():
+    db = _DemotionFakeDB(raises=True)
+    counts = av.apply_inherited_demotions(
+        db,
+        [{"id": 420, "winner_id": "winner-4", "t0_count": 3, "pnl_gap": None}],
+        dry_run=False,
+        armed=True,
+    )
+    assert db.rollbacks == 1
+    assert counts["write_failures"] == 1
+
+
+def test_inherited_bench_demotion_sql_structure():
+    migration_path = os.path.join(
+        _HERE, "..", "..", "scripts", "migrate_2026-07-12_inherited_bench_demotion.sql"
+    )
+    with open(migration_path) as f:
+        source = f.read()
+    normalized = re.sub(r"\s+", " ", source)
+
+    assert "demote_inherited_bench_strategy" in source
+    assert "pg_advisory_xact_lock(1163218053)" in source
+    assert "closed_at IS NULL" in source
+    assert "execution_status = 'execution_verified'" in source
+    assert "role = 'bench'" in source
+    assert "p_target_status NOT IN ('verifying','quarantined')" in source
+    assert "WHERE live_strategies.id = p_id " \
+           "AND live_strategies.role = 'bench' " \
+           "AND live_strategies.execution_status = 'execution_verified' " \
+           "AND NOT EXISTS" in normalized
+    assert source.upper().count("UPDATE LIVE_STRATEGIES") == 1
+    assert "SET role" not in source
+    assert "is_enabled =" not in source
+    assert "(integer,text,text,text,integer,numeric,text)'::regprocedure" in source
 
 
 def test_shadow_safety_master_off_and_no_execution_status_update_pattern():

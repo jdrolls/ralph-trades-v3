@@ -2,11 +2,12 @@
 """
 SHADOW-phase archetype-level execution-fidelity producer for issue #524.
 
-Zero money-path change: INHERITANCE_ENABLED is a master OFF switch, no live
-strategy state is changed, and nothing reads this script's shadow output. The
-producer reuses persisted per-seat execution-fidelity evidence from
-live_strategies, performs no backtest re-run, and writes ONLY
-archetype_shadow_verdicts.
+Zero money-path change while INHERITANCE_ENABLED remains the master OFF switch:
+the producer writes archetype_shadow_verdicts and observes inherited-bench
+demotion candidates without changing live strategy state. The demotion
+write-back is armed only by a future, separately approved master-switch flip.
+The producer reuses persisted per-seat execution-fidelity evidence from
+live_strategies and performs no backtest re-run.
 
 derive_archetype_key stays narrow because refresh_bench.ts coverage-quorum
 enrollment and pool_archetype_evidence already depend on that deployed key.
@@ -73,7 +74,11 @@ INHERITANCE_ENABLED = False  # master OFF. While False this script never writes 
 SKIP_ALARM_FRACTION = 0.5
 MIN_DISTINCT_SEATS_M = 3
 INHERIT_MIN_MATCHED = 5
+INHERIT_MIN_REGIMES = 1
 INHERIT_T1_RATE = 0.90
+# Conservative P&L-gap breach bound (live-minus-bt, size-normalized units). Must be
+# calibrated by #991 before the flip; only consulted when armed.
+DEMOTE_PNL_GAP_THRESHOLD = -50.0
 ARCHETYPE_MIN_MATCHED = DEFAULT_MIN_MATCHED
 ARCHETYPE_MIN_REGIMES = DEFAULT_MIN_REGIMES
 ARCHETYPE_T1_RATE = DEFAULT_T1_RATE_THRESHOLD
@@ -354,9 +359,15 @@ def decide_inheritance(seat, archetype_status, gold_gated):
         execution_status = seat.get("execution_status") if isinstance(seat, dict) else None
         if execution_status not in ("verifying", "pending"):
             return ("not_inherited", f"seat status {execution_status} not an inheritance candidate")
+        own_regimes = _safe_int(seat.get("regimes") if isinstance(seat, dict) else None)
         own_matched = _safe_int(seat.get("matched") if isinstance(seat, dict) else None)
         own_t1_rate = (_safe_int(seat.get("t1")) / own_matched) if own_matched > 0 else 0.0
-        if own_matched < INHERIT_MIN_MATCHED:
+        if own_regimes < INHERIT_MIN_REGIMES:
+            return (
+                "inherit_pending",
+                f"own regimes {own_regimes} < {INHERIT_MIN_REGIMES} (per-seat regime floor)",
+            )
+        elif own_matched < INHERIT_MIN_MATCHED:
             return ("inherit_pending", f"own matched {own_matched} < {INHERIT_MIN_MATCHED}")
         elif own_t1_rate < INHERIT_T1_RATE:
             return ("inherit_pending", f"own t1_rate {own_t1_rate:.3f} < {INHERIT_T1_RATE}")
@@ -367,6 +378,22 @@ def decide_inheritance(seat, archetype_status, gold_gated):
             )
     except Exception as exc:
         return ("not_inherited", f"inheritance decision error: {exc}")
+
+
+def decide_demotion(seat, pnl_gap_threshold=DEMOTE_PNL_GAP_THRESHOLD):
+    try:
+        own_t0 = _safe_int(seat.get("t0") if isinstance(seat, dict) else None)
+        if own_t0 > 0:
+            return ("quarantined", f"t0={own_t0}>0 fatal fill-timing divergence")
+        pnl_gap = seat.get("pnl_gap") if isinstance(seat, dict) else None
+        if pnl_gap is not None and float(pnl_gap) <= pnl_gap_threshold:
+            return (
+                "verifying",
+                f"pnl_gap {float(pnl_gap):.4f} <= {pnl_gap_threshold} P&L-gap breach",
+            )
+        return (None, "no divergence")
+    except Exception as exc:
+        return (None, f"decide_demotion error: {exc}")
 
 
 def _params_from_row(row):
@@ -432,6 +459,88 @@ def _load_seats(db, args):
         ),
         params,
     ).fetchall()
+
+
+def _load_inherited_verified_seats(db, args):
+    from sqlalchemy import text
+
+    params = {}
+    where = ["ls.role = 'bench'", "ls.execution_status = 'execution_verified'"]
+    if args.strategy_id is not None:
+        where.append("ls.id = :strategy_id")
+        params["strategy_id"] = args.strategy_id
+    limit_clause = ""
+    if args.limit is not None:
+        limit_clause = " LIMIT :limit"
+        params["limit"] = args.limit
+    return db.execute(
+        text(
+            "SELECT ls.id, ls.winner_id, ls.t0_count, ls.pnl_gap "
+            "FROM live_strategies ls "
+            "WHERE " + " AND ".join(where) + " "
+            "ORDER BY ls.id" + limit_clause
+        ),
+        params,
+    ).fetchall()
+
+
+def apply_inherited_demotions(db, seats, *, dry_run, armed):
+    from sqlalchemy import text
+
+    counts = {
+        "demoted": 0,
+        "deferred": 0,
+        "skipped": 0,
+        "observed": 0,
+        "healthy": 0,
+        "write_failures": 0,
+    }
+    for seat in seats or []:
+        sid = _row_get(seat, "id")
+        t0 = _safe_int(_row_get(seat, "t0_count"))
+        pnl_gap = _row_get(seat, "pnl_gap")
+        target, reason = decide_demotion({"t0": t0, "pnl_gap": pnl_gap})
+        if target is None:
+            counts["healthy"] += 1
+        elif armed and not dry_run:
+            try:
+                row = db.execute(
+                    text(
+                        "SELECT id, demoted, reason FROM demote_inherited_bench_strategy("
+                        ":id,:ts,:vd,:rs,:t0,:pg,:actor)"
+                    ),
+                    {
+                        "id": sid,
+                        "ts": target,
+                        "vd": target,
+                        "rs": reason,
+                        "t0": t0,
+                        "pg": pnl_gap,
+                        "actor": "archetype_verify_demotion",
+                    },
+                ).fetchone()
+                db.commit()
+                result_reason = row[2] if row is not None else "no-op"
+                if row is not None and row[1]:
+                    counts["demoted"] += 1
+                    print(f"DEMOTE seat {sid}: {result_reason} (target={target})")
+                elif "deferred" in str(result_reason).lower():
+                    counts["deferred"] += 1
+                    print(f"DEMOTE DEFER seat {sid}: {result_reason}")
+                else:
+                    counts["skipped"] += 1
+                    print(f"DEMOTE SKIP seat {sid}: {result_reason}")
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                counts["write_failures"] += 1
+                print(f"⚠ archetype_verify demote failed for seat {sid} — rolled back: {exc}")
+        else:
+            counts["observed"] += 1
+            print(f"DEMOTE OBSERVE seat {sid}: would demote to {target} ({reason})")
+    return counts
 
 
 def should_alarm_on_skips(loaded, skipped, threshold=SKIP_ALARM_FRACTION):
@@ -571,18 +680,7 @@ def _parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = _parse_args(argv)
-
-    # Fail-closed active guard (code-reviewer INFO): the inheritance write-back path is a
-    # documented #524 follow-up and does NOT exist yet. If the master switch is ever flipped
-    # True before that path is built (and gated on it), refuse loudly rather than run as a
-    # silent no-op that looks like it's promoting. This makes the flag load-bearing today.
-    if INHERITANCE_ENABLED:
-        print(
-            "ALARM: archetype_verify INHERITANCE_ENABLED is True but the inheritance write-back "
-            "path is not implemented (see #524 follow-up). Refusing to run.",
-            file=sys.stderr,
-        )
-        return 1
+    armed = INHERITANCE_ENABLED
 
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     engine_dir = os.path.join(repo_root, "engine")
@@ -592,6 +690,7 @@ def main(argv=None) -> int:
     from src.database.connection import SyncSessionLocal
 
     print("archetype_verify: SHADOW archetype-level execution-fidelity producer")
+    print(f"archetype_verify: inheritance write-back armed={armed} (master switch)")
     print(f"dry_run={args.dry_run} limit={args.limit} strategy_id={args.strategy_id}")
 
     db = SyncSessionLocal()
@@ -607,6 +706,10 @@ def main(argv=None) -> int:
                 db.rollback()
                 print(f"ALARM: archetype_verify shadow write phase failed; rolled back: {exc}")
                 return 1
+        inherited = _load_inherited_verified_seats(db, args)
+        demote_counts = apply_inherited_demotions(
+            db, inherited, dry_run=args.dry_run, armed=armed
+        )
     finally:
         db.close()
 
@@ -625,6 +728,13 @@ def main(argv=None) -> int:
         f"inherit_pending_count={inherit_pending_count} "
         f"gold_gated_count={gold_gated_count}"
     )
+    print(
+        "DEMOTION_SUMMARY "
+        f"demoted={demote_counts['demoted']} deferred={demote_counts['deferred']} "
+        f"skipped={demote_counts['skipped']} observed={demote_counts['observed']} "
+        f"healthy={demote_counts['healthy']} "
+        f"write_failures={demote_counts['write_failures']}"
+    )
     if loaded_seats == 0:
         print("WARN: archetype_verify loaded 0 seats from role='bench' cohort (no-op run; verify cohort if unexpected)")
     # A mass-skip must NOT report a healthy SUMMARY + exit 0 (silent-failure-hunter HIGH).
@@ -634,6 +744,12 @@ def main(argv=None) -> int:
         print(
             f"ALARM: archetype_verify skipped {skipped}/{loaded_seats} seats on row errors "
             f"(>= {SKIP_ALARM_FRACTION:.0%}) — shadow output is unrepresentative, not a clean run"
+        )
+        return 1
+    if demote_counts["write_failures"] > 0:
+        print(
+            f"ALARM: archetype_verify had {demote_counts['write_failures']} inherited-bench "
+            "demotion write failure(s); demotions may not have persisted"
         )
         return 1
     return 0
