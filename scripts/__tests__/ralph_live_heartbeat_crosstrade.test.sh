@@ -128,6 +128,39 @@ assert_contains() {
     fi
 }
 
+assert_path_absent() {
+    local label="$1" path="$2"
+    if [[ ! -e "$path" ]]; then
+        echo "PASS: $label"
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: $label (path still exists: $path)"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+assert_path_present() {
+    local label="$1" path="$2"
+    if [[ -e "$path" ]]; then
+        echo "PASS: $label"
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: $label (missing path: $path)"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+assert_pager_state_cleared() {
+    local label="$1" state_dir="$2"
+    if [[ ! -e "$state_dir/consecutive_failures" && ! -e "$state_dir/alerted" ]]; then
+        echo "PASS: $label"
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: $label (pager state remains under $state_dir)"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
 telegram_count() {
     if [[ -f "$TELEGRAM_LOG" ]]; then
         wc -l < "$TELEGRAM_LOG" | tr -d ' '
@@ -155,6 +188,7 @@ run_watchdog() {
 [[ -f "$SCRIPT" ]] || { echo "FAIL: watchdog not found: $SCRIPT"; exit 1; }
 
 echo "== CrossTrade bridge liveness pager (#977) =="
+# shellcheck disable=SC2016 # Expected text is a literal line of the sourced script.
 assert_contains "default pager state is persistent under engine state" \
     'CROSSTRADE_STATE_DIR="${RALPH_CROSSTRADE_HEARTBEAT_STATE_DIR:-$ENGINE_DIR/state/ralph-live-heartbeat-crosstrade}"' \
     "$(cat "$SCRIPT")"
@@ -168,11 +202,11 @@ assert_eq "transient failure count persisted" 1 "$(cat "$STATE_DIR/consecutive_f
 # leave the dedup marker absent so the next watchdog run retries the page.
 run_watchdog
 assert_eq "threshold failure emits one urgent alert" 1 "$(telegram_count)"
-assert_eq "failed outage alert does not persist dedup marker" 0 "$(test ! -e "$STATE_DIR/alerted"; echo $?)"
+assert_path_absent "failed outage alert does not persist dedup marker" "$STATE_DIR/alerted"
 
 run_watchdog
 assert_eq "outage alert retries on next watchdog run" 2 "$(telegram_count)"
-assert_eq "successful outage alert persists dedup marker" 0 "$(test -e "$STATE_DIR/alerted"; echo $?)"
+assert_path_present "successful outage alert persists dedup marker" "$STATE_DIR/alerted"
 alert=$(telegram_message)
 assert_contains "alert includes HTTP status" "HTTP 408" "$alert"
 assert_contains "alert includes bridge detail" "Client not ready to receive requests" "$alert"
@@ -208,8 +242,7 @@ run_watchdog
 assert_eq "recovery retries on next watchdog run" 4 "$(telegram_count)"
 recovery=$(tail -1 "$TELEGRAM_LOG" | sed 's/^[^|]*|//')
 assert_contains "recovery message is explicit" "CrossTrade broker bridge recovered" "$recovery"
-[[ ! -e "$STATE_DIR/consecutive_failures" && ! -e "$STATE_DIR/alerted" ]]
-assert_eq "recovery clears pager state" 0 "$?"
+assert_pager_state_cleared "recovery clears pager state" "$STATE_DIR"
 
 # Healthy checks following recovery are silent.
 run_watchdog
