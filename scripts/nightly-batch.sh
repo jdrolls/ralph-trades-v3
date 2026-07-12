@@ -104,7 +104,7 @@ SYSTEMCTL="${NIGHTLY_BATCH_SYSTEMCTL:-systemctl --user}"
 # STILL a failure. Space-separated; override via NIGHTLY_BATCH_PARTIAL_OK_JOBS.
 PARTIAL_OK_ON_TIMEOUT="${NIGHTLY_BATCH_PARTIAL_OK_JOBS:-edge-validate session-grid}"
 
-# Best-effort jobs (#759). The post-market audit is the LAST job and is a fidelity
+# Best-effort jobs (#759). The post-market audit is a fidelity
 # REPORT, not a gate — a timeout/failure there means "the audit could not RUN today",
 # NOT "a live trade diverged" (a real Category-F finding still exits the wrapper 0 and
 # surfaces via the verdict line). It must be surfaced LOUDLY (a dedicated 🚨 Telegram
@@ -113,8 +113,9 @@ PARTIAL_OK_ON_TIMEOUT="${NIGHTLY_BATCH_PARTIAL_OK_JOBS:-edge-validate session-gr
 # other job succeeded. Decoupling here stops a contended-day audit miss from cascading
 # the batch to FAILURE (the 2026-06-22 incident — issue acceptance criterion: "an audit
 # timeout should not necessarily flip the batch service to FAILURE"). Space-separated;
-# overridable via NIGHTLY_BATCH_BEST_EFFORT_JOBS.
-BEST_EFFORT_JOBS="${NIGHTLY_BATCH_BEST_EFFORT_JOBS:-post-market-audit}"
+# overridable via NIGHTLY_BATCH_BEST_EFFORT_JOBS. #821: it now runs independently
+# on ralph-live via ralph-post-market-audit.timer, so discovery defaults to none.
+BEST_EFFORT_JOBS="${NIGHTLY_BATCH_BEST_EFFORT_JOBS:-}"
 
 # Grace between SIGTERM and SIGKILL when reaping a timed-out job's process group (#548)
 # and when `timeout --kill-after` escalates on its own direct child.
@@ -318,7 +319,9 @@ reassert_engine_paused() {
 # Job table — key | label | timeout(s) | command. Phase 1 reuses the EXISTING
 # proven wrappers/scripts. DAG order per PRD §4.2.
 # ---------------------------------------------------------------------------
-JOBS_DEFAULT="ibkr-backfill link-roundtrip exec-verify l3-monitor archetype-verify edge-validate winner-refresh session-grid post-market-audit"
+# #821: post-market audit runs on ralph-live via ralph-post-market-audit.timer;
+# retain its case arms so an explicit NIGHTLY_BATCH_JOBS override can re-enable it.
+JOBS_DEFAULT="ibkr-backfill link-roundtrip exec-verify l3-monitor archetype-verify edge-validate winner-refresh session-grid"
 JOBS="${NIGHTLY_BATCH_JOBS:-$JOBS_DEFAULT}"
 
 job_label() {

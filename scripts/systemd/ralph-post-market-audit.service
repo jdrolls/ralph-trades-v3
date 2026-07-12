@@ -1,0 +1,15 @@
+[Unit]
+Description=Ralph post-market fidelity audit (issue #821) — money-path audit co-located with the DB + PMC consumer on ralph-live
+Documentation=https://github.com/jdrolls/ralph-trades-v3/issues/821
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/post-market-audit-standalone.sh
+# Intrinsic audit runtime ~18-25 min; generous cap surfaces a hung DB read as a
+# systemd timeout instead of a silently consumed slot.
+TimeoutStartSec=2700
+# NO [Install] section — driven exclusively by the timer (enable the TIMER, not
+# the service). Manual one-off: systemctl --user start ralph-post-market-audit.service

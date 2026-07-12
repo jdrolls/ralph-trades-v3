@@ -1,0 +1,12 @@
+[Unit]
+Description=Ralph post-market audit timer (issue #821) — fire 14:25 Mountain, after the discovery batch's ibkr-backfill populates the shared DB and well before the 16:00 MT PMC consumer window
+
+[Timer]
+# 14:25 America/Denver = 20 min after the discovery nightly-batch's 14:05 ibkr-backfill
+# populates the shared money-path DB, and >1h before the PMC consumer cron probes
+# (16:00-16:59 MT). DST-aware via the America/Denver suffix (systemd >= 252).
+OnCalendar=Mon..Fri *-*-* 14:25:00 America/Denver
+Persistent=true
+
+[Install]
+WantedBy=timers.target

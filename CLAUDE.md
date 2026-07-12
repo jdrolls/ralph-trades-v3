@@ -224,6 +224,7 @@ ssh ralph-discovery "systemctl --user restart ralph-engine"
 - `ralph-winner-reeval.timer` — 23:30 UTC daily (winner degradation check)
 - `ralph-live-eval.timer` — 00:30 UTC daily (live vs backtest strategy evaluation)
 - `ralph-schema-snapshot-refresh.timer` — 04:00 UTC Sunday (drift detector for `scripts/__tests__/fixtures/dora_schema_snapshot.txt`; alerts Telegram on drift, issue #263)
+- `ralph-post-market-audit.timer` — **ralph-live**, 14:25 MT (Mon–Fri, #821). Runs the money-path post-market fidelity audit (`scripts/post-market-audit-standalone.sh`) and sends the one daily `AUDIT_VERDICT:` baseline Telegram. This is the producer the PostMarketCheck skill's ORCHESTRATOR mode consumes; co-located with the money-path DB + consumer on ralph-live after the dora-split stranded the old `ralph-nightly-batch`-embedded audit on ralph-discovery. The discovery `ralph-nightly-batch.timer` no longer runs `post-market-audit` by default (still available via `NIGHTLY_BATCH_JOBS`).
 
 ## Documentation Index
 
