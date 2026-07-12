@@ -959,6 +959,89 @@ assert "T17.two.telegram says 2 soaking" "grep -q '2 soaking' \"$PMAUDIT_TG_LOG\
 cleanup_tmp
 
 # ────────────────────────────────────────────────────────────────────────
+# Test 18: evidence body survives byte-identical via --body-file (#984)
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 18: evidence body survives byte-identical via --body-file (#984) ==="
+setup_tmp
+export TMPDIR
+SAMPLE_DOLLAR_OUTPUT='Auditing 2026-05-19
+
+SESSION SUMMARY
+  Enabled strategies: 30
+  Strategies with trades: 25
+  Total live trades: 79
+  Total live P&L: $441.25
+
+DIVERGENCE CLASSIFICATION
+   A_MATCH                        7 strategies
+ ⚠ F_BUG_EXTRA_TRADES             1 strategies
+
+EXECUTION-LOGIC BUGS (CATEGORY F) — REQUIRES FIX
+  [F_BUG_EXTRA_TRADES] Strategy 77 (trend_mtf on ES.v.0, SimRalph-9) net=$-125.00 $0.00 `bt` $(pwd)
+
+NT EXECUTION CROSS-REFERENCE
+  Source: /tmp/nt.csv
+  Phantom DB fills (Ralph Filled, no NT exec): 0
+  Race-condition misses (NT exec, no Ralph row): 0
+'
+printf '%s\n' '{"finding_type":"F_BUG_EXTRA_TRADES","first_seen":"2026-01-01","status":"armed","sessions_seen":3,"sessions":["2026-01-01","2026-01-02","2026-01-03"],"armed_on":"2026-01-03"}' > "$PMAUDIT_ARMING_REGISTRY"
+write_mock_audit SAMPLE_DOLLAR_OUTPUT
+write_mock_db 0 0
+cat > "$TMPDIR/mock_gh_capture.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'gh %s\n' "$*" >> "$PMAUDIT_GH_LOG"
+case "$1" in
+  issue)
+    case "$2" in
+      list)
+        printf '[]\n'
+        ;;
+      create)
+        shift 2
+        while [[ $# -gt 0 ]]; do
+          if [[ "$1" == "--body-file" ]]; then
+            [[ $# -ge 2 ]] || exit 2
+            cat "$2" > "$TMPDIR/created_body.txt" || exit 2
+            break
+          fi
+          shift
+        done
+        [[ -f "$TMPDIR/created_body.txt" ]] || exit 2
+        printf 'https://github.com/jdrolls/ralph-trades-v3/issues/999\n'
+        ;;
+    esac
+    ;;
+esac
+exit 0
+EOF
+chmod +x "$TMPDIR/mock_gh_capture.sh"
+export PMAUDIT_GH_CMD="bash $TMPDIR/mock_gh_capture.sh"
+write_mock_telegram
+write_mock_log
+
+OUTPUT_18="$(bash "$PIPELINE" 2026-05-19 2>"$TMPDIR/stderr.log")"
+EXIT_18=$?
+LITERAL_NET='net=$-125.00'
+LITERAL_ZERO='$0.00'
+LITERAL_BACKTICKS='`bt`'
+LITERAL_PWD='$(pwd)'
+REAL_CWD="$PWD"
+
+assert "T18.exit==0" "[ \$EXIT_18 -eq 0 ]"
+assert "T18.verdict=FAIL" "printf '%s' \"\$OUTPUT_18\" | grep -q '^verdict=FAIL$'"
+assert "T18.created body exists" "[ -f \"\$TMPDIR/created_body.txt\" ]"
+assert "T18.gh uses --body-file" "grep -q -- '--body-file' \"\$PMAUDIT_GH_LOG\""
+assert "T18.literal net dollar survives" "grep -qF \"\$LITERAL_NET\" \"\$TMPDIR/created_body.txt\""
+assert "T18.literal zero dollar survives" "grep -qF \"\$LITERAL_ZERO\" \"\$TMPDIR/created_body.txt\""
+assert "T18.literal backticks survive" "grep -qF \"\$LITERAL_BACKTICKS\" \"\$TMPDIR/created_body.txt\""
+assert "T18.literal command substitution survives" "grep -qF \"\$LITERAL_PWD\" \"\$TMPDIR/created_body.txt\""
+assert "T18.no expanded working directory" "! grep -qF \"\$REAL_CWD\" \"\$TMPDIR/created_body.txt\""
+assert "T18.no worktree path" "! grep -q '/ralph-worktrees/' \"\$TMPDIR/created_body.txt\""
+cleanup_tmp
+unset PMAUDIT_GH_CMD
+
+# ────────────────────────────────────────────────────────────────────────
 # Summary
 # ────────────────────────────────────────────────────────────────────────
 echo

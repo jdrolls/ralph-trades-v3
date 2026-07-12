@@ -529,14 +529,21 @@ $line
 
 *Auto-filed. Full report: MEMORY/REPORTS/post-market/$AUDIT_DATE.md*"
 
+      BODY_FILE="$(mktemp -t pmaudit_body.XXXXXX)" || abort "could not create GitHub issue body file"
+      if ! printf '%s\n' "$BODY" > "$BODY_FILE"; then
+        rm -f "$BODY_FILE" || abort "could not remove incomplete GitHub issue body file"
+        abort "could not write GitHub issue body file"
+      fi
+
       CREATE_OUTPUT="$(
         $PMAUDIT_GH_CMD issue create \
           --repo "$REPO" \
           --title "$TITLE" \
           --label "execution-fidelity,bug" \
-          --body "$BODY" 2>&1
+          --body-file "$BODY_FILE" 2>&1
       )"
       CREATE_EXIT=$?
+      rm -f "$BODY_FILE" || abort "could not remove GitHub issue body file"
 
       if [[ "$CREATE_EXIT" -ne 0 ]]; then
         log "gh issue create FAILED for $TITLE (exit=$CREATE_EXIT): $CREATE_OUTPUT"
@@ -571,17 +578,25 @@ if [[ "$CSV_SKIPPED" == "true" && "$DRY_RUN" != "1" && "$GH_FAILED" -eq 0 ]]; th
   if [[ "$DEGRADED_EXIT" -eq 0 ]]; then
     EXISTING_DEGRADED="$(printf '%s' "$DEGRADED_LIST" | jq -r '.[0].number // empty' 2>/dev/null)"
     if [[ -z "$EXISTING_DEGRADED" ]]; then
-      $PMAUDIT_GH_CMD issue create \
-        --repo "$REPO" \
-        --title "$DEGRADED_TITLE" \
-        --label audit-degraded \
-        --body "## Audit-Degraded Run — $AUDIT_DATE
+      DEGRADED_BODY="## Audit-Degraded Run — $AUDIT_DATE
 
 The post-market audit on $AUDIT_DATE shipped without an NT CSV cross-reference.
 The DB-side reconciler returned its verdict, but the second layer (NinjaTrader Grid CSV)
 was missing or skipped. Verdict was downgraded to ⚠️ PARTIAL.
 
-Auto-filed by post_market_audit_pipeline.sh (closes dora-cc#93)." 2>&1 >/dev/null || true
+Auto-filed by post_market_audit_pipeline.sh (closes dora-cc#93)."
+      DEGRADED_BODY_FILE="$(mktemp -t pmaudit_body.XXXXXX)" || abort "could not create audit-degraded issue body file"
+      if ! printf '%s\n' "$DEGRADED_BODY" > "$DEGRADED_BODY_FILE"; then
+        rm -f "$DEGRADED_BODY_FILE" || abort "could not remove incomplete audit-degraded issue body file"
+        abort "could not write audit-degraded issue body file"
+      fi
+
+      $PMAUDIT_GH_CMD issue create \
+        --repo "$REPO" \
+        --title "$DEGRADED_TITLE" \
+        --label audit-degraded \
+        --body-file "$DEGRADED_BODY_FILE" 2>&1 >/dev/null || true
+      rm -f "$DEGRADED_BODY_FILE" || abort "could not remove audit-degraded issue body file"
     fi
   fi
 fi
