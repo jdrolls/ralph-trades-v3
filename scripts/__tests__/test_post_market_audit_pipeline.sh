@@ -38,13 +38,18 @@ setup_tmp() {
   export PMAUDIT_TG_LOG="$TMPDIR/telegram.log"
   export PMAUDIT_GH_LOG="$TMPDIR/gh.log"
   export PMAUDIT_LOG_LOG="$TMPDIR/jsonl.log"
+  # An existing, empty registry enables the #980 soak gate. A truly missing
+  # registry is intentionally fail-open and covered by production behavior.
+  export PMAUDIT_ARMING_REGISTRY="$TMPDIR/arming.jsonl"
   : > "$PMAUDIT_TG_LOG"
   : > "$PMAUDIT_GH_LOG"
   : > "$PMAUDIT_LOG_LOG"
+  : > "$PMAUDIT_ARMING_REGISTRY"
 }
 
 cleanup_tmp() {
   rm -rf "$TMPDIR"
+  unset TMPDIR
 }
 
 # ────────────────────────────────────────────────────────────────────────
@@ -89,6 +94,32 @@ DIVERGENCE CLASSIFICATION
 
 EXECUTION-LOGIC BUGS (CATEGORY F) — REQUIRES FIX
   [F_BUG_EXTRA_TRADES] Strategy 85 (trend_mtf on ES.v.0, SimRalph-7)
+    BT 6 trades, Live 10 — 4 extras
+      BT: Buy @ 09:30:00
+      Live: Buy @ 09:30:00 pnl=120.50
+
+NT EXECUTION CROSS-REFERENCE
+  Source: /tmp/nt.csv
+  Phantom DB fills (Ralph Filled, no NT exec): 0
+  Race-condition misses (NT exec, no Ralph row): 4
+'
+
+SAMPLE_NEWTYPE_OUTPUT='Auditing 2026-05-19
+
+SESSION SUMMARY
+  Enabled strategies: 30
+  Strategies with trades: 25
+  Total live trades: 79
+  Total live P&L: $441.25
+
+DIVERGENCE CLASSIFICATION
+   A_MATCH                        7 strategies
+   B_DATA_SOURCE                  8 strategies
+   D_RISK_GATE                   13 strategies
+ ⚠ F_BUG_TEST_NEWTYPE             1 strategies
+
+EXECUTION-LOGIC BUGS (CATEGORY F) — REQUIRES FIX
+  [F_BUG_TEST_NEWTYPE] Strategy 85 (trend_mtf on ES.v.0, SimRalph-7)
     BT 6 trades, Live 10 — 4 extras
       BT: Buy @ 09:30:00
       Live: Buy @ 09:30:00 pnl=120.50
@@ -802,6 +833,129 @@ EXIT_7=$?
 
 assert "T7.exit!=0 (refuses to silent-pass on malformed input)" "[ $EXIT_7 -ne 0 ]"
 assert "T7.MEMORY file NOT written" "[ ! -f \"$PMAUDIT_REPORT_DIR/2026-05-19.md\" ]"
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 14: new detector types soak for three distinct audit sessions
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 14: detector arming soak ==="
+setup_tmp
+write_mock_audit SAMPLE_NEWTYPE_OUTPUT
+write_mock_db 0 0
+write_mock_gh
+write_mock_telegram
+write_mock_log
+
+OUTPUT_SOAK_1="$(bash "$PIPELINE" 2026-06-01 2>"$TMPDIR/stderr.log")"
+EXIT_SOAK_1=$?
+assert "T14.soak1.exit==0" "[ $EXIT_SOAK_1 -eq 0 ]"
+assert "T14.soak1.stdout=1" "printf '%s' \"\$OUTPUT_SOAK_1\" | grep -q '^soaking=1$'"
+assert "T14.soak1.no gh create" "! grep -q 'issue create' \"$PMAUDIT_GH_LOG\""
+assert "T14.soak1.report marker" "grep -q '\[SOAK 1/3\]' \"$PMAUDIT_REPORT_DIR/2026-06-01.md\""
+assert "T14.soak1.registry row" "grep -q '\"finding_type\":\"F_BUG_TEST_NEWTYPE\".*\"status\":\"soak\".*\"sessions_seen\":1' \"$PMAUDIT_ARMING_REGISTRY\""
+
+: > "$PMAUDIT_GH_LOG"
+OUTPUT_SOAK_2="$(bash "$PIPELINE" 2026-06-02 2>"$TMPDIR/stderr.log")"
+EXIT_SOAK_2=$?
+assert "T14.soak2.exit==0" "[ $EXIT_SOAK_2 -eq 0 ]"
+assert "T14.soak2.stdout=1" "printf '%s' \"\$OUTPUT_SOAK_2\" | grep -q '^soaking=1$'"
+assert "T14.soak2.no gh create" "! grep -q 'issue create' \"$PMAUDIT_GH_LOG\""
+assert "T14.soak2.report marker" "grep -q '\[SOAK 2/3\]' \"$PMAUDIT_REPORT_DIR/2026-06-02.md\""
+
+: > "$PMAUDIT_GH_LOG"
+OUTPUT_ARM_3="$(bash "$PIPELINE" 2026-06-03 2>"$TMPDIR/stderr.log")"
+EXIT_ARM_3=$?
+assert "T14.arm3.exit==0" "[ $EXIT_ARM_3 -eq 0 ]"
+assert "T14.arm3.gh create" "grep -q 'issue create' \"$PMAUDIT_GH_LOG\""
+assert "T14.arm3.stdout=0" "printf '%s' \"\$OUTPUT_ARM_3\" | grep -q '^soaking=0$'"
+assert "T14.arm3.no soak marker" "! grep -q '\[SOAK' \"$PMAUDIT_REPORT_DIR/2026-06-03.md\""
+assert "T14.arm3.registry armed" "grep -q '\"finding_type\":\"F_BUG_TEST_NEWTYPE\".*\"status\":\"armed\"' \"$PMAUDIT_ARMING_REGISTRY\""
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 15: grandfathered types always file, including a corrupt registry
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 15: grandfathered detector filing ==="
+setup_tmp
+printf '%s\n' '{"finding_type":"F_BUG_EXTRA_TRADES","first_seen":"2026-01-01","status":"armed","sessions_seen":3,"sessions":["2026-01-01","2026-01-02","2026-01-03"],"armed_on":"2026-01-03"}' > "$PMAUDIT_ARMING_REGISTRY"
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh
+write_mock_telegram
+write_mock_log
+
+OUTPUT_GRANDFATHERED="$(bash "$PIPELINE" 2026-06-04 2>"$TMPDIR/stderr.log")"
+EXIT_GRANDFATHERED=$?
+assert "T15.grandfathered.exit==0" "[ $EXIT_GRANDFATHERED -eq 0 ]"
+assert "T15.grandfathered.gh create" "grep -q 'issue create' \"$PMAUDIT_GH_LOG\""
+assert "T15.grandfathered.soaking=0" "printf '%s' \"\$OUTPUT_GRANDFATHERED\" | grep -q '^soaking=0$'"
+cleanup_tmp
+
+echo
+echo "=== TEST 16: corrupt registry fails toward grandfathered filing ==="
+setup_tmp
+printf '%s\n' '{not json' > "$PMAUDIT_ARMING_REGISTRY"
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh
+write_mock_telegram
+write_mock_log
+
+OUTPUT_CORRUPT="$(bash "$PIPELINE" 2026-06-05 2>"$TMPDIR/stderr.log")"
+EXIT_CORRUPT=$?
+assert "T16.corrupt.exit==0" "[ $EXIT_CORRUPT -eq 0 ]"
+assert "T16.corrupt.gh create" "grep -q 'issue create' \"$PMAUDIT_GH_LOG\""
+assert "T16.corrupt.stderr warning" "grep -q 'skipped malformed registry line' \"$TMPDIR/stderr.log\""
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 17: TWO distinct new types soaking in one run — exercises the
+# SOAK_LINES multi-line join, which the single-finding soak tests never
+# reach. Locks in correct soaking= count + one report bullet per finding,
+# and guards the join against a shell-dependent separator regression.
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 17: multiple simultaneous soaking findings ==="
+setup_tmp
+SAMPLE_TWO_NEWTYPES_OUTPUT='Auditing 2026-05-19
+
+SESSION SUMMARY
+  Enabled strategies: 30
+  Strategies with trades: 25
+  Total live trades: 79
+  Total live P&L: $441.25
+
+DIVERGENCE CLASSIFICATION
+   A_MATCH                        7 strategies
+ ⚠ F_BUG_TEST_NEWTYPE             1 strategies
+ ⚠ F_BUG_TEST_OTHERTYPE          1 strategies
+
+EXECUTION-LOGIC BUGS (CATEGORY F) — REQUIRES FIX
+  [F_BUG_TEST_NEWTYPE] Strategy 85 (trend_mtf on ES.v.0, SimRalph-7)
+    BT 6 trades, Live 10 — 4 extras
+  [F_BUG_TEST_OTHERTYPE] Strategy 90 (bb_squeeze on NQ.v.0, SimRalph-2)
+    BT 3 trades, Live 5 — 2 extras
+
+NT EXECUTION CROSS-REFERENCE
+  Source: /tmp/nt.csv
+  Phantom DB fills (Ralph Filled, no NT exec): 0
+  Race-condition misses (NT exec, no Ralph row): 0
+'
+write_mock_audit SAMPLE_TWO_NEWTYPES_OUTPUT
+write_mock_db 0 0
+write_mock_gh
+write_mock_telegram
+write_mock_log
+
+OUTPUT_TWO="$(bash "$PIPELINE" 2026-06-06 2>"$TMPDIR/stderr.log")"
+EXIT_TWO=$?
+assert "T17.two.exit==0" "[ $EXIT_TWO -eq 0 ]"
+assert "T17.two.soaking=2 (not undercounted)" "printf '%s' \"\$OUTPUT_TWO\" | grep -q '^soaking=2$'"
+assert "T17.two.no gh create" "! grep -q 'issue create' \"$PMAUDIT_GH_LOG\""
+assert "T17.two.report has 2 distinct SOAK bullets" "[ \$(grep -c '^- \[SOAK 1/3\]' \"$PMAUDIT_REPORT_DIR/2026-06-06.md\") -eq 2 ]"
+assert "T17.two.telegram says 2 soaking" "grep -q '2 soaking' \"$PMAUDIT_TG_LOG\""
 cleanup_tmp
 
 # ────────────────────────────────────────────────────────────────────────
