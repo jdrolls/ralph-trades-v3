@@ -181,6 +181,29 @@ def test_profit_passthrough():
     assert build_payload(df, datetime(2026, 3, 3))["trades"][0]["Profit"] == 123.45
 
 
+def test_non_finite_floats_are_none_and_payload_is_json_safe():
+    # inf/-inf survive pd.notna (they are not NaN); without the finite-guard they would
+    # serialize to an `Infinity` token and break CAST(:trades AS jsonb) at the upsert (#1013).
+    import json
+
+    df = pd.DataFrame({
+        "EntryTime": [pd.Timestamp("2026-03-01")],
+        "ExitTime": [pd.Timestamp("2026-03-02")],
+        "Direction": ["Long"],
+        "EntryPrice": [float("inf")],
+        "ExitPrice": [float("-inf")],
+        "ExitReason": ["TP"],
+        "Profit": [float("inf")],
+    })
+
+    record = build_payload(df, datetime(2026, 3, 3))["trades"][0]
+    assert record["EntryPrice"] is None
+    assert record["ExitPrice"] is None
+    assert record["Profit"] is None
+    # allow_nan=False rejects any Infinity/NaN token — proves the payload is valid jsonb input.
+    json.dumps(build_payload(df, datetime(2026, 3, 3))["trades"], allow_nan=False)
+
+
 def test_empty_df_returns_empty():
     fresh_data_end = datetime(2026, 3, 3)
     expected = {
@@ -199,6 +222,7 @@ if __name__ == "__main__":
         test_windows_to_trailing_30d_by_latest_exit,
         test_record_shape_and_types,
         test_profit_passthrough,
+        test_non_finite_floats_are_none_and_payload_is_json_safe,
         test_empty_df_returns_empty,
     ]
     failures = 0

@@ -169,6 +169,17 @@ def compute_rth_aggregates(trades_df, session) -> dict:
     return {"rth_net_profit": net, "rth_total_trades": total, "rth_score": score}
 
 
+def _finite_float(v):
+    """float(v) for a finite value, else None. NaN/NaT AND +-inf both map to None so
+    the serialized trade never emits a non-finite token (``NaN``/``Infinity``) that would
+    make ``json.dumps`` output invalid JSON and blow up ``CAST(:trades AS jsonb)`` at the
+    upsert (#1013 review hardening — inf survives ``pd.notna`` but breaks jsonb)."""
+    if v is None or not pd.notna(v):
+        return None
+    f = float(v)
+    return f if np.isfinite(f) else None
+
+
 def build_fresh_trades_payload(trades_df, fresh_data_end, window_days: int = 30) -> dict:
     """Serialize trailing ``window_days`` of FRESH backtest trades into the
     RawBacktestTrade wire shape consumed by ``filterBacktestWindow()`` (#1013).
@@ -209,10 +220,10 @@ def build_fresh_trades_payload(trades_df, fresh_data_end, window_days: int = 30)
             "ExitTime": exit_time.isoformat() if pd.notna(exit_time) else None,
             "CloseTime": exit_time.isoformat() if pd.notna(exit_time) else None,
             "Direction": str(direction) if pd.notna(direction) else None,
-            "EntryPrice": float(entry_price) if pd.notna(entry_price) else None,
-            "ExitPrice": float(exit_price) if pd.notna(exit_price) else None,
+            "EntryPrice": _finite_float(entry_price),
+            "ExitPrice": _finite_float(exit_price),
             "ExitReason": str(exit_reason) if pd.notna(exit_reason) else None,
-            "Profit": float(profit) if pd.notna(profit) else None,
+            "Profit": _finite_float(profit),
         })
 
     data_start = sliced["EntryTime"].min() if not sliced.empty else None
@@ -550,26 +561,37 @@ def persist_winner_scores(db, winner: dict, computed: dict) -> dict:
 
     payload = computed.get("fresh_trades_payload")
     if payload is not None:
-        db.execute(text("""
-            INSERT INTO winner_fresh_trades (
-                winner_id, computed_at, data_start, data_end, window_days, trades
-            ) VALUES (
-                :winner_id, :computed_at, :data_start, :data_end, :window_days,
-                CAST(:trades AS jsonb)
-            ) ON CONFLICT (winner_id) DO UPDATE SET
-                computed_at = EXCLUDED.computed_at,
-                data_start = EXCLUDED.data_start,
-                data_end = EXCLUDED.data_end,
-                window_days = EXCLUDED.window_days,
-                trades = EXCLUDED.trades
-        """), {
-            "winner_id": wid,
-            "computed_at": now,
-            "data_start": payload["data_start"],
-            "data_end": payload["data_end"],
-            "window_days": payload["window_days"],
-            "trades": json.dumps(payload["trades"]),
-        })
+        # #1013 is a PURELY ADDITIVE dashboard feature. Isolate its upsert in its OWN
+        # nested savepoint so a fresh-trades write failure (e.g. migration not yet applied
+        # on this box, or a bad jsonb payload) can NEVER roll back the promotion-gating
+        # UPDATE winners + INSERT winner_score_history above it. Failing the display write
+        # must degrade to "no fresh trades this run", not discard the score refresh that
+        # gates live promotion (#533/#531 partial-loss posture; review finding on PR #1016).
+        try:
+            with db.begin_nested():
+                db.execute(text("""
+                    INSERT INTO winner_fresh_trades (
+                        winner_id, computed_at, data_start, data_end, window_days, trades
+                    ) VALUES (
+                        :winner_id, :computed_at, :data_start, :data_end, :window_days,
+                        CAST(:trades AS jsonb)
+                    ) ON CONFLICT (winner_id) DO UPDATE SET
+                        computed_at = EXCLUDED.computed_at,
+                        data_start = EXCLUDED.data_start,
+                        data_end = EXCLUDED.data_end,
+                        window_days = EXCLUDED.window_days,
+                        trades = EXCLUDED.trades
+                """), {
+                    "winner_id": wid,
+                    "computed_at": now,
+                    "data_start": payload["data_start"],
+                    "data_end": payload["data_end"],
+                    "window_days": payload["window_days"],
+                    "trades": json.dumps(payload["trades"]),
+                })
+        except Exception as e:
+            print(f"  ⚠ winner_fresh_trades upsert skipped for {wid[:8]} "
+                  f"(score refresh preserved): {e}")
 
     return {
         "winner_id": computed["winner_id"],
