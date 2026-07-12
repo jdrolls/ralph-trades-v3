@@ -224,7 +224,7 @@ class OptimizerState(Base):
     regime_id: Mapped[int] = mapped_column(Integer, ForeignKey("regimes.id"))
     mode: Mapped[str] = mapped_column(String(10), default="eval")  # V5.1: 'eval' or 'pa'
 
-    model_pickle: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
+    model_pickle: Mapped[Optional[bytes]] = mapped_column(LargeBinary, deferred=True)
     observation_count: Mapped[int] = mapped_column(Integer, default=0)
     best_score: Mapped[Optional[float]] = mapped_column(Float)
     best_params: Mapped[Optional[dict]] = mapped_column(JSONB)
