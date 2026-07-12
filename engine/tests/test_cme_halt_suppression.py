@@ -38,6 +38,7 @@ from src.live.session import (  # noqa: E402
     RTH,
     SESSION_GRID_NAMES,
     SessionConfig,
+    cme_globex_open,
     in_cme_maintenance_halt,
     session_name_to_config,
 )
@@ -95,6 +96,20 @@ def test_dst_anchored_not_utc_band():
     assert est.utctimetuple().tm_hour == 22
     assert in_cme_maintenance_halt(edt) is True
     assert in_cme_maintenance_halt(est) is True
+
+
+def test_globex_open_envelope_covers_weekend_and_daily_halt():
+    # Recovery uses this global market predicate, rather than a seat's own
+    # RTH/ASIA session, so a post-session safety exit is only parked while no
+    # CME order could possibly execute.
+    assert cme_globex_open(_et(2026, 7, 11, 12, 0)) is False  # Saturday
+    assert cme_globex_open(_et(2026, 7, 12, 17, 59)) is False  # Sunday pre-open
+    assert cme_globex_open(_et(2026, 7, 12, 18, 0)) is True    # Sunday reopen
+    assert cme_globex_open(_et(*EDT_DAY, 17, 30)) is False     # daily halt buffer
+    assert cme_globex_open(_et(*EDT_DAY, 18, 5)) is True       # resumed
+    assert cme_globex_open(_et(2026, 7, 17, 16, 54, 59)) is True  # Friday pre-buffer
+    assert cme_globex_open(_et(2026, 7, 17, 16, 55)) is False     # conservative buffer
+    assert cme_globex_open(_et(2026, 7, 17, 17, 0)) is False   # Friday close
 
 
 # --------------------------------------------------------------------------------------

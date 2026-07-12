@@ -157,6 +157,75 @@ async def should_fire(
         return True
 
 
+async def has_fired_once(alert_type: str, subject_id: str) -> bool:
+    """Return whether a terminal alert was successfully delivered for this incident.
+
+    Fail-open: a DB error returns ``False`` so the caller retries the operator
+    page rather than treating an unknown dedup state as already delivered.
+    """
+    try:
+        from sqlalchemy import text
+        from src.database.connection import get_async_db
+    except Exception as e:  # pragma: no cover — defensive
+        log.warning("alert_dedup_import_failed: %s", str(e))
+        return False
+
+    sql = text("""
+        SELECT EXISTS (
+            SELECT 1 FROM alert_dedup
+             WHERE alert_type = :alert_type AND subject_id = :subject_id
+        ) AS has_fired
+    """)
+    try:
+        async with get_async_db() as db:
+            result = await db.execute(
+                sql, {"alert_type": alert_type, "subject_id": subject_id}
+            )
+            row = result.first()
+            if row is None:
+                log.warning(
+                    "alert_dedup_no_returning_row: alert_type=%s subject_id=%s",
+                    alert_type, subject_id,
+                )
+                return False
+            return bool(row[0])
+    except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
+        log.warning(
+            "alert_dedup_has_fired_once_error: alert_type=%s subject_id=%s error=%s",
+            alert_type, subject_id, str(e),
+        )
+        return False
+
+
+async def record_fired_once(alert_type: str, subject_id: str) -> None:
+    """Persist a terminal-alert delivery after its transport confirms success.
+
+    This is intentionally separate from :func:`has_fired_once`: persisting a
+    dedup row *before* a Telegram send could permanently suppress a page that
+    never arrived. A rare concurrent duplicate is safer than that failure mode.
+    """
+    try:
+        from sqlalchemy import text
+        from src.database.connection import get_async_db
+    except Exception as e:  # pragma: no cover — defensive
+        log.warning("alert_dedup_import_failed: %s", str(e))
+        return
+
+    sql = text("""
+        INSERT INTO alert_dedup (alert_type, subject_id, first_fired, last_fired)
+        VALUES (:alert_type, :subject_id, NOW(), NOW())
+        ON CONFLICT (alert_type, subject_id) DO NOTHING
+    """)
+    try:
+        async with get_async_db() as db:
+            await db.execute(sql, {"alert_type": alert_type, "subject_id": subject_id})
+    except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
+        log.warning(
+            "alert_dedup_record_fired_once_error: alert_type=%s subject_id=%s error=%s",
+            alert_type, subject_id, str(e),
+        )
+
+
 def should_fire_sync(
     alert_type: str,
     subject_id: str,

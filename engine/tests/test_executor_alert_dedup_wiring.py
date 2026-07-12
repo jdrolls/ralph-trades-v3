@@ -9,8 +9,7 @@ and ordering relative to other branches (creds check, message build, etc.).
 This file covers:
 
   1. `_notify_flatten_failure(strategy, instrument)` →
-     - calls `should_fire("orphan_quarantine", str(strategy.id),
-        window_minutes=120)`
+     - looks up and records `orphan_quarantine` only after Telegram delivery
      - calls AFTER the Telegram-creds check (#231 M2): if token/chat_id
         are missing, should_fire must NOT be called (otherwise we mutate
         dedup state for an alert we never send and silently suppress the
@@ -42,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -77,7 +77,7 @@ def _make_strategy(
         broker_account_name=broker_account_name,
         instrument_id=instrument_id,
         live_instrument_id=live_instrument_id,
-        orphan_quarantined_at=None,
+        orphan_quarantined_at=datetime(2026, 7, 12, 12, 0),
     )
 
 
@@ -124,28 +124,35 @@ class _SettingsStub:
 @pytest.mark.asyncio
 async def test_notify_flatten_failure_calls_should_fire_with_correct_args():
     """When creds are present and dedup says fire, the call site must:
-      - call should_fire("orphan_quarantine", str(strategy.id),
-         window_minutes=120)
+      - call should_fire_once("orphan_quarantine", str(strategy.id))
       - then POST to Telegram.
     """
     ex = _make_executor()
     strat = _make_strategy(strategy_id=42)
-    fake_should_fire = AsyncMock(return_value=True)
+    fake_has_fired_once = AsyncMock(return_value=False)
+    fake_record_fired_once = AsyncMock()
     fake_settings = _SettingsStub()
 
     # httpx.AsyncClient.post must not actually hit the network.
     mock_client = AsyncMock()
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=False)
-    mock_client.post = AsyncMock(return_value=None)
+    response = MagicMock()
+    response.raise_for_status.return_value = None
+    mock_client.post = AsyncMock(return_value=response)
 
-    with patch("src.live._alert_dedup.should_fire", fake_should_fire), patch(
+    with patch("src.live._alert_dedup.has_fired_once", fake_has_fired_once), patch(
+        "src.live._alert_dedup.record_fired_once", fake_record_fired_once
+    ), patch(
         "src.config.get_settings", return_value=fake_settings
     ), patch("httpx.AsyncClient", return_value=mock_client):
         await ex._notify_flatten_failure(strat, "ES.v.0")
 
-    fake_should_fire.assert_awaited_once_with(
-        "orphan_quarantine", "42", window_minutes=120
+    fake_has_fired_once.assert_awaited_once_with(
+        "orphan_quarantine", "42:2026-07-12T12:00:00"
+    )
+    fake_record_fired_once.assert_awaited_once_with(
+        "orphan_quarantine", "42:2026-07-12T12:00:00"
     )
     # Telegram POST fired (creds present, dedup said fire).
     mock_client.post.assert_awaited_once()
@@ -156,21 +163,84 @@ async def test_notify_flatten_failure_suppresses_when_dedup_returns_false():
     """should_fire=False → no Telegram POST, but should_fire still ran."""
     ex = _make_executor()
     strat = _make_strategy(strategy_id=42)
-    fake_should_fire = AsyncMock(return_value=False)
+    fake_has_fired_once = AsyncMock(return_value=True)
+    fake_record_fired_once = AsyncMock()
     fake_settings = _SettingsStub()
 
     mock_client = AsyncMock()
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=False)
-    mock_client.post = AsyncMock(return_value=None)
+    response = MagicMock()
+    response.raise_for_status.return_value = None
+    mock_client.post = AsyncMock(return_value=response)
 
-    with patch("src.live._alert_dedup.should_fire", fake_should_fire), patch(
+    with patch("src.live._alert_dedup.has_fired_once", fake_has_fired_once), patch(
+        "src.live._alert_dedup.record_fired_once", fake_record_fired_once
+    ), patch(
         "src.config.get_settings", return_value=fake_settings
     ), patch("httpx.AsyncClient", return_value=mock_client):
         await ex._notify_flatten_failure(strat, "ES.v.0")
 
-    fake_should_fire.assert_awaited_once()
+    fake_has_fired_once.assert_awaited_once()
+    fake_record_fired_once.assert_not_called()
     mock_client.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_notify_flatten_failure_is_single_shot_until_orphan_is_cleared():
+    """#1011: post-session retries cannot repeat the initial orphan page."""
+    ex = _make_executor()
+    strat = _make_strategy(strategy_id=42)
+    fake_has_fired_once = AsyncMock(side_effect=[False, True])
+    fake_record_fired_once = AsyncMock()
+    fake_settings = _SettingsStub()
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+    response = MagicMock()
+    response.raise_for_status.return_value = None
+    mock_client.post = AsyncMock(return_value=response)
+
+    with patch("src.live._alert_dedup.has_fired_once", fake_has_fired_once), patch(
+        "src.live._alert_dedup.record_fired_once", fake_record_fired_once
+    ), patch(
+        "src.config.get_settings", return_value=fake_settings
+    ), patch("httpx.AsyncClient", return_value=mock_client):
+        await ex._notify_flatten_failure(strat, "ES.v.0")
+        await ex._notify_flatten_failure(strat, "ES.v.0")
+
+    assert fake_has_fired_once.await_count == 2
+    fake_record_fired_once.assert_awaited_once()
+    mock_client.post.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_notify_flatten_failure_records_only_after_confirmed_delivery():
+    """A Telegram transport failure leaves the incident eligible for a retry."""
+    ex = _make_executor()
+    strat = _make_strategy(strategy_id=42)
+    fake_has_fired_once = AsyncMock(side_effect=[False, False])
+    fake_record_fired_once = AsyncMock()
+    fake_settings = _SettingsStub()
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+    response = MagicMock()
+    response.raise_for_status.return_value = None
+    mock_client.post = AsyncMock(side_effect=[OSError("telegram unavailable"), response])
+
+    with patch("src.live._alert_dedup.has_fired_once", fake_has_fired_once), patch(
+        "src.live._alert_dedup.record_fired_once", fake_record_fired_once
+    ), patch(
+        "src.config.get_settings", return_value=fake_settings
+    ), patch("httpx.AsyncClient", return_value=mock_client):
+        await ex._notify_flatten_failure(strat, "ES.v.0")
+        await ex._notify_flatten_failure(strat, "ES.v.0")
+
+    assert mock_client.post.await_count == 2
+    fake_record_fired_once.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -181,18 +251,18 @@ async def test_notify_flatten_failure_does_not_dedup_when_creds_missing():
     """
     ex = _make_executor()
     strat = _make_strategy(strategy_id=42)
-    fake_should_fire = AsyncMock(return_value=True)
+    fake_has_fired_once = AsyncMock(return_value=False)
     fake_settings_no_creds = _SettingsStub(
         telegram_bot_token="", telegram_chat_id=""
     )
 
-    with patch("src.live._alert_dedup.should_fire", fake_should_fire), patch(
+    with patch("src.live._alert_dedup.has_fired_once", fake_has_fired_once), patch(
         "src.config.get_settings", return_value=fake_settings_no_creds
     ):
         await ex._notify_flatten_failure(strat, "ES.v.0")
 
-    fake_should_fire.assert_not_called(), (
-        "M2 regression: should_fire ran even though Telegram creds were "
+    fake_has_fired_once.assert_not_called(), (
+        "M2 regression: dedup ran even though Telegram creds were "
         "missing — first real alert after creds are added at runtime will "
         "be silently suppressed by the dedup row this no-op wrote"
     )
@@ -317,7 +387,7 @@ def test_clear_orphan_state_deletes_dedup_row_inline():
     assert 99 not in ex._orphan_retry_state
     assert 99 not in ex._recovery_tasks
 
-    # At least one DELETE FROM alert_dedup ran, with the right key.
+    # At least one DELETE FROM alert_dedup ran for both orphan incident keys.
     deletes = [
         (stmt, params)
         for stmt, params in executed
@@ -329,9 +399,10 @@ def test_clear_orphan_state_deletes_dedup_row_inline():
         "had a shutdown race; the inline sync DELETE is what guarantees "
         "the dedup row is gone before the next orphan event."
     )
-    _, params = deletes[0]
-    assert params.get("t") == "orphan_quarantine"
-    assert params.get("s") == "99"
+    stmt, params = deletes[0]
+    assert "orphan_quarantine" in stmt
+    assert "orphan_recovery_exhausted" in stmt
+    assert params == {"s": "99", "prefix": "99:%"}
 
 
 def test_clear_orphan_state_swallows_dedup_db_error():

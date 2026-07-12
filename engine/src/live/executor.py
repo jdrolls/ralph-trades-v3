@@ -3290,6 +3290,27 @@ class StrategyExecutor:
             now = now.replace(tzinfo=_SESSION_ET)
         return in_cme_maintenance_halt(now.astimezone(_SESSION_ET))
 
+    def _is_cme_market_open(self, now: Optional[datetime] = None) -> bool:
+        """Standard CME market-open seam for safety recovery paths (#1011).
+
+        This deliberately uses the global Globex envelope, not a strategy's
+        session window: an RTH strategy can still need a safety flatten outside
+        RTH while Globex is trading. The shared helper covers weekend and daily
+        maintenance closures with ET/DST-correct semantics.
+        """
+        now = now or datetime.now(_SESSION_ET)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=_SESSION_ET)
+        return cme_globex_open(now.astimezone(_SESSION_ET))
+
+    @staticmethod
+    def _orphan_alert_subject(strategy: LiveStrategy) -> str:
+        """Stable dedup subject for one quarantine event, not one strategy forever."""
+        quarantined_at = strategy.orphan_quarantined_at
+        if isinstance(quarantined_at, datetime):
+            return f"{strategy.id}:{quarantined_at.isoformat()}"
+        return f"{strategy.id}:unknown"
+
     async def _send_order_now(
         self,
         strategy: "LiveStrategy",
@@ -6008,16 +6029,18 @@ class StrategyExecutor:
     async def _notify_flatten_failure(self, strategy: LiveStrategy, instrument: str) -> None:
         """V4.1.2: Telegram alert when session flatten fails after retries.
 
-        V4.1.38 / issue #224: deduped via Postgres-backed `alert_dedup` so the
-        same orphan-quarantined strategy can only re-alert every 120 minutes.
+        V4.1.38 / issue #224 and #1011: deduped via Postgres-backed
+        `alert_dedup` so the same orphan-quarantined strategy emits exactly
+        one initial alert until that orphan is cleared.
         Replaces the in-memory `_orphan_alerted` set introduced in V4.1.37
         (PR #228) — that was an explicit stopgap with a forward-compat note
-        pointing at #224. Window is 120 min, keyed on strategy_id, and
+        pointing at #224. The incident key includes the quarantine timestamp,
+        so a failed acknowledgement cannot suppress a later orphan event, and
         `_clear_orphan_state` calls `acknowledge` so a fresh orphan on the
         same strategy in the next session re-alerts immediately instead of
         being suppressed under the prior incident's window.
 
-        V4.1.39 / issue #231 M2: creds-check runs BEFORE should_fire so the
+        V4.1.39 / issue #231 M2: creds-check runs BEFORE dedup so the
         dedup row is only mutated on an alert we actually *send*. The prior
         order ("dedup first, then bail if no creds") mutated the dedup state
         even when Telegram was unconfigured, so if creds were added at
@@ -6046,10 +6069,9 @@ class StrategyExecutor:
         if not token or not chat_id:
             return
 
-        from src.live._alert_dedup import should_fire
-        if not await should_fire(
-            "orphan_quarantine", str(strategy.id), window_minutes=120
-        ):
+        from src.live._alert_dedup import has_fired_once, record_fired_once
+        subject = self._orphan_alert_subject(strategy)
+        if await has_fired_once("orphan_quarantine", subject):
             return
         strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
         msg = (
@@ -6062,21 +6084,10 @@ class StrategyExecutor:
             f"If auto-recovery fails you will receive ONE more message with next steps.\n"
             f"(See logs/flatten_retry.log for per-attempt forensic detail.)"
         )
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        # V4.1.37 hardening (PR #228 review): catch ONLY transport-level
-        # errors. A blanket `except Exception` was swallowing programming
-        # errors (ImportError / NameError / AttributeError / TypeError /
-        # KeyError) that should bubble. Narrowing here lets real bugs
-        # crash loudly while transient network/HTTP failures still log
-        # and continue.
-        import httpx
-        try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
-        except (httpx.HTTPError, httpx.TimeoutException, OSError, asyncio.TimeoutError) as e:
-            log.warning("telegram_flatten_alert_failed: %s", str(e))
+        if await self._send_telegram(msg):
+            await record_fired_once("orphan_quarantine", subject)
 
-    async def _send_telegram(self, msg: str) -> None:
+    async def _send_telegram(self, msg: str) -> bool:
         """V4.1.37 (issue #221): minimal Telegram helper for recovery outcome alerts.
 
         Centralized so the recovery-success and recovery-exhausted messages
@@ -6093,17 +6104,20 @@ class StrategyExecutor:
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
-            return
+            return False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         import httpx
         try:
             async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(
+                response = await client.post(
                     url,
                     json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
                 )
+                response.raise_for_status()
+                return True
         except (httpx.HTTPError, httpx.TimeoutException, OSError, asyncio.TimeoutError) as e:
             log.warning("telegram_recovery_alert_failed: %s", str(e))
+            return False
 
     def _is_heartbeat_time_exit_due(
         self, strategy: LiveStrategy, *, now_utc: datetime,
@@ -6721,6 +6735,20 @@ class StrategyExecutor:
         # block below only covers the recover-here path.
         cancel_skipped = False
 
+        async def _wait_for_market_open() -> None:
+            parked = False
+            while not self._is_cme_market_open():
+                if not parked:
+                    parked = True
+                    log.info(
+                        "orphan_recovery_parked_market_closed: strategy_id=%d instrument=%s",
+                        strategy.id, ct_instrument,
+                    )
+                # Keep this task alive through the closure so GLOBEX/None-session
+                # seats resume at reopen; the post-session sweep only owns
+                # windowed sessions.
+                await asyncio.sleep(60)
+
         async def _clear_leftover_before_flat_exit() -> None:
             # Idempotent safety net: a no-op read when there are no leftover legs.
             # Only meaningful once a cancel was skipped this run. Best-effort — never
@@ -6737,8 +6765,14 @@ class StrategyExecutor:
 
         from sqlalchemy import text
 
+        await _wait_for_market_open()
         for delay in delays:
             await asyncio.sleep(delay)
+
+            # The market may close while waiting for a later backoff slot.
+            # Park without a broker call or terminal alert, then resume this
+            # same task when CME reopens.
+            await _wait_for_market_open()
 
             # Early-exit conditions: quarantine cleared from under us, or
             # position became flat via some other path (e.g., NT auto-flat
@@ -6997,7 +7031,19 @@ class StrategyExecutor:
                 strategy.id, strategy.broker_account_name,
             )
             return
-        await self._send_telegram(
+        from src.config import get_settings
+        settings = get_settings()
+        if not settings.telegram_bot_token or not settings.telegram_chat_id:
+            return
+        from src.live._alert_dedup import has_fired_once, record_fired_once
+        subject = self._orphan_alert_subject(strategy)
+        if await has_fired_once("orphan_recovery_exhausted", subject):
+            log.info(
+                "orphan_recovery_exhausted_alert_suppressed: strategy_id=%d",
+                strategy.id,
+            )
+            return
+        delivered = await self._send_telegram(
             format_recovery_exhausted_msg(
                 strategy_name=strategy_name,
                 strategy_id=strategy.id,
@@ -7008,6 +7054,8 @@ class StrategyExecutor:
                 last_detail=last_detail,
             )
         )
+        if delivered:
+            await record_fired_once("orphan_recovery_exhausted", subject)
 
     def _count_open_sibling_positions(self, exclude_strategy_id: int) -> int:
         """#831: count OPEN live_positions rows on strategies OTHER than this one.
@@ -7334,7 +7382,7 @@ class StrategyExecutor:
         instead, which adds DB-side verification of broker state.
 
         V4.1.38 / issue #224: also acknowledges the Postgres-backed orphan
-        dedup row so the NEXT orphan-quarantine on this strategy re-alerts
+        dedup rows so the NEXT orphan-quarantine on this strategy re-alerts
         immediately instead of being suppressed under the prior incident's
         120-min dedup window. This supersedes the V4.1.37 in-memory
         `_orphan_alerted` set (PR #228) which was an explicit stopgap with
@@ -7366,16 +7414,18 @@ class StrategyExecutor:
         # leaving a stale dedup row that suppresses the NEXT orphan alert
         # for up to 120 minutes. Sync DELETE is fast (one round-trip on a
         # PK-indexed row) and lands deterministically before this method
-        # returns. Errors swallowed — at worst the dedup row times out on
-        # the 120-min boundary anyway.
+        # returns. Errors are swallowed: incident subjects include the
+        # quarantine timestamp, so a stale row cannot suppress a later
+        # distinct orphan event.
         try:
             with get_db() as db:
                 db.execute(
                     text(
                         "DELETE FROM alert_dedup "
-                        "WHERE alert_type = :t AND subject_id = :s"
+                        "WHERE alert_type IN ('orphan_quarantine', 'orphan_recovery_exhausted') "
+                        "AND (subject_id = :s OR subject_id LIKE :prefix)"
                     ),
-                    {"t": "orphan_quarantine", "s": str(strategy.id)},
+                    {"s": str(strategy.id), "prefix": f"{strategy.id}:%"},
                 )
         except Exception as e:
             log.warning(
@@ -12031,6 +12081,12 @@ class StrategyExecutor:
                         and strategy.current_position != 0
                         and strategy.id not in self._flatten_pending
                     ):
+                        continue
+                    # A recovery cannot succeed while the standard CME market
+                    # is closed. Do not issue futile closeposition calls or
+                    # spawn a recovery task that will only page during the
+                    # weekend / daily maintenance break (#1011).
+                    if not self._is_cme_market_open():
                         continue
                     # V4.1.16: Throttle retries on already-quarantined strategies
                     # so we don't hammer CT every executor tick (~1s).

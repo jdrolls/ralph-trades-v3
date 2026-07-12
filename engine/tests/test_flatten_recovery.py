@@ -31,7 +31,7 @@ import os
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -613,9 +613,14 @@ class _DriveExecutor:
         # Track close_position calls for assertion.
         self.close_position_calls: list = []
         self.save_state_calls: list = []
+        # Recovery tests run independently of wall-clock / weekend state;
+        # production supplies the real shared CME predicate.
+        self._is_cme_market_open = lambda: True
+        self._orphan_alert_subject = lambda strategy: f"{strategy.id}:test-incident"
 
-    async def _send_telegram(self, msg: str) -> None:
+    async def _send_telegram(self, msg: str) -> bool:
         self.sent_telegrams.append(msg)
+        return True
 
     def _clear_orphan_state(self, strategy) -> None:
         strategy.orphan_quarantined_at = None
@@ -791,6 +796,173 @@ async def test_run_orphan_recovery_clear_orphan_race(monkeypatch):
     assert len(aborted) == 1, (
         f"expected single abort log line, got {len(aborted)}: captured={captured!r}"
     )
+
+
+@pytest.mark.asyncio
+async def test_run_orphan_recovery_parks_while_cme_is_closed(monkeypatch):
+    """#1011: no broker call or terminal page while CME is closed."""
+    from src.live import executor as ex_mod
+
+    trader = _StubCTTrader()
+    harness = _DriveExecutor(trader)
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime.now()
+    market_states = iter([False, True])
+
+    def _market_open():
+        return next(market_states, True)
+
+    harness._is_cme_market_open = _market_open
+
+    async def _wake_then_clear(_s):
+        strategy.orphan_quarantined_at = None
+        strategy.current_position = 0
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _wake_then_clear)
+
+    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
+    await run_recovery(strategy, "M2K.v.0")
+
+    assert trader.get_positions_calls == []
+    assert trader.cancel_calls == []
+    assert trader.place_order_calls == []
+    assert harness.sent_telegrams == []
+
+
+@pytest.mark.asyncio
+async def test_run_orphan_recovery_resumes_after_cme_reopens_for_globex_seat(monkeypatch):
+    """#1011: a GLOBEX seat (no session window) retries after a CME closure.
+
+    The post-session sweep cannot pick up a ``session=None`` strategy. Its
+    already-spawned recovery task must therefore stay alive through the halt
+    and reach the broker once Globex reopens.
+    """
+    from src.live import executor as ex_mod
+
+    async def _no_sleep(_s):
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+    attempt = AsyncMock(return_value=(False, {"counter_error": "offline"}))
+    monkeypatch.setattr(ex_mod, "attempt_second_path_flatten", attempt)
+    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", AsyncMock(return_value=True))
+    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", AsyncMock())
+    monkeypatch.setattr(
+        "src.config.get_settings",
+        lambda: type("Settings", (), {
+            "ralph_flatten_recovery_minutes": 1,
+            "telegram_bot_token": "token",
+            "telegram_chat_id": "chat",
+        })(),
+    )
+
+    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
+    trader = _StubCTTrader(positions_sequence=[[open_pos]])
+    harness = _DriveExecutor(trader)
+    market_states = iter([False, True, True])
+    harness._is_cme_market_open = lambda: next(market_states, True)
+    stub_db = _StubDB(rows=[
+        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
+    ])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.session = None
+    strategy.orphan_quarantined_at = datetime.now()
+
+    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
+    await run_recovery(strategy, "M2K.v.0")
+
+    attempt.assert_awaited_once()
+    assert trader.get_positions_calls == ["SimCT-Apex-1"]
+
+
+@pytest.mark.asyncio
+async def test_exhausted_recovery_alert_uses_durable_single_shot_dedup(monkeypatch):
+    """#1011: an exhausted retry emits only when the incident key is new."""
+    from src.live import executor as ex_mod
+
+    async def _no_sleep(_s):
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(
+        ex_mod, "attempt_second_path_flatten", AsyncMock(return_value=(False, {"counter_error": "offline"})),
+    )
+    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", AsyncMock(return_value=True))
+    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", AsyncMock())
+    monkeypatch.setattr(
+        "src.config.get_settings",
+        lambda: type("Settings", (), {
+            "ralph_flatten_recovery_minutes": 1,
+            "telegram_bot_token": "token",
+            "telegram_chat_id": "chat",
+        })(),
+    )
+
+    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
+    trader = _StubCTTrader(positions_sequence=[[open_pos]])
+    harness = _DriveExecutor(trader)
+    stub_db = _StubDB(rows=[_DBRow(orphan_quarantined_at=datetime.now(), current_position=2)])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime.now()
+
+    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
+    await run_recovery(strategy, "M2K.v.0")
+
+    assert harness.sent_telegrams == []
+    from src.live._alert_dedup import has_fired_once
+    assert has_fired_once.await_args.args[0] == "orphan_recovery_exhausted"
+    assert has_fired_once.await_args.args[1].startswith("56:")
+
+
+@pytest.mark.asyncio
+async def test_exhausted_alert_retries_after_telegram_credentials_are_restored(monkeypatch):
+    """#1011: missing creds must not consume a terminal-alert dedup key."""
+    from src.live import executor as ex_mod
+
+    async def _no_sleep(_s):
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(
+        ex_mod, "attempt_second_path_flatten", AsyncMock(return_value=(False, {"counter_error": "offline"})),
+    )
+    has_fired_once = AsyncMock(return_value=False)
+    record_fired_once = AsyncMock()
+    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", has_fired_once)
+    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", record_fired_once)
+    settings = type("Settings", (), {
+        "ralph_flatten_recovery_minutes": 1,
+        "telegram_bot_token": "",
+        "telegram_chat_id": "",
+    })()
+    monkeypatch.setattr("src.config.get_settings", lambda: settings)
+
+    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
+    trader = _StubCTTrader(positions_sequence=[[open_pos], [open_pos]])
+    harness = _DriveExecutor(trader)
+    stub_db = _StubDB(rows=[
+        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
+        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
+    ])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime.now()
+    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
+
+    await run_recovery(strategy, "M2K.v.0")
+    has_fired_once.assert_not_awaited()
+    record_fired_once.assert_not_awaited()
+    assert harness.sent_telegrams == []
+
+    settings.telegram_bot_token = "token"
+    settings.telegram_chat_id = "chat"
+    await run_recovery(strategy, "M2K.v.0")
+
+    has_fired_once.assert_awaited_once()
+    record_fired_once.assert_awaited_once()
+    assert len(harness.sent_telegrams) == 1
 
 
 @pytest.mark.asyncio
