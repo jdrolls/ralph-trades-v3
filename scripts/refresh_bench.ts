@@ -4079,6 +4079,17 @@ async function rotateFirm(
   // #987 pressure valve: at most ROTATE_IMMUNE_SHARE_CAP of a firm's testing bench may be
   // accruing-immune, else immunity could freeze the whole bench and starve rotation. Compute the
   // accruing-immune testing seats oldest-first; the oldest overflow above the cap lose immunity.
+  // The cap denominator is the TESTING-only count (the rotatable pool), NOT `total` above (which
+  // includes graduated seats for the capacity gate): graduated seats are not rotation candidates,
+  // so counting them would inflate the cap and let 100% of the *testing* bench stay immune for a
+  // cycle — the exact freeze this valve exists to prevent (money-path review #1005, low-1).
+  const testing = await sql<{ n: number }[]>`
+    SELECT COUNT(*)::int AS n
+    FROM forward_test_bench
+    WHERE firm = ${cfg.firm}
+      AND status = 'testing'
+  `;
+  const testingTotal = testing[0]?.n ?? 0;
   const immuneAccruing = await sql<{ id: number }[]>`
     SELECT id
       FROM forward_test_bench
@@ -4089,12 +4100,12 @@ async function rotateFirm(
        AND ${benchSeatAccruing(sql)}
      ORDER BY enrolled_at ASC
   `;
-  const immuneCap = Math.floor(ROTATE_IMMUNE_SHARE_CAP * total);
+  const immuneCap = Math.floor(ROTATE_IMMUNE_SHARE_CAP * testingTotal);
   const pressureValveIds = immuneAccruing.length > immuneCap
     ? immuneAccruing.slice(0, immuneAccruing.length - immuneCap).map((r) => r.id)
     : [];
   if (pressureValveIds.length > 0) {
-    summary.rowErrors.push(`rotate(${cfg.firm}): accruing-immune share ${immuneAccruing.length}/${total} exceeds cap ${immuneCap} — releasing ${pressureValveIds.length} oldest immune seat(s) as pressure valve`);
+    summary.rowErrors.push(`rotate(${cfg.firm}): accruing-immune share ${immuneAccruing.length}/${testingTotal} testing seat(s) exceeds cap ${immuneCap} — releasing ${pressureValveIds.length} oldest immune seat(s) as pressure valve`);
   }
 
   // #987 — emit the same pressure-valve truth table in both rotation predicates. The explicit

@@ -264,6 +264,33 @@ describe('#987 rotation immunity', () => {
     expect(summary.rowErrors.some((message) => message.includes('pressure valve'))).toBe(true);
   });
 
+  test('cap denominator is testing-only: graduated seats do not inflate the immune cap', async () => {
+    // 3 testing seats, all on-pace accruing-immune, + 2 graduated seats. With a testing-only
+    // denominator: cap = floor(0.6*3) = 1, so 3 > 1 → 2 oldest released as valve (bench cannot
+    // freeze). If the cap wrongly used testing+graduated (=5 → cap 3), 3 !> 3 → valve empty → all
+    // 3 testing seats immune → frozen. This asserts the corrected testing-only denominator.
+    const firm = uniqueFirm('g');
+    await seedFirm(firm);
+    const oldest = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 15, t0Count: 0, ageDays: 30, score: 0.01 });
+    await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 15, t0Count: 0, ageDays: 20, score: 0.02 });
+    await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 15, t0Count: 0, ageDays: 10, score: 0.03 });
+    // Two graduated seats (not rotation candidates; must not count toward the cap).
+    for (let i = 0; i < 2; i += 1) {
+      const g = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 5, t0Count: 0, ageDays: 40, score: 1 + i });
+      await sql`UPDATE forward_test_bench SET status='graduated', graduated_eval_at=now() WHERE id=${g.benchId}`;
+    }
+    await seedReplacement();
+
+    const summary = await rotate(firm);
+
+    expect(summary.rowErrors.some((m) => m.includes('pressure valve'))).toBe(true);
+    // The oldest immune seat is released and becomes the rotation victim (it has the lowest score).
+    const row = await sql<{ status: string; retire_reason: string | null }[]>`
+      SELECT status, retire_reason FROM forward_test_bench WHERE id = ${oldest.benchId}
+    `;
+    expect(row[0]).toEqual({ status: 'retired', retire_reason: 'rotated_out' });
+  });
+
   test('leaves #798/#799 verification graduation behavior intact', async () => {
     const mod = await import('../refresh_bench.ts');
     const firm = uniqueFirm('f');
