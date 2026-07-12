@@ -257,7 +257,7 @@ classify_paths() {
       # Test/spec files sync to both boxes but never restart a service. This
       # precedes owned service paths so a test below api/ or dashboard/ cannot
       # become a money-path restart; a real path in the same merge still wins.
-      *.test.ts|*.test.tsx|*.spec.ts|*.spec.tsx|*/__tests__/*|*_test.py|*test_*.py|*.test.sh)
+      *.test.ts|*.test.tsx|*.spec.ts|*.spec.tsx|*/__tests__/*|test_*.py|*/test_*.py|*_test.py|*.test.sh)
                    want_sync=1;      non_doc=1 ;;
       dashboard/*) want_dashboard=1; non_doc=1 ;;
       api/*)       want_api=1;       non_doc=1 ;;
@@ -416,17 +416,19 @@ rollback_box() {
   return 0
 }
 
-# verify_web_service <host> <systemd-unit> <health-url|-> — bounded is-active
-# polling, health override, then journal error scan. Returns 0 healthy, 1
-# unhealthy. A health-200 can settle an is-active reporting lag after restart.
+# verify_web_service <host> <systemd-unit> <health-url|-> — bounded is-active +
+# health polling, then journal error scan. Returns 0 healthy, 1 unhealthy. Both
+# required checks must pass on the same attempt; retries absorb startup lag.
 verify_web_service() {
-  local host="$1" unit="$2" health="$3" ec=0 attempt active=0 healthy=0
+  local host="$1" unit="$2" health="$3" ec=0 attempt active=0 healthy=0 ok=0
   local attempts="$AUTODEPLOY_VERIFY_ATTEMPTS" interval="$AUTODEPLOY_VERIFY_INTERVAL"
   if [[ ! "$attempts" =~ ^[1-9][0-9]*$ ]] || [[ ! "$interval" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     log "✗ [$host] invalid verify retry settings: attempts=$attempts interval=$interval"
     return 1
   fi
   for ((attempt = 1; attempt <= attempts; attempt++)); do
+    active=0
+    healthy=0
     ec=0
     box_ssh "$host" "systemctl --user is-active $unit" >/dev/null 2>&1 || ec=$?
     if [ "$ec" -eq 0 ]; then active=1; fi
@@ -435,7 +437,10 @@ verify_web_service() {
       box_ssh "$host" "curl -fsS $health" >/dev/null 2>&1 || ec=$?
       if [ "$ec" -eq 0 ]; then healthy=1; fi
     fi
-    if [ "$active" -eq 1 ] || [ "$healthy" -eq 1 ]; then break; fi
+    if [ "$active" -eq 1 ] && { [ "$health" = "-" ] || [ "$healthy" -eq 1 ]; }; then
+      ok=1
+      break
+    fi
     if [ "$attempt" -lt "$attempts" ]; then
       ec=0
       sleep_between "$interval" || ec=$?
@@ -445,8 +450,8 @@ verify_web_service() {
       fi
     fi
   done
-  if [ "$active" -eq 0 ] && [ "$healthy" -eq 0 ]; then
-    log "✗ [$host] $unit not active and health check failed after $attempts attempts"
+  if [ "$ok" -eq 0 ]; then
+    log "✗ [$host] $unit failed active/health verification after $attempts attempts"
     return 1
   fi
   # Journal error scan (ERROR/Traceback in the last 60s fails). If the journal
@@ -513,7 +518,7 @@ install_and_verify_systemd_unit() {
       return 1
       ;;
   esac
-  remote+="; if [ -f \"\$repo_timer\" ]; then [ -f \"\$installed_timer\" ] || exit 1; repo_oncalendar=\"\$(grep -E '^[[:space:]]*OnCalendar=' \"\$repo_timer\" || true)\"; installed_oncalendar=\"\$(grep -E '^[[:space:]]*OnCalendar=' \"\$installed_timer\" || true)\"; [ -n \"\$repo_oncalendar\" ] && [ \"\$repo_oncalendar\" = \"\$installed_oncalendar\" ] || exit 1; fi; if [ -f \"\$repo_service\" ]; then [ -f \"\$installed_service\" ] || exit 1; repo_execstart=\"\$(grep -E '^[[:space:]]*ExecStart=' \"\$repo_service\" || true)\"; installed_execstart=\"\$(grep -E '^[[:space:]]*ExecStart=' \"\$installed_service\" || true)\"; [ -n \"\$repo_execstart\" ] && [ \"\$repo_execstart\" = \"\$installed_execstart\" ] || exit 1; fi"
+  remote+="; if [ -f \"\$repo_timer\" ]; then [ -f \"\$installed_timer\" ] || exit 1; repo_oncalendar=\"\$(grep -E '^[[:space:]]*OnCalendar=' \"\$repo_timer\" || true)\"; installed_oncalendar=\"\$(grep -E '^[[:space:]]*OnCalendar=' \"\$installed_timer\" || true)\"; if [ -n \"\$repo_oncalendar\" ]; then [ \"\$repo_oncalendar\" = \"\$installed_oncalendar\" ] || exit 1; fi; fi; if [ -f \"\$repo_service\" ]; then [ -f \"\$installed_service\" ] || exit 1; repo_execstart=\"\$(grep -E '^[[:space:]]*ExecStart=' \"\$repo_service\" || true)\"; installed_execstart=\"\$(grep -E '^[[:space:]]*ExecStart=' \"\$installed_service\" || true)\"; if [ -n \"\$repo_execstart\" ]; then [ \"\$repo_execstart\" = \"\$installed_execstart\" ] || exit 1; fi; fi"
   box_ssh "$host" "$remote" || ec=$?
   if [ "$ec" -ne 0 ]; then
     log "✗ [$host] $name systemd unit install/verify failed"
@@ -533,7 +538,7 @@ install_and_verify_systemd_unit() {
 # not guess an owner. SAFE timers are enabled immediately; HEAVY/DENY timers
 # defer --now until a safe market window to avoid Persistent=true catch-up runs.
 deploy_systemd_units() {
-  local units live_timers discovery_timers ec=0 unit file name processed="" host class enable_mode nw
+  local units live_timers discovery_timers ec=0 unit file name processed="" host class enable_mode nw units_failed=0
   units="$(changed_unit_files "$MERGE_SHA")" || ec=$?
   if [ "$ec" -ne 0 ]; then log "✗ [systemd-units] cannot derive changed unit files"; return 1; fi
   [ -n "$units" ] || { log "= [systemd-units] no changed timer/service files"; return 0; }
@@ -557,9 +562,10 @@ deploy_systemd_units() {
       host="$DISCOVERY_HOST"
       class="$(timer_class_for "$name" "$discovery_timers")"
     else
-      log "WARN: no box owns $name — installed, enable manually"
+      log "✗ [systemd-units] $name not registered in smoke-audit-timers.sh (no owning box) — installed but NOT enabled; register its box + redeploy"
       install_and_verify_systemd_unit "$LIVE_HOST" "$name" none || return 1
       install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" none || return 1
+      units_failed=1
       continue
     fi
     case "$class" in
@@ -580,7 +586,7 @@ deploy_systemd_units() {
       log "QUEUED: systemd-unit $name enable --now deferred ($class, unsafe window) next_window=$nw"
     fi
   done
-  return 0
+  return "$units_failed"
 }
 
 # deploy_web_service <service> — ralph-api or ralph-dashboard on ralph-live.
@@ -815,7 +821,7 @@ main() {
     exit 1
   fi
   if [ "${DEPLOY_QUEUED:-0}" -eq 1 ]; then
-    log "deploy partial — code on box(es), a ralph-live restart is queued (exit 42)."
+    log "deploy partial — code on box(es); a restart or timer-enable is queued for the next safe window (exit 42)."
     exit 42
   fi
   log "✓ deploy complete + verified."

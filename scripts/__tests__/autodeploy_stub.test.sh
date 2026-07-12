@@ -2,7 +2,7 @@
 # The functions/vars below are override SEAMS: redefined here and invoked
 # INDIRECTLY by the sourced autodeploy.sh functions (shellcheck can't see the
 # indirection), and `A && ok || die` is the intentional test assertion idiom.
-# shellcheck disable=SC2329,SC2034,SC2015
+# shellcheck disable=SC2329,SC2034,SC2015,SC2016
 # scripts/__tests__/autodeploy_stub.test.sh
 #
 # #880 — mandatory stub-harness (FixIssue #52 ISC) for scripts/autodeploy.sh.
@@ -170,6 +170,15 @@ grep -qE '^QUEUED: outside_safe_window next_window=' "$WORK/q.out" \
   || die "Case6 — missing machine-readable QUEUED line; got: $(cat "$WORK/q.out")"
 ok "Case6 (AC4) — gated restart emits 'QUEUED: <reason> next_window=<ts>' (exit-42 path)"
 
+# The same exit-42 flag is also produced by deferred HEAVY/DENY timer enables,
+# so the top-level message must describe both queue producers honestly.
+grep -Fq 'deploy partial — code on box(es); a restart or timer-enable is queued for the next safe window (exit 42).' "$SCRIPT" \
+  || die "Case6b — top-level exit-42 message must cover restart and timer-enable queues"
+if grep -Fq 'deploy partial — code on box(es), a ralph-live restart is queued (exit 42).' "$SCRIPT"; then
+  die "Case6b — stale ralph-live-only exit-42 message remains"
+fi
+ok "Case6b (Finding 4) — exit-42 message accurately covers restart or timer-enable queues"
+
 # ── Case 7 (AC2): SHA-assert (containment) failure aborts before any service ──
 # After pull, merge_sha is NOT reachable from HEAD (pull broke / wrong sha) →
 # rollback, service NEVER deployed. box_git fails the merge-base containment
@@ -305,42 +314,55 @@ resource
   || die "Case13 — real api runtime file must remain ralph-api"
 [ "$(printf 'api/foo.test.ts\napi/src/routes/live.ts\n' | classify_paths)" = "ralph-api code-sync" ] \
   || die "Case13 — real api file must win in a mixed test/runtime merge"
-ok "Case13 (#1018a) — test/spec paths code-sync; real runtime files retain service ownership"
+[ "$(printf 'engine/src/core/backtest_engine.py\n' | classify_paths)" = "ralph-engine" ] \
+  || die "Case13 — backtest_engine.py is runtime, not a test_ basename"
+[ "$(printf 'engine/src/live/latest_fill.py\n' | classify_paths)" = "ralph-live" ] \
+  || die "Case13 — latest_fill.py is live runtime, not a test_ basename"
+[ "$(printf 'engine/tests/test_executor.py\n' | classify_paths)" = "code-sync" ] \
+  || die "Case13 — test_executor.py basename prefix must code-sync"
+[ "$(printf 'api/src/x_test.py\n' | classify_paths)" = "code-sync" ] \
+  || die "Case13 — x_test.py suffix must code-sync"
+[ "$(printf 'engine/src/main.py\ntest_something.py\n' | classify_paths)" = "ralph-engine code-sync" ] \
+  || die "Case13 — root test_ file must code-sync beside the real engine service"
+ok "Case13 (#1018a/Finding 2) — basename-anchored Python tests code-sync without stripping runtime service ownership"
 
-# ── Case 14 (#1018b): is-active settles within a bounded retry window; health
-# can override a lag; both failing through the window remains fail-closed. ──
+# ── Case 14 (#1018b/Finding 1): is-active AND health must pass on the same
+# attempt; the bounded window still absorbs is-active startup lag. ──
+resource
+AUTODEPLOY_VERIFY_ATTEMPTS=2; AUTODEPLOY_VERIFY_INTERVAL=0
+WEB_ACTIVE_CALLS=0; WEB_HEALTH_CALLS=0; WEB_SLEEP_CALLS=0
+sleep_between() { WEB_SLEEP_CALLS=$((WEB_SLEEP_CALLS+1)); }
+box_ssh() {
+  case "$2" in
+    *"systemctl --user is-active ralph-api"*) WEB_ACTIVE_CALLS=$((WEB_ACTIVE_CALLS+1)); return 0 ;;
+    *"curl -fsS"*) WEB_HEALTH_CALLS=$((WEB_HEALTH_CALLS+1)); return 1 ;;
+    *) die "Case14a — unexpected box command: $2" ;;
+  esac
+}
+if verify_web_service live ralph-api localhost:4000/api/health; then
+  die "Case14a — active service with failing health must be unhealthy"
+fi
+[ "$WEB_ACTIVE_CALLS" -eq 2 ] && [ "$WEB_HEALTH_CALLS" -eq 2 ] && [ "$WEB_SLEEP_CALLS" -eq 1 ] \
+  || die "Case14a — bounded AND retries got active=$WEB_ACTIVE_CALLS health=$WEB_HEALTH_CALLS sleep=$WEB_SLEEP_CALLS"
+ok "Case14a (#1018b/Finding 1) — active + failing health through the window returns unhealthy"
+
 resource
 AUTODEPLOY_VERIFY_ATTEMPTS=3; AUTODEPLOY_VERIFY_INTERVAL=0
-WEB_ACTIVE_CALLS=0; WEB_SLEEP_CALLS=0
+WEB_ACTIVE_CALLS=0; WEB_HEALTH_CALLS=0; WEB_SLEEP_CALLS=0
 sleep_between() { WEB_SLEEP_CALLS=$((WEB_SLEEP_CALLS+1)); }
 box_ssh() {
   case "$2" in
     *"systemctl --user is-active ralph-api"*) WEB_ACTIVE_CALLS=$((WEB_ACTIVE_CALLS+1)); [ "$WEB_ACTIVE_CALLS" -ge 3 ] ;;
-    *"curl -fsS"*) return 1 ;;
-    *"journalctl"*) echo 0; return 0 ;;
-    *) die "Case14a — unexpected box command: $2" ;;
-  esac
-}
-verify_web_service live ralph-api localhost:4000/api/health \
-  || die "Case14a — is-active should pass within retry window"
-[ "$WEB_ACTIVE_CALLS" -eq 3 ] && [ "$WEB_SLEEP_CALLS" -eq 2 ] \
-  || die "Case14a — retries/sleeps got active=$WEB_ACTIVE_CALLS sleep=$WEB_SLEEP_CALLS"
-ok "Case14a (#1018b) — is-active retries until active within the bounded window"
-
-resource
-AUTODEPLOY_VERIFY_ATTEMPTS=2; AUTODEPLOY_VERIFY_INTERVAL=0
-sleep_between() { :; }
-box_ssh() {
-  case "$2" in
-    *"systemctl --user is-active ralph-api"*) return 1 ;;
-    *"curl -fsS"*) return 0 ;;
+    *"curl -fsS"*) WEB_HEALTH_CALLS=$((WEB_HEALTH_CALLS+1)); return 0 ;;
     *"journalctl"*) echo 0; return 0 ;;
     *) die "Case14b — unexpected box command: $2" ;;
   esac
 }
 verify_web_service live ralph-api localhost:4000/api/health \
-  || die "Case14b — health-200 must override is-active lag"
-ok "Case14b (#1018b) — health-200 overrides an is-active lag"
+  || die "Case14b — healthy endpoint plus eventual is-active must pass within window"
+[ "$WEB_ACTIVE_CALLS" -eq 3 ] && [ "$WEB_HEALTH_CALLS" -eq 3 ] && [ "$WEB_SLEEP_CALLS" -eq 2 ] \
+  || die "Case14b — retry window got active=$WEB_ACTIVE_CALLS health=$WEB_HEALTH_CALLS sleep=$WEB_SLEEP_CALLS"
+ok "Case14b (#1018b/Finding 1) — is-active lag is absorbed when both checks pass on the final attempt"
 
 resource
 AUTODEPLOY_VERIFY_ATTEMPTS=2; AUTODEPLOY_VERIFY_INTERVAL=0
@@ -357,7 +379,25 @@ if verify_web_service live ralph-api localhost:4000/api/health; then
   die "Case14c — both failed checks must remain unhealthy"
 fi
 [ "$WEB_ACTIVE_CALLS" -eq 2 ] || die "Case14c — bounded attempts got $WEB_ACTIVE_CALLS (want 2)"
-ok "Case14c (#1018b) — both checks failing through the window returns unhealthy"
+ok "Case14c (#1018b/Finding 1) — both checks failing through the window returns unhealthy"
+
+resource
+AUTODEPLOY_VERIFY_ATTEMPTS=2; AUTODEPLOY_VERIFY_INTERVAL=0
+WEB_ACTIVE_CALLS=0; WEB_SLEEP_CALLS=0
+sleep_between() { WEB_SLEEP_CALLS=$((WEB_SLEEP_CALLS+1)); }
+box_ssh() {
+  case "$2" in
+    *"systemctl --user is-active ralph-engine"*) WEB_ACTIVE_CALLS=$((WEB_ACTIVE_CALLS+1)); [ "$WEB_ACTIVE_CALLS" -ge 2 ] ;;
+    *"curl -fsS"*) die "Case14d — health '-' must not issue curl" ;;
+    *"journalctl"*) echo 0; return 0 ;;
+    *) die "Case14d — unexpected box command: $2" ;;
+  esac
+}
+verify_web_service discovery ralph-engine - \
+  || die "Case14d — healthless service must pass when is-active settles within the window"
+[ "$WEB_ACTIVE_CALLS" -eq 2 ] && [ "$WEB_SLEEP_CALLS" -eq 1 ] \
+  || die "Case14d — healthless retry got active=$WEB_ACTIVE_CALLS sleep=$WEB_SLEEP_CALLS"
+ok "Case14d (Finding 1) — health '-' omits curl but still requires is-active within the retry window"
 
 # ── Case 15 (#1017): systemd classification/ownership and the unit rail. ──
 resource
@@ -386,20 +426,17 @@ ok "Case15a (#1017) — systemd timer classifies code-sync+units; pure ownership
 resource
 MERGE_SHA="units-sha"
 UNIT_CALLS=""
-changed_unit_files() { printf '%s\n' scripts/systemd/ralph-post-market-audit.timer scripts/systemd/unknown.timer; }
+changed_unit_files() { printf '%s\n' scripts/systemd/unknown.timer; }
 list_expected_timers() {
   case "$1" in
-    live) printf '%s\n' $'ralph-post-market-audit\tSAFE' ;;
+    live) : ;;
     discovery) : ;;
     *) die "Case15b — unexpected ownership box: $1" ;;
   esac
 }
 box_ssh() { UNIT_CALLS+="$1|$2\n"; return 0; }
-deploy_systemd_units || die "Case15b — systemd units rail should succeed with stubs"
-printf '%b' "$UNIT_CALLS" | grep -Fq "$LIVE_HOST|repo=~/live/ralph-trades-v3; unit=ralph-post-market-audit" \
-  || die "Case15b — live timer was not installed on live: $UNIT_CALLS"
-printf '%b' "$UNIT_CALLS" | grep -Fq 'systemctl --user enable --now "$unit.timer"' \
-  || die "Case15b — owned timer did not enable --now its timer"
+DRC=0; deploy_systemd_units > "$WORK/case15b.out" || DRC=$?
+[ "$DRC" -eq 1 ] || die "Case15b — unregistered unit must fail the rail (got $DRC)"
 printf '%b' "$UNIT_CALLS" | grep -Fq "$LIVE_HOST|repo=~/live/ralph-trades-v3; unit=unknown" \
   || die "Case15b — unknown unit not install-only on live"
 printf '%b' "$UNIT_CALLS" | grep -Fq "$DISCOVERY_HOST|repo=~/live/ralph-trades-v3; unit=unknown" \
@@ -407,7 +444,30 @@ printf '%b' "$UNIT_CALLS" | grep -Fq "$DISCOVERY_HOST|repo=~/live/ralph-trades-v
 UNKNOWN_CALLS="$(printf '%b' "$UNIT_CALLS" | grep -F 'unit=unknown' || true)"
 printf '%s\n' "$UNKNOWN_CALLS" | grep -Fq 'systemctl --user enable' \
   && die "Case15b — unknown unit must remain install-only (no enable command)"
-ok "Case15b (#1017) — units rail enables owned timer on live; unknown unit installs only"
+grep -Fq '✗ [systemd-units] unknown not registered in smoke-audit-timers.sh (no owning box) — installed but NOT enabled; register its box + redeploy' "$WORK/case15b.out" \
+  || die "Case15b — loud unregistered failure message missing: $(cat "$WORK/case15b.out")"
+ok "Case15b (#1017/Finding 3) — unregistered timer installs on both boxes but fails loudly"
+
+resource
+MERGE_SHA="units-sha"
+UNIT_CALLS=""
+changed_unit_files() { printf '%s\n' scripts/systemd/unknown.timer scripts/systemd/ralph-post-market-audit.timer; }
+list_expected_timers() {
+  case "$1" in
+    live) printf '%s\n' $'ralph-post-market-audit\tSAFE' ;;
+    discovery) : ;;
+    *) die "Case15c — unexpected ownership box: $1" ;;
+  esac
+}
+box_ssh() { UNIT_CALLS+="$1|$2\n"; return 0; }
+DRC=0; deploy_systemd_units > "$WORK/case15c.out" || DRC=$?
+[ "$DRC" -eq 1 ] || die "Case15c — mixed registered/unregistered rail must report failure (got $DRC)"
+printf '%b' "$UNIT_CALLS" | grep -Fq "$LIVE_HOST|repo=~/live/ralph-trades-v3; unit=ralph-post-market-audit" \
+  || die "Case15c — registered timer after unknown sibling was not installed: $UNIT_CALLS"
+REGISTERED_CALLS="$(printf '%b' "$UNIT_CALLS" | grep -F 'unit=ralph-post-market-audit' || true)"
+printf '%s\n' "$REGISTERED_CALLS" | grep -Fq 'systemctl --user enable --now "$unit.timer"' \
+  || die "Case15c — registered timer after unknown sibling was not enabled --now"
+ok "Case15c (Finding 3) — unregistered timer does not abort the loop; registered sibling still installs+enables, overall rc=1"
 
 # ── Case 16: HEAVY/DENY timer --now is gated by the market-safe window. ──
 resource
@@ -490,5 +550,31 @@ grep -Fq 'systemctl --user enable --now' "$WORK/capture-schedule.remote" \
 grep -Fq 'systemctl --user is-active' "$WORK/capture-schedule.remote" \
   && die "Case17 — captured schedule command contains is-active assertion"
 ok "Case17 — literal now/schedule remote captures prove enable and active assertions are mode-correct"
+
+# ── Case 17b (Finding 5): execute the actual captured remote command against
+# matching timer/service copies whose optional compared directives are absent.
+# OnUnitActiveSec is a valid non-OnCalendar timer schedule.
+resource
+box_ssh() { printf '%s' "$2" > "$WORK/capture-no-oncalendar.remote"; return 0; }
+install_and_verify_systemd_unit capture-host no-oncalendar none \
+  || die "Case17b — no-OnCalendar command capture failed"
+NO_CAL_HOME="$WORK/no-oncalendar-home"
+mkdir -p "$NO_CAL_HOME/live/ralph-trades-v3/scripts/systemd" "$NO_CAL_HOME/.config/systemd/user"
+printf '%s\n' '[Unit]' 'Description=No OnCalendar timer' '[Timer]' 'OnUnitActiveSec=5m' \
+  > "$NO_CAL_HOME/live/ralph-trades-v3/scripts/systemd/no-oncalendar.timer"
+cp "$NO_CAL_HOME/live/ralph-trades-v3/scripts/systemd/no-oncalendar.timer" \
+  "$NO_CAL_HOME/.config/systemd/user/no-oncalendar.timer"
+printf '%s\n' '[Unit]' 'Description=No ExecStart service' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
+  > "$NO_CAL_HOME/live/ralph-trades-v3/scripts/systemd/no-oncalendar.service"
+cp "$NO_CAL_HOME/live/ralph-trades-v3/scripts/systemd/no-oncalendar.service" \
+  "$NO_CAL_HOME/.config/systemd/user/no-oncalendar.service"
+NO_CAL_REMOTE="$(<"$WORK/capture-no-oncalendar.remote")"
+NO_CAL_RC=0; HOME="$NO_CAL_HOME" bash -c "$NO_CAL_REMOTE" || NO_CAL_RC=$?
+[ "$NO_CAL_RC" -eq 0 ] || die "Case17b — matching no-OnCalendar/no-ExecStart copies exited $NO_CAL_RC"
+printf '%s\n' "$NO_CAL_REMOTE" | grep -Fq 'if [ -n "$repo_oncalendar" ]; then' \
+  || die "Case17b — OnCalendar comparison is not presence-gated"
+printf '%s\n' "$NO_CAL_REMOTE" | grep -Fq 'if [ -n "$repo_execstart" ]; then' \
+  || die "Case17b — ExecStart comparison is not presence-gated"
+ok "Case17b (Finding 5) — actual remote string exits 0 for matching OnUnitActiveSec timer with no OnCalendar"
 
 echo "═══ stub-harness PASSED ($PASS checks) ═══"
