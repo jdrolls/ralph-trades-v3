@@ -1,9 +1,22 @@
 /**
- * #987 — rotation immunity integration coverage against the documented Docker fixture.
- * Every case uses BEGIN/ROLLBACK so this suite never persists fixture changes.
+ * #987 — rotation immunity for accruing bench seats. Integration coverage against the documented
+ * Docker fixture (postgres://ralph:ralph@127.0.0.1:55432/ralph seeded with the schema-only dora dump).
+ *
+ * NOTE ON ISOLATION: rotateFirm() opens its OWN `sql.begin(...)` for the atomic retire, and this
+ * postgres.js version's transaction handle does not expose a nested `.begin`. So — unlike the pure-SELECT
+ * sibling suites — these tests CANNOT wrap runRotate in an outer BEGIN/ROLLBACK. We instead seed against
+ * the real connection and delete every 'issue987%'-marked row in afterEach (same pattern as
+ * integration_promote_autobump.test.ts). The fixture DB is disposable, so this is safe.
+ *
+ * Run:
+ *   docker run --rm -d --name ralph-test-pg -p 55432:5432 -e POSTGRES_PASSWORD=ralph \
+ *     -e POSTGRES_USER=ralph -e POSTGRES_DB=ralph postgres:16
+ *   ssh ralph-live 'PGPASSWORD=ralph pg_dump -h 127.0.0.1 -U ralph -d ralph --schema-only --no-owner --no-acl' \
+ *     | PGPASSWORD=ralph psql -h localhost -p 55432 -U ralph -d ralph -v ON_ERROR_STOP=0
+ *   DATABASE_URL=postgres://ralph:ralph@127.0.0.1:55432/ralph bun test scripts/__tests__/refresh_bench_rotation_immunity.test.ts
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import postgres from 'postgres';
 
 const TEST_DB_URL = 'postgres://ralph:ralph@127.0.0.1:55432/ralph';
@@ -23,6 +36,9 @@ type SeatSpec = {
   t0Count: number;
 };
 
+const MARKER = 'issue987';
+const STRATEGY_TYPE = 'issue987_strategy';
+
 let sql: Sql;
 
 beforeAll(async () => {
@@ -33,13 +49,36 @@ beforeAll(async () => {
   if (tables[0].n < 30) {
     throw new Error(`Fixture postgres missing tables (only ${tables[0].n}); load dora schema dump first`);
   }
+  // A schema-only dump omits the ft_pipeline_config seed row; the live_strategies verification
+  // guard trigger fails CLOSED without it. invariant_enforced=FALSE keeps the trigger a
+  // pass-through so these tests exercise the rotation predicates, not the DB trigger.
+  await sql`
+    INSERT INTO ft_pipeline_config (id, invariant_enforced, notes)
+    VALUES (TRUE, FALSE, 'seeded by refresh_bench_rotation_immunity.test.ts')
+    ON CONFLICT (id) DO NOTHING
+  `;
 });
 
+// #987 — delete every marked row in FK-safe order. The global candidate pool (fetchTopCandidates
+// ignores firm) means leftover winners would pollute later tests, so clean after EACH test.
+async function cleanup(): Promise<void> {
+  await sql`DELETE FROM live_positions WHERE live_strategy_id IN (
+      SELECT id FROM live_strategies WHERE winner_id IN (SELECT id FROM winners WHERE strategy_type_id = ${STRATEGY_TYPE}))`;
+  await sql`DELETE FROM forward_test_bench WHERE firm LIKE ${MARKER + '%'}`;
+  await sql`DELETE FROM live_strategies WHERE winner_id IN (SELECT id FROM winners WHERE strategy_type_id = ${STRATEGY_TYPE})`;
+  await sql`DELETE FROM winners WHERE strategy_type_id = ${STRATEGY_TYPE}`;
+  await sql`DELETE FROM runs WHERE parameter_hash LIKE ${MARKER + '%'}`;
+  await sql`DELETE FROM forward_test_config WHERE firm LIKE ${MARKER + '%'}`;
+  await sql`DELETE FROM sim_accounts WHERE name LIKE ${MARKER + '%'}`;
+}
+
+afterEach(cleanup);
+
 afterAll(async () => {
+  try { await cleanup(); } catch { /* best-effort */ }
   try { await sql.end({ timeout: 5 }); } catch { /* fixture teardown */ }
 });
 
-// #987 — complete CLI shape used by runRotate; the fixture enables only the requested firm.
 function rotateOpts(firm: string): never {
   return {
     command: 'rotate', firm, dryRun: false, json: false, confirm: false,
@@ -52,31 +91,33 @@ function rotateOpts(firm: string): never {
   } as never;
 }
 
-// #987 — seed the minimal candidate prerequisites used by rotateFirm's real replacement path.
-async function seedWinner(tx: Sql, score: number): Promise<string> {
-  const run = await tx<{ id: string }[]>`
+function uniqueFirm(tag: string): string {
+  return `${MARKER}_${tag}_${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`;
+}
+
+async function seedWinner(score: number): Promise<string> {
+  const run = await sql<{ id: string }[]>`
     INSERT INTO runs (id, parameters, parameter_hash, backtest_start, backtest_end)
-    VALUES (gen_random_uuid(), '{}'::jsonb, 'issue987_' || gen_random_uuid()::text,
+    VALUES (gen_random_uuid(), '{}'::jsonb, ${MARKER + '_'} || gen_random_uuid()::text,
             NOW() - INTERVAL '120 days', NOW() - INTERVAL '60 days')
     RETURNING id
   `;
-  const winner = await tx<{ id: string }[]>`
+  const winner = await sql<{ id: string }[]>`
     INSERT INTO winners (id, run_id, strategy_type_id, instrument_id, parameters, net_profit,
                          trials_at_discovery, status, apex_potential_score)
-    VALUES (gen_random_uuid(), ${run[0].id}, 'issue987_strategy', 'NQ.v.0',
+    VALUES (gen_random_uuid(), ${run[0].id}, ${STRATEGY_TYPE}, 'NQ.v.0',
             '{"sl_ticks":20}'::jsonb, 1000, 100, 'validated', ${score})
     RETURNING id
   `;
   return winner[0].id;
 }
 
-// #987 — establish a five-seat firm at rotation capacity and a tradeable instrument.
-async function seedFirm(tx: Sql, firm: string): Promise<void> {
-  await tx`
+async function seedFirm(firm: string): Promise<void> {
+  await sql`
     INSERT INTO forward_test_config (firm, target_bench_size, target_pa_slots, target_eval_slots, enabled)
     VALUES (${firm}, 5, 3, 2, true)
   `;
-  await tx`
+  await sql`
     INSERT INTO instruments (id, symbol, tick_size, tick_value, point_value, fee,
                              slippage_ticks, slippage_pessimistic_ticks, active, next_roll_date)
     VALUES ('NQ.v.0', 'NQ', 0.25, 5, 20, 4, 1, 2, true, CURRENT_DATE + INTERVAL '180 days')
@@ -84,22 +125,24 @@ async function seedFirm(tx: Sql, firm: string): Promise<void> {
   `;
 }
 
-// #987 — seat rows deliberately scope every live-strategy verdict to its current bench winner.
-async function seedSeat(tx: Sql, firm: string, spec: SeatSpec): Promise<{ benchId: number; winnerId: string }> {
-  const winnerId = await seedWinner(tx, Math.max(1, spec.score));
-  const account = await tx<{ id: number }[]>`
+async function seedSeat(firm: string, spec: SeatSpec): Promise<{ benchId: number; winnerId: string }> {
+  const winnerId = await seedWinner(Math.max(1, spec.score));
+  const account = await sql<{ id: number }[]>`
     INSERT INTO sim_accounts (name, tradovate_account_id, environment, is_active, balance, role)
-    VALUES ('issue987_' || gen_random_uuid()::text, 'I987-' || substr(gen_random_uuid()::text, 1, 8),
+    VALUES (${MARKER + '_'} || gen_random_uuid()::text, 'I987-' || substr(gen_random_uuid()::text, 1, 8),
             'demo', true, 50000, 'bench')
     RETURNING id
   `;
-  await tx`
+  // Constraints: execution_verified_at set iff status is execution_verified; fail_reason set iff exec_failed.
+  const verifiedAt = spec.executionStatus === 'execution_verified' ? new Date() : null;
+  const failReason = spec.executionStatus === 'exec_failed' ? 'issue987_test_failure' : null;
+  await sql`
     INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, role, execution_status,
-                                 matched_trades, t0_count)
+                                 execution_verified_at, fail_reason, matched_trades, t0_count)
     VALUES (${winnerId}, ${account[0].id}, true, 'bench', ${spec.executionStatus},
-            ${spec.matchedTrades}, ${spec.t0Count})
+            ${verifiedAt}, ${failReason}, ${spec.matchedTrades}, ${spec.t0Count})
   `;
-  const bench = await tx<{ id: number }[]>`
+  const bench = await sql<{ id: number }[]>`
     INSERT INTO forward_test_bench (
       winner_id, firm, sim_account_id, status, backtest_expectancy_per_trade,
       backtest_pa_score_at_enrollment, backtest_eval_score_at_enrollment,
@@ -114,128 +157,126 @@ async function seedSeat(tx: Sql, firm: string, spec: SeatSpec): Promise<{ benchI
   return { benchId: bench[0].id, winnerId };
 }
 
-// #987 — make a free bench seat available for rotateFirm's actual replacement enrollment.
-async function seedReplacement(tx: Sql, score = 100): Promise<string> {
-  await tx`
+// #987 — a free bench seat + a strong un-benched winner so rotateFirm's real replacement enroll can proceed.
+async function seedReplacement(score = 1000): Promise<string> {
+  await sql`
     INSERT INTO sim_accounts (name, tradovate_account_id, environment, is_active, balance, role)
-    VALUES ('issue987_free_' || gen_random_uuid()::text, 'I987-F-' || substr(gen_random_uuid()::text, 1, 8),
+    VALUES (${MARKER + '_free_'} || gen_random_uuid()::text, 'I987-F-' || substr(gen_random_uuid()::text, 1, 8),
             'demo', true, 50000, 'bench')
   `;
-  return seedWinner(tx, score);
+  return seedWinner(score);
 }
 
-// #987 — exercise the production rotate path and return its observable summary.
-async function rotate(tx: Sql, firm: string): Promise<{ retirements: Array<{ bench_row_id: number }>; rowErrors: string[] }> {
+async function rotate(firm: string): Promise<{ retirements: Array<{ bench_row_id: number }>; rowErrors: string[] }> {
   const mod = await import('../refresh_bench.ts');
   const summary = mod.freshSummary(rotateOpts(firm));
-  await mod.runRotate(tx as never, rotateOpts(firm), summary as never);
-  return summary;
-}
-
-// #987 — keep each integration test isolated without swallowing real failures.
-async function rollback(work: (tx: Sql) => Promise<void>): Promise<void> {
-  await sql.begin(async (tx) => {
-    await work(tx as unknown as Sql);
-    throw new Error('intentional rollback');
-  }).catch((error: Error) => {
-    if (error.message !== 'intentional rollback') throw error;
-  });
+  await mod.runRotate(sql as never, rotateOpts(firm), summary as never);
+  return summary as unknown as { retirements: Array<{ bench_row_id: number }>; rowErrors: string[] };
 }
 
 describe('#987 rotation immunity', () => {
   test('protects an on-pace accruing worst seat and rotates a non-immune seat instead', async () => {
-    await rollback(async (tx) => {
-      const firm = `issue987_a_${crypto.randomUUID().replaceAll('-', '').slice(0, 20)}`;
-      await seedFirm(tx, firm);
-      const accruing = await seedSeat(tx, firm, { executionStatus: 'verifying', matchedTrades: 15, t0Count: 0, ageDays: 10, score: 0.01 });
-      const ordinary = await seedSeat(tx, firm, { executionStatus: 'pending', matchedTrades: 3, t0Count: 0, ageDays: 10, score: 0.02 });
-      for (let i = 0; i < 3; i += 1) await seedSeat(tx, firm, { executionStatus: 'pending', matchedTrades: 3, t0Count: 0, ageDays: 10, score: 0.5 + i });
-      await seedReplacement(tx);
-      const summary = await rotate(tx, firm);
-      const rows = await tx<{ id: number; status: string; retire_reason: string | null }[]>`
-        SELECT id, status, retire_reason FROM forward_test_bench WHERE id IN (${accruing.benchId}, ${ordinary.benchId}) ORDER BY id
-      `;
-      expect(summary.retirements.map((row) => row.bench_row_id)).toContain(ordinary.benchId);
-      expect(rows.find((row) => row.id === accruing.benchId)).toMatchObject({ status: 'testing', retire_reason: null });
-      expect(rows.find((row) => row.id === ordinary.benchId)).toMatchObject({ status: 'retired', retire_reason: 'rotated_out' });
-    });
+    const firm = uniqueFirm('a');
+    await seedFirm(firm);
+    // Accruing seat has the LOWEST forward_score (would sort as worst) but is on-pace + clean → immune.
+    const accruing = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 15, t0Count: 0, ageDays: 10, score: 0.01 });
+    const ordinary = await seedSeat(firm, { executionStatus: 'pending', matchedTrades: 3, t0Count: 0, ageDays: 10, score: 0.02 });
+    for (let i = 0; i < 3; i += 1) await seedSeat(firm, { executionStatus: 'pending', matchedTrades: 3, t0Count: 0, ageDays: 10, score: 0.5 + i });
+    await seedReplacement();
+
+    const summary = await rotate(firm);
+
+    const rows = await sql<{ id: number; status: string; retire_reason: string | null }[]>`
+      SELECT id, status, retire_reason FROM forward_test_bench WHERE id IN (${accruing.benchId}, ${ordinary.benchId}) ORDER BY id
+    `;
+    expect(summary.retirements.map((row) => row.bench_row_id)).toContain(ordinary.benchId);
+    expect(summary.retirements.map((row) => row.bench_row_id)).not.toContain(accruing.benchId);
+    expect(rows.find((row) => row.id === accruing.benchId)).toMatchObject({ status: 'testing', retire_reason: null });
+    expect(rows.find((row) => row.id === ordinary.benchId)).toMatchObject({ status: 'retired', retire_reason: 'rotated_out' });
   });
 
-  test('evicts a worst seat below the accrual floor', async () => {
-    await rollback(async (tx) => {
-      const firm = `issue987_b_${crypto.randomUUID().replaceAll('-', '').slice(0, 20)}`;
-      await seedFirm(tx, firm);
-      const worst = await seedSeat(tx, firm, { executionStatus: 'verifying', matchedTrades: 3, t0Count: 0, ageDays: 10, score: 0.01 });
-      for (let i = 0; i < 4; i += 1) await seedSeat(tx, firm, { executionStatus: 'pending', matchedTrades: 3, t0Count: 0, ageDays: 10, score: 0.5 + i });
-      await seedReplacement(tx);
-      await rotate(tx, firm);
-      const row = await tx<{ status: string; retire_reason: string | null }[]>`
-        SELECT status, retire_reason FROM forward_test_bench WHERE id = ${worst.benchId}
-      `;
-      expect(row[0]).toEqual({ status: 'retired', retire_reason: 'rotated_out' });
-    });
+  test('evicts a worst seat below the accrual floor (rotation still fills from non-immune pool)', async () => {
+    const firm = uniqueFirm('b');
+    await seedFirm(firm);
+    const worst = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 3, t0Count: 0, ageDays: 10, score: 0.01 });
+    for (let i = 0; i < 4; i += 1) await seedSeat(firm, { executionStatus: 'pending', matchedTrades: 3, t0Count: 0, ageDays: 10, score: 0.5 + i });
+    await seedReplacement();
+
+    await rotate(firm);
+
+    const row = await sql<{ status: string; retire_reason: string | null }[]>`
+      SELECT status, retire_reason FROM forward_test_bench WHERE id = ${worst.benchId}
+    `;
+    expect(row[0]).toEqual({ status: 'retired', retire_reason: 'rotated_out' });
   });
 
   test('evicts a stalled seat whose on-pace projection misses the target', async () => {
-    await rollback(async (tx) => {
-      const firm = `issue987_c_${crypto.randomUUID().replaceAll('-', '').slice(0, 20)}`;
-      await seedFirm(tx, firm);
-      const stalled = await seedSeat(tx, firm, { executionStatus: 'verifying', matchedTrades: 10, t0Count: 0, ageDays: 60, score: 0.01 });
-      for (let i = 0; i < 4; i += 1) await seedSeat(tx, firm, { executionStatus: 'pending', matchedTrades: 3, t0Count: 0, ageDays: 10, score: 0.5 + i });
-      await seedReplacement(tx);
-      await rotate(tx, firm);
-      const row = await tx<{ status: string }[]>`SELECT status FROM forward_test_bench WHERE id = ${stalled.benchId}`;
-      expect(row[0].status).toBe('retired');
-    });
+    const firm = uniqueFirm('c');
+    await seedFirm(firm);
+    // matched=10 at 60d → 10*(1+21/60)=13.5 < 20 → NOT on-pace → evictable despite matched>=floor.
+    const stalled = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 10, t0Count: 0, ageDays: 60, score: 0.01 });
+    for (let i = 0; i < 4; i += 1) await seedSeat(firm, { executionStatus: 'pending', matchedTrades: 3, t0Count: 0, ageDays: 10, score: 0.5 + i });
+    await seedReplacement();
+
+    await rotate(firm);
+
+    const row = await sql<{ status: string }[]>`SELECT status FROM forward_test_bench WHERE id = ${stalled.benchId}`;
+    expect(row[0].status).toBe('retired');
   });
 
-  test('does not protect t0-signalled or failed seats despite high matched-trade counts', async () => {
-    await rollback(async (tx) => {
-      const mod = await import('../refresh_bench.ts');
-      const firm = `issue987_d_${crypto.randomUUID().replaceAll('-', '').slice(0, 20)}`;
-      await seedFirm(tx, firm);
-      const t0 = await seedSeat(tx, firm, { executionStatus: 'verifying', matchedTrades: 18, t0Count: 2, ageDays: 10, score: 0.01 });
-      const failed = await seedSeat(tx, firm, { executionStatus: 'exec_failed', matchedTrades: 18, t0Count: 0, ageDays: 10, score: 0.02 });
-      const matching = await seedSeat(tx, firm, { executionStatus: 'verifying', matchedTrades: 18, t0Count: 0, ageDays: 10, score: 0.03 });
-      const accruing = await tx<{ id: number }[]>`
-        SELECT id FROM forward_test_bench WHERE ${mod.benchSeatAccruing(tx as never)} ORDER BY id
-      `;
-      expect(accruing.map((row) => row.id)).toEqual([matching.benchId]);
-      expect(accruing.map((row) => row.id)).not.toContain(t0.benchId);
-      expect(accruing.map((row) => row.id)).not.toContain(failed.benchId);
-    });
+  test('benchSeatAccruing selects only on-pace clean accruers — excludes t0/failed/stalled/below-floor/verified', async () => {
+    const mod = await import('../refresh_bench.ts');
+    const firm = uniqueFirm('d');
+    await seedFirm(firm);
+    const onPace = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 18, t0Count: 0, ageDays: 10, score: 0.03 });
+    const t0 = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 18, t0Count: 2, ageDays: 10, score: 0.01 });
+    const failed = await seedSeat(firm, { executionStatus: 'exec_failed', matchedTrades: 18, t0Count: 0, ageDays: 10, score: 0.02 });
+    const belowFloor = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 3, t0Count: 0, ageDays: 5, score: 0.04 });
+    const stalled = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 10, t0Count: 0, ageDays: 60, score: 0.05 });
+    const verified = await seedSeat(firm, { executionStatus: 'execution_verified', matchedTrades: 22, t0Count: 0, ageDays: 10, score: 0.06 });
+
+    const accruing = await sql<{ id: number }[]>`
+      SELECT id FROM forward_test_bench
+       WHERE firm = ${firm} AND ${mod.benchSeatAccruing(sql as never)} ORDER BY id
+    `;
+    const ids = accruing.map((row) => row.id);
+    expect(ids).toEqual([onPace.benchId]);
+    for (const excluded of [t0, failed, belowFloor, stalled, verified]) {
+      expect(ids).not.toContain(excluded.benchId);
+    }
   });
 
   test('releases the oldest overflow seat through the 60% pressure valve', async () => {
-    await rollback(async (tx) => {
-      const firm = `issue987_e_${crypto.randomUUID().replaceAll('-', '').slice(0, 20)}`;
-      await seedFirm(tx, firm);
-      const oldest = await seedSeat(tx, firm, { executionStatus: 'verifying', matchedTrades: 15, t0Count: 0, ageDays: 20, score: 0.01 });
-      for (let i = 0; i < 3; i += 1) await seedSeat(tx, firm, { executionStatus: 'verifying', matchedTrades: 15, t0Count: 0, ageDays: 10 + i, score: 0.02 + i });
-      await seedSeat(tx, firm, { executionStatus: 'pending', matchedTrades: 3, t0Count: 0, ageDays: 5, score: 0.9 });
-      await seedReplacement(tx);
-      const summary = await rotate(tx, firm);
-      const row = await tx<{ status: string; retire_reason: string | null }[]>`
-        SELECT status, retire_reason FROM forward_test_bench WHERE id = ${oldest.benchId}
-      `;
-      expect(row[0]).toEqual({ status: 'retired', retire_reason: 'rotated_out' });
-      expect(summary.rowErrors.some((message) => message.includes('pressure valve'))).toBe(true);
-    });
+    const firm = uniqueFirm('e');
+    await seedFirm(firm);
+    // 4 on-pace accruers (>60% of 5) — cap = floor(0.6*5)=3, so the single OLDEST loses immunity.
+    const oldest = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 15, t0Count: 0, ageDays: 20, score: 0.01 });
+    for (let i = 0; i < 3; i += 1) await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 15, t0Count: 0, ageDays: 10 + i, score: 0.02 + i });
+    await seedSeat(firm, { executionStatus: 'pending', matchedTrades: 3, t0Count: 0, ageDays: 5, score: 0.9 });
+    await seedReplacement();
+
+    const summary = await rotate(firm);
+
+    const row = await sql<{ status: string; retire_reason: string | null }[]>`
+      SELECT status, retire_reason FROM forward_test_bench WHERE id = ${oldest.benchId}
+    `;
+    expect(row[0]).toEqual({ status: 'retired', retire_reason: 'rotated_out' });
+    expect(summary.rowErrors.some((message) => message.includes('pressure valve'))).toBe(true);
   });
 
-  test('leaves #799 verification graduation behavior intact', async () => {
-    await rollback(async (tx) => {
-      const mod = await import('../refresh_bench.ts');
-      const firm = `issue987_f_${crypto.randomUUID().replaceAll('-', '').slice(0, 20)}`;
-      await seedFirm(tx, firm);
-      const verified = await seedSeat(tx, firm, { executionStatus: 'execution_verified', matchedTrades: 20, t0Count: 0, ageDays: 10, score: 0.01 });
-      const graduated = await mod.predicateGraduateEval(tx as never, { firm } as never);
-      const row = await tx<{ status: string; graduated_eval_at: Date | null }[]>`
-        SELECT status, graduated_eval_at FROM forward_test_bench WHERE id = ${verified.benchId}
-      `;
-      expect(graduated.map((result) => result.bench_row_id)).toContain(verified.benchId);
-      expect(row[0].status).toBe('graduated');
-      expect(row[0].graduated_eval_at).not.toBeNull();
-    });
+  test('leaves #798/#799 verification graduation behavior intact', async () => {
+    const mod = await import('../refresh_bench.ts');
+    const firm = uniqueFirm('f');
+    await seedFirm(firm);
+    const verified = await seedSeat(firm, { executionStatus: 'execution_verified', matchedTrades: 20, t0Count: 0, ageDays: 10, score: 0.01 });
+
+    const graduated = await mod.predicateGraduateEval(sql as never, { firm } as never);
+
+    const row = await sql<{ status: string; graduated_eval_at: Date | null }[]>`
+      SELECT status, graduated_eval_at FROM forward_test_bench WHERE id = ${verified.benchId}
+    `;
+    expect(graduated.map((result) => result.bench_row_id)).toContain(verified.benchId);
+    expect(row[0].status).toBe('graduated');
+    expect(row[0].graduated_eval_at).not.toBeNull();
   });
 });
