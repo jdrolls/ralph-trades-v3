@@ -381,14 +381,22 @@ class RalphEngine:
                         OptimizerState.regime_id == regime_id,
                         OptimizerState.mode == self.mode,
                     )
+                    .order_by(OptimizerState.last_updated.desc())
                     .scalar()
                 )
         except Exception as exc:
-            raise RuntimeError(
-                "Failed to lazily load optimizer state for "
-                f"strategy_type_id={strategy_type_id}, instrument_id={instrument_id}, "
-                f"regime_id={regime_id}, mode={self.mode}"
-            ) from exc
+            # A read-side DB blip must not abort a fresh discovery cell — the
+            # eager version made no per-cell read. Degrade to "no saved state"
+            # (start fresh) rather than raising into the loop handler.
+            log.warning(
+                "optimizer_state_lazy_load_failed",
+                strategy_type_id=strategy_type_id,
+                instrument_id=instrument_id,
+                regime_id=regime_id,
+                mode=self.mode,
+                error=str(exc),
+            )
+            return None
 
         self.optimizer_saved_states[optimizer_key] = saved_state
         if len(self.optimizer_saved_states) > 256:
@@ -2092,8 +2100,15 @@ class RalphEngine:
                 )
 
                 # 4. Get or create optimizer (V3.4: with saved state)
+                # #993: get_or_create ignores saved_state once the optimizer is
+                # already cached, so only pay the lazy DB read on a cache MISS.
+                # This fetches each cell's model_pickle at most once per worker
+                # instead of thrashing a wasted SELECT every loop iteration.
                 optimizer_key = (strategy_type_id, instrument["id"], regime_id)
-                saved_state = self._get_optimizer_saved_state(optimizer_key)
+                if optimizer_key in self.optimizer_cache.cache:
+                    saved_state = None
+                else:
+                    saved_state = self._get_optimizer_saved_state(optimizer_key)
                 optimizer = self.optimizer_cache.get_or_create(
                     strategy_type_id=strategy_type_id,
                     instrument_id=instrument["id"],
