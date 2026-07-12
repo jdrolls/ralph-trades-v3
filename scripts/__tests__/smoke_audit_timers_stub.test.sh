@@ -62,6 +62,11 @@ case "\$sub" in
     rc="\$(cat "${STATE}/startrc.\$svc" 2>/dev/null || echo 0)"
     echo "\$rc" > "${STATE}/status.\$svc"; echo 'Sat 2026-07-04 12:00:00 UTC' > "${STATE}/start.\$svc"
     exit "\$rc" ;;
+  is-enabled)
+    # EXPECTED-manifest guard (#821): a known/classified timer must be enabled.
+    # Default enabled; per-svc override via enabled.<svc> (e.g. "disabled").
+    svc="\${args[1]%.timer}"; svc="\${svc%.service}"
+    cat "${STATE}/enabled.\$svc" 2>/dev/null || echo "enabled" ;;
   *) echo "" ;;
 esac
 STUB
@@ -184,6 +189,19 @@ out="$(run discovery 2>&1)"; rc=$?
 { [ $rc -eq 1 ] && grep -q "status=127" <<<"$out"; } \
   && ok "S9 struct-cleared + journal last-run 127 -> exit 1 (armed doesn't mask it)" \
   || bad "S9 expected 1+127 got $rc: $out"
+cleanup
+
+# S10 (#821 EXPECTED-manifest guard): a KNOWN/classified timer that is disabled
+#   must FAIL(1) naming EXPECTED-BUT-DISABLED — even when it is absent from the
+#   --state=enabled listing (the blind spot that let #813/#821 go undetected).
+#   ralph-nightly-batch is a classified discovery timer (HEAP); mark it disabled.
+make_env
+printf 'ralph-edge-validate\n' > "${STATE}/timers"   # enabled-listing omits nightly-batch
+echo "disabled" > "${STATE}/enabled.ralph-nightly-batch"
+out="$(run discovery 2>&1)"; rc=$?
+{ [ $rc -eq 1 ] && grep -q "EXPECTED-BUT-DISABLED" <<<"$out" && grep -q "ralph-nightly-batch" <<<"$out"; } \
+  && ok "S10 expected-but-disabled -> exit 1 + named (#813/#821 class)" \
+  || bad "S10 expected 1+EXPECTED-BUT-DISABLED got $rc: $out"
 cleanup
 
 echo "=================================================================="

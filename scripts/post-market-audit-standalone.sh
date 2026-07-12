@@ -29,8 +29,15 @@ done <<< "$audit_output"
 
 # The wrapper persists this before it emits stdout; retain that durable fallback
 # for systemd/journal oddities without reimplementing its artifact or JSONL work.
+# Guard on date=$AUDIT_DATE (matches nightly-batch.sh's staleness discipline) so a
+# stale verdict file from a prior day can never be relayed as today's baseline.
 if [[ -z "$verdict_line" && -f "$VERDICT_FILE" ]]; then
-    verdict_line="$(grep -m1 '^AUDIT_VERDICT:' "$VERDICT_FILE" || true)"
+    file_verdict="$(grep -m1 '^AUDIT_VERDICT:' "$VERDICT_FILE" || true)"
+    if [[ "$file_verdict" == *"date=${AUDIT_DATE}"* ]]; then
+        verdict_line="$file_verdict"
+    elif [[ -n "$file_verdict" ]]; then
+        echo "WARN: verdict file is stale (not date=${AUDIT_DATE}); baseline Telegram skipped" >&2
+    fi
 fi
 
 if [[ -z "$verdict_line" ]]; then
