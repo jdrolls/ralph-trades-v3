@@ -4,10 +4,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from daily_digest import render_digest
+from daily_digest import collect_overnight_health, expected_run_date
 
 
 FIXTURE = {
@@ -50,6 +53,39 @@ class DailyDigestTests(unittest.TestCase):
         text = render_digest(data)
         self.assertIn("1 stale/unrun", text)
         self.assertNotIn("all green", text)
+
+    def test_expected_run_window_is_schedule_specific(self):
+        # Monday's 14:30 digest expects after-digest jobs from Friday, while
+        # morning/pre-digest jobs must have run Monday.
+        import datetime
+        monday = datetime.date(2026, 7, 13)
+        self.assertEqual(
+            datetime.date(2026, 7, 10),
+            expected_run_date("ralph-daily-ibkr-backfill.service", monday),
+        )
+        self.assertEqual(
+            monday,
+            expected_run_date("ralph-db-backup.service", monday),
+        )
+
+    def test_health_collector_marks_wrong_scheduled_date_stale(self):
+        import datetime
+
+        def fake_run(command, **_kwargs):
+            unit = next(part for part in command if part.endswith(".service"))
+            # Monday's after-digest units must come from Friday; Thursday is
+            # stale even though the old two-calendar-day rule accepted it.
+            run_date = "2026-07-09" if unit == "ralph-daily-ibkr-backfill.service" else "2026-07-13"
+            stdout = (
+                f"Id={unit}\nLoadState=loaded\nResult=success\nExecMainStatus=0\n"
+                f"ExecMainStartTimestamp=Mon {run_date} 12:00:00 UTC\n"
+            )
+            return SimpleNamespace(returncode=0, stdout=stdout)
+
+        with mock.patch("daily_digest.subprocess.run", side_effect=fake_run):
+            health = collect_overnight_health(datetime.date(2026, 7, 13))
+        self.assertIn("ralph-daily-ibkr-backfill.service", health["stale"])
+        self.assertNotEqual([], health["stale"])
 
     def test_cli_fixture_dry_run_never_needs_db_or_telegram(self):
         with tempfile.TemporaryDirectory() as tmp:

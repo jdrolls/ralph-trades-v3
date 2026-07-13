@@ -51,43 +51,74 @@ def day_bounds(target: date) -> tuple[datetime, datetime]:
     )
 
 
-OVERNIGHT_UNITS = (
+LIVE_UNITS = (
     "ralph-db-backup.service",
     "ralph-daily-ibkr-backfill.service",
-    "ralph-edge-validate.service",
-    "ralph-execution-verify.service",
-    "ralph-nightly-batch.service",
     "ralph-prop-farm-balance.service",
+)
+DISCOVERY_UNITS = (
+    "ralph-edge-validate.service",
+    "ralph-nightly-batch.service",
     "ralph-winner-refresh.service",
 )
+AFTER_DIGEST_UNITS = {
+    "ralph-daily-ibkr-backfill.service",
+    "ralph-edge-validate.service",
+}
+
+
+def previous_weekday(target: date) -> date:
+    candidate = target - timedelta(days=1)
+    while candidate.weekday() >= 5:
+        candidate -= timedelta(days=1)
+    return candidate
+
+
+def expected_run_date(unit: str, target: date) -> date:
+    """The latest scheduled run that should exist by the 14:30 MT digest."""
+    return previous_weekday(target) if unit in AFTER_DIGEST_UNITS else target
 
 
 def collect_overnight_health(target: date) -> Optional[dict[str, Any]]:
     """Read fresh systemd oneshot results; never call a stale success green."""
     records: list[dict[str, str]] = []
-    for unit in OVERNIGHT_UNITS:
+    units = [(unit, None) for unit in LIVE_UNITS]
+    discovery_host = os.environ.get("RALPH_DISCOVERY_SSH_HOST", "ralph-discovery")
+    units.extend((unit, discovery_host) for unit in DISCOVERY_UNITS)
+    for unit, remote_host in units:
+        command = []
+        if remote_host:
+            command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", remote_host]
+        command.extend(
+            ["systemctl", "--user", "show", unit, "--property=Id",
+             "--property=LoadState", "--property=Result", "--property=ExecMainStatus",
+             "--property=ExecMainStartTimestamp"]
+        )
         try:
             proc = subprocess.run(
-                ["systemctl", "--user", "show", unit, "--property=Id",
-                 "--property=LoadState", "--property=Result", "--property=ExecMainStatus",
-                 "--property=ExecMainStartTimestamp"],
+                command,
                 text=True, capture_output=True, timeout=5, check=False,
             )
         except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-            return None
+            records.append({"Id": unit, "LoadState": "unavailable"})
+            continue
         record = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
         if proc.returncode == 0 and record.get("LoadState") == "loaded" and record.get("Result"):
             records.append(record)
-    if not records:
-        return None
+        else:
+            records.append({"Id": unit, "LoadState": "unavailable"})
     failed = [r["Id"] for r in records if r.get("Result") not in {"success", ""} or r.get("ExecMainStatus", "0") != "0"]
-    allowed_dates = {target.isoformat(), (target - timedelta(days=1)).isoformat()}
     stale: list[str] = []
     statuses: dict[str, str] = {}
     for record in records:
         unit = record["Id"]
+        if record.get("LoadState") != "loaded":
+            stale.append(unit)
+            statuses[unit] = "unavailable"
+            continue
         match = re.search(r"\b\d{4}-\d{2}-\d{2}\b", record.get("ExecMainStartTimestamp", ""))
-        if not match or match.group(0) not in allowed_dates:
+        expected = expected_run_date(unit, target).isoformat()
+        if not match or match.group(0) != expected:
             stale.append(unit)
             statuses[unit] = "stale/unrun"
         elif unit in failed:
