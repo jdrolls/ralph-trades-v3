@@ -321,7 +321,16 @@ reassert_engine_paused() {
 # ---------------------------------------------------------------------------
 # #821: post-market audit runs on ralph-live via ralph-post-market-audit.timer;
 # retain its case arms so an explicit NIGHTLY_BATCH_JOBS override can re-enable it.
-JOBS_DEFAULT="ibkr-backfill link-roundtrip exec-verify l3-monitor archetype-verify edge-validate winner-refresh session-grid"
+# #535: ibkr-backfill is NOT in the default set. This batch runs on ralph-discovery
+# (engine box), but post the dora-split the IB Gateway lives on ralph-live, so the
+# in-batch backfill hit "IB Gateway not reachable — aborting" (rc=1, ~2s) on EVERY
+# weeknight run — the sole failure that flipped the whole batch to status=1/FAILURE
+# (false nightly alarm + it blocked Phase 6's "proven session" count). The real
+# daily bar refresh runs on ralph-live via ralph-daily-ibkr-backfill.timer
+# (22:30 UTC, verified green), so dropping it here loses no data. Its case arms are
+# retained so an explicit NIGHTLY_BATCH_JOBS override can re-enable it on a box that
+# does reach the gateway.
+JOBS_DEFAULT="link-roundtrip exec-verify l3-monitor archetype-verify edge-validate winner-refresh session-grid"
 JOBS="${NIGHTLY_BATCH_JOBS:-$JOBS_DEFAULT}"
 
 job_label() {
