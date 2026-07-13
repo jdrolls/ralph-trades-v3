@@ -180,24 +180,6 @@ NT EXECUTION CROSS-REFERENCE: no CSV for 2026-05-19 found; pass --nt-csv PATH or
 AUDIT_CSV_SKIPPED=true
 '
 
-SAMPLE_ZERO_DATA_OUTPUT='Auditing 2026-05-19
-
-SESSION SUMMARY
-  Enabled strategies: 30
-  Strategies with trades: 0
-  Total live trades: 0
-  Total live P&L: $0.00
-
-DIVERGENCE CLASSIFICATION
-   A_MATCH                        0 strategies
-
-NT EXECUTION CROSS-REFERENCE
-  Source: /tmp/nt.csv
-  NT executions for 2026-05-19: 0
-  Phantom DB fills (Ralph Filled, no NT exec): 0
-  Race-condition misses (NT exec, no Ralph row): 0
-'
-
 # ────────────────────────────────────────────────────────────────────────
 # Mock factories — write to a per-test tmpdir so we can inspect calls
 # ────────────────────────────────────────────────────────────────────────
@@ -294,6 +276,15 @@ case "$1 $2" in
       echo "simulated comment failure" >&2
       exit 1
     fi
+    args=("$@")
+    for ((i=0; i < ${#args[@]} - 1; i++)); do
+      if [[ "${args[i]}" == "--body-file" ]]; then
+        printf 'comment-body: ' >> "$PMAUDIT_GH_LOG"
+        cat "${args[i+1]}" >> "$PMAUDIT_GH_LOG"
+        printf '\n' >> "$PMAUDIT_GH_LOG"
+        break
+      fi
+    done
     ;;
   "issue reopen")
     if [[ " $* " != *" --comment "* ]]; then
@@ -1483,8 +1474,8 @@ OUTPUT_DAY2_RERUN="$(bash "$PIPELINE" 2026-07-13 2>"$TMPDIR/stderr.log")"
 EXIT_DAY2_RERUN=$?
 OUTPUT_DAY3="$(bash "$PIPELINE" 2026-07-14 2>"$TMPDIR/stderr.log")"
 EXIT_DAY3=$?
-assert "T23.green-day2 posts green and final comments" "[ $EXIT_DAY2 -eq 0 ] && [ \"\$COMMENTS_AFTER_DAY2\" -eq 2 ]"
-assert "T23.green-day2 appends cycle-keyed closure_final" "jq -e 'select(.issue == 825 and .closedAt == \"2026-07-08T18:00:00Z\" and .action == \"closure_final\")' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" >/dev/null"
+assert "T23.green-day2 posts one combined completion comment" "[ $EXIT_DAY2 -eq 0 ] && [ \"\$COMMENTS_AFTER_DAY2\" -eq 1 ] && grep -q 'day 2 since close' \"\$PMAUDIT_GH_LOG\" && grep -q '2 green trading days — watch ended' \"\$PMAUDIT_GH_LOG\""
+assert "T23.green-day2 appends both cycle-keyed completion rows" "[ \"\$(jq -s '[.[] | select(.issue == 825 and .closedAt == \"2026-07-08T18:00:00Z\" and .action == \"closure_green\")] | length' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\")\" -eq 2 ] && [ \"\$(jq -s '[.[] | select(.issue == 825 and .closedAt == \"2026-07-08T18:00:00Z\" and .action == \"closure_final\")] | length' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\")\" -eq 1 ]"
 assert "T23.green-day2 rerun appends neither green nor final" "[ $EXIT_DAY2_RERUN -eq 0 ] && [ \"\$(grep -c 'issue comment 825' \"\$PMAUDIT_GH_LOG\")\" -eq \"\$COMMENTS_AFTER_DAY2\" ] && [ \"\$(jq -s '[.[] | select(.issue == 825 and .closedAt == \"2026-07-08T18:00:00Z\" and .action == \"closure_green\")] | length' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\")\" -eq 2 ] && [ \"\$(jq -s '[.[] | select(.issue == 825 and .closedAt == \"2026-07-08T18:00:00Z\" and .action == \"closure_final\")] | length' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\")\" -eq 1 ]"
 assert "T23.green-day3 skips finalized watch" "[ $EXIT_DAY3 -eq 0 ] && [ \"\$(grep -c 'issue comment 825' \"\$PMAUDIT_GH_LOG\")\" -eq \"\$COMMENTS_AFTER_DAY2\" ]"
 cleanup_tmp
@@ -1520,19 +1511,24 @@ for weekend_day in 2026-07-11 2026-07-12; do
   cleanup_tmp
 done
 
-# A weekday with no strategies-with-trades and no live trades is an
-# independently unverifiable no-data day. The closure sweep must return before
-# any gh operation, including its closed-issue lists, and write no watch rows.
+# A quiet weekday is still a real audit run. Parsed pipeline output proves the
+# current run; the Audit.md scheduler check owns exact audit-run validation.
 setup_tmp
-write_mock_audit SAMPLE_ZERO_DATA_OUTPUT
+write_mock_audit SAMPLE_PASS_OUTPUT
 write_mock_db 0 0
 write_mock_gh_recurrence
 write_mock_telegram
 write_mock_log
 export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":836,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
-OUTPUT_ZERO_DATA="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
-EXIT_ZERO_DATA=$?
-assert "T23.weekday zero-data skips all closure gh actions and ledger rows" "[ $EXIT_ZERO_DATA -eq 0 ] && ! [ -s \"\$PMAUDIT_GH_LOG\" ] && ! [ -s \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" ] && grep -q 'closure sweep: skipped no-data weekday 2026-07-10' \"\$TMPDIR/stderr.log\""
+printf '%s\n' "$(jq -nc '{date:"2026-07-10",issue:836,closedAt:"2026-07-08T18:00:00Z",signature:"PM|F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0",action:"closure_green"}')" > "$PMAUDIT_CLOSURE_WATCH_LEDGER"
+export PMAUDIT_GH_COMMENT_FAIL=1
+OUTPUT_DAY2_COMMENT_FAIL="$(bash "$PIPELINE" 2026-07-13 2>"$TMPDIR/stderr.log")"
+EXIT_DAY2_COMMENT_FAIL=$?
+assert "T23.day2 comment failure appends neither completion row and alarms" "[ $EXIT_DAY2_COMMENT_FAIL -eq 0 ] && grep -q 'CLOSURE-SWEEP-ALARM' \"\$PMAUDIT_TG_LOG\" && [ \"\$(jq -s '[.[] | select(.issue == 836 and .action == \"closure_green\")] | length' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\")\" -eq 1 ] && ! jq -e 'select(.issue == 836 and .action == \"closure_final\")' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" >/dev/null"
+unset PMAUDIT_GH_COMMENT_FAIL
+OUTPUT_DAY2_RETRY="$(bash "$PIPELINE" 2026-07-13 2>>"$TMPDIR/stderr.log")"
+EXIT_DAY2_RETRY=$?
+assert "T23.day2 comment failure retries as one combined completion" "[ $EXIT_DAY2_RETRY -eq 0 ] && [ \"\$(grep -c '^gh issue comment 836' \"\$PMAUDIT_GH_LOG\")\" -eq 2 ] && [ \"\$(jq -s '[.[] | select(.issue == 836 and .action == \"closure_green\")] | length' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\")\" -eq 2 ] && [ \"\$(jq -s '[.[] | select(.issue == 836 and .action == \"closure_final\")] | length' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\")\" -eq 1 ] && grep -q 'day 2 since close' \"\$PMAUDIT_GH_LOG\" && grep -q '2 green trading days — watch ended' \"\$PMAUDIT_GH_LOG\""
 cleanup_tmp
 
 # Rows from an older close of the same issue cannot finalize or count toward a

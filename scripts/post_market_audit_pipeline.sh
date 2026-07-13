@@ -471,15 +471,6 @@ closure_verification_sweep() {
     return 0
   fi
 
-  # A weekday with neither strategies-with-trades nor live trades has no
-  # execution evidence to independently verify a closed finding.  Fail closed
-  # before constructing recurrence state or invoking gh: the manual Audit.md
-  # surface separately performs the exact audit-runs check.
-  if [[ "${STRATEGY_COUNT:-0}" == "0" && "${TRADE_COUNT:-0}" == "0" ]]; then
-    log "closure sweep: skipped no-data weekday $AUDIT_DATE (strategies-with-trades=0 live-trades=0); no closure verification actions were taken"
-    return 0
-  fi
-
   # Build date-free title signatures from every raw Cat-F finding, before the
   # arming gate. A real recurrence remains a recurrence while its detector is
   # soaking.
@@ -622,17 +613,21 @@ $evidence
       green_count="$(closure_green_date_count "$issue" "$closed_at")"
       day=$((green_count + 1))
       green_body="✅ closure-verification: $AUDIT_DATE audit green for this signature (day $day since close)"
-      if comment_on_github_issue "$issue" "$green_body"; then
-        append_closure_watch "$AUDIT_DATE" "$issue" "$closed_at" "$sig" "closure_green"
-        if [[ "$day" -ge 2 ]]; then
-          final_body="✅ closure-verification: 2 green trading days — watch ended for this signature."
-          if comment_on_github_issue "$issue" "$final_body"; then
-            append_closure_watch "$AUDIT_DATE" "$issue" "$closed_at" "$sig" "closure_final"
-          else
-            log "closure sweep: final comment failed for #$issue"
-            send_recurrence_telegram "CLOSURE-SWEEP-ALARM" "Final closure-verification comment failed for #$issue." || true
-          fi
+      if [[ "$day" -ge 2 ]]; then
+        # Day two is one atomic completion: no green/final ledger evidence is
+        # durable until the one GitHub comment contains both statements.
+        final_body="✅ closure-verification: 2 green trading days — watch ended for this signature."
+        if comment_on_github_issue "$issue" "$green_body
+
+$final_body"; then
+          append_closure_watch "$AUDIT_DATE" "$issue" "$closed_at" "$sig" "closure_green"
+          append_closure_watch "$AUDIT_DATE" "$issue" "$closed_at" "$sig" "closure_final"
+        else
+          log "closure sweep: day-2 completion comment failed for #$issue"
+          send_recurrence_telegram "CLOSURE-SWEEP-ALARM" "Day-2 closure-verification completion comment failed for #$issue; retry will resume later." || true
         fi
+      elif comment_on_github_issue "$issue" "$green_body"; then
+        append_closure_watch "$AUDIT_DATE" "$issue" "$closed_at" "$sig" "closure_green"
       else
         log "closure sweep: green comment failed for #$issue"
         send_recurrence_telegram "CLOSURE-SWEEP-ALARM" "Closure-verification green comment failed for #$issue." || true
