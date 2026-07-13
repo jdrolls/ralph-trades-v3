@@ -46,6 +46,7 @@
 #   PMAUDIT_RECURRING_REGISTRY append-only umbrella registry (default: PostMarketCheck state)
 #   PMAUDIT_DRY_RUN         "1" to skip gh, telegram, JSONL writes (default: 0)
 #   PMAUDIT_INVOKED_BY      "cron" or "manual" (default: "cron")
+#   PMAUDIT_STARTED_AT      ISO-8601 UTC audit start time (test override)
 #
 # Exit codes (BUT remember preExec stdout is the contract — Telegram is the
 # primary surface, exit codes are diagnostic):
@@ -110,7 +111,7 @@ if ! [[ "$AUDIT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
 fi
 
 INVOKED_BY="${PMAUDIT_INVOKED_BY:-cron}"
-AUDIT_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+AUDIT_STARTED_AT="${PMAUDIT_STARTED_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="${PMAUDIT_REPO:-jdrolls/ralph-trades-v3}"
 REPORT_DIR="${PMAUDIT_REPORT_DIR:-$HOME/.claude/PAI/MEMORY/REPORTS/post-market}"
@@ -257,28 +258,67 @@ title_signature() {
 # The closure-watch ledger is reserved for green/final closure verification.
 # Reopen evidence belongs in the canonical occurrence ledger so recurrence
 # promotion reads the same durable evidence trail as fresh occurrences.
-append_closure_watch() {
+closure_watch_row() {
   local closure_date="$1"
   local issue="$2"
   local closed_at="$3"
   local signature="$4"
   local action="$5"
+
+  [[ "$closure_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+  [[ "$issue" =~ ^[0-9]+$ ]] || return 1
+  [[ "$closed_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]] || return 1
+  [[ -n "$signature" ]] || return 1
+  [[ "$action" == "closure_green" || "$action" == "closure_final" ]] \
+    || return 1
+
+  /usr/bin/jq -nc --arg date "$closure_date" --arg closedAt "$closed_at" \
+    --arg signature "$signature" --arg action "$action" --argjson issue "$issue" \
+    '{date:$date,issue:$issue,closedAt:$closedAt,signature:$signature,action:$action}'
+}
+
+append_closure_watch() {
   local row
 
-  [[ "$closure_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || abort "closure watch received invalid date '$closure_date'"
-  [[ "$issue" =~ ^[0-9]+$ ]] || abort "closure watch received non-numeric issue '$issue'"
-  [[ "$closed_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]] || abort "closure watch received invalid closedAt '$closed_at'"
-  [[ -n "$signature" ]] || abort "closure watch received empty signature"
-  [[ "$action" == "closure_green" || "$action" == "closure_final" ]] \
-    || abort "closure watch received invalid action '$action'"
-
-  row="$(/usr/bin/jq -nc --arg date "$closure_date" --arg closedAt "$closed_at" \
-    --arg signature "$signature" --arg action "$action" --argjson issue "$issue" \
-    '{date:$date,issue:$issue,closedAt:$closedAt,signature:$signature,action:$action}')" \
-    || abort "could not build closure watch ledger JSON row"
+  row="$(closure_watch_row "$@")" || abort "could not build closure watch ledger JSON row"
   if ! mkdir -p "$(dirname "$CLOSURE_WATCH_LEDGER")" || ! printf '%s\n' "$row" >> "$CLOSURE_WATCH_LEDGER"; then
     abort "could not append closure watch ledger row to $CLOSURE_WATCH_LEDGER"
   fi
+}
+
+# Day-two completion has already been published as one GitHub comment. Keep
+# its green/final evidence together as one append operation so a green row can
+# never be independently persisted and suppress the final-repair retry.
+append_closure_completion() {
+  local closure_date="$1"
+  local issue="$2"
+  local closed_at="$3"
+  local signature="$4"
+  local green_row final_row
+
+  green_row="$(closure_watch_row "$closure_date" "$issue" "$closed_at" "$signature" "closure_green")" || return 1
+  final_row="$(closure_watch_row "$closure_date" "$issue" "$closed_at" "$signature" "closure_final")" || return 1
+  if ! mkdir -p "$(dirname "$CLOSURE_WATCH_LEDGER")" || \
+      ! printf '%s\n%s\n' "$green_row" "$final_row" >> "$CLOSURE_WATCH_LEDGER"; then
+    return 1
+  fi
+}
+
+# Return a fixed-width UTC sort key for a strict ISO-8601 timestamp. The date
+# round-trip rejects impossible calendar values; fixed fractional precision
+# makes lexical comparison correct even when GitHub includes sub-seconds.
+iso_utc_sort_key() {
+  local timestamp="$1"
+  local base fraction parsed
+
+  [[ "$timestamp" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.([0-9]{1,9}))?Z$ ]] || return 1
+  base="${BASH_REMATCH[1]}"
+  fraction="${BASH_REMATCH[3]:-}"
+  parsed="$(date -u -j -f '%Y-%m-%dT%H:%M:%S' "$base" '+%Y-%m-%dT%H:%M:%S' 2>/dev/null || date -u -d "${base}Z" '+%Y-%m-%dT%H:%M:%S' 2>/dev/null)" || return 1
+  [[ "$parsed" == "$base" ]] || return 1
+  printf -v fraction '%-9s' "$fraction"
+  fraction="${fraction// /0}"
+  printf '%s.%s\n' "$base" "$fraction"
 }
 
 # closure_watch_is_trading_day <YYYY-MM-DD> returns 0 for Monday through
@@ -450,7 +490,7 @@ rehydrate_reopened_sigs() {
 closure_verification_sweep() {
   local LC_ALL=C
   local trading_day_exit window_start fidelity_list degraded_list fidelity_exit degraded_exit closed_issues
-  local issue_json processed=0 issue title closed_at closed_date labels sig layer layer_ran
+  local issue_json processed=0 issue title closed_at closed_date closed_at_key audit_started_at_key labels sig layer layer_ran
   local green_count day evidence occurrence_signature reopen_output reopen_exit comment_body green_body final_body reopened_issue umbrella_issue
 
   REOPENED_SIGS=""
@@ -468,6 +508,17 @@ closure_verification_sweep() {
     return 0
   elif [[ "$trading_day_exit" -ne 0 ]]; then
     log "closure sweep: could not determine weekday for $AUDIT_DATE; no closure verification actions were taken"
+    return 0
+  fi
+
+  audit_started_at_key="$(iso_utc_sort_key "$AUDIT_STARTED_AT")" \
+    || abort "closure sweep received invalid AUDIT_STARTED_AT '$AUDIT_STARTED_AT' (expected ISO UTC timestamp)"
+
+  # A zero-data weekday cannot prove either fidelity or recurrence. Fail
+  # closed before listing issues so it neither changes GitHub nor advances a
+  # closure watch; the next observed audit supplies the needed evidence.
+  if [[ "${STRATEGY_COUNT:-}" == "0" && "${TRADE_COUNT:-}" == "0" ]]; then
+    log "closure sweep: skipped weekday zero-data audit; no closure verification actions were taken"
     return 0
   fi
 
@@ -541,6 +592,11 @@ closure_verification_sweep() {
     closed_date="${closed_at:0:10}"
     [[ "$closed_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { log "closure sweep: #$issue has invalid closedAt '$closed_at'"; continue; }
     [[ "$closed_date" < "$window_start" ]] && continue
+    closed_at_key="$(iso_utc_sort_key "$closed_at")" || { log "closure sweep: #$issue has invalid closedAt '$closed_at'"; continue; }
+    if [[ "$closed_at_key" > "$audit_started_at_key" || "$closed_at_key" == "$audit_started_at_key" ]]; then
+      log "closure sweep: #$issue closed at or after this audit started; awaiting a later audit"
+      continue
+    fi
     sig="$(title_signature "$title")"
     [[ -n "$sig" ]] || continue
 
@@ -604,14 +660,19 @@ $evidence
       # previously finalized watch during the seven-day closed window.
       continue
     elif [[ "$layer_ran" == "true" ]]; then
-      # A successful same-date green write is terminal for that day's watch:
-      # do not duplicate green evidence or finalize on a rerun.
-      if closure_watch_has_green_date "$issue" "$closed_at" "$AUDIT_DATE"; then
-        log "closure sweep: #$issue already has green evidence for $AUDIT_DATE"
-        continue
-      fi
+      # A day-one same-date green write is terminal. If an interrupted old
+      # completion ever left a second green row without final, retry the
+      # combined completion rather than letting that row suppress repair.
       green_count="$(closure_green_date_count "$issue" "$closed_at")"
-      day=$((green_count + 1))
+      if closure_watch_has_green_date "$issue" "$closed_at" "$AUDIT_DATE"; then
+        if [[ "$green_count" -le 1 ]]; then
+          log "closure sweep: #$issue already has green evidence for $AUDIT_DATE"
+          continue
+        fi
+        day="$green_count"
+      else
+        day=$((green_count + 1))
+      fi
       green_body="✅ closure-verification: $AUDIT_DATE audit green for this signature (day $day since close)"
       if [[ "$day" -ge 2 ]]; then
         # Day two is one atomic completion: no green/final ledger evidence is
@@ -620,8 +681,10 @@ $evidence
         if comment_on_github_issue "$issue" "$green_body
 
 $final_body"; then
-          append_closure_watch "$AUDIT_DATE" "$issue" "$closed_at" "$sig" "closure_green"
-          append_closure_watch "$AUDIT_DATE" "$issue" "$closed_at" "$sig" "closure_final"
+          if ! append_closure_completion "$AUDIT_DATE" "$issue" "$closed_at" "$sig"; then
+            log "closure sweep: could not persist day-2 completion ledger for #$issue"
+            send_recurrence_telegram "CLOSURE-SWEEP-ALARM" "Day-2 closure-verification ledger persistence failed for #$issue; retry will resume later." || true
+          fi
         else
           log "closure sweep: day-2 completion comment failed for #$issue"
           send_recurrence_telegram "CLOSURE-SWEEP-ALARM" "Day-2 closure-verification completion comment failed for #$issue; retry will resume later." || true

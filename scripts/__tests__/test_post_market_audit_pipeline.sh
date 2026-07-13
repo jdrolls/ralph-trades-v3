@@ -59,6 +59,7 @@ cleanup_tmp() {
   unset PMAUDIT_OCCURRENCE_LEDGER PMAUDIT_CLOSURE_WATCH_LEDGER PMAUDIT_RECURRING_REGISTRY PMAUDIT_GH_COUNTER
   unset PMAUDIT_CLOSURE_FIDELITY_JSON PMAUDIT_CLOSURE_DEGRADED_JSON
   unset PMAUDIT_CLOSURE_LIST_FAIL PMAUDIT_CLOSURE_LIST_STDERR PMAUDIT_CLOSURE_REOPEN_FAIL
+  unset PMAUDIT_STARTED_AT PMAUDIT_GH_COMMENT_FAIL
 }
 
 # ────────────────────────────────────────────────────────────────────────
@@ -178,6 +179,24 @@ DIVERGENCE CLASSIFICATION
 
 NT EXECUTION CROSS-REFERENCE: no CSV for 2026-05-19 found; pass --nt-csv PATH or place export in ~/live/ninjatrader/backtests/
 AUDIT_CSV_SKIPPED=true
+'
+
+SAMPLE_ZERO_ACTIVITY_OUTPUT='Auditing 2026-05-19
+
+SESSION SUMMARY
+  Enabled strategies: 0
+  Strategies with trades: 0
+  Total live trades: 0
+  Total live P&L: $0.00
+
+DIVERGENCE CLASSIFICATION
+   A_MATCH                        0 strategies
+
+NT EXECUTION CROSS-REFERENCE
+  Source: /tmp/nt.csv
+  NT executions for 2026-05-19: 0
+  Phantom DB fills (Ralph Filled, no NT exec): 0
+  Race-condition misses (NT exec, no Ralph row): 0
 '
 
 # ────────────────────────────────────────────────────────────────────────
@@ -1510,6 +1529,78 @@ for weekend_day in 2026-07-11 2026-07-12; do
   assert "T23.weekend $weekend_day skips all closure gh actions" "[ $EXIT_WEEKEND -eq 0 ] && ! [ -s \"\$PMAUDIT_GH_LOG\" ] && ! [ -s \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" ]"
   cleanup_tmp
 done
+
+# A weekday with no active strategy and no live trade is not evidence for
+# either fidelity or recurrence. It must fail closed before any closure-list
+# query or mutation.
+setup_tmp
+write_mock_audit SAMPLE_ZERO_ACTIVITY_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":843,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+OUTPUT_ZERO_ACTIVITY="$(bash "$PIPELINE" 2026-07-13 2>"$TMPDIR/stderr.log")"
+EXIT_ZERO_ACTIVITY=$?
+assert "T23.zero-data weekday fails closed before any closure action" "[ $EXIT_ZERO_ACTIVITY -eq 0 ] && ! [ -s \"\$PMAUDIT_GH_LOG\" ] && ! [ -s \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" ]"
+cleanup_tmp
+
+# A close that happened at (or after) an audit's start cannot be attributed to
+# that audit. The time guard suppresses both recurrence reopening and clean
+# green-watch mutation; an audit started later can perform each action.
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":844,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-13T14:25:00Z","labels":[{"name":"execution-fidelity"}]}]'
+export PMAUDIT_STARTED_AT='2026-07-13T14:25:00Z'
+OUTPUT_START_EQUAL_REOPEN="$(bash "$PIPELINE" 2026-07-13 2>"$TMPDIR/stderr.log")"
+EXIT_START_EQUAL_REOPEN=$?
+CREATES_BEFORE_LATER_START="$(grep -c '^gh issue create' "$PMAUDIT_GH_LOG")"
+assert "T23.closedAt=audit-start skips recurrence reopen and closure mutation" "[ $EXIT_START_EQUAL_REOPEN -eq 0 ] && ! grep -q '^gh issue reopen 844 ' \"\$PMAUDIT_GH_LOG\" && ! grep -q '^gh issue comment 844 ' \"\$PMAUDIT_GH_LOG\" && ! [ -s \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" ]"
+export PMAUDIT_STARTED_AT='2026-07-13T14:25:01Z'
+OUTPUT_START_LATER_REOPEN="$(bash "$PIPELINE" 2026-07-13 2>>"$TMPDIR/stderr.log")"
+EXIT_START_LATER_REOPEN=$?
+assert "T23.later audit start permits recurrence reopen without another fresh file" "[ $EXIT_START_LATER_REOPEN -eq 0 ] && grep -q '^gh issue reopen 844 ' \"\$PMAUDIT_GH_LOG\" && [ \"\$(grep -c '^gh issue create' \"\$PMAUDIT_GH_LOG\")\" -eq \"\$CREATES_BEFORE_LATER_START\" ]"
+cleanup_tmp
+
+setup_tmp
+write_mock_audit SAMPLE_PASS_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":845,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-13T14:25:00Z","labels":[{"name":"execution-fidelity"}]}]'
+export PMAUDIT_STARTED_AT='2026-07-13T14:25:00Z'
+OUTPUT_START_EQUAL_GREEN="$(bash "$PIPELINE" 2026-07-13 2>"$TMPDIR/stderr.log")"
+EXIT_START_EQUAL_GREEN=$?
+assert "T23.closedAt=audit-start skips green comment and watch row" "[ $EXIT_START_EQUAL_GREEN -eq 0 ] && ! grep -q '^gh issue comment 845 ' \"\$PMAUDIT_GH_LOG\" && ! [ -s \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" ]"
+export PMAUDIT_STARTED_AT='2026-07-13T14:25:01Z'
+OUTPUT_START_LATER_GREEN="$(bash "$PIPELINE" 2026-07-13 2>>"$TMPDIR/stderr.log")"
+EXIT_START_LATER_GREEN=$?
+assert "T23.later audit start permits green comment and watch row" "[ $EXIT_START_LATER_GREEN -eq 0 ] && grep -q '^gh issue comment 845 ' \"\$PMAUDIT_GH_LOG\" && jq -e 'select(.issue == 845 and .action == \"closure_green\")' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" >/dev/null"
+cleanup_tmp
+
+# Preserve the literal #824 outage history: Sunday cannot reopen the closed
+# degraded issue, while the next trading audit can reopen it from the skipped
+# CSV marker and suppress a second fresh issue filing.
+setup_tmp
+write_mock_audit SAMPLE_PARTIAL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_DEGRADED_JSON='[{"number":824,"title":"[Audit Degraded 2026-07-01] NT CSV cross-reference skipped","closedAt":"2026-07-03T18:00:00Z","labels":[{"name":"audit-degraded"}]}]'
+OUTPUT_824_SUNDAY="$(bash "$PIPELINE" 2026-07-05 2>"$TMPDIR/stderr.log")"
+EXIT_824_SUNDAY=$?
+FRESH_824_BEFORE_MONDAY="$(grep -c '^gh issue create' "$PMAUDIT_GH_LOG")"
+assert "T23.#824 Sunday 2026-07-05 has no closure action" "[ $EXIT_824_SUNDAY -eq 0 ] && ! grep -qE '^gh issue (reopen|comment) 824 ' \"\$PMAUDIT_GH_LOG\" && ! [ -s \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" ]"
+OUTPUT_824_MONDAY="$(bash "$PIPELINE" 2026-07-06 2>>"$TMPDIR/stderr.log")"
+EXIT_824_MONDAY=$?
+assert "T23.#824 Monday CSV-skipped audit reopens and does not fresh-file" "[ $EXIT_824_MONDAY -eq 0 ] && grep -q '^gh issue reopen 824 ' \"\$PMAUDIT_GH_LOG\" && jq -e 'select(.issue == 824 and .date == \"2026-07-06\" and .action == \"reopen\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null && [ \"\$(grep -c '^gh issue create' \"\$PMAUDIT_GH_LOG\")\" -eq \"\$FRESH_824_BEFORE_MONDAY\" ]"
+cleanup_tmp
 
 # A quiet weekday is still a real audit run. Parsed pipeline output proves the
 # current run; the Audit.md scheduler check owns exact audit-run validation.
