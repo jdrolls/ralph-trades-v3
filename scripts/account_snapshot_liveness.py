@@ -150,6 +150,12 @@ def load_active_account_snapshots(
     """
     from sqlalchemy import text
 
+    # Active-status set is the canonical one the executor uses for the
+    # "has_real_prop_account" gate (engine/src/live/executor.py, repeated at
+    # ~1378/1400/1418/1979/3689): eval/eval_passed/pa_pending/pa_active/funded/
+    # payout_received. There is NO 'pa' status. Missing pa_pending or
+    # payout_received here would silently exclude a live money-path seat from
+    # liveness monitoring — the exact blind spot #1055 closes.
     account_clause = "AND pfa.account_name = :account_name" if account_name else ""
     rows = db.execute(text(f"""
         SELECT pfa.account_name,
@@ -163,7 +169,7 @@ def load_active_account_snapshots(
                ORDER BY nas.received_at DESC NULLS LAST
                LIMIT 1
           ) latest_snapshot ON TRUE
-         WHERE pfa.status IN ('eval', 'eval_passed', 'pa_active', 'pa', 'funded')
+         WHERE pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'payout_received')
            {account_clause}
          ORDER BY pfa.account_name
     """), ({"account_name": account_name} if account_name else {})).fetchall()
