@@ -1193,16 +1193,18 @@ def _load_winners(db, args, grid_version: int):
                 "        )::int))")
             params["backoff_base_days"] = args.defer_backoff_base_days
             params["backoff_cap_days"] = args.defer_backoff_cap_days
-        # OLDEST-first FIFO drain (Forge #598 MED): the cron-wired nightly run is
-        # budget-bounded, and only SCORED winners persist session_scored_at, so a
-        # newest-first order (edge_validated_at DESC) re-touches the freshest winners
-        # every night and the older backlog tail NEVER drains — it does not converge.
-        # COALESCE(edge_validated_at, validated_at) ASC drains front-to-back so the
-        # bounded nightly chunk advances deterministically through the ~16k backlog.
+        # Edge-validated winners are the immediately deployable cohort, so give them
+        # first pass through the budget-bounded nightly job. Within each status bucket
+        # retain the oldest-first FIFO drain: only SCORED winners persist
+        # session_scored_at, so newest-first would re-touch fresh rows and strand the
+        # backlog tail forever.
         rows = db.execute(text(f"""
             SELECT {sel} FROM winners
             {where}
-            ORDER BY COALESCE(edge_validated_at, validated_at) ASC NULLS LAST, id
+            ORDER BY
+                CASE WHEN edge_status = 'edge_validated' THEN 0 ELSE 1 END ASC,
+                COALESCE(edge_validated_at, validated_at) ASC NULLS LAST,
+                id
         """), params).fetchall()
 
     winners = [dict(zip(cols, r)) for r in rows]

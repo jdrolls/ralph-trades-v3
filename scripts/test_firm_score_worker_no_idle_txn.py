@@ -148,27 +148,27 @@ def test_winners_lookup_casts_ids_bind_to_uuid_array():
         "use CAST(:ids AS uuid[]) instead (#907)"
 
 
-def test_main_persist_block_runs_no_compute_and_savepoints_each_winner():
+def test_isolated_persist_helper_runs_no_compute_and_savepoints_each_winner():
     src = (Path(__file__).resolve().parent / "firm_score_worker.py").read_text()
     tree = ast.parse(src)
-    main_fn = next(
+    persist_fn = next(
         n for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef) and n.name == "main"
+        if isinstance(n, ast.FunctionDef) and n.name == "persist_winner_outcome"
     )
 
     persist_block = next(
-        (n for n in ast.walk(main_fn)
+        (n for n in ast.walk(persist_fn)
          if isinstance(n, ast.With) and _is_get_db_with(n)
          and "upsert_score" in _call_names(n)),
         None,
     )
-    assert persist_block is not None, "no persist `with get_db()` block found in main()"
+    assert persist_block is not None, "no isolated persist `with get_db()` block found"
 
     calls = _call_names(persist_block)
     assert "score_winner_all_firms_batched" not in calls, \
-        "score_winner_all_firms_batched() is called inside main()'s persist transaction"
+        "score_winner_all_firms_batched() is called inside the persist transaction"
     assert "begin_nested" in calls, \
-        "persist loop must wrap each winner in db.begin_nested() (SAVEPOINT)"
+        "persist helper must wrap each winner in db.begin_nested() (SAVEPOINT)"
 
 
 def test_batch_compute_is_hoisted_out_of_get_db_session():
@@ -230,8 +230,6 @@ def test_persist_commit_failure_escalates_to_nonzero_exit(monkeypatch, capsys):
             "__meta__": {"data_end_timestamp": None},
         },
     )
-    monkeypatch.setattr(fsw, "upsert_score", lambda *a, **k: None)
-
     telemetry: dict = {}
 
     class _Result:
@@ -251,35 +249,11 @@ def test_persist_commit_failure_escalates_to_nonzero_exit(monkeypatch, capsys):
                 return _Result(scalar_val=7)
             if "id = ANY" in s:
                 return _Result(rows=[("w1", "trend", "ES.v.0", {}, 80.0, "eval")])
+            if "UPDATE firm_score_runs" in s:
+                telemetry.update(params or {})
             return _Result()
 
         def commit(self):
-            pass
-
-    class _Savepoint:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    class _PersistDb:
-        def __init__(self):
-            self.n_commits = 0
-
-        def begin_nested(self):
-            return _Savepoint()
-
-        def execute(self, sql, params=None):
-            telemetry.update(params or {})
-            return _Result()
-
-        def commit(self):
-            self.n_commits += 1
-            if self.n_commits == 1:  # per-winner commit fails; telemetry commit succeeds
-                raise RuntimeError("simulated commit failure")
-
-        def rollback(self):
             pass
 
     class _Ctx:
@@ -292,14 +266,16 @@ def test_persist_commit_failure_escalates_to_nonzero_exit(monkeypatch, capsys):
         def __exit__(self, *a):
             return False
 
-    sessions: list = []
-
     def _fake_get_db():
-        db = _ReadDb() if not sessions else _PersistDb()
-        sessions.append(db)
-        return _Ctx(db)
+        return _Ctx(_ReadDb())
 
     monkeypatch.setattr(fsw, "get_db", _fake_get_db)
+    # The persist helper owns the per-winner transaction. Simulate its failed commit
+    # here so main must retain the durable count at zero and exit non-zero.
+    monkeypatch.setattr(
+        fsw, "persist_winner_outcome",
+        lambda outcome: (_ for _ in ()).throw(RuntimeError("simulated commit failure")),
+    )
     monkeypatch.setattr(
         sys, "argv",
         ["firm_score_worker.py", "--firm", "apex", "--account-sizes", "50000"],
@@ -315,3 +291,176 @@ def test_persist_commit_failure_escalates_to_nonzero_exit(monkeypatch, capsys):
     # firm_score_runs telemetry records the PERSISTED count (0), not the COMPUTE total (1).
     assert telemetry.get("s") == 0
     assert telemetry.get("e") == 0
+
+
+def _success_batch():
+    return {
+        ("apex", 50000): {
+            "contract_compatible": True, "eval_pass_rate": 0.5, "eval_score": 50.0,
+            "pa_survival_rate": 0.4, "pa_avg_cycles": 1.0, "pa_avg_extracted": 100.0,
+            "pa_score": 50.0,
+        },
+        "__meta__": {"data_end_timestamp": None},
+    }
+
+
+def _install_main_fakes(monkeypatch, fsw, queue, events, telemetry):
+    """Install a no-DB main harness that records session boundaries and telemetry."""
+    monkeypatch.setattr(fsw, "ALL_FIRM_CONFIGS", {"apex": {50000: {}}})
+    monkeypatch.setattr(fsw, "get_firm_config", lambda firm, size: {})
+    monkeypatch.setattr(fsw, "latest_data_date", lambda: None)
+    monkeypatch.setattr(
+        fsw, "build_priority_queue",
+        lambda db, firms, sizes, data_end_date, shard=None: queue,
+    )
+
+    class _Result:
+        def __init__(self, scalar_val=None, rows=None):
+            self._scalar, self._rows = scalar_val, rows or []
+
+        def scalar(self): return self._scalar
+        def fetchall(self): return self._rows
+
+    class _Db:
+        def execute(self, sql, params=None):
+            statement = str(sql)
+            if "INSERT INTO firm_score_runs" in statement:
+                return _Result(scalar_val=99)
+            if "id = ANY" in statement:
+                rows = [(wid, "trend", "ES.v.0", {}, 80.0, "eval")
+                        for wid in dict.fromkeys(item[0] for item in queue)]
+                return _Result(rows=rows)
+            if "UPDATE firm_score_runs" in statement:
+                telemetry.update(params or {})
+            return _Result()
+
+        def commit(self): events.append("db-commit")
+
+    active_sessions = {"count": 0}
+
+    class _Ctx:
+        def __enter__(self):
+            active_sessions["count"] += 1
+            events.append("db-open")
+            return _Db()
+
+        def __exit__(self, *a):
+            active_sessions["count"] -= 1
+            events.append("db-close")
+            return False
+
+    monkeypatch.setattr(fsw, "get_db", _Ctx)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["firm_score_worker.py", "--firm", "apex", "--account-sizes", "50000"],
+    )
+    return active_sessions
+
+
+def test_incremental_persist_commits_before_second_compute_and_compute_has_no_db_session(
+    monkeypatch,
+):
+    """A second expensive score cannot start before the first outcome is banked."""
+    fsw = import_firm_score_worker_module()
+    events: list[str] = []
+    telemetry: dict = {}
+    active = _install_main_fakes(
+        monkeypatch, fsw,
+        [("w1", "apex", 50000, 0), ("w2", "apex", 50000, 0)],
+        events, telemetry,
+    )
+
+    def compute(winner_id, pairs, winner_row):
+        assert active["count"] == 0, "expensive compute ran with a DB session open"
+        if winner_id == "w2":
+            assert events[-1] == "persist:w1", "second compute started before w1 committed"
+        events.append(f"compute:{winner_id}")
+        return _success_batch()
+
+    def persist(outcome):
+        assert active["count"] == 0, "test harness persist must follow closed compute session"
+        events.append(f"persist:{outcome['winner_id']}")
+
+    monkeypatch.setattr(fsw, "score_winner_all_firms_batched", compute)
+    monkeypatch.setattr(fsw, "persist_winner_outcome", persist)
+
+    fsw.main()
+
+    assert [e for e in events if e.startswith(("compute:", "persist:"))] == [
+        "compute:w1", "persist:w1", "compute:w2", "persist:w2",
+    ]
+    assert telemetry["s"] == 2 and telemetry["e"] == 0 and telemetry["r"] == 0
+
+
+def test_internal_time_cap_reports_only_durably_committed_progress(monkeypatch):
+    fsw = import_firm_score_worker_module()
+    events: list[str] = []
+    telemetry: dict = {}
+    _install_main_fakes(
+        monkeypatch, fsw,
+        [("w1", "apex", 50000, 0), ("w2", "apex", 50000, 0)],
+        events, telemetry,
+    )
+    monkeypatch.setattr(fsw, "score_winner_all_firms_batched",
+                        lambda winner_id, pairs, winner_row: _success_batch())
+    monkeypatch.setattr(fsw, "persist_winner_outcome",
+                        lambda outcome: events.append(f"persist:{outcome['winner_id']}"))
+    # deadline setup -> 0; first loop check -> 0; second loop check -> deadline.
+    ticks = iter((0.0, 0.0, 3600.0))
+    monkeypatch.setattr(fsw.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(
+        sys, "argv",
+        ["firm_score_worker.py", "--firm", "apex", "--account-sizes", "50000", "--max-hours", "1"],
+    )
+
+    fsw.main()
+
+    assert events == ["db-open", "db-commit", "db-close", "persist:w1", "db-open", "db-commit", "db-close"]
+    assert telemetry["s"] == 1 and telemetry["e"] == 0
+    assert telemetry["r"] == 1 and telemetry["t"] is True
+
+
+def test_persist_helper_rolls_back_only_the_failed_winner_and_next_can_commit(monkeypatch):
+    fsw = import_firm_score_worker_module()
+    events: list[str] = []
+
+    class _Nested:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    class _Db:
+        def __init__(self, label): self.label = label
+        def begin_nested(self): return _Nested()
+        def commit(self): events.append(f"commit:{self.label}")
+        def rollback(self): events.append(f"rollback:{self.label}")
+
+    class _Ctx:
+        def __init__(self, db): self.db = db
+        def __enter__(self): return self.db
+        def __exit__(self, *a): return False
+
+    dbs = iter((_Db("w1"), _Db("w2")))
+    monkeypatch.setattr(fsw, "get_db", lambda: _Ctx(next(dbs)))
+
+    def upsert(db, winner_id, *args):
+        events.append(f"upsert:{winner_id}")
+        if winner_id == "w1":
+            raise RuntimeError("simulated winner-one write failure")
+
+    monkeypatch.setattr(fsw, "upsert_score", upsert)
+    failed = {"winner_id": "w1", "pairs": [("apex", 50000)], "error": "compute failed",
+              "batch": None, "data_end_ts": None, "per_pair_ms": 0}
+    succeeded = {**failed, "winner_id": "w2"}
+
+    with pytest.raises(RuntimeError):
+        fsw.persist_winner_outcome(failed)
+    fsw.persist_winner_outcome(succeeded)
+
+    assert events == ["upsert:w1", "rollback:w1", "upsert:w2", "commit:w2"]
+
+
+def test_priority_queue_orders_edge_validated_before_existing_priority_and_score():
+    src = (Path(__file__).resolve().parent / "firm_score_worker.py").read_text()
+    flat = " ".join(src.split())
+    assert ("ORDER BY CASE WHEN n.edge_status = 'edge_validated' THEN 0 ELSE 1 END ASC, "
+            "priority ASC, n.apex_potential_score DESC NULLS LAST") in flat
