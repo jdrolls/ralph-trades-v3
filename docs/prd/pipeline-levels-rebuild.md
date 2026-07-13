@@ -157,6 +157,15 @@ A strategy loses money live for one of five irreducible reasons. Each maps to ex
 - **Measurement-artifact guard:** the diff tool's false-positive rate is a tracked SLO; T0s are confirmed by replay before counting as real; "match" is a basis-corrected band, never byte-equality.
 - **Per-day match rate is the display heartbeat; the promotion decision is cumulative** with the min-count floor — never a per-day gate (a 1-trade day is noise).
 
+**Evidence-supply operations (#986):** `scripts/funnel_freshness_watchdog.sh`
+monitors fleet and per-seat matched trades/week, seats projected to reach 20
+matches inside residence, and verdict transitions/week; it pages on rate
+collapse even when timestamps remain fresh. Run
+`scripts/funnel_matching_coverage_audit.sh` for a read-only attribution of
+linker gaps, missing NT ground truth, unmatched-live overtrading, coverage, and
+regime blockers. The audit reports current live cohorts; historical acceptance
+snapshots remain frozen in its test fixture.
+
 ### 7. Archetype-Pooled Evidence (the core change — sub-step inside L2)
 
 **The decomposition (from prior PRD §16, carried forward as the central fix):** "executes like the backtest" is two layers on different axes:

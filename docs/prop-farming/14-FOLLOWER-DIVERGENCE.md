@@ -85,30 +85,24 @@ it after.
 
 ## Detection cadence
 
-`_check_and_track_follower_divergences` is called from two places in
+`_check_and_track_follower_divergences` is called from three places in
 `engine/src/live/executor.py`:
 
 1. **`_post_bracket_follower_check`** — fires at T+20s and T+50s relative to a
    new bracket placement on the sim master (`_post_bracket_follower_check`).
    Anti-flap window 10s (gotcha #84). Covers entries, not exits.
-2. **`_reconcile_positions`** — every 300s during active sessions, walks every
+2. **Post-close check** — after a source position closes, checks at T+5s and
+   T+15s. This catches a follower that only partially mirrored the exit without
+   waiting for the periodic reconciler. Tasks are retained until completion;
+   failures are logged and never affect close/P&L persistence.
+3. **`_reconcile_positions`** — every 300s during active sessions, walks every
    `live_strategy` with `follower_accounts`. Covers exits and any drift the
    bracket-fired path missed.
 
-A SL-exit divergence is therefore detected by the second path, not the first
-— there is no T+5s / T+15s check tied to the sim master's SL fill, because
-that fill is not a new bracket placement. Worst-case detection latency for a
-SL-exit divergence is ~5 minutes (one reconcile cycle).
-
-**Should we add a T+5s/T+15s check on sim master EXIT fills too?** Not without
-new evidence. The 5-minute detection window matched the broker's own
-partial-fill completion time on M2K (5m 26s). The alert fired at 07:53; the
-broker completed the SL at 07:54. A T+5s check on the sim master's 07:49 fill
-would have alerted at 07:49:05 — 4m earlier — and a panicky operator who
-flipped `AUTO_FLATTEN=true` would have closed the follower at market when the
-SL would have completed naturally 4 minutes later. The cost of detection
-latency is currently zero in the dominant case (A); we should not pay
-operator-attention or auto-flatten cost to remove it.
+The post-close path was added after issue #975 reproduced a source exit where
+the funded follower remained open by one contract. It improves detection only:
+`RALPH_AUTO_FLATTEN_FOLLOWER_DIVERGENCE` remains `false`, so the existing
+anti-flap, deduplication, and operator-triage policy is unchanged.
 
 ## Audit step (PostMarketCheck)
 

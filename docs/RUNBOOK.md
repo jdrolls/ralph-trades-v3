@@ -1251,6 +1251,12 @@ The executor has an independent watchdog task (`_watchdog_loop`) that runs as a 
 3. **Stall detection** — if main loop hasn't iterated in 5 minutes, sends SIGKILL (systemd restarts in 30s)
 4. **Bar staleness detection (V4.1.5)** — checks for instruments with no bar update in 5 min, auto-resubscribes
 
+The system heartbeat timer also probes CrossTrade `/positions`. Two
+consecutive failures produce one urgent Telegram page; continued failures are
+deduplicated, and the first successful probe sends recovery. This check is
+alert-only and never restarts NinjaTrader or `ralph-live` while broker position
+state is unknown. State persists under `engine/state/ralph-live-heartbeat-crosstrade`.
+
 The `loop_age` field shows seconds since the main loop last completed an iteration. Normal is 1-2s. If you see `loop_age` climbing past 30s, the main loop is lagging (likely CrossTrade API slowness or ib_async issues).
 
 ### Signal Pipeline Diagnostics (V4.1.5)
