@@ -12,6 +12,8 @@ STATE="${TEST_ROOT}/state"
 CALLS="${TEST_ROOT}/autodeploy.calls"
 ALERTS="${TEST_ROOT}/alerts.log"
 STUB="${TEST_ROOT}/autodeploy-stub.sh"
+JQ_FAIL_STUB="${TEST_ROOT}/jq-fail-consumed.sh"
+REAL_JQ="$(command -v jq)"
 
 cleanup() {
     rm -rf "${TEST_ROOT}"
@@ -56,13 +58,22 @@ create_queue_tag() {
     local id="$1" sha="$2" restart="$3"
     git -C "${REPO}" tag -d "deploy/queue/${id}" >/dev/null 2>&1 || true
     git -C "${REPO}" push origin ":refs/tags/deploy/queue/${id}" >/dev/null 2>&1 || true
-    git -C "${REPO}" tag -a "deploy/queue/${id}" -m "sha=${sha} restart=${restart} actor=test note=harness" "${sha}"
+    git -C "${REPO}" -c user.name=deploy-promoter -c user.email=deploy-promoter@users.noreply.github.com \
+        tag -a "deploy/queue/${id}" -m "sha=${sha} restart=${restart} actor=test note=harness" "${sha}"
     git -C "${REPO}" push origin "deploy/queue/${id}" >/dev/null
 }
 
 create_raw_queue_tag() {
     local id="$1" sha="$2" message="$3"
-    git -C "${REPO}" tag -a "deploy/queue/${id}" -m "${message}" "${sha}"
+    git -C "${REPO}" -c user.name=deploy-promoter -c user.email=deploy-promoter@users.noreply.github.com \
+        tag -a "deploy/queue/${id}" -m "${message}" "${sha}"
+    git -C "${REPO}" push origin "deploy/queue/${id}" >/dev/null
+}
+
+create_foreign_queue_tag() {
+    local id="$1" sha="$2"
+    git -C "${REPO}" -c user.name=attacker -c user.email=attacker@example.invalid \
+        tag -a "deploy/queue/${id}" -m "sha=${sha} restart=false actor=attacker note=foreign" "${sha}"
     git -C "${REPO}" push origin "deploy/queue/${id}" >/dev/null
 }
 
@@ -84,6 +95,18 @@ exit "${STUB_AUTODEPLOY_EXIT}"
 STUB
 chmod +x "${STUB}"
 
+cat >"${JQ_FAIL_STUB}" <<'JQ_FAIL_STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+    if [[ "${arg}" == *'.consumed[$tag]'* ]]; then
+        exit 1
+    fi
+done
+exec "${REAL_JQ}" "$@"
+JQ_FAIL_STUB
+chmod +x "${JQ_FAIL_STUB}"
+
 setup_repo
 export DEPLOY_POLLER_REPO="${REPO}"
 export DEPLOY_POLLER_STATE="${STATE}"
@@ -92,6 +115,7 @@ export DEPLOY_POLLER_LOG="${TEST_ROOT}/poller.log"
 export STUB_AUTODEPLOY_CALLS="${CALLS}"
 export TELEGRAM_BOT_TOKEN=""
 export TELEGRAM_CHAT_ID=""
+export REAL_JQ
 
 # Source guard lets the test replace alert delivery while exercising main().
 # shellcheck source=deploy_poller.sh
@@ -114,6 +138,13 @@ export STUB_AUTODEPLOY_EXIT=1
 main
 assert_jq '.consumed["deploy/queue/exit-one"].result == "rolled-back"' 'exit 1 must consume as rolled-back'
 grep -q 'result=consumed-rolled-back' "${ALERTS}" || fail 'exit 1 must form rollback alert'
+
+reset_state
+create_foreign_queue_tag foreign-tagger "${head_sha}"
+export STUB_AUTODEPLOY_EXIT=0
+main
+assert_jq '.quarantined["deploy/queue/foreign-tagger"].reason | contains("deploy-promoter identity")' 'foreign tagger must quarantine'
+[[ ! -s "${CALLS}" ]] || fail 'foreign tagger must not invoke autodeploy'
 
 reset_state
 create_raw_queue_tag malformed "${head_sha}" 'restart=false actor=test'
@@ -146,6 +177,15 @@ assert_jq '.quarantined["deploy/queue/restart-gated"].retries == 12' 'twelfth ex
 assert_jq '(.retries | has("deploy/queue/restart-gated") | not)' 'quarantine must clear pending retry count'
 
 reset_state
+create_queue_tag state-write-fails "${head_sha}" false
+export STUB_AUTODEPLOY_EXIT=0
+JQ_BIN="${JQ_FAIL_STUB}"
+main
+grep -q 'result=state-write-failed' "${ALERTS}" || fail 'state write failure must alert loudly'
+assert_jq '(.consumed | has("deploy/queue/state-write-fails") | not)' 'failed state write must not consume tag'
+JQ_BIN="${REAL_JQ}"
+
+reset_state
 stale_sha="$(git -C "${REPO}" rev-parse HEAD)"
 create_queue_tag stale "${stale_sha}" false
 advance_main 31
@@ -172,6 +212,24 @@ printf '%s\n' '999999' >"${STATE}/lock/pid"
 main
 assert_jq '.consumed["deploy/queue/stale-lock"].result == "ok"' 'dead lock holder must be reclaimed'
 [[ ! -d "${STATE}/lock" ]] || fail 'reclaimed lock must be released after run'
+
+reset_state
+create_queue_tag empty-pid-lock "${live_sha}" false
+mkdir -p "${STATE}/lock"
+: >"${STATE}/lock/pid"
+main
+assert_jq '.consumed["deploy/queue/empty-pid-lock"].result == "ok"' 'empty lock PID must be reclaimed'
+[[ ! -d "${STATE}/lock" ]] || fail 'empty-PID reclaimed lock must be released after run'
+
+reset_state
+rm -f /tmp/pwned-deploy-poller-test
+injection_message="sha=${live_sha} restart=false actor=test note=\$(touch /tmp/pwned-deploy-poller-test) stray \""
+create_raw_queue_tag injection-safe "${live_sha}" "${injection_message}"
+export STUB_AUTODEPLOY_EXIT=0
+main
+assert_jq '.consumed["deploy/queue/injection-safe"].result == "ok"' 'literal tag-message payload must still consume normally'
+[[ ! -e /tmp/pwned-deploy-poller-test ]] || fail 'tag message must never execute shell payloads'
+rm -f /tmp/pwned-deploy-poller-test
 
 reset_state
 main

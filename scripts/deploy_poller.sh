@@ -20,6 +20,7 @@ GIT_BIN="${DEPLOY_POLLER_GIT:-git}"
 CURL="${DEPLOY_POLLER_CURL:-curl}"
 JQ_BIN="${DEPLOY_POLLER_JQ:-jq}"
 LOG_FILE="${DEPLOY_POLLER_LOG:-$HOME/Library/Logs/ralph-deploy-poller.log}"
+EXPECTED_TAGGER_EMAIL="${DEPLOY_POLLER_EXPECTED_TAGGER:-<deploy-promoter@users.noreply.github.com>}"
 
 STATE_FILE=""
 LOCK_DIR=""
@@ -40,7 +41,7 @@ log() {
     local timestamp line
     timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     line="[${timestamp}] $*"
-    printf '%s\n' "${line}" | tee -a "${LOG_FILE}"
+    printf '%s\n' "${line}" | tee -a "${LOG_FILE}" || true
 }
 
 load_telegram_credentials() {
@@ -106,12 +107,12 @@ acquire_lock() {
     fi
 
     holder_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
-    if [[ "${holder_pid}" =~ ^[0-9]+$ ]] && ! kill -0 "${holder_pid}" 2>/dev/null; then
+    if ! [[ "${holder_pid}" =~ ^[0-9]+$ ]] || ! kill -0 "${holder_pid}" 2>/dev/null; then
         rm -rf -- "${LOCK_DIR}"
         if mkdir "${LOCK_DIR}" 2>/dev/null; then
             printf '%s\n' "$$" >"${LOCK_DIR}/pid"
             LOCK_ACQUIRED=1
-            log "Reclaimed stale deploy-poller lock from PID ${holder_pid}"
+            log "Reclaimed stale deploy-poller lock from PID ${holder_pid:-missing-or-invalid}"
             return 0
         fi
     fi
@@ -147,9 +148,16 @@ write_jq_update() {
     rm -f -- "${tmp_file}"
     if ! "${JQ_BIN}" "$@" "${filter}" "${STATE_FILE}" >"${tmp_file}"; then
         rm -f -- "${tmp_file}"
+        log "ERROR: state write failed for filter: ${filter}"
+        send_tg "DEPLOY POLLER tag=n/a sha=n/a subject=n/a behind=n/a exit=1 result=state-write-failed"
         return 1
     fi
-    mv "${tmp_file}" "${STATE_FILE}"
+    if ! mv "${tmp_file}" "${STATE_FILE}"; then
+        rm -f -- "${tmp_file}"
+        log "ERROR: state write failed for filter: ${filter}"
+        send_tg "DEPLOY POLLER tag=n/a sha=n/a subject=n/a behind=n/a exit=1 result=state-write-failed"
+        return 1
+    fi
 }
 
 is_handled_tag() {
@@ -214,20 +222,31 @@ send_tag_result() {
 }
 
 validate_tag() {
-    local tag="$1" tag_type message ancestry_exit behind_exit subject_exit
+    local tag="$1" tag_type tagger_email message ancestry_exit behind_exit subject_exit state_exit
     TAG_SHA=""
     TAG_RESTART=""
     TAG_BEHIND="n/a"
     TAG_SUBJECT="n/a"
 
     if ! tag_type="$("${GIT_BIN}" cat-file -t "${tag}" 2>/dev/null)" || [[ "${tag_type}" != "tag" ]]; then
-        quarantine_tag "${tag}" 0 "tag missing or not annotated"
-        send_tag_result "${tag}" "" "n/a" "n/a" 1 "quarantined-malformed-tag"
+        state_exit=0; quarantine_tag "${tag}" 0 "tag missing or not annotated" || state_exit=$?
+        if [[ "${state_exit}" -eq 0 ]]; then
+            send_tag_result "${tag}" "" "n/a" "n/a" 1 "quarantined-malformed-tag"
+        fi
+        return 1
+    fi
+    if ! tagger_email="$("${GIT_BIN}" for-each-ref --format='%(taggeremail)' "refs/tags/${tag}")" || [[ "${tagger_email}" != "${EXPECTED_TAGGER_EMAIL}" ]]; then
+        state_exit=0; quarantine_tag "${tag}" 0 "tag not created by deploy-promoter identity" || state_exit=$?
+        if [[ "${state_exit}" -eq 0 ]]; then
+            send_tag_result "${tag}" "" "n/a" "n/a" 1 "quarantined-tagger-identity"
+        fi
         return 1
     fi
     if ! message="$("${GIT_BIN}" for-each-ref --format='%(contents)' "refs/tags/${tag}")"; then
-        quarantine_tag "${tag}" 0 "unable to read tag message"
-        send_tag_result "${tag}" "" "n/a" "n/a" 1 "quarantined-malformed-tag"
+        state_exit=0; quarantine_tag "${tag}" 0 "unable to read tag message" || state_exit=$?
+        if [[ "${state_exit}" -eq 0 ]]; then
+            send_tag_result "${tag}" "" "n/a" "n/a" 1 "quarantined-malformed-tag"
+        fi
         return 1
     fi
     if [[ "${message}" =~ sha=([0-9a-fA-F]{40}) ]]; then
@@ -237,42 +256,52 @@ validate_tag() {
         TAG_RESTART="${BASH_REMATCH[1]}"
     fi
     if [[ -z "${TAG_SHA}" ]] || [[ -z "${TAG_RESTART}" ]]; then
-        quarantine_tag "${tag}" 0 "tag message lacks parseable sha= or restart="
-        send_tag_result "${tag}" "${TAG_SHA}" "n/a" "n/a" 1 "quarantined-malformed-tag"
+        state_exit=0; quarantine_tag "${tag}" 0 "tag message lacks parseable sha= or restart=" || state_exit=$?
+        if [[ "${state_exit}" -eq 0 ]]; then
+            send_tag_result "${tag}" "${TAG_SHA}" "n/a" "n/a" 1 "quarantined-malformed-tag"
+        fi
         return 1
     fi
 
     ancestry_exit=0
     "${GIT_BIN}" merge-base --is-ancestor "${TAG_SHA}" origin/main || ancestry_exit=$?
     if [[ "${ancestry_exit}" -ne 0 ]]; then
-        quarantine_tag "${tag}" 0 "SHA is not an ancestor of fetched origin/main"
-        send_tag_result "${tag}" "${TAG_SHA}" "n/a" "n/a" "${ancestry_exit}" "quarantined-ancestry"
+        state_exit=0; quarantine_tag "${tag}" 0 "SHA is not an ancestor of fetched origin/main" || state_exit=$?
+        if [[ "${state_exit}" -eq 0 ]]; then
+            send_tag_result "${tag}" "${TAG_SHA}" "n/a" "n/a" "${ancestry_exit}" "quarantined-ancestry"
+        fi
         return 1
     fi
     behind_exit=0
     TAG_BEHIND="$("${GIT_BIN}" rev-list --count "${TAG_SHA}..origin/main")" || behind_exit=$?
     if [[ "${behind_exit}" -ne 0 ]] || [[ ! "${TAG_BEHIND}" =~ ^[0-9]+$ ]]; then
-        quarantine_tag "${tag}" 0 "unable to count commits behind fetched origin/main"
-        send_tag_result "${tag}" "${TAG_SHA}" "n/a" "n/a" 1 "quarantined-validation"
+        state_exit=0; quarantine_tag "${tag}" 0 "unable to count commits behind fetched origin/main" || state_exit=$?
+        if [[ "${state_exit}" -eq 0 ]]; then
+            send_tag_result "${tag}" "${TAG_SHA}" "n/a" "n/a" 1 "quarantined-validation"
+        fi
         return 1
     fi
     subject_exit=0
     TAG_SUBJECT="$("${GIT_BIN}" log -1 --format=%s "${TAG_SHA}")" || subject_exit=$?
     if [[ "${subject_exit}" -ne 0 ]]; then
-        quarantine_tag "${tag}" 0 "unable to read commit subject"
-        send_tag_result "${tag}" "${TAG_SHA}" "n/a" "${TAG_BEHIND}" "${subject_exit}" "quarantined-validation"
+        state_exit=0; quarantine_tag "${tag}" 0 "unable to read commit subject" || state_exit=$?
+        if [[ "${state_exit}" -eq 0 ]]; then
+            send_tag_result "${tag}" "${TAG_SHA}" "n/a" "${TAG_BEHIND}" "${subject_exit}" "quarantined-validation"
+        fi
         return 1
     fi
     if (( TAG_BEHIND > 30 )); then
-        quarantine_tag "${tag}" 0 "SHA is ${TAG_BEHIND} commits behind HEAD -- confirm intentional, re-promote with note=confirmed-old-sha"
-        send_tag_result "${tag}" "${TAG_SHA}" "${TAG_SUBJECT}" "${TAG_BEHIND}" 1 "quarantined-stale"
+        state_exit=0; quarantine_tag "${tag}" 0 "SHA is ${TAG_BEHIND} commits behind HEAD -- confirm intentional, re-promote with note=confirmed-old-sha" || state_exit=$?
+        if [[ "${state_exit}" -eq 0 ]]; then
+            send_tag_result "${tag}" "${TAG_SHA}" "${TAG_SUBJECT}" "${TAG_BEHIND}" 1 "quarantined-stale"
+        fi
         return 1
     fi
     return 0
 }
 
 process_tag() {
-    local tag="$1" restart_flag="" exit_code retries
+    local tag="$1" restart_flag="" exit_code retries retry_value state_exit
     if ! validate_tag "${tag}"; then
         return 0
     fi
@@ -284,31 +313,48 @@ process_tag() {
     exit_code=0; "${AUTODEPLOY_BIN}" "${TAG_SHA}" ${restart_flag} || exit_code=$?
     case "${exit_code}" in
         0)
-            mark_consumed "${tag}" "${TAG_SHA}" "ok"
-            send_tag_result "${tag}" "${TAG_SHA}" "${TAG_SUBJECT}" "${TAG_BEHIND}" 0 "consumed-ok"
+            state_exit=0; mark_consumed "${tag}" "${TAG_SHA}" "ok" || state_exit=$?
+            if [[ "${state_exit}" -eq 0 ]]; then
+                send_tag_result "${tag}" "${TAG_SHA}" "${TAG_SUBJECT}" "${TAG_BEHIND}" 0 "consumed-ok"
+            fi
             ;;
         1)
-            mark_consumed "${tag}" "${TAG_SHA}" "rolled-back"
-            send_tag_result "${tag}" "${TAG_SHA}" "${TAG_SUBJECT}" "${TAG_BEHIND}" 1 "consumed-rolled-back"
+            state_exit=0; mark_consumed "${tag}" "${TAG_SHA}" "rolled-back" || state_exit=$?
+            if [[ "${state_exit}" -eq 0 ]]; then
+                send_tag_result "${tag}" "${TAG_SHA}" "${TAG_SUBJECT}" "${TAG_BEHIND}" 1 "consumed-rolled-back"
+            fi
             ;;
         42)
             if [[ "${TAG_RESTART}" != "true" ]]; then
-                mark_consumed "${tag}" "${TAG_SHA}" "rolled-back"
-                send_tag_result "${tag}" "${TAG_SHA}" "${TAG_SUBJECT}" "${TAG_BEHIND}" 42 "consumed-unexpected-restart-gate"
+                state_exit=0; mark_consumed "${tag}" "${TAG_SHA}" "rolled-back" || state_exit=$?
+                if [[ "${state_exit}" -eq 0 ]]; then
+                    send_tag_result "${tag}" "${TAG_SHA}" "${TAG_SUBJECT}" "${TAG_BEHIND}" 42 "consumed-unexpected-restart-gate"
+                fi
                 return 0
             fi
-            retries="$(( $(retry_count "${tag}") + 1 ))"
+            retry_value="$(retry_count "${tag}" 2>/dev/null || true)"
+            if [[ ! "${retry_value}" =~ ^[0-9]+$ ]]; then
+                log "WARN: invalid retry count for ${tag}; defaulting to 0"
+                retry_value=0
+            fi
+            retries="$(( retry_value + 1 ))"
             if (( retries < 12 )); then
-                record_retry "${tag}" "${retries}"
-                send_tag_result "${tag}" "${TAG_SHA}" "${TAG_SUBJECT}" "${TAG_BEHIND}" 42 "restart-gated-retry-${retries}-of-12"
+                state_exit=0; record_retry "${tag}" "${retries}" || state_exit=$?
+                if [[ "${state_exit}" -eq 0 ]]; then
+                    send_tag_result "${tag}" "${TAG_SHA}" "${TAG_SUBJECT}" "${TAG_BEHIND}" 42 "restart-gated-retry-${retries}-of-12"
+                fi
             else
-                quarantine_tag "${tag}" "${retries}" "restart window never opened -- manual intervention; queue unblocked"
-                send_tag_result "${tag}" "${TAG_SHA}" "${TAG_SUBJECT}" "${TAG_BEHIND}" 42 "quarantined-restart-window-never-opened"
+                state_exit=0; quarantine_tag "${tag}" "${retries}" "restart window never opened -- manual intervention; queue unblocked" || state_exit=$?
+                if [[ "${state_exit}" -eq 0 ]]; then
+                    send_tag_result "${tag}" "${TAG_SHA}" "${TAG_SUBJECT}" "${TAG_BEHIND}" 42 "quarantined-restart-window-never-opened"
+                fi
             fi
             ;;
         *)
-            mark_consumed "${tag}" "${TAG_SHA}" "rolled-back"
-            send_tag_result "${tag}" "${TAG_SHA}" "${TAG_SUBJECT}" "${TAG_BEHIND}" "${exit_code}" "consumed-unexpected-autodeploy-exit"
+            state_exit=0; mark_consumed "${tag}" "${TAG_SHA}" "rolled-back" || state_exit=$?
+            if [[ "${state_exit}" -eq 0 ]]; then
+                send_tag_result "${tag}" "${TAG_SHA}" "${TAG_SUBJECT}" "${TAG_BEHIND}" "${exit_code}" "consumed-unexpected-autodeploy-exit"
+            fi
             ;;
     esac
 }
@@ -319,6 +365,7 @@ main() {
     mkdir -p "$(dirname "${LOG_FILE}")"
     if ! cd "${REPO_DIR}"; then
         log "ERROR: cannot cd to ${REPO_DIR}"
+        send_tg "DEPLOY POLLER tag=n/a sha=n/a subject=n/a behind=n/a exit=1 result=cd-failed"
         return 1
     fi
     if ! acquire_lock; then
