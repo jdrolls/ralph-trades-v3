@@ -124,6 +124,11 @@ export const DIVERSITY_MIN_UNIQUE_STRATEGY_TYPES = 4;     // strict-mode floor (
 export const DIVERSITY_CANDIDATE_POOL_SIZE = 100;         // top-N candidates fetched before filtering
 export const DEFAULT_TARGET_N = 30;                       // #488 / PRD §13 floor 20-30 for execution verification
 export const DEFAULT_COVERAGE_QUORUM = 3;                 // #558 Phase 2 — distinct winners per archetype
+// Issue #988 — bounded depth stack.  Keep the fraction explicit and below 40% so
+// near-verified archetypes gain additive evidence without turning the bench into a
+// single-archetype pool.
+export const DEPTH_STACK_RESERVED_FRACTION = 0.35;
+export const NEAR_VERIFIED_MIN_POOLED_MATCHED = 100;
 const COVERAGE_MIN_DISCOVERY_VOLUME = 10;
 
 // #664 — SESSION_GRID time windows for bench enrollment. Maps winners.best_session
@@ -275,7 +280,7 @@ interface BenchRow {
   retire_reason: RetireReason | null;
 }
 
-interface Candidate {
+export interface Candidate {
   winner_id: string;
   firm: string;
   phase: Phase;
@@ -299,6 +304,9 @@ interface Candidate {
   best_session?: string | null;
   session_scored_at?: string | null;
   session_grid_version?: number | null;
+  // Issue #988 — execution archetype key used only by the bounded depth-stack
+  // planner. Optional so existing narrow test fixtures remain valid.
+  archetype_key?: string;
 }
 
 export interface ArchetypeTarget {
@@ -338,6 +346,34 @@ interface CoverageSummarySection {
   picks_attempted: number;
   picks_enrolled: number;
   demand: CoverageDemand[];
+}
+
+export interface NearVerifiedArchetype {
+  akey: string;
+  pooled_matched: number;
+  pooled_t0: number;
+  run_at?: string | null;
+}
+
+export interface ReservedSliceComposition {
+  akey: string;
+  pooled_matched: number;
+  pooled_t0: number;
+  planned_winner_ids: string[];
+}
+
+export interface ReservedSliceSummary {
+  firm: string;
+  fraction: number;
+  target: number;
+  // Dry-runs are plans, not enrollment attempts. Keep the counters separate so
+  // operator output cannot silently turn a planned row into a claimed live fill.
+  planned: number;
+  attempted: number;
+  fills: number;
+  spillover: number;
+  enrollment_state: 'planned_only' | 'attempted';
+  composition: ReservedSliceComposition[];
 }
 
 interface EnrollmentResult {
@@ -401,6 +437,7 @@ interface RefreshSummary {
   graduations: GraduationDelta[];
   promotions: PromotionDelta[];
   coverage?: CoverageSummarySection;
+  reservedSlices: ReservedSliceSummary[];
   /**
    * SYSTEMIC failures only — drive a non-zero (FAILED) exit code. Examples: the
    * whole pipeline aborted, a mass-disable blast-radius guard tripped, or a
@@ -563,6 +600,7 @@ interface DigestPayload {
   // Issue #558 Phase 2 (SFH F1): the coverage section MUST reach the operator
   // surface — the demand list is the edge_validate backlog-drain priority queue.
   coverage?: CoverageSummarySection;
+  reservedSlices: ReservedSliceSummary[];
 }
 
 // Allowlist of columns the UPDATE path may touch. Snapshot columns are explicitly
@@ -1622,6 +1660,13 @@ async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
       lines.push(`  • …and ${c.demand.length - 3} more below quorum`);
     }
   }
+  for (const reserved of payload.reservedSlices) {
+    lines.push(
+      `Depth stack ${reserved.firm}: target=${reserved.target} planned=${reserved.planned} ` +
+      `attempted=${reserved.attempted} fills=${reserved.fills} spillover=${reserved.spillover} ` +
+      `(${reserved.enrollment_state})`,
+    );
+  }
   if (payload.rowErrors.length > 0) {
     lines.push(`Row skips (non-fatal): ${payload.rowErrors.length}`);
     for (const re of payload.rowErrors.slice(0, 5)) {
@@ -1668,6 +1713,7 @@ function appendLearning(summary: RefreshSummary): void {
       // Issue #558 Phase 2 (SFH re-review blocker): the coverage section — incl. the
       // demand queue — gets a DURABLE surface even on digest-silent nights.
       coverage: summary.coverage ?? null,
+      reserved_slices: summary.reservedSlices,
     };
     appendFileSync(path, JSON.stringify(record) + '\n');
   } catch (e) {
@@ -2244,9 +2290,13 @@ async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
       pushRowError(summary, 'coverage PASS-LEVEL failure (entire coverage pass aborted)', e);
     }
   }
+  // #988: shadow data is advisory for the reservation only. A missing table or
+  // failed read returns an empty map, which deterministically spills every
+  // reserved seat back into the established diversified flow.
+  const nearVerifiedArchetypes = await loadNearVerifiedArchetypes(sql);
   for (const cfg of cfgs) {
     if (!cfg.enabled) continue;
-    await enrollFirm(sql, opts, summary, cfg, crossFirmEnrolledWinnerIds, sessionGate);
+    await enrollFirm(sql, opts, summary, cfg, crossFirmEnrolledWinnerIds, sessionGate, nearVerifiedArchetypes);
   }
 }
 
@@ -2614,6 +2664,51 @@ async function loadCrossFirmEnrolledWinnerIds(sql: Sql): Promise<Set<string>> {
 }
 
 /**
+ * #988 — latest (not historical) shadow verdict per archetype. DISTINCT ON is
+ * ordered by run_at DESC so repeated producer rows never let an old clean verdict
+ * qualify a newly-failing archetype. id only resolves equal-timestamp duplicates.
+ *
+ * This is deliberately fail-open-to-normal: shadow is optional advisory evidence,
+ * never a reason for the existing coverage/diversified path to stop filling seats.
+ */
+async function loadNearVerifiedArchetypes(sql: Sql): Promise<Map<string, NearVerifiedArchetype>> {
+  try {
+    const rows = await sql<{
+      archetype_key: string;
+      pooled_matched: number | null;
+      pooled_t0: number | null;
+      run_at: Date | null;
+    }[]>`
+      SELECT DISTINCT ON (archetype_key)
+             archetype_key,
+             pooled_matched,
+             pooled_t0,
+             run_at
+        FROM archetype_shadow_verdicts
+       ORDER BY archetype_key, run_at DESC, id DESC
+    `;
+    const result = new Map<string, NearVerifiedArchetype>();
+    for (const row of rows) {
+      const pooledMatched = Number(row.pooled_matched ?? 0);
+      const pooledT0 = Number(row.pooled_t0 ?? 0);
+      if (pooledMatched < NEAR_VERIFIED_MIN_POOLED_MATCHED || pooledT0 !== 0) continue;
+      result.set(row.archetype_key, {
+        akey: row.archetype_key,
+        pooled_matched: pooledMatched,
+        pooled_t0: pooledT0,
+        run_at: row.run_at?.toISOString() ?? null,
+      });
+    }
+    return result;
+  } catch (error) {
+    process.stderr.write(
+      `refresh_bench #988: shadow snapshot unavailable; reserved slice spills to normal pool: ${(error as Error).message}\n`,
+    );
+    return new Map();
+  }
+}
+
+/**
  * F5b strategic refactor (2026-05-15, ISC-52..ISC-65, supersedes PR #266 tactical guard):
  *
  * PRD §8.5 invariant — "a single bench seat scores BOTH eval and PA phases." A bench row's
@@ -2649,6 +2744,7 @@ async function enrollFirm(
   cfg: ConfigRow,
   crossFirmEnrolledWinnerIds?: Set<string>,
   sessionGate?: SessionGate | null,
+  nearVerifiedArchetypes: ReadonlyMap<string, NearVerifiedArchetype> = new Map(),
 ): Promise<void> {
   const targetTotal = opts.maxBenchPerFirm ?? cfg.target_bench_size;
   if (opts.maxBenchPerFirm && opts.maxBenchPerFirm > cfg.target_bench_size && !opts.force) {
@@ -2700,14 +2796,47 @@ async function enrollFirm(
   // Issue #406 — pass the cross-firm accumulator so a winner already enrolled (or
   // already picked for an earlier firm in this run) is rejected as
   // cross_firm_duplicate_winner instead of cloned. The picker mutates the set in place.
-  const pickResult = pickDiversifiedCandidates(
+  const depthPlan = planDepthStackEnrollment({
     candidates,
-    diversitySnap,
-    overallOpen,
-    targetTotal,
+    snap: diversitySnap,
+    slotsToFill: overallOpen,
+    targetBenchSize: targetTotal,
+    nearVerified: nearVerifiedArchetypes,
     crossFirmEnrolledWinnerIds,
-    sessionGate ?? null,
-  );
+    sessionGate: sessionGate ?? null,
+  });
+  const plannedPicks = [...depthPlan.reservedPicks, ...depthPlan.normalPicks];
+  // Issue #406 parity: register EVERY planned pick in the shared cross-firm ledger
+  // immediately, exactly as the old in-picker `crossFirm.add(...)` did on each accept.
+  // planDepthStackEnrollment intentionally mutates only a LOCAL copy of the ledger (so
+  // planning stays pure), so without this the ledger would never see this firm's picks
+  // and a later firm in the same run could clone the same winner onto its bench — the
+  // correlated-blowout regression #406 fixed. Register here (before dry-run/enroll
+  // branch) so both the dry-run preview and the real enroll path share dedup state.
+  for (const pick of plannedPicks) crossFirmEnrolledWinnerIds?.add(pick.winner_id);
+  const reservedSummary: ReservedSliceSummary = {
+    firm: cfg.firm,
+    fraction: DEPTH_STACK_RESERVED_FRACTION,
+    target: depthPlan.reservedTarget,
+    planned: depthPlan.reservedPicks.length,
+    attempted: 0,
+    fills: 0,
+    spillover: depthPlan.spillover,
+    enrollment_state: opts.dryRun ? 'planned_only' : 'attempted',
+    composition: Array.from(new Map(depthPlan.reservedPicks.map((pick) => [pick.archetype_key, pick])).entries())
+      .map(([akey]) => {
+        const verdict = akey === undefined ? undefined : nearVerifiedArchetypes.get(akey);
+        return {
+          akey: akey ?? 'unknown',
+          pooled_matched: verdict?.pooled_matched ?? 0,
+          pooled_t0: verdict?.pooled_t0 ?? 0,
+          planned_winner_ids: depthPlan.reservedPicks
+            .filter((pick) => pick.archetype_key === akey)
+            .map((pick) => pick.winner_id),
+        };
+      }),
+  };
+  summary.reservedSlices.push(reservedSummary);
 
   // Dry-run preview: emit the planned bench delta so the operator can verify.
   if (opts.dryRun) {
@@ -2716,25 +2845,39 @@ async function enrollFirm(
       target_bench_size: targetTotal,
       currently_active: totalActive,
       slots_to_fill: overallOpen,
-      instrument_cap: pickResult.instrumentCap,
-      strategy_type_cap: pickResult.strategyTypeCap,
+      instrument_cap: Math.max(1, Math.ceil(DIVERSITY_INSTRUMENT_CAP_FRACTION * targetTotal)),
+      strategy_type_cap: Math.max(1, Math.ceil(DIVERSITY_STRATEGY_TYPE_CAP_FRACTION * targetTotal)),
       candidate_pool_size: candidates.length,
+      reserved_slice: {
+        fraction: DEPTH_STACK_RESERVED_FRACTION,
+        target: depthPlan.reservedTarget,
+        planned: depthPlan.reservedPicks.length,
+        attempted: 0,
+        fills: 0,
+        spillover: depthPlan.spillover,
+        enrollment_state: 'planned_only',
+        composition: reservedSummary.composition,
+      },
       keeping: diversitySnap.benchRows.map((r) => ({
         winner_id: r.winner_id,
         instrument_id: r.instrument_id,
         strategy_type_id: r.strategy_type_id,
       })),
-      planned_enroll: pickResult.picked.map((c) => ({
+      planned_enroll: plannedPicks.map((c) => ({
         winner_id: c.winner_id,
         instrument_id: c.instrument_id,
         strategy_type_id: c.strategy_type_id,
         score: c.score,
+        selection: depthPlan.reservedPicks.includes(c) ? 'reserved_near_verified' : 'normal',
       })),
-      rejected_by_diversity: pickResult.rejected.slice(0, 25), // cap at 25 to keep output bounded
-      projected_unique_winners: pickResult.projectedUniqueWinners,
-      projected_unique_instruments: pickResult.projectedUniqueInstruments,
-      projected_unique_strategy_types: pickResult.projectedUniqueStrategyTypes,
+      // The normal picker remains the diversity authority for the non-reserved
+      // remainder; the reserved picker additionally applies its own slice caps.
+      projected_unique_winners: new Set([...diversitySnap.enrolledWinnerIds, ...plannedPicks.map((p) => p.winner_id)]).size,
+      projected_unique_instruments: new Set([...diversitySnap.instrumentCount.keys(), ...plannedPicks.map((p) => p.instrument_id)]).size,
+      projected_unique_strategy_types: new Set([...diversitySnap.strategyTypeCount.keys(), ...plannedPicks.map((p) => p.strategy_type_id)]).size,
     });
+    // Cross-firm ledger already registered above (issue #406 parity) — shared by both branches.
+    return;
   }
 
   // Strict mode: refuse to commit unless we hit the diversity floors.
@@ -2742,17 +2885,16 @@ async function enrollFirm(
   // types, no winner duplicated. We check the *projected* (post-enroll) composition.
   if (opts.diversificationStrict) {
     if (
-      pickResult.projectedUniqueInstruments < DIVERSITY_MIN_UNIQUE_INSTRUMENTS ||
-      pickResult.projectedUniqueStrategyTypes < DIVERSITY_MIN_UNIQUE_STRATEGY_TYPES
+      new Set([...diversitySnap.instrumentCount.keys(), ...plannedPicks.map((p) => p.instrument_id)]).size < DIVERSITY_MIN_UNIQUE_INSTRUMENTS ||
+      new Set([...diversitySnap.strategyTypeCount.keys(), ...plannedPicks.map((p) => p.strategy_type_id)]).size < DIVERSITY_MIN_UNIQUE_STRATEGY_TYPES
     ) {
       const msg =
         `refresh_bench: --diversification-strict FAILED for firm=${cfg.firm} — ` +
-        `projected unique instruments=${pickResult.projectedUniqueInstruments} ` +
+        `projected unique instruments=${new Set([...diversitySnap.instrumentCount.keys(), ...plannedPicks.map((p) => p.instrument_id)]).size} ` +
         `(floor=${DIVERSITY_MIN_UNIQUE_INSTRUMENTS}), ` +
-        `unique strategy types=${pickResult.projectedUniqueStrategyTypes} ` +
+        `unique strategy types=${new Set([...diversitySnap.strategyTypeCount.keys(), ...plannedPicks.map((p) => p.strategy_type_id)]).size} ` +
         `(floor=${DIVERSITY_MIN_UNIQUE_STRATEGY_TYPES}). ` +
-        `Refusing to enroll. Pool=${candidates.length}, picked=${pickResult.picked.length}, ` +
-        `rejected=${pickResult.rejected.length}.\n`;
+        `Refusing to enroll. Pool=${candidates.length}, picked=${plannedPicks.length}.\n`;
       process.stderr.write(msg);
       summary.errors.push(`diversification_strict_failed:firm=${cfg.firm}`);
       return;
@@ -2762,12 +2904,16 @@ async function enrollFirm(
   let remainingEval = evalOpen;
   let remainingPa = paOpen;
   let totalFilled = 0;
-  for (const cand of pickResult.picked) {
+  for (const cand of plannedPicks) {
     if (totalFilled >= overallOpen) break;
     const phase = assignPhaseForCandidate(remainingEval, remainingPa);
     if (phase === null) break; // both slot counters exhausted
     const res = await tryEnrollOne(sql, opts, cand, cfg.firm, phase);
     summary.enrollments.push(res);
+    if (depthPlan.reservedPicks.includes(cand)) {
+      reservedSummary.attempted += 1;
+      if (res.status === 'enrolled') reservedSummary.fills += 1;
+    }
     if (res.status === 'enrolled') {
       if (phase === 'eval') remainingEval -= 1;
       else remainingPa -= 1;
@@ -3479,6 +3625,8 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase, gate: Se
     winner_id: string;
     instrument_id: string;
     strategy_type_id: string;
+    contract_size: number | null;
+    sl_ticks: number | null;
     backtest_expectancy_per_trade: string | number | null;
     backtest_pa_score_at_enrollment: string | number | null;
     backtest_eval_score_at_enrollment: string | number | null;
@@ -3493,6 +3641,10 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase, gate: Se
       w.id                                                        AS winner_id,
       w.instrument_id                                             AS instrument_id,
       w.strategy_type_id                                          AS strategy_type_id,
+      w.contract_size                                             AS contract_size,
+      CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+           THEN (w.parameters->>'sl_ticks')::float
+           ELSE NULL END                                          AS sl_ticks,
       CASE WHEN w.trials_at_discovery > 0
            THEN w.net_profit::numeric / w.trials_at_discovery
            ELSE NULL END                                          AS backtest_expectancy_per_trade,
@@ -3521,7 +3673,7 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase, gate: Se
                AND w.best_session IS NOT NULL
                AND w.session_grid_version = ${gate?.currentVintage ?? null}
                AND (${!(gate?.excludeAsia ?? false)} OR w.best_session <> 'ASIA')))
-    ORDER BY w.apex_potential_score DESC NULLS LAST
+    ORDER BY w.apex_potential_score DESC NULLS LAST, w.id ASC
     LIMIT ${DIVERSITY_CANDIDATE_POOL_SIZE}
   `;
   return rows.map((r): Candidate => ({
@@ -3539,6 +3691,7 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase, gate: Se
     best_session: r.best_session,
     session_scored_at: r.session_scored_at === null ? null : r.session_scored_at.toISOString(),
     session_grid_version: r.session_grid_version,
+    archetype_key: deriveArchetypeKey(r.instrument_id, r.contract_size, r.strategy_type_id, r.sl_ticks),
   }));
 }
 
@@ -3558,7 +3711,7 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase, gate: Se
 // reporting + strict-mode failure diagnostics.
 // ============================================================================
 
-interface DiversitySnapshot {
+export interface DiversitySnapshot {
   // Winners (winner_id) currently in firm's testing/graduated bench.
   enrolledWinnerIds: Set<string>;
   // Counts per instrument / strategy_type across firm's active bench.
@@ -3586,7 +3739,7 @@ interface DiversityRejection {
     | SessionIneligibleReason;
 }
 
-interface DiversityPickResult {
+export interface DiversityPickResult {
   picked: Candidate[];
   rejected: DiversityRejection[];
   instrumentCap: number;
@@ -3749,6 +3902,114 @@ export function pickDiversifiedCandidates(
     projectedUniqueWinners: enrolledIds.size,
     projectedUniqueInstruments: instCount.size,
     projectedUniqueStrategyTypes: stCount.size,
+  };
+}
+
+export interface DepthStackPlan {
+  reservedTarget: number;
+  reservedPicks: Candidate[];
+  normalPicks: Candidate[];
+  // Reserved capacity that had no near-verified, cap-compliant candidate. It is
+  // handed straight to the normal picker rather than left as an empty seat.
+  spillover: number;
+}
+
+function sortedCandidates(candidates: Candidate[]): Candidate[] {
+  return [...candidates].sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return a.winner_id.localeCompare(b.winner_id);
+  });
+}
+
+function snapshotWithPicks(snap: DiversitySnapshot, picks: Candidate[]): DiversitySnapshot {
+  const next: DiversitySnapshot = {
+    enrolledWinnerIds: new Set(snap.enrolledWinnerIds),
+    instrumentCount: new Map(snap.instrumentCount),
+    strategyTypeCount: new Map(snap.strategyTypeCount),
+    benchRows: [...snap.benchRows],
+  };
+  for (const pick of picks) {
+    next.enrolledWinnerIds.add(pick.winner_id);
+    next.instrumentCount.set(pick.instrument_id, (next.instrumentCount.get(pick.instrument_id) ?? 0) + 1);
+    next.strategyTypeCount.set(pick.strategy_type_id, (next.strategyTypeCount.get(pick.strategy_type_id) ?? 0) + 1);
+    next.benchRows.push({
+      winner_id: pick.winner_id,
+      instrument_id: pick.instrument_id,
+      strategy_type_id: pick.strategy_type_id,
+    });
+  }
+  return next;
+}
+
+/**
+ * Issue #988 — pure bounded depth-stack planner.
+ *
+ * It reserves floor(35% of currently-open seats) for archetypes whose latest
+ * shadow snapshot is near verified, applies BOTH the normal full-bench caps and
+ * the smaller reserved-slice caps, then sends every unused reserved seat to the
+ * unchanged diversified picker. Inputs are never mutated; callers decide when a
+ * resulting plan is entered in the shared cross-firm ledger.
+ */
+export function planDepthStackEnrollment(input: {
+  candidates: Candidate[];
+  snap: DiversitySnapshot;
+  slotsToFill: number;
+  targetBenchSize: number;
+  nearVerified: ReadonlyMap<string, NearVerifiedArchetype>;
+  crossFirmEnrolledWinnerIds?: ReadonlySet<string>;
+  sessionGate?: SessionGate | null;
+}): DepthStackPlan {
+  const slotsToFill = Math.max(0, input.slotsToFill);
+  const reservedTarget = Math.min(
+    slotsToFill,
+    Math.floor(slotsToFill * DEPTH_STACK_RESERVED_FRACTION),
+  );
+  const ranked = sortedCandidates(input.candidates);
+  const fullInstrumentCap = Math.max(1, Math.ceil(DIVERSITY_INSTRUMENT_CAP_FRACTION * input.targetBenchSize));
+  const fullStrategyTypeCap = Math.max(1, Math.ceil(DIVERSITY_STRATEGY_TYPE_CAP_FRACTION * input.targetBenchSize));
+  const reservedInstrumentCap = Math.max(1, Math.ceil(DIVERSITY_INSTRUMENT_CAP_FRACTION * reservedTarget));
+  const reservedStrategyTypeCap = Math.max(1, Math.ceil(DIVERSITY_STRATEGY_TYPE_CAP_FRACTION * reservedTarget));
+
+  const usedWinnerIds = new Set(input.snap.enrolledWinnerIds);
+  for (const winnerId of input.crossFirmEnrolledWinnerIds ?? []) usedWinnerIds.add(winnerId);
+  const fullInstrumentCounts = new Map(input.snap.instrumentCount);
+  const fullStrategyTypeCounts = new Map(input.snap.strategyTypeCount);
+  const reservedInstrumentCounts = new Map<string, number>();
+  const reservedStrategyTypeCounts = new Map<string, number>();
+  const reservedPicks: Candidate[] = [];
+
+  for (const candidate of ranked) {
+    if (reservedPicks.length >= reservedTarget) break;
+    if (!candidate.archetype_key || !input.nearVerified.has(candidate.archetype_key)) continue;
+    if (input.sessionGate && sessionEnrollIneligibleReason(candidate, input.sessionGate)) continue;
+    if (usedWinnerIds.has(candidate.winner_id)) continue;
+    if ((fullInstrumentCounts.get(candidate.instrument_id) ?? 0) >= fullInstrumentCap) continue;
+    if ((fullStrategyTypeCounts.get(candidate.strategy_type_id) ?? 0) >= fullStrategyTypeCap) continue;
+    if ((reservedInstrumentCounts.get(candidate.instrument_id) ?? 0) >= reservedInstrumentCap) continue;
+    if ((reservedStrategyTypeCounts.get(candidate.strategy_type_id) ?? 0) >= reservedStrategyTypeCap) continue;
+
+    reservedPicks.push(candidate);
+    usedWinnerIds.add(candidate.winner_id);
+    fullInstrumentCounts.set(candidate.instrument_id, (fullInstrumentCounts.get(candidate.instrument_id) ?? 0) + 1);
+    fullStrategyTypeCounts.set(candidate.strategy_type_id, (fullStrategyTypeCounts.get(candidate.strategy_type_id) ?? 0) + 1);
+    reservedInstrumentCounts.set(candidate.instrument_id, (reservedInstrumentCounts.get(candidate.instrument_id) ?? 0) + 1);
+    reservedStrategyTypeCounts.set(candidate.strategy_type_id, (reservedStrategyTypeCounts.get(candidate.strategy_type_id) ?? 0) + 1);
+  }
+
+  const normalPicks = pickDiversifiedCandidates(
+    ranked,
+    snapshotWithPicks(input.snap, reservedPicks),
+    slotsToFill - reservedPicks.length,
+    input.targetBenchSize,
+    usedWinnerIds,
+    input.sessionGate ?? null,
+  ).picked;
+
+  return {
+    reservedTarget,
+    reservedPicks,
+    normalPicks,
+    spillover: reservedTarget - reservedPicks.length,
   };
 }
 
@@ -5253,6 +5514,7 @@ async function runFull(sql: Sql, opts: CliOptions): Promise<RefreshSummary> {
       windowStart: summary.startedAt,
       rowErrors: summary.rowErrors,
       coverage: summary.coverage,
+      reservedSlices: summary.reservedSlices,
     });
   }
 
@@ -5317,6 +5579,7 @@ export function freshSummary(opts: CliOptions): RefreshSummary {
     rotations: [],
     graduations: [],
     promotions: [],
+    reservedSlices: [],
     errors: [],
     rowErrors: [],
     bypassCount: 0,

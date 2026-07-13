@@ -1,5 +1,13 @@
 import { describe, expect, test } from 'bun:test';
-import { coverageCandidateIsPlannable, planCoverageEnrollment, type CoverageCandidate } from '../refresh_bench.ts';
+import {
+  coverageCandidateIsPlannable,
+  planCoverageEnrollment,
+  planDepthStackEnrollment,
+  type Candidate,
+  type CoverageCandidate,
+  type DiversitySnapshot,
+  type NearVerifiedArchetype,
+} from '../refresh_bench.ts';
 
 function makeCandidate(overrides: Partial<{
   winner_id: string;
@@ -21,6 +29,42 @@ function makeCandidate(overrides: Partial<{
     score: overrides.score ?? 100,
     akey: overrides.akey ?? 'ES|standard|stop_breakout|mid',
   };
+}
+
+function makeDepthCandidate(overrides: Partial<{
+  winner_id: string;
+  instrument_id: string;
+  strategy_type_id: string;
+  score: number;
+  archetype_key: string;
+}> = {}): Candidate {
+  return {
+    winner_id: overrides.winner_id ?? 'WIN_X',
+    firm: 'apex',
+    phase: 'eval',
+    backtest_expectancy_per_trade: 5,
+    backtest_pa_score_at_enrollment: 0.9,
+    backtest_eval_score_at_enrollment: 0.9,
+    backtest_training_end_date: '2026-04-01',
+    expected_weekly_trades: 10,
+    instrument_id: overrides.instrument_id ?? 'ES.v.0',
+    strategy_type_id: overrides.strategy_type_id ?? 'trend',
+    score: overrides.score ?? 100,
+    archetype_key: overrides.archetype_key ?? 'ES|standard|type:trend|mid',
+  };
+}
+
+function emptyDepthSnap(): DiversitySnapshot {
+  return {
+    enrolledWinnerIds: new Set<string>(),
+    instrumentCount: new Map<string, number>(),
+    strategyTypeCount: new Map<string, number>(),
+    benchRows: [],
+  };
+}
+
+function nearVerified(...keys: string[]): Map<string, NearVerifiedArchetype> {
+  return new Map(keys.map((akey) => [akey, { akey, pooled_matched: 100, pooled_t0: 0 }]));
 }
 
 describe('planCoverageEnrollment — target ordering and quorum math', () => {
@@ -279,5 +323,113 @@ describe("coverageCandidateIsPlannable (guard pre-filter)", () => {
       quorum: 3,
     });
     expect(plan.picks).toEqual([{ winner_id: "PLANNABLE", akey: "GC|standard|stop_breakout|wide", firm: "apex" }]);
+  });
+});
+
+describe('planDepthStackEnrollment — issue #988 bounded reservation', () => {
+  test('reserved near-verified picks are ordered before normal picks', () => {
+    const near = 'ES|standard|type:trend_mtf|mid';
+    const plan = planDepthStackEnrollment({
+      candidates: [
+        makeDepthCandidate({ winner_id: 'NORMAL_HIGH', score: 500, archetype_key: 'NQ|standard|type:orb|mid', instrument_id: 'NQ.v.0', strategy_type_id: 'orb' }),
+        makeDepthCandidate({ winner_id: 'RESERVED_A', score: 100, archetype_key: near, instrument_id: 'ES.v.0', strategy_type_id: 'trend_mtf' }),
+        makeDepthCandidate({ winner_id: 'RESERVED_B', score: 90, archetype_key: near, instrument_id: 'CL.v.0', strategy_type_id: 'donchian' }),
+        makeDepthCandidate({ winner_id: 'RESERVED_C', score: 80, archetype_key: near, instrument_id: 'YM.v.0', strategy_type_id: 'mr' }),
+        makeDepthCandidate({ winner_id: 'NORMAL_A', score: 70, archetype_key: 'GC|standard|type:orb|mid', instrument_id: 'GC.v.0', strategy_type_id: 'orb' }),
+      ],
+      snap: emptyDepthSnap(), slotsToFill: 10, targetBenchSize: 10, nearVerified: nearVerified(near),
+    });
+
+    expect(plan.reservedTarget).toBe(3);
+    expect(plan.reservedPicks.map((p) => p.winner_id)).toEqual(['RESERVED_A', 'RESERVED_B', 'RESERVED_C']);
+    expect(plan.normalPicks[0]?.winner_id).toBe('NORMAL_HIGH');
+  });
+
+  test('short near-verified supply spills unused reserved capacity to the normal picker', () => {
+    const near = 'ES|standard|type:trend_mtf|mid';
+    const normal = Array.from({ length: 9 }, (_, i) => makeDepthCandidate({
+      winner_id: `NORMAL_${i}`, score: 200 - i, archetype_key: `N${i}|standard|type:normal${i}|mid`,
+      instrument_id: `I${i}.v.0`, strategy_type_id: `type${i}`,
+    }));
+    const plan = planDepthStackEnrollment({
+      candidates: [makeDepthCandidate({ winner_id: 'ONLY_RESERVED', archetype_key: near, instrument_id: 'ES.v.0', strategy_type_id: 'trend_mtf' }), ...normal],
+      snap: emptyDepthSnap(), slotsToFill: 10, targetBenchSize: 10, nearVerified: nearVerified(near),
+    });
+
+    expect(plan.reservedPicks.map((p) => p.winner_id)).toEqual(['ONLY_RESERVED']);
+    expect(plan.spillover).toBe(2);
+    expect(plan.normalPicks).toHaveLength(9);
+    expect(plan.normalPicks.map((p) => p.winner_id)).toContain('NORMAL_0');
+  });
+
+  test('reserved selection obeys both instrument and strategy-type caps', () => {
+    const nearA = 'ES|standard|type:trend|mid';
+    const nearB = 'NQ|standard|type:trend|mid';
+    const nearC = 'CL|standard|type:orb|mid';
+    const plan = planDepthStackEnrollment({
+      candidates: [
+        makeDepthCandidate({ winner_id: 'ES_TREND_1', score: 100, archetype_key: nearA, instrument_id: 'ES.v.0', strategy_type_id: 'trend' }),
+        makeDepthCandidate({ winner_id: 'ES_TREND_2', score: 99, archetype_key: nearA, instrument_id: 'ES.v.0', strategy_type_id: 'trend' }),
+        makeDepthCandidate({ winner_id: 'NQ_TREND', score: 98, archetype_key: nearB, instrument_id: 'NQ.v.0', strategy_type_id: 'trend' }),
+        makeDepthCandidate({ winner_id: 'CL_ORB', score: 97, archetype_key: nearC, instrument_id: 'CL.v.0', strategy_type_id: 'orb' }),
+      ],
+      snap: emptyDepthSnap(), slotsToFill: 10, targetBenchSize: 10, nearVerified: nearVerified(nearA, nearB, nearC),
+    });
+
+    expect(plan.reservedPicks.map((p) => p.winner_id)).toEqual(['ES_TREND_1', 'CL_ORB']);
+    expect(new Set(plan.reservedPicks.map((p) => p.instrument_id)).size).toBe(plan.reservedPicks.length);
+    expect(new Set(plan.reservedPicks.map((p) => p.strategy_type_id)).size).toBe(plan.reservedPicks.length);
+  });
+
+  test('non-reserved remainder retains the existing diversified selection shape', () => {
+    const candidates = Array.from({ length: 6 }, (_, i) => makeDepthCandidate({
+      winner_id: `DIVERSE_${i}`, score: 100 - i, archetype_key: `A${i}`,
+      instrument_id: `I${i}.v.0`, strategy_type_id: `T${i}`,
+    }));
+    const plan = planDepthStackEnrollment({
+      candidates, snap: emptyDepthSnap(), slotsToFill: 6, targetBenchSize: 20, nearVerified: new Map(),
+    });
+
+    expect(plan.reservedPicks).toEqual([]);
+    expect(plan.spillover).toBe(2);
+    expect(plan.normalPicks.map((p) => p.winner_id)).toEqual(candidates.map((p) => p.winner_id));
+  });
+
+  test('missing or empty shadow evidence is benign and deterministic', () => {
+    const input = {
+      candidates: [
+        makeDepthCandidate({ winner_id: 'A', archetype_key: 'A', instrument_id: 'A.v.0', strategy_type_id: 'a' }),
+        makeDepthCandidate({ winner_id: 'B', archetype_key: 'B', instrument_id: 'B.v.0', strategy_type_id: 'b', score: 90 }),
+      ],
+      snap: emptyDepthSnap(), slotsToFill: 4, targetBenchSize: 10, nearVerified: new Map<string, NearVerifiedArchetype>(),
+    };
+    expect(planDepthStackEnrollment(input)).toEqual(planDepthStackEnrollment(input));
+    expect(planDepthStackEnrollment(input).reservedPicks).toEqual([]);
+    expect(planDepthStackEnrollment(input).normalPicks.map((p) => p.winner_id)).toEqual(['A', 'B']);
+  });
+
+  test('a cross-firm-enrolled winner is excluded from BOTH reserved and normal picks (#406 parity)', () => {
+    // Regression guard: the planner must honor the incoming cross-firm ledger so a
+    // winner already picked/enrolled on another firm this run is never cloned onto a
+    // second firm's bench. enrollFirm registers each firm's picks into the shared
+    // ledger; the planner's job is to respect it.
+    const near = 'ES|standard|type:trend_mtf|mid';
+    const plan = planDepthStackEnrollment({
+      candidates: [
+        makeDepthCandidate({ winner_id: 'ALREADY_ELSEWHERE', score: 500, archetype_key: near, instrument_id: 'ES.v.0', strategy_type_id: 'trend_mtf' }),
+        makeDepthCandidate({ winner_id: 'FRESH_RESERVED', score: 100, archetype_key: near, instrument_id: 'CL.v.0', strategy_type_id: 'donchian' }),
+        makeDepthCandidate({ winner_id: 'FRESH_NORMAL', score: 90, archetype_key: 'NQ|standard|type:orb|mid', instrument_id: 'NQ.v.0', strategy_type_id: 'orb' }),
+      ],
+      snap: emptyDepthSnap(),
+      slotsToFill: 10,
+      targetBenchSize: 10,
+      nearVerified: nearVerified(near),
+      crossFirmEnrolledWinnerIds: new Set(['ALREADY_ELSEWHERE']),
+    });
+
+    const allPicked = [...plan.reservedPicks, ...plan.normalPicks].map((p) => p.winner_id);
+    expect(allPicked).not.toContain('ALREADY_ELSEWHERE');
+    expect(plan.reservedPicks.map((p) => p.winner_id)).toEqual(['FRESH_RESERVED']);
+    expect(allPicked).toContain('FRESH_NORMAL');
   });
 });

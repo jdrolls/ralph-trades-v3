@@ -163,6 +163,19 @@ def _planning_key_from_fields(row, winner_context=None):
     )
 
 
+def _archetype_key_from_fields(row, winner_context=None):
+    winner_id = _winner_key(_row_get(row, "winner_id"))
+    context = (winner_context or {}).get(winner_id, {})
+    params = _params_from_row(_row_get(row, "parameters", context.get("parameters")))
+    return _archetype_verify.derive_archetype_key(
+        _row_get(row, "instrument_id", context.get("instrument_id")),
+        _row_get(row, "contract_size", context.get("contract_size")),
+        _row_get(row, "strategy_type_id", context.get("strategy_type_id")),
+        params.get("slippage_tier"),
+        params.get("sl_ticks"),
+    )
+
+
 def normalize_inventory_row(row, winner_context=None):
     record = {
         "live_strategy_id": _row_get(row, "live_strategy_id"),
@@ -182,6 +195,7 @@ def normalize_inventory_row(row, winner_context=None):
         "has_open_position": _safe_bool(_row_get(row, "has_open_position")),
     }
     record["planning_key"] = _planning_key_from_fields(record, winner_context)
+    record["archetype_key"] = _archetype_key_from_fields(record, winner_context)
     return record
 
 
@@ -193,6 +207,7 @@ def normalize_historical_row(row, winner_context=None):
     record["candidate_sufficient"] = _safe_bool(record.get("candidate_sufficient"))
     record["is_enabled"] = _safe_bool(record.get("is_enabled"))
     record["planning_key"] = _planning_key_from_fields(record, winner_context)
+    record["archetype_key"] = _archetype_key_from_fields(record, winner_context)
     return record
 
 
@@ -402,7 +417,42 @@ def compute_evidence_gaps(historical_rows, discovery_winners, min_keep_per_categ
     return sorted(records, key=lambda r: (-r["discovery_volume"], r["planning_key"]))[:top_gaps]
 
 
-def _write_report(path, bench_records, gap_records):
+def compute_reserved_slice_composition(inventory_rows, latest_shadow_rows):
+    """Describe the *active* near-verified roster; never imply a planned row enrolled."""
+    latest = {
+        str(row.get("archetype_key")): row
+        for row in (latest_shadow_rows or [])
+        if row.get("archetype_key") is not None
+        and _safe_int(row.get("pooled_matched")) >= 100
+        and _safe_int(row.get("pooled_t0")) == 0
+    }
+    grouped = defaultdict(list)
+    for row in inventory_rows:
+        akey = row.get("archetype_key")
+        if akey in latest:
+            grouped[akey].append(row)
+
+    records = []
+    for akey in sorted(grouped):
+        verdict = latest[akey]
+        rows = grouped[akey]
+        records.append({
+            "record_type": "reserved_slice_composition",
+            "archetype_key": akey,
+            "pooled_matched": _safe_int(verdict.get("pooled_matched")),
+            "pooled_t0": _safe_int(verdict.get("pooled_t0")),
+            "shadow_run_at": verdict.get("run_at"),
+            "active_bench_seats": len(rows),
+            "active_winner_ids": sorted(
+                winner_id for winner_id in (_winner_key(row.get("winner_id")) for row in rows)
+                if winner_id is not None
+            ),
+            "scope": "active roster composition only; not an enrollment plan or fill claim",
+        })
+    return records
+
+
+def _write_report(path, bench_records, gap_records, reserved_slice_records):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     counts = Counter(record["classification"] for record in bench_records)
     summary = {
@@ -410,11 +460,18 @@ def _write_report(path, bench_records, gap_records):
         "classification_counts": dict(counts),
         "total": len(bench_records),
         "evidence_gap_count": len(gap_records),
+        "reserved_slice": {
+            "active_bench_seats": sum(record["active_bench_seats"] for record in reserved_slice_records),
+            "archetypes": len(reserved_slice_records),
+            "scope": "active roster composition only; not an enrollment plan or fill claim",
+        },
     }
     with open(path, "w", encoding="utf-8") as fh:
         for record in bench_records:
             fh.write(_json_dump(record) + "\n")
         fh.write(_json_dump(summary) + "\n")
+        for record in reserved_slice_records:
+            fh.write(_json_dump(record) + "\n")
         for record in gap_records:
             fh.write(_json_dump(record) + "\n")
     return summary
@@ -479,6 +536,32 @@ def _load_discovery_winners(db):
     return [normalize_discovery_winner(row) for row in rows]
 
 
+def _load_latest_shadow_verdicts(db):
+    """One latest row per archetype; a missing optional shadow table is benign."""
+    from sqlalchemy import text
+
+    try:
+        rows = db.execute(
+            text(
+                "SELECT DISTINCT ON (archetype_key) archetype_key, pooled_matched, pooled_t0, run_at "
+                "FROM archetype_shadow_verdicts "
+                "ORDER BY archetype_key, run_at DESC, id DESC"
+            )
+        ).fetchall()
+    except Exception as exc:
+        print(f"WARN: bench_roster_report — shadow snapshot unavailable; reserved composition empty: {exc}")
+        return []
+    return [
+        {
+            "archetype_key": _row_get(row, "archetype_key"),
+            "pooled_matched": _safe_int(_row_get(row, "pooled_matched")),
+            "pooled_t0": _safe_int(_row_get(row, "pooled_t0")),
+            "run_at": _row_get(row, "run_at"),
+        }
+        for row in rows
+    ]
+
+
 def _run_historical_rescore(report_path):
     script_dir = os.path.dirname(os.path.abspath(__file__))
     cmd = [
@@ -524,7 +607,7 @@ def _parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def _print_human_report(summary, bench_records, gap_records, report_path):
+def _print_human_report(summary, bench_records, gap_records, reserved_slice_records, report_path):
     counts = summary["classification_counts"]
     print(
         "BENCH_ROSTER_PLAN_SUMMARY "
@@ -538,6 +621,16 @@ def _print_human_report(summary, bench_records, gap_records, report_path):
             f"classification={record['classification']} "
             f"planning_key={record['planning_key']} "
             f"reason={json.dumps(record['reason'])}"
+        )
+    for record in reserved_slice_records:
+        winners = ",".join(record["active_winner_ids"])
+        print(
+            "BENCH_ROSTER_RESERVED_SLICE "
+            f"archetype_key={record['archetype_key']} "
+            f"pooled_matched={record['pooled_matched']} pooled_t0={record['pooled_t0']} "
+            f"active_bench_seats={record['active_bench_seats']} "
+            f"active_winner_ids={winners} "
+            "scope=active_roster_only_not_enrollment_plan"
         )
     for record in gap_records:
         candidates = ",".join(record["candidate_winner_ids"])
@@ -574,6 +667,7 @@ def run(args):
         inventory = [normalize_inventory_row(row, winner_context) for row in inventory_raw]
         historical = [normalize_historical_row(row, winner_context) for row in historical_raw]
         discovery = _load_discovery_winners(db)
+        latest_shadow = _load_latest_shadow_verdicts(db)
     finally:
         db.close()
 
@@ -595,18 +689,20 @@ def run(args):
     bench_records = classify_inventory_rows(inventory, historical, min_keep)
     active_winner_ids = set(row["winner_id"] for row in inventory if row.get("role") in {"bench", "live"})
     gap_records = compute_evidence_gaps(historical, discovery, min_keep, max(_safe_int(args.top_gaps, 10), 0), active_winner_ids)
+    reserved_slice_records = compute_reserved_slice_composition(inventory, latest_shadow)
     report_path = _report_path(args)
-    summary = _write_report(report_path, bench_records, gap_records)
+    summary = _write_report(report_path, bench_records, gap_records, reserved_slice_records)
 
     if args.json:
         print(_json_dump({
             "summary": summary,
             "bench_rows": bench_records,
             "evidence_gaps": gap_records,
+            "reserved_slice_composition": reserved_slice_records,
             "report": report_path,
         }))
     else:
-        _print_human_report(summary, bench_records, gap_records, report_path)
+        _print_human_report(summary, bench_records, gap_records, reserved_slice_records, report_path)
     return 0
 
 
