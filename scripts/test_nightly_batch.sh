@@ -243,9 +243,8 @@ grep -q "is-active ralph-engine.service" "$REC_SYS" && ok "restore VERIFIED engi
 stop_ln=$(grep -n "stop ralph-engine.service" "$REC_SYS" | head -1 | cut -d: -f1)
 start_ln=$(grep -n "start ralph-engine.service" "$REC_SYS" | head -1 | cut -d: -f1)
 [[ -n "$stop_ln" && -n "$start_ln" && "$stop_ln" -lt "$start_ln" ]] && ok "pause precedes restore" || bad "pause/restore order wrong"
-grep -q "Nightly batch STARTING" "$REC_TG" && ok "STARTING telegram fired" || bad "no STARTING telegram"
-grep -q "Nightly batch COMPLETE" "$REC_TG" && ok "COMPLETE telegram fired" || bad "no COMPLETE telegram"
-grep -q "Discovery engine restored" "$REC_TG" && ok "ground-truth restored telegram fired" || bad "no restored telegram"
+[[ ! -s "$REC_TG" ]] && ok "clean batch is Telegram-silent" || bad "clean batch emitted Telegram"
+grep -q "nightly-batch COMPLETE" "$T/engine/nightly_batch.log" && ok "clean completion retained in log" || bad "completion missing from log"
 grep -q "could NOT restore" "$REC_TG" && bad "spurious CRITICAL alarm on success" || ok "no false restore alarm"
 rm -rf "$T"
 
@@ -397,11 +396,10 @@ echo "S15: audit job failure is best-effort (batch NOT failed)"
 make_sandbox
 rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_AUDIT_RC=7 run_batch ) >/dev/null 2>&1 || rc=$?
 [[ "$rc" == "0" ]] && ok "audit failure does NOT fail the batch (exit 0)" || bad "expected exit 0 (best-effort), got $rc"
-grep -q "🚨 Post-market audit (deterministic) — rc=7 (best-effort: surfaced, batch NOT failed)" "$REC_TG" && ok "audit failure surfaced as best-effort in summary" || bad "audit best-effort line missing from summary"
 grep -q "Post-market audit rc=7" "$REC_TG" && ok "dedicated 🚨 audit alarm telegram fired" || bad "no dedicated audit alarm telegram"
-grep -q "Nightly batch COMPLETE" "$REC_TG" && ok "batch reports COMPLETE despite audit miss" || bad "no COMPLETE telegram"
+grep -q "Post-market audit" "$REC_TG" && ok "audit miss remains loud" || bad "audit miss alert missing"
+grep -q "Nightly batch COMPLETE" "$REC_TG" && bad "routine COMPLETE emitted with audit miss" || ok "no routine COMPLETE alert"
 grep -q "FINISHED with" "$REC_TG" && bad "audit miss wrongly flipped batch to FAILED" || ok "no false batch FAILURE on audit miss"
-grep -q "audit best-effort FAILED" "$REC_TG" && ok "COMPLETE headline flags the audit miss" || bad "COMPLETE headline does not flag audit miss"
 [[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after audit failure" || bad "engine restored $(count_engine_starts)x after audit failure"
 rm -rf "$T"
 
@@ -417,7 +415,7 @@ make_sandbox
 rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" run_batch ) >/dev/null 2>&1 || rc=$?
 today="$(date -u +%Y-%m-%d)"
 [[ "$rc" == "0" ]] && ok "clean audit batch exits 0" || bad "expected exit 0, got $rc"
-grep -q "AUDIT_VERDICT: result=PASS cat_f=0 date=$today" "$REC_TG" && ok "PASS verdict surfaces for cat_f=0" || bad "PASS cat_f=0 verdict missing from telegram"
+[[ ! -s "$REC_TG" ]] && ok "PASS verdict is routine-success silent" || bad "PASS verdict emitted Telegram"
 rm -rf "$T"
 
 # S18 — JSONL append failure stays LOUD (the row is the PMC consumer's gate signal; a
@@ -429,7 +427,6 @@ echo "S18: JSONL append failure stays loud (best-effort decoupled exit)"
 make_sandbox
 rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_LOG_RC=3 run_batch ) >/dev/null 2>&1 || rc=$?
 [[ "$rc" == "0" ]] && ok "append failure no longer fails the batch (exit 0, best-effort)" || bad "expected exit 0 (best-effort), got $rc"
-grep -q "🚨 Post-market audit (deterministic) — rc=1 (best-effort: surfaced, batch NOT failed)" "$REC_TG" && ok "append failure surfaced as best-effort in summary" || bad "append failure not surfaced in summary"
 grep -q "Post-market audit rc=1" "$REC_TG" && ok "dedicated 🚨 audit alarm telegram fired" || bad "no dedicated audit alarm telegram"
 grep -q "ALARM: audit-runs JSONL append FAILED" "$T/engine/nightly_batch.log" && ok "wrapper ALARM token still lands in batch log" || bad "ALARM token missing from batch log"
 grep -q "FINISHED with" "$REC_TG" && bad "append failure wrongly flipped batch to FAILED" || ok "no false batch FAILURE on append failure"
@@ -454,7 +451,7 @@ echo "S20: edge-validate timeout = PARTIAL (clean batch)"
 make_sandbox
 rc=0; ( TIMEOUT_MATCH="edge-validate-wrapper" NIGHTLY_BATCH_JOBS="edge-validate winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
 [[ "$rc" == "0" ]] && ok "edge-validate timeout → exit 0 (clean)" || bad "expected exit 0, got $rc"
-grep -q "Nightly batch COMPLETE" "$REC_TG" && ok "COMPLETE telegram on partial" || bad "no COMPLETE telegram"
+grep -q "Nightly batch COMPLETE" "$REC_TG" && bad "partial COMPLETE emitted Telegram" || ok "partial completion is log-only"
 grep -q "FINISHED with" "$REC_TG" && bad "spurious FAILURE alarm on partial-OK timeout" || ok "no false FAILURE alarm"
 grep -q "1 partial" "$REC_TG" && ok "partial count surfaced in COMPLETE" || bad "partial count not surfaced"
 grep -q "PARTIAL" "$REC_TG" && ok "PARTIAL line in summary" || bad "no PARTIAL summary line"
@@ -633,9 +630,9 @@ echo "S34: audit timeout is best-effort + batch writes result=error JSONL row (#
 make_sandbox
 rc=0; ( TIMEOUT_MATCH="post-market-audit-wrapper" NIGHTLY_BATCH_JOBS="winner-refresh post-market-audit" run_batch ) >/dev/null 2>&1 || rc=$?
 [[ "$rc" == "0" ]] && ok "audit timeout does NOT fail the batch (exit 0)" || bad "expected exit 0 (best-effort), got $rc"
-grep -q "🚨 Post-market audit (deterministic) — TIMEOUT after 2700s cap (best-effort: surfaced, batch NOT failed)" "$REC_TG" && ok "timeout surfaced as best-effort in summary" || bad "best-effort timeout line missing"
 grep -q "Post-market audit TIMEOUT after 2700s cap" "$REC_TG" && ok "dedicated 🚨 audit timeout alarm fired" || bad "no dedicated audit timeout alarm"
-grep -q "Nightly batch COMPLETE" "$REC_TG" && ok "batch COMPLETE despite audit timeout" || bad "no COMPLETE telegram"
+grep -q "Post-market audit" "$REC_TG" && ok "audit timeout remains loud" || bad "audit timeout alert missing"
+grep -q "Nightly batch COMPLETE" "$REC_TG" && bad "routine COMPLETE emitted after audit timeout" || ok "no routine COMPLETE alert"
 grep -q "FINISHED with" "$REC_TG" && bad "audit timeout wrongly flipped batch to FAILED" || ok "no false batch FAILURE on audit timeout"
 grep -q "^post_market nightly-batch error " "$T/audit-log-args.log" && ok "batch wrote result=error audit-runs row on timeout" || bad "no result=error JSONL row written on timeout"
 [[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after audit timeout" || bad "engine restored $(count_engine_starts)x after audit timeout"

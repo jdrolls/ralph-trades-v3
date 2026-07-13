@@ -1,0 +1,12 @@
+[Unit]
+Description=Ralph post-market daily Telegram digest (#800)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
+ExecStart=%h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/daily_digest.py
+TimeoutStartSec=180
+StandardOutput=journal
+StandardError=journal

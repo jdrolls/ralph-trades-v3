@@ -605,7 +605,6 @@ def main() -> int:
     blown = 0
     refused_open = 0
     errors = 0
-    deltas: list[Decimal] = []
     error_messages: list[str] = []
 
     try:
@@ -622,10 +621,6 @@ def main() -> int:
 
             if not rows:
                 logger.info("No active prop farm accounts found; nothing to update.")
-                send_telegram(
-                    "ℹ️ Prop balance update: no active accounts to process.",
-                    args.no_telegram,
-                )
                 return 0
 
             logger.info("Fetched %d active prop farm account(s)", len(rows))
@@ -736,7 +731,6 @@ def main() -> int:
                         )
 
                     updated += 1
-                    deltas.append(delta)
                 except Exception as exc:
                     errors += 1
                     msg = (
@@ -771,28 +765,6 @@ def main() -> int:
         updated, unmeasurable, unknown_firm, blown, refused_open, skipped, errors,
         " (dry-run)" if args.dry_run else "",
     )
-
-    if errors == 0 and (updated > 0 or blown > 0):
-        if deltas:
-            largest_pos = max(deltas)
-            largest_neg = min(deltas)
-        else:
-            largest_pos = Decimal("0")
-            largest_neg = Decimal("0")
-        prefix = "🧪 DRY-RUN" if args.dry_run else "✅"
-        summary = (
-            f"{prefix} Prop balances: {updated} updated, {blown} auto-blown "
-            f"(largest delta: +{format_money(largest_pos)} / {format_money(largest_neg)})"
-        )
-        if unmeasurable:
-            summary += f"\n🚨 Unmeasurable (NULL balance, #576): {unmeasurable}"
-        if unknown_firm:
-            summary += f"\n🚨 Unknown firm/size — EXEMPT from auto-blow (#839): {unknown_firm}"
-        if skipped:
-            summary += f"\nSkipped: {skipped}"
-        if refused_open:
-            summary += f"\nRefused (open positions): {refused_open}"
-        send_telegram(summary, args.no_telegram)
 
     return 0 if errors == 0 else 1
 

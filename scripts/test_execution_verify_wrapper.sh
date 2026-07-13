@@ -127,8 +127,8 @@ echo "── CASE fail ──"
 run_case fail
 [ "$RC" -eq 17 ] && pass "propagated python3 exit 17 (gotcha #81 recovery operator)" \
                  || fail "exit was $RC, expected 17"
-grep -q "STARTING" "$TRANSCRIPT" && pass "STARTING Telegram fired" \
-                 || fail "STARTING Telegram missing"
+grep -q "STARTING" "$TRANSCRIPT" && fail "STARTING Telegram fired" \
+                 || pass "STARTING is Telegram-silent"
 grep -q "python3" "$TRANSCRIPT" && pass "python3 stub was invoked" \
                  || fail "python3 never invoked — aborted before the guarded call"
 grep -q -- "--include-failed" "$TRANSCRIPT" && pass "nightly passes --include-failed" \
@@ -160,11 +160,8 @@ rm -rf "$TEST_TMP"
 echo "── CASE clean ──"
 run_case clean
 [ "$RC" -eq 0 ] && pass "exit 0 on clean run" || fail "exit was $RC, expected 0"
-grep -q "COMPLETED" "$TRANSCRIPT" && pass "COMPLETED Telegram fired" \
-    || fail "COMPLETED Telegram missing"
-grep -q "total=5 verified=2" "$TRANSCRIPT" \
-    && pass "funnel SUMMARY counts present in COMPLETED (ISC-8)" \
-    || fail "funnel SUMMARY counts missing from COMPLETED"
+grep -q '^curl ' "$TRANSCRIPT" && fail "clean completion called Telegram" \
+    || pass "clean completion is Telegram-silent"
 grep -q "SYSTEMIC-BREAK ALARM" "$TRANSCRIPT" \
     && fail "ALARM fired on a clean run (false alarm)" \
     || pass "no false alarm on clean run"

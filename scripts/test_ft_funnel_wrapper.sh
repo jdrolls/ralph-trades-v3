@@ -129,15 +129,8 @@ run_case clean
 [ "$RC" -eq 0 ] && pass "exit 0 on clean run" || fail "exit was $RC, expected 0"
 grep -q "python3" "$TRANSCRIPT" && pass "python3 stub was invoked" \
                  || fail "python3 never invoked — missing-binary short-circuit?"
-# The morning surface = the funnel block forwarded verbatim (block-only content).
-grep -q "seat#3 GC — T0: opening basis mismatch" "$TRANSCRIPT" \
-    && pass "funnel block (failed row + T0 reason) forwarded to Telegram" \
-    || fail "funnel block content not forwarded"
-grep -q "verified 1 · pending 2" "$TRANSCRIPT" \
-    && pass "funnel header counts forwarded" || fail "funnel header counts missing"
-# STARTING preamble line must NOT leak into the funnel surface block, but STARTING itself fires.
-grep -q "FT Funnel (morning): STARTING" "$TRANSCRIPT" && pass "STARTING Telegram fired" \
-    || fail "STARTING Telegram missing"
+grep -q '^curl ' "$TRANSCRIPT" && fail "routine funnel success unexpectedly called Telegram" \
+    || pass "routine funnel success is Telegram-silent"
 rm -rf "$TEST_TMP"
 
 echo "── CASE fail (DB load error, exit 1) ──"
@@ -151,8 +144,8 @@ rm -rf "$TEST_TMP"
 echo "── CASE nomsg (exit 0, no block -> SUMMARY fallback) ──"
 run_case nomsg
 [ "$RC" -eq 0 ] && pass "exit 0 on nomsg" || fail "exit was $RC, expected 0"
-grep -q "SUMMARY verified=0" "$TRANSCRIPT" \
-    && pass "SUMMARY fallback sent when no block present" || fail "SUMMARY fallback missing"
+grep -q '^curl ' "$TRANSCRIPT" && fail "nomsg success unexpectedly called Telegram" \
+    || pass "nomsg success is Telegram-silent"
 rm -rf "$TEST_TMP"
 
 echo "── CASE timeout124 ──"

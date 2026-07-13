@@ -21,8 +21,7 @@
 # HARDENING (matches scripts/daily-ibkr-backfill.sh canonical pattern):
 #   - gotcha #81: EXIT_CODE=0 + `|| EXIT_CODE=$?` (NEVER `set -e` + EXIT_CODE=$?,
 #     which aborts before the failure-Telegram block — silent-failure bug class).
-#   - STARTING Telegram sent BEFORE any $LOG_FILE redirect, so an unwritable log
-#     dir still yields one human-visible signal.
+#   - Routine lifecycle states stay in the log; failures/systemic alarms page.
 #   - Alarm escalation: edge_validate prints a "🚨 WARNING" systemic-break line
 #     (many winners deferring on ERROR/uncomputable marks) but returns exit 0.
 #     The whole point of running it is to surface that — so this wrapper greps
@@ -111,12 +110,6 @@ html_escape() {
 
 START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
-# STARTING ping BEFORE any redirect (gotcha #81 doctrine — silence is diagnostic).
-send_telegram "🟡 <b>${LABEL}: STARTING</b>
-Started: ${START_TS}
-Host: $(hostname)
-Log: ${LOG_FILE}"
-
 echo "$START_TS Starting edge-validate OOS re-score (timeout ${RUN_TIMEOUT}s)..." >> "$LOG_FILE"
 
 if [[ ! -x "$ENGINE_DIR/.venv/bin/python3" && ! -f "$ENGINE_DIR/.venv/bin/activate" ]]; then
@@ -134,7 +127,7 @@ source .venv/bin/activate
 
 # Capture run output to a temp file so we can (a) append to the shared log,
 # (b) grep for the systemic-break alarm, (c) extract the SUMMARY counts for the
-# COMPLETED Telegram. No pipe → no PIPESTATUS fragility; `|| EXIT_CODE=$?` is
+# terminal handling. No pipe → no PIPESTATUS fragility; `|| EXIT_CODE=$?` is
 # the gotcha #81 fix.
 RUN_OUT="$(mktemp)"
 trap 'rm -f "$RUN_OUT"' EXIT
@@ -172,11 +165,7 @@ Run exited 0 but flagged a systemic error-defer rate — suspect a config/loader
 <pre>$(html_escape "$ALARM")</pre>
 $(html_escape "$SUMMARY")"
     else
-        send_telegram "✅ <b>${LABEL}: COMPLETED</b>
-Started: ${START_TS}
-Finished: ${END_TS}
-<b>Funnel:</b>
-<pre>$(html_escape "$SUMMARY")</pre>"
+        : # Clean completion is log-only; systemic-break remains loud above.
     fi
 else
     echo "$END_TS Edge-validate FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"

@@ -12,7 +12,7 @@
 #
 # The funnel message IS the success surface: ft_funnel.py prints a delimited
 # ===FT_FUNNEL_MSG_*=== block which this wrapper forwards VERBATIM (already HTML-escaped) as
-# the COMPLETED Telegram. On a load error ft_funnel.py exits 1 and this wrapper FAILEDs
+# the completion log/digest input. On a load error ft_funnel.py exits 1 and this wrapper FAILEDs
 # (silence-is-diagnostic) — a DB hiccup never degrades to a silent empty "all clear" funnel.
 #
 # HARDENING: identical gotcha #81 (EXIT_CODE capture) + STARTING-before-redirect + lockfile +
@@ -57,11 +57,6 @@ html_escape() {
 
 START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
-send_telegram "🟡 <b>FT Funnel (morning): STARTING</b>
-Started: ${START_TS}
-Host: $(hostname)
-Log: ${LOG_FILE}"
-
 echo "$START_TS Starting FT-pipeline funnel (timeout ${RUN_TIMEOUT}s)..." >> "$LOG_FILE"
 
 if [[ ! -x "$ENGINE_DIR/.venv/bin/python3" && ! -f "$ENGINE_DIR/.venv/bin/activate" ]]; then
@@ -92,14 +87,9 @@ FUNNEL_MSG="$(awk '/^===FT_FUNNEL_MSG_START===$/{f=1;next} /^===FT_FUNNEL_MSG_EN
 
 if [ "$EXIT_CODE" -eq 0 ]; then
     echo "$END_TS FT funnel completed (exit 0)" >> "$LOG_FILE"
-    if [[ -n "$FUNNEL_MSG" ]]; then
-        send_telegram "$FUNNEL_MSG"
-    else
-        # Exit 0 but no message block — surface the raw SUMMARY rather than going silent.
-        SUMMARY="$(grep -E '^SUMMARY ' "$RUN_OUT" || echo '(no funnel output — see log)')"
-        send_telegram "🔭 <b>FT Funnel (morning)</b>
-<pre>$(html_escape "$SUMMARY")</pre>"
-    fi
+    # The successful report belongs in the daily digest. The complete producer
+    # output is retained in the log; only wrapper failures interrupt Telegram.
+    :
 else
     echo "$END_TS FT funnel FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"
     {

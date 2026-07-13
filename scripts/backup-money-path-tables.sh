@@ -31,10 +31,8 @@
 #   The dump uses --clean --if-exists so a single table can be cherry-picked
 #   from the .sql, or the whole money-path set restored wholesale.
 #
-# LOUD or nothing — STARTING / COMPLETED / FAILED to Telegram AND journal. The
-# STARTING Telegram fires BEFORE any mkdir/log write so that a full-disk or
-# unwritable-dir `set -e` abort still yields one human-visible signal (the exact
-# silent-abort class this backup exists to kill). A STRUCTURAL restore guard
+# Routine STARTING/COMPLETED states are journal-only; FAILED remains loud on
+# Telegram. A STRUCTURAL restore guard
 # (pg_dump completion marker + per-table CREATE+COPY presence) treats a
 # truncated / partial-set / no-marker dump as FAILURE — a backup you can't
 # restore from is worse than no backup.
@@ -113,12 +111,6 @@ STAMP="$(date -u '+%Y%m%d_%H%M%S')"
 OUT_SQL="$BACKUP_DIR/ralph_moneypath_${STAMP}.sql"
 OUT_GZ="${OUT_SQL}.gz"
 
-# STARTING Telegram FIRST — before mkdir / any $LOG_FILE redirect — so that an
-# unwritable backup dir aborting under `set -e` still produces one human signal.
-send_telegram "▶️ <b>Money-Path Backup: STARTING</b>
-Started: ${START_TS}
-Tables: ${#MONEY_PATH_TABLES[@]} (prop_farm_accounts, live_strategies, winners, nt_executions, ...)"
-
 mkdir -p "$BACKUP_DIR"
 echo "$START_TS STARTING money-path backup → $OUT_GZ (tables: ${MONEY_PATH_TABLES[*]})" >> "$LOG_FILE" || true
 
@@ -176,12 +168,6 @@ if [ "$EXIT_CODE" -eq 0 ] && [ "$GUARD_OK" -eq 1 ] && [ -s "$OUT_GZ" ]; then
     PRUNED="$( (find "$BACKUP_DIR" -maxdepth 1 -name 'ralph_moneypath_*.sql.gz' -type f -mtime "+${RETENTION_DAYS}" -print -delete 2>/dev/null | wc -l | tr -d ' ') || echo 0 )"
     PRUNED="${PRUNED:-0}"
     echo "$END_TS COMPLETED money-path backup ($SIZE), pruned ${PRUNED} dump(s) older than ${RETENTION_DAYS}d" >> "$LOG_FILE" || true
-    send_telegram "✅ <b>Money-Path Backup: COMPLETED</b>
-Started: ${START_TS}
-Finished: ${END_TS}
-File: ralph_moneypath_${STAMP}.sql.gz (${SIZE})
-Tables: all ${#MONEY_PATH_TABLES[@]} present + dump-complete marker verified
-Pruned: ${PRUNED} dump(s) >${RETENTION_DAYS}d"
 else
     # Clean up the partial/invalid .sql AND any partially-written .gz so neither
     # can masquerade as a good backup (both match the restore glob by name).

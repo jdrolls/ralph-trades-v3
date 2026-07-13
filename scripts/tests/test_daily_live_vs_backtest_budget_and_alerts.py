@@ -100,10 +100,9 @@ def test_soft_budget_overrun_emits_partial_failed_and_exits_2(monkeypatch):
 
     assert exc.value.code == 2
     joined = "\n".join(sent)
-    assert "STARTING" in joined
     assert "PARTIAL" in joined         # report header
     assert "FAILED (partial" in joined  # tail alert
-    assert "OK" not in joined.split("FAILED")[0].split("STARTING")[-1] or "FAILED" in joined
+    assert "STARTING" not in joined
 
 
 # ---------------------------------------------------------------- crash path
@@ -123,14 +122,13 @@ def test_run_eval_crash_emits_failed_and_exits_1(monkeypatch):
 
     assert exc.value.code == 1
     joined = "\n".join(sent)
-    assert "STARTING" in joined
     assert "FAILED" in joined
     assert "db exploded" in joined
 
 
 # ---------------------------------------------------------------- clean OK path
 
-def test_clean_run_emits_ok_and_exits_0(monkeypatch):
+def test_clean_run_is_telegram_silent_and_exits_0(monkeypatch):
     sent = _capture_telegram(monkeypatch)
 
     def fake_run_eval(args):
@@ -149,7 +147,4 @@ def test_clean_run_emits_ok_and_exits_0(monkeypatch):
     # No SystemExit on the clean path (exit code 0 = normal return).
     daily.main()
 
-    joined = "\n".join(sent)
-    assert "STARTING" in joined
-    assert "OK" in joined
-    assert "FAILED" not in joined
+    assert sent == []

@@ -1131,9 +1131,11 @@ class StrategyExecutor:
         self._watchdog_initiated_kill: bool = False
 
         # V4.1.10: IBKR stuck-reconnect alert dedupe.
-        # The watchdog pages once per stuck episode (not every 30s). Set to
-        # True after the first alert fires, reset when the feed recovers.
+        # The watchdog pages once per sustained stuck episode (not every 30s).
+        # _ibkr_stuck_detected_at delays the page while auto-recovery has a
+        # configurable chance to succeed (#800). Both reset on recovery.
         self._ibkr_alert_sent: bool = False
+        self._ibkr_stuck_detected_at: Optional[float] = None
 
         # V4.0.5: Fill tracking — maps contract_id -> pending order info
         self._pending_orders: list[dict] = []  # Orders waiting for fill confirmation
@@ -3770,7 +3772,23 @@ class StrategyExecutor:
         sent_time: Optional[datetime] = None,
         entry_price: Optional[float] = None,
     ) -> None:
-        """Send a Telegram notification about an executed trade."""
+        """Send a Telegram notification about an executed trade when opted in.
+
+        Issue #800: ``digest`` (the default) and ``off`` preserve the order,
+        position, and journal records produced before this call but do not page.
+        Only ``realtime`` retains the legacy per-entry Telegram message.
+        """
+        from src.config import get_settings
+
+        settings = get_settings()
+        notify_mode = settings.ralph_trade_notify
+        if notify_mode != "realtime":
+            log.info(
+                "trade_notification_deferred: strategy_id=%d mode=%s order_status=%s",
+                strategy.id, notify_mode, order_status,
+            )
+            return
+
         # V4.1.40 (issue #239): Suppress entries for forward-testing rows.
         # DB record/order pipeline above this call is unaffected.
         if not _should_alert_for_strategy(strategy):
@@ -3780,9 +3798,6 @@ class StrategyExecutor:
             )
             return
 
-        from src.config import get_settings
-
-        settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
@@ -4626,7 +4641,7 @@ class StrategyExecutor:
         strategy: "LiveStrategy",
         divergences: list[tuple[str, int, int]],
     ) -> None:
-        """V4.1.28: Per-follower alert + optional auto-flatten with dedup.
+        """V4.1.28: Per-follower safety handling + optional auto-flatten.
 
         Dedup keyed (strategy_id, follower_account). Auto-flatten is gated by
         ralph_auto_flatten_follower_divergence (default OFF) and only fires
@@ -4638,6 +4653,13 @@ class StrategyExecutor:
         on persistent divergence (2026-05-13: 8 identical alerts in 35 min on
         strategy 56). Auto-flatten attempts share the same dedup key so we
         never spam closeposition webhooks.
+
+        Issue #800: the edge-triggered Follower-Heartbeat is the canonical
+        divergence paging channel. This executor therefore keeps the warning,
+        durable rejection-event audit, dedup, and optional emergency flatten,
+        but no longer sends the duplicate routine divergence page. The T1
+        sim-flat/follower-open case is a naked real-money position and retains
+        its immediate CRITICAL page.
         """
         if not divergences:
             return
@@ -4660,19 +4682,31 @@ class StrategyExecutor:
                 strategy.id, strategy.broker_account_name, follower,
                 instrument, sim_pos, follower_pos,
             )
-            asyncio.ensure_future(
-                self._notify_follower_divergence(
-                    strategy, follower, sim_pos, follower_pos
+            is_naked_follower = sim_pos == 0 and follower_pos != 0
+            if is_naked_follower:
+                asyncio.ensure_future(
+                    self._notify_follower_divergence(
+                        strategy, follower, sim_pos, follower_pos
+                    )
                 )
-            )
+            else:
+                self._record_rejection_event(
+                    event_type="follower_divergence",
+                    strategy_id=strategy.id,
+                    sim_account=strategy.broker_account_name,
+                    follower_account=follower,
+                    instrument=instrument,
+                    sim_pos=sim_pos,
+                    follower_pos=follower_pos,
+                    reason="sim_vs_follower_disagreement",
+                )
 
             # Auto-flatten only when sim is flat (= no protective bracket
             # could exist on the follower) and follower is open (= naked
             # exposure on a real-money account).
             if (
                 settings.ralph_auto_flatten_follower_divergence
-                and sim_pos == 0
-                and follower_pos != 0
+                and is_naked_follower
             ):
                 log.warning(
                     "follower_emergency_flatten: strategy_id=%d follower=%s "
@@ -4902,6 +4936,57 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_ibkr_recovered_failed: %s", str(e))
+
+    async def _check_ibkr_stuck_state(self) -> None:
+        """Track one IBKR stuck episode and page only after recovery grace.
+
+        The grace clock begins on first *observed stuck state*, not at the last
+        successful connection. That distinction prevents an expected weekend
+        disconnect age from causing an immediate page when the first reconnect
+        attempt begins. Recovery inside the threshold is log-only; recovery
+        after a sustained episode retains the existing recovery notification.
+        """
+        from src.config import get_settings
+
+        since_last = self.md_feed.seconds_since_last_connect()
+        failures = self.md_feed.consecutive_connect_failures()
+        now_mono = _time_mod.monotonic()
+
+        if since_last is not None and since_last > 120 and failures > 0:
+            if self._ibkr_stuck_detected_at is None:
+                self._ibkr_stuck_detected_at = now_mono
+                log.warning(
+                    "ibkr_feed_stuck_detected: %.0fs since last connect, %d "
+                    "consecutive failures — allowing auto-recovery grace",
+                    since_last, failures,
+                )
+
+            threshold = max(
+                0,
+                int(get_settings().ralph_ibkr_stuck_recovery_threshold_seconds),
+            )
+            stuck_for = now_mono - self._ibkr_stuck_detected_at
+            if not self._ibkr_alert_sent and stuck_for >= threshold:
+                log.warning(
+                    "ibkr_feed_stuck: %.0fs since last connect, %d consecutive "
+                    "failures, observed stuck for %.0fs (threshold=%ds)",
+                    since_last, failures, stuck_for, threshold,
+                )
+                await self._notify_ibkr_stuck(since_last, failures)
+                self._ibkr_alert_sent = True
+            return
+
+        if since_last is not None and since_last < 60 and failures == 0:
+            if self._ibkr_stuck_detected_at is not None:
+                if self._ibkr_alert_sent:
+                    log.info("ibkr_feed_recovered: resuming normal operation")
+                    await self._notify_ibkr_recovered()
+                else:
+                    log.info(
+                        "ibkr_feed_auto_recovered_within_threshold: no page sent"
+                    )
+            self._ibkr_alert_sent = False
+            self._ibkr_stuck_detected_at = None
 
     async def _check_dark_instruments(self) -> None:
         """issue #448: heartbeat-hosted dark-instrument watchdog. DETECTION + RECOVERY.
@@ -12750,24 +12835,7 @@ class StrategyExecutor:
                 # page once when it recovers. See incident 2026-04-10 where
                 # 22 hours of "ibkr_reconnecting" went undetected.
                 try:
-                    since_last = self.md_feed.seconds_since_last_connect()
-                    failures = self.md_feed.consecutive_connect_failures()
-
-                    if since_last is not None and since_last > 120 and failures > 0:
-                        # Feed is stuck. Alert once per episode.
-                        if not self._ibkr_alert_sent:
-                            log.warning(
-                                "ibkr_feed_stuck: %.0fs since last connect, %d consecutive failures",
-                                since_last, failures,
-                            )
-                            await self._notify_ibkr_stuck(since_last, failures)
-                            self._ibkr_alert_sent = True
-                    elif since_last is not None and since_last < 60 and failures == 0:
-                        # Feed is healthy. If we previously alerted, send recovery notice.
-                        if self._ibkr_alert_sent:
-                            log.info("ibkr_feed_recovered: resuming normal operation")
-                            await self._notify_ibkr_recovered()
-                            self._ibkr_alert_sent = False
+                    await self._check_ibkr_stuck_state()
                 except Exception as e:
                     log.error("ibkr_stuck_check_error: %s", str(e))
 

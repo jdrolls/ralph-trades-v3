@@ -20,8 +20,8 @@ This file covers:
      - calls `should_fire("follower_divergence",
         f"{strategy.id}:{follower}", window_minutes=30)`
      - one call per (strategy, follower) pair in the divergence list.
-     - suppression on should_fire=False prevents the per-follower
-        Telegram task from being scheduled.
+     - routine divergence pages are delegated to the canonical heartbeat,
+       while sim-flat/follower-open naked positions retain their T1 page.
 
   3. `_clear_orphan_state(strategy)` →
      - issues a DELETE FROM alert_dedup row inline against the sync DB
@@ -308,8 +308,8 @@ async def test_handle_follower_divergences_suppresses_per_pair_on_false():
     ex = _make_executor()
     strat = _make_strategy(strategy_id=56)
     divergences = [
-        ("APEX2573690000054", 0, 1),  # suppressed
-        ("BX-M103090052061", 2, 0),   # fired
+        ("APEX2573690000054", 0, 1),  # suppressed by dedup
+        ("BX-M103090052061", 2, 0),   # routine: heartbeat owns page
     ]
     # First call False, second True.
     fake_should_fire = AsyncMock(side_effect=[False, True])
@@ -323,12 +323,39 @@ async def test_handle_follower_divergences_suppresses_per_pair_on_false():
         await asyncio.sleep(0)
 
     assert fake_should_fire.await_count == 2
-    # Exactly ONE divergence-notification task scheduled (the second pair).
-    assert ex._notify_follower_divergence.await_count == 1
-    args = ex._notify_follower_divergence.await_args_list[0].args
-    assert args[1] == "BX-M103090052061", (
-        "wrong follower fired — suppression key may be inverted"
+    ex._notify_follower_divergence.assert_not_called()
+    ex._record_rejection_event.assert_called_once_with(
+        event_type="follower_divergence",
+        strategy_id=56,
+        sim_account="SimCT-Apex-1",
+        follower_account="BX-M103090052061",
+        instrument="ES.v.0",
+        sim_pos=2,
+        follower_pos=0,
+        reason="sim_vs_follower_disagreement",
     )
+
+
+@pytest.mark.asyncio
+async def test_handle_follower_divergence_keeps_naked_position_t1_page():
+    """Sim flat + funded follower open is a naked-position T1 exception."""
+    ex = _make_executor()
+    strat = _make_strategy(strategy_id=56)
+
+    with patch(
+        "src.live._alert_dedup.should_fire", AsyncMock(return_value=True)
+    ), patch("src.config.get_settings", return_value=_SettingsStub()):
+        await ex._handle_follower_divergences(
+            strat, [("APEX2573690000054", 0, 1)]
+        )
+        await asyncio.sleep(0)
+
+    ex._notify_follower_divergence.assert_awaited_once_with(
+        strat, "APEX2573690000054", 0, 1
+    )
+    # The notifier owns the durable event for this T1 path; the handler must
+    # not insert a second delegated-page audit record.
+    ex._record_rejection_event.assert_not_called()
 
 
 @pytest.mark.asyncio
