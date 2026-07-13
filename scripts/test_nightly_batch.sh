@@ -689,6 +689,30 @@ grep -q "today-dated verdict already exists" "$T/engine/nightly_batch.log" && ok
 grep -q "Post-market audit TIMEOUT" "$REC_TG" && ok "timeout still surfaced loudly via telegram" || bad "timeout not surfaced"
 rm -rf "$T"
 
+# S39 — #535 regression guard: ibkr-backfill must NOT be in JOBS_DEFAULT (it hit
+# "IB Gateway not reachable" every run on ralph-discovery post dora-split, flipping
+# the batch to status=1/FAILURE; the real backfill runs on ralph-live). Pin the full
+# seven-job default and all three dispatcher mappings, then prove an explicit override
+# reaches the stubbed backfill end-to-end.
+echo "S39: #535 ibkr-backfill dropped from JOBS_DEFAULT, override retained"
+expected_default='JOBS_DEFAULT="link-roundtrip exec-verify l3-monitor archetype-verify edge-validate winner-refresh session-grid"'
+[[ "$(grep -c '^JOBS_DEFAULT' "$SRC")" == "1" ]] && grep -qxF "$expected_default" "$SRC" \
+    && ok "JOBS_DEFAULT contains exactly the seven discovery-box jobs" || bad "JOBS_DEFAULT changed or reintroduced ibkr-backfill"
+grep -qF 'ibkr-backfill)    echo "IBKR backfill (fresh stitched bars)";;' "$SRC" \
+    && grep -qF 'ibkr-backfill)    echo 1800;;' "$SRC" \
+    && grep -qF 'ibkr-backfill)    echo "bash $SCRIPT_DIR/daily-ibkr-backfill.sh";;' "$SRC" \
+    && ok "ibkr-backfill label, timeout, and command mappings retained" || bad "an ibkr-backfill dispatcher mapping is missing"
+make_sandbox
+rc=0; ( run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && ! grep -qx 'ran:daily-ibkr-backfill' "$T/jobs.log" \
+    && ok "effective default path does not dispatch ibkr-backfill" || bad "effective default path dispatched ibkr-backfill (rc=$rc)"
+rm -rf "$T"
+make_sandbox
+rc=0; ( NIGHTLY_BATCH_JOBS="ibkr-backfill" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && grep -qx 'ran:daily-ibkr-backfill' "$T/jobs.log" \
+    && ok "explicit override dispatches the backfill end-to-end" || bad "explicit ibkr-backfill override did not dispatch (rc=$rc)"
+rm -rf "$T"
+
 echo "═══════════════════════════════"
 echo "PASS=$PASS FAIL=$FAIL"
 [[ "$FAIL" == "0" ]] && { echo "ALL PASS"; exit 0; } || { echo "FAILURES PRESENT"; exit 1; }
