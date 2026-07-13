@@ -17,6 +17,7 @@
 #   T10 blank psql stdout                   -> LOUD exit 1, no false fire
 #   T11 two stages stale at once            -> exactly ONE Telegram per stale stage (no storm)
 #   T12 per-stage independence              -> fresh stage clears while stale stage stays alerted
+#   T13 rate collapse                       -> fires once, dedups, clears on recovery
 #
 # Run on any host (macOS dev included): no real psql/curl/DB needed.
 
@@ -63,7 +64,10 @@ if [ "${STUB_PSQL_RC:-0}" -ne 0 ]; then
     exit "${STUB_PSQL_RC}"
 fi
 [ -n "${STUB_PSQL_STDERR:-}" ] && echo "${STUB_PSQL_STDERR}" >&2
-printf '%s\n' "${STUB_PSQL_OUT}"
+case "$*" in
+  *matched_trades_per_enabled_verifying_seat_milli*) printf '%s\n' "${STUB_PSQL_RATE_OUT}" ;;
+  *) printf '%s\n' "${STUB_PSQL_OUT}" ;;
+esac
 exit 0
 STUB
 chmod +x "$BIN/psql"
@@ -92,6 +96,16 @@ rows() {
     emit_row edge_validate "$gs"
     emit_row linker        "$ls"
 }
+rate_rows() { # fleet current previous, per-seat-milli current previous, pace current previous, verdicts current previous
+    local fc="$1" fp="$2" sc="$3" sp="$4" pc="$5" pp="$6" vc="$7" vp="$8"
+    echo "rate|matched_trades_fleet|$fc|$fp|10"
+    echo "rate|matched_trades_per_enabled_verifying_seat_milli|$sc|$sp|10"
+    echo "rate|seats_on_pace|$pc|$pp|10"
+    echo "rate|execution_verdicts|$vc|$vp|10"
+}
+# Default quiet snapshot: insufficient baselines, so ordinary freshness tests do
+# not create synthetic rate alerts.
+RATE_OK="$(rate_rows 0 0 0 0 0 0 0 0)"
 emit_row() {  # stage, seconds (negative => empty/-1)
     if [ "$2" -lt 0 ]; then
         echo "$1||-1"
@@ -108,6 +122,7 @@ run_wd() {  # runs the watchdog with a shared env/state dir; captures rc + outpu
     RALPH_STATE_DIR="$STATE_DIR" \
     RALPH_PSQL_BIN="$BIN/psql" \
     STUB_PSQL_OUT="${PSQL_OUT:-}" \
+    STUB_PSQL_RATE_OUT="${PSQL_RATE_OUT:-$RATE_OK}" \
     STUB_PSQL_RC="${PSQL_RC:-0}" \
     STUB_PSQL_STDERR="${PSQL_STDERR:-}" \
     STUB_CURL_HTTP="${CURL_HTTP:-200}" \
@@ -220,6 +235,24 @@ AFTER=$(wc -l < "$TRANSCRIPT")
 [ "$BEFORE" = "$AFTER" ] && pass "T12 bench dedup holds (no re-fire) while exec recovered" || fail "T12 re-fired bench"
 [ ! -f "$STATE_DIR/funnel-freshness-exec_verify-alerted-at" ] && pass "T12 exec state cleared independently" || fail "T12 exec state not cleared"
 [ -f "$STATE_DIR/funnel-freshness-bench_enroll-alerted-at" ] && pass "T12 bench state retained independently" || fail "T12 bench state lost"
+
+# ===== T13: synthetic 7d throughput collapse fires once and clears on recovery =====
+STATE_DIR="$WORK/state13"
+RATE_STATE="$STATE_DIR/funnel-evidence-rate-matched_trades_fleet-collapse-active"
+: > "$TRANSCRIPT"
+COLLAPSED_RATES="$(rate_rows 2 10 600 1000 4 5 0 0)"
+RECOVERED_RATES="$(rate_rows 6 10 600 1000 4 5 0 0)"
+RC=$(PSQL_OUT="$(rows $FRESH $FRESH $FRESH $FRESH)" PSQL_RATE_OUT="$COLLAPSED_RATES" run_wd)
+[ "$RC" = "0" ] && pass "T13 collapse run exit 0" || fail "T13 collapse run exit $RC"
+[ "$(wc -l < "$TRANSCRIPT" | tr -d ' ')" = "1" ] && pass "T13 collapse fires exactly once" || fail "T13 collapse wrong alert count"
+grep -q "Funnel evidence-rate collapse" "$TRANSCRIPT" && pass "T13 identifies synthetic rate collapse" || fail "T13 missing rate-collapse message"
+[ -f "$RATE_STATE" ] && pass "T13 rate state written" || fail "T13 rate state missing"
+BEFORE=$(wc -l < "$TRANSCRIPT")
+RC=$(PSQL_OUT="$(rows $FRESH $FRESH $FRESH $FRESH)" PSQL_RATE_OUT="$COLLAPSED_RATES" run_wd)
+AFTER=$(wc -l < "$TRANSCRIPT")
+[ "$RC" = "0" ] && [ "$BEFORE" = "$AFTER" ] && pass "T13 same collapse dedups" || fail "T13 collapse dedup failed"
+RC=$(PSQL_OUT="$(rows $FRESH $FRESH $FRESH $FRESH)" PSQL_RATE_OUT="$RECOVERED_RATES" run_wd)
+[ "$RC" = "0" ] && [ ! -f "$RATE_STATE" ] && pass "T13 recovery clears rate state" || fail "T13 recovery did not clear state"
 
 echo ""
 echo "════════════════════════════════════════"
