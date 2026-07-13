@@ -838,6 +838,16 @@ data = loader.get_multi_timeframe_data("NQ", ["1m", "5m", "15m", "60m"])
 
 ## Common Tasks
 
+### Closing a Post-Market (PMC) issue — apply exactly one `fix:*` label (issue #983)
+
+When you CLOSE a PMC-chain issue (one carrying `execution-fidelity` or `audit-degraded`) with a fix, tag it with **exactly one** `fix:*` label at merge time so the weekly loop-efficacy metric can tell whether the loop improved the live system or just the measuring stick:
+
+- `fix:live-execution` — the fix changed live trading behavior (executor, risk, copier, order path).
+- `fix:audit-classifier` — the fix changed detection/classification/reconstruction in the audit layer.
+- `fix:infra` — the fix changed delivery/scheduling/plumbing (bridges, launchd, cron, ssh).
+
+Exactly one label per closed-by-fix issue. A mixed fix takes the **most-downstream** label (live > classifier > infra) with a comment noting the secondary. Closed-as-duplicate / no-action closes get none. This is a convention (not hook-enforced) — mislabeled weeks self-correct at the next weekly review. The RalphUpgrade weekly audit consumes these labels; closing guidance also lives in the PostMarketCheck `Audit.md` §4e.
+
 ### Check Engine Status
 ```bash
 ssh ralph-discovery "cd ~/live/ralph-trades-v3 && cat engine/state/status.json | jq"
