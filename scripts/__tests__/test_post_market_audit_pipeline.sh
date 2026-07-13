@@ -38,6 +38,8 @@ setup_tmp() {
   export PMAUDIT_TG_LOG="$TMPDIR/telegram.log"
   export PMAUDIT_GH_LOG="$TMPDIR/gh.log"
   export PMAUDIT_LOG_LOG="$TMPDIR/jsonl.log"
+  export PMAUDIT_OCCURRENCE_LEDGER="$TMPDIR/occurrences.jsonl"
+  export PMAUDIT_RECURRING_REGISTRY="$TMPDIR/recurring.jsonl"
   # An existing, empty registry enables the #980 soak gate. A truly missing
   # registry is intentionally fail-open and covered by production behavior.
   export PMAUDIT_ARMING_REGISTRY="$TMPDIR/arming.jsonl"
@@ -45,11 +47,14 @@ setup_tmp() {
   : > "$PMAUDIT_GH_LOG"
   : > "$PMAUDIT_LOG_LOG"
   : > "$PMAUDIT_ARMING_REGISTRY"
+  : > "$PMAUDIT_OCCURRENCE_LEDGER"
+  : > "$PMAUDIT_RECURRING_REGISTRY"
 }
 
 cleanup_tmp() {
   rm -rf "$TMPDIR"
   unset TMPDIR
+  unset PMAUDIT_OCCURRENCE_LEDGER PMAUDIT_RECURRING_REGISTRY PMAUDIT_GH_COUNTER
 }
 
 # ────────────────────────────────────────────────────────────────────────
@@ -196,6 +201,49 @@ exit 0
 EOF
   chmod +x "$TMPDIR/mock_gh.sh"
   export PMAUDIT_GH_CMD="bash $TMPDIR/mock_gh.sh"
+}
+
+# Stateful gh stub for recurrence tests. It deliberately accepts the same
+# issue list/view/comment/create shapes that the production recurrence route
+# uses, while every external effect stays inside TMPDIR.
+write_mock_gh_recurrence() {
+  export PMAUDIT_GH_COUNTER="$TMPDIR/gh_counter"
+  : > "$PMAUDIT_GH_COUNTER"
+  cat > "$TMPDIR/mock_gh_recurrence.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "gh $*" >> "$PMAUDIT_GH_LOG"
+case "$1 $2" in
+  "issue list")
+    if [[ "${PMAUDIT_GH_LIST_FAIL:-0}" == "1" ]]; then
+      echo "simulated list failure" >&2
+      exit 1
+    fi
+    printf '%s\n' "${PMAUDIT_GH_LIST_JSON:-[]}"
+    ;;
+  "issue view")
+    if [[ "${PMAUDIT_GH_VIEW_FAIL:-0}" == "1" ]]; then
+      echo "simulated view failure" >&2
+      exit 1
+    fi
+    printf '{"state":"%s"}\n' "${PMAUDIT_GH_UMBRELLA_STATE:-OPEN}"
+    ;;
+  "issue comment")
+    if [[ "${PMAUDIT_GH_COMMENT_FAIL:-0}" == "1" ]]; then
+      echo "simulated comment failure" >&2
+      exit 1
+    fi
+    ;;
+  "issue create")
+    n="$(wc -l < "$PMAUDIT_GH_COUNTER" | tr -d ' ')"
+    n=$((900 + n + 1))
+    printf '%s\n' "$n" >> "$PMAUDIT_GH_COUNTER"
+    printf 'https://github.com/jdrolls/ralph-trades-v3/issues/%s\n' "$n"
+    ;;
+esac
+exit 0
+EOF
+  chmod +x "$TMPDIR/mock_gh_recurrence.sh"
+  export PMAUDIT_GH_CMD="bash $TMPDIR/mock_gh_recurrence.sh"
 }
 
 write_mock_telegram() {
@@ -1040,6 +1088,167 @@ assert "T18.no expanded working directory" "! grep -qF \"\$REAL_CWD\" \"\$TMPDIR
 assert "T18.no worktree path" "! grep -q '/ralph-worktrees/' \"\$TMPDIR/created_body.txt\""
 cleanup_tmp
 unset PMAUDIT_GH_CMD
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 19: recurrence ledger signatures and promotion lifecycle (#978)
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 19: recurrence signature + July promotion lifecycle ==="
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+
+for recurrence_date in 2026-07-01 2026-07-02 2026-07-03 2026-07-04; do
+  OUTPUT_RECURRENCE="$(bash "$PIPELINE" "$recurrence_date" 2>"$TMPDIR/stderr.log")"
+  EXIT_RECURRENCE=$?
+  assert "T19.$recurrence_date.exit==0" "[ $EXIT_RECURRENCE -eq 0 ]"
+done
+
+SIGNATURE_19='F_BUG_EXTRA_TRADES Strategy 85 trend_mtf ES.v.0'
+assert "T19.signature has identity type instrument and no date" \
+  "jq -e --arg s \"\$SIGNATURE_19\" 'select(.signature == \$s)' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+assert "T19.first two dates fresh" \
+  "[ \"\$(jq -r 'select(.action == \"fresh\") | .date' \"\$PMAUDIT_OCCURRENCE_LEDGER\" | sort | tr '\\n' ' ')\" = '2026-07-01 2026-07-02 ' ]"
+assert "T19.third date creates umbrella and comments occurrence #3" \
+  "jq -e 'select(.date == \"2026-07-03\" and .action == \"umbrella_comment\" and .issue == 903)' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+assert "T19.fourth date comments existing open umbrella" \
+  "jq -e 'select(.date == \"2026-07-04\" and .action == \"umbrella_comment\" and .issue == 903)' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+assert "T19.registry records umbrella signature" \
+  "jq -e --arg s \"\$SIGNATURE_19\" 'select(.signature == \$s and .umbrella_issue == 903 and .occurrence_count == 3 and (.prior_issues == [901,902]))' \"\$PMAUDIT_RECURRING_REGISTRY\" >/dev/null"
+assert "T19.exactly fresh fresh umbrella create" "[ \$(grep -c 'issue create' \"\$PMAUDIT_GH_LOG\") -eq 3 ]"
+assert "T19.umbrella is labeled" "grep -q 'umbrella' \"\$PMAUDIT_GH_LOG\""
+assert "T19.promotion announcement sent" "grep -q '^telegram RECURRENCE-PROMOTED' \"\$PMAUDIT_TG_LOG\""
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 20: date window, same-day dedup, and initial-list fail-closed (#978)
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 20: recurrence window + dedup + fail-closed list ==="
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+
+SIGNATURE_20='F_BUG_EXTRA_TRADES Strategy 85 trend_mtf ES.v.0'
+printf '%s\n' "$(jq -nc --arg date 2026-06-15 --arg signature "$SIGNATURE_20" --arg action fresh --argjson issue 700 '{date:$date,signature:$signature,action:$action,issue:$issue}')" >> "$PMAUDIT_OCCURRENCE_LEDGER"
+OUTPUT_WINDOW="$(bash "$PIPELINE" 2026-07-01 2>"$TMPDIR/stderr.log")"
+EXIT_WINDOW=$?
+assert "T20.old (>14-day) row ignored, so first date is fresh" "[ $EXIT_WINDOW -eq 0 ] && jq -e 'select(.date == \"2026-07-01\" and .action == \"fresh\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+cleanup_tmp
+
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+printf '%s\n' \
+  "$(jq -nc --arg date 2026-07-01 --arg signature "$SIGNATURE_20" --arg action fresh --argjson issue 701 '{date:$date,signature:$signature,action:$action,issue:$issue}')" \
+  "$(jq -nc --arg date 2026-07-02 --arg signature "$SIGNATURE_20" --arg action fresh --argjson issue 702 '{date:$date,signature:$signature,action:$action,issue:$issue}')" \
+  > "$PMAUDIT_OCCURRENCE_LEDGER"
+export PMAUDIT_GH_LIST_JSON='[{"number":888,"title":"[Post-Market 2026-07-03] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0"}]'
+OUTPUT_DEDUP="$(bash "$PIPELINE" 2026-07-03 2>"$TMPDIR/stderr.log")"
+EXIT_DEDUP=$?
+unset PMAUDIT_GH_LIST_JSON
+OUTPUT_AFTER_DEDUP="$(bash "$PIPELINE" 2026-07-04 2>"$TMPDIR/stderr.log")"
+EXIT_AFTER_DEDUP=$?
+assert "T20.same-day dedup logged with existing issue" "[ $EXIT_DEDUP -eq 0 ] && jq -e 'select(.date == \"2026-07-03\" and .action == \"dedup_skip\" and .issue == 888)' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+assert "T20.dedup skip does not inflate count; next date promotes" "[ $EXIT_AFTER_DEDUP -eq 0 ] && jq -e 'select(.date == \"2026-07-04\" and .action == \"umbrella_comment\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+cleanup_tmp
+
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_GH_LIST_FAIL=1
+OUTPUT_LIST_FAIL="$(bash "$PIPELINE" 2026-07-01 2>"$TMPDIR/stderr.log")"
+EXIT_LIST_FAIL=$?
+unset PMAUDIT_GH_LIST_FAIL
+assert "T20.initial list failure files/comments nothing" "[ $EXIT_LIST_FAIL -eq 0 ] && ! grep -qE 'issue (create|comment)' \"\$PMAUDIT_GH_LOG\""
+assert "T20.initial list failure appends no filing action" "! [ -s \"\$PMAUDIT_OCCURRENCE_LEDGER\" ]"
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 21: unavailable umbrella recovery and audit-degraded promotion (#978)
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 21: recurrence recovery + degraded promotion ==="
+for failure_mode in closed comment; do
+  setup_tmp
+  write_mock_audit SAMPLE_FAIL_OUTPUT
+  write_mock_db 0 0
+  write_mock_gh_recurrence
+  write_mock_telegram
+  write_mock_log
+  printf '%s\n' \
+    "$(jq -nc --arg date 2026-07-01 --arg signature "$SIGNATURE_20" --arg action fresh --argjson issue 701 '{date:$date,signature:$signature,action:$action,issue:$issue}')" \
+    "$(jq -nc --arg date 2026-07-02 --arg signature "$SIGNATURE_20" --arg action fresh --argjson issue 702 '{date:$date,signature:$signature,action:$action,issue:$issue}')" \
+    > "$PMAUDIT_OCCURRENCE_LEDGER"
+  printf '%s\n' "$(jq -nc --arg signature "$SIGNATURE_20" --argjson umbrella_issue 777 '{signature:$signature,umbrella_issue:$umbrella_issue,first_seen:"2026-07-01",occurrence_count:3,prior_issues:[701,702],notes:"seed"}')" > "$PMAUDIT_RECURRING_REGISTRY"
+  if [[ "$failure_mode" == "closed" ]]; then
+    export PMAUDIT_GH_UMBRELLA_STATE=CLOSED
+  else
+    export PMAUDIT_GH_COMMENT_FAIL=1
+  fi
+  OUTPUT_RECOVERY="$(bash "$PIPELINE" 2026-07-03 2>"$TMPDIR/stderr.log")"
+  EXIT_RECOVERY=$?
+  unset PMAUDIT_GH_UMBRELLA_STATE PMAUDIT_GH_COMMENT_FAIL
+  assert "T21.$failure_mode umbrella falls through to fresh plus alarm" \
+    "[ $EXIT_RECOVERY -eq 0 ] && jq -e 'select(.date == \"2026-07-03\" and .action == \"fresh\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null && grep -q '^telegram RECURRENCE-ALARM' \"\$PMAUDIT_TG_LOG\""
+  cleanup_tmp
+done
+
+setup_tmp
+write_mock_audit SAMPLE_PARTIAL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+for degraded_date in 2026-07-01 2026-07-02 2026-07-03; do
+  OUTPUT_DEGRADED="$(bash "$PIPELINE" "$degraded_date" 2>"$TMPDIR/stderr.log")"
+  EXIT_DEGRADED=$?
+  assert "T21.degraded.$degraded_date.exit==0" "[ $EXIT_DEGRADED -eq 0 ]"
+done
+assert "T21.degraded signature promotes through umbrella" \
+  "jq -e 'select(.signature == \"AUDIT_DEGRADED NT_CSV\" and .date == \"2026-07-03\" and .action == \"umbrella_comment\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+assert "T21.degraded registry row exists" \
+  "jq -e 'select(.signature == \"AUDIT_DEGRADED NT_CSV\")' \"\$PMAUDIT_RECURRING_REGISTRY\" >/dev/null"
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 22: pre-existing OPEN umbrella routes on occurrence #1 (#978) — the
+# treadmill-stop for operator-curated umbrellas (#343/#366) whose ledger
+# history is empty at rollout. A registry hit must route immediately, NOT
+# wait for 3 ledger occurrences, and must NOT create a duplicate umbrella.
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 22: known OPEN umbrella routes immediately (no re-file, no dup) ==="
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+SIGNATURE_22='F_BUG_EXTRA_TRADES Strategy 85 trend_mtf ES.v.0'
+# Canonical operator-curated umbrella row (rich schema, as State/recurring_signatures.jsonl holds).
+printf '%s\n' "$(jq -nc --arg s "$SIGNATURE_22" '{signature:$s,umbrella_issue:343,first_seen:"2026-05-13",occurrence_count:4,prior_issues:[221,243,270,335],notes:"seed"}')" > "$PMAUDIT_RECURRING_REGISTRY"
+OUTPUT_22="$(bash "$PIPELINE" 2026-07-05 2>"$TMPDIR/stderr.log")"
+EXIT_22=$?
+assert "T22.exit==0" "[ $EXIT_22 -eq 0 ]"
+assert "T22.first occurrence routes to existing umbrella (no fresh file)" \
+  "jq -e 'select(.date == \"2026-07-05\" and .action == \"umbrella_comment\" and .issue == 343)' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+assert "T22.no umbrella-comment fresh file created" "! grep -q 'issue create' \"\$PMAUDIT_GH_LOG\""
+assert "T22.commented on the existing umbrella" "grep -q 'issue comment 343' \"\$PMAUDIT_GH_LOG\""
+assert "T22.no duplicate registry row appended" "[ \$(grep -c '\"umbrella_issue\":343' \"\$PMAUDIT_RECURRING_REGISTRY\") -eq 1 ]"
+cleanup_tmp
 
 # ────────────────────────────────────────────────────────────────────────
 # Summary

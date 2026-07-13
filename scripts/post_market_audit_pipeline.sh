@@ -42,6 +42,8 @@
 #   PMAUDIT_REPORT_DIR      where to write the MEMORY report
 #                           (default: $HOME/.claude/PAI/MEMORY/REPORTS/post-market)
 #   PMAUDIT_REPO            gh repo for issue filing (default: jdrolls/ralph-trades-v3)
+#   PMAUDIT_OCCURRENCE_LEDGER append-only recurrence ledger (default: repo logs/post-market-audit/occurrences.jsonl)
+#   PMAUDIT_RECURRING_REGISTRY append-only umbrella registry (default: PostMarketCheck state)
 #   PMAUDIT_DRY_RUN         "1" to skip gh, telegram, JSONL writes (default: 0)
 #   PMAUDIT_INVOKED_BY      "cron" or "manual" (default: "cron")
 #
@@ -113,6 +115,20 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="${PMAUDIT_REPO:-jdrolls/ralph-trades-v3}"
 REPORT_DIR="${PMAUDIT_REPORT_DIR:-$HOME/.claude/PAI/MEMORY/REPORTS/post-market}"
 REPORT_PATH="$REPORT_DIR/$AUDIT_DATE.md"
+REPO_DIR="${RALPH_REPO_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+OCCURRENCE_LEDGER="${PMAUDIT_OCCURRENCE_LEDGER:-$REPO_DIR/logs/post-market-audit/occurrences.jsonl}"
+RECURRING_REGISTRY="${PMAUDIT_RECURRING_REGISTRY:-$HOME/.claude/skills/PostMarketCheck/State/recurring_signatures.jsonl}"
+# Inclusive 14-day window start = AUDIT_DATE - 13 days. BSD `date` (the Mac
+# cron runtime this pipeline runs under) requires the `-v` adjustment BEFORE
+# `-f`/the date string; putting `-v-13d` after the date string silently emits
+# the default `date` format instead of an ISO date, which then loses every
+# lexical `<`/`>` comparison in occurrence_prior_date_count and permanently
+# suppresses promotion. The GNU form (`-d`) is the Linux fallback.
+OCCURRENCE_WINDOW_START="$(date -u -j -v-13d -f '%Y-%m-%d' "$AUDIT_DATE" '+%Y-%m-%d' 2>/dev/null || date -u -d "$AUDIT_DATE -13 days" '+%Y-%m-%d' 2>/dev/null)"
+if ! [[ "$OCCURRENCE_WINDOW_START" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+  echo "post_market_audit_pipeline: could not calculate 14-day recurrence window (got '$OCCURRENCE_WINDOW_START')" >&2
+  exit 2
+fi
 
 # Default ssh/gh/telegram commands. Test harness overrides these via env vars.
 # IMPORTANT: each *_CMD value must be whitespace-tokenizable into argv form
@@ -150,6 +166,303 @@ log() {
 abort() {
   log "ABORT: $*"
   exit 1
+}
+
+# The recurrence ledger is append-only evidence, not a best-effort metric.
+# A failed write is a loud failure: otherwise a later run could silently lose
+# the occurrence that should have promoted an umbrella.
+append_occurrence() {
+  local occurrence_date="$1"
+  local signature="$2"
+  local action="$3"
+  local issue="$4"
+  local issue_json row
+
+  if [[ -n "$issue" ]]; then
+    [[ "$issue" =~ ^[0-9]+$ ]] || abort "occurrence ledger received non-numeric issue '$issue'"
+    issue_json="$issue"
+  else
+    issue_json="null"
+  fi
+
+  row="$(/usr/bin/jq -nc \
+    --arg date "$occurrence_date" \
+    --arg signature "$signature" \
+    --arg action "$action" \
+    --argjson issue "$issue_json" \
+    '{date:$date,signature:$signature,action:$action,issue:$issue}')" \
+    || abort "could not build occurrence ledger JSON row"
+
+  if ! mkdir -p "$(dirname "$OCCURRENCE_LEDGER")" || ! printf '%s\n' "$row" >> "$OCCURRENCE_LEDGER"; then
+    abort "could not append occurrence ledger row to $OCCURRENCE_LEDGER"
+  fi
+}
+
+# Return the number of distinct prior dates for this exact signature in the
+# inclusive 14-day window. dedup_skip is deliberately excluded: rerunning an
+# audit must not manufacture a recurrence.
+occurrence_prior_date_count() {
+  local signature="$1"
+  local ledger_line parsed_line row_date row_signature action
+  local dates=""
+
+  [[ -f "$OCCURRENCE_LEDGER" ]] || { printf '0\n'; return; }
+
+  while IFS= read -r ledger_line || [[ -n "$ledger_line" ]]; do
+    [[ -z "$ledger_line" ]] && continue
+    parsed_line="$(printf '%s\n' "$ledger_line" | /usr/bin/jq -ce \
+      'select((.date? | type) == "string" and
+              (.date | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")) and
+              (.signature? | type) == "string" and
+              (.action? | type) == "string" and
+              (.action == "fresh" or .action == "umbrella_comment" or .action == "dedup_skip" or .action == "soak") and
+              has("issue") and
+              (.issue == null or ((.issue | type) == "number" and .issue == (.issue | floor) and .issue >= 1)))' 2>/dev/null)"
+    if [[ $? -ne 0 || -z "$parsed_line" ]]; then
+      log "ledger: ignored malformed occurrence row: ${ledger_line:0:200}"
+      continue
+    fi
+
+    row_date="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.date')"
+    row_signature="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.signature')"
+    action="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.action')"
+    if [[ "$row_signature" == "$signature" && "$action" != "dedup_skip" &&
+          ( "$row_date" == "$OCCURRENCE_WINDOW_START" || "$row_date" > "$OCCURRENCE_WINDOW_START" ) &&
+          "$row_date" < "$AUDIT_DATE" ]]; then
+      dates+="$row_date"$'\n'
+    fi
+  done < "$OCCURRENCE_LEDGER"
+
+  if [[ -z "$dates" ]]; then
+    printf '0\n'
+  else
+    printf '%s' "$dates" | sort -u | grep -c .
+  fi
+}
+
+# The most recent well-formed registry row for a signature identifies its
+# umbrella. Malformed rows are observable and ignored rather than trusted.
+recurring_umbrella_issue() {
+  local signature="$1"
+  local registry_line parsed_line row_signature last_issue=""
+
+  [[ -f "$RECURRING_REGISTRY" ]] || return 0
+  while IFS= read -r registry_line || [[ -n "$registry_line" ]]; do
+    [[ -z "$registry_line" ]] && continue
+    # Canonical schema field is `umbrella_issue` (State/recurring_signatures.jsonl
+    # and Audit.md §4b both key on it). Reading `.umbrella_issue` — not a private
+    # `.issue` field — is what lets the pipeline route recurrences of the 6
+    # operator-curated umbrellas (#343/#366/…) instead of re-promoting duplicates.
+    parsed_line="$(printf '%s\n' "$registry_line" | /usr/bin/jq -ce \
+      'select((.signature? | type) == "string" and
+              (.umbrella_issue? | type) == "number" and .umbrella_issue == (.umbrella_issue | floor) and .umbrella_issue >= 1)' 2>/dev/null)"
+    if [[ $? -ne 0 || -z "$parsed_line" ]]; then
+      log "recurrence registry: ignored malformed row: ${registry_line:0:200}"
+      continue
+    fi
+    row_signature="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.signature')"
+    [[ "$row_signature" == "$signature" ]] && last_issue="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.umbrella_issue')"
+  done < "$RECURRING_REGISTRY"
+  printf '%s\n' "$last_issue"
+}
+
+# Append a promotion row in the canonical recurring_signatures.jsonl schema
+# ({signature, umbrella_issue, first_seen, occurrence_count, prior_issues, notes})
+# so both filing surfaces read/write the same shape. prior_issues + first_seen
+# are reconstructed from the in-window fresh-file ledger rows for this signature.
+append_recurring_umbrella() {
+  local signature="$1"
+  local umbrella_issue="$2"
+  local occurrence_count="$3"
+  local ledger_line parsed_line row_sig row_action row_date row_issue
+  local prior_issues="[]" first_seen="$AUDIT_DATE" row
+  [[ "$umbrella_issue" =~ ^[0-9]+$ ]] || abort "recurrence registry received non-numeric issue '$umbrella_issue'"
+  [[ "$occurrence_count" =~ ^[0-9]+$ ]] || abort "recurrence registry received non-numeric occurrence_count '$occurrence_count'"
+
+  if [[ -f "$OCCURRENCE_LEDGER" ]]; then
+    while IFS= read -r ledger_line || [[ -n "$ledger_line" ]]; do
+      [[ -z "$ledger_line" ]] && continue
+      parsed_line="$(printf '%s\n' "$ledger_line" | /usr/bin/jq -ce \
+        'select((.date? | type)=="string" and (.date|test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")) and
+                (.signature? | type)=="string" and (.action?|type)=="string" and
+                (.issue|type)=="number")' 2>/dev/null)" || parsed_line=""
+      [[ -z "$parsed_line" ]] && continue
+      row_sig="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.signature')"
+      row_action="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.action')"
+      row_date="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.date')"
+      [[ "$row_sig" == "$signature" && "$row_action" == "fresh" &&
+         ( "$row_date" == "$OCCURRENCE_WINDOW_START" || "$row_date" > "$OCCURRENCE_WINDOW_START" ) &&
+         "$row_date" < "$AUDIT_DATE" ]] || continue
+      row_issue="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.issue')"
+      prior_issues="$(printf '%s\n' "$prior_issues" | /usr/bin/jq -c --argjson i "$row_issue" '. + [$i]')"
+      [[ "$row_date" < "$first_seen" ]] && first_seen="$row_date"
+    done < "$OCCURRENCE_LEDGER"
+  fi
+
+  row="$(/usr/bin/jq -nc --arg signature "$signature" --argjson umbrella_issue "$umbrella_issue" \
+    --arg first_seen "$first_seen" --argjson occurrence_count "$occurrence_count" \
+    --argjson prior_issues "$prior_issues" \
+    --arg notes "Auto-promoted by post_market_audit_pipeline.sh on $AUDIT_DATE after 3 distinct occurrences in the trailing 14 days (#978)." \
+    '{signature:$signature, umbrella_issue:$umbrella_issue, first_seen:$first_seen, occurrence_count:$occurrence_count, prior_issues:$prior_issues, notes:$notes}')" \
+    || abort "could not build recurring registry JSON row"
+  if ! mkdir -p "$(dirname "$RECURRING_REGISTRY")" || ! printf '%s\n' "$row" >> "$RECURRING_REGISTRY"; then
+    abort "could not append recurring registry row to $RECURRING_REGISTRY"
+  fi
+}
+
+create_github_issue() {
+  local title="$1"
+  local labels="$2"
+  local body="$3"
+  local body_file output create_exit issue_num
+
+  body_file="$(mktemp -t pmaudit_body.XXXXXX)" || return 1
+  if ! printf '%s\n' "$body" > "$body_file"; then
+    rm -f "$body_file"
+    return 1
+  fi
+  output="$(
+    $PMAUDIT_GH_CMD issue create \
+      --repo "$REPO" \
+      --title "$title" \
+      --label "$labels" \
+      --body-file "$body_file" 2>&1
+  )"
+  create_exit=$?
+  rm -f "$body_file" || abort "could not remove GitHub issue body file"
+  if [[ "$create_exit" -ne 0 ]]; then
+    log "gh issue create FAILED for $title (exit=$create_exit): $output"
+    return 1
+  fi
+  issue_num="$(printf '%s' "$output" | grep -oE '#[0-9]+|/[0-9]+$' | head -1 | tr -d '/#')"
+  if ! [[ "$issue_num" =~ ^[0-9]+$ ]]; then
+    log "gh issue create returned no issue number for $title: $output"
+    return 1
+  fi
+  printf '%s\n' "$issue_num"
+}
+
+comment_on_github_issue() {
+  local issue="$1"
+  local body="$2"
+  local body_file output comment_exit
+  body_file="$(mktemp -t pmaudit_comment.XXXXXX)" || return 1
+  if ! printf '%s\n' "$body" > "$body_file"; then
+    rm -f "$body_file"
+    return 1
+  fi
+  output="$(
+    $PMAUDIT_GH_CMD issue comment "$issue" --repo "$REPO" --body-file "$body_file" 2>&1
+  )"
+  comment_exit=$?
+  rm -f "$body_file" || abort "could not remove GitHub comment body file"
+  if [[ "$comment_exit" -ne 0 ]]; then
+    log "gh issue comment FAILED for #$issue (exit=$comment_exit): $output"
+    return 1
+  fi
+}
+
+umbrella_state() {
+  local issue="$1"
+  local output view_exit state
+  output="$(
+    $PMAUDIT_GH_CMD issue view "$issue" --repo "$REPO" --json state 2>&1
+  )"
+  view_exit=$?
+  [[ "$view_exit" -eq 0 ]] || return 1
+  state="$(printf '%s\n' "$output" | /usr/bin/jq -r 'if type == "object" then .state // empty else . end' 2>/dev/null)"
+  printf '%s\n' "$state"
+}
+
+send_recurrence_telegram() {
+  local event="$1"
+  local message="$2"
+  local tg_cmd_array=()
+  read -ra tg_cmd_array <<<"$PMAUDIT_TELEGRAM_CMD"
+  if [[ ${#tg_cmd_array[@]} -eq 0 ]]; then
+    log "Telegram recurrence $event could not be sent: PMAUDIT_TELEGRAM_CMD is empty"
+    return 1
+  fi
+  "${tg_cmd_array[@]}" "$event" 0 "$message" 0 0 "$AUDIT_DATE" 1>&2 || {
+    log "Telegram recurrence $event send failed"
+    return 1
+  }
+}
+
+# File a fresh occurrence, or promote/comment an umbrella on the third
+# distinct date. Callers perform the date-title dedup check before this.
+record_recurrence() {
+  local signature="$1"
+  local fresh_title="$2"
+  local fresh_labels="$3"
+  local fresh_body="$4"
+  local umbrella_title="$5"
+  local umbrella_labels="$6"
+  local prior_dates occurrence_number umbrella_issue state comment_body created_issue
+
+  prior_dates="$(occurrence_prior_date_count "$signature")"
+  occurrence_number=$((prior_dates + 1))
+
+  # A signature already on the recurring registry is a KNOWN recurrence: route
+  # to its umbrella immediately, regardless of ledger count. This mirrors
+  # Audit.md §4b (registry hit → comment) and is what stops the daily re-file
+  # treadmill for the operator-curated umbrellas (#343/#366/…), whose ledger
+  # history is empty at rollout. An OPEN umbrella comment short-circuits;
+  # CLOSED/unverified/comment-fail falls through to a fresh file + alarm
+  # (a duplicate is recoverable; a lost recurrence is not).
+  umbrella_issue="$(recurring_umbrella_issue "$signature")"
+  if [[ -n "$umbrella_issue" ]]; then
+    state="$(umbrella_state "$umbrella_issue")"
+    if [[ "$state" == "OPEN" ]]; then
+      comment_body="## Recurrence occurrence #$occurrence_number — $AUDIT_DATE
+
+**Signature:** $signature
+
+This recurrence was observed by post_market_audit_pipeline.sh."
+      if comment_on_github_issue "$umbrella_issue" "$comment_body"; then
+        append_occurrence "$AUDIT_DATE" "$signature" "umbrella_comment" "$umbrella_issue"
+        ISSUE_LIST="$ISSUE_LIST #$umbrella_issue"
+        return 0
+      fi
+      send_recurrence_telegram "RECURRENCE-ALARM" "Umbrella #$umbrella_issue comment failed for $signature; filing fresh occurrence." || true
+    else
+      send_recurrence_telegram "RECURRENCE-ALARM" "Umbrella #$umbrella_issue is ${state:-unverified}, not OPEN, for $signature; filing fresh occurrence." || true
+    fi
+  elif [[ "$occurrence_number" -ge 3 ]]; then
+    # Genuinely new signature crossing the 3rd-distinct-date threshold: promote.
+    created_issue="$(create_github_issue "$umbrella_title" "$umbrella_labels" "## Recurring Post-Market Finding
+
+**Signature:** $signature
+**Promotion:** occurrence #$occurrence_number on $AUDIT_DATE
+
+This umbrella is the recurrence record for this exact date-free signature.")"
+    if [[ -n "$created_issue" ]]; then
+      append_recurring_umbrella "$signature" "$created_issue" "$occurrence_number"
+      comment_body="## Recurrence occurrence #$occurrence_number — $AUDIT_DATE
+
+**Signature:** $signature
+
+Promotion created this umbrella from the third distinct occurrence date."
+      if comment_on_github_issue "$created_issue" "$comment_body"; then
+        append_occurrence "$AUDIT_DATE" "$signature" "umbrella_comment" "$created_issue"
+        ISSUE_LIST="$ISSUE_LIST #$created_issue"
+        send_recurrence_telegram "RECURRENCE-PROMOTED" "Umbrella #$created_issue created for $signature (occurrence #$occurrence_number)." || true
+        return 0
+      fi
+      send_recurrence_telegram "RECURRENCE-ALARM" "New umbrella #$created_issue comment failed for $signature; filing fresh occurrence." || true
+    else
+      send_recurrence_telegram "RECURRENCE-ALARM" "Umbrella creation failed for $signature; filing fresh occurrence." || true
+    fi
+  fi
+
+  created_issue="$(create_github_issue "$fresh_title" "$fresh_labels" "$fresh_body")"
+  if [[ -n "$created_issue" ]]; then
+    append_occurrence "$AUDIT_DATE" "$signature" "fresh" "$created_issue"
+    ISSUE_LIST="$ISSUE_LIST #$created_issue"
+    log "filed: #$created_issue for $fresh_title"
+  else
+    GH_FAILED=1
+  fi
 }
 
 # Return FILE, SOAK <n>, or ARM for a Category F detector. The registry is an
@@ -283,7 +596,7 @@ fi
 #   "  Strategies with trades: N"     ← STRATEGY_COUNT
 #   "  Total live trades: N"          ← TRADE_COUNT
 #   "AUDIT_CSV_SKIPPED=true"          ← CSV_SKIPPED
-#   "  [F_BUG_*] Strategy N (..."    ← Cat F findings (one line per bug)
+#   "  [F_BUG_*] Strategy N (...)" or "[F_COPY_*] Strategy N (...)" ← Cat F findings
 #   "  Phantom DB fills (Ralph Filled, no NT exec): N"
 #   "  Race-condition misses (NT exec, no Ralph row): N"
 log "step2: parsing audit output"
@@ -307,7 +620,7 @@ TRADE_COUNT="${TRADE_COUNT:-0}"
 # The script emits lines like:
 #   "  [F_BUG_EXTRA_TRADES] Strategy 85 (trend_mtf on ES.v.0, SimRalph-7)"
 CAT_F_LINES="$(printf '%s' "$AUDIT_OUTPUT" \
-  | grep -E '^\s*\[F_BUG_[A-Z_]+\] Strategy [0-9]+' || true)"
+  | grep -E '^\s*\[F_(BUG|COPY)_[A-Z_]+\] Strategy [0-9]+' || true)"
 if [[ -z "$CAT_F_LINES" ]]; then
   CAT_F_COUNT=0
 else
@@ -451,7 +764,7 @@ fi
 log "verdict=$VERDICT bug_count=$BUG_COUNT db_probe_ok=$DB_PROBE_OK"
 
 # ────────────────────────────────────────────────────────────────────────
-# Step 5 — File a gh issue per Cat F finding (Mac-local, dedup-guarded)
+# Step 5 — File or promote Category F findings (Mac-local, dedup-guarded)
 # ────────────────────────────────────────────────────────────────────────
 ISSUE_LIST=""
 SOAK_LINES=""
@@ -478,12 +791,14 @@ if [[ "$CAT_F_COUNT" -gt 0 && "$DRY_RUN" != "1" ]]; then
     GH_FAILED=1
   else
     # Iterate Cat F lines and file one issue per finding.
-    # Line format: "  [F_BUG_KIND] Strategy NN (TYPE on INSTR, ACCT)"
+    # Line format: "  [F_BUG_KIND] Strategy NN (TYPE on INSTR, ACCT)".
+    # Copy-trade findings use F_COPY_* and may omit TYPE entirely.
     while IFS= read -r line; do
       [[ -z "$line" ]] && continue
-      FINDING_KIND="$(printf '%s' "$line" | grep -oE 'F_BUG_[A-Z_]+' | head -1)"
+      FINDING_KIND="$(printf '%s' "$line" | grep -oE 'F_(BUG|COPY)_[A-Z_]+' | head -1)"
       STRATEGY_ID="$(printf '%s' "$line" | grep -oE 'Strategy [0-9]+' | head -1 | awk '{print $2}')"
-      INSTRUMENT="$(printf '%s' "$line" | grep -oE 'on [A-Z]+\.[a-z0-9.]+' | head -1 | awk '{print $2}')"
+      STRATEGY_TYPE="$(printf '%s' "$line" | sed -nE 's/.*Strategy [0-9]+ \(([^ ,]+) on [^, )]+.*/\1/p' | head -1)"
+      INSTRUMENT="$(printf '%s' "$line" | sed -nE 's/.* on ([A-Za-z0-9.]+)[, )].*/\1/p' | head -1)"
       INSTRUMENT="${INSTRUMENT:-unknown}"
 
       [[ -z "$FINDING_KIND" || -z "$STRATEGY_ID" ]] && continue
@@ -492,6 +807,12 @@ if [[ "$CAT_F_COUNT" -gt 0 && "$DRY_RUN" != "1" ]]; then
       if [[ "$DECISION" == SOAK\ * ]]; then
         SOAK_N="${DECISION#SOAK }"
         SOAK_LINES="${SOAK_LINES:+$SOAK_LINES$SOAK_NL}[SOAK $SOAK_N/3] $line"
+        if [[ "$FINDING_KIND" == "F_COPY_TRADE_PNL_DIVERGENCE" ]]; then
+          SIGNATURE="$FINDING_KIND Strategy $STRATEGY_ID $INSTRUMENT"
+        else
+          SIGNATURE="$FINDING_KIND Strategy $STRATEGY_ID ${STRATEGY_TYPE:-unknown} $INSTRUMENT"
+        fi
+        append_occurrence "$AUDIT_DATE" "$SIGNATURE" "soak" ""
         continue
       fi
       if [[ "$DECISION" == "ARM" ]]; then
@@ -499,6 +820,11 @@ if [[ "$CAT_F_COUNT" -gt 0 && "$DRY_RUN" != "1" ]]; then
       fi
 
       TITLE="[Post-Market $AUDIT_DATE] $FINDING_KIND: Strategy $STRATEGY_ID $INSTRUMENT"
+      if [[ "$FINDING_KIND" == "F_COPY_TRADE_PNL_DIVERGENCE" ]]; then
+        SIGNATURE="$FINDING_KIND Strategy $STRATEGY_ID $INSTRUMENT"
+      else
+        SIGNATURE="$FINDING_KIND Strategy $STRATEGY_ID ${STRATEGY_TYPE:-unknown} $INSTRUMENT"
+      fi
 
       # Dedup check against listed prior issues.
       EXISTING_NUM="$(printf '%s' "$LIST_OUTPUT" \
@@ -506,6 +832,7 @@ if [[ "$CAT_F_COUNT" -gt 0 && "$DRY_RUN" != "1" ]]; then
         | head -1)"
       if [[ -n "$EXISTING_NUM" ]]; then
         log "dedup: already filed #$EXISTING_NUM for $TITLE"
+        append_occurrence "$AUDIT_DATE" "$SIGNATURE" "dedup_skip" "$EXISTING_NUM"
         ISSUE_LIST="$ISSUE_LIST #$EXISTING_NUM"
         continue
       fi
@@ -529,42 +856,21 @@ $line
 
 *Auto-filed. Full report: MEMORY/REPORTS/post-market/$AUDIT_DATE.md*"
 
-      BODY_FILE="$(mktemp -t pmaudit_body.XXXXXX)" || abort "could not create GitHub issue body file"
-      if ! printf '%s\n' "$BODY" > "$BODY_FILE"; then
-        rm -f "$BODY_FILE" || abort "could not remove incomplete GitHub issue body file"
-        abort "could not write GitHub issue body file"
-      fi
-
-      CREATE_OUTPUT="$(
-        $PMAUDIT_GH_CMD issue create \
-          --repo "$REPO" \
-          --title "$TITLE" \
-          --label "execution-fidelity,bug" \
-          --body-file "$BODY_FILE" 2>&1
-      )"
-      CREATE_EXIT=$?
-      rm -f "$BODY_FILE" || abort "could not remove GitHub issue body file"
-
-      if [[ "$CREATE_EXIT" -ne 0 ]]; then
-        log "gh issue create FAILED for $TITLE (exit=$CREATE_EXIT): $CREATE_OUTPUT"
-        GH_FAILED=1
-        continue
-      fi
-
-      # gh issue create prints the issue URL on stdout; pull the trailing /N.
-      ISSUE_NUM="$(printf '%s' "$CREATE_OUTPUT" | grep -oE '#[0-9]+|/[0-9]+$' | head -1 | tr -d '/')"
-      if [[ -n "$ISSUE_NUM" ]]; then
-        [[ "$ISSUE_NUM" =~ ^[0-9]+$ ]] && ISSUE_NUM="#$ISSUE_NUM"
-        ISSUE_LIST="$ISSUE_LIST $ISSUE_NUM"
-        log "filed: $ISSUE_NUM for $TITLE"
-      fi
+      record_recurrence \
+        "$SIGNATURE" \
+        "$TITLE" \
+        "execution-fidelity,bug" \
+        "$BODY" \
+        "[Post-Market Umbrella] $SIGNATURE" \
+        "execution-fidelity,bug,umbrella"
     done <<< "$CAT_F_LINES"
   fi
 fi
 
-# Auto-file the audit-degraded sentinel when CSV is skipped (Audit.md §4a).
+# Audit-degraded runs use the same date-free recurrence path as Cat F.
 if [[ "$CSV_SKIPPED" == "true" && "$DRY_RUN" != "1" && "$GH_FAILED" -eq 0 ]]; then
   DEGRADED_TITLE="[Audit Degraded $AUDIT_DATE] NT CSV cross-reference skipped"
+  DEGRADED_SIGNATURE="AUDIT_DEGRADED NT_CSV"
   DEGRADED_LIST="$(
     $PMAUDIT_GH_CMD issue list \
       --repo "$REPO" \
@@ -575,28 +881,28 @@ if [[ "$CSV_SKIPPED" == "true" && "$DRY_RUN" != "1" && "$GH_FAILED" -eq 0 ]]; th
   )"
   DEGRADED_EXIT=$?
 
-  if [[ "$DEGRADED_EXIT" -eq 0 ]]; then
-    EXISTING_DEGRADED="$(printf '%s' "$DEGRADED_LIST" | jq -r '.[0].number // empty' 2>/dev/null)"
-    if [[ -z "$EXISTING_DEGRADED" ]]; then
+  if [[ "$DEGRADED_EXIT" -ne 0 ]]; then
+    log "audit-degraded gh issue list FAILED (exit=$DEGRADED_EXIT): $DEGRADED_LIST"
+    GH_FAILED=1
+  else
+    EXISTING_DEGRADED="$(printf '%s' "$DEGRADED_LIST" | jq -r '.[] | select(.title == $title) | .number // empty' --arg title "$DEGRADED_TITLE" 2>/dev/null | head -1)"
+    if [[ -n "$EXISTING_DEGRADED" ]]; then
+      append_occurrence "$AUDIT_DATE" "$DEGRADED_SIGNATURE" "dedup_skip" "$EXISTING_DEGRADED"
+      ISSUE_LIST="$ISSUE_LIST #$EXISTING_DEGRADED"
+    else
       DEGRADED_BODY="## Audit-Degraded Run — $AUDIT_DATE
 
 The post-market audit on $AUDIT_DATE shipped without an NT CSV cross-reference.
 The DB-side reconciler returned its verdict, but the second layer (NinjaTrader Grid CSV)
 was missing or skipped. Verdict was downgraded to ⚠️ PARTIAL.
-
 Auto-filed by post_market_audit_pipeline.sh (closes dora-cc#93)."
-      DEGRADED_BODY_FILE="$(mktemp -t pmaudit_body.XXXXXX)" || abort "could not create audit-degraded issue body file"
-      if ! printf '%s\n' "$DEGRADED_BODY" > "$DEGRADED_BODY_FILE"; then
-        rm -f "$DEGRADED_BODY_FILE" || abort "could not remove incomplete audit-degraded issue body file"
-        abort "could not write audit-degraded issue body file"
-      fi
-
-      $PMAUDIT_GH_CMD issue create \
-        --repo "$REPO" \
-        --title "$DEGRADED_TITLE" \
-        --label audit-degraded \
-        --body-file "$DEGRADED_BODY_FILE" 2>&1 >/dev/null || true
-      rm -f "$DEGRADED_BODY_FILE" || abort "could not remove audit-degraded issue body file"
+      record_recurrence \
+        "$DEGRADED_SIGNATURE" \
+        "$DEGRADED_TITLE" \
+        "audit-degraded" \
+        "$DEGRADED_BODY" \
+        "[Audit Degraded Umbrella] $DEGRADED_SIGNATURE" \
+        "audit-degraded,umbrella"
     fi
   fi
 fi
