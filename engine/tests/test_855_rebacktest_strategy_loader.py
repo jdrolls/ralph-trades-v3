@@ -47,6 +47,7 @@ def test_unknown_type_returns_none():
     assert get_strategy_module("definitely_not_a_real_strategy_xyz") is None
 
 
+@pytest.mark.requires_live_data
 def test_all_winner_strategy_types_resolve():
     """Every distinct strategy_type_id present in the winners table must resolve.
 

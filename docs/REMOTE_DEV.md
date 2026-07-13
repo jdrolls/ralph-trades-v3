@@ -52,3 +52,31 @@ OpenAI Codex cloud tasks (chatgpt.com/codex + the ChatGPT mobile app) run this r
 ### Usage note
 
 The local `codex` CLI and Codex cloud share **one 5-hour usage window** — heavy local codex use draws down the same budget cloud reviews use, and vice versa.
+
+## Claude Code cloud environment
+
+Claude Code cloud sessions (claude.ai/code + the mobile app) clone this repo into an Anthropic-managed VM. They auto-load the repository `CLAUDE.md` and any committed `.claude/` directory. The one-time **setup script** persists as a filesystem **snapshot**; environment variables arrive through `$CLAUDE_ENV_FILE`. There is **no Docker** (the setup script installs PostgreSQL natively) and no tailnet/VPS egress.
+
+### Operator setup (one-time, UI-side)
+
+1. Create the environment at claude.ai/code for `jdrolls/ralph-trades-v3`.
+2. Point the environment's setup script at `scripts/cloud-env-setup.sh`.
+3. Set `DATABASE_URL=postgresql://ralph:ralph@127.0.0.1:5432/ralph` via `$CLAUDE_ENV_FILE`.
+
+### What runs in-sandbox (unit suites)
+
+- `cd engine && source .venv/bin/activate && pytest tests -m "not requires_live_data" -q`
+- `cd api && bun install --frozen-lockfile`
+- `cd dashboard && ./node_modules/.bin/next build --no-lint` — per gotcha #7/#54-57, never use plain `bun run build` in SSH/non-interactive contexts; `--no-lint` is required because the ESLint 6 transitive dependency otherwise breaks the build.
+
+### What cannot run
+
+Anything that needs VPS data or services cannot run here, including the live database, backtest bars, live executor, and deploy operations; the VM has no tailnet egress.
+
+### Snapshot caveat
+
+The setup script runs ONCE and snapshots its result. Editing it invalidates the snapshot, so rebuild or re-run the environment.
+
+### Marker note
+
+The `requires_live_data` pytest marker tags tests that need populated VPS data. The engine suite is mock-first, so the current member set is minimal: only `test_855_rebacktest_strategy_loader.py::test_all_winner_strategy_types_resolve`, which already self-skips when no database is reachable. The first cloud run reconciles any straggler; a test that fails for a genuine *product* reason gets a follow-up issue, not a marker.
