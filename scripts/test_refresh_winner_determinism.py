@@ -404,6 +404,73 @@ def test_pool_break_trips_the_systemic_alarm_end_to_end(monkeypatch):
     assert refresh._systemic_break_alarm(systemic_defers, len(winners)) is not None
 
 
+def test_routine_winner_refresh_success_is_digest_only(monkeypatch):
+    """#800: the production sender must not page for a clean weekly refresh."""
+    refresh = import_refresh_module()
+    sent = []
+    monkeypatch.setattr(refresh, "send_telegram", lambda *args, **kwargs: sent.append((args, kwargs)))
+    assert refresh.notify_refresh_result(
+        no_telegram=False,
+        trigger="weekly",
+        processed=84,
+        errors=0,
+        degraded=[{"winner_id": "not-live"}],
+        critical_live=[],
+        systemic_alarm=None,
+        systemic_defers=0,
+        total_winners=84,
+    ) is False
+    assert sent == []
+
+
+def test_winner_refresh_partial_failure_stays_loud(monkeypatch):
+    """Failure-only must not turn a partial refresh failure into silent success."""
+    refresh = import_refresh_module()
+    sent = []
+    monkeypatch.setattr(refresh, "send_telegram", lambda msg, **kwargs: sent.append((msg, kwargs)))
+    assert refresh.notify_refresh_result(
+        no_telegram=False,
+        trigger="weekly",
+        processed=83,
+        errors=1,
+        degraded=[],
+        critical_live=[],
+        systemic_alarm=None,
+        systemic_defers=0,
+        total_winners=84,
+    ) is True
+    assert len(sent) == 1
+    assert "needs attention" in sent[0][0]
+    assert "Partial failure" in sent[0][0]
+    assert sent[0][1] == {"disable_notification": False}
+
+
+def test_winner_refresh_critical_live_and_systemic_break_stay_loud():
+    """#800 guardrail: money-path degradation and pipeline death remain immediate."""
+    refresh = import_refresh_module()
+    message = refresh.build_actionable_notification(
+        trigger="weekly",
+        processed=84,
+        errors=30,
+        degraded=[],
+        critical_live=[{
+            "live_id": 7,
+            "strategy": "trend",
+            "instrument": "MNQ.v.0",
+            "account": "funded",
+            "old_score": 90.0,
+            "fresh_score": 20.0,
+        }],
+        systemic_alarm="ALARM: systemic",
+        systemic_defers=30,
+        total_winners=84,
+    )
+    assert message is not None
+    assert "Systemic break" in message
+    assert "Critical Live Strategies" in message
+    assert "MNQ.v.0" in message
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # #533 / #531 — idle-in-transaction leak root-fix (root fix 2: producer hygiene).
 #
