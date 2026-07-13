@@ -4,6 +4,158 @@
 
 set -euo pipefail
 
+is_nonnegative_integer() {
+    [[ "${1:-}" =~ ^[0-9]+$ ]]
+}
+
+active_workers_from_process_count() {
+    local process_count="${1:-0}"
+
+    if ! is_nonnegative_integer "$process_count" || (( process_count <= 1 )); then
+        echo 0
+        return
+    fi
+
+    echo $((process_count - 1))
+}
+
+worker_count_from_mode_file() {
+    local mode_file="$1"
+
+    [[ -r "$mode_file" ]] || return 1
+
+    # health-check.sh already relies on python3 for state JSON reads below. Use
+    # its JSON parser here so malformed mode files cannot be mistaken for a
+    # valid worker allocation.
+    python3 -c '
+import json
+import sys
+
+with open(sys.argv[1]) as mode_file:
+    mode = json.load(mode_file)
+
+keys = ("eval_workers", "pa_workers", "refinement_workers")
+workers = [mode[key] for key in keys]
+if any(type(worker) is not int or worker < 0 for worker in workers):
+    raise ValueError("worker counts must be non-negative integers")
+
+print(sum(workers))
+' "$mode_file" 2>/dev/null
+}
+
+unit_environment_value() {
+    local unit_environment="$1"
+    local name="$2"
+
+    [[ -n "$unit_environment" ]] || return 1
+
+    # `systemctl show ... -p Environment --value` returns shell-style tokens.
+    # Use shlex to decode those tokens; never source or eval unit configuration.
+    python3 - "$name" "$unit_environment" 2>/dev/null <<'PY'
+import shlex
+import sys
+
+name, environment = sys.argv[1:]
+prefix = f"{name}="
+for token in shlex.split(environment, posix=True):
+    if token.startswith(prefix):
+        print(token[len(prefix):])
+        break
+else:
+    raise SystemExit(1)
+PY
+}
+
+configured_env_value() {
+    local name="$1"
+    local env_file="$2"
+    local value
+
+    value="$(printenv "$name" 2>/dev/null || true)"
+    if [[ -z "$value" && -r "$env_file" ]]; then
+        value="$(awk -F= -v name="$name" '$1 == name { sub(/^[^=]*=/, ""); print; exit }' "$env_file")"
+    fi
+
+    value="${value%$'\r'}"
+    value="${value#\"}"
+    value="${value%\"}"
+    value="${value#\'}"
+    value="${value%\'}"
+    printf '%s\n' "$value"
+}
+
+fallback_worker_count() {
+    local unit_environment="$1"
+    local env_file="$2"
+    local unit_eval_workers unit_pa_workers unit_legacy_workers
+    local eval_workers pa_workers legacy_workers
+
+    unit_eval_workers="$(unit_environment_value "$unit_environment" RALPH_EVAL_WORKERS || true)"
+    unit_pa_workers="$(unit_environment_value "$unit_environment" RALPH_PA_WORKERS || true)"
+    if is_nonnegative_integer "$unit_eval_workers" && is_nonnegative_integer "$unit_pa_workers"; then
+        printf '%s|engine unit eval/PA environment\n' "$((unit_eval_workers + unit_pa_workers))"
+        return
+    fi
+
+    unit_legacy_workers="$(unit_environment_value "$unit_environment" RALPH_WORKERS || true)"
+    if is_nonnegative_integer "$unit_legacy_workers"; then
+        printf '%s|engine unit legacy environment\n' "$unit_legacy_workers"
+        return
+    fi
+
+    eval_workers="$(configured_env_value RALPH_EVAL_WORKERS "$env_file")"
+    pa_workers="$(configured_env_value RALPH_PA_WORKERS "$env_file")"
+    if is_nonnegative_integer "$eval_workers" && is_nonnegative_integer "$pa_workers"; then
+        printf '%s|configured eval/PA environment\n' "$((eval_workers + pa_workers))"
+        return
+    fi
+
+    legacy_workers="$(configured_env_value RALPH_WORKERS "$env_file")"
+    if is_nonnegative_integer "$legacy_workers"; then
+        printf '%s|configured legacy environment\n' "$legacy_workers"
+        return
+    fi
+
+    # Mirrors engine/src/config.py's V5.1 defaults (5 eval + 7 PA). Keep this
+    # explicit so a missing/malformed mode file cannot suppress monitoring.
+    printf '12|engine default configuration\n'
+}
+
+expected_worker_count() {
+    local mode_file="$1"
+    local env_file="$2"
+    local unit_environment="$3"
+    local mode_workers
+
+    if mode_workers="$(worker_count_from_mode_file "$mode_file")" && is_nonnegative_integer "$mode_workers"; then
+        printf '%s|mode.json\n' "$mode_workers"
+        return
+    fi
+
+    fallback_worker_count "$unit_environment" "$env_file"
+}
+
+worker_count_is_short() {
+    local active_workers="$1"
+    local expected_workers="$2"
+
+    is_nonnegative_integer "$active_workers" && is_nonnegative_integer "$expected_workers" \
+        && (( active_workers < expected_workers - 1 ))
+}
+
+worker_shortfall_alert() {
+    local active_workers="$1"
+    local expected_workers="$2"
+
+    printf 'WORKER SHORTFALL - %s worker(s) active (expected %s)\n' "$active_workers" "$expected_workers"
+}
+
+# Tests source the small worker-count helpers above; direct execution continues
+# through the full production health check below.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENGINE_DIR="$(dirname "$SCRIPT_DIR")/engine"
 ENV_FILE="$ENGINE_DIR/.env"
@@ -30,6 +182,9 @@ run_query() {
 
 # 1. Service status
 ENGINE_ACTIVE=$(systemctl --user is-active ralph-engine 2>/dev/null || echo "inactive")
+# Capture the service's effective Environment once. The timer that launches
+# this check need not inherit RALPH_* values configured on ralph-engine.
+ENGINE_UNIT_ENVIRONMENT=$(systemctl --user show ralph-engine.service -p Environment --value 2>/dev/null || true)
 PROCESS_COUNT=$(ps aux | grep 'coordinator --workers' | grep -v grep | wc -l)
 
 # 2. Run throughput (last 24h)
@@ -45,9 +200,12 @@ IN_PROGRESS=$(echo "$PIPELINE" | cut -d'|' -f2)
 COMPLETED=$(echo "$PIPELINE" | cut -d'|' -f3)
 TOTAL_WINNERS=$(echo "$PIPELINE" | cut -d'|' -f4)
 
-# 4. Active workers: use process count minus 1 (coordinator)
-# worker_id column is always 0 (coordinator doesn't assign unique IDs), so count processes instead
-ACTIVE_WORKERS=$(( ${PROCESS_COUNT:-0} > 1 ? ${PROCESS_COUNT:-0} - 1 : 0 ))
+# 4. Active workers: use process count minus 1 (coordinator).
+# worker_id is always 0, so count the coordinator process family instead.
+ACTIVE_WORKERS=$(active_workers_from_process_count "$PROCESS_COUNT")
+EXPECTED_WORKER_INFO=$(expected_worker_count "$ENGINE_DIR/state/mode.json" "$ENV_FILE" "$ENGINE_UNIT_ENVIRONMENT")
+EXPECTED_WORKERS="${EXPECTED_WORKER_INFO%%|*}"
+EXPECTED_WORKERS_SOURCE="${EXPECTED_WORKER_INFO#*|}"
 
 # 5. Stale in-progress refinements (claimed > 4 hours ago)
 STALE_REFINEMENTS=$(run_query "SELECT COUNT(*) FROM winners WHERE refinement_status = 'in_progress' AND refinement_claimed_at < NOW() - INTERVAL '4 hours'")
@@ -100,10 +258,6 @@ if [[ "$ENGINE_ACTIVE" != "active" ]]; then
     ALERTS="${ALERTS}ENGINE DOWN - service is ${ENGINE_ACTIVE}\n"
 fi
 
-if [[ "${PROCESS_COUNT:-0}" -lt 10 ]]; then
-    ALERTS="${ALERTS}LOW PROCESSES - only ${PROCESS_COUNT} (expect 17)\n"
-fi
-
 if [[ "${TOTAL_24H:-0}" -lt 100 ]]; then
     ALERTS="${ALERTS}LOW THROUGHPUT - only ${TOTAL_24H} runs in 24h\n"
 fi
@@ -116,8 +270,8 @@ if [[ "${STALE_REFINEMENTS:-0}" -gt 0 ]]; then
     ALERTS="${ALERTS}STALE REFINEMENTS - ${STALE_REFINEMENTS} stuck >4h\n"
 fi
 
-if [[ "${ACTIVE_WORKERS:-0}" -lt 10 ]]; then
-    ALERTS="${ALERTS}WORKER IMBALANCE - only ${ACTIVE_WORKERS} worker(s) active (expect 16)\n"
+if worker_count_is_short "$ACTIVE_WORKERS" "$EXPECTED_WORKERS"; then
+    ALERTS="${ALERTS}$(worker_shortfall_alert "$ACTIVE_WORKERS" "$EXPECTED_WORKERS")"
 fi
 
 if [[ "$NR" =~ ^[0-9]+$ ]]; then
@@ -189,7 +343,7 @@ Task: ${CURRENT_TASK}
 Total runs: ${TOTAL_24H} (${RUNS_PER_HOUR}/hr)
   Refinement: ${REFINEMENT_24H}
   Discovery: ${DISCOVERY_24H}
-Active workers: ${ACTIVE_WORKERS}
+Active workers: ${ACTIVE_WORKERS} (expected ${EXPECTED_WORKERS}; ${EXPECTED_WORKERS_SOURCE})
 
 -- Pipeline --
 Winners: ${TOTAL_WINNERS}
