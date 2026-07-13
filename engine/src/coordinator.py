@@ -36,7 +36,12 @@ import structlog
 # Add parent to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.config import get_settings, resolve_box_sizing, is_sizing_env_override
+from src.config import (
+    get_settings,
+    resolve_box_sizing,
+    is_sizing_env_override,
+    _read_cgroup_v2_memory_current,
+)
 from src.utils.logging import configure_logging
 from src.data.loader import DataLoader
 
@@ -638,18 +643,26 @@ class WorkerCoordinator:
         This correctly accounts for shared COW pages across forked workers, unlike
         summing per-process VmRSS which double-counts shared pages.
 
+        #1031: resolve the cgroup path UID-agnostically via #1002's /proc/self/cgroup
+        walk (config._read_cgroup_v2_memory_current) so the reader works whether the
+        engine runs as root (user@0) or a normal user (user@1000). Falls back to the
+        legacy hardcoded UID-1000 path.
+
         Returns 0 on non-Linux or errors.
         """
         if not self._is_linux:
             return 0
 
+        b, _src = _read_cgroup_v2_memory_current()
+        if b > 0:
+            return b
+
+        # Legacy fallback — the pre-#1031 hardcoded UID-1000 engine-service path.
         try:
             with open(self._CGROUP_MEMORY_PATH) as f:
                 return int(f.read().strip())
         except (FileNotFoundError, PermissionError, ValueError):
-            pass
-
-        return 0
+            return 0
 
     def _check_memory_pressure(self):
         """V5.1.3: Memory-aware worker scaling.
