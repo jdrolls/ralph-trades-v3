@@ -113,6 +113,31 @@ NT EXECUTION CROSS-REFERENCE
   Race-condition misses (NT exec, no Ralph row): 4
 '
 
+# Copy-trade parity findings are emitted without a strategy type. This is the
+# production-compatible parenthesized form whose first payload token is the
+# instrument, rather than "TYPE on INSTRUMENT".
+SAMPLE_COPY_TRADE_NO_TYPE_OUTPUT='Auditing 2026-05-19
+
+SESSION SUMMARY
+  Enabled strategies: 30
+  Strategies with trades: 25
+  Total live trades: 79
+  Total live P&L: $441.25
+
+DIVERGENCE CLASSIFICATION
+   A_MATCH                        7 strategies
+ ⚠ F_COPY_TRADE_PNL_DIVERGENCE    1 strategies
+
+EXECUTION-LOGIC BUGS (CATEGORY F) — REQUIRES FIX
+  [F_COPY_TRADE_PNL_DIVERGENCE] Strategy 278 (RTY.v.0, SimRalph-1)
+    copy-trade parity failure: source SimRalph-1 $100.00 vs mirror APEX-1 $0.00
+
+NT EXECUTION CROSS-REFERENCE
+  Source: /tmp/nt.csv
+  Phantom DB fills (Ralph Filled, no NT exec): 0
+  Race-condition misses (NT exec, no Ralph row): 0
+'
+
 SAMPLE_NEWTYPE_OUTPUT='Auditing 2026-05-19
 
 SESSION SUMMARY
@@ -1310,6 +1335,13 @@ run_title_signature() {
   signature_script="${TITLE_SIGNATURE_FUNCTION}"$'\n''title_signature "$1"'
   bash -c "$signature_script" -- "$1"
 }
+CAT_F_INSTRUMENT_FUNCTION="$(sed -n '/^cat_f_instrument() {/,/^}$/p' "$PIPELINE")"
+CAT_F_SIGNATURE_FUNCTION="$(sed -n '/^cat_f_occurrence_signature() {/,/^}$/p' "$PIPELINE")"
+run_cat_f_occurrence_signature() {
+  local signature_script
+  signature_script="${CAT_F_INSTRUMENT_FUNCTION}"$'\n'"${CAT_F_SIGNATURE_FUNCTION}"$'\n''cat_f_occurrence_signature "$1"'
+  bash -c "$signature_script" -- "$1"
+}
 SIG_POST="$(run_title_signature '[Post-Market 2026-07-10] F_COPY_TRADE_PNL_DIVERGENCE: Strategy 278 RTY.v.0')"
 SIG_DEGRADED="$(run_title_signature '[Audit Degraded 2026-07-10] NT CSV cross-reference skipped')"
 SIG_CATEGORY_I="$(run_title_signature '[Category I tracker] Foo')"
@@ -1318,6 +1350,43 @@ assert "T23.title_signature Post-Market title" "[ \"\$SIG_POST\" = 'PM|F_COPY_TR
 assert "T23.title_signature Audit Degraded title" "[ \"\$SIG_DEGRADED\" = 'AD|NT CSV cross-reference skipped' ]"
 assert "T23.title_signature Category I title" "[ \"\$SIG_CATEGORY_I\" = 'CI|Foo' ]"
 assert "T23.title_signature excludes umbrella" "[ -z \"\$SIG_UMBRELLA\" ]"
+
+# Keep the recurrence-ledger key byte-for-byte compatible with the pre-#979
+# copy-trade history, while ordinary F_BUG findings retain their strategy type.
+COPY_TRADE_NO_TYPE_LINE='  [F_COPY_TRADE_PNL_DIVERGENCE] Strategy 278 (RTY.v.0, SimRalph-1)'
+COPY_TRADE_ON_LINE='  [F_COPY_TRADE_PNL_DIVERGENCE] Strategy 278 (unknown on RTY.v.0, SimRalph-1)'
+NORMAL_BUG_LINE='  [F_BUG_EXTRA_TRADES] Strategy 85 (trend_mtf on ES.v.0, SimRalph-7)'
+COPY_TRADE_SIGNATURE="$(run_cat_f_occurrence_signature "$COPY_TRADE_NO_TYPE_LINE")"
+COPY_TRADE_ON_SIGNATURE="$(run_cat_f_occurrence_signature "$COPY_TRADE_ON_LINE")"
+NORMAL_BUG_SIGNATURE="$(run_cat_f_occurrence_signature "$NORMAL_BUG_LINE")"
+assert "T23.copy no-type fixture falls back to parenthesized instrument" "[ \"\$COPY_TRADE_SIGNATURE\" = 'F_COPY_TRADE_PNL_DIVERGENCE Strategy 278 RTY.v.0' ]"
+assert "T23.copy on-form fixture keeps canonical no-type signature" "[ \"\$COPY_TRADE_ON_SIGNATURE\" = 'F_COPY_TRADE_PNL_DIVERGENCE Strategy 278 RTY.v.0' ]"
+assert "T23.normal F_BUG fixture retains strategy type" "[ \"\$NORMAL_BUG_SIGNATURE\" = 'F_BUG_EXTRA_TRADES Strategy 85 trend_mtf ES.v.0' ]"
+
+# Fresh copy-trade filings must use the same historical occurrence key.
+setup_tmp
+write_mock_audit SAMPLE_COPY_TRADE_NO_TYPE_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+OUTPUT_COPY_FRESH="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_COPY_FRESH=$?
+assert "T23.copy fresh occurrence keeps historical signature" "[ $EXIT_COPY_FRESH -eq 0 ] && jq -e 'select(.action == \"fresh\" and .signature == \"F_COPY_TRADE_PNL_DIVERGENCE Strategy 278 RTY.v.0\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null && grep -q 'Strategy 278 RTY.v.0' \"\$PMAUDIT_GH_LOG\" && ! grep -q 'Strategy 278 unknown' \"\$PMAUDIT_GH_LOG\""
+cleanup_tmp
+
+# A matching closed copy-trade issue reopens with that same historical key.
+setup_tmp
+write_mock_audit SAMPLE_COPY_TRADE_NO_TYPE_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":837,"title":"[Post-Market 2026-07-01] F_COPY_TRADE_PNL_DIVERGENCE: Strategy 278 RTY.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+OUTPUT_COPY_REOPEN="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_COPY_REOPEN=$?
+assert "T23.copy reopen occurrence keeps historical signature" "[ $EXIT_COPY_REOPEN -eq 0 ] && grep -q '^gh issue reopen 837 ' \"\$PMAUDIT_GH_LOG\" && jq -e 'select(.issue == 837 and .action == \"reopen\" and .signature == \"F_COPY_TRADE_PNL_DIVERGENCE Strategy 278 RTY.v.0\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null && ! grep -q 'issue create' \"\$PMAUDIT_GH_LOG\""
+cleanup_tmp
 
 # Green on the first independently observed clean day.
 setup_tmp

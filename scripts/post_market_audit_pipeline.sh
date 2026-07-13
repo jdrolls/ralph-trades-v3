@@ -199,9 +199,23 @@ append_occurrence() {
   fi
 }
 
+# cat_f_instrument <line> prints the Cat-F finding instrument. Normal finding
+# lines encode it as "TYPE on INSTRUMENT". Copy-trade findings can omit the
+# type entirely and instead start their parenthesized payload with INSTRUMENT.
+cat_f_instrument() {
+  local line="$1"
+  local instrument
+
+  instrument="$(printf '%s' "$line" | sed -nE 's/.* on ([A-Za-z0-9.]+)[, )].*/\1/p' | head -1)"
+  if [[ -z "$instrument" ]]; then
+    instrument="$(printf '%s' "$line" | sed -nE 's/.*Strategy [0-9]+ \(([A-Za-z0-9.]+),.*/\1/p' | head -1)"
+  fi
+  printf '%s\n' "${instrument:-unknown}"
+}
+
 # cat_f_occurrence_signature <line> prints the canonical recurrence-ledger
-# signature for a Cat-F finding. A strategy type is retained even when a
-# copy-trade finding omits it from the raw line (as "unknown").
+# signature for a Cat-F finding. Copy-trade parity signatures historically
+# omit strategy type; ordinary F_BUG signatures retain it.
 cat_f_occurrence_signature() {
   local line="$1"
   local finding_kind strategy_id strategy_type instrument
@@ -209,9 +223,12 @@ cat_f_occurrence_signature() {
   finding_kind="$(printf '%s' "$line" | grep -oE 'F_(BUG|COPY)_[A-Z_]+' | head -1)"
   strategy_id="$(printf '%s' "$line" | grep -oE 'Strategy [0-9]+' | head -1 | awk '{print $2}')"
   strategy_type="$(printf '%s' "$line" | sed -nE 's/.*Strategy [0-9]+ \(([^ ,]+) on [^, )]+.*/\1/p' | head -1)"
-  instrument="$(printf '%s' "$line" | sed -nE 's/.* on ([A-Za-z0-9.]+)[, )].*/\1/p' | head -1)"
-  instrument="${instrument:-unknown}"
+  instrument="$(cat_f_instrument "$line")"
   [[ -n "$finding_kind" && -n "$strategy_id" ]] || return 0
+  if [[ "$finding_kind" == "F_COPY_TRADE_PNL_DIVERGENCE" ]]; then
+    printf '%s Strategy %s %s\n' "$finding_kind" "$strategy_id" "$instrument"
+    return
+  fi
   printf '%s Strategy %s %s %s\n' "$finding_kind" "$strategy_id" "${strategy_type:-unknown}" "$instrument"
 }
 
@@ -429,8 +446,7 @@ closure_verification_sweep() {
       [[ -z "$line" ]] && continue
       finding_kind="$(printf '%s' "$line" | grep -oE 'F_(BUG|COPY)_[A-Z_]+' | head -1)"
       strategy_id="$(printf '%s' "$line" | grep -oE 'Strategy [0-9]+' | head -1 | awk '{print $2}')"
-      instrument="$(printf '%s' "$line" | sed -nE 's/.* on ([A-Za-z0-9.]+)[, )].*/\1/p' | head -1)"
-      instrument="${instrument:-unknown}"
+      instrument="$(cat_f_instrument "$line")"
       [[ -z "$finding_kind" || -z "$strategy_id" ]] && continue
       title_sig="$(title_signature "[Post-Market $AUDIT_DATE] $finding_kind: Strategy $strategy_id $instrument")"
       occurrence_signature="$(cat_f_occurrence_signature "$line")"
@@ -1186,8 +1202,7 @@ if [[ "$CAT_F_COUNT" -gt 0 && "$DRY_RUN" != "1" ]]; then
       [[ -z "$line" ]] && continue
       FINDING_KIND="$(printf '%s' "$line" | grep -oE 'F_(BUG|COPY)_[A-Z_]+' | head -1)"
       STRATEGY_ID="$(printf '%s' "$line" | grep -oE 'Strategy [0-9]+' | head -1 | awk '{print $2}')"
-      INSTRUMENT="$(printf '%s' "$line" | sed -nE 's/.* on ([A-Za-z0-9.]+)[, )].*/\1/p' | head -1)"
-      INSTRUMENT="${INSTRUMENT:-unknown}"
+      INSTRUMENT="$(cat_f_instrument "$line")"
 
       [[ -z "$FINDING_KIND" || -z "$STRATEGY_ID" ]] && continue
 
