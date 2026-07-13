@@ -5,6 +5,7 @@ from src.config import (
     _detect_cpu_count,
     _detect_total_memory_gb,
     get_settings,
+    is_sizing_env_override,
     resolve_box_sizing,
 )
 
@@ -104,3 +105,56 @@ def test_detect_total_memory_gb_return_shape() -> None:
     assert result[0] >= 0.0
     assert isinstance(result[1], str)
     assert result[1]
+
+
+def test_is_sizing_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RALPH_PA_WORKERS", "9")
+    assert is_sizing_env_override("ralph_pa_workers") is True
+    monkeypatch.delenv("RALPH_PA_WORKERS", raising=False)
+    assert is_sizing_env_override("ralph_pa_workers") is False
+    assert is_sizing_env_override("not_a_real_field") is False
+
+
+def test_detect_total_memory_gb_prefers_cgroup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "src.config._read_cgroup_v2_memory_max",
+        lambda: (28 * 1024**3, "cgroup:test"),
+    )
+
+    assert _detect_total_memory_gb() == (28.0, "cgroup:test")
+
+
+def test_detect_total_memory_gb_falls_through_when_no_cgroup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("src.config._read_cgroup_v2_memory_max", lambda: (0, ""))
+
+    result = _detect_total_memory_gb()
+
+    assert isinstance(result, tuple)
+    assert len(result) == 2
+    assert isinstance(result[0], float)
+    assert result[0] >= 0.0
+    assert isinstance(result[1], str)
+    assert result[1]
+
+
+def test_effective_worker_target_env_wins(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_sizing_env(monkeypatch)
+    from src.coordinator import WorkerCoordinator
+
+    coordinator = WorkerCoordinator()
+    assert coordinator._effective_worker_target(
+        "ralph_eval_workers", "eval_workers", {"eval_workers": 3}
+    ) == 3
+
+    monkeypatch.setenv("RALPH_EVAL_WORKERS", "6")
+    coordinator.settings.ralph_eval_workers = 6
+    assert coordinator._effective_worker_target(
+        "ralph_eval_workers", "eval_workers", {"eval_workers": 3}
+    ) == 6
+
+    monkeypatch.delenv("RALPH_EVAL_WORKERS", raising=False)
+    assert coordinator._effective_worker_target(
+        "ralph_eval_workers", "eval_workers", {}
+    ) == coordinator.settings.ralph_eval_workers

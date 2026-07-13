@@ -532,6 +532,14 @@ _SIZING_ENV = {
     "ralph_workers": "RALPH_WORKERS",
     "ralph_memory_budget_gb": "RALPH_MEMORY_BUDGET_GB",
 }
+
+
+def is_sizing_env_override(field: str) -> bool:
+    """True if an explicit env var overrides the derived default for `field` (#1002)."""
+    ev = _SIZING_ENV.get(field)
+    return bool(ev) and os.environ.get(ev) is not None
+
+
 # Historical eval:pa ratio was 5:7 (total 12). Preserve it when scaling.
 _EVAL_RATIO = 5 / 12
 # COW preload keeps per-worker RSS small; ~1.5 GB is a safe memory-cap divisor.
@@ -542,14 +550,28 @@ def _detect_cpu_count() -> int:
     return os.cpu_count() or 2
 
 
-def _detect_total_memory_gb() -> tuple[float, str]:
-    """Return (total_gb, source). Prefer the cgroup v2 memory.max LIMIT (what the OOM
-    killer enforces on the systemd-managed engine), then /proc/meminfo MemTotal, else
-    (0.0, 'unavailable') on non-Linux / detection failure."""
-    for path in (
-        "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ralph-engine.service/memory.max",
-        "/sys/fs/cgroup/memory.max",
-    ):
+def _read_cgroup_v2_memory_max() -> tuple[int, str]:
+    """Walk this process's own cgroup v2 hierarchy for the nearest numeric memory.max
+    (the systemd MemoryMax the OOM killer enforces). UID-agnostic — works whether the
+    engine runs as root (user@0) or a normal user (user@1000). Returns (bytes, source),
+    or (0, "") when no numeric limit is found / not cgroup v2."""
+    try:
+        rel = ""
+        with open("/proc/self/cgroup") as f:
+            for line in f:
+                parts = line.strip().split(":", 2)
+                if len(parts) == 3 and parts[0] == "0":  # cgroup v2 unified line
+                    rel = parts[2]
+                    break
+    except (FileNotFoundError, PermissionError, OSError):
+        return 0, ""
+    if not rel:
+        return 0, ""
+    segs = rel.strip("/").split("/") if rel.strip("/") else []
+    # Leaf first, then walk up to root — take the nearest enforced numeric limit.
+    for i in range(len(segs), -1, -1):
+        sub = "/".join(segs[:i])
+        path = f"/sys/fs/cgroup/{sub}/memory.max" if sub else "/sys/fs/cgroup/memory.max"
         try:
             with open(path) as f:
                 raw = f.read().strip()
@@ -561,7 +583,34 @@ def _detect_total_memory_gb() -> tuple[float, str]:
             except ValueError:
                 continue
             if b > 0:
-                return b / (1024 ** 3), f"cgroup:{path}"
+                return b, f"cgroup:{path}"
+    return 0, ""
+
+
+def _detect_total_memory_gb() -> tuple[float, str]:
+    """Return (total_gb, source). Prefer the cgroup v2 memory.max LIMIT via the process's
+    own hierarchy (UID-agnostic), then the legacy hardcoded engine-service paths, then
+    /proc/meminfo MemTotal, else (0.0, 'unavailable') on non-Linux / detection failure."""
+    b, src = _read_cgroup_v2_memory_max()
+    if b > 0:
+        return b / (1024 ** 3), src
+    # Legacy explicit fallbacks (pre-#1002 hardcoded paths, kept belt-and-suspenders).
+    for path in (
+        "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ralph-engine.service/memory.max",
+        "/sys/fs/cgroup/memory.max",
+    ):
+        try:
+            with open(path) as f:
+                raw = f.read().strip()
+        except (FileNotFoundError, PermissionError, OSError):
+            continue
+        if raw and raw != "max":
+            try:
+                v = int(raw)
+            except ValueError:
+                continue
+            if v > 0:
+                return v / (1024 ** 3), f"cgroup:{path}"
     try:
         with open("/proc/meminfo") as f:
             for line in f:
