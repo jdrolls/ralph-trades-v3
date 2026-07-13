@@ -9,8 +9,7 @@
 #   CASE alarm — python3 exits 0 but prints the "🚨 WARNING" systemic-break line
 #                → wrapper fires the SYSTEMIC-BREAK ALARM Telegram (producer/
 #                consumer signal-emission: surfacing the alarm is the point).
-#   CASE clean — python3 exits 0 with a SUMMARY → wrapper fires COMPLETED with
-#                the funnel counts.
+#   CASE clean — python3 exits 0 with a SUMMARY → wrapper stays Telegram-silent.
 #
 # Run: bash scripts/test_edge_validate_wrapper.sh   (exit 0 = PASS)
 set -uo pipefail
@@ -174,8 +173,8 @@ echo "── CASE fail ──"
 run_case fail
 [ "$RC" -eq 42 ] && pass "propagated python3 exit 42 (gotcha #81 recovery operator)" \
                  || fail "exit was $RC, expected 42"
-grep -q "STARTING" "$TRANSCRIPT" && pass "STARTING Telegram fired" \
-                 || fail "STARTING Telegram missing"
+grep -q "STARTING" "$TRANSCRIPT" && fail "STARTING Telegram fired" \
+                 || pass "STARTING is Telegram-silent"
 grep -q "python3" "$TRANSCRIPT" && pass "python3 stub was invoked" \
                  || fail "python3 never invoked — aborted before the guarded call"
 if grep -q "FAILED" "$TRANSCRIPT" && grep -q "Exit code: 42" "$TRANSCRIPT"; then
@@ -203,11 +202,8 @@ rm -rf "$TEST_TMP"
 echo "── CASE clean ──"
 run_case clean
 [ "$RC" -eq 0 ] && pass "exit 0 on clean run" || fail "exit was $RC, expected 0"
-grep -q "COMPLETED" "$TRANSCRIPT" && pass "COMPLETED Telegram fired" \
-    || fail "COMPLETED Telegram missing"
-grep -q "edge_validated : 3" "$TRANSCRIPT" \
-    && pass "funnel SUMMARY counts present in COMPLETED (ISC-8)" \
-    || fail "funnel SUMMARY counts missing from COMPLETED"
+grep -q '^curl ' "$TRANSCRIPT" && fail "clean completion called Telegram" \
+    || pass "clean completion is Telegram-silent"
 grep -q "SYSTEMIC-BREAK ALARM" "$TRANSCRIPT" \
     && fail "ALARM fired on a clean run (false alarm)" \
     || pass "no false alarm on clean run"
@@ -217,8 +213,8 @@ grep -q -- "--include-all-statuses" "$TRANSCRIPT" \
     && fail "default mode wrongly passed --include-all-statuses (#729 nightly regression)" \
     || pass "default mode omits --include-all-statuses (nightly byte-identical, #729)"
 grep -q "Edge-Validate (P1): COMPLETED" "$TRANSCRIPT" \
-    && pass "default mode keeps the nightly P1 label" \
-    || fail "default-mode label drifted from 'Edge-Validate (P1)'"
+    && fail "clean default label leaked through Telegram" \
+    || pass "default clean label is Telegram-silent"
 rm -rf "$TEST_TMP"
 
 echo "── CASE includeall (#729 weekly all-statuses mode) ──"
@@ -228,11 +224,10 @@ grep -q -- "--include-all-statuses" "$TRANSCRIPT" \
     && pass "EDGE_VALIDATE_INCLUDE_ALL=1 passes --include-all-statuses to edge_validate.py" \
     || fail "all-statuses flag NOT passed — weekly re-score would silently only drain 'discovered'"
 grep -q "Edge-Validate ALL (weekly #729): COMPLETED" "$TRANSCRIPT" \
-    && pass "weekly run uses its own distinguishable label (operator can tell the runs apart)" \
-    || fail "custom EDGE_VALIDATE_LABEL not applied to the Telegram title"
-grep -q "edge_validated : 3" "$TRANSCRIPT" \
-    && pass "funnel SUMMARY still surfaced in all-statuses mode" \
-    || fail "funnel SUMMARY missing in all-statuses mode"
+    && fail "clean custom label leaked through Telegram" \
+    || pass "custom clean label is Telegram-silent"
+grep -q '^curl ' "$TRANSCRIPT" && fail "all-statuses clean completion called Telegram" \
+    || pass "all-statuses clean completion is Telegram-silent"
 rm -rf "$TEST_TMP"
 
 echo "── CASE timeout124 (stale count pre-reset → WEDGE warning) ──"

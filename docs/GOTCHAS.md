@@ -104,7 +104,7 @@
 
 **39. Winner Revalidation** — `scripts/revalidate_winners.py --check --live` re-backtests active winners. Run after IBKR backfill.
 
-**40. Winner Score Tracking (V4.1.9)** — Four scores: `apex_potential_score` (original, never overwritten), `fresh_score`, `forward_score`, `recent_score` (30d). Score is `min(100, (net_profit/max_drawdown)*20)` — NOT comparable to `apex_potential_score`. Weekly refresh: `ralph-winner-refresh.timer` (Mon 11:00 UTC).
+**40. Winner Score Tracking (V4.1.9)** — Four scores: `apex_potential_score` (original, never overwritten), `fresh_score`, `forward_score`, `recent_score` (30d). Score is `min(100, (net_profit/max_drawdown)*20)` — NOT comparable to `apex_potential_score`. Weekday refresh: `ralph-winner-refresh.timer` (Mon–Fri 11:00 UTC); the service's legacy “Weekly” description is stale terminology.
 
 **41. Weekend Bulk Refresh (V4.1.14)** — Friday 22:00 UTC: stop engine, IBKR backfill (`timeout 21600`=6h), `bulk_refresh_winners.py --stale-days 1` (`timeout 36000`=10h), restart via EXIT trap. Service `TimeoutStartSec=43200`. Big-winner instruments (NG 517, 6J 414) can hit 10h cap; daily `ralph-winner-reeval.timer` covers stragglers. Services need explicit `Environment=POSTGRES_*` directives — EnvironmentFile alone silently fails.
 

@@ -31,10 +31,8 @@
 #   The dump uses --clean --if-exists so a single table can be cherry-picked
 #   from the .sql, or the whole money-path set restored wholesale.
 #
-# LOUD or nothing — STARTING / COMPLETED / FAILED to Telegram AND journal. The
-# STARTING Telegram fires BEFORE any mkdir/log write so that a full-disk or
-# unwritable-dir `set -e` abort still yields one human-visible signal (the exact
-# silent-abort class this backup exists to kill). A STRUCTURAL restore guard
+# Routine STARTING/COMPLETED states are journal-only; FAILED remains loud on
+# Telegram. A STRUCTURAL restore guard
 # (pg_dump completion marker + per-table CREATE+COPY presence) treats a
 # truncated / partial-set / no-marker dump as FAILURE — a backup you can't
 # restore from is worse than no backup.
@@ -79,15 +77,6 @@ MONEY_PATH_TABLES=(
     nt_executions
 )
 
-# Prevent concurrent runs (e.g. a manual run while the timer fires). Lock lives
-# in /tmp (always writable); released automatically on exit (fd 9 closes).
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    # No mkdir/LOG yet — write the skip note only if the backup dir exists.
-    { [ -d "$BACKUP_DIR" ] && echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is already running (lock: $LOCK_FILE)" >> "$LOG_FILE"; } || true
-    exit 0
-fi
-
 # Load Telegram credentials from engine .env so a manual run from any shell
 # still gets loud alerts (the systemd EnvironmentFile covers the timer path).
 TELEGRAM_BOT_TOKEN=""
@@ -108,16 +97,33 @@ send_telegram() {
     fi
 }
 
+# With routine STARTING pages removed, an unhandled `set -e` abort must still
+# produce the promised failure-only signal. This covers setup failures before
+# the guarded pg_dump block (lock creation, mkdir, redirects, etc.). Explicit
+# failure branches set FAILURE_ALERTED to avoid a duplicate EXIT-trap page.
+FAILURE_ALERTED=0
+on_exit() {
+    local rc="$1"
+    if [[ "$rc" -ne 0 && "${FAILURE_ALERTED:-0}" -eq 0 ]]; then
+        send_telegram "❌ <b>Money-Path Backup: FAILED</b>
+Unhandled setup/runtime failure (exit ${rc}) before the normal failure report.
+Host: $(hostname) · inspect the ralph-db-backup journal."
+    fi
+}
+trap 'on_exit $?' EXIT
+
+# Prevent concurrent runs (e.g. a manual run while the timer fires). Define it
+# after the failure trap so even an unwritable /tmp/lock path fails loud.
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    { [ -d "$BACKUP_DIR" ] && echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is already running (lock: $LOCK_FILE)" >> "$LOG_FILE"; } || true
+    exit 0
+fi
+
 START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 STAMP="$(date -u '+%Y%m%d_%H%M%S')"
 OUT_SQL="$BACKUP_DIR/ralph_moneypath_${STAMP}.sql"
 OUT_GZ="${OUT_SQL}.gz"
-
-# STARTING Telegram FIRST — before mkdir / any $LOG_FILE redirect — so that an
-# unwritable backup dir aborting under `set -e` still produces one human signal.
-send_telegram "▶️ <b>Money-Path Backup: STARTING</b>
-Started: ${START_TS}
-Tables: ${#MONEY_PATH_TABLES[@]} (prop_farm_accounts, live_strategies, winners, nt_executions, ...)"
 
 mkdir -p "$BACKUP_DIR"
 echo "$START_TS STARTING money-path backup → $OUT_GZ (tables: ${MONEY_PATH_TABLES[*]})" >> "$LOG_FILE" || true
@@ -176,12 +182,6 @@ if [ "$EXIT_CODE" -eq 0 ] && [ "$GUARD_OK" -eq 1 ] && [ -s "$OUT_GZ" ]; then
     PRUNED="$( (find "$BACKUP_DIR" -maxdepth 1 -name 'ralph_moneypath_*.sql.gz' -type f -mtime "+${RETENTION_DAYS}" -print -delete 2>/dev/null | wc -l | tr -d ' ') || echo 0 )"
     PRUNED="${PRUNED:-0}"
     echo "$END_TS COMPLETED money-path backup ($SIZE), pruned ${PRUNED} dump(s) older than ${RETENTION_DAYS}d" >> "$LOG_FILE" || true
-    send_telegram "✅ <b>Money-Path Backup: COMPLETED</b>
-Started: ${START_TS}
-Finished: ${END_TS}
-File: ralph_moneypath_${STAMP}.sql.gz (${SIZE})
-Tables: all ${#MONEY_PATH_TABLES[@]} present + dump-complete marker verified
-Pruned: ${PRUNED} dump(s) >${RETENTION_DAYS}d"
 else
     # Clean up the partial/invalid .sql AND any partially-written .gz so neither
     # can masquerade as a good backup (both match the restore glob by name).
@@ -202,6 +202,7 @@ else
     # re-creating the silent-failure mode this wrapper exists to eliminate.
     LOG_TAIL_RAW="$(tail -n 20 "$LOG_FILE" 2>/dev/null || echo '(unable to read log)')"
     LOG_TAIL="$(printf '%s' "$LOG_TAIL_RAW" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
+    FAILURE_ALERTED=1
     send_telegram "❌ <b>Money-Path Backup: FAILED</b>
 Started: ${START_TS}
 Finished: ${END_TS}

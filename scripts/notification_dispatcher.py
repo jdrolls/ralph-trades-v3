@@ -26,6 +26,8 @@ Usage:
 Env (loaded from engine/.env if present):
     TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
     POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB
+    RALPH_ALERT_DEDUP_<ALERT_TYPE>_MINUTES (per-alert override)
+    RALPH_ALERT_DEDUP_WINDOWS (JSON object fallback for per-alert overrides)
 """
 from __future__ import annotations
 
@@ -40,6 +42,8 @@ from pathlib import Path
 from typing import Optional
 from urllib import parse as urlparse
 from urllib import request as urlrequest
+
+from notification_policy import DeliveryAction, Severity, decide_delivery, dedup_window_minutes
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ENGINE_DIR = REPO_ROOT / "engine"
@@ -75,7 +79,7 @@ class Alert:
     trigger_id: str  # stable id used for dedupe
     title: str
     body: str
-    severity: str = "warning"  # warning | critical | info
+    severity: Severity | str = Severity.WARNING
     extra: dict = field(default_factory=dict)
 
 
@@ -115,7 +119,8 @@ def mark_fired(state: dict, trigger_id: str) -> None:
 def send_telegram(alert: Alert, dry_run: bool = False) -> bool:
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
-    icon = {"critical": "🚨", "warning": "⚠️", "info": "ℹ️"}.get(alert.severity, "•")
+    severity = Severity(str(alert.severity).upper()) if not isinstance(alert.severity, Severity) else alert.severity
+    icon = {Severity.CRITICAL: "🚨", Severity.WARNING: "⚠️", Severity.INFO: "ℹ️", Severity.DIGEST: "📬"}.get(severity, "•")
     text = f"{icon} <b>{alert.title}</b>\n{alert.body}"
 
     if dry_run:
@@ -249,13 +254,12 @@ def detect_engine_stopped() -> list[Alert]:
 
     is_stale = age_min is not None and age_min > ENGINE_STALE_MIN
     if not running or is_stale:
-        # Hourly bucket so we re-alert at most once per hour while down
-        bucket = datetime.now(timezone.utc).strftime("%Y%m%d-%H")
+        # Stable incident key: the policy's tunable dedup window owns reminders.
         reason = "stopped" if not running else f"stale ({age_min:.0f} min old)"
         out.append(Alert(
-            trigger_id=f"engine-stopped-{bucket}",
+            trigger_id="engine-stopped",
             title="DISCOVERY ENGINE NOT RUNNING",
-            severity="warning",
+            severity=Severity.CRITICAL,
             body=(
                 f"status.json reports: {reason}\n"
                 f"Last task: <code>{data.get('current_task') or 'unknown'}</code>"
@@ -266,7 +270,6 @@ def detect_engine_stopped() -> list[Alert]:
 
 def detect_rejection_storm(conn) -> list[Alert]:
     out: list[Alert] = []
-    bucket = datetime.now(timezone.utc).strftime("%Y%m%d-%H")
     with conn.cursor() as cur:
         cur.execute(
             f"""
@@ -283,7 +286,7 @@ def detect_rejection_storm(conn) -> list[Alert]:
         for row in cur.fetchall():
             strat_id, count, account = row
             out.append(Alert(
-                trigger_id=f"rejection-storm-{strat_id}-{bucket}",
+                trigger_id=f"rejection-storm-{strat_id}",
                 title="REJECTION STORM",
                 severity="warning",
                 body=(
@@ -339,23 +342,66 @@ def detect_premarket_fail() -> list[Alert]:
 ONE_SHOT_PREFIXES = ("blowout-", "daily-loss-limit-", "premarket-fail-")
 
 
+def alert_type_for(trigger_id: str) -> str:
+    for prefix in ONE_SHOT_PREFIXES:
+        if trigger_id.startswith(prefix):
+            return prefix.rstrip("-")
+    if trigger_id == "engine-stopped" or trigger_id.startswith("engine-stopped-"):
+        return "engine-stopped"
+    if trigger_id.startswith("rejection-storm-"):
+        return "rejection-storm"
+    return trigger_id.split("-", 1)[0]
+
+
 def dedupe_minutes_for(trigger_id: str) -> Optional[int]:
     """Returns None for one-shot triggers (never refire while still active),
     DEDUPE_WINDOW_MIN otherwise (engine-stopped, rejection-storm)."""
-    if trigger_id.startswith(ONE_SHOT_PREFIXES):
-        return None
-    return DEDUPE_WINDOW_MIN
+    default = None if trigger_id.startswith(ONE_SHOT_PREFIXES) else DEDUPE_WINDOW_MIN
+    return dedup_window_minutes(alert_type_for(trigger_id), default)
+
+
+def clear_resolved_incidents(
+    state: dict,
+    active_ids: set[str],
+    clearable_types: set[str],
+) -> list[Alert]:
+    """Acknowledge recovered repeating incidents and emit one clear edge.
+
+    Only detector classes that completed successfully are passed in
+    ``clearable_types``; a DB outage must never manufacture a resolution for a
+    rejection storm that could not be observed. Clearing the durable key makes
+    a later recurrence a first detection again, including while Globex is
+    closed.
+    """
+    fired = state.setdefault("fired", {})
+    resolved: list[Alert] = []
+    for trigger_id in list(fired):
+        alert_type = alert_type_for(trigger_id)
+        if alert_type not in clearable_types or trigger_id in active_ids:
+            continue
+        fired.pop(trigger_id, None)
+        if alert_type == "rejection-storm":
+            strategy_id = trigger_id.removeprefix("rejection-storm-")
+            resolved.append(Alert(
+                trigger_id=f"resolved-rejection-storm-{strategy_id}",
+                title="REJECTION STORM RESOLVED",
+                severity=Severity.WARNING,
+                body=f"strategy_id={strategy_id} is below the rejection-storm threshold.",
+            ))
+        log.info("incident resolved: %s", trigger_id)
+    return resolved
 
 
 def run(dry_run: bool = False, test: bool = False) -> int:
     state = load_state()
     alerts: list[Alert] = []
 
+    db_detectors_complete = False
     if test:
         alerts.append(Alert(
             trigger_id=f"test-{datetime.now(timezone.utc).isoformat()}",
             title="Notification dispatcher: end-to-end test",
-            severity="info",
+            severity=Severity.CRITICAL,
             body="If you can read this, Telegram delivery works for issue #43.",
         ))
     else:
@@ -369,27 +415,47 @@ def run(dry_run: bool = False, test: bool = False) -> int:
                 alerts.extend(detect_blowouts(conn))
                 alerts.extend(detect_daily_loss_limit(conn))
                 alerts.extend(detect_rejection_storm(conn))
+                db_detectors_complete = True
         except ModuleNotFoundError:
             log.warning("psycopg2 not installed — DB-backed triggers skipped")
         except Exception as exc:
             log.warning("DB connection failed, DB-backed triggers skipped: %s", exc)
 
+        active_ids = {alert.trigger_id for alert in alerts}
+        clearable_types = {"engine-stopped"}
+        if db_detectors_complete:
+            clearable_types.add("rejection-storm")
+        alerts.extend(clear_resolved_incidents(state, active_ids, clearable_types))
+
     fired_count = 0
+    send_failures = 0
     for alert in alerts:
         dedupe = dedupe_minutes_for(alert.trigger_id)
-        if not test and already_fired(state, alert.trigger_id, dedupe):
+        fired_before = not test and bool(state.get("fired", {}).get(alert.trigger_id))
+        inside_window = not test and already_fired(state, alert.trigger_id, dedupe)
+        decision = decide_delivery(
+            alert.severity,
+            first_detection=not fired_before,
+            reminder=fired_before,
+        )
+        if decision.action is not DeliveryAction.IMMEDIATE:
+            log.info("policy %s %s: %s", decision.action.value, alert.trigger_id, decision.reason)
+            continue
+        if inside_window:
             continue
         if send_telegram(alert, dry_run=dry_run):
             mark_fired(state, alert.trigger_id)
             fired_count += 1
             log.info("fired %s (severity=%s)", alert.trigger_id, alert.severity)
+        else:
+            send_failures += 1
 
     if not dry_run:
         save_state(state)
 
     log.info("dispatcher run complete — %d alerts fired (of %d candidates)",
              fired_count, len(alerts))
-    return 0 if fired_count == len(alerts) else 1
+    return 0 if send_failures == 0 else 1
 
 
 def main() -> int:

@@ -5,6 +5,7 @@ Loads settings from environment variables with validation.
 """
 
 import os
+from typing import Literal
 
 from pydantic_settings import BaseSettings
 from pydantic import Field
@@ -485,6 +486,12 @@ class Settings(BaseSettings):
     ralph_pre_export_stale_threshold_seconds: int = Field(default=180)
     ralph_watchdog_resubscribe_cooldown_seconds: int = Field(default=300)
 
+    # Issue #800: allow transient IBKR reconnect episodes to self-heal without
+    # paging. The executor starts this clock when it first observes the stuck
+    # condition (rather than using last-connect age, which can span an expected
+    # weekend closure) and pages only if the condition persists this long.
+    ralph_ibkr_stuck_recovery_threshold_seconds: int = Field(default=600)
+
     # issue #448 Layer 2: kill-switch for the dark-instrument RECOVERY path
     # (advancing-bar resubscribe). When False, _check_dark_instruments still
     # DETECTS + Telegram-alerts dark instruments but never resubscribes — lets
@@ -503,6 +510,12 @@ class Settings(BaseSettings):
     ralph_flatten_recovery_minutes: int = Field(default=10)
 
     # Notifications
+    # Issue #800: routine entry pages are opt-in. In digest mode the durable
+    # live_orders/live_positions records remain the source for the daily digest;
+    # off likewise changes only Telegram delivery. Safety alerts are unaffected.
+    ralph_trade_notify: Literal["digest", "realtime", "off"] = Field(
+        default="digest"
+    )
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")
     google_sheets_credentials_path: str = Field(default="")

@@ -111,12 +111,14 @@ def _full_strat(broker_account_name: str) -> SimpleNamespace:
         broker_account_name=broker_account_name,
         follower_accounts=[],
         follower_firms=[],
+        orphan_quarantined_at=None,
     )
 
 
 def _settings_with_telegram() -> SimpleNamespace:
     """Fake settings: present token + chat_id so the post-gate code would attempt to fire."""
     return SimpleNamespace(
+        ralph_trade_notify="realtime",
         telegram_bot_token="FAKE_TOKEN",
         telegram_chat_id="-100123",
     )

@@ -73,11 +73,6 @@ html_escape() {
 
 START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
-send_telegram "🟡 <b>Execution-Verify (P2): STARTING</b>
-Started: ${START_TS}
-Host: $(hostname)
-Log: ${LOG_FILE}"
-
 echo "$START_TS Starting execution-verify per-seat scorer (timeout ${RUN_TIMEOUT}s)..." >> "$LOG_FILE"
 
 if [[ ! -x "$ENGINE_DIR/.venv/bin/python3" && ! -f "$ENGINE_DIR/.venv/bin/activate" ]]; then
@@ -135,10 +130,7 @@ Run exited 0 but the error-defer fraction exceeded threshold — suspect a confi
 <pre>$(html_escape "$ALARM")</pre>
 $(html_escape "$SUMMARY")"
     else
-        send_telegram "✅ <b>Execution-Verify (P2): COMPLETED</b>
-Started: ${START_TS}
-Finished: ${END_TS}
-<b>Funnel:</b> <pre>$(html_escape "$SUMMARY")</pre>"
+        : # Clean completion is log-only; systemic-break remains loud above.
     fi
 else
     echo "$END_TS Execution-verify FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"

@@ -22,6 +22,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from contextlib import contextmanager
 
 
 # ---------------------------------------------------------------------------
@@ -67,6 +68,42 @@ def upfb():
         importlib.reload(sys.modules["update_prop_farm_balances"])
     mod = importlib.import_module("update_prop_farm_balances")
     return mod
+
+
+def test_main_no_accounts_is_routine_silent(upfb, monkeypatch):
+    sent = []
+
+    @contextmanager
+    def fake_db():
+        yield object()
+
+    monkeypatch.setattr(upfb, "parse_args", lambda: SimpleNamespace(dry_run=False, no_telegram=False))
+    monkeypatch.setattr(upfb, "get_db", fake_db)
+    monkeypatch.setattr(upfb, "fetch_accounts", lambda session: [])
+    monkeypatch.setattr(upfb, "send_telegram", lambda msg, no: sent.append(msg))
+
+    assert upfb.main() == 0
+    assert sent == []
+
+
+def test_main_fetch_failure_stays_loud(upfb, monkeypatch):
+    sent = []
+
+    @contextmanager
+    def fake_db():
+        yield object()
+
+    def fail_fetch(session):
+        raise RuntimeError("fixture fetch failed")
+
+    monkeypatch.setattr(upfb, "parse_args", lambda: SimpleNamespace(dry_run=False, no_telegram=False))
+    monkeypatch.setattr(upfb, "get_db", fake_db)
+    monkeypatch.setattr(upfb, "fetch_accounts", fail_fetch)
+    monkeypatch.setattr(upfb, "send_telegram", lambda msg, no: sent.append(msg))
+
+    assert upfb.main() == 1
+    assert len(sent) == 1
+    assert "FAILED" in sent[0]
 
 
 # ---------------------------------------------------------------------------

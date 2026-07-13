@@ -55,7 +55,7 @@
 #
 # ─── HARDENING (matches scripts/daily-ibkr-backfill.sh + the FT wrapper canon) ─
 #   - gotcha #81: NO `set -e`; `rc=0; cmd || rc=$?` everywhere.
-#   - STARTING Telegram BEFORE any $LOG_FILE redirect.
+#   - Routine lifecycle states are log-only; failures/degradation stay loud.
 #   - flock so an overrunning batch never overlaps the next timer fire.
 #   - per-job `timeout` (generous Phase-1 caps) → a clean 124 we name; a job
 #     timeout/failure NEVER aborts the batch (every job attempted, engine restored).
@@ -232,7 +232,7 @@ restore_engine() {
     # (no discovery overnight, green message). Re-check is-active; alarm if down.
     if engine_is_active; then
         logline "[restore] engine confirmed active (reconciler start rc=$rec_rc)"
-        send_telegram "🟢 <b>Discovery engine restored</b> — nightly batch done, discovery resumed."
+        logline "Discovery engine restored — nightly batch done, discovery resumed"
     else
         logline "[restore] FATAL: engine NOT active after start (eng rc=$eng_rc, reconciler rc=$rec_rc)"
         echo "$(ts) FATAL: engine not active after restore (rc=$eng_rc)" >&2
@@ -535,7 +535,6 @@ main() {
     batch_ts="$(ts)"
     batch_start=$(date +%s)
 
-    send_telegram "🌙 <b>Nightly batch STARTING</b> ${batch_ts}%0AJobs: ${JOBS}"
     logline "===== nightly-batch START (jobs: $JOBS) ====="
 
     pause_engine
@@ -688,11 +687,16 @@ main() {
                 escaped_verdict=$(printf '%s' "$verdict_line" | html_escape 2>/dev/null || true)
                 if [[ -n "$escaped_verdict" ]]; then
                     summary="${summary}%0A${escaped_verdict}"
+                    if [[ "$verdict_line" == *"result=FINDINGS"* ]]; then
+                        send_telegram "⚠️ <b>Post-market audit findings</b>%0A${escaped_verdict}"
+                    fi
                 else
                     summary="${summary}%0A❔ audit verdict unavailable"
+                    send_telegram "⚠️ <b>Post-market audit verdict unavailable</b> — inspect ${verdict_file}"
                 fi
             else
                 summary="${summary}%0A❔ audit verdict unavailable"
+                send_telegram "⚠️ <b>Post-market audit verdict unavailable</b> — missing or stale ${verdict_file}"
             fi
             ;;
     esac
@@ -707,10 +711,9 @@ main() {
     if [[ "$failures" -eq 0 ]]; then
         if [[ "$partials" -gt 0 ]]; then
             logline "===== nightly-batch COMPLETE ($partials partial, $audit_failed audit-miss, ${total_dur}s) ====="
-            send_telegram "🌙 <b>Nightly batch COMPLETE</b> (${total_dur}s, ${partials} partial)${audit_note}${summary}"
+            send_telegram "⚠️ <b>Nightly batch DEGRADED</b> (${total_dur}s, ${partials} partial)${audit_note}${summary}"
         else
             logline "===== nightly-batch COMPLETE (all jobs ok, $audit_failed audit-miss, ${total_dur}s) ====="
-            send_telegram "🌙 <b>Nightly batch COMPLETE</b> (${total_dur}s)${audit_note}${summary}"
         fi
     else
         tail=$(tail -n 25 "$LOG_FILE" 2>/dev/null | html_escape)

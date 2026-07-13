@@ -14,9 +14,9 @@
 #   - ralph-sunday-ibkr-backfill.timer (IBKR path) runs ONCE per week. When
 #     it succeeds, cache is fresh Monday; by Friday it's 5d old. When it
 #     fails, cache goes 7+ days stale before any human notices.
-#   - This wrapper closes that gap: a daily Mon-Fri IBKR refresh that
-#     LOUDLY reports STARTING / COMPLETED / FAILED with last-20-log-lines
-#     on failure. Silent failure is the bug class issue #181 + #223 +
+#   - This wrapper closes that gap: a daily Mon-Fri IBKR refresh that logs
+#     routine lifecycle states and reports FAILED with last-20-log-lines.
+#     Silent failure is the bug class issue #181 + #223 +
 #     gotcha #81 + feedback_silent_failures_cluster.md all chase.
 #
 # DO NOT add a matching crontab entry — the lockfile guard catches duplicates
@@ -43,15 +43,6 @@ ENV_FILE="$ENGINE_DIR/.env"
 # a single wrapper.
 LOCK_FILE="/tmp/ralph-daily-ibkr-backfill.lock"
 
-# Prevent concurrent runs (e.g. systemd timer firing while a previous run
-# still has the gateway open). Lock is released automatically when the
-# script exits (fd 9 closes).
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is already running (lock: $LOCK_FILE)" >> "$LOG_FILE"
-    exit 0
-fi
-
 # Load Telegram credentials from engine .env so the systemd timer fires loud
 # alerts without depending on the systemd EnvironmentFile alone. (EnvironmentFile
 # is set in the service unit too, but the wrapper does its own grep so an
@@ -73,6 +64,27 @@ send_telegram() {
             > /dev/null 2>&1 || true
     fi
 }
+
+# Failure-only must include failures before the explicit backfill result block.
+# Catch unhandled `set -e` exits from lock/log/cd/venv setup while avoiding a
+# duplicate when a named failure path already paged.
+FAILURE_ALERTED=0
+on_exit() {
+    local rc="$1"
+    if [[ "$rc" -ne 0 && "${FAILURE_ALERTED:-0}" -eq 0 ]]; then
+        send_telegram "❌ <b>Daily IBKR Backfill: FAILED</b>
+Unhandled setup/runtime failure (exit ${rc}) before the normal failure report.
+Host: $(hostname) · inspect the ralph-daily-ibkr-backfill journal."
+    fi
+}
+trap 'on_exit $?' EXIT
+
+# Install the lock after the trap so lock-path and early log failures page.
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is already running (lock: $LOCK_FILE)" >> "$LOG_FILE"
+    exit 0
+fi
 
 START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
@@ -114,21 +126,8 @@ fi
 
 if [[ "$IS_HOLIDAY" == "1" ]]; then
     echo "$START_TS Skipped — non-trading day per CME calendar (${TODAY_US_DATE})" >> "$LOG_FILE"
-    send_telegram "🗓️ <b>Daily IBKR Backfill: SKIPPED</b>
-${TODAY_US_DATE} is a non-trading day (full CME closure) — futures session was closed.
-Cache stays at prior business-day mtime. Sunday weekly re-baseline still runs Sat 23:00 UTC."
     exit 0
 fi
-
-# Send STARTING Telegram FIRST, before any redirect to $LOG_FILE. If the log
-# directory is missing/unwritable, the redirect fails under `set -e` and aborts
-# the script — sending the alert first guarantees at least one human-visible
-# signal even in that edge case. (Pattern from sunday-ibkr-backfill.sh after
-# silent-failure-hunter review of #181.)
-send_telegram "🟡 <b>Daily IBKR Backfill: STARTING</b>
-Started at ${START_TS}
-Host: $(hostname)
-Log: ${LOG_FILE}"
 
 echo "$START_TS Starting daily IBKR backfill (gap-driven window, --days 7 fallback)..." >> "$LOG_FILE"
 
@@ -141,6 +140,7 @@ if ! nc -z -w5 "$IB_HOST" "$IB_PORT" 2>/dev/null; then
 IB Gateway not reachable at ${IB_HOST}:${IB_PORT} — backfill skipped.
 Start IB Gateway and re-run manually: <code>scripts/daily-ibkr-backfill.sh</code>"
     echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: IB Gateway not reachable — aborting" >> "$LOG_FILE"
+    FAILURE_ALERTED=1
     send_telegram "$MSG"
     exit 1
 fi
@@ -217,10 +217,6 @@ END_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
 if [ "$EXIT_CODE" -eq 0 ]; then
     echo "$END_TS Daily backfill completed successfully" >> "$LOG_FILE"
-    send_telegram "✅ <b>Daily IBKR Backfill: COMPLETED</b>
-Started: ${START_TS}
-Finished: ${END_TS}
-Log: ${LOG_FILE}"
 else
     echo "$END_TS Daily backfill FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"
     # Issue #427: ALSO emit the failure + last log lines to stderr so the systemd
@@ -242,6 +238,7 @@ else
     # Order matters: ampersand must be replaced first.
     LOG_TAIL_RAW="$(tail -n 20 "$LOG_FILE" 2>/dev/null || echo '(unable to read log)')"
     LOG_TAIL="$(printf '%s' "$LOG_TAIL_RAW" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
+    FAILURE_ALERTED=1
     send_telegram "❌ <b>Daily IBKR Backfill: FAILED</b>
 Started: ${START_TS}
 Finished: ${END_TS}

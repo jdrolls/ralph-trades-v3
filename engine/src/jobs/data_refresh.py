@@ -15,9 +15,7 @@ Silent-failure prevention (issue #371):
   with HTTP status-code branching (see feedback_curl_silent_telegram_failure.md).
 
 Loud-failure pipeline (issue #399 — gotcha #81 class):
-- A STARTING Telegram line fires at the top of every run so future silence is
-  itself diagnostic: the unit either reports STARTING then OK/FAILED, or it
-  never ran at all — and those two states are now distinguishable.
+- Routine lifecycle states are logged; Telegram is reserved for FAILED cycles.
 - main() returns a NON-ZERO exit code when the cycle is degenerate (no bars
   written across the whole set, or every instrument failed). The systemd unit
   is Type=oneshot, so a zero exit was previously logged as status=0/SUCCESS
@@ -28,6 +26,8 @@ Loud-failure pipeline (issue #399 — gotcha #81 class):
   TELEGRAM_* is unset and every alert here degrades to telegram_skipped — which
   is exactly how the #371 zero-bars alert was silent on dora 2026-05-29/30.
 """
+
+from __future__ import annotations
 
 import asyncio
 import logging
@@ -152,14 +152,6 @@ async def run_daily_refresh(
         len(instrument_ids), backfill_days, start_date.isoformat(),
     )
 
-    # STARTING line (issue #399, gotcha #81): emit BEFORE the work so that an
-    # absence of any STARTING/OK/FAILED message for a given day is itself
-    # diagnostic — it means the unit never ran, not that it ran and stayed quiet.
-    send_telegram_alert(
-        f"⏳ data_refresh STARTING: {len(instrument_ids)} instruments, "
-        f"backfill_days={backfill_days}"
-    )
-
     for symbol in instrument_ids:
         bars_before = _bars_in_cache(fetcher, symbol)
         try:
@@ -252,14 +244,6 @@ async def run_daily_refresh(
         )
         log.error("data_refresh_zero_bars_alert: %s", msg.replace("\n", " | "))
         send_telegram_alert(msg)
-    else:
-        # OK line (issue #399): completes the STARTING/OK/FAILED lifecycle so a
-        # healthy run is positively attested, not merely inferred from silence.
-        send_telegram_alert(
-            f"✅ data_refresh OK: {len(succeeded)}/{len(instrument_ids)} "
-            f"instruments, {total_written} bars written, {duration_s}s"
-        )
-
     return summary
 
 

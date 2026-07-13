@@ -12,7 +12,8 @@ Checks:
 4. Win rate - live win rate vs backtest win rate for same period
 5. HTF bar adequacy - enough bars for HTF EMA warmup
 
-Sends results via Telegram. Designed to run as a daily cron job.
+Logs routine results; sends only failures/degradation via Telegram. Designed to
+run as a daily cron job.
 
 Usage:
   cd ~/live/ralph-trades-v3/engine
@@ -576,12 +577,6 @@ def main():
 
     send_alert = not args.no_telegram
 
-    # Gotcha #81: announce STARTING so a future hang/SIGTERM is diagnosable by the
-    # ABSENCE of an OK/FAILED follow-up rather than total silence.
-    if send_alert:
-        send_telegram("⏳ <b>Ralph Live-Eval</b> - STARTING "
-                      f"(--days {args.days}, window {args.eval_window_days}d)")
-
     try:
         status = run_eval(args)
     except Exception as e:
@@ -597,15 +592,11 @@ def main():
     print(f"\n{'='*70}")
     print(message)
 
-    if send_alert:
+    if send_alert and status["partial"]:
+        # A partial report is degradation, not routine success, and remains loud.
         send_telegram(message)
-        # Explicit OK/FAILED tail line so the run's terminal state is unambiguous.
-        if status["partial"]:
-            send_telegram("⚠️ <b>Ralph Live-Eval</b> - FAILED (partial, soft budget hit)\n"
-                          f"Only {status['evaluated']}/{status['total']} strategies evaluated.")
-        else:
-            send_telegram(f"✅ <b>Ralph Live-Eval</b> - OK "
-                          f"({status['evaluated']}/{status['total']} strategies)")
+        send_telegram("⚠️ <b>Ralph Live-Eval</b> - FAILED (partial, soft budget hit)\n"
+                      f"Only {status['evaluated']}/{status['total']} strategies evaluated.")
         print("\n[Telegram notification sent]")
 
     # Exit non-zero on a partial run so systemd/cron records the degradation.
