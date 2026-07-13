@@ -92,7 +92,8 @@ def collect_overnight_health(target: date) -> Optional[dict[str, Any]]:
         command.extend(
             ["systemctl", "--user", "show", unit, "--property=Id",
              "--property=LoadState", "--property=Result", "--property=ExecMainStatus",
-             "--property=ExecMainStartTimestamp"]
+             "--property=ExecMainStartTimestamp", "--property=ActiveState",
+             "--property=SubState"]
         )
         try:
             proc = subprocess.run(
@@ -115,6 +116,10 @@ def collect_overnight_health(target: date) -> Optional[dict[str, Any]]:
         if record.get("LoadState") != "loaded":
             stale.append(unit)
             statuses[unit] = "unavailable"
+            continue
+        if record.get("ActiveState") in {"active", "activating", "reloading"}:
+            stale.append(unit)
+            statuses[unit] = "in-progress"
             continue
         match = re.search(r"\b\d{4}-\d{2}-\d{2}\b", record.get("ExecMainStartTimestamp", ""))
         expected = expected_run_date(unit, target).isoformat()

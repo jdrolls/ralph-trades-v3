@@ -78,6 +78,7 @@ class DailyDigestTests(unittest.TestCase):
             run_date = "2026-07-09" if unit == "ralph-daily-ibkr-backfill.service" else "2026-07-13"
             stdout = (
                 f"Id={unit}\nLoadState=loaded\nResult=success\nExecMainStatus=0\n"
+                "ActiveState=inactive\nSubState=dead\n"
                 f"ExecMainStartTimestamp=Mon {run_date} 12:00:00 UTC\n"
             )
             return SimpleNamespace(returncode=0, stdout=stdout)
@@ -86,6 +87,24 @@ class DailyDigestTests(unittest.TestCase):
             health = collect_overnight_health(datetime.date(2026, 7, 13))
         self.assertIn("ralph-daily-ibkr-backfill.service", health["stale"])
         self.assertNotEqual([], health["stale"])
+
+    def test_running_oneshot_never_counts_as_green(self):
+        import datetime
+
+        def fake_run(command, **_kwargs):
+            unit = next(part for part in command if part.endswith(".service"))
+            active = "activating" if unit == "ralph-nightly-batch.service" else "inactive"
+            stdout = (
+                f"Id={unit}\nLoadState=loaded\nResult=success\nExecMainStatus=0\n"
+                f"ActiveState={active}\nSubState={'start' if active == 'activating' else 'dead'}\n"
+                "ExecMainStartTimestamp=Mon 2026-07-13 14:05:00 MDT\n"
+            )
+            return SimpleNamespace(returncode=0, stdout=stdout)
+
+        with mock.patch("daily_digest.subprocess.run", side_effect=fake_run):
+            health = collect_overnight_health(datetime.date(2026, 7, 13))
+        self.assertEqual("in-progress", health["statuses"]["ralph-nightly-batch.service"])
+        self.assertIn("ralph-nightly-batch.service", health["stale"])
 
     def test_cli_fixture_dry_run_never_needs_db_or_telegram(self):
         with tempfile.TemporaryDirectory() as tmp:
