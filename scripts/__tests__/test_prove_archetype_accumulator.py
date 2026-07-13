@@ -46,7 +46,14 @@ def make_group(specs, run_at, key, sid_base=1, edge="edge_validated", exec_statu
     gold = M.instrument_root(key.split("|")[0]) in M.GOLD_GATED_ROOTS
     rows = []
     for i, (m, t0, t1) in enumerate(specs):
-        seat = {"t0": t0, "matched": m, "t1": t1, "edge_status": edge, "execution_status": exec_status}
+        seat = {
+            "t0": t0,
+            "matched": m,
+            "t1": t1,
+            "edge_status": edge,
+            "execution_status": exec_status,
+            "regimes": regimes,
+        }
         inh = M.decide_inheritance(seat, status, gold)[0]
         rows.append(
             {
@@ -121,6 +128,62 @@ def test_inherited_status_rederivation_mismatch_flagged():
     rows = make_group([(1, 0, 1)], "2026-06-08", KEY, exec_status="verifying")
     assert rows[0]["archetype_status"] == "archetype_unverified"  # 1 seat -> not verified
     rows[0]["inherited_status"] = "inherit_execution_verified"  # tamper: should be not_inherited
+    v = M.check_group(KEY, "2026-06-08", rows)
+    assert any("re-derivation mismatch" in d["detail"] for d in v), v
+
+
+def test_pre_989_verified_inherit_not_flagged():
+    # A pre-#989 row can legitimately store inherit_execution_verified. Keep
+    # three execution-verified contributors so the epoch-B pooled rule remains
+    # satisfied after making one seat an inheritance candidate.
+    rows = make_group([(10, 0, 10)] * 4, "2026-07-01", KEY, regimes=2,
+                      exec_status="execution_verified")
+    candidate = rows[0]
+    candidate["seat_execution_status"] = "verifying"
+    candidate["inherited_status"] = M.decide_inheritance(
+        {
+            "t0": candidate["seat_t0"],
+            "matched": candidate["seat_matched"],
+            "t1": candidate["seat_t1"],
+            "edge_status": candidate["seat_edge_status"],
+            "execution_status": candidate["seat_execution_status"],
+            "regimes": 2,
+        },
+        candidate["archetype_status"],
+        False,
+    )[0]
+    assert candidate["inherited_status"] == "inherit_execution_verified"
+    assert M.check_group(KEY, "2026-07-01", rows) == []
+
+
+def test_regime_floor_boundary_pending_vs_verified_not_violation():
+    rows = make_group(VERIFIED, "2026-06-08", KEY, regimes=2)
+    candidate = rows[0]
+    candidate["inherited_status"] = M.decide_inheritance(
+        {
+            "t0": candidate["seat_t0"],
+            "matched": candidate["seat_matched"],
+            "t1": candidate["seat_t1"],
+            "edge_status": candidate["seat_edge_status"],
+            "execution_status": candidate["seat_execution_status"],
+            "regimes": 0,
+        },
+        candidate["archetype_status"],
+        False,
+    )[0]
+    assert candidate["inherited_status"] == "inherit_pending"
+    assert M.check_group(KEY, "2026-06-08", rows) == []
+
+    verdict = M.prove(rows)
+    assert verdict["inherited_regime_floor_audited"] is False
+    assert verdict["inherited_regime_floor_boundary_hits"] == 1
+
+
+def test_regime_floor_boundary_reverse_mismatch_still_flagged():
+    rows = make_group([(4, 0, 4), (13, 0, 13), (13, 0, 13)],
+                      "2026-06-08", KEY, regimes=2)
+    assert rows[0]["inherited_status"] == "inherit_pending"
+    rows[0]["inherited_status"] = "inherit_execution_verified"
     v = M.check_group(KEY, "2026-06-08", rows)
     assert any("re-derivation mismatch" in d["detail"] for d in v), v
 
@@ -224,6 +287,8 @@ def test_empty_history_fails_by_default():
     assert M.empty_verdict(allow_empty=False)["fidelity_pass"] is False
     assert M.empty_verdict(allow_empty=True)["fidelity_pass"] is True
     assert M.empty_verdict(allow_empty=False)["flip_authorized"] is False
+    assert M.empty_verdict(allow_empty=False)["inherited_regime_floor_audited"] is False
+    assert M.empty_verdict(allow_empty=False)["inherited_regime_floor_boundary_hits"] == 0
 
 
 # --- Criteria-epoch fidelity (issue #871) ----------------------------------
