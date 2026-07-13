@@ -67,6 +67,13 @@ STALE_EXEC_VERIFY_HOURS="${RALPH_FUNNEL_STALE_EXEC_VERIFY_HOURS:-96}"
 STALE_EDGE_HOURS="${RALPH_FUNNEL_STALE_EDGE_HOURS:-72}"
 STALE_LINKER_HOURS="${RALPH_FUNNEL_STALE_LINKER_HOURS:-72}"
 
+# #986 evidence-throughput guard.  A rate must have at least this many events in
+# the preceding seven-day window before it is compared.  This intentionally
+# avoids treating a 0/1 quiet-week fluctuation as a collapse.  The current rate
+# fires when it is strictly below previous_7d * ratio (default: a >=50% fall).
+RATE_COLLAPSE_RATIO="${RALPH_FUNNEL_RATE_COLLAPSE_RATIO:-0.50}"
+RATE_MIN_BASELINE="${RALPH_FUNNEL_RATE_MIN_BASELINE:-2}"
+
 log() { echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') funnel-freshness-watchdog: $*"; }
 err() { echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') funnel-freshness-watchdog ERROR: $*" >&2; }
 
@@ -166,6 +173,138 @@ fi
 rm -f "$PSQL_ERR"
 
 # --------------------------------------------------------------------------
+# 1b. Evidence-throughput snapshot (current 7d vs preceding 7d).
+#
+# A "matched trade" is one CLOSED live_position that has at least one linked
+# non-pre-session NT execution. The position (not fill) count avoids counting
+# entry+exit legs twice. `matched_trades_fleet` is deliberately fleet-wide:
+# every non-test live_strategies row, regardless of bench status or enablement.
+# The per-seat and on-pace rates use the separate, exact promotion cohort:
+# enabled role=bench rows with execution_status='verifying' (never pending).
+# execution_verified_at is the only available verdict timestamp (there is no
+# verdict-history table), so it is a transition proxy, not an immutable event
+# log.
+# --------------------------------------------------------------------------
+read -r -d '' RATE_QUERY <<'SQL' || true
+WITH bounds AS (
+  SELECT now() AS now_ts, now() - interval '7 days' AS current_start,
+         now() - interval '14 days' AS previous_start
+), verifying_seats AS (
+  SELECT ls.id,
+         GREATEST(
+           COALESCE(ls.execution_evidence_reset_at, '-infinity'::timestamp),
+           COALESCE((SELECT max(ftb.enrolled_at) FROM forward_test_bench ftb
+                     WHERE ftb.winner_id = ls.winner_id AND ftb.sim_account_id = ls.sim_account_id), '-infinity'::timestamp),
+           COALESCE(ls.created_at, now())
+         ) AS evidence_start
+  FROM live_strategies ls
+  WHERE ls.role = 'bench' AND ls.is_enabled = TRUE
+    AND ls.execution_status = 'verifying'
+), fleet_matched AS (
+  SELECT DISTINCT lp.id, lp.closed_at
+  FROM live_positions lp
+  JOIN live_strategies ls ON ls.id = lp.live_strategy_id
+  CROSS JOIN bounds b
+  WHERE lp.closed_at IS NOT NULL
+    AND lp.closed_at >= b.previous_start
+    AND COALESCE(ls.role, '') <> 'test'
+    AND EXISTS (
+      SELECT 1 FROM nt_executions ne
+      WHERE ne.matched_position_id = lp.id
+        AND COALESCE(ne.classification, '') <> 'pre_session_test'
+    )
+), verifying_matched AS (
+  SELECT DISTINCT lp.live_strategy_id, lp.id, lp.closed_at
+  FROM live_positions lp
+  JOIN verifying_seats s ON s.id = lp.live_strategy_id
+  CROSS JOIN bounds b
+  WHERE lp.closed_at IS NOT NULL
+    AND lp.closed_at >= b.previous_start
+    AND lp.closed_at >= s.evidence_start
+    AND EXISTS (
+      SELECT 1 FROM nt_executions ne
+      WHERE ne.matched_position_id = lp.id
+        AND COALESCE(ne.classification, '') <> 'pre_session_test'
+    )
+), fleet_totals AS (
+  SELECT
+    (SELECT count(*) FROM live_strategies ls
+      WHERE COALESCE(ls.role, '') <> 'test')::bigint AS strategy_count,
+    count(*) FILTER (WHERE fm.closed_at >= b.current_start)::bigint AS matched_current,
+    count(*) FILTER (WHERE fm.closed_at >= b.previous_start AND fm.closed_at < b.current_start)::bigint AS matched_previous
+  FROM bounds b LEFT JOIN fleet_matched fm ON TRUE
+), verifying_totals AS (
+  SELECT
+    (SELECT count(*) FROM verifying_seats)::bigint AS seat_count,
+    count(*) FILTER (WHERE m.closed_at >= b.current_start)::bigint AS matched_current,
+    count(*) FILTER (WHERE m.closed_at >= b.previous_start AND m.closed_at < b.current_start)::bigint AS matched_previous,
+    count(DISTINCT m.live_strategy_id) FILTER (
+      WHERE m.closed_at >= b.current_start
+    )::bigint AS seats_with_current_matches
+  FROM bounds b LEFT JOIN verifying_matched m ON TRUE
+), pace AS (
+  SELECT count(*)::bigint AS current_count
+  FROM (
+    SELECT s.id
+    FROM verifying_seats s CROSS JOIN bounds b
+    LEFT JOIN live_positions lp ON lp.live_strategy_id = s.id
+      AND lp.closed_at IS NOT NULL AND lp.closed_at >= s.evidence_start
+      AND EXISTS (SELECT 1 FROM nt_executions ne WHERE ne.matched_position_id = lp.id
+                  AND COALESCE(ne.classification, '') <> 'pre_session_test')
+    GROUP BY s.id, s.evidence_start, b.now_ts
+    HAVING COALESCE(sum(CASE WHEN lp.closed_at >= b.current_start THEN 1 ELSE 0 END), 0)::numeric
+             * GREATEST(0, EXTRACT(EPOCH FROM ((s.evidence_start + interval '90 days') - b.now_ts)) / 86400.0) / 7.0
+           + COALESCE(sum(CASE WHEN lp.closed_at >= s.evidence_start THEN 1 ELSE 0 END), 0) >= 20
+       AND b.now_ts < s.evidence_start + interval '90 days'
+  ) on_pace
+), previous_pace AS (
+  SELECT count(*)::bigint AS previous_count
+  FROM (
+    SELECT s.id
+    FROM verifying_seats s CROSS JOIN bounds b
+    LEFT JOIN live_positions lp ON lp.live_strategy_id = s.id
+      AND lp.closed_at IS NOT NULL AND lp.closed_at >= s.evidence_start
+      AND EXISTS (SELECT 1 FROM nt_executions ne WHERE ne.matched_position_id = lp.id
+                  AND COALESCE(ne.classification, '') <> 'pre_session_test')
+    GROUP BY s.id, s.evidence_start, b.current_start
+    HAVING COALESCE(sum(CASE WHEN lp.closed_at >= b.previous_start AND lp.closed_at < b.current_start THEN 1 ELSE 0 END), 0)::numeric
+             * GREATEST(0, EXTRACT(EPOCH FROM ((s.evidence_start + interval '90 days') - b.current_start)) / 86400.0) / 7.0
+           + COALESCE(sum(CASE WHEN lp.closed_at >= s.evidence_start AND lp.closed_at < b.current_start THEN 1 ELSE 0 END), 0) >= 20
+       AND b.current_start < s.evidence_start + interval '90 days'
+  ) on_pace
+), verdicts AS (
+  SELECT count(*) FILTER (WHERE ls.execution_verified_at >= b.current_start)::bigint AS current_count,
+         count(*) FILTER (WHERE ls.execution_verified_at >= b.previous_start
+                            AND ls.execution_verified_at < b.current_start)::bigint AS previous_count,
+         count(*)::bigint AS strategy_count
+  FROM live_strategies ls CROSS JOIN bounds b
+  WHERE COALESCE(ls.role, '') <> 'test'
+)
+SELECT 'rate|matched_trades_fleet|' || t.matched_current || '|' || t.matched_previous || '|' || t.strategy_count
+FROM fleet_totals t
+UNION ALL
+SELECT 'rate|matched_trades_per_enabled_verifying_seat_milli|' ||
+       CASE WHEN t.seat_count = 0 THEN 0 ELSE (t.matched_current * 1000 / t.seat_count) END || '|' ||
+       CASE WHEN t.seat_count = 0 THEN 0 ELSE (t.matched_previous * 1000 / t.seat_count) END || '|' || t.seat_count
+FROM verifying_totals t
+UNION ALL
+SELECT 'rate|seats_on_pace|' || p.current_count || '|' || pp.previous_count || '|' || t.seat_count
+FROM pace p CROSS JOIN previous_pace pp CROSS JOIN verifying_totals t
+UNION ALL
+SELECT 'rate|execution_verdicts|' || v.current_count || '|' || v.previous_count || '|' || v.strategy_count
+FROM verdicts v
+SQL
+
+RATE_ERR="$(mktemp "${TMPDIR:-/tmp}/funnel-freshness-rate-err.XXXXXX")"
+RATE_ROWS_RAW=""
+if ! RATE_ROWS_RAW=$(PGPASSWORD="$PGPASS_VAL" "$PSQL_BIN" -h "$PGHOST_VAL" -p "$PGPORT_VAL" -U "$PGUSER_VAL" -d "$PGDB_VAL" -qAt -c "$RATE_QUERY" 2>"$RATE_ERR"); then
+    err "psql evidence-rate query failed: $(cat "$RATE_ERR" 2>/dev/null)"
+    rm -f "$RATE_ERR"
+    exit 1
+fi
+rm -f "$RATE_ERR"
+
+# --------------------------------------------------------------------------
 # 2. Per-stage human label, threshold, and recovery hint.
 # --------------------------------------------------------------------------
 stage_label() {
@@ -195,6 +334,90 @@ stage_recovery() {
         *)             echo "(no recovery hint)" ;;
     esac
 }
+
+rate_label() {
+    case "$1" in
+        matched_trades_fleet) echo "matched trades/week (fleet)" ;;
+        matched_trades_per_enabled_verifying_seat_milli) echo "matched trades/week per enabled verifying seat" ;;
+        seats_on_pace) echo "enabled verifying seats on pace for 20 matched trades / 90d" ;;
+        execution_verdicts) echo "execution verdicts/week (current execution_verified_at transitions)" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+rate_scope_label() {
+    case "$1" in
+        matched_trades_fleet) echo "non-test live strategies" ;;
+        execution_verdicts) echo "non-test live strategies" ;;
+        *) echo "enabled verifying bench seats" ;;
+    esac
+}
+
+# --------------------------------------------------------------------------
+# 2b. Rate-collapse fire/clear.  Rate state is intentionally an *active
+# collapse latch*, rather than a timestamp key: both seven-day windows move on
+# every daily run, so content-keying here would re-alert for the same outage.
+# A recovered metric clears the latch; a later collapse then fires once anew.
+# --------------------------------------------------------------------------
+RATE_LINES_SEEN=0
+RATE_FIRED=0
+while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    RATE_LINES_SEEN=$((RATE_LINES_SEEN + 1))
+    IFS='|' read -r KIND RATE_NAME RATE_CURRENT RATE_PREVIOUS RATE_SEATS EXTRA <<< "$line"
+    if [[ "$KIND" != "rate" || -n "${EXTRA:-}" || ! "$RATE_CURRENT" =~ ^[0-9]+$ || ! "$RATE_PREVIOUS" =~ ^[0-9]+$ || ! "$RATE_SEATS" =~ ^[0-9]+$ ]]; then
+        err "unexpected psql evidence-rate output: '${line}'"
+        exit 1
+    fi
+    if ! [[ "$RATE_MIN_BASELINE" =~ ^[0-9]+$ ]] || ! awk -v r="$RATE_COLLAPSE_RATIO" 'BEGIN { exit !(r > 0 && r < 1) }'; then
+        err "invalid rate thresholds: RALPH_FUNNEL_RATE_MIN_BASELINE='$RATE_MIN_BASELINE' RALPH_FUNNEL_RATE_COLLAPSE_RATIO='$RATE_COLLAPSE_RATIO'"
+        exit 1
+    fi
+    RATE_SCOPE="$(rate_scope_label "$RATE_NAME")"
+
+    # No baseline means no inference: report the metric, but do not alert.
+    if (( RATE_PREVIOUS < RATE_MIN_BASELINE )); then
+        log "rate $RATE_NAME current_7d=$RATE_CURRENT previous_7d=$RATE_PREVIOUS ${RATE_SCOPE}=$RATE_SEATS; baseline insufficient (min $RATE_MIN_BASELINE), skipping collapse alert."
+        continue
+    fi
+
+    if awk -v c="$RATE_CURRENT" -v p="$RATE_PREVIOUS" -v r="$RATE_COLLAPSE_RATIO" 'BEGIN { exit !(c < p * r) }'; then
+        RATE_STATE_FILE="$STATE_DIR/funnel-evidence-rate-${RATE_NAME}-collapse-active"
+        if [[ -f "$RATE_STATE_FILE" ]]; then
+            log "rate $RATE_NAME collapsed (current_7d=$RATE_CURRENT previous_7d=$RATE_PREVIOUS) but already alerted. Suppressing."
+            continue
+        fi
+        LABEL="$(rate_label "$RATE_NAME")"
+        MSG="📉 <b>Funnel evidence-rate collapse: ${LABEL}</b>%0A%0A"
+        MSG="${MSG}Current 7d: <b>${RATE_CURRENT}</b>; previous 7d: <b>${RATE_PREVIOUS}</b>; ${RATE_SCOPE}: ${RATE_SEATS}.%0A"
+        MSG="${MSG}Current rate is below ${RATE_COLLAPSE_RATIO}× the prior week (minimum baseline ${RATE_MIN_BASELINE}).%0A%0A"
+        MSG="${MSG}This is a synthetic throughput alert (#986), independent of MAX-timestamp freshness.%0A"
+        MSG="${MSG}It fires once per collapse and clears after recovery. Excludes pre-session test executions."
+        if send_telegram "$MSG"; then
+            RATE_FIRED=$((RATE_FIRED + 1))
+            if echo "current_7d=$RATE_CURRENT previous_7d=$RATE_PREVIOUS" > "$RATE_STATE_FILE"; then
+                log "RATE-FIRED for $RATE_NAME: current_7d=$RATE_CURRENT previous_7d=$RATE_PREVIOUS"
+            else
+                err "RATE-FIRED for $RATE_NAME but state-file write failed ($RATE_STATE_FILE) — next run may duplicate this alert."
+            fi
+        else
+            err "RATE-FIRE-FAILED for $RATE_NAME: alert delivery failed; state file unchanged so next run retries."
+        fi
+    else
+        RATE_STATE_FILE="$STATE_DIR/funnel-evidence-rate-${RATE_NAME}-collapse-active"
+        if [[ -f "$RATE_STATE_FILE" ]]; then
+            rm -f "$RATE_STATE_FILE" || true
+            log "rate $RATE_NAME recovered (current_7d=$RATE_CURRENT previous_7d=$RATE_PREVIOUS); cleared collapse state."
+        else
+            log "rate $RATE_NAME current_7d=$RATE_CURRENT previous_7d=$RATE_PREVIOUS ${RATE_SCOPE}=$RATE_SEATS. OK."
+        fi
+    fi
+done <<< "$RATE_ROWS_RAW"
+
+if (( RATE_LINES_SEEN != 4 )); then
+    err "psql returned $RATE_LINES_SEEN evidence-rate rows (expected 4) — watchdog impaired."
+    exit 1
+fi
 
 # --------------------------------------------------------------------------
 # 3. Per-stage fire/clear (once per outage, keyed on max(ts) content).
@@ -285,5 +508,5 @@ if (( LINES_SEEN == 0 )); then
     exit 1
 fi
 
-log "run complete: stages=$LINES_SEEN stale_stages=$STALE_STAGES fired=$FIRED"
+log "run complete: stages=$LINES_SEEN stale_stages=$STALE_STAGES fired=$FIRED rate_rows=$RATE_LINES_SEEN rate_fired=$RATE_FIRED"
 exit 0
