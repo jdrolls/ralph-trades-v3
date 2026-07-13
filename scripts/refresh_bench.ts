@@ -2293,7 +2293,7 @@ async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
   // #988: shadow data is advisory for the reservation only. A missing table or
   // failed read returns an empty map, which deterministically spills every
   // reserved seat back into the established diversified flow.
-  const nearVerifiedArchetypes = await loadNearVerifiedArchetypes(sql);
+  const nearVerifiedArchetypes = await loadNearVerifiedArchetypes(sql, summary);
   for (const cfg of cfgs) {
     if (!cfg.enabled) continue;
     await enrollFirm(sql, opts, summary, cfg, crossFirmEnrolledWinnerIds, sessionGate, nearVerifiedArchetypes);
@@ -2671,7 +2671,7 @@ async function loadCrossFirmEnrolledWinnerIds(sql: Sql): Promise<Set<string>> {
  * This is deliberately fail-open-to-normal: shadow is optional advisory evidence,
  * never a reason for the existing coverage/diversified path to stop filling seats.
  */
-async function loadNearVerifiedArchetypes(sql: Sql): Promise<Map<string, NearVerifiedArchetype>> {
+async function loadNearVerifiedArchetypes(sql: Sql, summary?: RefreshSummary): Promise<Map<string, NearVerifiedArchetype>> {
   try {
     const rows = await sql<{
       archetype_key: string;
@@ -2689,8 +2689,12 @@ async function loadNearVerifiedArchetypes(sql: Sql): Promise<Map<string, NearVer
     `;
     const result = new Map<string, NearVerifiedArchetype>();
     for (const row of rows) {
-      const pooledMatched = Number(row.pooled_matched ?? 0);
-      const pooledT0 = Number(row.pooled_t0 ?? 0);
+      // Fail-CLOSED on uncertainty (mirrors slFloorVerdict / the picker's money-path
+      // posture): a NULL/NaN pooled_matched or pooled_t0 is "unknown", NOT "verified" —
+      // never let a missing count coerce to 0 and thereby pass the pooled_t0===0 gate.
+      const pooledMatched = row.pooled_matched === null ? NaN : Number(row.pooled_matched);
+      const pooledT0 = row.pooled_t0 === null ? NaN : Number(row.pooled_t0);
+      if (!Number.isFinite(pooledMatched) || !Number.isFinite(pooledT0)) continue;
       if (pooledMatched < NEAR_VERIFIED_MIN_POOLED_MATCHED || pooledT0 !== 0) continue;
       result.set(row.archetype_key, {
         akey: row.archetype_key,
@@ -2701,9 +2705,15 @@ async function loadNearVerifiedArchetypes(sql: Sql): Promise<Map<string, NearVer
     }
     return result;
   } catch (error) {
+    // Fail-open on VALUE (spill reserved seats to the normal pool so enrollment never
+    // stalls) but NOT on VISIBILITY: record the degraded read in summary.rowErrors so
+    // it reaches the Telegram digest / learning JSONL. Without this a broken shadow
+    // read and a legitimately-empty near-verified set look identical (planned=0), and
+    // #988 could be silently dead for weeks — the repo's own silent-cron trap (gotcha #81).
     process.stderr.write(
       `refresh_bench #988: shadow snapshot unavailable; reserved slice spills to normal pool: ${(error as Error).message}\n`,
     );
+    if (summary) pushRowError(summary, '#988 near-verified shadow read failed (reserved slice spilled to normal pool)', error);
     return new Map();
   }
 }

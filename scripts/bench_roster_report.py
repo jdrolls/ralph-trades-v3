@@ -452,7 +452,7 @@ def compute_reserved_slice_composition(inventory_rows, latest_shadow_rows):
     return records
 
 
-def _write_report(path, bench_records, gap_records, reserved_slice_records):
+def _write_report(path, bench_records, gap_records, reserved_slice_records, shadow_available=True):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     counts = Counter(record["classification"] for record in bench_records)
     summary = {
@@ -463,6 +463,7 @@ def _write_report(path, bench_records, gap_records, reserved_slice_records):
         "reserved_slice": {
             "active_bench_seats": sum(record["active_bench_seats"] for record in reserved_slice_records),
             "archetypes": len(reserved_slice_records),
+            "shadow_available": bool(shadow_available),
             "scope": "active roster composition only; not an enrollment plan or fill claim",
         },
     }
@@ -537,7 +538,14 @@ def _load_discovery_winners(db):
 
 
 def _load_latest_shadow_verdicts(db):
-    """One latest row per archetype; a missing optional shadow table is benign."""
+    """One latest row per archetype. Returns (rows, shadow_available).
+
+    A missing/unreadable optional shadow table is benign for VALUE (reserved
+    composition is simply empty) but must be distinguishable from a real
+    "no near-verified archetypes today" — otherwise an operator reading only the
+    summary can't tell a broken read from an empty result. shadow_available=False
+    means the table could not be read; True means it was read (possibly empty).
+    """
     from sqlalchemy import text
 
     try:
@@ -550,7 +558,7 @@ def _load_latest_shadow_verdicts(db):
         ).fetchall()
     except Exception as exc:
         print(f"WARN: bench_roster_report — shadow snapshot unavailable; reserved composition empty: {exc}")
-        return []
+        return [], False
     return [
         {
             "archetype_key": _row_get(row, "archetype_key"),
@@ -559,7 +567,7 @@ def _load_latest_shadow_verdicts(db):
             "run_at": _row_get(row, "run_at"),
         }
         for row in rows
-    ]
+    ], True
 
 
 def _run_historical_rescore(report_path):
@@ -667,7 +675,7 @@ def run(args):
         inventory = [normalize_inventory_row(row, winner_context) for row in inventory_raw]
         historical = [normalize_historical_row(row, winner_context) for row in historical_raw]
         discovery = _load_discovery_winners(db)
-        latest_shadow = _load_latest_shadow_verdicts(db)
+        latest_shadow, shadow_available = _load_latest_shadow_verdicts(db)
     finally:
         db.close()
 
@@ -690,8 +698,14 @@ def run(args):
     active_winner_ids = set(row["winner_id"] for row in inventory if row.get("role") in {"bench", "live"})
     gap_records = compute_evidence_gaps(historical, discovery, min_keep, max(_safe_int(args.top_gaps, 10), 0), active_winner_ids)
     reserved_slice_records = compute_reserved_slice_composition(inventory, latest_shadow)
+    if not shadow_available:
+        print(
+            "ALARM: bench_roster_report — archetype_shadow_verdicts unreadable; reserved-slice "
+            "composition is EMPTY because the shadow read FAILED, not because there are no "
+            "near-verified archetypes. Check the shadow table / archetype_verify producer."
+        )
     report_path = _report_path(args)
-    summary = _write_report(report_path, bench_records, gap_records, reserved_slice_records)
+    summary = _write_report(report_path, bench_records, gap_records, reserved_slice_records, shadow_available)
 
     if args.json:
         print(_json_dump({
