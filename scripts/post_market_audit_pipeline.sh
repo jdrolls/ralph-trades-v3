@@ -61,6 +61,7 @@
 #   strategies=N
 #   trades=N
 #   cat_f_bugs=N
+#   category_i_filed=#N|none|skipped_gh_failed|dry_run
 #   orphans=N
 #   phantoms=N
 #   issues=#N #N
@@ -198,6 +199,55 @@ append_occurrence() {
   if ! mkdir -p "$(dirname "$OCCURRENCE_LEDGER")" || ! printf '%s\n' "$row" >> "$OCCURRENCE_LEDGER"; then
     abort "could not append occurrence ledger row to $OCCURRENCE_LEDGER"
   fi
+}
+
+CATEGORY_I_FINDING_RE='^    \[I/([a-z_]+)\] strategy_id=([0-9]+) count=([0-9]+) top_gate=(.*)$'
+
+parse_category_i_findings() {
+  local audit_output="${1:-}"
+  local line
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ $CATEGORY_I_FINDING_RE ]]; then
+      printf '%s\n' "$line"
+    fi
+  done <<< "$audit_output"
+}
+
+category_i_qualifies() {
+  local count="${1:-}"
+  local top_gate="${2:-}"
+  local normalized_gate
+
+  [[ "$count" =~ ^[0-9]+$ ]] || return 1
+  if (( 10#$count >= 2 )); then
+    return 0
+  fi
+
+  normalized_gate="$(printf '%s' "$top_gate" | tr '[:upper:]' '[:lower:]')"
+  [[ -z "$normalized_gate" || "$normalized_gate" == "none" || "$normalized_gate" == "unknown" ]]
+}
+
+category_i_signature() {
+  local sid="${1:-}"
+
+  [[ "$sid" =~ ^[0-9]+$ ]] || return 1
+  printf 'CATEGORY_I Strategy %s\n' "$sid"
+}
+
+category_i_evidence_for_line() {
+  local audit_output="${1:-}"
+  local finding_line="${2:-}"
+
+  printf '%s\n' "$audit_output" | awk -v target="$finding_line" '
+    $0 == target {
+      print
+      if ((getline detail_line) > 0 && detail_line ~ /^      /) {
+        print detail_line
+      }
+      exit
+    }
+  '
 }
 
 # cat_f_instrument <line> prints the Cat-F finding instrument. Normal finding
@@ -1288,6 +1338,7 @@ SOAK_NL=$'\n'   # explicit newline for the SOAK_LINES join — shell-independent
                 # (bash expands $'\n' inside "" but zsh does not; this removes the ambiguity)
 GH_FAILED=0
 REOPENED_SIGS=""
+CATEGORY_I_FILED="none"
 
 # Closed issues are verified before fresh filing. A successful reopen supplies
 # the issue list entry and suppresses only the duplicate fresh occurrence.
@@ -1432,6 +1483,154 @@ Auto-filed by post_market_audit_pipeline.sh (closes dora-cc#93)."
         "audit-degraded,umbrella"
       fi
     fi
+  fi
+fi
+
+# Step 5b — File Category I suppression-divergence tracker (Mac-local, dedup-guarded)
+CATEGORY_I_LINES="$(parse_category_i_findings "$AUDIT_OUTPUT")"
+if [[ -n "$CATEGORY_I_LINES" ]]; then
+  CATEGORY_I_COUNT=0
+  CATEGORY_I_SIDS=""
+  CATEGORY_I_QUALIFYING_SIDS=""
+  CATEGORY_I_TABLE_ROWS=""
+  CATEGORY_I_EVIDENCE=""
+  CATEGORY_I_CHECKLIST=""
+
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    if ! [[ "$line" =~ $CATEGORY_I_FINDING_RE ]]; then
+      continue
+    fi
+
+    CATEGORY_I_SUBKIND="${BASH_REMATCH[1]}"
+    CATEGORY_I_SID="${BASH_REMATCH[2]}"
+    CATEGORY_I_GAP_COUNT="${BASH_REMATCH[3]}"
+    CATEGORY_I_TOP_GATE="${BASH_REMATCH[4]}"
+    CATEGORY_I_COUNT=$((CATEGORY_I_COUNT + 1))
+
+    if [[ -n "$CATEGORY_I_SIDS" ]]; then
+      CATEGORY_I_SIDS+=$'\n'
+    fi
+    CATEGORY_I_SIDS+="$CATEGORY_I_SID"
+
+    CATEGORY_I_QUALIFIES="no"
+    if category_i_qualifies "$CATEGORY_I_GAP_COUNT" "$CATEGORY_I_TOP_GATE"; then
+      CATEGORY_I_QUALIFIES="yes"
+      if [[ -n "$CATEGORY_I_QUALIFYING_SIDS" ]]; then
+        CATEGORY_I_QUALIFYING_SIDS+=$'\n'
+      fi
+      CATEGORY_I_QUALIFYING_SIDS+="$CATEGORY_I_SID"
+    fi
+
+    CATEGORY_I_TABLE_ROWS+="| $CATEGORY_I_SID | $CATEGORY_I_SUBKIND | $CATEGORY_I_GAP_COUNT | $CATEGORY_I_TOP_GATE | $CATEGORY_I_QUALIFIES |"$'\n'
+    CATEGORY_I_EVIDENCE_ENTRY="$(category_i_evidence_for_line "$AUDIT_OUTPUT" "$line")"
+    if [[ -z "$CATEGORY_I_EVIDENCE_ENTRY" ]]; then
+      log "step5b: evidence lookup empty for sid $CATEGORY_I_SID; using raw finding line"
+      CATEGORY_I_EVIDENCE_ENTRY="$line"
+    fi
+    if [[ -n "$CATEGORY_I_EVIDENCE" ]]; then
+      CATEGORY_I_EVIDENCE+=$'\n'
+    fi
+    CATEGORY_I_EVIDENCE+="$CATEGORY_I_EVIDENCE_ENTRY"
+    CATEGORY_I_CHECKLIST+="- [ ] sid $CATEGORY_I_SID: root-caused | demoted-explainable | deferred → #issue"$'\n'
+  done <<< "$CATEGORY_I_LINES"
+
+  if [[ "$CATEGORY_I_COUNT" -gt 0 && -n "$CATEGORY_I_QUALIFYING_SIDS" ]]; then
+    CATEGORY_I_SORTED_SIDS="$(printf '%s\n' "$CATEGORY_I_SIDS" | sort -n | awk '
+      BEGIN { separator = "" }
+      { printf "%s%s", separator, $0; separator = ", " }
+      END { print "" }
+    ')"
+    CATEGORY_I_QUALIFYING_SIDS="$(printf '%s\n' "$CATEGORY_I_QUALIFYING_SIDS" | sort -nu)"
+    CATEGORY_I_TITLE="[Category I $AUDIT_DATE] $CATEGORY_I_COUNT strategies suppression divergence ($CATEGORY_I_SORTED_SIDS)"
+    CATEGORY_I_BODY="## Category I — Suppression Divergence Tracker — $AUDIT_DATE
+
+Engine emitted signals that did not reach the broker. Each strategy below MUST be
+dispositioned before this tracker is closed.
+
+| sid | subkind | emit_gap (count) | top_gate | qualifies |
+|-----|---------|------------------|----------|-----------|
+${CATEGORY_I_TABLE_ROWS}
+### Evidence
+
+\`\`\`
+$CATEGORY_I_EVIDENCE
+\`\`\`
+
+### Per-sid disposition checklist (ALL must be checked before closing)
+${CATEGORY_I_CHECKLIST}
+## Context
+- Audit run: $AUDIT_STARTED_AT
+- Filing rule: count>=2 OR unknown/empty top_gate (deterministic, #982)
+- Reported by: post_market_audit_pipeline.sh (#982)
+
+*This tracker must not be closed until every sid above is dispositioned.*"
+
+    if [[ "$DRY_RUN" == "1" ]]; then
+      log "step5b: DRY_RUN — Category I tracker for ($CATEGORY_I_SORTED_SIDS) not filed"
+      CATEGORY_I_FILED="dry_run"
+    elif [[ "$GH_FAILED" -ne 0 ]]; then
+      log "step5b: CRITICAL — Category I qualifying finding(s) for sids ($CATEGORY_I_SORTED_SIDS) NOT filed because an earlier gh call failed this run (GH_FAILED=1); will retry next audit"
+      CATEGORY_I_FILED="skipped_gh_failed"
+    else
+      log "step5b: checking Category I tracker dedup for $CATEGORY_I_COUNT finding(s)"
+      CATEGORY_I_LIST="$($PMAUDIT_GH_CMD issue list \
+        --repo "$REPO" \
+        --search "Category I $AUDIT_DATE" \
+        --state all \
+        --json number,title --limit 50 2>&1)"
+      CATEGORY_I_LIST_EXIT=$?
+
+      if [[ "$CATEGORY_I_LIST_EXIT" -ne 0 ]]; then
+        log "Category I gh issue list FAILED (exit=$CATEGORY_I_LIST_EXIT): $CATEGORY_I_LIST"
+        log "skipping Category I issue creation to avoid duplicate filings"
+        GH_FAILED=1
+        CATEGORY_I_FILED="skipped_gh_failed"
+      elif ! printf '%s' "$CATEGORY_I_LIST" | /usr/bin/jq -e 'type == "array"' >/dev/null 2>&1; then
+        log "Category I gh issue list returned malformed JSON; skipping creation to avoid duplicate filings"
+        GH_FAILED=1
+        CATEGORY_I_FILED="skipped_gh_failed"
+      else
+        CATEGORY_I_EXISTING_NUM="$(printf '%s' "$CATEGORY_I_LIST" \
+          | /usr/bin/jq -r --arg prefix "[Category I $AUDIT_DATE]" \
+            '.[] | select((.title | type == "string") and (.title | startswith($prefix))) | .number // empty' 2>/dev/null \
+          | sort -n | head -1)"
+        CATEGORY_I_ACTION=""
+        CATEGORY_I_ISSUE=""
+
+        if [[ -n "$CATEGORY_I_EXISTING_NUM" && ! "$CATEGORY_I_EXISTING_NUM" =~ ^[0-9]+$ ]]; then
+          log "Category I dedup returned non-numeric issue '$CATEGORY_I_EXISTING_NUM'; skipping creation"
+          GH_FAILED=1
+          CATEGORY_I_FILED="skipped_gh_failed"
+        elif [[ -n "$CATEGORY_I_EXISTING_NUM" ]]; then
+          log "dedup: already filed #$CATEGORY_I_EXISTING_NUM for $CATEGORY_I_TITLE"
+          CATEGORY_I_ACTION="dedup_skip"
+          CATEGORY_I_ISSUE="$CATEGORY_I_EXISTING_NUM"
+        elif CATEGORY_I_CREATED_ISSUE="$(create_github_issue "$CATEGORY_I_TITLE" "execution-fidelity" "$CATEGORY_I_BODY")"; then
+          CATEGORY_I_ACTION="fresh"
+          CATEGORY_I_ISSUE="$CATEGORY_I_CREATED_ISSUE"
+        else
+          log "Category I issue creation failed; skipping occurrence ledger writes"
+          GH_FAILED=1
+          CATEGORY_I_FILED="skipped_gh_failed"
+        fi
+
+        if [[ -n "$CATEGORY_I_ACTION" && -n "$CATEGORY_I_ISSUE" ]]; then
+          CATEGORY_I_FILED="#$CATEGORY_I_ISSUE"
+          ISSUE_LIST="$ISSUE_LIST #$CATEGORY_I_ISSUE"
+          while IFS= read -r CATEGORY_I_QUALIFYING_SID; do
+            [[ -z "$CATEGORY_I_QUALIFYING_SID" ]] && continue
+            if ! CATEGORY_I_OCCURRENCE_SIGNATURE="$(category_i_signature "$CATEGORY_I_QUALIFYING_SID")"; then
+              log "Category I occurrence skipped for invalid sid '$CATEGORY_I_QUALIFYING_SID'"
+              continue
+            fi
+            append_occurrence "$AUDIT_DATE" "$CATEGORY_I_OCCURRENCE_SIGNATURE" "$CATEGORY_I_ACTION" "$CATEGORY_I_ISSUE"
+          done <<< "$CATEGORY_I_QUALIFYING_SIDS"
+        fi
+      fi
+    fi
+  else
+    log "step5b: Category I findings present but none qualify for filing"
   fi
 fi
 
@@ -1628,6 +1827,7 @@ audit_date=$AUDIT_DATE
 strategies=$STRATEGY_COUNT
 trades=$TRADE_COUNT
 cat_f_bugs=$CAT_F_COUNT
+category_i_filed=$CATEGORY_I_FILED
 soaking=$SOAK_COUNT
 orphans=$ORPHAN_COUNT
 phantoms=$PHANTOM_COUNT
