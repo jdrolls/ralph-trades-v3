@@ -439,16 +439,24 @@ export default function StrategyDetailPage() {
 
   const deployedNote = `Deployed ${formatShortDate(strategy.created_at)} · showing only this strategy's trades on ${strategy.account_name}`;
 
-  // Label anchored to the latest backtest exit actually shown (latest_trade_at), NOT the run's
-  // configured backtest_end — those differ when the strategy stopped trading before the run was
-  // recorded, and the rows shown follow latest_trade_at.
+  // Label anchored to the latest backtest exit actually shown (latest_trade_at), NOT the
+  // configured backtest_end — those differ when a strategy stopped trading before the window ended.
   const scaleNote = scaledTo != null
     ? `scaled to ${scaledTo} contract${scaledTo !== 1 ? 's' : ''}`
     : 'per 1 contract — live contract size unavailable';
+  const latestTradeMs = backtest_meta?.latest_trade_at ? Date.parse(backtest_meta.latest_trade_at) : NaN;
+  const latestTradeAt = Number.isFinite(latestTradeMs) ? backtest_meta?.latest_trade_at : null;
+  const throughDate = latestTradeAt ? ` through ${formatShortDate(latestTradeAt)}` : '';
+  const isStaleBacktest = Number.isFinite(latestTradeMs)
+    && Date.now() - latestTradeMs > 4 * 24 * 60 * 60 * 1000;
   const backtestNote = backtest_meta?.available
-    ? `Last ${backtest_meta.window_days} days of backtest${backtest_meta.latest_trade_at ? ` through ${formatShortDate(backtest_meta.latest_trade_at)}` : ''} · ${scaleNote}`
+    ? backtest_meta.source === 'fresh'
+      ? `Last ${backtest_meta.window_days} days of fresh backtest${throughDate} · refreshed nightly · ${scaleNote}`
+      : `Last ${backtest_meta.window_days} days of backtest from original discovery run${throughDate} · ${scaleNote}`
     : undefined;
-  const backtestNoteColor = backtest_meta?.available && scaledTo == null ? 'text-yellow-400' : undefined;
+  const backtestNoteColor = backtest_meta?.available && (scaledTo == null || isStaleBacktest)
+    ? 'text-yellow-400'
+    : undefined;
 
   return (
     <div className="space-y-6">
