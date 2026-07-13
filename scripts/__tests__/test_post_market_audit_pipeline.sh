@@ -37,6 +37,7 @@ setup_tmp() {
   # Sentinel files so mocks can record what they were called with.
   export PMAUDIT_TG_LOG="$TMPDIR/telegram.log"
   export PMAUDIT_GH_LOG="$TMPDIR/gh.log"
+  export PMAUDIT_GH_BODY_LOG="$TMPDIR/gh_body.log"
   export PMAUDIT_LOG_LOG="$TMPDIR/jsonl.log"
   export PMAUDIT_OCCURRENCE_LEDGER="$TMPDIR/occurrences.jsonl"
   export PMAUDIT_CLOSURE_WATCH_LEDGER="$TMPDIR/closure_watch.jsonl"
@@ -46,6 +47,7 @@ setup_tmp() {
   export PMAUDIT_ARMING_REGISTRY="$TMPDIR/arming.jsonl"
   : > "$PMAUDIT_TG_LOG"
   : > "$PMAUDIT_GH_LOG"
+  : > "$PMAUDIT_GH_BODY_LOG"
   : > "$PMAUDIT_LOG_LOG"
   : > "$PMAUDIT_ARMING_REGISTRY"
   : > "$PMAUDIT_OCCURRENCE_LEDGER"
@@ -59,7 +61,8 @@ cleanup_tmp() {
   unset PMAUDIT_OCCURRENCE_LEDGER PMAUDIT_CLOSURE_WATCH_LEDGER PMAUDIT_RECURRING_REGISTRY PMAUDIT_GH_COUNTER
   unset PMAUDIT_CLOSURE_FIDELITY_JSON PMAUDIT_CLOSURE_DEGRADED_JSON
   unset PMAUDIT_CLOSURE_LIST_FAIL PMAUDIT_CLOSURE_LIST_STDERR PMAUDIT_CLOSURE_REOPEN_FAIL
-  unset PMAUDIT_STARTED_AT PMAUDIT_GH_COMMENT_FAIL
+  unset PMAUDIT_STARTED_AT PMAUDIT_GH_COMMENT_FAIL PMAUDIT_GH_LIST_JSON PMAUDIT_GH_LIST_FAIL
+  unset PMAUDIT_GH_BODY_LOG
 }
 
 # ────────────────────────────────────────────────────────────────────────
@@ -199,6 +202,78 @@ NT EXECUTION CROSS-REFERENCE
   Race-condition misses (NT exec, no Ralph row): 0
 '
 
+SAMPLE_CATEGORY_I_FILES_OUTPUT='Auditing 2026-07-10
+
+SESSION SUMMARY
+  Enabled strategies: 30
+  Strategies with trades: 25
+  Total live trades: 79
+  Total live P&L: $441.25
+
+DIVERGENCE CLASSIFICATION
+   A_MATCH                        7 strategies
+   B_DATA_SOURCE                  8 strategies
+   D_RISK_GATE                   13 strategies
+
+  ⚠ CATEGORY I — SUPPRESSION DIVERGENCE: 2 finding(s)
+    [I/emitted_but_not_executed] strategy_id=227 count=1 top_gate=None
+      Engine emitted 1 signal(s) but only 0 reached the broker. Top gate: unknown.
+    [I/emitted_but_not_executed] strategy_id=278 count=2 top_gate=sl_bar_overlap
+      Engine emitted 7 signal(s) but only 5 reached the broker. Top gate: sl_bar_overlap.
+
+NT EXECUTION CROSS-REFERENCE
+  Source: /tmp/nt.csv
+  NT executions for 2026-07-10: 213
+  Phantom DB fills (Ralph Filled, no NT exec): 0
+  Race-condition misses (NT exec, no Ralph row): 0
+'
+
+SAMPLE_CATEGORY_I_NO_FILE_OUTPUT='Auditing 2026-07-10
+
+SESSION SUMMARY
+  Enabled strategies: 30
+  Strategies with trades: 25
+  Total live trades: 79
+  Total live P&L: $441.25
+
+DIVERGENCE CLASSIFICATION
+   A_MATCH                        7 strategies
+   B_DATA_SOURCE                  8 strategies
+   D_RISK_GATE                   13 strategies
+
+  ⚠ CATEGORY I — SUPPRESSION DIVERGENCE: 1 finding(s)
+    [I/emitted_but_not_executed] strategy_id=999 count=1 top_gate=firm_floor_stale_snapshot
+      Engine emitted 1 signal(s) but only 0 reached the broker. Top gate: firm_floor_stale_snapshot.
+
+NT EXECUTION CROSS-REFERENCE
+  Source: /tmp/nt.csv
+  NT executions for 2026-07-10: 213
+  Phantom DB fills (Ralph Filled, no NT exec): 0
+  Race-condition misses (NT exec, no Ralph row): 0
+'
+
+SAMPLE_CATEGORY_I_EMPTY_OUTPUT='Auditing 2026-07-10
+
+SESSION SUMMARY
+  Enabled strategies: 30
+  Strategies with trades: 25
+  Total live trades: 79
+  Total live P&L: $441.25
+
+DIVERGENCE CLASSIFICATION
+   A_MATCH                        7 strategies
+   B_DATA_SOURCE                  8 strategies
+   D_RISK_GATE                   13 strategies
+
+  ✓ No Category I findings
+
+NT EXECUTION CROSS-REFERENCE
+  Source: /tmp/nt.csv
+  NT executions for 2026-07-10: 213
+  Phantom DB fills (Ralph Filled, no NT exec): 0
+  Race-condition misses (NT exec, no Ralph row): 0
+'
+
 # ────────────────────────────────────────────────────────────────────────
 # Mock factories — write to a per-test tmpdir so we can inspect calls
 # ────────────────────────────────────────────────────────────────────────
@@ -316,6 +391,14 @@ case "$1 $2" in
     fi
     ;;
   "issue create")
+    args=("$@")
+    for ((i=0; i < ${#args[@]} - 1; i++)); do
+      if [[ "${args[i]}" == "--body-file" ]]; then
+        cat "${args[i+1]}" >> "$PMAUDIT_GH_BODY_LOG"
+        printf '\n' >> "$PMAUDIT_GH_BODY_LOG"
+        break
+      fi
+    done
     n="$(wc -l < "$PMAUDIT_GH_COUNTER" | tr -d ' ')"
     n=$((900 + n + 1))
     printf '%s\n' "$n" >> "$PMAUDIT_GH_COUNTER"
@@ -1783,6 +1866,85 @@ export PMAUDIT_CLOSURE_DEGRADED_JSON='[{"number":828,"title":"[Audit Degraded 20
 OUTPUT_UMBRELLA="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
 EXIT_UMBRELLA=$?
 assert "T23.umbrella-excluded has no closure action" "[ $EXIT_UMBRELLA -eq 0 ] && ! grep -qE 'issue (reopen|comment) 828' \"\$PMAUDIT_GH_LOG\" && ! [ -s \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" ]"
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 24: Category I FILES case — real 2026-07-10 fixture
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 24: Category I FILES case (real 2026-07-10 fixture) ==="
+setup_tmp
+write_mock_audit SAMPLE_CATEGORY_I_FILES_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+OUTPUT_24="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_24=$?
+assert "T24.files.exit==0" "[ $EXIT_24 -eq 0 ]"
+assert "T24.files.one Category I create" "[ \$(grep -c '^gh issue create ' \"\$PMAUDIT_GH_LOG\") -eq 1 ]"
+assert "T24.files.exact title" "grep -Fq -- '--title [Category I 2026-07-10] 2 strategies suppression divergence (227, 278)' \"\$PMAUDIT_GH_LOG\""
+assert "T24.files.body sid 227 disposition" "grep -Fq -- '- [ ] sid 227: root-caused | demoted-explainable | deferred → #issue' \"\$PMAUDIT_GH_BODY_LOG\""
+assert "T24.files.body sid 278 disposition" "grep -Fq -- '- [ ] sid 278: root-caused | demoted-explainable | deferred → #issue' \"\$PMAUDIT_GH_BODY_LOG\""
+assert "T24.files.ledger fresh qualifying sids" "[ \$(/usr/bin/jq -s '[.[] | select(.action == \"fresh\" and (.signature == \"CATEGORY_I Strategy 227\" or .signature == \"CATEGORY_I Strategy 278\"))] | length' \"\$PMAUDIT_OCCURRENCE_LEDGER\") -eq 2 ]"
+assert "T24.files.summary issue" "printf '%s\n' \"\$OUTPUT_24\" | grep -q '^category_i_filed=#901$'"
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 25: Category I NO-FILE case — no sid qualifies
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 25: Category I NO-FILE case (no sid qualifies) ==="
+setup_tmp
+write_mock_audit SAMPLE_CATEGORY_I_NO_FILE_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+OUTPUT_25="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_25=$?
+assert "T25.no-file.exit==0" "[ $EXIT_25 -eq 0 ]"
+assert "T25.no-file.no Category I create" "! grep -Fq 'gh issue create --repo jdrolls/ralph-trades-v3 --title [Category I' \"\$PMAUDIT_GH_LOG\""
+assert "T25.no-file.summary none" "printf '%s\n' \"\$OUTPUT_25\" | grep -q '^category_i_filed=none$'"
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 26: Category I EMPTY case — explicit no-findings line
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 26: Category I EMPTY case (explicit no-findings line) ==="
+setup_tmp
+write_mock_audit SAMPLE_CATEGORY_I_EMPTY_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+OUTPUT_26="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_26=$?
+assert "T26.empty.exit==0" "[ $EXIT_26 -eq 0 ]"
+assert "T26.empty.no Category I create" "! grep -Fq 'gh issue create --repo jdrolls/ralph-trades-v3 --title [Category I' \"\$PMAUDIT_GH_LOG\""
+assert "T26.empty.summary none" "printf '%s\n' \"\$OUTPUT_26\" | grep -q '^category_i_filed=none$'"
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 27: Category I DEDUP case — exact same-day tracker exists
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 27: Category I DEDUP case (exact same-day tracker exists) ==="
+setup_tmp
+write_mock_audit SAMPLE_CATEGORY_I_FILES_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_GH_LIST_JSON='[{"number":9821,"title":"[Category I 2026-07-10] 2 strategies suppression divergence (227, 278)"}]'
+OUTPUT_27="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_27=$?
+assert "T27.dedup.exit==0" "[ $EXIT_27 -eq 0 ]"
+assert "T27.dedup.no duplicate create" "! grep -Fq 'gh issue create --repo jdrolls/ralph-trades-v3 --title [Category I 2026-07-10]' \"\$PMAUDIT_GH_LOG\""
+assert "T27.dedup.ledger actions" "[ \$(/usr/bin/jq -s '[.[] | select(.action == \"dedup_skip\" and .issue == 9821 and (.signature == \"CATEGORY_I Strategy 227\" or .signature == \"CATEGORY_I Strategy 278\"))] | length' \"\$PMAUDIT_OCCURRENCE_LEDGER\") -eq 2 ] && ! /usr/bin/jq -e 'select(.action == \"fresh\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+assert "T27.dedup.summary issue" "printf '%s\n' \"\$OUTPUT_27\" | grep -q '^category_i_filed=#9821$'"
+assert "T27.dedup.issues includes existing" "printf '%s\n' \"\$OUTPUT_27\" | grep -q '^issues=#9821$'"
 cleanup_tmp
 
 # ────────────────────────────────────────────────────────────────────────
