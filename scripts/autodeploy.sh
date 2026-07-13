@@ -27,10 +27,11 @@
 #   - pull --ff-only on the target box, assert HEAD == <merge_sha> (SHA-assert).
 #   - ralph-api / ralph-dashboard: run the box deploy script (build + restart),
 #     then verify (systemctl is-active + health curl + journal error scan).
-#   - ralph-engine: pull + SHA-assert; NO forced restart during the market-hours
-#     discovery pause — new code auto-loads on the next off-market start /
-#     nightly-batch (feedback_ralph_engine_deploy_relay_verify). Optional
-#     off-market restart only with --allow-restart.
+#   - ralph-engine: pull + SHA-assert, then restart (new code loads promptly).
+#     Discovery is on its own box post-dora-split, so an engine restart has zero
+#     money-path impact — it briefly drops discovery workers (seconds) then
+#     respawns; it does not touch the live executor. The old market-hours
+#     restart-deferral was retired with the discovery pause (#1046 / #1050).
 #   - ralph-live (money path): pull + SHA-assert. DEFAULT = hot-reload, NO
 #     restart (executor hot-reloads strategy config from DB within 60s —
 #     knowledge_executor_hot_reload_60s). Restart ONLY with --allow-restart AND
@@ -623,23 +624,23 @@ deploy_web_service() {
   return 0
 }
 
-# deploy_engine — discovery engine on ralph-discovery. Pull + SHA-assert; NO
-# forced restart during the market-hours pause. Optional off-market restart
-# with --allow-restart. Returns 0 (deferred restart is a normal success).
+# deploy_engine — discovery engine on ralph-discovery. Pull + SHA-assert, then
+# restart ralph-engine so new code loads promptly. Safe anytime post-dora-split
+# (discovery is on its own box — zero money-path impact; #1050). If
+# RALPH_COORDINATOR_MARKET_PAUSE is ever re-armed, the reconciler still owns
+# up/down state and re-corrects a restarted engine within ~15 min (#1046).
+# Restart is NOT gated on the market window or --allow-restart (both were
+# vestigial once discovery and live stopped sharing a box).
 deploy_engine() {
   PRIOR_SHA=""
   if ! pull_and_assert "$DISCOVERY_HOST"; then
     [ -n "$PRIOR_SHA" ] && rollback_box "$DISCOVERY_HOST" "$PRIOR_SHA"
     return 1
   fi
-  if [ "$ALLOW_RESTART" -eq 1 ] && window_ok; then
-    local ec=0
-    ssh "${SSH_OPTS[@]}" "$DISCOVERY_HOST" "systemctl --user restart ralph-engine" || ec=$?
-    if [ "$ec" -ne 0 ]; then log "✗ [ralph-engine] restart failed"; return 1; fi
-    log "✓ [ralph-engine] restarted (off-market)"
-  else
-    log "= [ralph-engine] code deployed; restart deferred — new code loads on the next off-market start / nightly-batch"
-  fi
+  local ec=0
+  ssh "${SSH_OPTS[@]}" "$DISCOVERY_HOST" "systemctl --user restart ralph-engine" || ec=$?
+  if [ "$ec" -ne 0 ]; then log "✗ [ralph-engine] restart failed"; return 1; fi
+  log "✓ [ralph-engine] restarted (new code live)"
   return 0
 }
 
@@ -733,11 +734,7 @@ print_plan() {
         log "         run_service_deploy $LIVE_HOST scripts/deploy-${svc#ralph-}.sh; verify is-active+health+journal" ;;
       ralph-engine)
         log "  [ralph-engine] would: box_git $DISCOVERY_HOST fetch+pull --ff-only; assert HEAD==$MERGE_SHA;"
-        if [ "$ALLOW_RESTART" -eq 1 ]; then
-          log "         --allow-restart set: restart ralph-engine iff off-market"
-        else
-          log "         no restart (loads on next off-market start / nightly-batch)"
-        fi ;;
+        log "         restart ralph-engine (safe anytime post-dora-split; reconciler re-corrects if ever paused)" ;;
       code-sync)
         log "  [code-sync] would: box_git $LIVE_HOST + $DISCOVERY_HOST fetch+pull --ff-only; assert containment; NO restart (timers load on next fire)" ;;
       systemd-units)
