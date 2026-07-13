@@ -335,3 +335,139 @@ async def acknowledge(alert_type: str, subject_id: str) -> None:
             "alert_dedup_acknowledge_error: alert_type=%s subject_id=%s error=%s",
             alert_type, subject_id, str(e),
         )
+
+
+def classify_fire_sync(
+    alert_type: str,
+    subject_id: str,
+    reminder_minutes: int = 240,
+) -> str:
+    """Classify a heartbeat finding without mutating its dedup row.
+
+    Heartbeats need edge-triggered incidents rather than the legacy helper's
+    periodic upsert: a first observation must page even while Globex is closed,
+    while an already-open incident is only eligible for a market-hours reminder.
+    The elapsed-time decision remains in Postgres so timestamps retain their
+    database timezone semantics. Fail-OPEN returns ``"new"`` because losing the
+    recovery alert during a dedup outage is riskier than a duplicate page.
+    """
+    try:
+        from sqlalchemy import text
+        from src.database.connection import get_db
+    except (ImportError, OSError, ConnectionError) as e:  # pragma: no cover - defensive
+        log.warning("alert_dedup_import_failed: %s", str(e))
+        return "new"
+
+    sql = text("""
+        SELECT NOW() - last_fired >= make_interval(mins => :reminder_minutes)
+                 AS reminder_due
+          FROM alert_dedup
+         WHERE alert_type = :alert_type AND subject_id = :subject_id
+    """)
+    try:
+        with get_db() as db:
+            row = db.execute(
+                sql,
+                {
+                    "alert_type": alert_type,
+                    "subject_id": subject_id,
+                    "reminder_minutes": reminder_minutes,
+                },
+            ).first()
+            if row is None:
+                return "new"
+            return "reminder" if bool(row[0]) else "suppressed"
+    except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
+        log.warning(
+            "alert_dedup_classify_fire_error: alert_type=%s subject_id=%s error=%s",
+            alert_type, subject_id, str(e),
+        )
+        return "new"
+
+
+def record_fire_sync(alert_type: str, subject_id: str) -> None:
+    """Record a delivered heartbeat edge or reminder after it is surfaced.
+
+    Keeping this separate from classification lets a closed-market reminder stay
+    quiet without extending its timer, so the incident remains eligible as soon
+    as Globex reopens. Fail-OPEN preserves visibility if dedup storage is down.
+    """
+    try:
+        from sqlalchemy import text
+        from src.database.connection import get_db
+    except (ImportError, OSError, ConnectionError) as e:  # pragma: no cover - defensive
+        log.warning("alert_dedup_import_failed: %s", str(e))
+        return
+
+    sql = text("""
+        INSERT INTO alert_dedup (alert_type, subject_id, first_fired, last_fired)
+        VALUES (:alert_type, :subject_id, NOW(), NOW())
+        ON CONFLICT (alert_type, subject_id) DO UPDATE SET last_fired = NOW()
+    """)
+    try:
+        with get_db() as db:
+            db.execute(sql, {"alert_type": alert_type, "subject_id": subject_id})
+    except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
+        log.warning(
+            "alert_dedup_record_fire_error: alert_type=%s subject_id=%s error=%s",
+            alert_type, subject_id, str(e),
+        )
+
+
+def acknowledge_sync(alert_type: str, subject_id: str) -> None:
+    """Delete a resolved heartbeat incident so a later recurrence is a new edge.
+
+    A persistent dedup row cannot distinguish a still-open divergence from one
+    that cleared between wrapper runs. Removing it after the single resolution
+    notification restores fail-loud behavior for the next real divergence.
+    Fail-OPEN leaves the old row in place if storage is unavailable.
+    """
+    try:
+        from sqlalchemy import text
+        from src.database.connection import get_db
+    except (ImportError, OSError, ConnectionError) as e:  # pragma: no cover - defensive
+        log.warning("alert_dedup_import_failed: %s", str(e))
+        return
+
+    sql = text("""
+        DELETE FROM alert_dedup
+         WHERE alert_type = :alert_type AND subject_id = :subject_id
+    """)
+    try:
+        with get_db() as db:
+            db.execute(sql, {"alert_type": alert_type, "subject_id": subject_id})
+    except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
+        log.warning(
+            "alert_dedup_acknowledge_sync_error: alert_type=%s subject_id=%s error=%s",
+            alert_type, subject_id, str(e),
+        )
+
+
+def list_open_subjects_sync(alert_type: str) -> list[str]:
+    """Return tracked heartbeat incidents so disappeared subjects can resolve.
+
+    The heartbeat compares this durable set with findings from the current run;
+    an empty fallback deliberately emits no potentially false resolutions during
+    a database outage. That is the safe fail-OPEN direction for this alert path.
+    """
+    try:
+        from sqlalchemy import text
+        from src.database.connection import get_db
+    except (ImportError, OSError, ConnectionError) as e:  # pragma: no cover - defensive
+        log.warning("alert_dedup_import_failed: %s", str(e))
+        return []
+
+    sql = text("""
+        SELECT subject_id
+          FROM alert_dedup
+         WHERE alert_type = :alert_type
+    """)
+    try:
+        with get_db() as db:
+            return [str(row[0]) for row in db.execute(sql, {"alert_type": alert_type})]
+    except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
+        log.warning(
+            "alert_dedup_list_open_subjects_error: alert_type=%s error=%s",
+            alert_type, str(e),
+        )
+        return []

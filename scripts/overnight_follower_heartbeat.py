@@ -84,9 +84,9 @@ what covers the no-fill-events overnight gap an event-driven in-executor check
 cannot. Mirrors the established P2/P3 pattern (session_slippage_check.py,
 execution_verify.py).
 
-READ-ONLY except the canonical `should_fire_sync` page-dedup row (the same
-mechanism #327 uses for `follower_divergence`). Changes NO live seat, NEVER
-flattens, writes no live_positions / live_strategies.
+READ-ONLY except the canonical alert-dedup rows that track open heartbeat
+incidents. Changes NO live seat, NEVER flattens, writes no live_positions /
+live_strategies.
 
 DORMANT-overnight today (RTH-only seats hold no overnight positions) but ACTIVE
 present-day value: a periodic backstop to the event-driven #327 on the live
@@ -97,6 +97,8 @@ Producer->consumer contract (overnight-follower-heartbeat-wrapper.sh greps these
   * Always prints  `SUMMARY: seats_checked=N findings=M ok=O errors=E`.
   * Per surfaced (non-deduped) finding, one line:
       `🚨 ALARM: follower-propagation <TYPE> strategy_id=<id> sim=<m> follower=<f> ...`
+  * Per cleared incident, one distinct non-alarm line:
+      `✅ RESOLVED: follower-propagation subject=<subject>`
   * Findings exit 0 (the wrapper's ALARM grep pages even on exit 0, mirroring
     execution_verify); a hard ERROR prints an ALARM line AND exits 1 (so the
     wrapper's FAILED path also fires).
@@ -118,6 +120,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 # Engine on sys.path for the lazy `from src...` imports inside the DB helpers.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
@@ -642,8 +645,32 @@ def check_seat(db, seat: SeatSpec, now_utc: datetime, lookback_minutes: int,
 # Orchestration
 # --------------------------------------------------------------------------- #
 
+def _is_clear_eligible(subject: str, checked_strategy_ids: set[int], ct_probe: bool) -> bool:
+    """Whether this run actually observed enough scope to clear `subject`."""
+    parts = subject.split(":", 3)
+    strategy_id_token = parts[0] if parts else ""
+    finding_type = parts[3] if len(parts) == 4 else ""
+
+    if finding_type == "COPIER_UNREACHABLE":
+        # With the CT probe disabled, this run never checked Copier liveness, so
+        # a prior unreachable incident cannot be truthfully resolved (case c).
+        return ct_probe
+
+    try:
+        strategy_id = int(strategy_id_token)
+    except ValueError:
+        # A malformed subject cannot be confidently tied to an observed seat;
+        # preserve it rather than risking a false RESOLVED notification.
+        return False
+
+    # A --strategy-id run and an operator-disabled seat both narrow `seats`.
+    # Only a strategy checked in this run was observable enough to clear (a, b).
+    return strategy_id in checked_strategy_ids
+
+
 def run(strategy_id: Optional[int], lookback_minutes: int, max_lag_minutes: int,
-        dedup_minutes: int, dry_run: bool, ct_probe: bool = False) -> tuple[int, dict]:
+        dedup_minutes: int, dry_run: bool, ct_probe: bool = False,
+        now_utc: Optional[datetime] = None) -> tuple[int, dict]:
     """Wire DB load + per-seat reconcile + dedup. Returns (exit_code, json_payload).
 
     Raises on DB failure so main() maps it to a fail-CLOSED ERROR (page + exit 1).
@@ -654,32 +681,71 @@ def run(strategy_id: Optional[int], lookback_minutes: int, max_lag_minutes: int,
     does NOT crash the run — it fail-CLOSES into a deduped COPIER_UNREACHABLE
     liveness page and the bounded-fill (E1) reconciliation still runs."""
     from src.database.connection import get_db
-    from src.live._alert_dedup import should_fire_sync
+    from src.live._alert_dedup import (
+        acknowledge_sync,
+        classify_fire_sync,
+        list_open_subjects_sync,
+        record_fire_sync,
+    )
+    from src.live.session import cme_globex_open
 
     max_lag_secs = float(max_lag_minutes) * 60.0
-    now_utc = datetime.now(timezone.utc)
+    now_utc = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    now_et = now_utc.astimezone(ZoneInfo("America/New_York"))
+    market_open = cme_globex_open(now_et)
 
     surfaced: list[dict] = []     # findings that passed dedup (paged)
     suppressed = 0                # findings deduped this run
+    current_subjects: set[str] = set()
+    cleared: list[str] = []
     seats_checked = 0
     ok_seats = 0
 
     def _emit(ftype, strategy_id_, sim, follower, root, detail) -> None:
-        """Dedup + record a finding (or count it suppressed). Shared by the
-        per-seat reconcile and the global COPIER_UNREACHABLE liveness alarm."""
+        """Classify and record a finding under the edge-triggered page policy.
+
+        New incidents always fire; only persisting incidents are market-gated.
+        Shared by per-seat reconciliation and the global Copier liveness alarm.
+        """
         nonlocal suppressed
         subject = f"{strategy_id_}:{follower}:{root}:{ftype}"
-        # Page-dedup (canonical #327 mechanism). Skipped in dry-run so a dry-run
-        # never writes a dedup row that would suppress a real page.
-        fire = True if dry_run else should_fire_sync(_ALERT_TYPE, subject, dedup_minutes)
-        if fire:
+        if dry_run:
+            # Dry-runs surface every finding but never touch dedup state.
+            current_subjects.add(subject)
             surfaced.append({"type": ftype, "strategy_id": strategy_id_, "sim": sim,
                              "follower": follower, "root": root, "detail": detail})
+            return
+
+        if ftype == "COPIER_UNREACHABLE" and not market_open:
+            # Still add to current_subjects even though we don't page: an
+            # observed-but-log-only finding must protect its existing dedup row
+            # from the post-loop clear-detection sweep below. Without this, a
+            # genuinely-still-down copier that recurs while the market is closed
+            # would be wrongly reported as RESOLVED and its dedup row deleted —
+            # a false "recovered" signal to the operator (verification finding).
+            current_subjects.add(subject)
+            print("note: COPIER_UNREACHABLE is log-only while CME Globex is closed",
+                  file=sys.stderr)
+            return
+
+        # Track every observed, dedup-eligible divergence before deciding whether
+        # to page it: a suppressed persistent incident is still open, not cleared.
+        current_subjects.add(subject)
+        classification = classify_fire_sync(_ALERT_TYPE, subject, dedup_minutes)
+        if classification == "new":
+            surfaced.append({"type": ftype, "strategy_id": strategy_id_, "sim": sim,
+                             "follower": follower, "root": root, "detail": detail})
+            record_fire_sync(_ALERT_TYPE, subject)
+        elif classification == "reminder" and market_open:
+            surfaced.append({"type": ftype, "strategy_id": strategy_id_, "sim": sim,
+                             "follower": follower, "root": root, "detail": detail})
+            record_fire_sync(_ALERT_TYPE, subject)
         else:
             suppressed += 1
 
     with get_db() as db:
         seats = load_funded_seats(db, strategy_id)
+        checked_strategy_ids = {seat.strategy_id for seat in seats}
 
         # E3: one CT read for every account across all seats (the broken ?account=
         # filter means a single unfiltered call already returns everything). A
@@ -706,6 +772,14 @@ def run(strategy_id: Optional[int], lookback_minutes: int, max_lag_minutes: int,
             for ftype, follower, root, detail in seat_findings:
                 _emit(ftype, seat.strategy_id, seat.sim_account_name, follower, root, detail)
 
+    if not dry_run:
+        open_subjects = list_open_subjects_sync(_ALERT_TYPE)
+        for subject in open_subjects:
+            if (subject not in current_subjects
+                    and _is_clear_eligible(subject, checked_strategy_ids, ct_probe)):
+                acknowledge_sync(_ALERT_TYPE, subject)
+                cleared.append(subject)
+
     payload = {
         "seats_checked": seats_checked,
         "findings": len(surfaced),
@@ -713,9 +787,11 @@ def run(strategy_id: Optional[int], lookback_minutes: int, max_lag_minutes: int,
         "ok": ok_seats,
         "errors": 0,  # a DB error raises before here -> ERROR path in main()
         "ct_probe": ct_probe,
+        "market_open": market_open,
         "lookback_minutes": lookback_minutes,
         "max_lag_minutes": max_lag_minutes,
         "surfaced": surfaced,
+        "cleared": cleared,
     }
     return 0, payload
 
@@ -768,9 +844,13 @@ def main() -> int:
               f"strategy_id={f['strategy_id']} sim={f['sim']} follower={f['follower']} "
               f"detail={f['detail']}")
 
+    for subject in payload["cleared"]:
+        print(f"✅ RESOLVED: follower-propagation subject={subject}")
+
     print(f"SUMMARY: seats_checked={payload['seats_checked']} "
           f"findings={payload['findings']} ok={payload['ok']} errors={payload['errors']}"
-          + (f" (suppressed={payload['suppressed']})" if payload['suppressed'] else ""))
+          + (f" (suppressed={payload['suppressed']})" if payload['suppressed'] else "")
+          + (f" (cleared={len(payload['cleared'])})" if payload['cleared'] else ""))
 
     if args.json:
         print(json.dumps(payload, default=str))

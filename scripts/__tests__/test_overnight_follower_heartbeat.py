@@ -4,7 +4,7 @@
 Covers the DB-free pure core (side normalization, signed-qty, net reconciliation,
 divergent-vs-pending boundary, malformed fail-closed, the reverse follower-only
 case, findings shape) AND the run()/main() orchestration with injected fakes for
-get_db / should_fire_sync — so the suite runs depless (SQLAlchemy/get_db are
+get_db / edge-triggered dedup helpers / the CME market gate — so the suite runs depless (SQLAlchemy/get_db are
 lazy-imported inside the module's DB helpers, never at import time).
 
 Run:  python3 scripts/__tests__/test_overnight_follower_heartbeat.py
@@ -217,7 +217,7 @@ def test_findings_pending_and_ok_do_not_surface():
 
 
 # --------------------------------------------------------------------------- #
-# run() orchestration — inject fake get_db + should_fire_sync (pr-test-analyzer)
+# run() orchestration — inject fake DB + edge dedup + market gate
 # --------------------------------------------------------------------------- #
 
 class _FakeDB:
@@ -225,22 +225,44 @@ class _FakeDB:
     def __exit__(self, *a): return False
 
 
-def _install_fakes(monkey_seats, monkey_check, fire_sequence):
-    """Patch the module's lazily-imported deps for a run() test. Returns a
-    `calls` list capturing should_fire_sync subjects."""
+WEEKDAY_OPEN = datetime(2026, 6, 16, 20, 0, 0, tzinfo=timezone.utc)
+WEEKEND_CLOSED = datetime(2026, 6, 13, 20, 0, 0, tzinfo=timezone.utc)
+
+
+def _install_fakes(monkey_seats, monkey_check, classifications=(), open_subjects=(),
+                   market_open=True):
+    """Patch run()'s lazy DB, edge-dedup, and market-gate dependencies."""
     import types
     # get_db is imported as `from src.database.connection import get_db` inside run().
     fake_conn = types.ModuleType("src.database.connection")
     fake_conn.get_db = lambda: _FakeDB()
     fake_dedup = types.ModuleType("src.live._alert_dedup")
-    calls = []
-    fseq = list(fire_sequence)
-    def _fire(alert_type, subject, window):
-        calls.append((alert_type, subject, window))
-        return fseq.pop(0) if fseq else True
-    fake_dedup.should_fire_sync = _fire
+    calls = {"classify": [], "record": [], "acknowledge": [], "list": []}
+    classifications = list(classifications)
+
+    def _classify(alert_type, subject, reminder_minutes):
+        calls["classify"].append((alert_type, subject, reminder_minutes))
+        return classifications.pop(0) if classifications else "new"
+
+    def _record(alert_type, subject):
+        calls["record"].append((alert_type, subject))
+
+    def _acknowledge(alert_type, subject):
+        calls["acknowledge"].append((alert_type, subject))
+
+    def _list(alert_type):
+        calls["list"].append(alert_type)
+        return list(open_subjects)
+
+    fake_dedup.classify_fire_sync = _classify
+    fake_dedup.record_fire_sync = _record
+    fake_dedup.acknowledge_sync = _acknowledge
+    fake_dedup.list_open_subjects_sync = _list
+    fake_session = types.ModuleType("src.live.session")
+    fake_session.cme_globex_open = lambda et: market_open
     sys.modules["src.database.connection"] = fake_conn
     sys.modules["src.live._alert_dedup"] = fake_dedup
+    sys.modules["src.live.session"] = fake_session
     # Patch the DB-touching functions run() calls.
     m.load_funded_seats = lambda db, sid: monkey_seats
     m.check_seat = monkey_check
@@ -252,23 +274,33 @@ def test_run_surfaces_divergent_and_dedups():
     sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
     sv.per_follower = [m.FollowerVerdict("APEX", root="MNQ", status="divergent",
                                          master_net=1, follower_net=0, detail="d")]
-    calls = _install_fakes([seat], lambda *a, **k: sv, fire_sequence=[True])
-    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False)
+    calls = _install_fakes([seat], lambda *a, **k: sv, classifications=["new"])
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                        now_utc=WEEKDAY_OPEN)
     assert rc == 0
     assert payload["seats_checked"] == 1 and payload["findings"] == 1 and payload["ok"] == 0
     assert payload["surfaced"][0]["type"] == "DIVERGENT" and payload["surfaced"][0]["root"] == "MNQ"
     # Dedup subject must include seat + follower + ROOT + type (distinct divergences page distinctly).
-    assert calls == [("follower_propagation_heartbeat", "243:APEX:MNQ:DIVERGENT", 240)]
+    assert calls["classify"] == [
+        ("follower_propagation_heartbeat", "243:APEX:MNQ:DIVERGENT", 240)
+    ]
+    assert calls["record"] == [
+        ("follower_propagation_heartbeat", "243:APEX:MNQ:DIVERGENT")
+    ]
 
 
 def test_run_dedup_suppresses_repeat():
     seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", follower_accounts=["APEX"])
     sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
-    sv.per_follower = [m.FollowerVerdict("APEX", status="divergent", master_net=1,
+    sv.per_follower = [m.FollowerVerdict("APEX", root="MNQ", status="divergent", master_net=1,
                                          follower_net=0, detail="d")]
-    _install_fakes([seat], lambda *a, **k: sv, fire_sequence=[False])  # deduped
-    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False)
+    subject = "243:APEX:MNQ:DIVERGENT"
+    calls = _install_fakes([seat], lambda *a, **k: sv, classifications=["suppressed"],
+                           open_subjects=[subject])
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                        now_utc=WEEKDAY_OPEN)
     assert payload["findings"] == 0 and payload["suppressed"] == 1
+    assert payload["cleared"] == [] and calls["acknowledge"] == []
 
 
 def test_run_dry_run_never_calls_dedup():
@@ -276,18 +308,207 @@ def test_run_dry_run_never_calls_dedup():
     sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
     sv.per_follower = [m.FollowerVerdict("APEX", status="divergent", master_net=1,
                                          follower_net=0, detail="d")]
-    calls = _install_fakes([seat], lambda *a, **k: sv, fire_sequence=[])
-    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=True)
-    assert payload["findings"] == 1 and calls == []   # dry-run writes no dedup row
+    calls = _install_fakes([seat], lambda *a, **k: sv)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=True,
+                        now_utc=WEEKDAY_OPEN)
+    assert payload["findings"] == 1
+    assert all(not values for values in calls.values())  # dry-run reads/writes no dedup state
 
 
 def test_run_clean_seat_counts_ok():
     seat = m.SeatSpec(strategy_id=190, sim_account_name="SimCT-Apex-2", follower_accounts=["PAAPEX"])
     sv = m.SeatVerdict(strategy_id=190, sim_account="SimCT-Apex-2", followers=["PAAPEX"])
     sv.per_follower = [m.FollowerVerdict("PAAPEX", status="ok", master_net=0, follower_net=0)]
-    _install_fakes([seat], lambda *a, **k: sv, fire_sequence=[])
-    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False)
+    _install_fakes([seat], lambda *a, **k: sv)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                        now_utc=WEEKDAY_OPEN)
     assert payload["seats_checked"] == 1 and payload["findings"] == 0 and payload["ok"] == 1
+
+
+def _divergent_seat_and_verdict():
+    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", follower_accounts=["APEX"])
+    sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
+    sv.per_follower = [m.FollowerVerdict("APEX", root="MNQ", status="divergent",
+                                         master_net=1, follower_net=0, detail="d")]
+    return seat, sv
+
+
+def test_market_fixtures_match_cme_globex_helper():
+    """Pin the injected UTC test instants against the canonical session helper."""
+    from zoneinfo import ZoneInfo
+    sys.modules.pop("src.live.session", None)
+    from src.live.session import cme_globex_open
+    assert cme_globex_open(WEEKDAY_OPEN.astimezone(ZoneInfo("America/New_York")))
+    assert not cme_globex_open(WEEKEND_CLOSED.astimezone(ZoneInfo("America/New_York")))
+
+
+def test_run_new_divergence_fires_when_market_closed():
+    seat, sv = _divergent_seat_and_verdict()
+    calls = _install_fakes([seat], lambda *a, **k: sv, classifications=["new"], market_open=False)
+    _, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                       now_utc=WEEKEND_CLOSED)
+    subject = "243:APEX:MNQ:DIVERGENT"
+    assert payload["market_open"] is False and payload["findings"] == 1
+    assert calls["record"] == [("follower_propagation_heartbeat", subject)]
+
+
+def test_run_reminder_is_suppressed_when_market_closed():
+    seat, sv = _divergent_seat_and_verdict()
+    calls = _install_fakes([seat], lambda *a, **k: sv, classifications=["reminder"], market_open=False)
+    _, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                       now_utc=WEEKEND_CLOSED)
+    assert payload["findings"] == 0 and payload["suppressed"] == 1
+    assert calls["record"] == []
+
+
+def test_run_reminder_fires_when_market_open():
+    seat, sv = _divergent_seat_and_verdict()
+    calls = _install_fakes([seat], lambda *a, **k: sv, classifications=["reminder"], market_open=True)
+    _, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                       now_utc=WEEKDAY_OPEN)
+    assert payload["market_open"] is True and payload["findings"] == 1
+    assert calls["record"] == [("follower_propagation_heartbeat", "243:APEX:MNQ:DIVERGENT")]
+
+
+def test_run_suppressed_classification_never_surfaces_open_or_closed():
+    seat, sv = _divergent_seat_and_verdict()
+    for instant, market_open in ((WEEKDAY_OPEN, True), (WEEKEND_CLOSED, False)):
+        calls = _install_fakes([seat], lambda *a, **k: sv, classifications=["suppressed"],
+                               market_open=market_open)
+        _, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                           now_utc=instant)
+        assert payload["findings"] == 0 and payload["suppressed"] == 1
+        assert calls["record"] == []
+
+
+def test_run_clears_missing_subject_and_main_prints_resolved_line():
+    subject = "243:APEX:MNQ:DIVERGENT"
+    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", follower_accounts=["APEX"])
+    clean = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
+    clean.per_follower = [m.FollowerVerdict("APEX", status="ok")]
+    calls = _install_fakes([seat], lambda *a, **k: clean, open_subjects=[subject], market_open=False)
+    _, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                       now_utc=WEEKEND_CLOSED)
+    assert payload["cleared"] == [subject]
+    assert calls["acknowledge"] == [("follower_propagation_heartbeat", subject)]
+
+    orig = m.run
+    m.run = lambda *a, **k: (0, payload)
+    try:
+        rc, out, _ = _run_main([])
+    finally:
+        m.run = orig
+    assert rc == 0
+    assert f"✅ RESOLVED: follower-propagation subject={subject}" in out
+    assert "🚨 ALARM:" not in out
+
+
+def test_run_scoped_strategy_does_not_clear_unchecked_seat_divergence():
+    seat, sv = _divergent_seat_and_verdict()
+    checked_subject = "243:APEX:MNQ:DIVERGENT"
+    unchecked_subject = "340:PAAPEX:MES:DIVERGENT"
+    calls = _install_fakes([seat], lambda *a, **k: sv,
+                           open_subjects=[checked_subject, unchecked_subject])
+    _, payload = m.run(243, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                       now_utc=WEEKDAY_OPEN)
+    assert unchecked_subject not in payload["cleared"]
+    assert ("follower_propagation_heartbeat", unchecked_subject) not in calls["acknowledge"]
+
+
+def test_run_disabled_seat_does_not_clear_its_open_divergence():
+    subject = "243:APEX:MNQ:DIVERGENT"
+    calls = _install_fakes([], lambda *a, **k: None, open_subjects=[subject])
+    _, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                       now_utc=WEEKDAY_OPEN)
+    assert subject not in payload["cleared"]
+    assert ("follower_propagation_heartbeat", subject) not in calls["acknowledge"]
+
+
+def test_run_no_ct_probe_does_not_clear_open_copier_unreachable():
+    subject = "0:all:-:COPIER_UNREACHABLE"
+    calls = _install_fakes([], lambda *a, **k: None, open_subjects=[subject])
+    _, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                       ct_probe=False, now_utc=WEEKDAY_OPEN)
+    assert subject not in payload["cleared"]
+    assert ("follower_propagation_heartbeat", subject) not in calls["acknowledge"]
+
+
+def test_run_reachable_ct_probe_clears_open_copier_unreachable():
+    subject = "0:all:-:COPIER_UNREACHABLE"
+    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", follower_accounts=["APEX"])
+    clean = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
+    clean.per_follower = [m.FollowerVerdict("APEX", status="ok")]
+    original_fetch = m.fetch_current_ct_positions
+    m.fetch_current_ct_positions = lambda accounts: {}
+    try:
+        calls = _install_fakes([seat], lambda *a, **k: clean, open_subjects=[subject])
+        _, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                           ct_probe=True, now_utc=WEEKDAY_OPEN)
+    finally:
+        m.fetch_current_ct_positions = original_fetch
+    assert subject in payload["cleared"]
+    assert calls["acknowledge"] == [("follower_propagation_heartbeat", subject)]
+
+
+def test_run_checked_clean_seat_clears_its_open_divergence():
+    subject = "243:APEX:MNQ:DIVERGENT"
+    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", follower_accounts=["APEX"])
+    clean = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
+    clean.per_follower = [m.FollowerVerdict("APEX", status="ok")]
+    calls = _install_fakes([seat], lambda *a, **k: clean, open_subjects=[subject])
+    _, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                       now_utc=WEEKDAY_OPEN)
+    assert subject in payload["cleared"]
+    assert calls["acknowledge"] == [("follower_propagation_heartbeat", subject)]
+
+
+def test_run_copier_unreachable_is_log_only_closed_and_normal_open():
+    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", follower_accounts=["APEX"])
+    clean = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
+    clean.per_follower = [m.FollowerVerdict("APEX", status="ok")]
+    original_fetch = m.fetch_current_ct_positions
+    m.fetch_current_ct_positions = lambda accounts: (_ for _ in ()).throw(RuntimeError("CT down"))
+    try:
+        closed_calls = _install_fakes([seat], lambda *a, **k: clean, market_open=False)
+        _, closed_payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                                  ct_probe=True, now_utc=WEEKEND_CLOSED)
+        assert closed_payload["findings"] == 0 and closed_payload["cleared"] == []
+        assert closed_calls["classify"] == [] and closed_calls["record"] == []
+
+        closed_again_calls = _install_fakes([seat], lambda *a, **k: clean, market_open=False)
+        _, closed_again_payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                                        ct_probe=True, now_utc=WEEKEND_CLOSED)
+        assert closed_again_payload["cleared"] == []
+        assert closed_again_calls["classify"] == [] and closed_again_calls["record"] == []
+
+        open_calls = _install_fakes([seat], lambda *a, **k: clean, classifications=["new"],
+                                    market_open=True)
+        _, open_payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                                ct_probe=True, now_utc=WEEKDAY_OPEN)
+        subject = "0:all:-:COPIER_UNREACHABLE"
+        assert open_payload["findings"] == 1
+        assert open_calls["classify"] == [("follower_propagation_heartbeat", subject, 240)]
+        assert open_calls["record"] == [("follower_propagation_heartbeat", subject)]
+    finally:
+        m.fetch_current_ct_positions = original_fetch
+
+
+def test_run_closed_copier_unreachable_preserves_existing_open_subject():
+    subject = "0:all:-:COPIER_UNREACHABLE"
+    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", follower_accounts=["APEX"])
+    clean = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
+    clean.per_follower = [m.FollowerVerdict("APEX", status="ok")]
+    original_fetch = m.fetch_current_ct_positions
+    m.fetch_current_ct_positions = lambda accounts: (_ for _ in ()).throw(RuntimeError("CT down"))
+    try:
+        calls = _install_fakes([seat], lambda *a, **k: clean, open_subjects=[subject],
+                               market_open=False)
+        _, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                           ct_probe=True, now_utc=WEEKEND_CLOSED)
+        assert payload["cleared"] == []
+        assert calls["acknowledge"] == []
+    finally:
+        m.fetch_current_ct_positions = original_fetch
 
 
 # --------------------------------------------------------------------------- #
