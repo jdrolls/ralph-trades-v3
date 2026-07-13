@@ -118,6 +118,7 @@ END_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 SUMMARY="$(grep -E '^SUMMARY:' "$RUN_OUT" || true)"
 [[ -z "$SUMMARY" ]] && SUMMARY="(no summary line — see log)"
 ALARMS="$(grep -E '^🚨 ALARM: follower-propagation' "$RUN_OUT" || true)"
+RESOLVED="$(grep -E '^✅ RESOLVED: follower-propagation' "$RUN_OUT" || true)"
 
 if [[ -n "$ALARMS" ]]; then
     # Findings (or a fail-closed ERROR) — page CRITICAL regardless of exit code.
@@ -125,6 +126,13 @@ if [[ -n "$ALARMS" ]]; then
 Sim-master vs funded-follower propagation divergence (or frozen NT Copier).
 <b>${SUMMARY}</b>
 <pre>$(html_escape "$ALARMS")</pre>
+Time: ${END_TS} · Host: $(hostname)"
+fi
+
+if [[ -n "$RESOLVED" ]]; then
+    send_telegram "✅ <b>Follower-Heartbeat (P3-E): RESOLVED</b>
+Follower-propagation incident(s) cleared.
+<pre>$(html_escape "$RESOLVED")</pre>
 Time: ${END_TS} · Host: $(hostname)"
 fi
 
