@@ -23,14 +23,18 @@ inheritance write-back path (which does not exist). It reads
 
 Audit boundary (made honest, not circular): per-seat ``t2`` and per-seat regime
 coverage are NOT persisted on shadow rows and the snapshot-time values are
-unrecoverable, so ``pooled_t2`` and the regime COUNT cannot be independently
-recomputed. The status recompute uses the stored ``pooled_regimes`` as a TRUSTED
-input — which still catches a status-vs-its-own-inputs inconsistency, but cannot
-catch a corrupted regime count itself. This limitation is surfaced as
-``regime_coverage_audited: false`` so any future flip decision is made eyes-open.
-The #795 ``verified_seats`` input (per-seat ``seat_execution_status`` ==
-``execution_verified``) IS persisted and therefore fully recomputable — it is NOT
-part of the audit boundary (issue #871 task 3: no schema change needed).
+unrecoverable, so ``pooled_t2``, the regime COUNT, and #989's per-seat inheritance
+regime floor cannot be independently recomputed. The status recompute uses the
+stored ``pooled_regimes`` as a TRUSTED input — which still catches a
+status-vs-its-own-inputs inconsistency, but cannot catch a corrupted regime count
+itself. The inheritance recompute neutralizes only the missing regime-floor input;
+a stored ``inherit_pending`` vs rederived ``inherit_execution_verified`` split is
+counted as an audit-boundary hit. These limitations are surfaced as
+``regime_coverage_audited: false`` and
+``inherited_regime_floor_audited: false`` so any future flip decision is made
+eyes-open. The #795 ``verified_seats`` input (per-seat ``seat_execution_status``
+== ``execution_verified``) IS persisted and therefore fully recomputable — it is
+NOT part of the audit boundary (issue #871 task 3: no schema change needed).
 
 Criteria-epoch fidelity (issue #871): the producer's pooled-status RULE has changed
 over the shadow history, so a single fixed recompute rule cannot reproduce every
@@ -77,6 +81,7 @@ ARCHETYPE_MIN_MATCHED = _av.ARCHETYPE_MIN_MATCHED
 ARCHETYPE_MIN_REGIMES = _av.ARCHETYPE_MIN_REGIMES
 MIN_DISTINCT_SEATS_M = _av.MIN_DISTINCT_SEATS_M
 ARCHETYPE_T1_RATE = _av.ARCHETYPE_T1_RATE
+INHERIT_MIN_REGIMES = _av.INHERIT_MIN_REGIMES
 decide_inheritance = _av.decide_inheritance
 instrument_root = _av.instrument_root
 GOLD_GATED_ROOTS = _av.GOLD_GATED_ROOTS
@@ -294,11 +299,15 @@ def _seat_dict(row):
         "t1": _i(row.get("seat_t1")),
         "edge_status": row.get("seat_edge_status"),
         "execution_status": row.get("seat_execution_status"),
+        # Per-seat regimes are not persisted on shadow rows, so #989's floor
+        # cannot be reproduced. Neutralize only that unrecoverable branch so
+        # the imported oracle's recoverable branches drive re-derivation.
+        "regimes": INHERIT_MIN_REGIMES,
     }
 
 
-def check_group(key, run_at, seat_rows):
-    """Audit one (archetype_key, run_at) group. Returns a list of fidelity violations."""
+def check_group(key, run_at, seat_rows, audit_boundary_counts=None):
+    """Audit one group; return violations and optionally tally audit-boundary hits."""
     violations = []
     ctx = {"key": key, "run_at": str(run_at)}
 
@@ -352,6 +361,19 @@ def check_group(key, run_at, seat_rows):
             continue  # nullable; covered by required-field logic only for numeric fields
         rederived, _reason = decide_inheritance(_seat_dict(r), stored["archetype_status"], gold_gated)
         if rederived != stored_inh:
+            if (
+                stored_inh == "inherit_pending"
+                and rederived == "inherit_execution_verified"
+            ):
+                # The producer may have applied #989's per-seat regime floor, but
+                # that input is not persisted on shadow rows. All recoverable
+                # branches still passed through the imported oracle above.
+                if audit_boundary_counts is not None:
+                    key_name = "inherited_regime_floor_boundary_hits"
+                    audit_boundary_counts[key_name] = (
+                        audit_boundary_counts.get(key_name, 0) + 1
+                    )
+                continue
             violations.append({
                 **ctx,
                 "detail": f"inherited_status re-derivation mismatch on seat {r.get('live_strategy_id')}: stored={stored_inh} rederived={rederived}",
@@ -471,12 +493,13 @@ def latest_run_verified_keys(all_rows):
 def prove(all_rows, fp_slo=DEFAULT_FP_SLO, min_inherit_events=DEFAULT_MIN_INHERIT_EVENTS):
     """Run the full proof. Returns a structured verdict dict (no side effects)."""
     fidelity_violations = []
+    audit_boundary_counts = {"inherited_regime_floor_boundary_hits": 0}
     groups_checked = 0
     epoch_group_counts = defaultdict(int)
     for (key, run_at), rows in group_rows(all_rows).items():
         groups_checked += 1
         epoch_group_counts[_rule_for_run_at(run_at).epoch] += 1
-        fidelity_violations.extend(check_group(key, run_at, rows))
+        fidelity_violations.extend(check_group(key, run_at, rows, audit_boundary_counts))
 
     fp = analyze_fp_history(all_rows)
     pooled_fp_breach = fp["pooled_fp_rate"] > fp_slo
@@ -507,9 +530,14 @@ def prove(all_rows, fp_slo=DEFAULT_FP_SLO, min_inherit_events=DEFAULT_MIN_INHERI
         "thresholds": THRESHOLDS,
         "fp_slo": fp_slo,
         "min_inherit_events": min_inherit_events,
-        # Honest audit boundary: regime COUNT + pooled_t2 are not independently recomputable.
+        # Honest audit boundaries: pooled regimes/t2 and the per-seat inheritance
+        # regime floor are not independently recomputable from shadow rows.
         "regime_coverage_audited": False,
         "pooled_t2_audited": False,
+        "inherited_regime_floor_audited": False,
+        "inherited_regime_floor_boundary_hits": audit_boundary_counts[
+            "inherited_regime_floor_boundary_hits"
+        ],
         # Criteria-epoch fidelity (#871): each snapshot judged by the rule at its run_at.
         "status_epoch_aware": True,
         "status_rule_epochs": dict(epoch_group_counts),
@@ -548,6 +576,11 @@ def _print_human(verdict):
     print(f"thresholds: {verdict['thresholds']}")
     print(f"rows={verdict['total_rows']} groups_checked={verdict['groups_checked']}")
     print(f"audit boundary: regime_coverage_audited={verdict['regime_coverage_audited']} pooled_t2_audited={verdict['pooled_t2_audited']}")
+    print(
+        "inheritance regime-floor audit boundary: "
+        f"audited={verdict['inherited_regime_floor_audited']} "
+        f"hits={verdict['inherited_regime_floor_boundary_hits']}"
+    )
     print(f"status epoch-aware={verdict.get('status_epoch_aware')} groups-by-epoch={verdict.get('status_rule_epochs')}")
     print(f"fidelity_pass={verdict['fidelity_pass']} violations={len(verdict['fidelity_violations'])}")
     for v in verdict["fidelity_violations"][:25]:
@@ -572,6 +605,8 @@ def empty_verdict(allow_empty, fp_slo=DEFAULT_FP_SLO, min_inherit_events=DEFAULT
         "groups_checked": 0, "total_rows": 0, "thresholds": THRESHOLDS,
         "fp_slo": fp_slo, "min_inherit_events": min_inherit_events,
         "regime_coverage_audited": False, "pooled_t2_audited": False,
+        "inherited_regime_floor_audited": False,
+        "inherited_regime_floor_boundary_hits": 0,
         "status_epoch_aware": True, "status_rule_epochs": {},
         "fidelity_violations": [] if ok else [{"key": None, "run_at": None, "detail": "empty archetype_shadow_verdicts — no proof data (use --allow-empty to treat as benign)"}],
         "fidelity_pass": ok, "latest_run_verified_keys": 0,
