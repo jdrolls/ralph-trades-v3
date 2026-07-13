@@ -17,6 +17,26 @@
 
 ---
 
+## Review guidelines
+
+> **Placement matters.** OpenAI Codex reads the first **32 KiB** of AGENTS.md (root + nested combined) and its automatic PR-review feature applies the guidelines in *this* section. This file currently exceeds 32 KiB, so this section is kept near the top to stay inside Codex's read window. Do not push it past the 32 KiB boundary. Operator setup for Codex cloud review lives in [`docs/REMOTE_DEV.md`](./docs/REMOTE_DEV.md) ("Codex cloud environment").
+
+**Ralph is real-money trading code. Review with money-path failure as the default risk.** Prioritize findings in this order:
+
+1. **Money-path correctness** — order execution, risk gates, and any write to `live_strategies` or `prop_farm_accounts`. A wrong fill, a skipped risk check, or a mis-scoped `live_strategies` update can blow a funded account. Flag any unfiltered or role/seat-wide write to these tables.
+2. **Silent-failure patterns** — flag `set -e` shells that capture an exit code on a separate line (`cmd; EXIT=$?` aborts before the capture — use `EXIT=0; cmd || EXIT=$?`; gotcha #81), and any `catch`/fallback that proceeds on degraded or empty data instead of failing loud. Fail-open on missing market data or a degraded feed is a defect, not resilience.
+3. **Mode-filtering on DB queries** — every query touching `runs`, `bandit_weights`, or `optimizer_state` MUST filter by `optimization_mode`/`mode` (gotcha #12). A missing filter loops workers or breaks exploration floors.
+4. **SQL schema drift** — a referenced column must both **exist AND be populated**. New/renamed columns need a migration; a column that exists but is always NULL silently breaks the consumer. Presence is not population.
+5. **Secrets / credential leakage** — no production credential, hostname secret, `.env` value, or API token in source, logs, comments, test fixtures, or committed config.
+
+**Always explicitly flag:**
+- Any **new unattended write path to the production DB** (a cron/job/script that writes prod without a human in the loop).
+- Any change to a **deploy trigger** (deploy tags, `autodeploy.sh`, deploy workflows/scripts, launchd/systemd deploy units).
+
+Codex review is **additive** — it never replaces the human review chain (`/security-review` → `/code-review` → post-merge audit), which stays mandatory on every non-trivial PR.
+
+---
+
 ## What is Ralph Trades?
 
 Ralph is a **self-learning strategy discovery engine** for futures trading. It:
