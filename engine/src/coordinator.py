@@ -36,7 +36,7 @@ import structlog
 # Add parent to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.config import get_settings
+from src.config import get_settings, resolve_box_sizing, is_sizing_env_override
 from src.utils.logging import configure_logging
 from src.data.loader import DataLoader
 
@@ -115,11 +115,19 @@ class WorkerCoordinator:
             "refinement_workers": 0,
         }
 
+    def _effective_worker_target(self, field: str, mode_key: str, mode_config: dict) -> int:
+        """Resolve a worker-pool target with #1002 precedence: an explicit env override
+        wins over a persisted mode.json count; otherwise mode.json (the live control
+        surface) wins, falling back to the box-derived settings default."""
+        if is_sizing_env_override(field):
+            return getattr(self.settings, field)
+        return mode_config.get(mode_key, getattr(self.settings, field))
+
     def start(self):
         """Spawn initial workers based on mode file. V5.1: Eval/PA split."""
         mode_config = self.read_mode_file()
-        self.target_eval = mode_config.get("eval_workers", self.settings.ralph_eval_workers)
-        self.target_pa = mode_config.get("pa_workers", self.settings.ralph_pa_workers)
+        self.target_eval = self._effective_worker_target("ralph_eval_workers", "eval_workers", mode_config)
+        self.target_pa = self._effective_worker_target("ralph_pa_workers", "pa_workers", mode_config)
         self.target_refinement = mode_config.get("refinement_workers", 0)
         # Legacy compat
         self.target_discovery = self.target_eval + self.target_pa
@@ -269,8 +277,8 @@ class WorkerCoordinator:
     def check_and_adjust_workers(self):
         """Check mode file and adjust worker counts if needed. V5.1: Eval/PA/Refinement pools."""
         mode_config = self.read_mode_file()
-        new_eval = mode_config.get("eval_workers", self.settings.ralph_eval_workers)
-        new_pa = mode_config.get("pa_workers", self.settings.ralph_pa_workers)
+        new_eval = self._effective_worker_target("ralph_eval_workers", "eval_workers", mode_config)
+        new_pa = self._effective_worker_target("ralph_pa_workers", "pa_workers", mode_config)
         new_refinement = mode_config.get("refinement_workers", 0)
 
         self.auto_robustness = mode_config.get("auto_robustness", True)
@@ -868,6 +876,22 @@ def main():
 
     # Determine worker count
     settings = get_settings()
+    # V5.2 (#1002): Derive box-aware defaults from the actual box resources.
+    # Env worker overrides take precedence over persisted mode.json downstream; the
+    # OOM-relevant memory budget always propagates because mode.json has no equivalent.
+    _sizing = resolve_box_sizing(settings)
+    settings.ralph_eval_workers = _sizing["ralph_eval_workers"]
+    settings.ralph_pa_workers = _sizing["ralph_pa_workers"]
+    settings.ralph_workers = _sizing["ralph_workers"]
+    settings.ralph_memory_budget_gb = _sizing["ralph_memory_budget_gb"]
+    log.info(
+        "box_sizing_resolved",
+        resolved_eval_workers=settings.ralph_eval_workers,
+        resolved_pa_workers=settings.ralph_pa_workers,
+        resolved_workers=settings.ralph_workers,
+        resolved_memory_budget_gb=settings.ralph_memory_budget_gb,
+        **_sizing["_meta"],
+    )
     if args.single:
         n_workers = 1
     elif args.workers is not None:
