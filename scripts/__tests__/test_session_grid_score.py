@@ -494,20 +494,18 @@ def test_sentinel_persists_globex_end_to_end():
     assert wrote["vk"] == "sentinel"   # #612 part 2 — the sentinel kind reaches the row write
 
 
-def test_cohort_order_is_oldest_first_for_resumable_drain():
+def test_cohort_order_prioritizes_edge_validated_then_is_oldest_first_within_bucket():
     """Forge #598 MED (gating): the cron-wired nightly drain is budget-bounded and only
-    SCORED winners persist session_scored_at, so the default cohort MUST be ordered
-    oldest-first (FIFO) or the backlog tail starves under a newest-first order — the
-    freshest winners would be re-touched every night and the older tail never converge.
-    Raw-SQL ordering invariant → assert the clause structurally (behaviour proven by the
-    dora real-artifact smoke)."""
+    SCORED winners persist session_scored_at, so the default cohort MUST put
+    edge-validated rows first and then drain each bucket oldest-first (FIFO). A
+    newest-first bucket would re-touch fresh winners and strand the older tail.
+    Raw-SQL ordering invariant → assert the clause structurally."""
     import inspect
     src = inspect.getsource(sgs._load_winners)
-    # Target the actual ORDER BY clause, not a prose substring (the explanatory comment
-    # references the old order by name, so a bare "edge_validated_at DESC" check would
-    # false-trip on the comment, not the code).
-    assert "ORDER BY COALESCE(edge_validated_at, validated_at) ASC" in src, \
-        "default cohort must drain oldest-first (FIFO) so the bounded nightly run converges"
+    flat = " ".join(src.split())
+    assert ("ORDER BY CASE WHEN edge_status = 'edge_validated' THEN 0 ELSE 1 END ASC, "
+            "COALESCE(edge_validated_at, validated_at) ASC NULLS LAST, id") in flat, \
+        "default cohort must prioritize edge-validated rows then drain each bucket FIFO"
     assert "ORDER BY edge_validated_at DESC" not in src, \
         "the starving newest-first ORDER BY clause must be gone"
 
@@ -966,6 +964,16 @@ def test_load_winners_default_branch_has_cooldown_clause():
     assert "session_last_attempt_at <" in sql
     assert params.get("backoff_base_days") == 1.0 and params.get("backoff_cap_days") == 64.0
     assert params.get("gv") == 2
+
+
+def test_load_winners_default_prioritizes_edge_validated_then_keeps_fifo_within_bucket():
+    _ensure_sqlalchemy_stub()
+    db = _FakeLoadDB()
+    sgs._load_winners(db, _load_args(), grid_version=2)
+    sql, _ = db.calls[0]
+    flat = " ".join(sql.split())
+    assert ("ORDER BY CASE WHEN edge_status = 'edge_validated' THEN 0 ELSE 1 END ASC, "
+            "COALESCE(edge_validated_at, validated_at) ASC NULLS LAST, id") in flat
 
 def test_load_winners_rescore_bypasses_cooldown():
     _ensure_sqlalchemy_stub()

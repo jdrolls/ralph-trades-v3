@@ -136,7 +136,7 @@ def build_priority_queue(
     sql = f"""
         WITH winner_list AS (
             SELECT w.id::text AS winner_id, w.apex_potential_score,
-                   w.fresh_score, w.fresh_profit_factor
+                   w.fresh_score, w.fresh_profit_factor, w.edge_status
             FROM winners w
             WHERE w.status != 'archived'
               AND w.winner_mode IS NOT NULL
@@ -149,7 +149,7 @@ def build_priority_queue(
         ),
         needed AS (
             SELECT wl.winner_id, fs.firm, fs.account_size, wl.apex_potential_score,
-                   wl.fresh_score, wl.fresh_profit_factor
+                   wl.fresh_score, wl.fresh_profit_factor, wl.edge_status
             FROM winner_list wl
             CROSS JOIN firm_sizes fs
         )
@@ -174,7 +174,13 @@ def build_priority_queue(
           OR ({stale_sql} IS NOT NULL
               AND wfs.data_end_timestamp IS NOT NULL
               AND wfs.data_end_timestamp < {stale_sql})
-        ORDER BY priority ASC, n.apex_potential_score DESC NULLS LAST
+        ORDER BY
+          CASE WHEN n.edge_status = 'edge_validated' THEN 0 ELSE 1 END ASC,
+          priority ASC,
+          n.apex_potential_score DESC NULLS LAST,
+          n.winner_id ASC,
+          n.firm ASC,
+          n.account_size ASC
     """
 
     rows = db.execute(text(sql), {
@@ -271,6 +277,47 @@ def upsert_score(
         "news_pct_pnl": result.get("news_pct_pnl"),
         "news_n": result.get("news_n_trades_in_lockout"),
     })
+
+
+def persist_winner_outcome(outcome: dict) -> None:
+    """Persist and commit one computed winner outcome.
+
+    This intentionally opens a short-lived DB session *after* the expensive
+    backtest/simulation has completed.  One winner per session means an upsert
+    or commit failure cannot hold or roll back progress from any other winner.
+    """
+    winner_id = outcome["winner_id"]
+    pairs = outcome["pairs"]
+    with get_db() as db:
+        try:
+            # The SAVEPOINT keeps a multi-slot winner atomic: an error in one
+            # firm/size row rolls back every row for this winner, and no other
+            # winner shares this short-lived transaction.
+            with db.begin_nested():
+                if outcome["error"] is not None:
+                    for firm, size in pairs:
+                        upsert_score(
+                            db, winner_id, firm, size,
+                            {"error": outcome["error"]}, None, 0,
+                        )
+                else:
+                    batch = outcome["batch"] or {}
+                    for firm, size in pairs:
+                        result = batch.get((firm, size), {"error": "missing from batch"})
+                        upsert_score(
+                            db, winner_id, firm, size,
+                            result, outcome["data_end_ts"], outcome["per_pair_ms"],
+                        )
+            db.commit()
+        except Exception:
+            # A failed SAVEPOINT has already rolled back this winner's writes.
+            # Roll back a failed outer commit too, then let main record a
+            # durable-telemetry failure and continue with the next winner.
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            raise
 
 
 def main():
@@ -407,7 +454,9 @@ def main():
     skipped = 0
     time_budget_hit = False
     processed_winners = 0
-    computed_outcomes = []
+    committed_scored = 0
+    committed_errors = 0
+    persist_failures = 0
 
     for winner_id in winner_order:
         if time.monotonic() >= deadline:
@@ -447,125 +496,78 @@ def main():
             errors += len(pairs)
             outcome["error"] = str(e)[:500]
             outcome["n_errors"] = len(pairs)
-            computed_outcomes.append(outcome)
-            processed_winners += 1
-            continue
+        else:
+            meta = batch.pop("__meta__", {})
+            data_end_ts = meta.get("data_end_timestamp")
+            elapsed_ms = int((time.time() - t0) * 1000)
+            per_pair_ms = elapsed_ms // max(len(pairs), 1)
+            outcome.update({
+                "batch": batch,
+                "data_end_ts": data_end_ts,
+                "per_pair_ms": per_pair_ms,
+                "elapsed_ms": elapsed_ms,
+            })
 
-        meta = batch.pop("__meta__", {})
-        data_end_ts = meta.get("data_end_timestamp")
-        elapsed_ms = int((time.time() - t0) * 1000)
-        per_pair_ms = elapsed_ms // max(len(pairs), 1)
-        outcome.update({
-            "batch": batch,
-            "data_end_ts": data_end_ts,
-            "per_pair_ms": per_pair_ms,
-            "elapsed_ms": elapsed_ms,
-        })
+            for (firm, size) in pairs:
+                result = batch.get((firm, size), {"error": "missing from batch"})
+                if result.get("error") is not None:
+                    errors += 1
+                    print(f"  {firm}/{size}: ERROR - {result['error']}")
+                else:
+                    scored += 1
+                    compat = result["contract_compatible"]
+                    tag = "" if compat else " [incompat]"
+                    print(f"  {firm}/{size}: eval={result['eval_pass_rate']*100:.0f}%"
+                          f" (score={result['eval_score']:.1f})"
+                          f" pa_surv={result['pa_survival_rate']*100:.0f}%"
+                          f" pa_score={result['pa_score']:.1f}{tag}")
 
-        for (firm, size) in pairs:
-            result = batch.get((firm, size), {"error": "missing from batch"})
-            if result.get("error") is not None:
-                errors += 1
-                print(f"  {firm}/{size}: ERROR - {result['error']}")
-            else:
-                scored += 1
-                compat = result["contract_compatible"]
-                tag = "" if compat else " [incompat]"
-                print(f"  {firm}/{size}: eval={result['eval_pass_rate']*100:.0f}%"
-                      f" (score={result['eval_score']:.1f})"
-                      f" pa_surv={result['pa_survival_rate']*100:.0f}%"
-                      f" pa_score={result['pa_score']:.1f}{tag}")
+            # Mirror the global scored/errors tally per winner (missing-from-batch counts
+            # as an error, exactly like the loop above) so durable telemetry credits only
+            # outcomes whose isolated persistence actually committed.
+            outcome["n_scored"] = sum(
+                1 for (firm, size) in pairs
+                if batch.get((firm, size), {"error": "missing from batch"}).get("error") is None
+            )
+            outcome["n_errors"] = len(pairs) - outcome["n_scored"]
+            print(f"  ({elapsed_ms}ms total, {per_pair_ms}ms/slot)")
 
-        # Mirror the global scored/errors tally per winner (missing-from-batch counts
-        # as an error, exactly like the loop above) so PERSIST can exclude rolled-back
-        # winners from the durable telemetry totals.
-        outcome["n_scored"] = sum(
-            1 for (firm, size) in pairs
-            if batch.get((firm, size), {"error": "missing from batch"}).get("error") is None
-        )
-        outcome["n_errors"] = len(pairs) - outcome["n_scored"]
-
-        computed_outcomes.append(outcome)
         processed_winners += 1
-        print(f"  ({elapsed_ms}ms total, {per_pair_ms}ms/slot)")
 
-    finished_at = datetime.now()
-
-    # Durable counts: credit ONLY winners whose per-winner commit succeeds. A persist
-    # failure must NOT leave the cron reporting green with stale/missing firm scores —
-    # it increments persist_failures, which forces a loud alarm + non-zero exit below
-    # (silent-failure-hunter CRITICAL, graduated #512/#513 escalation pattern, #541).
-    committed_scored = 0
-    committed_errors = 0
-    persist_failures = 0
-
-    if not args.dry_run:
-        with get_db() as db:
-            for outcome in computed_outcomes:
-                winner_id = outcome["winner_id"]
-                pairs = outcome["pairs"]
-                try:
-                    # SAVEPOINT per winner: one winner's upsert failure rolls back ONLY
-                    # that winner, keeping the connection usable for later winners.
-                    with db.begin_nested():
-                        if outcome["error"] is not None:
-                            for firm, size in pairs:
-                                upsert_score(
-                                    db, winner_id, firm, size,
-                                    {"error": outcome["error"]}, None, 0,
-                                )
-                        else:
-                            batch = outcome["batch"] or {}
-                            for firm, size in pairs:
-                                result = batch.get((firm, size), {"error": "missing from batch"})
-                                upsert_score(
-                                    db, winner_id, firm, size,
-                                    result, outcome["data_end_ts"], outcome["per_pair_ms"],
-                                )
-                except Exception as e:
-                    # SAVEPOINT rolled this winner back → it did NOT persist. Count it as a
-                    # persist failure and SKIP its commit (do not silently fall through to a
-                    # successful no-op commit, which would mask the loss).
-                    print(f"    🚨 upsert failed for {winner_id[:8]} — winner NOT persisted: {e}")
-                    persist_failures += 1
-                    continue
-
-                try:
-                    db.commit()
-                except Exception as e:
-                    print(f"  🚨 CRITICAL: firm_score_worker commit FAILED for "
-                          f"{winner_id[:8]} — 0 of {len(pairs)} firm scores persisted: {e}")
-                    try:
-                        db.rollback()
-                    except Exception:
-                        pass
-                    persist_failures += 1
-                    continue
-
-                # Only credit what actually committed toward durable telemetry totals.
+        if not args.dry_run:
+            try:
+                persist_winner_outcome(outcome)
+            except Exception as e:
+                # This outcome's SAVEPOINT / transaction was rolled back. Continue so
+                # later winners can still bank progress, but exit non-zero at the end.
+                print(f"  🚨 CRITICAL: firm_score_worker persist FAILED for "
+                      f"{winner_id[:8]} — 0 of {len(pairs)} firm scores persisted: {e}")
+                persist_failures += 1
+            else:
                 committed_scored += outcome["n_scored"]
                 committed_errors += outcome["n_errors"]
 
-            # Close telemetry row with the PERSISTED counts (NOT the COMPUTE totals) so
-            # firm_score_runs never reports rolled-back winners as scored.
-            remaining = max(total_needed - (committed_scored + committed_errors), 0)
-            if run_id:
-                db.execute(text("""
-                    UPDATE firm_score_runs
-                    SET finished_at = :f, scored = :s, errors = :e,
-                        skipped = :sk, unscored_remaining = :r,
-                        time_budget_hit = :t
-                    WHERE id = :id
-                """), {
-                    "f": finished_at, "s": committed_scored, "e": committed_errors,
-                    "sk": skipped, "r": remaining, "t": time_budget_hit,
-                    "id": run_id,
-                })
-                db.commit()
-    else:
-        committed_scored = scored
-        committed_errors = errors
-        remaining = max(total_needed - (scored + errors), 0)
+    finished_at = datetime.now()
+    # Remaining is based only on outcomes whose own transaction committed, so an
+    # internal time-cap reports the durable backlog rather than optimistic compute work.
+    remaining = max(total_needed - (committed_scored + committed_errors), 0)
+
+    if not args.dry_run and run_id:
+        # Close telemetry in a separate short session. This intentionally happens after
+        # the compute/persist loop, never around expensive score computation.
+        with get_db() as db:
+            db.execute(text("""
+                UPDATE firm_score_runs
+                SET finished_at = :f, scored = :s, errors = :e,
+                    skipped = :sk, unscored_remaining = :r,
+                    time_budget_hit = :t
+                WHERE id = :id
+            """), {
+                "f": finished_at, "s": committed_scored, "e": committed_errors,
+                "sk": skipped, "r": remaining, "t": time_budget_hit,
+                "id": run_id,
+            })
+            db.commit()
 
     print()
     print("=" * 60)
