@@ -550,21 +550,28 @@ def _detect_cpu_count() -> int:
     return os.cpu_count() or 2
 
 
+def _own_cgroup_v2_path() -> str:
+    """This process's cgroup v2 unified-hierarchy path (the '0::<path>' line of
+    /proc/self/cgroup), or '' when unavailable / not cgroup v2. Shared UID-agnostic
+    cgroup-dir resolver used by both the memory.max LIMIT read and the memory.current
+    USAGE read — works whether the engine runs as root (user@0) or a user (user@1000)."""
+    try:
+        with open("/proc/self/cgroup") as f:
+            for line in f:
+                parts = line.strip().split(":", 2)
+                if len(parts) == 3 and parts[0] == "0":  # cgroup v2 unified line
+                    return parts[2]
+    except (FileNotFoundError, PermissionError, OSError):
+        return ""
+    return ""
+
+
 def _read_cgroup_v2_memory_max() -> tuple[int, str]:
     """Walk this process's own cgroup v2 hierarchy for the nearest numeric memory.max
     (the systemd MemoryMax the OOM killer enforces). UID-agnostic — works whether the
     engine runs as root (user@0) or a normal user (user@1000). Returns (bytes, source),
     or (0, "") when no numeric limit is found / not cgroup v2."""
-    try:
-        rel = ""
-        with open("/proc/self/cgroup") as f:
-            for line in f:
-                parts = line.strip().split(":", 2)
-                if len(parts) == 3 and parts[0] == "0":  # cgroup v2 unified line
-                    rel = parts[2]
-                    break
-    except (FileNotFoundError, PermissionError, OSError):
-        return 0, ""
+    rel = _own_cgroup_v2_path()
     if not rel:
         return 0, ""
     segs = rel.strip("/").split("/") if rel.strip("/") else []
@@ -585,6 +592,28 @@ def _read_cgroup_v2_memory_max() -> tuple[int, str]:
             if b > 0:
                 return b, f"cgroup:{path}"
     return 0, ""
+
+
+def _read_cgroup_v2_memory_current() -> tuple[int, str]:
+    """Read this process's own cgroup v2 leaf memory.current (subtree USAGE in bytes —
+    the value the OOM killer accounts, correctly counting shared COW pages across forked
+    workers). UID-agnostic via _own_cgroup_v2_path(); returns (bytes, source) or (0, "")
+    when unavailable / not cgroup v2. Counterpart to _read_cgroup_v2_memory_max (LIMIT)."""
+    rel = _own_cgroup_v2_path()
+    if not rel:
+        return 0, ""
+    sub = rel.strip("/")
+    path = f"/sys/fs/cgroup/{sub}/memory.current" if sub else "/sys/fs/cgroup/memory.current"
+    try:
+        with open(path) as f:
+            raw = f.read().strip()
+    except (FileNotFoundError, PermissionError, OSError):
+        return 0, ""
+    try:
+        b = int(raw)
+    except ValueError:
+        return 0, ""
+    return (b, f"cgroup:{path}") if b > 0 else (0, "")
 
 
 def _detect_total_memory_gb() -> tuple[float, str]:
