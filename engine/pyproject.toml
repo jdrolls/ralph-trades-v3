@@ -45,3 +45,6 @@ packages = ["src"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = [
+    "requires_live_data: test needs a populated VPS database or live data absent from the cloud sandbox (excluded via -m 'not requires_live_data')",
+]
