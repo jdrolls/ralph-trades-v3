@@ -36,7 +36,7 @@ import structlog
 # Add parent to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.config import get_settings
+from src.config import get_settings, resolve_box_sizing
 from src.utils.logging import configure_logging
 from src.data.loader import DataLoader
 
@@ -868,6 +868,22 @@ def main():
 
     # Determine worker count
     settings = get_settings()
+    # V5.2 (#1002): Derive box-aware worker/memory defaults from actual box resources.
+    # Env overrides (RALPH_EVAL_WORKERS etc.) still win; this removes the silent
+    # wrong-default footgun on a fresh or resized box.
+    _sizing = resolve_box_sizing(settings)
+    settings.ralph_eval_workers = _sizing["ralph_eval_workers"]
+    settings.ralph_pa_workers = _sizing["ralph_pa_workers"]
+    settings.ralph_workers = _sizing["ralph_workers"]
+    settings.ralph_memory_budget_gb = _sizing["ralph_memory_budget_gb"]
+    log.info(
+        "box_sizing_resolved",
+        resolved_eval_workers=settings.ralph_eval_workers,
+        resolved_pa_workers=settings.ralph_pa_workers,
+        resolved_workers=settings.ralph_workers,
+        resolved_memory_budget_gb=settings.ralph_memory_budget_gb,
+        **_sizing["_meta"],
+    )
     if args.single:
         n_workers = 1
     elif args.workers is not None:

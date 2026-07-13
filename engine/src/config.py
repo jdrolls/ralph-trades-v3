@@ -4,6 +4,8 @@ Ralph Trades V3 - Configuration Module
 Loads settings from environment variables with validation.
 """
 
+import os
+
 from pydantic_settings import BaseSettings
 from pydantic import Field
 from functools import lru_cache
@@ -520,6 +522,100 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Get cached settings instance."""
     return Settings()
+
+
+# --- V5.2: Box-aware default sizing (issue #1002) ---
+# Env vars that, when set (typically by the per-box systemd unit), override the derived default.
+_SIZING_ENV = {
+    "ralph_eval_workers": "RALPH_EVAL_WORKERS",
+    "ralph_pa_workers": "RALPH_PA_WORKERS",
+    "ralph_workers": "RALPH_WORKERS",
+    "ralph_memory_budget_gb": "RALPH_MEMORY_BUDGET_GB",
+}
+# Historical eval:pa ratio was 5:7 (total 12). Preserve it when scaling.
+_EVAL_RATIO = 5 / 12
+# COW preload keeps per-worker RSS small; ~1.5 GB is a safe memory-cap divisor.
+_PER_WORKER_GB = 1.5
+
+
+def _detect_cpu_count() -> int:
+    return os.cpu_count() or 2
+
+
+def _detect_total_memory_gb() -> tuple[float, str]:
+    """Return (total_gb, source). Prefer the cgroup v2 memory.max LIMIT (what the OOM
+    killer enforces on the systemd-managed engine), then /proc/meminfo MemTotal, else
+    (0.0, 'unavailable') on non-Linux / detection failure."""
+    for path in (
+        "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ralph-engine.service/memory.max",
+        "/sys/fs/cgroup/memory.max",
+    ):
+        try:
+            with open(path) as f:
+                raw = f.read().strip()
+        except (FileNotFoundError, PermissionError, OSError):
+            continue
+        if raw and raw != "max":
+            try:
+                b = int(raw)
+            except ValueError:
+                continue
+            if b > 0:
+                return b / (1024 ** 3), f"cgroup:{path}"
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    if kb > 0:
+                        return kb / (1024 ** 2), "proc_meminfo"
+    except (FileNotFoundError, PermissionError, OSError, ValueError, IndexError):
+        pass
+    return 0.0, "unavailable"
+
+
+def resolve_box_sizing(settings: "Settings") -> dict:
+    """Derive safe worker/memory defaults from the box's actual CPU + memory.
+    An explicit env override (see _SIZING_ENV) always WINS over the derived value.
+    Returns a dict with the four resolved field values plus a '_meta' sub-dict for logging.
+    Pure/read-only — does NOT mutate settings (the caller applies the values)."""
+    cpu = _detect_cpu_count()
+    total_gb, mem_source = _detect_total_memory_gb()
+
+    if total_gb <= 0:
+        # Non-Linux / undetectable box: keep the static config defaults, derive workers from cpu only.
+        derived_budget = settings.ralph_memory_budget_gb
+        mem_cap = cpu
+    else:
+        derived_budget = round(total_gb, 1)
+        mem_cap = max(2, int(total_gb / _PER_WORKER_GB))
+
+    total_workers = max(2, min(cpu, mem_cap))
+    derived_eval = max(1, round(total_workers * _EVAL_RATIO))
+    derived_pa = max(1, total_workers - derived_eval)
+    derived_total = derived_eval + derived_pa
+
+    def pick(field: str, derived):
+        # Env override wins; else derived default.
+        return getattr(settings, field) if os.environ.get(_SIZING_ENV[field]) is not None else derived
+
+    resolved = {
+        "ralph_eval_workers": pick("ralph_eval_workers", derived_eval),
+        "ralph_pa_workers": pick("ralph_pa_workers", derived_pa),
+        "ralph_workers": pick("ralph_workers", derived_total),
+        "ralph_memory_budget_gb": pick("ralph_memory_budget_gb", derived_budget),
+    }
+    resolved["_meta"] = {
+        "cpu_count": cpu,
+        "total_memory_gb": round(total_gb, 1),
+        "memory_source": mem_source,
+        "derived_eval": derived_eval,
+        "derived_pa": derived_pa,
+        "derived_total_workers": derived_total,
+        "derived_budget_gb": derived_budget,
+        "env_overrides": sorted(f for f, ev in _SIZING_ENV.items() if os.environ.get(ev) is not None),
+    }
+    return resolved
 
 
 # V4.0.4: Per-Instrument Contract Size Configuration
