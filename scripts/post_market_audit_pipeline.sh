@@ -202,6 +202,11 @@ append_occurrence() {
 # inclusive 14-day window. dedup_skip is deliberately excluded: rerunning an
 # audit must not manufacture a recurrence.
 occurrence_prior_date_count() {
+  # Pin C collation so the ISO-date `[[ < ]]` / `[[ > ]]` window comparisons
+  # below are locale-independent (bash string operators use strcoll, not fixed
+  # ASCII order). YYYY-MM-DD sorts identically under C, but pinning removes the
+  # dependency on the ambient cron locale for money-path window math.
+  local LC_ALL=C
   local signature="$1"
   local ledger_line parsed_line row_date row_signature action
   local dates=""
@@ -271,6 +276,7 @@ recurring_umbrella_issue() {
 # so both filing surfaces read/write the same shape. prior_issues + first_seen
 # are reconstructed from the in-window fresh-file ledger rows for this signature.
 append_recurring_umbrella() {
+  local LC_ALL=C  # locale-independent ISO-date window comparisons (see occurrence_prior_date_count)
   local signature="$1"
   local umbrella_issue="$2"
   local occurrence_count="$3"
@@ -329,7 +335,14 @@ create_github_issue() {
       --body-file "$body_file" 2>&1
   )"
   create_exit=$?
-  rm -f "$body_file" || abort "could not remove GitHub issue body file"
+  # Best-effort temp-file cleanup — MUST NOT be fatal. This function is called
+  # inside `created_issue="$(create_github_issue ...)"`, so an `abort` here would
+  # only exit the command-substitution subshell: the created GitHub issue would
+  # never be printed back, append_recurring_umbrella would never register a just-
+  # promoted umbrella, and record_recurrence would file a second orphaned,
+  # registry-untracked duplicate. A leaked temp file is harmless; a lost issue
+  # number is not.
+  rm -f "$body_file" 2>/dev/null || log "warning: could not remove temp body file $body_file (harmless leak)"
   if [[ "$create_exit" -ne 0 ]]; then
     log "gh issue create FAILED for $title (exit=$create_exit): $output"
     return 1
