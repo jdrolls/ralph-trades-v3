@@ -1,0 +1,33 @@
+name: Promote deploy tag
+
+on:
+  workflow_dispatch:
+    inputs:
+      restart:
+        description: "Request service restart (autodeploy --allow-restart)"
+        type: boolean
+        default: false
+      note:
+        description: "Why this deploy (goes in tag message)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    environment: production-deploy
+    if: github.actor == 'jdrolls'
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with: { ref: main, fetch-depth: 1 }
+      - name: Create and push deploy tag at main HEAD
+        run: |
+          set -euo pipefail
+          SHA=$(git rev-parse HEAD)
+          TAG="deploy/queue/${{ github.run_id }}"
+          git config user.name "deploy-promoter"
+          git config user.email "deploy-promoter@users.noreply.github.com"
+          git tag -a "$TAG" -m "sha=$SHA restart=${{ inputs.restart }} actor=${{ github.actor }} note=${{ inputs.note }}" "$SHA"
+          git push origin "$TAG"
