@@ -408,12 +408,17 @@ LIVE_EXPECTED="$(bash "$REPO_ROOT/scripts/smoke-audit-timers.sh" live --list-exp
 [ "$LRC" -eq 0 ] || die "Case15a — live --list-expected failed ($LRC)"
 printf '%s\n' "$LIVE_EXPECTED" | grep -Fxq $'ralph-post-market-audit\tSAFE' \
   || die "Case15a — live expected list misses ralph-post-market-audit"
+printf '%s\n' "$LIVE_EXPECTED" | grep -Fxq $'ralph-daily-digest\tSAFE' \
+  || die "Case15a — live expected list misses ralph-daily-digest"
 printf '%s\n' "$LIVE_EXPECTED" | grep -Fxq $'ralph-daily-ibkr-backfill\tDENY' \
   || die "Case15a — live expected list misses DENY classification"
 DISCOVERY_EXPECTED="$(bash "$REPO_ROOT/scripts/smoke-audit-timers.sh" discovery --list-expected)"; DRC=$?
 [ "$DRC" -eq 0 ] || die "Case15a — discovery --list-expected failed ($DRC)"
 if printf '%s\n' "$DISCOVERY_EXPECTED" | grep -Fq $'ralph-post-market-audit\t'; then
   die "Case15a — discovery must not own ralph-post-market-audit"
+fi
+if printf '%s\n' "$DISCOVERY_EXPECTED" | grep -Fq $'ralph-daily-digest\t'; then
+  die "Case15a — discovery must not own ralph-daily-digest"
 fi
 printf '%s\n' "$DISCOVERY_EXPECTED" | grep -Fxq $'ralph-nightly-batch\tHEAVY' \
   || die "Case15a — discovery expected list misses HEAVY classification"

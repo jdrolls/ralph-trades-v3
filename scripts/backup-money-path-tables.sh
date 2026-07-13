@@ -77,15 +77,6 @@ MONEY_PATH_TABLES=(
     nt_executions
 )
 
-# Prevent concurrent runs (e.g. a manual run while the timer fires). Lock lives
-# in /tmp (always writable); released automatically on exit (fd 9 closes).
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    # No mkdir/LOG yet — write the skip note only if the backup dir exists.
-    { [ -d "$BACKUP_DIR" ] && echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is already running (lock: $LOCK_FILE)" >> "$LOG_FILE"; } || true
-    exit 0
-fi
-
 # Load Telegram credentials from engine .env so a manual run from any shell
 # still gets loud alerts (the systemd EnvironmentFile covers the timer path).
 TELEGRAM_BOT_TOKEN=""
@@ -105,6 +96,29 @@ send_telegram() {
             > /dev/null 2>&1 || true
     fi
 }
+
+# With routine STARTING pages removed, an unhandled `set -e` abort must still
+# produce the promised failure-only signal. This covers setup failures before
+# the guarded pg_dump block (lock creation, mkdir, redirects, etc.). Explicit
+# failure branches set FAILURE_ALERTED to avoid a duplicate EXIT-trap page.
+FAILURE_ALERTED=0
+on_exit() {
+    local rc="$1"
+    if [[ "$rc" -ne 0 && "${FAILURE_ALERTED:-0}" -eq 0 ]]; then
+        send_telegram "❌ <b>Money-Path Backup: FAILED</b>
+Unhandled setup/runtime failure (exit ${rc}) before the normal failure report.
+Host: $(hostname) · inspect the ralph-db-backup journal."
+    fi
+}
+trap 'on_exit $?' EXIT
+
+# Prevent concurrent runs (e.g. a manual run while the timer fires). Define it
+# after the failure trap so even an unwritable /tmp/lock path fails loud.
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    { [ -d "$BACKUP_DIR" ] && echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is already running (lock: $LOCK_FILE)" >> "$LOG_FILE"; } || true
+    exit 0
+fi
 
 START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 STAMP="$(date -u '+%Y%m%d_%H%M%S')"
@@ -188,6 +202,7 @@ else
     # re-creating the silent-failure mode this wrapper exists to eliminate.
     LOG_TAIL_RAW="$(tail -n 20 "$LOG_FILE" 2>/dev/null || echo '(unable to read log)')"
     LOG_TAIL="$(printf '%s' "$LOG_TAIL_RAW" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
+    FAILURE_ALERTED=1
     send_telegram "❌ <b>Money-Path Backup: FAILED</b>
 Started: ${START_TS}
 Finished: ${END_TS}

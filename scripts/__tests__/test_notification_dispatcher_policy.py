@@ -23,6 +23,22 @@ class DispatcherPolicyIntegrationTests(unittest.TestCase):
             else:
                 dispatcher.os.environ[key] = old
 
+    def test_resolved_rejection_storm_clears_state_and_emits_edge(self):
+        state = {"fired": {"rejection-storm-42": "2026-07-12T12:00:00+00:00"}}
+        resolved = dispatcher.clear_resolved_incidents(
+            state, active_ids=set(), clearable_types={"rejection-storm"}
+        )
+        self.assertNotIn("rejection-storm-42", state["fired"])
+        self.assertEqual("REJECTION STORM RESOLVED", resolved[0].title)
+
+    def test_unobserved_db_detector_does_not_false_clear(self):
+        state = {"fired": {"rejection-storm-42": "2026-07-12T12:00:00+00:00"}}
+        resolved = dispatcher.clear_resolved_incidents(
+            state, active_ids=set(), clearable_types={"engine-stopped"}
+        )
+        self.assertIn("rejection-storm-42", state["fired"])
+        self.assertEqual([], resolved)
+
 
 if __name__ == "__main__":
     unittest.main()

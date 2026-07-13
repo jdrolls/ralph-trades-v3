@@ -19,7 +19,9 @@ run_backup() {
 #!/bin/bash
 echo "\$*" >> "$TG"
 EOF
-    if [[ "$mode" == success ]]; then
+    if [[ "$mode" == setupfail ]]; then
+        printf '#!/bin/bash\nexit 12\n' > "$T/bin/mkdir"
+    elif [[ "$mode" == success ]]; then
         cat > "$T/bin/pg_dump" <<'EOF'
 #!/bin/bash
 for t in prop_farm_accounts prop_farm_payouts sim_accounts forward_test_bench live_strategies live_positions bandit_weights winners nt_executions; do
@@ -53,12 +55,22 @@ run_backup fail
 grep -q 'Money-Path Backup: FAILED' "$TG" && ok "backup failure pages" || bad "backup failure silent"
 rm -rf "$T"
 
+echo "── backup early setup failure ──"
+run_backup setupfail
+[[ "$RC" == 12 ]] && ok "backup propagates setup failure" || bad "backup setup failure rc=$RC"
+grep -q 'Money-Path Backup: FAILED' "$TG" && ok "backup setup failure pages via EXIT trap" || bad "backup setup failure silent"
+rm -rf "$T"
+
 run_backfill() {
     local mode="$1"
     T="$(mktemp -d)"; TG="$T/telegram"; mkdir -p "$T/bin" "$T/repo/scripts" "$T/repo/engine/.venv/bin"
     cp "$ROOT/scripts/daily-ibkr-backfill.sh" "$T/repo/scripts/"
     printf 'TELEGRAM_BOT_TOKEN=x\nTELEGRAM_CHAT_ID=y\n' > "$T/repo/engine/.env"
-    printf ':\n' > "$T/repo/engine/.venv/bin/activate"
+    if [[ "$mode" == setupfail ]]; then
+        printf 'return 13\n' > "$T/repo/engine/.venv/bin/activate"
+    else
+        printf ':\n' > "$T/repo/engine/.venv/bin/activate"
+    fi
     printf '# stub\n' > "$T/repo/scripts/ibkr_backfill.py"
     printf '#!/bin/bash\nexit 0\n' > "$T/bin/flock"
     printf '#!/bin/bash\nexit 0\n' > "$T/bin/nc"
@@ -69,7 +81,7 @@ EOF
     cat > "$T/bin/python3" <<EOF
 #!/bin/bash
 if [[ "\$1" == "-c" ]]; then echo 0; exit 0; fi
-[[ "$mode" == success ]] && exit 0
+[[ "$mode" == success || "$mode" == setupfail ]] && exit 0
 echo backfill-crash >&2
 exit 7
 EOF
@@ -88,6 +100,12 @@ echo "── IBKR backfill failure ──"
 run_backfill fail
 [[ "$RC" == 7 ]] && ok "backfill propagates failure" || bad "backfill failure rc=$RC"
 grep -q 'Daily IBKR Backfill: FAILED' "$TG" && ok "backfill failure pages" || bad "backfill failure silent"
+rm -rf "$T"
+
+echo "── IBKR backfill early setup failure ──"
+run_backfill setupfail
+[[ "$RC" == 13 ]] && ok "backfill propagates setup failure" || bad "backfill setup failure rc=$RC"
+grep -q 'Daily IBKR Backfill: FAILED' "$TG" && ok "backfill setup failure pages via EXIT trap" || bad "backfill setup failure silent"
 rm -rf "$T"
 
 if [[ "$FAILURES" == 0 ]]; then

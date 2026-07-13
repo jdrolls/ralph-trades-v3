@@ -18,7 +18,8 @@ FIXTURE = {
     ],
     "ft_funnel": [{"execution_status": "execution_verified", "count": 3}],
     "prop_balances": [{"account_name": "PA-1", "firm": "apex", "current_balance": 50100, "status": "pa"}],
-    "overnight_health": {"checked": 6, "failed": []},
+    "overnight_health": {"checked": 7, "failed": [], "stale": []},
+    "winner_refresh": {"refreshed": 42, "never_scored": 3, "latest_refresh": "2026-07-10 11:15:00"},
     "divergences": [{"subject_id": "243:PA-1:ES:POSITION_MISMATCH"}],
 }
 
@@ -27,7 +28,8 @@ class DailyDigestTests(unittest.TestCase):
     def test_deterministic_summary(self):
         text = render_digest(FIXTURE)
         self.assertIn("3 trades · 2 strategies · net sim P&amp;L $100.50", text)
-        self.assertIn("all green (6 checked)", text)
+        self.assertIn("all green (7 checked)", text)
+        self.assertIn("Weekly winner refresh</b>: 42 scored today", text)
         self.assertIn("Open divergences</b>: 1", text)
 
     def test_missing_evidence_is_explicitly_unavailable(self):
@@ -36,6 +38,18 @@ class DailyDigestTests(unittest.TestCase):
         self.assertIn("Prop balances</b>: unavailable", text)
         self.assertIn("Overnight jobs</b>: unavailable", text)
         self.assertIn("Open divergences</b>: unavailable", text)
+        self.assertIn("Weekly winner refresh</b>: unavailable", text)
+
+    def test_stale_unit_can_never_render_all_green(self):
+        data = dict(FIXTURE)
+        data["overnight_health"] = {
+            "checked": 7,
+            "failed": [],
+            "stale": ["ralph-db-backup.service"],
+        }
+        text = render_digest(data)
+        self.assertIn("1 stale/unrun", text)
+        self.assertNotIn("all green", text)
 
     def test_cli_fixture_dry_run_never_needs_db_or_telegram(self):
         with tempfile.TemporaryDirectory() as tmp:

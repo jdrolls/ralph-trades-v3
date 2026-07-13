@@ -12,6 +12,7 @@ import html
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from datetime import date, datetime, time, timedelta, timezone
@@ -57,17 +58,19 @@ OVERNIGHT_UNITS = (
     "ralph-execution-verify.service",
     "ralph-nightly-batch.service",
     "ralph-prop-farm-balance.service",
+    "ralph-winner-refresh.service",
 )
 
 
-def collect_overnight_health() -> Optional[dict[str, Any]]:
-    """Read systemd's last oneshot result; return unavailable off-host."""
+def collect_overnight_health(target: date) -> Optional[dict[str, Any]]:
+    """Read fresh systemd oneshot results; never call a stale success green."""
     records: list[dict[str, str]] = []
     for unit in OVERNIGHT_UNITS:
         try:
             proc = subprocess.run(
                 ["systemctl", "--user", "show", unit, "--property=Id",
-                 "--property=LoadState", "--property=Result", "--property=ExecMainStatus"],
+                 "--property=LoadState", "--property=Result", "--property=ExecMainStatus",
+                 "--property=ExecMainStartTimestamp"],
                 text=True, capture_output=True, timeout=5, check=False,
             )
         except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
@@ -78,7 +81,20 @@ def collect_overnight_health() -> Optional[dict[str, Any]]:
     if not records:
         return None
     failed = [r["Id"] for r in records if r.get("Result") not in {"success", ""} or r.get("ExecMainStatus", "0") != "0"]
-    return {"checked": len(records), "failed": failed}
+    allowed_dates = {target.isoformat(), (target - timedelta(days=1)).isoformat()}
+    stale: list[str] = []
+    statuses: dict[str, str] = {}
+    for record in records:
+        unit = record["Id"]
+        match = re.search(r"\b\d{4}-\d{2}-\d{2}\b", record.get("ExecMainStartTimestamp", ""))
+        if not match or match.group(0) not in allowed_dates:
+            stale.append(unit)
+            statuses[unit] = "stale/unrun"
+        elif unit in failed:
+            statuses[unit] = "failed"
+        else:
+            statuses[unit] = "success"
+    return {"checked": len(records), "failed": failed, "stale": stale, "statuses": statuses}
 
 
 def _rows(cur) -> list[dict[str, Any]]:
@@ -153,7 +169,25 @@ def collect_from_db(conn, target: date) -> dict[str, Any]:
     except Exception as exc:
         result["divergences"] = None
         result["errors"].append(f"divergences unavailable: {exc}")
-    result["overnight_health"] = collect_overnight_health()
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT COUNT(*) FILTER (
+                              WHERE fresh_score_at >= %s AND fresh_score_at < %s
+                          )::int AS refreshed,
+                          MAX(fresh_score_at) AS latest_refresh,
+                          COUNT(*) FILTER (WHERE fresh_score_at IS NULL)::int AS never_scored
+                     FROM winners
+                    WHERE status <> 'archived'""",
+                (start, end),
+            )
+            rows = _rows(cur)
+            result["winner_refresh"] = rows[0] if rows else None
+    except Exception as exc:
+        result["winner_refresh"] = None
+        result["errors"].append(f"winner refresh unavailable: {exc}")
+    result["overnight_health"] = collect_overnight_health(target)
     return result
 
 
@@ -204,10 +238,29 @@ def render_digest(data: dict[str, Any]) -> str:
         lines.append("\n<b>Overnight jobs</b>: unavailable")
     else:
         failed = list(overnight.get("failed") or [])
-        if failed:
-            lines.append(f"\n<b>Overnight jobs</b>: {len(failed)} failed — " + html.escape(", ".join(map(str, failed))))
+        stale = list(overnight.get("stale") or [])
+        if failed or stale:
+            parts = []
+            if failed:
+                parts.append(f"{len(failed)} failed — " + html.escape(", ".join(map(str, failed))))
+            if stale:
+                parts.append(f"{len(stale)} stale/unrun — " + html.escape(", ".join(map(str, stale))))
+            lines.append("\n<b>Overnight jobs</b>: " + " · ".join(parts))
         else:
             lines.append(f"\n<b>Overnight jobs</b>: all green ({int(overnight.get('checked') or 0)} checked)")
+
+    winner_refresh = data.get("winner_refresh")
+    if winner_refresh is None:
+        lines.append("\n<b>Weekly winner refresh</b>: unavailable")
+    elif isinstance(winner_refresh, dict):
+        lines.append(
+            "\n<b>Weekly winner refresh</b>: "
+            f"{int(winner_refresh.get('refreshed') or 0)} scored today · "
+            f"{int(winner_refresh.get('never_scored') or 0)} never scored · latest "
+            f"{html.escape(str(winner_refresh.get('latest_refresh') or 'none'))}"
+        )
+    else:
+        lines.append("\n<b>Weekly winner refresh</b>: " + html.escape(str(winner_refresh)))
 
     divergences = data.get("divergences")
     if divergences is None:

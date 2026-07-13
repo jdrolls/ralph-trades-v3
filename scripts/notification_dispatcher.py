@@ -360,10 +360,43 @@ def dedupe_minutes_for(trigger_id: str) -> Optional[int]:
     return dedup_window_minutes(alert_type_for(trigger_id), default)
 
 
+def clear_resolved_incidents(
+    state: dict,
+    active_ids: set[str],
+    clearable_types: set[str],
+) -> list[Alert]:
+    """Acknowledge recovered repeating incidents and emit one clear edge.
+
+    Only detector classes that completed successfully are passed in
+    ``clearable_types``; a DB outage must never manufacture a resolution for a
+    rejection storm that could not be observed. Clearing the durable key makes
+    a later recurrence a first detection again, including while Globex is
+    closed.
+    """
+    fired = state.setdefault("fired", {})
+    resolved: list[Alert] = []
+    for trigger_id in list(fired):
+        alert_type = alert_type_for(trigger_id)
+        if alert_type not in clearable_types or trigger_id in active_ids:
+            continue
+        fired.pop(trigger_id, None)
+        if alert_type == "rejection-storm":
+            strategy_id = trigger_id.removeprefix("rejection-storm-")
+            resolved.append(Alert(
+                trigger_id=f"resolved-rejection-storm-{strategy_id}",
+                title="REJECTION STORM RESOLVED",
+                severity=Severity.WARNING,
+                body=f"strategy_id={strategy_id} is below the rejection-storm threshold.",
+            ))
+        log.info("incident resolved: %s", trigger_id)
+    return resolved
+
+
 def run(dry_run: bool = False, test: bool = False) -> int:
     state = load_state()
     alerts: list[Alert] = []
 
+    db_detectors_complete = False
     if test:
         alerts.append(Alert(
             trigger_id=f"test-{datetime.now(timezone.utc).isoformat()}",
@@ -382,10 +415,17 @@ def run(dry_run: bool = False, test: bool = False) -> int:
                 alerts.extend(detect_blowouts(conn))
                 alerts.extend(detect_daily_loss_limit(conn))
                 alerts.extend(detect_rejection_storm(conn))
+                db_detectors_complete = True
         except ModuleNotFoundError:
             log.warning("psycopg2 not installed — DB-backed triggers skipped")
         except Exception as exc:
             log.warning("DB connection failed, DB-backed triggers skipped: %s", exc)
+
+        active_ids = {alert.trigger_id for alert in alerts}
+        clearable_types = {"engine-stopped"}
+        if db_detectors_complete:
+            clearable_types.add("rejection-storm")
+        alerts.extend(clear_resolved_incidents(state, active_ids, clearable_types))
 
     fired_count = 0
     send_failures = 0
