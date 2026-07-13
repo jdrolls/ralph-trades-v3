@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # coordinator_market_schedule.test.sh — runtime stub-harness regression test
-# for scripts/coordinator-market-schedule.sh (issue #621).
+# for scripts/coordinator-market-schedule.sh (issues #621, #1046).
 #
 # Unlike a logic-mirror test, this harness EXECUTES the real script with the
 # external binaries it calls (`date`, `systemctl`) replaced by PATH stubs, so
@@ -8,10 +8,9 @@
 # inject the ET wall-clock (HHMM + day-of-week) and the engine's active state,
 # and record whether the real script issued `systemctl ... stop` / `start`.
 #
-# Core assertion (the #621 fix): the discovery coordinator is STOPPED starting
-# at 08:00 ET (was 09:00), giving the live executor ~90 min of uncontended
-# IBKR feed warmup before the 09:30 RTH open. The 0800 boundary case is the
-# regression that proves the fix — pre-#621 it would have been off-hours.
+# Covers both modes. Issue #1046 (2026-07-13) defaults to keeping discovery
+# running 24/7, while RALPH_COORDINATOR_MARKET_PAUSE=true restores issue
+# #621's 08:00 ET pause (was 09:00) for legacy shared-box deployments.
 #
 # Run from anywhere:
 #   bash scripts/__tests__/coordinator_market_schedule.test.sh
@@ -82,10 +81,18 @@ run_case() {
   local hhmm="$1" dow="$2" active="$3"
   local actions; actions="$(mktemp)"
   local rc
-  PATH="${STUBDIR}:${PATH}" \
-    STUB_ET_HHMM="$hhmm" STUB_ET_DOW="$dow" STUB_ENGINE_ACTIVE="$active" \
-    RALPH_TEST_ACTIONS="$actions" \
-    bash "$SCRIPT" >/dev/null 2>&1
+  if [[ "${TEST_PAUSE_ENABLED+x}" = "x" ]]; then
+    PATH="${STUBDIR}:${PATH}" \
+      STUB_ET_HHMM="$hhmm" STUB_ET_DOW="$dow" STUB_ENGINE_ACTIVE="$active" \
+      RALPH_TEST_ACTIONS="$actions" \
+      RALPH_COORDINATOR_MARKET_PAUSE="$TEST_PAUSE_ENABLED" \
+      bash "$SCRIPT" >/dev/null 2>&1
+  else
+    PATH="${STUBDIR}:${PATH}" \
+      STUB_ET_HHMM="$hhmm" STUB_ET_DOW="$dow" STUB_ENGINE_ACTIVE="$active" \
+      RALPH_TEST_ACTIONS="$actions" \
+      bash "$SCRIPT" >/dev/null 2>&1
+  fi
   rc=$?
   if [[ "$rc" -ne 0 ]]; then
     echo "__SCRIPT_NONZERO_${rc}__"
@@ -112,9 +119,24 @@ assert_action() {
   fi
 }
 
-echo "--- coordinator-market-schedule.sh runtime stub-harness (issue #621) ---"
+echo "--- coordinator-market-schedule.sh runtime stub-harness (issues #621, #1046) ---"
+
+# ===== #1046 (2026-07-13): reconcile the engine RUNNING 24/7 ==============
+# With no opt-in flag, former market hours must use the real script's
+# ensure-RUNNING branch. A weekend start case proves off-hours parity.
+unset TEST_PAUSE_ENABLED
+assert_action "08:00 weekday, active -> stays running by default"  0800 1 active   none
+assert_action "08:00 weekday, inactive -> starts by default"       0800 1 inactive start
+assert_action "12:00 weekday, active -> stays running by default"  1200 1 active   none
+assert_action "09:30 weekday, inactive -> starts by default"       0930 1 inactive start
+assert_action "08:00 Saturday, inactive -> starts by default"      0800 6 inactive start
+# Only the exact string "true" enables the legacy pause.
+TEST_PAUSE_ENABLED=TRUE
+assert_action "08:00 weekday, active -> stays running for nontrue flag" 0800 1 active none
 
 # ===== The #621 fix: 08:00 ET cutover (was 09:00) =========================
+# The legacy assertions remain intact, but now explicitly opt into the pause.
+TEST_PAUSE_ENABLED=true
 # 07:59 is still off-hours -> engine must remain running (no stop).
 assert_action "07:59 weekday, active -> stays running"        0759 1 active   none
 assert_action "07:59 weekday, inactive -> started"            0759 1 inactive start
@@ -150,10 +172,18 @@ assert_action "10:00 Sunday, active -> stays running"         1000 7 active   no
 # #621 prevents. Assert the loud ERROR lands on stderr so it is diagnosable.
 stop_fail_stderr() {
   local out
-  out="$(PATH="${STUBDIR}:${PATH}" \
-    STUB_ET_HHMM=0800 STUB_ET_DOW=1 STUB_ENGINE_ACTIVE=active \
-    STUB_STOP_RC=1 RALPH_TEST_ACTIONS="$(mktemp)" \
-    bash "$SCRIPT" 2>&1 >/dev/null)"
+  if [[ "${TEST_PAUSE_ENABLED+x}" = "x" ]]; then
+    out="$(PATH="${STUBDIR}:${PATH}" \
+      STUB_ET_HHMM=0800 STUB_ET_DOW=1 STUB_ENGINE_ACTIVE=active \
+      STUB_STOP_RC=1 RALPH_TEST_ACTIONS="$(mktemp)" \
+      RALPH_COORDINATOR_MARKET_PAUSE="$TEST_PAUSE_ENABLED" \
+      bash "$SCRIPT" 2>&1 >/dev/null)"
+  else
+    out="$(PATH="${STUBDIR}:${PATH}" \
+      STUB_ET_HHMM=0800 STUB_ET_DOW=1 STUB_ENGINE_ACTIVE=active \
+      STUB_STOP_RC=1 RALPH_TEST_ACTIONS="$(mktemp)" \
+      bash "$SCRIPT" 2>&1 >/dev/null)"
+  fi
   echo "$out"
 }
 ERR="$(stop_fail_stderr)"

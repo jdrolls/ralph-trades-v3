@@ -34,6 +34,8 @@ This PRD specifies a **single nightly-batch orchestrator** that (a) pauses the e
 
 **Projected impact:** nightly batch **~90 min → ~15–20 min**, zero coordinator contention, discovery reclaims ~13–15 h/night, FT-pipeline verdicts accrue reliably.
 
+**Post-split update (2026-07-13, #1046):** the standalone market-hours reconciler now defaults to keeping discovery running 24/7 because ralph-discovery no longer shares a host with the live executor. Set `RALPH_COORDINATOR_MARKET_PAUSE=true` only to restore the legacy Mon-Fri 08:00–16:15 ET pause; nightly-batch retains its own explicit coordinator management.
+
 ---
 
 ## 2. Measured Current State (dora, 2026-06-08)
