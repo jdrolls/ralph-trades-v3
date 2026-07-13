@@ -1,0 +1,16 @@
+# Operator-activated deploy step (host-op on ralph-live): copy unit, `systemctl --user daemon-reload && systemctl --user enable --now ralph-account-snapshot-liveness.timer`.
+[Unit]
+Description=Ralph account NT snapshot liveness pager (#1055)
+
+[Timer]
+# Every 15 minutes is comfortably below the default 90-minute stale threshold:
+# an account-specific outage pages promptly while a bounded fleet SELECT remains
+# cheap. RandomizedDelaySec spreads this timer away from other quarter-hour jobs.
+# Persistent=false: a missed tick is fine because the next run re-checks the same
+# rolling received_at freshness condition.
+OnCalendar=*-*-* *:00/15:00
+RandomizedDelaySec=60
+Persistent=false
+
+[Install]
+WantedBy=timers.target

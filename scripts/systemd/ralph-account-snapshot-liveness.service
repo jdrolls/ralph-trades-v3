@@ -1,0 +1,17 @@
+# Operator-activated deploy step (host-op on ralph-live): copy unit, `systemctl --user daemon-reload && systemctl --user enable --now ralph-account-snapshot-liveness.timer`.
+[Unit]
+Description=Ralph account NT snapshot liveness pager (#1055, read-only)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+# ralph-live holds prop_farm_accounts, nt_account_snapshots, and the engine venv.
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/account-snapshot-liveness-wrapper.sh
+# 90s outer hung-DB backstop. The wrapper's internal timeout defaults to 60s
+# (ACCOUNT_SNAPSHOT_LIVENESS_TIMEOUT) so it emits a diagnosable exit 124 first.
+TimeoutStartSec=90
+
+[Install]
+WantedBy=default.target
