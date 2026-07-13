@@ -89,6 +89,67 @@ def send_telegram(message: str, disable_notification: bool = False):
         print(f"[Telegram error: {e}]")
 
 
+def build_actionable_notification(
+    *,
+    trigger: str,
+    processed: int,
+    errors: int,
+    degraded: list[dict],
+    critical_live: list[dict],
+    systemic_alarm: Optional[str],
+    systemic_defers: int,
+    total_winners: int,
+) -> Optional[str]:
+    """Render only failure/action notifications; routine success lives in the digest.
+
+    Issue #800 classifies the weekly winner-refresh summary as T3.  The daily
+    digest already reports fresh scoring evidence, so an ordinary successful
+    refresh must not produce a second Telegram page.  Partial errors, systemic
+    pool failure, and critical live degradation remain immediate because they
+    require operator attention.
+    """
+    if not (errors or systemic_alarm or critical_live):
+        return None
+
+    lines = [
+        f"<b>🚨 Weekly Winner Refresh needs attention — {trigger}</b>",
+        f"Processed: {processed}  Errors: {errors}",
+        f"Degraded: {len(degraded)}  Critical live: {len(critical_live)}",
+    ]
+    if systemic_alarm:
+        lines.extend([
+            "",
+            f"🚨 <b>Systemic break:</b> {systemic_defers}/{total_winners} winners "
+            "error-deferred (worker death / pool break) — scores gate live "
+            "promotion, do NOT trust this run.",
+        ])
+    elif errors:
+        lines.extend([
+            "",
+            f"⚠️ <b>Partial failure:</b> {errors} winner(s) did not refresh. "
+            "Inspect ralph-winner-refresh.service logs.",
+        ])
+    if critical_live:
+        lines.extend(["", "<b>⚠ Critical Live Strategies:</b>"])
+        for item in critical_live[:10]:
+            lines.append(
+                f"• #{item['live_id']} {item['strategy']} {item['instrument']} "
+                f"({item['account']}): {item['old_score']:.0f}→{item['fresh_score']:.0f}"
+            )
+    return "\n".join(lines)
+
+
+def notify_refresh_result(*, no_telegram: bool, **result) -> bool:
+    """Run the production sender policy; return whether a page was attempted."""
+    if no_telegram:
+        return False
+    notification = build_actionable_notification(**result)
+    if notification is None:
+        return False
+    send_telegram(notification, disable_notification=False)
+    return True
+
+
 def get_instrument_config(symbol: str) -> Optional[dict]:
     """Get backtester config from ApexPhaseSimulator."""
     base = symbol.split(".")[0]
@@ -1003,36 +1064,19 @@ def main():
                 print(f"  live_id={c['live_id']} {c['strategy']} {c['instrument']} ({c['account']}): "
                       f"old={c['old_score']:.1f} -> fresh={c['fresh_score']:.1f}")
 
-        # Telegram
-        if not args.no_telegram:
-            lines = [
-                f"<b>📊 Weekly Winner Refresh — {args.trigger}</b>",
-                f"Processed: {len(results)}  Errors: {errors}",
-                f"Degraded: {len(degraded)}  Critical live: {len(critical_live)}",
-            ]
-            if systemic_alarm:   # #618: a fork-pool mass-defer must page, not pass silently
-                lines.append("")
-                lines.append(f"🚨 <b>Systemic break:</b> {systemic_defers}/{total_winners} winners "
-                             f"error-deferred (worker death / pool break) — scores gate live "
-                             f"promotion, do NOT trust this run.")
-            if critical_live:
-                lines.append("")
-                lines.append("<b>⚠ Critical Live Strategies:</b>")
-                for c in critical_live[:10]:
-                    lines.append(
-                        f"• #{c['live_id']} {c['strategy']} {c['instrument']} "
-                        f"({c['account']}): {c['old_score']:.0f}→{c['fresh_score']:.0f}"
-                    )
-            elif degraded:
-                lines.append("")
-                lines.append("<b>Degraded (not live):</b>")
-                for d in degraded[:5]:
-                    lines.append(
-                        f"• {str(d['winner_id'])[:8]} {d['strategy_type']} {d['instrument']}: "
-                        f"{d['old_score']:.0f}→{d['fresh_score']:.0f}"
-                    )
-
-            send_telegram("\n".join(lines), disable_notification=(len(critical_live) == 0))
+        # Telegram: failure/action-only.  The routine success summary is already
+        # represented in the 14:30 MT daily digest (#800).
+        notify_refresh_result(
+            no_telegram=args.no_telegram,
+            trigger=args.trigger,
+            processed=len(results),
+            errors=errors,
+            degraded=degraded,
+            critical_live=critical_live,
+            systemic_alarm=systemic_alarm,
+            systemic_defers=systemic_defers,
+            total_winners=total_winners,
+        )
 
 
 if __name__ == "__main__":
