@@ -2,14 +2,17 @@
 # ---------------------------------------------------------------------------
 # coordinator-market-schedule.sh
 #
-# Pauses the discovery coordinator (ralph-engine, user-level systemd) during
-# the live executor's RTH session so it stops competing for CPU + IBKR data
-# bandwidth. On 2026-05-28 the coordinator (14 workers, load avg ~30 on a
-# 16-core box) starved the live executor's cold-start: ~12-min bar-load and
-# repeated IBKR reqHistoricalData timeouts (incl. MGC loading 0 bars).
+# Reconciles the discovery coordinator (ralph-engine, user-level systemd).
+# The legacy RTH pause prevented CPU + IBKR data contention when discovery and
+# the live executor shared a box. On 2026-05-28 the coordinator (14 workers,
+# load avg ~30 on a 16-core box) starved the live executor's cold-start:
+# ~12-min bar-load and repeated IBKR reqHistoricalData timeouts (incl. MGC
+# loading 0 bars).
 #
 # Reconciliation model (NOT edge-triggered): each run reads the current
-# America/New_York time and ASSERTS desired state:
+# America/New_York time and ASSERTS desired state. By default it is a
+# keep-the-engine-up watchdog; setting RALPH_COORDINATOR_MARKET_PAUSE=true
+# restores the legacy schedule:
 #   - Mon-Fri 08:00-16:15 ET -> ensure ralph-engine STOPPED (market hours)
 #   - all other times        -> ensure ralph-engine RUNNING (discovery)
 # Asserting state (rather than toggling it) survives reboots, missed timer
@@ -34,6 +37,14 @@
 # gating requirement. (Tighten the timer to *:0/5 if a hard 90-min floor is
 # ever needed.)
 #
+# Post-dora-split (2026-07-13, issue #1046), the pause is DISABLED BY DEFAULT:
+# discovery runs on ralph-discovery and live execution runs on ralph-live, so
+# they no longer contend on one host. Discovery's PostgreSQL connection is an
+# SSH tunnel to ralph-live, but measured headroom (ralph-live ~8% CPU, 9 pg
+# connections) and separate discovery writes versus the live hot path make
+# 24/7 discovery safe. Set RALPH_COORDINATOR_MARKET_PAUSE=true to opt back
+# into the legacy pause.
+#
 # Deferred (issue #621): CPU-priority isolation (nice/CPUWeight) would protect
 # the executor regardless of the engine's schedule, but ralph-live (system
 # slice) and ralph-engine (user slice) sit in different cgroup subtrees, so
@@ -41,6 +52,7 @@
 # ---------------------------------------------------------------------------
 set -uo pipefail
 
+PAUSE_ENABLED="${RALPH_COORDINATOR_MARKET_PAUSE:-false}"
 UNIT="ralph-engine.service"
 PAUSE_START=800     # 08:00 ET (HHMM, no leading zero so arithmetic is decimal)
 PAUSE_END=1615      # 16:15 ET
@@ -50,7 +62,7 @@ hhmm=$((10#$now))
 dow=$(TZ=America/New_York date +%u)   # 1=Mon .. 7=Sun
 
 market_hours=false
-if [ "$dow" -ge 1 ] && [ "$dow" -le 5 ] \
+if [ "$PAUSE_ENABLED" = "true" ] && [ "$dow" -ge 1 ] && [ "$dow" -le 5 ] \
    && [ "$hhmm" -ge "$PAUSE_START" ] && [ "$hhmm" -lt "$PAUSE_END" ]; then
   market_hours=true
 fi
