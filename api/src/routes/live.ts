@@ -15,6 +15,7 @@ import {
   deriveConservativeSeatLimits,
 } from '../lib/firm-rules';
 import { filterBacktestWindow } from '../lib/backtest-window';
+import { selectBacktestHistory } from './live-backtest-history';
 
 // Issue #124 — NT session log auto-export. NinjaScript POSTs per-account
 // session summary at session close; payloads merged into one file per day
@@ -835,12 +836,11 @@ router.get('/api/live/strategies/:id/stats', async (c) => {
     ORDER BY opened_at DESC
   `;
 
-  // --- #656: Recent backtest trades (last ~2 weeks of the winner's backtest window) ---
-  // Source: runs.raw_results->'trades' (discovery backtest), records shaped by the vectorized
-  // backtester: EntryTime/ExitTime/Direction/EntryPrice/ExitPrice/ExitReason/Profit. Profit is
-  // dollars at 1 contract — scale by the seat's contract_size so magnitudes are comparable with
-  // the live table. Window/scaling/normalization is the pure filterBacktestWindow() (lib + tests).
-  const BACKTEST_WINDOW_DAYS = 14;
+  // --- #1014: Recent backtest trades (fresh nightly revalidation when available) ---
+  // Fresh and discovery payloads share the vectorized backtest wire shape. Profit is dollars at
+  // 1 contract — scale by the seat's contract_size so magnitudes are comparable with the live table.
+  // Window/scaling/normalization is the pure filterBacktestWindow() (lib + tests).
+  const BACKTEST_WINDOW_DAYS = 30;
   // Guard contract_size: NULL/0/NaN must NOT silently become a 1x scale that the meta then claims
   // is correct. scaled_to_contracts=null tells the UI to label the table "per 1 contract" instead.
   const rawContractSize = Number(strategy.contract_size);
@@ -848,21 +848,29 @@ router.get('/api/live/strategies/:id/stats', async (c) => {
   const contractMultiplier = contractSizeValid ? rawContractSize : 1;
 
   const btRows = await sql`
-    SELECT r.raw_results->'trades' AS bt_trades, r.backtest_end
+    SELECT wft.winner_id AS fresh_winner_id,
+           wft.trades AS fresh_trades,
+           wft.computed_at AS fresh_computed_at,
+           wft.data_end AS fresh_backtest_end,
+           r.raw_results->'trades' AS discovery_trades,
+           r.backtest_end AS discovery_backtest_end
     FROM live_strategies ls
     JOIN winners w ON w.id = ls.winner_id
     JOIN runs r ON r.id = w.run_id
+    LEFT JOIN winner_fresh_trades wft ON wft.winner_id = w.id
     WHERE ls.id = ${id}
   `;
-  const backtestEnd: string | null = btRows[0]?.backtest_end ?? null;
+  const backtestHistory = selectBacktestHistory(btRows[0]);
 
-  const btWindow = filterBacktestWindow(btRows[0]?.bt_trades, BACKTEST_WINDOW_DAYS, contractMultiplier);
+  const btWindow = filterBacktestWindow(backtestHistory.trades, BACKTEST_WINDOW_DAYS, contractMultiplier);
   const backtestTrades = btWindow.trades;
 
   const backtestMeta = {
     available: btWindow.total_backtest_trades > 0,
     window_days: BACKTEST_WINDOW_DAYS,
-    backtest_end: backtestEnd, // run's configured end date
+    source: backtestHistory.source,
+    computed_at: backtestHistory.computed_at,
+    backtest_end: backtestHistory.backtest_end,
     latest_trade_at: btWindow.latest_trade_at, // anchor — the latest backtest exit actually shown
     shown_trades: backtestTrades.length,
     total_backtest_trades: btWindow.total_backtest_trades,

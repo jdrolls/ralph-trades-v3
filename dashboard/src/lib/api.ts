@@ -1097,7 +1097,9 @@ export interface BacktestTrade {
 export interface BacktestMeta {
   available: boolean;
   window_days: number;
-  backtest_end: string | null; // run's configured backtest end date
+  source: 'fresh' | 'discovery';
+  computed_at: string | null;
+  backtest_end: string | null; // fresh data end or the discovery run's configured end date
   latest_trade_at: string | null; // the latest backtest exit actually shown (window anchor)
   shown_trades: number;
   total_backtest_trades: number;
