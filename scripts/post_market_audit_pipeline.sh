@@ -117,6 +117,7 @@ REPORT_DIR="${PMAUDIT_REPORT_DIR:-$HOME/.claude/PAI/MEMORY/REPORTS/post-market}"
 REPORT_PATH="$REPORT_DIR/$AUDIT_DATE.md"
 REPO_DIR="${RALPH_REPO_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 OCCURRENCE_LEDGER="${PMAUDIT_OCCURRENCE_LEDGER:-$REPO_DIR/logs/post-market-audit/occurrences.jsonl}"
+CLOSURE_WATCH_LEDGER="${PMAUDIT_CLOSURE_WATCH_LEDGER:-$REPO_DIR/logs/post-market-audit/closure_watch.jsonl}"
 RECURRING_REGISTRY="${PMAUDIT_RECURRING_REGISTRY:-$HOME/.claude/skills/PostMarketCheck/State/recurring_signatures.jsonl}"
 # Inclusive 14-day window start = AUDIT_DATE - 13 days. BSD `date` (the Mac
 # cron runtime this pipeline runs under) requires the `-v` adjustment BEFORE
@@ -198,6 +199,374 @@ append_occurrence() {
   fi
 }
 
+# cat_f_occurrence_signature <line> prints the canonical recurrence-ledger
+# signature for a Cat-F finding. A strategy type is retained even when a
+# copy-trade finding omits it from the raw line (as "unknown").
+cat_f_occurrence_signature() {
+  local line="$1"
+  local finding_kind strategy_id strategy_type instrument
+
+  finding_kind="$(printf '%s' "$line" | grep -oE 'F_(BUG|COPY)_[A-Z_]+' | head -1)"
+  strategy_id="$(printf '%s' "$line" | grep -oE 'Strategy [0-9]+' | head -1 | awk '{print $2}')"
+  strategy_type="$(printf '%s' "$line" | sed -nE 's/.*Strategy [0-9]+ \(([^ ,]+) on [^, )]+.*/\1/p' | head -1)"
+  instrument="$(printf '%s' "$line" | sed -nE 's/.* on ([A-Za-z0-9.]+)[, )].*/\1/p' | head -1)"
+  instrument="${instrument:-unknown}"
+  [[ -n "$finding_kind" && -n "$strategy_id" ]] || return 0
+  printf '%s Strategy %s %s %s\n' "$finding_kind" "$strategy_id" "${strategy_type:-unknown}" "$instrument"
+}
+
+# title_signature <title> prints the date-free identity shared by a closed
+# issue title and the title this audit would file. It intentionally excludes
+# strategy type because historical issue titles do not contain it; the
+# occurrence ledger keeps the richer canonical signature above. Umbrellas
+# intentionally have no signature: they are recurrence aggregators, not
+# individually verifiable findings.
+title_signature() {
+  local title="$1"
+
+  case "$title" in
+    "[Post-Market Umbrella]"*|"[Audit Degraded Umbrella]"*) return 0 ;;
+  esac
+
+  if [[ "$title" =~ ^\[Post-Market\ [0-9]{4}-[0-9]{2}-[0-9]{2}\]\ (F_(BUG|COPY)_[A-Z_]+:\ Strategy\ [0-9]+\ [A-Za-z0-9.]+)$ ]]; then
+    printf 'PM|%s\n' "${BASH_REMATCH[1]}"
+  elif [[ "$title" =~ ^\[Audit\ Degraded\ [0-9]{4}-[0-9]{2}-[0-9]{2}\]\ NT\ CSV\ cross-reference\ skipped$ ]]; then
+    printf 'AD|NT CSV cross-reference skipped\n'
+  elif [[ "$title" =~ ^\[Category\ I\ tracker\][[:space:]]*(.*)$ ]]; then
+    printf 'CI|%s\n' "${BASH_REMATCH[1]}"
+  fi
+}
+
+# The closure-watch ledger is reserved for green/final closure verification.
+# Reopen evidence belongs in the canonical occurrence ledger so recurrence
+# promotion reads the same durable evidence trail as fresh occurrences.
+append_closure_watch() {
+  local closure_date="$1"
+  local issue="$2"
+  local closed_at="$3"
+  local signature="$4"
+  local action="$5"
+  local row
+
+  [[ "$closure_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || abort "closure watch received invalid date '$closure_date'"
+  [[ "$issue" =~ ^[0-9]+$ ]] || abort "closure watch received non-numeric issue '$issue'"
+  [[ "$closed_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]] || abort "closure watch received invalid closedAt '$closed_at'"
+  [[ -n "$signature" ]] || abort "closure watch received empty signature"
+  [[ "$action" == "closure_green" || "$action" == "closure_final" ]] \
+    || abort "closure watch received invalid action '$action'"
+
+  row="$(/usr/bin/jq -nc --arg date "$closure_date" --arg closedAt "$closed_at" \
+    --arg signature "$signature" --arg action "$action" --argjson issue "$issue" \
+    '{date:$date,issue:$issue,closedAt:$closedAt,signature:$signature,action:$action}')" \
+    || abort "could not build closure watch ledger JSON row"
+  if ! mkdir -p "$(dirname "$CLOSURE_WATCH_LEDGER")" || ! printf '%s\n' "$row" >> "$CLOSURE_WATCH_LEDGER"; then
+    abort "could not append closure watch ledger row to $CLOSURE_WATCH_LEDGER"
+  fi
+}
+
+# closure_watch_is_trading_day <YYYY-MM-DD> returns 0 for Monday through
+# Friday, 1 for Saturday/Sunday, and 2 if neither BSD nor GNU date can parse
+# the supplied date. The caller must treat parse failure as a no-action day.
+closure_watch_is_trading_day() {
+  local closure_date="$1"
+  local weekday
+
+  weekday="$(date -u -j -f '%Y-%m-%d' "$closure_date" '+%u' 2>/dev/null || date -u -d "$closure_date" '+%u' 2>/dev/null)"
+  case "$weekday" in
+    1|2|3|4|5) return 0 ;;
+    6|7) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+closure_watch_has_final() {
+  local issue="$1"
+  local closed_at="$2"
+  local ledger_line parsed_line row_issue row_closed_at row_action
+  [[ -f "$CLOSURE_WATCH_LEDGER" ]] || return 1
+
+  while IFS= read -r ledger_line || [[ -n "$ledger_line" ]]; do
+    [[ -z "$ledger_line" ]] && continue
+    parsed_line="$(printf '%s\n' "$ledger_line" | /usr/bin/jq -ce \
+      'select((.date? | type) == "string" and (.date | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")) and
+              (.issue? | type) == "number" and .issue == (.issue | floor) and .issue >= 1 and
+              (.closedAt? | type) == "string" and (.closedAt | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T")) and
+              (.signature? | type) == "string" and (.action? | type) == "string")' 2>/dev/null)" || parsed_line=""
+    [[ -z "$parsed_line" ]] && { log "closure watch: ignored malformed row: ${ledger_line:0:200}"; continue; }
+    row_issue="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.issue')"
+    row_closed_at="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.closedAt')"
+    row_action="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.action')"
+    [[ "$row_issue" == "$issue" && "$row_closed_at" == "$closed_at" && "$row_action" == "closure_final" ]] && return 0
+  done < "$CLOSURE_WATCH_LEDGER"
+  return 1
+}
+
+closure_watch_has_green_date() {
+  local issue="$1"
+  local closed_at="$2"
+  local closure_date="$3"
+  local ledger_line parsed_line row_issue row_closed_at row_date row_action
+  [[ -f "$CLOSURE_WATCH_LEDGER" ]] || return 1
+
+  while IFS= read -r ledger_line || [[ -n "$ledger_line" ]]; do
+    [[ -z "$ledger_line" ]] && continue
+    parsed_line="$(printf '%s\n' "$ledger_line" | /usr/bin/jq -ce \
+      'select((.date? | type) == "string" and (.date | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")) and
+              (.issue? | type) == "number" and .issue == (.issue | floor) and .issue >= 1 and
+              (.closedAt? | type) == "string" and (.closedAt | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T")) and
+              (.signature? | type) == "string" and (.action? | type) == "string")' 2>/dev/null)" || parsed_line=""
+    [[ -z "$parsed_line" ]] && { log "closure watch: ignored malformed row: ${ledger_line:0:200}"; continue; }
+    row_issue="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.issue')"
+    row_closed_at="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.closedAt')"
+    row_date="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.date')"
+    row_action="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.action')"
+    [[ "$row_issue" == "$issue" && "$row_closed_at" == "$closed_at" && "$row_date" == "$closure_date" && "$row_action" == "closure_green" ]] && return 0
+  done < "$CLOSURE_WATCH_LEDGER"
+  return 1
+}
+
+closure_green_date_count() {
+  local issue="$1"
+  local closed_at="$2"
+  local ledger_line parsed_line row_issue row_closed_at row_action row_date dates=""
+  [[ -f "$CLOSURE_WATCH_LEDGER" ]] || { printf '0\n'; return; }
+
+  while IFS= read -r ledger_line || [[ -n "$ledger_line" ]]; do
+    [[ -z "$ledger_line" ]] && continue
+    parsed_line="$(printf '%s\n' "$ledger_line" | /usr/bin/jq -ce \
+      'select((.date? | type) == "string" and (.date | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")) and
+              (.issue? | type) == "number" and .issue == (.issue | floor) and .issue >= 1 and
+              (.closedAt? | type) == "string" and (.closedAt | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T")) and
+              (.action? | type) == "string")' 2>/dev/null)" || parsed_line=""
+    [[ -z "$parsed_line" ]] && { log "closure watch: ignored malformed row: ${ledger_line:0:200}"; continue; }
+    row_issue="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.issue')"
+    row_closed_at="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.closedAt')"
+    row_action="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.action')"
+    row_date="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.date')"
+    [[ "$row_issue" == "$issue" && "$row_closed_at" == "$closed_at" && "$row_action" == "closure_green" ]] && dates+="$row_date"$'\n'
+  done < "$CLOSURE_WATCH_LEDGER"
+  if [[ -z "$dates" ]]; then printf '0\n'; else printf '%s' "$dates" | sort -u | grep -c .; fi
+}
+
+reopened_issue_for_sig() {
+  local signature="$1"
+  local record record_signature issue
+  while IFS= read -r record || [[ -n "$record" ]]; do
+    record_signature="${record%|*}"
+    issue="${record##*|}"
+    [[ "$record_signature" == "$signature" && "$issue" =~ ^[0-9]+$ ]] && { printf '%s\n' "$issue"; return; }
+  done <<< "${REOPENED_SIGS:-}"
+}
+
+issue_list_add() {
+  local issue="$1"
+  [[ " ${ISSUE_LIST:-} " == *" #$issue "* ]] || ISSUE_LIST="${ISSUE_LIST:+$ISSUE_LIST }#$issue"
+}
+
+today_evidence_for_sig() {
+  local signature="$1"
+  local record evidence
+  while IFS= read -r record || [[ -n "$record" ]]; do
+    if [[ "$record" == "$signature|"* ]]; then
+      evidence="${record#"$signature|"}"
+      printf '%s\n' "$evidence"
+      return
+    fi
+  done <<< "${TODAY_EVIDENCE:-}"
+}
+
+today_occurrence_signature_for_title_sig() {
+  local title_sig="$1"
+  local record occurrence_signature
+  while IFS= read -r record || [[ -n "$record" ]]; do
+    if [[ "$record" == "$title_sig|"* ]]; then
+      occurrence_signature="${record#"$title_sig|"}"
+      printf '%s\n' "$occurrence_signature"
+      return
+    fi
+  done <<< "${TODAY_OCCURRENCE_SIGNATURES:-}"
+}
+
+closure_verification_sweep() {
+  local LC_ALL=C
+  local trading_day_exit window_start fidelity_list degraded_list fidelity_exit degraded_exit closed_issues
+  local issue_json processed=0 issue title closed_at closed_date labels sig layer layer_ran
+  local green_count day evidence occurrence_signature reopen_output reopen_exit comment_body green_body final_body
+
+  REOPENED_SIGS=""
+  TODAY_SIGS=""
+  TODAY_EVIDENCE=""
+  TODAY_OCCURRENCE_SIGNATURES=""
+
+  # Closed-issue verification is a trading-day operation. This guard is
+  # intentionally before any gh list, comment, or reopen action: weekend
+  # audits cannot advance a watch or mutate a closed issue.
+  closure_watch_is_trading_day "$AUDIT_DATE"
+  trading_day_exit=$?
+  if [[ "$trading_day_exit" -eq 1 ]]; then
+    log "closure sweep: skipped non-trading weekend date $AUDIT_DATE"
+    return 0
+  elif [[ "$trading_day_exit" -ne 0 ]]; then
+    log "closure sweep: could not determine weekday for $AUDIT_DATE; no closure verification actions were taken"
+    return 0
+  fi
+
+  # A weekday with neither strategies-with-trades nor live trades has no
+  # execution evidence to independently verify a closed finding.  Fail closed
+  # before constructing recurrence state or invoking gh: the manual Audit.md
+  # surface separately performs the exact audit-runs check.
+  if [[ "${STRATEGY_COUNT:-0}" == "0" && "${TRADE_COUNT:-0}" == "0" ]]; then
+    log "closure sweep: skipped no-data weekday $AUDIT_DATE (strategies-with-trades=0 live-trades=0); no closure verification actions were taken"
+    return 0
+  fi
+
+  # Build date-free title signatures from every raw Cat-F finding, before the
+  # arming gate. A real recurrence remains a recurrence while its detector is
+  # soaking.
+  if [[ "${CAT_F_COUNT:-0}" -gt 0 ]]; then
+    while IFS= read -r line; do
+      local finding_kind strategy_id instrument title_sig
+      [[ -z "$line" ]] && continue
+      finding_kind="$(printf '%s' "$line" | grep -oE 'F_(BUG|COPY)_[A-Z_]+' | head -1)"
+      strategy_id="$(printf '%s' "$line" | grep -oE 'Strategy [0-9]+' | head -1 | awk '{print $2}')"
+      instrument="$(printf '%s' "$line" | sed -nE 's/.* on ([A-Za-z0-9.]+)[, )].*/\1/p' | head -1)"
+      instrument="${instrument:-unknown}"
+      [[ -z "$finding_kind" || -z "$strategy_id" ]] && continue
+      title_sig="$(title_signature "[Post-Market $AUDIT_DATE] $finding_kind: Strategy $strategy_id $instrument")"
+      occurrence_signature="$(cat_f_occurrence_signature "$line")"
+      [[ -n "$occurrence_signature" ]] || continue
+      [[ -n "$title_sig" ]] || continue
+      TODAY_SIGS+="$title_sig"$'\n'
+      TODAY_EVIDENCE+="$title_sig|$line"$'\n'
+      TODAY_OCCURRENCE_SIGNATURES+="$title_sig|$occurrence_signature"$'\n'
+    done <<< "${CAT_F_LINES:-}"
+  fi
+  if [[ "${CSV_SKIPPED:-false}" == "true" ]]; then
+    sig="$(title_signature "[Audit Degraded $AUDIT_DATE] NT CSV cross-reference skipped")"
+    TODAY_SIGS+="$sig"$'\n'
+    TODAY_EVIDENCE+="$sig|AUDIT_CSV_SKIPPED=true"$'\n'
+    TODAY_OCCURRENCE_SIGNATURES+="$sig|AUDIT_DEGRADED NT_CSV"$'\n'
+  fi
+
+  window_start="$(date -u -j -v-7d -f '%Y-%m-%d' "$AUDIT_DATE" '+%Y-%m-%d' 2>/dev/null || date -u -d "$AUDIT_DATE -7 days" '+%Y-%m-%d' 2>/dev/null)"
+  [[ "$window_start" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || abort "could not calculate closure verification window (got '$window_start')"
+
+  fidelity_list="$(
+    $PMAUDIT_GH_CMD issue list --repo "$REPO" --state closed --label execution-fidelity \
+      --search "closed:>=$window_start" --json number,title,closedAt,labels --limit 50
+  )"
+  fidelity_exit=$?
+  degraded_list="$(
+    $PMAUDIT_GH_CMD issue list --repo "$REPO" --state closed --label audit-degraded \
+      --search "closed:>=$window_start" --json number,title,closedAt,labels --limit 50
+  )"
+  degraded_exit=$?
+  if [[ "$fidelity_exit" -ne 0 || "$degraded_exit" -ne 0 ]]; then
+    log "closure sweep list FAILED (fidelity=$fidelity_exit degraded=$degraded_exit)"
+    send_recurrence_telegram "CLOSURE-SWEEP-FAIL" "Closed-issue list failed; no closure verification actions were taken." || true
+    return 0
+  fi
+  closed_issues="$(printf '%s\n%s\n' "$fidelity_list" "$degraded_list" | /usr/bin/jq -sce \
+    'if all(.[]; type == "array") then add | unique_by(.number) else error("closed issue list was not arrays") end')" || {
+      log "closure sweep list returned invalid JSON; no closure verification actions were taken"
+      send_recurrence_telegram "CLOSURE-SWEEP-FAIL" "Closed-issue list returned invalid JSON; no closure verification actions were taken." || true
+      return 0
+    }
+
+  while IFS= read -r issue_json; do
+    ((processed++))
+    if [[ "$processed" -gt 50 ]]; then
+      log "closure sweep truncated after 50 closed issues"
+      break
+    fi
+    issue="$(printf '%s\n' "$issue_json" | /usr/bin/jq -r '.number // empty')"
+    title="$(printf '%s\n' "$issue_json" | /usr/bin/jq -r '.title // empty')"
+    closed_at="$(printf '%s\n' "$issue_json" | /usr/bin/jq -r '.closedAt // empty')"
+    [[ "$issue" =~ ^[0-9]+$ && -n "$title" ]] || { log "closure sweep: ignored malformed closed issue row"; continue; }
+    if printf '%s\n' "$issue_json" | /usr/bin/jq -e '[.labels[]? | if type == "object" then .name else . end] | index("umbrella") != null' >/dev/null 2>&1; then
+      continue
+    fi
+    closed_date="${closed_at:0:10}"
+    [[ "$closed_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { log "closure sweep: #$issue has invalid closedAt '$closed_at'"; continue; }
+    [[ "$closed_date" < "$window_start" ]] && continue
+    sig="$(title_signature "$title")"
+    [[ -n "$sig" ]] || continue
+
+    layer="unobservable"
+    layer_ran=false
+    if [[ "$title" == "[Audit Degraded "* ]]; then
+      layer="NT-CSV"
+      [[ "${CSV_SKIPPED:-false}" != "true" ]] && layer_ran=true
+    elif [[ "$title" == "[Post-Market "* ]]; then
+      layer="DB/fidelity"
+      [[ "${DB_PROBE_OK:-false}" == "true" ]] && layer_ran=true
+    fi
+
+    if grep -Fqx -- "$sig" <<< "$TODAY_SIGS"; then
+      evidence="$(today_evidence_for_sig "$sig")"
+      occurrence_signature="$(today_occurrence_signature_for_title_sig "$sig")"
+      [[ -n "$occurrence_signature" ]] || { log "closure sweep: missing canonical occurrence signature for $sig"; continue; }
+      comment_body="## Closure verification recurrence — [$AUDIT_DATE](https://github.com/$REPO/issues?q=$AUDIT_DATE)
+
+This closed issue's signature recurred in today's post-market audit and has been reopened.
+
+**Signature:** $occurrence_signature
+
+## Today's matching evidence
+
+\`\`\`
+$evidence
+\`\`\`"
+      # gh issue reopen supports --comment. Keep reopen plus the recurrence
+      # documentation in one invocation so failure cannot leave a reopened,
+      # undocumented issue behind.
+      reopen_output="$( $PMAUDIT_GH_CMD issue reopen "$issue" --repo "$REPO" --comment "$comment_body" 2>&1 )"
+      reopen_exit=$?
+      if [[ "$reopen_exit" -eq 0 ]]; then
+        append_occurrence "$AUDIT_DATE" "$occurrence_signature" "reopen" "$issue"
+        REOPENED_SIGS+="$sig|$issue"$'\n'
+        issue_list_add "$issue"
+        log "closure sweep: reopened #$issue for recurring $sig"
+      else
+        log "closure sweep: reopen-with-comment failed for #$issue: $reopen_output"
+        send_recurrence_telegram "CLOSURE-SWEEP-ALARM" "Could not reopen and document #$issue for recurring $sig; fresh filing remains enabled." || true
+      fi
+    elif closure_watch_has_final "$issue" "$closed_at"; then
+      # A final applies only to this exact close event. It is deliberately
+      # checked after recurrence, because a later recurrence must reopen a
+      # previously finalized watch during the seven-day closed window.
+      continue
+    elif [[ "$layer_ran" == "true" ]]; then
+      # A successful same-date green write is terminal for that day's watch:
+      # do not duplicate green evidence or finalize on a rerun.
+      if closure_watch_has_green_date "$issue" "$closed_at" "$AUDIT_DATE"; then
+        log "closure sweep: #$issue already has green evidence for $AUDIT_DATE"
+        continue
+      fi
+      green_count="$(closure_green_date_count "$issue" "$closed_at")"
+      day=$((green_count + 1))
+      green_body="✅ closure-verification: $AUDIT_DATE audit green for this signature (day $day since close)"
+      if comment_on_github_issue "$issue" "$green_body"; then
+        append_closure_watch "$AUDIT_DATE" "$issue" "$closed_at" "$sig" "closure_green"
+        if [[ "$day" -ge 2 ]]; then
+          final_body="✅ closure-verification: 2 green trading days — watch ended for this signature."
+          if comment_on_github_issue "$issue" "$final_body"; then
+            append_closure_watch "$AUDIT_DATE" "$issue" "$closed_at" "$sig" "closure_final"
+          else
+            log "closure sweep: final comment failed for #$issue"
+            send_recurrence_telegram "CLOSURE-SWEEP-ALARM" "Final closure-verification comment failed for #$issue." || true
+          fi
+        fi
+      else
+        log "closure sweep: green comment failed for #$issue"
+        send_recurrence_telegram "CLOSURE-SWEEP-ALARM" "Closure-verification green comment failed for #$issue." || true
+      fi
+    else
+      log "closure sweep: no-data day for $layer on #$issue"
+    fi
+  done < <(printf '%s\n' "$closed_issues" | /usr/bin/jq -c '.[]')
+}
+
 # Return the number of distinct prior dates for this exact signature in the
 # inclusive 14-day window. dedup_skip is deliberately excluded: rerunning an
 # audit must not manufacture a recurrence.
@@ -220,7 +589,7 @@ occurrence_prior_date_count() {
               (.date | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")) and
               (.signature? | type) == "string" and
               (.action? | type) == "string" and
-              (.action == "fresh" or .action == "umbrella_comment" or .action == "dedup_skip" or .action == "soak") and
+              (.action == "fresh" or .action == "umbrella_comment" or .action == "dedup_skip" or .action == "soak" or .action == "reopen") and
               has("issue") and
               (.issue == null or ((.issue | type) == "number" and .issue == (.issue | floor) and .issue >= 1)))' 2>/dev/null)"
     if [[ $? -ne 0 || -z "$parsed_line" ]]; then
@@ -784,6 +1153,13 @@ SOAK_LINES=""
 SOAK_NL=$'\n'   # explicit newline for the SOAK_LINES join — shell-independent
                 # (bash expands $'\n' inside "" but zsh does not; this removes the ambiguity)
 GH_FAILED=0
+REOPENED_SIGS=""
+
+# Closed issues are verified before fresh filing. A successful reopen supplies
+# the issue list entry and suppresses only the duplicate fresh occurrence.
+if [[ "$DRY_RUN" != "1" ]]; then
+  closure_verification_sweep
+fi
 
 if [[ "$CAT_F_COUNT" -gt 0 && "$DRY_RUN" != "1" ]]; then
   log "step5: filing gh issues for $CAT_F_COUNT Cat F finding(s)"
@@ -810,7 +1186,6 @@ if [[ "$CAT_F_COUNT" -gt 0 && "$DRY_RUN" != "1" ]]; then
       [[ -z "$line" ]] && continue
       FINDING_KIND="$(printf '%s' "$line" | grep -oE 'F_(BUG|COPY)_[A-Z_]+' | head -1)"
       STRATEGY_ID="$(printf '%s' "$line" | grep -oE 'Strategy [0-9]+' | head -1 | awk '{print $2}')"
-      STRATEGY_TYPE="$(printf '%s' "$line" | sed -nE 's/.*Strategy [0-9]+ \(([^ ,]+) on [^, )]+.*/\1/p' | head -1)"
       INSTRUMENT="$(printf '%s' "$line" | sed -nE 's/.* on ([A-Za-z0-9.]+)[, )].*/\1/p' | head -1)"
       INSTRUMENT="${INSTRUMENT:-unknown}"
 
@@ -820,11 +1195,7 @@ if [[ "$CAT_F_COUNT" -gt 0 && "$DRY_RUN" != "1" ]]; then
       if [[ "$DECISION" == SOAK\ * ]]; then
         SOAK_N="${DECISION#SOAK }"
         SOAK_LINES="${SOAK_LINES:+$SOAK_LINES$SOAK_NL}[SOAK $SOAK_N/3] $line"
-        if [[ "$FINDING_KIND" == "F_COPY_TRADE_PNL_DIVERGENCE" ]]; then
-          SIGNATURE="$FINDING_KIND Strategy $STRATEGY_ID $INSTRUMENT"
-        else
-          SIGNATURE="$FINDING_KIND Strategy $STRATEGY_ID ${STRATEGY_TYPE:-unknown} $INSTRUMENT"
-        fi
+        SIGNATURE="$(cat_f_occurrence_signature "$line")"
         append_occurrence "$AUDIT_DATE" "$SIGNATURE" "soak" ""
         continue
       fi
@@ -833,11 +1204,7 @@ if [[ "$CAT_F_COUNT" -gt 0 && "$DRY_RUN" != "1" ]]; then
       fi
 
       TITLE="[Post-Market $AUDIT_DATE] $FINDING_KIND: Strategy $STRATEGY_ID $INSTRUMENT"
-      if [[ "$FINDING_KIND" == "F_COPY_TRADE_PNL_DIVERGENCE" ]]; then
-        SIGNATURE="$FINDING_KIND Strategy $STRATEGY_ID $INSTRUMENT"
-      else
-        SIGNATURE="$FINDING_KIND Strategy $STRATEGY_ID ${STRATEGY_TYPE:-unknown} $INSTRUMENT"
-      fi
+      SIGNATURE="$(cat_f_occurrence_signature "$line")"
 
       # Dedup check against listed prior issues.
       EXISTING_NUM="$(printf '%s' "$LIST_OUTPUT" \
@@ -868,6 +1235,14 @@ $line
 - Reported by: post_market_audit_pipeline.sh (closes dora-cc#93)
 
 *Auto-filed. Full report: MEMORY/REPORTS/post-market/$AUDIT_DATE.md*"
+
+      tsig="$(title_signature "$TITLE")"
+      reopened_issue="$(reopened_issue_for_sig "$tsig")"
+      if [[ -n "$reopened_issue" ]]; then
+        log "reopened #$reopened_issue for this signature; skipping fresh file"
+        issue_list_add "$reopened_issue"
+        continue
+      fi
 
       record_recurrence \
         "$SIGNATURE" \
@@ -909,6 +1284,12 @@ The post-market audit on $AUDIT_DATE shipped without an NT CSV cross-reference.
 The DB-side reconciler returned its verdict, but the second layer (NinjaTrader Grid CSV)
 was missing or skipped. Verdict was downgraded to ⚠️ PARTIAL.
 Auto-filed by post_market_audit_pipeline.sh (closes dora-cc#93)."
+      degraded_tsig="$(title_signature "$DEGRADED_TITLE")"
+      reopened_issue="$(reopened_issue_for_sig "$degraded_tsig")"
+      if [[ -n "$reopened_issue" ]]; then
+        log "reopened #$reopened_issue for this signature; skipping fresh file"
+        issue_list_add "$reopened_issue"
+      else
       record_recurrence \
         "$DEGRADED_SIGNATURE" \
         "$DEGRADED_TITLE" \
@@ -916,6 +1297,7 @@ Auto-filed by post_market_audit_pipeline.sh (closes dora-cc#93)."
         "$DEGRADED_BODY" \
         "[Audit Degraded Umbrella] $DEGRADED_SIGNATURE" \
         "audit-degraded,umbrella"
+      fi
     fi
   fi
 fi

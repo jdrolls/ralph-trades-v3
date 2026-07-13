@@ -39,6 +39,7 @@ setup_tmp() {
   export PMAUDIT_GH_LOG="$TMPDIR/gh.log"
   export PMAUDIT_LOG_LOG="$TMPDIR/jsonl.log"
   export PMAUDIT_OCCURRENCE_LEDGER="$TMPDIR/occurrences.jsonl"
+  export PMAUDIT_CLOSURE_WATCH_LEDGER="$TMPDIR/closure_watch.jsonl"
   export PMAUDIT_RECURRING_REGISTRY="$TMPDIR/recurring.jsonl"
   # An existing, empty registry enables the #980 soak gate. A truly missing
   # registry is intentionally fail-open and covered by production behavior.
@@ -48,13 +49,16 @@ setup_tmp() {
   : > "$PMAUDIT_LOG_LOG"
   : > "$PMAUDIT_ARMING_REGISTRY"
   : > "$PMAUDIT_OCCURRENCE_LEDGER"
+  : > "$PMAUDIT_CLOSURE_WATCH_LEDGER"
   : > "$PMAUDIT_RECURRING_REGISTRY"
 }
 
 cleanup_tmp() {
   rm -rf "$TMPDIR"
   unset TMPDIR
-  unset PMAUDIT_OCCURRENCE_LEDGER PMAUDIT_RECURRING_REGISTRY PMAUDIT_GH_COUNTER
+  unset PMAUDIT_OCCURRENCE_LEDGER PMAUDIT_CLOSURE_WATCH_LEDGER PMAUDIT_RECURRING_REGISTRY PMAUDIT_GH_COUNTER
+  unset PMAUDIT_CLOSURE_FIDELITY_JSON PMAUDIT_CLOSURE_DEGRADED_JSON
+  unset PMAUDIT_CLOSURE_LIST_FAIL PMAUDIT_CLOSURE_LIST_STDERR PMAUDIT_CLOSURE_REOPEN_FAIL
 }
 
 # ────────────────────────────────────────────────────────────────────────
@@ -151,6 +155,24 @@ NT EXECUTION CROSS-REFERENCE: no CSV for 2026-05-19 found; pass --nt-csv PATH or
 AUDIT_CSV_SKIPPED=true
 '
 
+SAMPLE_ZERO_DATA_OUTPUT='Auditing 2026-05-19
+
+SESSION SUMMARY
+  Enabled strategies: 30
+  Strategies with trades: 0
+  Total live trades: 0
+  Total live P&L: $0.00
+
+DIVERGENCE CLASSIFICATION
+   A_MATCH                        0 strategies
+
+NT EXECUTION CROSS-REFERENCE
+  Source: /tmp/nt.csv
+  NT executions for 2026-05-19: 0
+  Phantom DB fills (Ralph Filled, no NT exec): 0
+  Race-condition misses (NT exec, no Ralph row): 0
+'
+
 # ────────────────────────────────────────────────────────────────────────
 # Mock factories — write to a per-test tmpdir so we can inspect calls
 # ────────────────────────────────────────────────────────────────────────
@@ -214,6 +236,21 @@ write_mock_gh_recurrence() {
 echo "gh $*" >> "$PMAUDIT_GH_LOG"
 case "$1 $2" in
   "issue list")
+    if [[ " $* " == *" --state closed "* ]]; then
+      if [[ "${PMAUDIT_CLOSURE_LIST_FAIL:-0}" == "1" ]]; then
+        echo "simulated closure list failure" >&2
+        exit 1
+      fi
+      if [[ "${PMAUDIT_CLOSURE_LIST_STDERR:-0}" == "1" ]]; then
+        echo "simulated closure list stderr noise" >&2
+      fi
+      if [[ " $* " == *" --label execution-fidelity "* ]]; then
+        printf '%s\n' "${PMAUDIT_CLOSURE_FIDELITY_JSON:-[]}"
+      else
+        printf '%s\n' "${PMAUDIT_CLOSURE_DEGRADED_JSON:-[]}"
+      fi
+      exit 0
+    fi
     if [[ "${PMAUDIT_GH_LIST_FAIL:-0}" == "1" ]]; then
       echo "simulated list failure" >&2
       exit 1
@@ -230,6 +267,16 @@ case "$1 $2" in
   "issue comment")
     if [[ "${PMAUDIT_GH_COMMENT_FAIL:-0}" == "1" ]]; then
       echo "simulated comment failure" >&2
+      exit 1
+    fi
+    ;;
+  "issue reopen")
+    if [[ " $* " != *" --comment "* ]]; then
+      echo "reopen must include its comment" >&2
+      exit 1
+    fi
+    if [[ "${PMAUDIT_CLOSURE_REOPEN_FAIL:-0}" == "1" ]]; then
+      echo "simulated reopen failure" >&2
       exit 1
     fi
     ;;
@@ -1248,6 +1295,276 @@ assert "T22.first occurrence routes to existing umbrella (no fresh file)" \
 assert "T22.no umbrella-comment fresh file created" "! grep -q 'issue create' \"\$PMAUDIT_GH_LOG\""
 assert "T22.commented on the existing umbrella" "grep -q 'issue comment 343' \"\$PMAUDIT_GH_LOG\""
 assert "T22.no duplicate registry row appended" "[ \$(grep -c '\"umbrella_issue\":343' \"\$PMAUDIT_RECURRING_REGISTRY\") -eq 1 ]"
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 23: closed-issue closure-verification sweep (#979)
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 23: closure-verification sweep ==="
+
+# Unit-test the pure comparison transform without running the pipeline body.
+TITLE_SIGNATURE_FUNCTION="$(sed -n '/^title_signature() {/,/^}$/p' "$PIPELINE")"
+run_title_signature() {
+  local signature_script
+  signature_script="${TITLE_SIGNATURE_FUNCTION}"$'\n''title_signature "$1"'
+  bash -c "$signature_script" -- "$1"
+}
+SIG_POST="$(run_title_signature '[Post-Market 2026-07-10] F_COPY_TRADE_PNL_DIVERGENCE: Strategy 278 RTY.v.0')"
+SIG_DEGRADED="$(run_title_signature '[Audit Degraded 2026-07-10] NT CSV cross-reference skipped')"
+SIG_CATEGORY_I="$(run_title_signature '[Category I tracker] Foo')"
+SIG_UMBRELLA="$(run_title_signature '[Post-Market Umbrella] X')"
+assert "T23.title_signature Post-Market title" "[ \"\$SIG_POST\" = 'PM|F_COPY_TRADE_PNL_DIVERGENCE: Strategy 278 RTY.v.0' ]"
+assert "T23.title_signature Audit Degraded title" "[ \"\$SIG_DEGRADED\" = 'AD|NT CSV cross-reference skipped' ]"
+assert "T23.title_signature Category I title" "[ \"\$SIG_CATEGORY_I\" = 'CI|Foo' ]"
+assert "T23.title_signature excludes umbrella" "[ -z \"\$SIG_UMBRELLA\" ]"
+
+# Green on the first independently observed clean day.
+setup_tmp
+write_mock_audit SAMPLE_PASS_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":824,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+export PMAUDIT_CLOSURE_LIST_STDERR=1
+OUTPUT_GREEN="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_GREEN=$?
+assert "T23.green.exit==0" "[ $EXIT_GREEN -eq 0 ]"
+assert "T23.green parses success JSON despite list stderr noise" "grep -q 'simulated closure list stderr noise' \"\$TMPDIR/stderr.log\" && grep -q 'issue comment 824' \"\$PMAUDIT_GH_LOG\""
+assert "T23.green posts day-1 comment" "grep -q 'issue comment 824' \"\$PMAUDIT_GH_LOG\""
+assert "T23.green appends cycle-keyed closure_green" "jq -e 'select(.issue == 824 and .closedAt == \"2026-07-08T18:00:00Z\" and .action == \"closure_green\" and .date == \"2026-07-10\")' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" >/dev/null"
+cleanup_tmp
+
+# The second green day ends the watch; a later run makes no further comment.
+setup_tmp
+write_mock_audit SAMPLE_PASS_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":825,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+printf '%s\n' "$(jq -nc '{date:"2026-07-10",issue:825,closedAt:"2026-07-08T18:00:00Z",signature:"PM|F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0",action:"closure_green"}')" > "$PMAUDIT_CLOSURE_WATCH_LEDGER"
+OUTPUT_DAY2="$(bash "$PIPELINE" 2026-07-13 2>"$TMPDIR/stderr.log")"
+EXIT_DAY2=$?
+COMMENTS_AFTER_DAY2="$(grep -c 'issue comment 825' "$PMAUDIT_GH_LOG")"
+OUTPUT_DAY2_RERUN="$(bash "$PIPELINE" 2026-07-13 2>"$TMPDIR/stderr.log")"
+EXIT_DAY2_RERUN=$?
+OUTPUT_DAY3="$(bash "$PIPELINE" 2026-07-14 2>"$TMPDIR/stderr.log")"
+EXIT_DAY3=$?
+assert "T23.green-day2 posts green and final comments" "[ $EXIT_DAY2 -eq 0 ] && [ \"\$COMMENTS_AFTER_DAY2\" -eq 2 ]"
+assert "T23.green-day2 appends cycle-keyed closure_final" "jq -e 'select(.issue == 825 and .closedAt == \"2026-07-08T18:00:00Z\" and .action == \"closure_final\")' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" >/dev/null"
+assert "T23.green-day2 rerun appends neither green nor final" "[ $EXIT_DAY2_RERUN -eq 0 ] && [ \"\$(grep -c 'issue comment 825' \"\$PMAUDIT_GH_LOG\")\" -eq \"\$COMMENTS_AFTER_DAY2\" ] && [ \"\$(jq -s '[.[] | select(.issue == 825 and .closedAt == \"2026-07-08T18:00:00Z\" and .action == \"closure_green\")] | length' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\")\" -eq 2 ] && [ \"\$(jq -s '[.[] | select(.issue == 825 and .closedAt == \"2026-07-08T18:00:00Z\" and .action == \"closure_final\")] | length' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\")\" -eq 1 ]"
+assert "T23.green-day3 skips finalized watch" "[ $EXIT_DAY3 -eq 0 ] && [ \"\$(grep -c 'issue comment 825' \"\$PMAUDIT_GH_LOG\")\" -eq \"\$COMMENTS_AFTER_DAY2\" ]"
+cleanup_tmp
+
+# Same-date reruns cannot append another green row or finalize the watch.
+setup_tmp
+write_mock_audit SAMPLE_PASS_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":831,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+OUTPUT_SAME_DAY_1="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_SAME_DAY_1=$?
+OUTPUT_SAME_DAY_2="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_SAME_DAY_2=$?
+assert "T23.same-day green is idempotent" "[ $EXIT_SAME_DAY_1 -eq 0 ] && [ $EXIT_SAME_DAY_2 -eq 0 ] && [ \"\$(grep -c 'issue comment 831' \"\$PMAUDIT_GH_LOG\")\" -eq 1 ] && [ \"\$(jq -s '[.[] | select(.issue == 831 and .action == \"closure_green\")] | length' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\")\" -eq 1 ] && ! jq -e 'select(.issue == 831 and .action == \"closure_final\")' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" >/dev/null"
+cleanup_tmp
+
+# Weekend audit dates must bypass the closure sweep before it can list, comment,
+# or reopen any issue.
+for weekend_day in 2026-07-11 2026-07-12; do
+  setup_tmp
+  write_mock_audit SAMPLE_PASS_OUTPUT
+  write_mock_db 0 0
+  write_mock_gh_recurrence
+  write_mock_telegram
+  write_mock_log
+  export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":832,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+  OUTPUT_WEEKEND="$(bash "$PIPELINE" "$weekend_day" 2>"$TMPDIR/stderr.log")"
+  EXIT_WEEKEND=$?
+  assert "T23.weekend $weekend_day skips all closure gh actions" "[ $EXIT_WEEKEND -eq 0 ] && ! [ -s \"\$PMAUDIT_GH_LOG\" ] && ! [ -s \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" ]"
+  cleanup_tmp
+done
+
+# A weekday with no strategies-with-trades and no live trades is an
+# independently unverifiable no-data day. The closure sweep must return before
+# any gh operation, including its closed-issue lists, and write no watch rows.
+setup_tmp
+write_mock_audit SAMPLE_ZERO_DATA_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":836,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+OUTPUT_ZERO_DATA="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_ZERO_DATA=$?
+assert "T23.weekday zero-data skips all closure gh actions and ledger rows" "[ $EXIT_ZERO_DATA -eq 0 ] && ! [ -s \"\$PMAUDIT_GH_LOG\" ] && ! [ -s \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" ] && grep -q 'closure sweep: skipped no-data weekday 2026-07-10' \"\$TMPDIR/stderr.log\""
+cleanup_tmp
+
+# Rows from an older close of the same issue cannot finalize or count toward a
+# later closedAt cycle.
+setup_tmp
+write_mock_audit SAMPLE_PASS_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":833,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+printf '%s\n' \
+  "$(jq -nc '{date:"2026-07-02",issue:833,closedAt:"2026-07-01T18:00:00Z",signature:"PM|F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0",action:"closure_green"}')" \
+  "$(jq -nc '{date:"2026-07-03",issue:833,closedAt:"2026-07-01T18:00:00Z",signature:"PM|F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0",action:"closure_final"}')" \
+  > "$PMAUDIT_CLOSURE_WATCH_LEDGER"
+OUTPUT_PRIOR_CYCLE="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_PRIOR_CYCLE=$?
+assert "T23.prior-cycle rows do not contaminate reclosed issue" "[ $EXIT_PRIOR_CYCLE -eq 0 ] && [ \"\$(grep -c 'issue comment 833' \"\$PMAUDIT_GH_LOG\")\" -eq 1 ] && jq -e 'select(.issue == 833 and .closedAt == \"2026-07-08T18:00:00Z\" and .date == \"2026-07-10\" and .action == \"closure_green\")' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" >/dev/null && ! jq -e 'select(.issue == 833 and .closedAt == \"2026-07-08T18:00:00Z\" and .action == \"closure_final\")' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" >/dev/null"
+cleanup_tmp
+
+# A closed degraded issue recurs: reopen plus its evidence comment is one gh
+# command, and its canonical recurrence signature is recorded in the existing
+# occurrence ledger (not the green/final closure-watch ledger).
+setup_tmp
+write_mock_audit SAMPLE_PARTIAL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_DEGRADED_JSON='[{"number":824,"title":"[Audit Degraded 2026-07-01] NT CSV cross-reference skipped","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"audit-degraded"}]}]'
+OUTPUT_REOPEN="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_REOPEN=$?
+assert "T23.reopen combines reopen and comment #824" "[ $EXIT_REOPEN -eq 0 ] && grep -q '^gh issue reopen 824 --repo jdrolls/ralph-trades-v3 --comment ' \"\$PMAUDIT_GH_LOG\" && ! grep -q '^gh issue comment 824' \"\$PMAUDIT_GH_LOG\""
+assert "T23.reopen records degraded canonical signature in occurrence ledger" "jq -e 'select(.issue == 824 and .action == \"reopen\" and .signature == \"AUDIT_DEGRADED NT_CSV\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null && ! grep -q 'issue create' \"\$PMAUDIT_GH_LOG\""
+assert "T23.reopen leaves closure watch for green/final only" "! jq -e 'select(.action == \"reopen\")' \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" >/dev/null"
+cleanup_tmp
+
+# A finalized watch still reopens when its signature recurs during the same
+# seven-day closed window; final status only suppresses further green checks.
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":834,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+printf '%s\n' \
+  "$(jq -nc '{date:"2026-07-09",issue:834,closedAt:"2026-07-08T18:00:00Z",signature:"PM|F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0",action:"closure_green"}')" \
+  "$(jq -nc '{date:"2026-07-10",issue:834,closedAt:"2026-07-08T18:00:00Z",signature:"PM|F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0",action:"closure_final"}')" \
+  > "$PMAUDIT_CLOSURE_WATCH_LEDGER"
+OUTPUT_REOPEN_AFTER_FINAL="$(bash "$PIPELINE" 2026-07-13 2>"$TMPDIR/stderr.log")"
+EXIT_REOPEN_AFTER_FINAL=$?
+assert "T23.recurrence reopens after prior final" "[ $EXIT_REOPEN_AFTER_FINAL -eq 0 ] && grep -q '^gh issue reopen 834 --repo jdrolls/ralph-trades-v3 --comment ' \"\$PMAUDIT_GH_LOG\" && jq -e 'select(.issue == 834 and .action == \"reopen\" and .date == \"2026-07-13\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+cleanup_tmp
+
+# Cat-F reopen evidence uses the richer canonical occurrence signature, which
+# includes finding kind, strategy id, strategy type, and instrument.
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":829,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+OUTPUT_REOPEN_CAT_F="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_REOPEN_CAT_F=$?
+assert "T23.cat-f reopen records full canonical occurrence signature" "[ $EXIT_REOPEN_CAT_F -eq 0 ] && jq -e 'select(.issue == 829 and .action == \"reopen\" and .signature == \"F_BUG_EXTRA_TRADES Strategy 85 trend_mtf ES.v.0\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+cleanup_tmp
+
+# Reopen rows are recurrence evidence: the ledger reader must count one with
+# an earlier fresh occurrence toward promotion on the next distinct date.
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+REOPEN_SIGNATURE='F_BUG_EXTRA_TRADES Strategy 85 trend_mtf ES.v.0'
+printf '%s\n' \
+  "$(jq -nc --arg s "$REOPEN_SIGNATURE" '{date:"2026-07-09",signature:$s,action:"fresh",issue:830}')" \
+  "$(jq -nc --arg s "$REOPEN_SIGNATURE" '{date:"2026-07-10",signature:$s,action:"reopen",issue:829}')" \
+  > "$PMAUDIT_OCCURRENCE_LEDGER"
+OUTPUT_REOPEN_EVIDENCE="$(bash "$PIPELINE" 2026-07-11 2>"$TMPDIR/stderr.log")"
+EXIT_REOPEN_EVIDENCE=$?
+assert "T23.reopen ledger row is counted as recurrence evidence" "[ $EXIT_REOPEN_EVIDENCE -eq 0 ] && jq -e 'select(.date == \"2026-07-11\" and .action == \"umbrella_comment\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+cleanup_tmp
+
+# A failed DB layer is a no-data day for a closed fidelity finding, never a
+# false green verification.
+setup_tmp
+write_mock_audit SAMPLE_PASS_OUTPUT
+cat > "$TMPDIR/mock_db_fail.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$TMPDIR/mock_db_fail.sh"
+export PMAUDIT_DB_CMD="bash $TMPDIR/mock_db_fail.sh"
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":826,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+OUTPUT_LAYER_SKIP="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_LAYER_SKIP=$?
+assert "T23.layer-skipped does not green without DB layer" "[ $EXIT_LAYER_SKIP -eq 0 ] && ! grep -q 'issue comment 826' \"\$PMAUDIT_GH_LOG\" && ! [ -s \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" ]"
+cleanup_tmp
+unset PMAUDIT_DB_CMD
+
+# CSV-skipped audits are not green evidence for a closed audit-degraded
+# finding. A matching recurrence may reopen it, but must not write a green
+# closure comment or closure-watch row.
+setup_tmp
+write_mock_audit SAMPLE_PARTIAL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_DEGRADED_JSON='[{"number":835,"title":"[Audit Degraded 2026-07-01] NT CSV cross-reference skipped","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"audit-degraded"}]}]'
+OUTPUT_DEGRADED_LAYER_SKIP="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_DEGRADED_LAYER_SKIP=$?
+assert "T23.csv-skipped audit-degraded recurrence never posts green closure comment" "[ $EXIT_DEGRADED_LAYER_SKIP -eq 0 ] && grep -q '^gh issue reopen 835 ' \"\$PMAUDIT_GH_LOG\" && ! grep -q '^gh issue comment 835 ' \"\$PMAUDIT_GH_LOG\" && ! [ -s \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" ]"
+cleanup_tmp
+
+# Closed-list failure is fail-closed for sweep actions, but ordinary fresh
+# filing continues so an active recurrence is never lost.
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_LIST_FAIL=1
+OUTPUT_CLOSED_FAIL="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_CLOSED_FAIL=$?
+assert "T23.fail-closed alarms without sweep mutation" "[ $EXIT_CLOSED_FAIL -eq 0 ] && grep -q 'CLOSURE-SWEEP-FAIL' \"\$PMAUDIT_TG_LOG\" && ! grep -qE 'issue (reopen|comment)' \"\$PMAUDIT_GH_LOG\""
+assert "T23.fail-closed still files fresh recurrence" "grep -q 'issue create' \"\$PMAUDIT_GH_LOG\""
+cleanup_tmp
+
+# A reopen failure raises an alarm and deliberately leaves fresh filing on.
+setup_tmp
+write_mock_audit SAMPLE_PARTIAL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_DEGRADED_JSON='[{"number":827,"title":"[Audit Degraded 2026-07-01] NT CSV cross-reference skipped","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"audit-degraded"}]}]'
+export PMAUDIT_CLOSURE_REOPEN_FAIL=1
+OUTPUT_REOPEN_FAIL="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_REOPEN_FAIL=$?
+assert "T23.reopen-fail alarms and files fresh" "[ $EXIT_REOPEN_FAIL -eq 0 ] && grep -q 'CLOSURE-SWEEP-ALARM' \"\$PMAUDIT_TG_LOG\" && grep -q 'issue create' \"\$PMAUDIT_GH_LOG\""
+assert "T23.reopen-fail writes no occurrence reopen ledger row" "! jq -e 'select(.action == \"reopen\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+cleanup_tmp
+
+# Umbrellas are aggregation records and must never be reopened or greened.
+setup_tmp
+write_mock_audit SAMPLE_PARTIAL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_DEGRADED_JSON='[{"number":828,"title":"[Audit Degraded 2026-07-01] NT CSV cross-reference skipped","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"audit-degraded"},{"name":"umbrella"}]}]'
+OUTPUT_UMBRELLA="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_UMBRELLA=$?
+assert "T23.umbrella-excluded has no closure action" "[ $EXIT_UMBRELLA -eq 0 ] && ! grep -qE 'issue (reopen|comment) 828' \"\$PMAUDIT_GH_LOG\" && ! [ -s \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" ]"
 cleanup_tmp
 
 # ────────────────────────────────────────────────────────────────────────
