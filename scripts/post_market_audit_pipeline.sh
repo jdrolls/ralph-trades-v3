@@ -404,11 +404,54 @@ today_occurrence_signature_for_title_sig() {
   done <<< "${TODAY_OCCURRENCE_SIGNATURES:-}"
 }
 
+# Reconstruct same-day reopen suppression from durable occurrence evidence.
+# The closed-list query no longer returns a successfully reopened issue, so a
+# later same-date invocation must recognize its canonical signature before
+# fresh filing.  Only today's title/canonical mappings are admitted: a reopen
+# row cannot suppress a different finding that happens to share an old title.
+rehydrate_reopened_sigs() {
+  local ledger_line parsed_line row_date row_action row_signature row_issue record title_sig umbrella_issue
+
+  [[ -f "$OCCURRENCE_LEDGER" ]] || return 0
+  while IFS= read -r ledger_line || [[ -n "$ledger_line" ]]; do
+    [[ -z "$ledger_line" ]] && continue
+    parsed_line="$(printf '%s\n' "$ledger_line" | /usr/bin/jq -ce \
+      'select((.date? | type) == "string" and
+              (.date | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")) and
+              (.signature? | type) == "string" and
+              (.action? | type) == "string")' 2>/dev/null)" || parsed_line=""
+    [[ -n "$parsed_line" ]] || { log "ledger: ignored malformed reopen row: ${ledger_line:0:200}"; continue; }
+    row_date="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.date')"
+    row_action="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.action')"
+    [[ "$row_date" == "$AUDIT_DATE" && "$row_action" == "reopen" ]] || continue
+    row_signature="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.signature')"
+    row_issue="$(printf '%s\n' "$parsed_line" | /usr/bin/jq -r '.issue')"
+    [[ "$row_issue" =~ ^[0-9]+$ ]] || { log "ledger: ignored malformed reopen row: ${ledger_line:0:200}"; continue; }
+
+    # A promoted/operator-curated umbrella owns the signature.  Do not let a
+    # historical daily reopen suppress record_recurrence's umbrella route.
+    umbrella_issue="$(recurring_umbrella_issue "$row_signature")"
+    [[ -n "$umbrella_issue" ]] && continue
+
+    title_sig=""
+    while IFS= read -r record || [[ -n "$record" ]]; do
+      # Title signatures contain `|` themselves (for example PM|...), so
+      # match the canonical occurrence key as the exact final field.
+      if [[ "$record" == *"|$row_signature" ]]; then
+        title_sig="${record%"|$row_signature"}"
+        break
+      fi
+    done <<< "${TODAY_OCCURRENCE_SIGNATURES:-}"
+    [[ -n "$title_sig" ]] || continue
+    REOPENED_SIGS+="$title_sig|$row_issue"$'\n'
+  done < "$OCCURRENCE_LEDGER"
+}
+
 closure_verification_sweep() {
   local LC_ALL=C
   local trading_day_exit window_start fidelity_list degraded_list fidelity_exit degraded_exit closed_issues
   local issue_json processed=0 issue title closed_at closed_date labels sig layer layer_ran
-  local green_count day evidence occurrence_signature reopen_output reopen_exit comment_body green_body final_body
+  local green_count day evidence occurrence_signature reopen_output reopen_exit comment_body green_body final_body reopened_issue umbrella_issue
 
   REOPENED_SIGS=""
   TODAY_SIGS=""
@@ -464,6 +507,8 @@ closure_verification_sweep() {
     TODAY_OCCURRENCE_SIGNATURES+="$sig|AUDIT_DEGRADED NT_CSV"$'\n'
   fi
 
+  rehydrate_reopened_sigs
+
   window_start="$(date -u -j -v-7d -f '%Y-%m-%d' "$AUDIT_DATE" '+%Y-%m-%d' 2>/dev/null || date -u -d "$AUDIT_DATE -7 days" '+%Y-%m-%d' 2>/dev/null)"
   [[ "$window_start" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || abort "could not calculate closure verification window (got '$window_start')"
 
@@ -483,7 +528,7 @@ closure_verification_sweep() {
     return 0
   fi
   closed_issues="$(printf '%s\n%s\n' "$fidelity_list" "$degraded_list" | /usr/bin/jq -sce \
-    'if all(.[]; type == "array") then add | unique_by(.number) else error("closed issue list was not arrays") end')" || {
+    'if all(.[]; type == "array") then add | unique_by(.number) | sort_by(.closedAt, .number) else error("closed issue list was not arrays") end')" || {
       log "closure sweep list returned invalid JSON; no closure verification actions were taken"
       send_recurrence_telegram "CLOSURE-SWEEP-FAIL" "Closed-issue list returned invalid JSON; no closure verification actions were taken." || true
       return 0
@@ -522,6 +567,21 @@ closure_verification_sweep() {
       evidence="$(today_evidence_for_sig "$sig")"
       occurrence_signature="$(today_occurrence_signature_for_title_sig "$sig")"
       [[ -n "$occurrence_signature" ]] || { log "closure sweep: missing canonical occurrence signature for $sig"; continue; }
+      # Registry hits belong to the umbrella recurrence path below.  A daily
+      # issue closed before promotion must not be revived ahead of that route.
+      umbrella_issue="$(recurring_umbrella_issue "$occurrence_signature")"
+      if [[ -n "$umbrella_issue" ]]; then
+        log "closure sweep: $sig is owned by umbrella #$umbrella_issue; skipping daily reopen"
+        continue
+      fi
+      # This covers both a prior same-day successful reopen rehydrated from the
+      # ledger and another sticky closed-list row with the same title signature.
+      reopened_issue="$(reopened_issue_for_sig "$sig")"
+      if [[ -n "$reopened_issue" ]]; then
+        issue_list_add "$reopened_issue"
+        log "closure sweep: #$reopened_issue already reopened for recurring $sig"
+        continue
+      fi
       comment_body="## Closure verification recurrence — [$AUDIT_DATE](https://github.com/$REPO/issues?q=$AUDIT_DATE)
 
 This closed issue's signature recurred in today's post-market audit and has been reopened.

@@ -1388,6 +1388,68 @@ EXIT_COPY_REOPEN=$?
 assert "T23.copy reopen occurrence keeps historical signature" "[ $EXIT_COPY_REOPEN -eq 0 ] && grep -q '^gh issue reopen 837 ' \"\$PMAUDIT_GH_LOG\" && jq -e 'select(.issue == 837 and .action == \"reopen\" and .signature == \"F_COPY_TRADE_PNL_DIVERGENCE Strategy 278 RTY.v.0\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null && ! grep -q 'issue create' \"\$PMAUDIT_GH_LOG\""
 cleanup_tmp
 
+# A successful reopen disappears from the next closed-list query, but its
+# same-day reopen ledger evidence still suppresses a fresh dated filing.
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":838,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+OUTPUT_REOPEN_REHYDRATE_1="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_REOPEN_REHYDRATE_1=$?
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[]'
+OUTPUT_REOPEN_REHYDRATE_2="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_REOPEN_REHYDRATE_2=$?
+assert "T23.reopen rehydrates after closed list empties" "[ $EXIT_REOPEN_REHYDRATE_1 -eq 0 ] && [ $EXIT_REOPEN_REHYDRATE_2 -eq 0 ] && [ \"\$(grep -c '^gh issue reopen 838 ' \"\$PMAUDIT_GH_LOG\")\" -eq 1 ] && ! grep -q 'issue create' \"\$PMAUDIT_GH_LOG\" && [ \"\$(jq -s '[.[] | select(.issue == 838 and .action == \"reopen\")] | length' \"\$PMAUDIT_OCCURRENCE_LEDGER\")\" -eq 1 ]"
+cleanup_tmp
+
+# A stale closed-list response may still include the reopened issue.  The
+# rehydrated signature must suppress both a second reopen and a duplicate row.
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":839,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+OUTPUT_REOPEN_STICKY_1="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_REOPEN_STICKY_1=$?
+OUTPUT_REOPEN_STICKY_2="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_REOPEN_STICKY_2=$?
+assert "T23.reopen sticky closed list is idempotent" "[ $EXIT_REOPEN_STICKY_1 -eq 0 ] && [ $EXIT_REOPEN_STICKY_2 -eq 0 ] && [ \"\$(grep -c '^gh issue reopen 839 ' \"\$PMAUDIT_GH_LOG\")\" -eq 1 ] && ! grep -q 'issue create' \"\$PMAUDIT_GH_LOG\" && [ \"\$(jq -s '[.[] | select(.issue == 839 and .action == \"reopen\")] | length' \"\$PMAUDIT_OCCURRENCE_LEDGER\")\" -eq 1 ]"
+cleanup_tmp
+
+# Multiple recently closed daily issues can share a title signature.  Reopen
+# only the oldest deterministic candidate and suppress the rest.
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":841,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-07T18:00:00Z","labels":[{"name":"execution-fidelity"}]},{"number":840,"title":"[Post-Market 2026-07-02] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+OUTPUT_REOPEN_DUPLICATES="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_REOPEN_DUPLICATES=$?
+assert "T23.reopen chooses one oldest duplicate title signature" "[ $EXIT_REOPEN_DUPLICATES -eq 0 ] && grep -q '^gh issue reopen 841 ' \"\$PMAUDIT_GH_LOG\" && ! grep -q '^gh issue reopen 840 ' \"\$PMAUDIT_GH_LOG\" && ! grep -q 'issue create' \"\$PMAUDIT_GH_LOG\" && [ \"\$(jq -s '[.[] | select(.action == \"reopen\")] | length' \"\$PMAUDIT_OCCURRENCE_LEDGER\")\" -eq 1 ]"
+cleanup_tmp
+
+# Once the canonical signature has an umbrella, recurrence routing owns it:
+# do not reopen a pre-promotion daily issue ahead of the umbrella comment.
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+printf '%s\n' "$(jq -nc '{signature:"F_BUG_EXTRA_TRADES Strategy 85 trend_mtf ES.v.0",umbrella_issue:343,first_seen:"2026-07-01",occurrence_count:3,prior_issues:[701,702],notes:"seed"}')" > "$PMAUDIT_RECURRING_REGISTRY"
+export PMAUDIT_CLOSURE_FIDELITY_JSON='[{"number":842,"title":"[Post-Market 2026-07-01] F_BUG_EXTRA_TRADES: Strategy 85 ES.v.0","closedAt":"2026-07-08T18:00:00Z","labels":[{"name":"execution-fidelity"}]}]'
+OUTPUT_REOPEN_UMBRELLA="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
+EXIT_REOPEN_UMBRELLA=$?
+assert "T23.registry hit comments umbrella without reopening daily" "[ $EXIT_REOPEN_UMBRELLA -eq 0 ] && ! grep -q '^gh issue reopen 842 ' \"\$PMAUDIT_GH_LOG\" && grep -q '^gh issue comment 343 ' \"\$PMAUDIT_GH_LOG\" && ! grep -q 'issue create' \"\$PMAUDIT_GH_LOG\" && jq -e 'select(.issue == 343 and .action == \"umbrella_comment\" and .signature == \"F_BUG_EXTRA_TRADES Strategy 85 trend_mtf ES.v.0\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+cleanup_tmp
+
 # Green on the first independently observed clean day.
 setup_tmp
 write_mock_audit SAMPLE_PASS_OUTPUT
