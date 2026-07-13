@@ -73,3 +73,87 @@ ssh dora "ls ~/live/ninjatrader/backtests/ | grep -c 'NinjaTrader Grid'"
 ssh dora "bash ~/live/ralph-trades-v3/scripts/run_nt_csv_recheck.sh $(date -u +%F)" | grep AUDIT_CSV_RECHECK
 # → AUDIT_CSV_RECHECK=present phantom=<n> race=<n> collisions=<n>
 ```
+
+## Four-hop recovery (issue #981)
+
+The CSV must cross these exact hops for a target date. The probe looks at the date
+embedded in `NinjaTrader Grid YYYY-MM-DD *.csv`; it never uses file mtimes.
+
+1. `C:\backtests\` on `nt-windows` — `hop1:windows-export` means the NT exporter did not produce the day's Grid CSV.
+2. `%USERPROFILE%\Documents\backtests` on `nt-windows` — `hop2:windows-copy-task` means `CopyDailyNTGridCsv` did not copy it into Syncthing's watched folder.
+3. `~/live/ninjatrader/backtests` on the Mac — `hop3:syncthing-mac` means Syncthing did not deliver the Windows copy.
+4. `live/ninjatrader/backtests` on `ralph-live` — `hop4:ralph-live-bridge` means the Mac-to-live bridge did not deliver it.
+
+Run from the Mac:
+
+```bash
+bash scripts/nt_csv_hop_status.sh 2026-07-10
+bash scripts/run_nt_csv_recheck.sh --recover 2026-07-10
+```
+
+The probe emits exactly one JSON line. Its `*_matching_basenames` arrays contain only
+safe `NinjaTrader Grid YYYY-MM-DD … .csv` basenames whose embedded date equals the
+requested target and are sorted chronologically by their canonical `HH-MM AM|PM.csv`
+suffix (then by basename as a stable tie-breaker). Invalid hour/minute suffixes are rejected.
+Remote directory/read failures propagate through `pipefail` and are reported as
+`hop_unreachable`; they are never parsed as an empty directory.
+When multiple exports share the target date, recovery selects the final chronological basename,
+including when same-day candidates already exist on the Mac.
+Recovery first runs the normal remote recheck.
+The SSH wrapper transmits the validated path without a `~/` prefix and anchors it to
+`$HOME` inside the remote stdin program; this avoids login-shell tilde expansion changing argv.
+If it is absent, it buffers that initial machine verdict, prints `NT_CSV_HOP_STATUS=<json>`, selects the latest confirmed
+upstream filename and pulls that exact CSV from the Windows copy folder (or exporter
+folder) when it is not already on the Mac, ships it with the existing fail-loud bridge,
+and reruns the recheck. Recovery emits exactly one final `AUDIT_CSV_RECHECK` verdict:
+the original present result when no repair is needed, final present plus
+`AUDIT_CSV_SELF_HEALED=true` after a successful repair, or absent alongside hop status
+when unresolved. A successful repair sends one Telegram notice through the trusted
+`${PAI_DIR}/Tools/SendTelegramDM.ts` helper via `bun`, with
+the message on stdin. `NT_CSV_NOTIFY_BIN` is a test seam with the same stdin-consumer
+contract. The script resolves `PAI_DIR` when it is not already set and defaults Bun to
+`${BUN_BIN:-$HOME/.bun/bin/bun}` for launchd/cron's minimal PATH. After a successful repair it
+emits the proven final present verdict and `AUDIT_CSV_SELF_HEALED=true` before attempting the
+notification; a notification failure remains loud/nonzero without hiding those markers. It does not file an issue. A genuine miss files the normal exact-title
+date-specific audit-degraded issue early, with the exact hop JSON in its body. The later
+PostMarketCheck deduplicates that title.
+
+A missing Windows probe directory is an ordinary empty listing: it identifies the
+corresponding exporter/copy-task hop rather than a transport failure. A failed Windows
+probe is reported as `hop_unreachable`; if hop1 succeeded before hop2 fails, hop1's
+target evidence remains available for recovery. An unavailable Mac Syncthing directory
+is likewise `hop3:hop_unreachable`, because the bridge state cannot be determined.
+
+The PowerShell probe directory settings remain `NT_CSV_WINDOWS_HOP1_DIR` and
+`NT_CSV_WINDOWS_HOP2_DIR`. SCP recovery uses separate literal SFTP paths:
+`NT_CSV_WINDOWS_HOP1_SCP_DIR` (default `C:/backtests`) and
+`NT_CSV_WINDOWS_HOP2_SCP_DIR` (default
+`C:/Users/Administrator/Documents/backtests`). These must be safe absolute
+Windows paths using forward slashes; do not use `%USERPROFILE%`, backslashes, or shell quotes.
+
+Both recovery SCP paths are live-proven. The coordinator smoke copied hop1
+`nt-windows:C:/backtests/NinjaTrader Grid 2026-07-09 04-05 PM.csv` successfully (80,641 bytes);
+hop2's separate literal SFTP path above was also live-proven.
+
+The default remote-local diagnostic remains available:
+
+```bash
+ssh ralph-live 'bash ~/live/ralph-trades-v3/scripts/run_nt_csv_recheck.sh 2026-07-10'
+```
+
+### Deploy requirement
+
+After deploying, change the active Mac `post-market-audit` cron `preExec`: replace the
+SSH call to ralph-live's default wrapper with the Mac-local recovery invocation, using
+`$HOME` and relative paths (not a hard-coded user home), for example:
+
+```bash
+cd "$HOME/live/ralph-trades-v3" && bash scripts/run_nt_csv_recheck.sh --recover
+```
+
+Run the shell harness before deployment:
+
+```bash
+bash scripts/__tests__/nt_csv_hop_recovery.test.sh
+bash scripts/__tests__/ship_nt_csv_to_ralph_live.test.sh
+```
