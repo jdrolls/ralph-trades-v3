@@ -123,7 +123,7 @@ scan_windows_dir() {
 
 scan_remote_dir() {
   local raw remote_script
-  remote_script='set -eu
+  remote_script='set -euo pipefail
 dir="$1"
 find "$dir" -maxdepth 1 -type f -name "NinjaTrader Grid *.csv" -print |
 while IFS= read -r path; do

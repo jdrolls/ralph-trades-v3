@@ -45,13 +45,17 @@ if [[ "$host" == nt-windows ]]; then
 else
   [[ "${RALPH_SSH_FAIL:-0}" == 1 ]] && exit 255
   if [[ $# -eq 5 && "$1" == bash && "$2" == -s && "$3" == -- ]]; then
-    [[ "$host" == "${REMOTE_RECHECK_EXPECTED_HOST:-ralph-live}" && "$4" == "${REMOTE_RECHECK_EXPECTED_PATH:-~/live/ralph-trades-v3/scripts/run_nt_csv_recheck.sh}" && "$5" == "${REMOTE_RECHECK_EXPECTED_DATE:-2026-07-10}" ]] || {
+    # OpenSSH joins argv into a remote shell command. Model the important
+    # semantic here: an unsafe ~/ argument would arrive expanded, not literal.
+    remote_arg="$4"
+    [[ "$remote_arg" == \~/* ]] && remote_arg="/home/ubuntu/${remote_arg#\~/}"
+    [[ "$host" == "${REMOTE_RECHECK_EXPECTED_HOST:-ralph-live}" && "$remote_arg" == "${REMOTE_RECHECK_EXPECTED_PATH:-live/ralph-trades-v3/scripts/run_nt_csv_recheck.sh}" && "$5" == "${REMOTE_RECHECK_EXPECTED_DATE:-2026-07-10}" ]] || {
       echo 'unexpected production remote recheck argv' >&2
       exit 66
     }
     remote_script="$(cat)"
-    [[ "$remote_script" == *'case "$path" in'* && "$remote_script" == *'~/*) path="$HOME/${path#~/}" ;;'* && "$remote_script" == *'exec bash "$path" "$2"'* ]] || {
-      echo 'production remote recheck must validate and expand a ~/ path' >&2
+    [[ "$remote_script" == *'case "$rel" in'* && "$remote_script" == *'exec bash "$HOME/$rel" "$2"'* ]] || {
+      echo 'production remote recheck must validate and HOME-anchor a relative path' >&2
       exit 66
     }
     [[ -n "${REMOTE_RECHECK_LOG_DIR:-}" ]] && {
@@ -69,11 +73,12 @@ else
     exit 65
   }
   remote_script="$(cat)"
-  [[ "$remote_script" != *'-exec'* && "$remote_script" == *' -print'* && "$remote_script" == *'${path##*/}'* ]] || {
+  [[ "$remote_script" == *'set -euo pipefail'* && "$remote_script" != *'-exec'* && "$remote_script" == *' -print'* && "$remote_script" == *'${path##*/}'* ]] || {
     echo 'unsafe ralph-live find program' >&2
     exit 65
   }
   [[ -n "${RALPH_REMOTE_SCRIPT_LOG:-}" ]] && printf '%s\n' "$remote_script" > "$RALPH_REMOTE_SCRIPT_LOG"
+  [[ "${RALPH_REMOTE_FIND_FAIL:-0}" == 1 ]] && { echo 'find: remote directory unavailable' >&2; exit 1; }
   printf '%s\n' "${HOP4_NAMES:-}"
 fi
 STUB
@@ -104,6 +109,8 @@ assert_first_missing hop4:ralph-live-bridge 'NinjaTrader Grid 2026-07-10 04-05 P
 assert_first_missing none 'NinjaTrader Grid 2026-07-10 04-05 PM.csv' 'NinjaTrader Grid 2026-07-10 04-05 PM.csv' 'NinjaTrader Grid 2026-07-10 04-05 PM.csv' 'NinjaTrader Grid 2026-07-10 04-05 PM.csv' && ok all-present || bad all-present
 assert_first_missing hop1:hop_unreachable '' '' '' '' 'WINDOWS_SSH_FAIL=1' && ok windows-unreachable || bad windows-unreachable
 assert_first_missing hop4:hop_unreachable 'NinjaTrader Grid 2026-07-10 04-05 PM.csv' 'NinjaTrader Grid 2026-07-10 04-05 PM.csv' 'NinjaTrader Grid 2026-07-10 04-05 PM.csv' '' 'RALPH_SSH_FAIL=1' && ok ralph-unreachable || bad ralph-unreachable
+remote_find_json="$(probe 'NinjaTrader Grid 2026-07-10 04-05 PM.csv' 'NinjaTrader Grid 2026-07-10 04-05 PM.csv' 'NinjaTrader Grid 2026-07-10 04-05 PM.csv' '' 'RALPH_REMOTE_FIND_FAIL=1' 2>"$WORK/remote-find.err")"; remote_find_rc=$?
+[[ $remote_find_rc -eq 0 ]] && printf '%s' "$remote_find_json" | jq -e '.hop4 == "hop_unreachable" and .first_missing == "hop4:hop_unreachable"' >/dev/null && grep -Fq 'ralph-live SSH failed' "$WORK/remote-find.err" && ok ralph-find-failure-is-unreachable || bad ralph-find-failure-is-unreachable
 assert_first_missing hop1:windows-export '' 'NinjaTrader Grid 2026-07-10 04-05 PM.csv' 'NinjaTrader Grid 2026-07-10 04-05 PM.csv' '' 'RALPH_SSH_FAIL=1' && ok earlier-miss-precedes-later-unreachable || bad earlier-miss-precedes-later-unreachable
 hop2_failure_json="$(probe 'NinjaTrader Grid 2026-07-10 04-05 PM.csv' '' '' '' 'WINDOWS_HOP2_FAIL=1' 2>"$WORK/hop2-failure.err")"; hop2_failure_rc=$?
 [[ $hop2_failure_rc -eq 0 ]] && printf '%s' "$hop2_failure_json" | jq -e '.hop1_target_present and (.hop1_matching_basenames == ["NinjaTrader Grid 2026-07-10 04-05 PM.csv"]) and .hop2 == "hop_unreachable" and .first_missing == "hop2:hop_unreachable"' >/dev/null && grep -Fq 'Windows probe failed/unreachable' "$WORK/hop2-failure.err" && ok hop2-failure-preserves-hop1-evidence || bad hop2-failure-preserves-hop1-evidence
@@ -233,7 +240,7 @@ run_recover_production_remote() {
     SCP_BIN="$BIN/scp" NT_CSV_SHIP_SCRIPT="$BIN/ship" NT_CSV_NOTIFY_BIN="$BIN/notify" GH_BIN="$BIN/gh" \
     REMOTE_RECHECK_LOG_DIR="$logdir" \
     REMOTE_RECHECK_EXPECTED_HOST=ralph-live \
-    REMOTE_RECHECK_EXPECTED_PATH='~/live/ralph-trades-v3/scripts/run_nt_csv_recheck.sh' \
+    REMOTE_RECHECK_EXPECTED_PATH='live/ralph-trades-v3/scripts/run_nt_csv_recheck.sh' \
     REMOTE_RECHECK_EXPECTED_DATE=2026-07-10 \
     bash "$RECOVER" --recover 2026-07-10
 }
@@ -248,8 +255,8 @@ echo "RECOVERY: production remote-recheck SSH path keeps argv/stdin contract"
 localdir="$WORK/production-remote-local"; remote_log="$WORK/production-remote-log"; mkdir -p "$localdir"
 out="$(run_recover_production_remote "$localdir" "$remote_log" 2>&1)"; rc=$?
 [[ $rc -eq 0 && "$(cat "$remote_log/host")" == ralph-live ]] && ok production-remote-recheck-host || bad production-remote-recheck-host
-[[ "$(tr '\n' ' ' < "$remote_log/argv")" == 'bash -s -- ~/live/ralph-trades-v3/scripts/run_nt_csv_recheck.sh 2026-07-10 ' ]] && ok production-remote-recheck-argv-and-date || bad production-remote-recheck-argv-and-date
-grep -Fq 'case "$path" in' "$remote_log/stdin" && grep -Fq 'path="$HOME/${path#~/}"' "$remote_log/stdin" && ok production-remote-recheck-validates-tilde-path || bad production-remote-recheck-validates-tilde-path
+[[ "$(tr '\n' ' ' < "$remote_log/argv")" == 'bash -s -- live/ralph-trades-v3/scripts/run_nt_csv_recheck.sh 2026-07-10 ' ]] && ok production-remote-recheck-argv-and-date || bad production-remote-recheck-argv-and-date
+grep -Fq 'case "$rel" in' "$remote_log/stdin" && grep -Fq 'exec bash "$HOME/$rel" "$2"' "$remote_log/stdin" && ok production-remote-recheck-validates-relative-path || bad production-remote-recheck-validates-relative-path
 assert_one_verdict "$out" present && ok production-remote-recheck-one-verdict || bad production-remote-recheck-one-verdict
 
 echo "RECOVERY: upstream present, Mac absent → fetch, ship, heal, notify; no GH"

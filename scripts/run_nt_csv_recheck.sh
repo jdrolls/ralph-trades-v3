@@ -72,15 +72,17 @@ if [[ "$RECOVER_MODE" == true ]]; then
         if [[ -n "${NT_CSV_REMOTE_RECHECK_BIN:-}" ]]; then
             "$NT_CSV_REMOTE_RECHECK_BIN" "$AUDIT_DATE"
         else
-            # ssh joins remote argv into a shell command, so pass only fixed
-            # words and resolve the validated ~/ path inside a stdin program.
+            # ssh joins remote argv into a login-shell command. A transmitted
+            # ~/ prefix is expanded before the stdin program sees $1, so send
+            # only the already-validated relative suffix and anchor it to HOME
+            # inside the remote program.
+            remote_recheck_rel="${REMOTE_RECHECK_PATH#\~/}"
             printf '%s\n' 'set -eu
-path="$1"
-case "$path" in
-  ~/*) path="$HOME/${path#~/}" ;;
-  *) exit 2 ;;
+rel="$1"
+case "$rel" in
+  ""|/*|*..*|*[!A-Za-z0-9._/-]*) exit 2 ;;
 esac
-exec bash "$path" "$2"' | "$SSH" "$DEST_HOST" bash -s -- "$REMOTE_RECHECK_PATH" "$AUDIT_DATE"
+exec bash "$HOME/$rel" "$2"' | "$SSH" "$DEST_HOST" bash -s -- "$remote_recheck_rel" "$AUDIT_DATE"
         fi
     }
 

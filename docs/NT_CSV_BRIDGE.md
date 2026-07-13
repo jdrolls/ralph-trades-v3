@@ -95,9 +95,13 @@ The probe emits exactly one JSON line. Its `*_matching_basenames` arrays contain
 safe `NinjaTrader Grid YYYY-MM-DD … .csv` basenames whose embedded date equals the
 requested target and are sorted chronologically by their canonical `HH-MM AM|PM.csv`
 suffix (then by basename as a stable tie-breaker). Invalid hour/minute suffixes are rejected.
+Remote directory/read failures propagate through `pipefail` and are reported as
+`hop_unreachable`; they are never parsed as an empty directory.
 When multiple exports share the target date, recovery selects the final chronological basename,
 including when same-day candidates already exist on the Mac.
 Recovery first runs the normal remote recheck.
+The SSH wrapper transmits the validated path without a `~/` prefix and anchors it to
+`$HOME` inside the remote stdin program; this avoids login-shell tilde expansion changing argv.
 If it is absent, it buffers that initial machine verdict, prints `NT_CSV_HOP_STATUS=<json>`, selects the latest confirmed
 upstream filename and pulls that exact CSV from the Windows copy folder (or exporter
 folder) when it is not already on the Mac, ships it with the existing fail-loud bridge,
