@@ -187,7 +187,15 @@ def load_active_followers(
     query = text(f"""
         SELECT pfa.account_name,
                COALESCE(pfa.firm, 'unknown') AS firm,
-               sa.name AS master_name,
+               -- EFFECTIVE sim-master account = COALESCE(broker_account_name, name),
+               -- the same override the executor (executor.py:1314) and the sibling
+               -- overnight_follower_heartbeat.py resolve. A seat with a
+               -- broker_account_name override (e.g. sa.name='SimCT-Apex-3' but
+               -- broker='SimCT-Apex3', the documented name quirk) records its master
+               -- fills in nt_executions under the BROKER name; matching on sa.name
+               -- alone would read ZERO master fills, never qualify, and silently
+               -- exclude that live seat from dark-follower monitoring forever (fail-OPEN).
+               COALESCE(sa.broker_account_name, sa.name) AS master_name,
                latest_snapshot.received_at,
                master_fills.fill_count AS master_matched_fills,
                mirror_fills.fill_count AS own_mirror_fills
@@ -203,7 +211,7 @@ def load_active_followers(
           LEFT JOIN LATERAL (
               SELECT COUNT(*)::integer AS fill_count
                 FROM nt_executions ne
-               WHERE ne.account = sa.name
+               WHERE ne.account = COALESCE(sa.broker_account_name, sa.name)
                  AND ne.classification IN ('matched_order', 'matched_position')
                  AND ne.nt_time >= :session_start
           ) master_fills ON TRUE
