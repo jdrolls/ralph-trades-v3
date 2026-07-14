@@ -1,0 +1,11 @@
+# Operator-activated deploy step (ralph-live): copy unit, then enable this timer.
+[Unit]
+Description=Ralph connected dark-follower copier liveness pager (#1057)
+
+[Timer]
+OnCalendar=*-*-* *:00/15:00
+RandomizedDelaySec=60
+Persistent=false
+
+[Install]
+WantedBy=timers.target
