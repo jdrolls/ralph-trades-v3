@@ -410,6 +410,8 @@ printf '%s\n' "$LIVE_EXPECTED" | grep -Fxq $'ralph-post-market-audit\tSAFE' \
   || die "Case15a — live expected list misses ralph-post-market-audit"
 printf '%s\n' "$LIVE_EXPECTED" | grep -Fxq $'ralph-daily-digest\tSAFE' \
   || die "Case15a — live expected list misses ralph-daily-digest"
+printf '%s\n' "$LIVE_EXPECTED" | grep -Fxq $'ralph-dark-follower-liveness\tSAFE' \
+  || die "Case15a — live expected list misses ralph-dark-follower-liveness"
 printf '%s\n' "$LIVE_EXPECTED" | grep -Fxq $'ralph-daily-ibkr-backfill\tDENY' \
   || die "Case15a — live expected list misses DENY classification"
 DISCOVERY_EXPECTED="$(bash "$REPO_ROOT/scripts/smoke-audit-timers.sh" discovery --list-expected)"; DRC=$?
@@ -419,6 +421,9 @@ if printf '%s\n' "$DISCOVERY_EXPECTED" | grep -Fq $'ralph-post-market-audit\t'; 
 fi
 if printf '%s\n' "$DISCOVERY_EXPECTED" | grep -Fq $'ralph-daily-digest\t'; then
   die "Case15a — discovery must not own ralph-daily-digest"
+fi
+if printf '%s\n' "$DISCOVERY_EXPECTED" | grep -Fq $'ralph-dark-follower-liveness\t'; then
+  die "Case15a — discovery must not own ralph-dark-follower-liveness"
 fi
 printf '%s\n' "$DISCOVERY_EXPECTED" | grep -Fxq $'ralph-nightly-batch\tHEAVY' \
   || die "Case15a — discovery expected list misses HEAVY classification"
