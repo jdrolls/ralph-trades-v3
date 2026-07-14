@@ -108,7 +108,7 @@ else # live
         ralph-backfill-silent-watchdog ralph-db-backup ralph-stats-refresh
         ralph-fill-parity-check ralph-nt-reconciler ralph-reconcile-realized-pnl
         ralph-overnight-follower-heartbeat ralph-prop-farm-balance
-        ralph-daily-digest
+        ralph-daily-digest ralph-dark-follower-liveness
         ralph-winner-reeval ralph-live-eval ralph-canary-live-strategies
         ralph-post-market-audit # (#821) money-path post-market audit, co-located on ralph-live
     )
