@@ -146,6 +146,22 @@ ssh nt-windows "Get-ChildItem 'C:\backtests' | Sort LastWriteTime -Descending | 
 #   CopyDailyNTGridCsv  → daily 15:15 CT, copies grid CSVs into Syncthing-watched folder
 ```
 
+**Restart/login credential (Mac Keychain; never repo `.env`).** The NinjaTrader
+desktop login for account `jdrolls2` is stored as the macOS generic-password
+item `ralph-ninjatrader-login`. Use `scripts/nt-login-keychain.sh status|copy|clear`:
+`copy` places the password on the Mac clipboard without printing it, and `clear`
+must be run immediately after pasting into the Windows App login screen. Never
+echo the secret or put it in a command argument, source file, log, or repo `.env`.
+
+**NT restart market-data order.** All configured providers may auto-connect on
+startup, while Tradeify appears last in NT's configured list. A restart can
+therefore restore a stale provider as the market-data source even when every
+connection shows green. After login, make Tradeify the first active connection:
+disconnect the other providers, leave/connect Tradeify, then reconnect Apex,
+Bulenox, Goat, Lucid, and MFFU. Green circles alone are not proof; verify the
+`nt_tick_heartbeats` receive age and tick lag as described in
+[`docs/RUNBOOK.md`](docs/RUNBOOK.md#ninjatrader-restart-login-and-market-data-priority).
+
 **NT Grid CSV bridge (Mac → ralph-live).** The audit's NT CSV cross-reference (`post_market_audit.py` → `find_nt_csv_for_date`) reads `~/live/ninjatrader/backtests/` on the host it runs on — **ralph-live** since the dora-split — but Syncthing delivers the Grid CSVs to the **Mac** only. A Mac launchd job (`com.ralph.nt-grid-rsync-to-dora`, daily 14:30 MT) runs `scripts/ship_nt_csv_to_ralph_live.sh` to rsync them onward, else the CSV layer skips daily and auto-files an "[Audit Degraded] NT CSV cross-reference skipped" issue. Full topology + deploy: [docs/NT_CSV_BRIDGE.md](docs/NT_CSV_BRIDGE.md) (issue #824).
 
 Authorized keys live in `C:\ProgramData\ssh\administrators_authorized_keys` (Windows OpenSSH treats Administrators-group accounts specially — keys in `%USERPROFILE%\.ssh\authorized_keys` are silently ignored for admins). Provisioning details + the GitHub-sideload workaround for DISM-stuck hosts are documented in gotcha #89.

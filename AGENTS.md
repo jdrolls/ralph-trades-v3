@@ -216,6 +216,13 @@ data = loader.get_multi_timeframe_data("NQ", ["1m", "5m", "15m", "60m"])
 - `ssh ralph-discovery` — Linux VPS (research): ralph-engine discovery coordinator + 16 workers
 - `ssh nt-windows` — Windows NinjaTrader 8 host (Tailscale: `ninjatrader-jdr` 100.70.48.95). PowerShell 5.1 shell. Used for NT addon/runtime inspection, scheduled-task management, Syncthing config queries. See CLAUDE.md "Windows NinjaTrader Host" section and GOTCHAS.md #89 for paths and gotchas.
 
+**NinjaTrader restart/login:** the desktop password is stored in the Mac
+Keychain item `ralph-ninjatrader-login` for account `jdrolls2`; never put it in
+the repo `.env`. Use `scripts/nt-login-keychain.sh status|copy|clear`. After
+login, connect Tradeify first and the other firms afterward, then verify live
+tick lag. Full procedure: `docs/RUNBOOK.md` § "NinjaTrader Restart, Login, and
+Market-Data Priority."
+
 **DB Connection:** `postgresql://ralph:ralph@localhost:5432/ralph`  
 **Dashboard:** http://38.247.148.8:3000  
 **API:** http://38.247.148.8:4000

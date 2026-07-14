@@ -1466,6 +1466,49 @@ ssh ralph-live 'journalctl -u ralph-live --since today --no-pager | tail -30'
 ssh ralph-live 'journalctl -u ralph-live --since "1 hour ago" --no-pager | grep -E "executing_signal|order_rejected"'
 ```
 
+### NinjaTrader Restart, Login, and Market-Data Priority
+
+Use this procedure whenever NinjaTrader is restarted or a NinjaScript addon is
+recompiled and reloaded on `nt-windows`.
+
+1. Confirm the broker and Ralph are flat before interrupting NT. The Ralph DB
+   check is `SELECT count(*) FROM live_positions WHERE closed_at IS NULL;`, but
+   also confirm the NinjaTrader Accounts/Positions UI because the broker is
+   authoritative.
+2. Restart NinjaTrader through the Windows App. Its desktop login password is
+   not stored in this repo. On the Mac, it is the generic Keychain item with
+   account `jdrolls2` and service `ralph-ninjatrader-login`.
+3. Copy the password without printing it, paste it into the NT login screen,
+   then clear the clipboard immediately:
+
+   ```bash
+   scripts/nt-login-keychain.sh status
+   scripts/nt-login-keychain.sh copy
+   # Paste into the NinjaTrader password field through Windows App.
+   scripts/nt-login-keychain.sh clear
+   ```
+
+   If macOS requests Keychain access, choose **Allow**. Do not echo the password,
+   pass it as a command-line argument, or store it in a project `.env`.
+4. Do not trust NT's automatic connection order. Tradeify is currently last in
+   the configured-connections list even though **Connect on startup** is enabled.
+   Disconnect every other provider, leave/connect **Tradeify Tradovate** first,
+   then reconnect **Apex Tradovate, Bulenox - Rithmic, Goat Tradovate, Lucid
+   Tradovate, and MFFU Tradovate**. This keeps every execution account available
+   while Tradeify retains market-data priority.
+5. Verify the restarted heartbeat exporter discovered all 12 seeded contracts
+   and that the feed clock is live:
+
+   ```bash
+   ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -P pager=off -c \"WITH latest AS (SELECT DISTINCT ON (instrument) instrument,last_tick_utc,received_at,tick_count FROM nt_tick_heartbeats WHERE received_at > NOW()-INTERVAL '3 minutes' ORDER BY instrument,received_at DESC) SELECT instrument,round(extract(epoch FROM (received_at-last_tick_utc)))::int AS lag_s,tick_count,round(extract(epoch FROM (NOW()-received_at)))::int AS receive_age_s FROM latest ORDER BY instrument;\""
+   ```
+
+   Expected: 12 rows, `receive_age_s` normally below 30 seconds, and liquid
+   contracts comfortably below the 60-second stale threshold. Thin contracts
+   can have a larger tick age when no trade occurs. A synchronized cluster near
+   600 seconds while `receive_age_s` stays fresh means NT selected the delayed
+   provider; repeat the Tradeify-first connection sequence.
+
 ### CrossTrade Troubleshooting
 
 CrossTrade is the primary order execution broker (V4.1). Webhook-based, cloud-routed.
