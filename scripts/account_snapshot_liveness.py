@@ -55,6 +55,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
 _ALERT_TYPE = "account-snapshot-liveness"
 _DEFAULT_STALE_MINUTES = 90
 _DEFAULT_REMINDER_MINUTES = 240
+# Only these statuses can currently receive copy-trade activity.  In particular,
+# ``eval_passed`` and ``pa_pending`` are deliberately excluded: a passed eval
+# awaiting PA payment/paperwork is not an NT-connected trading seat.
+_COPY_TRADING_STATUSES = ("eval", "pa_active", "funded", "payout_received")
 
 
 # --------------------------------------------------------------------------- #
@@ -150,12 +154,10 @@ def load_active_account_snapshots(
     """
     from sqlalchemy import text
 
-    # Active-status set is the canonical one the executor uses for the
-    # "has_real_prop_account" gate (engine/src/live/executor.py, repeated at
-    # ~1378/1400/1418/1979/3689): eval/eval_passed/pa_pending/pa_active/funded/
-    # payout_received. There is NO 'pa' status. Missing pa_pending or
-    # payout_received here would silently exclude a live money-path seat from
-    # liveness monitoring — the exact blind spot #1055 closes.
+    # This pager is narrower than the executor's non-terminal-account predicate:
+    # it monitors only seats that can receive copy-trade activity. ``eval_passed``
+    # and ``pa_pending`` intentionally have no expectation of fresh NT snapshots
+    # while PA activation payment/paperwork is outstanding.
     account_clause = "AND pfa.account_name = :account_name" if account_name else ""
     rows = db.execute(text(f"""
         SELECT pfa.account_name,
@@ -169,10 +171,13 @@ def load_active_account_snapshots(
                ORDER BY nas.received_at DESC NULLS LAST
                LIMIT 1
           ) latest_snapshot ON TRUE
-         WHERE pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'payout_received')
+         WHERE pfa.status = ANY(:copy_trading_statuses)
            {account_clause}
          ORDER BY pfa.account_name
-    """), ({"account_name": account_name} if account_name else {})).fetchall()
+    """), {
+        "account_name": account_name,
+        "copy_trading_statuses": list(_COPY_TRADING_STATUSES),
+    }).fetchall()
     return [AccountSnapshot(
         account_name=row.account_name,
         firm=row.firm,
