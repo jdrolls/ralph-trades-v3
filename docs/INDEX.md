@@ -492,8 +492,8 @@ systemctl --user restart ralph-api
 ### Planning & Roadmap
 | Document | Purpose |
 |----------|---------|
-| [PRD_V4.md](PRD_V4.md) | V4.0 product requirements (implemented) |
-| [V4_ROADMAP.md](V4_ROADMAP.md) | Future enhancements beyond V4.0 (Telegram, alerts, etc.) |
+| [PRD_V4.md](archive/plans/PRD_V4.md) | V4.0 product requirements (implemented, archived) |
+| [V4_ROADMAP.md](archive/plans/V4_ROADMAP.md) | Historical enhancements beyond V4.0 (archived) |
 
 ---
 

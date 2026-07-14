@@ -157,7 +157,7 @@ V5.0 is the most significant engine overhaul since V3.0. It adapts Ralph to Apex
 | **Eval rules** | Consistency rule, min days | No consistency, no min days |
 | **PA rules** | $800 mini-cycles, 30% consistency | Contract scaling, safety net, 50% consistency |
 | **Drawdown** | Intraday trailing only | Intraday OR End-of-Day option |
-| **Metals** | Active | Active — GC/SI/MGC/HG/PL tradable again (per-firm: [matrix](docs/prop-farming/16-INSTRUMENT-AVAILABILITY-MATRIX.md)) |
+| **Metals** | Active | Active — GC/SI/MGC/HG/PL tradable again (per-firm: [matrix](prop-farming/16-INSTRUMENT-AVAILABILITY-MATRIX.md)) |
 
 ### V5 Score Field Mapping (DB Column Reuse)
 
@@ -182,7 +182,7 @@ On 2026-03-12 17:26 UTC, the engine was reset for V5.0. On 2026-03-15 13:46 UTC,
 
 **PA (replaces Phase 2+3):** Contract scaling (start at half), safety net floor (permanent), 50% consistency rule, 5 qualifying trading days per payout ($250+ profit each on 100K), payout ladder caps.
 
-**Instrument availability (updated #698):** Availability is **DB-driven via `instruments.active`** (the #440 doctrine — no hardcoded suspended set). As of 2026-06-20, **32 instruments are active, 8 inactive** (`SIL, 6E, SR3, ZL, ZM, ZW, MBT, MET`). **Metals are NOT suspended** — GC, SI, MGC, HG, PL are all active again; only SIL remains inactive. The earlier "all metals banned on Apex" claim is stale. Per-firm tradable/payout availability lives in the [per-firm instrument matrix](docs/prop-farming/16-INSTRUMENT-AVAILABILITY-MATRIX.md) (`engine/src/core/firm_instrument_matrix.py`).
+**Instrument availability (updated #698):** Availability is **DB-driven via `instruments.active`** (the #440 doctrine — no hardcoded suspended set). As of 2026-06-20, **32 instruments are active, 8 inactive** (`SIL, 6E, SR3, ZL, ZM, ZW, MBT, MET`). **Metals are NOT suspended** — GC, SI, MGC, HG, PL are all active again; only SIL remains inactive. The earlier "all metals banned on Apex" claim is stale. Per-firm tradable/payout availability lives in the [per-firm instrument matrix](prop-farming/16-INSTRUMENT-AVAILABILITY-MATRIX.md) (`engine/src/core/firm_instrument_matrix.py`).
 
 ---
 
@@ -667,4 +667,3 @@ RALPH_PHASE3_WEIGHT=0.2
 - `resample_to_timeframe()` - OHLCV aggregation with proper Open/High/Low/Close/Volume handling
 - `BaseStrategy.required_timeframes` - Declares what timeframes a strategy needs
 - `extract_df()` helper - Backward-compatible data extraction
-

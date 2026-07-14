@@ -29,6 +29,21 @@ CopyDailyNTGridCsv  ──Syncthing──►  "NinjaTrader Grid              ─
   returns `None` every day → `AUDIT_CSV_SKIPPED=true` → a redundant "[Audit Degraded]
   NT CSV cross-reference skipped" issue is auto-filed daily.
 
+## Canonical NT ownership
+
+`services/nt-webhook/RalphFillsExporter.cs` is the canonical NinjaTrader producer for
+both account snapshots and the end-of-session Grid CSV. Its 60-second
+`/account_snapshot` posts feed `nt_account_snapshots`; the prop-farm balance updater
+and live risk gates consume that broker-truth stream. Its Grid export feeds the
+post-market audit through the bridge documented here.
+
+Do **not** deploy or revive `services/nt-webhook/RalphAccountSync.cs`. That dormant
+legacy add-on predates the snapshot pipeline, hard-codes account-to-database IDs, and
+would create a second writer for `prop_farm_accounts.current_balance`. Its
+`/api/live/nt-session-log` path is not part of the current post-market audit. If a
+future audit needs richer NT session data, extend the canonical exporter/webhook path
+with dynamic account discovery rather than restoring the legacy add-on.
+
 ## Why the old bridge silently rotted
 
 A launchd job `com.ralph.nt-grid-rsync-to-dora` already existed, but:
