@@ -5,9 +5,9 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
-EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
-ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/dark-follower-liveness-wrapper.sh
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/dark-follower-liveness-wrapper.sh
 # Outer hung-DB backstop; wrapper's DARK_FOLLOWER_LIVENESS_TIMEOUT defaults to 60s.
 TimeoutStartSec=90
 
