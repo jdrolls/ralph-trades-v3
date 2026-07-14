@@ -279,6 +279,6 @@ When CME data subscription is confirmed:
 
 ## Related Docs
 
-- [APEX_INTEGRATION.md](APEX_INTEGRATION.md) — Apex account setup
+- [APEX_INTEGRATION.md](archive/legacy/APEX_INTEGRATION.md) — Legacy Apex account setup
 - [RUNBOOK.md](RUNBOOK.md) — VPS operations
 - [KNOWN_ISSUES.md](KNOWN_ISSUES.md) — Tradovate demo data limitation documented

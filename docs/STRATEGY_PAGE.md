@@ -275,6 +275,6 @@ The page is designed mobile-first:
 
 ## Related Documentation
 
-- [APEX_INTEGRATION.md](./APEX_INTEGRATION.md) - Phase simulation details
+- [APEX_INTEGRATION.md](archive/legacy/APEX_INTEGRATION.md) - Legacy phase simulation details
 - [DATABASE_REFERENCE.md](./DATABASE_REFERENCE.md) - Schema reference
 - [EXTENDING.md](./EXTENDING.md) - Adding new strategies

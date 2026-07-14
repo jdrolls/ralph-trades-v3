@@ -669,27 +669,27 @@ Create `docs/INDEX.md`:
 # Ralph Trades V3 Documentation Index
 
 ## Core Documentation
-- [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) - Architecture and components
-- [QUICKSTART.md](QUICKSTART.md) - Getting started guide
-- [INFRASTRUCTURE.md](INFRASTRUCTURE.md) - Deployment and VPS setup
+- [PROJECT_OVERVIEW.md](../../PROJECT_OVERVIEW.md) - Architecture and components
+- [QUICKSTART.md](../../QUICKSTART.md) - Getting started guide
+- [INFRASTRUCTURE.md](../../INFRASTRUCTURE.md) - Deployment and VPS setup
 
 ## Feature Documentation
-- [APEX_INTEGRATION.md](APEX_INTEGRATION.md) - Apex Trader Funding integration
-- [REFINEMENT.md](REFINEMENT.md) - Winner refinement phase
-- [PARAMETER_SENSITIVITY.md](PARAMETER_SENSITIVITY.md) - Sensitivity analysis
+- [APEX_INTEGRATION.md](../legacy/APEX_INTEGRATION.md) - Legacy Apex Trader Funding integration
+- [REFINEMENT.md](../legacy/REFINEMENT.md) - Winner refinement phase
+- Parameter sensitivity analysis (document no longer present)
 
 ## Development
-- [EXTENDING.md](EXTENDING.md) - Adding new strategies
-- [DEVELOPER_HANDOFF.md](DEVELOPER_HANDOFF.md) - Context for new developers
-- [AI_AGENT_ONBOARDING.md](AI_AGENT_ONBOARDING.md) - AI agent context
+- [EXTENDING.md](../../EXTENDING.md) - Adding new strategies
+- [DEVELOPER_HANDOFF.md](../legacy/DEVELOPER_HANDOFF.md) - Historical developer context
+- [AI_AGENT_ONBOARDING.md](../legacy/AI_AGENT_ONBOARDING.md) - Historical AI agent context
 
 ## Planning
 - [PLAN_V3-4.md](PLAN_V3-4.md) - V3.4 continuous scoring plan
 - [PLAN_V3-4-1.md](PLAN_V3-4-1.md) - V3.4.1 refinement phase plan (this file)
-- [V4_ROADMAP.md](V4_ROADMAP.md) - Future enhancements
+- [V4_ROADMAP.md](V4_ROADMAP.md) - Historical future enhancements
 
 ## Historical (Archive)
-- [archive/](archive/) - Superseded update reports and completed plans
+- [archive/](..) - Superseded update reports and completed plans
 ```
 
 ---

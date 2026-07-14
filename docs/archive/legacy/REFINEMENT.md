@@ -266,6 +266,6 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph < scripts/rollback_v3_4_1
 ---
 
 **See Also:**
-- [PLAN_V3-4-1.md](PLAN_V3-4-1.md) - Full implementation plan
-- [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) - System architecture
+- [PLAN_V3-4-1.md](../plans/PLAN_V3-4-1.md) - Full implementation plan
+- [PROJECT_OVERVIEW.md](../../PROJECT_OVERVIEW.md) - System architecture
 - [APEX_INTEGRATION.md](APEX_INTEGRATION.md) - Apex phase scoring

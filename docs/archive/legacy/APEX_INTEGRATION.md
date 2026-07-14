@@ -1,6 +1,6 @@
 # Ralph V3 - Apex Integration (LEGACY)
 
-> **⚠️ LEGACY DOCUMENT** — This describes the V3/V4 3-phase Apex simulation (0-300 scoring). V5.0 replaces this with a 2-mode system (Eval + PA) and composite scoring (0-100). See [RALPH_5.0_PRD.md](RALPH_5.0_PRD.md) for current Apex 4.0 rules.
+> **⚠️ LEGACY DOCUMENT** — This describes the V3/V4 3-phase Apex simulation (0-300 scoring). V5.0 replaces this with a 2-mode system (Eval + PA) and composite scoring (0-100). See [RALPH_5.0_PRD.md](../../RALPH_5.0_PRD.md) for current Apex 4.0 rules.
 
 **Status:** SUPERSEDED by V5.0 (2026-03-12). Retained for historical reference on legacy/archived winners.
 
