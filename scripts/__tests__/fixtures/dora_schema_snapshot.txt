@@ -69,13 +69,25 @@ archetype_shadow_verdicts|seat_t1_rate|numeric
 archetype_shadow_verdicts|soak_outcome|text
 archetype_shadow_verdicts|winner_id|uuid
 archetype_verdicts|archetype_key|text
+archetype_verdicts|contributing_seat_ids|jsonb
+archetype_verdicts|contributing_winner_ids|jsonb
 archetype_verdicts|distinct_seats|integer
 archetype_verdicts|every_contributor_t0_zero|boolean
+archetype_verdicts|execution_fingerprint|text
+archetype_verdicts|fingerprint_schema_version|text
+archetype_verdicts|first_observed_at|timestamp without time zone
+archetype_verdicts|key_schema_version|text
+archetype_verdicts|last_observed_at|timestamp without time zone
+archetype_verdicts|last_real_signal_at|timestamp without time zone
+archetype_verdicts|lifecycle_status|text
 archetype_verdicts|pooled_matched|integer
 archetype_verdicts|pooled_regimes|integer
 archetype_verdicts|pooled_t0|integer
 archetype_verdicts|reason|text
 archetype_verdicts|source_run_at|timestamp without time zone
+archetype_verdicts|source_config_version|text
+archetype_verdicts|source_threshold_version|text
+archetype_verdicts|source_verifier_run_id|text
 archetype_verdicts|status|text
 archetype_verdicts|updated_at|timestamp without time zone
 archetype_verdicts|verified_seats|integer

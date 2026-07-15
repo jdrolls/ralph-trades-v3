@@ -14,6 +14,7 @@ derive_planning_key is additive for bench-roster reports only.
 """
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -90,6 +91,32 @@ ARCHETYPE_MIN_MATCHED = 20
 ARCHETYPE_MIN_REGIMES = DEFAULT_MIN_REGIMES
 ARCHETYPE_T1_RATE = DEFAULT_T1_RATE_THRESHOLD
 GOLD_GATED_ROOTS = frozenset({"GC", "MGC", "SI", "SIL"})
+# #1098: semantic contract versions.  These values intentionally exclude git
+# revision and clock time: certificate identity changes only with material order
+# execution semantics, not unrelated repository edits or calendar age.
+ARCHETYPE_KEY_SCHEMA_VERSION = "archetype-key/v1"
+EXECUTION_FINGERPRINT_SCHEMA_VERSION = "execution-fingerprint/v1"
+EXECUTION_FINGERPRINT_COMPONENTS = {
+    "executor_order_translation": "cross_trade_executor/v4.1",
+    "strategy_signal_adapter": "strategy_signal_adapter/v1",
+    "crosstrade_route_protocol_order_type": "crosstrade_webhook/v4.1:json:market_limit_stop",
+    "bracket_sizing_quantity": "bracket_sizing/v1",
+    "timing_session": "session_gate/v1",
+    "instrument_contract_mapping_roll": "instrument_roll_mapping/v1",
+    "fill_reconstruction_pnl_comparison": "execution_verify_reconstruction/v1",
+}
+
+
+def derive_execution_fingerprint(archetype_key, components=None):
+    """Stable semantic identity for certificate lifecycle; never a source hash."""
+    payload = {
+        "fingerprint_schema_version": EXECUTION_FINGERPRINT_SCHEMA_VERSION,
+        "key": archetype_key,
+        "key_schema_version": ARCHETYPE_KEY_SCHEMA_VERSION,
+        "components": dict(sorted((components or EXECUTION_FINGERPRINT_COMPONENTS).items())),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return "sha256:" + hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def _row_get(row, key, default=None):
@@ -720,24 +747,69 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
     upsert = text(
         "INSERT INTO archetype_verdicts ("
         "archetype_key,status,pooled_matched,pooled_t0,pooled_regimes,distinct_seats,"
-        "verified_seats,every_contributor_t0_zero,source_run_at,reason,updated_at"
+        "verified_seats,every_contributor_t0_zero,source_run_at,reason,updated_at,"
+        "key_schema_version,fingerprint_schema_version,execution_fingerprint,lifecycle_status,"
+        "source_verifier_run_id,source_config_version,source_threshold_version,"
+        "contributing_seat_ids,contributing_winner_ids,first_observed_at,last_observed_at,last_real_signal_at"
         ") VALUES ("
-        ":key,:status,:matched,:t0,:regimes,:seats,:verified,:every_t0,:run_at,:reason,now()"
+        ":key,:status,:matched,:t0,:regimes,:seats,:verified,:every_t0,:run_at,:reason,now(),"
+        ":key_schema,:fp_schema,:fingerprint,:lifecycle,:run_id,:config_version,:threshold_version,"
+        ":seat_ids,:winner_ids,now(),now(),:last_real_signal"
         ") ON CONFLICT (archetype_key) DO UPDATE SET "
         "status=EXCLUDED.status, pooled_matched=EXCLUDED.pooled_matched, "
         "pooled_t0=EXCLUDED.pooled_t0, pooled_regimes=EXCLUDED.pooled_regimes, "
         "distinct_seats=EXCLUDED.distinct_seats, verified_seats=EXCLUDED.verified_seats, "
         "every_contributor_t0_zero=EXCLUDED.every_contributor_t0_zero, "
-        "source_run_at=EXCLUDED.source_run_at, reason=EXCLUDED.reason, updated_at=now()"
+        "source_run_at=EXCLUDED.source_run_at, reason=EXCLUDED.reason, updated_at=now(), "
+        "key_schema_version=EXCLUDED.key_schema_version, fingerprint_schema_version=EXCLUDED.fingerprint_schema_version, "
+        "execution_fingerprint=EXCLUDED.execution_fingerprint, lifecycle_status=EXCLUDED.lifecycle_status, "
+        "source_verifier_run_id=EXCLUDED.source_verifier_run_id, source_config_version=EXCLUDED.source_config_version, "
+        "source_threshold_version=EXCLUDED.source_threshold_version, contributing_seat_ids=EXCLUDED.contributing_seat_ids, "
+        "contributing_winner_ids=EXCLUDED.contributing_winner_ids, last_observed_at=now(), "
+        "last_real_signal_at=EXCLUDED.last_real_signal_at"
     )
     for key, pooled in pooled_by_key.items():
+        contributors = [r for r in rows if r["archetype_key"] == key]
+        seat_ids = [r["live_strategy_id"] for r in contributors]
+        winner_ids = [str(r["winner_id"]) for r in contributors if r.get("winner_id") is not None]
+        fingerprint = derive_execution_fingerprint(key)
+        # A material semantic change is a new certificate, never a destructive
+        # overwrite. Exact-fingerprint divergence is reopened as certifying.
+        db.execute(text(
+            "UPDATE archetype_certificates SET superseded_at=:run_at, superseded_by_fingerprint=:fingerprint "
+            "WHERE archetype_key=:key AND superseded_at IS NULL AND execution_fingerprint <> :fingerprint"
+        ), {"key": key, "run_at": run_at, "fingerprint": fingerprint})
         db.execute(upsert, {
             "key": key, "status": pooled["status"], "matched": pooled["pooled_matched"],
             "t0": pooled["pooled_t0"], "regimes": pooled["pooled_regimes"],
             "seats": pooled["distinct_seats"], "verified": pooled["verified_seats"],
             "every_t0": pooled["every_contributor_t0_zero"], "run_at": run_at,
-            "reason": pooled["reason"],
+            "reason": pooled["reason"], "key_schema": ARCHETYPE_KEY_SCHEMA_VERSION,
+            "fp_schema": EXECUTION_FINGERPRINT_SCHEMA_VERSION, "fingerprint": fingerprint,
+            "lifecycle": "certified" if pooled["status"] == "archetype_verified" else "certifying",
+            "run_id": "archetype_verify/v1", "config_version": "cross_trade_executor/v4.1",
+            "threshold_version": "archetype_pool_thresholds/v1", "seat_ids": json.dumps(seat_ids),
+            "winner_ids": json.dumps(winner_ids),
+            "last_real_signal": run_at if pooled["pooled_matched"] > 0 else None,
         })
+        db.execute(text(
+            "INSERT INTO archetype_certificates (archetype_key,key_schema_version,execution_fingerprint,"
+            "fingerprint_schema_version,lifecycle_status,status,reason,source_verifier_run_id,source_run_at,"
+            "source_config_version,source_threshold_version,contributing_seat_ids,contributing_winner_ids,"
+            "first_observed_at,last_observed_at,last_real_signal_at) VALUES ("
+            ":key,:key_schema,:fingerprint,:fp_schema,:lifecycle,:status,:reason,:run_id,:run_at,"
+            ":config_version,:threshold_version,CAST(:seat_ids AS jsonb),CAST(:winner_ids AS jsonb),now(),now(),:last_real_signal) "
+            "ON CONFLICT (archetype_key,key_schema_version,execution_fingerprint,fingerprint_schema_version) "
+            "DO UPDATE SET lifecycle_status=EXCLUDED.lifecycle_status,status=EXCLUDED.status,reason=EXCLUDED.reason,"
+            "last_observed_at=now(),last_real_signal_at=EXCLUDED.last_real_signal_at,"
+            "contributing_seat_ids=EXCLUDED.contributing_seat_ids,contributing_winner_ids=EXCLUDED.contributing_winner_ids"
+        ), {"key": key, "key_schema": ARCHETYPE_KEY_SCHEMA_VERSION, "fingerprint": fingerprint,
+            "fp_schema": EXECUTION_FINGERPRINT_SCHEMA_VERSION,
+            "lifecycle": "certified" if pooled["status"] == "archetype_verified" else "certifying",
+            "status": pooled["status"], "reason": pooled["reason"], "run_id": "archetype_verify/v1",
+            "run_at": run_at, "config_version": "cross_trade_executor/v4.1",
+            "threshold_version": "archetype_pool_thresholds/v1", "seat_ids": json.dumps(seat_ids),
+            "winner_ids": json.dumps(winner_ids), "last_real_signal": run_at if pooled["pooled_matched"] > 0 else None})
 
     metadata_update = text(
         "UPDATE live_strategies SET archetype_key=:key, archetype_status=:status, updated_at=now() "

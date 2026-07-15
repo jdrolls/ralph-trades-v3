@@ -39,6 +39,54 @@ import { sql } from '../db';
 
 const router = new Hono();
 
+// GET /api/forward-test/archetype-catalog
+// #1098 read-only certificate/catalog projection.  Version mismatch is a
+// data-contract failure, not an empty healthy catalog, so it deliberately 500s.
+router.get('/api/forward-test/archetype-catalog', async (c) => {
+  try {
+    const rows = await sql`
+      SELECT cert.archetype_key AS key, cert.key_schema_version,
+             cert.execution_fingerprint, cert.fingerprint_schema_version,
+             CASE WHEN cert.superseded_at IS NOT NULL THEN 'superseded'
+                  ELSE cert.lifecycle_status END AS lifecycle_status,
+             cert.status, cert.reason, cert.source_run_at,
+             cert.first_observed_at, cert.last_observed_at,
+             cert.last_real_signal_at, cert.contributing_seat_ids,
+             cert.contributing_winner_ids, cert.superseded_at,
+             cert.superseded_by_fingerprint,
+             (av.archetype_key IS NOT NULL) AS is_current
+      FROM archetype_certificates cert
+      LEFT JOIN archetype_verdicts av
+        ON av.archetype_key = cert.archetype_key
+       AND av.key_schema_version = cert.key_schema_version
+       AND av.execution_fingerprint = cert.execution_fingerprint
+       AND av.fingerprint_schema_version = cert.fingerprint_schema_version
+      ORDER BY cert.archetype_key ASC, cert.superseded_at DESC NULLS LAST,
+               cert.last_observed_at DESC
+    `;
+    const bad = (rows as any[]).find((r) =>
+      r.key_schema_version !== 'archetype-key/v1' ||
+      r.fingerprint_schema_version !== 'execution-fingerprint/v1');
+    if (bad) throw new Error(`unknown archetype schema for key ${bad.key}`);
+    const blockers: Record<string, number> = { no_supply: 0, no_edge_validated: 0, instrument_unavailable: 0, roll: 0, other: 0 };
+    const lanes: Record<string, number> = { '0': 0, '1': 0, '2': 0, '3': 0, '4': 0 };
+    for (const r of rows as any[]) {
+      const lane = r.lifecycle_status === 'certified' ? '4' : r.lifecycle_status === 'certifying' ? '3' : r.lifecycle_status === 'eligible' ? '2' : r.lifecycle_status === 'candidate_backed' ? '1' : '0';
+      lanes[lane]++;
+      const reason = String(r.reason ?? '');
+      for (const blocker of Object.keys(blockers)) if (reason.includes(blocker)) blockers[blocker]++;
+    }
+    return c.json({ denominator_reason: 'current candidate-shaped exact archetype keys; calendar age is not a lifecycle gate',
+      certified_exact_keys: (rows as any[])
+        .filter((r) => r.lifecycle_status === 'certified' && r.is_current === true)
+        .map((r) => r.key),
+      lanes, blockers, entries: rows });
+  } catch (error) {
+    console.error('Forward-test archetype catalog error:', error);
+    return c.json({ error: 'archetype catalog data-contract failure' }, 500);
+  }
+});
+
 // ────────────────────────────────────────────────────────────────────────
 // computeSelectionReason — pure, single-row "why is this bench winner
 // selected" classifier (issue #961). Lighter-weight than the sibling Python
