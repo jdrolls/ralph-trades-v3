@@ -18,11 +18,17 @@ systemctl --user stop ralph-dashboard.service
 
 # Build production bundle
 echo "Building production bundle..."
+ARTIFACT_SHA="$(git -C ~/live/ralph-trades-v3 rev-parse HEAD)"
 ~/.bun/bin/bun run build
 
 # Bind the runtime health response to the exact git artifact that produced the
-# completed build. The route reads this dynamically after systemd starts it.
-git -C ~/live/ralph-trades-v3 rev-parse HEAD > .next/ralph-artifact-sha
+# completed build. Refuse a concurrent checkout move rather than mislabeling
+# output built from one tree with a later HEAD.
+if [ "$(git -C ~/live/ralph-trades-v3 rev-parse HEAD)" != "$ARTIFACT_SHA" ]; then
+  echo "✗ Repository HEAD changed during dashboard build; refusing to activate mislabeled artifact"
+  exit 1
+fi
+printf '%s\n' "$ARTIFACT_SHA" > .next/ralph-artifact-sha
 
 # Start only through the user unit (which owns bind address, logs, and restart
 # policy). Never launch an unmanaged dashboard process from this script.

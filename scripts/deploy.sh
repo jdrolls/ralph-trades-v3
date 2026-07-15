@@ -1,9 +1,6 @@
 #!/bin/bash
 # Ralph Trades V3 - One-command deployment
-# Usage: ./scripts/deploy.sh [api|dashboard|all|status] [-f|--force]
-#
-# Options:
-#   -f, --force   Force rebuild dashboard even if no src changes detected
+# Usage: ./scripts/deploy.sh [api|dashboard|all|status]
 #
 # This script handles:
 # - PATH setup for bun (avoids "command not found")
@@ -28,14 +25,6 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
-
-# Check for force flag
-FORCE_BUILD=0
-for arg in "$@"; do
-    if [ "$arg" = "-f" ] || [ "$arg" = "--force" ]; then
-        FORCE_BUILD=1
-    fi
-done
 
 log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
