@@ -17,16 +17,18 @@ if [[ -z "${RALPH_API_INTERNAL_SECRET:-}" ]]; then
   exit 1
 fi
 
-if [[ ${#RALPH_API_INTERNAL_SECRET} -lt 32 ]]; then
-  echo "FATAL: RALPH_API_INTERNAL_SECRET is ${#RALPH_API_INTERNAL_SECRET} chars; must be >= 32." >&2
+if [[ ! "$RALPH_API_INTERNAL_SECRET" =~ ^[[:xdigit:]]{32,}$ ]]; then
+  echo "FATAL: RALPH_API_INTERNAL_SECRET must be 32+ hexadecimal characters." >&2
   exit 1
 fi
 
 SECRET="$RALPH_API_INTERNAL_SECRET"
 
-ssh ralph-live bash -s -- "$SECRET" <<'REMOTE'
+{
+printf '%s\n' "$SECRET"
+cat <<'REMOTE'
 set -euo pipefail
-SECRET="$1"
+SECRET="${SECRET:?secret was not received over protected stdin}"
 API_UNIT="$HOME/.config/systemd/user/ralph-api.service"
 DASH_UNIT="$HOME/.config/systemd/user/ralph-dashboard.service"
 
@@ -36,20 +38,23 @@ for unit in "$API_UNIT" "$DASH_UNIT"; do
     exit 1
   fi
 
+  # Remove legacy sed backups from older revisions; they contain bearer values.
+  rm -f -- "$unit.bak" "$unit.bak2"
+
   if grep -q '^Environment=RALPH_API_INTERNAL_SECRET=' "$unit"; then
     # Replace existing line (rotation case)
-    sed -i.bak "s|^Environment=RALPH_API_INTERNAL_SECRET=.*|Environment=RALPH_API_INTERNAL_SECRET=$SECRET|" "$unit"
+    sed -i "s|^Environment=RALPH_API_INTERNAL_SECRET=.*|Environment=RALPH_API_INTERNAL_SECRET=$SECRET|" "$unit"
     echo "[$unit] rotated existing RALPH_API_INTERNAL_SECRET"
   else
     # Insert under [Service] block
-    sed -i.bak "/^\[Service\]/a Environment=RALPH_API_INTERNAL_SECRET=$SECRET" "$unit"
+    sed -i "/^\[Service\]/a Environment=RALPH_API_INTERNAL_SECRET=$SECRET" "$unit"
     echo "[$unit] inserted RALPH_API_INTERNAL_SECRET"
   fi
 done
 
 # API also needs NODE_ENV=production for the runtime guard to enforce
 if ! grep -q '^Environment=NODE_ENV=production' "$API_UNIT"; then
-  sed -i.bak2 "/^\[Service\]/a Environment=NODE_ENV=production" "$API_UNIT"
+  sed -i "/^\[Service\]/a Environment=NODE_ENV=production" "$API_UNIT"
   echo "[$API_UNIT] set NODE_ENV=production"
 fi
 
@@ -82,5 +87,6 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:4000/api/engin
 echo
 echo "Dashboard should reach API normally — check ralph.rhds.dev"
 REMOTE
+} | ssh ralph-live "bash -c 'IFS= read -r SECRET; export SECRET; exec bash -s'"
 
 echo "✓ Deploy complete. Visit https://ralph.rhds.dev to confirm dashboard works end-to-end."

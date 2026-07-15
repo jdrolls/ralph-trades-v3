@@ -670,6 +670,23 @@ HOME="$DASH_HOME" PATH="$DASH_BIN:$PATH" bash "$REPO_ROOT/scripts/deploy-api.sh"
 [ ! -e /tmp/ralph-api-artifact-state ] || die "Case18c — moving checkout wrote a false API artifact marker"
 ok "Case18c (#1080/reviewer HIGH) — API activation refuses a HEAD move before process-bound marker write"
 
+# Secret rotation is also an executable deployment path. It must delegate both
+# services and must never grow its own dashboard build/restart sequence again.
+SECRET_INSTALL="$REPO_ROOT/scripts/install-api-internal-secret.sh"
+grep -Fq 'bash ~/live/ralph-trades-v3/scripts/deploy-api.sh' "$SECRET_INSTALL" \
+  || die "Case18d — secret rotation does not delegate API to canonical deploy"
+grep -Fq 'bash ~/live/ralph-trades-v3/scripts/deploy-dashboard.sh' "$SECRET_INSTALL" \
+  || die "Case18d — secret rotation does not delegate dashboard to canonical deploy"
+if grep -Eq 'bun run build|systemctl --user (restart|start) ralph-dashboard|pkill.*next|nohup.*start' "$SECRET_INSTALL"; then
+  die "Case18d — secret rotation retains a direct dashboard build/process lifecycle"
+fi
+grep -Fq "IFS= read -r SECRET; export SECRET; exec bash -s" "$SECRET_INSTALL" \
+  || die "Case18d — secret rotation does not transport the secret through stdin"
+if grep -Eq 'ssh .*\$SECRET|sed -i\.bak|sed -i\.bak2' "$SECRET_INSTALL"; then
+  die "Case18d — secret rotation exposes secret in argv or retains secret-bearing backups"
+fi
+ok "Case18d (#1080/blinded GAP-1) — secret rotation delegates API/dashboard and owns no direct build/restart lifecycle"
+
 # ── Case 19 (#1080): a failed first service rolls back/redeploys its prior
 # artifact, halts before API/code-sync, and reports freshly probed final state. ──
 resource
