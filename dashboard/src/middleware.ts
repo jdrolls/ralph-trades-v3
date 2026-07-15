@@ -74,6 +74,12 @@ function authorize(request: NextRequest): NextResponse {
 }
 
 export async function middleware(request: NextRequest) {
+  // Deliberate exact-match deploy probe. Do not broaden this bypass: every
+  // other dashboard route remains behind Cloudflare Access / Basic auth.
+  if (request.nextUrl.pathname === '/deploy-health') {
+    return NextResponse.next()
+  }
+
   if (CF_ACCESS_ENABLED) {
     const token = request.headers.get('cf-access-jwt-assertion')
     if (token) {

@@ -5,40 +5,36 @@
 # Use this script when you've only changed dashboard code (React components, 
 # pages, styles). It rebuilds and restarts the Next.js production server.
 
-set -e
+set -euo pipefail
 
 echo "=== Deploying Dashboard ==="
 
 cd ~/live/ralph-trades-v3/dashboard
 
-# Kill any existing dashboard processes
-echo "Stopping existing dashboard..."
-fuser -k 3000/tcp 2>/dev/null || true
-pkill -f 'next-server' || true
-pkill -f 'next dev' || true
-
-sleep 2
+# systemd is the sole dashboard process owner. Stop it before replacing .next
+# so Restart=always cannot race the build or create a second server.
+echo "Stopping ralph-dashboard.service..."
+systemctl --user stop ralph-dashboard.service
 
 # Build production bundle
 echo "Building production bundle..."
 ~/.bun/bin/bun run build
 
-# Start production server (bind to localhost — cloudflared tunnels via http://localhost:3000)
-echo "Starting production server..."
-# NEXT_PUBLIC_API_URL intentionally unset: the client bundle uses a relative
-# base and the same-origin /api rewrite (next.config.js) proxies to the
-# co-located API on localhost:4000 — host-agnostic, works behind the tunnel.
-HOSTNAME='127.0.0.1' \
-  nohup ~/.bun/bin/bun run start > /tmp/ralph-dashboard.log 2>&1 &
+# Start only through the user unit (which owns bind address, logs, and restart
+# policy). Never launch an unmanaged dashboard process from this script.
+echo "Starting ralph-dashboard.service..."
+systemctl --user start ralph-dashboard.service
 
 sleep 3
 
-# Verify
-if lsof -i :3000 > /dev/null 2>&1; then
+# Verify both ownership/running state and the dashboard-local unauthenticated
+# endpoint. Root is auth-protected and is not a valid deploy health probe.
+if systemctl --user is-active --quiet ralph-dashboard.service \
+  && curl -fsS http://localhost:3000/deploy-health > /dev/null; then
     echo "✓ Dashboard deployed successfully on port 3000"
     echo "  URL: https://ralph.rhds.dev"
 else
-    echo "✗ Dashboard failed to start. Check /tmp/ralph-dashboard.log"
-    tail -20 /tmp/ralph-dashboard.log
+    echo "✗ Dashboard failed systemd/health verification"
+    systemctl --user status ralph-dashboard.service --no-pager || true
     exit 1
 fi

@@ -89,6 +89,8 @@ SSH_OPTS=(-o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2
 DRY_RUN=0
 ALLOW_RESTART=0
 MERGE_SHA=""
+TOUCHED_HOSTS=""
+TOUCHED_SERVICES=""
 
 # Global set by ralph_live_restart_safe when it blocks.
 BLOCK_REASON=""
@@ -104,6 +106,55 @@ log() {
     mkdir -p "$(dirname "$AUTODEPLOY_LOG")" 2>/dev/null || true
     echo "$line" >> "$AUTODEPLOY_LOG" 2>/dev/null || true
   fi
+}
+
+record_touched_host() {
+  case " $TOUCHED_HOSTS " in *" $1 "*) ;; *) TOUCHED_HOSTS+=" $1" ;; esac
+}
+
+record_touched_service() {
+  case " $TOUCHED_SERVICES " in *" $1 "*) ;; *) TOUCHED_SERVICES+=" $1" ;; esac
+}
+
+# A failure report is based on fresh observations after rollback attempts. It
+# never infers state from an earlier successful pull or claims rollback success
+# merely because reset was requested.
+report_failure_state() {
+  local host service head ec state health
+  log "FINAL STATE (authoritative observations after failure):"
+  for host in $TOUCHED_HOSTS; do
+    ec=0; head=""
+    head="$(probe_remote_head "$host" 2>/dev/null)" || ec=$?
+    if [ "$ec" -eq 0 ] && [ -n "$head" ]; then
+      log "FINAL HEAD [$host]=$head"
+    else
+      log "FINAL HEAD [$host]=UNKNOWN (probe rc=$ec)"
+    fi
+  done
+  for service in $TOUCHED_SERVICES; do
+    state="unknown"; health="n/a"; ec=0
+    case "$service" in
+      ralph-dashboard)
+        state="$(box_ssh "$LIVE_HOST" "systemctl --user is-active ralph-dashboard" 2>/dev/null)" || ec=$?
+        if [ "$ec" -ne 0 ] && [ -z "$state" ]; then state="unknown(rc=$ec)"; fi
+        if box_ssh "$LIVE_HOST" "curl -fsS localhost:3000/deploy-health" >/dev/null 2>&1; then health="healthy"; else health="unhealthy"; fi
+        ;;
+      ralph-api)
+        state="$(box_ssh "$LIVE_HOST" "systemctl --user is-active ralph-api" 2>/dev/null)" || ec=$?
+        if [ "$ec" -ne 0 ] && [ -z "$state" ]; then state="unknown(rc=$ec)"; fi
+        if box_ssh "$LIVE_HOST" "curl -fsS localhost:4000/api/health" >/dev/null 2>&1; then health="healthy"; else health="unhealthy"; fi
+        ;;
+      ralph-engine)
+        state="$(box_ssh "$DISCOVERY_HOST" "systemctl --user is-active ralph-engine" 2>/dev/null)" || ec=$?
+        if [ "$ec" -ne 0 ] && [ -z "$state" ]; then state="unknown(rc=$ec)"; fi
+        ;;
+      ralph-live)
+        state="$(box_ssh "$LIVE_HOST" "sudo -n /usr/bin/systemctl is-active ralph-live" 2>/dev/null)" || ec=$?
+        if [ "$ec" -ne 0 ] && [ -z "$state" ]; then state="unknown(rc=$ec)"; fi
+        ;;
+    esac
+    log "FINAL SERVICE [$service] running=$state health=$health"
+  done
 }
 
 # ---- Portable time helpers (BSD date on macOS, GNU date on Linux) -----------
@@ -357,6 +408,7 @@ ralph_live_restart_safe() {
 # Returns 0 on match, 1 on any failure (caller rolls back).
 pull_and_assert() {
   local host="$1" prior head
+  record_touched_host "$host"
   local ec=0
   prior="$(probe_remote_head "$host")" || ec=$?
   if [ "$ec" -ne 0 ] || [ -z "$prior" ]; then
@@ -505,6 +557,7 @@ timer_class_for() {
 # executor.
 install_and_verify_systemd_unit() {
   local host="$1" name="$2" enable_mode="$3" remote ec=0
+  record_touched_host "$host"
   remote="repo=$REPO_LIVE; unit=$name; installed=0; unit_dir=\$HOME/.config/systemd/user; mkdir -p \"\$unit_dir\"; for suffix in timer service; do src=\"\$repo/scripts/systemd/\$unit.\$suffix\"; dst=\"\$unit_dir/\$unit.\$suffix\"; if [ -f \"\$src\" ]; then if [ ! -f \"\$dst\" ] || ! diff -q \"\$src\" \"\$dst\" >/dev/null 2>&1; then install -m 644 \"\$src\" \"\$dst\" || exit 1; installed=1; fi; fi; done; if [ \"\$installed\" -eq 1 ]; then systemctl --user daemon-reload || exit 1; fi; repo_timer=\"\$repo/scripts/systemd/\$unit.timer\"; repo_service=\"\$repo/scripts/systemd/\$unit.service\"; installed_timer=\"\$unit_dir/\$unit.timer\"; installed_service=\"\$unit_dir/\$unit.service\""
   case "$enable_mode" in
     none) ;;
@@ -595,9 +648,10 @@ deploy_web_service() {
   local service="$1" script unit health
   case "$service" in
     ralph-api)       script="scripts/deploy-api.sh";       unit="ralph-api";       health="localhost:4000/api/health" ;;
-    ralph-dashboard) script="scripts/deploy-dashboard.sh"; unit="ralph-dashboard"; health="localhost:3000" ;;
+    ralph-dashboard) script="scripts/deploy-dashboard.sh"; unit="ralph-dashboard"; health="localhost:3000/deploy-health" ;;
     *) log "✗ unknown web service: $service"; return 1 ;;
   esac
+  record_touched_service "$service"
 
   PRIOR_SHA=""
   if ! pull_and_assert "$LIVE_HOST"; then
@@ -607,12 +661,28 @@ deploy_web_service() {
   local ec=0
   run_service_deploy "$LIVE_HOST" "$script" || ec=$?
   if [ "$ec" -ne 0 ]; then
-    log "✗ [$service] deploy script failed — rolling back"
-    rollback_box "$LIVE_HOST" "$PRIOR_SHA"; return 1
+    log "✗ [$service] deploy script failed — rolling back + redeploying prior"
+    local rb=0
+    rollback_box "$LIVE_HOST" "$PRIOR_SHA" || rb=$?
+    if [ "$rb" -ne 0 ]; then
+      log "CRITICAL: [$service] rollback FAILED (rc=$rb) — refusing to redeploy while HEAD is untrusted; manual intervention required"
+      return 1
+    fi
+    local rec=0
+    run_service_deploy "$LIVE_HOST" "$script" || rec=$?
+    if [ "$rec" -ne 0 ]; then
+      log "CRITICAL: [$service] prior-build redeploy FAILED (rc=$rec) during rollback — $service may be DOWN; manual intervention required"
+    fi
+    return 1
   fi
   if ! verify_web_service "$LIVE_HOST" "$unit" "$health"; then
     log "✗ [$service] verify failed — rolling back + redeploying prior"
-    rollback_box "$LIVE_HOST" "$PRIOR_SHA"
+    local rb=0
+    rollback_box "$LIVE_HOST" "$PRIOR_SHA" || rb=$?
+    if [ "$rb" -ne 0 ]; then
+      log "CRITICAL: [$service] rollback FAILED (rc=$rb) — refusing to redeploy while HEAD is untrusted; manual intervention required"
+      return 1
+    fi
     local rec=0
     run_service_deploy "$LIVE_HOST" "$script" || rec=$?
     if [ "$rec" -ne 0 ]; then
@@ -632,6 +702,7 @@ deploy_web_service() {
 # Restart is NOT gated on the market window or --allow-restart (both were
 # vestigial once discovery and live stopped sharing a box).
 deploy_engine() {
+  record_touched_service "ralph-engine"
   PRIOR_SHA=""
   if ! pull_and_assert "$DISCOVERY_HOST"; then
     [ -n "$PRIOR_SHA" ] && rollback_box "$DISCOVERY_HOST" "$PRIOR_SHA"
@@ -671,6 +742,7 @@ deploy_code_sync() {
 # hot-reload (no restart). Restart only with --allow-restart AND the safety
 # gate. Sets DEPLOY_QUEUED=1 (→ overall exit 42) when a restart is gated.
 deploy_live() {
+  record_touched_service "ralph-live"
   PRIOR_SHA=""
   if ! pull_and_assert "$LIVE_HOST"; then
     [ -n "$PRIOR_SHA" ] && rollback_box "$LIVE_HOST" "$PRIOR_SHA"
@@ -759,6 +831,23 @@ usage() {
   exit 2
 }
 
+deploy_services() {
+  local services="$1" failed=0 svc
+  for svc in $services; do
+    case "$svc" in
+      ralph-api|ralph-dashboard) deploy_web_service "$svc" || failed=1 ;;
+      ralph-engine)              deploy_engine       || failed=1 ;;
+      ralph-live)                deploy_live         || failed=1 ;;
+      code-sync)                 deploy_code_sync    || failed=1 ;;
+      systemd-units)             deploy_systemd_units || failed=1 ;;
+    esac
+    # Transactional fail-fast: once a service rolls back, no later service or
+    # code-sync pull may reintroduce the failed merge SHA on that host.
+    [ "$failed" -eq 0 ] || return 1
+  done
+  return 0
+}
+
 main() {
   local arg
   for arg in "$@"; do
@@ -802,19 +891,9 @@ main() {
   log "deploying $MERGE_SHA → services: $services (allow_restart=$ALLOW_RESTART)"
 
   DEPLOY_QUEUED=0
-  local failed=0 svc
-  for svc in $services; do
-    case "$svc" in
-      ralph-api|ralph-dashboard) deploy_web_service "$svc" || failed=1 ;;
-      ralph-engine)              deploy_engine       || failed=1 ;;
-      ralph-live)                deploy_live         || failed=1 ;;
-      code-sync)                 deploy_code_sync    || failed=1 ;;
-      systemd-units)             deploy_systemd_units || failed=1 ;;
-    esac
-  done
-
-  if [ "$failed" -eq 1 ]; then
-    log "✗ deploy FAILED — at least one service was rolled back."
+  if ! deploy_services "$services"; then
+    log "✗ deploy FAILED — halted after first failure; no later service/code-sync ran."
+    report_failure_state
     exit 1
   fi
   if [ "${DEPLOY_QUEUED:-0}" -eq 1 ]; then

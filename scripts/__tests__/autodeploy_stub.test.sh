@@ -587,4 +587,98 @@ printf '%s\n' "$NO_CAL_REMOTE" | grep -Fq 'if [ -n "$repo_execstart" ]; then' \
   || die "Case17b — ExecStart comparison is not presence-gated"
 ok "Case17b (Finding 5) — actual remote string exits 0 for matching OnUnitActiveSec timer with no OnCalendar"
 
+# ── Case 18 (#1080): execute the real dashboard deploy script against command
+# stubs and prove systemd exclusively owns stop → build → start → verify. ──
+DASH_HOME="$WORK/dashboard-home"
+DASH_BIN="$WORK/dashboard-bin"
+mkdir -p "$DASH_HOME/live/ralph-trades-v3/dashboard" "$DASH_HOME/.bun/bin" "$DASH_BIN"
+: > "$WORK/dashboard-deploy.log"
+cat > "$DASH_HOME/.bun/bin/bun" <<EOF
+#!/usr/bin/env bash
+echo "bun \$*" >> "$WORK/dashboard-deploy.log"
+EOF
+cat > "$DASH_BIN/systemctl" <<EOF
+#!/usr/bin/env bash
+echo "systemctl \$*" >> "$WORK/dashboard-deploy.log"
+exit 0
+EOF
+cat > "$DASH_BIN/curl" <<EOF
+#!/usr/bin/env bash
+echo "curl \$*" >> "$WORK/dashboard-deploy.log"
+exit 0
+EOF
+cat > "$DASH_BIN/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$DASH_HOME/.bun/bin/bun" "$DASH_BIN/systemctl" "$DASH_BIN/curl" "$DASH_BIN/sleep"
+HOME="$DASH_HOME" PATH="$DASH_BIN:$PATH" bash "$REPO_ROOT/scripts/deploy-dashboard.sh" >/dev/null \
+  || die "Case18 — real dashboard deploy script failed against healthy stubs"
+EXPECTED_DASH=$'systemctl --user stop ralph-dashboard.service\nbun run build\nsystemctl --user start ralph-dashboard.service\nsystemctl --user is-active --quiet ralph-dashboard.service\ncurl -fsS http://localhost:3000/deploy-health'
+[ "$(cat "$WORK/dashboard-deploy.log")" = "$EXPECTED_DASH" ] \
+  || die "Case18 — stop/build/start/verify order wrong: $(cat "$WORK/dashboard-deploy.log")"
+if grep -Eq 'fuser|pkill|nohup|bun run start' "$REPO_ROOT/deploy-dashboard.sh" "$REPO_ROOT/scripts/deploy-dashboard.sh"; then
+  die "Case18 — dashboard deploy scripts retain unmanaged process control"
+fi
+cmp -s "$REPO_ROOT/deploy-dashboard.sh" "$REPO_ROOT/scripts/deploy-dashboard.sh" \
+  || die "Case18 — dashboard deploy script copies differ"
+ok "Case18 (#1080) — real dashboard deploy is systemd-only stop → build → start → active + /deploy-health"
+
+# ── Case 19 (#1080): a failed first service rolls back/redeploys its prior
+# artifact, halts before API/code-sync, and reports freshly probed final state. ──
+resource
+MERGE_SHA="failed-sha"; TOUCHED_HOSTS=""; TOUCHED_SERVICES=""
+DEPLOY_CALLS=0; LATER_CALLS=0; ROLLBACK_CALLS=0
+pull_and_assert() { PRIOR_SHA="prior-sha"; record_touched_host "$1"; return 0; }
+run_service_deploy() {
+  DEPLOY_CALLS=$((DEPLOY_CALLS+1))
+  [ "$DEPLOY_CALLS" -ge 2 ]
+}
+rollback_box() { ROLLBACK_CALLS=$((ROLLBACK_CALLS+1)); return 0; }
+deploy_code_sync() { LATER_CALLS=$((LATER_CALLS+1)); return 0; }
+probe_remote_head() { echo "authoritative-prior-sha"; }
+box_ssh() {
+  case "$2" in
+    *"systemctl --user is-active ralph-dashboard"*) echo active; return 0 ;;
+    *"curl -fsS localhost:3000/deploy-health"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+DRC=0; deploy_services "ralph-dashboard ralph-api code-sync" || DRC=$?
+[ "$DRC" -ne 0 ] || die "Case19 — failed dashboard deploy must fail transaction"
+[ "$DEPLOY_CALLS" -eq 2 ] || die "Case19 — expected failed deploy + prior redeploy (got $DEPLOY_CALLS calls)"
+[ "$ROLLBACK_CALLS" -eq 1 ] || die "Case19 — expected exactly one rollback (got $ROLLBACK_CALLS)"
+[ "$LATER_CALLS" -eq 0 ] || die "Case19 — later code-sync ran after service failure"
+report_failure_state > "$WORK/case19.out"
+grep -Fq 'FINAL HEAD [ralph-live]=authoritative-prior-sha' "$WORK/case19.out" \
+  || die "Case19 — authoritative final HEAD missing: $(cat "$WORK/case19.out")"
+grep -Fq 'FINAL SERVICE [ralph-dashboard] running=active health=healthy' "$WORK/case19.out" \
+  || die "Case19 — final dashboard state missing: $(cat "$WORK/case19.out")"
+grep -Fq 'localhost:3000/deploy-health' "$SCRIPT" \
+  || die "Case19 — autodeploy dashboard health target is not /deploy-health"
+ok "Case19 (#1080) — first failure rolls back, halts later pulls, and reports authoritative HEAD + service health"
+
+# A failed reset leaves HEAD untrusted. Never call the deploy script again and
+# accidentally rebuild/restart the failed SHA while describing it as prior.
+resource
+MERGE_SHA="failed-sha"; TOUCHED_HOSTS=""; TOUCHED_SERVICES=""
+DEPLOY_CALLS=0
+pull_and_assert() { PRIOR_SHA="prior-sha"; record_touched_host "$1"; return 0; }
+run_service_deploy() { DEPLOY_CALLS=$((DEPLOY_CALLS+1)); return 1; }
+rollback_box() { return 9; }
+DRC=0; deploy_web_service "ralph-dashboard" > "$WORK/case19b.out" || DRC=$?
+[ "$DRC" -ne 0 ] || die "Case19b — rollback failure must fail closed"
+[ "$DEPLOY_CALLS" -eq 1 ] || die "Case19b — failed rollback must not redeploy untrusted HEAD"
+grep -Fq 'rollback FAILED (rc=9) — refusing to redeploy while HEAD is untrusted' "$WORK/case19b.out" \
+  || die "Case19b — loud fail-closed rollback message missing: $(cat "$WORK/case19b.out")"
+ok "Case19b (#1080) — rollback failure refuses prior redeploy against an untrusted HEAD"
+
+# The bypass is deliberately exact: only /deploy-health is public, while the
+# existing /health operator UI and all other paths remain authenticated.
+grep -Fq "request.nextUrl.pathname === '/deploy-health'" "$REPO_ROOT/dashboard/src/middleware.ts" \
+  || die "Case20 — exact /deploy-health middleware bypass missing"
+grep -Fq "service: 'ralph-dashboard'" "$REPO_ROOT/dashboard/src/app/deploy-health/route.ts" \
+  || die "Case20 — dashboard-local health route missing"
+ok "Case20 (#1080) — dashboard-local /deploy-health has an exact bypass; operator /health stays protected"
+
 echo "═══ stub-harness PASSED ($PASS checks) ═══"
