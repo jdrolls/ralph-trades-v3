@@ -55,6 +55,25 @@ ssh ralph-live "curl -s http://localhost:4000/api/stats | jq '{total_runs, runs_
 
 **If throughput is <100 runs/hour:** Check for errors in logs
 
+### Dark-Follower Copier Liveness
+
+`ralph-dark-follower-liveness.timer` runs on `ralph-live` and pages when a
+copy-trade follower has a fresh NinjaTrader snapshot but no same-session mirror
+fills after its master has filled. The default threshold is **one matched master
+fill**; thin-volume sessions must not wait for a second fill before declaring the
+copier dark. `DARK_FOLLOWER_MIN_MASTER_FILLS` remains available as an explicit
+override.
+
+```bash
+ssh ralph-live "systemctl --user status ralph-dark-follower-liveness.timer"
+ssh ralph-live "cd ~/live/ralph-trades-v3 && engine/.venv/bin/python3 scripts/dark_follower_liveness.py"
+```
+
+After repairing NinjaTrader copier mappings, confirm positions are flat before
+re-arming the mappings, then run the monitor once. A healthy monitor run may
+still report a dark follower until a new mirrored fill proves the copier path is
+working; do not treat configuration presence alone as recovery evidence.
+
 ### Atomic Restart (Recommended for AI Agents)
 
 Use separate SSH commands — chaining with `&&` fails because `systemctl stop` can timeout on long-running engines, causing exit 255:
