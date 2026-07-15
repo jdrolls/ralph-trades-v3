@@ -428,7 +428,7 @@ job_command() {
         # run_one_job process-group reap is the backstop for any ProcessPool workers
         # the inner timeout's python-death still leaves behind.
         exec-verify)      echo "EXECUTION_VERIFY_WORKERS=${EXECUTION_VERIFY_WORKERS:-8} EXECUTION_VERIFY_TIMEOUT=${EXECUTION_VERIFY_TIMEOUT:-3600} bash $SCRIPT_DIR/execution-verify-wrapper.sh";;
-        # #725 AC-7: observe-only by default (auto-demote gated behind ft_pipeline_config).
+        # #725/#1074: config-driven L3 demotion; wrapper preserves explicit FALSE emergency opt-out.
         l3-monitor)       echo "L3_MONITOR_WORKERS=${L3_MONITOR_WORKERS:-8} L3_MONITOR_TIMEOUT=${L3_MONITOR_TIMEOUT:-1500} bash $SCRIPT_DIR/l3-monitor-wrapper.sh";;
         archetype-verify) echo "bash $SCRIPT_DIR/archetype-verify-wrapper.sh";;
         edge-validate)    echo "EDGE_VALIDATE_WORKERS=${EDGE_VALIDATE_WORKERS:-8} EDGE_VALIDATE_TIMEOUT=${EDGE_VALIDATE_TIMEOUT:-3600} bash $SCRIPT_DIR/edge-validate-wrapper.sh";;
