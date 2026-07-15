@@ -69,6 +69,112 @@ def _telegram(message: str, disable_notification: bool = False):
         pass
 
 
+def persist_bulk_winner_refresh(
+    db,
+    *,
+    wid: str,
+    now: datetime,
+    fresh_score,
+    forward_score,
+    recent_score,
+    fresh: dict,
+    trigger: str,
+    fresh_trades_payload: dict,
+    text_fn,
+) -> None:
+    """Persist one bulk refresh, isolating the additive evidence payload write.
+
+    The winners/history writes gate promotion and remain authoritative. The
+    ``winner_fresh_trades`` write is Explorer evidence: its failure is observable as
+    a timestamp mismatch, but must not poison or roll back the score transaction.
+    """
+    db.execute(text_fn("""
+        UPDATE winners SET
+            fresh_score = :fresh_score,
+            fresh_score_at = :now,
+            fresh_data_end = :fresh_data_end,
+            fresh_net_profit = :fresh_net_profit,
+            fresh_total_trades = :fresh_total_trades,
+            fresh_win_rate = :fresh_win_rate,
+            fresh_profit_factor = :fresh_profit_factor,
+            fresh_max_drawdown = :fresh_max_drawdown,
+            forward_score = :forward_score,
+            forward_score_at = :now,
+            recent_score = :recent_score,
+            recent_score_at = :now
+        WHERE id = :wid
+    """), {
+        "wid": wid,
+        "now": now,
+        "fresh_score": fresh_score,
+        "fresh_data_end": fresh["data_end"],
+        "fresh_net_profit": fresh["net_profit"],
+        "fresh_total_trades": fresh["total_trades"],
+        "fresh_win_rate": fresh["win_rate"],
+        "fresh_profit_factor": min(fresh["profit_factor"], 999.0),
+        "fresh_max_drawdown": fresh["max_drawdown"],
+        "forward_score": forward_score,
+        "recent_score": recent_score,
+    })
+
+    db.execute(text_fn("""
+        INSERT INTO winner_score_history (
+            winner_id, computed_at, fresh_score, forward_score, recent_score,
+            net_profit, total_trades, win_rate, profit_factor, max_drawdown, avg_trade,
+            data_start, data_end, data_days, trigger_type
+        ) VALUES (
+            :winner_id, :computed_at, :fresh_score, :forward_score, :recent_score,
+            :net_profit, :total_trades, :win_rate, :profit_factor, :max_drawdown, :avg_trade,
+            :data_start, :data_end, :data_days, :trigger_type
+        )
+    """), {
+        "winner_id": wid,
+        "computed_at": now,
+        "fresh_score": fresh_score,
+        "forward_score": forward_score,
+        "recent_score": recent_score,
+        "net_profit": fresh["net_profit"],
+        "total_trades": fresh["total_trades"],
+        "win_rate": fresh["win_rate"],
+        "profit_factor": min(fresh["profit_factor"], 999.0),
+        "max_drawdown": fresh["max_drawdown"],
+        "avg_trade": fresh["avg_trade"],
+        "data_start": fresh["data_start"],
+        "data_end": fresh["data_end"],
+        "data_days": fresh["data_days"],
+        "trigger_type": trigger,
+    })
+
+    try:
+        with db.begin_nested():
+            db.execute(text_fn("""
+                INSERT INTO winner_fresh_trades (
+                    winner_id, computed_at, data_start, data_end, window_days, trades
+                ) VALUES (
+                    :winner_id, :computed_at, :data_start, :data_end, :window_days,
+                    CAST(:trades AS jsonb)
+                ) ON CONFLICT (winner_id) DO UPDATE SET
+                    computed_at = EXCLUDED.computed_at,
+                    data_start = EXCLUDED.data_start,
+                    data_end = EXCLUDED.data_end,
+                    window_days = EXCLUDED.window_days,
+                    trades = EXCLUDED.trades
+            """), {
+                "winner_id": wid,
+                "computed_at": now,
+                "data_start": fresh_trades_payload["data_start"],
+                "data_end": fresh_trades_payload["data_end"],
+                "window_days": fresh_trades_payload["window_days"],
+                "trades": json.dumps(fresh_trades_payload["trades"]),
+            })
+    except Exception as e:
+        print(
+            f"[bulk] winner_fresh_trades upsert skipped for {wid[:8]} "
+            f"(score refresh preserved): {e}",
+            flush=True,
+        )
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # Worker process
 # ═══════════════════════════════════════════════════════════════════════════
@@ -90,6 +196,7 @@ def _worker_process_instruments(args):
     from src.strategies import get_strategy
     from src.backtest.vectorized import VectorizedBacktester
     from src.core.apex import ApexPhaseSimulator
+    from refresh_winner_scores import build_fresh_trades_payload
 
     # CRITICAL: dispose of the engine inherited from parent fork.
     # SQLAlchemy connection pools are NOT safe to share across forked processes.
@@ -238,7 +345,7 @@ def _worker_process_instruments(args):
                     continue
 
                 # Helper to run one window
-                def _run_window(start=None, end=None):
+                def _run_window(start=None, end=None, return_trades=False):
                     if start is None and end is None:
                         data_win = data
                         df_win = df_1m
@@ -279,7 +386,7 @@ def _worker_process_instruments(args):
                         return None
 
                     if trades_df is None or trades_df.empty:
-                        return {
+                        result = {
                             "total_trades": 0,
                             "net_profit": 0.0,
                             "win_rate": 0.0,
@@ -290,6 +397,9 @@ def _worker_process_instruments(args):
                             "data_end": df_win.index[-1],
                             "data_days": (df_win.index[-1] - df_win.index[0]).days,
                         }
+                        if return_trades:
+                            result["trades_df"] = trades_df
+                        return result
 
                     wins_mask = trades_df["Profit"] > 0
                     losses_mask = trades_df["Profit"] < 0
@@ -301,7 +411,7 @@ def _worker_process_instruments(args):
                     cumsum = trades_df["Profit"].cumsum()
                     dd = float((cumsum.cummax() - cumsum).max()) if not cumsum.empty else 0.0
 
-                    return {
+                    result = {
                         "total_trades": total,
                         "net_profit": net,
                         "win_rate": float(wins_mask.mean()),
@@ -312,6 +422,9 @@ def _worker_process_instruments(args):
                         "data_end": df_win.index[-1],
                         "data_days": (df_win.index[-1] - df_win.index[0]).days,
                     }
+                    if return_trades:
+                        result["trades_df"] = trades_df
+                    return result
 
                 # 1. FRESH — all data. #617 fix-2: guard the call + metric read — _run_window's
                 # metric-extraction tail (trades_df["Profit"], cumsum, df_win.index[...]) runs
@@ -319,7 +432,7 @@ def _worker_process_instruments(args):
                 # out of the worker and abort the whole pool.map run. (forward/recent below are
                 # already wrapped; this closes the fresh call site.)
                 try:
-                    fresh = _run_window()
+                    fresh = _run_window(return_trades=True)
                     fresh_score = (
                         None if fresh is None
                         else _compute_score(
@@ -345,11 +458,15 @@ def _worker_process_instruments(args):
                 except Exception:
                     pass
 
+                # One timestamp owns fresh/recent score rows and their evidence payload.
+                now = datetime.now().replace(tzinfo=None)
+
                 # 3. RECENT — last 30 days
                 recent_score = None
+                recent = None
                 try:
-                    recent_start = datetime.now().replace(tzinfo=None) - timedelta(days=30)
-                    recent = _run_window(start=recent_start)
+                    recent_start = now - timedelta(days=30)
+                    recent = _run_window(start=recent_start, return_trades=True)
                     if recent is not None:
                         recent_score = _compute_score(
                             recent["net_profit"], recent["max_drawdown"], recent["total_trades"]
@@ -357,67 +474,27 @@ def _worker_process_instruments(args):
                 except Exception:
                     pass
 
-                now = datetime.now().replace(tzinfo=None)
+                fresh_trades_payload = build_fresh_trades_payload(
+                    recent.get("trades_df") if recent is not None else None,
+                    fresh["data_end"], window_end=now,
+                    window_days=30
+                )
 
                 # Persist
                 if not dry_run:
                     try:
-                        db.execute(text("""
-                            UPDATE winners SET
-                                fresh_score = :fresh_score,
-                                fresh_score_at = :now,
-                                fresh_data_end = :fresh_data_end,
-                                fresh_net_profit = :fresh_net_profit,
-                                fresh_total_trades = :fresh_total_trades,
-                                fresh_win_rate = :fresh_win_rate,
-                                fresh_profit_factor = :fresh_profit_factor,
-                                fresh_max_drawdown = :fresh_max_drawdown,
-                                forward_score = :forward_score,
-                                forward_score_at = :now,
-                                recent_score = :recent_score,
-                                recent_score_at = :now
-                            WHERE id = :wid
-                        """), {
-                            "wid": wid,
-                            "now": now,
-                            "fresh_score": fresh_score,
-                            "fresh_data_end": fresh["data_end"],
-                            "fresh_net_profit": fresh["net_profit"],
-                            "fresh_total_trades": fresh["total_trades"],
-                            "fresh_win_rate": fresh["win_rate"],
-                            "fresh_profit_factor": min(fresh["profit_factor"], 999.0),
-                            "fresh_max_drawdown": fresh["max_drawdown"],
-                            "forward_score": forward_score,
-                            "recent_score": recent_score,
-                        })
-
-                        db.execute(text("""
-                            INSERT INTO winner_score_history (
-                                winner_id, computed_at, fresh_score, forward_score, recent_score,
-                                net_profit, total_trades, win_rate, profit_factor, max_drawdown, avg_trade,
-                                data_start, data_end, data_days, trigger_type
-                            ) VALUES (
-                                :winner_id, :computed_at, :fresh_score, :forward_score, :recent_score,
-                                :net_profit, :total_trades, :win_rate, :profit_factor, :max_drawdown, :avg_trade,
-                                :data_start, :data_end, :data_days, :trigger_type
-                            )
-                        """), {
-                            "winner_id": wid,
-                            "computed_at": now,
-                            "fresh_score": fresh_score,
-                            "forward_score": forward_score,
-                            "recent_score": recent_score,
-                            "net_profit": fresh["net_profit"],
-                            "total_trades": fresh["total_trades"],
-                            "win_rate": fresh["win_rate"],
-                            "profit_factor": min(fresh["profit_factor"], 999.0),
-                            "max_drawdown": fresh["max_drawdown"],
-                            "avg_trade": fresh["avg_trade"],
-                            "data_start": fresh["data_start"],
-                            "data_end": fresh["data_end"],
-                            "data_days": fresh["data_days"],
-                            "trigger_type": trigger,
-                        })
+                        persist_bulk_winner_refresh(
+                            db,
+                            wid=wid,
+                            now=now,
+                            fresh_score=fresh_score,
+                            forward_score=forward_score,
+                            recent_score=recent_score,
+                            fresh=fresh,
+                            trigger=trigger,
+                            fresh_trades_payload=fresh_trades_payload,
+                            text_fn=text,
+                        )
                         # Commit per-winner so the connection returns to `idle`
                         # (NOT `idle in transaction`) during the next winner's
                         # backtest. Batching commits across backtests is what left

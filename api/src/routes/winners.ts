@@ -11,6 +11,15 @@
 import { Hono } from 'hono';
 import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
+import { buildWinnerBacktestHistory } from './live-backtest-history';
+import {
+  buildDecisionBrief,
+  type DecisionSeatRow,
+  type FirmCandidateRow,
+  type FirmDecision,
+  selectFirmCandidate,
+  type WinnerDecisionRow,
+} from './winner-decision-brief';
 
 const router = new Hono();
 router.use('*', authMiddleware);
@@ -766,6 +775,7 @@ router.get('/api/winners/:id', async (c) => {
     LEFT JOIN strategy_types st ON st.id = w.strategy_type_id
     LEFT JOIN instruments i ON i.id = w.instrument_id
     WHERE w.id = ${id}
+      AND r.optimization_mode = w.winner_mode
   `;
   
   if (winners.length === 0) {
@@ -978,6 +988,7 @@ router.get('/api/winners/:id/firm-scores', async (c) => {
     JOIN winners w ON w.id = wfs.winner_id
     JOIN runs r ON r.id = w.run_id
     WHERE wfs.winner_id = ${id}
+      AND r.optimization_mode = w.winner_mode
     ORDER BY wfs.firm
   `;
   return c.json(scores);
@@ -1349,6 +1360,183 @@ router.get('/api/winners/:id/best-firm', async (c) => {
       blocked_reason: c.blocked_reason,
     })),
   });
+});
+
+const WINNER_UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+router.get('/api/winners/:id/backtest-history', async (c) => {
+  const id = c.req.param('id');
+  if (!WINNER_UUID.test(id)) return c.json({ error: 'winner id must be a uuid' }, 400);
+
+  const rows = await sql`
+    SELECT w.id,
+           w.fresh_score_at::text AS fresh_score_at,
+           wft.winner_id AS fresh_winner_id,
+           wft.trades AS fresh_trades,
+           wft.computed_at::text AS fresh_computed_at,
+           wft.data_start::text AS fresh_data_start,
+           wft.data_end::text AS fresh_backtest_end,
+           wft.window_days AS fresh_window_days
+    FROM winners w
+    LEFT JOIN winner_fresh_trades wft ON wft.winner_id = w.id
+    WHERE w.id = ${id}
+  `;
+  if (rows.length === 0) return c.json({ error: 'Winner not found' }, 404);
+  return c.json(buildWinnerBacktestHistory(rows[0], id));
+});
+
+router.get('/api/winners/:id/decision-brief', async (c) => {
+  const id = c.req.param('id');
+  if (!WINNER_UUID.test(id)) return c.json({ error: 'winner id must be a uuid' }, 400);
+
+  try {
+    const brief = await sql.begin('read only isolation level repeatable read', async (tx) => {
+      // postgres.js's TransactionSql retains the runtime tag call signature, but
+      // its TS 5.9 Omit<> declaration drops that signature. Keep one typed alias.
+      const q = tx as unknown as typeof sql;
+      const winnerRows = await q<WinnerDecisionRow[]>`
+        SELECT id, name, strategy_type_id, instrument_id,
+               COALESCE(base_timeframe, '1m') AS base_timeframe,
+               winner_mode, edge_status, edge_validated_at::text AS edge_validated_at,
+               oos_trade_count, oos_expectancy, oos_ci_low,
+               discovery_data_end::text AS discovery_data_end,
+               recent_score, recent_score_at::text AS recent_score_at,
+               fresh_score, fresh_score_at::text AS fresh_score_at,
+               fresh_data_end::text AS fresh_data_end,
+               apex_potential_score, created_at::text AS created_at
+        FROM winners
+        WHERE id = ${id}
+      `;
+      if (winnerRows.length === 0) return null;
+
+      const seatRows = await q<DecisionSeatRow[]>`
+        SELECT ls.id, ls.sim_account_id, sa.name AS account_name,
+               ls.role, ls.is_enabled, sa.is_active AS account_active,
+               ls.execution_status, ls.execution_verified_at,
+               ls.matched_trades, ls.t0_count, ls.t1_count, ls.t2_count,
+               ls.regime_buckets_covered, ls.pnl_gap, ls.fail_reason,
+               ls.archetype_key, ls.archetype_status, ls.inherited_status,
+               pfa.firm, pfa.account_size,
+               CASE
+                 WHEN ls.role = 'bench' AND ls.execution_status = 'execution_verified'
+                   THEN promotion_cap_block_reason(ls.id)
+                 ELSE NULL
+               END AS promotion_cap_block_reason
+        FROM live_strategies ls
+        JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+        LEFT JOIN prop_farm_accounts pfa ON pfa.sim_account_id = ls.sim_account_id
+        WHERE ls.winner_id = ${id}
+          AND ls.role IN ('bench', 'live')
+        ORDER BY ls.role DESC, ls.id
+      `;
+
+      const historyRows = await q`
+        SELECT w.id, w.fresh_score_at::text AS fresh_score_at,
+               wft.winner_id AS fresh_winner_id,
+               wft.trades AS fresh_trades,
+               wft.computed_at::text AS fresh_computed_at,
+               wft.data_start::text AS fresh_data_start,
+               wft.data_end::text AS fresh_backtest_end,
+               wft.window_days AS fresh_window_days
+        FROM winners w
+        LEFT JOIN winner_fresh_trades wft ON wft.winner_id = w.id
+        WHERE w.id = ${id}
+      `;
+      const history = buildWinnerBacktestHistory(historyRows[0], id);
+
+      const configRows = await q`
+        SELECT invariant_enforced
+        FROM ft_pipeline_config
+        WHERE id = TRUE
+        LIMIT 1
+      `;
+
+      const winner = winnerRows[0];
+      const scoreColumn = winner.winner_mode === 'pa' ? q`wfs.pa_score` : q`wfs.eval_score`;
+      const firmRows = await q<FirmCandidateRow[]>`
+        SELECT wfs.firm, wfs.account_size, wfs.contract_compatible,
+               ${scoreColumn} AS decision_score
+        FROM winner_firm_scores wfs
+        WHERE wfs.winner_id = ${id}
+        ORDER BY wfs.contract_compatible DESC NULLS LAST,
+                 (wfs.account_size = 50000) DESC,
+                 ${scoreColumn} DESC NULLS LAST,
+                 wfs.firm
+      `;
+
+      const chosen = selectFirmCandidate(firmRows);
+      const chosenSize = chosen == null ? null : Number(chosen.account_size);
+      const accountRows = chosen == null || !Number.isFinite(chosenSize) ? [] : await q`
+          SELECT pfa.sim_account_id, pfa.account_name, pfa.status
+          FROM prop_farm_accounts pfa
+          JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
+          JOIN live_strategies candidate_seat
+            ON candidate_seat.sim_account_id = pfa.sim_account_id
+           AND candidate_seat.winner_id = ${id}
+           AND candidate_seat.role = 'bench'
+           AND candidate_seat.execution_status = 'execution_verified'
+          WHERE pfa.firm = ${chosen.firm}
+            AND pfa.account_size = ${chosenSize}
+            AND pfa.status NOT IN ('blown', 'closed', 'inactive')
+            AND sa.is_active = TRUE
+          ORDER BY pfa.id
+        `;
+      const cohortRows = chosen == null ? [{ enabled_strategy_count: 0 }] : await q`
+          SELECT COUNT(*)::int AS enabled_strategy_count
+          FROM live_strategies ls
+          JOIN prop_farm_accounts pfa ON pfa.sim_account_id = ls.sim_account_id
+          JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+          WHERE pfa.firm = ${chosen.firm}
+            AND ls.role = 'live'
+            AND ls.is_enabled = TRUE
+            AND sa.is_active = TRUE
+        `;
+      const enabledStrategyCount = Math.max(0, Number(cohortRows[0]?.enabled_strategy_count) || 0);
+      const impact = enabledStrategyCount === 0 ? 'none' as const
+        : enabledStrategyCount < 3 ? 'loaded' as const : 'concentrated' as const;
+      const accountSize = chosenSize;
+      const cost = chosen && accountSize != null ? FIRM_COSTS[chosen.firm]?.[accountSize]?.total_to_funded ?? null : null;
+      const firm: FirmDecision = chosen == null ? null : {
+        firm: chosen.firm,
+        account_size: accountSize != null && Number.isFinite(accountSize) ? accountSize : null,
+        compatible: chosen.contract_compatible === true,
+        available_account_count: accountRows.length,
+        recommended_account: accountRows.length > 0 ? {
+          sim_account_id: Number(accountRows[0].sim_account_id),
+          account_name: accountRows[0].account_name ?? null,
+          status: accountRows[0].status ?? null,
+        } : null,
+        estimated_cost_to_funded: cost,
+        diversification_impact: {
+          enabled_strategy_count: enabledStrategyCount,
+          impact,
+          message: enabledStrategyCount === 0
+            ? `No active live strategies currently use ${chosen.firm}.`
+            : `${enabledStrategyCount} active live ${enabledStrategyCount === 1 ? 'strategy' : 'strategies'} currently ${enabledStrategyCount === 1 ? 'uses' : 'use'} ${chosen.firm}.`,
+        },
+      };
+
+      return buildDecisionBrief({
+        winner,
+        seats: seatRows,
+        history: {
+          synchronization: history.synchronization.status,
+          recent_trade_count: history.aggregates.total_trades,
+          recent_net_pnl: history.aggregates.net_pnl,
+          recent_profit_factor: history.aggregates.profit_factor,
+          recent_wins: history.aggregates.wins,
+          recent_losses: history.aggregates.losses,
+        },
+        firm,
+        invariantEnforced: configRows[0]?.invariant_enforced === true,
+      });
+    });
+    if (!brief) return c.json({ error: 'Winner not found' }, 404);
+    return c.json(brief);
+  } catch (error) {
+    console.error(`decision brief unavailable for winner ${id}:`, error);
+    return c.json({ error: 'Decision status unavailable', deployment_eligible: false }, 500);
+  }
 });
 
 

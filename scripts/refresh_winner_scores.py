@@ -241,31 +241,37 @@ def _finite_float(v):
     return f if np.isfinite(f) else None
 
 
-def build_fresh_trades_payload(trades_df, fresh_data_end, window_days: int = 30) -> dict:
+def build_fresh_trades_payload(
+    trades_df, fresh_data_end, *, window_end, window_days: int = 30
+) -> dict:
     """Serialize trailing ``window_days`` of FRESH backtest trades into the
     RawBacktestTrade wire shape consumed by ``filterBacktestWindow()`` (#1013).
 
-    The floor is anchored to the latest exit, matching the consumer, so this
-    persisted set is a superset-safe match for the consumer's re-window.
+    The floor is anchored to the refresh timestamp, exactly matching the
+    ``recent_score`` backtest window. Anchoring to the latest exit would admit
+    older trades whenever an instrument had stopped trading before refresh time,
+    inflating the sample used by the deployment gate.
     ``data_end`` is the FRESH backtest bar-window end (``winners.fresh_data_end``).
     Returns ``{"trades": [...], "data_start": <ts|None>, "data_end": <ts|None>,
     "window_days": int}``; Profit remains unchanged per-1-contract dollars.
     Empty or None data frames produce an empty ``trades`` list.
     """
+    end = pd.Timestamp(window_end)
+    floor = end - pd.Timedelta(days=window_days) if pd.notna(end) else None
     if trades_df is None or trades_df.empty:
         return {
             "trades": [],
-            "data_start": None,
+            "data_start": floor,
             "data_end": fresh_data_end,
             "window_days": window_days,
         }
 
-    latest_exit = trades_df["ExitTime"].max()
-    if pd.isna(latest_exit):
+    if pd.isna(end):
         sliced = trades_df.iloc[0:0]
     else:
-        floor = latest_exit - pd.Timedelta(days=window_days)
-        sliced = trades_df[trades_df["ExitTime"] >= floor]
+        sliced = trades_df[
+            (trades_df["ExitTime"] >= floor) & (trades_df["ExitTime"] <= end)
+        ]
 
     trades = []
     for _, row in sliced.iterrows():
@@ -287,10 +293,9 @@ def build_fresh_trades_payload(trades_df, fresh_data_end, window_days: int = 30)
             "Profit": _finite_float(profit),
         })
 
-    data_start = sliced["EntryTime"].min() if not sliced.empty else None
     return {
         "trades": trades,
-        "data_start": data_start if pd.notna(data_start) else None,
+        "data_start": floor,
         "data_end": fresh_data_end,
         "window_days": window_days,
     }
@@ -445,10 +450,8 @@ def run_backtest_on_window(
     return result
 
 
-def compute_winner_scores(
-    winner: dict, trigger: str, run_ts: datetime, persist_fresh_trades: bool = False
-) -> dict:
-    """Compute fresh/forward/recent scores for a single winner."""
+def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
+    """Compute scores and the synchronized recent-trade payload for one winner."""
     wid = str(winner["id"])
     stype = winner["strategy_type_id"]
     instrument = winner["instrument_id"]
@@ -468,10 +471,10 @@ def compute_winner_scores(
 
     try:
         # 1. FRESH — all available data
-        if persist_fresh_trades:
-            fresh = run_backtest_on_window(stype, instrument, params, return_trades=True)
-        else:
-            fresh = run_backtest_on_window(stype, instrument, params)
+        # Every successful refresh needs the same evidence payload, including non-live
+        # winners. The API deliberately treats a missing/mismatched payload as unavailable,
+        # so limiting this to live winners would make most Explorer rows permanently stale.
+        fresh = run_backtest_on_window(stype, instrument, params, return_trades=True)
         if "error" in fresh:
             result["error"] = f"fresh: {fresh['error']}"
             return result
@@ -493,7 +496,7 @@ def compute_winner_scores(
         # 3. RECENT — last 30 days
         recent_start = run_ts - timedelta(days=30)
         recent = run_backtest_on_window(
-            stype, instrument, params, data_start=recent_start
+            stype, instrument, params, data_start=recent_start, return_trades=True
         )
         recent_score = None
         if "error" not in recent:
@@ -535,10 +538,11 @@ def compute_winner_scores(
             "rth_total_trades": rth_total_trades,
             "rth_net_ratio": rth_net_ratio,
         })
-        if persist_fresh_trades:
-            result["fresh_trades_payload"] = build_fresh_trades_payload(
-                fresh.get("trades_df"), fresh["data_end"], window_days=30
-            )
+        result["fresh_trades_payload"] = build_fresh_trades_payload(
+            recent.get("trades_df") if "error" not in recent else None,
+            fresh["data_end"], window_end=run_ts,
+            window_days=30
+        )
         return result
     except Exception as e:
         result["error"] = str(e)
@@ -733,7 +737,6 @@ def preload_bars(winners: list[dict]) -> None:
 
 def compute_all_winner_scores(
     winners: list[dict], trigger: str, run_ts: datetime, workers: int,
-    persist_fresh_trades: bool = False,
 ) -> list[dict]:
     """Compute scores in INPUT ORDER, optionally across worker processes.
 
@@ -754,9 +757,7 @@ def compute_all_winner_scores(
     n = len(winners)
     if workers <= 1:
         return [
-            compute_winner_scores(
-                w, trigger, run_ts, persist_fresh_trades=persist_fresh_trades
-            )
+            compute_winner_scores(w, trigger, run_ts)
             for w in winners
         ]
 
@@ -766,7 +767,6 @@ def compute_all_winner_scores(
         compute_winner_scores,
         trigger=trigger,
         run_ts=run_ts,
-        persist_fresh_trades=persist_fresh_trades,
     )
     results: list = [None] * n
     mp_ctx = multiprocessing.get_context(_MP_START_METHOD)
@@ -810,7 +810,6 @@ def compute_all_winner_scores(
 
 def compute_winner_results(
     winners: list[dict], trigger: str, run_ts: datetime, workers: int,
-    persist_fresh_trades: bool = False,
 ) -> list[dict]:
     """Compute ALL winner scores BEFORE any persist transaction opens (#533/#531).
 
@@ -831,9 +830,7 @@ def compute_winner_results(
     if workers > 1:
         sync_engine.dispose()
         preload_bars(winners)
-    return compute_all_winner_scores(
-        winners, trigger, run_ts, workers, persist_fresh_trades=persist_fresh_trades
-    )
+    return compute_all_winner_scores(winners, trigger, run_ts, workers)
 
 
 def main():
@@ -853,8 +850,6 @@ def main():
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be >= 1")
-    persist_fresh_trades = bool(args.live) or (args.strategy_id is not None)
-
     run_ts = datetime.now(tz=None).replace(tzinfo=None)
 
     print("=" * 80)
@@ -942,9 +937,7 @@ def main():
     # transaction sits `idle in transaction` for the whole run, holds locks, and
     # pile-blocks DDL on the live tables. compute_winner_results does the fork
     # dispose/preload for workers>1 (PRD §4.4) and computes inline for workers==1.
-    computed_results = compute_winner_results(
-        winners, args.trigger, run_ts, args.workers, persist_fresh_trades
-    )
+    computed_results = compute_winner_results(winners, args.trigger, run_ts, args.workers)
 
     # Second DB session: persist the precomputed scores (fast INSERT/UPDATE only —
     # no compute happens inside this transaction).
