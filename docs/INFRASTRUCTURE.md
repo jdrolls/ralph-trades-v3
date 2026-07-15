@@ -81,6 +81,11 @@ POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 16
 > **⚠️ V3.14.4 UPDATE:** All Ralph services now use **user-level** systemd only!
 > The system-level `ralph-engine.service` at `/etc/systemd/system/` is **DISABLED**.
 > Using it causes duplicate processes. See KNOWN_ISSUES.md for details.
+>
+> The discovery-engine unit is **box-managed** on `ralph-discovery`; the repository
+> does not carry or install a copy of it. Repo-managed timer/service pairs under
+> `scripts/systemd/` remain source-controlled and are installed by autodeploy when
+> those files change.
 
 | Service | Level | File | Port | Workers |
 |---------|-------|------|------|---------|

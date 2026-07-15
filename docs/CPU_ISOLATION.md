@@ -89,11 +89,10 @@ A runtime-only form (non-persistent, instantly reversible, used for the initial 
   synthetic-saturation acceptance test (2×cores hogs) — run it during a real pre-market discovery
   peg to confirm under production stress.
 
-## Known drift (out of scope, noted for follow-up)
+## Unit ownership
 
-The deployed engine is a **user** unit at `~/.config/systemd/user/ralph-engine.service` (Nice=5),
-while the repo carries two stale **system**-unit copies (`scripts/ralph-engine.service` and a stray
-root-level `./ralph-engine.service`, which differ from each other and from the deployed user unit).
-This drift was the prerequisite the issue flagged for Option 2; **Option 1 is slice-level and does
-not touch the engine unit, so it sidesteps the drift entirely.** Reconciling/removing the stale
-engine `.service` copies is left as a separate cleanup.
+The deployed engine is a **box-managed user unit** at
+`~/.config/systemd/user/ralph-engine.service` (Nice=5). The discovery-engine unit is not
+source-controlled or installed from this repository. Repo-managed timer/service pairs under
+`scripts/systemd/` remain source-controlled and are installed by autodeploy when they change.
+The slice-level isolation above does not depend on a repo copy of the engine unit.
