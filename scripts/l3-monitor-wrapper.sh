@@ -5,11 +5,11 @@
 # (role='live' AND is_enabled) with the SAME T0/T1/P&L engine the bench L2 scorer uses
 # and auto-demotes a breached canary back to L2/quarantined.
 #
-# SAFETY — auto-demote is OBSERVE-ONLY by default:
-#   * The demote is gated behind ft_pipeline_config.l3_monitor_autodemote_enabled (DEFAULT
-#     FALSE). In observe mode the monitor AUDITS the would-be demote (l3_fidelity_events)
-#     and mutates NOTHING. This wrapper deliberately does NOT pass --enable-autodemote, so
-#     a nightly prod run is a pure observe/audit pass until a deliberate config cutover.
+# SAFETY — auto-demote is config-gated:
+#   * #1074 arms ft_pipeline_config.l3_monitor_autodemote_enabled by default. This wrapper
+#     deliberately does NOT pass --enable-autodemote, so an explicit FALSE remains the
+#     emergency observe-only kill switch. In that mode the monitor audits would-be demotes
+#     (l3_fidelity_events) and mutates NOTHING.
 #   * The demote itself (when enabled) goes through demote_live_strategy(), which takes the
 #     shared advisory lock 1163218053 and REFUSES to disable a seat with an open position (#83).
 #

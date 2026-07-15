@@ -820,6 +820,7 @@ Pipeline (PRD `docs/prd/forward-test-verification-pipeline.md` §7). Edge-robust
 | `live_strategies` | `execution_status` (varchar, CHECK `pending`/`verifying`/`execution_verified`/`exec_failed`/`quarantined`/`grandfathered`, default `pending`) | per-SEAT exec gate |
 | `live_strategies` | `execution_verified_at`, `t0_count`, `t1_count`, `t2_count`, `matched_trades`, `regime_buckets_covered`, `pnl_gap`, `fail_reason` | execution-verify (T0/T1/T2) metrics |
 | `ft_pipeline_config` | `invariant_enforced` (bool, default TRUE) | single-row fail-closed invariant gate (armed by #830/#1073 cutover) |
+| `ft_pipeline_config` | `l3_monitor_autodemote_enabled` (bool, default TRUE after #1074) | L3 canary-breach demotion gate; explicit `FALSE` is the emergency observe-only opt-out |
 
 **There is deliberately NO `'live'` value in either verification vocab** — liveness derives from
 `is_enabled AND sim_accounts.is_active` (one source of truth). Verification tops out at
