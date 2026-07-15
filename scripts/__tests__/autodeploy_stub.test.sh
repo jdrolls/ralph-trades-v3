@@ -628,7 +628,8 @@ EXPECTED_DASH=$'systemctl --user stop ralph-dashboard.service\ngit -C '"$DASH_HO
   || die "Case18 — stop/build/start/verify order wrong: $(cat "$WORK/dashboard-deploy.log")"
 if grep -Eq 'fuser.*3000|pkill.*next|nohup.*(next|bun run start)' \
   "$REPO_ROOT/deploy-dashboard.sh" "$REPO_ROOT/scripts/deploy-dashboard.sh" \
-  "$REPO_ROOT/scripts/deploy.sh" "$REPO_ROOT/scripts/restart_all.sh"; then
+  "$REPO_ROOT/scripts/deploy.sh" "$REPO_ROOT/scripts/restart_all.sh" \
+  "$REPO_ROOT/scripts/install-api-internal-secret.sh"; then
   die "Case18 — dashboard deploy scripts retain unmanaged process control"
 fi
 cmp -s "$REPO_ROOT/deploy-dashboard.sh" "$REPO_ROOT/scripts/deploy-dashboard.sh" \
@@ -646,7 +647,8 @@ EXPECTED_API=$'systemctl --user stop ralph-api.service\ngit -C '"$DASH_HOME"$'/l
 if grep -Eq 'fuser.*4000|pkill.*(bun|api)|nohup.*bun' \
   "$REPO_ROOT/deploy-api.sh" "$REPO_ROOT/scripts/deploy-api.sh" \
   "$REPO_ROOT/scripts/deploy.sh" "$REPO_ROOT/scripts/restart_all.sh" \
-  "$REPO_ROOT/scripts/deploy_apex_integration.sh"; then
+  "$REPO_ROOT/scripts/deploy_apex_integration.sh" \
+  "$REPO_ROOT/scripts/install-api-internal-secret.sh"; then
   die "Case18b — API deploy scripts retain unmanaged process control"
 fi
 cmp -s "$REPO_ROOT/deploy-api.sh" "$REPO_ROOT/scripts/deploy-api.sh" \

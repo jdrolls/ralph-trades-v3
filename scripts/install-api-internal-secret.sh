@@ -58,20 +58,14 @@ systemctl --user daemon-reload
 # Restart API first — ensures any window where one service has the new secret
 # and the other doesn't, mutations 401 instead of going through unauthenticated.
 echo "Restarting ralph-api..."
-systemctl --user restart ralph-api
-sleep 2
-systemctl --user is-active ralph-api || { echo "ralph-api did not come back active"; journalctl --user -u ralph-api -n 30 --no-pager; exit 1; }
+bash ~/live/ralph-trades-v3/scripts/deploy-api.sh
 
 echo "Rebuilding + restarting ralph-dashboard..."
 # Dashboard middleware reads the secret at request time, but the prebuild guard
 # checks it at build time, so any future rebuild needs the env exported.
 export PATH=$HOME/.bun/bin:$PATH
 export RALPH_API_INTERNAL_SECRET="$SECRET"
-cd ~/live/ralph-trades-v3/dashboard
-bun run build >/tmp/ralph-dashboard-build.log 2>&1 || { echo "dashboard build failed"; tail -50 /tmp/ralph-dashboard-build.log; exit 1; }
-systemctl --user restart ralph-dashboard
-sleep 2
-systemctl --user is-active ralph-dashboard || { echo "ralph-dashboard did not come back active"; journalctl --user -u ralph-dashboard -n 30 --no-pager; exit 1; }
+bash ~/live/ralph-trades-v3/scripts/deploy-dashboard.sh
 
 # Verification probes (run from inside dora — port 4000 is UFW-blocked from outside)
 echo
