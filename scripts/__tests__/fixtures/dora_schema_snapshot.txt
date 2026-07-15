@@ -68,6 +68,17 @@ archetype_shadow_verdicts|seat_t1|integer
 archetype_shadow_verdicts|seat_t1_rate|numeric
 archetype_shadow_verdicts|soak_outcome|text
 archetype_shadow_verdicts|winner_id|uuid
+archetype_verdicts|archetype_key|text
+archetype_verdicts|distinct_seats|integer
+archetype_verdicts|every_contributor_t0_zero|boolean
+archetype_verdicts|pooled_matched|integer
+archetype_verdicts|pooled_regimes|integer
+archetype_verdicts|pooled_t0|integer
+archetype_verdicts|reason|text
+archetype_verdicts|source_run_at|timestamp without time zone
+archetype_verdicts|status|text
+archetype_verdicts|updated_at|timestamp without time zone
+archetype_verdicts|verified_seats|integer
 bandit_weights|alpha|real
 bandit_weights|beta|real
 bandit_weights|id|integer

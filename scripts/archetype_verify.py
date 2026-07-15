@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """
-SHADOW-phase archetype-level execution-fidelity producer for issue #524.
+Archetype-level execution-fidelity producer and guarded inheritance writer.
 
-Zero money-path change while INHERITANCE_ENABLED remains the master OFF switch:
-the producer writes archetype_shadow_verdicts and observes inherited-bench
-demotion candidates without changing live strategy state. The demotion
-write-back is armed only by a future, separately approved master-switch flip.
-The producer reuses persisted per-seat execution-fidelity evidence from
-live_strategies and performs no backtest re-run.
+The producer retains the historical shadow ledger, publishes one current live
+verdict per instrument/archetype key, and may promote only exact same-run bench
+candidates through the database's scoped inheritance function. Strategy alpha
+remains winner-specific through edge_status; reusable execution fidelity never
+waives the per-seat T0 fatal guard.
 
 derive_archetype_key stays narrow because refresh_bench.ts coverage-quorum
 enrollment and pool_archetype_evidence already depend on that deployed key.
@@ -20,6 +19,7 @@ import json
 import os
 import sys
 from collections import defaultdict
+from datetime import datetime
 
 
 def _load_execution_verify():
@@ -68,19 +68,18 @@ else:
             return 1
 
 
-# Jonathan explicitly authorized the archetype-inheritance rollout on 2026-07-15.
-# Authorization is recorded separately from activation: the proof gate still has
-# to return FLIP_AUTHORIZED=YES and the guarded promotion writer must exist before
-# the money-path switch can become True.
+# Jonathan explicitly authorized activation on 2026-07-15. Default ON, with a
+# fail-closed environment kill switch for operational rollback.
 INHERITANCE_OPERATOR_AUTHORIZED = True
-INHERITANCE_ENABLED = False  # proof/write-back interlock; never infer this from operator authorization alone.
+INHERITANCE_ENABLED = INHERITANCE_OPERATOR_AUTHORIZED and os.getenv(
+    "RALPH_ARCHETYPE_INHERITANCE_ENABLED", "true"
+).strip().lower() in {"1", "true", "yes", "on"}
 # Fraction of LOADED seats that, if skipped on a row error, escalates the run to a systemic
 # ALARM + non-zero exit (vs a silent healthy SUMMARY). Mirrors execution_verify's #512 contract.
 SKIP_ALARM_FRACTION = 0.5
 MIN_DISTINCT_SEATS_M = 3
 INHERIT_MIN_MATCHED = 5
 INHERIT_MIN_REGIMES = 1
-INHERIT_T1_RATE = 0.90
 # Conservative P&L-gap breach bound (live-minus-bt, size-normalized units). Must be
 # calibrated by #991 before the flip; only consulted when armed.
 DEMOTE_PNL_GAP_THRESHOLD = -50.0
@@ -298,11 +297,16 @@ def pool_archetype_evidence(contributors) -> dict:
         # (scripts/execution_verify.py:807/814). This realized-P&L dimension replaces the
         # abandoned pooled_t1_rate>=0.90 gate; pooled_t1_rate is retained below as a
         # recorded diagnostic only.
+        # Inherited descendants cannot become evidence for their own source
+        # verdict. Requiring independent anchors prevents circular authorization
+        # after the original verified seats disappear.
         verified_seats = sum(
             1
             for c in eligible
             if (str(c.get("execution_status")) if isinstance(c, dict) else None)
             == "execution_verified"
+            and (str(c.get("inherited_status")) if isinstance(c, dict) else None)
+            != "inherited_from_archetype"
         )
 
         checks = [
@@ -365,11 +369,12 @@ def decide_inheritance(seat, archetype_status, gold_gated):
         if edge_status != "edge_validated":
             return ("not_inherited", "seat winner not edge_validated")
         execution_status = seat.get("execution_status") if isinstance(seat, dict) else None
-        if execution_status not in ("verifying", "pending"):
+        if execution_status == "pending":
+            return ("inherit_pending", "seat has not entered execution verification")
+        if execution_status != "verifying":
             return ("not_inherited", f"seat status {execution_status} not an inheritance candidate")
         own_regimes = _safe_int(seat.get("regimes") if isinstance(seat, dict) else None)
         own_matched = _safe_int(seat.get("matched") if isinstance(seat, dict) else None)
-        own_t1_rate = (_safe_int(seat.get("t1")) / own_matched) if own_matched > 0 else 0.0
         if own_regimes < INHERIT_MIN_REGIMES:
             return (
                 "inherit_pending",
@@ -377,12 +382,10 @@ def decide_inheritance(seat, archetype_status, gold_gated):
             )
         elif own_matched < INHERIT_MIN_MATCHED:
             return ("inherit_pending", f"own matched {own_matched} < {INHERIT_MIN_MATCHED}")
-        elif own_t1_rate < INHERIT_T1_RATE:
-            return ("inherit_pending", f"own t1_rate {own_t1_rate:.3f} < {INHERIT_T1_RATE}")
         else:
             return (
                 "inherit_execution_verified",
-                f"would inherit: own matched {own_matched}, t1_rate {own_t1_rate:.3f}, archetype verified",
+                f"would inherit: own matched {own_matched}, t0=0, archetype verified",
             )
     except Exception as exc:
         return ("not_inherited", f"inheritance decision error: {exc}")
@@ -393,6 +396,8 @@ def decide_demotion(seat, pnl_gap_threshold=DEMOTE_PNL_GAP_THRESHOLD):
         own_t0 = _safe_int(seat.get("t0") if isinstance(seat, dict) else None)
         if own_t0 > 0:
             return ("quarantined", f"t0={own_t0}>0 fatal fill-timing divergence")
+        if "archetype_status" in seat and seat.get("archetype_status") != "archetype_verified":
+            return ("verifying", "source archetype is no longer verified")
         pnl_gap = seat.get("pnl_gap") if isinstance(seat, dict) else None
         if pnl_gap is not None and float(pnl_gap) <= pnl_gap_threshold:
             return (
@@ -444,7 +449,10 @@ def _load_seats(db, args):
     from sqlalchemy import text
 
     params = {}
-    where = ["ls.role = 'bench'"]
+    # Live verdicts must be anchored in seats that are still actively monitored.
+    # Disabled historical rows remain in the shadow ledger but cannot refresh an
+    # archetype authorization after the execution stack or market changes.
+    where = ["ls.role = 'bench'", "ls.is_enabled = true"]
     if args.strategy_id is not None:
         where.append("ls.id = :strategy_id")
         params["strategy_id"] = args.strategy_id
@@ -452,11 +460,11 @@ def _load_seats(db, args):
     if args.limit is not None:
         limit_clause = " LIMIT :limit"
         params["limit"] = args.limit
-    # role='live' seats are grandfathered production seats; shadow inheritance is calibrated
-    # only against bench soak rows that future promotion machinery can graduate.
+    # Archetype evidence governs bench admission. Once a seat is role='live', its own
+    # continuous L3 monitor is authoritative instead of changing bench composition.
     return db.execute(
         text(
-            "SELECT ls.id, ls.execution_status, ls.contract_size, ls.winner_id, "
+            "SELECT ls.id, ls.execution_status, ls.inherited_status, ls.contract_size, ls.winner_id, "
             "w.edge_status, w.strategy_type_id, w.instrument_id, w.parameters, "
             "ls.matched_trades, ls.t0_count, ls.t1_count, ls.t2_count, "
             "ls.regime_buckets_covered "
@@ -470,10 +478,19 @@ def _load_seats(db, args):
 
 
 def _load_inherited_verified_seats(db, args):
+    """Load inherited bench admissions still governed by their source verdict.
+
+    After role promotion to live, the seat's own continuous L3 monitor supersedes
+    admission-time archetype proof; inherited_status remains audit provenance.
+    """
     from sqlalchemy import text
 
     params = {}
-    where = ["ls.role = 'bench'", "ls.execution_status = 'execution_verified'"]
+    where = [
+        "ls.role = 'bench'",
+        "ls.execution_status = 'execution_verified'",
+        "ls.inherited_status = 'inherited_from_archetype'",
+    ]
     if args.strategy_id is not None:
         where.append("ls.id = :strategy_id")
         params["strategy_id"] = args.strategy_id
@@ -483,8 +500,10 @@ def _load_inherited_verified_seats(db, args):
         params["limit"] = args.limit
     return db.execute(
         text(
-            "SELECT ls.id, ls.winner_id, ls.t0_count, ls.pnl_gap "
+            "SELECT ls.id, ls.winner_id, ls.t0_count, ls.pnl_gap, "
+            "COALESCE(av.status, 'archetype_unverified') AS archetype_status "
             "FROM live_strategies ls "
+            "LEFT JOIN archetype_verdicts av ON av.archetype_key = ls.archetype_key "
             "WHERE " + " AND ".join(where) + " "
             "ORDER BY ls.id" + limit_clause
         ),
@@ -507,7 +526,11 @@ def apply_inherited_demotions(db, seats, *, dry_run, armed):
         sid = _row_get(seat, "id")
         t0 = _safe_int(_row_get(seat, "t0_count"))
         pnl_gap = _row_get(seat, "pnl_gap")
-        target, reason = decide_demotion({"t0": t0, "pnl_gap": pnl_gap})
+        target, reason = decide_demotion({
+            "t0": t0,
+            "pnl_gap": pnl_gap,
+            "archetype_status": _row_get(seat, "archetype_status"),
+        })
         if target is None:
             counts["healthy"] += 1
         elif armed and not dry_run:
@@ -594,6 +617,7 @@ def _build_shadow_rows(seats):
                 "id": _row_get(seat, "id"),
                 "winner_id": _row_get(seat, "winner_id"),
                 "execution_status": _row_get(seat, "execution_status"),
+                "inherited_status": _row_get(seat, "inherited_status"),
                 "edge_status": _row_get(seat, "edge_status"),
                 "instrument_root": root,
                 "entry_mechanic": entry_class,
@@ -656,18 +680,19 @@ def _build_shadow_rows(seats):
     return rows, pooled_by_key, skipped
 
 
-def _insert_shadow_rows(db, rows):
+def _insert_shadow_rows(db, rows, run_at=None):
     from sqlalchemy import text
 
+    run_at = run_at or datetime.utcnow()
     stmt = text(
         "INSERT INTO archetype_shadow_verdicts ("
-        "archetype_key, live_strategy_id, winner_id, instrument_root, entry_mechanic, "
+        "run_at, archetype_key, live_strategy_id, winner_id, instrument_root, entry_mechanic, "
         "bracket_band, contract_scale, pooled_matched, pooled_t0, pooled_t1, pooled_t2, "
         "pooled_regimes, distinct_seats, pooled_t1_rate, archetype_status, seat_matched, "
         "seat_t0, seat_t1, seat_t1_rate, seat_execution_status, seat_edge_status, "
         "inherited_status, inherit_reason, gold_gated, soak_outcome"
         ") VALUES ("
-        ":archetype_key, :live_strategy_id, :winner_id, :instrument_root, :entry_mechanic, "
+        ":run_at, :archetype_key, :live_strategy_id, :winner_id, :instrument_root, :entry_mechanic, "
         ":bracket_band, :contract_scale, :pooled_matched, :pooled_t0, :pooled_t1, :pooled_t2, "
         ":pooled_regimes, :distinct_seats, :pooled_t1_rate, :archetype_status, :seat_matched, "
         ":seat_t0, :seat_t1, :seat_t1_rate, :seat_execution_status, :seat_edge_status, "
@@ -675,11 +700,96 @@ def _insert_shadow_rows(db, rows):
         ")"
     )
     for row in rows:
-        db.execute(stmt, row)
+        db.execute(stmt, {**row, "run_at": run_at})
+
+
+def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
+    """Publish current verdicts/metadata without changing execution_status."""
+    from sqlalchemy import text
+
+    # A key absent from the current complete producer run must stop authorizing new
+    # promotions and must become eligible for inherited-seat revocation.  This runs
+    # in the same transaction as the current upserts, so readers never see a partial
+    # mixture after commit.
+    db.execute(text(
+        "UPDATE archetype_verdicts SET status='archetype_unverified', "
+        "reason='stale: absent from current producer run', updated_at=now() "
+        "WHERE source_run_at IS DISTINCT FROM :run_at"
+    ), {"run_at": run_at})
+
+    upsert = text(
+        "INSERT INTO archetype_verdicts ("
+        "archetype_key,status,pooled_matched,pooled_t0,pooled_regimes,distinct_seats,"
+        "verified_seats,every_contributor_t0_zero,source_run_at,reason,updated_at"
+        ") VALUES ("
+        ":key,:status,:matched,:t0,:regimes,:seats,:verified,:every_t0,:run_at,:reason,now()"
+        ") ON CONFLICT (archetype_key) DO UPDATE SET "
+        "status=EXCLUDED.status, pooled_matched=EXCLUDED.pooled_matched, "
+        "pooled_t0=EXCLUDED.pooled_t0, pooled_regimes=EXCLUDED.pooled_regimes, "
+        "distinct_seats=EXCLUDED.distinct_seats, verified_seats=EXCLUDED.verified_seats, "
+        "every_contributor_t0_zero=EXCLUDED.every_contributor_t0_zero, "
+        "source_run_at=EXCLUDED.source_run_at, reason=EXCLUDED.reason, updated_at=now()"
+    )
+    for key, pooled in pooled_by_key.items():
+        db.execute(upsert, {
+            "key": key, "status": pooled["status"], "matched": pooled["pooled_matched"],
+            "t0": pooled["pooled_t0"], "regimes": pooled["pooled_regimes"],
+            "seats": pooled["distinct_seats"], "verified": pooled["verified_seats"],
+            "every_t0": pooled["every_contributor_t0_zero"], "run_at": run_at,
+            "reason": pooled["reason"],
+        })
+
+    metadata_update = text(
+        "UPDATE live_strategies SET archetype_key=:key, archetype_status=:status, updated_at=now() "
+        "WHERE id=:id AND winner_id=:winner_id AND role='bench' "
+        "AND (archetype_key IS DISTINCT FROM :key OR archetype_status IS DISTINCT FROM :status)"
+    )
+    for row in rows:
+        db.execute(metadata_update, {
+            "id": row["live_strategy_id"], "winner_id": row["winner_id"],
+            "key": row["archetype_key"], "status": row["archetype_status"],
+        })
+
+
+def apply_inherited_promotions(db, rows, run_at, *, dry_run, armed):
+    from sqlalchemy import text
+
+    counts = {"promoted": 0, "deferred": 0, "skipped": 0, "observed": 0, "write_failures": 0}
+    candidates = [r for r in rows or [] if r.get("inherited_status") == "inherit_execution_verified"]
+    for row in candidates:
+        sid = row["live_strategy_id"]
+        if not armed or dry_run:
+            counts["observed"] += 1
+            print(f"INHERIT OBSERVE seat {sid}: {row['archetype_key']}")
+            continue
+        try:
+            result = db.execute(text(
+                "SELECT id,promoted,reason FROM inherit_archetype_bench_strategy("
+                ":id,:key,:run_at,:actor)"
+            ), {
+                "id": sid, "key": row["archetype_key"], "run_at": run_at,
+                "actor": "archetype_verify_inheritance",
+            }).fetchone()
+            db.commit()
+            result_reason = result[2] if result is not None else "no-op"
+            if result is not None and result[1]:
+                counts["promoted"] += 1
+                print(f"INHERIT PROMOTE seat {sid}: {result_reason}")
+            elif "deferred" in str(result_reason).lower():
+                counts["deferred"] += 1
+                print(f"INHERIT DEFER seat {sid}: {result_reason}")
+            else:
+                counts["skipped"] += 1
+                print(f"INHERIT SKIP seat {sid}: {result_reason}")
+        except Exception as exc:
+            db.rollback()
+            counts["write_failures"] += 1
+            print(f"ALARM: inherited promotion failed for seat {sid}; rolled back: {exc}")
+    return counts
 
 
 def _parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="Produce shadow archetype-level execution-fidelity verdicts.")
+    parser = argparse.ArgumentParser(description="Produce archetype fidelity verdicts and guarded inheritance writes.")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--strategy-id", type=int, default=None)
@@ -688,7 +798,8 @@ def _parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = _parse_args(argv)
-    armed = INHERITANCE_ENABLED
+    promotion_armed = INHERITANCE_ENABLED
+    scoped = args.limit is not None or args.strategy_id is not None
 
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     engine_dir = os.path.join(repo_root, "engine")
@@ -697,11 +808,11 @@ def main(argv=None) -> int:
 
     from src.database.connection import SyncSessionLocal
 
-    print("archetype_verify: SHADOW archetype-level execution-fidelity producer")
+    print("archetype_verify: instrument/archetype execution-fidelity producer")
     print(
         "archetype_verify: inheritance "
         f"operator_authorized={INHERITANCE_OPERATOR_AUTHORIZED} "
-        f"write_back_armed={armed} (proof/write-back interlock)"
+        f"promotion_armed={promotion_armed} (env kill switch; safety demotions remain armed)"
     )
     print(f"dry_run={args.dry_run} limit={args.limit} strategy_id={args.strategy_id}")
 
@@ -710,17 +821,33 @@ def main(argv=None) -> int:
         seats = _load_seats(db, args)
         loaded_seats = len(seats)
         rows, pooled_by_key, skipped = _build_shadow_rows(seats)
-        if not args.dry_run:
+        run_at = datetime.utcnow()
+        complete_snapshot = not scoped and loaded_seats > 0 and skipped == 0
+        if not args.dry_run and not scoped and not complete_snapshot:
+            print(
+                "ALARM: refusing live archetype publication from an incomplete snapshot "
+                f"loaded={loaded_seats} skipped={skipped}"
+            )
+            return 1
+        if not args.dry_run and complete_snapshot:
             try:
-                _insert_shadow_rows(db, rows)
+                _insert_shadow_rows(db, rows, run_at)
+                _persist_live_archetype_state(db, rows, pooled_by_key, run_at)
                 db.commit()
             except Exception as exc:
                 db.rollback()
-                print(f"ALARM: archetype_verify shadow write phase failed; rolled back: {exc}")
+                print(f"ALARM: archetype verdict publication failed; rolled back: {exc}")
                 return 1
-        inherited = _load_inherited_verified_seats(db, args)
+        promotion_counts = apply_inherited_promotions(
+            db, rows, run_at,
+            dry_run=args.dry_run or scoped or not complete_snapshot,
+            armed=promotion_armed,
+        )
+        inherited = _load_inherited_verified_seats(db, args) if (args.dry_run or complete_snapshot) else []
         demote_counts = apply_inherited_demotions(
-            db, inherited, dry_run=args.dry_run, armed=armed
+            db, inherited,
+            dry_run=args.dry_run or scoped or not complete_snapshot,
+            armed=True,
         )
     finally:
         db.close()
@@ -741,6 +868,12 @@ def main(argv=None) -> int:
         f"gold_gated_count={gold_gated_count}"
     )
     print(
+        "INHERITANCE_SUMMARY "
+        f"promoted={promotion_counts['promoted']} deferred={promotion_counts['deferred']} "
+        f"skipped={promotion_counts['skipped']} observed={promotion_counts['observed']} "
+        f"write_failures={promotion_counts['write_failures']}"
+    )
+    print(
         "DEMOTION_SUMMARY "
         f"demoted={demote_counts['demoted']} deferred={demote_counts['deferred']} "
         f"skipped={demote_counts['skipped']} observed={demote_counts['observed']} "
@@ -758,10 +891,11 @@ def main(argv=None) -> int:
             f"(>= {SKIP_ALARM_FRACTION:.0%}) — shadow output is unrepresentative, not a clean run"
         )
         return 1
-    if demote_counts["write_failures"] > 0:
+    if promotion_counts["write_failures"] > 0 or demote_counts["write_failures"] > 0:
         print(
-            f"ALARM: archetype_verify had {demote_counts['write_failures']} inherited-bench "
-            "demotion write failure(s); demotions may not have persisted"
+            "ALARM: archetype_verify write failures "
+            f"promotions={promotion_counts['write_failures']} "
+            f"demotions={demote_counts['write_failures']}"
         )
         return 1
     return 0

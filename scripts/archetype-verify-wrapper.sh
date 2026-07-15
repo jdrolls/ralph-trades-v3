@@ -1,21 +1,18 @@
 #!/bin/bash
 # archetype-verify-wrapper.sh — cron wrapper for scripts/archetype_verify.py (issue #526)
 #
-# Wires the SHADOW archetype-level execution-fidelity producer (#524, PRD §16)
-# onto a daily timer so archetype_shadow_verdicts accumulates the pooled/inherit
-# diagnostic the gated cutover (#527) will read. This is read-by-nothing on the
-# money path: archetype_verify writes ONLY archetype_shadow_verdicts, never
-# live_strategies.execution_status, and its INHERITANCE_ENABLED master switch is
-# OFF (the script refuses to run if it is ever flipped True before the write-back
-# path exists).
+# Runs the archetype execution-fidelity producer and guarded inheritance writer.
+# It preserves the shadow ledger, publishes current archetype_verdicts, and may
+# promote/demote exact eligible bench seats. Set
+# RALPH_ARCHETYPE_INHERITANCE_ENABLED=0 to disable new promotions; protective
+# demotions remain active.
 #
 # Scheduled via systemd: ralph-archetype-verify.timer (Mon..Fri 23:55 UTC) —
 # AFTER ralph-execution-verify.timer (22:45, writes the per-seat matched/t0/t1/t2/
 # regime evidence this producer pools) AND after ralph-edge-validate.timer (23:45,
 # writes winners.edge_status the inheritance decision reads). Running last in the
-# chain keeps both inputs fresh. Because the output is read-by-nothing, exact
-# timing is not money-critical — ordering-after-the-producers is the only real
-# constraint.
+# chain keeps both inputs fresh. Ordering is money-path relevant because these
+# inputs authorize inherited execution verification.
 #
 # HARDENING: identical gotcha #81 (EXIT_CODE capture) + STARTING-before-redirect +
 # lockfile + HTML-escaped-tail discipline as scripts/execution-verify-wrapper.sh.
@@ -69,7 +66,7 @@ Started: ${START_TS}
 Host: $(hostname)
 Log: ${LOG_FILE}"
 
-echo "$START_TS Starting archetype-verify shadow producer (timeout ${RUN_TIMEOUT}s)..." >> "$LOG_FILE"
+echo "$START_TS Starting archetype-verify inheritance producer (timeout ${RUN_TIMEOUT}s)..." >> "$LOG_FILE"
 
 if [[ ! -x "$ENGINE_DIR/.venv/bin/python3" && ! -f "$ENGINE_DIR/.venv/bin/activate" ]]; then
     MSG="❌ <b>Archetype-Verify (shadow): ABORTED</b>
@@ -102,7 +99,7 @@ SUMMARY="$(grep -E '^SUMMARY ' "$RUN_OUT" || true)"
 
 if [ "$EXIT_CODE" -eq 0 ]; then
     echo "$END_TS Archetype-verify completed (exit 0)" >> "$LOG_FILE"
-    send_telegram "✅ <b>Archetype-Verify (shadow): COMPLETED</b>
+    send_telegram "✅ <b>Archetype-Verify: COMPLETED</b>
 Started: ${START_TS}
 Finished: ${END_TS}
 <b>Funnel:</b> <pre>$(html_escape "$SUMMARY")</pre>"
@@ -115,18 +112,18 @@ else
     } >&2
     LOG_TAIL="$(html_escape "$(tail -n 20 "$RUN_OUT" 2>/dev/null || echo '(unable to read run output)')")"
     if [ "$EXIT_CODE" -eq 124 ]; then
-        send_telegram "❌ <b>Archetype-Verify (shadow): TIMED OUT</b>
+        send_telegram "❌ <b>Archetype-Verify: TIMED OUT</b>
 Exit 124 after the ${RUN_TIMEOUT}s budget (started ${START_TS}).
-The shadow run is fully re-derived each pass (no per-row durability needed — read-by-nothing); next run reprocesses cleanly.
+The producer is idempotent and re-derives current verdicts on the next run; inspect whether any guarded write completed before retrying.
 Raise <code>ARCHETYPE_VERIFY_TIMEOUT</code> if this recurs.
 <pre>${LOG_TAIL}</pre>"
     else
-        send_telegram "❌ <b>Archetype-Verify (shadow): FAILED</b>
+        send_telegram "❌ <b>Archetype-Verify: FAILED</b>
 Started: ${START_TS}
 Finished: ${END_TS}
 Exit code: ${EXIT_CODE}
 Log: ${LOG_FILE}
-A non-zero exit here means a systemic break (mass-skip, shadow-write failure, or INHERITANCE_ENABLED-without-writeback) — NOT a benign empty cohort.
+A non-zero exit here means a systemic break (mass-skip, verdict publication failure, or guarded write failure) — NOT a benign empty cohort.
 
 <b>Last 20 log lines:</b>
 <pre>${LOG_TAIL}</pre>"
