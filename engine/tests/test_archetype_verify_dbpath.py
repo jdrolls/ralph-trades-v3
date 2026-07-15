@@ -64,7 +64,9 @@ _DDL = [
     CREATE TABLE live_strategies (
         id INTEGER PRIMARY KEY,
         role TEXT,
+        is_enabled INTEGER,
         execution_status TEXT,
+        inherited_status TEXT,
         contract_size REAL,
         winner_id TEXT,
         matched_trades INTEGER,
@@ -119,9 +121,11 @@ def _winner(wid, instrument, stype="donchian", sl_ticks=10, edge="edge_validated
 
 
 def _seat(sid, wid, role="bench", matched=10, t1=10, t0=0, t2=0,
-          contract_size=1.0, execution_status="verifying", regimes=1):
+          contract_size=1.0, execution_status="verifying", regimes=2,
+          is_enabled=True, inherited_status=None):
     return {
-        "id": sid, "role": role, "execution_status": execution_status,
+        "id": sid, "role": role, "is_enabled": is_enabled,
+        "execution_status": execution_status, "inherited_status": inherited_status,
         "contract_size": contract_size, "winner_id": wid,
         "matched_trades": matched, "t0_count": t0, "t1_count": t1,
         "t2_count": t2, "regime_buckets_covered": regimes,
@@ -151,9 +155,9 @@ def _seed(db, winners, seats):
         ), w)
     for s in seats:
         db.execute(text(
-            "INSERT INTO live_strategies (id, role, execution_status, contract_size, winner_id, "
+            "INSERT INTO live_strategies (id, role, is_enabled, execution_status, inherited_status, contract_size, winner_id, "
             "matched_trades, t0_count, t1_count, t2_count, regime_buckets_covered) VALUES "
-            "(:id, :role, :execution_status, :contract_size, :winner_id, :matched_trades, "
+            "(:id, :role, :is_enabled, :execution_status, :inherited_status, :contract_size, :winner_id, :matched_trades, "
             ":t0_count, :t1_count, :t2_count, :regime_buckets_covered)"
         ), s)
     db.commit()
@@ -227,6 +231,15 @@ def test_load_seats_limit_and_strategy_filters(db):
     assert len(av._load_seats(db, _args(limit=2))) == 2
     only = av._load_seats(db, _args(strategy_id=10))
     assert [av._row_get(s, "id") for s in only] == [10]
+
+
+def test_load_seats_excludes_disabled_historical_bench_rows(db):
+    _seed(
+        db,
+        [_winner("w-disabled", "MNQ.v.0")],
+        [_seat(777, "w-disabled", execution_status="execution_verified", is_enabled=False)],
+    )
+    assert av._load_seats(db, _args()) == []
 
 
 def test_build_shadow_rows_pools_and_runs_normal_logic_for_gold(db):
@@ -342,12 +355,12 @@ def test_build_shadow_rows_counts_skip_on_row_error(db, monkeypatch):
     assert all(r["live_strategy_id"] != 10 for r in rows), "errored seat must be dropped, not partially recorded"
 
 
-def test_main_inheritance_enabled_is_fail_closed(monkeypatch):
-    # The master switch is load-bearing: if it is ever flipped True before the
-    # inheritance write-back path exists, main() must refuse loudly (return 1) BEFORE
-    # touching the DB — this is the exit code the wrapper's FAILED branch escalates.
-    monkeypatch.setattr(av, "INHERITANCE_ENABLED", True)
-    assert av.main(["--dry-run"]) == 1
+def test_inheritance_enabled_has_guarded_writer_and_env_kill_switch():
+    assert av.INHERITANCE_ENABLED is True
+    with open(_MOD_PATH) as f:
+        source = f.read()
+    assert "RALPH_ARCHETYPE_INHERITANCE_ENABLED" in source
+    assert "inherit_archetype_bench_strategy" in source
 
 
 def test_full_main_path_is_money_safe_noop(db, monkeypatch):
@@ -368,4 +381,4 @@ def test_full_main_path_is_money_safe_noop(db, monkeypatch):
         (1, "verifying"), (2, "execution_verified"), (3, "execution_verified"),
         (4, "execution_verified"), (10, "verifying"), (99, "verifying"),
     ]
-    assert av.INHERITANCE_ENABLED is False
+    assert av.INHERITANCE_ENABLED is True

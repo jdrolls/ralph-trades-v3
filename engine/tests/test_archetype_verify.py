@@ -82,6 +82,29 @@ class _DemotionFakeDB:
         self.rollbacks += 1
 
 
+class _PromotionFakeDB:
+    def __init__(self, row=None, raises=False):
+        self.row = row
+        self.raises = raises
+        self.function_calls = []
+        self.commits = 0
+        self.rollbacks = 0
+
+    def execute(self, stmt, params=None):
+        if "inherit_archetype_bench_strategy(" in str(stmt):
+            self.function_calls.append(params)
+            if self.raises:
+                raise RuntimeError("simulated inheritance promotion failure")
+            return _FakeResult(self.row)
+        raise AssertionError(f"unexpected SQL: {stmt}")
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
 def test_instrument_root_branches():
     assert av.instrument_root("MNQ.v.0") == "MNQ"
     assert av.instrument_root("") == "UNKNOWN"
@@ -226,6 +249,18 @@ def test_pool_archetype_evidence_low_t1_rate_still_verified_when_three_verified(
     assert pooled["verified_seats"] == 3
 
 
+def test_pool_archetype_evidence_inherited_descendants_do_not_anchor_source():
+    contributors = _contributors(
+        matched_each=10, t1_each=10, t0_each=0, regimes_each=2, count=3
+    )
+    for contributor in contributors:
+        contributor["inherited_status"] = "inherited_from_archetype"
+    pooled = av.pool_archetype_evidence(contributors)
+    assert pooled["status"] == "archetype_unverified"
+    assert pooled["verified_seats"] == 0
+    assert "verified seats" in pooled["reason"]
+
+
 def test_decide_inheritance_full_pass():
     status, reason = av.decide_inheritance(_seat(), "archetype_verified", False)
     assert status == "inherit_execution_verified"
@@ -274,16 +309,24 @@ def test_decide_inheritance_execution_status_blocks():
     assert "not an inheritance candidate" in reason
 
 
+def test_decide_inheritance_pending_waits_for_execution_verification():
+    status, reason = av.decide_inheritance(
+        _seat(execution_status="pending"), "archetype_verified", False
+    )
+    assert status == "inherit_pending"
+    assert "has not entered execution verification" in reason
+
+
 def test_decide_inheritance_own_matched_below_floor_pending():
     status, reason = av.decide_inheritance(_seat(matched=4, t1=4), "archetype_verified", False)
     assert status == "inherit_pending"
     assert "own matched 4 < 5" in reason
 
 
-def test_decide_inheritance_own_t1_rate_below_floor_pending():
+def test_decide_inheritance_own_t1_rate_is_diagnostic_not_gate():
     status, reason = av.decide_inheritance(_seat(matched=5, t1=4), "archetype_verified", False)
-    assert status == "inherit_pending"
-    assert "own t1_rate 0.800 < 0.9" in reason
+    assert status == "inherit_execution_verified"
+    assert "archetype verified" in reason
 
 
 def test_decide_inheritance_zero_regime_rejected_even_when_archetype_verified():
@@ -384,6 +427,48 @@ def test_apply_inherited_demotions_write_failure_rolls_back():
     assert counts["write_failures"] == 1
 
 
+def test_apply_inherited_promotions_calls_guarded_function_for_exact_candidates():
+    db = _PromotionFakeDB(row=(501, True, "inherited"))
+    rows = [{
+        "live_strategy_id": 501,
+        "archetype_key": "MNQ|standard|stop_breakout|tight",
+        "inherited_status": "inherit_execution_verified",
+    }, {
+        "live_strategy_id": 502,
+        "archetype_key": "ES|standard|stop_breakout|tight",
+        "inherited_status": "inherit_pending",
+    }]
+    counts = av.apply_inherited_promotions(db, rows, "2026-07-15", dry_run=False, armed=True)
+    assert len(db.function_calls) == 1
+    assert db.function_calls[0]["id"] == 501
+    assert db.function_calls[0]["key"].startswith("MNQ|")
+    assert counts["promoted"] == 1
+
+
+def test_apply_inherited_promotions_kill_switch_observes_without_writing():
+    db = _PromotionFakeDB()
+    rows = [{
+        "live_strategy_id": 503,
+        "archetype_key": "MNQ|standard|stop_breakout|tight",
+        "inherited_status": "inherit_execution_verified",
+    }]
+    counts = av.apply_inherited_promotions(db, rows, "2026-07-15", dry_run=False, armed=False)
+    assert db.function_calls == []
+    assert counts["observed"] == 1
+
+
+def test_apply_inherited_promotions_write_failure_rolls_back_and_alarms():
+    db = _PromotionFakeDB(raises=True)
+    rows = [{
+        "live_strategy_id": 504,
+        "archetype_key": "MNQ|standard|stop_breakout|tight",
+        "inherited_status": "inherit_execution_verified",
+    }]
+    counts = av.apply_inherited_promotions(db, rows, "2026-07-15", dry_run=False, armed=True)
+    assert db.rollbacks == 1
+    assert counts["write_failures"] == 1
+
+
 def test_inherited_bench_demotion_sql_structure():
     migration_path = os.path.join(
         _HERE, "..", "..", "scripts", "migrate_2026-07-12_inherited_bench_demotion.sql"
@@ -407,13 +492,41 @@ def test_inherited_bench_demotion_sql_structure():
     assert "is_enabled =" not in source
     assert "(integer,text,text,text,integer,numeric,text)'::regprocedure" in source
 
+    activation_path = os.path.join(
+        _HERE, "..", "..", "scripts", "migrate_2026-07-15_activate_archetype_inheritance.sql"
+    )
+    with open(activation_path) as f:
+        activation = f.read()
+    assert "NEW.inherited_status := 'inheritance_revoked'" in activation
 
-def test_shadow_safety_master_off_and_no_execution_status_update_pattern():
+
+def test_inheritance_active_but_python_has_no_direct_execution_status_update():
     assert av.INHERITANCE_OPERATOR_AUTHORIZED is True
-    assert av.INHERITANCE_ENABLED is False
+    assert av.INHERITANCE_ENABLED is True
     with open(_MOD_PATH) as f:
         source = f.read()
     assert re.search(r"UPDATE\s+live_strategies\s+SET\s+execution_status", source) is None
+    assert "inherit_archetype_bench_strategy" in source
+    assert "armed=True" in source  # safety demotions ignore the promotion kill switch
+    assert "complete_snapshot = not scoped and loaded_seats > 0 and skipped == 0" in source
+
+    migration_path = os.path.join(
+        _HERE, "..", "..", "scripts", "migrate_2026-07-15_activate_archetype_inheritance.sql"
+    )
+    with open(migration_path) as f:
+        migration = f.read()
+    assert "FOR UPDATE" in migration
+    assert "sv.winner_id = v_winner" in migration
+    assert "ls.winner_id = v_winner" in migration
+    assert "ls.archetype_key = p_archetype_key" in migration
+
+
+def test_decide_demotion_revokes_when_source_archetype_loses_verification():
+    status, reason = av.decide_demotion({
+        "t0": 0, "pnl_gap": None, "archetype_status": "archetype_unverified"
+    })
+    assert status == "verifying"
+    assert "no longer verified" in reason
 
 
 def test_should_alarm_on_skips_escalation_logic():

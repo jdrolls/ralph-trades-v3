@@ -339,7 +339,7 @@ job_label() {
         link-roundtrip)   echo "Round-trip fill linker (P2 input)";;
         exec-verify)      echo "Execution-verify P2 (T0/T1/T2 verdicts)";;
         l3-monitor)       echo "L3 post-promotion fidelity monitor (#725)";;
-        archetype-verify) echo "Archetype shadow fidelity";;
+        archetype-verify) echo "Archetype fidelity inheritance";;
         edge-validate)    echo "Edge-validate P1 (OOS rescore)";;
         session-grid)     echo "Session-grid score (#598 re-rank research)";;
         winner-refresh)   echo "Winner-score refresh";;

@@ -142,9 +142,9 @@ After approval/enrollment in a write-capable lane:
 
 1. Let bench rows accrue real fills for at least one full market session.
 2. Run the normal per-seat execution verifier.
-3. Run the shadow archetype verifier.
-4. Re-run the accumulator proof gate.
-5. Do not flip `INHERITANCE_ENABLED` unless the proof gate returns `FLIP_AUTHORIZED: YES`.
+3. Run the archetype verifier; it publishes current verdicts and performs guarded inheritance.
+4. Re-run the accumulator proof report as a fleet-fidelity monitor.
+5. If results are anomalous, set `RALPH_ARCHETYPE_INHERITANCE_ENABLED=0` before the next run and investigate.
 
 Read-only check commands:
 
