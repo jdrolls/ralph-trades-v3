@@ -5,36 +5,21 @@
 set -e
 
 echo "Stopping all services..."
-# NOTE: This script starts processes outside systemd (no cgroup tracking).
-# For production use, prefer: systemctl --user restart ralph-engine ralph-api ralph-dashboard
+# Legacy engine restart remains outside systemd; API and dashboard must always
+# use their canonical systemd-owned deploy scripts.
 # Kill coordinator processes before starting — prevents zombie accumulation on repeated runs.
 pkill -f 'src.coordinator' || true
 pkill -f 'python3 -m src.main' || true
-pkill -f 'bun run src/index.ts' || true
-pkill -f 'next dev' || true
-pkill -f 'next-server' || true
-fuser -k 3000/tcp 2>/dev/null || true
-fuser -k 4000/tcp 2>/dev/null || true
 
 sleep 2
 
 echo "Starting API..."
-cd ~/live/ralph-trades-v3/api
-DATABASE_URL='postgres://ralph:ralph@localhost:5432/ralph' \
-  nohup ~/.bun/bin/bun run src/index.ts > /tmp/ralph-api.log 2>&1 &
-API_PID=$!
-echo "API started (PID: $API_PID)"
+bash ~/live/ralph-trades-v3/scripts/deploy-api.sh
 
 sleep 2
 
 echo "Starting Dashboard..."
-cd ~/live/ralph-trades-v3/dashboard
-echo "Building dashboard (production)..."
-~/.bun/bin/bun run build
-# NEXT_PUBLIC_API_URL intentionally unset — relative base + same-origin /api rewrite (host-agnostic).
-nohup ~/.bun/bin/bun run start > /tmp/ralph-dashboard.log 2>&1 &
-DASH_PID=$!
-echo "Dashboard started (PID: $DASH_PID)"
+bash ~/live/ralph-trades-v3/scripts/deploy-dashboard.sh
 
 sleep 2
 

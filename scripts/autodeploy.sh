@@ -89,6 +89,10 @@ SSH_OPTS=(-o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2
 DRY_RUN=0
 ALLOW_RESTART=0
 MERGE_SHA=""
+TOUCHED_HOSTS=""
+TOUCHED_SERVICES=""
+LIVE_BASELINE_SHA=""
+DISCOVERY_BASELINE_SHA=""
 
 # Global set by ralph_live_restart_safe when it blocks.
 BLOCK_REASON=""
@@ -104,6 +108,181 @@ log() {
     mkdir -p "$(dirname "$AUTODEPLOY_LOG")" 2>/dev/null || true
     echo "$line" >> "$AUTODEPLOY_LOG" 2>/dev/null || true
   fi
+}
+
+record_touched_host() {
+  case " $TOUCHED_HOSTS " in *" $1 "*) ;; *) TOUCHED_HOSTS+=" $1" ;; esac
+}
+
+record_touched_service() {
+  case " $TOUCHED_SERVICES " in *" $1 "*) ;; *) TOUCHED_SERVICES+=" $1" ;; esac
+}
+
+transaction_baseline_for_host() {
+  case "$1" in
+    "$LIVE_HOST") printf '%s\n' "$LIVE_BASELINE_SHA" ;;
+    "$DISCOVERY_HOST") printf '%s\n' "$DISCOVERY_BASELINE_SHA" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Capture each host's rollback target exactly once, before any service mutates
+# either shared checkout. A later service must never redefine "prior" to the
+# failed merge SHA pulled by an earlier service in the same transaction.
+capture_transaction_baselines() {
+  local services="$1" need_live=0 need_discovery=0 svc sha ec=0
+  for svc in $services; do
+    case "$svc" in
+      ralph-dashboard|ralph-api|ralph-live) need_live=1 ;;
+      ralph-engine) need_discovery=1 ;;
+      code-sync|systemd-units) need_live=1; need_discovery=1 ;;
+    esac
+  done
+  if [ "$need_live" -eq 1 ] && [ -z "$LIVE_BASELINE_SHA" ]; then
+    sha=""; ec=0; sha="$(probe_remote_head "$LIVE_HOST")" || ec=$?
+    if [ "$ec" -ne 0 ] || [ -z "$sha" ]; then
+      log "✗ [$LIVE_HOST] cannot capture pre-transaction HEAD — aborting before mutation"
+      return 1
+    fi
+    LIVE_BASELINE_SHA="$sha"
+    log "= [$LIVE_HOST] transaction baseline HEAD=$LIVE_BASELINE_SHA"
+  fi
+  if [ "$need_discovery" -eq 1 ] && [ -z "$DISCOVERY_BASELINE_SHA" ]; then
+    sha=""; ec=0; sha="$(probe_remote_head "$DISCOVERY_HOST")" || ec=$?
+    if [ "$ec" -ne 0 ] || [ -z "$sha" ]; then
+      log "✗ [$DISCOVERY_HOST] cannot capture pre-transaction HEAD — aborting before mutation"
+      return 1
+    fi
+    DISCOVERY_BASELINE_SHA="$sha"
+    log "= [$DISCOVERY_HOST] transaction baseline HEAD=$DISCOVERY_BASELINE_SHA"
+  fi
+}
+
+probe_dashboard_artifact_sha() {
+  local host="${1:-$LIVE_HOST}"
+  box_ssh "$host" "cat $REPO_LIVE/dashboard/.next/ralph-artifact-sha"
+}
+
+probe_service_artifact_state() {
+  local service="$1" host path
+  case "$service" in
+    ralph-dashboard) host="$LIVE_HOST"; path="$REPO_LIVE/dashboard/.next/ralph-artifact-sha" ;;
+    ralph-api)       host="$LIVE_HOST"; path="/tmp/ralph-api-artifact-state" ;;
+    ralph-engine)    host="$DISCOVERY_HOST"; path="/tmp/ralph-engine-artifact-state" ;;
+    ralph-live)      host="$LIVE_HOST"; path="/tmp/ralph-live-artifact-state" ;;
+    *) return 1 ;;
+  esac
+  box_ssh "$host" "cat $path"
+}
+
+record_service_artifact_state() {
+  local service="$1" host="$2" scope="$3" activation="$4" expected_head="$5" head pid command artifact
+  head="$(probe_remote_head "$host")" || return 1
+  [ "$head" = "$expected_head" ] || {
+    log "✗ [$service] checkout HEAD moved during activation: before=$expected_head after=$head"
+    return 1
+  }
+  artifact="$expected_head"
+  [ "$activation" != "hot-reload-no-restart" ] || artifact="unknown-not-restarted"
+  case "$scope" in
+    user)   command="systemctl --user show $service -p MainPID --value" ;;
+    system) command="sudo -n /usr/bin/systemctl show $service -p MainPID --value" ;;
+    *) return 1 ;;
+  esac
+  pid="$(box_ssh "$host" "$command")" || return 1
+  box_ssh "$host" "printf 'artifact_sha=%s\\ncheckout_sha=%s\\nmain_pid=%s\\nactivation=%s\\n' '$artifact' '$head' '$pid' '$activation' > /tmp/$service-artifact-state"
+}
+
+# Version-stable recovery: after reset, the checked-out deploy script may be
+# the exact broken revision we are fixing. Recovery therefore executes the safe
+# systemd lifecycle from this orchestrator version, not from the reset tree.
+recover_web_service_prior() {
+  local service="$1" host="$LIVE_HOST" command
+  case "$service" in
+    ralph-dashboard)
+      command="set -euo pipefail; repo=$REPO_LIVE; dash=\$repo/dashboard; systemctl --user stop ralph-dashboard.service; sha=\$(git -C \$repo rev-parse HEAD); cd \$dash; ~/.bun/bin/bun run build; [ \"\$(git -C \$repo rev-parse HEAD)\" = \"\$sha\" ]; printf '%s\\n' \"\$sha\" > .next/ralph-artifact-sha; systemctl --user start ralph-dashboard.service; sleep 3; systemctl --user is-active --quiet ralph-dashboard.service; code=\$(curl -sS -o /dev/null -w '%{http_code}' http://localhost:3000/deploy-health || true); [ \"\$code\" = 200 ] || [ \"\$code\" = 401 ]"
+      ;;
+    ralph-api)
+      command="set -euo pipefail; repo=$REPO_LIVE; systemctl --user stop ralph-api.service; sha=\$(git -C \$repo rev-parse HEAD); systemctl --user start ralph-api.service; sleep 2; systemctl --user is-active --quiet ralph-api.service; curl -fsS http://localhost:4000/api/health >/dev/null; [ \"\$(git -C \$repo rev-parse HEAD)\" = \"\$sha\" ]; pid=\$(systemctl --user show ralph-api.service -p MainPID --value); printf 'artifact_sha=%s\\nmain_pid=%s\\n' \"\$sha\" \"\$pid\" > /tmp/ralph-api-artifact-state"
+      ;;
+    *) return 1 ;;
+  esac
+  box_ssh "$host" "$command"
+}
+
+probe_service_runtime_identity() {
+  local service="$1" host command
+  case "$service" in
+    ralph-dashboard|ralph-api)
+      host="$LIVE_HOST"
+      command="systemctl --user show $service -p ActiveState,SubState,MainPID,ExecMainStartTimestamp --no-pager | tr '\\n' ';'"
+      ;;
+    ralph-engine)
+      host="$DISCOVERY_HOST"
+      command="systemctl --user show ralph-engine -p ActiveState,SubState,MainPID,ExecMainStartTimestamp --no-pager | tr '\\n' ';'"
+      ;;
+    ralph-live)
+      host="$LIVE_HOST"
+      command="sudo -n /usr/bin/systemctl show ralph-live -p ActiveState,SubState,MainPID,ExecMainStartTimestamp --no-pager | tr '\\n' ';'"
+      ;;
+    *) return 1 ;;
+  esac
+  box_ssh "$host" "$command"
+}
+
+# A failure report is based on fresh observations after rollback attempts. It
+# never infers state from an earlier successful pull or claims rollback success
+# merely because reset was requested.
+report_failure_state() {
+  local host service head ec state health artifact runtime source_head artifact_state
+  log "FINAL STATE (authoritative observations after failure):"
+  for host in $TOUCHED_HOSTS; do
+    ec=0; head=""
+    head="$(probe_remote_head "$host" 2>/dev/null)" || ec=$?
+    if [ "$ec" -eq 0 ] && [ -n "$head" ]; then
+      log "FINAL HEAD [$host]=$head"
+    else
+      log "FINAL HEAD [$host]=UNKNOWN (probe rc=$ec)"
+    fi
+  done
+  for service in $TOUCHED_SERVICES; do
+    state="unknown"; health="n/a"; artifact="unknown"; artifact_state="unknown"; runtime="unknown"; source_head="unknown"; ec=0
+    case "$service" in
+      ralph-dashboard)
+        state="$(box_ssh "$LIVE_HOST" "systemctl --user is-active ralph-dashboard" 2>/dev/null)" || ec=$?
+        if [ "$ec" -ne 0 ] && [ -z "$state" ]; then state="unknown(rc=$ec)"; fi
+        if box_ssh "$LIVE_HOST" "curl -fsS localhost:3000/deploy-health" >/dev/null 2>&1; then health="healthy"; else health="unhealthy"; fi
+        artifact="$(probe_dashboard_artifact_sha "$LIVE_HOST" 2>/dev/null)" || artifact="unknown"
+        [ -n "$artifact" ] || artifact="unknown"
+        ;;
+      ralph-api)
+        state="$(box_ssh "$LIVE_HOST" "systemctl --user is-active ralph-api" 2>/dev/null)" || ec=$?
+        if [ "$ec" -ne 0 ] && [ -z "$state" ]; then state="unknown(rc=$ec)"; fi
+        if box_ssh "$LIVE_HOST" "curl -fsS localhost:4000/api/health" >/dev/null 2>&1; then health="healthy"; else health="unhealthy"; fi
+        ;;
+      ralph-engine)
+        state="$(box_ssh "$DISCOVERY_HOST" "systemctl --user is-active ralph-engine" 2>/dev/null)" || ec=$?
+        if [ "$ec" -ne 0 ] && [ -z "$state" ]; then state="unknown(rc=$ec)"; fi
+        ;;
+      ralph-live)
+        state="$(box_ssh "$LIVE_HOST" "sudo -n /usr/bin/systemctl is-active ralph-live" 2>/dev/null)" || ec=$?
+        if [ "$ec" -ne 0 ] && [ -z "$state" ]; then state="unknown(rc=$ec)"; fi
+        ;;
+    esac
+    runtime="$(probe_service_runtime_identity "$service" 2>/dev/null)" || runtime="unknown"
+    [ -n "$runtime" ] || runtime="unknown"
+    artifact_state="$(probe_service_artifact_state "$service" 2>/dev/null)" || artifact_state="unknown"
+    [ -n "$artifact_state" ] || artifact_state="unknown"
+    if [ "$service" != "ralph-dashboard" ]; then
+      artifact="$(printf '%s\n' "$artifact_state" | sed -n 's/^artifact_sha=//p' | head -1)"
+      [ -n "$artifact" ] || artifact="unknown"
+    fi
+    case "$service" in
+      ralph-dashboard|ralph-api|ralph-live) source_head="$(probe_remote_head "$LIVE_HOST" 2>/dev/null || echo unknown)" ;;
+      ralph-engine) source_head="$(probe_remote_head "$DISCOVERY_HOST" 2>/dev/null || echo unknown)" ;;
+    esac
+    log "FINAL SERVICE [$service] running=$state health=$health artifact_sha=$artifact source_head=$source_head artifact_state={$artifact_state} runtime={$runtime}"
+  done
 }
 
 # ---- Portable time helpers (BSD date on macOS, GNU date on Linux) -----------
@@ -357,13 +536,15 @@ ralph_live_restart_safe() {
 # Returns 0 on match, 1 on any failure (caller rolls back).
 pull_and_assert() {
   local host="$1" prior head
+  record_touched_host "$host"
   local ec=0
   prior="$(probe_remote_head "$host")" || ec=$?
   if [ "$ec" -ne 0 ] || [ -z "$prior" ]; then
     log "✗ [$host] cannot read prior HEAD — aborting before any pull"
     return 1
   fi
-  PRIOR_SHA="$prior"   # export to caller for rollback
+  PRIOR_SHA="$(transaction_baseline_for_host "$host" 2>/dev/null || true)"
+  [ -n "$PRIOR_SHA" ] || PRIOR_SHA="$prior"
 
   # Idempotency / already-ahead: if the box already CONTAINS the merge sha
   # (HEAD == merge_sha, OR HEAD has advanced past it via a later merge),
@@ -505,6 +686,7 @@ timer_class_for() {
 # executor.
 install_and_verify_systemd_unit() {
   local host="$1" name="$2" enable_mode="$3" remote ec=0
+  record_touched_host "$host"
   remote="repo=$REPO_LIVE; unit=$name; installed=0; unit_dir=\$HOME/.config/systemd/user; mkdir -p \"\$unit_dir\"; for suffix in timer service; do src=\"\$repo/scripts/systemd/\$unit.\$suffix\"; dst=\"\$unit_dir/\$unit.\$suffix\"; if [ -f \"\$src\" ]; then if [ ! -f \"\$dst\" ] || ! diff -q \"\$src\" \"\$dst\" >/dev/null 2>&1; then install -m 644 \"\$src\" \"\$dst\" || exit 1; installed=1; fi; fi; done; if [ \"\$installed\" -eq 1 ]; then systemctl --user daemon-reload || exit 1; fi; repo_timer=\"\$repo/scripts/systemd/\$unit.timer\"; repo_service=\"\$repo/scripts/systemd/\$unit.service\"; installed_timer=\"\$unit_dir/\$unit.timer\"; installed_service=\"\$unit_dir/\$unit.service\""
   case "$enable_mode" in
     none) ;;
@@ -592,33 +774,83 @@ deploy_systemd_units() {
 
 # deploy_web_service <service> — ralph-api or ralph-dashboard on ralph-live.
 deploy_web_service() {
-  local service="$1" script unit health
+  local service="$1" script unit health activation_sha
   case "$service" in
     ralph-api)       script="scripts/deploy-api.sh";       unit="ralph-api";       health="localhost:4000/api/health" ;;
-    ralph-dashboard) script="scripts/deploy-dashboard.sh"; unit="ralph-dashboard"; health="localhost:3000" ;;
+    ralph-dashboard) script="scripts/deploy-dashboard.sh"; unit="ralph-dashboard"; health="localhost:3000/deploy-health" ;;
     *) log "✗ unknown web service: $service"; return 1 ;;
   esac
+  record_touched_service "$service"
 
   PRIOR_SHA=""
   if ! pull_and_assert "$LIVE_HOST"; then
     [ -n "$PRIOR_SHA" ] && rollback_box "$LIVE_HOST" "$PRIOR_SHA"
     return 1
   fi
+  activation_sha="$(probe_remote_head "$LIVE_HOST")" || return 1
   local ec=0
   run_service_deploy "$LIVE_HOST" "$script" || ec=$?
   if [ "$ec" -ne 0 ]; then
-    log "✗ [$service] deploy script failed — rolling back"
-    rollback_box "$LIVE_HOST" "$PRIOR_SHA"; return 1
+    log "✗ [$service] deploy script failed — rolling back + redeploying prior"
+    local rb=0
+    rollback_box "$LIVE_HOST" "$PRIOR_SHA" || rb=$?
+    if [ "$rb" -ne 0 ]; then
+      log "CRITICAL: [$service] rollback FAILED (rc=$rb) — refusing to redeploy while HEAD is untrusted; manual intervention required"
+      return 1
+    fi
+    local rec=0
+    recover_web_service_prior "$service" || rec=$?
+    if [ "$rec" -ne 0 ]; then
+      log "CRITICAL: [$service] prior-build redeploy FAILED (rc=$rec) during rollback — $service may be DOWN; manual intervention required"
+    fi
+    return 1
   fi
   if ! verify_web_service "$LIVE_HOST" "$unit" "$health"; then
     log "✗ [$service] verify failed — rolling back + redeploying prior"
-    rollback_box "$LIVE_HOST" "$PRIOR_SHA"
+    local rb=0
+    rollback_box "$LIVE_HOST" "$PRIOR_SHA" || rb=$?
+    if [ "$rb" -ne 0 ]; then
+      log "CRITICAL: [$service] rollback FAILED (rc=$rb) — refusing to redeploy while HEAD is untrusted; manual intervention required"
+      return 1
+    fi
     local rec=0
-    run_service_deploy "$LIVE_HOST" "$script" || rec=$?
+    recover_web_service_prior "$service" || rec=$?
     if [ "$rec" -ne 0 ]; then
       log "CRITICAL: [$service] prior-build redeploy FAILED (rc=$rec) during rollback — $service may be serving a stale/broken build; manual intervention required"
     fi
     return 1
+  fi
+  if [ "$service" = "ralph-dashboard" ]; then
+    local head artifact aec=0 hec=0
+    head="$(probe_remote_head "$LIVE_HOST")" || hec=$?
+    artifact="$(probe_dashboard_artifact_sha "$LIVE_HOST")" || aec=$?
+    if [ "$hec" -ne 0 ] || [ "$aec" -ne 0 ] || [ -z "$artifact" ] || [ "$artifact" != "$head" ]; then
+      log "✗ [$service] running artifact mismatch: artifact=${artifact:-UNKNOWN} checkout=${head:-UNKNOWN} — rolling back + redeploying prior"
+      local rb=0
+      rollback_box "$LIVE_HOST" "$PRIOR_SHA" || rb=$?
+      if [ "$rb" -ne 0 ]; then
+        log "CRITICAL: [$service] rollback FAILED (rc=$rb) — refusing to redeploy while HEAD is untrusted; manual intervention required"
+        return 1
+      fi
+      local rec=0
+      recover_web_service_prior "$service" || rec=$?
+      if [ "$rec" -ne 0 ]; then
+        log "CRITICAL: [$service] prior-build redeploy FAILED (rc=$rec) during rollback — $service may be serving a stale/broken build; manual intervention required"
+      fi
+      return 1
+    fi
+    log "✓ [$service] running artifact matches checkout HEAD=$head"
+  fi
+  if [ "$service" = "ralph-api" ]; then
+    local api_state api_artifact api_pid current_pid
+    api_state="$(probe_service_artifact_state ralph-api)" || api_state=""
+    api_artifact="$(printf '%s\n' "$api_state" | sed -n 's/^artifact_sha=//p' | head -1)"
+    api_pid="$(printf '%s\n' "$api_state" | sed -n 's/^main_pid=//p' | head -1)"
+    current_pid="$(box_ssh "$LIVE_HOST" "systemctl --user show ralph-api -p MainPID --value")" || current_pid=""
+    if [ "$api_artifact" != "$activation_sha" ] || [ -z "$api_pid" ] || [ "$api_pid" != "$current_pid" ]; then
+      log "✗ [$service] process-bound artifact state mismatch: marker_sha=${api_artifact:-UNKNOWN} expected=$activation_sha marker_pid=${api_pid:-UNKNOWN} current_pid=${current_pid:-UNKNOWN}"
+      return 1
+    fi
   fi
   log "✓ [$service] deployed + verified"
   return 0
@@ -632,14 +864,20 @@ deploy_web_service() {
 # Restart is NOT gated on the market window or --allow-restart (both were
 # vestigial once discovery and live stopped sharing a box).
 deploy_engine() {
+  record_touched_service "ralph-engine"
   PRIOR_SHA=""
   if ! pull_and_assert "$DISCOVERY_HOST"; then
     [ -n "$PRIOR_SHA" ] && rollback_box "$DISCOVERY_HOST" "$PRIOR_SHA"
     return 1
   fi
-  local ec=0
+  local ec=0 activation_sha
+  activation_sha="$(probe_remote_head "$DISCOVERY_HOST")" || return 1
   ssh "${SSH_OPTS[@]}" "$DISCOVERY_HOST" "systemctl --user restart ralph-engine" || ec=$?
   if [ "$ec" -ne 0 ]; then log "✗ [ralph-engine] restart failed"; return 1; fi
+  record_service_artifact_state "ralph-engine" "$DISCOVERY_HOST" user restart "$activation_sha" || {
+    log "✗ [ralph-engine] could not record process-bound artifact state"
+    return 1
+  }
   log "✓ [ralph-engine] restarted (new code live)"
   return 0
 }
@@ -671,12 +909,19 @@ deploy_code_sync() {
 # hot-reload (no restart). Restart only with --allow-restart AND the safety
 # gate. Sets DEPLOY_QUEUED=1 (→ overall exit 42) when a restart is gated.
 deploy_live() {
+  record_touched_service "ralph-live"
   PRIOR_SHA=""
   if ! pull_and_assert "$LIVE_HOST"; then
     [ -n "$PRIOR_SHA" ] && rollback_box "$LIVE_HOST" "$PRIOR_SHA"
     return 1
   fi
+  local activation_sha
+  activation_sha="$(probe_remote_head "$LIVE_HOST")" || return 1
   if [ "$ALLOW_RESTART" -ne 1 ]; then
+    record_service_artifact_state "ralph-live" "$LIVE_HOST" system hot-reload-no-restart "$activation_sha" || {
+      log "✗ [ralph-live] could not record process-bound artifact state"
+      return 1
+    }
     log "= [ralph-live] hot-reload path — code deployed, NO restart (executor hot-reloads config within 60s)"
     return 0
   fi
@@ -697,6 +942,10 @@ deploy_live() {
       fi
       return 1
     fi
+    record_service_artifact_state "ralph-live" "$LIVE_HOST" system restart "$activation_sha" || {
+      log "✗ [ralph-live] could not record process-bound artifact state"
+      return 1
+    }
     log "✓ [ralph-live] restarted + verified"
     return 0
   fi
@@ -759,6 +1008,24 @@ usage() {
   exit 2
 }
 
+deploy_services() {
+  local services="$1" failed=0 svc
+  capture_transaction_baselines "$services" || return 1
+  for svc in $services; do
+    case "$svc" in
+      ralph-api|ralph-dashboard) deploy_web_service "$svc" || failed=1 ;;
+      ralph-engine)              deploy_engine       || failed=1 ;;
+      ralph-live)                deploy_live         || failed=1 ;;
+      code-sync)                 deploy_code_sync    || failed=1 ;;
+      systemd-units)             deploy_systemd_units || failed=1 ;;
+    esac
+    # Transactional fail-fast: once a service rolls back, no later service or
+    # code-sync pull may reintroduce the failed merge SHA on that host.
+    [ "$failed" -eq 0 ] || return 1
+  done
+  return 0
+}
+
 main() {
   local arg
   for arg in "$@"; do
@@ -802,19 +1069,9 @@ main() {
   log "deploying $MERGE_SHA → services: $services (allow_restart=$ALLOW_RESTART)"
 
   DEPLOY_QUEUED=0
-  local failed=0 svc
-  for svc in $services; do
-    case "$svc" in
-      ralph-api|ralph-dashboard) deploy_web_service "$svc" || failed=1 ;;
-      ralph-engine)              deploy_engine       || failed=1 ;;
-      ralph-live)                deploy_live         || failed=1 ;;
-      code-sync)                 deploy_code_sync    || failed=1 ;;
-      systemd-units)             deploy_systemd_units || failed=1 ;;
-    esac
-  done
-
-  if [ "$failed" -eq 1 ]; then
-    log "✗ deploy FAILED — at least one service was rolled back."
+  if ! deploy_services "$services"; then
+    log "✗ deploy FAILED — halted after first failure; no later service/code-sync ran."
+    report_failure_state
     exit 1
   fi
   if [ "${DEPLOY_QUEUED:-0}" -eq 1 ]; then

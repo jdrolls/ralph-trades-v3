@@ -97,10 +97,8 @@ echo ""
 # Step 6: Stop running services
 echo -e "${YELLOW}Step 6: Stopping Ralph services...${NC}"
 pkill -f "python3 -m src.main" || true
-pkill -f "bun run src/index" || true
-pkill -f "next dev" || true
 sleep 2
-echo -e "${GREEN}✓ Services stopped${NC}"
+echo -e "${GREEN}✓ Engine stopped; API/dashboard lifecycle remains systemd-owned${NC}"
 echo ""
 
 # Step 7: Restart services
