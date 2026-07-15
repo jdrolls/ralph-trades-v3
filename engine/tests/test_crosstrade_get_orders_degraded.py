@@ -49,6 +49,18 @@ def test_confirmed_empty_does_not_raise_when_strict():
                        raise_on_degraded=True) == []
 
 
+def test_explicit_failure_with_empty_orders_raises_when_strict():
+    body = {"orders": [], "count": 0, "success": False, "error": "upstream unavailable"}
+    try:
+        _get_orders(body, raise_on_degraded=True)
+    except CrossTradeAPIError:
+        pass
+    else:
+        raise AssertionError("explicit failure envelope must not masquerade as no working orders")
+
+    assert _get_orders(body) == []
+
+
 def test_dict_with_orders_returned_when_strict():
     body = {"orders": [{"orderId": "aaa", "instrument": "MES JUN26",
                         "orderType": "stop"}],

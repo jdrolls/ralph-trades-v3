@@ -254,7 +254,8 @@ class CrossTradeClient:
         CrossTradeAPIError instead of normalizing to []. Without this a degraded
         read masquerades as 'no open positions', so a consumer that treats [] as
         'confirmed flat' (the follower-liveness heartbeat) silently fails OPEN.
-        Default False preserves every existing caller byte-for-byte.
+        An explicit success=false is degraded even if positions is a list. Default
+        False preserves every existing caller byte-for-byte.
 
         #898 gap-4: a body that CARRIES the 'positions' key but whose value is not a
         list — {'positions': null} or an error envelope like
@@ -268,6 +269,10 @@ class CrossTradeClient:
         else:
             result = await self.get("/positions")
         # Response format: {"positions": [...], "count": N, "success": true}
+        if raise_on_degraded and isinstance(result, dict) and result.get("success") is False:
+            raise CrossTradeAPIError(
+                f"failed /positions response: {str(result)[:200]}"
+            )
         if isinstance(result, dict) and "positions" in result:
             val = result["positions"]
             if isinstance(val, list):
@@ -296,7 +301,8 @@ class CrossTradeClient:
         /orders read masquerades as 'no working orders', so a consumer that treats
         [] as 'no resting bracket legs' (the #841 recovered-seat leftover-leg net)
         silently fails OPEN and leaves a resting leg uncleared. Default False
-        preserves every existing caller byte-for-byte.
+        preserves every existing caller byte-for-byte. An explicit success=false
+        is degraded even if orders is a list.
 
         #898 gap-4: a body that CARRIES the 'orders' key but whose value is not a
         list — {'orders': null} or an error envelope like
@@ -308,6 +314,10 @@ class CrossTradeClient:
             result = await self.get(f"/orders?account={account}")
         else:
             result = await self.get("/orders")
+        if raise_on_degraded and isinstance(result, dict) and result.get("success") is False:
+            raise CrossTradeAPIError(
+                f"failed /orders response: {str(result)[:200]}"
+            )
         if isinstance(result, dict) and "orders" in result:
             val = result["orders"]
             if isinstance(val, list):

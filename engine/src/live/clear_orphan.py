@@ -81,7 +81,10 @@ async def broker_position_for(broker_account: str, instrument_id: str):
     client = CrossTradeClient(auth)
     trader = CrossTradeTrader(client)
     try:
-        positions = await trader.get_positions(account_name=broker_account)
+        positions = await trader.get_positions(
+            account_name=broker_account,
+            raise_on_degraded=True,
+        )
     finally:
         await client.close()
     base = instrument_id.split(".")[0]  # "MES.v.0" -> "MES"
@@ -162,7 +165,10 @@ async def flatten_unmatched(account: str, instrument_base: str, confirm: bool) -
     trader = CrossTradeTrader(client)
     try:
         open_pos = None
-        positions = await trader.get_positions(account_name=account)
+        positions = await trader.get_positions(
+            account_name=account,
+            raise_on_degraded=True,
+        )
         for p in positions:
             p_base = (p.instrument or "").split(" ")[0]
             if p_base.upper() == base:
