@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import sys
 import types
 from datetime import datetime
@@ -24,6 +25,7 @@ def _shim_key(key: str) -> bool:
         or key == "src"
         or key.startswith("src.")
         or key == "refresh_winner_scores"
+        or key == "bulk_refresh_winners"
     )
 
 
@@ -107,13 +109,22 @@ def import_refresh_module():
     return importlib.import_module("refresh_winner_scores")
 
 
-def build_payload(trades_df, fresh_data_end, window_days: int = 30) -> dict:
+def import_bulk_module():
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    sys.modules.pop("bulk_refresh_winners", None)
+    return importlib.import_module("bulk_refresh_winners")
+
+
+def build_payload(trades_df, fresh_data_end, window_days: int = 30, window_end=None) -> dict:
     return import_refresh_module().build_fresh_trades_payload(
-        trades_df, fresh_data_end, window_days=window_days
+        trades_df, fresh_data_end, window_end=window_end or fresh_data_end,
+        window_days=window_days
     )
 
 
-def test_windows_to_trailing_30d_by_latest_exit():
+def test_windows_to_same_trailing_30d_as_recent_score():
     df = pd.DataFrame({
         "EntryTime": pd.to_datetime(["2026-01-01", "2026-01-25", "2026-02-10", "2026-02-28"]),
         "ExitTime": pd.to_datetime(["2026-01-02", "2026-01-26", "2026-02-11", "2026-03-01"]),
@@ -124,10 +135,13 @@ def test_windows_to_trailing_30d_by_latest_exit():
         "Profit": [10, -10, 20, -20],
     })
 
-    payload = build_payload(df, datetime(2026, 3, 2), window_days=30)
+    payload = build_payload(
+        df, datetime(2026, 3, 2), window_days=30,
+        window_end=datetime(2026, 3, 20),
+    )
 
-    assert [trade["Profit"] for trade in payload["trades"]] == [20.0, -20.0]
-    assert payload["data_start"] == pd.Timestamp("2026-02-10")
+    assert [trade["Profit"] for trade in payload["trades"]] == [-20.0]
+    assert payload["data_start"] == pd.Timestamp("2026-02-18")
 
 
 def test_record_shape_and_types():
@@ -208,7 +222,7 @@ def test_empty_df_returns_empty():
     fresh_data_end = datetime(2026, 3, 3)
     expected = {
         "trades": [],
-        "data_start": None,
+        "data_start": pd.Timestamp("2026-02-17"),
         "data_end": fresh_data_end,
         "window_days": 14,
     }
@@ -217,13 +231,260 @@ def test_empty_df_returns_empty():
     assert build_payload(pd.DataFrame(), fresh_data_end, window_days=14) == expected
 
 
+class _Nested:
+    def __init__(self, db):
+        self.db = db
+
+    def __enter__(self):
+        self.db.in_savepoint = True
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.db.in_savepoint = False
+        return False
+
+
+class RecordingDb:
+    """Small transaction fake that models payload failure isolation."""
+
+    def __init__(self, fail_payload=False):
+        self.fail_payload = fail_payload
+        self.in_savepoint = False
+        self.poisoned = False
+        self.calls = []
+        self.commits = 0
+
+    def execute(self, sql, params=None):
+        sql = str(sql)
+        params = dict(params or {})
+        self.calls.append((sql, params))
+        if self.fail_payload and "INSERT INTO winner_fresh_trades" in sql:
+            if not self.in_savepoint:
+                self.poisoned = True
+            raise RuntimeError("synthetic payload upsert failure")
+        return self
+
+    def begin_nested(self):
+        return _Nested(self)
+
+    def commit(self):
+        if self.poisoned:
+            raise RuntimeError("transaction poisoned")
+        self.commits += 1
+
+
+def _computed(payload, run_ts):
+    return {
+        "winner_id": "winner-all-fleet",
+        "strategy_type": "trend",
+        "instrument": "ES.v.0",
+        "old_score": 80.0,
+        "error": None,
+        "trigger": "weekly",
+        "run_ts": run_ts,
+        "fresh_score": 75.0,
+        "fresh_data_end": payload["data_end"],
+        "fresh_net_profit": 500.0,
+        "fresh_total_trades": len(payload["trades"]),
+        "fresh_win_rate": 0.5,
+        "fresh_profit_factor": 1.5,
+        "fresh_max_drawdown": 100.0,
+        "fresh_avg_trade": 25.0,
+        "fresh_data_start": payload["data_start"],
+        "fresh_data_days": 30,
+        "forward_score": 70.0,
+        "recent_score": 60.0,
+        "fresh_trades_payload": payload,
+    }
+
+
+def _winner():
+    return {
+        "id": "winner-all-fleet",
+        "strategy_type_id": "trend",
+        "instrument_id": "ES.v.0",
+        "parameters": {},
+        "created_at": datetime(2026, 1, 1),
+        "apex_potential_score": 80.0,
+        "status": "validated",
+    }
+
+
+def _assert_scoped_synchronized_writes(db, run_ts):
+    assert len(db.calls) == 3
+    sql = [statement for statement, _params in db.calls]
+    assert "UPDATE winners" in sql[0]
+    assert "INSERT INTO winner_score_history" in sql[1]
+    assert "INSERT INTO winner_fresh_trades" in sql[2]
+    assert all("live_strategies" not in statement for statement in sql)
+
+    score_params = db.calls[0][1]
+    history_params = db.calls[1][1]
+    payload_params = db.calls[2][1]
+    assert score_params["now"] == run_ts
+    assert history_params["computed_at"] == run_ts
+    assert payload_params["computed_at"] == run_ts
+    assert payload_params["window_days"] == 30
+    assert payload_params["data_end"] == datetime(2026, 3, 3)
+    assert json.loads(payload_params["trades"]) == []
+
+
+def test_standard_refresh_builds_empty_payload_for_non_live_winner(monkeypatch):
+    refresh = import_refresh_module()
+    calls = []
+
+    def fake_backtest(*args, data_start=None, return_trades=False, **kwargs):
+        calls.append({"data_start": data_start, "return_trades": return_trades})
+        result = {
+            "total_trades": 0,
+            "net_profit": 0.0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "max_drawdown": 0.0,
+            "avg_trade": 0.0,
+            "data_start": datetime(2026, 2, 1),
+            "data_end": datetime(2026, 3, 3),
+            "data_days": 30,
+        }
+        if return_trades:
+            result["trades_df"] = pd.DataFrame()
+        return result
+
+    monkeypatch.setattr(refresh, "run_backtest_on_window", fake_backtest)
+    computed = refresh.compute_winner_scores(
+        _winner(), "weekly", datetime(2026, 3, 4, 12, 0)
+    )
+
+    assert calls[0]["return_trades"] is True
+    assert calls[2]["return_trades"] is True
+    assert computed["fresh_trades_payload"] == {
+        "trades": [],
+        "data_start": pd.Timestamp("2026-02-02T12:00:00"),
+        "data_end": datetime(2026, 3, 3),
+        "window_days": 30,
+    }
+
+
+def test_standard_refresh_payload_scope_and_timestamp_sync():
+    refresh = import_refresh_module()
+    run_ts = datetime(2026, 3, 4, 12, 0, 1, 234567)
+    payload = build_payload(pd.DataFrame(), datetime(2026, 3, 3))
+    db = RecordingDb()
+
+    refresh.persist_winner_scores(db, _winner(), _computed(payload, run_ts))
+    db.commit()
+
+    _assert_scoped_synchronized_writes(db, run_ts)
+    assert db.commits == 1
+
+
+def test_standard_refresh_payload_failure_preserves_score_history_commit():
+    refresh = import_refresh_module()
+    run_ts = datetime(2026, 3, 4, 12, 0)
+    payload = build_payload(pd.DataFrame(), datetime(2026, 3, 3))
+    db = RecordingDb(fail_payload=True)
+
+    refresh.persist_winner_scores(db, _winner(), _computed(payload, run_ts))
+    db.commit()
+
+    assert db.commits == 1
+    assert "UPDATE winners" in db.calls[0][0]
+    assert "INSERT INTO winner_score_history" in db.calls[1][0]
+    assert "INSERT INTO winner_fresh_trades" in db.calls[2][0]
+
+
+def _bulk_fresh():
+    return {
+        "total_trades": 0,
+        "net_profit": 0.0,
+        "win_rate": 0.0,
+        "profit_factor": 0.0,
+        "max_drawdown": 0.0,
+        "avg_trade": 0.0,
+        "data_start": datetime(2026, 2, 1),
+        "data_end": datetime(2026, 3, 3),
+        "data_days": 30,
+    }
+
+
+def test_bulk_refresh_payload_scope_and_timestamp_sync():
+    bulk = import_bulk_module()
+    run_ts = datetime(2026, 3, 4, 12, 0, 1, 234567)
+    payload = build_payload(pd.DataFrame(), datetime(2026, 3, 3))
+    db = RecordingDb()
+
+    bulk.persist_bulk_winner_refresh(
+        db,
+        wid="winner-all-fleet",
+        now=run_ts,
+        fresh_score=75.0,
+        forward_score=70.0,
+        recent_score=60.0,
+        fresh=_bulk_fresh(),
+        trigger="weekly",
+        fresh_trades_payload=payload,
+        text_fn=lambda sql: sql,
+    )
+    db.commit()
+
+    _assert_scoped_synchronized_writes(db, run_ts)
+    assert db.commits == 1
+
+
+def test_bulk_refresh_payload_failure_preserves_score_history_commit():
+    bulk = import_bulk_module()
+    run_ts = datetime(2026, 3, 4, 12, 0)
+    payload = build_payload(pd.DataFrame(), datetime(2026, 3, 3))
+    db = RecordingDb(fail_payload=True)
+
+    bulk.persist_bulk_winner_refresh(
+        db,
+        wid="winner-all-fleet",
+        now=run_ts,
+        fresh_score=75.0,
+        forward_score=70.0,
+        recent_score=60.0,
+        fresh=_bulk_fresh(),
+        trigger="weekly",
+        fresh_trades_payload=payload,
+        text_fn=lambda sql: sql,
+    )
+    db.commit()
+
+    assert db.commits == 1
+    assert "UPDATE winners" in db.calls[0][0]
+    assert "INSERT INTO winner_score_history" in db.calls[1][0]
+    assert "INSERT INTO winner_fresh_trades" in db.calls[2][0]
+
+
+def test_bulk_worker_builds_payload_from_every_fresh_backtest():
+    source = Path(__file__).with_name("bulk_refresh_winners.py").read_text()
+    assert "fresh = _run_window(return_trades=True)" in source
+    assert "recent = _run_window(start=recent_start, return_trades=True)" in source
+    assert 'recent.get("trades_df")' in source
+    assert "fresh_trades_payload = build_fresh_trades_payload(" in source
+    assert "persist_bulk_winner_refresh(" in source
+
+
+def test_bulk_recent_failure_cannot_reuse_a_prior_winners_payload():
+    source = Path(__file__).with_name("bulk_refresh_winners.py").read_text()
+    recent_block = source[source.index("# 3. RECENT — last 30 days"):source.index("# Persist")]
+    assert recent_block.index("recent = None") < recent_block.index("try:")
+    assert 'recent.get("trades_df") if recent is not None else None' in recent_block
+
+
 if __name__ == "__main__":
     tests = [
-        test_windows_to_trailing_30d_by_latest_exit,
+        test_windows_to_same_trailing_30d_as_recent_score,
         test_record_shape_and_types,
         test_profit_passthrough,
         test_non_finite_floats_are_none_and_payload_is_json_safe,
         test_empty_df_returns_empty,
+        test_standard_refresh_payload_scope_and_timestamp_sync,
+        test_standard_refresh_payload_failure_preserves_score_history_commit,
+        test_bulk_refresh_payload_scope_and_timestamp_sync,
+        test_bulk_refresh_payload_failure_preserves_score_history_commit,
+        test_bulk_worker_builds_payload_from_every_fresh_backtest,
     ]
     failures = 0
     for test_fn in tests:

@@ -206,6 +206,18 @@ export interface Winner {
   ft_forward_score_pa?: number | null;
 }
 
+export type EvidenceHealth = 'strong' | 'passing' | 'degraded' | 'critical' | 'insufficient' | 'unavailable' | 'stale';
+export interface ScoreEvidence { kind: 'recent_proxy_30d' | 'fresh_proxy_all_history' | 'discovery_apex_simulation'; value: number | null; valid: boolean; classification: EvidenceHealth; scored_at: string | null; trade_count: number | null }
+export interface DecisionBrief {
+  identity: { id: string; name: string | null; strategy_type: string; instrument: string; timeframe: string; winner_mode: string | null };
+  verification: { current_level: 'L0'|'L1'|'L2'|'L3'; stages: Array<{ level:'L0'|'L1'|'L2'|'L3'; label:string; grain:'winner'|'seat'; status:'passed'|'pending'|'in_progress'|'failed'|'locked'; detail:string }>; seats: Array<{ id:number; sim_account_id:number; account_name:string|null; role:'bench'|'live'; is_enabled:boolean; account_active:boolean; execution_status:string; execution_verified_at:string|null; matched_trades:number; t0_count:number; t1_count:number; t2_count:number; regime_buckets_covered:number; pnl_gap:number|null; fail_reason:string|null; archetype_key:string|null; archetype_status:string|null; inherited_status:string|null; firm:string|null; account_size:number|null; promotion_cap_block_reason:string|null }> };
+  edge: { status:string; validated_at:string|null; oos_trade_count:number|null; oos_expectancy:number|null; oos_ci_low:number|null; discovery_data_end:string|null };
+  evidence: { health:EvidenceHealth; recent:ScoreEvidence; fresh:ScoreEvidence; original:ScoreEvidence; freshness:{fresh_data_end:string|null;staleness_days:number|null;stale:boolean}; synchronization:'current'|'missing'|'mismatched'|'empty'; warning:string|null; models_comparable:false };
+  deployment: { eligible:boolean; already_live:boolean; invariant_enforced:boolean; promotion_seat_id:number|null; promotion_cap_blocker:string|null; recommended_firm:{firm:string;account_size:number|null;compatible:boolean;available_account_count:number;recommended_account:{sim_account_id:number;account_name:string|null;status:string|null}|null;estimated_cost_to_funded:number|null;diversification_impact:{enabled_strategy_count:number;impact:'none'|'loaded'|'concentrated';message:string}}|null };
+  blockers:Array<{code:string;severity:'critical'|'warning'|'info';message:string}>; next_action:{kind:'investigate_evidence'|'view_live'|'review_deployment'|'view_bench_eligibility'|'view_validation'|'none';label:string};
+}
+export interface BacktestHistory { winner_id:string; synchronization:{status:'current'|'missing'|'mismatched'|'empty';score_computed_at:string|null;payload_computed_at:string|null;reason:string|null}; window:{days:number;start:string|null;end:string|null;data_through:string|null;computed_at:string|null}; timezone:'America/New_York';scale:{contracts:1;label:'Per 1 contract'};aggregates:{net_pnl:number;profit_factor:number|null;wins:number;losses:number;max_drawdown:number;total_trades:number};trades:Array<{id:number;direction:'Long'|'Short';entry_price:number;exit_price:number;pnl:number;result:'win'|'loss';exit_reason:string|null;entry_time:string|null;exit_time:string|null;trading_day:string|null}> }
+
 export interface LeaderboardEntry extends Winner {
   optimization_score: number;
   phase1_score: number;
@@ -755,6 +767,8 @@ export const api = {
     refined_improvement_pct: number;
     refinement_runs: Run[];
   }>(`/api/winners/${id}/refinement`),
+  winnerDecisionBrief: (id: string) => fetchAPI<DecisionBrief>(`/api/winners/${id}/decision-brief`),
+  winnerBacktestHistory: (id: string) => fetchAPI<BacktestHistory>(`/api/winners/${id}/backtest-history`),
   refinementQueue: () => fetchAPI<Winner[]>('/api/refinement/queue'),
   refinementStats: () => fetchAPI<{
     pending: number;

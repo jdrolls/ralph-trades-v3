@@ -150,6 +150,7 @@ def fake_run_backtest_on_window(
     params: dict,
     data_start: datetime | None = None,
     data_end: datetime | None = None,
+    return_trades: bool = False,
 ) -> dict:
     if params.get("force_error"):
         return {"error": "synthetic failure"}
@@ -172,7 +173,7 @@ def fake_run_backtest_on_window(
     win_rate = float(wins / total_trades)
     profit_factor = float(1.2 + (stable % 10) / 10)
 
-    return {
+    result = {
         "total_trades": total_trades,
         "net_profit": net_profit,
         "win_rate": win_rate,
@@ -183,6 +184,17 @@ def fake_run_backtest_on_window(
         "data_end": datetime(2026, 2, 1) + timedelta(days=bucket_offset),
         "data_days": 31,
     }
+    if return_trades:
+        result["trades_df"] = __import__("pandas").DataFrame({
+            "EntryTime": [datetime(2026, 1, 30)],
+            "ExitTime": [datetime(2026, 1, 31)],
+            "Direction": ["Long"],
+            "EntryPrice": [100.0],
+            "ExitPrice": [101.0],
+            "ExitReason": ["TP"],
+            "Profit": [10.0],
+        })
+    return result
 
 
 class FakeDb:
@@ -195,6 +207,16 @@ class FakeDb:
 
     def commit(self) -> None:
         return None
+
+    class _Nested:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            return False
+
+    def begin_nested(self):
+        return self._Nested()
 
 
 class ForkProcessPoolExecutor(RealProcessPoolExecutor):
@@ -327,7 +349,7 @@ def test_worker_count_does_not_change_persisted_payloads(monkeypatch):
     parallel_payloads = run_compute_persist_pipeline(refresh, winners, workers=4)
 
     assert sequential_payloads == parallel_payloads
-    assert len(sequential_payloads) == 4
+    assert len(sequential_payloads) == 6
     assert [payload["wid"] for payload in sequential_payloads if "wid" in payload] == [
         "winner-001",
         "winner-003",
