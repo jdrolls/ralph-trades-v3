@@ -1,13 +1,14 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
-import { api, LeaderboardEntry, Category, PropFirm, PropFarmCandidate, FirmScoreCoverage, CandidateEntry } from '@/lib/api';
+import { api, LeaderboardEntry, FirmCategory, PropFirm, PropFarmCandidate, FirmScoreCoverage, CandidateEntry } from '@/lib/api';
 import DataTable, { Column } from '@/components/DataTable';
 import StatusBadge, { RefinementStatus } from '@/components/StatusBadge';
 import CategoryLeaderboard from '@/components/CategoryLeaderboard';
 import CandidateLeaderboard from '@/components/CandidateLeaderboard';
 import ScoreAgeBadge from '@/components/ScoreAgeBadge';
+import { RequestEpoch } from '@/lib/request-epoch';
 
 type PhaseTab = 'all' | '1' | '2' | '3';
 type ProfitPeriod = '30' | '90' | '365';
@@ -118,15 +119,14 @@ export default function LeaderboardPage() {
   const [selectedFirm, setSelectedFirm] = useState<PropFirm>('apex');
   const [firmCandidates, setFirmCandidates] = useState<PropFarmCandidate[]>([]);
   const [firmTotal, setFirmTotal] = useState(0);
-  const [firmCategories, setFirmCategories] = useState<any[]>([]);
-  const [firmCategoriesTotal, setFirmCategoriesTotal] = useState(0);
+  const [firmCategories, setFirmCategories] = useState<FirmCategory[]>([]);
+  const [categoryError, setCategoryError] = useState(false);
   const [firmCoverage, setFirmCoverage] = useState<FirmScoreCoverage | null>(null);
 
   // Individual view state
   const [winners, setWinners] = useState<LeaderboardEntry[]>([]);
   
   // Category view state
-  const [categories, setCategories] = useState<Category[]>([]);
   const [expandedCategory, setExpandedCategory] = useState<string | null>(null);
   const [categoryPhase, setCategoryPhase] = useState<CategoryPhase>('1'); // V3.14.3: Default to P1
 
@@ -148,12 +148,14 @@ export default function LeaderboardPage() {
   // V6: Default ON — pre-Databento (NT-era) scores were contaminated. The data-truth
   // posture is to show only post-2026-04-26 fresh-scored winners by default.
   const [hideStale, setHideStale] = useState(true);
+  const [eligibleOnly, setEligibleOnly] = useState(false);
   const [advancedFilters, setAdvancedFilters] = useState<AdvancedFilters>({});
   const [profitPeriod, setProfitPeriod] = useState<ProfitPeriod>('90');
   const [sortConfig, setSortConfig] = useState<{ key: string; order: 'asc' | 'desc' }>({
     key: 'optimization_score',
     order: 'desc',
   });
+  const loadEpoch = useRef(new RequestEpoch());
   const pageSize = 25;
 
   useEffect(() => {
@@ -165,6 +167,7 @@ export default function LeaderboardPage() {
 
   // Load data based on view mode
   const loadData = useCallback(async () => {
+    const requestEpoch = loadEpoch.current.begin();
     setLoading(true);
     try {
       // Map sort key for category view
@@ -193,11 +196,12 @@ export default function LeaderboardPage() {
           order: sortConfig.order,
           ...candidateFilters,
         });
+        if (!loadEpoch.current.isCurrent(requestEpoch)) return;
         setCandidates(result.candidates);
         setTotal(result.pagination.total);
         setCandidateError(false);
-      } else if (viewMode === 'category' && selectedFirm !== 'apex') {
-        // Firm-specific categories view
+      } else if (viewMode === 'category') {
+        // One canonical category product for Apex and every firm.
         const phaseForFirm = categoryPhase === '2' ? 'pa' : 'eval';
         const result = await api.firmCategories({
           firm: selectedFirm,
@@ -206,27 +210,15 @@ export default function LeaderboardPage() {
           offset: (page - 1) * pageSize,
           sort: categorySortMap[sortConfig.key] || 'score',
           order: sortConfig.order,
-        });
-        setFirmCategories(result.categories || []);
-        setFirmCategoriesTotal(result.pagination?.total || 0);
-        setTotal(result.pagination?.total || 0);
-        setCategories([]); // clear Apex categories
-      } else if (viewMode === 'category') {
-        // Standard Apex categories
-        setFirmCategories([]); // clear firm categories
-        const result = await api.categories({
-          limit: pageSize,
-          offset: (page - 1) * pageSize,
           strategy: filters.strategy || undefined,
           instrument: filters.instrument || undefined,
-          sort: categorySortMap[sortConfig.key] || 'score',
-          order: sortConfig.order,
-          min_score: advancedFilters.min_score,
-          phase: categoryPhase,
-          ...(showLegacy ? { include_legacy: true } : {}),
+          hide_stale: hideStale,
+          eligible_only: eligibleOnly,
         });
-        setCategories(result.categories);
-        setTotal(result.pagination.total);
+        if (!loadEpoch.current.isCurrent(requestEpoch)) return;
+        setFirmCategories(result.categories || []);
+        setTotal(result.pagination?.total || 0);
+        setCategoryError(false);
       } else if (selectedFirm !== 'apex') {
         // Firm-specific view - use prop-farm/candidates endpoint
         const phaseForFirm = activeTab === '2' ? 'pa' : 'eval';
@@ -236,6 +228,7 @@ export default function LeaderboardPage() {
           limit: pageSize,
           offset: (page - 1) * pageSize,
         });
+        if (!loadEpoch.current.isCurrent(requestEpoch)) return;
         setFirmCandidates(result.candidates);
         setFirmTotal(result.pagination.total);
         setTotal(result.pagination.total);
@@ -257,21 +250,27 @@ export default function LeaderboardPage() {
           ...(showLegacy ? { include_legacy: 'true' } : {}),
           hide_stale: hideStale,
         });
+        if (!loadEpoch.current.isCurrent(requestEpoch)) return;
         setWinners(result.winners);
         setTotal(result.pagination.total);
       }
     } catch (error) {
+      if (!loadEpoch.current.isCurrent(requestEpoch)) return;
       console.error('Failed to load leaderboard:', error);
       // Don't leave a stale candidate table looking current — a stale gate
       // verdict is more misleading than a stale score. Clear + flag for a banner.
       if (viewMode === 'candidate') {
         setCandidates([]);
         setCandidateError(true);
+      } else if (viewMode === 'category') {
+        setFirmCategories([]);
+        setTotal(0);
+        setCategoryError(true);
       }
     } finally {
-      setLoading(false);
+      if (loadEpoch.current.isCurrent(requestEpoch)) setLoading(false);
     }
-  }, [viewMode, activeTab, page, filters, advancedFilters, sortConfig, profitPeriod, categoryPhase, showLegacy, hideStale, selectedFirm, candidateFilters]);
+  }, [viewMode, activeTab, page, filters, advancedFilters, sortConfig, profitPeriod, categoryPhase, showLegacy, hideStale, eligibleOnly, selectedFirm, candidateFilters]);
 
   useEffect(() => {
     loadData();
@@ -605,19 +604,27 @@ export default function LeaderboardPage() {
         </div>
         
         <div className="flex items-center gap-4 flex-wrap">
-        {/* V6: Hide Stale toggle — default ON. Pre-2026-04-26 fresh_score_at = NT-era contaminated data. */}
-        <label className="flex items-center gap-2 cursor-pointer" title="Hide winners scored on pre-Databento data (NT-era, contaminated). Default ON.">
+        {viewMode !== 'candidate' && <div className="flex items-center gap-2" title="Hide rows whose current data cutoff is older than five days or unknown.">
           <span className="text-xs text-ralph-muted">Hide Stale</span>
-          <div
+          <button type="button" role="switch" aria-checked={hideStale} aria-label="Hide stale leaderboard rows"
             onClick={() => { setHideStale(!hideStale); setPage(1); }}
             className={`w-9 h-5 rounded-full transition-colors relative ${hideStale ? 'bg-ralph-accent' : 'bg-ralph-border'}`}
           >
             <div className={`w-3.5 h-3.5 bg-white rounded-full absolute top-0.5 transition-transform ${hideStale ? 'translate-x-4' : 'translate-x-0.5'}`} />
-          </div>
-        </label>
+          </button>
+        </div>}
 
-        {/* Show Legacy Toggle */}
-        <label className="flex items-center gap-2 cursor-pointer" title="Show archived winners from the pre-V5 engine">
+        {viewMode === 'category' && <div className="flex items-center gap-2" title="Show only categories currently eligible under the selected firm's scoring lens.">
+          <span className="text-xs text-ralph-muted">Eligible only</span>
+          <button type="button" role="switch" aria-checked={eligibleOnly} aria-label="Show eligible categories only"
+            onClick={() => { setEligibleOnly(!eligibleOnly); setPage(1); }}
+            className={`w-9 h-5 rounded-full transition-colors relative ${eligibleOnly ? 'bg-ralph-accent' : 'bg-ralph-border'}`}
+          >
+            <div className={`w-3.5 h-3.5 bg-white rounded-full absolute top-0.5 transition-transform ${eligibleOnly ? 'translate-x-4' : 'translate-x-0.5'}`} />
+          </button>
+        </div>}
+
+        {viewMode === 'individual' && <label className="flex items-center gap-2 cursor-pointer" title="Show archived winners from the pre-V5 engine">
           <span className="text-xs text-ralph-muted">Show Legacy</span>
           <div
             onClick={() => { setShowLegacy(!showLegacy); setPage(1); }}
@@ -625,7 +632,7 @@ export default function LeaderboardPage() {
           >
             <div className={`w-3.5 h-3.5 bg-white rounded-full absolute top-0.5 transition-transform ${showLegacy ? 'translate-x-4' : 'translate-x-0.5'}`} />
           </div>
-        </label>
+        </label>}
 
         {/* View Mode Toggle */}
         <div className="flex bg-ralph-bg rounded-lg p-1 border border-ralph-border">
@@ -724,6 +731,7 @@ export default function LeaderboardPage() {
               onChange={(e) => {
                 setSelectedFirm(e.target.value as PropFirm);
                 setPage(1);
+                setExpandedCategory(null);
               }}
               className="bg-ralph-bg border border-ralph-border rounded px-3 py-1.5 text-sm text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
             >
@@ -972,152 +980,20 @@ export default function LeaderboardPage() {
             </div>
           )}
         </>
-      ) : viewMode === 'category' && selectedFirm !== 'apex' ? (
-        /* Firm-specific categories table */
-        <>
-          <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
-            {/* Desktop table — hidden below lg */}
-            <div className="hidden lg:block">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-ralph-border text-ralph-muted text-left">
-                    <th className="px-4 py-3 font-medium">#</th>
-                    <th className="px-4 py-3 font-medium">Category</th>
-                    <th className="px-4 py-3 font-medium">Best Strategy</th>
-                    <th className="px-4 py-3 font-medium">Score ({selectedFirm})</th>
-                    <th className="px-4 py-3 font-medium">Pass Rate</th>
-                    <th className="px-4 py-3 font-medium">Avg Days</th>
-                    <th className="px-4 py-3 font-medium">Variants</th>
-                    <th className="px-4 py-3 font-medium">Compatible</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {loading ? (
-                    <tr><td colSpan={8} className="px-4 py-8 text-center text-ralph-muted">Loading...</td></tr>
-                  ) : firmCategories.length === 0 ? (
-                    <tr><td colSpan={8} className="px-4 py-8 text-center text-ralph-muted">No strategies scored for {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} yet. Run the scoring script first.</td></tr>
-                  ) : firmCategories.map((cat, idx) => (
-                    <tr key={`${cat.strategy_type_id}-${cat.instrument_id}-${cat.timeframe}`} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
-                      <td className="px-4 py-3 text-ralph-muted">{(page - 1) * pageSize + idx + 1}</td>
-                      <td className="px-4 py-3">
-                        <span className="text-ralph-text font-medium">{cat.strategy_type_id}</span>
-                        <span className="text-ralph-accent ml-2">{cat.instrument_id?.replace('.v.0', '')}</span>
-                        <span className="text-ralph-muted ml-2 text-xs">{cat.timeframe}</span>
-                      </td>
-                      <td className="px-4 py-3">
-                        {cat.best_winner_id ? (
-                          <a href={`/explorer/${cat.best_winner_id}`} className="text-ralph-accent hover:underline">{cat.best_winner_name || 'View'}</a>
-                        ) : '-'}
-                      </td>
-                      <td className="px-4 py-3 font-mono text-ralph-text">{Number(cat.best_score || 0).toFixed(1)}</td>
-                      <td className="px-4 py-3">
-                        <span className={`font-mono ${Number(cat.best_pass_rate) >= 0.7 ? 'text-green-400' : Number(cat.best_pass_rate) >= 0.4 ? 'text-yellow-400' : 'text-red-400'}`}>
-                          {(Number(cat.best_pass_rate || 0) * 100).toFixed(0)}%
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 font-mono text-ralph-muted">{Number(cat.avg_days || 0).toFixed(1)}d</td>
-                      <td className="px-4 py-3 text-ralph-muted">{cat.variant_count}</td>
-                      <td className="px-4 py-3">
-                        <span className={cat.compatible_count > 0 ? 'text-green-400' : 'text-red-400'}>
-                          {cat.compatible_count}/{cat.variant_count}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {/* Mobile cards — every desktop column present as a labeled row */}
-            <div className="lg:hidden">
-              {loading ? (
-                <div className="px-4 py-8 text-center text-ralph-muted">Loading...</div>
-              ) : firmCategories.length === 0 ? (
-                <div className="px-4 py-8 text-center text-ralph-muted">
-                  No strategies scored for {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} yet. Run the scoring script first.
-                </div>
-              ) : (
-                <div className="divide-y divide-ralph-border">
-                  {firmCategories.map((cat, idx) => (
-                    <div
-                      key={`${cat.strategy_type_id}-${cat.instrument_id}-${cat.timeframe}`}
-                      className="p-4 space-y-2"
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">#</div>
-                        <div className="text-sm text-right text-ralph-muted font-mono">
-                          {(page - 1) * pageSize + idx + 1}
-                        </div>
-                      </div>
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Category</div>
-                        <div className="text-sm text-right min-w-0">
-                          <span className="text-ralph-text font-medium">{cat.strategy_type_id}</span>{' '}
-                          <span className="text-ralph-accent">{cat.instrument_id?.replace('.v.0', '')}</span>{' '}
-                          <span className="text-ralph-muted text-xs">{cat.timeframe}</span>
-                        </div>
-                      </div>
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Best Strategy</div>
-                        <div className="text-sm text-right min-w-0 break-words">
-                          {cat.best_winner_id ? (
-                            <a href={`/explorer/${cat.best_winner_id}`} className="text-ralph-accent hover:underline">
-                              {cat.best_winner_name || 'View'}
-                            </a>
-                          ) : (
-                            '-'
-                          )}
-                        </div>
-                      </div>
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Score ({selectedFirm})</div>
-                        <div className="text-sm text-right font-mono text-ralph-text">
-                          {Number(cat.best_score || 0).toFixed(1)}
-                        </div>
-                      </div>
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Pass Rate</div>
-                        <div className="text-sm text-right">
-                          <span className={`font-mono ${Number(cat.best_pass_rate) >= 0.7 ? 'text-green-400' : Number(cat.best_pass_rate) >= 0.4 ? 'text-yellow-400' : 'text-red-400'}`}>
-                            {(Number(cat.best_pass_rate || 0) * 100).toFixed(0)}%
-                          </span>
-                        </div>
-                      </div>
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Avg Days</div>
-                        <div className="text-sm text-right font-mono text-ralph-muted">
-                          {Number(cat.avg_days || 0).toFixed(1)}d
-                        </div>
-                      </div>
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Variants</div>
-                        <div className="text-sm text-right text-ralph-muted">{cat.variant_count}</div>
-                      </div>
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Compatible</div>
-                        <div className="text-sm text-right">
-                          <span className={cat.compatible_count > 0 ? 'text-green-400' : 'text-red-400'}>
-                            {cat.compatible_count}/{cat.variant_count}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </>
       ) : viewMode === 'category' ? (
         <>
+          {categoryError && !loading && (
+            <div className="bg-red-500/10 border border-red-500/30 text-red-400 rounded-lg px-4 py-3 text-sm">
+              Failed to load current category evidence. No cached ranking is being shown.
+            </div>
+          )}
           <CategoryLeaderboard
-            categories={categories}
+            categories={firmCategories}
             loading={loading}
             expandedKey={expandedCategory}
             onToggle={(key) => setExpandedCategory(expandedCategory === key ? null : key)}
             page={page}
             pageSize={pageSize}
-            phase={categoryPhase}
             sortConfig={sortConfig}
             onSort={handleSort}
           />
