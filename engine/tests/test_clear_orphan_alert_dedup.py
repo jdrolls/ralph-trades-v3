@@ -106,9 +106,28 @@ def _install_position_reader(monkeypatch, positions):
     return calls
 
 
+def _install_raw_position_response(monkeypatch, body):
+    paths = []
+    closed_clients = []
+
+    async def _get(client, path):
+        paths.append(path)
+        return body
+
+    async def _close(client):
+        closed_clients.append(client)
+
+    monkeypatch.setattr(clear_orphan, "CrossTradeAuth", lambda: object())
+    monkeypatch.setattr(clear_orphan.CrossTradeClient, "get", _get)
+    monkeypatch.setattr(clear_orphan.CrossTradeClient, "close", _close)
+    return paths, closed_clients
+
+
 def test_strategy_clear_fails_loud_on_degraded_position_read(monkeypatch, capsys):
-    degraded = CrossTradeAPIError("degraded /positions response")
-    calls = _install_position_reader(monkeypatch, degraded)
+    paths, closed_clients = _install_raw_position_response(
+        monkeypatch,
+        {"positions": [], "count": 0, "success": False, "error": "upstream unavailable"},
+    )
     clear_calls = []
     monkeypatch.setattr(
         clear_orphan,
@@ -133,12 +152,12 @@ def test_strategy_clear_fails_loud_on_degraded_position_read(monkeypatch, capsys
         ["clear_orphan", "--strategy-id", "341", "--confirm"],
     )
 
-    with pytest.raises(CrossTradeAPIError, match="degraded /positions response"):
+    with pytest.raises(CrossTradeAPIError, match="failed /positions response"):
         asyncio.run(clear_orphan.main())
 
-    assert calls == [("SimRalph-1", True)]
+    assert paths == ["/positions"]
     assert clear_calls == []
-    assert all(client.closed for client in _FakeCrossTradeClient.instances)
+    assert len(closed_clients) == 1
     assert "Broker confirms FLAT" not in capsys.readouterr().out
 
 

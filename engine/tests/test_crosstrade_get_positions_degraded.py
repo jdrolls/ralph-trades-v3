@@ -48,6 +48,18 @@ def test_confirmed_empty_does_not_raise_when_strict():
                           raise_on_degraded=True) == []
 
 
+def test_explicit_failure_with_empty_positions_raises_when_strict():
+    body = {"positions": [], "count": 0, "success": False, "error": "upstream unavailable"}
+    try:
+        _get_positions(body, raise_on_degraded=True)
+    except CrossTradeAPIError:
+        pass
+    else:
+        raise AssertionError("explicit failure envelope must not masquerade as confirmed flat")
+
+    assert _get_positions(body) == []
+
+
 def test_dict_with_positions_returned_when_strict():
     body = {"positions": [{"account": "A", "instrument": "MES JUN26",
                            "marketPosition": "Long", "quantity": 1}],
