@@ -340,6 +340,83 @@ export interface Category {
   best_winner_fresh_pf?: number | null;
 }
 
+export type FirmCategoryStatus = 'Eligible' | 'Ineligible' | 'Pending' | 'Unscored' | 'Stale';
+
+/** Canonical /api/categories/firm/:firm row used by every firm, including Apex. */
+export interface FirmCategory {
+  strategy_type_id: string;
+  instrument_id: string;
+  timeframe: string;
+  category_key: string;
+  firm: PropFirm;
+  phase: 'eval' | 'pa';
+  variant_count: number;
+  compatible_count: number;
+  best_winner_id: string | null;
+  best_winner_name: string | null;
+  best_winner_params: Record<string, unknown> | null;
+  display_score: number | null;
+  ranking_score: number | null;
+  discovery_score: number | null;
+  ranking_provenance: string;
+  display_score_provenance: string;
+  pass_rate: number | null;
+  duration: number | null;
+  duration_label: string;
+  profit_factor?: number | null;
+  max_drawdown?: number | null;
+  rescored_at: string | null;
+  fresh_data_end: string | null;
+  staleness_days: number | null;
+  stale: boolean;
+  eligibility_status: FirmCategoryStatus;
+  status_reason: string;
+}
+
+export interface FirmCategoryParams {
+  firm: PropFirm;
+  phase?: 'eval' | 'pa';
+  limit?: number;
+  offset?: number;
+  strategy?: string;
+  instrument?: string;
+  hide_stale?: boolean;
+  eligible_only?: boolean;
+  sort?: 'score' | 'variants' | 'newest' | 'name' | 'pass_rate' | 'avg_days';
+  order?: 'asc' | 'desc';
+}
+
+export interface FirmCategoriesResponse extends PaginatedResponse<FirmCategory> {
+  categories: FirmCategory[];
+  firm: PropFirm;
+  phase: 'eval' | 'pa';
+  semantics: {
+    ranking_score: string;
+    display_score: string;
+    pass_rate: string;
+    duration: string;
+    universe: string;
+  };
+}
+
+export function buildFirmCategorySearchParams(params: FirmCategoryParams): URLSearchParams {
+  const searchParams = new URLSearchParams();
+  if (params.phase) searchParams.set('phase', params.phase);
+  if (params.limit) searchParams.set('limit', String(params.limit));
+  if (params.offset) searchParams.set('offset', String(params.offset));
+  if (params.sort) searchParams.set('sort', params.sort);
+  if (params.order) searchParams.set('order', params.order);
+  if (params.strategy) searchParams.set('strategy', params.strategy);
+  if (params.instrument) searchParams.set('instrument', params.instrument);
+  if (params.hide_stale) searchParams.set('hide_stale', 'true');
+  if (params.eligible_only) searchParams.set('eligible_only', 'true');
+  return searchParams;
+}
+
+export function buildFirmCategoryPath(params: FirmCategoryParams): string {
+  return `/api/categories/firm/${params.firm}?${buildFirmCategorySearchParams(params)}`;
+}
+
 export interface CategoryVariant {
   id: string;
   name: string;
@@ -829,15 +906,9 @@ export const api = {
     }),
 
   // Multi-Firm Scoring
-  firmCategories: (params: { firm: string; phase?: string; limit?: number; offset?: number; sort?: string; order?: string }) => {
-    const searchParams = new URLSearchParams();
-    if (params.phase) searchParams.set('phase', params.phase);
-    if (params.limit) searchParams.set('limit', String(params.limit));
-    if (params.offset) searchParams.set('offset', String(params.offset));
-    if (params.sort) searchParams.set('sort', params.sort);
-    if (params.order) searchParams.set('order', params.order);
-    return fetchAPI<{ categories: any[]; firm: string; phase: string; pagination: { total: number; limit: number; offset: number; page: number; totalPages: number; hasMore: boolean } }>(
-      `/api/categories/firm/${params.firm}?${searchParams}`
+  firmCategories: (params: FirmCategoryParams) => {
+    return fetchAPI<FirmCategoriesResponse>(
+      buildFirmCategoryPath(params)
     );
   },
   winnerFirmScores: (winnerId: string) =>

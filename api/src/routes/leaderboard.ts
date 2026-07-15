@@ -8,6 +8,7 @@ import { Hono } from 'hono';
 import { sql } from '../db';
 import {
   assessFreshness,
+  STALE_DATA_DAYS,
   type FreshnessAssessment,
 } from '../lib/leaderboard-freshness';
 import {
@@ -57,29 +58,31 @@ const FUNDED_RANKING_MODE =
     ? 'legacy'
     : 'firm_table';
 
-// Issue #866 — Apex-native category best-winner honest ranking (read-side sibling
-// of #862's funded-picker honest floor).
-//
-// The apex branch of /api/categories/firm reads directly from `winners` (Apex is
-// the native discovery target; winner_firm_scores has zero apex rows by design).
-// Historically it surfaced best_winner_id/best_winner_name via ARRAY_AGG ordered
-// by `apex_potential_score DESC` — the stored, look-ahead INFLATED discovery
-// score — so the "best winner" surfaced per category could be a net-losing
-// look-ahead loser (causal fresh_profit_factor < 1.0).
-//
-// This flag ranks the per-category best winner by the honest causal `fresh_score`
-// (fresh_pf < 1.0 ⟺ net_profit < 0 ⟹ fresh_score = 0, so net-losers sink last),
-// with `apex_potential_score` as the tiebreak and NULLS LAST — mirroring #862.
-// Category ORDERING and membership stay on MAX(apex_potential_score): Apex is the
-// native discovery target, so which categories appear (and in what order) is
-// intentionally unchanged; only the representative winner picked WITHIN a category
-// becomes honest.
-//   fresh (default) → best-winner ranked by fresh_score DESC, apex tiebreak
-//   legacy          → prior apex_potential_score-only ranking (byte-identical rollback)
-const APEX_CATEGORY_RANKING =
-  (process.env.RALPH_APEX_CATEGORY_RANKING ?? 'fresh') === 'legacy'
-    ? 'legacy'
-    : 'fresh';
+const CATEGORY_FIRMS = new Set(['apex', 'tradeify', 'bulenox', 'mffu', 'lucid']);
+
+type FirmCategoryStatus = 'Eligible' | 'Ineligible' | 'Pending' | 'Unscored' | 'Stale';
+
+type NormalizedFirmCategoryRow = FirmCategoryRow & {
+  eligibility_status?: FirmCategoryStatus;
+  status_reason?: string;
+};
+
+function normalizeFirmCategoryFreshness(
+  categories: NormalizedFirmCategoryRow[],
+): Array<NormalizedFirmCategoryRow & FreshnessAssessment> {
+  return decorateFirmCategoryFreshness(categories).map((category) => {
+    if (category.eligibility_status === 'Eligible' && category.stale) {
+      return {
+        ...category,
+        eligibility_status: 'Stale' as const,
+        status_reason: category.fresh_data_end
+          ? `Current score data is more than ${STALE_DATA_DAYS} days old`
+          : 'Current score data cutoff is unknown',
+      };
+    }
+    return category;
+  });
+}
 
 router.get('/api/leaderboard', async (c) => {
   const limit = parseInt(c.req.query('limit') || '25');
@@ -579,98 +582,164 @@ router.get('/api/categories/firm/:firm', async (c) => {
   const phase = c.req.query('phase') || 'eval';
   const sort = c.req.query('sort') || 'score';
   const order = c.req.query('order') || 'desc';
-  const limit = parseInt(c.req.query('limit') || '25');
-  const offset = parseInt(c.req.query('offset') || '0');
+  const limit = Math.min(Math.max(parseInt(c.req.query('limit') || '25') || 25, 1), 100);
+  const offset = Math.max(parseInt(c.req.query('offset') || '0') || 0, 0);
+  const strategy = c.req.query('strategy');
+  const instrument = c.req.query('instrument');
+  const hideStale = c.req.query('hide_stale') === 'true';
+  const eligibleOnly = c.req.query('eligible_only') === 'true';
 
+  if (!CATEGORY_FIRMS.has(firm)) {
+    return c.json({ error: `Unknown firm: ${firm}` }, 400);
+  }
+
+  if (phase !== 'eval' && phase !== 'pa') {
+    return c.json({ error: `Unknown phase: ${phase}` }, 400);
+  }
+
+  const winnerMode = phase === 'pa' ? 'pa' : 'eval';
+  const strategyFilter = strategy ? sql`AND w.strategy_type_id = ${strategy}` : sql``;
+  const instrumentFilter = instrument ? sql`AND w.instrument_id = ${instrument}` : sql``;
+  const sortOrder = order === 'asc' ? sql`ASC` : sql`DESC`;
+  const staleFilter = hideStale
+    ? sql`AND fresh_data_end >= NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')`
+    : sql``;
+  const eligibilityFilter = eligibleOnly
+    ? sql`AND eligibility_status = 'Eligible' AND fresh_data_end >= NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')`
+    : sql``;
+
+  // Every lens starts from the same winner-derived category universe. A missing
+  // firm score is therefore returned as Pending/Unscored instead of silently
+  // removing the category. The API's pass_rate and duration always describe the
+  // representative winner (never a category average paired with another row).
   if (firm === 'apex') {
-    const winnerMode = phase === 'pa' ? 'pa' : 'eval';
-    const apexScoreCol = sql`w.apex_potential_score`;
-    const apexPassRateCol = sql`w.apex_pass_rate`;
-    const apexDaysCol = sql`w.apex_avg_days`;
-
-    const apexSortExprMap: Record<string, ReturnType<typeof sql>> = {
-      'score': sql`MAX(${apexScoreCol})`,
-      'pass_rate': sql`AVG(${apexPassRateCol})`,
-      'variants': sql`COUNT(*)`,
+    const sortExprMap: Record<string, ReturnType<typeof sql>> = {
+      score: sql`ranking_score`,
+      pass_rate: sql`pass_rate`,
+      avg_days: sql`duration`,
+      variants: sql`variant_count`,
+      name: sql`strategy_type_id`,
+      newest: sql`rescored_at`,
     };
-    const apexSortExpr = apexSortExprMap[sort] || apexSortExprMap['score'];
-    const apexSortOrder = order === 'asc' ? sql`ASC` : sql`DESC`;
+    const sortExpr = Object.prototype.hasOwnProperty.call(sortExprMap, sort)
+      ? sortExprMap[sort]
+      : sortExprMap.score;
 
-    // Issue #866 — how the representative "best winner" is picked WITHIN each
-    // category.
-    //  fresh (default): honest 3-tier rank that mirrors #862's floor —
-    //    (1) demote known net-losers (causal fresh_profit_factor < 1.0) to a LAST
-    //        tier via a CASE, so a net-loser only surfaces when the whole category
-    //        is net-losers (the display analog of #862 EXCLUDING them);
-    //    (2) within a tier, rank by honest fresh_score DESC NULLS LAST — so
-    //        positive-scored > unscored(NULL) > known-losers;
-    //    (3) apex_potential_score DESC as tiebreak.
-    //  legacy: prior apex-only order (rollback).
-    // Both fragments end in `w.id DESC` so every ARRAY_AGG below (name/id/fresh_*)
-    // resolves an exact tie to the SAME physical row — deterministic coherence.
-    // best_score stays MAX(apex) (a category-level aggregate, see below), so this
-    // ordering never affects the category's displayed score, only which winner is
-    // surfaced. In legacy mode the winner pick reduces to apex_potential_score DESC
-    // (the pre-#866 order) plus the deterministic id tiebreak.
-    const bestWinnerOrder =
-      APEX_CATEGORY_RANKING === 'fresh'
-        ? sql`(CASE WHEN w.fresh_profit_factor < 1.0 THEN 1 ELSE 0 END) ASC, w.fresh_score DESC NULLS LAST, ${apexScoreCol} DESC NULLS LAST, w.id DESC`
-        : sql`${apexScoreCol} DESC NULLS LAST, w.id DESC`;
-
-    try {
-      const categories = await sql`
+    // Apex order is current + causal and deliberately NOT fresh_score: that
+    // display score is capped at 100. The uncapped risk-adjusted metric is
+    // fresh_net_profit / abs(fresh_max_drawdown), followed by causal PF,
+    // representative pass-rate/duration, discovery score, and id.
+    const apexCte = sql`
+      WITH universe AS (
         SELECT
-          w.strategy_type_id,
-          w.instrument_id,
-          r.base_timeframe as timeframe,
-          COUNT(*) as variant_count,
-          -- best_score is the CATEGORY-level peak apex score (a MAX aggregate,
-          -- always > 0 per the HAVING). Unchanged from pre-#866 and independent of
-          -- which winner is surfaced, so it can never render NULL/nonpositive; the
-          -- surfaced winner's own honest quality is exposed via best_winner_fresh_*.
-          MAX(${apexScoreCol}) as best_score,
-          AVG(${apexScoreCol}) as avg_score,
-          AVG(${apexPassRateCol}) as avg_pass_rate,
-          MAX(${apexPassRateCol}) as best_pass_rate,
-          AVG(${apexDaysCol}) as avg_days,
-          (ARRAY_AGG(w.name ORDER BY ${bestWinnerOrder}))[1] as best_winner_name,
-          (ARRAY_AGG(w.id ORDER BY ${bestWinnerOrder}))[1]::text as best_winner_id,
-          -- honest causal metrics of the SURFACED best winner (null when unscored)
-          (ARRAY_AGG(w.fresh_score ORDER BY ${bestWinnerOrder}))[1] as best_winner_fresh_score,
-          (ARRAY_AGG(w.fresh_profit_factor ORDER BY ${bestWinnerOrder}))[1] as best_winner_fresh_pf,
-          MAX(w.fresh_score_at) as last_scored,
-          MAX(w.fresh_data_end) as fresh_data_end,
-          COUNT(*) as compatible_count
+          w.*,
+          COALESCE(w.base_timeframe, r.base_timeframe, '1m') AS timeframe,
+          w.apex_potential_score AS discovery_score,
+          CASE
+            WHEN w.fresh_net_profit IS NOT NULL
+             AND NULLIF(ABS(w.fresh_max_drawdown), 0) IS NOT NULL
+            THEN w.fresh_net_profit / NULLIF(ABS(w.fresh_max_drawdown), 0)
+            ELSE NULL
+          END AS uncapped_risk_adjusted,
+          CASE WHEN w.fresh_net_profit < 0 OR w.fresh_profit_factor < 1.0 THEN 1 ELSE 0 END AS loser_tier
         FROM winners w
         JOIN runs r ON r.id = w.run_id
         WHERE w.winner_mode = ${winnerMode}
           AND w.status IN ('discovered', 'validated')
-        GROUP BY w.strategy_type_id, w.instrument_id, r.base_timeframe
-        HAVING MAX(${apexScoreCol}) > 0
-        ORDER BY ${apexSortExpr} ${apexSortOrder} NULLS LAST
+          ${strategyFilter}
+          ${instrumentFilter}
+      ), ranked AS (
+        SELECT *,
+          COUNT(*) OVER (PARTITION BY strategy_type_id, instrument_id, timeframe)::int AS category_variant_count,
+          ROW_NUMBER() OVER (
+          PARTITION BY strategy_type_id, instrument_id, timeframe
+          ORDER BY
+            (fresh_data_end >= NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day') AND fresh_score_at IS NOT NULL) DESC,
+            loser_tier ASC,
+            uncapped_risk_adjusted DESC NULLS LAST,
+            fresh_profit_factor DESC NULLS LAST,
+            apex_pass_rate DESC NULLS LAST,
+            apex_avg_days ASC NULLS LAST,
+            discovery_score DESC NULLS LAST,
+            id DESC
+        ) AS representative_rank
+        FROM universe
+      ), normalized AS (
+        SELECT
+          strategy_type_id,
+          instrument_id,
+          timeframe,
+          strategy_type_id || ':' || instrument_id || ':' || timeframe AS category_key,
+          ${firm}::text AS firm,
+          ${phase}::text AS phase,
+          category_variant_count AS variant_count,
+          category_variant_count AS compatible_count,
+          id::text AS best_winner_id,
+          name AS best_winner_name,
+          parameters AS best_winner_params,
+          fresh_score AS display_score,
+          uncapped_risk_adjusted AS ranking_score,
+          discovery_score,
+          'fresh_net_profit / abs(fresh_max_drawdown)'::text AS ranking_provenance,
+          'fresh_score (capped display metric)'::text AS display_score_provenance,
+          apex_pass_rate AS pass_rate,
+          apex_avg_days AS duration,
+          'Average Apex days to pass'::text AS duration_label,
+          fresh_profit_factor AS profit_factor,
+          fresh_max_drawdown AS max_drawdown,
+          fresh_score_at AS rescored_at,
+          fresh_data_end,
+          CASE
+            WHEN fresh_score_at IS NULL OR uncapped_risk_adjusted IS NULL THEN 'Unscored'
+            WHEN loser_tier = 1 THEN 'Ineligible'
+            ELSE 'Eligible'
+          END AS eligibility_status,
+          CASE
+            WHEN fresh_score_at IS NULL THEN 'No current causal re-score is available'
+            WHEN uncapped_risk_adjusted IS NULL THEN 'Current risk-adjusted evidence is incomplete'
+            WHEN loser_tier = 1 THEN 'Current causal evidence is net-losing'
+            ELSE 'Current causal evidence is eligible'
+          END AS status_reason
+        FROM ranked
+        WHERE representative_rank = 1
+      )
+    `;
+
+    try {
+      const categories = await sql`
+        ${apexCte}
+        SELECT * FROM normalized
+        WHERE 1=1 ${staleFilter} ${eligibilityFilter}
+        ORDER BY
+          (fresh_data_end >= NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')) DESC,
+          CASE eligibility_status WHEN 'Eligible' THEN 0 WHEN 'Unscored' THEN 1 WHEN 'Pending' THEN 1 ELSE 2 END ASC,
+          ${sortExpr} ${sortOrder} NULLS LAST,
+          ranking_score DESC NULLS LAST,
+          pass_rate DESC NULLS LAST,
+          duration ASC NULLS LAST,
+          discovery_score DESC NULLS LAST,
+          category_key ASC
         LIMIT ${limit} OFFSET ${offset}
       `;
-
       const countResult = await sql`
-        SELECT COUNT(*) as count FROM (
-          SELECT w.strategy_type_id, w.instrument_id, r.base_timeframe
-          FROM winners w
-          JOIN runs r ON r.id = w.run_id
-          WHERE w.winner_mode = ${winnerMode}
-            AND w.status IN ('discovered', 'validated')
-          GROUP BY w.strategy_type_id, w.instrument_id, r.base_timeframe
-          HAVING MAX(${apexScoreCol}) > 0
-        ) sub
+        ${apexCte}
+        SELECT COUNT(*) AS count FROM normalized
+        WHERE 1=1 ${staleFilter} ${eligibilityFilter}
       `;
-
-      const total = parseInt(countResult[0].count);
-      const decoratedCategories = decorateFirmCategoryFreshness(categories);
-
+      const decoratedCategories = normalizeFirmCategoryFreshness(categories);
+      const total = parseInt(countResult[0]?.count || '0');
       return c.json({
         categories: decoratedCategories,
         firm,
         phase,
-        pagination: { limit, offset, total, page: Math.floor(offset / limit) + 1, totalPages: Math.ceil(total / limit), hasMore: offset + decoratedCategories.length < total }
+        semantics: {
+          ranking_score: 'Uncapped current net profit divided by absolute current max drawdown',
+          display_score: 'Capped current refresh score; display only',
+          pass_rate: 'Representative winner pass rate (percentage points)',
+          duration: 'Representative winner average Apex days to pass',
+          universe: 'All active winner categories for the selected phase; status explains firm eligibility',
+        },
+        pagination: { limit, offset, total, page: Math.floor(offset / limit) + 1, totalPages: Math.ceil(total / limit), hasMore: offset + decoratedCategories.length < total },
       });
     } catch (error) {
       console.error('Firm categories error (apex):', error);
@@ -680,78 +749,147 @@ router.get('/api/categories/firm/:firm', async (c) => {
 
   const scoreCol = phase === 'pa' ? sql`wfs.pa_score` : sql`wfs.eval_score`;
   const passRateCol = phase === 'pa' ? sql`wfs.pa_survival_rate` : sql`wfs.eval_pass_rate`;
-  const daysCol = sql`wfs.eval_avg_days`;
-
-  // Epic #405 Phase 0 — funded seats rank pa-mode winners only (see FUNDED_RANKING_MODE).
-  // Activates ONLY for the funded (PA) phase under the default firm_table mode; the
-  // eval phase and the legacy rollback mode are unchanged (empty fragment).
-  const winnerModeFilter =
-    phase === 'pa' && FUNDED_RANKING_MODE === 'firm_table'
-      ? sql`AND w.winner_mode = 'pa'`
+  const durationCol = phase === 'pa' ? sql`wfs.pa_avg_cycles` : sql`wfs.eval_avg_days`;
+  const winnerModeFilter = phase === 'pa' && FUNDED_RANKING_MODE === 'firm_table'
+    ? sql`AND w.winner_mode = 'pa'`
+    : phase === 'eval'
+      ? sql`AND w.winner_mode = 'eval'`
       : sql``;
-
   const sortExprMap: Record<string, ReturnType<typeof sql>> = {
-    'score': sql`MAX(${scoreCol})`,
-    'pass_rate': sql`AVG(${passRateCol})`,
-    'variants': sql`COUNT(*)`,
+    score: sql`ranking_score`,
+    pass_rate: sql`pass_rate`,
+    avg_days: sql`duration`,
+    variants: sql`variant_count`,
+    name: sql`strategy_type_id`,
+    newest: sql`rescored_at`,
   };
-  const sortExpr = sortExprMap[sort] || sortExprMap['score'];
-  const sortOrder = order === 'asc' ? sql`ASC` : sql`DESC`;
+  const sortExpr = Object.prototype.hasOwnProperty.call(sortExprMap, sort)
+    ? sortExprMap[sort]
+    : sortExprMap.score;
+
+  const firmCte = sql`
+    WITH universe AS (
+      SELECT
+        w.id,
+        w.name,
+        w.parameters,
+        w.strategy_type_id,
+        w.instrument_id,
+        COALESCE(w.base_timeframe, r.base_timeframe, '1m') AS timeframe,
+        w.apex_potential_score AS discovery_score,
+        w.fresh_data_end,
+        ${scoreCol} AS firm_score,
+        ${passRateCol} AS firm_pass_rate,
+        ${durationCol} AS firm_duration,
+        wfs.scored_at,
+        wfs.data_end_timestamp AS firm_data_end,
+        wfs.contract_compatible,
+        (wfs.winner_id IS NOT NULL) AS has_firm_score_row
+      FROM winners w
+      JOIN runs r ON r.id = w.run_id
+      LEFT JOIN winner_firm_scores wfs
+        ON wfs.winner_id = w.id
+       AND wfs.firm = ${firm}
+       AND wfs.account_size = 50000
+      WHERE w.status IN ('discovered', 'validated')
+        ${winnerModeFilter}
+        ${strategyFilter}
+        ${instrumentFilter}
+    ), ranked AS (
+      SELECT *,
+        COUNT(*) OVER (PARTITION BY strategy_type_id, instrument_id, timeframe)::int AS category_variant_count,
+        COUNT(*) FILTER (WHERE contract_compatible IS TRUE) OVER (PARTITION BY strategy_type_id, instrument_id, timeframe)::int AS category_compatible_count,
+        ROW_NUMBER() OVER (
+        PARTITION BY strategy_type_id, instrument_id, timeframe
+        ORDER BY
+          (COALESCE(firm_data_end, fresh_data_end) >= NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')) DESC,
+          (contract_compatible IS TRUE) DESC,
+          (firm_score > 0) DESC,
+          firm_score DESC NULLS LAST,
+          firm_pass_rate DESC NULLS LAST,
+          firm_duration ASC NULLS LAST,
+          scored_at DESC NULLS LAST,
+          discovery_score DESC NULLS LAST,
+          id DESC
+      ) AS representative_rank
+      FROM universe
+    ), normalized AS (
+      SELECT
+        strategy_type_id,
+        instrument_id,
+        timeframe,
+        strategy_type_id || ':' || instrument_id || ':' || timeframe AS category_key,
+        ${firm}::text AS firm,
+        ${phase}::text AS phase,
+        category_variant_count AS variant_count,
+        category_compatible_count AS compatible_count,
+        id::text AS best_winner_id,
+        name AS best_winner_name,
+        parameters AS best_winner_params,
+        firm_score AS display_score,
+        firm_score AS ranking_score,
+        discovery_score,
+        'winner_firm_scores current firm score'::text AS ranking_provenance,
+        'winner_firm_scores current firm score'::text AS display_score_provenance,
+        firm_pass_rate * 100.0 AS pass_rate,
+        firm_duration AS duration,
+        ${phase === 'pa' ? 'Average PA cycles' : 'Average eval days to pass'}::text AS duration_label,
+        scored_at AS rescored_at,
+        COALESCE(firm_data_end, fresh_data_end) AS fresh_data_end,
+        CASE
+          WHEN NOT has_firm_score_row THEN 'Pending'
+          WHEN contract_compatible IS FALSE THEN 'Ineligible'
+          WHEN contract_compatible IS NULL THEN 'Pending'
+          WHEN firm_score IS NULL OR firm_score <= 0 THEN 'Unscored'
+          ELSE 'Eligible'
+        END AS eligibility_status,
+        CASE
+          WHEN NOT has_firm_score_row THEN 'Firm scoring has not evaluated this category yet'
+          WHEN contract_compatible IS FALSE THEN 'Representative contract is incompatible with firm rules'
+          WHEN contract_compatible IS NULL THEN 'Firm compatibility evidence is pending'
+          WHEN firm_score IS NULL OR firm_score <= 0 THEN 'No positive current firm score is available'
+          ELSE 'Compatible and positively scored for this firm'
+        END AS status_reason
+      FROM ranked
+      WHERE representative_rank = 1
+    )
+  `;
 
   try {
     const categories = await sql`
-      SELECT
-        w.strategy_type_id,
-        w.instrument_id,
-        r.base_timeframe as timeframe,
-        COUNT(*) as variant_count,
-        MAX(${scoreCol}) as best_score,
-        AVG(${scoreCol}) as avg_score,
-        AVG(${passRateCol}) as avg_pass_rate,
-        MAX(${passRateCol}) as best_pass_rate,
-        AVG(${daysCol}) as avg_days,
-        (ARRAY_AGG(w.name ORDER BY ${scoreCol} DESC NULLS LAST))[1] as best_winner_name,
-        (ARRAY_AGG(w.id ORDER BY ${scoreCol} DESC NULLS LAST))[1]::text as best_winner_id,
-        MAX(wfs.scored_at) as last_scored,
-        MAX(w.fresh_data_end) as fresh_data_end,
-        MAX(wfs.data_end_timestamp) as firm_score_data_end,
-        COUNT(*) FILTER (WHERE wfs.contract_compatible = true) as compatible_count
-      FROM winner_firm_scores wfs
-      JOIN winners w ON w.id = wfs.winner_id
-      JOIN runs r ON r.id = w.run_id
-      WHERE wfs.firm = ${firm}
-        AND wfs.account_size = 50000
-        AND w.status IN ('discovered', 'validated')
-        ${winnerModeFilter}
-      GROUP BY w.strategy_type_id, w.instrument_id, r.base_timeframe
-      HAVING MAX(${scoreCol}) > 0
-      ORDER BY ${sortExpr} ${sortOrder} NULLS LAST
+      ${firmCte}
+      SELECT * FROM normalized
+      WHERE 1=1 ${staleFilter} ${eligibilityFilter}
+      ORDER BY
+        (fresh_data_end >= NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')) DESC,
+        CASE eligibility_status WHEN 'Eligible' THEN 0 WHEN 'Unscored' THEN 1 WHEN 'Pending' THEN 1 ELSE 2 END ASC,
+        ${sortExpr} ${sortOrder} NULLS LAST,
+        ranking_score DESC NULLS LAST,
+        pass_rate DESC NULLS LAST,
+        duration ASC NULLS LAST,
+        discovery_score DESC NULLS LAST,
+        category_key ASC
       LIMIT ${limit} OFFSET ${offset}
     `;
-
     const countResult = await sql`
-      SELECT COUNT(*) as count FROM (
-        SELECT w.strategy_type_id, w.instrument_id, r.base_timeframe
-        FROM winner_firm_scores wfs
-        JOIN winners w ON w.id = wfs.winner_id
-        JOIN runs r ON r.id = w.run_id
-        WHERE wfs.firm = ${firm}
-          AND wfs.account_size = 50000
-          AND w.status IN ('discovered', 'validated')
-          ${winnerModeFilter}
-        GROUP BY w.strategy_type_id, w.instrument_id, r.base_timeframe
-        HAVING MAX(${scoreCol}) > 0
-      ) sub
+      ${firmCte}
+      SELECT COUNT(*) AS count FROM normalized
+      WHERE 1=1 ${staleFilter} ${eligibilityFilter}
     `;
-
-    const total = parseInt(countResult[0].count);
-    const decoratedCategories = decorateFirmCategoryFreshness(categories);
-
+    const decoratedCategories = normalizeFirmCategoryFreshness(categories);
+    const total = parseInt(countResult[0]?.count || '0');
     return c.json({
       categories: decoratedCategories,
       firm,
       phase,
-      pagination: { limit, offset, total, page: Math.floor(offset / limit) + 1, totalPages: Math.ceil(total / limit), hasMore: offset + decoratedCategories.length < total }
+      semantics: {
+        ranking_score: 'Current firm score for the representative winner',
+        display_score: 'Current firm score for the representative winner',
+        pass_rate: 'Representative winner pass/survival rate (percentage points)',
+        duration: phase === 'pa' ? 'Representative winner average PA cycles' : 'Representative winner average eval days to pass',
+        universe: 'All active winner categories for the selected phase; status explains firm eligibility',
+      },
+      pagination: { limit, offset, total, page: Math.floor(offset / limit) + 1, totalPages: Math.ceil(total / limit), hasMore: offset + decoratedCategories.length < total },
     });
   } catch (error) {
     console.error('Firm categories error:', error);
