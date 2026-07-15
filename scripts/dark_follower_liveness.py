@@ -29,7 +29,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
 _ALERT_TYPE = "dark-follower-liveness"
 _WHOLE_HOST_SUBJECT = "__whole_copier_dark__"
 _DEFAULT_STALE_MINUTES = 90
-_DEFAULT_MIN_MASTER_FILLS = 2
+_DEFAULT_MIN_MASTER_FILLS = 1
 _DEFAULT_REMINDER_MINUTES = 240
 _NEW_YORK = ZoneInfo("America/New_York")
 

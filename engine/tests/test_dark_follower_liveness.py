@@ -49,6 +49,14 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         self.assertEqual(0, result.findings)
         self.assertEqual(1, result.ok)
 
+    def test_default_threshold_qualifies_one_master_fill(self) -> None:
+        result = monitor.evaluate_dark_followers(
+            [self.follower("PA-1", master=1)], monitor._DEFAULT_MIN_MASTER_FILLS,
+            self.now, self.session_start)
+        self.assertEqual(1, monitor._DEFAULT_MIN_MASTER_FILLS)
+        self.assertEqual(1, result.findings)
+        self.assertTrue(result.whole_host)
+
     def test_stale_follower_is_skipped(self) -> None:
         result = monitor.evaluate_dark_followers(
             [self.follower("PA-1", fresh=False)], 2, self.now, self.session_start)
