@@ -74,10 +74,8 @@ type BenchProvisionalRow = BenchRow & {
   requires_bypass_bench: true;
   forward_score_phase: number | null;
   trades_to_graduation: number;
-  days_to_graduation: number;
   graduation_distance: {
     trades: string; // e.g., "8/20"
-    days: string;   // e.g., "3/14"
     score_phase: 'eval' | 'pa';
     score_threshold: number; // typically 0.70
   };
@@ -90,7 +88,6 @@ type BenchProvisionalResponse = {
   requires_bypass_bench_to_deploy: true;
   thresholds: {
     trades: number;
-    days: number;
     forward_score: number;
   };
   rows: BenchProvisionalRow[];
