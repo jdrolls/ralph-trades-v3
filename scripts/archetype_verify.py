@@ -51,7 +51,7 @@ else:
         "fallback thresholds; verify they still match the canonical source.",
         file=sys.stderr,
     )
-    DEFAULT_MIN_MATCHED = 20
+    DEFAULT_MIN_MATCHED = 10
     DEFAULT_MIN_REGIMES = 2   # keep in sync with execution_verify.DEFAULT_MIN_REGIMES (#835)
     DEFAULT_T1_RATE_THRESHOLD = 0.90
     HARD_MIN_MATCHED = 2
@@ -68,7 +68,12 @@ else:
             return 1
 
 
-INHERITANCE_ENABLED = False  # master OFF. While False this script never writes execution_status.
+# Jonathan explicitly authorized the archetype-inheritance rollout on 2026-07-15.
+# Authorization is recorded separately from activation: the proof gate still has
+# to return FLIP_AUTHORIZED=YES and the guarded promotion writer must exist before
+# the money-path switch can become True.
+INHERITANCE_OPERATOR_AUTHORIZED = True
+INHERITANCE_ENABLED = False  # proof/write-back interlock; never infer this from operator authorization alone.
 # Fraction of LOADED seats that, if skipped on a row error, escalates the run to a systemic
 # ALARM + non-zero exit (vs a silent healthy SUMMARY). Mirrors execution_verify's #512 contract.
 SKIP_ALARM_FRACTION = 0.5
@@ -79,7 +84,10 @@ INHERIT_T1_RATE = 0.90
 # Conservative P&L-gap breach bound (live-minus-bt, size-normalized units). Must be
 # calibrated by #991 before the flip; only consulted when armed.
 DEMOTE_PNL_GAP_THRESHOLD = -50.0
-ARCHETYPE_MIN_MATCHED = DEFAULT_MIN_MATCHED
+# Keep the shared Layer-A archetype proof at 20 even though the ordinary per-seat
+# L2 floor was lowered to 10 on 2026-07-15.  Pooling is a reusable claim consumed
+# by many seats and therefore retains the larger evidence floor.
+ARCHETYPE_MIN_MATCHED = 20
 ARCHETYPE_MIN_REGIMES = DEFAULT_MIN_REGIMES
 ARCHETYPE_T1_RATE = DEFAULT_T1_RATE_THRESHOLD
 GOLD_GATED_ROOTS = frozenset({"GC", "MGC", "SI", "SIL"})
@@ -690,7 +698,11 @@ def main(argv=None) -> int:
     from src.database.connection import SyncSessionLocal
 
     print("archetype_verify: SHADOW archetype-level execution-fidelity producer")
-    print(f"archetype_verify: inheritance write-back armed={armed} (master switch)")
+    print(
+        "archetype_verify: inheritance "
+        f"operator_authorized={INHERITANCE_OPERATOR_AUTHORIZED} "
+        f"write_back_armed={armed} (proof/write-back interlock)"
+    )
     print(f"dry_run={args.dry_run} limit={args.limit} strategy_id={args.strategy_id}")
 
     db = SyncSessionLocal()

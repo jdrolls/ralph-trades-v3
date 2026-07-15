@@ -18,7 +18,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 
 
-DEFAULT_MIN_MATCHED = 20
+DEFAULT_MIN_MATCHED = 10
 DEFAULT_MIN_REGIMES = 2
 INVESTIGATE_STATUSES = {"exec_failed", "quarantined"}
 # execution_verify.py --historical-rescore is a heavy multi-worker scorer (see its own

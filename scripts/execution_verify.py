@@ -55,7 +55,11 @@ DEFAULT_WINDOW_DAYS = 10
 # seats, then verdict over the most-recent N matched trades instead of a fixed calendar slice.
 DEFAULT_MATCH_STALENESS_DAYS = 90
 # PRD §13 tunable
-DEFAULT_MIN_MATCHED = 20
+# Operator decision 2026-07-15: ten independently matched round trips are enough
+# to enter the existing regime/session/P&L/fill-drift gates.  This only lowers the
+# sample-count floor; T0, regime breadth, overtrading, coverage, realized-P&L and
+# adverse-fill gates remain fail-closed.
+DEFAULT_MIN_MATCHED = 10
 # PRD §13 tunable
 HARD_MIN_MATCHED = 2
 # PRD §13 tunable

@@ -254,7 +254,7 @@ WITH bounds AS (
     GROUP BY s.id, s.evidence_start, b.now_ts
     HAVING COALESCE(sum(CASE WHEN lp.closed_at >= b.current_start THEN 1 ELSE 0 END), 0)::numeric
              * GREATEST(0, EXTRACT(EPOCH FROM ((s.evidence_start + interval '90 days') - b.now_ts)) / 86400.0) / 7.0
-           + COALESCE(sum(CASE WHEN lp.closed_at >= s.evidence_start THEN 1 ELSE 0 END), 0) >= 20
+           + COALESCE(sum(CASE WHEN lp.closed_at >= s.evidence_start THEN 1 ELSE 0 END), 0) >= 10
        AND b.now_ts < s.evidence_start + interval '90 days'
   ) on_pace
 ), previous_pace AS (
@@ -269,7 +269,7 @@ WITH bounds AS (
     GROUP BY s.id, s.evidence_start, b.current_start
     HAVING COALESCE(sum(CASE WHEN lp.closed_at >= b.previous_start AND lp.closed_at < b.current_start THEN 1 ELSE 0 END), 0)::numeric
              * GREATEST(0, EXTRACT(EPOCH FROM ((s.evidence_start + interval '90 days') - b.current_start)) / 86400.0) / 7.0
-           + COALESCE(sum(CASE WHEN lp.closed_at >= s.evidence_start AND lp.closed_at < b.current_start THEN 1 ELSE 0 END), 0) >= 20
+           + COALESCE(sum(CASE WHEN lp.closed_at >= s.evidence_start AND lp.closed_at < b.current_start THEN 1 ELSE 0 END), 0) >= 10
        AND b.current_start < s.evidence_start + interval '90 days'
   ) on_pace
 ), verdicts AS (
@@ -339,7 +339,7 @@ rate_label() {
     case "$1" in
         matched_trades_fleet) echo "matched trades/week (fleet)" ;;
         matched_trades_per_enabled_verifying_seat_milli) echo "matched trades/week per enabled verifying seat" ;;
-        seats_on_pace) echo "enabled verifying seats on pace for 20 matched trades / 90d" ;;
+        seats_on_pace) echo "enabled verifying seats on pace for 10 matched trades / 90d" ;;
         execution_verdicts) echo "execution verdicts/week (current execution_verified_at transitions)" ;;
         *) echo "$1" ;;
     esac

@@ -179,7 +179,7 @@ describe('#987 rotation immunity', () => {
     const firm = uniqueFirm('a');
     await seedFirm(firm);
     // Accruing seat has the LOWEST forward_score (would sort as worst) but is on-pace + clean → immune.
-    const accruing = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 15, t0Count: 0, ageDays: 10, score: 0.01 });
+    const accruing = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 8, t0Count: 0, ageDays: 10, score: 0.01 });
     const ordinary = await seedSeat(firm, { executionStatus: 'pending', matchedTrades: 3, t0Count: 0, ageDays: 10, score: 0.02 });
     for (let i = 0; i < 3; i += 1) await seedSeat(firm, { executionStatus: 'pending', matchedTrades: 3, t0Count: 0, ageDays: 10, score: 0.5 + i });
     await seedReplacement();
@@ -213,8 +213,8 @@ describe('#987 rotation immunity', () => {
   test('evicts a stalled seat whose on-pace projection misses the target', async () => {
     const firm = uniqueFirm('c');
     await seedFirm(firm);
-    // matched=10 at 60d → 10*(1+21/60)=13.5 < 20 → NOT on-pace → evictable despite matched>=floor.
-    const stalled = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 10, t0Count: 0, ageDays: 60, score: 0.01 });
+    // matched=5 at 60d → 5*(1+21/60)=6.75 < 10 → NOT on-pace → evictable despite matched>=floor.
+    const stalled = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 5, t0Count: 0, ageDays: 60, score: 0.01 });
     for (let i = 0; i < 4; i += 1) await seedSeat(firm, { executionStatus: 'pending', matchedTrades: 3, t0Count: 0, ageDays: 10, score: 0.5 + i });
     await seedReplacement();
 
@@ -228,12 +228,12 @@ describe('#987 rotation immunity', () => {
     const mod = await import('../refresh_bench.ts');
     const firm = uniqueFirm('d');
     await seedFirm(firm);
-    const onPace = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 18, t0Count: 0, ageDays: 10, score: 0.03 });
-    const t0 = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 18, t0Count: 2, ageDays: 10, score: 0.01 });
-    const failed = await seedSeat(firm, { executionStatus: 'exec_failed', matchedTrades: 18, t0Count: 0, ageDays: 10, score: 0.02 });
+    const onPace = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 8, t0Count: 0, ageDays: 10, score: 0.03 });
+    const t0 = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 8, t0Count: 2, ageDays: 10, score: 0.01 });
+    const failed = await seedSeat(firm, { executionStatus: 'exec_failed', matchedTrades: 8, t0Count: 0, ageDays: 10, score: 0.02 });
     const belowFloor = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 3, t0Count: 0, ageDays: 5, score: 0.04 });
-    const stalled = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 10, t0Count: 0, ageDays: 60, score: 0.05 });
-    const verified = await seedSeat(firm, { executionStatus: 'execution_verified', matchedTrades: 22, t0Count: 0, ageDays: 10, score: 0.06 });
+    const stalled = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 5, t0Count: 0, ageDays: 60, score: 0.05 });
+    const verified = await seedSeat(firm, { executionStatus: 'execution_verified', matchedTrades: 12, t0Count: 0, ageDays: 10, score: 0.06 });
 
     const accruing = await sql<{ id: number }[]>`
       SELECT id FROM forward_test_bench

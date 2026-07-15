@@ -409,6 +409,7 @@ def test_inherited_bench_demotion_sql_structure():
 
 
 def test_shadow_safety_master_off_and_no_execution_status_update_pattern():
+    assert av.INHERITANCE_OPERATOR_AUTHORIZED is True
     assert av.INHERITANCE_ENABLED is False
     with open(_MOD_PATH) as f:
         source = f.read()
