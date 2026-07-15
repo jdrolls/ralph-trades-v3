@@ -152,13 +152,13 @@ A strategy loses money live for one of five irreducible reasons. Each maps to ex
   | **T1 — match** | direction + entry/exit within a basis-corrected tick band + timing-within-Y + size | counts as match |
   | **T2 — slippage breach** | matched but outside the band | counts as miss |
 
-- **Per-seat pass condition (updated by #736):** `t0_count == 0` AND **live net realized P&L > 0** AND **live P&L ≥ `FIDELITY_FRACTION` (default 0.70) × the BT-counterfactual P&L** — the realized-`pnl_gap` gate — over **≥HARD_MIN_MATCHED (2–5)** matched trades across **≥K named regime buckets** AND **≥K distinct recent sessions**, plus the existing coverage / overtrading / unscorable floors. `t1_rate` and T2 are **recorded diagnostics, no longer a hard gate**: #718 proved (dora, 2026-06-20) the `t1_rate ≥ 90%` tick-band was mis-specified in *both* directions — it rejected the net-profitable 15m archetypes (seat 259 +188.8/contract @ t1_rate 0.10) while a band-widen would have graduated the net-negative 5m adverse-selection losers. Realized P&L is frame-internal, so the #472/#473 marking offsets cancel. Roll intersection is recorded, not gated (#507).
+- **Per-seat pass condition (operator update 2026-07-15):** `t0_count == 0` AND **live net realized P&L > 0** AND **live P&L ≥ `FIDELITY_FRACTION` (default 0.70) × the BT-counterfactual P&L** — the realized-`pnl_gap` gate — over **≥10 matched trades** across **≥K named regime buckets** AND **≥K distinct recent sessions**, plus the existing coverage / overtrading / unscorable floors. Archetype-inherited seats retain their reduced Layer-B floor; the shared archetype proof itself retains ≥20 pooled matches. `t1_rate` and T2 are **recorded diagnostics, no longer a hard gate**: #718 proved (dora, 2026-06-20) the `t1_rate ≥ 90%` tick-band was mis-specified in *both* directions — it rejected the net-profitable 15m archetypes (seat 259 +188.8/contract @ t1_rate 0.10) while a band-widen would have graduated the net-negative 5m adverse-selection losers. Realized P&L is frame-internal, so the #472/#473 marking offsets cancel. Roll intersection is recorded, not gated (#507).
 - **T0 polarity is fail-SAFE:** a T0 blocks promotion immediately; the auto-filed issue + replay only *classify* it as real-vs-measurement-artifact. A genuine fatal never rides through while "quarantined."
 - **Measurement-artifact guard:** the diff tool's false-positive rate is a tracked SLO; T0s are confirmed by replay before counting as real; "match" is a basis-corrected band, never byte-equality.
 - **Per-day match rate is the display heartbeat; the promotion decision is cumulative** with the min-count floor — never a per-day gate (a 1-trade day is noise).
 
 **Evidence-supply operations (#986):** `scripts/funnel_freshness_watchdog.sh`
-monitors fleet and per-seat matched trades/week, seats projected to reach 20
+monitors fleet and per-seat matched trades/week, seats projected to reach 10
 matches inside residence, and verdict transitions/week; it pages on rate
 collapse even when timestamps remain fresh. Run
 `scripts/funnel_matching_coverage_audit.sh` for a read-only attribution of
@@ -274,7 +274,7 @@ Every migration carries the `information_schema` existence + row-COUNT default I
 
 ## 14. Acceptance Criteria
 
-1. A `live_strategies` row reaches **L2** only on `t0_count==0 AND live_pnl>0 AND live_pnl ≥ FIDELITY_FRACTION×bt_pnl` (the realized-`pnl_gap` gate, #736; `t1_rate`/T2 demoted to diagnostics) over `≥HARD_MIN_MATCHED (2–5)` matched trades (or `≥20` if its archetype is not yet `archetype_verified`) across `≥K` regimes + coverage/overtrading floors — sourced from `nt_executions`.
+1. A `live_strategies` row reaches **L2** only on `t0_count==0 AND live_pnl>0 AND live_pnl ≥ FIDELITY_FRACTION×bt_pnl` (the realized-`pnl_gap` gate, #736; `t1_rate`/T2 demoted to diagnostics) over `≥10` matched trades (or the reduced Layer-B floor for a proven inherited archetype) across `≥K` regimes + coverage/overtrading floors — sourced from `nt_executions`. The reusable archetype verdict retains its ≥20 pooled-match floor.
 2. An archetype reaches `archetype_verified` only on pooled `≥N` matched, `≥K` regimes, `≥K` sessions, **pooled realized P&L clearing the #736 `FIDELITY_FRACTION × BT` basis** (NOT the legacy `t1_rate≥0.90`), `≥M` distinct contributing seats, every contributor `t0==0`.
 3. A winner reaches **L1** only on an OOS re-score (post-`discovery_data_end`) whose expectancy CI excludes zero, conservative-fill, fail-safe on missing mark — sourced from `refresh_winner_scores.py`, never `winner_reeval.py`.
 4. The DB **rejects** `role='live' AND is_enabled AND NOT execution_verified` (trigger-tested).

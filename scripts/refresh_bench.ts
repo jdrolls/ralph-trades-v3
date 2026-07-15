@@ -4325,10 +4325,10 @@ export async function runRotate(sql: Sql, opts: CliOptions, summary: RefreshSumm
 const ROTATE_THRESHOLD = 0.15;
 
 // #987 — accruing-seat rotation immunity. A bench seat that is actively accruing matched
-// trades toward the execution_verify floor (DEFAULT_MIN_MATCHED=20 in execution_verify.py)
+// trades toward the execution_verify floor (DEFAULT_MIN_MATCHED=10 in execution_verify.py)
 // must not be rotated out mid-accrual, or its work-in-progress fidelity evidence is destroyed.
-const ROTATE_ACCRUE_MIN_MATCHED = 10; // #987 accruing floor: seat must have at least this many matched trades.
-const ROTATE_ACCRUE_TARGET_MATCHED = 20; // #987 mirrors execution_verify.py DEFAULT_MIN_MATCHED verdict floor.
+const ROTATE_ACCRUE_MIN_MATCHED = 5; // #987 halfway-to-verdict accruing floor.
+const ROTATE_ACCRUE_TARGET_MATCHED = 10; // mirrors execution_verify.py DEFAULT_MIN_MATCHED verdict floor.
 const ROTATE_ACCRUE_HORIZON_DAYS = 21; // #987 on-pace projection horizon.
 const ROTATE_IMMUNE_SHARE_CAP = 0.60; // #987 freeze guard: at most 60% of a firm's testing bench is immune.
 

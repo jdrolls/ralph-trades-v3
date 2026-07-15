@@ -35,7 +35,7 @@ PGPASS_VAL="${PGPASS_VAL:-ralph}"; PGDB_VAL="${PGDB_VAL:-ralph}"
 
 # The values mirror execution_verify's current gates.  They are report knobs,
 # not schema/status literals, and make historical audits reproducible.
-MIN_MATCHED="${RALPH_FUNNEL_AUDIT_MIN_MATCHED:-20}"
+MIN_MATCHED="${RALPH_FUNNEL_AUDIT_MIN_MATCHED:-10}"
 MIN_REGIMES="${RALPH_FUNNEL_AUDIT_MIN_REGIMES:-2}"
 if ! [[ "$MIN_MATCHED" =~ ^[0-9]+$ && "$MIN_REGIMES" =~ ^[0-9]+$ ]]; then
     echo "funnel-matching-coverage-audit ERROR: audit thresholds must be non-negative integers" >&2
@@ -103,7 +103,7 @@ WITH bench_rows AS (
          COALESCE(e.linked_historical, 0) AS linked_historical,
          COALESCE(e.candidate_position_count, 0) AS candidate_position_count,
     CASE
-      WHEN s.matched_trades < $MIN_MATCHED THEN 'matched_below_20'
+      WHEN s.matched_trades < $MIN_MATCHED THEN 'matched_below_minimum'
       WHEN s.fail_reason ILIKE '%unmatched_live rate%' OR s.fail_reason ILIKE '%replay%sig%rate%' THEN 'unmatched_live_over_50pct_or_replay_signal_rate_mismatch'
       WHEN s.fail_reason ILIKE '%coverage%' AND s.fail_reason ILIKE '%0.1%' THEN 'coverage_below_0_1'
       WHEN s.regimes < $MIN_REGIMES THEN 'regime_floor'
@@ -228,7 +228,7 @@ fi
 
 printf 'coverage_audit|summary|primary_blocker_count=%s|ground_truth_count=%s|min_matched=%s|min_regimes=%s\n' \
     "$PRIMARY_BLOCKER_COUNT" "$GROUND_TRUTH_COUNT" "$MIN_MATCHED" "$MIN_REGIMES"
-for blocker_class in matched_below_20 unmatched_live_over_50pct_or_replay_signal_rate_mismatch coverage_below_0_1 regime_floor; do
+for blocker_class in matched_below_minimum unmatched_live_over_50pct_or_replay_signal_rate_mismatch coverage_below_0_1 regime_floor; do
     blocker_count=$(awk -F'|' -v class="$blocker_class" '$1 == "B" && $2 == class { count++ } END { print count + 0 }' "$COUNT_FILE")
     printf 'coverage_audit|class_count|class=%s|count=%s\n' "$blocker_class" "$blocker_count"
 done

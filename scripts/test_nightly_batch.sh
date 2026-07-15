@@ -10,8 +10,8 @@
 #   S6 DRY_RUN                   S7 restore FAILS → loud CRITICAL alarm
 #   S8 window-guard skip (no-op) S9 systemd user-bus unreachable → fail-fast abort
 #   S10 pause can't stop engine → contention WARN (no silent run-against-live)
-#   S11 engine unit not loaded    S12-S16 post-market audit job/verdict cases
-#   S17-S19 audit PASS-boundary / JSONL-escalation / consumer-contract pin
+#   S11 engine unit not loaded    S12 discovery/audit split-box default contract
+#   S13-S19 explicit legacy audit override / verdict compatibility cases
 #   S20 edge-validate timeout = PARTIAL not failure (#535)  S21 non-124 from a
 #   partial-OK job is STILL a failure  S22 #548 orphaned grandchild reaped on timeout
 #
@@ -138,9 +138,9 @@ exit 0
 EOF
     chmod +x "$T/bin/curl"
 
-    # NB: l3-monitor-wrapper added here — it is in JOBS_DEFAULT (#725) but had no stub,
-    # so the full-default-batch S12 run failed l3-monitor (no wrapper → 127 → batch exit 1)
-    # on main BEFORE #759. Adding the stub makes S12's "default batch exits 0" hold.
+    # NB: l3-monitor-wrapper is in the discovery JOBS_DEFAULT (#725). Keep every
+    # current default job stubbed so S12 proves the split-box default batch itself,
+    # without accidentally depending on the separately scheduled ralph-live audit.
     for j in daily-ibkr-backfill link-roundtrip-wrapper execution-verify-wrapper \
              l3-monitor-wrapper archetype-verify-wrapper edge-validate-wrapper \
              session-grid-score-wrapper; do
@@ -355,14 +355,22 @@ rc=0; ( STUB_ENGINE_NOT_LOADED=1 NIGHTLY_BATCH_JOBS="link-roundtrip" run_batch )
 grep -q "cannot manage" "$REC_TG" && ok "loud abort telegram fired (not-loaded)" || bad "no abort telegram on not-loaded"
 rm -rf "$T"
 
-# S12 — post-market-audit is the final default job and dispatches last
-echo "S12: post-market-audit default ordering"
-grep -q '^JOBS_DEFAULT=".* post-market-audit"$' "$SRC" && ok "JOBS_DEFAULT ends with post-market-audit (audit last)" || bad "JOBS_DEFAULT does not end with post-market-audit"
+# S12 — #821 split-box contract: discovery's default batch excludes the money-path
+# post-market audit, which runs independently on ralph-live. session-grid is therefore
+# the final discovery job; the retained audit case arms are tested only via overrides.
+echo "S12: split-box default excludes post-market audit"
+grep -q '^JOBS_DEFAULT=".* session-grid"$' "$SRC" \
+  && ! grep -q '^JOBS_DEFAULT=".* post-market-audit' "$SRC" \
+  && ok "discovery default ends with session-grid and excludes post-market audit" \
+  || bad "discovery JOBS_DEFAULT violates the #821 split-box contract"
 make_sandbox
 rc=0; ( run_batch ) >/dev/null 2>&1 || rc=$?
-[[ "$rc" == "0" ]] && ok "default batch with post-market-audit exits 0" || bad "expected exit 0, got $rc"
+[[ "$rc" == "0" ]] && ok "default discovery batch exits 0" || bad "expected exit 0, got $rc"
 last_job=$(tail -n 1 "$T/jobs.log" 2>/dev/null || true)
-[[ "$last_job" == "ran:post-market-audit" ]] && ok "post-market-audit dispatched last" || bad "last job was '${last_job:-<empty>}'"
+[[ "$last_job" == "ran:session-grid-score-wrapper" ]] && ok "session-grid dispatched last" || bad "last job was '${last_job:-<empty>}'"
+grep -qx 'ran:post-market-audit' "$T/jobs.log" 2>/dev/null \
+  && bad "default discovery batch dispatched the ralph-live audit" \
+  || ok "default discovery batch did not dispatch post-market audit"
 rm -rf "$T"
 
 # S13 — today's verdict line is surfaced in the COMPLETE telegram
@@ -388,19 +396,32 @@ rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_LOG_DELETE_VERDICT=1 run_bat
 grep -q "audit verdict unavailable" "$REC_TG" && ok "missing verdict reported unavailable" || bad "missing verdict was not reported unavailable"
 rm -rf "$T"
 
-# S15 — #759: audit rc != 0 is BEST-EFFORT — surfaced LOUDLY (🚨 summary + dedicated
+# S15 — retained explicit-override compatibility: when an operator manually opts the
+# audit back into nightly-batch AND names it best-effort, rc != 0 is surfaced LOUDLY
+# (🚨 summary + dedicated
 # Telegram alarm + COMPLETE-headline flag) but does NOT flip the batch to FAILURE. The
 # engine is still restored. Replaces the pre-#759 "audit failure → exit 1" contract: a
 # contended-day audit miss must not cascade the whole batch to status=1/FAILURE.
 echo "S15: audit job failure is best-effort (batch NOT failed)"
 make_sandbox
-rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_AUDIT_RC=7 run_batch ) >/dev/null 2>&1 || rc=$?
+rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" NIGHTLY_BATCH_BEST_EFFORT_JOBS="post-market-audit" STUB_AUDIT_RC=7 run_batch ) >/dev/null 2>&1 || rc=$?
 [[ "$rc" == "0" ]] && ok "audit failure does NOT fail the batch (exit 0)" || bad "expected exit 0 (best-effort), got $rc"
 grep -q "Post-market audit rc=7" "$REC_TG" && ok "dedicated 🚨 audit alarm telegram fired" || bad "no dedicated audit alarm telegram"
 grep -q "Post-market audit" "$REC_TG" && ok "audit miss remains loud" || bad "audit miss alert missing"
 grep -q "Nightly batch COMPLETE" "$REC_TG" && bad "routine COMPLETE emitted with audit miss" || ok "no routine COMPLETE alert"
 grep -q "FINISHED with" "$REC_TG" && bad "audit miss wrongly flipped batch to FAILED" || ok "no false batch FAILURE on audit miss"
 [[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after audit failure" || bad "engine restored $(count_engine_starts)x after audit failure"
+rm -rf "$T"
+
+# S15b — fail-safe default: naming the audit in NIGHTLY_BATCH_JOBS alone does not
+# silently grant best-effort semantics. The operator must opt into both overrides.
+echo "S15b: audit override without best-effort remains fatal"
+make_sandbox
+rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_AUDIT_RC=7 run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "1" ]] && ok "audit-only override failure exits 1" || bad "expected exit 1 without best-effort, got $rc"
+grep -q "FINISHED with 1 failure" "$REC_TG" \
+  && ok "audit-only override failure uses normal fail-loud path" \
+  || bad "audit-only override failure was not surfaced"
 rm -rf "$T"
 
 # S16 — wrapper has no Telegram surface
@@ -418,14 +439,14 @@ today="$(date -u +%Y-%m-%d)"
 [[ ! -s "$REC_TG" ]] && ok "PASS verdict is routine-success silent" || bad "PASS verdict emitted Telegram"
 rm -rf "$T"
 
-# S18 — JSONL append failure stays LOUD (the row is the PMC consumer's gate signal; a
+# S18 — explicit legacy override: JSONL append failure stays LOUD (the row is the PMC consumer's gate signal; a
 # swallowed failure = silent daily manual-fallback with the cause never named). Under the
 # #759 best-effort model the wrapper's exit-1 no longer fails the BATCH, but the escalation
 # loudness is PRESERVED and now stronger: the wrapper's ALARM token still lands in the log
 # AND the batch fires its own dedicated 🚨 audit alarm. The batch exit is decoupled (0).
 echo "S18: JSONL append failure stays loud (best-effort decoupled exit)"
 make_sandbox
-rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_LOG_RC=3 run_batch ) >/dev/null 2>&1 || rc=$?
+rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" NIGHTLY_BATCH_BEST_EFFORT_JOBS="post-market-audit" STUB_LOG_RC=3 run_batch ) >/dev/null 2>&1 || rc=$?
 [[ "$rc" == "0" ]] && ok "append failure no longer fails the batch (exit 0, best-effort)" || bad "expected exit 0 (best-effort), got $rc"
 grep -q "Post-market audit rc=1" "$REC_TG" && ok "dedicated 🚨 audit alarm telegram fired" || bad "no dedicated audit alarm telegram"
 grep -q "ALARM: audit-runs JSONL append FAILED" "$T/engine/nightly_batch.log" && ok "wrapper ALARM token still lands in batch log" || bad "ALARM token missing from batch log"
@@ -548,13 +569,15 @@ grep -q "PARTIAL" "$REC_TG" && bad "non-124 crash wrongly classed PARTIAL" || ok
 [[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after session-grid crash" || bad "engine restored $(count_engine_starts)x"
 rm -rf "$T"
 
-# S28 — static wiring: session-grid is in JOBS_DEFAULT (after winner-refresh, before the
-# audit which stays last — Forge #3: research drain never delays the money-path refresh)
-# and in the partial-OK set.
+# S28 — static wiring: session-grid is the final discovery JOBS_DEFAULT entry and
+# remains in the partial-OK set. The money-path audit is independently scheduled
+# on ralph-live (#821).
 echo "S28: session-grid wired into JOBS_DEFAULT + partial-OK"
-grep -q '^JOBS_DEFAULT=".*edge-validate winner-refresh session-grid post-market-audit"$' "$SRC" \
-  && ok "session-grid after winner-refresh, before audit-last" || bad "session-grid placement wrong in JOBS_DEFAULT"
+grep -q '^JOBS_DEFAULT=".*edge-validate winner-refresh session-grid"$' "$SRC" \
+  && ok "session-grid after winner-refresh and last in discovery default" || bad "session-grid placement wrong in JOBS_DEFAULT"
 grep -q '^PARTIAL_OK_ON_TIMEOUT=.*session-grid' "$SRC" && ok "session-grid in PARTIAL_OK_ON_TIMEOUT default" || bad "session-grid not partial-OK"
+grep -q 'session-grid).*SESSION_GRID_WORKERS=${SESSION_GRID_WORKERS:-16}.*SESSION_GRID_CHUNK_SIZE=${SESSION_GRID_CHUNK_SIZE:-50}' "$SRC" \
+  && ok "session-grid defaults to 16 workers / 50-row chunks" || bad "session-grid capacity defaults are not 16 workers / 50-row chunks"
 
 # S29 — TWO partial-OK jobs (edge-validate + session-grid) both time out in ONE run
 # (#598 / pr-test LOW): the shared partials counter must forgive BOTH (exit 0, "2 partial",
@@ -622,13 +645,14 @@ grep -q "PARTIAL" "$REC_TG" && ok "legacy PARTIAL line present" || bad "no PARTI
 rm -rf "$T"
 
 # ─── #759 nightly-batch audit timeout / engine-pause / decouple ──────────────
-# S34 — audit TIMEOUT (rc 124) is best-effort: exit 0, COMPLETE, dedicated 🚨 alarm, AND
+# S34 — explicit legacy override with best-effort enabled: audit TIMEOUT (rc 124)
+# exits 0 with a dedicated 🚨 alarm, AND
 # the batch writes a result=error audit-runs.jsonl row itself (the killed wrapper can't
 # write one on a timeout — AC2: "JSONL result=error … without silently dropping the day's
 # verdict"). TIMEOUT_MATCH short-circuits the wrapper, exactly like a real 30/45-min kill.
 echo "S34: audit timeout is best-effort + batch writes result=error JSONL row (#759)"
 make_sandbox
-rc=0; ( TIMEOUT_MATCH="post-market-audit-wrapper" NIGHTLY_BATCH_JOBS="winner-refresh post-market-audit" run_batch ) >/dev/null 2>&1 || rc=$?
+rc=0; ( TIMEOUT_MATCH="post-market-audit-wrapper" NIGHTLY_BATCH_JOBS="winner-refresh post-market-audit" NIGHTLY_BATCH_BEST_EFFORT_JOBS="post-market-audit" run_batch ) >/dev/null 2>&1 || rc=$?
 [[ "$rc" == "0" ]] && ok "audit timeout does NOT fail the batch (exit 0)" || bad "expected exit 0 (best-effort), got $rc"
 grep -q "Post-market audit TIMEOUT after 2700s cap" "$REC_TG" && ok "dedicated 🚨 audit timeout alarm fired" || bad "no dedicated audit timeout alarm"
 grep -q "Post-market audit" "$REC_TG" && ok "audit timeout remains loud" || bad "audit timeout alert missing"
@@ -662,15 +686,16 @@ grep -q "engine ACTIVE again before this job" "$T/engine/nightly_batch.log" && b
 [[ "$(count_engine_starts)" == "1" ]] && ok "engine restored exactly once" || bad "engine restored $(count_engine_starts)x"
 rm -rf "$T"
 
-# S37 — static wiring guards (mutation-resistant): the raised 2700s audit cap, the
-# best-effort default set, the job_best_effort dispatcher, and the in-loop reassert call.
+# S37 — static wiring guards (mutation-resistant): the retained 2700s manual-override
+# cap, empty discovery best-effort default, override dispatcher, and in-loop reassert call.
 echo "S37: #759 static wiring (timeout=2700, best-effort, reassert call)"
 grep -qE '^[[:space:]]*post-market-audit\) echo 2700;;' "$SRC" && ok "audit timeout raised to 2700s" || bad "audit timeout not 2700s"
-grep -qE '^BEST_EFFORT_JOBS=.*post-market-audit' "$SRC" && ok "post-market-audit in BEST_EFFORT_JOBS default" || bad "audit not in BEST_EFFORT_JOBS"
+grep -qxF 'BEST_EFFORT_JOBS="${NIGHTLY_BATCH_BEST_EFFORT_JOBS:-}"' "$SRC" \
+  && ok "discovery best-effort default is empty (#821)" || bad "discovery best-effort default is not empty"
 grep -q 'job_best_effort() {' "$SRC" && ok "job_best_effort dispatcher present" || bad "job_best_effort missing"
 grep -q 'reassert_engine_paused "$key"' "$SRC" && ok "reassert_engine_paused called in the job loop" || bad "reassert not wired into job loop"
 
-# S38 — duplicate-row guard (#759, review follow-up): on an audit TIMEOUT the batch only
+# S38 — explicit legacy best-effort override duplicate-row guard (#759): on an audit TIMEOUT the batch only
 # self-writes the result=error JSONL row when today's verdict is genuinely MISSING. If a
 # FRESH (today-dated) verdict already exists — a manual audit earlier today, or the near-nil
 # case where the audit script itself exits 124 and the wrapper wrote its own row — the batch
@@ -679,7 +704,7 @@ echo "S38: audit timeout with a fresh verdict → no duplicate error row (#759)"
 make_sandbox
 seed_today="$(date -u +%Y-%m-%d)"
 printf 'AUDIT_VERDICT: result=PASS cat_f=0 date=%s artifact=/tmp/x.log\n' "$seed_today" > "$T/engine/post_market_audit_verdict.txt"
-rc=0; ( TIMEOUT_MATCH="post-market-audit-wrapper" NIGHTLY_BATCH_JOBS="post-market-audit" run_batch ) >/dev/null 2>&1 || rc=$?
+rc=0; ( TIMEOUT_MATCH="post-market-audit-wrapper" NIGHTLY_BATCH_JOBS="post-market-audit" NIGHTLY_BATCH_BEST_EFFORT_JOBS="post-market-audit" run_batch ) >/dev/null 2>&1 || rc=$?
 [[ "$rc" == "0" ]] && ok "timeout-with-verdict still exit 0 (best-effort)" || bad "expected exit 0, got $rc"
 grep -q "^post_market nightly-batch error " "$T/audit-log-args.log" 2>/dev/null && bad "wrote a duplicate error row despite a fresh today-dated verdict" || ok "no duplicate error row when today's verdict exists"
 grep -q "today-dated verdict already exists" "$T/engine/nightly_batch.log" && ok "skip is logged" || bad "duplicate-skip not logged"

@@ -174,7 +174,7 @@ def test_known_good_replay_validates_t0_zero():
         _session(xv.date(2026, 1, 2), pairs2, [100, 100.5, 99.7, 100.8, 99.6]),
         _session(xv.date(2026, 1, 3), [], [100, 100]),
     ]
-    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True)
+    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True, min_matched=20)
     status, reason = xv.decide_execution_verdict(
         acc["t0"], acc["t1"], acc["t2"], acc["matched"], acc["regimes"],
         acc["sessions"], acc["roll_intersected"], acc["pnl_gap"], 20, 0.90, 2, 2,
@@ -251,7 +251,7 @@ def test_coverage_gate_defers_low_coverage_seat():
         _session(xv.date(2026, 1, 1), pairs, [100, 100.2, 100.4, 100.8, 101.0], unmatched_bt=200),
         _session(xv.date(2026, 1, 2), pairs2, [100, 100.5, 99.7, 100.8, 99.6], unmatched_bt=200),
     ]
-    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True)
+    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True, min_matched=20)
     assert acc["t0"] == 0
     assert acc["matched"] == 20
     # coverage = 20 / (20 + 400) ~= 0.048, below a 0.10 floor
@@ -273,7 +273,7 @@ def test_partial_coverage_seat_above_floor_verifies():
         _session(xv.date(2026, 1, 1), pairs, [100, 100.2, 100.4, 100.8, 101.0], unmatched_bt=20),
         _session(xv.date(2026, 1, 2), pairs2, [100, 100.5, 99.7, 100.8, 99.6], unmatched_bt=20),
     ]
-    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True)
+    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True, min_matched=20)
     assert acc["t0"] == 0
     # coverage = 20 / (20 + 40) ~= 0.333, above a 0.10 floor
     assert acc["coverage"] > 0.10
@@ -317,7 +317,7 @@ def test_cumulative_not_per_day():
         _session(xv.date(2026, 1, 1), pairs1, [100, 100.2, 100.4, 100.8, 101.0]),
         _session(xv.date(2026, 1, 2), pairs2, [100, 100.5, 99.7, 100.8, 99.6]),
     ]
-    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True)
+    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True, min_matched=20)
     status, reason = xv.decide_execution_verdict(
         acc["t0"], acc["t1"], acc["t2"], acc["matched"], acc["regimes"],
         acc["sessions"], acc["roll_intersected"], acc["pnl_gap"], 20, 0.90, 2, 2,
@@ -483,7 +483,7 @@ def test_basis_corrected_band_not_byte_equality():
         for i in range(20)
     ]
     sessions = [_session(xv.date(2026, 1, 1), pairs, [100, 100.2, 100.4, 100.8, 101.0])]
-    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True)
+    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True, min_matched=20)
     assert acc["t1"] == 20
     assert acc["t2"] == 0
 
@@ -567,7 +567,7 @@ def test_default_calibration_constants():
     assert xv.DEFAULT_BAND_TICKS == 8
     assert xv.DEFAULT_MIN_REGIMES == 2   # #835 (H9): restored 1->2
     assert xv.DEFAULT_T1_RATE_THRESHOLD == 0.90
-    assert xv.DEFAULT_MIN_MATCHED == 20
+    assert xv.DEFAULT_MIN_MATCHED == 10
     assert xv.DEFAULT_MATCH_STALENESS_DAYS == 90
     assert xv.DEFAULT_MIN_SESSIONS == 3
     # #835 (H9): the P&L-orthogonal fill-fidelity band defaults to the tick band.
@@ -604,8 +604,8 @@ def test_band_widening_4_to_8_reclassifies_borderline_slippage():
     # faithful copy-sim seat) but T1 at band=8 (real copy-slippage). tick=0.25 -> 6 ticks = 1.5.
     tick = 0.25
     pairs = [_pair("Buy", "Buy", 5000.0 + i, 5010.0 + i, 5000.0 + i, 5011.5 + i) for i in range(20)]
-    acc4 = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 4, tick, 180, True)
-    acc8 = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True)
+    acc4 = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 4, tick, 180, True, min_matched=20)
+    acc8 = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True, min_matched=20)
     assert acc4["t1"] == 0 and acc4["t2"] == 20    # 6t > 4t band -> all T2 (false-fail)
     assert acc8["t1"] == 20 and acc8["t2"] == 0    # 6t <= 8t band -> all T1 (faithful)
 
@@ -615,7 +615,7 @@ def test_band8_still_fails_genuine_exit_divergence():
     # (mirrors dora seat 221's 11-37t exits) is STILL T2 at band=8 -> exec_failed, not verified.
     tick = 0.25
     pairs = [_pair("Buy", "Buy", 5000.0 + i, 5010.0 + i, 5000.0 + i, 5013.0 + i) for i in range(20)]
-    acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True)
+    acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True, min_matched=20)
     assert acc["t1"] == 0 and acc["t2"] == 20       # 12t > 8t band -> all T2
     status, reason = xv.decide_execution_verdict(
         acc["t0"], acc["t1"], acc["t2"], acc["matched"], 1, 1, True, None,
@@ -875,7 +875,7 @@ def test_accumulate_window_computes_adverse_fill_deltas_and_gate_fails():
     # the #736 gate (live 17 vs BT 20 = 85%) but the fidelity gate exec_fails it.
     tick = 0.25
     pairs = [_pair("Buy", "Buy", 5000.0 + i, 5020.0 + i, 5000.0 + i, 5017.0 + i) for i in range(20)]
-    acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True)
+    acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True, min_matched=20)
     assert acc["median_entry_fill_delta_ticks"] == 0.0
     assert acc["median_exit_fill_delta_ticks"] == 12.0   # (5020 - 5017) / 0.25 = 12 ticks adverse
     assert acc["live_pnl"] == 340.0 and acc["bt_pnl"] == 400.0   # 85% capture, clears 0.70 fraction
@@ -895,7 +895,7 @@ def test_accumulate_window_unbiased_seat_passes_fidelity_gate():
     # delta 2.0, all T1, verifies. Proves the gate separates faithful from divergent end-to-end.
     tick = 0.25
     pairs = [_pair("Buy", "Buy", 5000.0 + i, 5020.0 + i, 5000.0 + i, 5019.5 + i) for i in range(20)]
-    acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True)
+    acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True, min_matched=20)
     assert acc["median_entry_fill_delta_ticks"] == 0.0
     assert acc["median_exit_fill_delta_ticks"] == 2.0    # (5020 - 5019.5) / 0.25 = 2 ticks
     assert acc["t1"] == 20 and acc["t2"] == 0

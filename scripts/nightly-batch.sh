@@ -450,7 +450,7 @@ job_command() {
         # for any ProcessPool workers the inner timeout's python-death leaves behind (same as
         # edge-validate/winner-refresh). No --rescore: the default cohort is the un-scored /
         # stale-vintage fleet, drained oldest-first + resumably.
-        session-grid)     echo "SESSION_GRID_WORKERS=${SESSION_GRID_WORKERS:-8} SESSION_GRID_TIMEOUT=${SESSION_GRID_TIMEOUT:-1500} SESSION_GRID_CHUNK_SIZE=${SESSION_GRID_CHUNK_SIZE:-25} bash $SCRIPT_DIR/session-grid-score-wrapper.sh";;
+        session-grid)     echo "SESSION_GRID_WORKERS=${SESSION_GRID_WORKERS:-16} SESSION_GRID_TIMEOUT=${SESSION_GRID_TIMEOUT:-1500} SESSION_GRID_CHUNK_SIZE=${SESSION_GRID_CHUNK_SIZE:-50} bash $SCRIPT_DIR/session-grid-score-wrapper.sh";;
         post-market-audit) echo "bash $SCRIPT_DIR/post-market-audit-wrapper.sh";;
         *)                echo "";;
     esac
