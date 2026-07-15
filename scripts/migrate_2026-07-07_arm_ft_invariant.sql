@@ -4,11 +4,14 @@
 --   cat scripts/migrate_2026-07-07_arm_ft_invariant.sql \
 --     | ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -v ON_ERROR_STOP=1 -f -"
 --
--- Test override for ephemeral DBs on non-prod ports:
---   psql ... -v expected_port=55430 -f scripts/migrate_2026-07-07_arm_ft_invariant.sql
+-- The port check is PostgreSQL's *server-internal* listener port, as reported by
+-- inet_server_port(), rather than a Docker-published client port.  An ephemeral
+-- fixture may connect through a non-5432 host port while still passing 5432 here.
+-- Keep the default at 5432: production must continue to preflight its internal
+-- database listener before this migration can write.
 --
--- Idempotent: this migration only validates the current live fleet and flips the
--- existing ft_pipeline_config feature flag to true.
+-- Idempotent: this migration validates the current live fleet, flips the existing
+-- ft_pipeline_config feature flag to true, and makes future config rows fail closed.
 
 \if :{?expected_port}
 \else
@@ -119,9 +122,17 @@ UPDATE ft_pipeline_config
        END
  WHERE id = TRUE;
 
+-- The original #485 schema deliberately defaulted this staged flag to FALSE.  Once
+-- cut over, retaining that default would let a recreated config row silently reopen
+-- the gate.  Keep the fleet preflight above as the authority for *this* first arm,
+-- then make all future omitted values fail closed as well.
+ALTER TABLE ft_pipeline_config
+    ALTER COLUMN invariant_enforced SET DEFAULT TRUE;
+
 DO $$
 DECLARE
     v_enforced BOOLEAN;
+    v_default_expr TEXT;
     v_probe_id INTEGER;
     v_rejected BOOLEAN := FALSE;
 BEGIN
@@ -131,6 +142,19 @@ BEGIN
 
     IF v_enforced IS DISTINCT FROM TRUE THEN
         RAISE EXCEPTION '#830 invariant arm FAILED: ft_pipeline_config.invariant_enforced is not true after update';
+    END IF;
+
+    SELECT pg_get_expr(ad.adbin, ad.adrelid)
+      INTO v_default_expr
+      FROM pg_attribute a
+      JOIN pg_attrdef ad
+        ON ad.adrelid = a.attrelid
+       AND ad.adnum = a.attnum
+     WHERE a.attrelid = 'public.ft_pipeline_config'::regclass
+       AND a.attname = 'invariant_enforced'
+       AND NOT a.attisdropped;
+    IF v_default_expr IS DISTINCT FROM 'true' THEN
+        RAISE EXCEPTION '#830 invariant arm FAILED: ft_pipeline_config.invariant_enforced default is %, expected true', v_default_expr;
     END IF;
 
     SELECT id INTO v_probe_id
@@ -162,7 +186,7 @@ BEGIN
         RAISE EXCEPTION '#830 invariant arm FAILED: illegal direct live promotion probe id=% was not rejected', v_probe_id;
     END IF;
 
-    RAISE NOTICE '#830 invariant arm OK: ft_pipeline_config.invariant_enforced=true and illegal direct live promotion rejects';
+    RAISE NOTICE '#830 invariant arm OK: ft_pipeline_config.invariant_enforced=true, default=true, and illegal direct live promotion rejects';
 END $$;
 
 COMMIT;

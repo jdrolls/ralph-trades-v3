@@ -819,7 +819,7 @@ Pipeline (PRD `docs/prd/forward-test-verification-pipeline.md` §7). Edge-robust
 | `winners` | `discovery_data_end` | OOS split boundary (backfilled from `forward_test_bench.backtest_training_end_date` else `created_at`) |
 | `live_strategies` | `execution_status` (varchar, CHECK `pending`/`verifying`/`execution_verified`/`exec_failed`/`quarantined`/`grandfathered`, default `pending`) | per-SEAT exec gate |
 | `live_strategies` | `execution_verified_at`, `t0_count`, `t1_count`, `t2_count`, `matched_trades`, `regime_buckets_covered`, `pnl_gap`, `fail_reason` | execution-verify (T0/T1/T2) metrics |
-| `ft_pipeline_config` | `invariant_enforced` (bool, default FALSE) | single-row feature flag — staged cutover switch |
+| `ft_pipeline_config` | `invariant_enforced` (bool, default TRUE) | single-row fail-closed invariant gate (armed by #830/#1073 cutover) |
 
 **There is deliberately NO `'live'` value in either verification vocab** — liveness derives from
 `is_enabled AND sim_accounts.is_active` (one source of truth). Verification tops out at
@@ -859,14 +859,14 @@ single-writer, refuses `>max_rows` (cap 10), per-row verify gate, audited via th
 > later demotes (it reads as "last verified at"). A grandfathered continuation may not change its
 > `winner_id`/`sim_account_id` (the exemption is for *that* seat+strategy only); a swap must re-verify.
 
-**Deploy posture:** additive + idempotent; flag defaults FALSE so applying the migration is a
-no-op on the running fleet (no outage). Currently-live rows are marked `grandfathered`
-(explicit, queryable — never silent). Cutover (a later, deliberate op):
-`UPDATE ft_pipeline_config SET invariant_enforced=true`. After applying on dora, refresh
-`scripts/__tests__/fixtures/dora_schema_snapshot.txt`.
+**Deploy posture:** the original #485 migration was additive and defaulted the flag FALSE so it
+could land without changing fleet behavior. The #830/#1073 cutover migration first validates the
+fleet, then sets both the singleton row and the column default TRUE; a recreated/seeded config
+therefore remains fail-closed. Currently-live rows are explicitly queryable as `grandfathered`.
 
 **Migrations:** `scripts/migrate_2026-06-06_ft_verification_pipeline.sql` (#485 P0) +
-`scripts/migrate_2026-06-07_ft_p1_hardening.sql` (#492 P1 hardening)
+`scripts/migrate_2026-06-07_ft_p1_hardening.sql` (#492 P1 hardening) +
+`scripts/migrate_2026-07-07_arm_ft_invariant.sql` (#830/#1073 cutover)
 **Pre-apply probe:** `scripts/probe_485_pre_state.sql` (AC8)
 **Test:** `scripts/__tests__/migrate_ft_verification_pipeline.test.sh` (ephemeral postgres:16; 45 checks)
 
