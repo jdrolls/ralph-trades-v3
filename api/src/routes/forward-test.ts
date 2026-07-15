@@ -239,9 +239,8 @@ router.get('/api/forward-test/bench', async (c) => {
 //             AND graduated_pa_at IS NULL AND graduated_eval_at IS NULL.
 //   - Order: sim_trade_count DESC, forward_score_<phase> DESC NULLS LAST.
 //
-// Each row includes graduation-distance columns so operators see at a glance
-// how far the row is from graduation thresholds (≥14 days, ≥20 trades,
-// ≥0.70 forward_score per phase).
+// Each row includes trade and score graduation evidence. `enrolled_at` and
+// `days_on_bench` remain diagnostic age fields, not graduation requirements.
 //
 // Response shape includes `tier: 'provisional'` and explicit `graduation_distance`
 // per row, so dashboard / skill consumers can render the loud "NOT graduated"
@@ -253,9 +252,8 @@ router.get('/api/forward-test/bench/provisional', async (c) => {
   const firmFilter = firm ? sql`AND b.firm = ${firm}` : sql``;
   const scoreCol = phase === 'pa' ? sql`b.forward_score_pa` : sql`b.forward_score_eval`;
 
-  // Graduation thresholds — see PRD §7.6 "Graduation thresholds (arithmetic)".
+  // Graduation evidence thresholds — see PRD §7.6.
   const TRADES_THRESHOLD = 20;
-  const DAYS_THRESHOLD = 14;
   const SCORE_THRESHOLD = 0.70;
 
   try {
@@ -283,10 +281,6 @@ router.get('/api/forward-test/bench/provisional', async (c) => {
         b.enrolled_at,
         ROUND(EXTRACT(EPOCH FROM (now() - b.enrolled_at)) / 86400.0)::int AS days_on_bench,
         GREATEST(0, ${TRADES_THRESHOLD} - b.sim_trade_count)::int       AS trades_to_graduation,
-        GREATEST(
-          0,
-          ${DAYS_THRESHOLD} - ROUND(EXTRACT(EPOCH FROM (now() - b.enrolled_at)) / 86400.0)::int
-        )::int AS days_to_graduation,
         w.name             AS winner_name,
         w.instrument_id,
         w.strategy_type_id,
@@ -303,15 +297,14 @@ router.get('/api/forward-test/bench/provisional', async (c) => {
       ORDER BY b.sim_trade_count DESC, ${scoreCol} DESC NULLS LAST
     `;
 
-    // Decorate each row with the tier label + explicit graduation_distance
-    // object so consumers don't have to reconstruct the "X/20 trades" strings.
+    // Decorate each row with the tier label + graduation evidence so consumers
+    // don't have to reconstruct the "X/20 trades" string.
     const decorated = rows.map((r: any) => ({
       ...r,
       tier: 'provisional' as const,
       requires_bypass_bench: true as const,
       graduation_distance: {
         trades: `${r.sim_trade_count}/${TRADES_THRESHOLD}`,
-        days: `${r.days_on_bench}/${DAYS_THRESHOLD}`,
         score_phase: phase,
         score_threshold: SCORE_THRESHOLD,
       },
@@ -324,7 +317,6 @@ router.get('/api/forward-test/bench/provisional', async (c) => {
       requires_bypass_bench_to_deploy: true,
       thresholds: {
         trades: TRADES_THRESHOLD,
-        days: DAYS_THRESHOLD,
         forward_score: SCORE_THRESHOLD,
       },
       rows: decorated,
@@ -338,7 +330,6 @@ router.get('/api/forward-test/bench/provisional', async (c) => {
       requires_bypass_bench_to_deploy: true,
       thresholds: {
         trades: TRADES_THRESHOLD,
-        days: DAYS_THRESHOLD,
         forward_score: SCORE_THRESHOLD,
       },
       rows: [],

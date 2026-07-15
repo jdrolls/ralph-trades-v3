@@ -24,6 +24,7 @@ import { describe, expect, test, mock, beforeAll } from 'bun:test';
 type FixtureRow = Record<string, unknown>;
 
 let lastQueryHadFirmFilter = false;
+let provisionalQueryError: Error | null = null;
 
 const fixtureProvisionalRows: FixtureRow[] = [
   {
@@ -40,7 +41,6 @@ const fixtureProvisionalRows: FixtureRow[] = [
     enrolled_at: '2026-05-22T00:00:38.588Z',
     days_on_bench: 1,
     trades_to_graduation: 12,
-    days_to_graduation: 13,
     winner_name: 'Alpha Monk-1ebd',
     instrument_id: 'CL.v.0',
     strategy_type_id: 'donchian_long',
@@ -60,7 +60,6 @@ const fixtureProvisionalRows: FixtureRow[] = [
     enrolled_at: '2026-05-08T00:00:00.000Z',
     days_on_bench: 15,
     trades_to_graduation: 0,
-    days_to_graduation: 0,
     winner_name: 'Phantom Storm-ff2b',
     instrument_id: 'YM.v.0',
     strategy_type_id: 'orb',
@@ -81,6 +80,7 @@ function makeSqlStub() {
       lastQueryHadFirmFilter = true;
     }
     if (joined.includes('latest_snapshot') || joined.includes('bench_row_id')) {
+      if (provisionalQueryError) return Promise.reject(provisionalQueryError);
       return Promise.resolve(fixtureProvisionalRows);
     }
     // Default: empty array (matches /summary, /bench original).
@@ -111,20 +111,20 @@ beforeAll(async () => {
 // ─── Tests ─────────────────────────────────────────────────────────────────
 
 describe('GET /api/forward-test/bench/provisional', () => {
-  test('returns tier=provisional + thresholds in response', async () => {
+  test('returns tier=provisional with non-calendar graduation evidence', async () => {
     const res = await router.request('/api/forward-test/bench/provisional?firm=bulenox');
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.tier).toBe('provisional');
     expect(body.requires_bypass_bench_to_deploy).toBe(true);
     expect(body.thresholds.trades).toBe(20);
-    expect(body.thresholds.days).toBe(14);
     expect(body.thresholds.forward_score).toBeCloseTo(0.7, 5);
+    expect(body.thresholds).not.toHaveProperty('days');
     expect(Array.isArray(body.rows)).toBe(true);
     expect(body.rows.length).toBe(2);
   });
 
-  test('each row carries tier="provisional" + graduation_distance', async () => {
+  test('each row retains diagnostic age but exposes no calendar graduation gate', async () => {
     const res = await router.request('/api/forward-test/bench/provisional?firm=bulenox');
     const body = await res.json();
     for (const row of body.rows) {
@@ -132,23 +132,28 @@ describe('GET /api/forward-test/bench/provisional', () => {
       expect(row.requires_bypass_bench).toBe(true);
       expect(row.graduation_distance).toBeDefined();
       expect(typeof row.graduation_distance.trades).toBe('string');
-      expect(typeof row.graduation_distance.days).toBe('string');
       expect(row.graduation_distance.score_threshold).toBeCloseTo(0.7, 5);
+      expect(row.graduation_distance).not.toHaveProperty('days');
+      expect(row).not.toHaveProperty('days_to_graduation');
+      expect(typeof row.enrolled_at).toBe('string');
+      expect(typeof row.days_on_bench).toBe('number');
     }
   });
 
-  test('graduation_distance strings match X/20 + Y/14 format', async () => {
+  test('trade graduation distance strings match X/20 format', async () => {
     const res = await router.request('/api/forward-test/bench/provisional?firm=bulenox');
     const body = await res.json();
     const alphaMonk = body.rows.find((r: any) => r.winner_name === 'Alpha Monk-1ebd');
     expect(alphaMonk).toBeDefined();
     expect(alphaMonk.graduation_distance.trades).toBe('8/20');
-    expect(alphaMonk.graduation_distance.days).toBe('1/14');
+    expect(alphaMonk.enrolled_at).toBe('2026-05-22T00:00:38.588Z');
+    expect(alphaMonk.days_on_bench).toBe(1);
 
     const phantom = body.rows.find((r: any) => r.winner_name === 'Phantom Storm-ff2b');
     expect(phantom).toBeDefined();
     expect(phantom.graduation_distance.trades).toBe('25/20'); // over-threshold; arithmetic is honest
-    expect(phantom.graduation_distance.days).toBe('15/14');
+    expect(phantom.enrolled_at).toBe('2026-05-08T00:00:00.000Z');
+    expect(phantom.days_on_bench).toBe(15);
   });
 
   test('phase=pa selects forward_score_pa explicitly', async () => {
@@ -157,6 +162,22 @@ describe('GET /api/forward-test/bench/provisional', () => {
     expect(body.phase).toBe('pa');
     for (const row of body.rows) {
       expect(row.graduation_distance.score_phase).toBe('pa');
+    }
+  });
+
+  test('error response also omits retired calendar-gate fields', async () => {
+    provisionalQueryError = new Error('fixture query failure');
+    try {
+      const res = await router.request('/api/forward-test/bench/provisional?firm=bulenox');
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.rows).toEqual([]);
+      expect(body.error).toContain('fixture query failure');
+      expect(body.thresholds).not.toHaveProperty('days');
+      expect(body).not.toHaveProperty('days_to_graduation');
+      expect(body).not.toHaveProperty('graduation_distance');
+    } finally {
+      provisionalQueryError = null;
     }
   });
 
