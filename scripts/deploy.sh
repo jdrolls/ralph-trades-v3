@@ -33,33 +33,7 @@ log_error() { echo -e "${RED}[ERROR]${NC} $1"; }
 # Deploy API
 deploy_api() {
     log_info "Deploying API..."
-    
-    # Kill existing API process
-    pkill -f 'bun.*api/src/index.ts' 2>/dev/null || true
-    sleep 2
-    
-    # Check if port is still in use
-    if lsof -i :4000 | grep -q LISTEN; then
-        log_warn "Port 4000 still in use, force killing..."
-        lsof -i :4000 | grep LISTEN | awk '{print $2}' | xargs kill -9 2>/dev/null || true
-        sleep 2
-    fi
-    
-    # Start API
-    cd "$PROJECT_DIR/api"
-    nohup bun run src/index.ts > /tmp/api.log 2>&1 &
-    
-    # Wait for startup
-    sleep 3
-    
-    # Health check
-    if curl -sf http://localhost:4000/api/engine/status > /dev/null 2>&1; then
-        log_info "API: ✓ Running on port 4000"
-    else
-        log_error "API: ✗ Failed to start"
-        log_error "Check logs: tail -50 /tmp/api.log"
-        return 1
-    fi
+    bash "$PROJECT_DIR/scripts/deploy-api.sh"
 }
 
 # Deploy Dashboard

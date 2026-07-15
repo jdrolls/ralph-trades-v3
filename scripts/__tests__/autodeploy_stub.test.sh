@@ -640,15 +640,33 @@ ok "Case18 (#1080) — real dashboard deploy is systemd-only stop → build → 
 : > "$WORK/dashboard-deploy.log"; mkdir -p "$DASH_HOME/live/ralph-trades-v3/api"
 HOME="$DASH_HOME" PATH="$DASH_BIN:$PATH" bash "$REPO_ROOT/scripts/deploy-api.sh" >/dev/null \
   || die "Case18b — real API deploy script failed against healthy stubs"
-EXPECTED_API=$'systemctl --user stop ralph-api.service\ngit -C '"$DASH_HOME"$'/live/ralph-trades-v3 rev-parse HEAD\nsystemctl --user start ralph-api.service\nsystemctl --user is-active --quiet ralph-api.service\ncurl -fsS http://localhost:4000/api/health\nsystemctl --user show ralph-api.service -p MainPID --value\ncurl -s http://localhost:4000/api/stats'
+EXPECTED_API=$'systemctl --user stop ralph-api.service\ngit -C '"$DASH_HOME"$'/live/ralph-trades-v3 rev-parse HEAD\nsystemctl --user start ralph-api.service\nsystemctl --user is-active --quiet ralph-api.service\ncurl -fsS http://localhost:4000/api/health\ngit -C '"$DASH_HOME"$'/live/ralph-trades-v3 rev-parse HEAD\nsystemctl --user show ralph-api.service -p MainPID --value\ncurl -s http://localhost:4000/api/stats'
 [ "$(cat "$WORK/dashboard-deploy.log")" = "$EXPECTED_API" ] \
   || die "Case18b — API systemd lifecycle/marker order wrong: $(cat "$WORK/dashboard-deploy.log")"
-if grep -Eq 'fuser.*4000|pkill.*(bun|api)|nohup.*bun' "$REPO_ROOT/deploy-api.sh" "$REPO_ROOT/scripts/deploy-api.sh"; then
+if grep -Eq 'fuser.*4000|pkill.*(bun|api)|nohup.*bun' \
+  "$REPO_ROOT/deploy-api.sh" "$REPO_ROOT/scripts/deploy-api.sh" \
+  "$REPO_ROOT/scripts/deploy.sh" "$REPO_ROOT/scripts/restart_all.sh" \
+  "$REPO_ROOT/scripts/deploy_apex_integration.sh"; then
   die "Case18b — API deploy scripts retain unmanaged process control"
 fi
 cmp -s "$REPO_ROOT/deploy-api.sh" "$REPO_ROOT/scripts/deploy-api.sh" \
   || die "Case18b — API deploy script copies differ"
 ok "Case18b (#1080) — coupled API deploy is systemd-only and records a process-bound artifact marker"
+
+# A checkout move between API start and marker write must fail without creating
+# an authoritative-looking marker for the wrong SHA.
+GIT_MOVE_COUNT="$WORK/api-git-move-count"; echo 0 > "$GIT_MOVE_COUNT"
+cat > "$DASH_BIN/git" <<EOF
+#!/usr/bin/env bash
+n=\$(cat "$GIT_MOVE_COUNT"); n=\$((n+1)); echo "\$n" > "$GIT_MOVE_COUNT"
+if [ "\$n" -eq 1 ]; then echo before-sha; else echo after-sha; fi
+EOF
+chmod +x "$DASH_BIN/git"; rm -f /tmp/ralph-api-artifact-state
+API_MOVE_RC=0
+HOME="$DASH_HOME" PATH="$DASH_BIN:$PATH" bash "$REPO_ROOT/scripts/deploy-api.sh" >/dev/null 2>&1 || API_MOVE_RC=$?
+[ "$API_MOVE_RC" -ne 0 ] || die "Case18c — moving API checkout must fail activation"
+[ ! -e /tmp/ralph-api-artifact-state ] || die "Case18c — moving checkout wrote a false API artifact marker"
+ok "Case18c (#1080/reviewer HIGH) — API activation refuses a HEAD move before process-bound marker write"
 
 # ── Case 19 (#1080): a failed first service rolls back/redeploys its prior
 # artifact, halts before API/code-sync, and reports freshly probed final state. ──
@@ -785,6 +803,16 @@ grep -Fq 'systemctl --user start ralph-dashboard.service' "$WORK/recovery.log" \
 grep -Fq 'pkill -f next-server' "$REC_REPO/scripts/deploy-dashboard.sh" \
   || die "Case19d — fixture no longer represents the broken prior script"
 ok "Case19d (#1080/reviewer HIGH) — rollback uses current version-stable systemd recovery after resetting to broken prior script"
+
+resource
+probe_remote_head() { echo moved-after-activation; }
+MARKER_WRITE=0
+box_ssh() { case "$2" in *" > /tmp/ralph-engine-artifact-state"*) MARKER_WRITE=1;; esac; echo 321; return 0; }
+if record_service_artifact_state ralph-engine "$DISCOVERY_HOST" user restart before-activation; then
+  die "Case19e — helper accepted a checkout move across engine activation"
+fi
+[ "$MARKER_WRITE" -eq 0 ] || die "Case19e — helper wrote a false marker after checkout move"
+ok "Case19e (#1080/reviewer HIGH) — engine/live activation marker helper rejects post-restart HEAD drift"
 
 # The bypass is deliberately exact: only /deploy-health is public, while the
 # existing /health operator UI and all other paths remain authenticated.

@@ -24,6 +24,10 @@ sleep 2
 # Verify
 if systemctl --user is-active --quiet ralph-api.service \
   && curl -fsS http://localhost:4000/api/health > /dev/null; then
+    if [ "$(git -C ~/live/ralph-trades-v3 rev-parse HEAD)" != "$ARTIFACT_SHA" ]; then
+        echo "✗ Repository HEAD changed during API activation; refusing false artifact identity"
+        exit 1
+    fi
     MAIN_PID="$(systemctl --user show ralph-api.service -p MainPID --value)"
     printf 'artifact_sha=%s\nmain_pid=%s\n' "$ARTIFACT_SHA" "$MAIN_PID" > /tmp/ralph-api-artifact-state
     echo "✓ API deployed successfully on port 4000"

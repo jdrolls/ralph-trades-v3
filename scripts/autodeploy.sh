@@ -176,9 +176,13 @@ probe_service_artifact_state() {
 }
 
 record_service_artifact_state() {
-  local service="$1" host="$2" scope="$3" activation="$4" head pid command artifact
+  local service="$1" host="$2" scope="$3" activation="$4" expected_head="$5" head pid command artifact
   head="$(probe_remote_head "$host")" || return 1
-  artifact="$head"
+  [ "$head" = "$expected_head" ] || {
+    log "✗ [$service] checkout HEAD moved during activation: before=$expected_head after=$head"
+    return 1
+  }
+  artifact="$expected_head"
   [ "$activation" != "hot-reload-no-restart" ] || artifact="unknown-not-restarted"
   case "$scope" in
     user)   command="systemctl --user show $service -p MainPID --value" ;;
@@ -199,7 +203,7 @@ recover_web_service_prior() {
       command="set -euo pipefail; repo=$REPO_LIVE; dash=\$repo/dashboard; systemctl --user stop ralph-dashboard.service; sha=\$(git -C \$repo rev-parse HEAD); cd \$dash; ~/.bun/bin/bun run build; [ \"\$(git -C \$repo rev-parse HEAD)\" = \"\$sha\" ]; printf '%s\\n' \"\$sha\" > .next/ralph-artifact-sha; systemctl --user start ralph-dashboard.service; sleep 3; systemctl --user is-active --quiet ralph-dashboard.service; code=\$(curl -sS -o /dev/null -w '%{http_code}' http://localhost:3000/deploy-health || true); [ \"\$code\" = 200 ] || [ \"\$code\" = 401 ]"
       ;;
     ralph-api)
-      command="set -euo pipefail; repo=$REPO_LIVE; systemctl --user stop ralph-api.service; sha=\$(git -C \$repo rev-parse HEAD); systemctl --user start ralph-api.service; sleep 2; systemctl --user is-active --quiet ralph-api.service; curl -fsS http://localhost:4000/api/health >/dev/null; pid=\$(systemctl --user show ralph-api.service -p MainPID --value); printf 'artifact_sha=%s\\nmain_pid=%s\\n' \"\$sha\" \"\$pid\" > /tmp/ralph-api-artifact-state"
+      command="set -euo pipefail; repo=$REPO_LIVE; systemctl --user stop ralph-api.service; sha=\$(git -C \$repo rev-parse HEAD); systemctl --user start ralph-api.service; sleep 2; systemctl --user is-active --quiet ralph-api.service; curl -fsS http://localhost:4000/api/health >/dev/null; [ \"\$(git -C \$repo rev-parse HEAD)\" = \"\$sha\" ]; pid=\$(systemctl --user show ralph-api.service -p MainPID --value); printf 'artifact_sha=%s\\nmain_pid=%s\\n' \"\$sha\" \"\$pid\" > /tmp/ralph-api-artifact-state"
       ;;
     *) return 1 ;;
   esac
@@ -770,7 +774,7 @@ deploy_systemd_units() {
 
 # deploy_web_service <service> — ralph-api or ralph-dashboard on ralph-live.
 deploy_web_service() {
-  local service="$1" script unit health
+  local service="$1" script unit health activation_sha
   case "$service" in
     ralph-api)       script="scripts/deploy-api.sh";       unit="ralph-api";       health="localhost:4000/api/health" ;;
     ralph-dashboard) script="scripts/deploy-dashboard.sh"; unit="ralph-dashboard"; health="localhost:3000/deploy-health" ;;
@@ -783,6 +787,7 @@ deploy_web_service() {
     [ -n "$PRIOR_SHA" ] && rollback_box "$LIVE_HOST" "$PRIOR_SHA"
     return 1
   fi
+  activation_sha="$(probe_remote_head "$LIVE_HOST")" || return 1
   local ec=0
   run_service_deploy "$LIVE_HOST" "$script" || ec=$?
   if [ "$ec" -ne 0 ]; then
@@ -837,10 +842,15 @@ deploy_web_service() {
     log "✓ [$service] running artifact matches checkout HEAD=$head"
   fi
   if [ "$service" = "ralph-api" ]; then
-    record_service_artifact_state "ralph-api" "$LIVE_HOST" user restart || {
-      log "✗ [$service] could not record process-bound artifact state"
+    local api_state api_artifact api_pid current_pid
+    api_state="$(probe_service_artifact_state ralph-api)" || api_state=""
+    api_artifact="$(printf '%s\n' "$api_state" | sed -n 's/^artifact_sha=//p' | head -1)"
+    api_pid="$(printf '%s\n' "$api_state" | sed -n 's/^main_pid=//p' | head -1)"
+    current_pid="$(box_ssh "$LIVE_HOST" "systemctl --user show ralph-api -p MainPID --value")" || current_pid=""
+    if [ "$api_artifact" != "$activation_sha" ] || [ -z "$api_pid" ] || [ "$api_pid" != "$current_pid" ]; then
+      log "✗ [$service] process-bound artifact state mismatch: marker_sha=${api_artifact:-UNKNOWN} expected=$activation_sha marker_pid=${api_pid:-UNKNOWN} current_pid=${current_pid:-UNKNOWN}"
       return 1
-    }
+    fi
   fi
   log "✓ [$service] deployed + verified"
   return 0
@@ -860,10 +870,11 @@ deploy_engine() {
     [ -n "$PRIOR_SHA" ] && rollback_box "$DISCOVERY_HOST" "$PRIOR_SHA"
     return 1
   fi
-  local ec=0
+  local ec=0 activation_sha
+  activation_sha="$(probe_remote_head "$DISCOVERY_HOST")" || return 1
   ssh "${SSH_OPTS[@]}" "$DISCOVERY_HOST" "systemctl --user restart ralph-engine" || ec=$?
   if [ "$ec" -ne 0 ]; then log "✗ [ralph-engine] restart failed"; return 1; fi
-  record_service_artifact_state "ralph-engine" "$DISCOVERY_HOST" user restart || {
+  record_service_artifact_state "ralph-engine" "$DISCOVERY_HOST" user restart "$activation_sha" || {
     log "✗ [ralph-engine] could not record process-bound artifact state"
     return 1
   }
@@ -904,8 +915,10 @@ deploy_live() {
     [ -n "$PRIOR_SHA" ] && rollback_box "$LIVE_HOST" "$PRIOR_SHA"
     return 1
   fi
+  local activation_sha
+  activation_sha="$(probe_remote_head "$LIVE_HOST")" || return 1
   if [ "$ALLOW_RESTART" -ne 1 ]; then
-    record_service_artifact_state "ralph-live" "$LIVE_HOST" system hot-reload-no-restart || {
+    record_service_artifact_state "ralph-live" "$LIVE_HOST" system hot-reload-no-restart "$activation_sha" || {
       log "✗ [ralph-live] could not record process-bound artifact state"
       return 1
     }
@@ -929,7 +942,7 @@ deploy_live() {
       fi
       return 1
     fi
-    record_service_artifact_state "ralph-live" "$LIVE_HOST" system restart || {
+    record_service_artifact_state "ralph-live" "$LIVE_HOST" system restart "$activation_sha" || {
       log "✗ [ralph-live] could not record process-bound artifact state"
       return 1
     }
