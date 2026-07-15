@@ -20,6 +20,10 @@ systemctl --user stop ralph-dashboard.service
 echo "Building production bundle..."
 ~/.bun/bin/bun run build
 
+# Bind the runtime health response to the exact git artifact that produced the
+# completed build. The route reads this dynamically after systemd starts it.
+git -C ~/live/ralph-trades-v3 rev-parse HEAD > .next/ralph-artifact-sha
+
 # Start only through the user unit (which owns bind address, logs, and restart
 # policy). Never launch an unmanaged dashboard process from this script.
 echo "Starting ralph-dashboard.service..."

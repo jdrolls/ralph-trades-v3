@@ -91,6 +91,8 @@ ALLOW_RESTART=0
 MERGE_SHA=""
 TOUCHED_HOSTS=""
 TOUCHED_SERVICES=""
+LIVE_BASELINE_SHA=""
+DISCOVERY_BASELINE_SHA=""
 
 # Global set by ralph_live_restart_safe when it blocks.
 BLOCK_REASON=""
@@ -116,11 +118,56 @@ record_touched_service() {
   case " $TOUCHED_SERVICES " in *" $1 "*) ;; *) TOUCHED_SERVICES+=" $1" ;; esac
 }
 
+transaction_baseline_for_host() {
+  case "$1" in
+    "$LIVE_HOST") printf '%s\n' "$LIVE_BASELINE_SHA" ;;
+    "$DISCOVERY_HOST") printf '%s\n' "$DISCOVERY_BASELINE_SHA" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Capture each host's rollback target exactly once, before any service mutates
+# either shared checkout. A later service must never redefine "prior" to the
+# failed merge SHA pulled by an earlier service in the same transaction.
+capture_transaction_baselines() {
+  local services="$1" need_live=0 need_discovery=0 svc sha ec=0
+  for svc in $services; do
+    case "$svc" in
+      ralph-dashboard|ralph-api|ralph-live) need_live=1 ;;
+      ralph-engine) need_discovery=1 ;;
+      code-sync|systemd-units) need_live=1; need_discovery=1 ;;
+    esac
+  done
+  if [ "$need_live" -eq 1 ] && [ -z "$LIVE_BASELINE_SHA" ]; then
+    sha=""; ec=0; sha="$(probe_remote_head "$LIVE_HOST")" || ec=$?
+    if [ "$ec" -ne 0 ] || [ -z "$sha" ]; then
+      log "✗ [$LIVE_HOST] cannot capture pre-transaction HEAD — aborting before mutation"
+      return 1
+    fi
+    LIVE_BASELINE_SHA="$sha"
+    log "= [$LIVE_HOST] transaction baseline HEAD=$LIVE_BASELINE_SHA"
+  fi
+  if [ "$need_discovery" -eq 1 ] && [ -z "$DISCOVERY_BASELINE_SHA" ]; then
+    sha=""; ec=0; sha="$(probe_remote_head "$DISCOVERY_HOST")" || ec=$?
+    if [ "$ec" -ne 0 ] || [ -z "$sha" ]; then
+      log "✗ [$DISCOVERY_HOST] cannot capture pre-transaction HEAD — aborting before mutation"
+      return 1
+    fi
+    DISCOVERY_BASELINE_SHA="$sha"
+    log "= [$DISCOVERY_HOST] transaction baseline HEAD=$DISCOVERY_BASELINE_SHA"
+  fi
+}
+
+probe_dashboard_artifact_sha() {
+  local host="${1:-$LIVE_HOST}"
+  box_ssh "$host" "curl -fsS localhost:3000/deploy-health | sed -n 's/.*\"artifact_sha\":\"\([^\"]*\)\".*/\1/p'"
+}
+
 # A failure report is based on fresh observations after rollback attempts. It
 # never infers state from an earlier successful pull or claims rollback success
 # merely because reset was requested.
 report_failure_state() {
-  local host service head ec state health
+  local host service head ec state health artifact
   log "FINAL STATE (authoritative observations after failure):"
   for host in $TOUCHED_HOSTS; do
     ec=0; head=""
@@ -132,12 +179,14 @@ report_failure_state() {
     fi
   done
   for service in $TOUCHED_SERVICES; do
-    state="unknown"; health="n/a"; ec=0
+    state="unknown"; health="n/a"; artifact="n/a"; ec=0
     case "$service" in
       ralph-dashboard)
         state="$(box_ssh "$LIVE_HOST" "systemctl --user is-active ralph-dashboard" 2>/dev/null)" || ec=$?
         if [ "$ec" -ne 0 ] && [ -z "$state" ]; then state="unknown(rc=$ec)"; fi
         if box_ssh "$LIVE_HOST" "curl -fsS localhost:3000/deploy-health" >/dev/null 2>&1; then health="healthy"; else health="unhealthy"; fi
+        artifact="$(probe_dashboard_artifact_sha "$LIVE_HOST" 2>/dev/null)" || artifact="unknown"
+        [ -n "$artifact" ] || artifact="unknown"
         ;;
       ralph-api)
         state="$(box_ssh "$LIVE_HOST" "systemctl --user is-active ralph-api" 2>/dev/null)" || ec=$?
@@ -153,7 +202,7 @@ report_failure_state() {
         if [ "$ec" -ne 0 ] && [ -z "$state" ]; then state="unknown(rc=$ec)"; fi
         ;;
     esac
-    log "FINAL SERVICE [$service] running=$state health=$health"
+    log "FINAL SERVICE [$service] running=$state health=$health artifact_sha=$artifact"
   done
 }
 
@@ -415,7 +464,8 @@ pull_and_assert() {
     log "✗ [$host] cannot read prior HEAD — aborting before any pull"
     return 1
   fi
-  PRIOR_SHA="$prior"   # export to caller for rollback
+  PRIOR_SHA="$(transaction_baseline_for_host "$host" 2>/dev/null || true)"
+  [ -n "$PRIOR_SHA" ] || PRIOR_SHA="$prior"
 
   # Idempotency / already-ahead: if the box already CONTAINS the merge sha
   # (HEAD == merge_sha, OR HEAD has advanced past it via a later merge),
@@ -690,6 +740,27 @@ deploy_web_service() {
     fi
     return 1
   fi
+  if [ "$service" = "ralph-dashboard" ]; then
+    local head artifact aec=0 hec=0
+    head="$(probe_remote_head "$LIVE_HOST")" || hec=$?
+    artifact="$(probe_dashboard_artifact_sha "$LIVE_HOST")" || aec=$?
+    if [ "$hec" -ne 0 ] || [ "$aec" -ne 0 ] || [ -z "$artifact" ] || [ "$artifact" != "$head" ]; then
+      log "✗ [$service] running artifact mismatch: artifact=${artifact:-UNKNOWN} checkout=${head:-UNKNOWN} — rolling back + redeploying prior"
+      local rb=0
+      rollback_box "$LIVE_HOST" "$PRIOR_SHA" || rb=$?
+      if [ "$rb" -ne 0 ]; then
+        log "CRITICAL: [$service] rollback FAILED (rc=$rb) — refusing to redeploy while HEAD is untrusted; manual intervention required"
+        return 1
+      fi
+      local rec=0
+      run_service_deploy "$LIVE_HOST" "$script" || rec=$?
+      if [ "$rec" -ne 0 ]; then
+        log "CRITICAL: [$service] prior-build redeploy FAILED (rc=$rec) during rollback — $service may be serving a stale/broken build; manual intervention required"
+      fi
+      return 1
+    fi
+    log "✓ [$service] running artifact matches checkout HEAD=$head"
+  fi
   log "✓ [$service] deployed + verified"
   return 0
 }
@@ -833,6 +904,7 @@ usage() {
 
 deploy_services() {
   local services="$1" failed=0 svc
+  capture_transaction_baselines "$services" || return 1
   for svc in $services; do
     case "$svc" in
       ralph-api|ralph-dashboard) deploy_web_service "$svc" || failed=1 ;;

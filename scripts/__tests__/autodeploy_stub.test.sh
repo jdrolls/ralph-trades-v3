@@ -596,6 +596,8 @@ mkdir -p "$DASH_HOME/live/ralph-trades-v3/dashboard" "$DASH_HOME/.bun/bin" "$DAS
 cat > "$DASH_HOME/.bun/bin/bun" <<EOF
 #!/usr/bin/env bash
 echo "bun \$*" >> "$WORK/dashboard-deploy.log"
+mkdir -p .next
+printf 'stub-build-id\n' > .next/BUILD_ID
 EOF
 cat > "$DASH_BIN/systemctl" <<EOF
 #!/usr/bin/env bash
@@ -611,13 +613,20 @@ cat > "$DASH_BIN/sleep" <<'EOF'
 #!/usr/bin/env bash
 exit 0
 EOF
-chmod +x "$DASH_HOME/.bun/bin/bun" "$DASH_BIN/systemctl" "$DASH_BIN/curl" "$DASH_BIN/sleep"
+cat > "$DASH_BIN/git" <<EOF
+#!/usr/bin/env bash
+echo "git \$*" >> "$WORK/dashboard-deploy.log"
+echo "artifact-sha"
+EOF
+chmod +x "$DASH_HOME/.bun/bin/bun" "$DASH_BIN/systemctl" "$DASH_BIN/curl" "$DASH_BIN/sleep" "$DASH_BIN/git"
 HOME="$DASH_HOME" PATH="$DASH_BIN:$PATH" bash "$REPO_ROOT/scripts/deploy-dashboard.sh" >/dev/null \
   || die "Case18 — real dashboard deploy script failed against healthy stubs"
-EXPECTED_DASH=$'systemctl --user stop ralph-dashboard.service\nbun run build\nsystemctl --user start ralph-dashboard.service\nsystemctl --user is-active --quiet ralph-dashboard.service\ncurl -fsS http://localhost:3000/deploy-health'
+EXPECTED_DASH=$'systemctl --user stop ralph-dashboard.service\nbun run build\ngit -C '"$DASH_HOME"$'/live/ralph-trades-v3 rev-parse HEAD\nsystemctl --user start ralph-dashboard.service\nsystemctl --user is-active --quiet ralph-dashboard.service\ncurl -fsS http://localhost:3000/deploy-health'
 [ "$(cat "$WORK/dashboard-deploy.log")" = "$EXPECTED_DASH" ] \
   || die "Case18 — stop/build/start/verify order wrong: $(cat "$WORK/dashboard-deploy.log")"
-if grep -Eq 'fuser|pkill|nohup|bun run start' "$REPO_ROOT/deploy-dashboard.sh" "$REPO_ROOT/scripts/deploy-dashboard.sh"; then
+if grep -Eq 'fuser.*3000|pkill.*next|nohup.*(next|bun run start)' \
+  "$REPO_ROOT/deploy-dashboard.sh" "$REPO_ROOT/scripts/deploy-dashboard.sh" \
+  "$REPO_ROOT/scripts/deploy.sh" "$REPO_ROOT/scripts/restart_all.sh"; then
   die "Case18 — dashboard deploy scripts retain unmanaged process control"
 fi
 cmp -s "$REPO_ROOT/deploy-dashboard.sh" "$REPO_ROOT/scripts/deploy-dashboard.sh" \
@@ -640,6 +649,7 @@ probe_remote_head() { echo "authoritative-prior-sha"; }
 box_ssh() {
   case "$2" in
     *"systemctl --user is-active ralph-dashboard"*) echo active; return 0 ;;
+    *"curl -fsS localhost:3000/deploy-health | sed"*) echo authoritative-prior-sha; return 0 ;;
     *"curl -fsS localhost:3000/deploy-health"*) return 0 ;;
     *) return 1 ;;
   esac
@@ -652,7 +662,7 @@ DRC=0; deploy_services "ralph-dashboard ralph-api code-sync" || DRC=$?
 report_failure_state > "$WORK/case19.out"
 grep -Fq 'FINAL HEAD [ralph-live]=authoritative-prior-sha' "$WORK/case19.out" \
   || die "Case19 — authoritative final HEAD missing: $(cat "$WORK/case19.out")"
-grep -Fq 'FINAL SERVICE [ralph-dashboard] running=active health=healthy' "$WORK/case19.out" \
+grep -Fq 'FINAL SERVICE [ralph-dashboard] running=active health=healthy artifact_sha=authoritative-prior-sha' "$WORK/case19.out" \
   || die "Case19 — final dashboard state missing: $(cat "$WORK/case19.out")"
 grep -Fq 'localhost:3000/deploy-health' "$SCRIPT" \
   || die "Case19 — autodeploy dashboard health target is not /deploy-health"
@@ -673,12 +683,46 @@ grep -Fq 'rollback FAILED (rc=9) — refusing to redeploy while HEAD is untruste
   || die "Case19b — loud fail-closed rollback message missing: $(cat "$WORK/case19b.out")"
 ok "Case19b (#1080) — rollback failure refuses prior redeploy against an untrusted HEAD"
 
+# Dashboard can succeed first and pull the shared live checkout forward before
+# API fails. The API rollback target must remain the immutable transaction
+# baseline, not the merge SHA now at HEAD; later services must still not run.
+resource
+TOUCHED_HOSTS=""; TOUCHED_SERVICES=""; LIVE_BASELINE_SHA=""; DISCOVERY_BASELINE_SHA=""
+PROBE_COUNT_FILE="$WORK/case19c-probes"; echo 0 > "$PROBE_COUNT_FILE"
+probe_remote_head() {
+  local n; n="$(cat "$PROBE_COUNT_FILE")"; n=$((n+1)); echo "$n" > "$PROBE_COUNT_FILE"
+  if [ "$n" -eq 1 ]; then echo prior-live-sha; else echo failed-merge-sha; fi
+}
+pull_and_assert() { record_touched_host "$1"; PRIOR_SHA="$(transaction_baseline_for_host "$1")"; return 0; }
+probe_dashboard_artifact_sha() { echo failed-merge-sha; }
+verify_web_service() { return 0; }
+API_DEPLOY_CALLS=0
+run_service_deploy() {
+  case "$2" in
+    *deploy-dashboard.sh) return 0 ;;
+    *deploy-api.sh)
+      API_DEPLOY_CALLS=$((API_DEPLOY_CALLS+1))
+      [ "$API_DEPLOY_CALLS" -ge 2 ]
+      ;;
+  esac
+}
+ROLLBACK_TARGET=""; rollback_box() { ROLLBACK_TARGET="$1:$2"; return 0; }
+DRC=0; deploy_services "ralph-dashboard ralph-api" > "$WORK/case19c.out" || DRC=$?
+[ "$DRC" -ne 0 ] || die "Case19c — later API failure must fail transaction"
+[ "$LIVE_BASELINE_SHA" = prior-live-sha ] || die "Case19c — immutable live baseline was not captured"
+[ "$ROLLBACK_TARGET" = "$LIVE_HOST:prior-live-sha" ] \
+  || die "Case19c — API rolled back to '$ROLLBACK_TARGET' instead of pre-transaction prior-live-sha"
+[ "$API_DEPLOY_CALLS" -eq 2 ] || die "Case19c — expected failed API deploy + prior redeploy"
+ok "Case19c (#1080/reviewer HIGH) — later API failure rolls shared checkout back to immutable pre-transaction HEAD"
+
 # The bypass is deliberately exact: only /deploy-health is public, while the
 # existing /health operator UI and all other paths remain authenticated.
 grep -Fq "request.nextUrl.pathname === '/deploy-health'" "$REPO_ROOT/dashboard/src/middleware.ts" \
   || die "Case20 — exact /deploy-health middleware bypass missing"
 grep -Fq "service: 'ralph-dashboard'" "$REPO_ROOT/dashboard/src/app/deploy-health/route.ts" \
   || die "Case20 — dashboard-local health route missing"
+grep -Fq "artifact_sha: artifactSha.trim()" "$REPO_ROOT/dashboard/src/app/deploy-health/route.ts" \
+  || die "Case20 — dashboard health route does not expose the stamped running artifact"
 ok "Case20 (#1080) — dashboard-local /deploy-health has an exact bypass; operator /health stays protected"
 
 echo "═══ stub-harness PASSED ($PASS checks) ═══"

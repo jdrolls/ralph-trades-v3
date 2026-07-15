@@ -76,39 +76,9 @@ deploy_api() {
 # Deploy Dashboard
 deploy_dashboard() {
     log_info "Deploying Dashboard..."
-    
-    # Kill existing dashboard process
-    pkill -f 'next-server' 2>/dev/null || true
-    sleep 2
-    
-    cd "$PROJECT_DIR/dashboard"
-    
-    # Check if build is needed (src files newer than .next) or force flag
-    if [ "$FORCE_BUILD" = "1" ]; then
-        log_info "Force rebuild requested..."
-        rm -rf .next
-        bun run build
-    elif [ ! -d ".next" ] || [ -n "$(find src -newer .next -type f 2>/dev/null | head -1)" ]; then
-        log_info "Building dashboard (this takes ~2 min)..."
-        bun run build
-    else
-        log_info "Using existing build (no src changes detected)"
-    fi
-    
-    # Start dashboard
-    nohup bun run start > /tmp/dashboard.log 2>&1 &
-    
-    # Wait for startup
-    sleep 4
-    
-    # Health check
-    if curl -sf http://localhost:3000 > /dev/null 2>&1; then
-        log_info "Dashboard: ✓ Running on port 3000"
-    else
-        log_error "Dashboard: ✗ Failed to start"
-        log_error "Check logs: tail -50 /tmp/dashboard.log"
-        return 1
-    fi
+    # One canonical lifecycle: systemd stop -> complete build -> systemd start.
+    # Never duplicate process ownership in this aggregate entrypoint.
+    bash "$PROJECT_DIR/scripts/deploy-dashboard.sh"
 }
 
 # Show status
@@ -125,7 +95,8 @@ show_status() {
     fi
     
     # Dashboard
-    if curl -sf http://localhost:3000 > /dev/null 2>&1; then
+    if systemctl --user is-active --quiet ralph-dashboard.service \
+       && curl -fsS http://localhost:3000/deploy-health > /dev/null 2>&1; then
         echo -e "  Dashboard: ${GREEN}✓ Running${NC}"
     else
         echo -e "  Dashboard: ${RED}✗ Not running${NC}"
