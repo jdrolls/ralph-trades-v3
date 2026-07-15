@@ -48,12 +48,10 @@ function SortHeader({ label, sortKey, sortConfig, onSort, title }: {
 }) {
   const active = sortConfig?.key === sortKey;
   return (
-    <th
-      className="px-3 py-3 text-right text-xs font-semibold uppercase tracking-wider text-ralph-muted cursor-pointer hover:text-ralph-text"
-      onClick={() => onSort?.(sortKey)}
-      title={title}
-    >
-      {label} {active ? (sortConfig?.order === 'desc' ? '↓' : '↑') : '↕'}
+    <th className="px-3 py-3 text-right text-xs font-semibold uppercase tracking-wider text-ralph-muted" aria-sort={active ? (sortConfig?.order === 'desc' ? 'descending' : 'ascending') : 'none'}>
+      <button type="button" className="hover:text-ralph-text" onClick={() => onSort?.(sortKey)} title={title}>
+        {label} {active ? (sortConfig?.order === 'desc' ? '↓' : '↑') : '↕'}
+      </button>
     </th>
   );
 }
@@ -87,6 +85,7 @@ function CategoryDetails({ category, mobile = false }: { category: FirmCategory;
       <div><span className="text-ralph-muted">Ranking evidence:</span> <span className="text-zinc-300">{category.ranking_score == null ? 'Unavailable' : Number(category.ranking_score).toFixed(3)} · {category.ranking_provenance}</span></div>
       <div><span className="text-ralph-muted">Display score:</span> <span className="text-zinc-300">{category.display_score == null ? 'Unavailable' : Number(category.display_score).toFixed(1)} · {category.display_score_provenance}</span></div>
       <div><span className="text-ralph-muted">Discovery fallback:</span> <span className="text-zinc-300">{category.discovery_score == null ? 'Unavailable' : Number(category.discovery_score).toFixed(2)}</span></div>
+      <div className="sm:col-span-2 text-xs text-ralph-muted">This normalized expansion deliberately replaces Apex-only variant scoring with comparable representative evidence for every firm. Open the representative strategy for its full parameters and analysis.</div>
       {category.best_winner_id && <a className="text-ralph-accent hover:underline" href={`/explorer/${category.best_winner_id}`}>Open representative strategy →</a>}
     </div>
   );
@@ -136,7 +135,7 @@ export default function CategoryLeaderboard({
               const expanded = expandedKey === category.category_key;
               return (
                 <Fragment key={category.category_key}>
-                  <tr className="border-b border-zinc-800/50 hover:bg-zinc-800/30 cursor-pointer" onClick={() => onToggle(category.category_key)}>
+                  <tr className="border-b border-zinc-800/50 hover:bg-zinc-800/30">
                     <td className="px-3 py-3 text-zinc-500 font-mono">{(page - 1) * pageSize + index + 1}</td>
                     <td className="px-3 py-3"><CategoryName category={category} /></td>
                     <td className="px-3 py-3 font-mono text-zinc-400 max-w-[170px] truncate">
@@ -145,11 +144,11 @@ export default function CategoryLeaderboard({
                     <td className="px-3 py-3"><Status category={category} /></td>
                     <td className="px-3 py-3 text-right font-bold text-teal-400" title={category.display_score_provenance}>{category.display_score == null ? '—' : Number(category.display_score).toFixed(1)}</td>
                     <td className="px-3 py-3 text-right font-mono">{category.pass_rate == null ? '—' : `${Number(category.pass_rate).toFixed(0)}%`}</td>
-                    <td className="px-3 py-3 text-right font-mono" title={category.duration_label}>{category.duration == null ? '—' : `${Number(category.duration).toFixed(1)}${category.phase === 'eval' ? 'd' : ''}`}</td>
+                    <td className="px-3 py-3 text-right font-mono" title={category.duration_label}>{category.duration == null ? '—' : `${Number(category.duration).toFixed(1)}${category.duration_unit === 'days' ? 'd' : ' cycles'}`}</td>
                     <td className="px-3 py-3 text-right"><Updated category={category} /><div className="text-[10px] text-zinc-600">cutoff {category.fresh_data_end ? new Date(category.fresh_data_end).toLocaleDateString() : 'unknown'}</div></td>
                     <td className="px-3 py-3 text-right">{category.variant_count}</td>
                     <td className="px-3 py-3 text-right">{category.compatible_count}/{category.variant_count}</td>
-                    <td className="px-3 py-3 text-zinc-500">{expanded ? '⌃' : '⌄'}</td>
+                    <td className="px-3 py-3 text-zinc-500"><button type="button" aria-label={`${expanded ? 'Collapse' : 'Expand'} ${category.category_key}`} aria-expanded={expanded} onClick={() => onToggle(category.category_key)}>{expanded ? '⌃' : '⌄'}</button></td>
                   </tr>
                   {expanded && <CategoryDetails category={category} />}
                 </Fragment>
@@ -167,7 +166,7 @@ export default function CategoryLeaderboard({
             ['Status', category.eligibility_status],
             ['Score', category.display_score == null ? '—' : Number(category.display_score).toFixed(1)],
             ['Pass Rate', category.pass_rate == null ? '—' : `${Number(category.pass_rate).toFixed(0)}%`],
-            [category.duration_label, category.duration == null ? '—' : Number(category.duration).toFixed(1)],
+            [category.duration_label, category.duration == null ? '—' : `${Number(category.duration).toFixed(1)} ${category.duration_unit}`],
             ['Updated', formatRelativeTime(category.rescored_at)?.label || 'Unknown'],
             ['Data cutoff', category.fresh_data_end ? new Date(category.fresh_data_end).toLocaleDateString() : 'Unknown'],
             ['Variants', String(category.variant_count)],
@@ -175,7 +174,7 @@ export default function CategoryLeaderboard({
           ];
           return (
             <div key={category.category_key}>
-              <button className="w-full p-4 text-left" onClick={() => onToggle(category.category_key)}>
+              <button className="w-full p-4 text-left" aria-expanded={expanded} onClick={() => onToggle(category.category_key)}>
                 <div className="flex justify-between gap-3 mb-3">
                   <span><span className="text-zinc-500 font-mono mr-2">{(page - 1) * pageSize + index + 1}</span><CategoryName category={category} /></span>
                   <span className="text-zinc-500">{expanded ? '⌃' : '⌄'}</span>

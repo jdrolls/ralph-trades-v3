@@ -363,6 +363,7 @@ export interface FirmCategory {
   pass_rate: number | null;
   duration: number | null;
   duration_label: string;
+  duration_unit: 'days' | 'cycles';
   profit_factor?: number | null;
   max_drawdown?: number | null;
   rescored_at: string | null;

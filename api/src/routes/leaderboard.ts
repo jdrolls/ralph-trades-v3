@@ -53,11 +53,6 @@ function decorateFirmCategoryFreshness<T extends FirmCategoryRow>(
 // Apex is intentionally excluded: winner_firm_scores has zero apex rows by design
 // (Apex is the native discovery target, scored by apex_potential_score), so the
 // apex branch is unaffected by this flag.
-const FUNDED_RANKING_MODE =
-  (process.env.RALPH_FUNDED_RANKING ?? 'firm_table') === 'legacy'
-    ? 'legacy'
-    : 'firm_table';
-
 const CATEGORY_FIRMS = new Set(['apex', 'tradeify', 'bulenox', 'mffu', 'lucid']);
 
 type FirmCategoryStatus = 'Eligible' | 'Ineligible' | 'Pending' | 'Unscored' | 'Stale';
@@ -602,10 +597,10 @@ router.get('/api/categories/firm/:firm', async (c) => {
   const instrumentFilter = instrument ? sql`AND w.instrument_id = ${instrument}` : sql``;
   const sortOrder = order === 'asc' ? sql`ASC` : sql`DESC`;
   const staleFilter = hideStale
-    ? sql`AND fresh_data_end >= NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')`
+    ? sql`AND fresh_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')`
     : sql``;
   const eligibilityFilter = eligibleOnly
-    ? sql`AND eligibility_status = 'Eligible' AND fresh_data_end >= NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')`
+    ? sql`AND eligibility_status = 'Eligible' AND fresh_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')`
     : sql``;
 
   // Every lens starts from the same winner-derived category universe. A missing
@@ -646,6 +641,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
         JOIN runs r ON r.id = w.run_id
         WHERE w.winner_mode = ${winnerMode}
           AND w.status IN ('discovered', 'validated')
+          AND r.optimization_mode = ${winnerMode}
           ${strategyFilter}
           ${instrumentFilter}
       ), ranked AS (
@@ -654,7 +650,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
           ROW_NUMBER() OVER (
           PARTITION BY strategy_type_id, instrument_id, timeframe
           ORDER BY
-            (fresh_data_end >= NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day') AND fresh_score_at IS NOT NULL) DESC,
+            COALESCE(fresh_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day') AND fresh_score_at IS NOT NULL, false) DESC,
             loser_tier ASC,
             uncapped_risk_adjusted DESC NULLS LAST,
             fresh_profit_factor DESC NULLS LAST,
@@ -682,9 +678,12 @@ router.get('/api/categories/firm/:firm', async (c) => {
           discovery_score,
           'fresh_net_profit / abs(fresh_max_drawdown)'::text AS ranking_provenance,
           'fresh_score (capped display metric)'::text AS display_score_provenance,
-          apex_pass_rate AS pass_rate,
+          apex_pass_rate * 100.0 AS pass_rate,
           apex_avg_days AS duration,
-          'Average Apex days to pass'::text AS duration_label,
+          ${phase === 'pa'
+            ? 'Apex evaluation days associated with the representative PA winner; PA cycles are not persisted'
+            : 'Average Apex evaluation days to pass'}::text AS duration_label,
+          'days'::text AS duration_unit,
           fresh_profit_factor AS profit_factor,
           fresh_max_drawdown AS max_drawdown,
           fresh_score_at AS rescored_at,
@@ -711,7 +710,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
         SELECT * FROM normalized
         WHERE 1=1 ${staleFilter} ${eligibilityFilter}
         ORDER BY
-          (fresh_data_end >= NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')) DESC,
+          COALESCE(fresh_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day'), false) DESC,
           CASE eligibility_status WHEN 'Eligible' THEN 0 WHEN 'Unscored' THEN 1 WHEN 'Pending' THEN 1 ELSE 2 END ASC,
           ${sortExpr} ${sortOrder} NULLS LAST,
           ranking_score DESC NULLS LAST,
@@ -735,26 +734,23 @@ router.get('/api/categories/firm/:firm', async (c) => {
         semantics: {
           ranking_score: 'Uncapped current net profit divided by absolute current max drawdown',
           display_score: 'Capped current refresh score; display only',
-          pass_rate: 'Representative winner pass rate (percentage points)',
-          duration: 'Representative winner average Apex days to pass',
+          pass_rate: 'Representative winner stored Apex pass rate (percentage points)',
+          duration: phase === 'pa'
+            ? 'Apex evaluation days associated with the representative PA winner; Apex PA cycles are not persisted'
+            : 'Representative winner average Apex evaluation days to pass',
           universe: 'All active winner categories for the selected phase; status explains firm eligibility',
         },
         pagination: { limit, offset, total, page: Math.floor(offset / limit) + 1, totalPages: Math.ceil(total / limit), hasMore: offset + decoratedCategories.length < total },
       });
     } catch (error) {
       console.error('Firm categories error (apex):', error);
-      return c.json({ categories: [], firm, phase, pagination: { limit, offset, total: 0, page: 1, totalPages: 0, hasMore: false } });
+      return c.json({ error: 'Current Apex category evidence is unavailable', categories: [], firm, phase, pagination: { limit, offset, total: 0, page: 1, totalPages: 0, hasMore: false } }, 500);
     }
   }
 
   const scoreCol = phase === 'pa' ? sql`wfs.pa_score` : sql`wfs.eval_score`;
   const passRateCol = phase === 'pa' ? sql`wfs.pa_survival_rate` : sql`wfs.eval_pass_rate`;
   const durationCol = phase === 'pa' ? sql`wfs.pa_avg_cycles` : sql`wfs.eval_avg_days`;
-  const winnerModeFilter = phase === 'pa' && FUNDED_RANKING_MODE === 'firm_table'
-    ? sql`AND w.winner_mode = 'pa'`
-    : phase === 'eval'
-      ? sql`AND w.winner_mode = 'eval'`
-      : sql``;
   const sortExprMap: Record<string, ReturnType<typeof sql>> = {
     score: sql`ranking_score`,
     pass_rate: sql`pass_rate`,
@@ -777,7 +773,6 @@ router.get('/api/categories/firm/:firm', async (c) => {
         w.instrument_id,
         COALESCE(w.base_timeframe, r.base_timeframe, '1m') AS timeframe,
         w.apex_potential_score AS discovery_score,
-        w.fresh_data_end,
         ${scoreCol} AS firm_score,
         ${passRateCol} AS firm_pass_rate,
         ${durationCol} AS firm_duration,
@@ -792,7 +787,8 @@ router.get('/api/categories/firm/:firm', async (c) => {
        AND wfs.firm = ${firm}
        AND wfs.account_size = 50000
       WHERE w.status IN ('discovered', 'validated')
-        ${winnerModeFilter}
+        AND w.winner_mode = ${winnerMode}
+        AND r.optimization_mode = ${winnerMode}
         ${strategyFilter}
         ${instrumentFilter}
     ), ranked AS (
@@ -802,7 +798,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
         ROW_NUMBER() OVER (
         PARTITION BY strategy_type_id, instrument_id, timeframe
         ORDER BY
-          (COALESCE(firm_data_end, fresh_data_end) >= NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')) DESC,
+          COALESCE(firm_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day'), false) DESC,
           (contract_compatible IS TRUE) DESC,
           (firm_score > 0) DESC,
           firm_score DESC NULLS LAST,
@@ -834,8 +830,9 @@ router.get('/api/categories/firm/:firm', async (c) => {
         firm_pass_rate * 100.0 AS pass_rate,
         firm_duration AS duration,
         ${phase === 'pa' ? 'Average PA cycles' : 'Average eval days to pass'}::text AS duration_label,
+        ${phase === 'pa' ? 'cycles' : 'days'}::text AS duration_unit,
         scored_at AS rescored_at,
-        COALESCE(firm_data_end, fresh_data_end) AS fresh_data_end,
+        firm_data_end AS fresh_data_end,
         CASE
           WHEN NOT has_firm_score_row THEN 'Pending'
           WHEN contract_compatible IS FALSE THEN 'Ineligible'
@@ -861,7 +858,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
       SELECT * FROM normalized
       WHERE 1=1 ${staleFilter} ${eligibilityFilter}
       ORDER BY
-        (fresh_data_end >= NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')) DESC,
+        COALESCE(fresh_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day'), false) DESC,
         CASE eligibility_status WHEN 'Eligible' THEN 0 WHEN 'Unscored' THEN 1 WHEN 'Pending' THEN 1 ELSE 2 END ASC,
         ${sortExpr} ${sortOrder} NULLS LAST,
         ranking_score DESC NULLS LAST,
@@ -893,7 +890,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
     });
   } catch (error) {
     console.error('Firm categories error:', error);
-    return c.json({ categories: [], firm, phase, pagination: { limit, offset, total: 0, page: 1, totalPages: 0, hasMore: false } });
+    return c.json({ error: `Current ${firm} category evidence is unavailable`, categories: [], firm, phase, pagination: { limit, offset, total: 0, page: 1, totalPages: 0, hasMore: false } }, 500);
   }
 });
 

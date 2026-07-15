@@ -4,8 +4,9 @@ import { resolve as pathResolve } from 'node:path';
 
 type Query = { text: string; values: unknown[] };
 const queries: Query[] = [];
+let queryError = false;
 
-const fixture = {
+const fixtureBaseline = {
   strategy_type_id: 'orb',
   instrument_id: 'NQ.v.0',
   timeframe: '1m',
@@ -25,19 +26,43 @@ const fixture = {
   pass_rate: 80,
   duration: 4.2,
   duration_label: 'Average eval days to pass',
+  duration_unit: 'days',
   rescored_at: '2099-07-14T00:00:00Z',
   fresh_data_end: '2099-07-13T00:00:00Z',
   eligibility_status: 'Eligible',
   status_reason: 'Current causal evidence is eligible',
 };
+let fixture = { ...fixtureBaseline };
 
 function sqlStub(strings: TemplateStringsArray | string, ...values: unknown[]) {
   if (typeof strings === 'string') return { identifier: strings };
-  const text = strings.join('?');
-  queries.push({ text, values });
-  if (text.includes('SELECT COUNT(*) AS count FROM normalized')) return Promise.resolve([{ count: '1' }]);
-  if (text.includes('SELECT * FROM normalized')) return Promise.resolve([{ ...fixture }]);
-  return { text, values };
+  let text = '';
+  const bound: unknown[] = [];
+  strings.forEach((part, index) => {
+    text += part;
+    if (index >= values.length) return;
+    const value = values[index] as Query | { identifier: string } | unknown;
+    if (value && typeof value === 'object' && 'text' in value && 'values' in value) {
+      text += value.text;
+      bound.push(...value.values);
+    } else if (value && typeof value === 'object' && 'identifier' in value) {
+      text += value.identifier;
+    } else {
+      text += '?';
+      bound.push(value);
+    }
+  });
+  const query = { text, values: bound };
+  if (text.includes('SELECT COUNT(*) AS count FROM normalized')) {
+    queries.push(query);
+    return Promise.resolve([{ count: '1' }]);
+  }
+  if (text.includes('SELECT * FROM normalized')) {
+    queries.push(query);
+    if (queryError) return Promise.reject(new Error('fixture query failure'));
+    return Promise.resolve([{ ...fixture }]);
+  }
+  return query;
 }
 
 mock.module('../db', () => ({ sql: sqlStub }));
@@ -47,7 +72,11 @@ mock.module(dbPath.replace(/\.ts$/, ''), () => ({ sql: sqlStub }));
 
 let router: any;
 beforeAll(async () => { router = (await import('../leaderboard')).default; });
-beforeEach(() => { queries.length = 0; });
+beforeEach(() => {
+  queries.length = 0;
+  queryError = false;
+  fixture = { ...fixtureBaseline };
+});
 
 const allSql = () => queries.map((query) => query.text).join('\n');
 const allValues = () => queries.flatMap((query) => query.values);
@@ -66,6 +95,9 @@ describe('GET /api/categories/firm/:firm normalized contract', () => {
     });
     expect(body.semantics.ranking_score).toContain('Uncapped');
     expect(allSql()).toContain('w.fresh_net_profit / NULLIF(ABS(w.fresh_max_drawdown), 0)');
+    expect(allSql()).toContain('COALESCE(fresh_data_end > NOW()');
+    expect(allSql()).toContain('r.optimization_mode =');
+    expect(allSql()).toContain('apex_pass_rate * 100.0 AS pass_rate');
     expect(allSql()).not.toContain('ORDER BY\n            fresh_score DESC');
     expect(allSql()).toContain('loser_tier ASC');
     expect(allSql()).toContain('fresh_profit_factor DESC NULLS LAST');
@@ -83,6 +115,11 @@ describe('GET /api/categories/firm/:firm normalized contract', () => {
     expect(body.semantics.pass_rate).toContain('Representative winner');
     expect(body.semantics.duration).toContain('PA cycles');
     expect(allSql()).toContain('LEFT JOIN winner_firm_scores');
+    expect(allSql()).toContain('firm_data_end AS fresh_data_end');
+    expect(allSql()).not.toContain('COALESCE(firm_data_end, fresh_data_end)');
+    expect(allSql()).not.toContain('COALESCE(wfs.data_end_timestamp');
+    expect(allSql()).toContain('w.winner_mode =');
+    expect(allSql()).toContain('r.optimization_mode =');
     expect(allSql()).toContain("WHEN NOT has_firm_score_row THEN 'Pending'");
     expect(allSql()).toContain("WHEN contract_compatible IS FALSE THEN 'Ineligible'");
     expect(allSql()).toContain("THEN 'Unscored'");
@@ -93,11 +130,18 @@ describe('GET /api/categories/firm/:firm normalized contract', () => {
     expect((await router.request('/api/categories/firm/apex?phase=bogus')).status).toBe(400);
   });
 
+  test('query failure is non-2xx so the dashboard cannot render an empty success', async () => {
+    queryError = true;
+    const response = await router.request('/api/categories/firm/apex');
+    expect(response.status).toBe(500);
+    expect((await response.json()).error).toContain('unavailable');
+  });
+
   test('strategy, instrument, stale, and eligibility filters are server-side', async () => {
     await router.request('/api/categories/firm/mffu?strategy=orb&instrument=YM.v.0&hide_stale=true&eligible_only=true');
     expect(allValues()).toContain('orb');
     expect(allValues()).toContain('YM.v.0');
-    expect(allSql()).toContain('fresh_data_end >= NOW()');
+    expect(allSql()).toContain('fresh_data_end > NOW()');
     expect(allSql()).toContain("eligibility_status = 'Eligible'");
   });
 
@@ -107,7 +151,6 @@ describe('GET /api/categories/firm/:firm normalized contract', () => {
     expect(body.categories[0].stale).toBe(true);
     expect(body.categories[0].eligibility_status).toBe('Stale');
     expect(body.categories[0].status_reason).toContain('unknown');
-    fixture.fresh_data_end = '2099-07-13T00:00:00Z';
   });
 
   test('dated freshness is visibly Stale and preserves age evidence', async () => {
@@ -116,7 +159,6 @@ describe('GET /api/categories/firm/:firm normalized contract', () => {
     expect(body.categories[0].stale).toBe(true);
     expect(body.categories[0].eligibility_status).toBe('Stale');
     expect(body.categories[0].staleness_days).toBeGreaterThan(5);
-    fixture.fresh_data_end = '2099-07-13T00:00:00Z';
   });
 
   test('explicit non-eligible status is retained with its reason', async () => {
@@ -125,8 +167,6 @@ describe('GET /api/categories/firm/:firm normalized contract', () => {
     const body = await (await router.request('/api/categories/firm/bulenox')).json();
     expect(body.categories[0].eligibility_status).toBe('Ineligible');
     expect(body.categories[0].status_reason).toContain('incompatible');
-    fixture.eligibility_status = 'Eligible';
-    fixture.status_reason = 'Current causal evidence is eligible';
   });
 
   test('sort keys are whitelisted and retain deterministic secondary keys', async () => {

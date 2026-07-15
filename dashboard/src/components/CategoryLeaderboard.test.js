@@ -12,7 +12,7 @@ const row = {
   ranking_score: 2.5, discovery_score: 99.33,
   ranking_provenance: 'uncapped current risk adjusted',
   display_score_provenance: 'capped display score', pass_rate: 82, duration: 4.3,
-  duration_label: 'Average eval days to pass', rescored_at: '2026-07-14T00:00:00Z',
+  duration_label: 'Average eval days to pass', duration_unit: 'days', rescored_at: '2026-07-14T00:00:00Z',
   fresh_data_end: '2026-07-13T00:00:00Z', staleness_days: 2, stale: false,
   eligibility_status: 'Eligible', status_reason: 'Current causal evidence is eligible',
 };
@@ -48,5 +48,13 @@ describe('firm-category dashboard contract', () => {
     expect(html.match(/Stale/g)?.length).toBeGreaterThanOrEqual(2);
     expect(html).toContain('Data cutoff');
     expect(html).toContain('uncapped current risk adjusted');
+  });
+
+  test('expansion is keyboard-addressable and documents the normalized replacement', () => {
+    const html = renderToStaticMarkup(React.createElement(CategoryLeaderboard, {
+      categories: [row], loading: false, expandedKey: row.category_key, onToggle: () => {}, page: 1, pageSize: 25,
+    }));
+    expect(html).toContain('aria-expanded="true"');
+    expect(html).toContain('deliberately replaces Apex-only variant scoring');
   });
 });

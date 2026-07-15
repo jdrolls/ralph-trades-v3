@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { api, LeaderboardEntry, FirmCategory, PropFirm, PropFarmCandidate, FirmScoreCoverage, CandidateEntry } from '@/lib/api';
 import DataTable, { Column } from '@/components/DataTable';
@@ -8,6 +8,7 @@ import StatusBadge, { RefinementStatus } from '@/components/StatusBadge';
 import CategoryLeaderboard from '@/components/CategoryLeaderboard';
 import CandidateLeaderboard from '@/components/CandidateLeaderboard';
 import ScoreAgeBadge from '@/components/ScoreAgeBadge';
+import { RequestEpoch } from '@/lib/request-epoch';
 
 type PhaseTab = 'all' | '1' | '2' | '3';
 type ProfitPeriod = '30' | '90' | '365';
@@ -154,6 +155,7 @@ export default function LeaderboardPage() {
     key: 'optimization_score',
     order: 'desc',
   });
+  const loadEpoch = useRef(new RequestEpoch());
   const pageSize = 25;
 
   useEffect(() => {
@@ -165,6 +167,7 @@ export default function LeaderboardPage() {
 
   // Load data based on view mode
   const loadData = useCallback(async () => {
+    const requestEpoch = loadEpoch.current.begin();
     setLoading(true);
     try {
       // Map sort key for category view
@@ -193,6 +196,7 @@ export default function LeaderboardPage() {
           order: sortConfig.order,
           ...candidateFilters,
         });
+        if (!loadEpoch.current.isCurrent(requestEpoch)) return;
         setCandidates(result.candidates);
         setTotal(result.pagination.total);
         setCandidateError(false);
@@ -211,6 +215,7 @@ export default function LeaderboardPage() {
           hide_stale: hideStale,
           eligible_only: eligibleOnly,
         });
+        if (!loadEpoch.current.isCurrent(requestEpoch)) return;
         setFirmCategories(result.categories || []);
         setTotal(result.pagination?.total || 0);
         setCategoryError(false);
@@ -223,6 +228,7 @@ export default function LeaderboardPage() {
           limit: pageSize,
           offset: (page - 1) * pageSize,
         });
+        if (!loadEpoch.current.isCurrent(requestEpoch)) return;
         setFirmCandidates(result.candidates);
         setFirmTotal(result.pagination.total);
         setTotal(result.pagination.total);
@@ -244,10 +250,12 @@ export default function LeaderboardPage() {
           ...(showLegacy ? { include_legacy: 'true' } : {}),
           hide_stale: hideStale,
         });
+        if (!loadEpoch.current.isCurrent(requestEpoch)) return;
         setWinners(result.winners);
         setTotal(result.pagination.total);
       }
     } catch (error) {
+      if (!loadEpoch.current.isCurrent(requestEpoch)) return;
       console.error('Failed to load leaderboard:', error);
       // Don't leave a stale candidate table looking current — a stale gate
       // verdict is more misleading than a stale score. Clear + flag for a banner.
@@ -260,7 +268,7 @@ export default function LeaderboardPage() {
         setCategoryError(true);
       }
     } finally {
-      setLoading(false);
+      if (loadEpoch.current.isCurrent(requestEpoch)) setLoading(false);
     }
   }, [viewMode, activeTab, page, filters, advancedFilters, sortConfig, profitPeriod, categoryPhase, showLegacy, hideStale, eligibleOnly, selectedFirm, candidateFilters]);
 
@@ -596,25 +604,25 @@ export default function LeaderboardPage() {
         </div>
         
         <div className="flex items-center gap-4 flex-wrap">
-        {viewMode !== 'candidate' && <label className="flex items-center gap-2 cursor-pointer" title="Hide rows whose current data cutoff is older than five days or unknown.">
+        {viewMode !== 'candidate' && <div className="flex items-center gap-2" title="Hide rows whose current data cutoff is older than five days or unknown.">
           <span className="text-xs text-ralph-muted">Hide Stale</span>
-          <div
+          <button type="button" role="switch" aria-checked={hideStale} aria-label="Hide stale leaderboard rows"
             onClick={() => { setHideStale(!hideStale); setPage(1); }}
             className={`w-9 h-5 rounded-full transition-colors relative ${hideStale ? 'bg-ralph-accent' : 'bg-ralph-border'}`}
           >
             <div className={`w-3.5 h-3.5 bg-white rounded-full absolute top-0.5 transition-transform ${hideStale ? 'translate-x-4' : 'translate-x-0.5'}`} />
-          </div>
-        </label>}
+          </button>
+        </div>}
 
-        {viewMode === 'category' && <label className="flex items-center gap-2 cursor-pointer" title="Show only categories currently eligible under the selected firm's scoring lens.">
+        {viewMode === 'category' && <div className="flex items-center gap-2" title="Show only categories currently eligible under the selected firm's scoring lens.">
           <span className="text-xs text-ralph-muted">Eligible only</span>
-          <div
+          <button type="button" role="switch" aria-checked={eligibleOnly} aria-label="Show eligible categories only"
             onClick={() => { setEligibleOnly(!eligibleOnly); setPage(1); }}
             className={`w-9 h-5 rounded-full transition-colors relative ${eligibleOnly ? 'bg-ralph-accent' : 'bg-ralph-border'}`}
           >
             <div className={`w-3.5 h-3.5 bg-white rounded-full absolute top-0.5 transition-transform ${eligibleOnly ? 'translate-x-4' : 'translate-x-0.5'}`} />
-          </div>
-        </label>}
+          </button>
+        </div>}
 
         {viewMode === 'individual' && <label className="flex items-center gap-2 cursor-pointer" title="Show archived winners from the pre-V5 engine">
           <span className="text-xs text-ralph-muted">Show Legacy</span>
