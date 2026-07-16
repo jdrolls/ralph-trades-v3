@@ -1,0 +1,18 @@
+{
+  "source_schema_version": "archetype-source/v1",
+  "instrument_snapshot_version": "fixture/2026-07-16",
+  "firm_matrix_version": "firm-matrix/2026-06-20",
+  "firms": ["apex", "tradeify"],
+  "instruments": [
+    {"instrument_id": "ES.v.0", "active": true, "tick_value": 12.5},
+    {"instrument_id": "ZW.v.0", "active": false, "tick_value": 12.5}
+  ],
+  "winners": [
+    {"id": "w-orb", "instrument_id": "ES.v.0", "strategy_type_id": "orb", "contract_size": 0.5, "parameters": {"sl_ticks": 12}, "discovery_volume": 12, "edge_status": "edge_pending", "enrollment_eligible": false, "net_profit": 500, "trials_at_discovery": 25, "apex_potential_score": 0.8, "backtest_data_end": "2026-07-15", "already_seated": false},
+    {"id": "w-trend", "instrument_id": "ES.v.0", "strategy_type_id": "trend", "contract_size": 1.0, "parameters": {"sl_ticks": 20}, "discovery_volume": 20, "edge_status": "edge_validated", "enrollment_eligible": true, "net_profit": 800, "trials_at_discovery": 40, "apex_potential_score": 0.9, "backtest_data_end": "2026-07-15", "already_seated": false},
+    {"id": "w-rsi", "instrument_id": "ES.v.0", "strategy_type_id": "rsi_bounce", "contract_size": 0.5, "parameters": {"sl_ticks": 8}, "discovery_volume": 15, "edge_status": "edge_validated", "enrollment_eligible": true, "net_profit": 350, "trials_at_discovery": 20, "apex_potential_score": 0.7, "backtest_data_end": "2026-07-15", "already_seated": false}
+  ],
+  "current_evidence": [],
+  "certificate_history": [],
+  "roll_blocked_instruments": []
+}

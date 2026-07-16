@@ -1,15 +1,66 @@
 # Archetype catalog and certificates
 
-`scripts/archetype_catalog.py` is the authoritative read-only catalog generator. It imports and calls `scripts/archetype_verify.py:derive_archetype_key`; it does not maintain a second taxonomy.
+The catalog is a versioned target universe, not a count of observed shadow rows or active seats. `scripts/archetype_catalog_snapshot.py` combines exported mutable facts with production code authorities, then delegates every semantic key and fingerprint to `scripts/archetype_verify.py`. No second archetype taxonomy exists.
 
-Input records are candidate-shaped under `refresh_bench.ts`'s discovery-volume floor (10). The report labels each exact key as theoretical, candidate_backed, eligible, certifying, certified, blocked, or superseded; blockers are `no_supply`, `no_edge_validated`, `instrument_unavailable`, `roll`, and `other`. Lanes 0–4 are respectively no supply/block, candidate supply, edge-eligible, certifying, and certified.
+## Generate and publish
 
-The denominator always carries both the planning baseline (136) and the current input-derived value with an explicit delta. Generate the report from a captured candidate-shaped input to record the exact line-item reconciliation for that run; the 136 baseline is never silently replaced by a row count from `archetype_shadow_verdicts`.
+1. Export read-only facts using `archetype-source/v1`: current `instruments.active`, discovered winners and edge/enrollment state, enabled bench firms, roll blockers, current evidence, and certificate history.
+2. Generate deterministic JSON:
 
-## Execution fingerprint
+   ```bash
+   python3 scripts/archetype_catalog_snapshot.py --input source.json --output snapshot.json
+   ```
 
-`execution-fingerprint/v1` hashes canonical JSON composed only of the key and key-schema version plus explicit versions for: executor/order translation; strategy signal adapter; CrossTrade route, protocol and order type; bracket/sizing/quantity; timing/session; instrument/contract mapping and roll; and fill reconstruction/P&L comparison. It intentionally excludes repository revision and calendar age. Changing any component version changes the fingerprint; unrelated changes do not.
+3. Validate without writes (the default):
 
-The migration adds current provenance to `archetype_verdicts` and immutable `archetype_certificates` keyed by key plus fingerprint. A changed fingerprint supersedes the old certificate rather than erasing it. A later exact-fingerprint divergence is reopened as `certifying`, not treated as calendar expiry. Source verifier/config/threshold versions, contributors, reasons, observed timestamps, and last real-signal evidence are retained. Unknown key or fingerprint versions are data-contract errors on read paths.
+   ```bash
+   python3 scripts/archetype_catalog_sync.py snapshot.json
+   ```
 
-The generator and API are read-only. The verifier's existing publisher is the separately-invoked transactional writer; this issue adds no activation, rotation, seat mutation, or production sync command.
+4. Apply only after reviewing the exact hash and migration:
+
+   ```bash
+   python3 scripts/archetype_catalog_sync.py snapshot.json \
+     --apply --database-url "$DATABASE_URL" \
+     --expect-database ralph --expect-current-hash 'sha256:old-or-none' \
+     --confirm-hash 'sha256:new'
+   ```
+
+The apply path takes an advisory lock, verifies the exact database identity and compare-and-swap current hash, validates a non-empty complete schema/hash/reconciliation, persists the immutable snapshot and targets, verifies the target count, then atomically moves the current pointer. It does not write activation, rotation, account state, `execution_status`, or broad `live_strategies` state.
+
+## Denominator and lifecycle
+
+Parent issue #1095 recorded **136 as a count-only planning estimate**. No historical 136-key manifest exists, so the catalog must not fabricate one. Every snapshot includes one `-136` planning line and one `+1` line for every current exact key; those signed lines must sum to `current - 136`. Drift records separately preserve the known authority mismatches: runtime registry 16 versus the 15-strategy campaign (`heartbeat_safety` excluded), nine matrix firms versus enabled bench configs, and `HAS_MINI_INSTRUMENTS` versus `MINI_INSTRUMENT_MAP`.
+
+The generator enumerates the 15 campaign strategies, active instruments, schema-reachable bracket bands, supported micro/standard scales, and firm allowance. It annotates discovered and edge-validated supply using the same discovery-volume floor (10), roll policy, and enrollment facts as `refresh_bench.ts`.
+
+| State | Lane | Meaning |
+|---|---:|---|
+| `theoretical` | 0 | Code-valid target with no current candidate supply |
+| `candidate_backed` | 1 | Candidate supply exists, but no edge-validated candidate |
+| `eligible` | 2 | Edge-validated, enrollment-compliant supply exists |
+| `certifying` | 3 | Exact fingerprint is gathering evidence or was reopened |
+| `certified` | 4 | Exact current fingerprint has valid proof |
+| `blocked` | 0 | Machine-readable instrument, roll, firm, enrollment, capacity, or source blocker |
+| `superseded` | 0/history | Historical fingerprint replaced by material execution semantics |
+
+The authenticated API endpoint `/api/forward-test/archetype-catalog` reads the current target snapshot first, left-joins current evidence and lifecycle events, and returns denominator/reconciliation, lanes 0–4, blockers, exact current certificates, and at most 20 reopened/recertified/superseded events per current key. Unknown or contradictory schemas fail with HTTP 500.
+
+## Execution fingerprint and immutable history
+
+`execution-fingerprint/v1` hashes canonical JSON containing the key/schema plus source-owned semantic versions for:
+
+- executor and order translation;
+- strategy signal adapter;
+- CrossTrade route, protocol, and order type;
+- bracket, sizing, and quantity semantics;
+- timing and session semantics;
+- instrument, contract, and roll mapping;
+- fill reconstruction and P&L comparison.
+
+Repository SHA, documentation changes, clock time, and calendar age are excluded. A material component bump creates a new fingerprint target. `archetype_certificate_events` is append-only: observations never overwrite original proof; confirmed same-fingerprint divergence appends `reopened`; later proof appends `recertified`; a different fingerprint appends `superseded`. Legacy `legacy:md5(...)` markers use `execution-fingerprint/legacy-v0` and are retained for provenance but excluded from current semantic certification.
+
+Migrations:
+
+- `scripts/migrate_2026-07-15_archetype_catalog.sql` — original verdict/certificate provenance.
+- `scripts/migrate_2026-07-15_archetype_catalog_completion.sql` — normalized target snapshots and immutable lifecycle events; additive and idempotent.

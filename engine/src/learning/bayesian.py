@@ -27,6 +27,30 @@ DEFAULT_EXPLORATION_TIMEFRAMES = ["1m", "5m", "15m"]
 # V3.14: Valid contract sizes for exploration
 # 0.1 = 1 micro, 0.2 = 2 micros, 0.5 = 5 micros, 1.0 = 1 full, 2.0 = 2 full
 DEFAULT_CONTRACT_SIZES = [0.1, 0.2, 0.5, 1.0, 2.0]
+TP_TARGET_MIN_USD = 50.0
+TP_TARGET_MAX_USD = 2500.0
+SL_TARGET_MIN_USD = 25.0
+SL_TARGET_MAX_USD = 1250.0
+
+
+def effective_int_parameter_range(
+    param_name: str,
+    config: dict,
+    *,
+    tick_value: Optional[float] = None,
+    override: Optional[dict[str, int]] = None,
+) -> tuple[int, int]:
+    """Return the exact integer range the production optimizer can emit."""
+    if override is not None:
+        return int(override["min"]), int(override["max"])
+    if tick_value and tick_value > 0:
+        if param_name == "tp_ticks":
+            minimum = max(2, int(TP_TARGET_MIN_USD / tick_value))
+            return minimum, max(minimum + 10, int(TP_TARGET_MAX_USD / tick_value))
+        if param_name == "sl_ticks":
+            minimum = max(2, int(SL_TARGET_MIN_USD / tick_value))
+            return minimum, max(minimum + 10, int(SL_TARGET_MAX_USD / tick_value))
+    return int(config["min"]), int(config["max"])
 
 
 @dataclass
@@ -131,10 +155,10 @@ class BayesianParamOptimizer:
         self._cooldown_until: Optional[datetime] = None
 
     # V3.15.1: Target dollar ranges for tick-scaled parameters
-    TP_TARGET_MIN_USD = 50.0
-    TP_TARGET_MAX_USD = 2500.0
-    SL_TARGET_MIN_USD = 25.0
-    SL_TARGET_MAX_USD = 1250.0
+    TP_TARGET_MIN_USD = TP_TARGET_MIN_USD
+    TP_TARGET_MAX_USD = TP_TARGET_MAX_USD
+    SL_TARGET_MIN_USD = SL_TARGET_MIN_USD
+    SL_TARGET_MAX_USD = SL_TARGET_MAX_USD
 
     def _build_space(self, schema: dict) -> list:
         """Convert JSON parameter schema to skopt dimensions.
@@ -147,61 +171,30 @@ class BayesianParamOptimizer:
         for param_name, config in schema.items():
             param_type = config.get("type", "int")
 
-            # Issue #169: per-instrument override wins over schema default AND tick-scaling
-            if param_type == "int" and param_name in self.param_overrides:
-                override = self.param_overrides[param_name]
-                dimensions.append(
-                    Integer(low=override["min"], high=override["max"], name=param_name)
-                )
-                log.debug(
-                    "param_override_applied",
-                    param=param_name,
-                    instrument=self.instrument_id,
-                    override=f"{override['min']}-{override['max']}",
-                )
-                continue
-
-            # V3.15.1: Scale tp_ticks/sl_ticks based on instrument tick value
-            if param_type == "int" and self.tick_value and self.tick_value > 0:
-                if param_name == "tp_ticks":
-                    scaled_min = max(2, int(self.TP_TARGET_MIN_USD / self.tick_value))
-                    scaled_max = max(
-                        scaled_min + 10,
-                        int(self.TP_TARGET_MAX_USD / self.tick_value),
-                    )
-                    dimensions.append(
-                        Integer(low=scaled_min, high=scaled_max, name=param_name)
-                    )
-                    log.debug(
-                        "tick_scaled_range",
-                        param=param_name,
-                        tick_value=self.tick_value,
-                        original=f"{config['min']}-{config['max']}",
-                        scaled=f"{scaled_min}-{scaled_max}",
-                    )
-                    continue
-                elif param_name == "sl_ticks":
-                    scaled_min = max(2, int(self.SL_TARGET_MIN_USD / self.tick_value))
-                    scaled_max = max(
-                        scaled_min + 10,
-                        int(self.SL_TARGET_MAX_USD / self.tick_value),
-                    )
-                    dimensions.append(
-                        Integer(low=scaled_min, high=scaled_max, name=param_name)
-                    )
-                    log.debug(
-                        "tick_scaled_range",
-                        param=param_name,
-                        tick_value=self.tick_value,
-                        original=f"{config['min']}-{config['max']}",
-                        scaled=f"{scaled_min}-{scaled_max}",
-                    )
-                    continue
-
             if param_type == "int":
-                dimensions.append(
-                    Integer(low=config["min"], high=config["max"], name=param_name)
+                override = self.param_overrides.get(param_name)
+                minimum, maximum = effective_int_parameter_range(
+                    param_name,
+                    config,
+                    tick_value=self.tick_value,
+                    override=override,
                 )
+                dimensions.append(Integer(low=minimum, high=maximum, name=param_name))
+                if override is not None:
+                    log.debug(
+                        "param_override_applied",
+                        param=param_name,
+                        instrument=self.instrument_id,
+                        override=f"{minimum}-{maximum}",
+                    )
+                elif self.tick_value and param_name in {"tp_ticks", "sl_ticks"}:
+                    log.debug(
+                        "tick_scaled_range",
+                        param=param_name,
+                        tick_value=self.tick_value,
+                        original=f"{config['min']}-{config['max']}",
+                        scaled=f"{minimum}-{maximum}",
+                    )
             elif param_type == "float":
                 dimensions.append(
                     Real(low=config["min"], high=config["max"], name=param_name)

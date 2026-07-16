@@ -1,0 +1,13 @@
+{
+  "baseline_version": "issue-1095-planning-count/2026-07-15",
+  "denominator": 136,
+  "kind": "count_only_planning_estimate",
+  "historical_key_manifest_available": false,
+  "assumptions": {
+    "campaign_strategies": 15,
+    "evidence_lanes_per_archetype": 4,
+    "planned_active_seats": 544,
+    "planned_cold_spares": 56
+  },
+  "reconciliation_rule": "Current exact keys are generated from production authorities; one +1 line per current key and one -136 planning line must sum to current minus 136. Historical keys must not be fabricated."
+}

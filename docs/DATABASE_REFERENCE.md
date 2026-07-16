@@ -871,6 +871,31 @@ therefore remains fail-closed. Currently-live rows are explicitly queryable as `
 **Pre-apply probe:** `scripts/probe_485_pre_state.sql` (AC8)
 **Test:** `scripts/__tests__/migrate_ft_verification_pipeline.test.sh` (ephemeral postgres:16; 45 checks)
 
+### Archetype catalog and certificate lifecycle (issue #1098)
+
+The target denominator and certificate proof are deliberately separate:
+
+- `archetype_catalog_snapshots` — immutable version/hash, baseline/current/delta,
+  signed reconciliation, authority versions, drift notes, and one atomic `is_current` pointer.
+- `archetype_catalog_targets` — exact target identities in a snapshot, semantic
+  key/fingerprint, strategy/instrument provenance, lifecycle lane, blockers, and supply counts.
+- `archetype_certificate_events` — append-only `certifying`, `certified`, `observed`,
+  `reopened`, `recertified`, `superseded`, and `backfilled` evidence history. The unique
+  `idempotency_key` makes verifier and migration retries safe.
+- `archetype_verdicts` remains the current authorization/evidence projection.
+- `archetype_certificates` retains immutable certificate identity and original proof metadata.
+- `archetype_shadow_verdicts` now records key/fingerprint schema and exact fingerprint on every
+  contributing seat row.
+
+Legacy `legacy:md5(...)` fingerprints are relabeled `execution-fingerprint/legacy-v0` by the
+completion migration and excluded from current semantic certificate counts. The current catalog
+is published only by the explicit hash-gated `scripts/archetype_catalog_sync.py`; ordinary scoped
+verifier runs cannot replace the denominator or stale unrelated keys.
+
+**Migrations:** `scripts/migrate_2026-07-15_archetype_catalog.sql` +
+`scripts/migrate_2026-07-15_archetype_catalog_completion.sql`
+**Test:** `scripts/__tests__/migrate_archetype_catalog.test.sh` (disposable postgres:16)
+
 ### `fill_detection_metrics` - Fast-poll entry-fill detection telemetry (issue #751)
 
 Append-only instrumentation table — one row per `fast_poll_entry_fill_detected` event in
