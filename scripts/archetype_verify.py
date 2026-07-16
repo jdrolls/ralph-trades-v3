@@ -888,7 +888,7 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
             "verified": pooled["verified_seats"],
             "seat_ids": sorted(seat_ids),
             "winner_ids": sorted(winner_ids),
-            "last_real_signal": str(last_real_signal)[:10] if last_real_signal else None,
+            "last_real_signal": str(last_real_signal) if last_real_signal else None,
         }
         if latest_event:
             prior_payload = {

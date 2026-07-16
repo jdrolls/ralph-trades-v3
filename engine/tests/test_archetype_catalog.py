@@ -136,5 +136,12 @@ def test_unknown_versions_hash_tampering_and_incomplete_reports_fail_loud():
     with pytest.raises(ValueError, match="entry count"):
         catalog.validate_report(structurally_bad)
 
+    wrong_delta = catalog.build_catalog([row("orb")])
+    wrong_delta["denominator"]["delta"] += 1
+    wrong_delta.pop("snapshot_hash")
+    wrong_delta["snapshot_hash"] = catalog.content_hash(wrong_delta)
+    with pytest.raises(ValueError, match="stored denominator delta"):
+        catalog.validate_report(wrong_delta)
+
     with pytest.raises(ValueError, match="at least one"):
         catalog.validate_report(catalog.build_catalog([]))

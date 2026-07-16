@@ -271,9 +271,14 @@ def validate_report(report: dict[str, Any]) -> None:
     if current != len(entries):
         raise ValueError("denominator current does not equal entry count")
     delta = current - int(denominator.get("baseline", 0))
+    if int(denominator.get("delta", 0)) != delta:
+        raise ValueError("stored denominator delta does not equal current minus baseline")
     reconciliation = report.get("reconciliation", [])
     if sum(int(line.get("delta", 0)) for line in reconciliation) != delta:
         raise ValueError("reconciliation does not equal denominator delta")
+    planning_lines = [line for line in reconciliation if line.get("kind") == "planning_baseline"]
+    if len(planning_lines) != 1 or int(planning_lines[0].get("delta", 0)) != -int(denominator["baseline"]):
+        raise ValueError("reconciliation requires exactly one exact planning-baseline line")
     source_versions = report.get("source_versions")
     for name in ("instrument_snapshot", "firm_matrix", "strategy_roster"):
         if not isinstance(source_versions, dict) or not source_versions.get(name):
