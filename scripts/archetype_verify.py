@@ -494,7 +494,7 @@ def _load_seats(db, args):
             "SELECT ls.id, ls.execution_status, ls.inherited_status, ls.contract_size, ls.winner_id, "
             "w.edge_status, w.strategy_type_id, w.instrument_id, w.parameters, "
             "ls.matched_trades, ls.t0_count, ls.t1_count, ls.t2_count, "
-            "ls.regime_buckets_covered, ls.last_trade_date "
+            "ls.regime_buckets_covered, ls.last_signal_time "
             "FROM live_strategies ls "
             "JOIN winners w ON ls.winner_id = w.id "
             "WHERE " + " AND ".join(where) + " "
@@ -656,7 +656,7 @@ def _build_shadow_rows(seats):
                 "t1": t1,
                 "t2": t2,
                 "regimes": regimes,
-                "last_trade_date": _row_get(seat, "last_trade_date"),
+                "last_signal_time": _row_get(seat, "last_signal_time"),
             }
             seat_records.append(seat_record)
             groups[key].append(seat_record)
@@ -703,7 +703,7 @@ def _build_shadow_rows(seats):
                     "inherit_reason": inherit_reason,
                     "gold_gated": gold_gated,
                     "soak_outcome": seat["execution_status"],
-                    "last_trade_date": seat["last_trade_date"],
+                    "last_signal_time": seat["last_signal_time"],
                 }
             )
         except Exception as exc:
@@ -779,8 +779,8 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
         contributors = contributors_by_key.get(key, [])
         seat_ids = [r["live_strategy_id"] for r in contributors]
         winner_ids = [str(r["winner_id"]) for r in contributors if r.get("winner_id") is not None]
-        signal_dates = [r.get("last_trade_date") for r in contributors if r.get("last_trade_date") is not None]
-        last_real_signal = max(signal_dates) if signal_dates else None
+        signal_times = [r.get("last_signal_time") for r in contributors if r.get("last_signal_time") is not None]
+        last_real_signal = max(signal_times) if signal_times else None
         fingerprint = derive_execution_fingerprint(key)
         # A material semantic change opens a new fingerprint target. Preserve the
         # old proof and append a supersession event before changing its projection.

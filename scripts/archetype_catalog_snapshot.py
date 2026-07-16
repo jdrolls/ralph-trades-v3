@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import os
 import sys
 from collections import defaultdict
@@ -57,8 +58,13 @@ def _validate_source(source: dict[str, Any]) -> None:
             raise ValueError("every instrument requires instrument_id")
         if not isinstance(row.get("active"), bool):
             raise ValueError(f"instrument {row.get('instrument_id')} requires boolean active")
-        if row["active"] and (not isinstance(row.get("tick_value"), (int, float)) or float(row["tick_value"]) <= 0):
-            raise ValueError(f"active instrument {row['instrument_id']} requires positive tick_value")
+        tick_value = row.get("tick_value")
+        if row["active"] and (
+            not isinstance(tick_value, (int, float))
+            or not math.isfinite(float(tick_value))
+            or float(tick_value) <= 0
+        ):
+            raise ValueError(f"active instrument {row['instrument_id']} requires finite positive tick_value")
 
 
 def _slippage_tier(strategy_type: str) -> str:

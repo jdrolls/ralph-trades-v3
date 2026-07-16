@@ -74,7 +74,7 @@ _DDL = [
         t1_count INTEGER,
         t2_count INTEGER,
         regime_buckets_covered INTEGER,
-        last_trade_date TEXT
+        last_signal_time TEXT
     )
     """,
     """
