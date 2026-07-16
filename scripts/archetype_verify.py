@@ -494,7 +494,7 @@ def _load_seats(db, args):
             "SELECT ls.id, ls.execution_status, ls.inherited_status, ls.contract_size, ls.winner_id, "
             "w.edge_status, w.strategy_type_id, w.instrument_id, w.parameters, "
             "ls.matched_trades, ls.t0_count, ls.t1_count, ls.t2_count, "
-            "ls.regime_buckets_covered "
+            "ls.regime_buckets_covered, ls.last_trade_date "
             "FROM live_strategies ls "
             "JOIN winners w ON ls.winner_id = w.id "
             "WHERE " + " AND ".join(where) + " "
@@ -656,6 +656,7 @@ def _build_shadow_rows(seats):
                 "t1": t1,
                 "t2": t2,
                 "regimes": regimes,
+                "last_trade_date": _row_get(seat, "last_trade_date"),
             }
             seat_records.append(seat_record)
             groups[key].append(seat_record)
@@ -702,6 +703,7 @@ def _build_shadow_rows(seats):
                     "inherit_reason": inherit_reason,
                     "gold_gated": gold_gated,
                     "soak_outcome": seat["execution_status"],
+                    "last_trade_date": seat["last_trade_date"],
                 }
             )
         except Exception as exc:
@@ -770,10 +772,15 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
         "contributing_winner_ids=EXCLUDED.contributing_winner_ids, last_observed_at=now(), "
         "last_real_signal_at=COALESCE(EXCLUDED.last_real_signal_at,archetype_verdicts.last_real_signal_at)"
     )
+    contributors_by_key = defaultdict(list)
+    for row in rows:
+        contributors_by_key[row["archetype_key"]].append(row)
     for key, pooled in pooled_by_key.items():
-        contributors = [r for r in rows if r["archetype_key"] == key]
+        contributors = contributors_by_key.get(key, [])
         seat_ids = [r["live_strategy_id"] for r in contributors]
         winner_ids = [str(r["winner_id"]) for r in contributors if r.get("winner_id") is not None]
+        signal_dates = [r.get("last_trade_date") for r in contributors if r.get("last_trade_date") is not None]
+        last_real_signal = max(signal_dates) if signal_dates else None
         fingerprint = derive_execution_fingerprint(key)
         # A material semantic change opens a new fingerprint target. Preserve the
         # old proof and append a supersession event before changing its projection.
@@ -820,7 +827,7 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
             "run_id": "archetype_verify/v2", "config_version": "cross_trade_executor/v4.1",
             "threshold_version": "archetype_pool_thresholds/v1", "seat_ids": json.dumps(seat_ids),
             "winner_ids": json.dumps(winner_ids),
-            "last_real_signal": run_at if pooled["pooled_matched"] > 0 else None,
+            "last_real_signal": last_real_signal,
         })
         lifecycle = "certified" if pooled["status"] == "archetype_verified" else "certifying"
         certificate_id = db.execute(text(
@@ -838,15 +845,23 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
             "run_at": run_at, "config_version": "cross_trade_executor/v4.1",
             "threshold_version": "archetype_pool_thresholds/v1", "seat_ids": json.dumps(seat_ids),
             "winner_ids": json.dumps(winner_ids),
-            "last_real_signal": run_at if pooled["pooled_matched"] > 0 else None}).scalar()
-        if certificate_id is None:
-            certificate_id = db.execute(text(
-                "SELECT id FROM archetype_certificates WHERE archetype_key=:key AND key_schema_version=:key_schema "
-                "AND execution_fingerprint=:fingerprint AND fingerprint_schema_version=:fp_schema"
-            ), {"key": key, "key_schema": ARCHETYPE_KEY_SCHEMA_VERSION, "fingerprint": fingerprint,
-                "fp_schema": EXECUTION_FINGERPRINT_SCHEMA_VERSION}).scalar_one()
+            "last_real_signal": last_real_signal}).scalar()
+        certificate = db.execute(text(
+            "SELECT id,superseded_at FROM archetype_certificates WHERE archetype_key=:key "
+            "AND key_schema_version=:key_schema AND execution_fingerprint=:fingerprint "
+            "AND fingerprint_schema_version=:fp_schema"
+        ), {"key": key, "key_schema": ARCHETYPE_KEY_SCHEMA_VERSION, "fingerprint": fingerprint,
+            "fp_schema": EXECUTION_FINGERPRINT_SCHEMA_VERSION}).mappings().one()
+        certificate_id = certificate["id"]
+        if certificate["superseded_at"] is not None:
+            db.execute(text(
+                "UPDATE archetype_certificates SET superseded_at=NULL,superseded_by_fingerprint=NULL "
+                "WHERE id=:certificate_id"
+            ), {"certificate_id": certificate_id})
         latest_event = db.execute(text(
-            "SELECT id,resulting_lifecycle FROM archetype_certificate_events WHERE certificate_id=:certificate_id "
+            "SELECT id,resulting_lifecycle,status,reason,pooled_matched,pooled_t0,pooled_regimes,"
+            "distinct_seats,verified_seats,contributing_seat_ids,contributing_winner_ids,last_real_signal_at "
+            "FROM archetype_certificate_events WHERE certificate_id=:certificate_id "
             "ORDER BY created_at DESC,id DESC LIMIT 1"
         ), {"certificate_id": certificate_id}).mappings().first()
         ever_certified = bool(db.execute(text(
@@ -862,6 +877,40 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
             event_type = "observed"
         else:
             event_type = lifecycle
+        evidence_payload = {
+            "lifecycle": lifecycle,
+            "status": pooled["status"],
+            "reason": pooled["reason"],
+            "matched": pooled["pooled_matched"],
+            "t0": pooled["pooled_t0"],
+            "regimes": pooled["pooled_regimes"],
+            "seats": pooled["distinct_seats"],
+            "verified": pooled["verified_seats"],
+            "seat_ids": sorted(seat_ids),
+            "winner_ids": sorted(winner_ids),
+            "last_real_signal": str(last_real_signal)[:10] if last_real_signal else None,
+        }
+        if latest_event:
+            prior_payload = {
+                "lifecycle": latest_event["resulting_lifecycle"],
+                "status": latest_event["status"],
+                "reason": latest_event["reason"],
+                "matched": latest_event["pooled_matched"],
+                "t0": latest_event["pooled_t0"],
+                "regimes": latest_event["pooled_regimes"],
+                "seats": latest_event["distinct_seats"],
+                "verified": latest_event["verified_seats"],
+                "seat_ids": sorted(latest_event["contributing_seat_ids"] or []),
+                "winner_ids": sorted(latest_event["contributing_winner_ids"] or []),
+                "last_real_signal": str(latest_event["last_real_signal_at"])[:10]
+                if latest_event["last_real_signal_at"] else None,
+            }
+            if event_type == "observed" and evidence_payload == prior_payload:
+                continue
+        evidence_hash = hashlib.sha256(
+            json.dumps(evidence_payload, sort_keys=True, separators=(",", ":"), default=str).encode()
+        ).hexdigest()
+        transition_from = latest_event["id"] if latest_event and event_type != "observed" else "evidence"
         db.execute(text(
             "INSERT INTO archetype_certificate_events (certificate_id,archetype_key,key_schema_version,"
             "execution_fingerprint,fingerprint_schema_version,event_type,resulting_lifecycle,status,reason,"
@@ -881,9 +930,9 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
             "regimes": pooled["pooled_regimes"], "seats": pooled["distinct_seats"],
             "verified": pooled["verified_seats"], "seat_ids": json.dumps(seat_ids),
             "winner_ids": json.dumps(winner_ids),
-            "last_real_signal": run_at if pooled["pooled_matched"] > 0 else None,
+            "last_real_signal": last_real_signal,
             "reopens_event_id": latest_event["id"] if event_type == "reopened" and latest_event else None,
-            "idempotency": f"archetype_verify:{key}:{fingerprint}:{run_at.isoformat()}:{event_type}"})
+            "idempotency": f"archetype_verify:{key}:{fingerprint}:{event_type}:{transition_from}:{evidence_hash}"})
 
     metadata_update = text(
         "UPDATE live_strategies SET archetype_key=:key, archetype_status=:status, updated_at=now() "

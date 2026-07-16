@@ -84,25 +84,50 @@ router.get('/api/forward-test/archetype-catalog', async (c) => {
       ORDER BY t.archetype_key,t.target_id
     ` as any[];
     const history = await sql`
-      SELECT DISTINCT e.archetype_key AS key,e.execution_fingerprint,e.event_type,
-             e.resulting_lifecycle,e.supersedes_fingerprint,e.created_at
-      FROM archetype_certificate_events e
-      WHERE EXISTS (SELECT 1 FROM archetype_catalog_targets t
-                    WHERE t.snapshot_id=${snapshot.id} AND t.archetype_key=e.archetype_key)
-        AND e.event_type IN ('reopened','recertified','superseded')
-      ORDER BY e.archetype_key,e.created_at,e.execution_fingerprint
+      WITH current_targets AS (
+        SELECT DISTINCT archetype_key,key_schema_version,execution_fingerprint,fingerprint_schema_version
+        FROM archetype_catalog_targets WHERE snapshot_id=${snapshot.id}
+      ), ranked AS (
+        SELECT e.archetype_key AS key,e.key_schema_version,e.execution_fingerprint,
+               e.fingerprint_schema_version,e.event_type,e.resulting_lifecycle,
+               e.supersedes_fingerprint,e.created_at,
+               row_number() OVER (PARTITION BY e.archetype_key ORDER BY e.created_at DESC,e.id DESC) AS history_rank
+        FROM archetype_certificate_events e
+        JOIN current_targets t
+          ON t.archetype_key=e.archetype_key
+         AND t.key_schema_version=e.key_schema_version
+         AND t.fingerprint_schema_version=e.fingerprint_schema_version
+        WHERE e.event_type IN ('reopened','recertified','superseded')
+      )
+      SELECT key,key_schema_version,execution_fingerprint,fingerprint_schema_version,
+             event_type,resulting_lifecycle,supersedes_fingerprint,created_at
+      FROM ranked WHERE history_rank<=20
+      ORDER BY key,created_at,execution_fingerprint
     ` as any[];
     const badTarget = targetRows.find((row) => row.key_schema_version !== 'archetype-key/v1' ||
       row.fingerprint_schema_version !== 'execution-fingerprint/v1');
     if (badTarget) throw new Error(`unknown target schema for key ${badTarget.key}`);
+    const badHistory = history.find((row) => row.key_schema_version !== 'archetype-key/v1' ||
+      row.fingerprint_schema_version !== 'execution-fingerprint/v1');
+    if (badHistory) throw new Error(`unknown history schema for key ${badHistory.key}`);
 
     const byKey = new Map<string, any>();
     for (const row of targetRows) {
-      const lifecycle = row.current_status === 'archetype_verified' && row.latest_event_lifecycle === 'certified'
-        ? 'certified'
-        : row.latest_event_type === 'reopened' || row.latest_event_lifecycle === 'certifying'
-          ? 'certifying'
-          : row.lifecycle_status;
+      const blockersForTarget = new Set<string>(row.blockers ?? []);
+      const hardBlocked = row.lifecycle_status === 'blocked' || [...blockersForTarget]
+        .some((blocker) => !['no_supply', 'no_edge_validated'].includes(blocker));
+      const exactCurrentCertified = row.current_status === 'archetype_verified'
+        && row.latest_event_lifecycle === 'certified';
+      const lifecycle = hardBlocked
+        ? 'blocked'
+        : exactCurrentCertified
+          ? 'certified'
+          : row.latest_event_type === 'reopened'
+            || row.latest_event_lifecycle === 'certifying'
+            || row.current_status === 'archetype_unverified'
+            || row.lifecycle_status === 'certified'
+            ? 'certifying'
+            : row.lifecycle_status;
       const lane = lifecycle === 'certified' ? 4 : lifecycle === 'certifying' ? 3
         : lifecycle === 'eligible' ? 2 : lifecycle === 'candidate_backed' ? 1 : 0;
       const existing = byKey.get(row.key);
@@ -126,7 +151,10 @@ router.get('/api/forward-test/archetype-catalog', async (c) => {
       throw new Error(`snapshot denominator ${snapshot.current_denominator} != projected keys ${entries.length}`);
     }
     const lanes: Record<string, number> = { '0': 0, '1': 0, '2': 0, '3': 0, '4': 0 };
-    const blockers: Record<string, number> = {};
+    const blockers: Record<string, number> = {
+      unknown_schema: 0, instrument_unavailable: 0, roll: 0, firm_unavailable: 0,
+      no_supply: 0, no_edge_validated: 0, enrollment_guard: 0, capacity: 0, other: 0,
+    };
     const states: Record<string, number> = {};
     for (const entry of entries) {
       lanes[String(entry.lane)]++;

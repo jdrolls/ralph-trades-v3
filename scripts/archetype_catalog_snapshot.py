@@ -20,7 +20,8 @@ if ENGINE_ROOT not in sys.path:
     sys.path.insert(0, ENGINE_ROOT)
 
 from src.config import HAS_MINI_INSTRUMENTS, MINI_INSTRUMENT_MAP, INSTRUMENT_PARAM_OVERRIDES  # noqa: E402
-from src.core.firm_instrument_matrix import ALLOWED, CAVEAT, FIRMS, availability  # noqa: E402
+from src.core.firm_instrument_matrix import ALLOWED, FIRMS, availability  # noqa: E402
+from src.learning.bayesian import effective_int_parameter_range  # noqa: E402
 from src.strategies import STRATEGY_REGISTRY  # noqa: E402
 
 CATALOG_PATH = os.path.join(REPO_ROOT, "scripts", "archetype_catalog.py")
@@ -29,21 +30,35 @@ catalog = importlib.util.module_from_spec(_spec)
 assert _spec.loader is not None
 _spec.loader.exec_module(catalog)
 
-CAMPAIGN_STRATEGIES = tuple(sorted(name for name in STRATEGY_REGISTRY if name != "heartbeat_safety"))
-EXPECTED_CAMPAIGN_STRATEGIES = (
-    "bb_fade", "bb_squeeze", "donchian", "grid_scalp", "keltner", "micro_scalp",
-    "mr", "orb", "rsi_bounce", "session_mom", "stoch_pop", "trend", "trend_mtf",
-    "va", "vwap_bands",
+ARCHIVED_STRATEGIES = frozenset({"heartbeat_safety"})
+REQUIRED_SOURCE_LISTS = (
+    "instruments", "winners", "firms", "current_evidence",
+    "certificate_history", "roll_blocked_instruments",
 )
+
+
+def campaign_strategies() -> tuple[str, ...]:
+    return tuple(sorted(name for name in STRATEGY_REGISTRY if name not in ARCHIVED_STRATEGIES))
 
 
 def _validate_source(source: dict[str, Any]) -> None:
     if source.get("source_schema_version") != catalog.SOURCE_SCHEMA_VERSION:
         raise ValueError("unknown archetype source schema version")
-    if CAMPAIGN_STRATEGIES != EXPECTED_CAMPAIGN_STRATEGIES:
-        raise ValueError(f"production campaign roster drifted: {CAMPAIGN_STRATEGIES}")
-    if not isinstance(source.get("instruments"), list) or not isinstance(source.get("winners"), list):
-        raise ValueError("source requires instruments[] and winners[]")
+    for name in REQUIRED_SOURCE_LISTS:
+        if not isinstance(source.get(name), list):
+            raise ValueError(f"source requires {name}[]")
+    if not source["instruments"] or not source["winners"] or not source["firms"]:
+        raise ValueError("source instruments, winners, and firms must be non-empty")
+    for name in ("instrument_snapshot_version", "firm_matrix_version"):
+        if not isinstance(source.get(name), str) or not source[name].strip():
+            raise ValueError(f"source requires non-empty {name}")
+    for row in source["instruments"]:
+        if not isinstance(row, dict) or not isinstance(row.get("instrument_id"), str):
+            raise ValueError("every instrument requires instrument_id")
+        if not isinstance(row.get("active"), bool):
+            raise ValueError(f"instrument {row.get('instrument_id')} requires boolean active")
+        if row["active"] and (not isinstance(row.get("tick_value"), (int, float)) or float(row["tick_value"]) <= 0):
+            raise ValueError(f"active instrument {row['instrument_id']} requires positive tick_value")
 
 
 def _slippage_tier(strategy_type: str) -> str:
@@ -56,20 +71,20 @@ def _slippage_tier(strategy_type: str) -> str:
     return tier
 
 
-def _sl_schema(strategy_type: str, instrument_id: str) -> dict[str, Any]:
+def _sl_schema(strategy_type: str, instrument_id: str, tick_value: float) -> dict[str, Any]:
     strategy = STRATEGY_REGISTRY[strategy_type]
     schema = dict(strategy.parameter_schema.get("sl_ticks") or {})
-    override = (INSTRUMENT_PARAM_OVERRIDES.get(instrument_id) or {}).get("sl_ticks")
-    if override:
-        schema.update(override)
     if not {"min", "max"}.issubset(schema):
         raise ValueError(f"strategy {strategy_type} has no bounded sl_ticks schema")
-    schema.setdefault("default", schema["min"])
-    return schema
+    override = (INSTRUMENT_PARAM_OVERRIDES.get(instrument_id) or {}).get("sl_ticks")
+    minimum, maximum = effective_int_parameter_range(
+        "sl_ticks", schema, tick_value=tick_value, override=override,
+    )
+    return {"min": minimum, "max": maximum, "default": min(max(int(schema.get("default", minimum)), minimum), maximum)}
 
 
-def _band_representatives(strategy_type: str, instrument_id: str) -> list[float]:
-    schema = _sl_schema(strategy_type, instrument_id)
+def _band_representatives(strategy_type: str, instrument_id: str, tick_value: float) -> list[float]:
+    schema = _sl_schema(strategy_type, instrument_id, tick_value)
     minimum, maximum = float(schema["min"]), float(schema["max"])
     candidates = [float(schema["default"]), minimum, maximum, 16.0, 17.0, 40.0, 41.0]
     by_band: dict[str, float] = {}
@@ -99,18 +114,44 @@ def _firm_context(firms: list[str], instrument_id: str) -> tuple[bool, dict[str,
         if firm not in FIRMS:
             raise ValueError(f"unknown firm in source: {firm}")
         states[firm] = availability(firm, instrument_id).state
-    return any(state in {ALLOWED, CAVEAT} for state in states.values()), states
+    return any(state == ALLOWED for state in states.values()), states
 
 
-def _candidate_rows(source: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+def _is_candidate(winner: dict[str, Any]) -> bool:
+    return (
+        int(winner["discovery_volume"]) >= 10
+        and float(winner["net_profit"]) > 0
+        and int(winner["trials_at_discovery"]) > 0
+        and winner["apex_potential_score"] is not None
+        and winner["backtest_data_end"] is not None
+        and not winner["already_seated"]
+    )
+
+
+def _candidate_rows(source: dict[str, Any], active_instrument_ids: set[str]) -> dict[str, list[dict[str, Any]]]:
     by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    required = {
+        "id", "instrument_id", "strategy_type_id", "contract_size", "parameters",
+        "discovery_volume", "edge_status", "enrollment_eligible", "net_profit",
+        "trials_at_discovery", "apex_potential_score", "backtest_data_end", "already_seated",
+    }
+    strategies = set(campaign_strategies())
     for winner in source["winners"]:
-        strategy_type = str(winner.get("strategy_type_id") or "")
-        if strategy_type not in CAMPAIGN_STRATEGIES:
+        if not isinstance(winner, dict) or not required.issubset(winner):
+            missing = sorted(required - set(winner if isinstance(winner, dict) else {}))
+            raise ValueError(f"winner source row missing fields: {missing}")
+        strategy_type = str(winner["strategy_type_id"])
+        if strategy_type in ARCHIVED_STRATEGIES:
             continue
-        parameters = winner.get("parameters") or {}
-        if "sl_ticks" not in parameters:
-            raise ValueError(f"winner {winner.get('id')} lacks sl_ticks")
+        if strategy_type not in strategies:
+            raise ValueError(f"winner {winner['id']} has unknown strategy {strategy_type}")
+        if winner["instrument_id"] not in active_instrument_ids:
+            continue
+        if not isinstance(winner["already_seated"], bool) or not isinstance(winner["enrollment_eligible"], bool):
+            raise ValueError(f"winner {winner['id']} requires boolean seat/enrollment flags")
+        parameters = winner["parameters"]
+        if not isinstance(parameters, dict) or "sl_ticks" not in parameters:
+            raise ValueError(f"winner {winner['id']} lacks sl_ticks")
         record = {
             "instrument_id": winner["instrument_id"],
             "contract_size": winner["contract_size"],
@@ -125,26 +166,48 @@ def _candidate_rows(source: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
 def build_snapshot(source: dict[str, Any], *, baseline_denominator: int = 136) -> dict[str, Any]:
     _validate_source(source)
     instruments = sorted(
-        (row for row in source["instruments"] if bool(row.get("active"))),
+        (row for row in source["instruments"] if row["active"]),
         key=lambda row: str(row["instrument_id"]),
     )
+    if not instruments:
+        raise ValueError("source has no active instruments")
+    active_instrument_ids = {str(row["instrument_id"]) for row in instruments}
     winners = list(source["winners"])
-    candidate_by_key = _candidate_rows(source)
-    evidence = {row["archetype_key"]: row for row in source.get("current_evidence", [])}
+    candidate_by_key = _candidate_rows(source, active_instrument_ids)
+    evidence: dict[str, dict[str, Any]] = {}
+    legacy_evidence: list[dict[str, Any]] = []
+    for row in source["current_evidence"]:
+        if not isinstance(row, dict) or "archetype_key" not in row:
+            raise ValueError("every current_evidence row requires archetype_key")
+        key_schema = row.get("key_schema_version")
+        fingerprint_schema = row.get("fingerprint_schema_version")
+        if (key_schema, fingerprint_schema) == ("archetype-key/legacy-v0", "execution-fingerprint/legacy-v0"):
+            legacy_evidence.append(row)
+            continue
+        if key_schema != catalog.KEY_SCHEMA_VERSION or fingerprint_schema != catalog.FINGERPRINT_SCHEMA_VERSION:
+            raise ValueError(f"unknown evidence schema for {row['archetype_key']}")
+        if row["archetype_key"] in evidence:
+            raise ValueError(f"duplicate current evidence for {row['archetype_key']}")
+        evidence[row["archetype_key"]] = row
     history: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in source.get("certificate_history", []):
+    for row in source["certificate_history"] + legacy_evidence:
+        if not isinstance(row, dict) or "archetype_key" not in row:
+            raise ValueError("every certificate history row requires archetype_key")
         history[row["archetype_key"]].append(row)
-    roll_blocked = set(source.get("roll_blocked_instruments", []))
-    firms = [str(firm).lower() for firm in source.get("firms", [])]
+    roll_blocked = set(source["roll_blocked_instruments"])
+    firms = [str(firm).lower() for firm in source["firms"]]
+    strategies = campaign_strategies()
 
     records = []
     for instrument in instruments:
         instrument_id = str(instrument["instrument_id"])
+        tick_value = float(instrument["tick_value"])
         firm_allowed, firm_states = _firm_context(firms, instrument_id)
-        for strategy_type in CAMPAIGN_STRATEGIES:
+        contract_sizes = _scale_representatives(instrument_id, winners)
+        for strategy_type in strategies:
             tier = _slippage_tier(strategy_type)
-            for contract_size in _scale_representatives(instrument_id, winners):
-                for sl_ticks in _band_representatives(strategy_type, instrument_id):
+            for contract_size in contract_sizes:
+                for sl_ticks in _band_representatives(strategy_type, instrument_id, tick_value):
                     base = {
                         "instrument_id": instrument_id,
                         "contract_size": contract_size,
@@ -155,10 +218,10 @@ def build_snapshot(source: dict[str, Any], *, baseline_denominator: int = 136) -
                     key = catalog.derive_key(base)
                     fingerprint = catalog.execution_fingerprint(key)
                     candidates = candidate_by_key.get(key, [])
-                    candidate_ids = [str(row["id"]) for row in candidates if int(row.get("discovery_volume", 0)) >= 10]
+                    candidate_ids = [str(row["id"]) for row in candidates if _is_candidate(row)]
                     edge_candidates = [
                         str(row["id"]) for row in candidates
-                        if int(row.get("discovery_volume", 0)) >= 10 and row.get("edge_status") == "edge_validated"
+                        if _is_candidate(row) and row["edge_status"] == "edge_validated"
                     ]
                     blockers = set()
                     if edge_candidates and not any(bool(row.get("enrollment_eligible", False)) for row in candidates if str(row["id"]) in edge_candidates):
@@ -205,7 +268,7 @@ def build_snapshot(source: dict[str, Any], *, baseline_denominator: int = 136) -
     mini_map_only = sorted(set(MINI_INSTRUMENT_MAP) - set(HAS_MINI_INSTRUMENTS))
     drift = [
         {"kind": "strategy_roster", "id": "runtime-vs-campaign", "impact": 0,
-         "detail": {"runtime": len(STRATEGY_REGISTRY), "campaign": len(CAMPAIGN_STRATEGIES), "excluded": ["heartbeat_safety"]}},
+         "detail": {"runtime": len(STRATEGY_REGISTRY), "campaign": len(strategies), "excluded": ["heartbeat_safety"]}},
         {"kind": "firm_roster", "id": "matrix-vs-enabled-bench", "impact": 0,
          "detail": {"matrix": len(FIRMS), "enabled_bench": len(firms), "matrix_only": matrix_only, "bench_only": bench_only}},
         {"kind": "mini_support", "id": "has-mini-vs-map", "impact": 0,

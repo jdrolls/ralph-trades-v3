@@ -73,7 +73,8 @@ _DDL = [
         t0_count INTEGER,
         t1_count INTEGER,
         t2_count INTEGER,
-        regime_buckets_covered INTEGER
+        regime_buckets_covered INTEGER,
+        last_trade_date TEXT
     )
     """,
     """

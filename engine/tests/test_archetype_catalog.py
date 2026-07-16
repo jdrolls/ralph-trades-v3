@@ -121,10 +121,20 @@ def test_reconciliation_is_truthful_for_count_only_136_baseline_and_deterministi
     catalog.validate_report(first)
 
 
-def test_unknown_versions_and_hash_tampering_fail_loud():
+def test_unknown_versions_hash_tampering_and_incomplete_reports_fail_loud():
     with pytest.raises(ValueError, match="key schema"):
         catalog.execution_fingerprint("x", key_schema_version="unknown/v9")
     report = catalog.build_catalog([row("orb")])
     report["denominator"]["current"] += 1
     with pytest.raises(ValueError, match="hash"):
         catalog.validate_report(report)
+
+    structurally_bad = catalog.build_catalog([row("orb")])
+    structurally_bad["denominator"]["current"] = 0
+    structurally_bad.pop("snapshot_hash")
+    structurally_bad["snapshot_hash"] = catalog.content_hash(structurally_bad)
+    with pytest.raises(ValueError, match="entry count"):
+        catalog.validate_report(structurally_bad)
+
+    with pytest.raises(ValueError, match="at least one"):
+        catalog.validate_report(catalog.build_catalog([]))

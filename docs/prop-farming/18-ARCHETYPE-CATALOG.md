@@ -21,10 +21,12 @@ The catalog is a versioned target universe, not a count of observed shadow rows 
 
    ```bash
    python3 scripts/archetype_catalog_sync.py snapshot.json \
-     --apply --database-url "$DATABASE_URL" --confirm-hash 'sha256:...'
+     --apply --database-url "$DATABASE_URL" \
+     --expect-database ralph --expect-current-hash 'sha256:old-or-none' \
+     --confirm-hash 'sha256:new'
    ```
 
-The apply path takes an advisory lock, verifies schema/hash/reconciliation, persists the complete immutable snapshot and targets, verifies the target count, then atomically moves the current pointer. It does not write activation, rotation, account state, `execution_status`, or broad `live_strategies` state.
+The apply path takes an advisory lock, verifies the exact database identity and compare-and-swap current hash, validates a non-empty complete schema/hash/reconciliation, persists the immutable snapshot and targets, verifies the target count, then atomically moves the current pointer. It does not write activation, rotation, account state, `execution_status`, or broad `live_strategies` state.
 
 ## Denominator and lifecycle
 
@@ -42,7 +44,7 @@ The generator enumerates the 15 campaign strategies, active instruments, schema-
 | `blocked` | 0 | Machine-readable instrument, roll, firm, enrollment, capacity, or source blocker |
 | `superseded` | 0/history | Historical fingerprint replaced by material execution semantics |
 
-The authenticated API endpoint `/api/forward-test/archetype-catalog` reads the current target snapshot first, left-joins current evidence and lifecycle events, and returns denominator/reconciliation, lanes 0–4, blockers, exact current certificates, and bounded reopened/recertified/superseded history. Unknown or contradictory schemas fail with HTTP 500.
+The authenticated API endpoint `/api/forward-test/archetype-catalog` reads the current target snapshot first, left-joins current evidence and lifecycle events, and returns denominator/reconciliation, lanes 0–4, blockers, exact current certificates, and at most 20 reopened/recertified/superseded events per current key. Unknown or contradictory schemas fail with HTTP 500.
 
 ## Execution fingerprint and immutable history
 

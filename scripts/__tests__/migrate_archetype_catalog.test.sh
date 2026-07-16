@@ -62,7 +62,11 @@ HASH="$($PY -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_ha
 PORT="$(docker port "$C" 5432/tcp | sed 's/.*://')"
 DATABASE_URL="postgresql+psycopg2://postgres:$PW@127.0.0.1:$PORT/$DB"
 "$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT" \
-  --apply --database-url "$DATABASE_URL" --confirm-hash "$HASH"
+  --apply --database-url "$DATABASE_URL" --expect-database "$DB" \
+  --expect-current-hash none --confirm-hash "$HASH"
+"$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT" \
+  --apply --database-url "$DATABASE_URL" --expect-database "$DB" \
+  --expect-current-hash "$HASH" --confirm-hash "$HASH" >/dev/null
 [ "$(p -tAq -c "SELECT count(*) FROM archetype_catalog_snapshots WHERE is_current")" = 1 ]
 [ "$(p -tAq -c "SELECT current_denominator FROM archetype_catalog_snapshots WHERE is_current")" = "$(p -tAq -c "SELECT count(DISTINCT archetype_key) FROM archetype_catalog_targets")" ]
 
@@ -84,16 +88,21 @@ base = dict(pooled_matched=24, pooled_t0=0, pooled_regimes=2, distinct_seats=3,
 def publish(at, status):
     pooled = dict(base, status=status, reason=status)
     av._persist_live_archetype_state(db, [], {key: pooled}, at); db.commit()
+original_components = dict(av.EXECUTION_FINGERPRINT_COMPONENTS)
 publish(datetime.datetime(2026,7,16,1), 'archetype_verified')
 publish(datetime.datetime(2026,7,16,2), 'archetype_unverified')
 publish(datetime.datetime(2026,7,16,3), 'archetype_verified')
-av.EXECUTION_FINGERPRINT_COMPONENTS = dict(av.EXECUTION_FINGERPRINT_COMPONENTS,
+av.EXECUTION_FINGERPRINT_COMPONENTS = dict(original_components,
     executor_order_translation='cross_trade_executor/vNEXT')
 publish(datetime.datetime(2026,7,16,4), 'archetype_verified')
+av.EXECUTION_FINGERPRINT_COMPONENTS = original_components
+publish(datetime.datetime(2026,7,16,5), 'archetype_verified')
+publish(datetime.datetime(2026,7,16,6), 'archetype_verified')
 db.close()
 PY
-[ "$(p -tAq -c "SELECT string_agg(event_type,',' ORDER BY source_run_at,id) FROM archetype_certificate_events WHERE archetype_key='ES|standard|type:lifecycle_test|mid'")" = 'certified,reopened,recertified,superseded,certified' ]
+[ "$(p -tAq -c "SELECT string_agg(event_type,',' ORDER BY source_run_at,id) FROM archetype_certificate_events WHERE archetype_key='ES|standard|type:lifecycle_test|mid'")" = 'certified,reopened,recertified,superseded,certified,superseded,recertified' ]
 [ "$(p -tAq -c "SELECT count(*) FROM archetype_certificates WHERE archetype_key='ES|standard|type:lifecycle_test|mid'")" = 2 ]
 [ "$(p -tAq -c "SELECT count(*) FROM archetype_certificates WHERE archetype_key='ES|standard|type:lifecycle_test|mid' AND superseded_at IS NOT NULL")" = 1 ]
+[ "$(p -tAq -c "SELECT count(*) FROM archetype_certificates WHERE archetype_key='ES|standard|type:lifecycle_test|mid' AND superseded_at IS NULL AND execution_fingerprint=(SELECT execution_fingerprint FROM archetype_verdicts WHERE archetype_key='ES|standard|type:lifecycle_test|mid')")" = 1 ]
 
 echo 'catalog migration, provenance, immutable lifecycle, and explicit sync passed on ephemeral PostgreSQL'

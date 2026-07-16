@@ -74,7 +74,8 @@ describe('authenticated archetype catalog read model', () => {
         target('D', 'certifying', 3, { latest_event_lifecycle: 'certifying' }),
         target('E', 'certified', 4, { current_status: 'archetype_verified', latest_event_lifecycle: 'certified' }),
       ],
-      [{ key: 'E', execution_fingerprint: 'sha256:old', event_type: 'superseded', resulting_lifecycle: 'superseded' }],
+      [{ key: 'E', key_schema_version: 'archetype-key/v1', execution_fingerprint: 'sha256:old',
+        fingerprint_schema_version: 'execution-fingerprint/v1', event_type: 'superseded', resulting_lifecycle: 'superseded' }],
     ];
     const res = await router.request('/api/forward-test/archetype-catalog', { headers: auth });
     expect(res.status).toBe(200);
@@ -82,7 +83,10 @@ describe('authenticated archetype catalog read model', () => {
     expect(body.denominator).toEqual({ baseline: 136, current: 5, delta: -131 });
     expect(body.counts.lanes).toEqual({ '0': 1, '1': 1, '2': 1, '3': 1, '4': 1 });
     expect(body.certified_exact_keys).toEqual(['E']);
-    expect(body.blockers).toEqual({ no_supply: 1, no_edge_validated: 1 });
+    expect(body.blockers).toEqual({
+      unknown_schema: 0, instrument_unavailable: 0, roll: 0, firm_unavailable: 0,
+      no_supply: 1, no_edge_validated: 1, enrollment_guard: 0, capacity: 0, other: 0,
+    });
     expect(body.history[0].event_type).toBe('superseded');
   });
 
@@ -93,6 +97,32 @@ describe('authenticated archetype catalog read model', () => {
     const body = await res.json();
     expect(body.entries).toEqual([]);
     expect(body.counts.lanes).toEqual({ '0': 0, '1': 0, '2': 0, '3': 0, '4': 0 });
+  });
+
+  test('hard blockers dominate older certified evidence', async () => {
+    responses = [snapshot(1), [target('A', 'blocked', 0, {
+      blockers: ['roll'], primary_blocker: 'roll', current_status: 'archetype_verified',
+      latest_event_lifecycle: 'certified',
+    })], []];
+    const body = await (await router.request('/api/forward-test/archetype-catalog', { headers: auth })).json();
+    expect(body.entries[0].lifecycle_status).toBe('blocked');
+    expect(body.entries[0].lane).toBe(0);
+    expect(body.certified_exact_keys).toEqual([]);
+  });
+
+  test('snapshot certification without exact current proof becomes certifying', async () => {
+    responses = [snapshot(1), [target('A', 'certified', 4)], []];
+    const body = await (await router.request('/api/forward-test/archetype-catalog', { headers: auth })).json();
+    expect(body.entries[0].lifecycle_status).toBe('certifying');
+    expect(body.entries[0].lane).toBe(3);
+  });
+
+  test('unknown history schema fails loud', async () => {
+    responses = [snapshot(1), [target('A', 'eligible', 2)], [{
+      key: 'A', key_schema_version: 'unknown/v9', execution_fingerprint: 'sha256:old',
+      fingerprint_schema_version: 'execution-fingerprint/v1', event_type: 'superseded',
+    }]];
+    expect((await router.request('/api/forward-test/archetype-catalog', { headers: auth })).status).toBe(500);
   });
 
   test('unknown schemas fail loud rather than returning an empty catalog', async () => {

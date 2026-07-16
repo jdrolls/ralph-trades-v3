@@ -112,12 +112,14 @@ def _state(aggregate: dict[str, Any]) -> tuple[str, list[str]]:
     )
     if hard:
         return "blocked", ordered
+    # Certification is durable for an unchanged fingerprint even after dedicated
+    # candidate seats are released; no calendar or supply expiration applies.
+    if aggregate["certified"]:
+        return "certified", ordered
     if aggregate["supply"] <= 0:
         return "theoretical", sorted(set(ordered) | {"no_supply"})
     if aggregate["edge_validated_supply"] <= 0:
         return "candidate_backed", sorted(set(ordered) | {"no_edge_validated"})
-    if aggregate["certified"]:
-        return "certified", ordered
     if aggregate["certifying"] or aggregate["reopened"]:
         return "certifying", ordered
     return "eligible", ordered
@@ -224,7 +226,11 @@ def build_catalog(
         "key_schema_version": KEY_SCHEMA_VERSION,
         "fingerprint_schema_version": FINGERPRINT_SCHEMA_VERSION,
         "baseline_version": BASELINE_VERSION,
-        "source_versions": source_versions or {},
+        "source_versions": source_versions or {
+            "instrument_snapshot": "caller-supplied",
+            "firm_matrix": "caller-supplied",
+            "strategy_roster": "caller-supplied",
+        },
         "candidate_shaping": {"source": "scripts/refresh_bench.ts", "minimum_discovery_volume": 10},
         "denominator": {
             "baseline": baseline_denominator, "current": current,
@@ -258,9 +264,45 @@ def validate_report(report: dict[str, Any]) -> None:
     if supplied_hash != content_hash(expected):
         raise ValueError("snapshot hash mismatch")
     denominator = report.get("denominator", {})
-    delta = int(denominator.get("current", 0)) - int(denominator.get("baseline", 0))
-    if sum(int(line.get("delta", 0)) for line in report.get("reconciliation", [])) != delta:
+    entries = report.get("entries")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("catalog snapshot must contain at least one target key")
+    current = int(denominator.get("current", 0))
+    if current != len(entries):
+        raise ValueError("denominator current does not equal entry count")
+    delta = current - int(denominator.get("baseline", 0))
+    reconciliation = report.get("reconciliation", [])
+    if sum(int(line.get("delta", 0)) for line in reconciliation) != delta:
         raise ValueError("reconciliation does not equal denominator delta")
+    source_versions = report.get("source_versions")
+    for name in ("instrument_snapshot", "firm_matrix", "strategy_roster"):
+        if not isinstance(source_versions, dict) or not source_versions.get(name):
+            raise ValueError(f"catalog snapshot requires source version {name}")
+    keys: set[str] = set()
+    target_ids: set[str] = set()
+    for entry in entries:
+        key = entry.get("key")
+        if not isinstance(key, str) or key in keys:
+            raise ValueError(f"duplicate or invalid catalog key: {key}")
+        keys.add(key)
+        if entry.get("key_schema_version") != KEY_SCHEMA_VERSION or entry.get("fingerprint_schema_version") != FINGERPRINT_SCHEMA_VERSION:
+            raise ValueError(f"unknown entry schema for {key}")
+        if entry.get("execution_fingerprint") != execution_fingerprint(key):
+            raise ValueError(f"execution fingerprint mismatch for {key}")
+        if entry.get("state") not in LIFECYCLE or entry.get("lane") != LANE_BY_STATE[entry["state"]]:
+            raise ValueError(f"invalid lifecycle/lane for {key}")
+        ids = entry.get("target_ids")
+        if not isinstance(ids, list) or not ids:
+            raise ValueError(f"catalog key {key} has no exact target identities")
+        if target_ids.intersection(ids):
+            raise ValueError(f"duplicate target identity under key {key}")
+        target_ids.update(ids)
+    current_lines = {line.get("id") for line in reconciliation if line.get("kind") == "current_target"}
+    if current_lines != keys:
+        raise ValueError("reconciliation current-target lines do not match catalog keys")
+    certified = [entry["key"] for entry in entries if entry["state"] == "certified"]
+    if report.get("certified_exact_keys") != certified:
+        raise ValueError("certified_exact_keys does not match entry lifecycle")
 
 
 def main(argv=None) -> int:
