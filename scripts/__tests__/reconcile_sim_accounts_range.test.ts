@@ -5,6 +5,7 @@ import {
   isReserved,
   isSimRalphName,
   numberedSimRalphInRange,
+  validateCompleteCrossTradeRange,
 } from '../reconcile_sim_accounts.ts';
 
 describe('#1101 bounded SimRalph reconciliation', () => {
@@ -61,6 +62,13 @@ describe('#1101 bounded SimRalph reconciliation', () => {
     expect(() => assertCandidatesInRange(['SimAccountRalph-54'], range)).toThrow(/range invariant failed/);
   });
 
+  test('requires a complete, duplicate-free CrossTrade range', () => {
+    const accounts = [53, 54, 55, 56].map(n => ({ name: `SimRalph-${n}` }));
+    expect(validateCompleteCrossTradeRange(accounts, range)).toEqual(accounts.map(a => a.name));
+    expect(() => validateCompleteCrossTradeRange(accounts.slice(0, 3), range)).toThrow(/missing=\[SimRalph-56\]/);
+    expect(() => validateCompleteCrossTradeRange([...accounts, { name: 'SimRalph-54' }], range)).toThrow(/duplicates=\[SimRalph-54\]/);
+  });
+
   test('legacy and reserved guards remain intact outside explicit range mode', () => {
     expect(isSimRalphName('SimRalph')).toBe(true);
     expect(isSimRalphName('SimAccountRalph-35')).toBe(true);
@@ -70,17 +78,26 @@ describe('#1101 bounded SimRalph reconciliation', () => {
 });
 
 describe('#1101 transactional batch', () => {
-  function fakeSql(failOn?: string) {
-    const committed: string[] = [];
+  function fakeSql(failOn?: string, initial: string[] = []) {
+    const committed = [...initial];
+    const events: string[] = [];
     const sql = Object.assign(
       () => Promise.resolve([]),
       {
-        committed,
+        committed, events,
         async begin<T>(callback: (tx: unknown) => Promise<T>): Promise<T> {
           const pending = [...committed];
-          const tx = async (_strings: TemplateStringsArray, ...values: unknown[]) => {
+          const tx = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+            const statement = strings.join('?').replace(/\s+/g, ' ').trim();
+            if (statement.startsWith('LOCK TABLE')) { events.push('lock'); return []; }
+            if (statement.startsWith('SELECT name')) {
+              events.push('select');
+              const requested = values[0] as string[];
+              return pending.filter(name => requested.includes(name)).map(name => ({ name }));
+            }
             const name = String(values[0]);
             if (name === failOn) throw new Error(`fixture failure for ${name}`);
+            events.push(`insert:${name}`);
             pending.push(name);
             return [{ id: pending.length }];
           };
@@ -101,6 +118,7 @@ describe('#1101 transactional batch', () => {
     );
     expect(inserted).toEqual(['SimRalph-53', 'SimRalph-54', 'SimRalph-55', 'SimRalph-56']);
     expect(sql.committed).toEqual(inserted);
+    expect(sql.events.slice(0, 2)).toEqual(['lock', 'select']);
   });
 
   test('rolls back the entire batch when one insert fails', async () => {
@@ -112,5 +130,15 @@ describe('#1101 transactional batch', () => {
       ),
     ).rejects.toThrow(/fixture failure for SimRalph-55/);
     expect(sql.committed).toEqual([]);
+  });
+
+  test('locked re-read skips existing names and rejects duplicates', async () => {
+    const sql = fakeSql(undefined, ['SimRalph-53']);
+    expect(await insertSimAccountsTransaction(sql as never, ['SimRalph-53', 'SimRalph-54'])).toEqual(['SimRalph-54']);
+    expect(sql.committed).toEqual(['SimRalph-53', 'SimRalph-54']);
+
+    const duplicate = fakeSql(undefined, ['SimRalph-53', 'SimRalph-53']);
+    await expect(insertSimAccountsTransaction(duplicate as never, ['SimRalph-53'])).rejects.toThrow(/duplicate existing/);
+    expect(duplicate.committed).toEqual(['SimRalph-53', 'SimRalph-53']);
   });
 });

@@ -37,6 +37,9 @@ def test_remote_launcher_only_stages_a_bounded_request_then_starts_interactive_t
     assert "schtasks.exe /Run" in REQUEST
     assert "task-last-run.log" in TASK_WRAPPER
     assert "-DefaultsPath" in TASK_WRAPPER
+    assert "($To - $From + 1) -gt $BatchSize" in REQUEST
+    assert "($request.to - $request.from + 1) -gt $request.batch_size" in TASK_WRAPPER
+    assert "($To - $From + 1) -gt $BatchSize" in PROVISION
 
 
 def test_ui_inspector_is_interactive_and_read_only():
@@ -56,9 +59,12 @@ def test_audit_is_read_only_and_requires_explicit_database_url():
     assert "INSERT INTO" not in AUDIT
     assert "UPDATE " not in AUDIT
     assert "Existing SimRalph accounts outside this batch are not a discrepancy" in AUDIT
+    assert "manifest.status !== 'complete'" in AUDIT
+    assert "manifest.requested_range?.from !== o.from" in AUDIT
+    assert "duplicates" in AUDIT
 
 
 def test_runbook_reconciliation_is_closed_range_and_capped():
-    assert "--dry-run --from 52 --to 56 --limit 5 --json" in RUNBOOK
+    assert "--dry-run --from 53 --to 56 --limit 4 --json" in RUNBOOK
     assert "must be supplied together" in RUNBOOK
     assert "only exact" in RUNBOOK

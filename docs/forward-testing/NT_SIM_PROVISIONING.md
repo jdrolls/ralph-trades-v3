@@ -61,7 +61,7 @@ The command makes only three reads: the NT manifest, CrossTrade `GET /accounts`,
 After a green read-only audit, use the existing capped reconciler to make the required Ralph rows. It remains separately write-capable and defaults to at most 50 inserts:
 
 ```bash
-bun scripts/reconcile_sim_accounts.ts --dry-run --from 52 --to 56 --limit 5 --json
+bun scripts/reconcile_sim_accounts.ts --dry-run --from 53 --to 56 --limit 4 --json
 # Review names, then run the same bounded command without --dry-run.
 ```
 

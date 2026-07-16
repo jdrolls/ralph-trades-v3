@@ -55,10 +55,9 @@
  *
  * Idempotency
  * -----------
- * INSERT uses `ON CONFLICT (name) DO NOTHING`. (sim_accounts has no name
- * UNIQUE index by default, but per inspection 2026-05-26 every name is
- * de-facto unique. We rely on the lookup-by-name pre-check + a uniqueness
- * assertion in pre-flight to avoid double-INSERT in the rare race.)
+ * `sim_accounts.name` has no UNIQUE constraint. The write therefore takes a
+ * short SHARE ROW EXCLUSIVE table lock, re-reads requested names, rejects any
+ * duplicate existing rows, and inserts only names still missing while locked.
  *
  * Flags
  * -----
@@ -299,6 +298,22 @@ export function assertCandidatesInRange(names: string[], range: RangeScope): voi
   }
 }
 
+export function validateCompleteCrossTradeRange(accounts: CrossTradeAccount[], range: RangeScope): string[] {
+  const expected = Array.from({ length: range.to - range.from + 1 }, (_, i) => `SimRalph-${range.from + i}`);
+  const counts = new Map<string, number>();
+  for (const account of accounts) {
+    if (typeof account.name === 'string' && numberedSimRalphInRange(account.name, range)) {
+      counts.set(account.name, (counts.get(account.name) ?? 0) + 1);
+    }
+  }
+  const missing = expected.filter(name => !counts.has(name));
+  const duplicates = expected.filter(name => (counts.get(name) ?? 0) > 1);
+  if (missing.length || duplicates.length) {
+    throw new Error(`CrossTrade range invariant failed; missing=[${missing.join(', ')}], duplicates=[${duplicates.join(', ')}]`);
+  }
+  return expected;
+}
+
 async function loadExistingSimAccountNames(sql: Sql): Promise<Set<string>> {
   const rows = await sql<{ name: string }[]>`SELECT name FROM sim_accounts`;
   return new Set(rows.map(r => r.name));
@@ -320,12 +335,9 @@ async function preflightSimRalphTest(sql: Sql): Promise<void> {
 }
 
 async function insertSimAccount(sql: Sql, name: string): Promise<boolean> {
-  // ON CONFLICT (name) DO NOTHING — defensive; we already pre-filter by
-  // existing-name set, but the constraint protects against races.
   const res = await sql`
     INSERT INTO sim_accounts (name, broker_account_name, tradovate_account_id, environment, role, is_active)
     VALUES (${name}, ${name}, '0', 'sim', 'bench', true)
-    ON CONFLICT (name) DO NOTHING
     RETURNING id
   `;
   return res.length > 0;
@@ -333,8 +345,18 @@ async function insertSimAccount(sql: Sql, name: string): Promise<boolean> {
 
 export async function insertSimAccountsTransaction(sql: Sql, names: string[]): Promise<string[]> {
   return sql.begin(async tx => {
+    await tx`LOCK TABLE sim_accounts IN SHARE ROW EXCLUSIVE MODE`;
+    const rows = await tx<{ name: string }[]>`
+      SELECT name FROM sim_accounts WHERE name = ANY(${names})
+    `;
+    const counts = new Map<string, number>();
+    for (const row of rows) counts.set(row.name, (counts.get(row.name) ?? 0) + 1);
+    const duplicates = [...counts].filter(([, count]) => count > 1).map(([name]) => name);
+    if (duplicates.length) throw new Error(`duplicate existing sim_accounts rows: ${duplicates.join(', ')}`);
+
     const insertedNames: string[] = [];
     for (const name of names) {
+      if (counts.has(name)) continue;
       const inserted = await insertSimAccount(tx as Sql, name);
       if (inserted) insertedNames.push(name);
     }
@@ -380,6 +402,7 @@ async function main(): Promise<void> {
   }
   summary.ct_total_accounts = ctAccounts.length;
   log(`reconcile_sim_accounts: CrossTrade returned ${ctAccounts.length} account(s)`);
+  const exactRangeNames = range ? validateCompleteCrossTradeRange(ctAccounts, range) : undefined;
 
   // DB connection + pre-flight + existing-name lookup
   const sql = await makeClient();
@@ -437,13 +460,16 @@ async function main(): Promise<void> {
         log(`  ~ ${name}  (deferred by --limit; rerun without --limit or with a higher value)`);
       }
 
-      if (!opts.dryRun) {
+    }
+
+    const transactionNames = exactRangeNames ?? summary.proposed_inserts;
+    if (!opts.dryRun && transactionNames.length > 0) {
         try {
-          const committed = await insertSimAccountsTransaction(sql, summary.proposed_inserts);
+          const committed = await insertSimAccountsTransaction(sql, transactionNames);
           summary.applied_inserts.push(...committed);
           for (const name of committed) log(`  ✓ INSERTED ${name}`);
-          for (const name of summary.proposed_inserts) {
-            if (!committed.includes(name)) log(`  - SKIPPED ${name} (ON CONFLICT — already present, race avoided)`);
+          for (const name of transactionNames) {
+            if (!committed.includes(name)) log(`  - SKIPPED ${name} (already present after locked re-read)`);
           }
         } catch (e) {
           const msg = `transactional batch failed; no INSERTs committed: ${(e as Error).message}`;
@@ -451,9 +477,8 @@ async function main(): Promise<void> {
           process.stderr.write(`reconcile_sim_accounts: ERROR ${msg}\n`);
         }
         log(`reconcile_sim_accounts: applied ${summary.applied_inserts.length} INSERT(s); ${summary.errors.length} error(s)`);
-      } else {
-        log('reconcile_sim_accounts: DRY-RUN — no INSERTs committed');
-      }
+    } else if (opts.dryRun) {
+      log('reconcile_sim_accounts: DRY-RUN — no INSERTs committed');
     }
   } finally {
     await sql.end({ timeout: 5 });

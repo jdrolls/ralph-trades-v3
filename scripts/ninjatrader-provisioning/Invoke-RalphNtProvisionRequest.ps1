@@ -121,7 +121,7 @@ try {
     foreach ($field in @('from', 'to', 'batch_size', 'dry_run')) {
         if (-not $request.PSObject.Properties.Match($field)) { throw "Request is missing '$field'." }
     }
-    if ($request.from -lt 1 -or $request.to -gt 600 -or $request.from -gt $request.to -or $request.batch_size -lt 1 -or $request.batch_size -gt 50) {
+    if ($request.from -lt 1 -or $request.to -gt 600 -or $request.from -gt $request.to -or $request.batch_size -lt 1 -or $request.batch_size -gt 50 -or ($request.to - $request.from + 1) -gt $request.batch_size) {
         throw 'Request range is invalid. Refusing to start UI automation.'
     }
     $args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $InstallDirectory 'Provision-SimRalphAccounts.ps1'), '-From', $request.from, '-To', $request.to, '-BatchSize', $request.batch_size, '-DefaultsPath', (Join-Path $InstallDirectory 'simulation-defaults.json'))

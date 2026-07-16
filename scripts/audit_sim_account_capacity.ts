@@ -9,7 +9,7 @@ const NAME = /^SimRalph-\d+$/;
 const RESERVED = new Set(['SimRalph-test']);
 
 interface Options { ntManifest?: string; from?: number; to?: number; json: boolean; help: boolean }
-interface NtManifest { nt_accounts?: unknown }
+interface NtManifest { status?: unknown; requested_range?: { from?: unknown; to?: unknown }; nt_accounts?: unknown }
 interface CrossTradeAccount { name?: unknown }
 type Sql = ReturnType<typeof postgresType>;
 
@@ -39,42 +39,49 @@ async function db(): Promise<Sql> {
   return postgres(url, { max: 1, connect_timeout: 10, idle_timeout: 10 });
 }
 function expected(from: number, to: number): Set<string> { return new Set(Array.from({ length: to - from + 1 }, (_, k) => `SimRalph-${from + k}`)); }
-function asNames(values: unknown): Set<string> {
-  if (!Array.isArray(values)) return new Set();
-  return new Set(values.filter((x): x is string => typeof x === 'string').filter(x => NAME.test(x) && !RESERVED.has(x)));
+function asNames(values: unknown): string[] {
+  if (!Array.isArray(values)) return [];
+  return values.filter((x): x is string => typeof x === 'string').filter(x => NAME.test(x) && !RESERVED.has(x));
 }
-function within(names: Set<string>, scope: Set<string>): Set<string> { return new Set([...names].filter(name => scope.has(name))); }
-function diff(want: Set<string>, actual: Set<string>): string[] { return [...want].filter(x => !actual.has(x)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })); }
+function sourceReport(names: string[], want: Set<string>) {
+  const inScope = names.filter(name => want.has(name));
+  const counts = new Map<string, number>();
+  for (const name of inScope) counts.set(name, (counts.get(name) ?? 0) + 1);
+  const duplicates = [...counts].filter(([, count]) => count > 1).map(([name]) => name).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const missing = [...want].filter(name => !counts.has(name)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  return { count: inScope.length, missing, duplicates, out_of_scope_count: names.length - inScope.length };
+}
+
+export function analyzeExactAgreement(from: number, to: number, ntNames: unknown, ctNames: unknown, ralphNames: unknown) {
+  const want = expected(from, to);
+  const nt = sourceReport(asNames(ntNames), want);
+  const crosstrade = sourceReport(asNames(ctNames), want);
+  const ralph = sourceReport(asNames(ralphNames), want);
+  const exact_agreement = [nt, crosstrade, ralph].every(source => source.missing.length === 0 && source.duplicates.length === 0);
+  return { requested: [...want].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })), nt, crosstrade, ralph, exact_agreement };
+}
 
 async function main() {
   const o = parse(process.argv.slice(2)); if (o.help) { usage(); }
-  const want = expected(o.from!, o.to!);
   const manifest = JSON.parse(await Bun.file(o.ntManifest!).text()) as NtManifest;
-  const nt = asNames(manifest.nt_accounts);
+  if (manifest.status !== 'complete') throw new Error(`NT manifest status must be 'complete' (got '${String(manifest.status)}')`);
+  if (manifest.requested_range?.from !== o.from || manifest.requested_range?.to !== o.to) {
+    throw new Error(`NT manifest requested_range does not match CLI range ${o.from}..${o.to}`);
+  }
   const key = requireEnv('CROSSTRADE_SECRET_KEY');
   const response = await fetch('https://app.crosstrade.io/v1/api/accounts', { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(30_000) });
   if (!response.ok) throw new Error(`CrossTrade /accounts HTTP ${response.status}`);
   const payload = await response.json() as { accounts?: CrossTradeAccount[] } | CrossTradeAccount[];
-  const ct = asNames(Array.isArray(payload) ? payload.map(x => x.name) : (payload.accounts ?? []).map(x => x.name));
+  const ctNames = Array.isArray(payload) ? payload.map(x => x.name) : (payload.accounts ?? []).map(x => x.name);
   const sql = await db();
   try {
     const rows = await sql<{ name: string }[]>`SELECT name FROM sim_accounts WHERE name ~ '^SimRalph-[0-9]+$'`;
-    const ralph = asNames(rows.map(r => r.name));
     // Existing SimRalph accounts outside this batch are not a discrepancy.
     // Compare exactly the requested namespace, otherwise a second batch would
     // falsely fail merely because the first batch already exists.
-    const ntInScope = within(nt, want);
-    const ctInScope = within(ct, want);
-    const ralphInScope = within(ralph, want);
-    const summary = {
-      read_only: true, requested: [...want].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
-      nt: { count: ntInScope.size, missing: diff(want, ntInScope), out_of_scope_count: nt.size - ntInScope.size },
-      crosstrade: { count: ctInScope.size, missing: diff(want, ctInScope), out_of_scope_count: ct.size - ctInScope.size },
-      ralph: { count: ralphInScope.size, missing: diff(want, ralphInScope), out_of_scope_count: ralph.size - ralphInScope.size },
-    };
-    const ok = summary.nt.missing.length === 0 && summary.crosstrade.missing.length === 0 && summary.ralph.missing.length === 0;
-    console.log(JSON.stringify({ ...summary, exact_agreement: ok }, null, 2));
-    process.exitCode = ok ? 0 : 2;
+    const summary = analyzeExactAgreement(o.from!, o.to!, manifest.nt_accounts, ctNames, rows.map(r => r.name));
+    console.log(JSON.stringify({ read_only: true, ...summary }, null, 2));
+    process.exitCode = summary.exact_agreement ? 0 : 2;
   } finally { await sql.end(); }
 }
-main().catch(error => { console.error(`audit_sim_account_capacity: ${(error as Error).message}`); process.exit(1); });
+if (import.meta.main) main().catch(error => { console.error(`audit_sim_account_capacity: ${(error as Error).message}`); process.exit(1); });

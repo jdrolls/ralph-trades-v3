@@ -20,6 +20,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ($From -gt $To) { throw '--From must not exceed --To.' }
+if (($To - $From + 1) -gt $BatchSize) { throw 'Requested range width must not exceed --BatchSize.' }
 if ([Environment]::UserInteractive -ne $true) {
     throw 'Refusing to run outside an interactive Windows session. Trigger the RalphNtSimProvision task only while the operator is logged on.'
 }
