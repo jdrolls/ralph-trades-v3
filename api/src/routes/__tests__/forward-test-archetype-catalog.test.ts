@@ -1,30 +1,107 @@
-import { beforeAll, describe, expect, mock, test } from 'bun:test';
+import { beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { resolve } from 'node:path';
 
-let rows: any[] = [];
-const sql = ((strings: TemplateStringsArray) => Promise.resolve(rows)) as any;
+process.env.RALPH_API_INTERNAL_SECRET = 'catalog-test-secret-32-characters!!';
+let responses: any[][] = [];
+const sql = ((_: TemplateStringsArray) => Promise.resolve(responses.shift() ?? [])) as any;
 mock.module('../db', () => ({ sql }));
 const db = resolve(import.meta.dir, '..', '..', 'db.ts');
-mock.module(db, () => ({ sql })); mock.module(db.replace(/\.ts$/, ''), () => ({ sql }));
+mock.module(db, () => ({ sql }));
+mock.module(db.replace(/\.ts$/, ''), () => ({ sql }));
 let router: any;
-beforeAll(async () => { router = (await import('../forward-test')).default; });
+const auth = { authorization: `Bearer ${process.env.RALPH_API_INTERNAL_SECRET}` };
 
-describe('archetype catalog read model', () => {
-  test('returns lanes, blockers and exact certified keys', async () => {
-    rows = [{ key: 'MNQ|micro|stop_breakout|tight', key_schema_version: 'archetype-key/v1', execution_fingerprint: 'sha256:x', fingerprint_schema_version: 'execution-fingerprint/v1', lifecycle_status: 'certified', reason: null, is_current: true }];
+function snapshot(current = 0, overrides: Record<string, unknown> = {}) {
+  return [{
+    id: 1,
+    snapshot_hash: 'sha256:snapshot',
+    catalog_schema_version: 'archetype-catalog/v2',
+    key_schema_version: 'archetype-key/v1',
+    fingerprint_schema_version: 'execution-fingerprint/v1',
+    baseline_version: 'issue-1095-planning-count/2026-07-15',
+    baseline_denominator: 136,
+    current_denominator: current,
+    denominator_delta: current - 136,
+    reconciliation: [{ kind: 'planning_baseline', delta: -136 }],
+    source_versions: { strategy_roster: 'campaign-strategies/v1' },
+    drift: [],
+    ...overrides,
+  }];
+}
+
+function target(key: string, lifecycle: string, lane: number, extra: Record<string, unknown> = {}) {
+  return {
+    key,
+    key_schema_version: 'archetype-key/v1',
+    execution_fingerprint: `sha256:${key}`,
+    fingerprint_schema_version: 'execution-fingerprint/v1',
+    strategy_types: ['orb'],
+    instrument_ids: ['MNQ.v.0'],
+    lifecycle_status: lifecycle,
+    lane,
+    primary_blocker: null,
+    blockers: [],
+    candidate_supply: lane > 0 ? 1 : 0,
+    edge_validated_supply: lane > 1 ? 1 : 0,
+    current_status: null,
+    latest_event_type: null,
+    latest_event_lifecycle: null,
+    ...extra,
+  };
+}
+
+beforeAll(async () => {
+  router = (await import('../forward-test')).default;
+});
+
+beforeEach(() => {
+  responses = [];
+});
+
+describe('authenticated archetype catalog read model', () => {
+  test('requires bearer auth for confidential campaign data', async () => {
     const res = await router.request('/api/forward-test/archetype-catalog');
-    expect(res.status).toBe(200); const body = await res.json();
-    expect(body.certified_exact_keys).toEqual([rows[0].key]); expect(body.lanes['4']).toBe(1);
+    expect(res.status).toBe(401);
   });
+
+  test('returns denominator, all lanes, blockers and exact current certificates', async () => {
+    responses = [
+      snapshot(5),
+      [
+        target('A', 'theoretical', 0, { blockers: ['no_supply'], primary_blocker: 'no_supply' }),
+        target('B', 'candidate_backed', 1, { blockers: ['no_edge_validated'], primary_blocker: 'no_edge_validated' }),
+        target('C', 'eligible', 2),
+        target('D', 'certifying', 3, { latest_event_lifecycle: 'certifying' }),
+        target('E', 'certified', 4, { current_status: 'archetype_verified', latest_event_lifecycle: 'certified' }),
+      ],
+      [{ key: 'E', execution_fingerprint: 'sha256:old', event_type: 'superseded', resulting_lifecycle: 'superseded' }],
+    ];
+    const res = await router.request('/api/forward-test/archetype-catalog', { headers: auth });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.denominator).toEqual({ baseline: 136, current: 5, delta: -131 });
+    expect(body.counts.lanes).toEqual({ '0': 1, '1': 1, '2': 1, '3': 1, '4': 1 });
+    expect(body.certified_exact_keys).toEqual(['E']);
+    expect(body.blockers).toEqual({ no_supply: 1, no_edge_validated: 1 });
+    expect(body.history[0].event_type).toBe('superseded');
+  });
+
+  test('returns a deterministic valid empty snapshot', async () => {
+    responses = [snapshot(0), [], []];
+    const res = await router.request('/api/forward-test/archetype-catalog', { headers: auth });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.entries).toEqual([]);
+    expect(body.counts.lanes).toEqual({ '0': 0, '1': 0, '2': 0, '3': 0, '4': 0 });
+  });
+
   test('unknown schemas fail loud rather than returning an empty catalog', async () => {
-    rows = [{ key: 'bad', key_schema_version: 'unknown/v9', fingerprint_schema_version: 'execution-fingerprint/v1', lifecycle_status: 'certified' }];
-    expect((await router.request('/api/forward-test/archetype-catalog')).status).toBe(500);
+    responses = [snapshot(0, { catalog_schema_version: 'unknown/v9' })];
+    expect((await router.request('/api/forward-test/archetype-catalog', { headers: auth })).status).toBe(500);
   });
-  test('retains superseded certificates but does not count them as current certified keys', async () => {
-    rows = [{ key: 'MNQ|micro|stop_breakout|tight', key_schema_version: 'archetype-key/v1', execution_fingerprint: 'sha256:old', fingerprint_schema_version: 'execution-fingerprint/v1', lifecycle_status: 'superseded', reason: null, is_current: false, superseded_at: '2026-07-15T00:00:00Z' }];
-    const res = await router.request('/api/forward-test/archetype-catalog');
-    expect(res.status).toBe(200); const body = await res.json();
-    expect(body.entries[0].lifecycle_status).toBe('superseded');
-    expect(body.certified_exact_keys).toEqual([]);
+
+  test('contradictory same-key projections fail loud', async () => {
+    responses = [snapshot(1), [target('A', 'eligible', 2), target('A', 'certifying', 3)], []];
+    expect((await router.request('/api/forward-test/archetype-catalog', { headers: auth })).status).toBe(500);
   });
 });

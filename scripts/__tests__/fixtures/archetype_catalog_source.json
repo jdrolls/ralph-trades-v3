@@ -1,0 +1,18 @@
+{
+  "source_schema_version": "archetype-source/v1",
+  "instrument_snapshot_version": "fixture/2026-07-15",
+  "firm_matrix_version": "firm-matrix/2026-06-20",
+  "firms": ["apex", "tradeify"],
+  "instruments": [
+    {"instrument_id": "ES.v.0", "active": true},
+    {"instrument_id": "ZW.v.0", "active": false}
+  ],
+  "winners": [
+    {"id": "w-orb", "instrument_id": "ES.v.0", "strategy_type_id": "orb", "contract_size": 0.5, "parameters": {"sl_ticks": 12}, "discovery_volume": 12, "edge_status": "edge_pending", "enrollment_eligible": false},
+    {"id": "w-trend", "instrument_id": "ES.v.0", "strategy_type_id": "trend", "contract_size": 1.0, "parameters": {"sl_ticks": 20}, "discovery_volume": 20, "edge_status": "edge_validated", "enrollment_eligible": true},
+    {"id": "w-rsi", "instrument_id": "ES.v.0", "strategy_type_id": "rsi_bounce", "contract_size": 0.5, "parameters": {"sl_ticks": 8}, "discovery_volume": 15, "edge_status": "edge_validated", "enrollment_eligible": true}
+  ],
+  "current_evidence": [],
+  "certificate_history": [],
+  "roll_blocked_instruments": []
+}

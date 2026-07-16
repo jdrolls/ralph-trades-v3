@@ -14,10 +14,10 @@
 
 import type { Context, Next } from 'hono';
 
-const INTERNAL_SECRET = process.env.RALPH_API_INTERNAL_SECRET ?? '';
+const STARTUP_INTERNAL_SECRET = process.env.RALPH_API_INTERNAL_SECRET ?? '';
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-if (IS_PROD && INTERNAL_SECRET.length < 32) {
+if (IS_PROD && STARTUP_INTERNAL_SECRET.length < 32) {
   console.error(
     '[ralph-api] FATAL: RALPH_API_INTERNAL_SECRET must be set to a value of >= 32 chars in production. Refusing to start.',
   );
@@ -34,20 +34,24 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   return diff === 0;
 }
 
-export async function authMiddleware(c: Context, next: Next) {
-  if (!MUTATING_METHODS.has(c.req.method)) return next();
-  const path = new URL(c.req.url).pathname;
-  if (AUTH_EXEMPT_PATHS.has(path)) return next();
-
-  if (!INTERNAL_SECRET) {
+export async function requireBearerAuth(c: Context, next: Next) {
+  const internalSecret = process.env.RALPH_API_INTERNAL_SECRET ?? '';
+  if (!internalSecret) {
     // Reachable in dev only (prod bails above). Loud-fail so devs notice.
     return c.json({ error: 'api-auth-not-configured' }, 503);
   }
 
   const header = c.req.header('authorization') ?? '';
-  const expected = `Bearer ${INTERNAL_SECRET}`;
+  const expected = `Bearer ${internalSecret}`;
   if (!timingSafeEqualStr(header, expected)) {
     return c.json({ error: 'unauthorized' }, 401);
   }
   return next();
+}
+
+export async function authMiddleware(c: Context, next: Next) {
+  if (!MUTATING_METHODS.has(c.req.method)) return next();
+  const path = new URL(c.req.url).pathname;
+  if (AUTH_EXEMPT_PATHS.has(path)) return next();
+  return requireBearerAuth(c, next);
 }

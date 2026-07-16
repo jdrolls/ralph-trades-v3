@@ -36,51 +36,117 @@
 import { Hono } from 'hono';
 import * as fs from 'fs';
 import { sql } from '../db';
+import { requireBearerAuth } from '../middleware/auth';
 
 const router = new Hono();
+router.use('/api/forward-test/archetype-catalog', requireBearerAuth);
 
 // GET /api/forward-test/archetype-catalog
-// #1098 read-only certificate/catalog projection.  Version mismatch is a
-// data-contract failure, not an empty healthy catalog, so it deliberately 500s.
+// #1098 authenticated target-first read model. It exposes campaign aggregates
+// and semantic certificate identity, never internal seat/winner identifiers.
 router.get('/api/forward-test/archetype-catalog', async (c) => {
   try {
-    const rows = await sql`
-      SELECT cert.archetype_key AS key, cert.key_schema_version,
-             cert.execution_fingerprint, cert.fingerprint_schema_version,
-             CASE WHEN cert.superseded_at IS NOT NULL THEN 'superseded'
-                  ELSE cert.lifecycle_status END AS lifecycle_status,
-             cert.status, cert.reason, cert.source_run_at,
-             cert.first_observed_at, cert.last_observed_at,
-             cert.last_real_signal_at, cert.contributing_seat_ids,
-             cert.contributing_winner_ids, cert.superseded_at,
-             cert.superseded_by_fingerprint,
-             (av.archetype_key IS NOT NULL) AS is_current
-      FROM archetype_certificates cert
-      LEFT JOIN archetype_verdicts av
-        ON av.archetype_key = cert.archetype_key
-       AND av.key_schema_version = cert.key_schema_version
-       AND av.execution_fingerprint = cert.execution_fingerprint
-       AND av.fingerprint_schema_version = cert.fingerprint_schema_version
-      ORDER BY cert.archetype_key ASC, cert.superseded_at DESC NULLS LAST,
-               cert.last_observed_at DESC
-    `;
-    const bad = (rows as any[]).find((r) =>
-      r.key_schema_version !== 'archetype-key/v1' ||
-      r.fingerprint_schema_version !== 'execution-fingerprint/v1');
-    if (bad) throw new Error(`unknown archetype schema for key ${bad.key}`);
-    const blockers: Record<string, number> = { no_supply: 0, no_edge_validated: 0, instrument_unavailable: 0, roll: 0, other: 0 };
-    const lanes: Record<string, number> = { '0': 0, '1': 0, '2': 0, '3': 0, '4': 0 };
-    for (const r of rows as any[]) {
-      const lane = r.lifecycle_status === 'certified' ? '4' : r.lifecycle_status === 'certifying' ? '3' : r.lifecycle_status === 'eligible' ? '2' : r.lifecycle_status === 'candidate_backed' ? '1' : '0';
-      lanes[lane]++;
-      const reason = String(r.reason ?? '');
-      for (const blocker of Object.keys(blockers)) if (reason.includes(blocker)) blockers[blocker]++;
+    const snapshots = await sql`
+      SELECT id,snapshot_hash,catalog_schema_version,key_schema_version,
+             fingerprint_schema_version,baseline_version,baseline_denominator,
+             current_denominator,denominator_delta,reconciliation,source_versions,drift
+      FROM archetype_catalog_snapshots WHERE is_current=true ORDER BY id
+    ` as any[];
+    if (snapshots.length !== 1) throw new Error(`expected exactly one current catalog snapshot, found ${snapshots.length}`);
+    const snapshot = snapshots[0];
+    if (snapshot.catalog_schema_version !== 'archetype-catalog/v2' ||
+        snapshot.key_schema_version !== 'archetype-key/v1' ||
+        snapshot.fingerprint_schema_version !== 'execution-fingerprint/v1') {
+      throw new Error(`unknown catalog schema for snapshot ${snapshot.id}`);
     }
-    return c.json({ denominator_reason: 'current candidate-shaped exact archetype keys; calendar age is not a lifecycle gate',
-      certified_exact_keys: (rows as any[])
-        .filter((r) => r.lifecycle_status === 'certified' && r.is_current === true)
-        .map((r) => r.key),
-      lanes, blockers, entries: rows });
+    const targetRows = await sql`
+      SELECT t.archetype_key AS key,t.key_schema_version,t.execution_fingerprint,
+             t.fingerprint_schema_version,t.strategy_types,t.instrument_ids,t.lifecycle_status,
+             t.lane,t.primary_blocker,t.blockers,t.candidate_supply,t.edge_validated_supply,
+             av.status AS current_status,ev.event_type AS latest_event_type,
+             ev.resulting_lifecycle AS latest_event_lifecycle
+      FROM archetype_catalog_targets t
+      LEFT JOIN archetype_verdicts av
+        ON av.archetype_key=t.archetype_key
+       AND av.key_schema_version=t.key_schema_version
+       AND av.execution_fingerprint=t.execution_fingerprint
+       AND av.fingerprint_schema_version=t.fingerprint_schema_version
+      LEFT JOIN LATERAL (
+        SELECT event_type,resulting_lifecycle
+        FROM archetype_certificate_events e
+        WHERE e.archetype_key=t.archetype_key
+          AND e.key_schema_version=t.key_schema_version
+          AND e.execution_fingerprint=t.execution_fingerprint
+          AND e.fingerprint_schema_version=t.fingerprint_schema_version
+        ORDER BY e.created_at DESC,e.id DESC LIMIT 1
+      ) ev ON true
+      WHERE t.snapshot_id=${snapshot.id}
+      ORDER BY t.archetype_key,t.target_id
+    ` as any[];
+    const history = await sql`
+      SELECT DISTINCT e.archetype_key AS key,e.execution_fingerprint,e.event_type,
+             e.resulting_lifecycle,e.supersedes_fingerprint,e.created_at
+      FROM archetype_certificate_events e
+      WHERE EXISTS (SELECT 1 FROM archetype_catalog_targets t
+                    WHERE t.snapshot_id=${snapshot.id} AND t.archetype_key=e.archetype_key)
+        AND e.event_type IN ('reopened','recertified','superseded')
+      ORDER BY e.archetype_key,e.created_at,e.execution_fingerprint
+    ` as any[];
+    const badTarget = targetRows.find((row) => row.key_schema_version !== 'archetype-key/v1' ||
+      row.fingerprint_schema_version !== 'execution-fingerprint/v1');
+    if (badTarget) throw new Error(`unknown target schema for key ${badTarget.key}`);
+
+    const byKey = new Map<string, any>();
+    for (const row of targetRows) {
+      const lifecycle = row.current_status === 'archetype_verified' && row.latest_event_lifecycle === 'certified'
+        ? 'certified'
+        : row.latest_event_type === 'reopened' || row.latest_event_lifecycle === 'certifying'
+          ? 'certifying'
+          : row.lifecycle_status;
+      const lane = lifecycle === 'certified' ? 4 : lifecycle === 'certifying' ? 3
+        : lifecycle === 'eligible' ? 2 : lifecycle === 'candidate_backed' ? 1 : 0;
+      const existing = byKey.get(row.key);
+      if (!existing) {
+        byKey.set(row.key, { ...row, lifecycle_status: lifecycle, lane,
+          target_count: 1, strategy_types: [...(row.strategy_types ?? [])],
+          instrument_ids: [...(row.instrument_ids ?? [])] });
+      } else {
+        if (existing.execution_fingerprint !== row.execution_fingerprint || existing.lifecycle_status !== lifecycle) {
+          throw new Error(`contradictory current target projection for key ${row.key}`);
+        }
+        existing.target_count++;
+        existing.strategy_types = [...new Set([...existing.strategy_types, ...(row.strategy_types ?? [])])].sort();
+        existing.instrument_ids = [...new Set([...existing.instrument_ids, ...(row.instrument_ids ?? [])])].sort();
+        existing.candidate_supply = Math.max(existing.candidate_supply, row.candidate_supply);
+        existing.edge_validated_supply = Math.max(existing.edge_validated_supply, row.edge_validated_supply);
+      }
+    }
+    const entries = [...byKey.values()].sort((a, b) => a.key.localeCompare(b.key));
+    if (entries.length !== Number(snapshot.current_denominator)) {
+      throw new Error(`snapshot denominator ${snapshot.current_denominator} != projected keys ${entries.length}`);
+    }
+    const lanes: Record<string, number> = { '0': 0, '1': 0, '2': 0, '3': 0, '4': 0 };
+    const blockers: Record<string, number> = {};
+    const states: Record<string, number> = {};
+    for (const entry of entries) {
+      lanes[String(entry.lane)]++;
+      states[entry.lifecycle_status] = (states[entry.lifecycle_status] ?? 0) + 1;
+      for (const blocker of entry.blockers ?? []) blockers[blocker] = (blockers[blocker] ?? 0) + 1;
+    }
+    const certified = entries.filter((entry) => entry.lifecycle_status === 'certified');
+    return c.json({
+      snapshot: { hash: snapshot.snapshot_hash, catalog_schema_version: snapshot.catalog_schema_version,
+        key_schema_version: snapshot.key_schema_version,
+        fingerprint_schema_version: snapshot.fingerprint_schema_version,
+        baseline_version: snapshot.baseline_version, source_versions: snapshot.source_versions },
+      denominator: { baseline: Number(snapshot.baseline_denominator), current: Number(snapshot.current_denominator),
+        delta: Number(snapshot.denominator_delta) },
+      reconciliation: snapshot.reconciliation, drift: snapshot.drift,
+      counts: { lanes, states, blockers }, lanes, blockers,
+      certified_exact_keys: certified.map((entry) => entry.key),
+      certified_exact_fingerprints: certified.map((entry) => ({ key: entry.key, fingerprint: entry.execution_fingerprint })),
+      entries, history,
+    });
   } catch (error) {
     console.error('Forward-test archetype catalog error:', error);
     return c.json({ error: 'archetype catalog data-contract failure' }, 500);

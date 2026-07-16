@@ -1,44 +1,130 @@
-"""Pure, deterministic #1098 catalog/fingerprint tests; no database access."""
+"""Pure #1098 catalog/fingerprint tests; no database access."""
 import importlib.util
 import os
+
+import pytest
 
 PATH = os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "archetype_catalog.py")
 spec = importlib.util.spec_from_file_location("archetype_catalog_test", PATH)
 catalog = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(catalog)
 
-def row(strategy, sl=16, supply=10, edge=10, **extra):
-    return {"instrument_id": "MNQ.v.0", "contract_size": .5, "strategy_type_id": strategy,
-            "slippage_tier": "aggressive" if strategy in {"rsi_bounce", "vwap_bands", "micro_scalp", "bb_fade", "grid_scalp"} else "standard",
-            "sl_ticks": sl, "supply": supply, "edge_validated_supply": edge, **extra}
+AGGRESSIVE = {"rsi_bounce", "vwap_bands", "micro_scalp", "bb_fade", "grid_scalp"}
+CAMPAIGN = [
+    "orb", "trend", "trend_mtf", "mr", "donchian", "va", "keltner", "bb_squeeze",
+    "stoch_pop", "session_mom", "rsi_bounce", "vwap_bands", "micro_scalp", "bb_fade", "grid_scalp",
+]
 
-def test_all_campaign_strategies_and_mechanic_branches_are_catalogued():
-    strategies = ["orb", "trend", "trend_mtf", "mr", "donchian", "va", "keltner", "bb_squeeze", "stoch_pop", "session_mom", "rsi_bounce", "vwap_bands", "micro_scalp", "bb_fade", "grid_scalp"]
-    keys = {e["key"] for e in catalog.build_catalog([row(s) for s in strategies])["entries"]}
-    assert any("stop_breakout" in k for k in keys)
-    assert any("limit_scalp" in k for k in keys)
-    assert any("type:trend" in k for k in keys)
 
-def test_key_and_fingerprint_semantics_are_stable_and_material():
-    assert catalog.derive_key(row("orb", 12)) == catalog.derive_key(row("orb", 16))
-    assert catalog.derive_key(row("orb", 12)) != catalog.derive_key(row("orb", 30))
-    fp = catalog.execution_fingerprint(catalog.derive_key(row("orb")))
-    changed = dict(catalog.SEMANTIC_COMPONENTS); changed["executor_order_translation"] = "vNEXT"
-    assert fp == catalog.execution_fingerprint(catalog.derive_key(row("orb")))
-    assert fp != catalog.execution_fingerprint(catalog.derive_key(row("orb")), changed)
+def row(strategy, *, instrument="MNQ.v.0", size=.5, sl=16, candidates=(), edge=(), **extra):
+    return {
+        "target_id": f"{strategy}:{instrument}:{size}:{sl}",
+        "instrument_id": instrument,
+        "contract_size": size,
+        "strategy_type_id": strategy,
+        "slippage_tier": "aggressive" if strategy in AGGRESSIVE else "standard",
+        "sl_ticks": sl,
+        "candidate_ids": list(candidates),
+        "edge_candidate_ids": list(edge),
+        "instrument_active": True,
+        "firm_allowed": True,
+        **extra,
+    }
 
-def test_lifecycle_no_calendar_expiry_and_deterministic_model():
-    data = [row("orb", supply=0, edge=0), row("trend", supply=10, edge=0), row("mr", certifying=True), row("va", certified=True)]
-    states = {x["state"] for x in catalog.build_catalog(data)["entries"]}
-    assert states == {"blocked", "candidate_backed", "certifying", "certified"}
-    assert catalog.build_catalog(data) == catalog.build_catalog(list(reversed(data)))
 
-def test_explicit_theoretical_target_is_not_hidden_by_zero_candidate_supply():
-    entry = catalog.build_catalog([row("orb", supply=0, edge=0, theoretical=True)])["entries"][0]
-    assert entry["state"] == "theoretical"
-    assert entry["blocker"] == "no_supply"
+def entry(report, suffix):
+    return next(item for item in report["entries"] if suffix in item["key"])
 
-def test_unknown_versions_fail_loud():
-    try: catalog.execution_fingerprint("x", key_schema_version="unknown/v9")
-    except ValueError: pass
-    else: assert False
+
+def test_all_campaign_strategies_use_production_mechanic_branches():
+    report = catalog.build_catalog([row(strategy) for strategy in CAMPAIGN])
+    keys = {item["key"] for item in report["entries"]}
+    assert len(CAMPAIGN) == 15
+    assert any("stop_breakout" in key for key in keys)
+    assert any("limit_scalp" in key for key in keys)
+    assert any("limit_revert" in key for key in keys)
+    assert any("type:trend" in key for key in keys)
+    assert all("heartbeat_safety" not in key for key in keys)
+
+
+@pytest.mark.parametrize("strategy", sorted(AGGRESSIVE))
+def test_aggressive_strategies_map_to_limit_scalp(strategy):
+    assert "|limit_scalp|" in catalog.derive_key(row(strategy))
+
+
+def test_missing_slippage_tier_fails_loud():
+    record = row("orb")
+    del record["slippage_tier"]
+    with pytest.raises(ValueError, match="slippage_tier"):
+        catalog.derive_key(record)
+
+
+def test_key_and_fingerprint_stability_and_material_movement():
+    assert catalog.derive_key(row("orb", sl=12)) == catalog.derive_key(row("orb", sl=16))
+    assert catalog.derive_key(row("orb", sl=12)) != catalog.derive_key(row("orb", sl=30))
+    assert catalog.derive_key(row("orb", size=.5)) != catalog.derive_key(row("orb", size=1))
+    assert catalog.derive_key(row("orb")) != catalog.derive_key(row("trend"))
+    key = catalog.derive_key(row("orb"))
+    fingerprint = catalog.execution_fingerprint(key)
+    changed = dict(catalog.SEMANTIC_COMPONENTS)
+    changed["executor_order_translation"] = "cross_trade_executor/vNEXT"
+    assert fingerprint == catalog.execution_fingerprint(key)
+    assert fingerprint != catalog.execution_fingerprint(key, changed)
+
+
+@pytest.mark.parametrize("sl,band", [(8, "tight"), (17, "mid"), (40, "mid"), (41, "wide"), (None, "unknown")])
+def test_bracket_band_boundaries(sl, band):
+    assert catalog._verifier.bracket_band(sl) == band
+
+
+def test_all_lifecycle_lanes_and_blocker_precedence_are_explicit():
+    records = [
+        row("orb", instrument="ES.v.0", candidates=()),
+        row("trend", instrument="NQ.v.0", candidates=("a",)),
+        row("mr", instrument="YM.v.0", candidates=("b",), edge=("b",)),
+        row("va", instrument="CL.v.0", candidates=("c",), edge=("c",), certifying=True),
+        row("keltner", instrument="GC.v.0", candidates=("d",), edge=("d",), certified=True),
+        row("session_mom", instrument="RTY.v.0", candidates=("e",), edge=("e",), instrument_active=False),
+    ]
+    report = catalog.build_catalog(records)
+    assert set(report["counts"]["lanes"]) == {"0", "1", "2", "3", "4"}
+    assert {item["state"] for item in report["entries"]} == {
+        "theoretical", "candidate_backed", "eligible", "certifying", "certified", "blocked",
+    }
+    blocked = entry(report, "type:session_mom")
+    assert blocked["blocker"] == "instrument_unavailable"
+    assert report["certified_exact_keys"] == [entry(report, "type:keltner")["key"]]
+
+
+def test_duplicate_key_preserves_hard_blocker_and_unions_provenance():
+    active = row("orb", candidates=("a",), edge=("a",), target_id="active")
+    inactive = row("donchian", candidates=("b",), edge=("b",), target_id="inactive", instrument_active=False)
+    report = catalog.build_catalog([active, inactive])
+    assert len(report["entries"]) == 1
+    item = report["entries"][0]
+    assert item["state"] == "blocked"
+    assert item["blocker"] == "instrument_unavailable"
+    assert item["supply"] == 2
+    assert sorted(item["target_ids"]) == ["active", "inactive"]
+
+
+def test_reconciliation_is_truthful_for_count_only_136_baseline_and_deterministic():
+    records = [row("orb"), row("trend")]
+    first = catalog.build_catalog(records)
+    second = catalog.build_catalog(reversed(records))
+    assert first == second
+    assert first["denominator"] == {
+        "baseline": 136, "current": 2, "delta": -134,
+        "baseline_kind": "count_only_planning_estimate",
+    }
+    assert sum(line["delta"] for line in first["reconciliation"]) == -134
+    catalog.validate_report(first)
+
+
+def test_unknown_versions_and_hash_tampering_fail_loud():
+    with pytest.raises(ValueError, match="key schema"):
+        catalog.execution_fingerprint("x", key_schema_version="unknown/v9")
+    report = catalog.build_catalog([row("orb")])
+    report["denominator"]["current"] += 1
+    with pytest.raises(ValueError, match="hash"):
+        catalog.validate_report(report)

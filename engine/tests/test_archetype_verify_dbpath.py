@@ -81,6 +81,9 @@ _DDL = [
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         run_at TEXT DEFAULT CURRENT_TIMESTAMP,
         archetype_key TEXT NOT NULL,
+        key_schema_version TEXT,
+        execution_fingerprint TEXT,
+        fingerprint_schema_version TEXT,
         live_strategy_id INTEGER NOT NULL,
         winner_id TEXT,
         instrument_root TEXT,
@@ -381,4 +384,10 @@ def test_full_main_path_is_money_safe_noop(db, monkeypatch):
         (1, "verifying"), (2, "execution_verified"), (3, "execution_verified"),
         (4, "execution_verified"), (10, "verifying"), (99, "verifying"),
     ]
+    fingerprinted = db.execute(text(
+        "SELECT COUNT(*) FROM archetype_shadow_verdicts WHERE key_schema_version=:key_schema "
+        "AND fingerprint_schema_version=:fp_schema AND execution_fingerprint LIKE 'sha256:%'"
+    ), {"key_schema": av.ARCHETYPE_KEY_SCHEMA_VERSION,
+        "fp_schema": av.EXECUTION_FINGERPRINT_SCHEMA_VERSION}).scalar()
+    assert fingerprinted == len(rows)
     assert av.INHERITANCE_ENABLED is True
