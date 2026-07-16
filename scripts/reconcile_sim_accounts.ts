@@ -55,15 +55,16 @@
  *
  * Idempotency
  * -----------
- * INSERT uses `ON CONFLICT (name) DO NOTHING`. (sim_accounts has no name
- * UNIQUE index by default, but per inspection 2026-05-26 every name is
- * de-facto unique. We rely on the lookup-by-name pre-check + a uniqueness
- * assertion in pre-flight to avoid double-INSERT in the rare race.)
+ * `sim_accounts.name` has no UNIQUE constraint. The write therefore takes a
+ * short SHARE ROW EXCLUSIVE table lock, re-reads requested names, rejects any
+ * duplicate existing rows, and inserts only names still missing while locked.
  *
  * Flags
  * -----
  *   --dry-run     Print the proposed INSERTs; do not commit. Always safe.
  *   --limit N     Cap how many INSERTs per run (safety throttle). Default 50.
+ *   --from N      Optional first numbered SimRalph account (requires --to).
+ *   --to N        Optional last numbered SimRalph account (requires --from).
  *   --json        Machine-readable summary on stdout.
  *   --help        Show usage and exit.
  *
@@ -77,6 +78,7 @@
  * Run locally:
  *   bun scripts/reconcile_sim_accounts.ts --dry-run
  *   bun scripts/reconcile_sim_accounts.ts --dry-run --limit 5
+ *   bun scripts/reconcile_sim_accounts.ts --dry-run --from 53 --to 56 --limit 4
  */
 
 import type postgresType from 'postgres';
@@ -102,8 +104,15 @@ const DEFAULT_LIMIT = 50;
 interface CliOptions {
   dryRun: boolean;
   limit: number;
+  from?: number;
+  to?: number;
   json: boolean;
   help: boolean;
+}
+
+interface RangeScope {
+  from: number;
+  to: number;
 }
 
 interface ReconcileSummary {
@@ -144,8 +153,33 @@ function parseArgs(argv: string[]): CliOptions {
         process.exit(1);
       }
       opts.limit = n;
+    } else if (a === '--from' || a === '--to') {
+      const v = argv[++i];
+      const n = Number(v);
+      if (!Number.isInteger(n) || n <= 0) {
+        process.stderr.write(`reconcile_sim_accounts: ${a} requires a positive integer (got '${v}')\n`);
+        process.exit(1);
+      }
+      if (a === '--from') opts.from = n;
+      else opts.to = n;
     } else if (a.startsWith('--')) {
       process.stderr.write(`reconcile_sim_accounts: unknown flag '${a}' (try --help)\n`);
+      process.exit(1);
+    }
+  }
+
+  if ((opts.from === undefined) !== (opts.to === undefined)) {
+    process.stderr.write('reconcile_sim_accounts: --from and --to must be supplied together\n');
+    process.exit(1);
+  }
+  if (opts.from !== undefined && opts.to !== undefined) {
+    if (opts.from > opts.to) {
+      process.stderr.write(`reconcile_sim_accounts: --from (${opts.from}) must be <= --to (${opts.to})\n`);
+      process.exit(1);
+    }
+    const rangeSize = opts.to - opts.from + 1;
+    if (rangeSize > opts.limit) {
+      process.stderr.write(`reconcile_sim_accounts: requested range contains ${rangeSize} names, exceeding --limit ${opts.limit}\n`);
       process.exit(1);
     }
   }
@@ -162,6 +196,8 @@ broker_account_name=<name>, is_active=true.
 Options:
   --dry-run     Print proposed INSERTs; do not commit. Always safe.
   --limit N     Cap INSERTs per run (default ${DEFAULT_LIMIT}, safety throttle).
+  --from N      Restrict candidates to SimRalph-N..SimRalph-M (requires --to).
+  --to M        Inclusive range end (requires --from; range size must fit --limit).
   --json        Machine-readable summary on stdout (suppresses human prints).
   --help        This message.
 
@@ -238,12 +274,44 @@ async function fetchCrossTradeAccounts(secretKey: string): Promise<CrossTradeAcc
 // CORE
 // ============================================================================
 
-function isSimRalphName(name: string): boolean {
+export function isSimRalphName(name: string): boolean {
   return SIM_RALPH_PATTERN.test(name);
 }
 
-function isReserved(name: string): boolean {
+export function isReserved(name: string): boolean {
   return RESERVED_NAMES.has(name);
+}
+
+export function numberedSimRalphInRange(name: string, range: RangeScope): boolean {
+  const match = /^SimRalph-(\d+)$/.exec(name);
+  if (!match) return false;
+  const number = Number(match[1]);
+  return number >= range.from && number <= range.to;
+}
+
+export function assertCandidatesInRange(names: string[], range: RangeScope): void {
+  const outside = names.filter(name => !numberedSimRalphInRange(name, range));
+  if (outside.length > 0) {
+    throw new Error(
+      `range invariant failed: selected candidate(s) outside SimRalph-${range.from}..SimRalph-${range.to}: ${outside.join(', ')}`,
+    );
+  }
+}
+
+export function validateCompleteCrossTradeRange(accounts: CrossTradeAccount[], range: RangeScope): string[] {
+  const expected = Array.from({ length: range.to - range.from + 1 }, (_, i) => `SimRalph-${range.from + i}`);
+  const counts = new Map<string, number>();
+  for (const account of accounts) {
+    if (typeof account.name === 'string' && numberedSimRalphInRange(account.name, range)) {
+      counts.set(account.name, (counts.get(account.name) ?? 0) + 1);
+    }
+  }
+  const missing = expected.filter(name => !counts.has(name));
+  const duplicates = expected.filter(name => (counts.get(name) ?? 0) > 1);
+  if (missing.length || duplicates.length) {
+    throw new Error(`CrossTrade range invariant failed; missing=[${missing.join(', ')}], duplicates=[${duplicates.join(', ')}]`);
+  }
+  return expected;
 }
 
 async function loadExistingSimAccountNames(sql: Sql): Promise<Set<string>> {
@@ -267,15 +335,33 @@ async function preflightSimRalphTest(sql: Sql): Promise<void> {
 }
 
 async function insertSimAccount(sql: Sql, name: string): Promise<boolean> {
-  // ON CONFLICT (name) DO NOTHING — defensive; we already pre-filter by
-  // existing-name set, but the constraint protects against races.
   const res = await sql`
     INSERT INTO sim_accounts (name, broker_account_name, tradovate_account_id, environment, role, is_active)
     VALUES (${name}, ${name}, '0', 'sim', 'bench', true)
-    ON CONFLICT (name) DO NOTHING
     RETURNING id
   `;
   return res.length > 0;
+}
+
+export async function insertSimAccountsTransaction(sql: Sql, names: string[]): Promise<string[]> {
+  return sql.begin(async tx => {
+    await tx`LOCK TABLE sim_accounts IN SHARE ROW EXCLUSIVE MODE`;
+    const rows = await tx<{ name: string }[]>`
+      SELECT name FROM sim_accounts WHERE name = ANY(${names})
+    `;
+    const counts = new Map<string, number>();
+    for (const row of rows) counts.set(row.name, (counts.get(row.name) ?? 0) + 1);
+    const duplicates = [...counts].filter(([, count]) => count > 1).map(([name]) => name);
+    if (duplicates.length) throw new Error(`duplicate existing sim_accounts rows: ${duplicates.join(', ')}`);
+
+    const insertedNames: string[] = [];
+    for (const name of names) {
+      if (counts.has(name)) continue;
+      const inserted = await insertSimAccount(tx as Sql, name);
+      if (inserted) insertedNames.push(name);
+    }
+    return insertedNames;
+  });
 }
 
 // ============================================================================
@@ -299,8 +385,11 @@ async function main(): Promise<void> {
   };
 
   const log = (s: string) => { if (!opts.json) process.stdout.write(s + '\n'); };
+  const range = opts.from !== undefined && opts.to !== undefined
+    ? { from: opts.from, to: opts.to }
+    : undefined;
 
-  log(`reconcile_sim_accounts: starting (dry_run=${opts.dryRun}, limit=${opts.limit})`);
+  log(`reconcile_sim_accounts: starting (dry_run=${opts.dryRun}, limit=${opts.limit}${range ? `, range=SimRalph-${range.from}..SimRalph-${range.to}` : ''})`);
 
   // CrossTrade fetch
   const secretKey = requireEnv('CROSSTRADE_SECRET_KEY');
@@ -313,6 +402,7 @@ async function main(): Promise<void> {
   }
   summary.ct_total_accounts = ctAccounts.length;
   log(`reconcile_sim_accounts: CrossTrade returned ${ctAccounts.length} account(s)`);
+  const exactRangeNames = range ? validateCompleteCrossTradeRange(ctAccounts, range) : undefined;
 
   // DB connection + pre-flight + existing-name lookup
   const sql = await makeClient();
@@ -335,6 +425,7 @@ async function main(): Promise<void> {
         summary.ct_reserved_skipped.push(name);
         continue;
       }
+      if (range && !numberedSimRalphInRange(name, range)) continue;
       if (existing.has(name)) continue;
       if (seenInCt.has(name)) continue;  // dedupe CT-side duplicates
       seenInCt.add(name);
@@ -351,6 +442,11 @@ async function main(): Promise<void> {
       log(`reconcile_sim_accounts: --limit ${opts.limit} reached — deferring ${summary.capped_skipped.length} candidate(s)`);
     }
 
+    // This is deliberately redundant with the range filter. It is the final
+    // fail-closed boundary immediately before a scoped production write, so a
+    // future candidate-selection change cannot silently widen the batch.
+    if (range) assertCandidatesInRange(summary.proposed_inserts, range);
+
     log(`reconcile_sim_accounts: ${summary.ct_simralph_matches} SimRalph match(es) on CrossTrade, ${summary.ct_reserved_skipped.length} reserved skipped, ${summary.proposed_inserts.length} new row(s) to insert`);
 
     if (summary.proposed_inserts.length === 0) {
@@ -364,26 +460,25 @@ async function main(): Promise<void> {
         log(`  ~ ${name}  (deferred by --limit; rerun without --limit or with a higher value)`);
       }
 
-      if (!opts.dryRun) {
-        for (const name of summary.proposed_inserts) {
-          try {
-            const inserted = await insertSimAccount(sql, name);
-            if (inserted) {
-              summary.applied_inserts.push(name);
-              log(`  ✓ INSERTED ${name}`);
-            } else {
-              log(`  - SKIPPED ${name} (ON CONFLICT — already present, race avoided)`);
-            }
-          } catch (e) {
-            const msg = `INSERT ${name} failed: ${(e as Error).message}`;
-            summary.errors.push(msg);
-            process.stderr.write(`reconcile_sim_accounts: ERROR ${msg}\n`);
+    }
+
+    const transactionNames = exactRangeNames ?? summary.proposed_inserts;
+    if (!opts.dryRun && transactionNames.length > 0) {
+        try {
+          const committed = await insertSimAccountsTransaction(sql, transactionNames);
+          summary.applied_inserts.push(...committed);
+          for (const name of committed) log(`  ✓ INSERTED ${name}`);
+          for (const name of transactionNames) {
+            if (!committed.includes(name)) log(`  - SKIPPED ${name} (already present after locked re-read)`);
           }
+        } catch (e) {
+          const msg = `transactional batch failed; no INSERTs committed: ${(e as Error).message}`;
+          summary.errors.push(msg);
+          process.stderr.write(`reconcile_sim_accounts: ERROR ${msg}\n`);
         }
         log(`reconcile_sim_accounts: applied ${summary.applied_inserts.length} INSERT(s); ${summary.errors.length} error(s)`);
-      } else {
-        log('reconcile_sim_accounts: DRY-RUN — no INSERTs committed');
-      }
+    } else if (opts.dryRun) {
+      log('reconcile_sim_accounts: DRY-RUN — no INSERTs committed');
     }
   } finally {
     await sql.end({ timeout: 5 });
@@ -396,7 +491,9 @@ async function main(): Promise<void> {
   process.exit(summary.errors.length === 0 ? 0 : 1);
 }
 
-main().catch((e) => {
-  process.stderr.write(`reconcile_sim_accounts: fatal — ${(e as Error).message}\n${(e as Error).stack ?? ''}\n`);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((e) => {
+    process.stderr.write(`reconcile_sim_accounts: fatal — ${(e as Error).message}\n${(e as Error).stack ?? ''}\n`);
+    process.exit(1);
+  });
+}
