@@ -652,6 +652,30 @@ for sequence in evidence_velocity_plans_id_seq evidence_velocity_actions_id_seq;
   assert_sequence_privilege "$sequence" USAGE t
 done
 
+# Recreate the pre-fix anonymous blocker checks, then reapply the idempotent
+# parent migration. It must replace those exact historical checks, rather than
+# merely add a new one beside constraints that still reject edge_legality.
+p >/dev/null <<'SQL'
+ALTER TABLE evidence_velocity_target_allocations
+  DROP CONSTRAINT evidence_velocity_target_allocations_blocker_known_check;
+ALTER TABLE evidence_velocity_target_allocations
+  ADD CONSTRAINT evidence_velocity_target_allocations_blocker_check
+  CHECK (blocker IS NULL OR blocker IN ('candidate_supply','capacity','firm_legality','instrument_legality',
+    'session_legality','roll_legality','stop_legality','enrollment_legality','zero_valid_candidate',
+    'inherited_same_fingerprint','certified_exact','blocked_data'));
+ALTER TABLE evidence_velocity_target_blockers
+  DROP CONSTRAINT evidence_velocity_target_blockers_blocker_known_check;
+ALTER TABLE evidence_velocity_target_blockers
+  ADD CONSTRAINT evidence_velocity_target_blockers_blocker_check
+  CHECK (blocker IN ('candidate_supply','capacity','firm_legality','instrument_legality',
+    'session_legality','roll_legality','stop_legality','enrollment_legality','zero_valid_candidate',
+    'inherited_same_fingerprint','certified_exact','blocked_data'));
+SQL
+p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql" >/dev/null
+must_eq "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid='evidence_velocity_target_allocations'::regclass AND conname='evidence_velocity_target_allocations_blocker_known_check' AND pg_get_constraintdef(oid) LIKE '%edge_legality%'")" 1
+must_eq "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid='evidence_velocity_target_blockers'::regclass AND conname='evidence_velocity_target_blockers_blocker_known_check' AND pg_get_constraintdef(oid) LIKE '%edge_legality%'")" 1
+must_eq "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid IN ('evidence_velocity_target_allocations'::regclass,'evidence_velocity_target_blockers'::regclass) AND conname IN ('evidence_velocity_target_allocations_blocker_check','evidence_velocity_target_blockers_blocker_check')")" 0
+
 # This reaches the same disposable PostgreSQL 16 container through the
 # dynamically published host port and proves Postgres.js tx.json() stores
 # object JSONB while the prior JSON.stringify(... )::jsonb shape fails loud.
@@ -671,7 +695,7 @@ must_eq "$(runtime_p -tAq -c "SELECT current_database() || chr(124) || current_u
 runtime_p >/dev/null <<'SQL'
 BEGIN;
 INSERT INTO evidence_velocity_plans(plan_hash,mode,input_as_of,body) VALUES
-('runtime-observe-plan','observe','2026-07-17T12:00:00Z',$$ {"schema_version":"evidence-velocity-plan/v2","freshness":{"fresh":true,"blockers":[]},"target_allocations":[{"target_id":"runtime-target","archetype_key":"runtime-arc","fingerprint":"runtime-fp","priority":1,"lanes":[{"lane":1,"winner_id":null,"sim_account_id":null,"blocker":"candidate_supply","reason":"candidate_supply"},{"lane":2,"winner_id":null,"sim_account_id":null,"blocker":"candidate_supply","reason":"candidate_supply"},{"lane":3,"winner_id":null,"sim_account_id":null,"blocker":"candidate_supply","reason":"candidate_supply"},{"lane":4,"winner_id":null,"sim_account_id":null,"blocker":"candidate_supply","reason":"candidate_supply"}],"blockers":["candidate_supply"]}],"actions":[{"key":"runtime-observe-action","disposition":"blocked","classification":"blocked_data","live_strategy_id":1,"winner_id":"00000000-0000-0000-0000-000000000001","fingerprint":"runtime-fp","reason":"blocked_data","projected_days":null}],"summary":{},"max_changes":10} $$::jsonb)
+('runtime-observe-plan','observe','2026-07-17T12:00:00Z',$$ {"schema_version":"evidence-velocity-plan/v2","freshness":{"fresh":true,"blockers":[]},"target_allocations":[{"target_id":"runtime-target","archetype_key":"runtime-arc","fingerprint":"runtime-fp","priority":1,"lanes":[{"lane":1,"winner_id":null,"sim_account_id":null,"blocker":"edge_legality","reason":"edge_legality"},{"lane":2,"winner_id":null,"sim_account_id":null,"blocker":"edge_legality","reason":"edge_legality"},{"lane":3,"winner_id":null,"sim_account_id":null,"blocker":"edge_legality","reason":"edge_legality"},{"lane":4,"winner_id":null,"sim_account_id":null,"blocker":"edge_legality","reason":"edge_legality"}],"blockers":["edge_legality"]}],"actions":[{"key":"runtime-observe-action","disposition":"blocked","classification":"blocked_data","live_strategy_id":1,"winner_id":"00000000-0000-0000-0000-000000000001","fingerprint":"runtime-fp","reason":"blocked_data","projected_days":null}],"summary":{},"max_changes":10} $$::jsonb)
 ON CONFLICT(plan_hash) DO NOTHING;
 SELECT id FROM evidence_velocity_plans WHERE plan_hash='runtime-observe-plan';
 INSERT INTO evidence_velocity_actions(plan_id,action_key,disposition,live_strategy_id,winner_id,fingerprint,payload) VALUES
@@ -682,7 +706,7 @@ SQL
 runtime_p >/dev/null <<'SQL'
 BEGIN;
 INSERT INTO evidence_velocity_plans(plan_hash,mode,input_as_of,body) VALUES
-('runtime-observe-plan','observe','2026-07-17T12:00:00Z',$$ {"schema_version":"evidence-velocity-plan/v2","freshness":{"fresh":true,"blockers":[]},"target_allocations":[{"target_id":"runtime-target","archetype_key":"runtime-arc","fingerprint":"runtime-fp","priority":1,"lanes":[{"lane":1,"winner_id":null,"sim_account_id":null,"blocker":"candidate_supply","reason":"candidate_supply"},{"lane":2,"winner_id":null,"sim_account_id":null,"blocker":"candidate_supply","reason":"candidate_supply"},{"lane":3,"winner_id":null,"sim_account_id":null,"blocker":"candidate_supply","reason":"candidate_supply"},{"lane":4,"winner_id":null,"sim_account_id":null,"blocker":"candidate_supply","reason":"candidate_supply"}],"blockers":["candidate_supply"]}],"actions":[{"key":"runtime-observe-action","disposition":"blocked","classification":"blocked_data","live_strategy_id":1,"winner_id":"00000000-0000-0000-0000-000000000001","fingerprint":"runtime-fp","reason":"blocked_data","projected_days":null}],"summary":{},"max_changes":10} $$::jsonb)
+('runtime-observe-plan','observe','2026-07-17T12:00:00Z',$$ {"schema_version":"evidence-velocity-plan/v2","freshness":{"fresh":true,"blockers":[]},"target_allocations":[{"target_id":"runtime-target","archetype_key":"runtime-arc","fingerprint":"runtime-fp","priority":1,"lanes":[{"lane":1,"winner_id":null,"sim_account_id":null,"blocker":"edge_legality","reason":"edge_legality"},{"lane":2,"winner_id":null,"sim_account_id":null,"blocker":"edge_legality","reason":"edge_legality"},{"lane":3,"winner_id":null,"sim_account_id":null,"blocker":"edge_legality","reason":"edge_legality"},{"lane":4,"winner_id":null,"sim_account_id":null,"blocker":"edge_legality","reason":"edge_legality"}],"blockers":["edge_legality"]}],"actions":[{"key":"runtime-observe-action","disposition":"blocked","classification":"blocked_data","live_strategy_id":1,"winner_id":"00000000-0000-0000-0000-000000000001","fingerprint":"runtime-fp","reason":"blocked_data","projected_days":null}],"summary":{},"max_changes":10} $$::jsonb)
 ON CONFLICT(plan_hash) DO NOTHING;
 SELECT id FROM evidence_velocity_plans WHERE plan_hash='runtime-observe-plan';
 INSERT INTO evidence_velocity_actions(plan_id,action_key,disposition,live_strategy_id,winner_id,fingerprint,payload) VALUES
@@ -695,6 +719,8 @@ must_eq "$(runtime_p -tAq -c "SELECT count(*) FROM evidence_velocity_actions WHE
 must_eq "$(runtime_p -tAq -c "SELECT count(*) FROM evidence_velocity_producer_freshness WHERE plan_id=(SELECT id FROM evidence_velocity_plans WHERE plan_hash='runtime-observe-plan')")" 3
 must_eq "$(runtime_p -tAq -c "SELECT count(*) FROM evidence_velocity_target_allocations WHERE plan_id=(SELECT id FROM evidence_velocity_plans WHERE plan_hash='runtime-observe-plan')")" 4
 must_eq "$(runtime_p -tAq -c "SELECT count(*) FROM evidence_velocity_target_blockers WHERE plan_id=(SELECT id FROM evidence_velocity_plans WHERE plan_hash='runtime-observe-plan')")" 1
+must_eq "$(runtime_p -tAq -c "SELECT count(*) FROM evidence_velocity_target_allocations WHERE plan_id=(SELECT id FROM evidence_velocity_plans WHERE plan_hash='runtime-observe-plan') AND blocker='edge_legality'")" 4
+must_eq "$(runtime_p -tAq -c "SELECT count(*) FROM evidence_velocity_target_blockers WHERE plan_id=(SELECT id FROM evidence_velocity_plans WHERE plan_hash='runtime-observe-plan') AND blocker='edge_legality'")" 1
 must_eq "$(runtime_p -tAq -c 'SELECT count(*) > 0 FROM evidence_velocity_baseline_audits')" t
 must_fail runtime_p -c "INSERT INTO evidence_velocity_repair_cycles DEFAULT VALUES"
 must_fail runtime_p -c "SELECT nextval('public.evidence_velocity_repair_cycles_id_seq')"
