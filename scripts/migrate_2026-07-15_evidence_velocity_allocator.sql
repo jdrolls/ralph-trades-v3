@@ -277,6 +277,59 @@ BEGIN
   END IF;
 END $$ LANGUAGE plpgsql;
 
+-- Installation observes pre-existing ledger state but never repairs it.  The immutable
+-- snapshot keeps that baseline visible until the underlying rows are reconciled separately.
+CREATE TABLE IF NOT EXISTS evidence_velocity_baseline_audits (
+  id bigserial PRIMARY KEY,
+  observed_at timestamptz NOT NULL DEFAULT now(),
+  audit_scope text NOT NULL DEFAULT 'install' CHECK (audit_scope IN ('install')),
+  duplicate_bench_winners bigint NOT NULL,
+  bench_multi_occupancy bigint NOT NULL,
+  duplicate_live_winners bigint NOT NULL,
+  live_multi_occupancy bigint NOT NULL,
+  bench_without_live bigint NOT NULL,
+  live_without_bench bigint NOT NULL,
+  ledger_divergence bigint NOT NULL,
+  is_clean boolean NOT NULL,
+  CHECK (is_clean = (duplicate_bench_winners + bench_multi_occupancy + duplicate_live_winners +
+    live_multi_occupancy + bench_without_live + live_without_bench + ledger_divergence = 0))
+);
+CREATE OR REPLACE FUNCTION evidence_velocity_baseline_audit_immutable() RETURNS trigger AS $$
+BEGIN
+  IF TG_OP='DELETE' OR NEW IS DISTINCT FROM OLD THEN
+    RAISE EXCEPTION 'evidence velocity baseline audits are immutable';
+  END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_evidence_velocity_baseline_audit_immutable ON evidence_velocity_baseline_audits;
+CREATE TRIGGER trg_evidence_velocity_baseline_audit_immutable
+  BEFORE UPDATE OR DELETE ON evidence_velocity_baseline_audits
+  FOR EACH ROW EXECUTE FUNCTION evidence_velocity_baseline_audit_immutable();
+CREATE OR REPLACE FUNCTION capture_evidence_velocity_install_baseline_audit()
+RETURNS evidence_velocity_baseline_audits AS $$
+DECLARE snapshot evidence_velocity_baseline_audits%ROWTYPE;
+BEGIN
+  INSERT INTO evidence_velocity_baseline_audits(
+    duplicate_bench_winners,bench_multi_occupancy,duplicate_live_winners,live_multi_occupancy,
+    bench_without_live,live_without_bench,ledger_divergence,is_clean
+  )
+  SELECT duplicate_bench_winners,bench_multi_occupancy,duplicate_live_winners,live_multi_occupancy,
+    bench_without_live,live_without_bench,ledger_divergence,
+    duplicate_bench_winners + bench_multi_occupancy + duplicate_live_winners + live_multi_occupancy +
+      bench_without_live + live_without_bench + ledger_divergence = 0
+  FROM audit_evidence_velocity_allocator()
+  RETURNING * INTO snapshot;
+  RAISE NOTICE '#1099 evidence velocity install baseline audit: %', row_to_json(snapshot);
+  RETURN snapshot;
+END $$ LANGUAGE plpgsql;
+
+-- Every seat writer must start from a clean inverse-audit baseline.  This deliberately
+-- delegates to the unchanged audit assertion so every nonzero counter remains fatal.
+CREATE OR REPLACE FUNCTION assert_evidence_velocity_clean_baseline() RETURNS void AS $$
+BEGIN
+  PERFORM assert_evidence_velocity_audit();
+END $$ LANGUAGE plpgsql;
+
 CREATE OR REPLACE FUNCTION record_evidence_velocity_repair_cycle(p_plan_id bigint,p_live_strategy_id integer,p_fingerprint text,p_defect_signature text,p_outcome text,p_issue_reference text)
 RETURNS TABLE(recorded boolean,detail text) AS $$
 DECLARE n integer;
@@ -303,6 +356,7 @@ RETURNS TABLE(applied boolean,detail text) AS $$
 DECLARE a evidence_velocity_actions%ROWTYPE; s live_strategies%ROWTYPE; b forward_test_bench%ROWTYPE; fp text; ledger_id bigint; before_state jsonb; after_state jsonb;
 BEGIN
   PERFORM pg_advisory_xact_lock(1163218053);
+  PERFORM assert_evidence_velocity_clean_baseline();
   SELECT * INTO a FROM evidence_velocity_actions WHERE plan_id=p_plan_id AND action_key=p_action_key FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'apply_evidence_velocity_release: unknown action'; END IF;
   IF a.disposition<>'release_certified' OR a.classification<>'certified' THEN RAISE EXCEPTION 'apply_evidence_velocity_release: action is not certified release'; END IF;
@@ -337,6 +391,7 @@ RETURNS TABLE(applied boolean,detail text) AS $$
 DECLARE a evidence_velocity_actions%ROWTYPE; s live_strategies%ROWTYPE; b forward_test_bench%ROWTYPE; old_fp text; new_fp text; new_bench_id integer; new_live_id integer; ledger_id bigint; before_state jsonb; after_state jsonb; firm_name text; new_session text;
 BEGIN
   PERFORM pg_advisory_xact_lock(1163218053);
+  PERFORM assert_evidence_velocity_clean_baseline();
   SELECT * INTO a FROM evidence_velocity_actions WHERE plan_id=p_plan_id AND action_key=p_action_key FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'apply_evidence_velocity_replacement: unknown action'; END IF;
   IF a.disposition<>'replace_candidate' THEN RAISE EXCEPTION 'apply_evidence_velocity_replacement: action is not replacement'; END IF;
@@ -388,6 +443,7 @@ RETURNS TABLE(rolled_back boolean,detail text) AS $$
 DECLARE a evidence_velocity_actions%ROWTYPE; l evidence_velocity_applied_actions%ROWTYPE; m evidence_velocity_rollback_manifests%ROWTYPE; old_live jsonb; old_bench jsonb; new_live jsonb; new_bench jsonb;
 BEGIN
   PERFORM pg_advisory_xact_lock(1163218053);
+  PERFORM assert_evidence_velocity_clean_baseline();
   SELECT * INTO a FROM evidence_velocity_actions WHERE plan_id=p_plan_id AND action_key=p_action_key FOR UPDATE;
   IF NOT FOUND OR a.applied_at IS NULL THEN rolled_back:=false;detail:='stale: action was never applied';RETURN NEXT;RETURN; END IF;
   IF a.rolled_back_at IS NOT NULL THEN rolled_back:=false;detail:='idempotent: already rolled back';RETURN NEXT;RETURN; END IF;
@@ -409,7 +465,7 @@ BEGIN
 END $$ LANGUAGE plpgsql;
 
 DO $$ BEGIN
-  PERFORM assert_evidence_velocity_audit();
+  PERFORM capture_evidence_velocity_install_baseline_audit();
   IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='forward_test_bench'::regclass AND conname='bench_retire_reason_chk' AND pg_get_constraintdef(oid) LIKE '%allocator_replacement%') THEN RAISE EXCEPTION '#1099 retire-reason closed-set verification failed'; END IF;
 END $$;
 COMMIT;

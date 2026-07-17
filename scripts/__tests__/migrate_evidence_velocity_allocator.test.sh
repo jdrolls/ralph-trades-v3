@@ -58,6 +58,9 @@ INSERT INTO live_strategies(id,winner_id,sim_account_id,is_enabled,role,archetyp
  (9,'00000000-0000-0000-0000-000000000009',9,true,'bench','arc1'),
  (10,'00000000-0000-0000-0000-000000000011',11,true,'bench','arc1');
 INSERT INTO forward_test_bench(winner_id,firm,sim_account_id,status,backtest_expectancy_per_trade,backtest_pa_score_at_enrollment,backtest_eval_score_at_enrollment,backtest_training_end_date,expected_weekly_trades,firms) SELECT winner_id,'Apex',sim_account_id,'testing',10,10,10,'2026-06-01',14,ARRAY['Apex'] FROM live_strategies;
+-- Deliberate pre-existing mismatch: migration must observe it, never repair it.
+INSERT INTO forward_test_bench(winner_id,firm,sim_account_id,status,backtest_expectancy_per_trade,backtest_pa_score_at_enrollment,backtest_eval_score_at_enrollment,backtest_training_end_date,expected_weekly_trades,firms)
+VALUES('00000000-0000-0000-0000-000000000035','Apex',40,'testing',10,10,10,'2026-06-01',14,ARRAY['Apex']);
 INSERT INTO live_positions(live_strategy_id,closed_at) VALUES(5,NULL);
 SELECT setval('live_strategies_id_seq',100,true);
 SQL
@@ -134,6 +137,7 @@ SQL
 # Migration itself prints identity/columns/CHECKs before DDL; apply twice for idempotence.
 p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql" >/dev/null
 p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql" >/dev/null
+must_eq "$(q "SELECT count(*) FROM evidence_velocity_baseline_audits WHERE bench_without_live=1 AND ledger_divergence=1 AND NOT is_clean")" 2
 
 # The same immutable plan is recorded twice. Trigger persistence normalizes freshness and all lanes/blockers.
 p >/dev/null <<'SQL'
@@ -170,6 +174,19 @@ must_fail q "UPDATE evidence_velocity_actions SET payload='{}'::jsonb WHERE acti
 must_fail q "UPDATE evidence_velocity_target_allocations SET reason='tampered' WHERE plan_id=(SELECT id FROM evidence_velocity_plans WHERE plan_hash='p-main') AND target_id='t1' AND lane=1"
 must_fail q "UPDATE evidence_velocity_producer_freshness SET is_fresh=false WHERE plan_id=(SELECT id FROM evidence_velocity_plans WHERE plan_hash='p-main') AND producer='catalog'"
 must_fail q "DELETE FROM evidence_velocity_target_allocations WHERE plan_id=(SELECT id FROM evidence_velocity_plans WHERE plan_hash='p-main') AND target_id='t1' AND lane=1"
+
+# Baseline drift blocks every seat writer before it can change a bench/live row.
+must_fail q "SELECT * FROM apply_evidence_velocity_release((SELECT id FROM evidence_velocity_plans WHERE plan_hash='p-main'),'release-1')"
+must_fail q "SELECT * FROM apply_evidence_velocity_replacement((SELECT id FROM evidence_velocity_plans WHERE plan_hash='p-main'),'replace','00000000-0000-0000-0000-000000000002','t2',3)"
+must_eq "$(q "SELECT status||':'||is_enabled::text FROM forward_test_bench b JOIN live_strategies ls ON ls.winner_id=b.winner_id AND ls.sim_account_id=b.sim_account_id WHERE b.winner_id='00000000-0000-0000-0000-000000000001' AND b.sim_account_id=1")" testing:true
+must_eq "$(q "SELECT count(*) FROM evidence_velocity_actions WHERE action_key IN ('release-1','replace') AND applied_at IS NOT NULL")" 0
+
+# Test-only reconciliation of the deliberately seeded baseline mismatch; migration never does this.
+p >/dev/null <<'SQL'
+INSERT INTO live_strategies(winner_id,sim_account_id,is_enabled,role,archetype_key)
+VALUES('00000000-0000-0000-0000-000000000035',40,true,'bench','arc1');
+SQL
+q 'SELECT assert_evidence_velocity_clean_baseline()' >/dev/null
 
 # Repair cycles are independent verified observations and cannot silently reset after three.
 for n in 1 2 3; do must_eq "$(q "SELECT recorded::text FROM record_evidence_velocity_repair_cycle(1,1,'fp-repair','fidelity/t0','verified_failed','issue-1099-$n')")" true; done
