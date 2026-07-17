@@ -28,11 +28,12 @@ CREATE TABLE instrument_roll_calendar(instrument_id text NOT NULL,roll_date date
 CREATE TABLE instrument_sl_floor(instrument_id text PRIMARY KEY,min_sl_ticks numeric NOT NULL);
 CREATE TABLE forward_test_config(firm text PRIMARY KEY,enabled boolean NOT NULL);
 CREATE TABLE forward_test_bench(id serial PRIMARY KEY,winner_id uuid NOT NULL,firm text NOT NULL,sim_account_id int NOT NULL,status text NOT NULL CHECK(status IN ('testing','graduated','retired')),retire_reason text,backtest_expectancy_per_trade numeric,backtest_pa_score_at_enrollment numeric,backtest_eval_score_at_enrollment numeric,backtest_training_end_date timestamp,expected_weekly_trades numeric,firms text[] NOT NULL DEFAULT '{}',enrolled_at timestamp NOT NULL DEFAULT now(),CONSTRAINT bench_retire_reason_chk CHECK(retire_reason IS NULL OR retire_reason IN ('decay','timeout','rule_violation','quarantine','upstream_demoted','rotated_out','cross_firm_collapse','edge_rejected_post_verify')));
-CREATE TABLE live_strategies(id serial PRIMARY KEY,winner_id uuid NOT NULL,sim_account_id int NOT NULL,is_enabled boolean NOT NULL DEFAULT false,role text NOT NULL CHECK(role IN ('bench','live')),archetype_key text,session_start time,session_end time,created_at timestamp NOT NULL DEFAULT now(),updated_at timestamp NOT NULL DEFAULT now(),UNIQUE(winner_id,sim_account_id));
+CREATE TABLE live_strategies(id serial PRIMARY KEY,winner_id uuid NOT NULL,sim_account_id int NOT NULL,is_enabled boolean NOT NULL DEFAULT false,role text NOT NULL CHECK(role IN ('bench','live')),archetype_key text,matched_trades int,execution_verified_at timestamp,fail_reason text,session_start time,session_end time,created_at timestamp NOT NULL DEFAULT now(),updated_at timestamp NOT NULL DEFAULT now(),UNIQUE(winner_id,sim_account_id));
 CREATE TABLE live_positions(id serial PRIMARY KEY,live_strategy_id int NOT NULL REFERENCES live_strategies(id),closed_at timestamp);
-CREATE TABLE archetype_verdicts(archetype_key text PRIMARY KEY,execution_fingerprint text NOT NULL,status text NOT NULL CHECK(status IN ('archetype_verified','archetype_unverified')),lifecycle_status text NOT NULL CHECK(lifecycle_status IN ('candidate_backed','certified')));
-CREATE TABLE archetype_catalog_snapshots(id bigserial PRIMARY KEY,is_current boolean NOT NULL);
-CREATE TABLE archetype_catalog_targets(snapshot_id bigint NOT NULL REFERENCES archetype_catalog_snapshots(id),target_id text NOT NULL,archetype_key text NOT NULL,execution_fingerprint text NOT NULL,PRIMARY KEY(snapshot_id,target_id));
+CREATE TABLE live_orders(id serial PRIMARY KEY,live_strategy_id int NOT NULL REFERENCES live_strategies(id),filled_quantity int NOT NULL DEFAULT 0);
+CREATE TABLE archetype_verdicts(archetype_key text PRIMARY KEY,execution_fingerprint text NOT NULL,key_schema_version text NOT NULL,fingerprint_schema_version text NOT NULL,pooled_matched int NOT NULL DEFAULT 0,source_run_at timestamp NOT NULL,status text NOT NULL CHECK(status IN ('archetype_verified','archetype_unverified')),lifecycle_status text NOT NULL CHECK(lifecycle_status IN ('candidate_backed','certified')));
+CREATE TABLE archetype_catalog_snapshots(id bigserial PRIMARY KEY,is_current boolean NOT NULL,created_at timestamp NOT NULL DEFAULT now());
+CREATE TABLE archetype_catalog_targets(snapshot_id bigint NOT NULL REFERENCES archetype_catalog_snapshots(id),target_id text NOT NULL,archetype_key text NOT NULL,execution_fingerprint text NOT NULL,candidate_supply int NOT NULL DEFAULT 0,edge_validated_supply int NOT NULL DEFAULT 0,lifecycle_status text NOT NULL DEFAULT 'candidate_backed',blockers text[] NOT NULL DEFAULT '{}',lane int NOT NULL DEFAULT 0,key_schema_version text NOT NULL DEFAULT 'v1',fingerprint_schema_version text NOT NULL DEFAULT 'v1',PRIMARY KEY(snapshot_id,target_id));
 INSERT INTO runs VALUES('10000000-0000-0000-0000-000000000001','2026-06-01');
 INSERT INTO instruments VALUES('NQ',true),('OLD',false);
 INSERT INTO instrument_sl_floor VALUES('NQ',8),('OLD',8);
@@ -40,9 +41,11 @@ INSERT INTO forward_test_config VALUES('Apex',true),('Disabled',false);
 INSERT INTO sim_accounts SELECT i,'bench','sim-'||i FROM generate_series(1,40) i;
 INSERT INTO winners(id,run_id,instrument_id,parameters,edge_status,net_profit,trials_at_discovery,apex_potential_score,best_session,trades_per_tradeable_day)
 SELECT ('00000000-0000-0000-0000-'||lpad(i::text,12,'0'))::uuid,'10000000-0000-0000-0000-000000000001','NQ',jsonb_build_object('sl_ticks',CASE WHEN i=10 THEN 2 ELSE 12 END),'edge_validated',100,10,10,'GLOBEX',2 FROM generate_series(1,35) i;
-INSERT INTO archetype_catalog_snapshots VALUES(1,true);
-INSERT INTO archetype_catalog_targets VALUES(1,'t1','arc1','fp1'),(1,'t2','arc2','fp2'),(1,'t3','arc3','fp3'),(1,'t4','arc4','fp4'),(1,'cap','arc-cap','fp-cap');
-INSERT INTO archetype_verdicts VALUES('arc1','fp1','archetype_verified','certified'),('arc2','fp2','archetype_verified','candidate_backed'),('arc3','fp3','archetype_verified','candidate_backed'),('arc4','fp4','archetype_verified','candidate_backed'),('arc-cap','fp-cap','archetype_verified','certified');
+INSERT INTO archetype_catalog_snapshots VALUES(1,true,'2026-07-17 12:00:00');
+INSERT INTO archetype_catalog_targets(snapshot_id,target_id,archetype_key,execution_fingerprint,candidate_supply,edge_validated_supply,lifecycle_status,blockers,lane,key_schema_version,fingerprint_schema_version) VALUES
+ (1,'t1','arc1','fp1',1,1,'candidate_backed','{}',0,'v1','v1'),(1,'t2','arc2','fp2',1,1,'candidate_backed','{}',0,'v1','v1'),(1,'t3','arc3','fp3',1,1,'candidate_backed','{}',0,'v1','v1'),(1,'t4','arc4','fp4',1,1,'candidate_backed','{}',0,'v1','v1'),(1,'cap','arc-cap','fp-cap',1,1,'candidate_backed','{}',0,'v1','v1');
+INSERT INTO archetype_verdicts(archetype_key,execution_fingerprint,key_schema_version,fingerprint_schema_version,pooled_matched,source_run_at,status,lifecycle_status) VALUES
+ ('arc1','fp1','v1','v1',20,'2026-07-17 12:00:00','archetype_verified','certified'),('arc2','fp2','v1','v1',0,'2026-07-17 12:00:00','archetype_verified','candidate_backed'),('arc3','fp3','v1','v1',0,'2026-07-17 12:00:00','archetype_verified','candidate_backed'),('arc4','fp4','v1','v1',0,'2026-07-17 12:00:00','archetype_verified','candidate_backed'),('arc-cap','fp-cap','v1','v1',20,'2026-07-17 12:00:00','archetype_verified','certified');
 -- seats 1,4,5,6,7,8,10 are action fixtures; 9 occupies an account.
 INSERT INTO live_strategies(id,winner_id,sim_account_id,is_enabled,role,archetype_key) VALUES
  (1,'00000000-0000-0000-0000-000000000001',1,true,'bench','arc1'),
@@ -60,6 +63,22 @@ SQL
 before_checksum="$(q "SELECT md5(string_agg(x,'|' ORDER BY x)) FROM (SELECT id::text||':'||edge_status||':'||parameters::text x FROM winners WHERE id='00000000-0000-0000-0000-000000000035' UNION ALL SELECT id::text||':'||role FROM sim_accounts WHERE id=40) s")"
 must_eq "$(q "SELECT (pg_get_constraintdef(oid) LIKE '%edge_rejected_post_verify%')::text FROM pg_constraint WHERE conrelid='forward_test_bench'::regclass AND conname='bench_retire_reason_chk'")" true
 must_eq "$(q "SELECT (pg_get_constraintdef(oid) LIKE '%allocator_release_certified%')::text FROM pg_constraint WHERE conrelid='forward_test_bench'::regclass AND conname='bench_retire_reason_chk'")" false
+
+# Current allocator input objects and columns missing from preflight must refuse before allocator DDL.
+p >/dev/null <<'SQL'
+DROP TABLE live_orders;
+SQL
+must_fail p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql"
+must_eq "$(q "SELECT to_regclass('public.evidence_velocity_plans') IS NULL")" t
+p >/dev/null <<'SQL'
+CREATE TABLE live_orders(id serial PRIMARY KEY,live_strategy_id int NOT NULL REFERENCES live_strategies(id),filled_quantity int NOT NULL DEFAULT 0);
+ALTER TABLE archetype_catalog_targets DROP COLUMN candidate_supply;
+SQL
+must_fail p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql"
+must_eq "$(q "SELECT to_regclass('public.evidence_velocity_plans') IS NULL")" t
+p >/dev/null <<'SQL'
+ALTER TABLE archetype_catalog_targets ADD COLUMN candidate_supply int NOT NULL DEFAULT 0;
+SQL
 
 # Migration itself prints identity/columns/CHECKs before DDL; apply twice for idempotence.
 p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql" >/dev/null

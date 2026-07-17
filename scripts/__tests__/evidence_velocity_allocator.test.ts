@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { allocateTargets, buildPlan, classifyEvidence, classifySeat, planHash, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type Seat } from '../evidence_velocity_allocator.ts';
+import { allocateTargets, applySelectedCertifiedReleases, buildPlan, classifyEvidence, classifySeat, planHash, type Action, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat } from '../evidence_velocity_allocator.ts';
 
 const asOf = '2026-07-17T12:00:00.000Z';
 const evidence: ExecutionEvidence = { expected_counterfactual_signal: true, signal_emitted: true, expected_gate_blocked: false, live_orders: 1, broker_fills: 1, nt_fills: 1, reconciled_fills: 1, matched: 1, unmatched_bt: 0, unmatched_live: 0, reason: null, fresh: true };
@@ -15,6 +15,35 @@ describe('#1099 evidence velocity planner', () => {
     ];
     for (const [classification, patch] of cases) expect(classifyEvidence({ ...evidence, ...patch })).toBe(classification);
     expect(classifyEvidence(evidence, true)).toBe('certified');
+    expect(classifyEvidence({ ...evidence, matched: null, nt_fills: null }, true)).toBe('certified');
+    expect(classifyEvidence({ ...evidence, matched: null, nt_fills: null })).toBe('unknown_degraded');
+  });
+  test('rolls back the complete selected release set when a later action refuses', async () => {
+    const released = new Set<number>();
+    const actions: Action[] = [
+      { key: 'release-1', disposition: 'release_certified', classification: 'certified', live_strategy_id: 1, winner_id: seat.winner_id, fingerprint: 'fp-1', reason: 'certified', projected_days: null },
+      { key: 'release-2', disposition: 'release_certified', classification: 'certified', live_strategy_id: 2, winner_id: '00000000-0000-0000-0000-000000000002', fingerprint: 'fp-2', reason: 'certified', projected_days: null },
+    ];
+    const transaction: ReleaseTransaction = async (operation) => {
+      const before = new Set(released);
+      try {
+        return await operation(async (action) => {
+          if (action.live_strategy_id === 2) return [{ applied: false, detail: 'refused: daily seat-change cap' }];
+          released.add(action.live_strategy_id);
+          return [{ applied: true, detail: 'released' }];
+        });
+      } catch (error) {
+        released.clear(); for (const id of before) released.add(id);
+        throw error;
+      }
+    };
+    await expect(applySelectedCertifiedReleases(actions, transaction)).rejects.toThrow('release release-2 not applied');
+    expect(released).toEqual(new Set());
+  });
+  test('accepts only explicit already-applied idempotency as a non-applied release outcome', async () => {
+    const action: Action = { key: 'release-idempotent', disposition: 'release_certified', classification: 'certified', live_strategy_id: 1, winner_id: seat.winner_id, fingerprint: 'fp-1', reason: 'certified', projected_days: null };
+    const outcomes = await applySelectedCertifiedReleases([action], async (operation) => operation(async () => [{ applied: false, detail: 'idempotent: already applied' }]));
+    expect(outcomes).toEqual([{ applied: false, detail: 'idempotent: already applied' }]);
   });
   test('emits all catalog targets and exactly four lanes per target', () => {
     const plan = buildPlan(input({ targets: [target('a'), target('b')], candidates: [1,2,3,4].flatMap((n) => [candidate('a', n), candidate('b', n)]), available_capacity: 8 }));

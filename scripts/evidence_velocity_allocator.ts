@@ -161,11 +161,13 @@ export function assessFreshness(input: FreshnessInput, inputAsOf: string): Fresh
 /** The classification is a total, ordered partition: it never infers health. */
 export function classifyEvidence(evidence: ExecutionEvidence, certified = false): SeatClassification {
   if (!evidence.fresh) return 'blocked_data';
+  // Certification is an exact, fresh verifier fact.  It must not be obscured by
+  // optional/incomplete pipeline evidence that is otherwise fail-closed.
+  if (certified) return 'certified';
   const required = [evidence.expected_counterfactual_signal, evidence.signal_emitted,
     evidence.expected_gate_blocked, evidence.live_orders, evidence.broker_fills, evidence.nt_fills,
     evidence.reconciled_fills, evidence.matched, evidence.unmatched_bt, evidence.unmatched_live];
   if (required.some((value) => value === null)) return 'unknown_degraded';
-  if (certified) return 'certified';
   if (!evidence.expected_counterfactual_signal) return 'no_counterfactual_signal';
   if (!evidence.signal_emitted) return 'signal_not_emitted';
   if (evidence.expected_gate_blocked) return 'expected_gate_block';
@@ -305,6 +307,35 @@ export function planHash(plan: EvidenceVelocityPlan): string {
   const hasher = new Bun.CryptoHasher('sha256'); hasher.update(JSON.stringify(plan)); return hasher.digest('hex');
 }
 
+export type ApplyOutcome = { applied: boolean; detail: string };
+export type ReleaseDispatcher = (action: Action) => Promise<ApplyOutcome[]>;
+export type ReleaseTransaction = (operation: (dispatch: ReleaseDispatcher) => Promise<ApplyOutcome[]>) => Promise<ApplyOutcome[]>;
+
+/**
+ * Apply the complete selected release set as one all-or-nothing transaction.
+ * A database function may report only an exact idempotent retry as non-applied;
+ * stale, deferred, cap, and refusal outcomes abort the enclosing transaction.
+ */
+export async function applySelectedCertifiedReleases(
+  actions: readonly Action[], transaction: ReleaseTransaction,
+): Promise<ApplyOutcome[]> {
+  const selected = actions.filter((action) => action.disposition === 'release_certified');
+  return transaction(async (dispatch) => {
+    const outcomes: ApplyOutcome[] = [];
+    for (const action of selected) {
+      const results = await dispatch(action);
+      if (results.length === 0) throw new Error(`release ${action.key} returned no outcome`);
+      for (const outcome of results) {
+        if (!outcome.applied && outcome.detail !== 'idempotent: already applied') {
+          throw new Error(`release ${action.key} not applied: ${outcome.detail}`);
+        }
+        outcomes.push(outcome);
+      }
+    }
+    return outcomes;
+  });
+}
+
 function option(name: string): string | undefined {
   const inline = process.argv.find((argument) => argument.startsWith(`${name}=`));
   if (inline) return inline.slice(name.length + 1);
@@ -365,8 +396,12 @@ async function main(): Promise<void> {
       planId = existing[0].id;
       for (const action of plan.actions) await tx`INSERT INTO evidence_velocity_actions(plan_id,action_key,disposition,live_strategy_id,winner_id,fingerprint,payload) VALUES (${planId},${action.key},${action.disposition},${action.live_strategy_id},${action.winner_id}::uuid,${action.fingerprint},${JSON.stringify(action)}::jsonb) ON CONFLICT(plan_id,action_key) DO NOTHING`;
     });
-    const outcomes: unknown[] = [];
-    if (apply && planId !== null && plan.freshness.fresh) for (const action of plan.actions.filter((item) => item.disposition === 'release_certified')) outcomes.push(...await sql`SELECT * FROM apply_evidence_velocity_release(${planId},${action.key})`);
+    const outcomes: ApplyOutcome[] = [];
+    if (apply && planId !== null && plan.freshness.fresh) outcomes.push(...await applySelectedCertifiedReleases(
+      plan.actions,
+      async (operation) => sql.begin(async (tx) => operation(async (action) =>
+        tx<ApplyOutcome[]>`SELECT * FROM apply_evidence_velocity_release(${planId!},${action.key})`)),
+    ));
     process.stdout.write(JSON.stringify({ plan_id: planId, plan_hash: hash, plan, outcomes }, null, 2) + '\n');
   } finally { await sql.end({ timeout: 5 }); }
 }

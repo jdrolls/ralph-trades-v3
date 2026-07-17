@@ -8,7 +8,7 @@ FROM information_schema.columns
 WHERE table_schema = 'public'
   AND table_name IN ('winners','runs','instruments','sim_accounts','prop_farm_accounts',
     'instrument_roll_calendar','instrument_sl_floor','forward_test_config','forward_test_bench',
-    'live_strategies','live_positions','archetype_verdicts','archetype_catalog_snapshots',
+    'live_strategies','live_positions','live_orders','archetype_verdicts','archetype_catalog_snapshots',
     'archetype_catalog_targets')
 ORDER BY table_name, ordinal_position;
 SELECT conrelid::regclass::text AS table_name, conname, pg_get_constraintdef(oid) AS definition
@@ -26,7 +26,7 @@ BEGIN
     INTO missing
   FROM (VALUES
     ('winners','id'),('winners','run_id'),('winners','instrument_id'),('winners','parameters'),('winners','edge_status'),
-    ('winners','net_profit'),('winners','trials_at_discovery'),('winners','apex_potential_score'),('winners','best_session'),
+    ('winners','net_profit'),('winners','trials_at_discovery'),('winners','apex_potential_score'),('winners','best_session'),('winners','trades_per_tradeable_day'),
     ('runs','id'),('runs','backtest_end'),('instruments','id'),('instruments','active'),
     ('sim_accounts','id'),('sim_accounts','role'),('prop_farm_accounts','sim_account_id'),('prop_farm_accounts','status'),
     ('instrument_roll_calendar','instrument_id'),('instrument_roll_calendar','roll_date'),
@@ -40,12 +40,19 @@ BEGIN
     ('live_strategies','id'),('live_strategies','winner_id'),('live_strategies','sim_account_id'),
     ('live_strategies','role'),('live_strategies','is_enabled'),('live_strategies','session_start'),
     ('live_strategies','session_end'),('live_strategies','created_at'),('live_strategies','updated_at'),
+    ('live_strategies','archetype_key'),('live_strategies','matched_trades'),('live_strategies','execution_verified_at'),('live_strategies','fail_reason'),
     ('live_positions','live_strategy_id'),('live_positions','closed_at'),
+    ('live_orders','live_strategy_id'),('live_orders','filled_quantity'),
     ('archetype_verdicts','archetype_key'),('archetype_verdicts','execution_fingerprint'),
+    ('archetype_verdicts','key_schema_version'),('archetype_verdicts','fingerprint_schema_version'),
+    ('archetype_verdicts','pooled_matched'),('archetype_verdicts','source_run_at'),
     ('archetype_verdicts','status'),('archetype_verdicts','lifecycle_status'),
-    ('archetype_catalog_snapshots','id'),('archetype_catalog_snapshots','is_current'),
+    ('archetype_catalog_snapshots','id'),('archetype_catalog_snapshots','is_current'),('archetype_catalog_snapshots','created_at'),
     ('archetype_catalog_targets','snapshot_id'),('archetype_catalog_targets','target_id'),
-    ('archetype_catalog_targets','archetype_key'),('archetype_catalog_targets','execution_fingerprint')
+    ('archetype_catalog_targets','archetype_key'),('archetype_catalog_targets','execution_fingerprint'),
+    ('archetype_catalog_targets','candidate_supply'),('archetype_catalog_targets','edge_validated_supply'),
+    ('archetype_catalog_targets','lifecycle_status'),('archetype_catalog_targets','blockers'),('archetype_catalog_targets','lane'),
+    ('archetype_catalog_targets','key_schema_version'),('archetype_catalog_targets','fingerprint_schema_version')
   ) AS req(table_name,column_name)
   LEFT JOIN information_schema.columns c ON c.table_schema='public'
     AND c.table_name=req.table_name AND c.column_name=req.column_name
