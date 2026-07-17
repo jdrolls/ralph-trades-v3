@@ -9,6 +9,7 @@ actual repeatable-read/read-only SQLAlchemy transaction path.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 from datetime import datetime, timedelta
 
@@ -404,6 +405,25 @@ def test_main_catches_exception_without_leaking_url(capsys):
     assert "secret" not in captured.err
     assert "password" not in captured.err
     assert "postgresql" not in captured.err.lower()
+
+
+def test_main_success_never_leaks_database_url_to_json_or_logs(monkeypatch, capsys):
+    source = exporter.build_source(_base_facts(), transaction_now=NOW)
+    database_url = "postgresql://secret-user:secret-password@db.example/ralph"
+
+    def fake_export_source(supplied_url, expected_database, *, engine_factory=None):
+        assert supplied_url == database_url
+        assert expected_database == "ralph"
+        return source
+
+    monkeypatch.setattr(exporter, "export_source", fake_export_source)
+    assert exporter.main(["--database-url", database_url, "--expect-database", "ralph"]) == 0
+    captured = capsys.readouterr()
+    json.loads(captured.out)
+    combined = captured.out + captured.err
+    assert "secret-user" not in combined
+    assert "secret-password" not in combined
+    assert database_url not in combined
 
 
 def test_main_wrong_database_reports_safe_error(capsys):
