@@ -4,7 +4,58 @@ The catalog is a versioned target universe, not a count of observed shadow rows 
 
 ## Generate and publish
 
-1. Export read-only facts using `archetype-source/v1`: current `instruments.active`, discovered winners and edge/enrollment state, enabled bench firms, roll blockers, current evidence, and certificate history.
+The canonical publication path is **read-only exporter → deterministic snapshot → dry-run/hash review → compare-and-swap (CAS) sync → DB/API readback**. Run it from the repository root with an explicit SQLAlchemy URL and expected database identity:
+
+```bash
+SOURCE_JSON="$(mktemp "${TMPDIR:-/tmp}/archetype-source.XXXXXX")"
+SNAPSHOT_JSON="$(mktemp "${TMPDIR:-/tmp}/archetype-snapshot.XXXXXX")"
+
+python3 scripts/archetype_catalog_export.py \
+  --database-url "$DATABASE_URL" \
+  --expect-database ralph \
+  --output "$SOURCE_JSON"
+chmod 0444 "$SOURCE_JSON"
+
+python3 scripts/archetype_catalog_snapshot.py \
+  --input "$SOURCE_JSON" \
+  --output "$SNAPSHOT_JSON"
+chmod 0444 "$SNAPSHOT_JSON"
+
+python3 scripts/archetype_catalog_sync.py "$SNAPSHOT_JSON"
+SNAPSHOT_HASH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_hash"])' "$SNAPSHOT_JSON")"
+printf 'review snapshot hash: %s\n' "$SNAPSHOT_HASH"
+
+python3 scripts/archetype_catalog_sync.py "$SNAPSHOT_JSON" \
+  --apply --database-url "$DATABASE_URL" \
+  --expect-database ralph \
+  --expect-current-hash none \
+  --confirm-hash "$SNAPSHOT_HASH"
+```
+
+Use `--expect-current-hash none` only for the first publication. For every later publication, replace `none` with the exact reviewed hash currently stored in the database; a concurrent publication then fails closed. Keep the source and snapshot in unique temporary files and make them read-only immediately after creation. Never regenerate or edit an artifact between hash review and apply.
+
+Read back the result from both persistence and serving surfaces. Do not use an implicit/default database target:
+
+```bash
+psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
+  'SELECT current_database(), inet_server_port();'
+psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
+  'SELECT snapshot_hash,current_denominator,is_current FROM archetype_catalog_snapshots WHERE is_current=true;'
+curl -fsS -H "Authorization: Bearer $API_TOKEN" \
+  "$API_URL/api/forward-test/archetype-catalog" | jq '{snapshot,denominator,reconciliation}'
+```
+
+The database is authoritative only for mutable facts: active instruments and tick values, enabled `forward_test_config` firms, future `instrument_roll_calendar` rows, base-qualified `winners` joined to their authoritative `runs` rows, bench/live seating exclusions, current `archetype_verdicts`, immutable `archetype_certificates`, and append-only `archetype_certificate_events`. Repository code remains authoritative for campaign strategy membership, key derivation, slippage/bracket semantics, canonical JSON, content hashes, schema versions, execution fingerprints, validation, and reconciliation.
+
+The exporter opens one `REPEATABLE READ, READ ONLY` transaction, verifies `current_database()`, `inet_server_port()`, `transaction_read_only`, and `transaction_isolation`, and derives every fact from that single transaction timestamp. Identity or authority mismatch fails without producing a trusted source artifact.
+
+Rollback does not edit an existing snapshot or move a pointer by hand. Retrieve a previously reviewed immutable snapshot, dry-run it again, review its hash, and republish it through the same CAS command using the currently published hash as `--expect-current-hash` and the prior snapshot's hash as `--confirm-hash`.
+
+This pipeline writes only catalog snapshot/target publication state during the explicit sync step. Export and snapshot generation are read-only with respect to the database. No step activates or rotates strategies, changes `live_strategies`, seats or unseats forward-test winners, places orders, or mutates prop-farm/trading accounts.
+
+The individual stages are:
+
+1. Export `archetype-source/v1` mutable facts under the verified read-only transaction.
 2. Generate deterministic JSON:
 
    ```bash
@@ -17,12 +68,12 @@ The catalog is a versioned target universe, not a count of observed shadow rows 
    python3 scripts/archetype_catalog_sync.py snapshot.json
    ```
 
-4. Apply only after reviewing the exact hash and migration:
+4. Apply only after reviewing the exact hash and migration. The example below is for replacement of an existing snapshot; first publication uses `--expect-current-hash none`:
 
    ```bash
    python3 scripts/archetype_catalog_sync.py snapshot.json \
      --apply --database-url "$DATABASE_URL" \
-     --expect-database ralph --expect-current-hash 'sha256:old-or-none' \
+     --expect-database ralph --expect-current-hash 'sha256:reviewed-current' \
      --confirm-hash 'sha256:new'
    ```
 

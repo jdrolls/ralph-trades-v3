@@ -892,6 +892,56 @@ completion migration and excluded from current semantic certificate counts. The 
 is published only by the explicit hash-gated `scripts/archetype_catalog_sync.py`; ordinary scoped
 verifier runs cannot replace the denominator or stale unrelated keys.
 
+#### Canonical catalog publication
+
+Publication is a deliberate **read-only exporter → deterministic snapshot → dry-run/hash review → CAS sync → DB/API readback** pipeline. The exact exporter command is:
+
+```bash
+SOURCE_JSON="$(mktemp "${TMPDIR:-/tmp}/archetype-source.XXXXXX")"
+python3 scripts/archetype_catalog_export.py \
+  --database-url "$DATABASE_URL" \
+  --expect-database ralph \
+  --output "$SOURCE_JSON"
+chmod 0444 "$SOURCE_JSON"
+```
+
+Create and freeze the deterministic snapshot, validate it without database writes, then review its exact hash:
+
+```bash
+SNAPSHOT_JSON="$(mktemp "${TMPDIR:-/tmp}/archetype-snapshot.XXXXXX")"
+python3 scripts/archetype_catalog_snapshot.py --input "$SOURCE_JSON" --output "$SNAPSHOT_JSON"
+chmod 0444 "$SNAPSHOT_JSON"
+python3 scripts/archetype_catalog_sync.py "$SNAPSHOT_JSON"
+SNAPSHOT_HASH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_hash"])' "$SNAPSHOT_JSON")"
+printf 'review snapshot hash: %s\n' "$SNAPSHOT_HASH"
+```
+
+Apply only with explicit database identity, the reviewed new hash, and an exact compare-and-swap predecessor. First publication must use `--expect-current-hash none`; later publications must use the exact current reviewed hash:
+
+```bash
+python3 scripts/archetype_catalog_sync.py "$SNAPSHOT_JSON" \
+  --apply --database-url "$DATABASE_URL" \
+  --expect-database ralph \
+  --expect-current-hash none \
+  --confirm-hash "$SNAPSHOT_HASH"
+```
+
+Then verify the target explicitly on both readback surfaces (never with host-level default-port `psql`):
+
+```bash
+psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT current_database(), inet_server_port();'
+psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
+  'SELECT snapshot_hash,current_denominator,is_current FROM archetype_catalog_snapshots WHERE is_current=true;'
+curl -fsS -H "Authorization: Bearer $API_TOKEN" \
+  "$API_URL/api/forward-test/archetype-catalog" | jq '{snapshot,denominator,reconciliation}'
+```
+
+Mutable source authority comes from `instruments`, enabled `forward_test_config`, `instrument_roll_calendar`, base-qualified `winners` joined to their authoritative `runs` rows, `forward_test_bench`/`live_strategies` seating checks, `archetype_verdicts`, `archetype_certificates`, and `archetype_certificate_events`. Repository code owns the campaign strategy universe, semantic keys, slippage/bracket mappings, canonicalization, schema/content versions, execution fingerprints, validation, and reconciliation.
+
+`archetype_catalog_export.py` uses one `REPEATABLE READ, READ ONLY` transaction and verifies database name, server port, transaction read-only state, and isolation before reading. Source and snapshot files are unique temporary artifacts made read-only immediately after creation; do not edit or regenerate them between review and apply. Rollback is a new CAS publication of a previously reviewed immutable snapshot, using the currently published hash as the expected predecessor—not an in-place update or manual pointer change.
+
+Only the explicit sync stage writes catalog snapshots and targets. The pipeline never places orders; activates, rotates, seats, or unseats strategies; updates broad `live_strategies` state; or mutates prop-farm/trading accounts.
+
 **Migrations:** `scripts/migrate_2026-07-15_archetype_catalog.sql` +
 `scripts/migrate_2026-07-15_archetype_catalog_completion.sql`
 **Test:** `scripts/__tests__/migrate_archetype_catalog.test.sh` (disposable postgres:16)
