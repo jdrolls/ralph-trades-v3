@@ -45,6 +45,15 @@ describe('#1101 bounded SimRalph reconciliation', () => {
     expect(overCap.stderr).toContain('range contains 4 names, exceeding --limit 3');
   });
 
+  test('CLI rejects --limit 51 before CrossTrade or database access', async () => {
+    const result = await runCli(['--limit', '51']);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('--limit must be <= 50 (got \'51\')');
+    expect(result.stderr).not.toContain('missing required env var');
+    expect(result.stderr).not.toContain('CrossTrade /accounts');
+  });
+
   test('accepts exactly the requested numbered names', () => {
     for (const n of [53, 54, 55, 56]) {
       expect(numberedSimRalphInRange(`SimRalph-${n}`, range)).toBe(true);

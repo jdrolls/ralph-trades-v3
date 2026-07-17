@@ -62,9 +62,24 @@ def test_audit_is_read_only_and_requires_explicit_database_url():
     assert "manifest.status !== 'complete'" in AUDIT
     assert "manifest.requested_range?.from !== o.from" in AUDIT
     assert "duplicates" in AUDIT
+    assert "verification_scope: 'provider_db'" in AUDIT
+    assert "provider_db_agreement" in AUDIT
+    assert "exact_agreement: null" in AUDIT
+    assert "if (o.ntManifest)" in AUDIT
 
 
 def test_runbook_reconciliation_is_closed_range_and_capped():
     assert "--dry-run --from 53 --to 56 --limit 4 --json" in RUNBOOK
     assert "must be supplied together" in RUNBOOK
     assert "only exact" in RUNBOOK
+
+
+def test_capacity_reporter_is_operator_managed_by_default_and_never_provisions():
+    capacity = (ROOT / "Invoke-CapacityStage.ps1").read_text()
+    assert "ValidateRange(1, 600)" in capacity
+    assert "'operator_managed', 'ui_automation'" in capacity
+    assert "$ProvisioningMode = 'operator_managed'" in capacity
+    assert "provisioning_mode = $ProvisioningMode" in capacity
+    assert "provider_db_agreement" in capacity
+    assert "provider_db audit must not claim exact_agreement" in capacity
+    assert "Provision-SimRalphAccounts" not in capacity
