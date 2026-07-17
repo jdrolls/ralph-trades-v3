@@ -104,6 +104,19 @@ psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
 
 The first plan must show `mode = observe`; no applied action is expected. If the allocator exits nonzero, the wrapper sends `evidence-velocity-allocator FAILED` and exits nonzero so systemd exposes the failure.
 
+### Runtime privilege boundary
+
+After the #1099 persistence migration, apply the additive runtime-grant migration through an administrative or owning database connection. `runtime_role=ralph` identifies the scheduled grantee; do **not** run this migration through the runtime `DATABASE_URL`.
+
+```bash
+psql "$ADMIN_DATABASE_URL" -X -v ON_ERROR_STOP=1 -v runtime_role=ralph \
+  -f scripts/migrate_2026-07-17_evidence_velocity_runtime_grants.sql
+```
+
+The observe runtime can write and reread immutable allocator plans/actions and their trigger-expanded freshness, allocation, and blocker records. It can read baseline, applied-action, and rollback evidence. Only the plan/action default sequences receive `USAGE`; it has no repair-cycle table or sequence privileges. This migration adds no new direct grants on `forward_test_bench`, `live_strategies`, source tables, trading tables, or accounts; it does not revoke or describe pre-existing application-owner rights on those tables. The boundary is against newly introduced allocator-artifact and allocator-function privileges, not complete isolation of the existing application database owner.
+
+Observe runtime cannot execute apply, replacement, repair, rollback, or audit functions. In particular, persisting a fabricated `bounded_write` plan/action does not authorize a bench/live mutation. Those functions remain `SECURITY INVOKER`, are not executable by `PUBLIC`, and are owner/admin-only operations pending separately authorized apply-mode gates.
+
 ## Explicit non-scope
 
 This slice does not change certification thresholds, NinjaTrader account provisioning or account state, or LLM-driven SQL. It also does not weaken legality, eligibility, fill-reconciliation, or certificate gates. Any future bounded/campaign activation remains an explicit operator decision after the shadow-session gate; it is not authorized by the scheduled integration.
