@@ -1,0 +1,130 @@
+import { describe, expect, test } from 'bun:test';
+import { allocateTargets, applySelectedCertifiedReleases, buildPlan, classifyEvidence, classifySeat, planHash, validateExactTargets, type Action, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
+
+const asOf = '2026-07-17T12:00:00.000Z';
+const evidence: ExecutionEvidence = { execution_status: 'execution_verified', t0_count: 0, expected_counterfactual_signal: true, signal_emitted: true, expected_gate_blocked: false, live_orders: 1, broker_fills: 1, nt_fills: 1, reconciled_fills: 1, matched: 1, unmatched_bt: 0, unmatched_live: 0, reason: null, fresh: true };
+const seat: Seat = { id: 1, winner_id: '00000000-0000-0000-0000-000000000001', sim_account_id: 'a1', target_id: 't1', archetype_key: 'NQ|x', fingerprint: 'fp1', enabled: true, has_open_position: false, certificate_current_exact: false, enrolled_at: '2026-07-10T00:00:00.000Z', matched_trades: 1, evidence };
+function target(id: string, extra: Partial<CatalogTarget> = {}): CatalogTarget { return { target_id: id, archetype_key: `key-${id}`, fingerprint: `fp-${id}`, candidate_supply: 4, edge_validated_supply: 4, lifecycle_status: 'candidate_backed', catalog_blockers: [], pooled_matched: 10, certification_threshold: 20, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, current_lanes: 0, low_frequency: false, certificate_current_exact: false, inherited_same_fingerprint: false, ...extra }; }
+function candidate(targetId: string, n: number, extra: Partial<Candidate> = {}): Candidate { return { target_id: targetId, winner_id: `winner-${targetId}-${n}`, empirical_matched_velocity: n, projected_certification_days: 10 - n, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, low_frequency: false, legal: { data: true, edge: true, firm: true, instrument: true, session: true, roll: true, stop: true, enrollment: true }, ...extra }; }
+function accounts(n = 4): string[] { return Array.from({ length: n }, (_, i) => `account-${i + 1}`); }
+function input(extra: Partial<PlannerInput> = {}): PlannerInput { return { input_as_of: asOf, freshness: { catalog_as_of: asOf, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 }, targets: [target('t1')], candidates: [1, 2, 3, 4].map((n) => candidate('t1', n)), seats: [], available_account_ids: accounts(), ...extra }; }
+function exactRow(extra: Record<string, unknown> = {}) {
+  const target_identity = { strategy_type_id: 'orb', instrument_id: 'MNQ.v.0', contract_scale: 'micro', bracket_band: 'tight' };
+  const hasher = new Bun.CryptoHasher('sha256'); hasher.update(JSON.stringify({ bracket_band: 'tight', contract_scale: 'micro', instrument_id: 'MNQ.v.0', strategy_type_id: 'orb' }));
+  return { target_id: `sha256:${hasher.digest('hex')}`, target_identity, strategy_type_id: 'orb', instrument_id: 'MNQ.v.0', contract_scale: 'micro', bracket_band: 'tight', candidate_winner_ids: ['11111111-1111-4111-8111-111111111111'], edge_candidate_winner_ids: ['11111111-1111-4111-8111-111111111111'], candidate_supply: 1, edge_validated_supply: 1, identity_unavailable: false, ...extra };
+}
+
+describe('#1099 evidence velocity planner', () => {
+  test('classifies all eleven labels in definitive order despite unrelated optional nulls', () => {
+    const cases: Array<[SeatClassification, Partial<ExecutionEvidence>]> = [
+      ['blocked_data', { fresh: false }],
+      ['fidelity_failed', { t0_count: 1, expected_counterfactual_signal: null, signal_emitted: null, live_orders: null }],
+      ['no_counterfactual_signal', { expected_counterfactual_signal: false, signal_emitted: null, expected_gate_blocked: null }],
+      ['signal_not_emitted', { expected_counterfactual_signal: true, signal_emitted: false, live_orders: null }],
+      ['expected_gate_block', { expected_counterfactual_signal: null, signal_emitted: null, expected_gate_blocked: true }],
+      ['order_not_sent', { expected_counterfactual_signal: null, signal_emitted: true, live_orders: 0, broker_fills: null }],
+      ['broker_not_filled', { expected_counterfactual_signal: null, signal_emitted: null, live_orders: 1, broker_fills: 0, nt_fills: null }],
+      ['fill_not_reconciled', { expected_counterfactual_signal: null, signal_emitted: null, live_orders: null, nt_fills: 1, reconciled_fills: 0 }],
+      ['healthy_accruing', { expected_counterfactual_signal: null, signal_emitted: null, expected_gate_blocked: null, live_orders: null, broker_fills: null, nt_fills: null, reconciled_fills: null, matched: 1, t0_count: 0, execution_status: null }],
+      ['unknown_degraded', { expected_counterfactual_signal: null, signal_emitted: null, expected_gate_blocked: null, live_orders: null, broker_fills: null, nt_fills: null, reconciled_fills: null, matched: null, t0_count: null, execution_status: null }],
+    ];
+    for (const [classification, patch] of cases) expect(classifyEvidence({ ...evidence, ...patch })).toBe(classification);
+    expect(classifyEvidence(evidence, true)).toBe('certified');
+    expect(classifyEvidence({ ...evidence, fresh: false }, true)).toBe('blocked_data');
+    expect(classifyEvidence({ ...evidence, execution_status: 'exec_failed', t0_count: null }, true)).toBe('certified');
+    expect(classifyEvidence({ ...evidence, t0_count: 1, expected_counterfactual_signal: false })).toBe('fidelity_failed');
+    expect(classifyEvidence({ ...evidence, execution_status: 'quarantined' })).toBe('fidelity_failed');
+    expect(classifyEvidence({ ...evidence, reason: 'fidelity mismatch', expected_counterfactual_signal: null })).toBe('fidelity_failed');
+  });
+  test('fails closed for unavailable identity, bad hash, map/count mismatch, empty positive map, or non-subset edge map', () => {
+    for (const patch of [
+      { identity_unavailable: true }, { target_id: 'sha256:not-the-hash' }, { candidate_supply: 2 },
+      { target_identity: { strategy_type_id: 'orb', instrument_id: 'MNQ.v.0', contract_scale: 'micro' } },
+      { candidate_winner_ids: [], candidate_supply: 1 },
+      { edge_candidate_winner_ids: ['22222222-2222-4222-8222-222222222222'] },
+    ]) expect(() => validateExactTargets([exactRow(patch)])).toThrow();
+    expect(validateExactTargets([exactRow()])[0].candidate_winner_ids).toEqual(['11111111-1111-4111-8111-111111111111']);
+  });
+  test('uses the exact target map without cross-target candidate smearing', () => {
+    const allocations = allocateTargets(input({ targets: [target('a', { candidate_supply: 1, edge_validated_supply: 1 }), target('b', { candidate_supply: 1, edge_validated_supply: 1 })], candidates: [candidate('a', 1)], available_account_ids: accounts(2) }));
+    expect(allocations.find((row) => row.target_id === 'a')!.lanes[0].winner_id).toBe('winner-a-1');
+    expect(allocations.find((row) => row.target_id === 'b')!.lanes[0]).toMatchObject({ winner_id: null, blocker: 'zero_valid_candidate' });
+  });
+  test('selects candidates first then assigns the first stable free account, without a winner-account Cartesian product', () => {
+    const selected = allocateTargets(input({ candidates: [candidate('t1', 1)], available_account_ids: ['account-z', 'account-a', 'account-b'] }))[0].lanes;
+    expect(selected[0]).toMatchObject({ winner_id: 'winner-t1-1', sim_account_id: 'account-a', reason: 'selected' });
+    expect(selected.filter((lane) => lane.winner_id)).toHaveLength(1);
+  });
+  test('emits every target as exactly four total lanes with distinct selected winners and accounts', () => {
+    const plan = buildPlan(input({ targets: [target('a'), target('b')], candidates: [1,2,3,4].flatMap((n) => [candidate('a', n), candidate('b', n)]), available_account_ids: accounts(8) }));
+    expect(plan.target_allocations.map((row) => row.target_id)).toEqual(['a', 'b']);
+    expect(plan.target_allocations.every((row) => row.lanes.length === 4)).toBe(true);
+    const lanes = plan.target_allocations.flatMap((row) => row.lanes).filter((lane) => lane.reason === 'selected');
+    expect(new Set(lanes.map((lane) => lane.winner_id)).size).toBe(8);
+    expect(new Set(lanes.map((lane) => lane.sim_account_id)).size).toBe(8);
+  });
+  test('preserves current exact lanes, keeps global winner/account uniqueness, and never emits a fifth target lane', () => {
+    const current: Seat = { ...seat, target_id: 't1', winner_id: 'current-winner', sim_account_id: 'current-account' };
+    const allocations = allocateTargets(input({ targets: [target('t1', { current_lanes: 1 }), target('t2', { candidate_supply: 1, edge_validated_supply: 1 })], candidates: [candidate('t1', 1), { ...candidate('t2', 1), winner_id: 'winner-t1-1' }], seats: [current], available_account_ids: ['free-1', 'free-2'] }));
+    const lanes = allocations.flatMap((row) => row.lanes).filter((lane) => lane.winner_id);
+    expect(allocations[0].lanes[0]).toMatchObject({ winner_id: 'current-winner', sim_account_id: 'current-account', reason: 'current_exact' });
+    expect(new Set(lanes.map((lane) => lane.winner_id)).size).toBe(lanes.length);
+    expect(new Set(lanes.map((lane) => lane.sim_account_id)).size).toBe(lanes.length);
+    expect(allocations.every((row) => row.lanes.length === 4)).toBe(true);
+  });
+  test('makes capacity and target-specific machine-readable legality blockers explicit', () => {
+    expect(allocateTargets(input({ candidates: [], targets: [target('t1', { candidate_supply: 0, edge_validated_supply: 0 })] }))[0].blockers).toContain('candidate_supply');
+    expect(allocateTargets(input({ available_account_ids: [] }))[0].blockers).toContain('capacity');
+    expect(allocateTargets(input({ candidates: [candidate('t1', 1, { legal: { data: true, edge: false } })] }))[0].blockers).toContain('edge_legality');
+    expect(allocateTargets(input({ candidates: [candidate('t1', 1, { legal: { data: false } })] }))[0].blockers).toContain('blocked_data');
+    expect(allocateTargets(input({ candidates: [candidate('t1', 1, { legal: { data: true, edge: true, firm: false } })] }))[0].blockers).toContain('firm_legality');
+  });
+  test('keeps breadth, low-frequency visibility, and near-certification priority deterministic', () => {
+    const breadth = allocateTargets(input({ targets: [target('a'), target('b')], candidates: [1,2,3,4].flatMap((n) => [candidate('a', n), candidate('b', n)]), available_account_ids: accounts(2) }));
+    expect(breadth.map((row) => row.lanes.filter((lane) => lane.reason === 'selected').length)).toEqual([1, 1]);
+    const targets = ['a', 'b', 'c', 'd'].map((id, index) => target(id, { low_frequency: index === 3, opportunity_rate: index === 3 ? 0 : 10, candidate_supply: 1, edge_validated_supply: 1 }));
+    const lowFrequency = allocateTargets(input({ targets, candidates: targets.map((row) => candidate(row.target_id, 1)), available_account_ids: accounts(4) }));
+    expect(lowFrequency.find((row) => row.target_id === 'd')!.lanes[0].winner_id).not.toBeNull();
+    const high = target('high', { pooled_matched: 19, opportunity_rate: 1, candidate_supply: 1, edge_validated_supply: 1 }); const low = target('low', { pooled_matched: 0, opportunity_rate: 2, candidate_supply: 1, edge_validated_supply: 1 });
+    expect(allocateTargets(input({ targets: [low, high], candidates: [candidate('low', 1), candidate('high', 1)], available_account_ids: accounts(1) })).find((row) => row.target_id === 'high')!.lanes[0].winner_id).not.toBeNull();
+  });
+  test('uses realistic free capacity rather than a fixed seat constant', () => {
+    const targets = Array.from({ length: 5 }, (_, i) => target(`t${i}`, { candidate_supply: 4, edge_validated_supply: 4 }));
+    const candidates = targets.flatMap((row) => [1, 2, 3, 4].map((n) => candidate(row.target_id, n)));
+    const occupied = Array.from({ length: 38 }, (_, i) => ({ ...seat, id: i + 1, target_id: null, winner_id: `occupied-winner-${i}`, sim_account_id: `occupied-${i}` }));
+    const free = Array.from({ length: 17 }, (_, i) => `free-${String(i + 1).padStart(2, '0')}`);
+    const selected = allocateTargets(input({ targets, candidates, seats: occupied, available_account_ids: free }))
+      .flatMap((row) => row.lanes).filter((lane) => lane.reason === 'selected');
+    expect(selected).toHaveLength(17);
+    expect(selected.map((lane) => lane.sim_account_id).sort()).toEqual(free);
+  });
+  test('plan and hash are deterministic for an explicit input_as_of', () => {
+    const one = buildPlan(input()); const two = buildPlan(input()); expect(two).toEqual(one); expect(planHash(two)).toBe(planHash(one));
+  });
+  test('caps only mutating seat dispositions at ten', () => {
+    const seats = Array.from({ length: 11 }, (_, index) => ({ ...seat, id: index + 1, target_id: null, winner_id: `00000000-0000-0000-0000-${String(index + 1).padStart(12, '0')}`, certificate_current_exact: true }));
+    expect(buildPlan(input({ seats, max_changes: 10 })).summary).toMatchObject({ release_certified: 10, blocked: 1 });
+  });
+  test('releases an exact certified dedicated seat but never allocates inherited fingerprint coverage', () => {
+    expect(classifySeat({ ...seat, certificate_current_exact: true }, asOf)).toMatchObject({ disposition: 'release_certified', classification: 'certified' });
+    expect(classifySeat({ ...seat, has_open_position: true, certificate_current_exact: true }, asOf)).toMatchObject({ disposition: 'blocked', classification: 'certified', reason: 'open_position' });
+    const allocation = allocateTargets(input({ targets: [target('t1', { inherited_same_fingerprint: true })] }))[0];
+    expect(allocation.lanes.every((lane) => lane.winner_id === null)).toBe(true); expect(allocation.blockers).toContain('inherited_same_fingerprint');
+  });
+  test('stale catalog blocks writes and records blocked data', () => {
+    const plan = buildPlan(input({ seats: [{ ...seat, target_id: null }], freshness: { catalog_as_of: '2026-07-15T00:00:00Z', archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 1 } }));
+    expect(plan.freshness.fresh).toBe(false); expect(plan.actions[0]).toMatchObject({ classification: 'blocked_data', disposition: 'blocked' }); expect(plan.target_allocations[0].blockers).toContain('blocked_data');
+  });
+  test('rolls back the complete selected release set when a later action refuses', async () => {
+    const released = new Set<number>(); const actions: Action[] = [
+      { key: 'release-1', disposition: 'release_certified', classification: 'certified', live_strategy_id: 1, winner_id: seat.winner_id, fingerprint: 'fp-1', reason: 'certified', projected_days: null },
+      { key: 'release-2', disposition: 'release_certified', classification: 'certified', live_strategy_id: 2, winner_id: '00000000-0000-0000-0000-000000000002', fingerprint: 'fp-2', reason: 'certified', projected_days: null },
+    ];
+    const transaction: ReleaseTransaction = async (operation) => { const before = new Set(released); try { return await operation(async (action) => { if (action.live_strategy_id === 2) return [{ applied: false, detail: 'refused: daily seat-change cap' }]; released.add(action.live_strategy_id); return [{ applied: true, detail: 'released' }]; }); } catch (error) { released.clear(); for (const id of before) released.add(id); throw error; } };
+    await expect(applySelectedCertifiedReleases(actions, transaction)).rejects.toThrow('release release-2 not applied'); expect(released).toEqual(new Set());
+  });
+  test('accepts only explicit already-applied idempotency as a non-applied release outcome', async () => {
+    const action: Action = { key: 'release-idempotent', disposition: 'release_certified', classification: 'certified', live_strategy_id: 1, winner_id: seat.winner_id, fingerprint: 'fp-1', reason: 'certified', projected_days: null };
+    expect(await applySelectedCertifiedReleases([action], async (operation) => operation(async () => [{ applied: false, detail: 'idempotent: already applied' }]))).toEqual([{ applied: false, detail: 'idempotent: already applied' }]);
+  });
+});
