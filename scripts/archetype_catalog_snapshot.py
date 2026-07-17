@@ -135,7 +135,8 @@ def _is_candidate(winner: dict[str, Any]) -> bool:
 
 
 def _candidate_rows(source: dict[str, Any], active_instrument_ids: set[str]) -> dict[str, list[dict[str, Any]]]:
-    by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    """Index candidates by exact target identity, never by semantic key alone."""
+    by_target_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
     required = {
         "id", "instrument_id", "strategy_type_id", "contract_size", "parameters",
         "discovery_volume", "edge_status", "enrollment_eligible", "net_profit",
@@ -158,15 +159,14 @@ def _candidate_rows(source: dict[str, Any], active_instrument_ids: set[str]) -> 
         parameters = winner["parameters"]
         if not isinstance(parameters, dict) or "sl_ticks" not in parameters:
             raise ValueError(f"winner {winner['id']} lacks sl_ticks")
-        record = {
-            "instrument_id": winner["instrument_id"],
-            "contract_size": winner["contract_size"],
+        identity = {
             "strategy_type_id": strategy_type,
-            "slippage_tier": _slippage_tier(strategy_type),
-            "sl_ticks": parameters["sl_ticks"],
+            "instrument_id": winner["instrument_id"],
+            "contract_scale": catalog._verifier.contract_scale(winner["contract_size"]),
+            "bracket_band": catalog._verifier.bracket_band(parameters["sl_ticks"]),
         }
-        by_key[catalog.derive_key(record)].append(winner)
-    return by_key
+        by_target_id[catalog.target_id_for_identity(identity)].append(winner)
+    return by_target_id
 
 
 def build_snapshot(source: dict[str, Any], *, baseline_denominator: int = 136) -> dict[str, Any]:
@@ -179,7 +179,7 @@ def build_snapshot(source: dict[str, Any], *, baseline_denominator: int = 136) -
         raise ValueError("source has no active instruments")
     active_instrument_ids = {str(row["instrument_id"]) for row in instruments}
     winners = list(source["winners"])
-    candidate_by_key = _candidate_rows(source, active_instrument_ids)
+    candidate_by_target_id = _candidate_rows(source, active_instrument_ids)
     evidence: dict[str, dict[str, Any]] = {}
     legacy_evidence: list[dict[str, Any]] = []
     for row in source["current_evidence"]:
@@ -223,12 +223,19 @@ def build_snapshot(source: dict[str, Any], *, baseline_denominator: int = 136) -
                     }
                     key = catalog.derive_key(base)
                     fingerprint = catalog.execution_fingerprint(key)
-                    candidates = candidate_by_key.get(key, [])
-                    candidate_ids = [str(row["id"]) for row in candidates if _is_candidate(row)]
-                    edge_candidates = [
+                    target_identity = {
+                        "strategy_type_id": strategy_type,
+                        "instrument_id": instrument_id,
+                        "contract_scale": catalog._verifier.contract_scale(contract_size),
+                        "bracket_band": catalog._verifier.bracket_band(sl_ticks),
+                    }
+                    target_id = catalog.target_id_for_identity(target_identity)
+                    candidates = candidate_by_target_id.get(target_id, [])
+                    candidate_ids = sorted(str(row["id"]) for row in candidates if _is_candidate(row))
+                    edge_candidates = sorted(
                         str(row["id"]) for row in candidates
                         if _is_candidate(row) and row["edge_status"] == "edge_validated"
-                    ]
+                    )
                     blockers = set()
                     if edge_candidates and not any(bool(row.get("enrollment_eligible", False)) for row in candidates if str(row["id"]) in edge_candidates):
                         blockers.add("enrollment_guard")
@@ -244,15 +251,10 @@ def build_snapshot(source: dict[str, Any], *, baseline_denominator: int = 136) -
                         row["execution_fingerprint"] for row in history.get(key, [])
                         if row.get("superseded_at") or row.get("event_type") == "superseded"
                     })
-                    target_identity = {
-                        "strategy_type_id": strategy_type,
-                        "instrument_id": instrument_id,
-                        "contract_scale": catalog._verifier.contract_scale(contract_size),
-                        "bracket_band": catalog._verifier.bracket_band(sl_ticks),
-                    }
                     records.append({
                         **base,
-                        "target_id": catalog.content_hash(target_identity),
+                        "target_id": target_id,
+                        "target_identity": target_identity,
                         "execution_fingerprint": fingerprint,
                         "instrument_active": True,
                         "firm_allowed": firm_allowed,

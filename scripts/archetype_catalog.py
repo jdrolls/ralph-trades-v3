@@ -15,7 +15,7 @@ import os
 from collections import Counter
 from typing import Any, Iterable
 
-CATALOG_SCHEMA_VERSION = "archetype-catalog/v2"
+CATALOG_SCHEMA_VERSION = "archetype-catalog/v3"
 SOURCE_SCHEMA_VERSION = "archetype-source/v1"
 BASELINE_VERSION = "issue-1095-planning-count/2026-07-15"
 KEY_SCHEMA_VERSION = "archetype-key/v1"
@@ -47,6 +47,9 @@ _verifier = _load_verifier()
 KEY_SCHEMA_VERSION = _verifier.ARCHETYPE_KEY_SCHEMA_VERSION
 FINGERPRINT_SCHEMA_VERSION = _verifier.EXECUTION_FINGERPRINT_SCHEMA_VERSION
 SEMANTIC_COMPONENTS = _verifier.EXECUTION_FINGERPRINT_COMPONENTS
+TARGET_IDENTITY_FIELDS = (
+    "strategy_type_id", "instrument_id", "contract_scale", "bracket_band",
+)
 
 
 def canonical_json(value: Any) -> str:
@@ -55,6 +58,31 @@ def canonical_json(value: Any) -> str:
 
 def content_hash(value: Any) -> str:
     return "sha256:" + hashlib.sha256(canonical_json(value).encode()).hexdigest()
+
+
+def target_identity(record: dict[str, Any]) -> dict[str, str]:
+    """Return the canonical, lossless identity used to derive a target id."""
+    supplied = record.get("target_identity")
+    if supplied is None:
+        # Kept for pure reducer callers; snapshots always supply this explicitly.
+        supplied = {
+            "strategy_type_id": record.get("strategy_type_id"),
+            "instrument_id": record.get("instrument_id"),
+            "contract_scale": _verifier.contract_scale(record.get("contract_size")),
+            "bracket_band": _verifier.bracket_band(record.get("sl_ticks")),
+        }
+    if not isinstance(supplied, dict) or set(supplied) != set(TARGET_IDENTITY_FIELDS):
+        raise ValueError("target identity must contain exactly the canonical identity fields")
+    identity = {field: supplied[field] for field in TARGET_IDENTITY_FIELDS}
+    if not all(isinstance(value, str) and value for value in identity.values()):
+        raise ValueError("target identity fields must be non-empty strings")
+    return identity
+
+
+def target_id_for_identity(identity: dict[str, Any]) -> str:
+    """Hash the canonical target identity; shared by snapshot, sync, and tests."""
+    normalized = target_identity({"target_identity": identity})
+    return content_hash(normalized)
 
 
 def derive_key(record: dict[str, Any]) -> str:
@@ -127,7 +155,7 @@ def _state(aggregate: dict[str, Any]) -> tuple[str, list[str]]:
 
 def _new_aggregate(record: dict[str, Any]) -> dict[str, Any]:
     return {
-        "target_ids": set(), "strategy_types": set(), "instrument_ids": set(),
+        "targets": {}, "strategy_types": set(), "instrument_ids": set(),
         "candidate_ids": set(), "edge_candidate_ids": set(), "seat_ids": set(),
         "winner_ids": set(), "blockers": set(), "instrument_active": True,
         "firm_allowed": False, "roll_blocked": False, "certifying": False,
@@ -137,11 +165,51 @@ def _new_aggregate(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _fold_record(aggregate: dict[str, Any], record: dict[str, Any]) -> None:
-    aggregate["target_ids"].update(_string_set(record.get("target_id")))
+    identity = target_identity(record)
+    expected_target_id = target_id_for_identity(identity)
+    target_id = record.get("target_id", expected_target_id)
+    if target_id != expected_target_id:
+        raise ValueError("target id does not match canonical target identity")
+    candidate_ids = sorted(_string_set(record.get("candidate_ids")))
+    edge_candidate_ids = sorted(_string_set(record.get("edge_candidate_ids")))
+    if not set(edge_candidate_ids).issubset(candidate_ids):
+        raise ValueError("edge candidate ids must be a subset of candidate ids")
+    target_state_input = {
+        "blockers": set(_string_set(record.get("blockers"))),
+        "instrument_active": bool(record.get("instrument_active", False)),
+        "firm_allowed": bool(record.get("firm_allowed", False)),
+        "roll_blocked": bool(record.get("roll_blocked", False)),
+        "certifying": bool(record.get("certifying", False)),
+        "certified": bool(record.get("certified", False)),
+        "reopened": bool(record.get("reopened", False)),
+        "supply": len(candidate_ids),
+        "edge_validated_supply": len(edge_candidate_ids),
+    }
+    target_lifecycle, target_blockers = _state(target_state_input)
+    exact_target = {
+        "target_id": target_id,
+        "target_identity": identity,
+        "strategy_type_id": identity["strategy_type_id"],
+        "instrument_id": identity["instrument_id"],
+        "contract_scale": identity["contract_scale"],
+        "bracket_band": identity["bracket_band"],
+        "candidate_winner_ids": candidate_ids,
+        "edge_candidate_winner_ids": edge_candidate_ids,
+        "candidate_supply": len(candidate_ids),
+        "edge_validated_supply": len(edge_candidate_ids),
+        "lifecycle_status": target_lifecycle,
+        "lane": LANE_BY_STATE[target_lifecycle],
+        "primary_blocker": _primary_blocker(target_blockers),
+        "blockers": target_blockers,
+    }
+    prior = aggregate["targets"].get(target_id)
+    if prior is not None and prior != exact_target:
+        raise ValueError("contradictory duplicate target identity")
+    aggregate["targets"][target_id] = exact_target
     aggregate["strategy_types"].update(_string_set(record.get("strategy_type_id")))
     aggregate["instrument_ids"].update(_string_set(record.get("instrument_id")))
-    aggregate["candidate_ids"].update(_string_set(record.get("candidate_ids")))
-    aggregate["edge_candidate_ids"].update(_string_set(record.get("edge_candidate_ids")))
+    aggregate["candidate_ids"].update(candidate_ids)
+    aggregate["edge_candidate_ids"].update(edge_candidate_ids)
     aggregate["seat_ids"].update(_string_set(record.get("contributing_seat_ids")))
     aggregate["winner_ids"].update(_string_set(record.get("contributing_winner_ids")))
     aggregate["blockers"].update(_string_set(record.get("blockers")))
@@ -204,7 +272,8 @@ def build_catalog(
             "blockers": blockers,
             "supply": aggregate["supply"],
             "edge_validated_supply": aggregate["edge_validated_supply"],
-            "target_ids": sorted(aggregate["target_ids"]),
+            "target_ids": sorted(aggregate["targets"]),
+            "targets": [aggregate["targets"][target_id] for target_id in sorted(aggregate["targets"])],
             "strategy_types": sorted(aggregate["strategy_types"]),
             "instrument_ids": sorted(aggregate["instrument_ids"]),
             "contributing_seat_ids": sorted(aggregate["seat_ids"]),
@@ -302,6 +371,26 @@ def validate_report(report: dict[str, Any]) -> None:
         if target_ids.intersection(ids):
             raise ValueError(f"duplicate target identity under key {key}")
         target_ids.update(ids)
+        targets = entry.get("targets")
+        if not isinstance(targets, list) or [target.get("target_id") for target in targets] != ids:
+            raise ValueError(f"catalog key {key} has invalid exact target maps")
+        for target in targets:
+            identity = target_identity({"target_identity": target.get("target_identity")})
+            if target.get("target_id") != target_id_for_identity(identity):
+                raise ValueError(f"target id does not rehash for {key}")
+            for field in TARGET_IDENTITY_FIELDS:
+                if target.get(field) != identity[field]:
+                    raise ValueError(f"target scalar identity mismatch for {key}")
+            candidates = target.get("candidate_winner_ids")
+            edge_candidates = target.get("edge_candidate_winner_ids")
+            if candidates != sorted(set(candidates or [])) or edge_candidates != sorted(set(edge_candidates or [])):
+                raise ValueError(f"target candidate maps must be sorted and unique for {key}")
+            if target.get("candidate_supply") != len(candidates) or target.get("edge_validated_supply") != len(edge_candidates):
+                raise ValueError(f"target candidate counts do not match maps for {key}")
+            if not set(edge_candidates).issubset(candidates):
+                raise ValueError(f"target edge candidate map is not scoped to candidates for {key}")
+            if target.get("lifecycle_status") not in LIFECYCLE or target.get("lane") != LANE_BY_STATE[target["lifecycle_status"]]:
+                raise ValueError(f"invalid exact target lifecycle/lane for {key}")
     current_lines = {line.get("id") for line in reconciliation if line.get("kind") == "current_target"}
     if current_lines != keys:
         raise ValueError("reconciliation current-target lines do not match catalog keys")

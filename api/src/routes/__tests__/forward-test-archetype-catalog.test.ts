@@ -1,5 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 
 process.env.RALPH_API_INTERNAL_SECRET = 'catalog-test-secret-32-characters!!';
 let responses: any[][] = [];
@@ -15,7 +16,7 @@ function snapshot(current = 0, overrides: Record<string, unknown> = {}) {
   return [{
     id: 1,
     snapshot_hash: 'sha256:snapshot',
-    catalog_schema_version: 'archetype-catalog/v2',
+    catalog_schema_version: 'archetype-catalog/v3',
     key_schema_version: 'archetype-key/v1',
     fingerprint_schema_version: 'execution-fingerprint/v1',
     baseline_version: 'issue-1095-planning-count/2026-07-15',
@@ -30,6 +31,15 @@ function snapshot(current = 0, overrides: Record<string, unknown> = {}) {
 }
 
 function target(key: string, lifecycle: string, lane: number, extra: Record<string, unknown> = {}) {
+  const target_identity = {
+    strategy_type_id: `strategy-${key}`, instrument_id: 'MNQ.v.0', contract_scale: 'micro', bracket_band: 'tight',
+  };
+  const target_id = `sha256:${createHash('sha256').update(JSON.stringify({
+    bracket_band: target_identity.bracket_band, contract_scale: target_identity.contract_scale,
+    instrument_id: target_identity.instrument_id, strategy_type_id: target_identity.strategy_type_id,
+  })).digest('hex')}`;
+  const candidate_winner_ids = lane > 0 ? ['11111111-1111-4111-8111-111111111111'] : [];
+  const edge_candidate_winner_ids = lane > 1 ? ['11111111-1111-4111-8111-111111111111'] : [];
   return {
     key,
     key_schema_version: 'archetype-key/v1',
@@ -41,8 +51,12 @@ function target(key: string, lifecycle: string, lane: number, extra: Record<stri
     lane,
     primary_blocker: null,
     blockers: [],
-    candidate_supply: lane > 0 ? 1 : 0,
-    edge_validated_supply: lane > 1 ? 1 : 0,
+    candidate_supply: candidate_winner_ids.length,
+    edge_validated_supply: edge_candidate_winner_ids.length,
+    target_id, target_identity, strategy_type_id: target_identity.strategy_type_id,
+    instrument_id: target_identity.instrument_id, contract_scale: target_identity.contract_scale,
+    bracket_band: target_identity.bracket_band, candidate_winner_ids, edge_candidate_winner_ids,
+    identity_unavailable: false,
     current_status: null,
     latest_event_type: null,
     latest_event_lifecycle: null,
@@ -88,6 +102,10 @@ describe('authenticated archetype catalog read model', () => {
       no_supply: 1, no_edge_validated: 1, enrollment_guard: 0, capacity: 0, other: 0,
     });
     expect(body.history[0].event_type).toBe('superseded');
+    expect(body.entries[2].targets[0]).toMatchObject({
+      target_identity: { strategy_type_id: 'strategy-C', instrument_id: 'MNQ.v.0' },
+      candidate_winner_ids: ['11111111-1111-4111-8111-111111111111'],
+    });
   });
 
   test('returns a deterministic valid empty snapshot', async () => {
@@ -132,6 +150,14 @@ describe('authenticated archetype catalog read model', () => {
 
   test('contradictory same-key projections fail loud', async () => {
     responses = [snapshot(1), [target('A', 'eligible', 2), target('A', 'certifying', 3)], []];
+    expect((await router.request('/api/forward-test/archetype-catalog', { headers: auth })).status).toBe(500);
+  });
+
+  test('invalid exact target hash or empty positive candidate map fails loud', async () => {
+    responses = [snapshot(1), [target('A', 'eligible', 2, { target_id: 'sha256:not-the-canonical-hash' })], []];
+    expect((await router.request('/api/forward-test/archetype-catalog', { headers: auth })).status).toBe(500);
+
+    responses = [snapshot(1), [target('A', 'eligible', 2, { candidate_winner_ids: [] })], []];
     expect((await router.request('/api/forward-test/archetype-catalog', { headers: auth })).status).toBe(500);
   });
 });
