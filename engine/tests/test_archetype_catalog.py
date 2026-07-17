@@ -17,8 +17,7 @@ CAMPAIGN = [
 
 
 def row(strategy, *, instrument="MNQ.v.0", size=.5, sl=16, candidates=(), edge=(), **extra):
-    return {
-        "target_id": f"{strategy}:{instrument}:{size}:{sl}",
+    record = {
         "instrument_id": instrument,
         "contract_size": size,
         "strategy_type_id": strategy,
@@ -30,6 +29,14 @@ def row(strategy, *, instrument="MNQ.v.0", size=.5, sl=16, candidates=(), edge=(
         "firm_allowed": True,
         **extra,
     }
+    record["target_identity"] = {
+        "strategy_type_id": strategy,
+        "instrument_id": instrument,
+        "contract_scale": catalog._verifier.contract_scale(size),
+        "bracket_band": catalog._verifier.bracket_band(sl),
+    }
+    record["target_id"] = catalog.target_id_for_identity(record["target_identity"])
+    return record
 
 
 def entry(report, suffix):
@@ -97,15 +104,28 @@ def test_all_lifecycle_lanes_and_blocker_precedence_are_explicit():
 
 
 def test_duplicate_key_preserves_hard_blocker_and_unions_provenance():
-    active = row("orb", candidates=("a",), edge=("a",), target_id="active")
-    inactive = row("donchian", candidates=("b",), edge=("b",), target_id="inactive", instrument_active=False)
+    active = row("orb", candidates=("a",), edge=("a",))
+    inactive = row("donchian", candidates=("b",), edge=("b",), instrument_active=False)
     report = catalog.build_catalog([active, inactive])
     assert len(report["entries"]) == 1
     item = report["entries"][0]
     assert item["state"] == "blocked"
     assert item["blocker"] == "instrument_unavailable"
     assert item["supply"] == 2
-    assert sorted(item["target_ids"]) == ["active", "inactive"]
+    assert len(item["target_ids"]) == 2
+    assert {target["strategy_type_id"] for target in item["targets"]} == {"orb", "donchian"}
+
+
+def test_exact_targets_rehash_and_keep_candidate_maps_scoped_to_identity():
+    first = row("orb", candidates=("a",), edge=("a",))
+    second = row("donchian", candidates=("b",), edge=("b",))
+    report = catalog.build_catalog([first, second])
+    item = report["entries"][0]
+    maps = {target["strategy_type_id"]: target for target in item["targets"]}
+    assert maps["orb"]["candidate_winner_ids"] == ["a"]
+    assert maps["donchian"]["candidate_winner_ids"] == ["b"]
+    assert maps["orb"]["target_id"] == catalog.target_id_for_identity(maps["orb"]["target_identity"])
+    catalog.validate_report(report)
 
 
 def test_reconciliation_is_truthful_for_count_only_136_baseline_and_deterministic():

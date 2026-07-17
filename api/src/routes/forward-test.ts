@@ -35,6 +35,7 @@
 
 import { Hono } from 'hono';
 import * as fs from 'fs';
+import { createHash } from 'node:crypto';
 import { sql } from '../db';
 import { requireBearerAuth } from '../middleware/auth';
 
@@ -43,7 +44,57 @@ router.use('/api/forward-test/archetype-catalog', requireBearerAuth);
 
 // GET /api/forward-test/archetype-catalog
 // #1098 authenticated target-first read model. It exposes campaign aggregates
-// and semantic certificate identity, never internal seat/winner identifiers.
+// and semantic certificate identity plus exact target candidate maps for #1099.
+const TARGET_IDENTITY_FIELDS = ['strategy_type_id', 'instrument_id', 'contract_scale', 'bracket_band'] as const;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const object = value as Record<string, unknown>;
+    return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function targetIdForIdentity(identity: Record<string, unknown>): string {
+  return `sha256:${createHash('sha256').update(canonicalJson(identity)).digest('hex')}`;
+}
+
+function exactTarget(row: any) {
+  if (row.identity_unavailable === true) throw new Error(`target identity unavailable for ${row.target_id}; republish required`);
+  const identity = row.target_identity;
+  if (!identity || typeof identity !== 'object' || Array.isArray(identity) ||
+      Object.keys(identity).length !== TARGET_IDENTITY_FIELDS.length ||
+      TARGET_IDENTITY_FIELDS.some((field) => typeof identity[field] !== 'string' || identity[field] !== row[field])) {
+    throw new Error(`invalid target identity for ${row.target_id}`);
+  }
+  if (targetIdForIdentity(identity) !== row.target_id) throw new Error(`target id hash mismatch for ${row.target_id}`);
+  for (const name of ['candidate_winner_ids', 'edge_candidate_winner_ids'] as const) {
+    const values = row[name];
+    if (!Array.isArray(values) || values.some((value) => typeof value !== 'string' || !UUID_RE.test(value)) ||
+        JSON.stringify(values) !== JSON.stringify([...new Set(values)].sort())) {
+      throw new Error(`invalid ${name} for ${row.target_id}`);
+    }
+  }
+  if (!row.edge_candidate_winner_ids.every((id: string) => row.candidate_winner_ids.includes(id)) ||
+      Number(row.candidate_supply) !== row.candidate_winner_ids.length ||
+      Number(row.edge_validated_supply) !== row.edge_candidate_winner_ids.length ||
+      (Number(row.candidate_supply) > 0 && row.candidate_winner_ids.length === 0) ||
+      (Number(row.edge_validated_supply) > 0 && row.edge_candidate_winner_ids.length === 0)) {
+    throw new Error(`target candidate map/count mismatch for ${row.target_id}`);
+  }
+  return {
+    target_id: row.target_id, target_identity: identity,
+    strategy_type_id: row.strategy_type_id, instrument_id: row.instrument_id,
+    contract_scale: row.contract_scale, bracket_band: row.bracket_band,
+    candidate_winner_ids: row.candidate_winner_ids,
+    edge_candidate_winner_ids: row.edge_candidate_winner_ids,
+    candidate_supply: Number(row.candidate_supply),
+    edge_validated_supply: Number(row.edge_validated_supply),
+  };
+}
+
 router.get('/api/forward-test/archetype-catalog', async (c) => {
   try {
     const snapshots = await sql`
@@ -54,7 +105,7 @@ router.get('/api/forward-test/archetype-catalog', async (c) => {
     ` as any[];
     if (snapshots.length !== 1) throw new Error(`expected exactly one current catalog snapshot, found ${snapshots.length}`);
     const snapshot = snapshots[0];
-    if (snapshot.catalog_schema_version !== 'archetype-catalog/v2' ||
+    if (snapshot.catalog_schema_version !== 'archetype-catalog/v3' ||
         snapshot.key_schema_version !== 'archetype-key/v1' ||
         snapshot.fingerprint_schema_version !== 'execution-fingerprint/v1') {
       throw new Error(`unknown catalog schema for snapshot ${snapshot.id}`);
@@ -63,6 +114,8 @@ router.get('/api/forward-test/archetype-catalog', async (c) => {
       SELECT t.archetype_key AS key,t.key_schema_version,t.execution_fingerprint,
              t.fingerprint_schema_version,t.strategy_types,t.instrument_ids,t.lifecycle_status,
              t.lane,t.primary_blocker,t.blockers,t.candidate_supply,t.edge_validated_supply,
+             t.target_id,t.target_identity,t.strategy_type_id,t.instrument_id,t.contract_scale,t.bracket_band,
+             t.candidate_winner_ids,t.edge_candidate_winner_ids,t.identity_unavailable,
              av.status AS current_status,ev.event_type AS latest_event_type,
              ev.resulting_lifecycle AS latest_event_lifecycle
       FROM archetype_catalog_targets t
@@ -130,20 +183,32 @@ router.get('/api/forward-test/archetype-catalog', async (c) => {
             : row.lifecycle_status;
       const lane = lifecycle === 'certified' ? 4 : lifecycle === 'certifying' ? 3
         : lifecycle === 'eligible' ? 2 : lifecycle === 'candidate_backed' ? 1 : 0;
+      const target = { ...exactTarget(row), lifecycle_status: lifecycle, lane,
+        primary_blocker: row.primary_blocker, blockers: row.blockers ?? [] };
       const existing = byKey.get(row.key);
       if (!existing) {
-        byKey.set(row.key, { ...row, lifecycle_status: lifecycle, lane,
+        const { target_id, target_identity, strategy_type_id, instrument_id, contract_scale, bracket_band,
+          candidate_winner_ids, edge_candidate_winner_ids, identity_unavailable, ...aggregate } = row;
+        byKey.set(row.key, { ...aggregate, lifecycle_status: lifecycle, lane,
           target_count: 1, strategy_types: [...(row.strategy_types ?? [])],
-          instrument_ids: [...(row.instrument_ids ?? [])] });
+          instrument_ids: [...(row.instrument_ids ?? [])], targets: [target] });
       } else {
-        if (existing.execution_fingerprint !== row.execution_fingerprint || existing.lifecycle_status !== lifecycle) {
+        if (existing.execution_fingerprint !== row.execution_fingerprint) {
           throw new Error(`contradictory current target projection for key ${row.key}`);
+        }
+        if (existing.targets.some((prior: any) => prior.target_id === target.target_id)) {
+          throw new Error(`duplicate exact target projection for key ${row.key}`);
         }
         existing.target_count++;
         existing.strategy_types = [...new Set([...existing.strategy_types, ...(row.strategy_types ?? [])])].sort();
         existing.instrument_ids = [...new Set([...existing.instrument_ids, ...(row.instrument_ids ?? [])])].sort();
-        existing.candidate_supply = Math.max(existing.candidate_supply, row.candidate_supply);
-        existing.edge_validated_supply = Math.max(existing.edge_validated_supply, row.edge_validated_supply);
+        existing.candidate_supply += Number(row.candidate_supply);
+        existing.edge_validated_supply += Number(row.edge_validated_supply);
+        if (lane > existing.lane) {
+          existing.lifecycle_status = lifecycle;
+          existing.lane = lane;
+        }
+        existing.targets.push(target);
       }
     }
     const entries = [...byKey.values()].sort((a, b) => a.key.localeCompare(b.key));

@@ -85,6 +85,14 @@ FROM archetype_verdicts v WHERE c.archetype_key=v.archetype_key
 SQL
 p < "$ROOT/scripts/migrate_2026-07-15_archetype_catalog_completion.sql" >/dev/null
 p < "$ROOT/scripts/migrate_2026-07-15_archetype_catalog_completion.sql" >/dev/null
+# A pre-#1110 target has only aggregate metadata. Its hash cannot be reversed,
+# so the additive migration must explicitly require republish rather than
+# inventing exact identity or candidate maps.
+p -c "INSERT INTO archetype_catalog_snapshots (snapshot_hash,catalog_schema_version,key_schema_version,fingerprint_schema_version,baseline_version,baseline_denominator,current_denominator,denominator_delta,reconciliation,source_versions,is_current) VALUES ('legacy-target-snapshot','archetype-catalog/v2','archetype-key/v1','execution-fingerprint/v1','legacy',1,1,0,'[]','{}',false)" >/dev/null
+p -c "INSERT INTO archetype_catalog_targets (snapshot_id,target_id,archetype_key,key_schema_version,execution_fingerprint,fingerprint_schema_version,strategy_types,instrument_ids,lifecycle_status,lane,candidate_supply,edge_validated_supply) VALUES ((SELECT id FROM archetype_catalog_snapshots WHERE snapshot_hash='legacy-target-snapshot'),'sha256:legacy-unrecoverable','ES|micro|stop_breakout|tight','archetype-key/v1','$SEMANTIC_FP','execution-fingerprint/v1','[\"orb\"]','[\"ES.v.0\"]','candidate_backed',1,1,0)" >/dev/null
+p < "$ROOT/scripts/migrate_2026-07-17_archetype_catalog_target_identity.sql" >/dev/null
+p < "$ROOT/scripts/migrate_2026-07-17_archetype_catalog_target_identity.sql" >/dev/null
+[ "$(p -tAq -c "SELECT identity_unavailable::text || '|' || COALESCE(target_identity::text,'null') FROM archetype_catalog_targets WHERE target_id='sha256:legacy-unrecoverable'")" = 'true|null' ]
 
 [ "$(p -tAq -c "SELECT count(*) FROM archetype_certificate_events")" = 2 ]
 [ "$(p -tAq -c "SELECT count(*) FROM information_schema.tables WHERE table_name IN ('archetype_catalog_snapshots','archetype_catalog_targets','archetype_certificate_events')")" = 3 ]
@@ -130,11 +138,15 @@ INSERT INTO runs VALUES
   (2, CURRENT_DATE - 31, 'eval');
 
 INSERT INTO winners VALUES
-  ('w-orb', 1, 'ES.v.0', 'orb', 0.5, '{"sl_ticks": 12}'::jsonb, 'edge_validated', 500, 25, 0.8, 'eval'),
-  ('w-trend', 2, 'ES.v.0', 'trend', 1.0, '{"sl_ticks": 20}'::jsonb, 'edge_pending', 800, 40, 0.9, 'eval'),
-  ('w-rsi', 1, 'MNQ.v.0', 'rsi_bounce', 0.5, '{"sl_ticks": 8}'::jsonb, 'edge_validated', 350, 20, 0.7, 'eval');
-INSERT INTO forward_test_bench VALUES ('w-trend', 'testing');
-INSERT INTO live_strategies VALUES ('w-rsi', true);
+  ('11111111-1111-4111-8111-111111111111', 1, 'ES.v.0', 'orb', 0.5, '{"sl_ticks": 12}'::jsonb, 'edge_validated', 500, 25, 0.8, 'eval'),
+  ('22222222-2222-4222-8222-222222222222', 2, 'ES.v.0', 'trend', 1.0, '{"sl_ticks": 20}'::jsonb, 'edge_pending', 800, 40, 0.9, 'eval'),
+  ('33333333-3333-4333-8333-333333333333', 1, 'MNQ.v.0', 'rsi_bounce', 0.5, '{"sl_ticks": 8}'::jsonb, 'edge_validated', 350, 20, 0.7, 'eval');
+INSERT INTO winners
+SELECT '40000000-0000-4000-8000-' || lpad(i::text,12,'0'), 1, 'ES.v.0', 'orb', 0.5,
+       '{"sl_ticks": 12}'::jsonb, 'edge_pending', 100 + i, 10 + i, 0.5, 'eval'
+FROM generate_series(1,9) i;
+INSERT INTO forward_test_bench VALUES ('22222222-2222-4222-8222-222222222222', 'testing');
+INSERT INTO live_strategies VALUES ('33333333-3333-4333-8333-333333333333', true);
 INSERT INTO prop_farm_accounts VALUES ('acct-1', 'apex', 'active');
 SQL
 
@@ -234,7 +246,7 @@ print("roll_blocked_instruments:%d" % len(s.get("roll_blocked_instruments", []))
 echo "exporter counts: $EXPORT_COUNTS"
 echo "$EXPORT_COUNTS" | grep -q "instruments:3"
 echo "$EXPORT_COUNTS" | grep -q "firms:2"
-echo "$EXPORT_COUNTS" | grep -q "winners:3"
+echo "$EXPORT_COUNTS" | grep -q "winners:12"
 # MNQ.v.0 is exactly on the 14-day boundary; ES.v.0 is outside it.
 echo "$EXPORT_COUNTS" | grep -q "roll_blocked_instruments:1"
 
@@ -265,7 +277,7 @@ HASH2="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot
 # Dry-run intentionally validates locally and never opens a database connection.
 "$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT2" --database-url "$RUNTIME_DATABASE_URL" >/dev/null
 # First publication must compare-and-swap from no current snapshot.
-"$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT2"   --apply --database-url "$RUNTIME_DATABASE_URL" --expect-database "$DB"   --expect-current-hash none --confirm-hash "$HASH2" 2>/dev/null
+"$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT2"   --apply --database-url "$RUNTIME_DATABASE_URL" --expect-database "$DB"   --expect-current-hash none --confirm-hash "$HASH2"
 # First publication used --expect-current-hash none; now reapply idempotently.
 "$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT2"   --apply --database-url "$RUNTIME_DATABASE_URL" --expect-database "$DB"   --expect-current-hash "$HASH2" --confirm-hash "$HASH2" >/dev/null
 
@@ -273,6 +285,43 @@ HASH2="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot
 [ "$(p -tAq -c "SELECT count(*) FROM archetype_catalog_snapshots WHERE is_current")" = 1 ]
 # Denominator/target consistency.
 [ "$(p -tAq -c "SELECT current_denominator FROM archetype_catalog_snapshots WHERE is_current")" = "$(p -tAq -c "SELECT count(DISTINCT archetype_key) FROM archetype_catalog_targets")" ]
+
+# Every target persists the canonical hash inputs and its own scoped candidate
+# maps; positive supplies cannot silently lose their mapping.
+"$PY" - "$DATABASE_URL" "$ROOT" <<'PY'
+import importlib.util, os, sys
+from sqlalchemy import create_engine, text
+url, root = sys.argv[1:]
+path = os.path.join(root, 'scripts', 'archetype_catalog.py')
+spec = importlib.util.spec_from_file_location('catalog_target_identity_check', path)
+catalog = importlib.util.module_from_spec(spec); spec.loader.exec_module(catalog)
+with create_engine(url).connect() as db:
+    rows = db.execute(text("""
+      SELECT archetype_key,target_id,target_identity,strategy_type_id,instrument_id,contract_scale,bracket_band,
+             candidate_winner_ids,edge_candidate_winner_ids,candidate_supply,edge_validated_supply,identity_unavailable
+      FROM archetype_catalog_targets
+      WHERE snapshot_id=(SELECT id FROM archetype_catalog_snapshots WHERE is_current)
+    """)).mappings().all()
+assert rows, 'no persisted catalog targets'
+for row in rows:
+    target_id = row['target_id']
+    assert not row['identity_unavailable'], f'identity unavailable for {target_id}'
+    assert catalog.target_id_for_identity(row['target_identity']) == target_id, f'hash mismatch for {target_id}'
+    assert all(row[field] == row['target_identity'][field] for field in catalog.TARGET_IDENTITY_FIELDS), f'scalar mismatch for {target_id}'
+    assert row['candidate_winner_ids'] == sorted(set(row['candidate_winner_ids'])), f'candidate order/dup mismatch for {target_id}'
+    assert row['edge_candidate_winner_ids'] == sorted(set(row['edge_candidate_winner_ids'])), f'edge candidate order/dup mismatch for {target_id}'
+    assert row['candidate_supply'] == len(row['candidate_winner_ids']), f'candidate count mismatch for {target_id}'
+    assert row['edge_validated_supply'] == len(row['edge_candidate_winner_ids']), f'edge count mismatch for {target_id}'
+    assert not row['candidate_supply'] or row['candidate_winner_ids'], f'positive supply empty map for {target_id}'
+    assert not row['edge_validated_supply'] or row['edge_candidate_winner_ids'], f'positive edge supply empty map for {target_id}'
+assert any(row['candidate_supply'] > 0 for row in rows), 'no positive-supply target persisted'
+assert any(row['candidate_supply'] > 0 and row['candidate_winner_ids'] for row in rows), 'no positive-supply candidate map persisted'
+by_key = {}
+for row in rows:
+    by_key.setdefault(row['archetype_key'], []).append(row)
+assert any(len({(row['strategy_type_id'], row['instrument_id']) for row in grouped}) > 1
+           for grouped in by_key.values()), 'same-key exact target identities were collapsed'
+PY
 
 # This is the API target-read shape, executed after publication as the runtime
 # role. It requires the three catalog grants plus the independently managed
@@ -301,6 +350,7 @@ LEFT JOIN LATERAL (
 SQL
 )"
 [ "$API_EQUIVALENT_ROWS" -gt 0 ]
+[ "$(runtime_p -tAq -c "SELECT count(*) FROM archetype_catalog_targets WHERE target_identity IS NOT NULL AND identity_unavailable=false")" -gt 0 ]
 
 # No source/seat/account mutation after the full export→snapshot→sync pipeline.
 SOURCE_CHECKSUM_AFTER="$(p -tAq -c "$SOURCE_CHECKSUM_SQL")"

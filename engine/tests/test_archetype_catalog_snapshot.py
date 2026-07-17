@@ -119,6 +119,23 @@ def test_candidate_supply_excludes_inactive_versions_and_refresh_bench_rejection
     assert actual == baseline
 
 
+def test_exact_target_maps_rehash_and_do_not_smear_same_key_candidates():
+    report = snapshot.build_snapshot(source())
+    shared = next(entry for entry in report["entries"] if len(entry["targets"]) > 1)
+    by_strategy = {target["strategy_type_id"]: target for target in shared["targets"]}
+    assert len(by_strategy) > 1
+    for target in shared["targets"]:
+        assert target["target_id"] == snapshot.catalog.target_id_for_identity(target["target_identity"])
+        assert target["candidate_supply"] == len(target["candidate_winner_ids"])
+        assert target["edge_validated_supply"] == len(target["edge_candidate_winner_ids"])
+    # The fixture only has an orb candidate, so candidate maps belonging to
+    # another exact identity in its semantic key must remain empty.
+    orb = next(target for entry in report["entries"] for target in entry["targets"]
+               if target["strategy_type_id"] == "orb" and target["candidate_supply"] > 0)
+    peers = next(entry for entry in report["entries"] if orb in entry["targets"])["targets"]
+    assert any(target["target_id"] != orb["target_id"] and not target["candidate_winner_ids"] for target in peers)
+
+
 def test_unknown_or_incomplete_source_fails_loud():
     data = source()
     data["source_schema_version"] = "unknown/v9"
