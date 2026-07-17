@@ -28,9 +28,10 @@ CREATE TABLE instrument_roll_calendar(instrument_id text NOT NULL,roll_date date
 CREATE TABLE instrument_sl_floor(instrument_id text PRIMARY KEY,min_sl_ticks numeric NOT NULL);
 CREATE TABLE forward_test_config(firm text PRIMARY KEY,enabled boolean NOT NULL);
 CREATE TABLE forward_test_bench(id serial PRIMARY KEY,winner_id uuid NOT NULL,firm text NOT NULL,sim_account_id int NOT NULL,status text NOT NULL CHECK(status IN ('testing','graduated','retired')),retire_reason text,backtest_expectancy_per_trade numeric,backtest_pa_score_at_enrollment numeric,backtest_eval_score_at_enrollment numeric,backtest_training_end_date timestamp,expected_weekly_trades numeric,firms text[] NOT NULL DEFAULT '{}',enrolled_at timestamp NOT NULL DEFAULT now(),CONSTRAINT bench_retire_reason_chk CHECK(retire_reason IS NULL OR retire_reason IN ('decay','timeout','rule_violation','quarantine','upstream_demoted','rotated_out','cross_firm_collapse','edge_rejected_post_verify')));
-CREATE TABLE live_strategies(id serial PRIMARY KEY,winner_id uuid NOT NULL,sim_account_id int NOT NULL,is_enabled boolean NOT NULL DEFAULT false,role text NOT NULL CHECK(role IN ('bench','live')),archetype_key text,matched_trades int,execution_verified_at timestamp,fail_reason text,session_start time,session_end time,created_at timestamp NOT NULL DEFAULT now(),updated_at timestamp NOT NULL DEFAULT now(),UNIQUE(winner_id,sim_account_id));
+CREATE TABLE live_strategies(id serial PRIMARY KEY,winner_id uuid NOT NULL,sim_account_id int NOT NULL,is_enabled boolean NOT NULL DEFAULT false,role text NOT NULL CHECK(role IN ('bench','live')),archetype_key text,matched_trades int,execution_verified_at timestamp,fail_reason text,execution_status text,t0_count int,last_signal_time timestamp,session_start time,session_end time,created_at timestamp NOT NULL DEFAULT now(),updated_at timestamp NOT NULL DEFAULT now(),UNIQUE(winner_id,sim_account_id));
 CREATE TABLE live_positions(id serial PRIMARY KEY,live_strategy_id int NOT NULL REFERENCES live_strategies(id),closed_at timestamp);
 CREATE TABLE live_orders(id serial PRIMARY KEY,live_strategy_id int NOT NULL REFERENCES live_strategies(id),filled_quantity int NOT NULL DEFAULT 0);
+CREATE TABLE nt_executions(id serial PRIMARY KEY,matched_order_id int REFERENCES live_orders(id),matched_position_id int,reconciled_at timestamp);
 CREATE TABLE archetype_verdicts(archetype_key text PRIMARY KEY,execution_fingerprint text NOT NULL,key_schema_version text NOT NULL,fingerprint_schema_version text NOT NULL,pooled_matched int NOT NULL DEFAULT 0,source_run_at timestamp NOT NULL,status text NOT NULL CHECK(status IN ('archetype_verified','archetype_unverified')),lifecycle_status text NOT NULL CHECK(lifecycle_status IN ('candidate_backed','certified')));
 CREATE TABLE archetype_catalog_snapshots(id bigserial PRIMARY KEY,is_current boolean NOT NULL,created_at timestamp NOT NULL DEFAULT now());
 CREATE TABLE archetype_catalog_targets(snapshot_id bigint NOT NULL REFERENCES archetype_catalog_snapshots(id),target_id text NOT NULL,archetype_key text NOT NULL,execution_fingerprint text NOT NULL,candidate_supply int NOT NULL DEFAULT 0,edge_validated_supply int NOT NULL DEFAULT 0,lifecycle_status text NOT NULL DEFAULT 'candidate_backed',blockers text[] NOT NULL DEFAULT '{}',lane int NOT NULL DEFAULT 0,key_schema_version text NOT NULL DEFAULT 'v1',fingerprint_schema_version text NOT NULL DEFAULT 'v1',PRIMARY KEY(snapshot_id,target_id));
@@ -64,14 +65,64 @@ before_checksum="$(q "SELECT md5(string_agg(x,'|' ORDER BY x)) FROM (SELECT id::
 must_eq "$(q "SELECT (pg_get_constraintdef(oid) LIKE '%edge_rejected_post_verify%')::text FROM pg_constraint WHERE conrelid='forward_test_bench'::regclass AND conname='bench_retire_reason_chk'")" true
 must_eq "$(q "SELECT (pg_get_constraintdef(oid) LIKE '%allocator_release_certified%')::text FROM pg_constraint WHERE conrelid='forward_test_bench'::regclass AND conname='bench_retire_reason_chk'")" false
 
-# Current allocator input objects and columns missing from preflight must refuse before allocator DDL.
+# Every allocator input dependency missing from preflight must refuse before allocator DDL.
 p >/dev/null <<'SQL'
-DROP TABLE live_orders;
+DROP TABLE live_orders CASCADE;
 SQL
 must_fail p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql"
 must_eq "$(q "SELECT to_regclass('public.evidence_velocity_plans') IS NULL")" t
 p >/dev/null <<'SQL'
 CREATE TABLE live_orders(id serial PRIMARY KEY,live_strategy_id int NOT NULL REFERENCES live_strategies(id),filled_quantity int NOT NULL DEFAULT 0);
+SQL
+p >/dev/null <<'SQL'
+ALTER TABLE live_orders DROP COLUMN filled_quantity;
+SQL
+must_fail p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql"
+must_eq "$(q "SELECT to_regclass('public.evidence_velocity_plans') IS NULL")" t
+p >/dev/null <<'SQL'
+ALTER TABLE live_orders ADD COLUMN filled_quantity int NOT NULL DEFAULT 0;
+DROP TABLE nt_executions;
+SQL
+must_fail p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql"
+must_eq "$(q "SELECT to_regclass('public.evidence_velocity_plans') IS NULL")" t
+p >/dev/null <<'SQL'
+CREATE TABLE nt_executions(id serial PRIMARY KEY,matched_order_id int REFERENCES live_orders(id),matched_position_id int,reconciled_at timestamp);
+ALTER TABLE nt_executions DROP COLUMN matched_order_id;
+SQL
+must_fail p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql"
+must_eq "$(q "SELECT to_regclass('public.evidence_velocity_plans') IS NULL")" t
+p >/dev/null <<'SQL'
+ALTER TABLE nt_executions ADD COLUMN matched_order_id int REFERENCES live_orders(id);
+ALTER TABLE nt_executions DROP COLUMN matched_position_id;
+SQL
+must_fail p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql"
+must_eq "$(q "SELECT to_regclass('public.evidence_velocity_plans') IS NULL")" t
+p >/dev/null <<'SQL'
+ALTER TABLE nt_executions ADD COLUMN matched_position_id int;
+ALTER TABLE nt_executions DROP COLUMN reconciled_at;
+SQL
+must_fail p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql"
+must_eq "$(q "SELECT to_regclass('public.evidence_velocity_plans') IS NULL")" t
+p >/dev/null <<'SQL'
+ALTER TABLE nt_executions ADD COLUMN reconciled_at timestamp;
+ALTER TABLE live_strategies DROP COLUMN execution_status;
+SQL
+must_fail p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql"
+must_eq "$(q "SELECT to_regclass('public.evidence_velocity_plans') IS NULL")" t
+p >/dev/null <<'SQL'
+ALTER TABLE live_strategies ADD COLUMN execution_status text;
+ALTER TABLE live_strategies DROP COLUMN t0_count;
+SQL
+must_fail p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql"
+must_eq "$(q "SELECT to_regclass('public.evidence_velocity_plans') IS NULL")" t
+p >/dev/null <<'SQL'
+ALTER TABLE live_strategies ADD COLUMN t0_count int;
+ALTER TABLE live_strategies DROP COLUMN last_signal_time;
+SQL
+must_fail p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql"
+must_eq "$(q "SELECT to_regclass('public.evidence_velocity_plans') IS NULL")" t
+p >/dev/null <<'SQL'
+ALTER TABLE live_strategies ADD COLUMN last_signal_time timestamp;
 ALTER TABLE archetype_catalog_targets DROP COLUMN candidate_supply;
 SQL
 must_fail p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql"

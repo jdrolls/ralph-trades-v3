@@ -8,7 +8,7 @@ FROM information_schema.columns
 WHERE table_schema = 'public'
   AND table_name IN ('winners','runs','instruments','sim_accounts','prop_farm_accounts',
     'instrument_roll_calendar','instrument_sl_floor','forward_test_config','forward_test_bench',
-    'live_strategies','live_positions','live_orders','archetype_verdicts','archetype_catalog_snapshots',
+    'live_strategies','live_positions','live_orders','nt_executions','archetype_verdicts','archetype_catalog_snapshots',
     'archetype_catalog_targets')
 ORDER BY table_name, ordinal_position;
 SELECT conrelid::regclass::text AS table_name, conname, pg_get_constraintdef(oid) AS definition
@@ -41,8 +41,10 @@ BEGIN
     ('live_strategies','role'),('live_strategies','is_enabled'),('live_strategies','session_start'),
     ('live_strategies','session_end'),('live_strategies','created_at'),('live_strategies','updated_at'),
     ('live_strategies','archetype_key'),('live_strategies','matched_trades'),('live_strategies','execution_verified_at'),('live_strategies','fail_reason'),
+    ('live_strategies','execution_status'),('live_strategies','t0_count'),('live_strategies','last_signal_time'),
     ('live_positions','live_strategy_id'),('live_positions','closed_at'),
-    ('live_orders','live_strategy_id'),('live_orders','filled_quantity'),
+    ('live_orders','id'),('live_orders','live_strategy_id'),('live_orders','filled_quantity'),
+    ('nt_executions','matched_order_id'),('nt_executions','matched_position_id'),('nt_executions','reconciled_at'),
     ('archetype_verdicts','archetype_key'),('archetype_verdicts','execution_fingerprint'),
     ('archetype_verdicts','key_schema_version'),('archetype_verdicts','fingerprint_schema_version'),
     ('archetype_verdicts','pooled_matched'),('archetype_verdicts','source_run_at'),

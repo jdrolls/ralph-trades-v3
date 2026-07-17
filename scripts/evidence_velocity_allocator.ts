@@ -3,9 +3,8 @@
  * The planner is deliberately pure. The CLI reads data and, when asked to
  * record, persists the immutable plan body plus its seat actions. The migration
  * installs narrow release, replacement, repair-ledger, audit, and rollback
- * functions; the CLI intentionally dispatches certified release only until the
- * catalog read model exposes exact candidate-to-target identity for bounded
- * replacement activation.
+ * functions. Replacement dispatch remains deliberately disabled until the
+ * shadow gate and evidence-classifier source are complete.
  */
 import postgres from 'postgres';
 
@@ -19,7 +18,7 @@ export type Disposition = 'keep' | 'repair' | 'replace_candidate' | 'release_cer
 export type PlannerMode = 'observe' | 'bounded_write' | 'campaign';
 export type Blocker = 'candidate_supply' | 'capacity' | 'firm_legality' | 'instrument_legality' |
   'session_legality' | 'roll_legality' | 'stop_legality' | 'enrollment_legality' |
-  'zero_valid_candidate' | 'inherited_same_fingerprint' | 'certified_exact' | 'blocked_data';
+  'edge_legality' | 'zero_valid_candidate' | 'inherited_same_fingerprint' | 'certified_exact' | 'blocked_data';
 
 export type FreshnessInput = {
   catalog_as_of: string | null;
@@ -29,6 +28,8 @@ export type FreshnessInput = {
 };
 export type Freshness = { fresh: boolean; blockers: string[] };
 export type ExecutionEvidence = {
+  execution_status: string | null;
+  t0_count: number | null;
   expected_counterfactual_signal: boolean | null;
   signal_emitted: boolean | null;
   expected_gate_blocked: boolean | null;
@@ -62,16 +63,15 @@ export type Seat = {
 export type Candidate = {
   target_id: string;
   winner_id: string;
-  sim_account_id: string;
   empirical_matched_velocity: number;
   projected_certification_days: number | null;
   opportunity_rate: number;
   edge_health: number;
   execution_health: number;
   near_certified_depth: number;
-  current_lanes: number;
   low_frequency: boolean;
-  legal: Partial<Record<'firm' | 'instrument' | 'session' | 'roll' | 'stop' | 'enrollment', boolean>>;
+  /** Every fact is authoritative and target-scoped; absent data is false. */
+  legal: Partial<Record<'data' | 'edge' | 'firm' | 'instrument' | 'session' | 'roll' | 'stop' | 'enrollment', boolean>>;
 };
 export type CatalogTarget = {
   target_id: string;
@@ -87,6 +87,7 @@ export type CatalogTarget = {
   edge_health: number;
   execution_health: number;
   near_certified_depth: number;
+  current_lanes: number;
   low_frequency: boolean;
   certificate_current_exact: boolean;
   inherited_same_fingerprint: boolean;
@@ -122,7 +123,8 @@ export type PlannerInput = {
   targets: CatalogTarget[];
   candidates: Candidate[];
   seats: Seat[];
-  available_capacity: number;
+  /** Sorted free active bench accounts. Candidates never carry a proposed account. */
+  available_account_ids: string[];
   max_changes?: number;
 };
 export type EvidenceVelocityPlan = {
@@ -137,7 +139,7 @@ export type EvidenceVelocityPlan = {
 
 const HOUR_MS = 3_600_000;
 const legalBlockers: Array<[keyof Candidate['legal'], Blocker]> = [
-  ['firm', 'firm_legality'], ['instrument', 'instrument_legality'], ['session', 'session_legality'],
+  ['data', 'blocked_data'], ['edge', 'edge_legality'], ['firm', 'firm_legality'], ['instrument', 'instrument_legality'], ['session', 'session_legality'],
   ['roll', 'roll_legality'], ['stop', 'stop_legality'], ['enrollment', 'enrollment_legality'],
 ];
 
@@ -164,18 +166,15 @@ export function classifyEvidence(evidence: ExecutionEvidence, certified = false)
   // Certification is an exact, fresh verifier fact.  It must not be obscured by
   // optional/incomplete pipeline evidence that is otherwise fail-closed.
   if (certified) return 'certified';
-  const required = [evidence.expected_counterfactual_signal, evidence.signal_emitted,
-    evidence.expected_gate_blocked, evidence.live_orders, evidence.broker_fills, evidence.nt_fills,
-    evidence.reconciled_fills, evidence.matched, evidence.unmatched_bt, evidence.unmatched_live];
-  if (required.some((value) => value === null)) return 'unknown_degraded';
-  if (!evidence.expected_counterfactual_signal) return 'no_counterfactual_signal';
-  if (!evidence.signal_emitted) return 'signal_not_emitted';
-  if (evidence.expected_gate_blocked) return 'expected_gate_block';
-  if (evidence.live_orders === 0) return 'order_not_sent';
-  if (evidence.broker_fills === 0) return 'broker_not_filled';
-  if (evidence.nt_fills === 0 || evidence.reconciled_fills === 0) return 'fill_not_reconciled';
-  if (evidence.unmatched_bt > 0 || evidence.unmatched_live > 0 || /fidelity|mismatch|t0/i.test(evidence.reason ?? '')) return 'fidelity_failed';
-  if (evidence.matched > 0) return 'healthy_accruing';
+  const failedStatus = evidence.execution_status === 'exec_failed' || evidence.execution_status === 'quarantined';
+  if ((evidence.t0_count ?? 0) > 0 || failedStatus || /fidelity|mismatch|t0/i.test(evidence.reason ?? '')) return 'fidelity_failed';
+  if (evidence.expected_counterfactual_signal === false) return 'no_counterfactual_signal';
+  if (evidence.expected_counterfactual_signal === true && evidence.signal_emitted === false) return 'signal_not_emitted';
+  if (evidence.expected_gate_blocked === true) return 'expected_gate_block';
+  if (evidence.signal_emitted === true && evidence.live_orders === 0) return 'order_not_sent';
+  if (evidence.live_orders !== null && evidence.live_orders > 0 && evidence.broker_fills === 0) return 'broker_not_filled';
+  if (evidence.nt_fills !== null && evidence.nt_fills > 0 && evidence.reconciled_fills === 0) return 'fill_not_reconciled';
+  if (evidence.matched !== null && evidence.matched > 0 && evidence.t0_count === 0 && !failedStatus) return 'healthy_accruing';
   return 'unknown_degraded';
 }
 
@@ -186,7 +185,7 @@ export function classifySeat(seat: Seat, inputAsOf: string, fresh = true): Actio
   const velocity = seat.matched_trades / elapsedDays;
   const projected = velocity > 0 ? Math.max(0, (20 - seat.matched_trades) / velocity) : null;
   let disposition: Disposition = 'keep';
-  let reason = classification;
+  let reason: string = classification;
   if (seat.has_open_position) { disposition = 'blocked'; reason = 'open_position'; }
   else if (seat.legal === false) { disposition = 'replace_candidate'; reason = 'seat_legality'; }
   else if (classification === 'certified' && (seat.dedicated ?? true) && !seat.inherited_same_fingerprint) disposition = 'release_certified';
@@ -219,7 +218,7 @@ function compareCandidates(a: Candidate, b: Candidate): number {
   return b.empirical_matched_velocity - a.empirical_matched_velocity || aDays - bDays ||
     b.opportunity_rate - a.opportunity_rate || b.edge_health - a.edge_health ||
     b.execution_health - a.execution_health || b.near_certified_depth - a.near_certified_depth ||
-    a.winner_id.localeCompare(b.winner_id) || a.sim_account_id.localeCompare(b.sim_account_id);
+    a.winner_id.localeCompare(b.winner_id);
 }
 function compareTargets(a: CatalogTarget, b: CatalogTarget, candidates: Map<string, Candidate[]>): number {
   return targetPriority(b, candidates.get(b.target_id)) - targetPriority(a, candidates.get(a.target_id)) ||
@@ -235,8 +234,24 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
     target_id: target.target_id, archetype_key: target.archetype_key, fingerprint: target.fingerprint,
     priority: targetPriority(target, byTarget.get(target.target_id)), lanes: [], blockers: [],
   });
-  const usedWinners = new Set<string>(); const usedAccounts = new Set<string>();
-  let capacity = Math.max(0, input.available_capacity);
+  const activeSeats = input.seats.filter((seat) => seat.enabled);
+  const usedWinners = new Set(activeSeats.map((seat) => seat.winner_id));
+  const usedAccounts = new Set(activeSeats.map((seat) => seat.sim_account_id));
+  const freeAccounts = [...new Set(input.available_account_ids)].sort((a, b) => a.localeCompare(b));
+  let capacity = freeAccounts.length;
+  for (const target of input.targets) {
+    const allocation = allocations.get(target.target_id)!;
+    const current = activeSeats.filter((seat) => seat.target_id === target.target_id)
+      .sort((a, b) => a.id - b.id);
+    if (current.length !== target.current_lanes) {
+      throw new Error(`current exact lane count mismatch for ${target.target_id}: expected ${target.current_lanes}, found ${current.length}`);
+    }
+    if (current.length > 4) throw new Error(`current exact lane count exceeds four for ${target.target_id}`);
+    for (const [index, seat] of current.entries()) {
+      allocation.lanes.push({ lane: index + 1, winner_id: seat.winner_id, sim_account_id: seat.sim_account_id,
+        blocker: null, reason: 'current_exact' });
+    }
+  }
   const ranked = [...input.targets].sort((a, b) => compareTargets(a, b, byTarget));
   const low = ranked.filter((target) => target.low_frequency);
   // A deterministic 25%-ish visibility reservation, then merit order.  This
@@ -251,8 +266,8 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
         if (lane === 1) allocation.blockers.push(target.inherited_same_fingerprint ? 'inherited_same_fingerprint' : 'certified_exact');
         continue;
       }
-      const candidates = (byTarget.get(target.target_id) ?? []).filter((candidate) =>
-        !usedWinners.has(candidate.winner_id) && !usedAccounts.has(candidate.sim_account_id));
+      if (allocation.lanes.length >= lane) continue;
+      const candidates = (byTarget.get(target.target_id) ?? []).filter((candidate) => !usedWinners.has(candidate.winner_id));
       const legal = candidates.filter((candidate) => candidateBlocker(candidate) === null).sort(compareCandidates);
       if (legal.length === 0) {
         if (lane === 1) {
@@ -266,8 +281,10 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
       if (!freshness.fresh) { if (lane === 1) allocation.blockers.push('blocked_data'); continue; }
       if (capacity === 0) { if (lane === 1) allocation.blockers.push('capacity'); continue; }
       const chosen = legal[0];
-      allocation.lanes.push({ lane, winner_id: chosen.winner_id, sim_account_id: chosen.sim_account_id, blocker: null, reason: 'selected' });
-      usedWinners.add(chosen.winner_id); usedAccounts.add(chosen.sim_account_id); capacity--;
+      const account = freeAccounts.find((id) => !usedAccounts.has(id));
+      if (!account) { if (lane === 1) allocation.blockers.push('capacity'); continue; }
+      allocation.lanes.push({ lane, winner_id: chosen.winner_id, sim_account_id: account, blocker: null, reason: 'selected' });
+      usedWinners.add(chosen.winner_id); usedAccounts.add(account); capacity--;
     }
   }
   for (const target of input.targets) {
@@ -346,34 +363,183 @@ function parseMode(): PlannerMode {
   if (!['observe', 'bounded_write', 'campaign'].includes(mode)) throw new Error('--mode must be observe|bounded_write|campaign');
   return mode as PlannerMode;
 }
+
+type ExactTargetRow = {
+  target_id: string; target_identity: unknown; strategy_type_id: unknown; instrument_id: unknown;
+  contract_scale: unknown; bracket_band: unknown; candidate_winner_ids: unknown;
+  edge_candidate_winner_ids: unknown; candidate_supply: unknown; edge_validated_supply: unknown;
+  identity_unavailable: unknown;
+};
+const TARGET_IDENTITY_FIELDS = ['strategy_type_id', 'instrument_id', 'contract_scale', 'bracket_band'] as const;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+function targetIdForIdentity(identity: Record<string, string>): string {
+  const hasher = new Bun.CryptoHasher('sha256'); hasher.update(canonicalJson(identity)); return `sha256:${hasher.digest('hex')}`;
+}
+function exactUuidMap(value: unknown, name: string, targetId: string): string[] {
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || !UUID_RE.test(item)) ||
+      JSON.stringify(value) !== JSON.stringify([...new Set(value)].sort())) {
+    throw new Error(`invalid ${name} for ${targetId}`);
+  }
+  return value;
+}
+/** Rejects aggregate-only catalog rows before any candidate or capacity read. */
+export function validateExactTargets<T extends ExactTargetRow>(rows: T[]): Array<T & {
+  target_identity: Record<string, string>; candidate_winner_ids: string[]; edge_candidate_winner_ids: string[];
+  candidate_supply: number; edge_validated_supply: number;
+}> {
+  return rows.map((row) => {
+    if (row.identity_unavailable === true) throw new Error(`target identity unavailable for ${row.target_id}; republish required`);
+    const identity = row.target_identity;
+    if (!identity || typeof identity !== 'object' || Array.isArray(identity) ||
+        Object.keys(identity).length !== TARGET_IDENTITY_FIELDS.length ||
+        TARGET_IDENTITY_FIELDS.some((field) => typeof (identity as Record<string, unknown>)[field] !== 'string' ||
+          (identity as Record<string, unknown>)[field] !== row[field])) {
+      throw new Error(`invalid target identity for ${row.target_id}`);
+    }
+    const exactIdentity = identity as Record<string, string>;
+    if (targetIdForIdentity(exactIdentity) !== row.target_id) throw new Error(`target id hash mismatch for ${row.target_id}`);
+    const candidates = exactUuidMap(row.candidate_winner_ids, 'candidate_winner_ids', row.target_id);
+    const edgeCandidates = exactUuidMap(row.edge_candidate_winner_ids, 'edge_candidate_winner_ids', row.target_id);
+    const candidateSupply = Number(row.candidate_supply); const edgeSupply = Number(row.edge_validated_supply);
+    if (!Number.isInteger(candidateSupply) || !Number.isInteger(edgeSupply) || candidateSupply < 0 || edgeSupply < 0 ||
+        candidateSupply !== candidates.length || edgeSupply !== edgeCandidates.length ||
+        (candidateSupply > 0 && candidates.length === 0) || (edgeSupply > 0 && edgeCandidates.length === 0) ||
+        edgeCandidates.some((id) => !candidates.includes(id))) {
+      throw new Error(`target candidate map/count mismatch for ${row.target_id}`);
+    }
+    return { ...row, target_identity: exactIdentity, candidate_winner_ids: candidates,
+      edge_candidate_winner_ids: edgeCandidates, candidate_supply: candidateSupply, edge_validated_supply: edgeSupply };
+  });
+}
+
 async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: number): Promise<PlannerInput> {
   const snapshots = await sql<{ id: number; created_at: string }[]>`SELECT id,created_at::text FROM archetype_catalog_snapshots WHERE is_current=true ORDER BY id`;
   if (snapshots.length !== 1) throw new Error(`expected exactly one current catalog snapshot, found ${snapshots.length}`);
-  const targets = await sql<any[]>`SELECT t.target_id,t.archetype_key,t.execution_fingerprint AS fingerprint,t.candidate_supply,t.edge_validated_supply,t.lifecycle_status,t.blockers,t.lane::int AS current_lanes,
-    COALESCE(av.pooled_matched,0)::int pooled_matched,20::int certification_threshold,0::float opportunity_rate,1::float edge_health,1::float execution_health,0::int near_certified_depth,
-    false AS low_frequency,(av.status='archetype_verified' AND av.lifecycle_status='certified') AS certificate_current_exact,
-    (t.lifecycle_status='inherited') AS inherited_same_fingerprint,av.source_run_at::text AS verifier_as_of
+  type LoadedTargetRow = ExactTargetRow & Record<string, any>;
+  const targetRows = validateExactTargets(await sql<LoadedTargetRow[]>`SELECT t.target_id,t.target_identity,t.strategy_type_id,t.instrument_id,t.contract_scale,t.bracket_band,
+    t.candidate_winner_ids,t.edge_candidate_winner_ids,t.identity_unavailable,t.archetype_key,t.execution_fingerprint AS fingerprint,
+    t.key_schema_version,t.fingerprint_schema_version,t.candidate_supply,t.edge_validated_supply,t.lifecycle_status,t.blockers,
+    COALESCE(av.pooled_matched,0)::int AS pooled_matched,COALESCE(av.verified_seats,0)::int AS verified_seats,
+    (av.status='archetype_verified' AND av.lifecycle_status='certified') AS certificate_current_exact,
+    (t.lifecycle_status='inherited') AS inherited_same_fingerprint,av.source_run_at::text AS verifier_as_of,
+    COALESCE((SELECT count(*) FROM live_strategies cls JOIN winners cw ON cw.id=cls.winner_id
+      JOIN archetype_verdicts cav ON cav.archetype_key=cls.archetype_key AND cav.key_schema_version=t.key_schema_version
+        AND cav.execution_fingerprint=t.execution_fingerprint AND cav.fingerprint_schema_version=t.fingerprint_schema_version
+      WHERE cls.role='bench' AND cls.is_enabled=true AND cls.archetype_key=t.archetype_key
+        AND cw.strategy_type_id=t.strategy_type_id AND cw.instrument_id=t.instrument_id),0)::int AS current_lanes
     FROM archetype_catalog_targets t LEFT JOIN archetype_verdicts av ON av.archetype_key=t.archetype_key
       AND av.key_schema_version=t.key_schema_version AND av.execution_fingerprint=t.execution_fingerprint
       AND av.fingerprint_schema_version=t.fingerprint_schema_version
-    WHERE t.snapshot_id=${snapshots[0].id} ORDER BY t.target_id`;
-  const seatRows = await sql<any[]>`SELECT ls.id,ls.winner_id::text,ls.sim_account_id::text,NULL::text AS target_id,ls.archetype_key,av.execution_fingerprint AS fingerprint,ls.is_enabled AS enabled,
+    WHERE t.snapshot_id=${snapshots[0].id} ORDER BY t.target_id`);
+  const candidateIds = [...new Set(targetRows.flatMap((target) => target.candidate_winner_ids))].sort();
+  const winnerRows = candidateIds.length === 0 ? [] : await sql<any[]>`SELECT w.id::text AS winner_id,w.edge_status,i.active AS instrument_active,r.backtest_end::text,
+    w.best_session,w.session_verdict_kind,w.session_grid_version,current_session_grid_version() AS current_session_grid_version,
+    w.trades_per_tradeable_day::float AS trades_per_tradeable_day,
+    history.expected_weekly_trades::float AS expected_weekly_trades,history.matched_trades::float AS matched_trades,
+    history.enrolled_at::text AS history_enrolled_at,history.evidence_as_of::text AS history_evidence_as_of,
+    (w.net_profit>0 AND w.trials_at_discovery>0 AND w.apex_potential_score IS NOT NULL AND r.backtest_end IS NOT NULL) AS base_qualified,
+    (r.backtest_end <= (${inputAsOf}::timestamptz - interval '14 days')) AS lookahead_clear,
+    NOT EXISTS(SELECT 1 FROM instrument_roll_calendar rc WHERE rc.instrument_id=w.instrument_id
+      AND rc.roll_date BETWEEN (${inputAsOf}::timestamptz)::date AND ((${inputAsOf}::timestamptz)::date + 14)) AS roll_clear,
+    (jsonb_typeof(w.parameters->'sl_ticks')='number' AND sf.min_sl_ticks IS NOT NULL
+      AND (w.parameters->>'sl_ticks')::numeric>=sf.min_sl_ticks) AS stop_clear,
+    NOT EXISTS(SELECT 1 FROM forward_test_bench b WHERE b.winner_id=w.id AND b.status IN ('testing','graduated'))
+      AND NOT EXISTS(SELECT 1 FROM live_strategies ls WHERE ls.winner_id=w.id AND ls.is_enabled=true) AS unseated,
+    NOT EXISTS(SELECT 1 FROM prop_farm_accounts pfa WHERE pfa.status IN ('pa_active','funded') AND
+      (pfa.winner_id=w.id OR EXISTS(SELECT 1 FROM live_strategies prior WHERE prior.winner_id=w.id AND prior.sim_account_id=pfa.sim_account_id))) AS no_real_prop_link,
+    EXISTS(SELECT 1 FROM forward_test_config cfg WHERE cfg.enabled=true) AS firm_available
+    FROM winners w JOIN runs r ON r.id=w.run_id JOIN instruments i ON i.id=w.instrument_id
+    LEFT JOIN instrument_sl_floor sf ON sf.instrument_id=w.instrument_id
+    LEFT JOIN LATERAL (SELECT b.expected_weekly_trades,COALESCE(ls.matched_trades,0) AS matched_trades,b.enrolled_at,
+      COALESCE(ls.execution_verified_at,ls.updated_at,b.enrolled_at) AS evidence_as_of
+      FROM forward_test_bench b LEFT JOIN live_strategies ls ON ls.winner_id=b.winner_id AND ls.sim_account_id=b.sim_account_id
+      WHERE b.winner_id=w.id ORDER BY b.enrolled_at DESC,b.id DESC LIMIT 1) history ON true
+    WHERE w.id = ANY(${sql.array(candidateIds)}::uuid[]) ORDER BY w.id`;
+  const byWinner = new Map(winnerRows.map((row) => [row.winner_id, row]));
+  const velocity = (row: any): number => {
+    const tradeable = Number(row?.trades_per_tradeable_day); const expected = Number(row?.expected_weekly_trades) / 7;
+    return Number.isFinite(tradeable) && tradeable > 0 ? tradeable : Number.isFinite(expected) && expected > 0 ? expected : 0;
+  };
+  const candidates: Candidate[] = targetRows.flatMap((target) => target.candidate_winner_ids.map((winner_id) => {
+    const row = byWinner.get(winner_id); const candidateVelocity = velocity(row);
+    const historyAgeDays = row?.history_enrolled_at && row?.history_evidence_as_of
+      ? Math.max(1, (Date.parse(row.history_evidence_as_of) - Date.parse(row.history_enrolled_at)) / 86_400_000) : null;
+    const empirical = historyAgeDays && Number.isFinite(Number(row?.matched_trades))
+      ? Math.max(0, Number(row.matched_trades) / historyAgeDays) : 0;
+    const data = Boolean(row && row.base_qualified === true && row.backtest_end && row.best_session &&
+      row.session_verdict_kind && row.session_grid_version !== null && row.current_session_grid_version !== null);
+    return { target_id: target.target_id, winner_id, empirical_matched_velocity: empirical,
+      projected_certification_days: candidateVelocity > 0 ? 20 / candidateVelocity : null,
+      opportunity_rate: candidateVelocity, edge_health: row?.edge_status === 'edge_validated' ? 1 : 0,
+      execution_health: historyAgeDays && empirical > 0 ? 1 : 0, near_certified_depth: 0,
+      low_frequency: candidateVelocity > 0 && candidateVelocity < 1,
+      legal: { data, edge: target.edge_candidate_winner_ids.includes(winner_id) && row?.edge_status === 'edge_validated',
+        firm: row?.firm_available === true, instrument: row?.instrument_active === true,
+        session: row?.best_session && ['GLOBEX','RTH','ASIA','LONDON'].includes(row.best_session) &&
+          row?.session_verdict_kind === 'discovered' && Number(row?.session_grid_version) === Number(row?.current_session_grid_version),
+        roll: row?.lookahead_clear === true && row?.roll_clear === true, stop: row?.stop_clear === true,
+        enrollment: row?.unseated === true && row?.no_real_prop_link === true } };
+  }));
+  const candidateByTarget = new Map<string, Candidate[]>();
+  for (const candidate of candidates) candidateByTarget.set(candidate.target_id, [...(candidateByTarget.get(candidate.target_id) ?? []), candidate]);
+  const targets: CatalogTarget[] = targetRows.map((row) => {
+    const mapped = candidateByTarget.get(row.target_id) ?? [];
+    const edgeMapped = mapped.filter((candidate) => candidate.legal.edge === true);
+    const usableVelocity = Math.max(0, ...edgeMapped.map((candidate) => candidate.opportunity_rate));
+    const knownLow = edgeMapped.some((candidate) => candidate.low_frequency);
+    return { target_id: row.target_id, archetype_key: row.archetype_key, fingerprint: row.fingerprint,
+      candidate_supply: row.candidate_supply, edge_validated_supply: row.edge_validated_supply, lifecycle_status: row.lifecycle_status,
+      catalog_blockers: row.blockers ?? [], pooled_matched: Number(row.pooled_matched ?? 0), certification_threshold: 20,
+      opportunity_rate: usableVelocity, edge_health: row.candidate_supply > 0 ? edgeMapped.length / row.candidate_supply : 0,
+      execution_health: row.verifier_as_of && edgeMapped.some((candidate) => candidate.execution_health > 0) ? 1 : 0,
+      near_certified_depth: Math.max(0, Number(row.verified_seats ?? 0)),
+      current_lanes: Number(row.current_lanes), low_frequency: knownLow,
+      certificate_current_exact: row.certificate_current_exact === true, inherited_same_fingerprint: row.inherited_same_fingerprint === true };
+  });
+  const seatRows = await sql<any[]>`SELECT ls.id,ls.winner_id::text,ls.sim_account_id::text,ct.target_id,ls.archetype_key,ct.execution_fingerprint AS fingerprint,ls.is_enabled AS enabled,
     true AS dedicated,false AS inherited_same_fingerprint,EXISTS(SELECT 1 FROM live_positions lp WHERE lp.live_strategy_id=ls.id AND lp.closed_at IS NULL) AS has_open_position,
     (av.status='archetype_verified' AND av.lifecycle_status='certified') AS certificate_current_exact,ftb.enrolled_at::text,COALESCE(ls.matched_trades,0)::int matched_trades,
     COALESCE(ls.execution_verified_at,ls.updated_at,ftb.enrolled_at)::text AS evidence_as_of,
-    NULL::boolean AS expected_counterfactual_signal,NULL::boolean AS signal_emitted,NULL::boolean AS expected_gate_blocked,
+    ls.execution_status,ls.t0_count::int,
+    NULL::boolean AS expected_counterfactual_signal,
+    COALESCE(ls.last_signal_time >= ftb.enrolled_at,false) AS signal_emitted,
+    NULL::boolean AS expected_gate_blocked,
     COALESCE((SELECT count(*) FROM live_orders lo WHERE lo.live_strategy_id=ls.id),0)::int AS live_orders,
     COALESCE((SELECT sum(lo.filled_quantity) FROM live_orders lo WHERE lo.live_strategy_id=ls.id),0)::int AS broker_fills,
-    NULL::int AS nt_fills,NULL::int AS reconciled_fills,COALESCE(ls.matched_trades,0)::int AS matched,
+    COALESCE((SELECT count(*) FROM live_orders lo JOIN nt_executions ne ON ne.matched_order_id=lo.id
+      WHERE lo.live_strategy_id=ls.id),0)::int AS nt_fills,
+    COALESCE((SELECT count(*) FROM live_orders lo JOIN nt_executions ne ON ne.matched_order_id=lo.id
+      WHERE lo.live_strategy_id=ls.id AND ne.reconciled_at IS NOT NULL AND ne.matched_position_id IS NOT NULL),0)::int AS reconciled_fills,
+    COALESCE(ls.matched_trades,0)::int AS matched,
     NULL::int AS unmatched_bt,NULL::int AS unmatched_live,ls.fail_reason
-    FROM live_strategies ls JOIN forward_test_bench ftb ON ftb.winner_id=ls.winner_id AND ftb.sim_account_id=ls.sim_account_id AND ftb.status IN ('testing','graduated')
-    LEFT JOIN archetype_verdicts av ON av.archetype_key=ls.archetype_key WHERE ls.role='bench' AND ls.is_enabled=true ORDER BY ls.id`;
-  const verifierTimes = targets.map((target) => target.verifier_as_of);
+    FROM live_strategies ls JOIN winners w ON w.id=ls.winner_id JOIN forward_test_bench ftb ON ftb.winner_id=ls.winner_id AND ftb.sim_account_id=ls.sim_account_id AND ftb.status IN ('testing','graduated')
+    LEFT JOIN LATERAL (SELECT t.target_id,t.execution_fingerprint FROM archetype_catalog_targets t JOIN archetype_verdicts tav
+      ON tav.archetype_key=t.archetype_key AND tav.key_schema_version=t.key_schema_version AND tav.execution_fingerprint=t.execution_fingerprint AND tav.fingerprint_schema_version=t.fingerprint_schema_version
+      WHERE t.snapshot_id=${snapshots[0].id} AND t.archetype_key=ls.archetype_key AND t.strategy_type_id=w.strategy_type_id AND t.instrument_id=w.instrument_id
+      ORDER BY t.target_id LIMIT 1) ct ON true
+    LEFT JOIN archetype_verdicts av ON av.archetype_key=ls.archetype_key AND av.execution_fingerprint=ct.execution_fingerprint
+    WHERE ls.role='bench' AND ls.is_enabled=true ORDER BY ls.id`;
+  const availableAccounts = await sql<{ id: string }[]>`SELECT sa.id::text AS id FROM sim_accounts sa
+    WHERE sa.role='bench' AND sa.is_active=true
+      AND NOT EXISTS(SELECT 1 FROM live_strategies ls WHERE ls.sim_account_id=sa.id AND ls.role='bench' AND ls.is_enabled=true)
+      AND NOT EXISTS(SELECT 1 FROM forward_test_bench b WHERE b.sim_account_id=sa.id AND b.status IN ('testing','graduated'))
+      AND NOT EXISTS(SELECT 1 FROM prop_farm_accounts pfa WHERE pfa.sim_account_id=sa.id AND pfa.status IN ('pa_active','funded'))
+    ORDER BY sa.id`;
+  const verifierTimes = targetRows.map((target) => target.verifier_as_of);
   const seatTimes = seatRows.map((seat) => seat.evidence_as_of);
   const verifierAsOf = verifierTimes.some((value) => !value) ? null : [...verifierTimes].sort()[0] ?? null;
   const seatAsOf = seatTimes.some((value) => !value) ? null : [...seatTimes].sort()[0] ?? null;
-  const seats: Seat[] = seatRows.map((row) => ({ ...row, evidence: { expected_counterfactual_signal: row.expected_counterfactual_signal, signal_emitted: row.signal_emitted, expected_gate_blocked: row.expected_gate_blocked, live_orders: row.live_orders, broker_fills: row.broker_fills, nt_fills: row.nt_fills, reconciled_fills: row.reconciled_fills, matched: row.matched, unmatched_bt: row.unmatched_bt, unmatched_live: row.unmatched_live, reason: row.fail_reason, fresh: true } }));
-  return { input_as_of: inputAsOf, freshness: { catalog_as_of: snapshots[0].created_at, archetype_verifier_as_of: verifierAsOf, seat_evidence_as_of: seatAsOf, max_age_hours: maxAgeHours }, targets: targets.map((row) => ({ ...row, catalog_blockers: row.blockers ?? [] })), candidates: [], seats, available_capacity: 0 };
+  const seats: Seat[] = seatRows.map((row) => ({ ...row, evidence: { execution_status: row.execution_status, t0_count: row.t0_count, expected_counterfactual_signal: row.expected_counterfactual_signal, signal_emitted: row.signal_emitted, expected_gate_blocked: row.expected_gate_blocked, live_orders: row.live_orders, broker_fills: row.broker_fills, nt_fills: row.nt_fills, reconciled_fills: row.reconciled_fills, matched: row.matched, unmatched_bt: row.unmatched_bt, unmatched_live: row.unmatched_live, reason: row.fail_reason, fresh: true } }));
+  return { input_as_of: inputAsOf, freshness: { catalog_as_of: snapshots[0].created_at, archetype_verifier_as_of: verifierAsOf, seat_evidence_as_of: seatAsOf, max_age_hours: maxAgeHours }, targets, candidates, seats, available_account_ids: availableAccounts.map((account) => account.id) };
 }
 async function main(): Promise<void> {
   const mode = parseMode(); const record = process.argv.includes('--record'); const apply = process.argv.includes('--apply');
