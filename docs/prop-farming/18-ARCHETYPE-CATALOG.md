@@ -97,6 +97,19 @@ The generator enumerates the 15 campaign strategies, active instruments, schema-
 
 The authenticated API endpoint `/api/forward-test/archetype-catalog` reads the current target snapshot first, left-joins current evidence and lifecycle events, and returns denominator/reconciliation, lanes 0–4, blockers, exact current certificates, and at most 20 reopened/recertified/superseded events per current key. Unknown or contradictory schemas fail with HTTP 500.
 
+## Runtime catalog access
+
+Apply `scripts/migrate_2026-07-17_archetype_catalog_runtime_grants.sql` with an explicit runtime role after the catalog-completion migration has created its objects:
+
+```bash
+psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -v runtime_role=ralph \
+  -f scripts/migrate_2026-07-17_archetype_catalog_runtime_grants.sql
+```
+
+The migration echoes `current_database()` and `inet_server_port()`, verifies the configured role and every catalog object before DCL, and fails loudly if either preflight fails. It grants the authenticated API read access to `archetype_catalog_snapshots`, `archetype_catalog_targets`, and `archetype_certificate_events`. The explicit, reviewed sync apply owns the only catalog writes: `INSERT`/`UPDATE` on snapshots and targets, plus `USAGE`/`SELECT` on the snapshot ID sequence.
+
+It does not grant `ALL`, event writes, or any privilege on exporter source, trading, seat, or account tables. Existing exporter-source access remains separately owned; this migration never broadens it. Catalog publication remains limited to the snapshot/target objects and cannot activate strategies, change seats, or mutate accounts.
+
 ## Execution fingerprint and immutable history
 
 `execution-fingerprint/v1` hashes canonical JSON containing the key/schema plus source-owned semantic versions for:
@@ -115,3 +128,4 @@ Migrations:
 
 - `scripts/migrate_2026-07-15_archetype_catalog.sql` — original verdict/certificate provenance.
 - `scripts/migrate_2026-07-15_archetype_catalog_completion.sql` — normalized target snapshots and immutable lifecycle events; additive and idempotent.
+- `scripts/migrate_2026-07-17_archetype_catalog_runtime_grants.sql` — explicit least-privilege runtime grants for catalog API reads and reviewed sync publication.
