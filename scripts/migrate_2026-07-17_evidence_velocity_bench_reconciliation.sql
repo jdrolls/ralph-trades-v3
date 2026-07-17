@@ -23,6 +23,10 @@ DECLARE
     '1112:bench126:live259','1112:bench136:live269','1112:bench239:live381'];
 BEGIN
   PERFORM pg_advisory_xact_lock(1163218053);
+  -- SHARE conflicts with the ROW EXCLUSIVE lock taken by INSERT/UPDATE/DELETE.
+  -- Keep this ahead of every absence/occupancy check so a prop link or enabled
+  -- occupant cannot appear between validation and the exact nine-row repair.
+  LOCK TABLE prop_farm_accounts, live_strategies IN SHARE MODE;
 
   SELECT string_agg(t||'.'||c, ', ' ORDER BY t,c) INTO missing
   FROM (VALUES
@@ -50,6 +54,15 @@ BEGIN
     RAISE EXCEPTION '#1112 refused: forward_test_bench retire-reason closed set is not installed';
   END IF;
 
+  -- Deterministic row-lock order across every exact mutable input. These also
+  -- protect all four receipt snapshots during the idempotent-reapply checks.
+  PERFORM 1 FROM sim_accounts WHERE id IN (49,50,51,52,53,14,3,42,7) ORDER BY id FOR UPDATE;
+  IF (SELECT count(*) FROM sim_accounts WHERE id IN (49,50,51,52,53,14,3,42,7)) <> 9 THEN RAISE EXCEPTION '#1112 refused: exact sim-account set is incomplete'; END IF;
+  PERFORM 1 FROM winners WHERE id IN ('19a32192-0b72-42d7-acab-28d400c0cf2c','4133f62e-6429-4061-bfb0-7ffc96a677d1','8b5a8914-60a7-4878-8bca-8df846887f49','da4859fd-7de8-4654-b549-34506965dc2c','b19b669d-0af2-484f-b5e1-87bddb197fee','a6d9c189-d52e-451a-863f-8c3478d722fb','a879aabc-bf1e-43d8-add0-288c61f5097e','03635502-eed5-4ade-b2f2-540e416bd44e','0316d6b2-4cd9-4d3b-8310-779ec212066a') ORDER BY id FOR UPDATE;
+  PERFORM 1 FROM forward_test_bench WHERE id IN (109,110,111,112,113,115,126,136,239) ORDER BY id FOR UPDATE;
+  PERFORM 1 FROM live_strategies WHERE id IN (237,238,239,240,241,244,259,269,381) ORDER BY id FOR UPDATE;
+  PERFORM 1 FROM l3_fidelity_events WHERE id=28 FOR UPDATE;
+
   CREATE TABLE IF NOT EXISTS evidence_velocity_ledger_reconciliation_decisions (
     decision_key text PRIMARY KEY,
     repair_phase text NOT NULL CHECK (repair_phase IN ('repair','rollback_test')),
@@ -71,6 +84,10 @@ BEGIN
     FOR EACH ROW EXECUTE FUNCTION evidence_velocity_ledger_reconciliation_immutable();
   REVOKE ALL ON TABLE evidence_velocity_ledger_reconciliation_decisions FROM PUBLIC;
   REVOKE ALL ON FUNCTION evidence_velocity_ledger_reconciliation_immutable() FROM PUBLIC;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='ralph') THEN
+    EXECUTE 'REVOKE ALL PRIVILEGES ON TABLE public.evidence_velocity_ledger_reconciliation_decisions FROM ralph';
+    EXECUTE 'REVOKE ALL PRIVILEGES ON FUNCTION public.evidence_velocity_ledger_reconciliation_immutable() FROM ralph';
+  END IF;
 
   SELECT count(*) INTO decisions FROM evidence_velocity_ledger_reconciliation_decisions;
   IF decisions > 0 THEN
@@ -81,13 +98,25 @@ BEGIN
     IF EXISTS (SELECT 1 FROM evidence_velocity_ledger_reconciliation_decisions WHERE repair_phase<>'repair') THEN
       RAISE EXCEPTION '#1112 refused: prior reconciliation is not the exact repair set';
     END IF;
+    IF NOT EXISTS (SELECT 1 FROM l3_fidelity_events WHERE id=28 AND live_strategy_id=259 AND action='demoted') THEN
+      RAISE EXCEPTION '#1112 refused: idempotent L3 event 28 action/seat drift';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM live_strategies WHERE id=259
+                   AND l3_demoted_at=timestamp '2026-07-15 20:07:25.430599'
+                   AND execution_evidence_reset_at=timestamp '2026-07-15 20:07:25.430599') THEN
+      RAISE EXCEPTION '#1112 refused: idempotent L3 epoch drift';
+    END IF;
     IF EXISTS (
       SELECT 1 FROM evidence_velocity_ledger_reconciliation_decisions d
       LEFT JOIN forward_test_bench b ON b.id=d.bench_id
       LEFT JOIN live_strategies s ON s.id=d.live_strategy_id
-      WHERE b.id IS NULL OR s.id IS NULL
+      LEFT JOIN sim_accounts sa ON sa.id=d.sim_account_id
+      LEFT JOIN winners w ON w.id=d.winner_id
+      WHERE b.id IS NULL OR s.id IS NULL OR sa.id IS NULL OR w.id IS NULL
          OR to_jsonb(b) IS DISTINCT FROM d.after_state->'bench'
          OR to_jsonb(s) IS DISTINCT FROM d.after_state->'live'
+         OR to_jsonb(sa) IS DISTINCT FROM d.after_state->'account'
+         OR to_jsonb(w) IS DISTINCT FROM d.after_state->'winner'
     ) THEN
       RAISE EXCEPTION '#1112 refused: exact prior reconciliation state has drifted';
     END IF;
@@ -102,14 +131,6 @@ BEGIN
     RAISE EXCEPTION '#1112 refused: initial audit must be exactly (0,0,0,0,9,0,9), got (%,%,%,%,%,%,%)',
       a.duplicate_bench_winners,a.bench_multi_occupancy,a.duplicate_live_winners,a.live_multi_occupancy,a.bench_without_live,a.live_without_bench,a.ledger_divergence;
   END IF;
-
-  -- Deterministic lock order across every mutable input (accounts, winners, bench, live, L3 event).
-  PERFORM 1 FROM sim_accounts WHERE id IN (49,50,51,52,53,14,3,42,7) ORDER BY id FOR UPDATE;
-  IF (SELECT count(*) FROM sim_accounts WHERE id IN (49,50,51,52,53,14,3,42,7)) <> 9 THEN RAISE EXCEPTION '#1112 refused: exact sim-account set is incomplete'; END IF;
-  PERFORM 1 FROM winners WHERE id IN ('19a32192-0b72-42d7-acab-28d400c0cf2c','4133f62e-6429-4061-bfb0-7ffc96a677d1','8b5a8914-60a7-4878-8bca-8df846887f49','da4859fd-7de8-4654-b549-34506965dc2c','b19b669d-0af2-484f-b5e1-87bddb197fee','a6d9c189-d52e-451a-863f-8c3478d722fb','a879aabc-bf1e-43d8-add0-288c61f5097e','03635502-eed5-4ade-b2f2-540e416bd44e','0316d6b2-4cd9-4d3b-8310-779ec212066a') ORDER BY id FOR UPDATE;
-  PERFORM 1 FROM forward_test_bench WHERE id IN (109,110,111,112,113,115,126,136,239) ORDER BY id FOR UPDATE;
-  PERFORM 1 FROM live_strategies WHERE id IN (237,238,239,240,241,244,259,269,381) ORDER BY id FOR UPDATE;
-  PERFORM 1 FROM l3_fidelity_events WHERE id=28 FOR UPDATE;
 
   IF EXISTS (SELECT 1 FROM sim_accounts WHERE id IN (49,50,51,52,53,14,3,42,7) AND (role<>'bench' OR NOT is_active)) THEN
     RAISE EXCEPTION '#1112 refused: target account role/activity drift';
@@ -141,15 +162,15 @@ BEGIN
   END IF;
 
   -- Exact manifest checks: no fuzzy predicates and no bulk update.
-  IF NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=109 AND winner_id='19a32192-0b72-42d7-acab-28d400c0cf2c' AND sim_account_id=49 AND status='testing' AND retired_at IS NULL) OR
-     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=110 AND winner_id='4133f62e-6429-4061-bfb0-7ffc96a677d1' AND sim_account_id=50 AND status='testing' AND retired_at IS NULL) OR
-     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=111 AND winner_id='8b5a8914-60a7-4878-8bca-8df846887f49' AND sim_account_id=51 AND status='testing' AND retired_at IS NULL) OR
-     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=112 AND winner_id='da4859fd-7de8-4654-b549-34506965dc2c' AND sim_account_id=52 AND status='testing' AND retired_at IS NULL) OR
-     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=113 AND winner_id='b19b669d-0af2-484f-b5e1-87bddb197fee' AND sim_account_id=53 AND status='testing' AND retired_at IS NULL) OR
-     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=115 AND winner_id='a6d9c189-d52e-451a-863f-8c3478d722fb' AND sim_account_id=14 AND status='testing' AND retired_at IS NULL) OR
-     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=126 AND winner_id='a879aabc-bf1e-43d8-add0-288c61f5097e' AND sim_account_id=3 AND status='testing' AND retired_at IS NULL) OR
-     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=136 AND winner_id='03635502-eed5-4ade-b2f2-540e416bd44e' AND sim_account_id=42 AND status='testing' AND retired_at IS NULL) OR
-     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=239 AND winner_id='0316d6b2-4cd9-4d3b-8310-779ec212066a' AND sim_account_id=7 AND status='graduated' AND retired_at IS NULL) THEN
+  IF NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=109 AND winner_id='19a32192-0b72-42d7-acab-28d400c0cf2c' AND sim_account_id=49 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL) OR
+     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=110 AND winner_id='4133f62e-6429-4061-bfb0-7ffc96a677d1' AND sim_account_id=50 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL) OR
+     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=111 AND winner_id='8b5a8914-60a7-4878-8bca-8df846887f49' AND sim_account_id=51 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL) OR
+     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=112 AND winner_id='da4859fd-7de8-4654-b549-34506965dc2c' AND sim_account_id=52 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL) OR
+     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=113 AND winner_id='b19b669d-0af2-484f-b5e1-87bddb197fee' AND sim_account_id=53 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL) OR
+     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=115 AND winner_id='a6d9c189-d52e-451a-863f-8c3478d722fb' AND sim_account_id=14 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL) OR
+     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=126 AND winner_id='a879aabc-bf1e-43d8-add0-288c61f5097e' AND sim_account_id=3 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL) OR
+     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=136 AND winner_id='03635502-eed5-4ade-b2f2-540e416bd44e' AND sim_account_id=42 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL) OR
+     NOT EXISTS (SELECT 1 FROM forward_test_bench WHERE id=239 AND winner_id='0316d6b2-4cd9-4d3b-8310-779ec212066a' AND sim_account_id=7 AND status='graduated' AND retire_reason IS NULL AND retired_at IS NULL) THEN
     RAISE EXCEPTION '#1112 refused: closed bench manifest identity/state drift';
   END IF;
   IF (SELECT count(*) FROM live_strategies WHERE id IN (237,238,239,240,241,244,269) AND role='bench' AND NOT is_enabled) <> 7 THEN
@@ -182,15 +203,15 @@ BEGIN
   IF (SELECT count(*) FROM _1112_before) <> 9 THEN RAISE EXCEPTION '#1112 refused: before-state capture was not nine rows'; END IF;
 
   UPDATE forward_test_bench SET status='retired', retire_reason='upstream_demoted', retired_at=clock_timestamp()
-   WHERE id=109 AND winner_id='19a32192-0b72-42d7-acab-28d400c0cf2c' AND sim_account_id=49 AND status='testing' AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench 109'; END IF;
-  UPDATE forward_test_bench SET status='retired', retire_reason='upstream_demoted', retired_at=clock_timestamp() WHERE id=110 AND winner_id='4133f62e-6429-4061-bfb0-7ffc96a677d1' AND sim_account_id=50 AND status='testing' AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench 110'; END IF;
-  UPDATE forward_test_bench SET status='retired', retire_reason='upstream_demoted', retired_at=clock_timestamp() WHERE id=111 AND winner_id='8b5a8914-60a7-4878-8bca-8df846887f49' AND sim_account_id=51 AND status='testing' AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench 111'; END IF;
-  UPDATE forward_test_bench SET status='retired', retire_reason='upstream_demoted', retired_at=clock_timestamp() WHERE id=112 AND winner_id='da4859fd-7de8-4654-b549-34506965dc2c' AND sim_account_id=52 AND status='testing' AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench 112'; END IF;
-  UPDATE forward_test_bench SET status='retired', retire_reason='upstream_demoted', retired_at=clock_timestamp() WHERE id=113 AND winner_id='b19b669d-0af2-484f-b5e1-87bddb197fee' AND sim_account_id=53 AND status='testing' AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench 113'; END IF;
-  UPDATE forward_test_bench SET status='retired', retire_reason='rotated_out', retired_at=clock_timestamp() WHERE id=115 AND winner_id='a6d9c189-d52e-451a-863f-8c3478d722fb' AND sim_account_id=14 AND status='testing' AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench 115'; END IF;
+   WHERE id=109 AND winner_id='19a32192-0b72-42d7-acab-28d400c0cf2c' AND sim_account_id=49 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench 109'; END IF;
+  UPDATE forward_test_bench SET status='retired', retire_reason='upstream_demoted', retired_at=clock_timestamp() WHERE id=110 AND winner_id='4133f62e-6429-4061-bfb0-7ffc96a677d1' AND sim_account_id=50 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench 110'; END IF;
+  UPDATE forward_test_bench SET status='retired', retire_reason='upstream_demoted', retired_at=clock_timestamp() WHERE id=111 AND winner_id='8b5a8914-60a7-4878-8bca-8df846887f49' AND sim_account_id=51 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench 111'; END IF;
+  UPDATE forward_test_bench SET status='retired', retire_reason='upstream_demoted', retired_at=clock_timestamp() WHERE id=112 AND winner_id='da4859fd-7de8-4654-b549-34506965dc2c' AND sim_account_id=52 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench 112'; END IF;
+  UPDATE forward_test_bench SET status='retired', retire_reason='upstream_demoted', retired_at=clock_timestamp() WHERE id=113 AND winner_id='b19b669d-0af2-484f-b5e1-87bddb197fee' AND sim_account_id=53 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench 113'; END IF;
+  UPDATE forward_test_bench SET status='retired', retire_reason='rotated_out', retired_at=clock_timestamp() WHERE id=115 AND winner_id='a6d9c189-d52e-451a-863f-8c3478d722fb' AND sim_account_id=14 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench 115'; END IF;
   UPDATE live_strategies SET is_enabled=true,updated_at=now() WHERE id=259 AND winner_id='a879aabc-bf1e-43d8-add0-288c61f5097e' AND sim_account_id=3 AND role='bench' AND NOT is_enabled AND execution_status='verifying'; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench seat 259'; END IF;
-  UPDATE forward_test_bench SET status='retired', retire_reason='rotated_out', retired_at=clock_timestamp() WHERE id=136 AND winner_id='03635502-eed5-4ade-b2f2-540e416bd44e' AND sim_account_id=42 AND status='testing' AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench 136'; END IF;
-  UPDATE forward_test_bench SET status='retired', retire_reason='allocator_release_certified', retired_at=clock_timestamp() WHERE id=239 AND winner_id='0316d6b2-4cd9-4d3b-8310-779ec212066a' AND sim_account_id=7 AND status='graduated' AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost graduated bench 239'; END IF;
+  UPDATE forward_test_bench SET status='retired', retire_reason='rotated_out', retired_at=clock_timestamp() WHERE id=136 AND winner_id='03635502-eed5-4ade-b2f2-540e416bd44e' AND sim_account_id=42 AND status='testing' AND retire_reason IS NULL AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost bench 136'; END IF;
+  UPDATE forward_test_bench SET status='retired', retire_reason='allocator_release_certified', retired_at=clock_timestamp() WHERE id=239 AND winner_id='0316d6b2-4cd9-4d3b-8310-779ec212066a' AND sim_account_id=7 AND status='graduated' AND retire_reason IS NULL AND retired_at IS NULL; GET DIAGNOSTICS decisions=ROW_COUNT; IF decisions<>1 THEN RAISE EXCEPTION '#1112 lost graduated bench 239'; END IF;
 
   IF NOT EXISTS (SELECT 1 FROM live_strategies s JOIN _1112_before x ON x.live_id=s.id WHERE s.id=259 AND ((to_jsonb(s) - 'is_enabled'::text) - 'updated_at'::text) = (((x.before_state -> 'live')::jsonb - 'is_enabled'::text) - 'updated_at'::text)) THEN RAISE EXCEPTION '#1112 late invariant: L3/evidence fields changed'; END IF;
   IF NOT EXISTS (SELECT 1 FROM live_strategies s JOIN _1112_before x ON x.live_id=s.id WHERE s.id=381 AND to_jsonb(s)=x.before_state->'live') THEN RAISE EXCEPTION '#1112 late invariant: promoted live seat changed'; END IF;
