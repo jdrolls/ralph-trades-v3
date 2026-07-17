@@ -27,6 +27,8 @@ Its classifier is an ordered, total partition: no counterfactual signal; signal 
 
 `evidence_velocity_plans` stores the immutable plan body/hash/mode/input time. Its insert trigger expands the body into immutable producer-freshness records, target allocations (four lanes per exact target), and target blockers; `evidence_velocity_actions` records disposition and classifier payload. Actions are `keep`, `repair`, `replace_candidate`, `release_certified`, or `blocked`. Applied writes, when separately authorized, get exact before/after states in `evidence_velocity_applied_actions` and immutable `evidence_velocity_rollback_manifests`. Repair evidence is append-only in `evidence_velocity_repair_cycles`.
 
+The plan body and every action payload are JSONB **objects**. Postgres.js callers must bind them with `sql.json(value)` (or transaction-scoped `tx.json(value)`), never `${JSON.stringify(value)}::jsonb`: the latter stores a JSONB string and is rejected transactionally before any child evidence is persisted.
+
 ## Modes, freshness, and gates
 
 | Mode | Permission | Intended use |
@@ -114,6 +116,8 @@ psql "$ADMIN_DATABASE_URL" -X -v ON_ERROR_STOP=1 -v runtime_role=ralph \
 ```
 
 The observe runtime can write and reread immutable allocator plans/actions and their trigger-expanded freshness, allocation, and blocker records. It can read baseline, applied-action, and rollback evidence. Only the plan/action default sequences receive `USAGE`; it has no repair-cycle table or sequence privileges. This migration adds no new direct grants on `forward_test_bench`, `live_strategies`, source tables, trading tables, or accounts; it does not revoke or describe pre-existing application-owner rights on those tables. The boundary is against newly introduced allocator-artifact and allocator-function privileges, not complete isolation of the existing application database owner.
+
+The parent allocator migration may be reapplied after the runtime-grant migration; PostgreSQL preserves the managed-function ACLs across `CREATE OR REPLACE FUNCTION`. The disposable migration test verifies that order, including that `PUBLIC` and the observe runtime remain unable to execute managed allocator functions and that the narrow observe grants remain intact.
 
 Observe runtime cannot execute apply, replacement, repair, rollback, or audit functions. In particular, persisting a fabricated `bounded_write` plan/action does not authorize a bench/live mutation. Those functions remain `SECURITY INVOKER`, are not executable by `PUBLIC`, and are owner/admin-only operations pending separately authorized apply-mode gates.
 

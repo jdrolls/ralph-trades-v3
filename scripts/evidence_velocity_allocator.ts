@@ -47,6 +47,7 @@ export type Seat = {
   id: number;
   winner_id: string;
   sim_account_id: string;
+  firm?: string;
   target_id: string | null;
   archetype_key: string | null;
   fingerprint: string | null;
@@ -107,7 +108,7 @@ export type TargetAllocation = {
   lanes: LaneAllocation[];
   blockers: Blocker[];
 };
-export type Action = {
+export type ActionCore = {
   key: string;
   disposition: Disposition;
   classification: SeatClassification;
@@ -117,6 +118,14 @@ export type Action = {
   reason: string;
   projected_days: number | null;
 };
+export type ReplacementAction = ActionCore & {
+  disposition: 'replace_candidate';
+  candidate_winner_id: string;
+  target_id: string;
+  sim_account_id: number;
+  firm: string;
+};
+export type Action = ActionCore | ReplacementAction;
 export type PlannerInput = {
   input_as_of: string;
   freshness: FreshnessInput;
@@ -136,6 +145,23 @@ export type EvidenceVelocityPlan = {
   actions: Action[];
   summary: Record<Disposition, number>;
 };
+
+/**
+ * Persist a plan with Postgres.js JSON parameters, never stringified JSON casts.
+ *
+ * `tx.json(value)` is important here: a JavaScript string cast to jsonb becomes
+ * a JSONB string, whereas this binds the JavaScript object as a JSONB object.
+ */
+export async function persistEvidenceVelocityPlan(
+  tx: postgres.TransactionSql, planHash: string, mode: PlannerMode, plan: EvidenceVelocityPlan,
+): Promise<number> {
+  const inserted = await tx<{ id: number }[]>`INSERT INTO evidence_velocity_plans(plan_hash,mode,input_as_of,body) VALUES (${planHash},${mode},${plan.input_as_of},${tx.json(plan)}) ON CONFLICT(plan_hash) DO NOTHING RETURNING id`;
+  const existing = inserted.length ? inserted : await tx<{ id: number }[]>`SELECT id FROM evidence_velocity_plans WHERE plan_hash=${planHash}`;
+  if (existing.length !== 1) throw new Error(`unable to resolve immutable plan ${planHash}`);
+  const planId = existing[0].id;
+  for (const action of plan.actions) await tx`INSERT INTO evidence_velocity_actions(plan_id,action_key,disposition,live_strategy_id,winner_id,fingerprint,payload) VALUES (${planId},${action.key},${action.disposition},${action.live_strategy_id},${action.winner_id}::uuid,${action.fingerprint},${tx.json(action)}) ON CONFLICT(plan_id,action_key) DO NOTHING`;
+  return planId;
+}
 
 const HOUR_MS = 3_600_000;
 const legalBlockers: Array<[keyof Candidate['legal'], Blocker]> = [
@@ -178,7 +204,7 @@ export function classifyEvidence(evidence: ExecutionEvidence, certified = false)
   return 'unknown_degraded';
 }
 
-export function classifySeat(seat: Seat, inputAsOf: string, fresh = true): Action {
+export function classifySeat(seat: Seat, inputAsOf: string, fresh = true): ActionCore {
   const evidence = { ...seat.evidence, fresh: seat.evidence.fresh && fresh };
   const classification = classifyEvidence(evidence, seat.certificate_current_exact);
   const elapsedDays = Math.max(1, (Date.parse(inputAsOf) - Date.parse(seat.enrolled_at)) / 86_400_000);
@@ -306,17 +332,40 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
 export function buildPlan(input: PlannerInput): EvidenceVelocityPlan {
   const freshness = assessFreshness(input.freshness, input.input_as_of);
   const cap = Math.min(10, Math.max(0, input.max_changes ?? 10));
-  const actions = input.seats.filter((seat) => seat.enabled).sort((a, b) => a.id - b.id)
-    .map((seat) => classifySeat(seat, input.input_as_of, freshness.fresh));
+  // Actions must bind to this exact allocation artifact.  In particular, a
+  // replacement needs the newly selected candidate/account tuple, never the
+  // occupied account from the seat it is replacing.
+  const targetAllocations = allocateTargets(input, freshness);
+  let actions: Action[] = input.seats.filter((seat) => seat.enabled).sort((a, b) => a.id - b.id)
+    .map((seat) => {
+      const action = classifySeat(seat, input.input_as_of, freshness.fresh);
+      if (action.disposition !== 'replace_candidate') return action;
+      const allocation = seat.target_id
+        ? targetAllocations.find((row) => row.target_id === seat.target_id)
+        : undefined;
+      const lane = allocation?.lanes.find((row) => row.reason === 'selected' && row.winner_id !== seat.winner_id &&
+        row.winner_id !== null && row.sim_account_id !== null && row.blocker === null && input.candidates.some((candidate) =>
+          candidate.target_id === seat.target_id && candidate.winner_id === row.winner_id && candidateBlocker(candidate) === null));
+      const simAccountId = Number(lane?.sim_account_id);
+      if (!seat.target_id || !lane?.winner_id || !Number.isInteger(simAccountId) || !seat.firm) {
+        return { ...action, disposition: 'blocked', key: `blocked:${seat.id}:${seat.winner_id}:${seat.fingerprint ?? 'none'}`,
+          reason: 'replacement_inputs_unavailable' };
+      }
+      return { ...action, candidate_winner_id: lane.winner_id, target_id: seat.target_id,
+        sim_account_id: simAccountId, firm: seat.firm };
+    });
   let changes = 0;
-  for (const action of actions) if (['release_certified', 'replace_candidate'].includes(action.disposition)) {
+  actions = actions.map((action) => {
+    if (!['release_certified', 'replace_candidate'].includes(action.disposition)) return action;
     changes++;
-    if (changes > cap) { action.disposition = 'blocked'; action.reason = 'change_cap'; action.key = `blocked:${action.live_strategy_id}:${action.winner_id}:${action.fingerprint ?? 'none'}`; }
-  }
+    return changes <= cap ? action : { key: `blocked:${action.live_strategy_id}:${action.winner_id}:${action.fingerprint ?? 'none'}`,
+      disposition: 'blocked', classification: action.classification, live_strategy_id: action.live_strategy_id,
+      winner_id: action.winner_id, fingerprint: action.fingerprint, reason: 'change_cap', projected_days: action.projected_days };
+  });
   const summary = Object.fromEntries((['keep', 'repair', 'replace_candidate', 'release_certified', 'blocked'] as Disposition[])
     .map((disposition) => [disposition, actions.filter((action) => action.disposition === disposition).length])) as Record<Disposition, number>;
   return { schema_version: 'evidence-velocity-plan/v2', input_as_of: input.input_as_of, freshness, max_changes: cap,
-    target_allocations: allocateTargets(input, freshness), actions, summary };
+    target_allocations: targetAllocations, actions, summary };
 }
 
 /** Stable JSON has no wall-clock fields; callers must supply input_as_of. */
@@ -505,7 +554,7 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
       current_lanes: Number(row.current_lanes), low_frequency: knownLow,
       certificate_current_exact: row.certificate_current_exact === true, inherited_same_fingerprint: row.inherited_same_fingerprint === true };
   });
-  const seatRows = await sql<any[]>`SELECT ls.id,ls.winner_id::text,ls.sim_account_id::text,ct.target_id,ls.archetype_key,ct.execution_fingerprint AS fingerprint,ls.is_enabled AS enabled,
+  const seatRows = await sql<any[]>`SELECT ls.id,ls.winner_id::text,ls.sim_account_id::text,ftb.firm,ct.target_id,ls.archetype_key,ct.execution_fingerprint AS fingerprint,ls.is_enabled AS enabled,
     true AS dedicated,false AS inherited_same_fingerprint,EXISTS(SELECT 1 FROM live_positions lp WHERE lp.live_strategy_id=ls.id AND lp.closed_at IS NULL) AS has_open_position,
     (av.status='archetype_verified' AND av.lifecycle_status='certified') AS certificate_current_exact,ftb.enrolled_at::text,COALESCE(ls.matched_trades,0)::int matched_trades,
     COALESCE(ls.execution_verified_at,ls.updated_at,ftb.enrolled_at)::text AS evidence_as_of,
@@ -555,13 +604,7 @@ async function main(): Promise<void> {
     const plan = buildPlan(await loadInput(sql, inputAsOf, maxAgeHours)); const hash = planHash(plan);
     if (apply && expectedHash !== hash) throw new Error('--plan-hash does not match generated plan');
     let planId: number | null = null;
-    if (record) await sql.begin(async (tx) => {
-      const inserted = await tx<{ id: number }[]>`INSERT INTO evidence_velocity_plans(plan_hash,mode,input_as_of,body) VALUES (${hash},${mode},${plan.input_as_of},${JSON.stringify(plan)}::jsonb) ON CONFLICT(plan_hash) DO NOTHING RETURNING id`;
-      const existing = inserted.length ? inserted : await tx<{ id: number }[]>`SELECT id FROM evidence_velocity_plans WHERE plan_hash=${hash}`;
-      if (existing.length !== 1) throw new Error(`unable to resolve immutable plan ${hash}`);
-      planId = existing[0].id;
-      for (const action of plan.actions) await tx`INSERT INTO evidence_velocity_actions(plan_id,action_key,disposition,live_strategy_id,winner_id,fingerprint,payload) VALUES (${planId},${action.key},${action.disposition},${action.live_strategy_id},${action.winner_id}::uuid,${action.fingerprint},${JSON.stringify(action)}::jsonb) ON CONFLICT(plan_id,action_key) DO NOTHING`;
-    });
+    if (record) planId = await sql.begin((tx) => persistEvidenceVelocityPlan(tx, hash, mode, plan));
     const outcomes: ApplyOutcome[] = [];
     if (apply && planId !== null && plan.freshness.fresh) outcomes.push(...await applySelectedCertifiedReleases(
       plan.actions,
