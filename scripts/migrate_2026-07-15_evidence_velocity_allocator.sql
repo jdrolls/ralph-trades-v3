@@ -124,16 +124,38 @@ CREATE TABLE IF NOT EXISTS evidence_velocity_target_allocations (
   CHECK ((winner_id IS NULL) = (sim_account_id IS NULL)),
   CHECK (blocker IS NULL OR blocker IN ('candidate_supply','capacity','firm_legality','instrument_legality',
     'session_legality','roll_legality','stop_legality','enrollment_legality','zero_valid_candidate',
-    'inherited_same_fingerprint','certified_exact','blocked_data'))
+    'edge_legality','inherited_same_fingerprint','certified_exact','blocked_data'))
 );
 CREATE TABLE IF NOT EXISTS evidence_velocity_target_blockers (
   plan_id bigint NOT NULL REFERENCES evidence_velocity_plans(id) ON DELETE CASCADE,
   target_id text NOT NULL,
   blocker text NOT NULL CHECK (blocker IN ('candidate_supply','capacity','firm_legality','instrument_legality',
     'session_legality','roll_legality','stop_legality','enrollment_legality','zero_valid_candidate',
-    'inherited_same_fingerprint','certified_exact','blocked_data')),
+    'edge_legality','inherited_same_fingerprint','certified_exact','blocked_data')),
   PRIMARY KEY(plan_id,target_id,blocker)
 );
+-- CREATE TABLE's anonymous column CHECK names were emitted by the original
+-- migration as <table>_blocker_check. Existing deployments retain those
+-- checks on CREATE TABLE IF NOT EXISTS, so replace only those known legacy
+-- constraints and our stable replacements; do not touch other CHECKs.
+ALTER TABLE evidence_velocity_target_allocations
+  DROP CONSTRAINT IF EXISTS evidence_velocity_target_allocations_blocker_known_check;
+ALTER TABLE evidence_velocity_target_allocations
+  DROP CONSTRAINT IF EXISTS evidence_velocity_target_allocations_blocker_check;
+ALTER TABLE evidence_velocity_target_allocations
+  ADD CONSTRAINT evidence_velocity_target_allocations_blocker_known_check
+  CHECK (blocker IS NULL OR blocker IN ('candidate_supply','capacity','firm_legality','instrument_legality',
+    'session_legality','roll_legality','stop_legality','enrollment_legality','zero_valid_candidate',
+    'edge_legality','inherited_same_fingerprint','certified_exact','blocked_data'));
+ALTER TABLE evidence_velocity_target_blockers
+  DROP CONSTRAINT IF EXISTS evidence_velocity_target_blockers_blocker_known_check;
+ALTER TABLE evidence_velocity_target_blockers
+  DROP CONSTRAINT IF EXISTS evidence_velocity_target_blockers_blocker_check;
+ALTER TABLE evidence_velocity_target_blockers
+  ADD CONSTRAINT evidence_velocity_target_blockers_blocker_known_check
+  CHECK (blocker IN ('candidate_supply','capacity','firm_legality','instrument_legality',
+    'session_legality','roll_legality','stop_legality','enrollment_legality','zero_valid_candidate',
+    'edge_legality','inherited_same_fingerprint','certified_exact','blocked_data'));
 CREATE TABLE IF NOT EXISTS evidence_velocity_repair_cycles (
   id bigserial PRIMARY KEY, execution_fingerprint text NOT NULL, defect_signature text NOT NULL,
   plan_id bigint NOT NULL REFERENCES evidence_velocity_plans(id), live_strategy_id integer NOT NULL,
@@ -350,7 +372,7 @@ BEGIN
          OR NULLIF(blocker.value #>> '{}','') IS NULL
          OR blocker.value #>> '{}' NOT IN ('candidate_supply','capacity','firm_legality','instrument_legality',
            'session_legality','roll_legality','stop_legality','enrollment_legality','zero_valid_candidate',
-           'inherited_same_fingerprint','certified_exact','blocked_data')
+           'edge_legality','inherited_same_fingerprint','certified_exact','blocked_data')
     ) THEN
       RAISE EXCEPTION 'evidence velocity plan target allocation blockers must be nonempty known strings';
     END IF;
@@ -376,7 +398,7 @@ BEGIN
                   OR NULLIF(l->>'blocker','') IS NULL
                   OR l->>'blocker' NOT IN ('candidate_supply','capacity','firm_legality','instrument_legality',
                     'session_legality','roll_legality','stop_legality','enrollment_legality','zero_valid_candidate',
-                    'inherited_same_fingerprint','certified_exact','blocked_data'))) THEN
+                    'edge_legality','inherited_same_fingerprint','certified_exact','blocked_data'))) THEN
         RAISE EXCEPTION 'evidence velocity plan target allocation lane requires object lane 1..4, string reason, and null-or-string blocker';
       END IF;
       IF jsonb_typeof(l->'winner_id') = 'null' AND jsonb_typeof(l->'sim_account_id') = 'null' THEN
