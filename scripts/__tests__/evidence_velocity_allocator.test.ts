@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { allocateTargets, applySelectedCertifiedReleases, buildPlan, classifyEvidence, classifySeat, planHash, validateExactTargets, type Action, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
+import { allocateTargets, applySelectedCertifiedReleases, buildPlan, classifyEvidence, classifySeat, persistEvidenceVelocityPlan, planHash, validateExactTargets, type Action, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
 
 const asOf = '2026-07-17T12:00:00.000Z';
 const evidence: ExecutionEvidence = { execution_status: 'execution_verified', t0_count: 0, expected_counterfactual_signal: true, signal_emitted: true, expected_gate_blocked: false, live_orders: 1, broker_fills: 1, nt_fills: 1, reconciled_fills: 1, matched: 1, unmatched_bt: 0, unmatched_live: 0, reason: null, fresh: true };
@@ -100,6 +100,49 @@ describe('#1099 evidence velocity planner', () => {
   });
   test('plan and hash are deterministic for an explicit input_as_of', () => {
     const one = buildPlan(input()); const two = buildPlan(input()); expect(two).toEqual(one); expect(planHash(two)).toBe(planHash(one));
+  });
+  test('binds an illegal seat replacement to its selected free allocation lane', () => {
+    const illegalSeat: Seat = { ...seat, sim_account_id: '1', firm: 'Apex', legal: false };
+    const plan = buildPlan(input({ targets: [target('t1', { current_lanes: 1 })], seats: [illegalSeat], available_account_ids: ['2'] }));
+    const action = plan.actions[0];
+    expect(action).toMatchObject({ disposition: 'replace_candidate', candidate_winner_id: 'winner-t1-4', target_id: 't1', sim_account_id: 2, firm: 'Apex' });
+    if (action.disposition !== 'replace_candidate' || !('candidate_winner_id' in action)) throw new Error('expected replacement action');
+    expect(action.sim_account_id).not.toBe(Number(illegalSeat.sim_account_id));
+    expect(plan.target_allocations.find((row) => row.target_id === action.target_id)?.lanes).toContainEqual({
+      lane: 2, winner_id: action.candidate_winner_id, sim_account_id: String(action.sim_account_id), blocker: null, reason: 'selected',
+    });
+    const sameInput = input({ targets: [target('t1', { current_lanes: 1 })], seats: [illegalSeat], available_account_ids: ['2'] });
+    expect(planHash(buildPlan(sameInput))).toBe(planHash(buildPlan(sameInput)));
+  });
+  test('blocks illegal-seat replacement when no free or legal candidate allocation lane exists', () => {
+    const illegalSeat: Seat = { ...seat, sim_account_id: '1', firm: 'Apex', legal: false };
+    for (const extra of [
+      { available_account_ids: [] },
+      { available_account_ids: ['2'], candidates: [candidate('t1', 2, { legal: { data: true, edge: false } })] },
+    ]) {
+      const plan = buildPlan(input({ targets: [target('t1', { current_lanes: 1 })], seats: [illegalSeat], ...extra }));
+      expect(plan.actions[0]).toMatchObject({ disposition: 'blocked', reason: 'replacement_inputs_unavailable' });
+    }
+  });
+  test('persistence binds plan and action JavaScript objects through the Postgres.js JSON API', async () => {
+    const plan = buildPlan(input({ seats: [{ ...seat, target_id: null }] }));
+    const queries: Array<{ text: string; values: unknown[] }> = [];
+    const jsonValues: unknown[] = [];
+    const tx: any = Object.assign(
+      (strings: TemplateStringsArray, ...values: unknown[]) => {
+        queries.push({ text: strings.join('?'), values });
+        return Promise.resolve(strings.join('').includes('RETURNING id') ? [{ id: 42 }] : []);
+      },
+      { json: (value: unknown) => { jsonValues.push(value); return { postgresJson: value }; } },
+    );
+    await expect(persistEvidenceVelocityPlan(tx, 'object-bound-plan', 'observe', plan)).resolves.toBe(42);
+    expect(jsonValues).toEqual([plan, ...plan.actions]);
+    expect(queries[0].values).toContainEqual({ postgresJson: plan });
+    for (const [index, action] of plan.actions.entries()) {
+      expect(queries[index + 1].values).toContainEqual({ postgresJson: action });
+    }
+    expect(queries.flatMap((query) => query.values)).not.toContain(JSON.stringify(plan));
+    expect(queries.flatMap((query) => query.values)).not.toContain(JSON.stringify(plan.actions[0]));
   });
   test('caps only mutating seat dispositions at ten', () => {
     const seats = Array.from({ length: 11 }, (_, index) => ({ ...seat, id: index + 1, target_id: null, winner_id: `00000000-0000-0000-0000-${String(index + 1).padStart(12, '0')}`, certificate_current_exact: true }));

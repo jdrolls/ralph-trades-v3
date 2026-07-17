@@ -170,13 +170,91 @@ BEGIN
   END IF;
   RETURN NEW;
 END $$ LANGUAGE plpgsql;
+-- These validators are deliberately shared by new-write triggers and the
+-- reapply preflight below.  Never let historical evidence become a second,
+-- weaker interpretation of the immutable plan/action contracts.
+CREATE OR REPLACE FUNCTION evidence_velocity_action_payload_classification(p_payload jsonb)
+RETURNS text AS $$
+DECLARE payload_classification text;
+BEGIN
+  IF jsonb_typeof(p_payload) IS DISTINCT FROM 'object' THEN
+    RAISE EXCEPTION 'evidence velocity action payload must be a JSONB object';
+  END IF;
+  payload_classification := p_payload->>'classification';
+  IF jsonb_typeof(p_payload->'classification') IS DISTINCT FROM 'string'
+     OR NULLIF(payload_classification,'') IS NULL
+     OR payload_classification NOT IN ('no_counterfactual_signal','signal_not_emitted',
+       'expected_gate_block','order_not_sent','broker_not_filled','fill_not_reconciled','fidelity_failed',
+       'healthy_accruing','certified','blocked_data','unknown_degraded') THEN
+    RAISE EXCEPTION 'evidence velocity action payload.classification must be a nonempty known classification';
+  END IF;
+  RETURN payload_classification;
+END $$ LANGUAGE plpgsql IMMUTABLE;
+
+-- This is the one canonical action representation.  The plan body is the
+-- immutable authority; evidence_velocity_actions duplicates its identifying
+-- columns solely for indexing and authorized apply functions.  Do not weaken
+-- this to a payload.classification check: every field an apply function can
+-- consume must be bound to the immutable body entry.
+CREATE OR REPLACE FUNCTION assert_evidence_velocity_action_object(p_action jsonb) RETURNS void AS $$
+BEGIN
+  IF jsonb_typeof(p_action) IS DISTINCT FROM 'object'
+     OR jsonb_typeof(p_action->'key') IS DISTINCT FROM 'string' OR NULLIF(p_action->>'key','') IS NULL
+     OR jsonb_typeof(p_action->'disposition') IS DISTINCT FROM 'string'
+     OR p_action->>'disposition' NOT IN ('keep','repair','replace_candidate','release_certified','blocked')
+     OR jsonb_typeof(p_action->'classification') IS DISTINCT FROM 'string'
+     OR p_action->>'classification' NOT IN ('no_counterfactual_signal','signal_not_emitted','expected_gate_block',
+       'order_not_sent','broker_not_filled','fill_not_reconciled','fidelity_failed','healthy_accruing','certified','blocked_data','unknown_degraded')
+     OR jsonb_typeof(p_action->'live_strategy_id') IS DISTINCT FROM 'number'
+     OR jsonb_typeof(p_action->'winner_id') IS DISTINCT FROM 'string'
+     OR jsonb_typeof(p_action->'reason') IS DISTINCT FROM 'string' OR NULLIF(p_action->>'reason','') IS NULL
+     OR jsonb_typeof(p_action->'fingerprint') NOT IN ('null','string')
+     OR (jsonb_typeof(p_action->'fingerprint')='string' AND NULLIF(p_action->>'fingerprint','') IS NULL)
+     OR jsonb_typeof(p_action->'projected_days') NOT IN ('null','number') THEN
+    RAISE EXCEPTION 'evidence velocity action must be a complete canonical action object';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM jsonb_object_keys(p_action) key
+    WHERE key NOT IN ('key','disposition','classification','live_strategy_id','winner_id','fingerprint','reason','projected_days',
+      'candidate_winner_id','target_id','sim_account_id','firm','defect_signature')
+  ) OR (p_action ? 'defect_signature' AND (p_action->>'disposition' <> 'replace_candidate'
+      OR jsonb_typeof(p_action->'defect_signature') IS DISTINCT FROM 'string' OR NULLIF(p_action->>'defect_signature','') IS NULL)) THEN
+    RAISE EXCEPTION 'evidence velocity action contains an unknown or invalid optional field';
+  END IF;
+  BEGIN
+    PERFORM (p_action->>'winner_id')::uuid;
+    IF (p_action->>'live_strategy_id')::numeric <> trunc((p_action->>'live_strategy_id')::numeric) THEN
+      RAISE EXCEPTION 'evidence velocity action live_strategy_id must be an integer';
+    END IF;
+    PERFORM (p_action->>'live_strategy_id')::integer;
+  EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range THEN
+    RAISE EXCEPTION 'evidence velocity action winner_id and live_strategy_id must be UUID and integer values';
+  END;
+  IF p_action->>'disposition'='release_certified' AND p_action->>'classification' <> 'certified' THEN
+    RAISE EXCEPTION 'evidence velocity release_certified action must classify certified';
+  END IF;
+  IF p_action->>'disposition'='replace_candidate' THEN
+    IF jsonb_typeof(p_action->'candidate_winner_id') IS DISTINCT FROM 'string'
+       OR jsonb_typeof(p_action->'target_id') IS DISTINCT FROM 'string' OR NULLIF(p_action->>'target_id','') IS NULL
+       OR jsonb_typeof(p_action->'sim_account_id') IS DISTINCT FROM 'number'
+       OR jsonb_typeof(p_action->'firm') IS DISTINCT FROM 'string' OR NULLIF(p_action->>'firm','') IS NULL THEN
+      RAISE EXCEPTION 'evidence velocity replacement action requires candidate_winner_id, target_id, sim_account_id, and firm';
+    END IF;
+    BEGIN
+      PERFORM (p_action->>'candidate_winner_id')::uuid;
+      IF (p_action->>'sim_account_id')::numeric <> trunc((p_action->>'sim_account_id')::numeric) THEN
+        RAISE EXCEPTION 'evidence velocity replacement sim_account_id must be an integer';
+      END IF;
+      PERFORM (p_action->>'sim_account_id')::integer;
+    EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range THEN
+      RAISE EXCEPTION 'evidence velocity replacement candidate_winner_id and sim_account_id must be UUID and integer values';
+    END;
+  END IF;
+END $$ LANGUAGE plpgsql IMMUTABLE;
+
 CREATE OR REPLACE FUNCTION evidence_velocity_action_payload() RETURNS trigger AS $$
 BEGIN
-  IF TG_OP='DELETE' THEN
-    RAISE EXCEPTION 'evidence velocity actions cannot be deleted';
-  END IF;
-  IF NEW.classification IS NULL THEN NEW.classification := NULLIF(NEW.payload->>'classification',''); END IF;
-  IF NEW.classification IS NULL THEN RAISE EXCEPTION 'evidence velocity action requires payload.classification'; END IF;
+  IF TG_OP='DELETE' THEN RAISE EXCEPTION 'evidence velocity actions cannot be deleted'; END IF;
   IF TG_OP='UPDATE' AND (to_jsonb(NEW) - ARRAY['applied_at','outcome','rolled_back_at']) IS DISTINCT FROM
       (to_jsonb(OLD) - ARRAY['applied_at','outcome','rolled_back_at']) THEN
     RAISE EXCEPTION 'evidence velocity actions are immutable';
@@ -205,18 +283,207 @@ BEGIN
   END IF;
   RETURN NEW;
 END $$ LANGUAGE plpgsql;
+CREATE OR REPLACE FUNCTION assert_evidence_velocity_plan_body_valid(p_body jsonb) RETURNS void AS $$
+DECLARE a jsonb; l jsonb; lane_count integer; distinct_lane_count integer;
+BEGIN
+  -- NULL-safe comparisons make malformed JSONB fail closed. In particular, a
+  -- pre-stringified Postgres.js parameter is JSONB type string, not object.
+  IF jsonb_typeof(p_body) IS DISTINCT FROM 'object'
+     OR p_body->>'schema_version' IS DISTINCT FROM 'evidence-velocity-plan/v2'
+     OR jsonb_typeof(p_body->'freshness') IS DISTINCT FROM 'object'
+     OR jsonb_typeof(p_body->'target_allocations') IS DISTINCT FROM 'array'
+     OR jsonb_typeof(p_body->'actions') IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION 'evidence velocity plan body must be an evidence-velocity-plan/v2 object with freshness, target_allocations, and actions arrays';
+  END IF;
+  -- Freshness is an apply gate, so its complete producer contract is checked
+  -- before persisting any derived child rows. Do not let missing/null values
+  -- collapse to an all-fresh blocker list.
+  IF jsonb_typeof(p_body->'freshness'->'fresh') IS DISTINCT FROM 'boolean'
+     OR jsonb_typeof(p_body->'freshness'->'blockers') IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION 'evidence velocity plan freshness requires boolean fresh and blockers array';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_body->'freshness'->'blockers') blocker(value)
+    WHERE jsonb_typeof(blocker.value) IS DISTINCT FROM 'string'
+       OR blocker.value #>> '{}' NOT IN ('catalog_stale','archetype_verifier_stale','seat_evidence_stale')
+  ) THEN
+    RAISE EXCEPTION 'evidence velocity plan freshness blockers must name known stale producers';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements_text(p_body->'freshness'->'blockers') blocker(value)
+    GROUP BY blocker.value HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION 'evidence velocity plan freshness blockers must be unique';
+  END IF;
+  IF (p_body->'freshness'->>'fresh')::boolean IS DISTINCT FROM
+       (jsonb_array_length(p_body->'freshness'->'blockers') = 0) THEN
+    RAISE EXCEPTION 'evidence velocity plan freshness fresh must match whether blockers are empty';
+  END IF;
+  -- Actions are part of the immutable plan, not advisory execution metadata.
+  -- Validate the full canonical contract here so duplicate keys and malformed
+  -- entries fail before this plan can create any derived child evidence.
+  FOR a IN SELECT value FROM jsonb_array_elements(p_body->'actions') LOOP
+    PERFORM assert_evidence_velocity_action_object(a);
+  END LOOP;
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_body->'actions') action(value)
+    GROUP BY action.value->>'key' HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION 'evidence velocity plan actions require unique keys';
+  END IF;
+  -- Validate every allocation before creating any trigger-expanded child row.
+  -- A malformed target must never leave a partial evidence trail, even inside
+  -- a caller transaction that later catches the error.
+  FOR a IN SELECT value FROM jsonb_array_elements(p_body->'target_allocations') LOOP
+    IF jsonb_typeof(a) IS DISTINCT FROM 'object'
+       OR jsonb_typeof(a->'target_id') IS DISTINCT FROM 'string' OR NULLIF(a->>'target_id','') IS NULL
+       OR jsonb_typeof(a->'archetype_key') IS DISTINCT FROM 'string' OR NULLIF(a->>'archetype_key','') IS NULL
+       OR jsonb_typeof(a->'fingerprint') IS DISTINCT FROM 'string' OR NULLIF(a->>'fingerprint','') IS NULL
+       OR jsonb_typeof(a->'priority') IS DISTINCT FROM 'number'
+       OR jsonb_typeof(a->'blockers') IS DISTINCT FROM 'array'
+       OR jsonb_typeof(a->'lanes') IS DISTINCT FROM 'array' THEN
+      RAISE EXCEPTION 'evidence velocity plan target allocation requires object target_id, archetype_key, fingerprint, numeric priority, blockers array, and lanes array';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM jsonb_array_elements(a->'blockers') blocker(value)
+      WHERE jsonb_typeof(blocker.value) IS DISTINCT FROM 'string'
+         OR NULLIF(blocker.value #>> '{}','') IS NULL
+         OR blocker.value #>> '{}' NOT IN ('candidate_supply','capacity','firm_legality','instrument_legality',
+           'session_legality','roll_legality','stop_legality','enrollment_legality','zero_valid_candidate',
+           'inherited_same_fingerprint','certified_exact','blocked_data')
+    ) THEN
+      RAISE EXCEPTION 'evidence velocity plan target allocation blockers must be nonempty known strings';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM jsonb_array_elements_text(a->'blockers') blocker(value)
+      GROUP BY blocker.value HAVING count(*) > 1
+    ) THEN
+      RAISE EXCEPTION 'evidence velocity plan target allocation blockers must be unique';
+    END IF;
+    SELECT count(*), count(DISTINCT lane.value->>'lane')
+      INTO lane_count, distinct_lane_count
+      FROM jsonb_array_elements(a->'lanes') lane(value);
+    IF lane_count <> 4 OR distinct_lane_count <> 4 THEN
+      RAISE EXCEPTION 'evidence velocity plan target allocation lanes must contain exactly four distinct lanes';
+    END IF;
+    FOR l IN SELECT value FROM jsonb_array_elements(a->'lanes') LOOP
+      IF jsonb_typeof(l) IS DISTINCT FROM 'object'
+         OR jsonb_typeof(l->'lane') IS DISTINCT FROM 'number'
+         OR l->>'lane' NOT IN ('1','2','3','4')
+         OR jsonb_typeof(l->'reason') IS DISTINCT FROM 'string' OR NULLIF(l->>'reason','') IS NULL
+         OR (jsonb_typeof(l->'blocker') IS DISTINCT FROM 'null'
+             AND (jsonb_typeof(l->'blocker') IS DISTINCT FROM 'string'
+                  OR NULLIF(l->>'blocker','') IS NULL
+                  OR l->>'blocker' NOT IN ('candidate_supply','capacity','firm_legality','instrument_legality',
+                    'session_legality','roll_legality','stop_legality','enrollment_legality','zero_valid_candidate',
+                    'inherited_same_fingerprint','certified_exact','blocked_data'))) THEN
+        RAISE EXCEPTION 'evidence velocity plan target allocation lane requires object lane 1..4, string reason, and null-or-string blocker';
+      END IF;
+      IF jsonb_typeof(l->'winner_id') = 'null' AND jsonb_typeof(l->'sim_account_id') = 'null' THEN
+        NULL;
+      ELSIF jsonb_typeof(l->'winner_id') = 'string'
+         AND jsonb_typeof(l->'sim_account_id') IN ('string','number') THEN
+        BEGIN
+          PERFORM (l->>'winner_id')::uuid;
+          IF (l->>'sim_account_id')::numeric <> trunc((l->>'sim_account_id')::numeric) THEN
+            RAISE EXCEPTION 'evidence velocity plan target allocation lane sim_account_id must be an integer value';
+          END IF;
+          PERFORM (l->>'sim_account_id')::integer;
+        EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range THEN
+          RAISE EXCEPTION 'evidence velocity plan target allocation lane winner_id and sim_account_id must be castable uuid and integer values';
+        END;
+      ELSE
+        RAISE EXCEPTION 'evidence velocity plan target allocation lane winner_id and sim_account_id must both be null or both be present';
+      END IF;
+    END LOOP;
+  END LOOP;
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_body->'target_allocations') target(value)
+    GROUP BY target.value->>'target_id' HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION 'evidence velocity plan target allocations require unique target_id values';
+  END IF;
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION assert_evidence_velocity_action_bound(
+  p_plan_id bigint,p_action_key text,p_disposition text,p_classification text,
+  p_live_strategy_id integer,p_winner_id uuid,p_fingerprint text,p_payload jsonb
+) RETURNS void AS $$
+DECLARE plan_body jsonb; body_action jsonb; matches integer;
+BEGIN
+  SELECT body INTO plan_body FROM evidence_velocity_plans WHERE id=p_plan_id;
+  IF NOT FOUND THEN RAISE EXCEPTION 'evidence velocity action parent plan does not exist'; END IF;
+  PERFORM assert_evidence_velocity_plan_body_valid(plan_body);
+  SELECT count(*) INTO matches FROM jsonb_array_elements(plan_body->'actions') action(value)
+   WHERE action.value->>'key'=p_action_key;
+  IF matches <> 1 THEN
+    RAISE EXCEPTION 'evidence velocity action key % must match exactly one immutable plan body action', p_action_key;
+  END IF;
+  SELECT action.value INTO body_action FROM jsonb_array_elements(plan_body->'actions') action(value)
+   WHERE action.value->>'key'=p_action_key;
+  PERFORM assert_evidence_velocity_action_object(p_payload);
+  IF p_payload IS DISTINCT FROM body_action
+     OR p_disposition IS DISTINCT FROM body_action->>'disposition'
+     OR p_classification IS DISTINCT FROM body_action->>'classification'
+     OR p_live_strategy_id IS DISTINCT FROM (body_action->>'live_strategy_id')::integer
+     OR p_winner_id IS DISTINCT FROM (body_action->>'winner_id')::uuid
+     OR p_fingerprint IS DISTINCT FROM (CASE WHEN jsonb_typeof(body_action->'fingerprint')='null' THEN NULL ELSE body_action->>'fingerprint' END) THEN
+    RAISE EXCEPTION 'evidence velocity action must exactly bind relational columns and payload to its immutable plan body action';
+  END IF;
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION assert_evidence_velocity_plan_actions_bound(p_plan_id bigint) RETURNS void AS $$
+DECLARE plan_body jsonb; body_action jsonb; action_row record; expected_count integer; actual_count integer;
+BEGIN
+  SELECT body INTO plan_body FROM evidence_velocity_plans WHERE id=p_plan_id;
+  IF NOT FOUND THEN RAISE EXCEPTION 'evidence velocity action parent plan does not exist'; END IF;
+  PERFORM assert_evidence_velocity_plan_body_valid(plan_body);
+  expected_count := jsonb_array_length(plan_body->'actions');
+  SELECT count(*) INTO actual_count FROM evidence_velocity_actions WHERE plan_id=p_plan_id;
+  IF actual_count <> expected_count THEN
+    RAISE EXCEPTION 'evidence velocity plan id % has % relational actions; immutable body requires %', p_plan_id, actual_count, expected_count;
+  END IF;
+  FOR body_action IN SELECT value FROM jsonb_array_elements(plan_body->'actions') LOOP
+    SELECT * INTO action_row FROM evidence_velocity_actions WHERE plan_id=p_plan_id AND action_key=body_action->>'key';
+    IF NOT FOUND THEN RAISE EXCEPTION 'evidence velocity plan id % is missing relational action %', p_plan_id, body_action->>'key'; END IF;
+    PERFORM assert_evidence_velocity_action_bound(action_row.plan_id,action_row.action_key,action_row.disposition,
+      action_row.classification,action_row.live_strategy_id,action_row.winner_id,action_row.fingerprint,action_row.payload);
+  END LOOP;
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION evidence_velocity_action_payload() RETURNS trigger AS $$
+BEGIN
+  IF TG_OP='DELETE' THEN RAISE EXCEPTION 'evidence velocity actions cannot be deleted'; END IF;
+  IF TG_OP='INSERT' THEN
+    IF NEW.classification IS NULL THEN NEW.classification := NEW.payload->>'classification'; END IF;
+    PERFORM assert_evidence_velocity_action_bound(NEW.plan_id,NEW.action_key,NEW.disposition,NEW.classification,
+      NEW.live_strategy_id,NEW.winner_id,NEW.fingerprint,NEW.payload);
+  ELSIF (to_jsonb(NEW) - ARRAY['applied_at','outcome','rolled_back_at']) IS DISTINCT FROM
+      (to_jsonb(OLD) - ARRAY['applied_at','outcome','rolled_back_at']) THEN
+    RAISE EXCEPTION 'evidence velocity actions are immutable';
+  END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION evidence_velocity_deferred_plan_actions_bound() RETURNS trigger AS $$
+BEGIN
+  IF TG_TABLE_NAME='evidence_velocity_plans' THEN
+    PERFORM assert_evidence_velocity_plan_actions_bound(NEW.id);
+  ELSE
+    PERFORM assert_evidence_velocity_plan_actions_bound(NEW.plan_id);
+  END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
 CREATE OR REPLACE FUNCTION evidence_velocity_persist_plan_body() RETURNS trigger AS $$
 DECLARE a jsonb; l jsonb; b jsonb; producer_name text;
 BEGIN
-  IF NEW.body->>'schema_version' <> 'evidence-velocity-plan/v2' OR jsonb_typeof(NEW.body->'freshness') <> 'object'
-     OR jsonb_typeof(NEW.body->'target_allocations') <> 'array' THEN
-    RAISE EXCEPTION 'evidence velocity plan body must be evidence-velocity-plan/v2 with freshness and target_allocations';
-  END IF;
+  PERFORM assert_evidence_velocity_plan_body_valid(NEW.body);
   FOREACH producer_name IN ARRAY ARRAY['catalog','archetype_verifier','seat_evidence'] LOOP
     INSERT INTO evidence_velocity_producer_freshness(plan_id,producer,observed_at,is_fresh,blockers)
     VALUES (NEW.id,producer_name,NEW.input_as_of,
-      NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(NEW.body->'freshness'->'blockers','[]'::jsonb)) x WHERE x LIKE producer_name || '_stale'),
-      COALESCE(NEW.body->'freshness'->'blockers','[]'::jsonb));
+      NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(NEW.body->'freshness'->'blockers') x WHERE x = producer_name || '_stale'),
+      NEW.body->'freshness'->'blockers');
   END LOOP;
   FOR a IN SELECT value FROM jsonb_array_elements(NEW.body->'target_allocations') LOOP
     FOR l IN SELECT value FROM jsonb_array_elements(a->'lanes') LOOP
@@ -236,6 +503,18 @@ DROP TRIGGER IF EXISTS trg_evidence_velocity_action_payload ON evidence_velocity
 CREATE TRIGGER trg_evidence_velocity_action_payload BEFORE INSERT OR UPDATE OR DELETE ON evidence_velocity_actions FOR EACH ROW EXECUTE FUNCTION evidence_velocity_action_payload();
 DROP TRIGGER IF EXISTS trg_evidence_velocity_persist_plan_body ON evidence_velocity_plans;
 CREATE TRIGGER trg_evidence_velocity_persist_plan_body AFTER INSERT ON evidence_velocity_plans FOR EACH ROW EXECUTE FUNCTION evidence_velocity_persist_plan_body();
+-- The immediate action trigger rejects extras/mismatches.  This deferred
+-- constraint closes the inverse gap: an immutable body action without its
+-- relational row aborts COMMIT, while preserving the normal plan-then-actions
+-- transaction used by persistEvidenceVelocityPlan().
+DROP TRIGGER IF EXISTS trg_evidence_velocity_plan_actions_bound_plan ON evidence_velocity_plans;
+CREATE CONSTRAINT TRIGGER trg_evidence_velocity_plan_actions_bound_plan
+  AFTER INSERT ON evidence_velocity_plans DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION evidence_velocity_deferred_plan_actions_bound();
+DROP TRIGGER IF EXISTS trg_evidence_velocity_plan_actions_bound_action ON evidence_velocity_actions;
+CREATE CONSTRAINT TRIGGER trg_evidence_velocity_plan_actions_bound_action
+  AFTER INSERT ON evidence_velocity_actions DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION evidence_velocity_deferred_plan_actions_bound();
 DROP TRIGGER IF EXISTS trg_evidence_velocity_target_allocations_immutable ON evidence_velocity_target_allocations;
 CREATE TRIGGER trg_evidence_velocity_target_allocations_immutable BEFORE UPDATE OR DELETE ON evidence_velocity_target_allocations FOR EACH ROW EXECUTE FUNCTION evidence_velocity_snapshot_immutable();
 DROP TRIGGER IF EXISTS trg_evidence_velocity_freshness_immutable ON evidence_velocity_producer_freshness;
@@ -248,6 +527,114 @@ DROP TRIGGER IF EXISTS trg_evidence_velocity_applied_actions_immutable ON eviden
 CREATE TRIGGER trg_evidence_velocity_applied_actions_immutable BEFORE UPDATE OR DELETE ON evidence_velocity_applied_actions FOR EACH ROW EXECUTE FUNCTION evidence_velocity_applied_action_immutable();
 DROP TRIGGER IF EXISTS trg_evidence_velocity_rollback_manifests_immutable ON evidence_velocity_rollback_manifests;
 CREATE TRIGGER trg_evidence_velocity_rollback_manifests_immutable BEFORE UPDATE OR DELETE ON evidence_velocity_rollback_manifests FOR EACH ROW EXECUTE FUNCTION evidence_velocity_rollback_manifest_immutable();
+
+-- Existing evidence predates the validators above.  Do not normalize, repair,
+-- or delete it: a later writer reads these persisted rows, so any disagreement
+-- with the immutable plan body is a migration-stopping safety failure.
+CREATE OR REPLACE FUNCTION assert_evidence_velocity_persisted_evidence() RETURNS void AS $$
+DECLARE
+  plan_row record;
+  action_row record;
+  freshness_row record;
+  target jsonb;
+  lane_body jsonb;
+  target_blocker_body jsonb;
+  expected_count integer;
+  expected_classification text;
+  producer_name text;
+  expected_is_fresh boolean;
+BEGIN
+  FOR plan_row IN SELECT id, plan_hash, body FROM evidence_velocity_plans ORDER BY id LOOP
+    BEGIN
+      PERFORM assert_evidence_velocity_plan_body_valid(plan_row.body);
+    EXCEPTION WHEN others THEN
+      RAISE EXCEPTION '#1099 refused: legacy evidence_velocity_plans id % (plan_hash %) has invalid body: %',
+        plan_row.id, plan_row.plan_hash, SQLERRM;
+    END;
+
+    SELECT count(*) INTO expected_count
+      FROM evidence_velocity_producer_freshness WHERE plan_id=plan_row.id;
+    IF expected_count <> 3 THEN
+      RAISE EXCEPTION '#1099 refused: legacy plan id % has % producer freshness rows; expected exactly catalog, archetype_verifier, seat_evidence',
+        plan_row.id, expected_count;
+    END IF;
+    FOREACH producer_name IN ARRAY ARRAY['catalog','archetype_verifier','seat_evidence'] LOOP
+      SELECT * INTO freshness_row FROM evidence_velocity_producer_freshness
+       WHERE plan_id=plan_row.id AND producer=producer_name;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION '#1099 refused: legacy plan id % is missing producer freshness row for %', plan_row.id, producer_name;
+      END IF;
+      expected_is_fresh := NOT EXISTS (
+        SELECT 1 FROM jsonb_array_elements_text(plan_row.body->'freshness'->'blockers') blocker_name
+         WHERE blocker_name=producer_name || '_stale'
+      );
+      IF freshness_row.is_fresh IS DISTINCT FROM expected_is_fresh THEN
+        RAISE EXCEPTION '#1099 refused: legacy plan id % producer % is_fresh disagrees with plan freshness blockers',
+          plan_row.id, producer_name;
+      END IF;
+      IF freshness_row.blockers IS DISTINCT FROM plan_row.body->'freshness'->'blockers' THEN
+        RAISE EXCEPTION '#1099 refused: legacy plan id % producer % blockers disagree with plan freshness blockers',
+          plan_row.id, producer_name;
+      END IF;
+    END LOOP;
+
+    SELECT jsonb_array_length(plan_row.body->'target_allocations') * 4 INTO expected_count;
+    IF (SELECT count(*) FROM evidence_velocity_target_allocations WHERE plan_id=plan_row.id) <> expected_count THEN
+      RAISE EXCEPTION '#1099 refused: legacy plan id % has target allocation child count that does not match four lanes per target', plan_row.id;
+    END IF;
+    FOR target IN SELECT value FROM jsonb_array_elements(plan_row.body->'target_allocations') LOOP
+      FOR lane_body IN SELECT value FROM jsonb_array_elements(target->'lanes') LOOP
+        IF NOT EXISTS (
+          SELECT 1 FROM evidence_velocity_target_allocations child
+           WHERE child.plan_id=plan_row.id
+             AND child.target_id=target->>'target_id'
+             AND child.archetype_key=target->>'archetype_key'
+             AND child.execution_fingerprint=target->>'fingerprint'
+             AND child.priority IS NOT DISTINCT FROM (target->>'priority')::numeric
+             AND child.lane=(lane_body->>'lane')::smallint
+             AND child.winner_id IS NOT DISTINCT FROM NULLIF(lane_body->>'winner_id','')::uuid
+             AND child.sim_account_id IS NOT DISTINCT FROM NULLIF(lane_body->>'sim_account_id','')::integer
+             AND child.blocker IS NOT DISTINCT FROM NULLIF(lane_body->>'blocker','')
+             AND child.reason IS NOT DISTINCT FROM lane_body->>'reason'
+        ) THEN
+          RAISE EXCEPTION '#1099 refused: legacy plan id % target allocation child disagrees with immutable plan body', plan_row.id;
+        END IF;
+      END LOOP;
+    END LOOP;
+
+    SELECT COALESCE(sum(jsonb_array_length(value->'blockers')),0)::integer INTO expected_count
+      FROM jsonb_array_elements(plan_row.body->'target_allocations');
+    IF (SELECT count(*) FROM evidence_velocity_target_blockers WHERE plan_id=plan_row.id) <> expected_count THEN
+      RAISE EXCEPTION '#1099 refused: legacy plan id % target blocker child count disagrees with immutable plan body', plan_row.id;
+    END IF;
+    FOR target IN SELECT value FROM jsonb_array_elements(plan_row.body->'target_allocations') LOOP
+      FOR target_blocker_body IN SELECT value FROM jsonb_array_elements(target->'blockers') LOOP
+        IF NOT EXISTS (
+          SELECT 1 FROM evidence_velocity_target_blockers child
+           WHERE child.plan_id=plan_row.id
+             AND child.target_id=target->>'target_id'
+             AND child.blocker=target_blocker_body#>>'{}'
+        ) THEN
+          RAISE EXCEPTION '#1099 refused: legacy plan id % target blocker child disagrees with immutable plan body', plan_row.id;
+        END IF;
+      END LOOP;
+    END LOOP;
+    BEGIN
+      PERFORM assert_evidence_velocity_plan_actions_bound(plan_row.id);
+    EXCEPTION WHEN others THEN
+      RAISE EXCEPTION '#1099 refused: legacy plan id % action evidence disagrees with immutable plan body: %',
+        plan_row.id, SQLERRM;
+    END;
+  END LOOP;
+END $$ LANGUAGE plpgsql;
+
+-- This scans all persisted evidence and is an owner-only migration assertion,
+-- never an observe-runtime capability.
+REVOKE ALL ON FUNCTION assert_evidence_velocity_persisted_evidence() FROM PUBLIC;
+
+DO $$ BEGIN
+  PERFORM assert_evidence_velocity_persisted_evidence();
+END $$;
 
 -- Defend both ledgers independently. The cross-ledger inverse is checked by the audit below.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_ev_active_bench_winner ON forward_test_bench(winner_id) WHERE status IN ('testing','graduated');

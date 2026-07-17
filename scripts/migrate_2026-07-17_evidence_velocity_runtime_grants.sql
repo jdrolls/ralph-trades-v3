@@ -64,7 +64,8 @@ WITH required(regprocedure_name) AS (
     ('public.record_evidence_velocity_repair_cycle(bigint,integer,text,text,text,text)'),
     ('public.rollback_evidence_velocity_action(bigint,text)'),
     ('public.audit_evidence_velocity_allocator()'),
-    ('public.assert_evidence_velocity_audit()')
+    ('public.assert_evidence_velocity_audit()'),
+    ('public.assert_evidence_velocity_persisted_evidence()')
 )
 SELECT required.regprocedure_name,
        COALESCE(resolved.oid::text, 'missing') AS actual_function,
@@ -156,7 +157,8 @@ BEGIN
         ('public.record_evidence_velocity_repair_cycle(bigint,integer,text,text,text,text)'),
         ('public.rollback_evidence_velocity_action(bigint,text)'),
         ('public.audit_evidence_velocity_allocator()'),
-        ('public.assert_evidence_velocity_audit()')
+        ('public.assert_evidence_velocity_audit()'),
+        ('public.assert_evidence_velocity_persisted_evidence()')
     )
     SELECT 1 FROM required WHERE to_regprocedure(regprocedure_name) IS NULL
   ) THEN
@@ -197,7 +199,8 @@ BEGIN
        'public.record_evidence_velocity_repair_cycle(bigint,integer,text,text,text,text)'::regprocedure,
        'public.rollback_evidence_velocity_action(bigint,text)'::regprocedure,
        'public.audit_evidence_velocity_allocator()'::regprocedure,
-       'public.assert_evidence_velocity_audit()'::regprocedure
+       'public.assert_evidence_velocity_audit()'::regprocedure,
+       'public.assert_evidence_velocity_persisted_evidence()'::regprocedure
      )
        AND procedure.proowner = configured_runtime_oid
   ) THEN
@@ -215,7 +218,8 @@ BEGIN
       'public.record_evidence_velocity_repair_cycle(bigint,integer,text,text,text,text)'::regprocedure,
       'public.rollback_evidence_velocity_action(bigint,text)'::regprocedure,
       'public.audit_evidence_velocity_allocator()'::regprocedure,
-      'public.assert_evidence_velocity_audit()'::regprocedure
+      'public.assert_evidence_velocity_audit()'::regprocedure,
+      'public.assert_evidence_velocity_persisted_evidence()'::regprocedure
     )
       AND procedure.proowner <> current_user_oid
   ) THEN
@@ -228,7 +232,8 @@ BEGIN
     'public.record_evidence_velocity_repair_cycle(bigint,integer,text,text,text,text)'::regprocedure,
     'public.rollback_evidence_velocity_action(bigint,text)'::regprocedure,
     'public.audit_evidence_velocity_allocator()'::regprocedure,
-    'public.assert_evidence_velocity_audit()'::regprocedure
+    'public.assert_evidence_velocity_audit()'::regprocedure,
+    'public.assert_evidence_velocity_persisted_evidence()'::regprocedure
   ] LOOP
     -- These functions remain SECURITY INVOKER. The observe role never gets an
     -- executable path over the bench/live write, repair, rollback, or audit boundary.
@@ -377,7 +382,8 @@ BEGIN
         'public.record_evidence_velocity_repair_cycle(bigint,integer,text,text,text,text)'::regprocedure,
         'public.rollback_evidence_velocity_action(bigint,text)'::regprocedure,
         'public.audit_evidence_velocity_allocator()'::regprocedure,
-        'public.assert_evidence_velocity_audit()'::regprocedure
+        'public.assert_evidence_velocity_audit()'::regprocedure,
+        'public.assert_evidence_velocity_persisted_evidence()'::regprocedure
       ]) AS managed_function(procedure_oid)
      WHERE has_function_privilege(configured_runtime_role, managed_function.procedure_oid, 'EXECUTE')
   ) THEN
