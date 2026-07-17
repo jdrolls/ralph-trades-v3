@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # Disposable-only #1098 migration/sync check. Never uses host psql or port 5432.
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; C="ft1098_catalog_test_$$"; DB=ft1098; PW=ft1098
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; C="ft1098_catalog_test_$$"; DB=ft1098; PW=ft1098; RUNTIME_ROLE=ralph; RUNTIME_PW=ft1108_runtime
 cleanup(){ docker rm -f "$C" >/dev/null 2>&1 || true; rm -f /tmp/ft1098-catalog-snapshot-$$.json /tmp/ft1098-catalog-export-$$.json /tmp/ft1098-catalog-export2-$$.json /tmp/ft1098-catalog-snapshot-export-$$.json; }; trap cleanup EXIT
 docker run -d --name "$C" -p 127.0.0.1::5432 -e POSTGRES_PASSWORD="$PW" postgres:16 >/dev/null
 until docker exec "$C" pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done
-docker exec -e PGPASSWORD="$PW" "$C" psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $DB" >/dev/null
+pa(){ docker exec -e PGPASSWORD="$PW" -i "$C" psql -U postgres -d postgres -v ON_ERROR_STOP=1 "$@"; }
+pa -c 'SELECT current_database(), inet_server_port();'
+[ "$(pa -tAq -c 'SELECT current_database()')" = postgres ] || { echo 'FAIL: refusing to create test DB outside disposable postgres database' >&2; exit 1; }
+pa -c "CREATE DATABASE $DB" >/dev/null
 p(){ docker exec -e PGPASSWORD="$PW" -i "$C" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 "$@"; }
+runtime_p(){ docker exec -e PGPASSWORD="$RUNTIME_PW" -i "$C" psql -h 127.0.0.1 -U "$RUNTIME_ROLE" -d "$DB" -v ON_ERROR_STOP=1 "$@"; }
+scalar(){ p -tAq -c "$1"; }
+assert_table_privilege(){ local object="$1" privilege="$2" expected="$3" actual; actual="$(scalar "SELECT has_table_privilege('$RUNTIME_ROLE', 'public.$object', '$privilege')")"; [ "$actual" = "$expected" ] || { echo "FAIL: $RUNTIME_ROLE $privilege on $object expected $expected, got $actual" >&2; exit 1; }; }
+assert_sequence_privilege(){ local object="$1" privilege="$2" expected="$3" actual; actual="$(scalar "SELECT has_sequence_privilege('$RUNTIME_ROLE', 'public.$object', '$privilege')")"; [ "$actual" = "$expected" ] || { echo "FAIL: $RUNTIME_ROLE $privilege on $object expected $expected, got $actual" >&2; exit 1; }; }
 SNAPSHOT="/tmp/ft1098-catalog-snapshot-$$.json"
 PY="$ROOT/engine/.venv/bin/python3"; [ -x "$PY" ] || PY=python3
 SEMANTIC_FP="$("$PY" -c '
@@ -18,6 +25,7 @@ spec.loader.exec_module(catalog)
 print(catalog.execution_fingerprint("ES|standard|type:trend|mid"))
 ' "$ROOT")"
 p -c 'SELECT current_database(), inet_server_port();'
+[ "$(scalar 'SELECT current_database()')" = "$DB" ] || { echo "FAIL: refusing writes outside ephemeral database $DB" >&2; exit 1; }
 p -c "SELECT conname,pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid IN ('pg_catalog.pg_class'::regclass);"
 p >/dev/null <<'SQL'
 CREATE TABLE archetype_verdicts(
@@ -33,6 +41,29 @@ INSERT INTO archetype_verdicts VALUES
  ('ES|standard|type:trend|mid','archetype_verified',24,0,2,3,3,true,now(),'verified',now());
 SQL
 p < "$ROOT/scripts/migrate_2026-07-15_archetype_catalog.sql" >/dev/null
+
+# #1108 grant migration must fail loudly for both missing role and missing
+# catalog objects before it executes any DCL.
+set +e
+MISSING_VARIABLE_OUTPUT="$(p < "$ROOT/scripts/migrate_2026-07-17_archetype_catalog_runtime_grants.sql" 2>&1)"
+MISSING_VARIABLE_RC=$?
+set -e
+[ "$MISSING_VARIABLE_RC" -ne 0 ]
+printf '%s\n' "$MISSING_VARIABLE_OUTPUT" | grep -Fq 'runtime_role is required (pass -v runtime_role=<role>)'
+set +e
+MISSING_ROLE_OUTPUT="$(p -v runtime_role="$RUNTIME_ROLE" < "$ROOT/scripts/migrate_2026-07-17_archetype_catalog_runtime_grants.sql" 2>&1)"
+MISSING_ROLE_RC=$?
+set -e
+[ "$MISSING_ROLE_RC" -ne 0 ]
+printf '%s\n' "$MISSING_ROLE_OUTPUT" | grep -Fq 'configured runtime_role does not exist; refusing to grant privileges'
+p -c "CREATE ROLE $RUNTIME_ROLE LOGIN PASSWORD '$RUNTIME_PW'" >/dev/null
+set +e
+MISSING_OBJECT_OUTPUT="$(p -v runtime_role="$RUNTIME_ROLE" < "$ROOT/scripts/migrate_2026-07-17_archetype_catalog_runtime_grants.sql" 2>&1)"
+MISSING_OBJECT_RC=$?
+set -e
+[ "$MISSING_OBJECT_RC" -ne 0 ]
+printf '%s\n' "$MISSING_OBJECT_OUTPUT" | grep -Fq 'required catalog table or sequence is missing or has the wrong kind; refusing to grant privileges'
+
 p -v semantic_fp="$SEMANTIC_FP" >/dev/null <<'SQL'
 UPDATE archetype_verdicts SET
  key_schema_version='archetype-key/v1',fingerprint_schema_version='execution-fingerprint/v1',
@@ -64,6 +95,7 @@ p < "$ROOT/scripts/migrate_2026-07-15_archetype_catalog_completion.sql" >/dev/nu
 
 PORT="$(docker port "$C" 5432/tcp | sed 's/.*://')"
 DATABASE_URL="postgresql+psycopg2://postgres:$PW@127.0.0.1:$PORT/$DB"
+RUNTIME_DATABASE_URL="postgresql+psycopg2://$RUNTIME_ROLE:$RUNTIME_PW@127.0.0.1:$PORT/$DB"
 
 # --- #1106: read-only exporter pipeline (disposable container only) ----------
 # Create minimal source tables for the exporter queries and seed authorities.
@@ -106,6 +138,56 @@ INSERT INTO live_strategies VALUES ('w-rsi', true);
 INSERT INTO prop_farm_accounts VALUES ('acct-1', 'apex', 'active');
 SQL
 
+# Model the runtime role's independently managed, pre-existing exporter reads.
+# #1108 must not alter these source/trading/seat ACLs and grants nothing on
+# accounts. The catalog event read is intentionally absent until the migration.
+p -c "GRANT SELECT ON TABLE instruments, forward_test_config, instrument_roll_calendar, runs, winners, forward_test_bench, live_strategies, archetype_verdicts, archetype_certificates TO $RUNTIME_ROLE" >/dev/null
+NON_CATALOG_ACL_SQL="SELECT COALESCE(string_agg(table_name || ':' || privilege_type, ',' ORDER BY table_name, privilege_type), '')
+FROM information_schema.role_table_grants
+WHERE grantee='$RUNTIME_ROLE' AND table_schema='public'
+  AND table_name IN ('instruments','forward_test_config','instrument_roll_calendar','runs','winners','forward_test_bench','live_strategies','archetype_verdicts','archetype_certificates','prop_farm_accounts')"
+NON_CATALOG_ACL_BEFORE="$(scalar "$NON_CATALOG_ACL_SQL")"
+
+# Apply twice: grants are additive/idempotent and add only the declared catalog
+# read/publication permissions to the explicitly configured runtime role.
+p -v runtime_role="$RUNTIME_ROLE" < "$ROOT/scripts/migrate_2026-07-17_archetype_catalog_runtime_grants.sql"
+p -v runtime_role="$RUNTIME_ROLE" < "$ROOT/scripts/migrate_2026-07-17_archetype_catalog_runtime_grants.sql" >/dev/null
+
+assert_table_privilege archetype_certificate_events SELECT t
+assert_table_privilege archetype_certificate_events INSERT f
+assert_table_privilege archetype_certificate_events UPDATE f
+assert_table_privilege archetype_certificate_events DELETE f
+assert_table_privilege archetype_certificate_events TRUNCATE f
+assert_table_privilege archetype_certificate_events REFERENCES f
+assert_table_privilege archetype_certificate_events TRIGGER f
+assert_table_privilege archetype_catalog_snapshots SELECT t
+assert_table_privilege archetype_catalog_snapshots INSERT t
+assert_table_privilege archetype_catalog_snapshots UPDATE t
+assert_table_privilege archetype_catalog_snapshots DELETE f
+assert_table_privilege archetype_catalog_snapshots TRUNCATE f
+assert_table_privilege archetype_catalog_snapshots REFERENCES f
+assert_table_privilege archetype_catalog_snapshots TRIGGER f
+assert_table_privilege archetype_catalog_targets SELECT t
+assert_table_privilege archetype_catalog_targets INSERT t
+assert_table_privilege archetype_catalog_targets UPDATE t
+assert_table_privilege archetype_catalog_targets DELETE f
+assert_table_privilege archetype_catalog_targets TRUNCATE f
+assert_table_privilege archetype_catalog_targets REFERENCES f
+assert_table_privilege archetype_catalog_targets TRIGGER f
+assert_sequence_privilege archetype_catalog_snapshots_id_seq USAGE t
+assert_sequence_privilege archetype_catalog_snapshots_id_seq SELECT t
+assert_sequence_privilege archetype_catalog_snapshots_id_seq UPDATE f
+[ "$(scalar "SELECT has_table_privilege('$RUNTIME_ROLE', 'public.prop_farm_accounts', 'SELECT')")" = f ]
+[ "$NON_CATALOG_ACL_BEFORE" = "$(scalar "$NON_CATALOG_ACL_SQL")" ]
+
+# Confirm the runtime identity before it performs the exporter reads or catalog
+# writes; this path never uses the postgres-owner SQLAlchemy URL.
+runtime_p -c 'SELECT current_database(), current_user, inet_server_port();'
+[ "$(runtime_p -tAq -c 'SELECT current_database() || '\''|'\'' || current_user')" = "$DB|$RUNTIME_ROLE" ] || {
+  echo "FAIL: runtime connection identity is not $RUNTIME_ROLE on $DB" >&2
+  exit 1
+}
+
 # Capture source, seat, and account checksums before the whole publication path.
 SOURCE_CHECKSUM_SQL="SELECT md5(string_agg(row_value, E'\\n' ORDER BY row_value)) FROM (
   SELECT 'instruments:' || to_jsonb(t)::text AS row_value FROM instruments t
@@ -130,8 +212,8 @@ EXPORT_SRC="/tmp/ft1098-catalog-export-$$.json"
 EXPORT_SRC2="/tmp/ft1098-catalog-export2-$$.json"
 
 # Export twice — must be byte-identical.
-"$PY" "$ROOT/scripts/archetype_catalog_export.py"   --database-url "$DATABASE_URL" --expect-database "$DB"   --output "$EXPORT_SRC" 2>/dev/null
-"$PY" "$ROOT/scripts/archetype_catalog_export.py"   --database-url "$DATABASE_URL" --expect-database "$DB"   --output "$EXPORT_SRC2" 2>/dev/null
+"$PY" "$ROOT/scripts/archetype_catalog_export.py"   --database-url "$RUNTIME_DATABASE_URL" --expect-database "$DB"   --output "$EXPORT_SRC" 2>/dev/null
+"$PY" "$ROOT/scripts/archetype_catalog_export.py"   --database-url "$RUNTIME_DATABASE_URL" --expect-database "$DB"   --output "$EXPORT_SRC2" 2>/dev/null
 chmod 0444 "$EXPORT_SRC" "$EXPORT_SRC2"
 if ! cmp -s "$EXPORT_SRC" "$EXPORT_SRC2"; then
   echo "FAIL: exporter produced non-identical output on second run" >&2
@@ -170,7 +252,7 @@ print(s["instrument_snapshot_version"])
 
 # Wrong expected database must be refused.
 set +e
-"$PY" "$ROOT/scripts/archetype_catalog_export.py"   --database-url "$DATABASE_URL" --expect-database "wrong-db"   --output /dev/null 2>/dev/null
+"$PY" "$ROOT/scripts/archetype_catalog_export.py"   --database-url "$RUNTIME_DATABASE_URL" --expect-database "wrong-db"   --output /dev/null 2>/dev/null
 WRONG_RC=$?
 set -e
 [ "$WRONG_RC" = 1 ]
@@ -180,17 +262,45 @@ SNAPSHOT2="/tmp/ft1098-catalog-snapshot-export-$$.json"
 "$PY" "$ROOT/scripts/archetype_catalog_snapshot.py"   --input "$EXPORT_SRC" --output "$SNAPSHOT2"
 chmod 0444 "$SNAPSHOT2"
 HASH2="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_hash"])' "$SNAPSHOT2")"
-# Dry-run (default) should validate without applying.
-"$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT2" >/dev/null
+# Dry-run intentionally validates locally and never opens a database connection.
+"$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT2" --database-url "$RUNTIME_DATABASE_URL" >/dev/null
 # First publication must compare-and-swap from no current snapshot.
-"$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT2"   --apply --database-url "$DATABASE_URL" --expect-database "$DB"   --expect-current-hash none --confirm-hash "$HASH2" 2>/dev/null
+"$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT2"   --apply --database-url "$RUNTIME_DATABASE_URL" --expect-database "$DB"   --expect-current-hash none --confirm-hash "$HASH2" 2>/dev/null
 # First publication used --expect-current-hash none; now reapply idempotently.
-"$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT2"   --apply --database-url "$DATABASE_URL" --expect-database "$DB"   --expect-current-hash "$HASH2" --confirm-hash "$HASH2" >/dev/null
+"$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT2"   --apply --database-url "$RUNTIME_DATABASE_URL" --expect-database "$DB"   --expect-current-hash "$HASH2" --confirm-hash "$HASH2" >/dev/null
 
 # Exactly one current snapshot.
 [ "$(p -tAq -c "SELECT count(*) FROM archetype_catalog_snapshots WHERE is_current")" = 1 ]
 # Denominator/target consistency.
 [ "$(p -tAq -c "SELECT current_denominator FROM archetype_catalog_snapshots WHERE is_current")" = "$(p -tAq -c "SELECT count(DISTINCT archetype_key) FROM archetype_catalog_targets")" ]
+
+# This is the API target-read shape, executed after publication as the runtime
+# role. It requires the three catalog grants plus the independently managed
+# verdict source read, and must return the published target rows.
+API_EQUIVALENT_ROWS="$(runtime_p -tAq <<'SQL'
+WITH current_snapshot AS (
+  SELECT id FROM archetype_catalog_snapshots WHERE is_current=true
+)
+SELECT count(*)
+FROM archetype_catalog_targets t
+JOIN current_snapshot s ON s.id=t.snapshot_id
+LEFT JOIN archetype_verdicts av
+  ON av.archetype_key=t.archetype_key
+ AND av.key_schema_version=t.key_schema_version
+ AND av.execution_fingerprint=t.execution_fingerprint
+ AND av.fingerprint_schema_version=t.fingerprint_schema_version
+LEFT JOIN LATERAL (
+  SELECT event_type,resulting_lifecycle
+  FROM archetype_certificate_events e
+  WHERE e.archetype_key=t.archetype_key
+    AND e.key_schema_version=t.key_schema_version
+    AND e.execution_fingerprint=t.execution_fingerprint
+    AND e.fingerprint_schema_version=t.fingerprint_schema_version
+  ORDER BY e.created_at DESC,e.id DESC LIMIT 1
+) ev ON true;
+SQL
+)"
+[ "$API_EQUIVALENT_ROWS" -gt 0 ]
 
 # No source/seat/account mutation after the full export→snapshot→sync pipeline.
 SOURCE_CHECKSUM_AFTER="$(p -tAq -c "$SOURCE_CHECKSUM_SQL")"
