@@ -62,7 +62,7 @@
  * Flags
  * -----
  *   --dry-run     Print the proposed INSERTs; do not commit. Always safe.
- *   --limit N     Cap how many INSERTs per run (safety throttle). Default 50.
+ *   --limit N     Cap how many INSERTs per run. Must be 1..50; default 50.
  *   --from N      Optional first numbered SimRalph account (requires --to).
  *   --to N        Optional last numbered SimRalph account (requires --from).
  *   --json        Machine-readable summary on stdout.
@@ -95,7 +95,7 @@ const SIM_RALPH_PATTERN = /^(?:SimRalph(?:-\d+)?|SimAccountRalph-\d+)$/;
 /** Names we will NEVER reconcile (reserved manual-test seats). */
 const RESERVED_NAMES = new Set<string>(['SimRalph-test', 'SimRalph-Test', 'simralph-test']);
 
-const DEFAULT_LIMIT = 50;
+const MAX_LIMIT = 50;
 
 // ============================================================================
 // TYPES
@@ -139,7 +139,7 @@ type Sql = ReturnType<typeof postgresType>;
 // ============================================================================
 
 function parseArgs(argv: string[]): CliOptions {
-  const opts: CliOptions = { dryRun: false, limit: DEFAULT_LIMIT, json: false, help: false };
+  const opts: CliOptions = { dryRun: false, limit: MAX_LIMIT, json: false, help: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--help' || a === '-h') opts.help = true;
@@ -150,6 +150,10 @@ function parseArgs(argv: string[]): CliOptions {
       const n = Number(v);
       if (!Number.isInteger(n) || n <= 0) {
         process.stderr.write(`reconcile_sim_accounts: --limit requires a positive integer (got '${v}')\n`);
+        process.exit(1);
+      }
+      if (n > MAX_LIMIT) {
+        process.stderr.write(`reconcile_sim_accounts: --limit must be <= ${MAX_LIMIT} (got '${v}')\n`);
         process.exit(1);
       }
       opts.limit = n;
@@ -195,7 +199,7 @@ broker_account_name=<name>, is_active=true.
 
 Options:
   --dry-run     Print proposed INSERTs; do not commit. Always safe.
-  --limit N     Cap INSERTs per run (default ${DEFAULT_LIMIT}, safety throttle).
+  --limit N     Cap INSERTs per run (1..${MAX_LIMIT}; default ${MAX_LIMIT}).
   --from N      Restrict candidates to SimRalph-N..SimRalph-M (requires --to).
   --to M        Inclusive range end (requires --from; range size must fit --limit).
   --json        Machine-readable summary on stdout (suppresses human prints).
@@ -457,7 +461,7 @@ async function main(): Promise<void> {
         log(`  + ${name}  (role=bench, environment=sim, broker_account_name=${name}, tradovate_account_id=0, is_active=true)`);
       }
       for (const name of summary.capped_skipped) {
-        log(`  ~ ${name}  (deferred by --limit; rerun without --limit or with a higher value)`);
+        log(`  ~ ${name}  (deferred by --limit; rerun in another capped batch)`);
       }
 
     }
