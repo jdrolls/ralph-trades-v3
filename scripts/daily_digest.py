@@ -67,6 +67,13 @@ DISCOVERY_UNITS = (
 )
 
 
+def trading_day_on_or_before(target: date) -> date:
+    """Resolve persistent weekend catch-ups to the most recent weekday."""
+    while target.weekday() >= 5:
+        target -= timedelta(days=1)
+    return target
+
+
 def expected_run_date(_unit: str, target: date) -> date:
     """Every monitored unit must have run on the 18:10 MT digest date."""
     return target
@@ -485,7 +492,7 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
     load_dotenv(ENGINE_DIR / ".env")
-    target = args.date or datetime.now(MOUNTAIN).date()
+    target = args.date or trading_day_on_or_before(datetime.now(MOUNTAIN).date())
     try:
         if args.fixture:
             data = json.loads(args.fixture.read_text())
