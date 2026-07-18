@@ -1,0 +1,247 @@
+#!/usr/bin/env python3.11
+"""Independent, append-only #1100 campaign reverse-check producer.
+
+This is deliberately separate from the request-time campaign projection.  It
+observes the persisted controller/freshness/action ledger and independently
+checks the active SimRalph account namespace against CrossTrade and NT account
+snapshot evidence.  Its sole database write is one immutable receipt row.
+
+#1097 TODO: deploy-verify, remediation enforcement, canary activation controls,
+and staged-drill checks are intentionally not implemented here.  Slice 4 wires
+those dependency-owned controls into this receipt after #1097 is available.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+MAX_FRESHNESS_HOURS = 26
+EXPECTED_PRODUCERS = {"catalog", "archetype_verifier", "seat_evidence"}
+PRODUCER_VERSION = "campaign-reverse-check/v1"
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def parse_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def is_fresh(value: object, now: datetime) -> bool:
+    observed = parse_timestamp(value)
+    return observed is not None and now - observed <= timedelta(hours=MAX_FRESHNESS_HOURS)
+
+
+def names_report(expected: list[str], observed: list[str]) -> dict[str, Any]:
+    counts = Counter(name for name in observed if isinstance(name, str))
+    wanted = sorted(set(expected))
+    return {
+        "expected_count": len(wanted),
+        "observed_count": sum(counts[name] for name in wanted),
+        "missing": [name for name in wanted if counts[name] == 0],
+        "duplicates": sorted(name for name in wanted if counts[name] > 1),
+    }
+
+
+def evaluate_checks(database: dict[str, Any], crosstrade_names: list[str], now: datetime) -> list[dict[str, Any]]:
+    plan = database.get("plan") if isinstance(database.get("plan"), dict) else {}
+    freshness = database.get("freshness") if isinstance(database.get("freshness"), list) else []
+    freshness_by_producer = {
+        str(row.get("producer")): row for row in freshness if isinstance(row, dict) and row.get("producer") is not None
+    }
+    controller_fresh = bool(plan.get("id")) and is_fresh(plan.get("input_as_of"), now)
+    producer_fresh = (
+        set(freshness_by_producer) == EXPECTED_PRODUCERS
+        and all(row.get("is_fresh") is True and is_fresh(row.get("observed_at"), now)
+                for row in freshness_by_producer.values())
+    )
+    freshness_ok = controller_fresh and producer_fresh
+
+    ledger = database.get("ledger") if isinstance(database.get("ledger"), dict) else {}
+    planned = int(ledger.get("planned_count") or 0)
+    applied = int(ledger.get("applied_count") or 0)
+    ledger_ok = bool(plan.get("id")) and planned == applied
+
+    accounts = database.get("accounts") if isinstance(database.get("accounts"), dict) else {}
+    expected = accounts.get("ralph_names") if isinstance(accounts.get("ralph_names"), list) else []
+    nt_names = accounts.get("nt_names") if isinstance(accounts.get("nt_names"), list) else []
+    ralph = names_report(sorted(set(expected)), expected)
+    crosstrade = names_report(expected, crosstrade_names)
+    nt = names_report(expected, nt_names)
+    accounts_ok = all(not source["missing"] and not source["duplicates"] for source in (ralph, crosstrade, nt))
+
+    return [
+        {"id": "daily_producers_and_controller_fresh", "blocking": True, "ok": freshness_ok,
+         "evidence": {"plan_id": plan.get("id"), "controller_input_as_of": plan.get("input_as_of"),
+                      "expected_producers": sorted(EXPECTED_PRODUCERS), "producers": freshness}},
+        {"id": "allocator_planned_writes_equal_applied_writes", "blocking": True, "ok": ledger_ok,
+         "evidence": {"plan_id": plan.get("id"), "planned_count": planned, "applied_count": applied}},
+        {"id": "nt_crosstrade_ralph_account_namespace_reconciled", "blocking": True, "ok": accounts_ok,
+         "evidence": {"ralph_expected_count": len(set(expected)), "ralph": ralph, "crosstrade": crosstrade, "nt": nt}},
+    ]
+
+
+def receipt_payload(database: dict[str, Any], crosstrade_names: list[str], checks: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "database": database,
+        "crosstrade_account_count": len(crosstrade_names),
+        "todo": {
+            "issue": 1097,
+            "status": "unavailable_by_dependency",
+            "controls": ["deploy_verify", "remediation_enforcement", "canary_activation_controls", "staged_drill"],
+        },
+        "check_ids": [check["id"] for check in checks],
+    }
+
+
+def canonical_json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def read_database_payload() -> dict[str, Any]:
+    query = r"""
+WITH latest_plan AS (
+  SELECT id,input_as_of,generated_at FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 1
+), mutation_actions AS (
+  SELECT a.* FROM evidence_velocity_actions a JOIN latest_plan p ON p.id=a.plan_id
+  WHERE a.disposition IN ('release_certified','replace_candidate')
+), active_ralph AS (
+  SELECT COALESCE(broker_account_name,name) AS name FROM sim_accounts
+  WHERE role='bench' AND is_active AND COALESCE(broker_account_name,name) ~ '^SimRalph-[0-9]+$'
+), nt_current AS (
+  SELECT DISTINCT ON (account_name) account_name FROM nt_account_snapshots
+  WHERE account_name ~ '^SimRalph-[0-9]+$' ORDER BY account_name,received_at DESC,id DESC
+)
+SELECT jsonb_build_object(
+  'plan', COALESCE((SELECT jsonb_build_object('id',id,'input_as_of',input_as_of,'generated_at',generated_at) FROM latest_plan), '{}'::jsonb),
+  'freshness', COALESCE((SELECT jsonb_agg(jsonb_build_object('producer',f.producer,'observed_at',f.observed_at,'is_fresh',f.is_fresh,'blockers',f.blockers) ORDER BY f.producer)
+    FROM evidence_velocity_producer_freshness f JOIN latest_plan p ON p.id=f.plan_id), '[]'::jsonb),
+  'ledger', jsonb_build_object('planned_count',COALESCE((SELECT count(*) FROM mutation_actions),0),
+    'applied_count',COALESCE((SELECT count(*) FROM mutation_actions WHERE applied_at IS NOT NULL),0)),
+  'accounts', jsonb_build_object('ralph_names',COALESCE((SELECT jsonb_agg(name ORDER BY name) FROM active_ralph),'[]'::jsonb),
+    'nt_names',COALESCE((SELECT jsonb_agg(account_name ORDER BY account_name) FROM nt_current),'[]'::jsonb))
+)::text;
+"""
+    env = os.environ.copy()
+    if not env.get("PGPASSWORD") and env.get("POSTGRES_PASSWORD"):
+        env["PGPASSWORD"] = env["POSTGRES_PASSWORD"]
+    command = [env.get("RALPH_PSQL_BIN", "psql"), "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
+               "-h", env.get("POSTGRES_HOST", "127.0.0.1"), "-p", env.get("POSTGRES_PORT", "5432"),
+               "-U", env.get("POSTGRES_USER", "ralph"), "-d", env.get("POSTGRES_DB", "ralph"), "-c", query]
+    completed = subprocess.run(command, env=env, text=True, capture_output=True, check=False)
+    if completed.returncode != 0:
+        raise RuntimeError(f"database reverse-check query failed: {completed.stderr.strip()}")
+    try:
+        return json.loads(completed.stdout.strip())
+    except json.JSONDecodeError as error:
+        raise RuntimeError("database reverse-check query returned invalid JSON") from error
+
+
+def fetch_crosstrade_names() -> list[str]:
+    key = os.environ.get("CROSSTRADE_SECRET_KEY")
+    if not key:
+        raise RuntimeError("CROSSTRADE_SECRET_KEY is required for independent account reconciliation")
+    url = os.environ.get("CROSSTRADE_ACCOUNTS_URL", "https://app.crosstrade.io/v1/api/accounts")
+    request = Request(url, headers={"Authorization": f"Bearer {key}"})
+    try:
+        with urlopen(request, timeout=30) as response:
+            status = response.getcode()
+            body = json.loads(response.read().decode("utf-8"))
+    except HTTPError as error:
+        raise RuntimeError(f"CrossTrade /accounts HTTP {error.code}") from error
+    except (URLError, TimeoutError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"CrossTrade /accounts failed: {error}") from error
+    if status != 200:
+        raise RuntimeError(f"CrossTrade /accounts HTTP {status}")
+    accounts = body if isinstance(body, list) else body.get("accounts", []) if isinstance(body, dict) else []
+    if not isinstance(accounts, list):
+        raise RuntimeError("CrossTrade /accounts returned an invalid account list")
+    return [row.get("name") for row in accounts if isinstance(row, dict) and isinstance(row.get("name"), str)]
+
+
+def append_receipt(status: str, plan_id: object, checks: list[dict[str, Any]], payload: dict[str, Any]) -> str:
+    # One receipt per scheduler day makes a stalled controller observable on
+    # every subsequent run while keeping same-day retries idempotent.
+    run_day = utc_now().date().isoformat()
+    receipt = {"run_day": run_day, "status": status, "plan_id": plan_id, "checks": checks,
+               "payload": payload, "producer_version": PRODUCER_VERSION}
+    receipt_hash = "sha256:" + hashlib.sha256(canonical_json(receipt).encode()).hexdigest()
+    env = os.environ.copy()
+    if not env.get("PGPASSWORD") and env.get("POSTGRES_PASSWORD"):
+        env["PGPASSWORD"] = env["POSTGRES_PASSWORD"]
+    query = """INSERT INTO evidence_velocity_campaign_reverse_check_results
+      (receipt_hash,status,plan_id,checks,payload,producer_version)
+      VALUES (:'receipt_hash',:'status',NULLIF(:'plan_id','')::bigint,:'checks'::jsonb,:'payload'::jsonb,:'producer_version')
+      ON CONFLICT (receipt_hash) DO NOTHING;"""
+    command = [env.get("RALPH_PSQL_BIN", "psql"), "-X", "-q", "-v", "ON_ERROR_STOP=1",
+               "-v", f"receipt_hash={receipt_hash}", "-v", f"status={status}", "-v", f"plan_id={plan_id or ''}",
+               "-v", f"checks={canonical_json(checks)}", "-v", f"payload={canonical_json(payload)}",
+               "-v", f"producer_version={PRODUCER_VERSION}", "-h", env.get("POSTGRES_HOST", "127.0.0.1"),
+               "-p", env.get("POSTGRES_PORT", "5432"), "-U", env.get("POSTGRES_USER", "ralph"),
+               "-d", env.get("POSTGRES_DB", "ralph"), "-c", query]
+    completed = subprocess.run(command, env=env, text=True, capture_output=True, check=False)
+    if completed.returncode != 0:
+        raise RuntimeError(f"reverse-check receipt insert failed: {completed.stderr.strip()}")
+    return receipt_hash
+
+
+def telegram_failure(message: str) -> bool:
+    token, chat_id = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        print("campaign_reverse_checks: Telegram credentials missing; failure alert was not delivered", file=sys.stderr)
+        return False
+    request = Request(f"https://api.telegram.org/bot{token}/sendMessage", data=urlencode({
+        "chat_id": chat_id, "parse_mode": "HTML", "text": message,
+    }).encode(), method="POST")
+    try:
+        with urlopen(request, timeout=30) as response:
+            http_code = response.getcode()
+    except HTTPError as error:
+        http_code = error.code
+    except (URLError, TimeoutError) as error:
+        print(f"campaign_reverse_checks: Telegram transport failure: {error}", file=sys.stderr)
+        return False
+    if http_code != 200:
+        print(f"campaign_reverse_checks: Telegram HTTP {http_code}; failure alert was not delivered", file=sys.stderr)
+        return False
+    return True
+
+
+def main() -> int:
+    try:
+        database = read_database_payload()
+        crosstrade_names = fetch_crosstrade_names()
+        checks = evaluate_checks(database, crosstrade_names, utc_now())
+        status = "healthy" if all(check["ok"] for check in checks) else "degraded"
+        payload = receipt_payload(database, crosstrade_names, checks)
+        receipt_hash = append_receipt(status, database.get("plan", {}).get("id"), checks, payload)
+        print(canonical_json({"status": status, "receipt_hash": receipt_hash, "checks": checks}))
+        if status == "degraded":
+            failed = ", ".join(check["id"] for check in checks if not check["ok"])
+            telegram_failure(f"🚨 <b>Campaign reverse check DEGRADED</b>\nFailed: <code>{failed}</code>\nReceipt: <code>{receipt_hash}</code>")
+            return 2
+        return 0
+    except Exception as error:
+        print(f"campaign_reverse_checks: FAILED: {error}", file=sys.stderr)
+        telegram_failure(f"🚨 <b>Campaign reverse check FAILED</b>\n<code>{error}</code>")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

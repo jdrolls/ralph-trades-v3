@@ -1,0 +1,11 @@
+[Unit]
+Description=Ralph campaign independent reverse checks timer (#1100 part A)
+
+[Timer]
+# Daily after the 00:00 controller/allocator and the 14:30 UTC funnel watchdog,
+# so this independently detects a missing/stale controller run instead of racing it.
+OnCalendar=*-*-* 15:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

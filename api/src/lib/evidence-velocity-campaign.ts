@@ -12,6 +12,7 @@ export interface CampaignInput {
   persisted_blockers?: Array<Record<string, any>>;
   audit?: Record<string, any>;
   capacity?: Record<string, any>;
+  reverse_check?: Record<string, any>;
   now?: Date;
 }
 
@@ -33,7 +34,8 @@ function lifecycle(target: Record<string, any>) {
     || blockers.some((blocker) => !['no_supply', 'no_edge_validated'].includes(blocker));
   if (hardBlocked) return 'blocked';
   if (target.latest_event_lifecycle === 'superseded') return 'superseded';
-  if (target.current_status === 'archetype_verified' && target.latest_event_lifecycle === 'certified') return 'certified';
+  if (target.current_status === 'archetype_verified' && target.latest_event_lifecycle === 'certified'
+    && target.certificate_evidence_current === true) return 'certified';
   if (target.latest_event_type === 'reopened' || target.latest_event_lifecycle === 'certifying'
     || target.current_status === 'archetype_unverified' || target.lifecycle_status === 'certified') return 'certifying';
   return target.lifecycle_status;
@@ -129,6 +131,12 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     target.current_status === 'archetype_verified' && target.latest_event_lifecycle === 'certified'
       && target.identity_unavailable !== true,
   );
+  // Certification evidence is valid only for this exact current fingerprint.
+  // A current verdict or an older certificate alone must never keep a target green.
+  const unbackedCertifiedTargetIds = rawCertified
+    .filter((target) => target.certificate_evidence_current !== true)
+    .map((target) => String(target.target_id)).sort();
+  const certificationEvidenceProvenanceValid = unbackedCertifiedTargetIds.length === 0;
   const identityAvailable = exact.every((target) => !target.identity_unavailable);
   const lanes: Record<string, number> = {}; const states: Record<string, number> = {}; const blockers: Record<string, number> = {};
   for (const target of exact) {
@@ -149,6 +157,8 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     { id: 'controller_mutations_per_day_at_most_10', blocking: true, ok: controllerMutationsWithinCap, evidence: { daily_mutations: mutationDays, max: MAX_CONTROLLER_MUTATIONS_PER_DAY } },
     { id: 'planned_applied_agreement', blocking: true, ok: plannedAppliedAgreement, evidence: { plan_id: latestPlan?.id ?? null, planned_count, applied_count } },
     { id: 'certification_current_fingerprint_validity', blocking: true, ok: certificationCurrentFingerprintValid, evidence: { certified_targets: rawCertified.length, current_certified_keys: certifiedKeys.length } },
+    { id: 'certification_current_fingerprint_evidence_provenance', blocking: true, ok: certificationEvidenceProvenanceValid,
+      evidence: { certified_targets: rawCertified.length, unbacked_target_ids: unbackedCertifiedTargetIds } },
     { id: 'low_frequency_target_share_25_percent', blocking: false,
       ok: lowFrequencyShareDelta !== null && Math.abs(lowFrequencyShareDelta) <= LOW_FREQUENCY_SHARE_TOLERANCE,
       evidence: { exact_targets: typed.length, low_frequency_exact_targets: lowFrequency.length, share: lowFrequencyShare,
@@ -162,6 +172,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     producer_freshness_max_age_26h: 'stale_or_missing_producer_evidence',
     controller_exactly_one_plan_per_mountain_cycle: 'duplicate_controller_cycle',
     ledger_counters_zero: 'ledger_audit_divergence',
+    certification_current_fingerprint_evidence_provenance: 'certificate_without_current_fingerprint_evidence',
     simultaneous_safe_capacity_required: 'safe_capacity_ceiling_unmeasured',
     issue_1097_remediation_or_canary_required: 'issue_1097_remediation_or_canary_unavailable',
     observe_only_current_mode: 'activation_not_observe_only',
@@ -183,6 +194,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       producer_freshness: freshness, action_dispositions: actionCounts, planned_count, applied_count, duplicate_cycle: duplicateCycle,
       cycle_runs: Object.fromEntries(cycleCounts) },
     reverse_audit: { counters: audit ?? null, fresh_at_response_time: true },
+    reverse_check: input.reverse_check ?? null,
     capacity: { configured_numbered_accounts: number(observedCapacity.configured_numbered_accounts),
       active_bench_accounts: number(observedCapacity.active_bench_accounts), occupied_active_bench_seats: number(observedCapacity.occupied_active_bench_seats),
       cold_spares: number(observedCapacity.cold_spares), safe_capacity_ceiling: observedCapacity.safe_capacity_ceiling ?? null,
@@ -198,6 +210,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     slo: { thresholds: { ...THRESHOLDS, producer_max_age_hours: MAX_FRESHNESS_HOURS,
       exact_runs_per_mountain_cycle: 1, ledger_counters: 0, controller_mutations_per_day: MAX_CONTROLLER_MUTATIONS_PER_DAY,
       planned_applied_agreement: true, certification_current_fingerprint_validity: true,
+      certification_current_fingerprint_evidence_provenance: true,
       low_frequency_target_share: LOW_FREQUENCY_SHARE_LIMIT, low_frequency_share_tolerance: LOW_FREQUENCY_SHARE_TOLERANCE,
       simultaneous_safe_capacity_required: true,
       issue_1097_remediation_or_canary_required: true, observe_only_current_mode: true, identity_available: true },

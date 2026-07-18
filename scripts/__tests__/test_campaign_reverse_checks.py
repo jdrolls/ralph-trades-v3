@@ -1,0 +1,53 @@
+from datetime import datetime, timezone
+import importlib.util
+from pathlib import Path
+
+
+def load_module():
+    path = Path(__file__).resolve().parents[1] / "campaign_reverse_checks.py"
+    spec = importlib.util.spec_from_file_location("campaign_reverse_checks", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+def healthy_payload(now: str):
+    return {
+        "plan": {"id": 11, "input_as_of": now},
+        "freshness": [{"producer": producer, "observed_at": now, "is_fresh": True} for producer in
+                      ("catalog", "archetype_verifier", "seat_evidence")],
+        "ledger": {"planned_count": 2, "applied_count": 2},
+        "accounts": {"ralph_names": ["SimRalph-1", "SimRalph-2"], "nt_names": ["SimRalph-1", "SimRalph-2"]},
+    }
+
+
+def test_reverse_checks_accept_fresh_reconciled_evidence():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    checks = module.evaluate_checks(healthy_payload(now.isoformat()), ["SimRalph-1", "SimRalph-2"], now)
+    assert all(check["ok"] for check in checks)
+
+
+def test_reverse_checks_fail_loud_for_stale_ledger_and_account_disagreement():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload("2026-07-17T00:00:00+00:00")
+    payload["ledger"] = {"planned_count": 2, "applied_count": 1}
+    payload["accounts"]["nt_names"] = ["SimRalph-1"]
+    checks = module.evaluate_checks(payload, ["SimRalph-1"], now)
+    failed = {check["id"] for check in checks if not check["ok"]}
+    assert failed == {
+        "daily_producers_and_controller_fresh",
+        "allocator_planned_writes_equal_applied_writes",
+        "nt_crosstrade_ralph_account_namespace_reconciled",
+    }
+
+
+def test_producer_has_no_money_path_write_statement():
+    source = (Path(__file__).resolve().parents[1] / "campaign_reverse_checks.py").read_text()
+    assert "INSERT INTO evidence_velocity_campaign_reverse_check_results" in source
+    for table in ("live_strategies", "forward_test_bench", "prop_farm_accounts", "risk_config"):
+        assert f"INSERT INTO {table}" not in source
+        assert f"UPDATE {table}" not in source
+        assert f"DELETE FROM {table}" not in source
