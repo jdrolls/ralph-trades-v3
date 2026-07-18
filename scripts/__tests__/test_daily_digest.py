@@ -111,6 +111,17 @@ class DailyDigestTests(unittest.TestCase):
             expected_run_date("ralph-db-backup.service", monday),
         )
 
+    def test_persistent_weekend_catchup_uses_most_recent_weekday(self):
+        import datetime
+        self.assertEqual(
+            datetime.date(2026, 7, 17),
+            daily_digest.trading_day_on_or_before(datetime.date(2026, 7, 18)),
+        )
+        self.assertEqual(
+            datetime.date(2026, 7, 13),
+            daily_digest.trading_day_on_or_before(datetime.date(2026, 7, 13)),
+        )
+
     def test_health_collector_marks_wrong_scheduled_date_stale(self):
         import datetime
 
