@@ -194,8 +194,10 @@ def append_receipt(status: str, plan_id: object, checks: list[dict[str, Any]], p
                "-v", f"checks={canonical_json(checks)}", "-v", f"payload={canonical_json(payload)}",
                "-v", f"producer_version={PRODUCER_VERSION}", "-h", env.get("POSTGRES_HOST", "127.0.0.1"),
                "-p", env.get("POSTGRES_PORT", "5432"), "-U", env.get("POSTGRES_USER", "ralph"),
-               "-d", env.get("POSTGRES_DB", "ralph"), "-c", query]
-    completed = subprocess.run(command, env=env, text=True, capture_output=True, check=False)
+               "-d", env.get("POSTGRES_DB", "ralph")]
+    # psql does NOT apply :'var' interpolation to -c command strings; feed the
+    # statement on stdin (script context) so the -v variables are substituted.
+    completed = subprocess.run(command, env=env, input=query, text=True, capture_output=True, check=False)
     if completed.returncode != 0:
         raise RuntimeError(f"reverse-check receipt insert failed: {completed.stderr.strip()}")
     return receipt_hash
