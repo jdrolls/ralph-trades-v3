@@ -1,0 +1,100 @@
+import { Hono } from 'hono';
+import { sql } from '../db';
+import { requireBearerAuth } from '../middleware/auth';
+import { buildEvidenceVelocityCampaign } from '../lib/evidence-velocity-campaign';
+
+const router = new Hono();
+router.use('/api/forward-test/campaign', requireBearerAuth);
+const positiveInt = (value: string | undefined, fallback: number, maximum: number) => {
+  const parsed = Number(value); return Number.isInteger(parsed) && parsed >= 0 ? Math.min(parsed, maximum) : fallback;
+};
+const validHistoryDate = (value: string | undefined) => {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.valueOf()) && parsed.toISOString().slice(0, 10) === value;
+};
+
+router.get('/api/forward-test/campaign', async (c) => {
+  const historyDate = c.req.query('history_date');
+  if (historyDate !== undefined && !validHistoryDate(historyDate)) {
+    return c.json({ error: 'history_date must be a valid YYYY-MM-DD date' }, 400);
+  }
+  try {
+    const limit = Math.max(1, positiveInt(c.req.query('limit'), 50, 100));
+    const offset = positiveInt(c.req.query('offset'), 0, Number.MAX_SAFE_INTEGER);
+    const snapshots = await sql`SELECT id,snapshot_hash,baseline_denominator,current_denominator,denominator_delta
+      FROM archetype_catalog_snapshots WHERE is_current=true ORDER BY id` as any[];
+    if (snapshots.length !== 1) throw new Error(`expected exactly one current catalog snapshot, found ${snapshots.length}`);
+    const snapshot = snapshots[0];
+    const [targets, history, plans, actionCounts, dailyMutations, freshness, persistedBlockers, auditRows, capacityRows] = await Promise.all([
+      sql`SELECT t.archetype_key AS key,t.target_id,t.target_identity,t.strategy_type_id,t.instrument_id,t.identity_unavailable,
+        st.category AS strategy_category,t.execution_fingerprint,t.fingerprint_schema_version,t.lifecycle_status,t.lane,t.blockers,
+        COALESCE(av.pooled_matched,0)::int AS pooled_matched,COALESCE(av.pooled_regimes,0)::int AS pooled_regimes,
+        COALESCE(av.distinct_seats,0)::int AS distinct_seats,COALESCE(av.verified_seats,0)::int AS verified_seats,
+        av.status AS current_status,ev.event_type AS latest_event_type,ev.resulting_lifecycle AS latest_event_lifecycle,
+        COALESCE((SELECT max(COALESCE(w.trades_per_tradeable_day,b.expected_weekly_trades / 7.0,0))
+          FROM winners w LEFT JOIN forward_test_bench b ON b.winner_id=w.id
+          WHERE w.id::text IN (SELECT jsonb_array_elements_text(t.edge_candidate_winner_ids))),0)::float AS velocity_per_day,
+        COALESCE((SELECT count(*) FROM live_strategies cls JOIN winners cw ON cw.id=cls.winner_id
+          JOIN archetype_verdicts cav ON cav.archetype_key=cls.archetype_key AND cav.key_schema_version=t.key_schema_version
+            AND cav.execution_fingerprint=t.execution_fingerprint AND cav.fingerprint_schema_version=t.fingerprint_schema_version
+          WHERE cls.role='bench' AND cls.is_enabled=true AND cls.archetype_key=t.archetype_key
+            AND cw.strategy_type_id=t.strategy_type_id AND cw.instrument_id=t.instrument_id),0)::int AS current_lanes
+        FROM archetype_catalog_targets t LEFT JOIN archetype_verdicts av ON av.archetype_key=t.archetype_key
+          AND av.key_schema_version=t.key_schema_version AND av.execution_fingerprint=t.execution_fingerprint
+          AND av.fingerprint_schema_version=t.fingerprint_schema_version
+        LEFT JOIN strategy_types st ON st.id=t.strategy_type_id
+        LEFT JOIN LATERAL (SELECT event_type,resulting_lifecycle FROM archetype_certificate_events e
+          WHERE e.archetype_key=t.archetype_key AND e.key_schema_version=t.key_schema_version
+            AND e.execution_fingerprint=t.execution_fingerprint AND e.fingerprint_schema_version=t.fingerprint_schema_version
+          ORDER BY e.created_at DESC,e.id DESC LIMIT 1) ev ON true
+        WHERE t.snapshot_id=${snapshot.id} ORDER BY t.archetype_key,t.target_id`,
+      historyDate ? sql`SELECT e.archetype_key AS key,e.key_schema_version,e.execution_fingerprint,e.fingerprint_schema_version,
+        e.event_type,e.resulting_lifecycle,e.supersedes_fingerprint,e.created_at FROM archetype_certificate_events e
+        WHERE e.event_type IN ('reopened','recertified','superseded') AND EXISTS (
+          SELECT 1 FROM archetype_catalog_targets t WHERE t.snapshot_id=${snapshot.id}
+            AND t.archetype_key=e.archetype_key AND t.key_schema_version=e.key_schema_version
+            AND t.fingerprint_schema_version=e.fingerprint_schema_version
+        ) AND ((e.created_at AT TIME ZONE 'America/Denver')::date)::text=${historyDate}
+        ORDER BY e.created_at DESC,e.id DESC` : sql`SELECT e.archetype_key AS key,e.key_schema_version,e.execution_fingerprint,e.fingerprint_schema_version,
+        e.event_type,e.resulting_lifecycle,e.supersedes_fingerprint,e.created_at FROM archetype_certificate_events e
+        WHERE e.event_type IN ('reopened','recertified','superseded') AND EXISTS (
+          SELECT 1 FROM archetype_catalog_targets t WHERE t.snapshot_id=${snapshot.id}
+            AND t.archetype_key=e.archetype_key AND t.key_schema_version=e.key_schema_version
+            AND t.fingerprint_schema_version=e.fingerprint_schema_version
+        ) ORDER BY e.created_at DESC,e.id DESC LIMIT 200`,
+      sql`SELECT id,plan_hash,mode,generated_at,input_as_of,((input_as_of AT TIME ZONE 'America/Denver')::date)::text AS cycle_date,body,applied_at
+        FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 20`,
+      sql`SELECT a.plan_id,a.disposition,count(*)::int AS count,count(a.applied_at)::int AS applied_count
+        FROM evidence_velocity_actions a JOIN (SELECT id FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 20) p ON p.id=a.plan_id
+        GROUP BY a.plan_id,a.disposition ORDER BY a.plan_id,a.disposition`,
+      sql`SELECT trading_date,count(*)::int AS mutations FROM evidence_velocity_applied_actions
+        WHERE seat_changed AND rolled_back_at IS NULL GROUP BY trading_date ORDER BY trading_date DESC LIMIT 20`,
+      sql`SELECT f.plan_id,f.producer,f.observed_at,f.is_fresh,f.blockers FROM evidence_velocity_producer_freshness f
+        WHERE f.plan_id=(SELECT id FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 1) ORDER BY f.producer`,
+      sql`WITH latest_plan AS (SELECT id FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 1)
+        SELECT b.target_id,array_agg(b.blocker ORDER BY b.blocker) AS blockers FROM evidence_velocity_target_blockers b
+        JOIN latest_plan p ON p.id=b.plan_id GROUP BY b.target_id ORDER BY b.target_id`,
+      sql`SELECT
+        (SELECT count(*) FROM (SELECT winner_id FROM forward_test_bench WHERE status IN ('testing','graduated') GROUP BY winner_id HAVING count(*)>1) q) AS duplicate_bench_winners,
+        (SELECT count(*) FROM (SELECT sim_account_id FROM forward_test_bench WHERE status IN ('testing','graduated') GROUP BY sim_account_id HAVING count(*)>1) q) AS bench_multi_occupancy,
+        (SELECT count(*) FROM (SELECT winner_id FROM live_strategies WHERE role='bench' AND is_enabled GROUP BY winner_id HAVING count(*)>1) q) AS duplicate_live_winners,
+        (SELECT count(*) FROM (SELECT sim_account_id FROM live_strategies WHERE role='bench' AND is_enabled GROUP BY sim_account_id HAVING count(*)>1) q) AS live_multi_occupancy,
+        (SELECT count(*) FROM forward_test_bench b WHERE b.status IN ('testing','graduated') AND NOT EXISTS (SELECT 1 FROM live_strategies ls WHERE ls.winner_id=b.winner_id AND ls.sim_account_id=b.sim_account_id AND ls.role='bench' AND ls.is_enabled)) AS bench_without_live,
+        (SELECT count(*) FROM live_strategies ls WHERE ls.role='bench' AND ls.is_enabled AND NOT EXISTS (SELECT 1 FROM forward_test_bench b WHERE b.winner_id=ls.winner_id AND b.sim_account_id=ls.sim_account_id AND b.status IN ('testing','graduated'))) AS live_without_bench,
+        (SELECT count(*) FROM forward_test_bench b FULL JOIN live_strategies ls ON ls.winner_id=b.winner_id AND ls.sim_account_id=b.sim_account_id AND ls.role='bench' AND ls.is_enabled WHERE b.status IN ('testing','graduated') AND (ls.id IS NULL OR b.id IS NULL)) AS ledger_divergence`,
+      sql`SELECT count(*) FILTER (WHERE COALESCE(broker_account_name,name) ~ '^SimRalph-[0-9]+$')::int AS configured_numbered_accounts,
+        count(*) FILTER (WHERE role='bench' AND is_active)::int AS active_bench_accounts,
+        count(*) FILTER (WHERE role='bench' AND is_active AND EXISTS (SELECT 1 FROM live_strategies ls WHERE ls.sim_account_id=sa.id AND ls.role='bench' AND ls.is_enabled))::int AS occupied_active_bench_seats,
+        count(*) FILTER (WHERE role='bench' AND is_active AND NOT EXISTS (SELECT 1 FROM live_strategies ls WHERE ls.sim_account_id=sa.id AND ls.role='bench' AND ls.is_enabled))::int AS cold_spares,
+        NULL::int AS safe_capacity_ceiling,NULL::timestamptz AS measured_at FROM sim_accounts sa`,
+    ]) as any[];
+    return c.json(buildEvidenceVelocityCampaign({ snapshot, targets, fingerprint_history: history, plans, action_counts: actionCounts,
+      daily_mutations: dailyMutations, producer_freshness: freshness, persisted_blockers: persistedBlockers,
+      audit: auditRows[0], capacity: capacityRows[0] }, { limit, offset }));
+  } catch (error) {
+    console.error('Evidence velocity campaign projection error:', error);
+    return c.json({ error: 'evidence velocity campaign data-contract failure' }, 500);
+  }
+});
+export default router;
