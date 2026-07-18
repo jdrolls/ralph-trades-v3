@@ -6,9 +6,9 @@ observes the persisted controller/freshness/action ledger and independently
 checks the active SimRalph account namespace against CrossTrade and NT account
 snapshot evidence.  Its sole database write is one immutable receipt row.
 
-#1097 TODO: deploy-verify, remediation enforcement, canary activation controls,
-and staged-drill checks are intentionally not implemented here.  Slice 4 wires
-those dependency-owned controls into this receipt after #1097 is available.
+The #1097 slice-4 exact-artifact/canary-first verifier is a blocking campaign
+reverse check. Absence is acceptable only when no canary promotion exists;
+once a promotion receipt exists, missing or degraded deploy evidence fails.
 """
 from __future__ import annotations
 
@@ -59,7 +59,12 @@ def names_report(expected: list[str], observed: list[str]) -> dict[str, Any]:
     }
 
 
-def evaluate_checks(database: dict[str, Any], crosstrade_names: list[str], now: datetime) -> list[dict[str, Any]]:
+def evaluate_checks(
+    database: dict[str, Any],
+    crosstrade_names: list[str],
+    now: datetime,
+    deploy_verification: dict[str, Any],
+) -> list[dict[str, Any]]:
     plan = database.get("plan") if isinstance(database.get("plan"), dict) else {}
     freshness = database.get("freshness") if isinstance(database.get("freshness"), list) else []
     freshness_by_producer = {
@@ -86,6 +91,13 @@ def evaluate_checks(database: dict[str, Any], crosstrade_names: list[str], now: 
     nt = names_report(expected, nt_names)
     accounts_ok = all(not source["missing"] and not source["duplicates"] for source in (ralph, crosstrade, nt))
 
+    deploy_result = deploy_verification.get("result") if isinstance(deploy_verification, dict) else None
+    deploy_not_applicable = (
+        deploy_result == "not_applicable"
+        and deploy_verification.get("reasons") == ["no_promoted_canary_rollout"]
+    )
+    deploy_ok = deploy_result == "pass" or deploy_not_applicable
+
     return [
         {"id": "daily_producers_and_controller_fresh", "blocking": True, "ok": freshness_ok,
          "evidence": {"plan_id": plan.get("id"), "controller_input_as_of": plan.get("input_as_of"),
@@ -94,20 +106,38 @@ def evaluate_checks(database: dict[str, Any], crosstrade_names: list[str], now: 
          "evidence": {"plan_id": plan.get("id"), "planned_count": planned, "applied_count": applied}},
         {"id": "nt_crosstrade_ralph_account_namespace_reconciled", "blocking": True, "ok": accounts_ok,
          "evidence": {"ralph_expected_count": len(set(expected)), "ralph": ralph, "crosstrade": crosstrade, "nt": nt}},
+        {"id": "canary_expected_commit_and_canary_first_verified", "blocking": True, "ok": deploy_ok,
+         "evidence": deploy_verification if isinstance(deploy_verification, dict)
+         else {"result": "fail", "reasons": ["malformed_deploy_verification"]}},
     ]
 
 
-def receipt_payload(database: dict[str, Any], crosstrade_names: list[str], checks: list[dict[str, Any]]) -> dict[str, Any]:
+def receipt_payload(
+    database: dict[str, Any],
+    crosstrade_names: list[str],
+    checks: list[dict[str, Any]],
+    deploy_verification: dict[str, Any],
+) -> dict[str, Any]:
     return {
         "database": database,
         "crosstrade_account_count": len(crosstrade_names),
-        "todo": {
+        "canary_actuator": {
             "issue": 1097,
-            "status": "unavailable_by_dependency",
-            "controls": ["deploy_verify", "remediation_enforcement", "canary_activation_controls", "staged_drill"],
+            "status": "wired",
+            "deploy_verification": deploy_verification,
         },
         "check_ids": [check["id"] for check in checks],
     }
+
+
+def run_canary_deploy_verification() -> dict[str, Any]:
+    """Lazy import keeps the pure reverse-check helpers fixture-friendly."""
+    from canary_deploy_verify import verify_latest_deploy
+
+    return verify_latest_deploy(
+        host=os.environ.get("RALPH_LIVE_HOST", "ralph-live"),
+        repo_dir=os.environ.get("RALPH_LIVE_REPO_DIR", "~/live/ralph-trades-v3"),
+    )
 
 
 def canonical_json(value: object) -> str:
@@ -229,9 +259,10 @@ def main() -> int:
     try:
         database = read_database_payload()
         crosstrade_names = fetch_crosstrade_names()
-        checks = evaluate_checks(database, crosstrade_names, utc_now())
+        deploy_verification = run_canary_deploy_verification()
+        checks = evaluate_checks(database, crosstrade_names, utc_now(), deploy_verification)
         status = "healthy" if all(check["ok"] for check in checks) else "degraded"
-        payload = receipt_payload(database, crosstrade_names, checks)
+        payload = receipt_payload(database, crosstrade_names, checks, deploy_verification)
         receipt_hash = append_receipt(status, database.get("plan", {}).get("id"), checks, payload)
         print(canonical_json({"status": status, "receipt_hash": receipt_hash, "checks": checks}))
         if status == "degraded":

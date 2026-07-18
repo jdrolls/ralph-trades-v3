@@ -22,10 +22,19 @@ def healthy_payload(now: str):
     }
 
 
+def no_promotion():
+    return {"result": "not_applicable", "reasons": ["no_promoted_canary_rollout"]}
+
+
 def test_reverse_checks_accept_fresh_reconciled_evidence():
     module = load_module()
     now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
-    checks = module.evaluate_checks(healthy_payload(now.isoformat()), ["SimRalph-1", "SimRalph-2"], now)
+    checks = module.evaluate_checks(
+        healthy_payload(now.isoformat()),
+        ["SimRalph-1", "SimRalph-2"],
+        now,
+        no_promotion(),
+    )
     assert all(check["ok"] for check in checks)
 
 
@@ -35,13 +44,31 @@ def test_reverse_checks_fail_loud_for_stale_ledger_and_account_disagreement():
     payload = healthy_payload("2026-07-17T00:00:00+00:00")
     payload["ledger"] = {"planned_count": 2, "applied_count": 1}
     payload["accounts"]["nt_names"] = ["SimRalph-1"]
-    checks = module.evaluate_checks(payload, ["SimRalph-1"], now)
+    checks = module.evaluate_checks(payload, ["SimRalph-1"], now, no_promotion())
     failed = {check["id"] for check in checks if not check["ok"]}
     assert failed == {
         "daily_producers_and_controller_fresh",
         "allocator_planned_writes_equal_applied_writes",
         "nt_crosstrade_ralph_account_namespace_reconciled",
     }
+
+
+def test_canary_deploy_verification_is_blocking_after_a_promotion():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    failed_deploy = {
+        "result": "fail",
+        "reasons": ["running_service_exact_commit"],
+        "expected_commit": "a" * 40,
+    }
+    checks = module.evaluate_checks(
+        healthy_payload(now.isoformat()),
+        ["SimRalph-1", "SimRalph-2"],
+        now,
+        failed_deploy,
+    )
+    failed = {check["id"] for check in checks if not check["ok"]}
+    assert failed == {"canary_expected_commit_and_canary_first_verified"}
 
 
 def test_producer_has_no_money_path_write_statement():
