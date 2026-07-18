@@ -169,3 +169,57 @@ def test_existing_category_f_path_emits_one_bundle(monkeypatch):
     assert captured[0]["category"] == "F_BUG_EXTRA_TRADES"
     assert captured[0]["execution_fingerprint"].startswith("sha256:")
     assert captured[0]["source_versions"]["executor_git_sha"] == "deadbeefcafebabe"
+
+
+def test_malformed_candidate_is_skipped_while_good_candidate_is_persisted(monkeypatch, capsys):
+    audit = _audit_module()
+    captured = []
+
+    class FakeTransaction:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeSession:
+        def begin(self):
+            return FakeTransaction()
+
+        def close(self):
+            pass
+
+    source_versions = _fixture_kwargs("literal")["source_versions"]
+    monkeypatch.setattr(audit, "SyncSessionLocal", lambda: FakeSession())
+    monkeypatch.setattr(audit.fidelity_evidence, "pinned_source_versions", lambda _root: source_versions)
+    monkeypatch.setattr(audit.fidelity_evidence, "prior_occurrences", lambda *_args: [])
+    monkeypatch.setattr(
+        audit.fidelity_evidence,
+        "persist_bundle",
+        lambda _db, bundle: (captured.append(bundle) or (audit.fidelity_evidence.content_hash(bundle), True)),
+    )
+    strategy = (
+        85, "trend_mtf", "ES.v.0", '{"sl_ticks":20,"base_timeframe":"1m"}', "SimRalph-7",
+        1.0, None, None, "09:30:00", "16:00:00", "1,2,3,4,5", "live", 1,
+        "winner-85", "run-1097-fixture", 7,
+    )
+    candidate = {
+        "type": "trend_mtf", "instr": "ES.v.0", "account": "SimRalph-7",
+        "bt_entries": [{"time": "2026-07-18T13:30:00+00:00", "action": "Buy"}],
+        "live_trades": [], "explanation": "fixture Category-F extra live trade",
+    }
+
+    receipts = audit.emit_execution_fidelity_evidence_bundles(
+        target_date=datetime(2026, 7, 18).date(),
+        categories={"F_BUG_EXTRA_TRADES": [
+            {**candidate, "id": 999},
+            {**candidate, "id": 85},
+        ]},
+        nt_findings=[], strats=[strategy], positions=[], orders=[],
+        log_info={"signal_bar_dedup_skip": 1},
+        copy_trade_records=[], crosstrade_rejections={},
+    )
+
+    assert len(receipts) == len(captured) == 1
+    assert captured[0]["identity"]["seat_id"] == "85"
+    assert "EXECUTION_FIDELITY_EVIDENCE_SKIPPED=1" in capsys.readouterr().out

@@ -5098,6 +5098,7 @@ def emit_execution_fidelity_evidence_bundles(
 ) -> list[tuple[str, bool]]:
     """Persist candidate receipts from this audit only; classification remains upstream."""
     candidates: list[tuple[str, dict, dict | None]] = []
+    skipped = 0
     for category, items in categories.items():
         if category not in fidelity_evidence.CANDIDATE_CATEGORIES:
             continue
@@ -5111,16 +5112,22 @@ def emit_execution_fidelity_evidence_bundles(
             continue
         candidate_sids = nt_finding.get("strategy_ids") or [nt_finding.get("strategy_id")]
         for sid in candidate_sids:
-            strategy = strategies_by_id.get(int(sid)) if sid is not None else None
-            if strategy is None:
-                raise RuntimeError(f"cannot persist {category} evidence without a resolved strategy ID")
-            candidates.append((category, {
-                "id": int(sid), "type": strategy[1], "instr": strategy[2], "account": strategy[4],
-                "bt_entries": None, "live_trades": [], "explanation": nt_finding.get("detail", ""),
-                "nt_finding": nt_finding,
-            }, nt_finding))
+            try:
+                strategy = strategies_by_id.get(int(sid)) if sid is not None else None
+                if strategy is None:
+                    raise RuntimeError(f"cannot persist {category} evidence without a resolved strategy ID")
+                candidates.append((category, {
+                    "id": int(sid), "type": strategy[1], "instr": strategy[2], "account": strategy[4],
+                    "bt_entries": None, "live_trades": [], "explanation": nt_finding.get("detail", ""),
+                    "nt_finding": nt_finding,
+                }, nt_finding))
+            except Exception:  # noqa: BLE001 — malformed evidence must not drop the batch
+                skipped += 1
+                continue
 
     if not candidates:
+        if skipped:
+            print(f"EXECUTION_FIDELITY_EVIDENCE_SKIPPED={skipped}")
         return []
 
     repo_root = os.path.dirname(SCRIPT_DIR)
@@ -5137,68 +5144,74 @@ def emit_execution_fidelity_evidence_bundles(
     db = SyncSessionLocal()
     try:
         for category, item, nt_finding in candidates:
-            sid = int(item["id"])
-            strategy = strategies_by_id.get(sid)
-            if strategy is None:
-                raise RuntimeError(f"cannot persist {category} evidence without strategy {sid}")
-            context = _evidence_strategy_context(strategy)
-            referenced_rows = _evidence_rows_for_strategy(strategy, positions, orders)
-            referenced_rows["nt_reconciliation"] = nt_finding or {}
-            referenced_rows["copy_trade_reconciliation"] = copy_by_seat.get(sid, [])
-            referenced_rows["crosstrade_rejections"] = crosstrade_rejections.get(
-                context["effective_account"], []
-            )
-            referenced_rows["winner_run_id"] = context["winner_run_id"]
-            counterfactual = {
-                "backtest_signal_entries": item.get("bt_entries") or [],
-                "signal_adapter": context["parameters"].get("base_timeframe", "1m"),
-                "status": "available" if item.get("bt_entries") is not None else "not_available",
-            }
-            live_timeline = {
-                "live_signals_and_gates": {
-                    key: value for key, value in log_info.items()
-                    if key.startswith(("ct_", "signal_", "risk_", "orphan_", "reconc"))
-                },
-                "orders": referenced_rows["live_orders"],
-                "positions": referenced_rows["live_positions"],
-                "nt_fills_and_reconciliation": nt_finding or {},
-            }
-            base_kwargs = {
-                "audit_date": target_date,
-                "audit_run_ids": {
-                    "post_market_audit": audit_run_id,
-                    "winner_run_id": str(context["winner_run_id"]),
-                },
-                "category": category,
-                "strategy": context,
-                "counterfactual": counterfactual,
-                "live_timeline": live_timeline,
-                "referenced_rows": referenced_rows,
-                "source_versions": source_versions,
-                "expected_vs_observed": {
-                    "expected": "backtest counterfactual and live execution/reconciliation agree",
-                    "observed": item.get("explanation", ""),
-                },
-                "confidence": "medium" if item.get("bt_entries") is None else "high",
-                "evidence_gap_flags": _candidate_evidence_gap_flags(item, category),
-            }
-            # Read prior receipts and append this receipt in one row-scoped
-            # transaction; a failed insert leaves no partial evidence state.
-            with db.begin():
-                preliminary = fidelity_evidence.build_bundle(**base_kwargs)
-                prior = fidelity_evidence.prior_occurrences(
-                    db, preliminary["execution_fingerprint"], category,
+            try:
+                sid = int(item["id"])
+                strategy = strategies_by_id.get(sid)
+                if strategy is None:
+                    raise RuntimeError(f"cannot persist {category} evidence without strategy {sid}")
+                context = _evidence_strategy_context(strategy)
+                referenced_rows = _evidence_rows_for_strategy(strategy, positions, orders)
+                referenced_rows["nt_reconciliation"] = nt_finding or {}
+                referenced_rows["copy_trade_reconciliation"] = copy_by_seat.get(sid, [])
+                referenced_rows["crosstrade_rejections"] = crosstrade_rejections.get(
+                    context["effective_account"], []
                 )
-                base_kwargs["history"] = {
-                    "prior_occurrences": prior,
-                    "linked_issue_numbers": [],
-                    "repair_attempts": [],
-                    "deploy_versions": [source_versions["executor_git_sha"]],
+                referenced_rows["winner_run_id"] = context["winner_run_id"]
+                counterfactual = {
+                    "backtest_signal_entries": item.get("bt_entries") or [],
+                    "signal_adapter": context["parameters"].get("base_timeframe", "1m"),
+                    "status": "available" if item.get("bt_entries") is not None else "not_available",
                 }
-                bundle = fidelity_evidence.build_bundle(**base_kwargs)
-                persisted.append(fidelity_evidence.persist_bundle(db, bundle))
+                live_timeline = {
+                    "live_signals_and_gates": {
+                        key: value for key, value in log_info.items()
+                        if key.startswith(("ct_", "signal_", "risk_", "orphan_", "reconc"))
+                    },
+                    "orders": referenced_rows["live_orders"],
+                    "positions": referenced_rows["live_positions"],
+                    "nt_fills_and_reconciliation": nt_finding or {},
+                }
+                base_kwargs = {
+                    "audit_date": target_date,
+                    "audit_run_ids": {
+                        "post_market_audit": audit_run_id,
+                        "winner_run_id": str(context["winner_run_id"]),
+                    },
+                    "category": category,
+                    "strategy": context,
+                    "counterfactual": counterfactual,
+                    "live_timeline": live_timeline,
+                    "referenced_rows": referenced_rows,
+                    "source_versions": source_versions,
+                    "expected_vs_observed": {
+                        "expected": "backtest counterfactual and live execution/reconciliation agree",
+                        "observed": item.get("explanation", ""),
+                    },
+                    "confidence": "medium" if item.get("bt_entries") is None else "high",
+                    "evidence_gap_flags": _candidate_evidence_gap_flags(item, category),
+                }
+                # Read prior receipts and append this receipt in one row-scoped
+                # transaction; a failed insert leaves no partial evidence state.
+                with db.begin():
+                    preliminary = fidelity_evidence.build_bundle(**base_kwargs)
+                    prior = fidelity_evidence.prior_occurrences(
+                        db, preliminary["execution_fingerprint"], category,
+                    )
+                    base_kwargs["history"] = {
+                        "prior_occurrences": prior,
+                        "linked_issue_numbers": [],
+                        "repair_attempts": [],
+                        "deploy_versions": [source_versions["executor_git_sha"]],
+                    }
+                    bundle = fidelity_evidence.build_bundle(**base_kwargs)
+                    persisted.append(fidelity_evidence.persist_bundle(db, bundle))
+            except Exception:  # noqa: BLE001 — malformed evidence must not drop the batch
+                skipped += 1
+                continue
     finally:
         db.close()
+    if skipped:
+        print(f"EXECUTION_FIDELITY_EVIDENCE_SKIPPED={skipped}")
     return persisted
 
 
