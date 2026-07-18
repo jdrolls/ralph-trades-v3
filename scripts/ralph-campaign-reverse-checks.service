@@ -9,6 +9,10 @@ Type=oneshot
 WorkingDirectory=/root/live/ralph-trades-v3
 EnvironmentFile=/root/live/ralph-trades-v3/engine/.env
 ExecStart=/usr/bin/env python3 /root/live/ralph-trades-v3/scripts/campaign_reverse_checks.py
+# Exit 2 = the check RAN and found degradation (reported via receipt + Telegram);
+# that is a successful watchdog run, not a unit failure. Exit 1 (a real producer
+# error) stays a systemd failure.
+SuccessExitStatus=2
 TimeoutStartSec=180
 
 [Install]
