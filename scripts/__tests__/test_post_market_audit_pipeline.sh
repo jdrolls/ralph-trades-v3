@@ -1224,7 +1224,7 @@ DIVERGENCE CLASSIFICATION
  ⚠ F_BUG_EXTRA_TRADES             1 strategies
 
 EXECUTION-LOGIC BUGS (CATEGORY F) — REQUIRES FIX
-  [F_BUG_EXTRA_TRADES] Strategy 77 (trend_mtf on ES.v.0, SimRalph-9) net=$-125.00 $0.00 `bt` $(pwd)
+  [F_BUG_EXTRA_TRADES] Strategy 77 (trend_mtf on ES.v.0, SimRalph-9) net=$-125.00 $0.00 `bt` $(pwd) bundle.timeline=$(printf bundle-shell-must-remain-data)
 
 NT EXECUTION CROSS-REFERENCE
   Source: /tmp/nt.csv
@@ -1272,6 +1272,7 @@ LITERAL_NET='net=$-125.00'
 LITERAL_ZERO='$0.00'
 LITERAL_BACKTICKS='`bt`'
 LITERAL_PWD='$(pwd)'
+LITERAL_BUNDLE='bundle.timeline=$(printf bundle-shell-must-remain-data)'
 REAL_CWD="$PWD"
 
 assert "T18.exit==0" "[ \$EXIT_18 -eq 0 ]"
@@ -1282,6 +1283,8 @@ assert "T18.literal net dollar survives" "grep -qF \"\$LITERAL_NET\" \"\$TMPDIR/
 assert "T18.literal zero dollar survives" "grep -qF \"\$LITERAL_ZERO\" \"\$TMPDIR/created_body.txt\""
 assert "T18.literal backticks survive" "grep -qF \"\$LITERAL_BACKTICKS\" \"\$TMPDIR/created_body.txt\""
 assert "T18.literal command substitution survives" "grep -qF \"\$LITERAL_PWD\" \"\$TMPDIR/created_body.txt\""
+assert "T18.literal bundle timeline survives" "grep -qF \"\$LITERAL_BUNDLE\" \"\$TMPDIR/created_body.txt\""
+assert "T18.bundle shell text was not evaluated" "! grep -Fxq 'bundle-shell-must-remain-data' \"\$TMPDIR/created_body.txt\""
 assert "T18.no expanded working directory" "! grep -qF \"\$REAL_CWD\" \"\$TMPDIR/created_body.txt\""
 assert "T18.no worktree path" "! grep -q '/ralph-worktrees/' \"\$TMPDIR/created_body.txt\""
 cleanup_tmp
