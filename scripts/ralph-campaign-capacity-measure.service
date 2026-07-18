@@ -1,0 +1,17 @@
+[Unit]
+Description=Ralph measured campaign safe-capacity ceiling (#1100)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+# Installed in ralph-live's --user manager.  The local DB has nt_executions;
+# no money-path table is mutated by this producer.
+WorkingDirectory=/home/ubuntu/live/ralph-trades-v3
+EnvironmentFile=/home/ubuntu/live/ralph-trades-v3/engine/.env
+ExecStart=/usr/bin/python3 /home/ubuntu/live/ralph-trades-v3/scripts/measure_campaign_capacity.py
+TimeoutStartSec=120
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=timers.target

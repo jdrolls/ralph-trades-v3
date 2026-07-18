@@ -204,7 +204,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
       low_frequency_target_share: 0.25, low_frequency_share_tolerance: 0.05,
       simultaneous_safe_capacity_required: true, issue_1097_remediation_or_canary_required: true,
       observe_only_current_mode: true, identity_available: true });
-    expect(body.slo.checks).toHaveLength(12);
+    expect(body.slo.checks).toHaveLength(13);
     expect(body.slo.checks.every((check: any) => typeof check.id === 'string' && typeof check.blocking === 'boolean' && 'ok' in check && 'evidence' in check)).toBe(true);
     expect(body.slo.stop_conditions).toEqual(expect.arrayContaining([
       'controller_mutations_per_day_at_most_10',
@@ -215,6 +215,29 @@ describe('authenticated evidence-velocity campaign projection', () => {
       blocking: false, ok: false, evidence: { share: 1, target: 0.25, delta: 0.75, tolerance: 0.05 },
     });
     expect(body.capacity).toMatchObject({ safe_capacity_ceiling: 8, measured_at: now.toISOString() });
+  });
+
+  test('uses the latest proven capacity fixture while unproven or absent measurements remain fail-closed', async () => {
+    responses = healthyResponses({ capacity: [{ configured_numbered_accounts: 8, active_bench_accounts: 8,
+      occupied_active_bench_seats: 2, cold_spares: 6, safe_capacity_ceiling: 8, measured_at: now.toISOString() }] });
+    const proven = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(proven.capacity).toMatchObject({ safe_capacity_ceiling: 8, measured_at: now.toISOString() });
+    expect(proven.slo.checks.find((check: any) => check.id === 'simultaneous_safe_capacity_required')).toMatchObject({ ok: true });
+
+    responses = healthyResponses({ capacity: [{ configured_numbered_accounts: 8, active_bench_accounts: 8,
+      occupied_active_bench_seats: 2, cold_spares: 6, safe_capacity_ceiling: null, measured_at: null }] });
+    const unproven = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(unproven.capacity).toMatchObject({ safe_capacity_ceiling: null, measured_at: null });
+    expect(unproven.slo.stop_conditions).toContain('simultaneous_safe_capacity_required');
+  });
+
+  test('blocks campaign scaling when active benches exceed the latest proven ceiling', async () => {
+    responses = healthyResponses({ capacity: [{ configured_numbered_accounts: 8, active_bench_accounts: 8,
+      occupied_active_bench_seats: 8, cold_spares: 0, safe_capacity_ceiling: 7, measured_at: now.toISOString() }] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(body.slo.checks.find((check: any) => check.id === 'safe_capacity_ceiling_exceeded')).toMatchObject({ blocking: true, ok: false,
+      evidence: { active_bench_accounts: 8, safe_capacity_ceiling: 7 } });
+    expect(body.slo.stop_conditions).toContain('safe_capacity_ceiling_exceeded');
   });
 
   test('counts planned and applied mutations from only mutation dispositions while exposing all actions', async () => {
@@ -274,6 +297,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(queries[2]).toContain('t.fingerprint_schema_version=e.fingerprint_schema_version');
     expect(queries[3]).toContain("((input_as_of AT TIME ZONE 'America/Denver')::date)::text AS cycle_date");
     expect(queries[9]).toContain("COALESCE(broker_account_name,name) ~ '^SimRalph-[0-9]+$'");
+    expect(queries[9]).toContain('FROM campaign_safe_capacity_measurements');
     const sqlText = queries.join('\n');
     for (const phantom of ['evidence_velocity_controller_runs', 'evidence_velocity_ledger_audits', 'evidence_velocity_capacity', 'evidence_velocity_remediation', 'pooled_matched_trades', 'required_matched_trades', 't.velocity_per_day', 't.current_lane']) {
       expect(sqlText).not.toContain(phantom);

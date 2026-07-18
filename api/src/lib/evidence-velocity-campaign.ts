@@ -119,6 +119,8 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
   const auditTotal = audit ? Object.values(audit).reduce((sum, value) => sum + Math.max(0, number(value)), 0) : Number.POSITIVE_INFINITY;
   const observedCapacity = input.capacity ?? {};
   const capacityMeasured = asDate(observedCapacity.measured_at) !== null && number(observedCapacity.safe_capacity_ceiling) > 0;
+  const capacityExceeded = capacityMeasured
+    && number(observedCapacity.active_bench_accounts) > number(observedCapacity.safe_capacity_ceiling);
   const observeOnly = latestPlan?.mode === 'observe';
   const mutationRows = input.daily_mutations ?? [];
   const mutationDays = mutationRows.map((row) => ({
@@ -164,6 +166,9 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       evidence: { exact_targets: typed.length, low_frequency_exact_targets: lowFrequency.length, share: lowFrequencyShare,
         target: LOW_FREQUENCY_SHARE_LIMIT, delta: lowFrequencyShareDelta, tolerance: LOW_FREQUENCY_SHARE_TOLERANCE } },
     { id: 'simultaneous_safe_capacity_required', blocking: true, ok: capacityMeasured, evidence: { safe_capacity_ceiling: number(observedCapacity.safe_capacity_ceiling), measured_at: observedCapacity.measured_at ?? null } },
+    { id: 'safe_capacity_ceiling_exceeded', blocking: true, ok: !capacityExceeded,
+      evidence: { active_bench_accounts: number(observedCapacity.active_bench_accounts),
+        safe_capacity_ceiling: observedCapacity.safe_capacity_ceiling ?? null, measured_at: observedCapacity.measured_at ?? null } },
     { id: 'issue_1097_remediation_or_canary_required', blocking: true, ok: false, evidence: { issue: 1097, remediation: 'unavailable_by_dependency' } },
     { id: 'observe_only_current_mode', blocking: true, ok: observeOnly, evidence: { plan_id: latestPlan?.id ?? null, mode: latestPlan?.mode ?? null } },
     { id: 'identity_available', blocking: true, ok: identityAvailable, evidence: { unavailable_target_ids: exact.filter((target) => target.identity_unavailable).map((target) => target.target_id) } },
@@ -174,6 +179,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     ledger_counters_zero: 'ledger_audit_divergence',
     certification_current_fingerprint_evidence_provenance: 'certificate_without_current_fingerprint_evidence',
     simultaneous_safe_capacity_required: 'safe_capacity_ceiling_unmeasured',
+    safe_capacity_ceiling_exceeded: 'safe_capacity_ceiling_exceeded',
     issue_1097_remediation_or_canary_required: 'issue_1097_remediation_or_canary_unavailable',
     observe_only_current_mode: 'activation_not_observe_only',
   };
@@ -213,6 +219,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       certification_current_fingerprint_evidence_provenance: true,
       low_frequency_target_share: LOW_FREQUENCY_SHARE_LIMIT, low_frequency_share_tolerance: LOW_FREQUENCY_SHARE_TOLERANCE,
       simultaneous_safe_capacity_required: true,
+      safe_capacity_ceiling_exceeded: true,
       issue_1097_remediation_or_canary_required: true, observe_only_current_mode: true, identity_available: true },
       checks, alerts, stop_conditions },
     activation_readiness: { observe_only: observeOnly, ready: overall === 'healthy' && observeOnly, blockers: stop_conditions },

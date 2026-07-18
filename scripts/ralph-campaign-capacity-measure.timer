@@ -1,0 +1,13 @@
+[Unit]
+Description=Ralph measured campaign safe-capacity ceiling timer (#1100)
+
+[Timer]
+# Hourly during the normal CME week, including the Sunday Globex observation.
+# An off-hours run is an intentional, append-only unproven receipt (exit 0),
+# never a fabricated ceiling.
+OnCalendar=Sun *-*-* 22..23:05:00 UTC
+OnCalendar=Mon..Fri *-*-* 00..21:05:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

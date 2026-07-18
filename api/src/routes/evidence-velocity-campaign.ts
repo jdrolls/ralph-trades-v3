@@ -92,11 +92,17 @@ router.get('/api/forward-test/campaign', async (c) => {
         (SELECT count(*) FROM forward_test_bench b WHERE b.status IN ('testing','graduated') AND NOT EXISTS (SELECT 1 FROM live_strategies ls WHERE ls.winner_id=b.winner_id AND ls.sim_account_id=b.sim_account_id AND ls.role='bench' AND ls.is_enabled)) AS bench_without_live,
         (SELECT count(*) FROM live_strategies ls WHERE ls.role='bench' AND ls.is_enabled AND NOT EXISTS (SELECT 1 FROM forward_test_bench b WHERE b.winner_id=ls.winner_id AND b.sim_account_id=ls.sim_account_id AND b.status IN ('testing','graduated'))) AS live_without_bench,
         (SELECT count(*) FROM forward_test_bench b FULL JOIN live_strategies ls ON ls.winner_id=b.winner_id AND ls.sim_account_id=b.sim_account_id AND ls.role='bench' AND ls.is_enabled WHERE b.status IN ('testing','graduated') AND (ls.id IS NULL OR b.id IS NULL)) AS ledger_divergence`,
-      sql`SELECT count(*) FILTER (WHERE COALESCE(broker_account_name,name) ~ '^SimRalph-[0-9]+$')::int AS configured_numbered_accounts,
-        count(*) FILTER (WHERE role='bench' AND is_active)::int AS active_bench_accounts,
-        count(*) FILTER (WHERE role='bench' AND is_active AND EXISTS (SELECT 1 FROM live_strategies ls WHERE ls.sim_account_id=sa.id AND ls.role='bench' AND ls.is_enabled))::int AS occupied_active_bench_seats,
-        count(*) FILTER (WHERE role='bench' AND is_active AND NOT EXISTS (SELECT 1 FROM live_strategies ls WHERE ls.sim_account_id=sa.id AND ls.role='bench' AND ls.is_enabled))::int AS cold_spares,
-        NULL::int AS safe_capacity_ceiling,NULL::timestamptz AS measured_at FROM sim_accounts sa`,
+      sql`WITH capacity AS (
+        SELECT count(*) FILTER (WHERE COALESCE(broker_account_name,name) ~ '^SimRalph-[0-9]+$')::int AS configured_numbered_accounts,
+          count(*) FILTER (WHERE role='bench' AND is_active)::int AS active_bench_accounts,
+          count(*) FILTER (WHERE role='bench' AND is_active AND EXISTS (SELECT 1 FROM live_strategies ls WHERE ls.sim_account_id=sa.id AND ls.role='bench' AND ls.is_enabled))::int AS occupied_active_bench_seats,
+          count(*) FILTER (WHERE role='bench' AND is_active AND NOT EXISTS (SELECT 1 FROM live_strategies ls WHERE ls.sim_account_id=sa.id AND ls.role='bench' AND ls.is_enabled))::int AS cold_spares
+        FROM sim_accounts sa
+      ) SELECT capacity.*,proven.safe_capacity_ceiling,proven.measured_at
+        FROM capacity LEFT JOIN LATERAL (
+          SELECT safe_capacity_ceiling,measured_at FROM campaign_safe_capacity_measurements
+          WHERE verdict='proven' ORDER BY measured_at DESC,id DESC LIMIT 1
+        ) proven ON true`,
       sql`SELECT id,receipt_hash,run_at,status,plan_id,checks,payload
         FROM evidence_velocity_campaign_reverse_check_results ORDER BY run_at DESC,id DESC LIMIT 1`,
     ]) as any[];
