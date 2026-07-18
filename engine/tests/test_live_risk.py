@@ -1129,6 +1129,8 @@ def _make_strategy(
     trading_days=None,
     orphan_quarantined_at=None,
     entry_timing_mode="signal_close",
+    role="bench",
+    executor_revision="stable",
 ):
     """Build a minimal LiveStrategy-like object for fingerprint tests."""
     session = get_session_config(
@@ -1149,6 +1151,8 @@ def _make_strategy(
     # that getattr auto-creates a child mock, which never compares equal to the
     # DB-side string. Set a concrete value so the in-memory fingerprint matches.
     strat.entry_timing_mode = entry_timing_mode
+    strat.role = role
+    strat.executor_revision = executor_revision
     return strat
 
 
@@ -1168,6 +1172,9 @@ def _make_db_row(**kwargs):
         # and reads row.entry_timing_mode. Without this key the SimpleNamespace row
         # raises AttributeError in the dispatch path.
         entry_timing_mode="signal_close",
+        # #1097: both fields are selected and compared by the reload path.
+        role="bench",
+        executor_revision="stable",
     )
     defaults.update(kwargs)
     return SimpleNamespace(**defaults)
@@ -1187,6 +1194,8 @@ def _db_fp(row) -> tuple:
         # V4.1.44 (issue #313): mirror the executor's trailing fingerprint element
         # so both sides compare with the same arity and ordering.
         row.entry_timing_mode or "signal_close",
+        row.role or "",
+        row.executor_revision or "stable",
     )
 
 
@@ -1227,6 +1236,16 @@ class TestHotReloadFingerprint:
         row = _make_db_row(id=1, max_positions=3)
         assert _db_fp(row) != self._fp(strat)
 
+    def test_detects_role_change(self):
+        strat = _make_strategy(sid=1, role="bench")
+        row = _make_db_row(id=1, role="live")
+        assert _db_fp(row) != self._fp(strat)
+
+    def test_detects_executor_revision_change(self):
+        strat = _make_strategy(sid=1, executor_revision="stable")
+        row = _make_db_row(id=1, executor_revision="canary")
+        assert _db_fp(row) != self._fp(strat)
+
     def test_detects_orphan_quarantined_at_set_to_null(self):
         """Issue #237: clear_orphan.py sets orphan_quarantined_at = NULL in DB.
 
@@ -1262,6 +1281,41 @@ class TestHotReloadFingerprint:
         assert _db_fp(row) == self._fp(strat)
 
 
+class TestFeatureRouterSnapshotLoad:
+    """#1097 feature config reads are immutable snapshots and fail closed."""
+
+    def test_loads_known_feature_phases_inside_savepoint(self):
+        from src.live.executor import StrategyExecutor
+
+        db = MagicMock()
+        db.execute.return_value.fetchall.return_value = [
+            SimpleNamespace(feature_name="canary_selfcheck", phase="canary")
+        ]
+
+        router = StrategyExecutor._feature_router_from_db(db)
+
+        db.begin_nested.assert_called_once_with()
+        assert router.enabled(
+            "canary_selfcheck", role="bench", executor_revision="canary"
+        ) is True
+        assert router.enabled(
+            "canary_selfcheck", role="live", executor_revision="canary"
+        ) is False
+
+    def test_db_error_returns_empty_router(self):
+        from src.live.executor import StrategyExecutor
+
+        db = MagicMock()
+        db.execute.side_effect = RuntimeError("feature table unavailable")
+
+        router = StrategyExecutor._feature_router_from_db(db)
+
+        db.begin_nested.assert_called_once_with()
+        assert router.enabled(
+            "canary_selfcheck", role="bench", executor_revision="canary"
+        ) is False
+
+
 class TestHotReloadDispatch:
     """_maybe_reload_strategies triggers reload when fields diverge."""
 
@@ -1270,6 +1324,8 @@ class TestHotReloadDispatch:
         executor = StrategyExecutor.__new__(StrategyExecutor)
         executor.strategies = strategies
         executor._reload_strategies = AsyncMock()
+        executor._ensure_strategy_subscriptions = AsyncMock()
+        executor._maybe_refresh_follower_accounts = AsyncMock()
         return executor
 
     def _run(self, coro):

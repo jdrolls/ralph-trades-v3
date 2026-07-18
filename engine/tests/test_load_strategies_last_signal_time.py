@@ -202,6 +202,7 @@ def test_synthetic_row_hydrates_last_signal_time() -> None:
         parameters={},
         sim_account_id=1,
         tradovate_account_id="0",
+        role="test",
         last_signal_time=expected_signal_time,
         last_trade_date=expected_trade_date,
     )

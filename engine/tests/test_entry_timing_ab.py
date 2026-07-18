@@ -291,6 +291,7 @@ def test_default_value_signal_close_for_existing_rows():
         parameters={"sl_ticks": 5, "tp_ticks": 20},
         sim_account_id=1,
         tradovate_account_id="SimCT-Apex-1",
+        role="test",
         broker_account_name="SimCT-Apex-1",
         contract_size=1.0,
         tick_size=0.25,

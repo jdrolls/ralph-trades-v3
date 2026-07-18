@@ -22,6 +22,7 @@ import pandas as pd
 
 from src.database.connection import get_db
 from src.database.models import Winner, Instrument
+from src.live.feature_router import FeatureRouter, feature_enabled
 from src.live.risk import RiskManager, RiskLimits
 from src.live.session import (
     ET as _SESSION_ET,
@@ -72,6 +73,24 @@ MT = ZoneInfo("America/Denver")  # Jonathan's local time for Telegram notificati
 # sync with the live registry — test_news_backstop_mirror_matches_registry pins
 # this invariant so a second enrolled firm can't silently fail-open on a fault.
 _KNOWN_NEWS_ENFORCED_FIRMS: set[str] = {"bulenox"}
+
+
+def emit_canary_selfcheck(router: object, strategy: object) -> bool:
+    """Exercise #1097 canary plumbing without changing market behavior.
+
+    The return value exists only for the isolated unit harness.  The production
+    call site ignores it and continues into the byte-identical signal path after
+    emitting a structured receipt to the executor log for an enabled seat.
+    """
+    if not feature_enabled(router, "canary_selfcheck", strategy):
+        return False
+    log.info(
+        "executor_canary_selfcheck: strategy_id=%s role=%s executor_revision=%s",
+        getattr(strategy, "id", "unknown"),
+        getattr(strategy, "role", "unknown"),
+        getattr(strategy, "executor_revision", "unknown"),
+    )
+    return True
 
 
 def _ensure_tz_naive_utc(ts: pd.Timestamp) -> pd.Timestamp:
@@ -917,7 +936,11 @@ class LiveStrategy:
     parameters: dict
     sim_account_id: int
     tradovate_account_id: str
+    role: str
     broker_account_name: str = ""  # CrossTrade: NinjaTrader sim account name (e.g., "SimRalph-1")
+    # #1097: per-seat executor cohort. Existing and defensively-constructed
+    # strategies stay on stable unless explicitly designated by the guarded CLI.
+    executor_revision: str = "stable"
     contract_size: float = 1.0
     max_positions: Optional[int] = None
     daily_loss_limit: Optional[float] = None
@@ -1060,6 +1083,9 @@ class StrategyExecutor:
         self.tick_interval = tick_interval_ms / 1000.0
         self.running = False
         self.strategies: list[LiveStrategy] = []
+        # #1097: empty until a DB snapshot is loaded. Empty means every feature
+        # is disabled, so startup/partial-migration ambiguity fails closed.
+        self.feature_router = FeatureRouter({})
         self.broker = broker  # "crosstrade" or "tradovate"
         # #407: when True, same-tick signals dispatch concurrently (asyncio.gather)
         # instead of serially. The per-strategy risk/session/cooldown gating still
@@ -1297,6 +1323,44 @@ class StrategyExecutor:
         self._last_reload_check: float = 0.0
         self._reload_interval: float = 60.0
 
+    @staticmethod
+    def _feature_router_from_db(db: object) -> FeatureRouter:
+        """Read one fail-closed feature-phase snapshot from ``db``.
+
+        A missing table, DB error, malformed row, or unknown phase can never
+        enable changed behavior. Unknown phases may remain in the snapshot;
+        ``FeatureRouter.enabled`` rejects them deterministically.
+        """
+        from sqlalchemy import text
+
+        try:
+            # A failed SELECT (for example during a migration-order mismatch)
+            # aborts the PostgreSQL transaction even if Python catches it. The
+            # savepoint rolls back only this optional config read, allowing the
+            # outer strategy snapshot transaction to close cleanly with the
+            # empty fail-closed router returned below.
+            with db.begin_nested():
+                rows = db.execute(
+                    text("""
+                        SELECT feature_name, phase
+                        FROM executor_feature_flags
+                        ORDER BY feature_name
+                    """)
+                ).fetchall()
+            flags: dict[str, str] = {}
+            for row in rows:
+                feature_name = getattr(row, "feature_name", None)
+                phase = getattr(row, "phase", None)
+                if isinstance(feature_name, str) and isinstance(phase, str):
+                    flags[feature_name] = phase
+            return FeatureRouter(flags)
+        except Exception as exc:  # noqa: BLE001 - empty router is fail-closed
+            log.error(
+                "executor_feature_flags_load_failed: error=%s — all routed features disabled",
+                str(exc),
+            )
+            return FeatureRouter({})
+
     async def load_strategies(self) -> None:
         """Load enabled strategies from database."""
         from sqlalchemy import text
@@ -1309,7 +1373,7 @@ class StrategyExecutor:
                            -- real-seat enable predicate (WHERE clause below) and feed the
                            -- live-trading-check canary. Selected so the loaded LiveStrategy
                            -- can be inspected/logged.
-                           ls.role, ls.execution_status,
+                           ls.role, ls.execution_status, ls.executor_revision,
                            w.parameters, w.name as winner_name, ls.sim_account_id, sa.tradovate_account_id,
                            COALESCE(sa.broker_account_name, sa.name) as broker_account_name,
                            ls.contract_size, ls.max_positions, ls.daily_loss_limit,
@@ -1436,6 +1500,9 @@ class StrategyExecutor:
                            OR ls.execution_status IN ('execution_verified', 'grandfathered'))
                 """)
             ).fetchall()
+            # #1097: cache an immutable rollout snapshot alongside the strategy
+            # snapshot. A read failure produces an empty (all-disabled) router.
+            self.feature_router = self._feature_router_from_db(db)
 
         today = datetime.now(ET).date()
 
@@ -1496,7 +1563,15 @@ class StrategyExecutor:
                 parameters=row.parameters or {},
                 sim_account_id=row.sim_account_id,
                 tradovate_account_id=str(row.tradovate_account_id or "0"),
+                role=(row.role if row.role in ("live", "bench", "test") else ""),
                 broker_account_name=row.broker_account_name or "",
+                # DB NOT NULL/CHECK is canonical. The fallback is stable so a
+                # partial rollout can never designate a seat canary by accident.
+                executor_revision=(
+                    row.executor_revision
+                    if row.executor_revision in ("stable", "canary")
+                    else "stable"
+                ),
                 contract_size=float(row.contract_size or 1.0),
                 max_positions=row.max_positions,  # None = no limit (faithful execution)
                 daily_loss_limit=float(row.daily_loss_limit) if row.daily_loss_limit is not None else None,
@@ -1794,6 +1869,11 @@ class StrategyExecutor:
             # the in-memory mode stays stale and the A/B report starts lying
             # from minute zero of the first flip.
             getattr(s, "entry_timing_mode", "signal_close") or "signal_close",
+            # #1097: role and executor cohort jointly own the canary boundary.
+            # Both must hot-reload; a stale value here would make routing consult
+            # a seat identity that no longer matches the DB.
+            getattr(s, "role", "") or "",
+            getattr(s, "executor_revision", "stable") or "stable",
         )
 
     async def _maybe_reload_strategies(self) -> None:
@@ -1805,7 +1885,8 @@ class StrategyExecutor:
                 text("""
                     SELECT ls.id, ls.daily_loss_limit, ls.max_drawdown, ls.contract_size,
                            ls.max_positions, ls.session_start, ls.session_end, ls.trading_days,
-                           ls.orphan_quarantined_at, ls.entry_timing_mode
+                           ls.orphan_quarantined_at, ls.entry_timing_mode,
+                           ls.role, ls.executor_revision
                     FROM live_strategies ls
                     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
                     WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
@@ -1816,6 +1897,9 @@ class StrategyExecutor:
                            OR ls.execution_status IN ('execution_verified', 'grandfathered'))
                 """)
             ).fetchall()
+            # Feature phase transitions are rollout state in their own right;
+            # refresh on every 60s poll even when no strategy field changed.
+            self.feature_router = self._feature_router_from_db(db)
 
         db_ids = {row.id for row in rows}
         current_ids = {s.id for s in self.strategies}
@@ -1860,6 +1944,11 @@ class StrategyExecutor:
                 # the next 60s reload tick. Order matches
                 # _strategy_field_fingerprint above so equality compares.
                 row.entry_timing_mode or "signal_close",
+                # Sanitize identically to load_strategies' hydration so a non-whitelist
+                # role (e.g. a future 'pa'/'eval') doesn't make db_fp ('pa') differ from
+                # the in-memory sanitized role (''), forcing a 60s reload/resubscribe loop.
+                (row.role if row.role in ("live", "bench", "test") else ""),
+                (row.executor_revision if row.executor_revision in ("stable", "canary") else "stable"),
             )
             if db_fp != self._strategy_field_fingerprint(s):
                 diverged.append(row.id)
@@ -3063,6 +3152,10 @@ class StrategyExecutor:
           NO fallback to signal_close — the signal is dropped with an
           entry_deferred_timed_out log marker.
         """
+        # #1097 demonstration feature: log-only, no mutation or order-path
+        # branch. Every future changed behavior must use the same router API.
+        emit_canary_selfcheck(getattr(self, "feature_router", None), strategy)
+
         # V4.1.12: Record signal bar time for deduplication BEFORE placing order.
         # This prevents re-entry on the same signal bar if the SL exits in seconds.
         bar_time = signal.pop("_bar_time", None)
