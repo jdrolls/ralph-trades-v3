@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import {
   coverageCandidateIsPlannable,
+  pickLeastLoadedAttributionFirm,
   planCoverageEnrollment,
   planDepthStackEnrollment,
   type Candidate,
@@ -67,201 +69,85 @@ function nearVerified(...keys: string[]): Map<string, NearVerifiedArchetype> {
   return new Map(keys.map((akey) => [akey, { akey, pooled_matched: 100, pooled_t0: 0 }]));
 }
 
-describe('planCoverageEnrollment — target ordering and quorum math', () => {
-  test('marches below-quorum archetypes in discovery-volume order', () => {
+describe('planCoverageEnrollment — globally capacity-ranked coverage', () => {
+  test('fills physical global capacity even when every per-firm quota would be exhausted', () => {
     const plan = planCoverageEnrollment({
       targets: [
-        { akey: 'LOW', discoveryVolume: 10, currentDistinctBenchWinners: 0 },
         { akey: 'HIGH', discoveryVolume: 100, currentDistinctBenchWinners: 0 },
+        { akey: 'LOW', discoveryVolume: 10, currentDistinctBenchWinners: 0 },
       ],
       validatedCandidates: [
-        makeCandidate({ winner_id: 'L1', akey: 'LOW', score: 100 }),
-        makeCandidate({ winner_id: 'H1', akey: 'HIGH', score: 100 }),
+        makeCandidate({ winner_id: 'H1', akey: 'HIGH', score: 1 }),
+        makeCandidate({ winner_id: 'H2', akey: 'HIGH', score: 0.9 }),
+        makeCandidate({ winner_id: 'L1', akey: 'LOW', score: 999 }),
       ],
-      firmHeadroom: { apex: 2 },
-      quorum: 1,
+      // This is physical verification-seat capacity; no firm quota belongs here.
+      verificationSeatCapacity: 3,
+      quorum: 2,
     });
-
-    expect(plan.picks.map((p) => p.akey)).toEqual(['HIGH', 'LOW']);
+    expect(plan.picks).toEqual([
+      { winner_id: 'H1', akey: 'HIGH' },
+      { winner_id: 'H2', akey: 'HIGH' },
+      { winner_id: 'L1', akey: 'LOW' },
+    ]);
   });
 
-  test('have=1 and quorum=3 produces exactly two distinct picks', () => {
-    const plan = planCoverageEnrollment({
-      targets: [{ akey: 'A', discoveryVolume: 50, currentDistinctBenchWinners: 1 }],
-      validatedCandidates: [
-        makeCandidate({ winner_id: 'A1', akey: 'A', score: 100 }),
-        makeCandidate({ winner_id: 'A2', akey: 'A', score: 90 }),
-        makeCandidate({ winner_id: 'A3', akey: 'A', score: 80 }),
-      ],
-      firmHeadroom: { apex: 3 },
-      quorum: 3,
-    });
-
-    expect(plan.picks.map((p) => p.winner_id)).toEqual(['A1', 'A2']);
-    expect(new Set(plan.picks.map((p) => p.winner_id)).size).toBe(2);
-    expect(plan.demand).toEqual([]);
-  });
-
-  test('at-quorum archetype is skipped entirely', () => {
-    const plan = planCoverageEnrollment({
-      targets: [{ akey: 'A', discoveryVolume: 50, currentDistinctBenchWinners: 3 }],
-      validatedCandidates: [makeCandidate({ winner_id: 'A1', akey: 'A', score: 100 })],
-      firmHeadroom: { apex: 1 },
-      quorum: 3,
-    });
-
-    expect(plan.picks).toEqual([]);
-    expect(plan.demand).toEqual([]);
-  });
-});
-
-describe('planCoverageEnrollment — winner and firm assignment', () => {
-  test('same winner cannot be picked twice across archetypes', () => {
+  test('orders uncovered keys by discovery volume before candidate score and has no firm axis', () => {
     const plan = planCoverageEnrollment({
       targets: [
-        { akey: 'A', discoveryVolume: 100, currentDistinctBenchWinners: 0 },
-        { akey: 'B', discoveryVolume: 90, currentDistinctBenchWinners: 0 },
+        { akey: 'COVERED', discoveryVolume: 999, currentDistinctBenchWinners: 2 },
+        { akey: 'UNcovered-low', discoveryVolume: 10, currentDistinctBenchWinners: 0 },
+        { akey: 'UNcovered-high', discoveryVolume: 100, currentDistinctBenchWinners: 0 },
       ],
       validatedCandidates: [
-        makeCandidate({ winner_id: 'SHARED', akey: 'A', score: 100 }),
-        makeCandidate({ winner_id: 'SHARED', akey: 'B', score: 100 }),
+        makeCandidate({ winner_id: 'LOW', akey: 'UNcovered-low', score: 1000 }),
+        makeCandidate({ winner_id: 'HIGH', akey: 'UNcovered-high', score: 1 }),
       ],
-      firmHeadroom: { apex: 2 },
+      verificationSeatCapacity: 2,
       quorum: 1,
     });
-
-    expect(plan.picks).toEqual([{ winner_id: 'SHARED', akey: 'A', firm: 'apex' }]);
-    expect(plan.demand).toEqual([{
-      akey: 'B',
-      discoveryVolume: 90,
-      have: 0,
-      need: 1,
-      validatedSupply: 1,
-      shortfall: 1,
-      reason: 'no_validated_supply',
-    }]);
+    expect(plan.picks.map((pick) => pick.akey)).toEqual(['UNcovered-high', 'UNcovered-low']);
+    expect(plan.picks.every((pick) => !('firm' in pick))).toBe(true);
   });
 
-  test('duplicate rows within one archetype still produce distinct winner picks only', () => {
+  test('preserves uniqueness and reports physical capacity starvation', () => {
     const plan = planCoverageEnrollment({
       targets: [{ akey: 'A', discoveryVolume: 50, currentDistinctBenchWinners: 0 }],
       validatedCandidates: [
         makeCandidate({ winner_id: 'DUP', akey: 'A', score: 100 }),
-        makeCandidate({ winner_id: 'DUP', akey: 'A', score: 95 }),
-        makeCandidate({ winner_id: 'NEXT', akey: 'A', score: 90 }),
+        makeCandidate({ winner_id: 'DUP', akey: 'A', score: 90 }),
+        makeCandidate({ winner_id: 'NEXT', akey: 'A', score: 80 }),
       ],
-      firmHeadroom: { apex: 2 },
+      verificationSeatCapacity: 1,
       quorum: 2,
     });
-
-    expect(plan.picks.map((p) => p.winner_id)).toEqual(['DUP', 'NEXT']);
+    expect(plan.picks).toEqual([{ winner_id: 'DUP', akey: 'A' }]);
+    expect(plan.demand[0]?.reason).toBe('capacity_starved');
   });
 
-  test('uses largest remaining firm headroom with firm-name tie-break', () => {
-    const plan = planCoverageEnrollment({
-      targets: [{ akey: 'A', discoveryVolume: 50, currentDistinctBenchWinners: 0 }],
-      validatedCandidates: [
-        makeCandidate({ winner_id: 'A1', akey: 'A', score: 100 }),
-        makeCandidate({ winner_id: 'A2', akey: 'A', score: 90 }),
-        makeCandidate({ winner_id: 'A3', akey: 'A', score: 80 }),
-      ],
-      firmHeadroom: { a: 1, b: 3 },
-      quorum: 3,
-    });
-
-    expect(plan.picks.map((p) => p.firm)).toEqual(['b', 'b', 'a']);
-  });
-});
-
-describe('planCoverageEnrollment — demand', () => {
-  test('records capacity_starved after partial seating when firm headroom runs out', () => {
-    const plan = planCoverageEnrollment({
-      targets: [{ akey: 'A', discoveryVolume: 50, currentDistinctBenchWinners: 0 }],
+  test('retains quorum math and distinguishes candidate supply from capacity', () => {
+    const supplied = planCoverageEnrollment({
+      targets: [{ akey: 'A', discoveryVolume: 50, currentDistinctBenchWinners: 1 }],
       validatedCandidates: [
         makeCandidate({ winner_id: 'A1', akey: 'A', score: 100 }),
         makeCandidate({ winner_id: 'A2', akey: 'A', score: 90 }),
       ],
-      firmHeadroom: { apex: 1 },
-      quorum: 2,
-    });
-
-    expect(plan.picks).toEqual([{ winner_id: 'A1', akey: 'A', firm: 'apex' }]);
-    expect(plan.demand).toEqual([{
-      akey: 'A',
-      discoveryVolume: 50,
-      have: 0,
-      need: 2,
-      validatedSupply: 2,
-      shortfall: 1,
-      reason: 'capacity_starved',
-    }]);
-  });
-
-  test('records no_validated_supply after partial seating when candidates run out', () => {
-    const plan = planCoverageEnrollment({
-      targets: [{ akey: 'A', discoveryVolume: 50, currentDistinctBenchWinners: 0 }],
-      validatedCandidates: [makeCandidate({ winner_id: 'A1', akey: 'A', score: 100 })],
-      firmHeadroom: { apex: 3 },
+      verificationSeatCapacity: 2,
       quorum: 3,
     });
+    expect(supplied.picks.map((pick) => pick.winner_id)).toEqual(['A1', 'A2']);
+    expect(supplied.demand).toEqual([]);
 
-    expect(plan.picks).toEqual([{ winner_id: 'A1', akey: 'A', firm: 'apex' }]);
-    expect(plan.demand).toEqual([{
-      akey: 'A',
-      discoveryVolume: 50,
-      have: 0,
-      need: 3,
-      validatedSupply: 1,
-      shortfall: 2,
-      reason: 'no_validated_supply',
-    }]);
-  });
-
-  test('validatedSupply is the group size, not post-pick remaining', () => {
-    const plan = planCoverageEnrollment({
-      targets: [{ akey: 'A', discoveryVolume: 50, currentDistinctBenchWinners: 0 }],
-      validatedCandidates: [
-        makeCandidate({ winner_id: 'A1', akey: 'A', score: 100 }),
-        makeCandidate({ winner_id: 'A2', akey: 'A', score: 90 }),
-        makeCandidate({ winner_id: 'A3', akey: 'A', score: 80 }),
-      ],
-      firmHeadroom: { apex: 2 },
-      quorum: 3,
-    });
-
-    expect(plan.picks.length).toBe(2);
-    expect(plan.demand[0].validatedSupply).toBe(3);
-    expect(plan.demand[0].shortfall).toBe(1);
-  });
-
-  test('empty inputs produce empty picks and sensible demand', () => {
-    expect(planCoverageEnrollment({ targets: [], validatedCandidates: [], firmHeadroom: {}, quorum: 3 })).toEqual({
-      picks: [],
-      demand: [],
-    });
-
-    const noCandidatePlan = planCoverageEnrollment({
-      targets: [{ akey: 'A', discoveryVolume: 10, currentDistinctBenchWinners: 0 }],
+    const unavailable = planCoverageEnrollment({
+      targets: [{ akey: 'B', discoveryVolume: 10, currentDistinctBenchWinners: 0 }],
       validatedCandidates: [],
-      firmHeadroom: { apex: 3 },
+      verificationSeatCapacity: 99,
       quorum: 1,
     });
-    expect(noCandidatePlan.picks).toEqual([]);
-    expect(noCandidatePlan.demand[0].reason).toBe('no_validated_supply');
-
-    const noHeadroomPlan = planCoverageEnrollment({
-      targets: [{ akey: 'A', discoveryVolume: 10, currentDistinctBenchWinners: 0 }],
-      validatedCandidates: [makeCandidate({ winner_id: 'A1', akey: 'A' })],
-      firmHeadroom: {},
-      quorum: 1,
-    });
-    expect(noHeadroomPlan.picks).toEqual([]);
-    expect(noHeadroomPlan.demand[0].reason).toBe('capacity_starved');
+    expect(unavailable.demand[0]?.reason).toBe('no_validated_supply');
   });
-});
 
-describe('planCoverageEnrollment — determinism', () => {
-  test('same input produces identical pick order across calls', () => {
+  test('is deterministic across equal discovery-volume keys', () => {
     const input = {
       targets: [
         { akey: 'B', discoveryVolume: 50, currentDistinctBenchWinners: 0 },
@@ -272,17 +158,42 @@ describe('planCoverageEnrollment — determinism', () => {
         makeCandidate({ winner_id: 'B1', akey: 'B', score: 100 }),
         makeCandidate({ winner_id: 'A1', akey: 'A', score: 100 }),
       ],
-      firmHeadroom: { b: 1, a: 2 },
+      verificationSeatCapacity: 2,
       quorum: 1,
     };
-
-    const first = planCoverageEnrollment(input);
-    const second = planCoverageEnrollment(input);
-    expect(first).toEqual(second);
-    expect(first.picks).toEqual([
-      { winner_id: 'A1', akey: 'A', firm: 'a' },
-      { winner_id: 'B1', akey: 'B', firm: 'a' },
+    expect(planCoverageEnrollment(input)).toEqual(planCoverageEnrollment(input));
+    expect(planCoverageEnrollment(input).picks).toEqual([
+      { winner_id: 'A1', akey: 'A' },
+      { winner_id: 'B1', akey: 'B' },
     ]);
+  });
+
+  test('attribution selection is post-plan label balancing, never a capacity constraint', () => {
+    const loads = new Map([['apex', 8], ['goat', 8], ['tradeify', 1]]);
+    expect(pickLeastLoadedAttributionFirm(loads)).toBe('tradeify');
+    loads.set('tradeify', 8);
+    expect(pickLeastLoadedAttributionFirm(loads)).toBe('apex');
+  });
+});
+
+describe('#1121 enrollment safety contracts', () => {
+  const source = readFileSync(new URL('../refresh_bench.ts', import.meta.url), 'utf8');
+
+  test('all enrollment candidate/snapshot run joins are scoped to the winner mode', () => {
+    const modeJoin = 'AND r.optimization_mode = w.winner_mode';
+    expect(source.split(modeJoin).length - 1).toBeGreaterThanOrEqual(4);
+  });
+
+  test('coverage uses the shared atomic two-ledger helper and marks its own scope', () => {
+    const helperStart = source.indexOf('async function enrollCandidateIntoVerifiedFreeSeat');
+    const helperEnd = source.indexOf('async function tryEnrollOne', helperStart);
+    const helper = source.slice(helperStart, helperEnd);
+    expect(helper).toContain('await sql.begin');
+    expect(helper).toContain('INSERT INTO forward_test_bench');
+    expect(helper).toContain('INSERT INTO live_strategies');
+    expect(helper).toContain('ON CONFLICT (winner_id, sim_account_id)');
+    expect(source).toContain("{ seat, enrollmentScope: 'coverage' }");
+    expect(source).toContain("AND enrollment_scope <> 'coverage'");
   });
 });
 
@@ -304,9 +215,9 @@ describe("coverageCandidateIsPlannable (guard pre-filter)", () => {
     expect(coverageCandidateIsPlannable(oldEnd, new Date(now + 1 * DAY), true, now)).toBe(true); // override
   });
   test("roll-blocked high-volume candidates no longer starve plannable picks (the 2026-06-10 roll-week regression shape)", () => {
-    // One headroom slot. Higher-score candidate would be roll-blocked; pre-filter
+    // One physical verification seat. Higher-score candidate would be roll-blocked; pre-filter
     // removes it from the pool BEFORE planning, so the plannable one gets the slot.
-    const mk = (id, akey, score) => ({
+    const mk = (id: string, akey: string, score: number): CoverageCandidate => ({
       winner_id: id, firm: "", phase: "pa", backtest_expectancy_per_trade: 1,
       backtest_pa_score_at_enrollment: score, backtest_eval_score_at_enrollment: score,
       backtest_training_end_date: "2026-05-01", expected_weekly_trades: 5,
@@ -319,10 +230,10 @@ describe("coverageCandidateIsPlannable (guard pre-filter)", () => {
         { akey: "GC|standard|stop_breakout|wide", discoveryVolume: 84, currentDistinctBenchWinners: 2 },
       ],
       validatedCandidates: pool, // roll-blocked NG candidate already filtered OUT
-      firmHeadroom: { apex: 1 },
+      verificationSeatCapacity: 1,
       quorum: 3,
     });
-    expect(plan.picks).toEqual([{ winner_id: "PLANNABLE", akey: "GC|standard|stop_breakout|wide", firm: "apex" }]);
+    expect(plan.picks).toEqual([{ winner_id: "PLANNABLE", akey: "GC|standard|stop_breakout|wide" }]);
   });
 });
 

@@ -322,7 +322,6 @@ export interface CoverageCandidate extends Candidate {
 export interface CoveragePick {
   winner_id: string;
   akey: string;
-  firm: string;
 }
 
 export interface CoverageDemand {
@@ -504,23 +503,10 @@ export function coverageCandidateIsPlannable(
   return true;
 }
 
-function pickFirmWithMostHeadroom(firmHeadroom: Map<string, number>): string | null {
-  let bestFirm: string | null = null;
-  let bestHeadroom = 0;
-  for (const [firm, headroom] of firmHeadroom.entries()) {
-    if (headroom <= 0) continue;
-    if (bestFirm === null || headroom > bestHeadroom || (headroom === bestHeadroom && firm < bestFirm)) {
-      bestFirm = firm;
-      bestHeadroom = headroom;
-    }
-  }
-  return bestFirm;
-}
-
 export function planCoverageEnrollment(input: {
   targets: ArchetypeTarget[];
   validatedCandidates: CoverageCandidate[];
-  firmHeadroom: Record<string, number>;
+  verificationSeatCapacity: number;
   quorum: number;
 }): CoveragePlan {
   const targets = [...input.targets].sort((a, b) => {
@@ -544,8 +530,7 @@ export function planCoverageEnrollment(input: {
     });
   }
 
-  const headroom = new Map<string, number>();
-  for (const [firm, n] of Object.entries(input.firmHeadroom)) headroom.set(firm, n);
+  let remainingSeatCapacity = input.verificationSeatCapacity;
   const pickedWinnerIds = new Set<string>();
   const picks: CoveragePick[] = [];
   const demand: CoverageDemand[] = [];
@@ -561,14 +546,13 @@ export function planCoverageEnrollment(input: {
     for (const candidate of candidates) {
       if (seated >= need) break;
       if (pickedWinnerIds.has(candidate.winner_id)) continue;
-      const firm = pickFirmWithMostHeadroom(headroom);
-      if (firm === null) {
+      if (remainingSeatCapacity <= 0) {
         blockedByCapacity = true;
         break;
       }
-      picks.push({ winner_id: candidate.winner_id, akey: target.akey, firm });
+      picks.push({ winner_id: candidate.winner_id, akey: target.akey });
       pickedWinnerIds.add(candidate.winner_id);
-      headroom.set(firm, (headroom.get(firm) ?? 0) - 1);
+      remainingSeatCapacity -= 1;
       seated += 1;
     }
 
@@ -1526,6 +1510,7 @@ async function assertNoLookAheadLeakage(sql: Sql, winnerId: string): Promise<voi
     SELECT r.backtest_end
     FROM runs r
     JOIN winners w ON w.run_id = r.id
+                 AND r.optimization_mode = w.winner_mode
     WHERE w.id = ${winnerId}
     LIMIT 1
   `;
@@ -2283,7 +2268,7 @@ async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
   // pass then fills remaining headroom. Coverage shares the same cross-firm ledger.
   if (!opts.coverageDisabled) {
     try {
-      await runCoverageEnrollment(sql, opts, summary, cfgs, crossFirmEnrolledWinnerIds, sessionGate);
+      await runCoverageEnrollment(sql, opts, summary, crossFirmEnrolledWinnerIds, sessionGate);
     } catch (e) {
       // Visible but non-fatal: a broken coverage pass must not kill the legacy fill,
       // and pushRowError keeps safety-guard trips (mass-disable / real-account) FATAL.
@@ -2373,14 +2358,13 @@ async function resolveSessionGate(sql: Sql, opts: CliOptions): Promise<SessionGa
  * and enrolls each pick through tryEnrollOne so EVERY enroll guard (lookahead,
  * contract roll, instrument active, blown-recently, real-account, cross-firm dupe,
  * zombie seat, free seat) applies unchanged. Unmet demand — below-quorum archetypes
- * with no validated supply or no firm headroom — is recorded in summary.coverage and
+ * with no validated supply or no globally-free verification seat — is recorded in summary.coverage and
  * is the edge_validate backlog-drain priority queue (#544/#501).
  */
 async function runCoverageEnrollment(
   sql: Sql,
   opts: CliOptions,
   summary: RefreshSummary,
-  cfgs: ConfigRow[],
   crossFirmEnrolledWinnerIds: Set<string>,
   sessionGate: SessionGate | null = null,
 ): Promise<void> {
@@ -2495,6 +2479,7 @@ async function runCoverageEnrollment(
       w.session_grid_version                                      AS session_grid_version
     FROM winners w
     JOIN runs r ON r.id = w.run_id
+                AND r.optimization_mode = w.winner_mode
     JOIN instruments i ON i.id = w.instrument_id
     LEFT JOIN LATERAL (
       SELECT rc.roll_date
@@ -2570,25 +2555,20 @@ async function runCoverageEnrollment(
       akey: deriveArchetypeKey(r.instrument_id, r.contract_size, r.strategy_type_id, r.sl_ticks),
     }));
 
-  // (4) Per-firm headroom against target_bench_size (enabled firms only; loadConfig
-  // already applied any --firm scoping).
-  const firmHeadroom: Record<string, number> = {};
-  for (const cfg of cfgs) {
-    if (!cfg.enabled) continue;
-    const active = await sql<{ n: number }[]>`
-      SELECT COUNT(*)::int AS n
-        FROM forward_test_bench
-       WHERE firm = ${cfg.firm}
-         AND status IN ('testing','graduated')
-    `;
-    firmHeadroom[cfg.firm] = Math.max(0, (opts.maxBenchPerFirm ?? cfg.target_bench_size) - (active[0]?.n ?? 0));
-  }
+  // (4) Coverage seats are globally physical, not per-firm quota. The same
+  // verification-seat predicate is used for the capacity plan and every selected
+  // seat. Attribution firms remain required by the FK, but never own capacity.
+  const [verificationSeats, attributionFirms] = await Promise.all([
+    loadEligibleVerificationSeats(sql, null),
+    loadCoverageAttributionFirms(sql, opts.firm),
+  ]);
+  const verificationSeatCapacity = attributionFirms.length > 0 ? verificationSeats.length : 0;
 
-  // (5) Pure plan.
+  // (5) Pure globally-ranked plan.
   const plan = planCoverageEnrollment({
     targets,
     validatedCandidates,
-    firmHeadroom,
+    verificationSeatCapacity,
     quorum: opts.coverageQuorum,
   });
 
@@ -2608,6 +2588,7 @@ async function runCoverageEnrollment(
       quorum: opts.coverageQuorum,
       targets_considered: targets.length,
       validated_pool: validatedCandidates.length,
+      verification_seat_capacity: verificationSeatCapacity,
       // SFH F5: the dry-run plan has NOT been filtered by tryEnrollOne's guard chain
       // (lookahead/roll/blown/real-account/free-seat), so it can overstate the live
       // seat count — exactly the attempted-vs-enrolled gap the live run reports.
@@ -2622,9 +2603,11 @@ async function runCoverageEnrollment(
   }
 
   // (6) Enroll picks through the fully-guarded path; share the cross-firm ledger.
+  // Firm is an FK-safe attribution label selected after planning, never a quota owner.
   // SFH F2: per-pick isolation — one throwing pick is recorded and the rest proceed.
   const candidateById = new Map(validatedCandidates.map((c) => [c.winner_id, c]));
-  for (const pick of plan.picks) {
+  const attributionLoads = new Map(attributionFirms.map((row) => [row.firm, row.activeBenchRows]));
+  for (const [index, pick] of plan.picks.entries()) {
     const candidate = candidateById.get(pick.winner_id);
     if (!candidate) {
       // SFH F7: unreachable by construction, but never let a pick vanish recordless.
@@ -2632,15 +2615,29 @@ async function runCoverageEnrollment(
       continue;
     }
     try {
-      const result = await tryEnrollOne(sql, opts, { ...candidate, firm: pick.firm }, pick.firm, 'pa');
+      const firm = pickLeastLoadedAttributionFirm(attributionLoads);
+      if (firm === null) {
+        pushRowError(summary, `coverage enroll winner_id=${pick.winner_id}`, new Error('no enabled forward_test_config attribution firm'));
+        continue;
+      }
+      const seat = verificationSeats[index]?.id;
+      const result = await tryEnrollOne(
+        sql,
+        opts,
+        { ...candidate, firm },
+        firm,
+        'pa',
+        { seat, enrollmentScope: 'coverage' },
+      );
       summary.enrollments.push(result);
       if (result.status === 'enrolled') {
         coverageSection.picks_enrolled += 1;
         crossFirmEnrolledWinnerIds.add(pick.winner_id);
+        attributionLoads.set(firm, (attributionLoads.get(firm) ?? 0) + 1);
       }
     } catch (e) {
       // pushRowError keeps MassDisableGuardError/RealAccountLinkError FATAL.
-      pushRowError(summary, `coverage enroll winner_id=${pick.winner_id} firm=${pick.firm}`, e);
+      pushRowError(summary, `coverage enroll winner_id=${pick.winner_id}`, e);
     }
   }
   // (7) coverageSection (already on summary) is the operator-facing artifact: the
@@ -2772,6 +2769,8 @@ async function enrollFirm(
     FROM forward_test_bench
     WHERE firm = ${cfg.firm}
       AND status IN ('testing','graduated')
+      AND enrollment_scope <> 'coverage'
+      AND verification_pin = false
     GROUP BY 1
   `;
   const paCount = slots.find((s: { phase: Phase; n: number }) => s.phase === 'pa')?.n ?? 0;
@@ -2981,12 +2980,128 @@ async function checkSlFloor(
   return { ...verdict, slTicks, floor };
 }
 
+type EnrollmentScope = 'diversified' | 'coverage';
+
+interface BenchEnrollmentOptions {
+  enrollmentScope?: EnrollmentScope;
+  verificationPin?: boolean;
+  contractSize?: number;
+  dailyLossLimit?: number | null;
+  maxDrawdown?: number | null;
+}
+
+/**
+ * The single row-scoped two-ledger write for every new bench enrollment. Callers
+ * must have applied their winner guards and selected a currently free bench seat;
+ * this helper re-checks the real-account binding and refuses to alter role=live.
+ */
+async function enrollCandidateIntoVerifiedFreeSeat(
+  sql: Sql,
+  cand: Candidate,
+  firm: string,
+  seat: number,
+  options: BenchEnrollmentOptions = {},
+): Promise<number> {
+  const enrollmentScope = options.enrollmentScope ?? 'diversified';
+  const verificationPin = options.verificationPin ?? false;
+  const contractSize = options.contractSize ?? 1;
+  const dailyLossLimit = options.dailyLossLimit ?? null;
+  const maxDrawdown = options.maxDrawdown ?? null;
+  await assertNotLiveOnRealAccount(sql, seat);
+  const occupied = await sql<{ exists: boolean }[]>`
+    SELECT EXISTS (
+      SELECT 1 FROM forward_test_bench
+       WHERE sim_account_id = ${seat}
+         AND status IN ('testing', 'graduated')
+    ) OR EXISTS (
+      SELECT 1 FROM live_strategies
+       WHERE sim_account_id = ${seat}
+         AND role = 'bench'
+         AND is_enabled = true
+    ) AS exists
+  `;
+  if (occupied[0]?.exists === true) {
+    throw new Error(`bench seat=${seat} is no longer free`);
+  }
+
+  let benchRowId = -1;
+  await sql.begin(async (tx) => {
+    const liveConflict = await tx<{ id: number }[]>`
+      SELECT id FROM live_strategies
+      WHERE winner_id = ${cand.winner_id}
+        AND sim_account_id = ${seat}
+        AND role = 'live'
+      FOR UPDATE
+    `;
+    if (liveConflict.length > 0) {
+      throw new Error(`refusing to alter role=live live_strategy id=${liveConflict[0].id}`);
+    }
+
+    const rows = await tx<{ id: number }[]>`
+      INSERT INTO forward_test_bench (
+        winner_id, firm, sim_account_id, status,
+        backtest_expectancy_per_trade, backtest_pa_score_at_enrollment,
+        backtest_eval_score_at_enrollment, backtest_training_end_date,
+        expected_weekly_trades, firms, enrolled_at, verification_pin, enrollment_scope
+      ) VALUES (
+        ${cand.winner_id}, ${firm}, ${seat}, 'testing',
+        ${cand.backtest_expectancy_per_trade}, ${cand.backtest_pa_score_at_enrollment},
+        ${cand.backtest_eval_score_at_enrollment}, ${cand.backtest_training_end_date},
+        ${cand.expected_weekly_trades}, ${[firm]}, now(), ${verificationPin}, ${enrollmentScope}
+      )
+      RETURNING id
+    `;
+    benchRowId = rows[0].id;
+
+    const sessionTimes = cand.best_session != null ? SESSION_GRID_TIMES[cand.best_session] ?? null : null;
+    if (cand.best_session != null && !(cand.best_session in SESSION_GRID_TIMES)) {
+      process.stderr.write(`refresh_bench: WARN #664 unknown best_session=${cand.best_session} for winner=${cand.winner_id} — session_start/session_end will be NULL (RTH fallback in execution_verify)\n`);
+    }
+    const sessionStart = sessionTimes ? sessionTimes[0] : null;
+    const sessionEnd = sessionTimes ? sessionTimes[1] : null;
+    const liveRows = await tx<{ id: number }[]>`
+      INSERT INTO live_strategies (
+        winner_id, sim_account_id, is_enabled, role, execution_status,
+        max_positions, trading_days, entry_timing_mode, contract_size,
+        daily_loss_limit, max_drawdown, verification_pin,
+        session_start, session_end, created_at, updated_at
+      ) VALUES (
+        ${cand.winner_id}, ${seat}, true, 'bench', 'pending',
+        1, 'Mon,Tue,Wed,Thu,Fri', 'signal_close', ${contractSize},
+        ${dailyLossLimit}, ${maxDrawdown}, ${verificationPin},
+        ${sessionStart}::time, ${sessionEnd}::time, now(), now()
+      )
+      ON CONFLICT (winner_id, sim_account_id) DO UPDATE
+        SET is_enabled = EXCLUDED.is_enabled,
+            role = EXCLUDED.role,
+            execution_status = EXCLUDED.execution_status,
+            max_positions = EXCLUDED.max_positions,
+            trading_days = EXCLUDED.trading_days,
+            entry_timing_mode = EXCLUDED.entry_timing_mode,
+            contract_size = EXCLUDED.contract_size,
+            daily_loss_limit = EXCLUDED.daily_loss_limit,
+            max_drawdown = EXCLUDED.max_drawdown,
+            verification_pin = EXCLUDED.verification_pin,
+            session_start = EXCLUDED.session_start,
+            session_end = EXCLUDED.session_end,
+            updated_at = now()
+      WHERE live_strategies.role <> 'live'
+      RETURNING id
+    `;
+    if (liveRows.length === 0) {
+      throw new Error(`refusing to alter role=live live_strategy for winner=${cand.winner_id} seat=${seat}`);
+    }
+  });
+  return benchRowId;
+}
+
 async function tryEnrollOne(
   sql: Sql,
   opts: CliOptions,
   cand: Candidate,
   firm: string,
-  phase: Phase
+  phase: Phase,
+  enrollmentOptions: Pick<BenchEnrollmentOptions, 'enrollmentScope'> & { seat?: number } = {},
 ): Promise<EnrollmentResult> {
   // Guard chain — fail fast on any block.
   // Snapshot validity (Cato hardening #3: enrollment INSERT requires 5 NOT NULL).
@@ -3112,12 +3227,11 @@ async function tryEnrollOne(
   if (await isLiveOnRealAccount(sql, cand.winner_id)) {
     return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'live_on_real_account' };
   }
-  const seat = await findFreeBenchSeat(sql);
+  const seat = enrollmentOptions.seat ?? await findFreeBenchSeat(sql);
   if (seat === null) {
     return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'no_free_bench_seat' };
   }
-
-  // Final safety: the seat itself must not be wired to a real account.
+  // Keep dry-runs subject to the same real-account safety proof as live writes.
   await assertNotLiveOnRealAccount(sql, seat);
 
   if (opts.dryRun) {
@@ -3125,87 +3239,7 @@ async function tryEnrollOne(
     return { firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: -1, status: 'enrolled', reason: 'dry-run' };
   }
 
-  // Transactional insert. Cato hardening #3: ALL 5 NOT NULL columns supplied.
-  // Phantom-7 close-out (2026-05-15, issue #259): real schema has `is_enabled` (not `enabled`)
-  // and no `instrument_id` column on live_strategies — the instrument is derived from
-  // winners.instrument_id at the winner level. The companion INSERT below uses the verified
-  // schema. ON CONFLICT (winner_id, sim_account_id) DO UPDATE re-enables and corrects role
-  // on a stale row (double-deploy guard, e.g., GRADUATE_PA running on an already-graduated-
-  // and-bench-INSERTed row); requires unique index on (winner_id, sim_account_id), which
-  // is supplied by the pre-existing live_strategies_winner_id_sim_account_id_key.
-  // (v5.2.0d's redundant uniq_live_strategies_winner_seat was dropped in v5.2.0h, issue #265.)
-  let benchRowId = -1;
-  await sql.begin(async (tx) => {
-    const rows = await tx<{ id: number }[]>`
-      INSERT INTO forward_test_bench (
-        winner_id,
-        firm,
-        sim_account_id,
-        status,
-        backtest_expectancy_per_trade,
-        backtest_pa_score_at_enrollment,
-        backtest_eval_score_at_enrollment,
-        backtest_training_end_date,
-        expected_weekly_trades,
-        firms,
-        enrolled_at
-      ) VALUES (
-        ${cand.winner_id},
-        ${firm},
-        ${seat},
-        'testing',
-        ${cand.backtest_expectancy_per_trade},
-        ${cand.backtest_pa_score_at_enrollment},
-        ${cand.backtest_eval_score_at_enrollment},
-        ${cand.backtest_training_end_date},
-        ${cand.expected_weekly_trades},
-        ${[firm]},
-        now()
-      )
-      RETURNING id
-    `;
-    benchRowId = rows[0].id;
-
-    // Companion: enable the bench live_strategy on `seat`. The INSERT omits
-    // daily_loss_limit/max_drawdown so bench rows land NULL after #565 drops the
-    // old generic DB defaults; bench observes signal quality, not P&L optimization.
-    // ON CONFLICT makes this idempotent if the row already exists (double-deploy guard).
-    // #664: populate session_start/session_end from winners.best_session so execution_verify
-    // filters backtest counterfactual entries to the live session window (GLOBEX stays NULL = no filter).
-    const sessionTimes664a = cand.best_session != null ? SESSION_GRID_TIMES[cand.best_session] ?? null : null;
-    if (cand.best_session != null && !(cand.best_session in SESSION_GRID_TIMES)) {
-      process.stderr.write(`refresh_bench: WARN #664 unknown best_session=${cand.best_session} for winner=${cand.winner_id} — session_start/session_end will be NULL (RTH fallback in execution_verify)\n`);
-    }
-    const sessionStart664a = sessionTimes664a ? sessionTimes664a[0] : null;
-    const sessionEnd664a = sessionTimes664a ? sessionTimes664a[1] : null;
-    await tx`
-      INSERT INTO live_strategies (
-        winner_id,
-        sim_account_id,
-        is_enabled,
-        role,
-        session_start,
-        session_end,
-        created_at,
-        updated_at
-      ) VALUES (
-        ${cand.winner_id},
-        ${seat},
-        true,
-        'bench',
-        ${sessionStart664a}::time,
-        ${sessionEnd664a}::time,
-        now(),
-        now()
-      )
-      ON CONFLICT (winner_id, sim_account_id) DO UPDATE
-        SET is_enabled = EXCLUDED.is_enabled,
-            role = EXCLUDED.role,
-            session_start = EXCLUDED.session_start,
-            session_end = EXCLUDED.session_end,
-            updated_at = now()
-    `;
-  });
+  const benchRowId = await enrollCandidateIntoVerifiedFreeSeat(sql, cand, firm, seat, enrollmentOptions);
 
   return { firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: benchRowId, status: 'enrolled' };
 }
@@ -3369,115 +3403,11 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
         continue;
       }
 
-      let benchRowId = -1;
-      await sql.begin(async (tx) => {
-        const liveConflict = await tx<{ id: number }[]>`
-          SELECT id FROM live_strategies
-          WHERE winner_id = ${winnerId}
-            AND sim_account_id = ${seat.id}
-            AND role = 'live'
-          FOR UPDATE
-        `;
-        if (liveConflict.length > 0) {
-          throw new Error(`refusing to alter role=live live_strategy id=${liveConflict[0].id}`);
-        }
-
-        const rows = await tx<{ id: number }[]>`
-          INSERT INTO forward_test_bench (
-            winner_id,
-            firm,
-            sim_account_id,
-            status,
-            backtest_expectancy_per_trade,
-            backtest_pa_score_at_enrollment,
-            backtest_eval_score_at_enrollment,
-            backtest_training_end_date,
-            expected_weekly_trades,
-            firms,
-            enrolled_at,
-            verification_pin
-          ) VALUES (
-            ${winnerId},
-            ${firm},
-            ${seat.id},
-            'testing',
-            ${cand.backtest_expectancy_per_trade},
-            ${cand.backtest_pa_score_at_enrollment},
-            ${cand.backtest_eval_score_at_enrollment},
-            ${cand.backtest_training_end_date},
-            ${cand.expected_weekly_trades},
-            ${[firm]},
-            now(),
-            true
-          )
-          RETURNING id
-        `;
-        benchRowId = rows[0].id;
-
-        // #664: map best_session to session_start/session_end so execution_verify
-        // uses the correct live session window (GLOBEX stays NULL = 24/5 no filter).
-        const sessionTimes664b = cand.best_session != null ? SESSION_GRID_TIMES[cand.best_session] ?? null : null;
-        if (cand.best_session != null && !(cand.best_session in SESSION_GRID_TIMES)) {
-          process.stderr.write(`refresh_bench: WARN #664 unknown best_session=${cand.best_session} for winner=${winnerId} — session_start/session_end will be NULL (RTH fallback in execution_verify)\n`);
-        }
-        const sessionStart664b = sessionTimes664b ? sessionTimes664b[0] : null;
-        const sessionEnd664b = sessionTimes664b ? sessionTimes664b[1] : null;
-        const liveRows = await tx<{ id: number }[]>`
-          INSERT INTO live_strategies (
-            winner_id,
-            sim_account_id,
-            is_enabled,
-            role,
-            execution_status,
-            max_positions,
-            trading_days,
-            entry_timing_mode,
-            contract_size,
-            daily_loss_limit,
-            max_drawdown,
-            verification_pin,
-            session_start,
-            session_end,
-            created_at,
-            updated_at
-          ) VALUES (
-            ${winnerId},
-            ${seat.id},
-            true,
-            'bench',
-            'pending',
-            1,
-            'Mon,Tue,Wed,Thu,Fri',
-            'signal_close',
-            ${contractSize},
-            ${dll},
-            ${maxdd},
-            true,
-            ${sessionStart664b}::time,
-            ${sessionEnd664b}::time,
-            now(),
-            now()
-          )
-          ON CONFLICT (winner_id, sim_account_id) DO UPDATE
-            SET is_enabled = EXCLUDED.is_enabled,
-                role = EXCLUDED.role,
-                execution_status = EXCLUDED.execution_status,
-                max_positions = EXCLUDED.max_positions,
-                trading_days = EXCLUDED.trading_days,
-                entry_timing_mode = EXCLUDED.entry_timing_mode,
-                contract_size = EXCLUDED.contract_size,
-                daily_loss_limit = EXCLUDED.daily_loss_limit,
-                max_drawdown = EXCLUDED.max_drawdown,
-                verification_pin = EXCLUDED.verification_pin,
-                session_start = EXCLUDED.session_start,
-                session_end = EXCLUDED.session_end,
-                updated_at = now()
-          WHERE live_strategies.role <> 'live'
-          RETURNING id
-        `;
-        if (liveRows.length === 0) {
-          throw new Error(`refusing to alter role=live live_strategy for winner=${winnerId} seat=${seat.id}`);
-        }
+      const benchRowId = await enrollCandidateIntoVerifiedFreeSeat(sql, cand, firm, seat.id, {
+        verificationPin: true,
+        contractSize,
+        dailyLossLimit: dll,
+        maxDrawdown: maxdd,
       });
 
       const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: seat.id, bench_row_id: benchRowId, status: 'enrolled' };
@@ -3543,6 +3473,42 @@ async function loadEligibleVerificationSeats(sql: Sql, accountPattern: string | 
   return rows.map((row): VerificationSeat => ({ id: row.id, name: row.name }));
 }
 
+interface CoverageAttributionFirm {
+  firm: string;
+  activeBenchRows: number;
+}
+
+/**
+ * Coverage enrollment needs a real config-backed firm for the FK, but attribution
+ * is deliberately decoupled from capacity. Least-loaded labeling only keeps reports
+ * even; it must never reject or reorder a globally ranked coverage pick.
+ */
+async function loadCoverageAttributionFirms(sql: Sql, firmFilter: string | null): Promise<CoverageAttributionFirm[]> {
+  return sql<CoverageAttributionFirm[]>`
+    SELECT cfg.firm, COUNT(b.id)::int AS "activeBenchRows"
+      FROM forward_test_config cfg
+      LEFT JOIN forward_test_bench b
+        ON b.firm = cfg.firm
+       AND b.status IN ('testing', 'graduated')
+     WHERE cfg.enabled = true
+       ${firmFilter === null ? sql`` : sql`AND cfg.firm = ${firmFilter}`}
+     GROUP BY cfg.firm
+     ORDER BY cfg.firm
+  `;
+}
+
+export function pickLeastLoadedAttributionFirm(loads: ReadonlyMap<string, number>): string | null {
+  let chosen: string | null = null;
+  let chosenLoad = Number.POSITIVE_INFINITY;
+  for (const [firm, load] of loads) {
+    if (load < chosenLoad || (load === chosenLoad && (chosen === null || firm < chosen))) {
+      chosen = firm;
+      chosenLoad = load;
+    }
+  }
+  return chosen;
+}
+
 async function isAlreadyPinnedEnrolled(sql: Sql, winnerId: string): Promise<boolean> {
   const rows = await sql<{ exists: boolean }[]>`
     SELECT EXISTS (
@@ -3583,6 +3549,7 @@ async function fetchWinnerSnapshot(sql: Sql, winnerId: string, firm: string, pha
       w.best_session                                              AS best_session
     FROM winners w
     JOIN runs r ON r.id = w.run_id
+                AND r.optimization_mode = w.winner_mode
     WHERE w.id = ${winnerId}
       -- Verification cohort gates on the FT-pipeline edge gate (edge_status = edge_validated),
       -- NOT the legacy discovery status field. edge_validated is exactly what a cohort winner is
@@ -3668,6 +3635,7 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase, gate: Se
       w.session_grid_version                                      AS session_grid_version
     FROM winners w
     JOIN runs r ON r.id = w.run_id
+                AND r.optimization_mode = w.winner_mode
     WHERE w.status IN ('validated','deployed')
       AND w.net_profit > 0
       AND w.trials_at_discovery > 0
