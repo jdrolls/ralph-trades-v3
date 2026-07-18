@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """One post-market Ralph digest built from read-only authoritative data (#800).
 
-Production mode performs SELECTs only. ``--fixture`` bypasses the database and
-network entirely for deterministic local verification. ``--dry-run`` prints the
-exact Telegram payload and never sends it.
+Production database access remains SELECT-only. After a successful Telegram
+delivery, production writes a local atomic delivery ledger. ``--fixture``
+bypasses the database and network entirely for deterministic local
+verification. ``--dry-run`` prints the exact Telegram payload and never sends
+it.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import logging
@@ -15,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -61,22 +65,11 @@ DISCOVERY_UNITS = (
     "ralph-nightly-batch.service",
     "ralph-winner-refresh.service",
 )
-AFTER_DIGEST_UNITS = {
-    "ralph-daily-ibkr-backfill.service",
-    "ralph-edge-validate.service",
-}
 
 
-def previous_weekday(target: date) -> date:
-    candidate = target - timedelta(days=1)
-    while candidate.weekday() >= 5:
-        candidate -= timedelta(days=1)
-    return candidate
-
-
-def expected_run_date(unit: str, target: date) -> date:
-    """The latest scheduled run that should exist by the 14:30 MT digest."""
-    return previous_weekday(target) if unit in AFTER_DIGEST_UNITS else target
+def expected_run_date(_unit: str, target: date) -> date:
+    """Every monitored unit must have run on the 18:10 MT digest date."""
+    return target
 
 
 def collect_overnight_health(target: date) -> Optional[dict[str, Any]]:
@@ -227,12 +220,111 @@ def collect_from_db(conn, target: date) -> dict[str, Any]:
     return result
 
 
+def _valid_campaign(payload: Any) -> bool:
+    """Keep the campaign API contract authoritative and fail closed on drift."""
+    if not isinstance(payload, dict) or payload.get("schema_version") != "evidence-velocity-campaign/v1":
+        return False
+    required_objects = ("catalog", "targets", "controller", "capacity", "breadth", "slo", "activation_readiness")
+    return (isinstance(payload.get("overall"), str)
+            and all(isinstance(payload.get(key), dict) for key in required_objects)
+            and isinstance(payload.get("next_five_forecasts"), list)
+            and isinstance(payload.get("fingerprint_history"), list)
+            and isinstance(payload["slo"].get("checks"), list)
+            and isinstance(payload["slo"].get("alerts"), list)
+            and isinstance(payload["slo"].get("stop_conditions"), list))
+
+
+def collect_campaign(target: date) -> dict[str, Any]:
+    """Read the #1100 projection; this is the only campaign truth for the digest."""
+    secret = os.environ.get("RALPH_API_INTERNAL_SECRET")
+    if not secret:
+        raise RuntimeError("RALPH_API_INTERNAL_SECRET missing for campaign projection")
+    base = os.environ.get("RALPH_API_INTERNAL_URL", "http://127.0.0.1:4000").rstrip("/")
+    query = urlparse.urlencode({"limit": 50, "offset": 0, "history_date": target.isoformat()})
+    request = urlrequest.Request(
+        f"{base}/api/forward-test/campaign?{query}",
+        headers={"Authorization": f"Bearer {secret}", "Accept": "application/json"},
+    )
+    with urlrequest.urlopen(request, timeout=10) as response:
+        if not 200 <= response.status < 300:
+            raise RuntimeError(f"campaign API HTTP {response.status}")
+        payload = json.loads(response.read().decode("utf-8"))
+    if not _valid_campaign(payload):
+        raise RuntimeError("campaign API returned invalid evidence-velocity-campaign/v1 payload")
+    return payload
+
+
+def attach_campaign(data: dict[str, Any], target: date) -> None:
+    try:
+        data["campaign"] = collect_campaign(target)
+    except Exception as exc:
+        data["campaign"] = None
+        data["campaign_error"] = str(exc)
+        data.setdefault("errors", []).append(f"campaign unavailable: {exc}")
+
+
 def _money(value: Any) -> str:
     return f"${float(value or 0):,.2f}"
 
 
+def _mountain_event_date(value: Any) -> Optional[date]:
+    """Return a parseable, timezone-aware event timestamp's Mountain date."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(MOUNTAIN).date()
+
+
+def render_campaign(campaign: Any, target: Optional[date], error: Any = None) -> list[str]:
+    if not isinstance(campaign, dict):
+        return [f"\n<b>Evidence campaign</b>: unavailable — {html.escape(str(error or 'no API response'))}"]
+    catalog = campaign.get("catalog") if isinstance(campaign.get("catalog"), dict) else {}
+    controller = campaign.get("controller") if isinstance(campaign.get("controller"), dict) else {}
+    slo = campaign.get("slo") if isinstance(campaign.get("slo"), dict) else {}
+    status = html.escape(str(campaign.get("overall") or "invalid"))
+    certified = int(catalog.get("certified_unique_keys") or 0)
+    current = int(catalog.get("current") or 0)
+    history = campaign.get("fingerprint_history") if isinstance(campaign.get("fingerprint_history"), list) else []
+    today = [event for event in history if isinstance(event, dict) and _mountain_event_date(event.get("created_at")) == target]
+    recertified = sum(1 for event in today if event.get("event_type") == "recertified")
+    reopened = sum(1 for event in today if event.get("event_type") == "reopened")
+    lines = [f"\n<b>Evidence campaign</b>: {status} · certified {certified}/{current} · {recertified} recertified · {reopened} reopened"]
+    latest = controller.get("latest") if isinstance(controller.get("latest"), dict) else None
+    if latest is None:
+        lines.append(" • WARNING: no controller plan available")
+    else:
+        lines.append(
+            f" • controller {html.escape(str(latest.get('mode') or 'unknown'))} · "
+            f"seat changes {int(controller.get('planned_count') or 0)} planned / {int(controller.get('applied_count') or 0)} applied"
+        )
+    forecasts = campaign.get("next_five_forecasts") if isinstance(campaign.get("next_five_forecasts"), list) else []
+    if forecasts:
+        rendered = []
+        for target in forecasts[:5]:
+            if not isinstance(target, dict):
+                continue
+            forecast = target.get("forecast") if isinstance(target.get("forecast"), dict) else {}
+            days = forecast.get("projected_days")
+            rendered.append(f"{html.escape(str(target.get('key') or target.get('target_id') or 'unknown'))}: {days if days is not None else 'no forecast'}d")
+        lines.append(" • next five: " + ("; ".join(rendered) if rendered else "unavailable"))
+    alerts = [str(alert) for alert in slo.get("alerts", [])]
+    stops = [str(stop) for stop in slo.get("stop_conditions", [])]
+    if alerts or stops:
+        lines.append(" • WARNING: " + html.escape(", ".join(stops or alerts)))
+    return lines
+
+
 def render_digest(data: dict[str, Any]) -> str:
     target = html.escape(str(data.get("date") or "unknown date"))
+    try:
+        target_date: Optional[date] = date.fromisoformat(str(data.get("date")))
+    except (TypeError, ValueError):
+        target_date = None
     lines = [f"📬 <b>Ralph Daily Digest — {target}</b>"]
 
     trades = data.get("trades")
@@ -307,6 +399,7 @@ def render_digest(data: dict[str, Any]) -> str:
         lines.append(f"\n<b>Open divergences</b>: {len(divergences)}")
         for row in divergences:
             lines.append(f" • {html.escape(str(row.get('subject_id')))}")
+    lines.extend(render_campaign(data.get("campaign"), target_date, data.get("campaign_error")))
     return "\n".join(lines)
 
 
@@ -331,11 +424,61 @@ def send_telegram(text: str) -> None:
             raise RuntimeError(f"Telegram HTTP {response.status}")
 
 
+def default_state_path() -> Path:
+    return Path(os.environ.get("RALPH_DAILY_DIGEST_STATE_PATH", ENGINE_DIR / "state" / "daily_digest_delivery.json"))
+
+
+def delivery_fingerprint(message: str) -> str:
+    return hashlib.sha256(message.encode("utf-8")).hexdigest()
+
+
+def already_delivered(state_path: Path, target: date, fingerprint: str) -> bool:
+    try:
+        payload = json.loads(state_path.read_text())
+    except FileNotFoundError:
+        return False
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"delivery ledger unreadable: {exc}") from exc
+    deliveries = payload.get("deliveries") if isinstance(payload, dict) else None
+    return isinstance(deliveries, dict) and deliveries.get(target.isoformat()) == fingerprint
+
+
+def acknowledge_delivery(state_path: Path, target: date, fingerprint: str) -> None:
+    """Atomically persist only a confirmed Telegram delivery."""
+    deliveries: dict[str, str] = {}
+    if state_path.exists():
+        try:
+            existing = json.loads(state_path.read_text())
+            if isinstance(existing, dict) and isinstance(existing.get("deliveries"), dict):
+                deliveries = {str(key): str(value) for key, value in existing["deliveries"].items()}
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"delivery ledger unreadable: {exc}") from exc
+    deliveries[target.isoformat()] = fingerprint
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temp_name = tempfile.mkstemp(prefix=f".{state_path.name}.", dir=state_path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump({"version": 1, "deliveries": deliveries}, handle, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, state_path)
+        directory_fd = os.open(state_path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Ralph post-market daily digest")
     parser.add_argument("--date", type=date.fromisoformat, help="Mountain calendar date (default: today)")
     parser.add_argument("--fixture", type=Path, help="JSON evidence fixture; bypasses DB")
     parser.add_argument("--dry-run", action="store_true", help="print exact payload; never send")
+    parser.add_argument("--state-path", type=Path, help="delivery ledger path (default: engine/state/daily_digest_delivery.json)")
     return parser.parse_args(argv)
 
 
@@ -347,20 +490,31 @@ def main(argv=None) -> int:
         if args.fixture:
             data = json.loads(args.fixture.read_text())
             data.setdefault("date", target.isoformat())
+        elif args.dry_run:
+            # A dry run is deliberately offline. Use --fixture for a meaningful
+            # payload without contacting DB, SSH health checks, campaign API, or Telegram.
+            data = {"date": target.isoformat(), "campaign_error": "dry-run without fixture is offline"}
         else:
             with db_connect() as conn:
                 conn.set_session(readonly=True, autocommit=True)
                 data = collect_from_db(conn, target)
+            attach_campaign(data, target)
         message = render_digest(data)
-        if args.dry_run:
+        if args.dry_run or args.fixture:
             print(message)
         else:
+            state_path = args.state_path or default_state_path()
+            fingerprint = delivery_fingerprint(message)
+            if already_delivered(state_path, target, fingerprint):
+                log.info("daily digest already delivered for %s; identical fingerprint skipped", target.isoformat())
+                return 0
             send_telegram(message)
+            acknowledge_delivery(state_path, target, fingerprint)
         return 0
     except Exception as exc:
         # Digest failures must stay loud so systemd marks the oneshot failed.
         log.exception("daily digest failed: %s", exc)
-        if not args.dry_run:
+        if not args.dry_run and not args.fixture:
             try:
                 send_telegram(f"🚨 <b>Ralph Daily Digest FAILED</b>\n{html.escape(str(exc))}")
             except Exception as notify_exc:

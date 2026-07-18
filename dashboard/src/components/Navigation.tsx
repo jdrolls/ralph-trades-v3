@@ -47,6 +47,7 @@ export default function Navigation() {
     { name: 'Health', href: '/health' },
     { name: 'Risk', href: '/risk' },
     { name: 'Scaling', href: '/scaling' },
+    { name: 'Forward Test', href: '/forward-test/campaign' },
     { name: 'About', href: '/about' },
   ];
 
