@@ -1,0 +1,15 @@
+[Unit]
+Description=Ralph campaign independent reverse checks (#1100 part A)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+# ralph-discovery owns the daily controller/allocator sequence. This producer
+# reads all campaign and account evidence, then appends only its own receipt.
+WorkingDirectory=/root/live/ralph-trades-v3
+EnvironmentFile=/root/live/ralph-trades-v3/engine/.env
+ExecStart=/usr/bin/env python3.11 /root/live/ralph-trades-v3/scripts/campaign_reverse_checks.py
+TimeoutStartSec=180
+
+[Install]
+WantedBy=timers.target

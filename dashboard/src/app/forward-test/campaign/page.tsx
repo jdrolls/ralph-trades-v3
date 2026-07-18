@@ -18,6 +18,7 @@ type Campaign = {
   fingerprint_history: RecordValue[];
   controller: RecordValue;
   reverse_audit: RecordValue;
+  reverse_check: RecordValue | null;
   capacity: RecordValue;
   remediation: RecordValue;
   breadth: RecordValue;
@@ -32,6 +33,7 @@ type Target = {
   identity: RecordValue | null;
   lifecycle: string;
   lane: number;
+  current_lanes: number;
   pooled: Record<string, number>;
   remaining_gaps: Record<string, number>;
   velocity: { per_day: number };
@@ -136,11 +138,12 @@ function TargetTable({ targets }: { targets: Target[] }) {
   return <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
     <div className="overflow-x-auto"><table className="w-full text-sm">
       <thead><tr className="border-b border-ralph-border text-left text-ralph-muted">
-        <th className="p-3">Exact target</th><th className="p-3">Lane / state</th><th className="p-3">Evidence / gaps</th><th className="p-3">Velocity / forecast</th><th className="p-3">Blockers</th>
+        <th className="p-3">Exact target</th><th className="p-3">Lifecycle lane / state</th><th className="p-3">Current evidence lanes</th><th className="p-3">Evidence / gaps</th><th className="p-3">Velocity / forecast</th><th className="p-3">Blockers</th>
       </tr></thead>
       <tbody>{targets.map((target) => <tr key={target.target_id} className="border-b border-ralph-border/60 align-top">
         <td className="p-3"><div className="font-medium text-ralph-text break-all">{target.key}</div><div className="text-xs text-ralph-muted break-all">{fields(target.identity)} · {target.target_id}</div></td>
         <td className="p-3">{target.lane} / {target.lifecycle}</td>
+        <td className="p-3">{number(target.current_lanes)} / 4</td>
         <td className="p-3 text-xs"><div>{Object.entries(target.pooled || {}).map(([k, v]) => `${k}: ${v}`).join(' · ')}</div><div className="text-amber-300 mt-1">gaps: {Object.entries(target.remaining_gaps || {}).map(([k, v]) => `${k}: ${v}`).join(' · ')}</div></td>
         <td className="p-3">{number(target.velocity?.per_day).toFixed(2)}/day<br /><span className="text-xs text-ralph-muted">{target.forecast?.projected_days === null ? 'No forecast' : `${target.forecast.projected_days}d · ${dateTime(target.forecast.projected_date)}`}</span></td>
         <td className="p-3 text-xs text-red-300">{target.blockers?.length ? target.blockers.join(', ') : 'None'}</td>
@@ -170,6 +173,7 @@ export default async function CampaignPage({ searchParams }: { searchParams: Sea
   const latest = isRecord(controller.latest) ? controller.latest : null;
   const dispositions = Array.isArray(controller.action_dispositions) ? controller.action_dispositions as RecordValue[] : [];
   const freshness = Array.isArray(controller.producer_freshness) ? controller.producer_freshness as RecordValue[] : [];
+  const reverseCheck = campaign.reverse_check;
 
   return <div className="space-y-6">
     <header className="flex flex-wrap justify-between gap-4"><div><h1 className="text-2xl font-bold text-ralph-text">Forward-Test Evidence Campaign</h1><p className="text-sm text-ralph-muted mt-1">Read-only campaign operability projection · generated {dateTime(campaign.generated_at)}</p></div><span className={`px-3 py-1 rounded border h-fit font-semibold ${campaign.overall === 'healthy' ? 'border-ralph-success text-ralph-success' : 'border-red-500 text-red-300'}`}>{campaign.overall.toUpperCase()}</span></header>
@@ -183,6 +187,8 @@ export default async function CampaignPage({ searchParams }: { searchParams: Sea
     <div className="grid gap-4 md:grid-cols-3"><CounterList title="Lanes" values={campaign.lanes} /><CounterList title="Lifecycle states" values={campaign.states} /><CounterList title="Blockers" values={campaign.blockers} /></div>
 
     <section className="bg-ralph-card border border-ralph-border rounded-lg p-4"><h2 className="font-semibold text-ralph-text mb-3">Controller plan and producer freshness</h2><div className="grid gap-4 md:grid-cols-3 text-sm"><div><span className="text-ralph-muted">Latest plan</span><p>{latest ? `${text(latest.plan_hash)} · ${text(latest.mode)} · ${dateTime(latest.generated_at)}` : 'No plan — blocked'}</p><p className="text-ralph-muted break-words">{latest ? fields(latest.body_summary) : ''}</p></div><div><span className="text-ralph-muted">Planned vs applied seat changes</span><p>{number(controller.planned_count)} planned / {number(controller.applied_count)} applied</p>{dispositions.map((row, index) => <p className="text-xs text-ralph-muted" key={index}>{text(row.disposition)}: {number(row.applied_count)}/{number(row.count)}</p>)}</div><div><span className="text-ralph-muted">Producer freshness</span>{freshness.length ? freshness.map((row, index) => <p className="text-xs" key={index}>{text(row.producer)}: {row.is_fresh === true ? 'fresh' : 'STALE'} · {dateTime(row.observed_at)}</p>) : <p>No producer evidence — blocked</p>}</div></div></section>
+
+    <section className="bg-ralph-card border border-ralph-border rounded-lg p-4"><h2 className="font-semibold text-ralph-text mb-2">Independent reverse check</h2>{reverseCheck ? <p className={reverseCheck.status === 'healthy' ? 'text-sm text-ralph-success' : 'text-sm text-red-300'}>{text(reverseCheck.status).toUpperCase()} · {dateTime(reverseCheck.run_at)} · receipt {text(reverseCheck.receipt_hash)}</p> : <p className="text-sm text-red-300">No durable reverse-check receipt — investigate scheduler/controller liveness.</p>}</section>
 
     <section className="bg-ralph-card border border-ralph-border rounded-lg p-4"><h2 className="font-semibold text-ralph-text mb-3">Next five forecasts</h2>{campaign.next_five_forecasts.length ? <ol className="grid gap-2 md:grid-cols-5 text-sm">{campaign.next_five_forecasts.map((target) => <li key={target.target_id}><b className="break-all">{target.key}</b><br />{target.forecast.projected_days}d · {number(target.velocity.per_day).toFixed(2)}/day</li>)}</ol> : <p className="text-ralph-muted">No forecastable targets.</p>}</section>
 

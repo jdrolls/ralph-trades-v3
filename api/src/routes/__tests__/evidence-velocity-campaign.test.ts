@@ -1,5 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 
 process.env.RALPH_API_INTERNAL_SECRET = 'campaign-test-secret-32-characters!';
 let responses: any[][] = [];
@@ -16,6 +17,7 @@ mock.module(db, () => ({ sql }));
 mock.module(db.replace(/\.ts$/, ''), () => ({ sql }));
 
 let router: any;
+let catalogRouter: any;
 const auth = { authorization: `Bearer ${process.env.RALPH_API_INTERNAL_SECRET}` };
 const now = new Date();
 function target(key: string, extra: Record<string, unknown> = {}) {
@@ -24,7 +26,17 @@ function target(key: string, extra: Record<string, unknown> = {}) {
     execution_fingerprint: `fp-${key}`, fingerprint_schema_version: 'execution-fingerprint/v1', lifecycle_status: 'certifying', lane: 3,
     blockers: [], pooled_matched: 8, pooled_regimes: 2, distinct_seats: 2, verified_seats: 1,
     current_status: 'archetype_unverified', latest_event_type: 'observed', latest_event_lifecycle: 'certifying',
-    velocity_per_day: 2, current_lanes: 3, ...extra };
+    velocity_per_day: 2, current_lanes: 3, certificate_evidence_current: true, ...extra };
+}
+function catalogTarget(key: string, extra: Record<string, unknown> = {}) {
+  const target_identity = { strategy_type_id: `s-${key}`, instrument_id: 'MNQ.v.0', contract_scale: 'micro', bracket_band: 'tight' };
+  const target_id = `sha256:${createHash('sha256').update(JSON.stringify({ bracket_band: 'tight', contract_scale: 'micro', instrument_id: 'MNQ.v.0', strategy_type_id: `s-${key}` })).digest('hex')}`;
+  return { key, key_schema_version: 'archetype-key/v1', execution_fingerprint: `fp-${key}`,
+    fingerprint_schema_version: 'execution-fingerprint/v1', strategy_types: ['orb'], instrument_ids: ['MNQ.v.0'],
+    lifecycle_status: 'certifying', lane: 3, primary_blocker: null, blockers: [], candidate_supply: 0, edge_validated_supply: 0,
+    target_id, target_identity, strategy_type_id: `s-${key}`, instrument_id: 'MNQ.v.0', contract_scale: 'micro', bracket_band: 'tight',
+    candidate_winner_ids: [], edge_candidate_winner_ids: [], identity_unavailable: false, current_status: null,
+    latest_event_type: 'observed', latest_event_lifecycle: 'certifying', ...extra };
 }
 function healthyResponses(overrides: Record<string, any> = {}) {
   const targetRows = overrides.targets ?? [target('A'), target('B', { lane: 4, lifecycle_status: 'certified', current_status: 'archetype_verified', latest_event_lifecycle: 'certified', velocity_per_day: 1 })];
@@ -41,7 +53,10 @@ function healthyResponses(overrides: Record<string, any> = {}) {
   ];
 }
 
-beforeAll(async () => { router = (await import('../evidence-velocity-campaign')).default; });
+beforeAll(async () => {
+  router = (await import('../evidence-velocity-campaign')).default;
+  catalogRouter = (await import('../forward-test')).default;
+});
 beforeEach(() => { responses = []; queries.length = 0; queryValues.length = 0; });
 
 describe('authenticated evidence-velocity campaign projection', () => {
@@ -52,6 +67,26 @@ describe('authenticated evidence-velocity campaign projection', () => {
     const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
     expect(body.catalog).toMatchObject({ baseline: 136, current: 2, unique_keys: 2, exact_targets: 2, certified_unique_keys: 1, completion_percentage: 50 });
     expect(body.overall).toBe('blocked'); // #1097 and simultaneous-safe capacity remain explicit stop conditions.
+  });
+
+  test('reconciles campaign numerator and denominator against the catalog API contract', async () => {
+    const catalogRows = [
+      catalogTarget('A'),
+      catalogTarget('B', { lifecycle_status: 'certified', lane: 4, current_status: 'archetype_verified', latest_event_lifecycle: 'certified' }),
+    ];
+    responses = [[{ id: 7, snapshot_hash: 'sha256:current', catalog_schema_version: 'archetype-catalog/v3', key_schema_version: 'archetype-key/v1',
+      fingerprint_schema_version: 'execution-fingerprint/v1', baseline_version: 'baseline', baseline_denominator: 136, current_denominator: 2,
+      denominator_delta: -134, reconciliation: [], source_versions: {}, drift: [] }], catalogRows, []];
+    const catalog = await (await catalogRouter.request('/api/forward-test/archetype-catalog', { headers: auth })).json();
+
+    responses = healthyResponses();
+    const campaign = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(campaign.catalog.current).toBe(catalog.denominator.current);
+    expect(campaign.catalog.certified_unique_keys).toBe(catalog.certified_exact_keys.length);
+
+    // A target loss after the catalog response is a data-contract failure, not a soft warning.
+    responses = healthyResponses({ snapshot: { current_denominator: 2 }, targets: [target('A')] });
+    expect((await router.request('/api/forward-test/campaign', { headers: auth })).status).toBe(500);
   });
 
   test('paginates enriched exact targets and returns five-or-fewer ordered forecasts', async () => {
@@ -137,6 +172,24 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(body.slo.stop_conditions).toContain('identity_available');
   });
 
+  test('flags a current certified certificate without exact immutable evidence provenance', async () => {
+    responses = healthyResponses({ targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified',
+      latest_event_lifecycle: 'certified', certificate_evidence_current: false })] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(body.slo.alerts).toContain('certificate_without_current_fingerprint_evidence');
+    expect(body.slo.stop_conditions).toContain('certification_current_fingerprint_evidence_provenance');
+    expect(body.targets.items[0].lifecycle).toBe('certifying');
+    expect(body.slo.checks.find((check: any) => check.id === 'certification_current_fingerprint_evidence_provenance')).toMatchObject({
+      ok: false, evidence: { unbacked_target_ids: ['target-A'] },
+    });
+
+    responses = healthyResponses({ targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified',
+      latest_event_lifecycle: 'certified', certificate_evidence_current: true })] });
+    const backed = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(backed.slo.alerts).not.toContain('certificate_without_current_fingerprint_evidence');
+    expect(backed.targets.items[0].lifecycle).toBe('certified');
+  });
+
   test('evaluates the low-frequency share target with a non-blocking tolerance', async () => {
     responses = healthyResponses({
       targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified', latest_event_lifecycle: 'certified', velocity_per_day: 0.5 })],
@@ -147,10 +200,11 @@ describe('authenticated evidence-velocity campaign projection', () => {
     const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
     expect(body.slo.thresholds).toMatchObject({ producer_max_age_hours: 26, exact_runs_per_mountain_cycle: 1,
       ledger_counters: 0, controller_mutations_per_day: 10, planned_applied_agreement: true,
-      certification_current_fingerprint_validity: true, low_frequency_target_share: 0.25, low_frequency_share_tolerance: 0.05,
+      certification_current_fingerprint_validity: true, certification_current_fingerprint_evidence_provenance: true,
+      low_frequency_target_share: 0.25, low_frequency_share_tolerance: 0.05,
       simultaneous_safe_capacity_required: true, issue_1097_remediation_or_canary_required: true,
       observe_only_current_mode: true, identity_available: true });
-    expect(body.slo.checks).toHaveLength(11);
+    expect(body.slo.checks).toHaveLength(12);
     expect(body.slo.checks.every((check: any) => typeof check.id === 'string' && typeof check.blocking === 'boolean' && 'ok' in check && 'evidence' in check)).toBe(true);
     expect(body.slo.stop_conditions).toEqual(expect.arrayContaining([
       'controller_mutations_per_day_at_most_10',
@@ -203,7 +257,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
   test('does not contain phantom controller, audit, capacity, remediation, or target columns', async () => {
     responses = healthyResponses();
     expect((await router.request('/api/forward-test/campaign', { headers: auth })).status).toBe(200);
-    expect(queries).toHaveLength(10);
+    expect(queries).toHaveLength(11);
     expect(queries[0]).toContain('FROM archetype_catalog_snapshots');
     expect(queries[1]).toContain('FROM archetype_catalog_targets');
     expect(queries[2]).toContain('FROM archetype_certificate_events');
@@ -214,6 +268,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(queries[7]).toContain('WITH latest_plan');
     expect(queries[8]).toContain('FROM forward_test_bench');
     expect(queries[9]).toContain('FROM sim_accounts');
+    expect(queries[10]).toContain('FROM evidence_velocity_campaign_reverse_check_results');
     expect(queries[2]).toContain('EXISTS');
     expect(queries[2]).not.toContain('t.execution_fingerprint=e.execution_fingerprint');
     expect(queries[2]).toContain('t.fingerprint_schema_version=e.fingerprint_schema_version');

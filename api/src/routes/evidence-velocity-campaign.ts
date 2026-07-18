@@ -26,12 +26,21 @@ router.get('/api/forward-test/campaign', async (c) => {
       FROM archetype_catalog_snapshots WHERE is_current=true ORDER BY id` as any[];
     if (snapshots.length !== 1) throw new Error(`expected exactly one current catalog snapshot, found ${snapshots.length}`);
     const snapshot = snapshots[0];
-    const [targets, history, plans, actionCounts, dailyMutations, freshness, persistedBlockers, auditRows, capacityRows] = await Promise.all([
+    const [targets, history, plans, actionCounts, dailyMutations, freshness, persistedBlockers, auditRows, capacityRows, reverseCheckRows] = await Promise.all([
       sql`SELECT t.archetype_key AS key,t.target_id,t.target_identity,t.strategy_type_id,t.instrument_id,t.identity_unavailable,
         st.category AS strategy_category,t.execution_fingerprint,t.fingerprint_schema_version,t.lifecycle_status,t.lane,t.blockers,
         COALESCE(av.pooled_matched,0)::int AS pooled_matched,COALESCE(av.pooled_regimes,0)::int AS pooled_regimes,
         COALESCE(av.distinct_seats,0)::int AS distinct_seats,COALESCE(av.verified_seats,0)::int AS verified_seats,
         av.status AS current_status,ev.event_type AS latest_event_type,ev.resulting_lifecycle AS latest_event_lifecycle,
+        EXISTS(SELECT 1 FROM archetype_certificate_events ce
+          WHERE ce.archetype_key=t.archetype_key AND ce.key_schema_version=t.key_schema_version
+            AND ce.execution_fingerprint=t.execution_fingerprint AND ce.fingerprint_schema_version=t.fingerprint_schema_version
+            AND ce.event_type IN ('certified','recertified') AND ce.resulting_lifecycle='certified'
+            AND ce.status='archetype_verified' AND ce.source_verifier_run_id IS NOT NULL AND ce.source_run_at IS NOT NULL
+            AND ce.source_config_version IS NOT NULL AND ce.source_threshold_version IS NOT NULL
+            AND ce.pooled_matched >= 20 AND ce.pooled_regimes >= 2 AND ce.distinct_seats >= 3 AND ce.verified_seats >= 3
+            AND jsonb_array_length(ce.contributing_seat_ids) > 0 AND jsonb_array_length(ce.contributing_winner_ids) > 0
+        ) AS certificate_evidence_current,
         COALESCE((SELECT max(COALESCE(w.trades_per_tradeable_day,b.expected_weekly_trades / 7.0,0))
           FROM winners w LEFT JOIN forward_test_bench b ON b.winner_id=w.id
           WHERE w.id::text IN (SELECT jsonb_array_elements_text(t.edge_candidate_winner_ids))),0)::float AS velocity_per_day,
@@ -88,10 +97,12 @@ router.get('/api/forward-test/campaign', async (c) => {
         count(*) FILTER (WHERE role='bench' AND is_active AND EXISTS (SELECT 1 FROM live_strategies ls WHERE ls.sim_account_id=sa.id AND ls.role='bench' AND ls.is_enabled))::int AS occupied_active_bench_seats,
         count(*) FILTER (WHERE role='bench' AND is_active AND NOT EXISTS (SELECT 1 FROM live_strategies ls WHERE ls.sim_account_id=sa.id AND ls.role='bench' AND ls.is_enabled))::int AS cold_spares,
         NULL::int AS safe_capacity_ceiling,NULL::timestamptz AS measured_at FROM sim_accounts sa`,
+      sql`SELECT id,receipt_hash,run_at,status,plan_id,checks,payload
+        FROM evidence_velocity_campaign_reverse_check_results ORDER BY run_at DESC,id DESC LIMIT 1`,
     ]) as any[];
     return c.json(buildEvidenceVelocityCampaign({ snapshot, targets, fingerprint_history: history, plans, action_counts: actionCounts,
       daily_mutations: dailyMutations, producer_freshness: freshness, persisted_blockers: persistedBlockers,
-      audit: auditRows[0], capacity: capacityRows[0] }, { limit, offset }));
+      audit: auditRows[0], capacity: capacityRows[0], reverse_check: reverseCheckRows[0] }, { limit, offset }));
   } catch (error) {
     console.error('Evidence velocity campaign projection error:', error);
     return c.json({ error: 'evidence velocity campaign data-contract failure' }, 500);
