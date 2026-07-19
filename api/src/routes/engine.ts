@@ -3,9 +3,10 @@
  * /api/bandits, /api/regimes/*, /api/heatmap/*, /api/refinement/*,
  * /api/instruments, /api/strategies, /api/stats/enhanced
  *
- * — engine control surface and core telemetry.
+ * — engine telemetry and core data routes.
  *
- * Has mutations (engine start/stop, mode set, refinement start/stop).
+ * Engine lifecycle is systemd on ralph-discovery (#1133); the only remaining
+ * mutation here is POST /api/engine/mode, kept for the auth-gate test.
  * Bearer-auth attached.
  */
 
@@ -190,59 +191,46 @@ router.get('/api/trades/:runId', async (c) => {
 // ENGINE CONTROL
 // ═══════════════════════════════════════════════════════════════════════════
 
-const ENGINE_STALE_MS = 5 * 60 * 1000; // 5 minutes — engine writes every iteration
+// #1133: post dora-split the engine runs on ralph-discovery, so the local
+// engine/state/status.json on this box is a frozen artifact. The truthful
+// signal is the shared DB: the engine inserts a `runs` row every few seconds,
+// 24/7 (#1046). Newest run within the window = alive. The old
+// POST /api/engine/start|stop routes (which only mutated the stale file) are
+// deleted; engine lifecycle is systemd on ralph-discovery.
+const HEARTBEAT_WINDOW = '10 minutes';
+
+export async function engineHeartbeat(): Promise<{
+  running: boolean;
+  current_task: string;
+  last_update: string | null;
+}> {
+  // run_timestamp is `timestamp without time zone`, stored in UTC — serialize
+  // to ISO in SQL so driver-side tz parsing can't skew it.
+  const rows = await sql`
+    SELECT strategy_type_id, instrument_id, optimization_mode,
+           to_char(run_timestamp, 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS iso_ts,
+           (now() AT TIME ZONE 'utc') - run_timestamp < ${HEARTBEAT_WINDOW}::interval AS fresh
+    FROM runs ORDER BY run_timestamp DESC LIMIT 1
+  `;
+  if (rows.length === 0) return { running: false, current_task: 'Idle', last_update: null };
+  const r = rows[0];
+  return {
+    running: Boolean(r.fresh),
+    current_task: r.fresh
+      ? `Backtesting ${r.strategy_type_id} on ${r.instrument_id} (${r.optimization_mode})`
+      : 'Idle',
+    last_update: r.iso_ts ?? null,
+  };
+}
 
 router.get('/api/engine/status', async (c) => {
   try {
-    const statusFile = Bun.file('../engine/state/status.json');
-    if (await statusFile.exists()) {
-      const status = await statusFile.json();
-      // If last_update is older than 5 min the process was killed without updating the file
-      if (status.last_update) {
-        const age = Date.now() - new Date(status.last_update).getTime();
-        if (age > ENGINE_STALE_MS) {
-          return c.json({ ...status, running: false });
-        }
-      }
-      return c.json(status);
-    }
-    return c.json({ running: false, current_task: 'Unknown', last_update: '' });
+    const hb = await engineHeartbeat();
+    return c.json({ ...hb, source: 'db_heartbeat' });
   } catch (e) {
-    return c.json({ running: false, error: String(e) });
-  }
-});
-
-router.post('/api/engine/start', async (c) => {
-  try {
-    const statusFile = Bun.file('../engine/state/status.json');
-    let data = { running: true, current_task: 'Starting...', last_update: new Date().toISOString() };
-    
-    if (await statusFile.exists()) {
-      const existing = await statusFile.json();
-      data = { ...existing, running: true, last_update: new Date().toISOString() };
-    }
-    
-    await Bun.write('../engine/state/status.json', JSON.stringify(data));
-    return c.json({ success: true, status: data });
-  } catch (e) {
-    return c.json({ success: false, error: String(e) }, 500);
-  }
-});
-
-router.post('/api/engine/stop', async (c) => {
-  try {
-    const statusFile = Bun.file('../engine/state/status.json');
-    let data = { running: false, current_task: 'Stopping...', last_update: new Date().toISOString() };
-    
-    if (await statusFile.exists()) {
-      const existing = await statusFile.json();
-      data = { ...existing, running: false, last_update: new Date().toISOString() };
-    }
-    
-    await Bun.write('../engine/state/status.json', JSON.stringify(data));
-    return c.json({ success: true, status: data });
-  } catch (e) {
-    return c.json({ success: false, error: String(e) }, 500);
+    // Nav polls this on every page — degrade quietly rather than flapping 500s.
+    console.error('engine/status heartbeat query failed:', e);
+    return c.json({ running: false, current_task: 'Unknown (DB error)', last_update: null, source: 'db_heartbeat' });
   }
 });
 
@@ -586,10 +574,12 @@ router.get('/api/stats/enhanced', async (c) => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
-// REFINEMENT MODE CONTROL (V3.4.4)
+// ENGINE MODE (file-backed — KEPT for auth-gate testing only)
 // ═══════════════════════════════════════════════════════════════════════════
 
-// V5.1: Get current engine mode (eval/PA/refinement worker allocation)
+// KEPT for scripts/verify-api-auth.sh auth-gate test — the engine no longer
+// reads this box's mode.json post dora-split (#1133); worker allocation is
+// owned by the coordinator's box-aware governor (#1002) on ralph-discovery.
 router.get('/api/engine/mode', async (c) => {
   try {
     const modeFile = Bun.file('../engine/state/mode.json');
@@ -637,91 +627,6 @@ router.post('/api/engine/mode', async (c) => {
       success: true,
       message: `Worker allocation updated: ${evalWorkers} eval, ${paWorkers} PA, ${refinementWorkers} refinement. Coordinator will adjust on next cycle.`,
       mode: modeData
-    });
-  } catch (e) {
-    return c.json({ success: false, error: String(e) }, 500);
-  }
-});
-
-// Start refinement mode (reduces discovery workers, adds refinement workers)
-router.post('/api/refinement/start', async (c) => {
-  try {
-    const body = await c.req.json().catch(() => ({}));
-    const discoveryWorkers = body.discovery_workers ?? 4;  // Default: keep 4 discovery
-    const refinementWorkers = body.refinement_workers ?? 12; // Default: 12 refinement (16 total)
-    
-    const modeData = {
-      mode: 'refinement',
-      discovery_workers: discoveryWorkers,
-      refinement_workers: refinementWorkers,
-      started_at: new Date().toISOString(),
-      last_update: new Date().toISOString(),
-      requested_by: 'dashboard'
-    };
-    
-    await Bun.write('../engine/state/mode.json', JSON.stringify(modeData, null, 2));
-    
-    // V3.11.1: Reset any stale in_progress items from previous crashes
-    // This ensures they'll be picked up fresh by the new refinement workers
-    await sql`
-      UPDATE winners 
-      SET refinement_status = 'pending'
-      WHERE refinement_status = 'in_progress'
-    `;
-    
-    // Get queue stats
-    const stats = await sql`
-      SELECT 
-        (SELECT COUNT(*) FROM winners WHERE refinement_status = 'pending') as pending,
-        (SELECT COUNT(*) FROM winners WHERE refinement_status = 'in_progress') as in_progress,
-        (SELECT COUNT(*) FROM winners WHERE refinement_status = 'completed') as completed
-    `;
-    
-    return c.json({ 
-      success: true, 
-      message: 'Refinement mode started. Coordinator will adjust workers on next cycle.',
-      mode: modeData,
-      queue: stats[0]
-    });
-  } catch (e) {
-    return c.json({ success: false, error: String(e) }, 500);
-  }
-});
-
-// Stop refinement mode (return to full discovery)
-router.post('/api/refinement/stop', async (c) => {
-  try {
-    const body = await c.req.json().catch(() => ({}));
-    const discoveryWorkers = body.discovery_workers ?? 16;  // Default: back to 16
-    
-    // V3.14.3: Set auto_robustness: false to prevent engine from overriding manual stop
-    const modeData = {
-      mode: 'discovery',
-      discovery_workers: discoveryWorkers,
-      refinement_workers: 0,
-      auto_robustness: false,  // Disable auto-switching when manually stopped
-      stopped_at: new Date().toISOString(),
-      last_update: new Date().toISOString(),
-      requested_by: 'dashboard'
-    };
-    
-    await Bun.write('../engine/state/mode.json', JSON.stringify(modeData, null, 2));
-    
-    // V3.11.1: Reset orphaned in_progress items back to pending
-    // These were left stranded when refinement workers were terminated
-    const resetResult = await sql`
-      UPDATE winners 
-      SET refinement_status = 'pending'
-      WHERE refinement_status = 'in_progress'
-      RETURNING id
-    `;
-    const resetCount = resetResult.length;
-    
-    return c.json({ 
-      success: true, 
-      message: `Discovery mode resumed. ${resetCount > 0 ? `Reset ${resetCount} orphaned in_progress items.` : ''} Coordinator will adjust workers on next cycle.`,
-      mode: modeData,
-      reset_count: resetCount
     });
   } catch (e) {
     return c.json({ success: false, error: String(e) }, 500);

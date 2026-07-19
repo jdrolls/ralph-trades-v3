@@ -196,7 +196,7 @@ export default function HealthPage() {
         <div className="px-4 py-3 border-b border-ralph-border bg-ralph-bg/40">
           <h2 className="text-lg font-semibold text-ralph-text">1. Service Status</h2>
           <p className="text-ralph-muted text-xs mt-0.5">
-            systemctl probe — running on dora. <code className="text-ralph-text">--user</code> for engine/api/dashboard, system-level for ralph-live.
+            systemctl probe on ralph-live (api/dashboard/live-executor) · engine heartbeat from shared DB (ralph-discovery).
           </p>
         </div>
         {services && services.length > 0 ? (

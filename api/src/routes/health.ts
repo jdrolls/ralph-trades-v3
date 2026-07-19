@@ -8,6 +8,7 @@
 import { Hono } from 'hono';
 import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
+import { engineHeartbeat } from './engine';
 
 const router = new Hono();
 router.use('*', authMiddleware);
@@ -172,9 +173,41 @@ async function probeService(name: string, scope: 'user' | 'system'): Promise<{
   }
 }
 
+// #1134: the engine runs on ralph-discovery, so a local systemctl probe for
+// ralph-engine on this box is a permanent false "dead" alarm. Its row now
+// comes from the shared-DB heartbeat (same source as /api/engine/status).
+async function probeEngineHeartbeat() {
+  try {
+    const hb = await engineHeartbeat();
+    return {
+      name: 'ralph-engine (discovery)',
+      scope: 'remote',
+      active_state: hb.running ? 'active' : 'inactive',
+      sub_state: hb.running ? 'running' : 'stale',
+      active_enter_ts: null,
+      uptime_seconds: null,
+      main_pid: 0,
+      error: null,
+      last_heartbeat: hb.last_update,
+    };
+  } catch (e) {
+    return {
+      name: 'ralph-engine (discovery)',
+      scope: 'remote',
+      active_state: 'unknown',
+      sub_state: 'probe_failed',
+      active_enter_ts: null,
+      uptime_seconds: null,
+      main_pid: 0,
+      error: String(e),
+      last_heartbeat: null,
+    };
+  }
+}
+
 router.get('/api/health/services', async (c) => {
   const services = await Promise.all([
-    probeService('ralph-engine', 'user'),
+    probeEngineHeartbeat(),
     probeService('ralph-api', 'user'),
     probeService('ralph-dashboard', 'user'),
     probeService('ralph-live', 'system'),

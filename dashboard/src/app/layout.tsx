@@ -1,9 +1,10 @@
 import './globals.css'
 import type { Metadata, Viewport } from 'next'
 import Navigation from '@/components/Navigation'
+import Footer from '@/components/Footer'
 
 export const metadata: Metadata = {
-  title: 'Ralph Trades V6.0',
+  title: 'Ralph Trades',
   description: 'Self-Learning Strategy Discovery Engine - Learning Observatory',
 }
 
@@ -25,6 +26,7 @@ export default function RootLayout({
         <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
           {children}
         </main>
+        <Footer />
       </body>
     </html>
   )
