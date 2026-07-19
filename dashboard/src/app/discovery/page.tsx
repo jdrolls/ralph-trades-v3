@@ -5,7 +5,6 @@ import Link from 'next/link';
 import { api, EnhancedStats, ActivityItem } from '@/lib/api';
 import ScoreHistogram from '@/components/ScoreHistogram';
 import { PhaseIndicatorsCompact } from '@/components/PhaseIndicators';
-import TodayCard from '@/components/TodayCard';
 
 function StatCard({ label, value, subValue }: { label: string; value: string | number; subValue?: string }) {
   return (
@@ -127,7 +126,6 @@ export default function Overview() {
 
   return (
     <div className="space-y-8">
-      <TodayCard />
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-ralph-text">Overview</h1>
