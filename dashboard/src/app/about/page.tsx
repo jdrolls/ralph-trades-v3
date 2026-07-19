@@ -323,7 +323,7 @@ export default function AboutPage() {
             <p>
               The result? A continuously-updated leaderboard with two winner categories: Eval Winners
               (optimized for fast, reliable evaluation passes) and PA Winners (optimized for maximum dollar
-              extraction from funded accounts). V5.1 decouples these because you can use different strategies
+              extraction from funded accounts). The dual-mode engine decouples these because you can use different strategies
               for eval vs PA—so each gets its own optimization engine with independent Thompson Sampling and Bayesian optimization.
             </p>
           </div>
@@ -335,7 +335,7 @@ export default function AboutPage() {
         <div className="max-w-5xl mx-auto">
           <h2 className="text-2xl font-bold text-ralph-text mb-2 flex items-center gap-3">
             <span className="text-3xl">🎯</span>
-            The V5.1 Dual-Mode Scoring System
+            The Dual-Mode Scoring System
           </h2>
           <p className="text-ralph-muted mb-8">Apex 4.0 rules (March 2026). Separate optimization for eval pass speed and PA dollar extraction.</p>
 
@@ -392,7 +392,7 @@ export default function AboutPage() {
               title="Eval Filter (10%)"
               tagline="Pass the eval or score zero. Binary."
               difficulty={3}
-              description="Apex evaluation is now a boolean filter—pass or fail. Hit the profit target without breaching the trailing drawdown (EOD or intraday). If you fail, your V5 score is zero regardless of market edge. But it's only 10% of the composite because passing is table stakes."
+              description="Apex evaluation is now a boolean filter—pass or fail. Hit the profit target without breaching the trailing drawdown (EOD or intraday). If you fail, your score is zero regardless of market edge. But it's only 10% of the composite because passing is table stakes."
               rules={[
                 'Profit target (e.g., $6,000 for 100K account)',
                 'Trailing drawdown ($3,000 for 100K)',

@@ -96,7 +96,7 @@ export default function LearningPage() {
           improvement_pct: 0,
           period: scoreData.metadata.period
         } : undefined}
-        title="V5.1 Score Distribution"
+        title="Score Distribution"
         height={250}
         showPercentage={true}
         showTimeFilter={true}

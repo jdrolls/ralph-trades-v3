@@ -802,48 +802,8 @@ export const api = {
       `/api/categories/${encodeURIComponent(strategy)}/${encodeURIComponent(instrument)}/${encodeURIComponent(timeframe)}/variants?limit=${limit}`
     ),
 
-  // V3.4.4 Refinement Mode Control
-  getEngineMode: () => fetchAPI<{
-    eval_workers: number;
-    pa_workers: number;
-    refinement_workers: number;
-    last_update: string | null;
-    // Legacy compat
-    mode?: 'discovery' | 'refinement';
-    discovery_workers?: number;
-  }>('/api/engine/mode'),
-
-  // V5.1: Set worker allocation
-  setWorkerAllocation: (options: { eval_workers: number; pa_workers: number; refinement_workers: number }) =>
-    fetchAPI<{
-      success: boolean;
-      message: string;
-      mode: { eval_workers: number; pa_workers: number; refinement_workers: number };
-    }>('/api/engine/mode', {
-      method: 'POST',
-      body: JSON.stringify(options),
-    }),
-  
-  startRefinement: (options?: { discovery_workers?: number; refinement_workers?: number }) => 
-    fetchAPI<{
-      success: boolean;
-      message: string;
-      mode: { mode: string; discovery_workers: number; refinement_workers: number };
-      queue: { pending: number; in_progress: number; completed: number };
-    }>('/api/refinement/start', {
-      method: 'POST',
-      body: JSON.stringify(options || {}),
-    }),
-  
-  stopRefinement: (options?: { discovery_workers?: number }) => 
-    fetchAPI<{
-      success: boolean;
-      message: string;
-      mode: { mode: string; discovery_workers: number; refinement_workers: number };
-    }>('/api/refinement/stop', {
-      method: 'POST',
-      body: JSON.stringify(options || {}),
-    }),
+  // Worker-allocation / refinement controls removed (#1133) — the engine's
+  // box-aware governor on ralph-discovery owns allocation now.
 
   // V4.0: Live Trading
   liveStatus: () => fetchAPI<LiveStatus>('/api/live/status'),
