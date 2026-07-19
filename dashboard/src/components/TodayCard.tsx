@@ -16,6 +16,14 @@ import { api, HomeToday } from '@/lib/api';
 
 const POLL_MS = 30_000;
 
+// The API serializes yesterday.date as a full JS Date toString
+// ("Sat Jul 18 2026 00:00:00 GMT+0000 (...)") — trim to "Sat Jul 18" (#1137).
+function formatDayLabel(raw: string): string {
+  const d = new Date(raw);
+  if (isNaN(d.getTime())) return raw;
+  return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
+}
+
 function formatUSD(value: number): string {
   const sign = value < 0 ? '-' : '';
   const abs = Math.abs(value);
@@ -183,7 +191,7 @@ export default function TodayCard() {
 
       {/* Detail blocks */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-        <Block title={`Yesterday · ${data.yesterday.date}`}>
+        <Block title={`Yesterday · ${formatDayLabel(data.yesterday.date)}`}>
           <div className={`text-xl font-bold font-mono ${pnlTone(data.yesterday.total_pnl)}`}>
             {formatUSD(data.yesterday.total_pnl)}
           </div>
