@@ -14,12 +14,14 @@ export interface CampaignInput {
   capacity?: Record<string, any>;
   reverse_check?: Record<string, any>;
   canary_config?: Record<string, any>;
-  canary_latest_event?: Record<string, any>;
+  canary_latest_events?: Array<Record<string, any>>;
   now?: Date;
 }
 
 const THRESHOLDS = { matched_trades: 20, regimes: 2, distinct_seats: 3, verified_seats: 3 } as const;
 const MAX_FRESHNESS_HOURS = 26;
+const MAX_CLOCK_SKEW_MS = 5 * 60_000;
+const UNRESOLVED_CANARY_ACTIONS = ['slo_fail', 'rollback'];
 const MAX_CONTROLLER_MUTATIONS_PER_DAY = 10;
 const LOW_FREQUENCY_SHARE_LIMIT = 0.25;
 const LOW_FREQUENCY_SHARE_TOLERANCE = 0.05;
@@ -63,7 +65,11 @@ function mountainCycleDate(value: unknown) {
 
 function ageIsFresh(value: unknown, now: Date) {
   const timestamp = asDate(value);
-  return !!timestamp && now.getTime() - timestamp.getTime() <= MAX_FRESHNESS_HOURS * 3_600_000;
+  if (!timestamp) return false;
+  const age = now.getTime() - timestamp.getTime();
+  // A future-dated timestamp is corrupt evidence, not fresh evidence — an unbounded future
+  // bound would let a 2099 row pass forever. Allow only DB/API clock skew.
+  return age >= -MAX_CLOCK_SKEW_MS && age <= MAX_FRESHNESS_HOURS * 3_600_000;
 }
 
 function targetProjection(target: Record<string, any>, persisted: string[], now: Date) {
@@ -114,13 +120,15 @@ function remediationProjection(input: CampaignInput, now: Date) {
     updated_at: nullableString(input.canary_config?.updated_at),
     updated_by: nullableString(input.canary_config?.updated_by),
   };
-  const event = input.canary_latest_event;
-  const latest_event = event ? {
-    id: nullableString(event.id), action: nullableString(event.action),
+  // Per-FEATURE latest events. A globally-newest-row check would let a later unrelated
+  // event mask an earlier, still-unresolved rollback on a different feature.
+  const latest_events_by_feature = (input.canary_latest_events ?? []).map((event) => ({
+    id: nullableString(event.id), feature_name: nullableString(event.feature_name), action: nullableString(event.action),
     from_phase: nullableString(event.from_phase), to_phase: nullableString(event.to_phase),
     target_commit: nullableString(event.target_commit), rollback_to_commit: nullableString(event.rollback_to_commit),
     created_at: nullableString(event.created_at),
-  } : null;
+  })).sort((a, b) => (a.feature_name ?? '').localeCompare(b.feature_name ?? ''));
+  const unresolved_rollouts = latest_events_by_feature.filter((event) => UNRESOLVED_CANARY_ACTIONS.includes(event.action ?? ''));
   const receipt = input.reverse_check;
   const receipt_fresh = !!receipt && ageIsFresh(receipt.run_at, now);
   // The receipt's `checks` column can arrive as jsonb (array) or as text; a payload we
@@ -129,25 +137,38 @@ function remediationProjection(input: CampaignInput, now: Date) {
   if (typeof receiptChecks === 'string') {
     try { receiptChecks = JSON.parse(receiptChecks); } catch { receiptChecks = null; }
   }
-  const canaryCheck = Array.isArray(receiptChecks)
-    ? receiptChecks.map(record).find((check) => check?.id === 'canary_expected_commit_and_canary_first_verified') ?? null
-    : null;
+  // ALL matching entries must agree — a duplicated id must not be satisfiable by finding the
+  // first `ok:true` one. An empty match set is missing evidence, handled below.
+  const canaryChecks = Array.isArray(receiptChecks)
+    ? receiptChecks.map(record).filter((check) => check?.id === 'canary_expected_commit_and_canary_first_verified')
+    : [];
+  const canaryCheck = canaryChecks[0] ?? null;
+  const canaryEvidence = record(canaryCheck?.evidence);
+  // Mirror the producer's own verdict (scripts/campaign_reverse_checks.py): a bare `ok:true`
+  // with no evidence payload is not a verified deploy. 'not_applicable' is accepted only for
+  // the producer's exact no-promotion reason.
+  const evidenceResult = nullableString(canaryEvidence?.result);
+  const evidenceVerified = evidenceResult === 'pass'
+    || (evidenceResult === 'not_applicable' && array(canaryEvidence?.reasons).join(',') === 'no_promoted_canary_rollout');
+  const deployVerified = canaryChecks.length > 0
+    && canaryChecks.every((check) => check?.ok === true && check?.blocking === true)
+    && evidenceVerified;
   const deploy_verification = {
-    present: canaryCheck !== null, ok: canaryCheck?.ok === true,
-    receipt_run_at: nullableString(receipt?.run_at), receipt_fresh,
-    evidence: record(canaryCheck?.evidence),
+    present: canaryCheck !== null, matching_checks: canaryChecks.length, ok: deployVerified,
+    evidence_result: evidenceResult, receipt_run_at: nullableString(receipt?.run_at), receipt_fresh,
+    evidence: canaryEvidence,
   };
   const reasons: string[] = [];
   if (!actuator.wired) reasons.push('actuator_not_wired');
   if (!receipt) reasons.push('reverse_check_receipt_missing');
   else if (!receipt_fresh) reasons.push('reverse_check_receipt_stale');
   if (!canaryCheck) reasons.push('canary_deploy_verification_missing');
-  else if (!deploy_verification.ok) reasons.push('canary_deploy_verification_failed');
-  // Zero events is an idle-but-wired actuator; a trailing failure/rollback is an unresolved rollout.
-  if (latest_event && ['slo_fail', 'rollback'].includes(latest_event.action ?? '')) {
-    reasons.push('canary_rollout_in_failed_state');
-  }
-  return { issue: 1097, available: reasons.length === 0, reasons, actuator, latest_event, deploy_verification };
+  else if (!deployVerified) reasons.push('canary_deploy_verification_failed');
+  // Zero events is an idle-but-wired actuator; any feature whose latest event is a
+  // failure/rollback is an unresolved rollout.
+  if (unresolved_rollouts.length) reasons.push('canary_rollout_in_failed_state');
+  return { issue: 1097, available: reasons.length === 0, reasons, actuator,
+    latest_events_by_feature, unresolved_rollouts, deploy_verification };
 }
 
 export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination = { limit: 50, offset: 0 }) {
@@ -235,7 +256,8 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
         safe_capacity_ceiling: observedCapacity.safe_capacity_ceiling ?? null, measured_at: observedCapacity.measured_at ?? null } },
     { id: 'issue_1097_remediation_or_canary_required', blocking: true, ok: remediation.available,
       evidence: { issue: 1097, reasons: remediation.reasons, actuator: remediation.actuator,
-        latest_event: remediation.latest_event, deploy_verification: remediation.deploy_verification } },
+        latest_events_by_feature: remediation.latest_events_by_feature,
+        unresolved_rollouts: remediation.unresolved_rollouts, deploy_verification: remediation.deploy_verification } },
     { id: 'observe_only_current_mode', blocking: true, ok: observeOnly, evidence: { plan_id: latestPlan?.id ?? null, mode: latestPlan?.mode ?? null } },
     { id: 'identity_available', blocking: true, ok: identityAvailable, evidence: { unavailable_target_ids: exact.filter((target) => target.identity_unavailable).map((target) => target.target_id) } },
   ];

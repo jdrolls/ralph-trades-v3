@@ -107,13 +107,14 @@ router.get('/api/forward-test/campaign', async (c) => {
       sql`SELECT id,receipt_hash,run_at,status,plan_id,checks,payload
         FROM evidence_velocity_campaign_reverse_check_results ORDER BY run_at DESC,id DESC LIMIT 1`,
       sql`SELECT id,mode,max_actions_per_run,updated_at,updated_by FROM canary_rollout_config ORDER BY id LIMIT 1`,
-      sql`SELECT id,event_hash,feature_name,action,from_phase,to_phase,target_commit,rollback_to_commit,created_at
-        FROM canary_rollout_events ORDER BY created_at DESC,id DESC LIMIT 1`,
+      sql`SELECT DISTINCT ON (feature_name) id,event_hash,feature_name,action,from_phase,to_phase,
+        target_commit,rollback_to_commit,created_at
+        FROM canary_rollout_events ORDER BY feature_name,created_at DESC,id DESC`,
     ]) as any[];
     return c.json(buildEvidenceVelocityCampaign({ snapshot, targets, fingerprint_history: history, plans, action_counts: actionCounts,
       daily_mutations: dailyMutations, producer_freshness: freshness, persisted_blockers: persistedBlockers,
       audit: auditRows[0], capacity: capacityRows[0], reverse_check: reverseCheckRows[0],
-      canary_config: canaryConfigRows[0], canary_latest_event: canaryLatestEventRows[0] }, { limit, offset }));
+      canary_config: canaryConfigRows[0], canary_latest_events: canaryLatestEventRows }, { limit, offset }));
   } catch (error) {
     console.error('Evidence velocity campaign projection error:', error);
     return c.json({ error: 'evidence velocity campaign data-contract failure' }, 500);
