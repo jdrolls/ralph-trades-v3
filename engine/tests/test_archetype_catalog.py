@@ -104,17 +104,25 @@ def test_all_lifecycle_lanes_and_blocker_precedence_are_explicit():
 
 
 def test_firm_unavailable_is_soft_and_actionable_blockers_take_precedence():
+    def assert_precedence(target):
+        assert target["blockers"][0] == target["primary_blocker"]
+        assert target["blockers"] == sorted(
+            target["blockers"], key=catalog.BLOCKER_PRECEDENCE.index
+        )
+
     theoretical = catalog.build_catalog([row("orb", firm_allowed=False)])
     theoretical_target = theoretical["entries"][0]["targets"][0]
     assert theoretical_target["lifecycle_status"] == "theoretical"
     assert set(theoretical_target["blockers"]) == {"no_supply", "firm_unavailable"}
     assert theoretical_target["primary_blocker"] == "no_supply"
+    assert_precedence(theoretical_target)
 
     candidate_backed = catalog.build_catalog([row("orb", candidates=("a",), firm_allowed=False)])
     candidate_target = candidate_backed["entries"][0]["targets"][0]
     assert candidate_target["lifecycle_status"] == "candidate_backed"
     assert set(candidate_target["blockers"]) == {"no_edge_validated", "firm_unavailable"}
     assert candidate_target["primary_blocker"] == "no_edge_validated"
+    assert_precedence(candidate_target)
 
     eligible = catalog.build_catalog([row("orb", candidates=("a",), edge=("a",), firm_allowed=False)])
     eligible_target = eligible["entries"][0]["targets"][0]

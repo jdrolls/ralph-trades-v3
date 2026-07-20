@@ -675,6 +675,9 @@ p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql" >/dev/nul
 must_eq "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid='evidence_velocity_target_allocations'::regclass AND conname='evidence_velocity_target_allocations_blocker_known_check' AND pg_get_constraintdef(oid) LIKE '%edge_legality%'")" 1
 must_eq "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid='evidence_velocity_target_blockers'::regclass AND conname='evidence_velocity_target_blockers_blocker_known_check' AND pg_get_constraintdef(oid) LIKE '%edge_legality%'")" 1
 must_eq "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid IN ('evidence_velocity_target_allocations'::regclass,'evidence_velocity_target_blockers'::regclass) AND conname IN ('evidence_velocity_target_allocations_blocker_check','evidence_velocity_target_blockers_blocker_check')")" 0
+p < "$ROOT/scripts/migrate_2026-07-20_evidence_velocity_research_cap.sql" >/dev/null
+must_eq "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid='evidence_velocity_target_allocations'::regclass AND conname='evidence_velocity_target_allocations_blocker_known_check' AND pg_get_constraintdef(oid) LIKE '%research_cap%'")" 1
+must_eq "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid='evidence_velocity_target_blockers'::regclass AND conname='evidence_velocity_target_blockers_blocker_known_check' AND pg_get_constraintdef(oid) LIKE '%research_cap%'")" 1
 
 # This reaches the same disposable PostgreSQL 16 container through the
 # dynamically published host port and proves Postgres.js tx.json() stores

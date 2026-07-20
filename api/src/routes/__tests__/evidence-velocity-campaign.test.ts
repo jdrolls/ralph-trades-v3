@@ -173,6 +173,14 @@ describe('authenticated evidence-velocity campaign projection', () => {
     ]));
   });
 
+  test('retains the research-cap blocker in target detail and the blockers histogram', async () => {
+    responses = healthyResponses({ targets: [target('research', { lifecycle_status: 'eligible', blockers: ['firm_unavailable'] })],
+      persistedBlockers: [{ target_id: 'target-research', blockers: ['research_cap'] }] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(body.targets.items[0]).toMatchObject({ lifecycle: 'blocked', blockers: ['firm_unavailable', 'research_cap'] });
+    expect(body.blockers).toMatchObject({ firm_unavailable: 1, research_cap: 1 });
+  });
+
   test('fails closed for identity-unavailable targets and exposes blocking SLO evidence', async () => {
     responses = healthyResponses({ targets: [target('unknown', { identity_unavailable: true })] });
     const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();

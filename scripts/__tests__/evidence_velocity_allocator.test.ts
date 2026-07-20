@@ -88,7 +88,7 @@ describe('#1099 evidence velocity planner', () => {
     const high = target('high', { pooled_matched: 19, opportunity_rate: 1, candidate_supply: 1, edge_validated_supply: 1 }); const low = target('low', { pooled_matched: 0, opportunity_rate: 2, candidate_supply: 1, edge_validated_supply: 1 });
     expect(allocateTargets(input({ targets: [low, high], candidates: [candidate('low', 1), candidate('high', 1)], available_account_ids: accounts(1) })).find((row) => row.target_id === 'high')!.lanes[0].winner_id).not.toBeNull();
   });
-  test('caps research grants across all lanes while preserving low-frequency deployable visibility', () => {
+  test('keeps deployable priority on contested seats while preserving low-frequency visibility', () => {
     const research = Array.from({ length: 10 }, (_, index) => target(`research-${index}`, {
       catalog_blockers: ['firm_unavailable'], opportunity_rate: 100, candidate_supply: 4, edge_validated_supply: 4,
     }));
@@ -101,10 +101,11 @@ describe('#1099 evidence velocity planner', () => {
     const selected = allocated.flatMap((row) => row.lanes).filter((lane) => lane.reason === 'selected');
     const selectedResearch = selected.filter((lane) => lane.winner_id!.startsWith('winner-research-'));
     expect(selected).toHaveLength(30);
-    expect(selectedResearch).toHaveLength(5); // floor(30 * 0.175): 17.5% whole-plan reserve/cap
+    expect(selectedResearch).toHaveLength(5); // round(30 * 0.175): 16.7% contested-seat reserve
     expect(selectedResearch.length / selected.length).toBeGreaterThanOrEqual(0.15);
     expect(selectedResearch.length / selected.length).toBeLessThanOrEqual(0.175);
     expect(selected.filter((lane) => lane.winner_id!.startsWith('winner-deployable-'))).toHaveLength(25);
+    expect(allocated.filter((row) => row.target_id.startsWith('research-') && row.blockers.includes('research_cap')).length).toBeGreaterThan(0);
 
     const illegal = target('research-illegal', { catalog_blockers: ['firm_unavailable'] });
     const illegalAllocation = allocateTargets(input({
@@ -126,10 +127,41 @@ describe('#1099 evidence velocity planner', () => {
     ];
     const lowPlan = buildPlan(input({ targets: lowTargets, candidates: lowCandidates, available_account_ids: accounts(20) }));
     const lowSelected = lowPlan.target_allocations.flatMap((row) => row.lanes).filter((lane) => lane.reason === 'selected');
-    expect(lowSelected.filter((lane) => lane.winner_id!.startsWith('winner-low-research-'))).toHaveLength(3);
+    expect(lowSelected.filter((lane) => lane.winner_id!.startsWith('winner-low-research-'))).toHaveLength(4);
     expect(lowSelected.filter((lane) => lane.winner_id!.startsWith('winner-low-deployable-')).length).toBeGreaterThanOrEqual(5);
     const plans = Array.from({ length: 25 }, () => buildPlan(input({ targets, candidates, available_account_ids: accounts(30) })));
     expect(new Set(plans.map((plan) => JSON.stringify(plan))).size).toBe(1);
+  });
+  test('sweeps every legal idle research seat and rounds the contested-seat reserve across capacities', () => {
+    const research = Array.from({ length: 40 }, (_, index) => target(`research-${index}`, {
+      catalog_blockers: ['firm_unavailable'], opportunity_rate: 100,
+    }));
+    const researchCandidates = research.flatMap((row) => [1, 2, 3, 4].map((n) => candidate(row.target_id, n)));
+    const deployable = Array.from({ length: 64 }, (_, index) => target(`deployable-${index}`, {
+      opportunity_rate: 1,
+    }));
+    const deployableCandidates = deployable.flatMap((row) => [1, 2, 3, 4].map((n) => candidate(row.target_id, n)));
+    for (let capacity = 1; capacity <= 64; capacity++) {
+      const free = accounts(capacity);
+      const researchOnly = allocateTargets(input({ targets: research, candidates: researchCandidates, available_account_ids: free }));
+      const researchOnlySelected = researchOnly.flatMap((row) => row.lanes).filter((lane) => lane.reason === 'selected');
+      // This matches origin/main's unconstrained research-only result: no legal
+      // candidate and free account may be left unmatched.
+      expect(researchOnlySelected).toHaveLength(capacity);
+      expect(researchOnlySelected.map((lane) => lane.sim_account_id).sort()).toEqual([...free].sort());
+      expect(researchOnly.flatMap((row) => row.blockers)).not.toContain('research_cap');
+
+      const contested = allocateTargets(input({
+        targets: [...research, ...deployable], candidates: [...researchCandidates, ...deployableCandidates], available_account_ids: free,
+      }));
+      const selected = contested.flatMap((row) => row.lanes).filter((lane) => lane.reason === 'selected');
+      const researchSelected = selected.filter((lane) => lane.winner_id!.startsWith('winner-research-')).length;
+      expect(selected).toHaveLength(capacity);
+      const bandSatisfiable = Array.from({ length: capacity }, (_, index) => (index + 1) / capacity)
+        .some((share) => share >= 0.15 && share <= 0.20);
+      if (bandSatisfiable) expect(researchSelected / selected.length).toBeGreaterThanOrEqual(0.15);
+      if (bandSatisfiable) expect(researchSelected / selected.length).toBeLessThanOrEqual(0.20);
+    }
   });
   test('uses realistic free capacity rather than a fixed seat constant', () => {
     const targets = Array.from({ length: 5 }, (_, i) => target(`t${i}`, { candidate_supply: 4, edge_validated_supply: 4 }));
