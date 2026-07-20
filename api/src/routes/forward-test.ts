@@ -38,6 +38,7 @@ import * as fs from 'fs';
 import { createHash } from 'node:crypto';
 import { sql } from '../db';
 import { requireBearerAuth } from '../middleware/auth';
+import { CATALOG_SOFT_BLOCKERS } from '../lib/evidence-velocity-campaign';
 
 const router = new Hono();
 router.use('/api/forward-test/archetype-catalog', requireBearerAuth);
@@ -168,7 +169,7 @@ router.get('/api/forward-test/archetype-catalog', async (c) => {
     for (const row of targetRows) {
       const blockersForTarget = new Set<string>(row.blockers ?? []);
       const hardBlocked = row.lifecycle_status === 'blocked' || [...blockersForTarget]
-        .some((blocker) => !['no_supply', 'no_edge_validated'].includes(blocker));
+        .some((blocker) => !CATALOG_SOFT_BLOCKERS.has(blocker));
       const exactCurrentCertified = row.current_status === 'archetype_verified'
         && row.latest_event_lifecycle === 'certified';
       const lifecycle = hardBlocked
@@ -217,8 +218,8 @@ router.get('/api/forward-test/archetype-catalog', async (c) => {
     }
     const lanes: Record<string, number> = { '0': 0, '1': 0, '2': 0, '3': 0, '4': 0 };
     const blockers: Record<string, number> = {
-      unknown_schema: 0, instrument_unavailable: 0, roll: 0, firm_unavailable: 0,
-      no_supply: 0, no_edge_validated: 0, enrollment_guard: 0, capacity: 0, other: 0,
+      unknown_schema: 0, instrument_unavailable: 0, roll: 0, no_supply: 0,
+      no_edge_validated: 0, firm_unavailable: 0, enrollment_guard: 0, capacity: 0, other: 0,
     };
     const states: Record<string, number> = {};
     for (const entry of entries) {

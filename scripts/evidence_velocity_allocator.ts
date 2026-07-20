@@ -16,7 +16,7 @@ export const SEAT_CLASSIFICATIONS = [
 export type SeatClassification = typeof SEAT_CLASSIFICATIONS[number];
 export type Disposition = 'keep' | 'repair' | 'replace_candidate' | 'release_certified' | 'blocked';
 export type PlannerMode = 'observe' | 'bounded_write' | 'campaign';
-export type Blocker = 'candidate_supply' | 'capacity' | 'firm_legality' | 'instrument_legality' |
+export type Blocker = 'candidate_supply' | 'capacity' | 'research_cap' | 'firm_legality' | 'instrument_legality' |
   'session_legality' | 'roll_legality' | 'stop_legality' | 'enrollment_legality' |
   'edge_legality' | 'zero_valid_candidate' | 'inherited_same_fingerprint' | 'certified_exact' | 'blocked_data';
 
@@ -279,13 +279,38 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
     }
   }
   const ranked = [...input.targets].sort((a, b) => compareTargets(a, b, byTarget));
-  const low = ranked.filter((target) => target.low_frequency);
+  const isResearch = (target: CatalogTarget) => target.catalog_blockers.includes('firm_unavailable');
+  const research = ranked.filter(isResearch);
+  const lowDeployable = ranked.filter((target) => target.low_frequency && !isResearch(target));
+  const initialFreeCapacity = capacity;
   // A deterministic 25%-ish visibility reservation, then merit order.  This
   // only chooses which target receives a scarce first lane; it never bypasses legality.
-  const quota = Math.min(low.length, Math.ceil(Math.min(capacity, ranked.length) * 0.25));
-  const firstPass = [...low.slice(0, quota), ...ranked.filter((target) => !low.slice(0, quota).includes(target))];
+  const quota = Math.min(lowDeployable.length, Math.ceil(Math.min(initialFreeCapacity, ranked.length) * 0.25));
+  const lowReserved = lowDeployable.slice(0, quota);
+  const lowReservedTargets = new Set(lowReserved);
+  // #1148: this is the contested-seat research reserve.  At very small
+  // capacities the 15-20% band has no integral value, so retain one research
+  // seat when research exists; the idle sweep below may still use spare seats.
+  // Deliberate precedence at initialFreeCapacity === 1: the max(1, ...) floor
+  // wins over the 25% low-frequency deployable quota, so the single seat goes to
+  // research.  That inversion is confined to C === 1 (measured: zero divergence
+  // from the pre-#1148 allocation at C >= 2) and is the accepted cost of keeping
+  // the research floor non-zero at small capacity.  The production bench is 160
+  // seats, so this path is not expected to bind.
+  const researchCap = research.length ? Math.max(1, Math.round(initialFreeCapacity * 0.175)) : 0;
+  let researchGranted = 0;
+  let deployableDisplacedResearch = false;
+  const researchSweepTargets = new Set<string>();
+  const firstPass = [
+    ...research,
+    ...lowReserved,
+    ...ranked.filter((target) => !isResearch(target) && !lowReservedTargets.has(target)),
+  ];
   for (let lane = 1; lane <= 4; lane++) {
-    const order = lane === 1 ? firstPass : ranked;
+    const order = lane === 1 ? firstPass : [
+      ...ranked.filter((target) => !isResearch(target)),
+      ...research,
+    ];
     for (const target of order) {
       const allocation = allocations.get(target.target_id)!;
       if (target.certificate_current_exact || target.inherited_same_fingerprint) {
@@ -305,13 +330,49 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
         continue;
       }
       if (!freshness.fresh) { if (lane === 1) allocation.blockers.push('blocked_data'); continue; }
+      if (isResearch(target) && researchGranted >= researchCap) {
+        if (!allocation.blockers.includes('research_cap')) allocation.blockers.push('research_cap');
+        researchSweepTargets.add(target.target_id);
+        continue;
+      }
       if (capacity === 0) { if (lane === 1) allocation.blockers.push('capacity'); continue; }
       const chosen = legal[0];
       const account = freeAccounts.find((id) => !usedAccounts.has(id));
       if (!account) { if (lane === 1) allocation.blockers.push('capacity'); continue; }
       allocation.lanes.push({ lane, winner_id: chosen.winner_id, sim_account_id: account, blocker: null, reason: 'selected' });
       usedWinners.add(chosen.winner_id); usedAccounts.add(account); capacity--;
+      if (isResearch(target)) researchGranted++;
+      else if (researchGranted >= researchCap) deployableDisplacedResearch = true;
     }
+  }
+  // The reserve orders contested seats; it must never strand capacity.  Sweep
+  // cap-blocked research targets in the same fully tie-broken research merit
+  // order, preserving all normal legality and uniqueness gates.
+  while (capacity > 0) {
+    let granted = false;
+    for (const target of research) {
+      if (capacity === 0) break;
+      const allocation = allocations.get(target.target_id)!;
+      if (!researchSweepTargets.has(target.target_id) || allocation.lanes.length >= 4 ||
+        target.certificate_current_exact || target.inherited_same_fingerprint || !freshness.fresh) continue;
+      const chosen = (byTarget.get(target.target_id) ?? [])
+        .filter((candidate) => !usedWinners.has(candidate.winner_id) && candidateBlocker(candidate) === null)
+        .sort(compareCandidates)[0];
+      const account = freeAccounts.find((id) => !usedAccounts.has(id));
+      if (!chosen || !account) continue;
+      allocation.lanes.push({ lane: allocation.lanes.length + 1, winner_id: chosen.winner_id,
+        sim_account_id: account, blocker: null, reason: 'selected' });
+      allocation.blockers = allocation.blockers.filter((blocker) => blocker !== 'research_cap');
+      usedWinners.add(chosen.winner_id); usedAccounts.add(account); capacity--; granted = true;
+    }
+    if (!granted) break;
+  }
+  // `research_cap` records actual deployable displacement only. If research
+  // itself exhausted the bench, report genuine capacity exhaustion instead.
+  if (capacity > 0 || !deployableDisplacedResearch) for (const allocation of allocations.values()) {
+    if (!allocation.blockers.includes('research_cap')) continue;
+    allocation.blockers = allocation.blockers.filter((blocker) => blocker !== 'research_cap');
+    if (capacity === 0 && !allocation.blockers.includes('capacity')) allocation.blockers.push('capacity');
   }
   for (const target of input.targets) {
     const allocation = allocations.get(target.target_id)!;

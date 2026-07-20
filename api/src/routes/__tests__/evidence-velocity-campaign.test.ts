@@ -119,6 +119,16 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(body.catalog.certified_unique_keys).toBe(0);
   });
 
+  test('keeps a firm-unavailable eligible target in its catalog lifecycle and lane', async () => {
+    responses = healthyResponses({ targets: [target('research', {
+      lifecycle_status: 'eligible', lane: 2, blockers: ['firm_unavailable'],
+      current_status: null, latest_event_type: null, latest_event_lifecycle: null,
+    })] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(body.targets.items[0]).toMatchObject({ lifecycle: 'eligible', lane: 2, blockers: ['firm_unavailable'] });
+    expect(body).toMatchObject({ lanes: { '2': 1 }, states: { eligible: 1 }, blockers: { firm_unavailable: 1 } });
+  });
+
   test('never counts a superseded fingerprint as certified current evidence', async () => {
     responses = healthyResponses({ targets: [target('old', { lifecycle_status: 'certified', current_status: 'archetype_verified', latest_event_lifecycle: 'superseded' })] });
     const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
@@ -161,6 +171,14 @@ describe('authenticated evidence-velocity campaign projection', () => {
       expect.objectContaining({ key: 'hard', lifecycle: 'blocked', blockers: ['blocked_data'] }),
       expect.objectContaining({ key: 'soft', lifecycle: 'certifying', blockers: ['no_edge_validated', 'no_supply'] }),
     ]));
+  });
+
+  test('retains the research-cap blocker in target detail and the blockers histogram', async () => {
+    responses = healthyResponses({ targets: [target('research', { lifecycle_status: 'eligible', blockers: ['firm_unavailable'] })],
+      persistedBlockers: [{ target_id: 'target-research', blockers: ['research_cap'] }] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(body.targets.items[0]).toMatchObject({ lifecycle: 'blocked', blockers: ['firm_unavailable', 'research_cap'] });
+    expect(body.blockers).toMatchObject({ firm_unavailable: 1, research_cap: 1 });
   });
 
   test('fails closed for identity-unavailable targets and exposes blocking SLO evidence', async () => {
