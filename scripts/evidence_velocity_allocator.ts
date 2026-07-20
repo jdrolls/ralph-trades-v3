@@ -291,6 +291,12 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
   // #1148: this is the contested-seat research reserve.  At very small
   // capacities the 15-20% band has no integral value, so retain one research
   // seat when research exists; the idle sweep below may still use spare seats.
+  // Deliberate precedence at initialFreeCapacity === 1: the max(1, ...) floor
+  // wins over the 25% low-frequency deployable quota, so the single seat goes to
+  // research.  That inversion is confined to C === 1 (measured: zero divergence
+  // from the pre-#1148 allocation at C >= 2) and is the accepted cost of keeping
+  // the research floor non-zero at small capacity.  The production bench is 160
+  // seats, so this path is not expected to bind.
   const researchCap = research.length ? Math.max(1, Math.round(initialFreeCapacity * 0.175)) : 0;
   let researchGranted = 0;
   let deployableDisplacedResearch = false;

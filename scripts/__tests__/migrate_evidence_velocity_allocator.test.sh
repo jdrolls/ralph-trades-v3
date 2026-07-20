@@ -678,6 +678,15 @@ must_eq "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid IN ('evidence_ve
 p < "$ROOT/scripts/migrate_2026-07-20_evidence_velocity_research_cap.sql" >/dev/null
 must_eq "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid='evidence_velocity_target_allocations'::regclass AND conname='evidence_velocity_target_allocations_blocker_known_check' AND pg_get_constraintdef(oid) LIKE '%research_cap%'")" 1
 must_eq "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid='evidence_velocity_target_blockers'::regclass AND conname='evidence_velocity_target_blockers_blocker_known_check' AND pg_get_constraintdef(oid) LIKE '%research_cap%'")" 1
+# #1148: a LIKE '%research_cap%' probe proves INCLUSION only -- a migration that
+# silently DROPPED an existing literal would still pass it. Pin the exact literal
+# COUNT (13 pre-existing + research_cap = 14) on both constraints, and re-assert a
+# arbitrary pre-existing member survived, so a narrowing rewrite fails loud.
+for _t in evidence_velocity_target_allocations evidence_velocity_target_blockers; do
+  _def_literals="SELECT (length(pg_get_constraintdef(oid)) - length(replace(pg_get_constraintdef(oid),'::text','')))/6 FROM pg_constraint WHERE conrelid='${_t}'::regclass AND conname='${_t}_blocker_known_check'"
+  must_eq "$(q "$_def_literals")" 14
+  must_eq "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid='${_t}'::regclass AND conname='${_t}_blocker_known_check' AND pg_get_constraintdef(oid) LIKE '%roll_legality%'")" 1
+done
 
 # This reaches the same disposable PostgreSQL 16 container through the
 # dynamically published host port and proves Postgres.js tx.json() stores
