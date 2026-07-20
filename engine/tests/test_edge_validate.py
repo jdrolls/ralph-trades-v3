@@ -496,8 +496,12 @@ def test_1089_mask_equals_naive_per_bar_loop(real_pandas, rth_session):
     out = ev.mask_signals_to_entry_session(signals, idx, rth_session)
 
     et = ZoneInfo("America/New_York")
-    expected = [bool(rth_session.can_enter(ts.tz_localize("UTC").tz_convert(et).to_pydatetime()))
-                for ts in idx]
+    from datetime import timedelta
+    expected = [
+        bool(rth_session.can_enter(
+            ts.tz_localize("UTC").tz_convert(et).to_pydatetime() + timedelta(seconds=60)))
+        for ts in idx
+    ]
     assert list(out) == expected
 
 
@@ -537,6 +541,35 @@ def test_1089_mask_gates_entry_columns_of_the_real_signals_frame(real_pandas, rt
     assert list(signals["entry_long"]) == [True, True]  # caller's frame not mutated
 
 
+def test_1089_mask_gates_the_entry_bar_not_the_signal_bar(real_pandas, rth_session):
+    """VectorizedBacktester enters at the NEXT bar (entry_idx = i+1), so the gate must be
+    evaluated there. RTH's no_new_entries_minutes=5 makes the 15:55 cutoff the sharp edge:
+
+      15:53 signal -> 15:54 entry -> legal   -> kept
+      15:54 signal -> 15:55 entry -> ILLEGAL -> dropped (a live seat would never take it)
+
+    Gating the signal bar instead would admit the 15:54 signal and let a spurious live 15:55
+    fill pair with it (cross-vendor review of PR #1141, HIGH).
+    """
+    idx = _utc_index(real_pandas, (2026, 6, 8), [(15, 53), (15, 54)])
+    signals = real_pandas.Series([True, True], index=idx)
+
+    out = ev.mask_signals_to_entry_session(signals, idx, rth_session)
+    assert list(out) == [True, False]
+
+    # entry_offset_secs=0 reproduces the reviewed hole, proving the assertion above is real
+    # and not an artifact of the fixture.
+    unshifted = ev.mask_signals_to_entry_session(signals, idx, rth_session, 0, 0)
+    assert list(unshifted) == [True, True]
+
+
+def test_1089_mask_raises_on_length_mismatch(real_pandas, rth_session):
+    """Masking is positional, so a length mismatch must raise rather than mis-align."""
+    idx = _utc_index(real_pandas, (2026, 6, 8), [(10, 15), (10, 16)])
+    with pytest.raises(ValueError):
+        ev.mask_signals_to_entry_session(real_pandas.Series([True]), idx, rth_session)
+
+
 def test_1089_mask_raises_when_frame_has_no_entry_column(real_pandas, rth_session):
     """A frame we cannot gate must RAISE (→ loud WARN + ungated) rather than silently
     returning something that only looks gated."""
@@ -559,8 +592,9 @@ def test_1089_mask_raises_on_garbage_session(real_pandas):
         ev.mask_signals_to_entry_session(signals, idx, _Garbage())
 
 
-def test_1089_run_full_backtest_failsafe_runs_ungated_and_warns(real_pandas, monkeypatch, capsys):
-    """A mask failure must WARN loudly and run the UNGATED counterfactual, never raise."""
+def test_1089_run_full_backtest_defers_on_mask_failure(real_pandas, monkeypatch, capsys):
+    """A mask failure must WARN loudly and DEFER — never silently score the seat against an
+    ungated counterfactual the caller did not ask for (cross-vendor review of PR #1141, HIGH)."""
     idx = _utc_index(real_pandas, (2026, 6, 8), [(3, 0), (10, 15)])
     df = real_pandas.DataFrame({"Close": [1.0, 2.0]}, index=idx)
     seen = {}
@@ -601,8 +635,8 @@ def test_1089_run_full_backtest_failsafe_runs_ungated_and_warns(real_pandas, mon
     out = ev.run_full_backtest("donchian", "MNQ.v.0", {"base_timeframe": "1m"}, 0.0,
                                entry_session=object())
 
-    assert "error" not in out
-    assert seen["signals"] == [True, True]          # UNGATED, not silently emptied
+    assert "entry-session mask failed" in out.get("error", "")
+    assert "signals" not in seen                    # the backtest never ran
     assert "#1089 entry-session mask failed" in capsys.readouterr().out
 
 

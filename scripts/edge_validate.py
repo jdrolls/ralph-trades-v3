@@ -275,7 +275,8 @@ def _get_instrument_config(
     }
 
 
-def mask_signals_to_entry_session(signals, index, entry_session, boundary_grace_secs=0):
+def mask_signals_to_entry_session(signals, index, entry_session, boundary_grace_secs=0,
+                                  entry_offset_secs=60):
     """#1089: mask entry signals to the bars a session-gated live seat could actually enter.
 
     `index` is the backtest's 1m DatetimeIndex (naive-UTC by project convention);
@@ -288,6 +289,13 @@ def mask_signals_to_entry_session(signals, index, entry_session, boundary_grace_
     accepted (the simple shape used by tests and any single-signal caller). A DataFrame with
     no `entry_*` column raises, so `run_full_backtest`'s fail-safe reports a loud WARN rather
     than silently returning an unmasked frame that only LOOKS gated.
+
+    `entry_offset_secs` (default 60 = one 1m bar) is why the gate is evaluated at the bar the
+    simulator actually ENTERS on, not the signal bar. `VectorizedBacktester` enters at the NEXT
+    bar's open (`entry_idx = i + 1` on the 1m frame), so gating the signal bar admits entries the
+    live executor would refuse: a 15:54 ET signal under RTH passes `can_enter`, but its 15:55
+    entry is inside `no_new_entries_minutes` and the live seat would never take it. Evaluating at
+    `bar + entry_offset_secs` closes that hole at the session-END boundary.
 
     `boundary_grace_secs` keeps #590's open-boundary pairing intact. #590 deliberately did
     NOT pre-filter entries because a signal forming just before the open (09:28) that the live
@@ -310,7 +318,11 @@ def mask_signals_to_entry_session(signals, index, entry_session, boundary_grace_
 
     et = ZoneInfo("America/New_York")
     grace = _td(seconds=max(0, int(boundary_grace_secs or 0)))
+    step = _td(seconds=max(0, int(entry_offset_secs or 0)))
     idx = pd.DatetimeIndex(index)
+    if len(signals) != len(idx):
+        raise ValueError(
+            f"signals length {len(signals)} != index length {len(idx)}; masking is positional")
     if idx.tz is None:
         idx_et = idx.tz_localize("UTC").tz_convert(et)
     else:
@@ -321,9 +333,12 @@ def mask_signals_to_entry_session(signals, index, entry_session, boundary_grace_
     # `dow` days lands on the matching weekday; the date itself is irrelevant to can_enter.
     allowed = {}
     for dow, h, m in keys.drop_duplicates().itertuples(index=False):
-        probe = _dt(2026, 6, 1 + int(dow), int(h), int(m), tzinfo=et)
+        # Probe the bar the simulator ENTERS on (bar + one 1m step), not the signal bar.
+        probe = _dt(2026, 6, 1 + int(dow), int(h), int(m), tzinfo=et) + step
         ok = bool(entry_session.can_enter(probe))
         if not ok and grace:
+            # Open-boundary grace only: after the end-of-session cutoff can_enter stays False
+            # for the rest of the session, so this can never re-admit a late entry.
             ok = bool(entry_session.can_enter(probe + grace))
         allowed[(int(dow), int(h), int(m))] = ok
 
@@ -423,17 +438,25 @@ def run_full_backtest(
         signals = signals.reindex(df_1m.index, fill_value=False)
 
     # #1089: gate ENTRIES to the live seat's session BEFORE simulating, so the
-    # counterfactual's occupancy mirrors the live seat's. Fail-safe: any failure runs the
-    # ungated counterfactual (pre-#1089 behaviour) with a loud WARN — never raise, never
-    # silently drop every signal. An all-False mask is legitimate (a strategy that only
-    # fires off-session) and is left alone; the caller already handles an empty trades_df.
+    # counterfactual's occupancy mirrors the live seat's.
+    #
+    # A mask failure DEFERS (returns {"error": ...}), it does not fall back to the ungated
+    # counterfactual. Falling back looked safe — ungated is the pre-#1089 behaviour — but it
+    # is not uniformly stricter: on seat 255 the ungated run scored HIGHER coverage (0.286 vs
+    # 0.233) and only unmatched_live moved the other way, so "ungated" is a different verdict,
+    # not a conservative one. Silently scoring a seat against a counterfactual the caller did
+    # not ask for is exactly the failure this module's contract forbids; insufficient or
+    # untrustworthy evidence DEFERS. (Cross-vendor review of PR #1141, HIGH.)
+    #
+    # An all-False mask is NOT a failure — a strategy that only fires off-session legitimately
+    # produces no in-session entries, and the caller already handles an empty trades_df.
     if entry_session is not None:
         try:
             signals = mask_signals_to_entry_session(
                 signals, df_1m.index, entry_session, entry_session_grace_secs)
         except Exception as e:
-            print(f"WARN: #1089 entry-session mask failed for {symbol}: {e} "
-                  f"— running UNGATED counterfactual")
+            print(f"WARN: #1089 entry-session mask failed for {symbol}: {e} — DEFERRING")
+            return {"error": f"entry-session mask failed: {e}"}
 
     tp_ticks = int(params.get("tp_ticks", 40))
     sl_ticks = int(params.get("sl_ticks", 20))
