@@ -442,5 +442,140 @@ def test_persist_sets_validated_at_only_on_pass():
     assert params2["va"] is None
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# #1089 — entry-session gating of the backtest counterfactual
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def rth_session(real_pandas):
+    """The real RTH SessionConfig (09:30-16:00 ET, Mon-Fri) the live executor uses."""
+    _restore_real("src")
+    mod = importlib.import_module("src.live.session")
+    return mod.get_session_config(None, None, None)
+
+
+def _utc_index(real_pandas, day, et_hhmm):
+    """Naive-UTC DatetimeIndex for a list of (hour, minute) ET wall-clock times on `day`."""
+    from zoneinfo import ZoneInfo
+    from datetime import datetime as _dt
+    stamps = []
+    for h, m in et_hhmm:
+        et = _dt(day[0], day[1], day[2], h, m, tzinfo=ZoneInfo("America/New_York"))
+        stamps.append(et.astimezone(ZoneInfo("UTC")).replace(tzinfo=None))
+    return real_pandas.DatetimeIndex(stamps)
+
+
+def test_1089_mask_drops_overnight_keeps_rth(real_pandas, rth_session):
+    # 2026-06-08 is a Monday. 03:00 ET is a Globex signal the RTH-gated live seat can never
+    # take; 10:15 ET is inside the session.
+    idx = _utc_index(real_pandas, (2026, 6, 8), [(3, 0), (10, 15)])
+    signals = real_pandas.Series([True, True], index=idx)
+    out = ev.mask_signals_to_entry_session(signals, idx, rth_session)
+    assert list(out) == [False, True]
+
+
+def test_1089_mask_never_sets_a_false_signal_true(real_pandas, rth_session):
+    idx = _utc_index(real_pandas, (2026, 6, 8), [(10, 15), (11, 0)])
+    signals = real_pandas.Series([False, True], index=idx)
+    out = ev.mask_signals_to_entry_session(signals, idx, rth_session)
+    assert list(out) == [False, True]
+
+
+def test_1089_mask_equals_naive_per_bar_loop(real_pandas, rth_session):
+    """The vectorized (weekday, hour, minute) keying must equal a per-bar can_enter loop."""
+    from zoneinfo import ZoneInfo
+    times = [(h, m) for h in range(0, 24) for m in (0, 17, 29, 30, 31, 54, 55, 59)]
+    # Monday through Sunday, so the trading-days axis is exercised too.
+    frames = []
+    for dom in range(8, 15):
+        frames.append(_utc_index(real_pandas, (2026, 6, dom), times))
+    idx = frames[0].append(frames[1:])
+    signals = real_pandas.Series([True] * len(idx), index=idx)
+
+    out = ev.mask_signals_to_entry_session(signals, idx, rth_session)
+
+    et = ZoneInfo("America/New_York")
+    expected = [bool(rth_session.can_enter(ts.tz_localize("UTC").tz_convert(et).to_pydatetime()))
+                for ts in idx]
+    assert list(out) == expected
+
+
+def test_1089_boundary_grace_keeps_pre_open_signal(real_pandas, rth_session):
+    """#590 boundary pairing: a 09:28 ET signal the live seat executes at ~09:31 must survive.
+
+    Without the grace the pre-simulation gate would drop the backtest side and orphan that
+    live trade into unmatched_live — the exact regression #590 warned about.
+    """
+    idx = _utc_index(real_pandas, (2026, 6, 8), [(9, 28), (3, 0)])
+    signals = real_pandas.Series([True, True], index=idx)
+
+    ungraced = ev.mask_signals_to_entry_session(signals, idx, rth_session, 0)
+    assert list(ungraced) == [False, False]
+
+    graced = ev.mask_signals_to_entry_session(signals, idx, rth_session, 180)
+    assert list(graced) == [True, False]  # boundary kept, overnight still dropped
+
+
+def test_1089_mask_raises_on_garbage_session(real_pandas):
+    """The helper must RAISE on a malformed session — run_full_backtest owns the fail-safe."""
+    idx = _utc_index(real_pandas, (2026, 6, 8), [(10, 15)])
+    signals = real_pandas.Series([True], index=idx)
+
+    class _Garbage:
+        def can_enter(self, dt):
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        ev.mask_signals_to_entry_session(signals, idx, _Garbage())
+
+
+def test_1089_run_full_backtest_failsafe_runs_ungated_and_warns(real_pandas, monkeypatch, capsys):
+    """A mask failure must WARN loudly and run the UNGATED counterfactual, never raise."""
+    idx = _utc_index(real_pandas, (2026, 6, 8), [(3, 0), (10, 15)])
+    df = real_pandas.DataFrame({"Close": [1.0, 2.0]}, index=idx)
+    seen = {}
+
+    monkeypatch.setattr(ev, "_get_instrument_config",
+                        lambda *a, **k: {"symbol": "MNQ", "tick_size": 0.25})
+
+    class _Strategy:
+        required_timeframes = ["1m"]
+
+        def generate_signals(self, data, params):
+            return real_pandas.Series([True, True], index=idx)
+
+    class _BT:
+        def __init__(self, cfg):
+            pass
+
+        def run(self, data, signals, tp_ticks=0, sl_ticks=0):
+            seen["signals"] = list(signals)
+            return real_pandas.DataFrame({"EntryTime": list(idx), "Profit": [1.0, 1.0]})
+
+    loader_mod = types.ModuleType("src.data.loader")
+    loader_mod.DataLoader = lambda: types.SimpleNamespace(
+        get_data=lambda s: df, get_multi_timeframe_data=lambda s, tfs: {"1m": df})
+    strat_mod = types.ModuleType("src.strategies")
+    strat_mod.get_strategy = lambda sid: _Strategy()
+    vec_mod = types.ModuleType("src.backtest.vectorized")
+    vec_mod.VectorizedBacktester = _BT
+    for name, mod in (("src.data.loader", loader_mod), ("src.strategies", strat_mod),
+                      ("src.backtest.vectorized", vec_mod)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    def _boom(*a, **k):
+        raise RuntimeError("mask exploded")
+
+    monkeypatch.setattr(ev, "mask_signals_to_entry_session", _boom)
+
+    out = ev.run_full_backtest("donchian", "MNQ.v.0", {"base_timeframe": "1m"}, 0.0,
+                               entry_session=object())
+
+    assert "error" not in out
+    assert seen["signals"] == [True, True]          # UNGATED, not silently emptied
+    assert "#1089 entry-session mask failed" in capsys.readouterr().out
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
