@@ -517,6 +517,35 @@ def test_1089_boundary_grace_keeps_pre_open_signal(real_pandas, rth_session):
     assert list(graced) == [True, False]  # boundary kept, overnight still dropped
 
 
+def test_1089_mask_gates_entry_columns_of_the_real_signals_frame(real_pandas, rth_session):
+    """PRODUCTION SHAPE. `generate_signals` returns a DataFrame and VectorizedBacktester.run
+    reads only `entry_long`/`entry_short`; exit columns must survive untouched."""
+    idx = _utc_index(real_pandas, (2026, 6, 8), [(3, 0), (10, 15)])
+    signals = real_pandas.DataFrame({
+        "entry_long": [True, True],
+        "entry_short": [True, False],
+        "exit_long": [True, True],      # exits are NOT gated
+        "exit_short": [True, True],
+    }, index=idx)
+
+    out = ev.mask_signals_to_entry_session(signals, idx, rth_session)
+
+    assert list(out["entry_long"]) == [False, True]     # 03:00 ET cleared
+    assert list(out["entry_short"]) == [False, False]
+    assert list(out["exit_long"]) == [True, True]       # untouched
+    assert list(out["exit_short"]) == [True, True]
+    assert list(signals["entry_long"]) == [True, True]  # caller's frame not mutated
+
+
+def test_1089_mask_raises_when_frame_has_no_entry_column(real_pandas, rth_session):
+    """A frame we cannot gate must RAISE (→ loud WARN + ungated) rather than silently
+    returning something that only looks gated."""
+    idx = _utc_index(real_pandas, (2026, 6, 8), [(3, 0), (10, 15)])
+    signals = real_pandas.DataFrame({"long": [True, True]}, index=idx)
+    with pytest.raises(ValueError):
+        ev.mask_signals_to_entry_session(signals, idx, rth_session)
+
+
 def test_1089_mask_raises_on_garbage_session(real_pandas):
     """The helper must RAISE on a malformed session — run_full_backtest owns the fail-safe."""
     idx = _utc_index(real_pandas, (2026, 6, 8), [(10, 15)])

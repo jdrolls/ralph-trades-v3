@@ -279,9 +279,15 @@ def mask_signals_to_entry_session(signals, index, entry_session, boundary_grace_
     """#1089: mask entry signals to the bars a session-gated live seat could actually enter.
 
     `index` is the backtest's 1m DatetimeIndex (naive-UTC by project convention);
-    `entry_session` is a `src.live.session.SessionConfig`. Returns a boolean Series aligned
-    to `signals` with every off-session entry signal cleared. EXITS ARE NOT TOUCHED — a
-    position opened in-session must still exit whenever the simulator exits it.
+    `entry_session` is a `src.live.session.SessionConfig`.
+
+    `signals` is what `strategy.generate_signals` returns — in production a DataFrame whose
+    `entry_long` / `entry_short` columns are the only ones `VectorizedBacktester.run` reads.
+    ONLY the `entry_*` columns are masked: EXITS ARE NOT TOUCHED, because a position opened
+    in-session must still exit whenever the simulator exits it. A bare boolean Series is also
+    accepted (the simple shape used by tests and any single-signal caller). A DataFrame with
+    no `entry_*` column raises, so `run_full_backtest`'s fail-safe reports a loud WARN rather
+    than silently returning an unmasked frame that only LOOKS gated.
 
     `boundary_grace_secs` keeps #590's open-boundary pairing intact. #590 deliberately did
     NOT pre-filter entries because a signal forming just before the open (09:28) that the live
@@ -321,10 +327,20 @@ def mask_signals_to_entry_session(signals, index, entry_session, boundary_grace_
             ok = bool(entry_session.can_enter(probe + grace))
         allowed[(int(dow), int(h), int(m))] = ok
 
-    values = signals.tolist() if hasattr(signals, "tolist") else list(signals)
-    masked = [bool(v) and allowed[k]
-              for v, k in zip(values, zip(keys["dow"], keys["h"], keys["m"]))]
-    return pd.Series(masked, index=idx)
+    mask = pd.Series([allowed[k] for k in zip(keys["dow"], keys["h"], keys["m"])], index=idx)
+
+    if hasattr(signals, "columns"):
+        entry_cols = [c for c in signals.columns if str(c).startswith("entry")]
+        if not entry_cols:
+            raise ValueError(
+                f"signals frame has no entry_* column to gate (columns={list(signals.columns)})")
+        out = signals.copy()
+        for col in entry_cols:
+            out[col] = out[col].to_numpy().astype(bool) & mask.to_numpy()
+        return out
+
+    values = signals.to_numpy() if hasattr(signals, "to_numpy") else list(signals)
+    return pd.Series([bool(v) and m for v, m in zip(values, mask.to_numpy())], index=idx)
 
 
 def run_full_backtest(
