@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { allocateTargets, applySelectedCertifiedReleases, assessFreshness, buildPlan, classifyEvidence, classifySeat, expectedCounterfactualSignal, persistEvidenceVelocityPlan, planHash, validateExactTargets, type Action, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
+import { allocateTargets, applyCampaignActions, applySelectedCertifiedReleases, assessFreshness, buildPlan, classifyEvidence, classifySeat, expectedCounterfactualSignal, persistEvidenceVelocityPlan, planHash, rollbackCampaignActions, validateExactTargets, type Action, type CampaignDispatchers, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
 
 const asOf = '2026-07-17T12:00:00.000Z';
 const evidence: ExecutionEvidence = { execution_status: 'execution_verified', t0_count: 0, expected_counterfactual_signal: true, signal_emitted: true, expected_gate_blocked: false, live_orders: 1, broker_fills: 1, nt_fills: 1, reconciled_fills: 1, matched: 1, unmatched_bt: 0, unmatched_live: 0, reason: null, fresh: true };
@@ -9,6 +9,23 @@ function candidate(targetId: string, n: number, extra: Partial<Candidate> = {}):
 function accounts(n = 4): string[] { return Array.from({ length: n }, (_, i) => `account-${i + 1}`); }
 const catalogHash = `sha256:${'a'.repeat(64)}`;
 function input(extra: Partial<PlannerInput> = {}): PlannerInput { return { input_as_of: asOf, freshness: { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 }, targets: [target('t1')], candidates: [1, 2, 3, 4].map((n) => candidate('t1', n)), seats: [], available_account_ids: accounts(), ...extra }; }
+function campaignAction(key: string, disposition: Action['disposition'], extra: Partial<Action> = {}): Action {
+  const base = { key, disposition, classification: 'certified' as SeatClassification, live_strategy_id: 1,
+    winner_id: seat.winner_id, fingerprint: 'fp-campaign', reason: disposition, projected_days: null };
+  if (disposition === 'replace_candidate') return { ...base, ...extra, disposition,
+    candidate_winner_id: '00000000-0000-0000-0000-000000000099', target_id: 'target-campaign', sim_account_id: 99, firm: 'Apex' };
+  return { ...base, ...extra, disposition } as Action;
+}
+function campaignDispatchers(calls: string[]): CampaignDispatchers {
+  return {
+    release: async (action) => { calls.push(`release:${action.key}`); return [{ applied: true, detail: 'released' }]; },
+    replace: async (action) => { calls.push(`replace:${action.key}`); return [{ applied: true, detail: 'replaced' }]; },
+    repair: async (action) => { calls.push(`repair:${action.key}`); return [{ applied: true, recorded: true, detail: 'recorded' }]; },
+  };
+}
+async function campaign(actions: Action[], dispatchers: CampaignDispatchers, options: Parameters<typeof applyCampaignActions>[2]) {
+  return applyCampaignActions(actions, async (operation) => operation(dispatchers), options);
+}
 function exactRow(extra: Record<string, unknown> = {}) {
   const target_identity = { strategy_type_id: 'orb', instrument_id: 'MNQ.v.0', contract_scale: 'micro', bracket_band: 'tight' };
   const hasher = new Bun.CryptoHasher('sha256'); hasher.update(JSON.stringify({ bracket_band: 'tight', contract_scale: 'micro', instrument_id: 'MNQ.v.0', strategy_type_id: 'orb' }));
@@ -260,6 +277,88 @@ describe('#1099 evidence velocity planner', () => {
   test('accepts only explicit already-applied idempotency as a non-applied release outcome', async () => {
     const action: Action = { key: 'release-idempotent', disposition: 'release_certified', classification: 'certified', live_strategy_id: 1, winner_id: seat.winner_id, fingerprint: 'fp-1', reason: 'certified', projected_days: null };
     expect(await applySelectedCertifiedReleases([action], async (operation) => operation(async () => [{ applied: false, detail: 'idempotent: already applied' }]))).toEqual([{ applied: false, detail: 'idempotent: already applied' }]);
+  });
+  test('observe mode accounts for every action without dispatching', async () => {
+    const calls: string[] = []; const actions = [
+      campaignAction('observe-release', 'release_certified'), campaignAction('observe-replace', 'replace_candidate'),
+      campaignAction('observe-repair', 'repair'), campaignAction('observe-keep', 'keep'), campaignAction('observe-blocked', 'blocked', { reason: 'open_position' }),
+    ];
+    const outcomes = await campaign(actions, campaignDispatchers(calls), { mode: 'observe' });
+    expect(calls).toEqual([]); expect(outcomes).toHaveLength(actions.length);
+    expect(outcomes.every((outcome) => outcome.dispatched === false && outcome.detail === 'skipped: observe mode')).toBe(true);
+  });
+  test('a stale plan dispatches nothing even in campaign mode', async () => {
+    const calls: string[] = []; const actions = [
+      campaignAction('stale-release', 'release_certified'), campaignAction('stale-replace', 'replace_candidate'),
+    ];
+    const outcomes = await campaign(actions, campaignDispatchers(calls), { mode: 'campaign', fresh: false });
+    expect(calls).toEqual([]); expect(outcomes).toHaveLength(actions.length);
+    expect(outcomes.every((outcome) => outcome.dispatched === false && outcome.detail === 'skipped: plan is not write-fresh')).toBe(true);
+  });
+  test('bounded_write dispatches releases and defers replacements and repairs', async () => {
+    const calls: string[] = []; const outcomes = await campaign([
+      campaignAction('bounded-release', 'release_certified'), campaignAction('bounded-replace', 'replace_candidate'), campaignAction('bounded-repair', 'repair'),
+    ], campaignDispatchers(calls), { mode: 'bounded_write', repairs: new Map([['bounded-repair', { outcome: 'verified_fixed', issue_reference: 'issue-1' }]]) });
+    expect(calls).toEqual(['release:bounded-release']);
+    expect(outcomes.map((outcome) => outcome.detail)).toEqual(['released', 'deferred: requires --mode campaign', 'deferred: requires --mode campaign']);
+  });
+  test('campaign dispatches release, replacement, and supplied verified repair', async () => {
+    const calls: string[] = []; const outcomes = await campaign([
+      campaignAction('campaign-release', 'release_certified'), campaignAction('campaign-replace', 'replace_candidate'), campaignAction('campaign-repair', 'repair'),
+    ], campaignDispatchers(calls), { mode: 'campaign', repairs: new Map([['campaign-repair', { outcome: 'verified_failed', issue_reference: 'issue-2' }]]) });
+    expect(calls).toEqual(['release:campaign-release', 'replace:campaign-replace', 'repair:campaign-repair']);
+    expect(outcomes.every((outcome) => outcome.dispatched)).toBe(true);
+  });
+  test('defers repairs without an independently verified resolution or fingerprint', async () => {
+    const calls: string[] = []; const outcomes = await campaign([
+      campaignAction('repair-unresolved', 'repair'), campaignAction('repair-no-fingerprint', 'repair', { fingerprint: null }),
+    ], campaignDispatchers(calls), { mode: 'campaign' });
+    expect(calls).toEqual([]);
+    expect(outcomes.map((outcome) => outcome.detail)).toEqual([
+      'deferred: repair requires a verified outcome and durable issue reference',
+      'deferred: repair requires an execution fingerprint',
+    ]);
+  });
+  test('keeps and blocked actions are reported without reaching dispatchers', async () => {
+    const calls: string[] = []; const outcomes = await campaign([
+      campaignAction('keep', 'keep'), campaignAction('blocked', 'blocked', { reason: 'open_position' }),
+    ], campaignDispatchers(calls), { mode: 'campaign' });
+    expect(calls).toEqual([]);
+    expect(outcomes).toMatchObject([
+      { dispatched: false, detail: 'skipped: no write for keep' },
+      { dispatched: false, detail: 'skipped: no write for blocked: open_position' },
+    ]);
+  });
+  test('caps seat-changing dispatches while allowing repair ledger records', async () => {
+    const calls: string[] = []; const outcomes = await campaign([
+      campaignAction('cap-release', 'release_certified'), campaignAction('cap-replace', 'replace_candidate'), campaignAction('cap-repair', 'repair'),
+    ], campaignDispatchers(calls), { mode: 'campaign', maxApply: 1, repairs: new Map([['cap-repair', { outcome: 'post_budget_rotation', issue_reference: 'issue-3' }]]) });
+    expect(calls).toEqual(['release:cap-release', 'repair:cap-repair']);
+    expect(outcomes[1]).toMatchObject({ dispatched: false, detail: 'refused: client seat-change cap' });
+  });
+  test('idempotent seat changes do not consume the client cap', async () => {
+    const calls: string[] = []; const dispatchers = campaignDispatchers(calls);
+    dispatchers.release = async (action) => { calls.push(`release:${action.key}`); return [{ applied: false, detail: 'idempotent: already applied' }]; };
+    const outcomes = await campaign([
+      campaignAction('idempotent-release', 'release_certified'), campaignAction('after-idempotent', 'replace_candidate'),
+    ], dispatchers, { mode: 'campaign', maxApply: 1 });
+    expect(calls).toEqual(['release:idempotent-release', 'replace:after-idempotent']);
+    expect(outcomes.every((outcome) => outcome.dispatched)).toBe(true);
+  });
+  test('replacement refusal aborts before later campaign actions dispatch', async () => {
+    const calls: string[] = []; const dispatchers = campaignDispatchers(calls);
+    dispatchers.replace = async (action) => { calls.push(`replace:${action.key}`); return [{ applied: false, detail: 'stale: candidate evidence' }]; };
+    await expect(campaign([
+      campaignAction('bad-replace', 'replace_candidate'), campaignAction('later-release', 'release_certified'),
+    ], dispatchers, { mode: 'campaign' })).rejects.toThrow('replace_candidate bad-replace not applied: stale: candidate evidence');
+    expect(calls).toEqual(['replace:bad-replace']);
+  });
+  test('rolls back supplied keys in order and accepts only explicit idempotency', async () => {
+    const calls: string[] = [];
+    const outcomes = await rollbackCampaignActions(['one', 'two'], async (operation) => operation(), async (key) => {
+      calls.push(key); return [{ rolled_back: key === 'one', detail: key === 'one' ? 'rolled back' : 'idempotent: already rolled back' }];
+    });
+    expect(calls).toEqual(['one', 'two']); expect(outcomes).toHaveLength(2);
   });
 });
 

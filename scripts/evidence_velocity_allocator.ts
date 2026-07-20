@@ -3,8 +3,9 @@
  * The planner is deliberately pure. The CLI reads data and, when asked to
  * record, persists the immutable plan body plus its seat actions. The migration
  * installs narrow release, replacement, repair-ledger, audit, and rollback
- * functions. Replacement dispatch remains deliberately disabled until the
- * shadow gate and evidence-classifier source are complete.
+ * functions. Observe mode makes no writes, bounded_write dispatches certified
+ * releases only, and campaign dispatches releases, replacements, and verified
+ * repair-ledger records. Rollback is the inverse path for applied actions.
  */
 import postgres from 'postgres';
 
@@ -450,9 +451,118 @@ export function planHash(plan: EvidenceVelocityPlan): string {
   const hasher = new Bun.CryptoHasher('sha256'); hasher.update(JSON.stringify(plan)); return hasher.digest('hex');
 }
 
-export type ApplyOutcome = { applied: boolean; detail: string };
+export type ApplyOutcome = { applied: boolean; detail: string; recorded?: boolean };
 export type ReleaseDispatcher = (action: Action) => Promise<ApplyOutcome[]>;
 export type ReleaseTransaction = (operation: (dispatch: ReleaseDispatcher) => Promise<ApplyOutcome[]>) => Promise<ApplyOutcome[]>;
+export type RepairResolution = {
+  outcome: 'verified_failed' | 'verified_fixed' | 'post_budget_rotation';
+  issue_reference: string;
+};
+export type CampaignDispatchers = {
+  release: (action: Action) => Promise<ApplyOutcome[]>;
+  replace: (action: Action) => Promise<ApplyOutcome[]>;
+  repair: (action: Action, resolution: RepairResolution) => Promise<ApplyOutcome[]>;
+};
+export type CampaignOutcome = ApplyOutcome & { key: string; disposition: Disposition; dispatched: boolean };
+export type CampaignTransaction = (
+  operation: (dispatchers: CampaignDispatchers) => Promise<CampaignOutcome[]>,
+) => Promise<CampaignOutcome[]>;
+export type RollbackOutcome = { rolled_back: boolean; detail: string };
+export type RollbackDispatcher = (key: string) => Promise<RollbackOutcome[]>;
+export type RollbackTransaction = (operation: () => Promise<RollbackOutcome[]>) => Promise<RollbackOutcome[]>;
+
+function boundedMaxApply(value: number | undefined): number {
+  if (value === undefined) return 10;
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(10, Math.floor(value)));
+}
+
+function skippedCampaignOutcome(action: Action, detail: string): CampaignOutcome {
+  return { applied: false, detail, key: action.key, disposition: action.disposition, dispatched: false };
+}
+
+function outcomeApplied(outcome: ApplyOutcome, disposition?: Disposition): boolean {
+  return disposition === 'repair' ? outcome.recorded ?? outcome.applied : outcome.applied;
+}
+
+async function checkedCampaignDispatch(
+  action: Action,
+  dispatcher: () => Promise<ApplyOutcome[]>,
+): Promise<CampaignOutcome[]> {
+  const outcomes = await dispatcher();
+  const label = action.disposition === 'release_certified' ? 'release' : action.disposition;
+  if (!outcomes.length) throw new Error(`${label} ${action.key} returned no outcome`);
+  const idempotentDetail = action.disposition === 'repair'
+    ? 'idempotent: already recorded'
+    : 'idempotent: already applied';
+  for (const outcome of outcomes) {
+    if (!outcomeApplied(outcome, action.disposition) && outcome.detail !== idempotentDetail) {
+      throw new Error(`${label} ${action.key} not applied: ${outcome.detail}`);
+    }
+  }
+  return outcomes.map((outcome) => ({ ...outcome, key: action.key, disposition: action.disposition, dispatched: true }));
+}
+
+/** Applies a plan in order, retaining an explicit outcome for every action. */
+export async function applyCampaignActions(
+  actions: readonly Action[], transaction: CampaignTransaction,
+  options: { mode: PlannerMode; repairs?: ReadonlyMap<string, RepairResolution>; maxApply?: number; fresh?: boolean },
+): Promise<CampaignOutcome[]> {
+  const maxApply = boundedMaxApply(options.maxApply);
+  return transaction(async (dispatchers) => {
+    const outcomes: CampaignOutcome[] = [];
+    let seatChanges = 0;
+    for (const action of actions) {
+      if (options.mode === 'observe') {
+        outcomes.push(skippedCampaignOutcome(action, 'skipped: observe mode'));
+        continue;
+      }
+      // A stale plan never reaches a dispatcher.  The database refuses stale
+      // writes too, but this keeps the client-side freshness guard the release
+      // path always had, and reports every action rather than aborting.
+      if (options.fresh === false) {
+        outcomes.push(skippedCampaignOutcome(action, 'skipped: plan is not write-fresh'));
+        continue;
+      }
+      if (action.disposition === 'keep') {
+        outcomes.push(skippedCampaignOutcome(action, 'skipped: no write for keep'));
+        continue;
+      }
+      if (action.disposition === 'blocked') {
+        outcomes.push(skippedCampaignOutcome(action, `skipped: no write for blocked: ${action.reason}`));
+        continue;
+      }
+      if (options.mode === 'bounded_write' && action.disposition !== 'release_certified') {
+        outcomes.push(skippedCampaignOutcome(action, 'deferred: requires --mode campaign'));
+        continue;
+      }
+      if (action.disposition === 'repair') {
+        if (!action.fingerprint) {
+          outcomes.push(skippedCampaignOutcome(action, 'deferred: repair requires an execution fingerprint'));
+          continue;
+        }
+        const resolution = options.repairs?.get(action.key);
+        if (!resolution) {
+          outcomes.push(skippedCampaignOutcome(action, 'deferred: repair requires a verified outcome and durable issue reference'));
+          continue;
+        }
+        outcomes.push(...await checkedCampaignDispatch(action, () => dispatchers.repair(action, resolution)));
+        continue;
+      }
+      if (seatChanges >= maxApply) {
+        outcomes.push(skippedCampaignOutcome(action, 'refused: client seat-change cap'));
+        continue;
+      }
+      const dispatcher = action.disposition === 'release_certified'
+        ? () => dispatchers.release(action)
+        : () => dispatchers.replace(action);
+      const dispatched = await checkedCampaignDispatch(action, dispatcher);
+      outcomes.push(...dispatched);
+      if (dispatched.some((outcome) => outcomeApplied(outcome, action.disposition))) seatChanges += 1;
+    }
+    return outcomes;
+  });
+}
 
 /**
  * Apply the complete selected release set as one all-or-nothing transaction.
@@ -463,17 +573,29 @@ export async function applySelectedCertifiedReleases(
   actions: readonly Action[], transaction: ReleaseTransaction,
 ): Promise<ApplyOutcome[]> {
   const selected = actions.filter((action) => action.disposition === 'release_certified');
-  return transaction(async (dispatch) => {
-    const outcomes: ApplyOutcome[] = [];
-    for (const action of selected) {
-      const results = await dispatch(action);
-      if (results.length === 0) throw new Error(`release ${action.key} returned no outcome`);
-      for (const outcome of results) {
-        if (!outcome.applied && outcome.detail !== 'idempotent: already applied') {
-          throw new Error(`release ${action.key} not applied: ${outcome.detail}`);
-        }
-        outcomes.push(outcome);
+  return transaction(async (release) => {
+    const outcomes = await applyCampaignActions(selected, async (operation) => operation({
+      release,
+      replace: async () => { throw new Error('replacement dispatcher unavailable'); },
+      repair: async () => { throw new Error('repair dispatcher unavailable'); },
+    }), { mode: 'bounded_write' });
+    return outcomes.map(({ key: _key, disposition: _disposition, dispatched: _dispatched, ...outcome }) => outcome);
+  });
+}
+
+/** Rolls back supplied action keys in order as one all-or-nothing transaction. */
+export async function rollbackCampaignActions(
+  keys: readonly string[], transaction: RollbackTransaction, dispatcher: RollbackDispatcher,
+): Promise<RollbackOutcome[]> {
+  return transaction(async () => {
+    const outcomes: RollbackOutcome[] = [];
+    for (const key of keys) {
+      const results = await dispatcher(key);
+      if (!results.length) throw new Error(`rollback ${key} returned no outcome`);
+      for (const outcome of results) if (!outcome.rolled_back && outcome.detail !== 'idempotent: already rolled back') {
+        throw new Error(`rollback ${key} not rolled back: ${outcome.detail}`);
       }
+      outcomes.push(...results);
     }
     return outcomes;
   });
@@ -484,10 +606,45 @@ function option(name: string): string | undefined {
   if (inline) return inline.slice(name.length + 1);
   const index = process.argv.indexOf(name); return index >= 0 ? process.argv[index + 1] : undefined;
 }
+function options(name: string): string[] {
+  const values: string[] = [];
+  for (let index = 0; index < process.argv.length; index += 1) {
+    const argument = process.argv[index];
+    if (argument.startsWith(`${name}=`)) values.push(argument.slice(name.length + 1));
+    else if (argument === name) {
+      const value = process.argv[index + 1];
+      if (!value || value.startsWith('--')) throw new Error(`${name} requires a value`);
+      values.push(value);
+      index += 1;
+    }
+  }
+  return values;
+}
 function parseMode(): PlannerMode {
   const mode = option('--mode') ?? 'observe';
   if (!['observe', 'bounded_write', 'campaign'].includes(mode)) throw new Error('--mode must be observe|bounded_write|campaign');
   return mode as PlannerMode;
+}
+function parseMaxApply(): number | undefined {
+  const values = options('--max-apply');
+  if (!values.length) return undefined;
+  if (values.length !== 1 || !values[0]) throw new Error('--max-apply must be an integer');
+  const value = values[0];
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed)) throw new Error('--max-apply must be an integer');
+  return Math.max(0, Math.min(10, parsed));
+}
+function parseRepairResolutions(): ReadonlyMap<string, RepairResolution> {
+  const resolutions = new Map<string, RepairResolution>();
+  for (const value of options('--repair')) {
+    const match = /^([^=]+)=(verified_failed|verified_fixed|post_budget_rotation):(.+)$/.exec(value);
+    if (!match || !match[1].trim() || !match[3].trim()) {
+      throw new Error('--repair must be <action_key>=<verified_failed|verified_fixed|post_budget_rotation>:<issue_reference>');
+    }
+    if (resolutions.has(match[1])) throw new Error(`duplicate --repair for ${match[1]}`);
+    resolutions.set(match[1], { outcome: match[2] as RepairResolution['outcome'], issue_reference: match[3] });
+  }
+  return resolutions;
 }
 
 type ExactTargetRow = {
@@ -680,28 +837,69 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
 async function main(): Promise<void> {
   const mode = parseMode(); const record = process.argv.includes('--record'); const apply = process.argv.includes('--apply');
   const confirm = process.argv.includes('--confirm'); const expectedHash = option('--plan-hash');
+  const rollbackKeys = options('--rollback'); const repairs = parseRepairResolutions(); const maxApply = parseMaxApply();
   const inputAsOf = option('--input-as-of'); const maxAgeHours = Number(option('--max-age-hours') ?? '26');
   const suppliedCatalogContentHash = option('--catalog-content-hash');
   const catalogContentHash = suppliedCatalogContentHash && /^sha256:[a-f0-9]{64}$/.test(suppliedCatalogContentHash)
     ? suppliedCatalogContentHash : null;
-  if (!inputAsOf) throw new Error('--input-as-of is required for a deterministic plan');
+  const planIdOption = option('--plan-id');
+  if (!rollbackKeys.length && !inputAsOf) throw new Error('--input-as-of is required for a deterministic plan');
   // Missing or malformed verification deliberately builds a catalog_stale plan
   // instead of treating a present persisted snapshot as fresh.
   if (!Number.isFinite(maxAgeHours) || maxAgeHours < 0) throw new Error('--max-age-hours must be non-negative');
+  if (apply && rollbackKeys.length) throw new Error('--rollback is mutually exclusive with --apply');
+  if (rollbackKeys.length && record) throw new Error('--rollback requires record-less operation against an existing plan');
+  const existingPlanId = planIdOption === undefined ? null : Number(planIdOption);
+  if (rollbackKeys.length && (!Number.isInteger(existingPlanId) || existingPlanId === null || existingPlanId <= 0)) {
+    throw new Error('--rollback requires --plan-id <id>');
+  }
   if (apply && (!record || !confirm || !expectedHash)) throw new Error('--apply requires --record --confirm --plan-hash');
   if (apply && mode === 'observe') throw new Error('--apply requires --mode bounded_write|campaign');
   const url = process.env.DATABASE_URL; if (!url) throw new Error('DATABASE_URL is required');
   const sql = postgres(url, { max: 1 });
   try {
-    const plan = buildPlan(await loadInput(sql, inputAsOf, maxAgeHours, catalogContentHash)); const hash = planHash(plan);
+    if (rollbackKeys.length) {
+      let rollbackTx: postgres.TransactionSql | null = null;
+      const outcomes = await rollbackCampaignActions(
+        rollbackKeys,
+        async (operation) => sql.begin(async (tx) => {
+          rollbackTx = tx;
+          return operation();
+        }),
+        async (key) => {
+          if (!rollbackTx) throw new Error('rollback transaction unavailable');
+          return rollbackTx<RollbackOutcome[]>`SELECT * FROM rollback_evidence_velocity_action(${existingPlanId!},${key})`;
+        },
+      );
+      process.stdout.write(JSON.stringify({ plan_id: existingPlanId, outcomes }, null, 2) + '\n');
+      return;
+    }
+    const plan = buildPlan(await loadInput(sql, inputAsOf!, maxAgeHours, catalogContentHash)); const hash = planHash(plan);
     if (apply && expectedHash !== hash) throw new Error('--plan-hash does not match generated plan');
     let planId: number | null = null;
     if (record) planId = await sql.begin((tx) => persistEvidenceVelocityPlan(tx, hash, mode, plan));
-    const outcomes: ApplyOutcome[] = [];
-    if (apply && planId !== null && plan.freshness.fresh) outcomes.push(...await applySelectedCertifiedReleases(
+    const outcomes: CampaignOutcome[] = [];
+    if (apply && planId !== null) outcomes.push(...await applyCampaignActions(
       plan.actions,
-      async (operation) => sql.begin(async (tx) => operation(async (action) =>
-        tx<ApplyOutcome[]>`SELECT * FROM apply_evidence_velocity_release(${planId!},${action.key})`)),
+      async (operation) => sql.begin(async (tx) => operation({
+        release: async (action) => tx<{ applied: boolean; detail: string }[]>`SELECT * FROM apply_evidence_velocity_release(${planId!},${action.key})`,
+        replace: async (action) => {
+          if (action.disposition !== 'replace_candidate' || !('candidate_winner_id' in action)) {
+            throw new Error(`replace_candidate ${action.key} missing replacement inputs`);
+          }
+          const replacement = action as ReplacementAction;
+          if (!replacement.candidate_winner_id || !replacement.target_id || !Number.isInteger(replacement.sim_account_id)) {
+            throw new Error(`replace_candidate ${action.key} missing replacement inputs`);
+          }
+          return tx<{ applied: boolean; detail: string }[]>`SELECT * FROM apply_evidence_velocity_replacement(${planId!},${action.key},${replacement.candidate_winner_id}::uuid,${replacement.target_id},${replacement.sim_account_id})`;
+        },
+        repair: async (action, resolution) => {
+          if (!action.fingerprint) throw new Error(`repair ${action.key} missing execution fingerprint`);
+          const results = await tx<{ recorded: boolean; detail: string }[]>`SELECT * FROM record_evidence_velocity_repair_cycle(${planId!},${action.live_strategy_id},${action.fingerprint},${action.classification},${resolution.outcome},${resolution.issue_reference})`;
+          return results.map((result) => ({ applied: result.recorded, recorded: result.recorded, detail: result.detail }));
+        },
+      })),
+      { mode, repairs, maxApply, fresh: plan.freshness.fresh },
     ));
     process.stdout.write(JSON.stringify({ plan_id: planId, plan_hash: hash, plan, outcomes }, null, 2) + '\n');
   } finally { await sql.end({ timeout: 5 }); }
