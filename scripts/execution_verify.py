@@ -1173,7 +1173,8 @@ def _epoch_seconds(ts) -> Optional[float]:
         return None
 
 
-def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, regimes, pnl_gap, fail_reason, dry_run):
+def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt, unmatched_live,
+             regimes, pnl_gap, fail_reason, dry_run):
     if dry_run or db is None:
         return
     if current_status == "grandfathered":
@@ -1216,7 +1217,7 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, regimes, pnl
     res = db.execute(
         text(
             "UPDATE live_strategies SET execution_status=:s, t0_count=:t0, "
-            "t1_count=:t1, t2_count=:t2, matched_trades=:m, "
+            "t1_count=:t1, t2_count=:t2, matched_trades=:m, unmatched_bt=:ubt, unmatched_live=:ulive, "
             "regime_buckets_covered=:r, pnl_gap=:pg, fail_reason=:fr, "
             "execution_verified_at=:va WHERE id=:sid"
         ),
@@ -1227,6 +1228,8 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, regimes, pnl
             "t1": t1,
             "t2": t2,
             "m": matched,
+            "ubt": unmatched_bt,
+            "ulive": unmatched_live,
             "r": regimes,
             "pg": pnl_gap,
             "fr": fail_reason,
@@ -1473,7 +1476,10 @@ def _defer_result(db, seat, args, reason, is_error_defer=False):
         except Exception:
             pass
     try:
-        _persist(db, sid, current_status, "verifying", 0, 0, 0, 0, 0, 0.0, reason, args.dry_run)
+        # #1142: unmatched counts stay NULL here — this defer never computed a
+        # backtest signal set, and a 0 would read downstream as a VERIFIED
+        # zero-opportunity window rather than as absent evidence.
+        _persist(db, sid, current_status, "verifying", 0, 0, 0, 0, None, None, 0, 0.0, reason, args.dry_run)
     except Exception as exc:
         reason = f"{reason}; persist error: {exc}"
     return {
@@ -1529,14 +1535,16 @@ def persist_seat_result(db, result, args) -> None:
                 pass
         _persist(db, sid, current_status, "verifying",
                  result.get("t0", 0), result.get("t1", 0), result.get("t2", 0),
-                 result.get("matched", 0), result.get("regimes", 0),
+                 result.get("matched", 0), result.get("unmatched_bt"), result.get("unmatched_live"),
+                 result.get("regimes", 0),
                  result.get("pnl_gap", 0.0),
                  result["reason"], args.dry_run)
         return
 
     _persist(
         db, sid, current_status, result["status"], result["t0"], result["t1"],
-        result["t2"], result["matched"], result["regimes"], result["pnl_gap"],
+        result["t2"], result["matched"], result.get("unmatched_bt"), result.get("unmatched_live"),
+        result["regimes"], result["pnl_gap"],
         result["reason"], args.dry_run,
     )
 

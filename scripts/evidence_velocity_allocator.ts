@@ -197,6 +197,11 @@ export function assessFreshness(input: FreshnessInput, inputAsOf: string): Fresh
   return { fresh: blockers.length === 0, blockers };
 }
 
+/** #1142: the seat's backtest counterfactual, unknown when no verify evidence exists. */
+export function expectedCounterfactualSignal(matched: number | null, unmatchedBt: number | null): boolean | null {
+  return unmatchedBt === null || unmatchedBt === undefined ? null : (matched ?? 0) + unmatchedBt > 0;
+}
+
 /** The classification is a total, ordered partition: it never infers health. */
 export function classifyEvidence(evidence: ExecutionEvidence, certified = false): SeatClassification {
   if (!evidence.fresh) return 'blocked_data';
@@ -631,9 +636,16 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
     (av.status='archetype_verified' AND av.lifecycle_status='certified') AS certificate_current_exact,ftb.enrolled_at::text,COALESCE(ls.matched_trades,0)::int matched_trades,
     COALESCE(ls.execution_verified_at,ls.updated_at,ftb.enrolled_at)::text AS evidence_as_of,
     ls.execution_status,ls.t0_count::int,
-    NULL::boolean AS expected_counterfactual_signal,
     COALESCE(ls.last_signal_time >= ftb.enrolled_at,false) AS signal_emitted,
-    NULL::boolean AS expected_gate_blocked,
+    -- #1142: current gate events now supply the gate fact. Scoped to the seat's
+    -- evidence epoch AND the freshness window so a stale block cannot mask a live
+    -- diagnosis. The counterfactual is derived in TS from the persisted unmatched
+    -- counts (expectedCounterfactualSignal) so that rule has one definition.
+    EXISTS(SELECT 1 FROM live_risk_block_events rbe
+      WHERE rbe.live_strategy_id=ls.id
+        AND rbe.last_blocked_at >= GREATEST(ftb.enrolled_at,COALESCE(ls.execution_evidence_reset_at,ftb.enrolled_at))
+        AND rbe.last_blocked_at >= ((${inputAsOf}::timestamptz - (${maxAgeHours}::numeric * interval '1 hour')) AT TIME ZONE 'UTC')
+    ) AS expected_gate_blocked,
     COALESCE((SELECT count(*) FROM live_orders lo WHERE lo.live_strategy_id=ls.id),0)::int AS live_orders,
     COALESCE((SELECT sum(lo.filled_quantity) FROM live_orders lo WHERE lo.live_strategy_id=ls.id),0)::int AS broker_fills,
     COALESCE((SELECT count(*) FROM live_orders lo JOIN nt_executions ne ON ne.matched_order_id=lo.id
@@ -641,7 +653,7 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
     COALESCE((SELECT count(*) FROM live_orders lo JOIN nt_executions ne ON ne.matched_order_id=lo.id
       WHERE lo.live_strategy_id=ls.id AND ne.reconciled_at IS NOT NULL AND ne.matched_position_id IS NOT NULL),0)::int AS reconciled_fills,
     COALESCE(ls.matched_trades,0)::int AS matched,
-    NULL::int AS unmatched_bt,NULL::int AS unmatched_live,ls.fail_reason
+    ls.unmatched_bt::int AS unmatched_bt,ls.unmatched_live::int AS unmatched_live,ls.fail_reason
     FROM live_strategies ls JOIN winners w ON w.id=ls.winner_id JOIN forward_test_bench ftb ON ftb.winner_id=ls.winner_id AND ftb.sim_account_id=ls.sim_account_id AND ftb.status IN ('testing','graduated')
     LEFT JOIN LATERAL (SELECT t.target_id,t.execution_fingerprint FROM archetype_catalog_targets t JOIN archetype_verdicts tav
       ON tav.archetype_key=t.archetype_key AND tav.key_schema_version=t.key_schema_version AND tav.execution_fingerprint=t.execution_fingerprint AND tav.fingerprint_schema_version=t.fingerprint_schema_version
@@ -659,7 +671,7 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
   const seatTimes = seatRows.map((seat) => seat.evidence_as_of);
   const verifierAsOf = verifierTimes.some((value) => !value) ? null : [...verifierTimes].sort()[0] ?? null;
   const seatAsOf = seatTimes.some((value) => !value) ? null : [...seatTimes].sort()[0] ?? null;
-  const seats: Seat[] = seatRows.map((row) => ({ ...row, evidence: { execution_status: row.execution_status, t0_count: row.t0_count, expected_counterfactual_signal: row.expected_counterfactual_signal, signal_emitted: row.signal_emitted, expected_gate_blocked: row.expected_gate_blocked, live_orders: row.live_orders, broker_fills: row.broker_fills, nt_fills: row.nt_fills, reconciled_fills: row.reconciled_fills, matched: row.matched, unmatched_bt: row.unmatched_bt, unmatched_live: row.unmatched_live, reason: row.fail_reason, fresh: true } }));
+  const seats: Seat[] = seatRows.map((row) => ({ ...row, evidence: { execution_status: row.execution_status, t0_count: row.t0_count, expected_counterfactual_signal: expectedCounterfactualSignal(row.matched, row.unmatched_bt), signal_emitted: row.signal_emitted, expected_gate_blocked: row.expected_gate_blocked, live_orders: row.live_orders, broker_fills: row.broker_fills, nt_fills: row.nt_fills, reconciled_fills: row.reconciled_fills, matched: row.matched, unmatched_bt: row.unmatched_bt, unmatched_live: row.unmatched_live, reason: row.fail_reason, fresh: true } }));
   return { input_as_of: inputAsOf, freshness: { catalog_as_of: snapshots[0].created_at,
     persisted_catalog_hash: snapshots[0].snapshot_hash, catalog_content_hash: catalogContentHash,
     archetype_verifier_as_of: verifierAsOf, seat_evidence_as_of: seatAsOf, max_age_hours: maxAgeHours },
