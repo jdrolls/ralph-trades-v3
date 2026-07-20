@@ -103,6 +103,46 @@ def test_all_lifecycle_lanes_and_blocker_precedence_are_explicit():
     assert report["certified_exact_keys"] == [entry(report, "type:keltner")["key"]]
 
 
+def test_firm_unavailable_is_soft_and_actionable_blockers_take_precedence():
+    theoretical = catalog.build_catalog([row("orb", firm_allowed=False)])
+    theoretical_target = theoretical["entries"][0]["targets"][0]
+    assert theoretical_target["lifecycle_status"] == "theoretical"
+    assert set(theoretical_target["blockers"]) == {"no_supply", "firm_unavailable"}
+    assert theoretical_target["primary_blocker"] == "no_supply"
+
+    candidate_backed = catalog.build_catalog([row("orb", candidates=("a",), firm_allowed=False)])
+    candidate_target = candidate_backed["entries"][0]["targets"][0]
+    assert candidate_target["lifecycle_status"] == "candidate_backed"
+    assert set(candidate_target["blockers"]) == {"no_edge_validated", "firm_unavailable"}
+    assert candidate_target["primary_blocker"] == "no_edge_validated"
+
+    eligible = catalog.build_catalog([row("orb", candidates=("a",), edge=("a",), firm_allowed=False)])
+    eligible_target = eligible["entries"][0]["targets"][0]
+    assert eligible_target["lifecycle_status"] == "eligible"
+    assert eligible_target["blockers"] == ["firm_unavailable"]
+    assert eligible_target["primary_blocker"] == "firm_unavailable"
+    assert catalog._primary_blocker({"firm_unavailable", "no_supply"}) == "no_supply"
+    assert catalog._primary_blocker({"firm_unavailable", "no_edge_validated"}) == "no_edge_validated"
+
+
+def test_disallowed_matrix_instruments_stay_blocked_in_catalog():
+    from src.core.firm_instrument_matrix import DISALLOWED, FIRMS, INSTRUMENTS, availability
+
+    # The SQL session_deploy_gate hard-exclude remains independently pinned by
+    # test_firm_matrix_sql_equivalence.py (instruments.active=false ≡ matrix exclusion).
+    for firm in FIRMS:
+        for instrument in INSTRUMENTS:
+            if availability(firm, instrument).state != DISALLOWED:
+                continue
+            report = catalog.build_catalog([
+                row("orb", instrument=instrument, instrument_active=False, firm_allowed=False),
+            ])
+            target = report["entries"][0]["targets"][0]
+            assert target["lifecycle_status"] == "blocked"
+            assert target["primary_blocker"] == "instrument_unavailable"
+            assert "instrument_unavailable" in target["blockers"]
+
+
 def test_duplicate_key_preserves_hard_blocker_and_unions_provenance():
     active = row("orb", candidates=("a",), edge=("a",))
     inactive = row("donchian", candidates=("b",), edge=("b",), instrument_active=False)

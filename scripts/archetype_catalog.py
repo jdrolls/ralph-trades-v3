@@ -25,8 +25,8 @@ LIFECYCLE = (
     "certified", "blocked", "superseded",
 )
 BLOCKER_PRECEDENCE = (
-    "unknown_schema", "instrument_unavailable", "roll", "firm_unavailable",
-    "no_supply", "no_edge_validated", "enrollment_guard", "capacity", "other",
+    "unknown_schema", "instrument_unavailable", "roll", "no_supply",
+    "no_edge_validated", "firm_unavailable", "enrollment_guard", "capacity", "other",
 )
 LANE_BY_STATE = {
     "theoretical": 0, "candidate_backed": 1, "eligible": 2,
@@ -132,7 +132,10 @@ def _state(aggregate: dict[str, Any]) -> tuple[str, list[str]]:
         blockers.add("roll")
     if not aggregate["firm_allowed"]:
         blockers.add("firm_unavailable")
-    hard = blockers - {"no_supply", "no_edge_validated"}
+    # #1148: firm availability is a deployment question, not a research one.
+    # UNKNOWN is not prohibited; DISALLOWED remains hard via instrument_unavailable
+    # and the SQL promotion hard-exclude.
+    hard = blockers - {"no_supply", "no_edge_validated", "firm_unavailable"}
     ordered = sorted(
         blockers,
         key=lambda item: BLOCKER_PRECEDENCE.index(item)

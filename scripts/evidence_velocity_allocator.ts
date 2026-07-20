@@ -280,10 +280,22 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
   }
   const ranked = [...input.targets].sort((a, b) => compareTargets(a, b, byTarget));
   const low = ranked.filter((target) => target.low_frequency);
+  const research = ranked.filter((target) => target.catalog_blockers.includes('firm_unavailable'));
   // A deterministic 25%-ish visibility reservation, then merit order.  This
   // only chooses which target receives a scarce first lane; it never bypasses legality.
   const quota = Math.min(low.length, Math.ceil(Math.min(capacity, ranked.length) * 0.25));
-  const firstPass = [...low.slice(0, quota), ...ranked.filter((target) => !low.slice(0, quota).includes(target))];
+  // #1148: reserve near-verified research depth (following #988's visibility
+  // precedent) without letting UNKNOWN firm availability outrank deployable depth.
+  // This only orders first-lane consideration; legality, freshness, and capacity still gate it.
+  const researchQuota = Math.min(research.length, Math.floor(Math.min(capacity, ranked.length) * 0.175));
+  const reserved = [...research.slice(0, researchQuota), ...low.slice(0, quota)];
+  const reservedTargets = new Set(reserved);
+  const researchTargets = new Set(research);
+  const firstPass = [
+    ...reserved.filter((target, index) => reserved.indexOf(target) === index),
+    ...ranked.filter((target) => !reservedTargets.has(target) && !researchTargets.has(target)),
+    ...ranked.filter((target) => !reservedTargets.has(target) && researchTargets.has(target)),
+  ];
   for (let lane = 1; lane <= 4; lane++) {
     const order = lane === 1 ? firstPass : ranked;
     for (const target of order) {
