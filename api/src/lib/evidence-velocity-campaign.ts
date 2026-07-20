@@ -13,6 +13,8 @@ export interface CampaignInput {
   audit?: Record<string, any>;
   capacity?: Record<string, any>;
   reverse_check?: Record<string, any>;
+  canary_config?: Record<string, any>;
+  canary_latest_event?: Record<string, any>;
   now?: Date;
 }
 
@@ -30,6 +32,10 @@ const asDate = (value: unknown) => {
   return parsed && !Number.isNaN(parsed.getTime()) ? parsed : null;
 };
 const array = (value: unknown): string[] => Array.isArray(value) ? value.map(String) : [];
+const nullableString = (value: unknown) => value === null || value === undefined ? null : String(value);
+const nullableNumber = (value: unknown) => value === null || value === undefined || !Number.isFinite(Number(value)) ? null : Number(value);
+const record = (value: unknown): Record<string, any> | null =>
+  value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : null;
 
 function lifecycle(target: Record<string, any>) {
   const blockers = array(target.blockers);
@@ -90,6 +96,60 @@ function targetProjection(target: Record<string, any>, persisted: string[], now:
   };
 }
 
+/**
+ * #1097 remediation/canary evidence, evaluated fail-closed.
+ *
+ * This was a hardcoded `unavailable_by_dependency` placeholder while #1097 was an open
+ * dependency. #1097 landed the canary actuator (append-only `canary_rollout_events` +
+ * `canary_rollout_config`) and the reverse-check producer now emits a real
+ * `canary_expected_commit_and_canary_first_verified` verdict, so the gate reads that
+ * evidence instead. Absence of evidence is never a pass.
+ */
+function remediationProjection(input: CampaignInput, now: Date) {
+  const actuatorMode = typeof input.canary_config?.mode === 'string' && input.canary_config.mode.trim()
+    ? input.canary_config.mode : null;
+  const actuator = {
+    wired: actuatorMode !== null, mode: actuatorMode,
+    max_actions_per_run: nullableNumber(input.canary_config?.max_actions_per_run),
+    updated_at: nullableString(input.canary_config?.updated_at),
+    updated_by: nullableString(input.canary_config?.updated_by),
+  };
+  const event = input.canary_latest_event;
+  const latest_event = event ? {
+    id: nullableString(event.id), action: nullableString(event.action),
+    from_phase: nullableString(event.from_phase), to_phase: nullableString(event.to_phase),
+    target_commit: nullableString(event.target_commit), rollback_to_commit: nullableString(event.rollback_to_commit),
+    created_at: nullableString(event.created_at),
+  } : null;
+  const receipt = input.reverse_check;
+  const receipt_fresh = !!receipt && ageIsFresh(receipt.run_at, now);
+  // The receipt's `checks` column can arrive as jsonb (array) or as text; a payload we
+  // cannot parse into an array is missing evidence, not passing evidence.
+  let receiptChecks: unknown = receipt?.checks;
+  if (typeof receiptChecks === 'string') {
+    try { receiptChecks = JSON.parse(receiptChecks); } catch { receiptChecks = null; }
+  }
+  const canaryCheck = Array.isArray(receiptChecks)
+    ? receiptChecks.map(record).find((check) => check?.id === 'canary_expected_commit_and_canary_first_verified') ?? null
+    : null;
+  const deploy_verification = {
+    present: canaryCheck !== null, ok: canaryCheck?.ok === true,
+    receipt_run_at: nullableString(receipt?.run_at), receipt_fresh,
+    evidence: record(canaryCheck?.evidence),
+  };
+  const reasons: string[] = [];
+  if (!actuator.wired) reasons.push('actuator_not_wired');
+  if (!receipt) reasons.push('reverse_check_receipt_missing');
+  else if (!receipt_fresh) reasons.push('reverse_check_receipt_stale');
+  if (!canaryCheck) reasons.push('canary_deploy_verification_missing');
+  else if (!deploy_verification.ok) reasons.push('canary_deploy_verification_failed');
+  // Zero events is an idle-but-wired actuator; a trailing failure/rollback is an unresolved rollout.
+  if (latest_event && ['slo_fail', 'rollback'].includes(latest_event.action ?? '')) {
+    reasons.push('canary_rollout_in_failed_state');
+  }
+  return { issue: 1097, available: reasons.length === 0, reasons, actuator, latest_event, deploy_verification };
+}
+
 export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination = { limit: 50, offset: 0 }) {
   if (!input.snapshot) throw new Error('exactly one current catalog snapshot is required');
   const now = input.now ?? new Date();
@@ -125,6 +185,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
   const capacityExceeded = capacityMeasured
     && number(observedCapacity.active_bench_accounts) > number(observedCapacity.safe_capacity_ceiling);
   const observeOnly = latestPlan?.mode === 'observe';
+  const remediation = remediationProjection(input, now);
   const mutationRows = input.daily_mutations ?? [];
   const mutationDays = mutationRows.map((row) => ({
     trading_date: String(row.trading_date ?? ''), mutations: number(row.mutations),
@@ -172,7 +233,9 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     { id: 'safe_capacity_ceiling_exceeded', blocking: true, ok: !capacityExceeded,
       evidence: { active_bench_accounts: number(observedCapacity.active_bench_accounts),
         safe_capacity_ceiling: observedCapacity.safe_capacity_ceiling ?? null, measured_at: observedCapacity.measured_at ?? null } },
-    { id: 'issue_1097_remediation_or_canary_required', blocking: true, ok: false, evidence: { issue: 1097, remediation: 'unavailable_by_dependency' } },
+    { id: 'issue_1097_remediation_or_canary_required', blocking: true, ok: remediation.available,
+      evidence: { issue: 1097, reasons: remediation.reasons, actuator: remediation.actuator,
+        latest_event: remediation.latest_event, deploy_verification: remediation.deploy_verification } },
     { id: 'observe_only_current_mode', blocking: true, ok: observeOnly, evidence: { plan_id: latestPlan?.id ?? null, mode: latestPlan?.mode ?? null } },
     { id: 'identity_available', blocking: true, ok: identityAvailable, evidence: { unavailable_target_ids: exact.filter((target) => target.identity_unavailable).map((target) => target.target_id) } },
   ];
@@ -208,7 +271,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       active_bench_accounts: number(observedCapacity.active_bench_accounts), occupied_active_bench_seats: number(observedCapacity.occupied_active_bench_seats),
       cold_spares: number(observedCapacity.cold_spares), safe_capacity_ceiling: observedCapacity.safe_capacity_ceiling ?? null,
       measured_at: observedCapacity.measured_at ?? null },
-    remediation: { issue: 1097, available: false, evidence: 'unavailable_by_dependency' },
+    remediation,
     breadth: { exact_targets: exact.length, unique_strategy_types: new Set(typed.map((target) => target.strategy_type_id).filter(Boolean)).size,
       unique_categories: new Set(typed.map((target) => target.strategy_category).filter(Boolean)).size,
       unique_instruments: new Set(typed.map((target) => target.instrument_id).filter(Boolean)).size,

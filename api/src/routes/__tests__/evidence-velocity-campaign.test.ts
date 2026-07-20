@@ -50,8 +50,27 @@ function healthyResponses(overrides: Record<string, any> = {}) {
     overrides.persistedBlockers ?? [],
     overrides.audit ?? [{ duplicate_bench_winners: 0, bench_multi_occupancy: 0, duplicate_live_winners: 0, live_multi_occupancy: 0, bench_without_live: 0, live_without_bench: 0, ledger_divergence: 0 }],
     overrides.capacity ?? [{ configured_numbered_accounts: 8, active_bench_accounts: 8, occupied_active_bench_seats: 2, cold_spares: 6, safe_capacity_ceiling: null, measured_at: null }],
+    overrides.reverseCheck ?? [], overrides.canaryConfig ?? [], overrides.canaryEvent ?? [],
   ];
 }
+const canaryCheck = (ok = true) => ({ id: 'canary_expected_commit_and_canary_first_verified', blocking: true, ok,
+  evidence: { result: ok ? 'pass' : 'fail', expected_commit: 'abc1234', reasons: ok ? [] : ['running_commit_mismatch'] } });
+const canaryConfigRow = { id: 1, mode: 'observe', max_actions_per_run: 1, updated_at: now.toISOString(), updated_by: 'migration:#1097-slice-4' };
+// Every #1097 gate condition satisfied — the only fixture from which `available` may be true.
+function remediationGreen(overrides: Record<string, any> = {}) {
+  return healthyResponses({
+    reverseCheck: [{ id: 3, receipt_hash: 'sha256:receipt', run_at: now.toISOString(), status: 'ok', plan_id: 11,
+      checks: [canaryCheck(true)], payload: {} }],
+    canaryConfig: [canaryConfigRow], canaryEvent: [], ...overrides,
+  });
+}
+// Asserts 200 so a data-contract 500 can never make a "does not contain X" assertion pass vacuously.
+const campaign = async (rows: any[]) => {
+  responses = rows;
+  const response = await router.request('/api/forward-test/campaign', { headers: auth });
+  expect(response.status).toBe(200);
+  return response.json();
+};
 
 beforeAll(async () => {
   router = (await import('../evidence-velocity-campaign')).default;
@@ -298,7 +317,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
   test('does not contain phantom controller, audit, capacity, remediation, or target columns', async () => {
     responses = healthyResponses();
     expect((await router.request('/api/forward-test/campaign', { headers: auth })).status).toBe(200);
-    expect(queries).toHaveLength(11);
+    expect(queries).toHaveLength(13);
     expect(queries[0]).toContain('FROM archetype_catalog_snapshots');
     expect(queries[1]).toContain('FROM archetype_catalog_targets');
     expect(queries[2]).toContain('FROM archetype_certificate_events');
@@ -319,6 +338,94 @@ describe('authenticated evidence-velocity campaign projection', () => {
     const sqlText = queries.join('\n');
     for (const phantom of ['evidence_velocity_controller_runs', 'evidence_velocity_ledger_audits', 'evidence_velocity_capacity', 'evidence_velocity_remediation', 'pooled_matched_trades', 'required_matched_trades', 't.velocity_per_day', 't.current_lane']) {
       expect(sqlText).not.toContain(phantom);
+    }
+  });
+});
+
+// #1100: the #1097 gate was a hardcoded `ok:false` / `unavailable_by_dependency` placeholder,
+// which made activation_readiness structurally unreachable. It now reads real evidence, fail-closed.
+describe('#1097 remediation/canary gate reads real evidence and fails closed', () => {
+  test('queries the canary actuator config and its latest rollout event', async () => {
+    await campaign(remediationGreen());
+    expect(queries[11]).toContain('FROM canary_rollout_config');
+    expect(queries[12]).toContain('FROM canary_rollout_events');
+  });
+
+  test('passes only when the actuator is wired and a fresh receipt verifies canary-first deploy', async () => {
+    const body = await campaign(remediationGreen());
+    const check = body.slo.checks.find((entry: any) => entry.id === 'issue_1097_remediation_or_canary_required');
+    expect(check.ok).toBe(true);
+    expect(body.remediation).toMatchObject({ issue: 1097, available: true, reasons: [] });
+    expect(body.remediation.actuator).toMatchObject({ wired: true, mode: 'observe', max_actions_per_run: 1 });
+    expect(body.remediation.deploy_verification).toMatchObject({ present: true, ok: true, receipt_fresh: true });
+    expect(body.slo.stop_conditions).not.toContain('issue_1097_remediation_or_canary_required');
+    expect(body.slo.alerts).not.toContain('issue_1097_remediation_or_canary_unavailable');
+  });
+
+  test('fails closed when the canary actuator config is absent', async () => {
+    const body = await campaign(remediationGreen({ canaryConfig: [] }));
+    expect(body.remediation.available).toBe(false);
+    expect(body.remediation.reasons).toContain('actuator_not_wired');
+    expect(body.remediation.actuator).toMatchObject({ wired: false, mode: null });
+    expect(body.slo.stop_conditions).toContain('issue_1097_remediation_or_canary_required');
+  });
+
+  test('fails closed when no reverse-check receipt exists', async () => {
+    const body = await campaign(remediationGreen({ reverseCheck: [] }));
+    expect(body.remediation.available).toBe(false);
+    expect(body.remediation.reasons).toEqual(['reverse_check_receipt_missing', 'canary_deploy_verification_missing']);
+  });
+
+  test('fails closed when the receipt is older than the 26h freshness ceiling', async () => {
+    const stale = new Date(now.getTime() - 27 * 3_600_000).toISOString();
+    const body = await campaign(remediationGreen({ reverseCheck: [{ id: 3, run_at: stale, status: 'ok', plan_id: 11, checks: [canaryCheck(true)], payload: {} }] }));
+    expect(body.remediation.available).toBe(false);
+    expect(body.remediation.reasons).toContain('reverse_check_receipt_stale');
+    expect(body.remediation.deploy_verification).toMatchObject({ present: true, ok: true, receipt_fresh: false });
+  });
+
+  test('fails closed when the receipt reports a failed canary deploy verification', async () => {
+    const body = await campaign(remediationGreen({ reverseCheck: [{ id: 3, run_at: now.toISOString(), status: 'degraded', plan_id: 11, checks: [canaryCheck(false)], payload: {} }] }));
+    expect(body.remediation.available).toBe(false);
+    expect(body.remediation.reasons).toContain('canary_deploy_verification_failed');
+    expect(body.remediation.deploy_verification.evidence).toMatchObject({ result: 'fail' });
+  });
+
+  // Plumbing-correct-but-payload-broken: a receipt row exists and parses, yet carries no canary verdict.
+  test.each([
+    ['receipt with unrelated checks only', [{ id: 'allocator_planned_writes_equal_applied_writes', ok: true }]],
+    ['receipt with an empty checks array', []],
+    ['receipt whose checks column is unparseable text', '{not-json'],
+    ['receipt whose checks column is a scalar', 42],
+  ])('fails closed for a %s', async (_label, checks) => {
+    const body = await campaign(remediationGreen({ reverseCheck: [{ id: 3, run_at: now.toISOString(), status: 'ok', plan_id: 11, checks, payload: {} }] }));
+    expect(body.remediation.available).toBe(false);
+    expect(body.remediation.reasons).toContain('canary_deploy_verification_missing');
+    expect(body.remediation.deploy_verification).toMatchObject({ present: false, ok: false, evidence: null });
+  });
+
+  test('accepts a JSON-encoded checks column from a text-typed receipt', async () => {
+    const body = await campaign(remediationGreen({ reverseCheck: [{ id: 3, run_at: now.toISOString(), status: 'ok', plan_id: 11, checks: JSON.stringify([canaryCheck(true)]), payload: {} }] }));
+    expect(body.remediation.available).toBe(true);
+  });
+
+  test.each(['slo_fail', 'rollback'])('fails closed while the latest rollout event is %s', async (action) => {
+    const body = await campaign(remediationGreen({ canaryEvent: [{ id: 42, event_hash: 'sha256:e', feature_name: 'exec-fidelity', action, from_phase: 'canary', to_phase: 'disabled', target_commit: 'abc1234', rollback_to_commit: 'def5678', created_at: now.toISOString() }] }));
+    expect(body.remediation.available).toBe(false);
+    expect(body.remediation.reasons).toContain('canary_rollout_in_failed_state');
+    expect(body.remediation.latest_event).toMatchObject({ action, target_commit: 'abc1234', rollback_to_commit: 'def5678' });
+  });
+
+  test('treats a successful promotion event as resolved, not a failure', async () => {
+    const body = await campaign(remediationGreen({ canaryEvent: [{ id: 43, action: 'promote_stable', from_phase: 'canary', to_phase: 'stable', target_commit: 'abc1234', rollback_to_commit: 'def5678', created_at: now.toISOString() }] }));
+    expect(body.remediation.available).toBe(true);
+    expect(body.remediation.reasons).toEqual([]);
+  });
+
+  test('never emits the retired unavailable_by_dependency placeholder on any path', async () => {
+    for (const rows of [remediationGreen(), remediationGreen({ canaryConfig: [], reverseCheck: [] }), healthyResponses()]) {
+      const body = await campaign(rows);
+      expect(JSON.stringify(body)).not.toContain('unavailable_by_dependency');
     }
   });
 });
