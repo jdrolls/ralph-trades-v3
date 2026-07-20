@@ -148,9 +148,17 @@ def _state(aggregate: dict[str, Any]) -> tuple[str, list[str]]:
     if aggregate["certified"]:
         return "certified", ordered
     if aggregate["supply"] <= 0:
-        return "theoretical", sorted(set(ordered) | {"no_supply"})
+        return "theoretical", sorted(
+            set(ordered) | {"no_supply"},
+            key=lambda item: BLOCKER_PRECEDENCE.index(item)
+            if item in BLOCKER_PRECEDENCE else len(BLOCKER_PRECEDENCE),
+        )
     if aggregate["edge_validated_supply"] <= 0:
-        return "candidate_backed", sorted(set(ordered) | {"no_edge_validated"})
+        return "candidate_backed", sorted(
+            set(ordered) | {"no_edge_validated"},
+            key=lambda item: BLOCKER_PRECEDENCE.index(item)
+            if item in BLOCKER_PRECEDENCE else len(BLOCKER_PRECEDENCE),
+        )
     if aggregate["certifying"] or aggregate["reopened"]:
         return "certifying", ordered
     return "eligible", ordered

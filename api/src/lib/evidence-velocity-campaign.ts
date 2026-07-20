@@ -21,6 +21,9 @@ const MAX_FRESHNESS_HOURS = 26;
 const MAX_CONTROLLER_MUTATIONS_PER_DAY = 10;
 const LOW_FREQUENCY_SHARE_LIMIT = 0.25;
 const LOW_FREQUENCY_SHARE_TOLERANCE = 0.05;
+// Keep in sync with scripts/archetype_catalog.py::_state(): #1148 makes firm
+// availability a soft research attribute, not a lifecycle terminator.
+export const CATALOG_SOFT_BLOCKERS: ReadonlySet<string> = new Set(['no_supply', 'no_edge_validated', 'firm_unavailable']);
 const number = (value: unknown, fallback = 0) => Number.isFinite(Number(value)) ? Number(value) : fallback;
 const asDate = (value: unknown) => {
   const parsed = value ? new Date(String(value)) : null;
@@ -31,7 +34,7 @@ const array = (value: unknown): string[] => Array.isArray(value) ? value.map(Str
 function lifecycle(target: Record<string, any>) {
   const blockers = array(target.blockers);
   const hardBlocked = target.lifecycle_status === 'blocked'
-    || blockers.some((blocker) => !['no_supply', 'no_edge_validated'].includes(blocker));
+    || blockers.some((blocker) => !CATALOG_SOFT_BLOCKERS.has(blocker));
   if (hardBlocked) return 'blocked';
   if (target.latest_event_lifecycle === 'superseded') return 'superseded';
   if (target.current_status === 'archetype_verified' && target.latest_event_lifecycle === 'certified'

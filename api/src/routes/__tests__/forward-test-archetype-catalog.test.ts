@@ -98,8 +98,8 @@ describe('authenticated archetype catalog read model', () => {
     expect(body.counts.lanes).toEqual({ '0': 1, '1': 1, '2': 1, '3': 1, '4': 1 });
     expect(body.certified_exact_keys).toEqual(['E']);
     expect(body.blockers).toEqual({
-      unknown_schema: 0, instrument_unavailable: 0, roll: 0, firm_unavailable: 0,
-      no_supply: 1, no_edge_validated: 1, enrollment_guard: 0, capacity: 0, other: 0,
+      unknown_schema: 0, instrument_unavailable: 0, roll: 0, no_supply: 1,
+      no_edge_validated: 1, firm_unavailable: 0, enrollment_guard: 0, capacity: 0, other: 0,
     });
     expect(body.history[0].event_type).toBe('superseded');
     expect(body.entries[2].targets[0]).toMatchObject({
@@ -126,6 +126,16 @@ describe('authenticated archetype catalog read model', () => {
     expect(body.entries[0].lifecycle_status).toBe('blocked');
     expect(body.entries[0].lane).toBe(0);
     expect(body.certified_exact_keys).toEqual([]);
+  });
+
+  test('preserves eligible firm-unavailable targets and matching lane/state histograms', async () => {
+    responses = [snapshot(1), [target('A', 'eligible', 2, {
+      blockers: ['firm_unavailable'], primary_blocker: 'firm_unavailable',
+    })], []];
+    const body = await (await router.request('/api/forward-test/archetype-catalog', { headers: auth })).json();
+    expect(body.entries[0]).toMatchObject({ lifecycle_status: 'eligible', lane: 2 });
+    expect(body.entries[0].targets[0]).toMatchObject({ lifecycle_status: 'eligible', lane: 2 });
+    expect(body.counts).toMatchObject({ lanes: { '2': 1, '0': 0 }, states: { eligible: 1 } });
   });
 
   test('snapshot certification without exact current proof becomes certifying', async () => {

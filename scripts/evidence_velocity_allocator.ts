@@ -279,25 +279,29 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
     }
   }
   const ranked = [...input.targets].sort((a, b) => compareTargets(a, b, byTarget));
-  const low = ranked.filter((target) => target.low_frequency);
-  const research = ranked.filter((target) => target.catalog_blockers.includes('firm_unavailable'));
+  const isResearch = (target: CatalogTarget) => target.catalog_blockers.includes('firm_unavailable');
+  const research = ranked.filter(isResearch);
+  const lowDeployable = ranked.filter((target) => target.low_frequency && !isResearch(target));
+  const initialFreeCapacity = capacity;
   // A deterministic 25%-ish visibility reservation, then merit order.  This
   // only chooses which target receives a scarce first lane; it never bypasses legality.
-  const quota = Math.min(low.length, Math.ceil(Math.min(capacity, ranked.length) * 0.25));
-  // #1148: reserve near-verified research depth (following #988's visibility
-  // precedent) without letting UNKNOWN firm availability outrank deployable depth.
-  // This only orders first-lane consideration; legality, freshness, and capacity still gate it.
-  const researchQuota = Math.min(research.length, Math.floor(Math.min(capacity, ranked.length) * 0.175));
-  const reserved = [...research.slice(0, researchQuota), ...low.slice(0, quota)];
-  const reservedTargets = new Set(reserved);
-  const researchTargets = new Set(research);
+  const quota = Math.min(lowDeployable.length, Math.ceil(Math.min(initialFreeCapacity, ranked.length) * 0.25));
+  const lowReserved = lowDeployable.slice(0, quota);
+  const lowReservedTargets = new Set(lowReserved);
+  // #1148: this is both a first-lane research floor and a whole-plan seat cap.
+  // It is derived once from initial free capacity; every grant below observes it.
+  const researchCap = Math.floor(initialFreeCapacity * 0.175);
+  let researchGranted = 0;
   const firstPass = [
-    ...reserved.filter((target, index) => reserved.indexOf(target) === index),
-    ...ranked.filter((target) => !reservedTargets.has(target) && !researchTargets.has(target)),
-    ...ranked.filter((target) => !reservedTargets.has(target) && researchTargets.has(target)),
+    ...research,
+    ...lowReserved,
+    ...ranked.filter((target) => !isResearch(target) && !lowReservedTargets.has(target)),
   ];
   for (let lane = 1; lane <= 4; lane++) {
-    const order = lane === 1 ? firstPass : ranked;
+    const order = lane === 1 ? firstPass : [
+      ...ranked.filter((target) => !isResearch(target)),
+      ...research,
+    ];
     for (const target of order) {
       const allocation = allocations.get(target.target_id)!;
       if (target.certificate_current_exact || target.inherited_same_fingerprint) {
@@ -317,12 +321,17 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
         continue;
       }
       if (!freshness.fresh) { if (lane === 1) allocation.blockers.push('blocked_data'); continue; }
+      if (isResearch(target) && researchGranted >= researchCap) {
+        if (!allocation.blockers.includes('capacity')) allocation.blockers.push('capacity');
+        continue;
+      }
       if (capacity === 0) { if (lane === 1) allocation.blockers.push('capacity'); continue; }
       const chosen = legal[0];
       const account = freeAccounts.find((id) => !usedAccounts.has(id));
       if (!account) { if (lane === 1) allocation.blockers.push('capacity'); continue; }
       allocation.lanes.push({ lane, winner_id: chosen.winner_id, sim_account_id: account, blocker: null, reason: 'selected' });
       usedWinners.add(chosen.winner_id); usedAccounts.add(account); capacity--;
+      if (isResearch(target)) researchGranted++;
     }
   }
   for (const target of input.targets) {

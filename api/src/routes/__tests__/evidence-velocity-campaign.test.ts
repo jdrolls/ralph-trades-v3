@@ -119,6 +119,16 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(body.catalog.certified_unique_keys).toBe(0);
   });
 
+  test('keeps a firm-unavailable eligible target in its catalog lifecycle and lane', async () => {
+    responses = healthyResponses({ targets: [target('research', {
+      lifecycle_status: 'eligible', lane: 2, blockers: ['firm_unavailable'],
+      current_status: null, latest_event_type: null, latest_event_lifecycle: null,
+    })] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(body.targets.items[0]).toMatchObject({ lifecycle: 'eligible', lane: 2, blockers: ['firm_unavailable'] });
+    expect(body).toMatchObject({ lanes: { '2': 1 }, states: { eligible: 1 }, blockers: { firm_unavailable: 1 } });
+  });
+
   test('never counts a superseded fingerprint as certified current evidence', async () => {
     responses = healthyResponses({ targets: [target('old', { lifecycle_status: 'certified', current_status: 'archetype_verified', latest_event_lifecycle: 'superseded' })] });
     const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
