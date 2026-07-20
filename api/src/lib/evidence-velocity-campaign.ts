@@ -146,13 +146,17 @@ function remediationProjection(input: CampaignInput, now: Date) {
   const canaryEvidence = record(canaryCheck?.evidence);
   // Mirror the producer's own verdict (scripts/campaign_reverse_checks.py): a bare `ok:true`
   // with no evidence payload is not a verified deploy. 'not_applicable' is accepted only for
-  // the producer's exact no-promotion reason.
+  // the producer's exact no-promotion reason. Applied per ENTRY — validating only the first
+  // duplicate would let a second, contradictory entry ride along.
+  const entryVerified = (check: Record<string, any> | null) => {
+    const evidence = record(check?.evidence);
+    const result = nullableString(evidence?.result);
+    return check?.ok === true && check?.blocking === true
+      && (result === 'pass'
+        || (result === 'not_applicable' && array(evidence?.reasons).join(',') === 'no_promoted_canary_rollout'));
+  };
   const evidenceResult = nullableString(canaryEvidence?.result);
-  const evidenceVerified = evidenceResult === 'pass'
-    || (evidenceResult === 'not_applicable' && array(canaryEvidence?.reasons).join(',') === 'no_promoted_canary_rollout');
-  const deployVerified = canaryChecks.length > 0
-    && canaryChecks.every((check) => check?.ok === true && check?.blocking === true)
-    && evidenceVerified;
+  const deployVerified = canaryChecks.length > 0 && canaryChecks.every(entryVerified);
   const deploy_verification = {
     present: canaryCheck !== null, matching_checks: canaryChecks.length, ok: deployVerified,
     evidence_result: evidenceResult, receipt_run_at: nullableString(receipt?.run_at), receipt_fresh,

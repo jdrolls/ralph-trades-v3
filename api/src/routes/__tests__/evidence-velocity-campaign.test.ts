@@ -471,11 +471,25 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
     expect(body.remediation.reasons).toContain('canary_deploy_verification_failed');
   });
 
-  test('requires ALL duplicate canary entries to agree, not just the first', async () => {
+  // Evidence is validated per ENTRY, not just on the first match — a green first duplicate
+  // must not carry a contradictory second one through (cross-vendor review round 2).
+  test.each([
+    ['a failing duplicate', canaryCheck(false)],
+    ['a duplicate with no evidence', { id: 'canary_expected_commit_and_canary_first_verified', blocking: true, ok: true }],
+    ['a duplicate with an inconclusive verdict', canaryCheck(true, { evidence: { result: 'inconclusive' } })],
+    ['a non-blocking duplicate', canaryCheck(true, { blocking: false })],
+  ])('requires ALL duplicate canary entries to agree — rejects %s after a green first', async (_label, second) => {
     const body = await campaign(remediationGreen({ reverseCheck: [{ id: 3, run_at: now.toISOString(), status: 'ok', plan_id: 11,
-      checks: [canaryCheck(true), canaryCheck(false)], payload: {} }] }));
+      checks: [canaryCheck(true), second], payload: {} }] }));
     expect(body.remediation.available).toBe(false);
     expect(body.remediation.reasons).toContain('canary_deploy_verification_failed');
+    expect(body.remediation.deploy_verification.matching_checks).toBe(2);
+  });
+
+  test('accepts genuinely-agreeing duplicate entries', async () => {
+    const body = await campaign(remediationGreen({ reverseCheck: [{ id: 3, run_at: now.toISOString(), status: 'ok', plan_id: 11,
+      checks: [canaryCheck(true), canaryCheck(true)], payload: {} }] }));
+    expect(body.remediation.available).toBe(true);
     expect(body.remediation.deploy_verification.matching_checks).toBe(2);
   });
 
@@ -490,6 +504,28 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
     const skewed = new Date(now.getTime() + 60_000).toISOString();
     const body = await campaign(remediationGreen({ reverseCheck: [{ id: 3, run_at: skewed, status: 'ok', plan_id: 11, checks: [canaryCheck(true)], payload: {} }] }));
     expect(body.remediation.available).toBe(true);
+  });
+
+  // Property: across a cross-product of degenerate inputs, `available` is true ONLY when the
+  // canonical green shape is present. Guards against a future edit re-opening a fail-open path.
+  test('never reports available on any degenerate input shape', async () => {
+    const receipts = [undefined, null, {}, { run_at: null }, { run_at: 'not-a-date', checks: [canaryCheck(true)] },
+      { run_at: now.toISOString() }, { run_at: now.toISOString(), checks: null },
+      { run_at: now.toISOString(), checks: {} }, { run_at: now.toISOString(), checks: [null] },
+      { run_at: now.toISOString(), checks: [canaryCheck(true, { evidence: null })] },
+      { run_at: now.toISOString(), checks: [canaryCheck(true, { evidence: [] })] },
+      { run_at: now.toISOString(), checks: [canaryCheck(true, { ok: 'true' })] },
+      { run_at: new Date(now.getTime() + 86_400_000).toISOString(), checks: [canaryCheck(true)] }];
+    const configs = [undefined, null, {}, { mode: '' }, { mode: '   ' }, { mode: null }, { mode: 42 }];
+    for (const receipt of receipts) {
+      for (const config of configs) {
+        const body = await campaign(remediationGreen({
+          reverseCheck: receipt === undefined ? [] : [receipt], canaryConfig: config === undefined ? [] : [config],
+        }));
+        expect(body.remediation.available).toBe(false);
+        expect(body.remediation.reasons.length).toBeGreaterThan(0);
+      }
+    }
   });
 
   test('never emits the retired unavailable_by_dependency placeholder on any path', async () => {
