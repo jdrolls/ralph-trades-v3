@@ -55,7 +55,9 @@ function healthyResponses(overrides: Record<string, any> = {}) {
 }
 const canaryCheck = (ok = true, extra: Record<string, unknown> = {}) => ({
   id: 'canary_expected_commit_and_canary_first_verified', blocking: true, ok,
-  evidence: { result: ok ? 'pass' : 'fail', expected_commit: 'abc1234', reasons: ok ? [] : ['running_commit_mismatch'] },
+  evidence: { result: ok ? 'pass' : 'fail', feature_name: 'exec-fidelity', expected_commit: 'abc1234def',
+    affected_path: 'engine/src/live', checks: [{ id: 'running_service_exact_commit', ok }],
+    reasons: ok ? [] : ['running_commit_mismatch'] },
   ...extra });
 const canaryConfigRow = { id: 1, mode: 'observe', max_actions_per_run: 1, updated_at: now.toISOString(), updated_by: 'migration:#1097-slice-4' };
 // Every #1097 gate condition satisfied — the only fixture from which `available` may be true.
@@ -526,6 +528,39 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
         expect(body.remediation.reasons.length).toBeGreaterThan(0);
       }
     }
+  });
+
+  // A 'pass' verdict must carry the producer's proof fields; a shape-only pass proves nothing.
+  test.each([
+    ['no feature_name', { result: 'pass', expected_commit: 'abc1234def', checks: [{ ok: true }] }],
+    ['no expected_commit', { result: 'pass', feature_name: 'exec-fidelity', checks: [{ ok: true }] }],
+    ['a non-commit-shaped expected_commit', { result: 'pass', feature_name: 'exec-fidelity', expected_commit: 'HEAD', checks: [{ ok: true }] }],
+    ['no checks', { result: 'pass', feature_name: 'exec-fidelity', expected_commit: 'abc1234def' }],
+    ['an empty checks list', { result: 'pass', feature_name: 'exec-fidelity', expected_commit: 'abc1234def', checks: [] }],
+    ['nothing but a result', { result: 'pass' }],
+  ])('rejects a pass verdict with %s', async (_label, evidence) => {
+    const body = await campaign(remediationGreen({ reverseCheck: [{ id: 3, run_at: now.toISOString(), status: 'ok', plan_id: 11,
+      checks: [canaryCheck(true, { evidence })], payload: {} }] }));
+    expect(body.remediation.available).toBe(false);
+    expect(body.remediation.reasons).toContain('canary_deploy_verification_failed');
+  });
+
+  // An event we cannot classify must not read as resolved.
+  test.each([
+    ['an unknown action', { id: 60, feature_name: 'exec-fidelity', action: 'teleport', created_at: now.toISOString() }],
+    ['a null action', { id: 61, feature_name: 'exec-fidelity', action: null, created_at: now.toISOString() }],
+    ['no feature identity', { id: 62, feature_name: null, action: 'promote_stable', created_at: now.toISOString() }],
+  ])('fails closed for a rollout event with %s', async (_label, event) => {
+    const body = await campaign(remediationGreen({ canaryEvents: [event] }));
+    expect(body.remediation.available).toBe(false);
+    expect(body.remediation.reasons).toContain('canary_rollout_event_indeterminate');
+    expect(body.remediation.indeterminate_events).toHaveLength(1);
+  });
+
+  test.each(['slo_pass', 'closure_ready', 'closure_blocked'])('treats the known non-failure action %s as resolved', async (action) => {
+    const body = await campaign(remediationGreen({ canaryEvents: [{ id: 63, feature_name: 'exec-fidelity', action, created_at: now.toISOString() }] }));
+    expect(body.remediation.available).toBe(true);
+    expect(body.remediation.indeterminate_events).toEqual([]);
   });
 
   test('never emits the retired unavailable_by_dependency placeholder on any path', async () => {

@@ -22,6 +22,8 @@ const THRESHOLDS = { matched_trades: 20, regimes: 2, distinct_seats: 3, verified
 const MAX_FRESHNESS_HOURS = 26;
 const MAX_CLOCK_SKEW_MS = 5 * 60_000;
 const UNRESOLVED_CANARY_ACTIONS = ['slo_fail', 'rollback'];
+// Mirrors the canary_rollout_events_action_check closed set.
+const KNOWN_CANARY_ACTIONS = ['slo_pass', 'slo_fail', 'promote_stable', 'rollback', 'closure_blocked', 'closure_ready'];
 const MAX_CONTROLLER_MUTATIONS_PER_DAY = 10;
 const LOW_FREQUENCY_SHARE_LIMIT = 0.25;
 const LOW_FREQUENCY_SHARE_TOLERANCE = 0.05;
@@ -129,6 +131,10 @@ function remediationProjection(input: CampaignInput, now: Date) {
     created_at: nullableString(event.created_at),
   })).sort((a, b) => (a.feature_name ?? '').localeCompare(b.feature_name ?? ''));
   const unresolved_rollouts = latest_events_by_feature.filter((event) => UNRESOLVED_CANARY_ACTIONS.includes(event.action ?? ''));
+  // An event we cannot classify is not a resolved event. The table's CHECK constraints make
+  // this unreachable from the real producer, but an unclassifiable row must never read as safe.
+  const indeterminate_events = latest_events_by_feature.filter((event) =>
+    !event.feature_name || !event.action || !KNOWN_CANARY_ACTIONS.includes(event.action));
   const receipt = input.reverse_check;
   const receipt_fresh = !!receipt && ageIsFresh(receipt.run_at, now);
   // The receipt's `checks` column can arrive as jsonb (array) or as text; a payload we
@@ -148,12 +154,18 @@ function remediationProjection(input: CampaignInput, now: Date) {
   // with no evidence payload is not a verified deploy. 'not_applicable' is accepted only for
   // the producer's exact no-promotion reason. Applied per ENTRY — validating only the first
   // duplicate would let a second, contradictory entry ride along.
+  // A 'pass' must additionally carry the producer's proof fields (verify_deploy returns
+  // feature_name/expected_commit/checks) — a shape-only `{result:'pass'}` proves nothing and
+  // is not tied to a verified commit. The no-promotion verdict legitimately carries neither.
   const entryVerified = (check: Record<string, any> | null) => {
     const evidence = record(check?.evidence);
     const result = nullableString(evidence?.result);
-    return check?.ok === true && check?.blocking === true
-      && (result === 'pass'
-        || (result === 'not_applicable' && array(evidence?.reasons).join(',') === 'no_promoted_canary_rollout'));
+    if (check?.ok !== true || check?.blocking !== true) return false;
+    if (result === 'not_applicable') return array(evidence?.reasons).join(',') === 'no_promoted_canary_rollout';
+    return result === 'pass'
+      && !!nullableString(evidence?.feature_name)
+      && /^[0-9a-f]{7,64}$/.test(nullableString(evidence?.expected_commit) ?? '')
+      && Array.isArray(evidence?.checks) && evidence.checks.length > 0;
   };
   const evidenceResult = nullableString(canaryEvidence?.result);
   const deployVerified = canaryChecks.length > 0 && canaryChecks.every(entryVerified);
@@ -171,8 +183,9 @@ function remediationProjection(input: CampaignInput, now: Date) {
   // Zero events is an idle-but-wired actuator; any feature whose latest event is a
   // failure/rollback is an unresolved rollout.
   if (unresolved_rollouts.length) reasons.push('canary_rollout_in_failed_state');
+  if (indeterminate_events.length) reasons.push('canary_rollout_event_indeterminate');
   return { issue: 1097, available: reasons.length === 0, reasons, actuator,
-    latest_events_by_feature, unresolved_rollouts, deploy_verification };
+    latest_events_by_feature, unresolved_rollouts, indeterminate_events, deploy_verification };
 }
 
 export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination = { limit: 50, offset: 0 }) {
@@ -261,7 +274,8 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     { id: 'issue_1097_remediation_or_canary_required', blocking: true, ok: remediation.available,
       evidence: { issue: 1097, reasons: remediation.reasons, actuator: remediation.actuator,
         latest_events_by_feature: remediation.latest_events_by_feature,
-        unresolved_rollouts: remediation.unresolved_rollouts, deploy_verification: remediation.deploy_verification } },
+        unresolved_rollouts: remediation.unresolved_rollouts,
+        indeterminate_events: remediation.indeterminate_events, deploy_verification: remediation.deploy_verification } },
     { id: 'observe_only_current_mode', blocking: true, ok: observeOnly, evidence: { plan_id: latestPlan?.id ?? null, mode: latestPlan?.mode ?? null } },
     { id: 'identity_available', blocking: true, ok: identityAvailable, evidence: { unavailable_target_ids: exact.filter((target) => target.identity_unavailable).map((target) => target.target_id) } },
   ];
