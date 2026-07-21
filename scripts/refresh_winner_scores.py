@@ -71,6 +71,32 @@ LIVE_MIN_SCORE = 30.0           # minimum acceptable fresh_score for live strate
 # systemic break that gates live promotion. Mirrors the sibling scorers' threshold.
 ERROR_DEFER_ALARM_FRACTION = 0.25
 
+# #1161 — winner-refresh must not overwrite a live score with a stale-bar artifact.
+# A FRESH backtest whose last bar ends more than this many days behind the refresh
+# timestamp ran on prior-session / truncated data (a broken IBKR daily backfill).
+# On 2026-07-20 stale bars scored 124 live strategies cleanly 100->0 (compute_proxy_score
+# returns 0.0 when total_trades < 10), dropping them below LIVE_MIN_SCORE into critical_live.
+STALE_BARS_MAX_AGE_DAYS = float(os.environ.get("WINNER_REFRESH_STALE_BARS_MAX_AGE_DAYS", "4"))
+# Notify when at least this many winners were skipped on stale bars, even if nothing else fired.
+STALE_BARS_NOTIFY_MIN = int(os.environ.get("WINNER_REFRESH_STALE_BARS_NOTIFY_MIN", "10"))
+
+
+def bars_are_stale(fresh_data_end, run_ts):
+    """#1161: return (is_stale, age_days) for the FRESH backtest's last bar vs the refresh
+    timestamp. A missing data_end -> (False, 0.0): that is a real no-data error handled by the
+    existing 'error' path, not a stale-input skip. Tz-robust (naive frames treated as UTC-ish
+    by aligning to whichever side is tz-aware)."""
+    if fresh_data_end is None:
+        return (False, 0.0)
+    end = pd.Timestamp(fresh_data_end)
+    ref = pd.Timestamp(run_ts)
+    if end.tz is not None and ref.tz is None:
+        ref = ref.tz_localize(end.tz)
+    elif end.tz is None and ref.tz is not None:
+        end = end.tz_localize(ref.tz)
+    age_days = (ref - end).total_seconds() / 86400.0
+    return (age_days > STALE_BARS_MAX_AGE_DAYS, age_days)
+
 
 def send_telegram(message: str, disable_notification: bool = False):
     """Send message via Telegram bot."""
@@ -99,6 +125,7 @@ def build_actionable_notification(
     systemic_alarm: Optional[str],
     systemic_defers: int,
     total_winners: int,
+    skipped_stale: int = 0,
 ) -> Optional[str]:
     """Render only failure/action notifications; routine success lives in the digest.
 
@@ -108,7 +135,7 @@ def build_actionable_notification(
     pool failure, and critical live degradation remain immediate because they
     require operator attention.
     """
-    if not (errors or systemic_alarm or critical_live):
+    if not (errors or systemic_alarm or critical_live or skipped_stale >= STALE_BARS_NOTIFY_MIN):
         return None
 
     lines = [
@@ -116,6 +143,8 @@ def build_actionable_notification(
         f"Processed: {processed}  Errors: {errors}",
         f"Degraded: {len(degraded)}  Critical live: {len(critical_live)}",
     ]
+    if skipped_stale:
+        lines.append(f"Skipped (stale bars): {skipped_stale}")
     if systemic_alarm:
         lines.extend([
             "",
@@ -128,6 +157,12 @@ def build_actionable_notification(
             "",
             f"⚠️ <b>Partial failure:</b> {errors} winner(s) did not refresh. "
             "Inspect ralph-winner-refresh.service logs.",
+        ])
+    if skipped_stale:
+        lines.extend([
+            "",
+            f"⏭️ <b>{skipped_stale} winner(s) skipped — stale input bars</b> "
+            "(prior score kept, NOT zeroed; re-run after IBKR daily backfill is fresh).",
         ])
     if critical_live:
         lines.extend(["", "<b>⚠ Critical Live Strategies:</b>"])
@@ -477,6 +512,19 @@ def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
         fresh = run_backtest_on_window(stype, instrument, params, return_trades=True)
         if "error" in fresh:
             result["error"] = f"fresh: {fresh['error']}"
+            return result
+
+        # #1161 stale-bar guard: if the FRESH input bars end too far behind the refresh
+        # timestamp, the backtest ran on prior-session / truncated data. Scoring it produces
+        # a false collapse (compute_proxy_score -> 0 when total_trades < 10). Skip persisting
+        # so the prior score is preserved, and flag it (distinct bucket, NOT an error).
+        is_stale, age_days = bars_are_stale(fresh.get("data_end"), run_ts)
+        if is_stale:
+            result["stale_input"] = True
+            result["stale_reason"] = (
+                f"stale_bars: fresh data ends {fresh.get('data_end')} "
+                f"({age_days:.1f}d behind refresh, max {STALE_BARS_MAX_AGE_DAYS}d)"
+            )
             return result
 
         fresh_score = compute_proxy_score(
@@ -929,6 +977,7 @@ def main():
     results = []
     errors = 0
     systemic_defers = 0   # #618: SYSTEMIC error-defers (worker death / pool break), feeds the alarm
+    skipped_stale = 0     # #1161: winners skipped because their FRESH input bars were stale
     degraded = []
     critical_live = []
 
@@ -953,6 +1002,12 @@ def main():
             # Precomputed before the persist session opened — never compute here
             # (no backtest inside an open transaction; #533/#531 idle-in-tx leak).
             computed = computed_results[i - 1]
+
+            # #1161: stale input bars -> skip (prior score preserved), distinct from errors.
+            if computed.get("stale_input"):
+                print(f"  ⏭ SKIPPED (stale bars): {computed.get('stale_reason')}")
+                skipped_stale += 1
+                continue
 
             if computed.get("error"):
                 print(f"  ERROR: {computed['error']}")
@@ -1036,6 +1091,7 @@ def main():
         print(f"{'=' * 80}")
         print(f"  Processed: {len(results)}")
         print(f"  Errors: {errors}  (of which systemic infra defers: {systemic_defers})")
+        print(f"  Skipped (stale input bars): {skipped_stale}")
         print(f"  Degraded (< {int(DEGRADATION_RATIO_ALERT*100)}% of original): {len(degraded)}")
         print(f"  Critical live (fresh_score < {LIVE_MIN_SCORE}): {len(critical_live)}")
 
@@ -1069,6 +1125,7 @@ def main():
             systemic_alarm=systemic_alarm,
             systemic_defers=systemic_defers,
             total_winners=total_winners,
+            skipped_stale=skipped_stale,
         )
 
 
