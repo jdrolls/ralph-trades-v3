@@ -1612,8 +1612,24 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
                 "fill-matching coverage gap, not an execution divergence",
             )
 
+        # #1089: the session must be resolved BEFORE the backtest so the counterfactual can be
+        # entry-gated to the live seat's window. #590 filtered off-session BT ENTRIES out of the
+        # coverage gap after the fact, which removed their count but not their OCCUPANCY: the
+        # simulator still opened overnight positions and held them into RTH, so it could not take
+        # the in-session entry the (flat) live seat did take, and that live trade was booked as
+        # unmatched_live "possible overtrading". On the three blocked MNQ donchian seats 66-81% of
+        # unmatched-live trades landed while the counterfactual was already in a position. Gating
+        # entries pre-simulation makes the counterfactual's book mirror the live seat's.
+        # (Resolution below is unchanged; only its POSITION in the function moved.)
+        keying_session = _resolve_live_session(seat)
+        session = None if getattr(args, "no_session_filter", False) else keying_session
+
         ev = _import_edge_validate()
-        bt = ev.run_full_backtest(strategy_type_id, instrument_id, params, slippage_eta)
+        # The grace keeps #590's open-boundary pairing: a signal forming just before the open
+        # that the live seat executes just after it must still exist on the backtest side.
+        bt = ev.run_full_backtest(strategy_type_id, instrument_id, params, slippage_eta,
+                                  entry_session=session,
+                                  entry_session_grace_secs=int(getattr(args, "timing_tol_secs", 0) or 0))
         if bt is None or bt.get("error"):
             return _defer_result_dict(seat, f"defer: backtest error: {bt.get('error') if bt else 'unknown'}", True)
 
@@ -1667,7 +1683,8 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         #
         # #629: resolve the seat's live session ONCE. It drives BOTH the session_date keying
         # (always — independent of --no-session-filter) and the #590 off-session exclusion below.
-        keying_session = _resolve_live_session(seat)
+        # #1089 moved the `keying_session` / `session` resolution ABOVE the run_full_backtest call
+        # so the counterfactual can be entry-gated; it is deliberately not re-resolved here.
         # #629: ASIA-wrap parity — key live AND backtest legs (and the regime bars below) by the
         # session-START trading date via the ONE shared helper so a cross-midnight session's legs
         # land in the SAME _map_bt_to_live bucket and pair. Byte-identical to the prior naive .date()

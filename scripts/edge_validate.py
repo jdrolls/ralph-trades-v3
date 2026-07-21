@@ -275,6 +275,89 @@ def _get_instrument_config(
     }
 
 
+def mask_signals_to_entry_session(signals, index, entry_session, boundary_grace_secs=0,
+                                  entry_offset_secs=60):
+    """#1089: mask entry signals to the bars a session-gated live seat could actually enter.
+
+    `index` is the backtest's 1m DatetimeIndex (naive-UTC by project convention);
+    `entry_session` is a `src.live.session.SessionConfig`.
+
+    `signals` is what `strategy.generate_signals` returns — in production a DataFrame whose
+    `entry_long` / `entry_short` columns are the only ones `VectorizedBacktester.run` reads.
+    ONLY the `entry_*` columns are masked: EXITS ARE NOT TOUCHED, because a position opened
+    in-session must still exit whenever the simulator exits it. A bare boolean Series is also
+    accepted (the simple shape used by tests and any single-signal caller). A DataFrame with
+    no `entry_*` column raises, so `run_full_backtest`'s fail-safe reports a loud WARN rather
+    than silently returning an unmasked frame that only LOOKS gated.
+
+    `entry_offset_secs` (default 60 = one 1m bar) is why the gate is evaluated at the bar the
+    simulator actually ENTERS on, not the signal bar. `VectorizedBacktester` enters at the NEXT
+    bar's open (`entry_idx = i + 1` on the 1m frame), so gating the signal bar admits entries the
+    live executor would refuse: a 15:54 ET signal under RTH passes `can_enter`, but its 15:55
+    entry is inside `no_new_entries_minutes` and the live seat would never take it. Evaluating at
+    `bar + entry_offset_secs` closes that hole at the session-END boundary.
+
+    `boundary_grace_secs` keeps #590's open-boundary pairing intact. #590 deliberately did
+    NOT pre-filter entries because a signal forming just before the open (09:28) that the live
+    seat executes just after it (09:31) is a LEGITIMATE pair; dropping the backtest side would
+    orphan that live trade into `unmatched_live`. A bar is therefore kept when `can_enter` is
+    true at the bar itself OR `boundary_grace_secs` later, so pre-open boundary signals survive
+    while genuinely overnight ones (03:00 ET) still do not. Pass the caller's timing tolerance.
+
+    `SessionConfig.can_enter` is a pure function of (weekday, wall-clock ET time): the
+    maintenance-halt gate (`in_cme_maintenance_halt`) and the end-of-session cutoff both
+    compare ET wall-clock only, and CME holidays are deliberately not modelled. So we
+    evaluate `can_enter` once per DISTINCT (weekday, hour, minute) — at most 10,080 keys —
+    instead of once per bar, which keeps a multi-year 1m frame cheap.
+
+    Raises on a malformed session/index; `run_full_backtest` owns the fail-safe.
+    """
+    import pandas as pd  # type: ignore
+    from datetime import datetime as _dt, timedelta as _td
+    from zoneinfo import ZoneInfo  # type: ignore
+
+    et = ZoneInfo("America/New_York")
+    grace = _td(seconds=max(0, int(boundary_grace_secs or 0)))
+    step = _td(seconds=max(0, int(entry_offset_secs or 0)))
+    idx = pd.DatetimeIndex(index)
+    if len(signals) != len(idx):
+        raise ValueError(
+            f"signals length {len(signals)} != index length {len(idx)}; masking is positional")
+    if idx.tz is None:
+        idx_et = idx.tz_localize("UTC").tz_convert(et)
+    else:
+        idx_et = idx.tz_convert(et)
+
+    keys = pd.DataFrame({"dow": idx_et.dayofweek, "h": idx_et.hour, "m": idx_et.minute})
+    # A representative ET datetime per distinct key. 2026-06-01 is a Monday, so adding
+    # `dow` days lands on the matching weekday; the date itself is irrelevant to can_enter.
+    allowed = {}
+    for dow, h, m in keys.drop_duplicates().itertuples(index=False):
+        # Probe the bar the simulator ENTERS on (bar + one 1m step), not the signal bar.
+        probe = _dt(2026, 6, 1 + int(dow), int(h), int(m), tzinfo=et) + step
+        ok = bool(entry_session.can_enter(probe))
+        if not ok and grace:
+            # Open-boundary grace only: after the end-of-session cutoff can_enter stays False
+            # for the rest of the session, so this can never re-admit a late entry.
+            ok = bool(entry_session.can_enter(probe + grace))
+        allowed[(int(dow), int(h), int(m))] = ok
+
+    mask = pd.Series([allowed[k] for k in zip(keys["dow"], keys["h"], keys["m"])], index=idx)
+
+    if hasattr(signals, "columns"):
+        entry_cols = [c for c in signals.columns if str(c).startswith("entry")]
+        if not entry_cols:
+            raise ValueError(
+                f"signals frame has no entry_* column to gate (columns={list(signals.columns)})")
+        out = signals.copy()
+        for col in entry_cols:
+            out[col] = out[col].to_numpy().astype(bool) & mask.to_numpy()
+        return out
+
+    values = signals.to_numpy() if hasattr(signals, "to_numpy") else list(signals)
+    return pd.Series([bool(v) and m for v, m in zip(values, mask.to_numpy())], index=idx)
+
+
 def run_full_backtest(
     strategy_type_id: str,
     instrument_id: str,
@@ -282,11 +365,26 @@ def run_full_backtest(
     slippage_eta: float,
     conservative_tp_fill: bool = False,
     tod_slippage: bool = False,
+    *,
+    entry_session=None,
+    entry_session_grace_secs: int = 0,
 ) -> dict:
     """Run ONE full-history backtest with conservative fill.
 
     Returns {"trades_df": DataFrame} (cols incl. EntryTime, Profit) or {"error": str}.
     Any failure path returns {"error": ...} so the caller fail-safes (DEFER), never passes.
+
+    entry_session (#1089, keyword-only, default None → byte-identical to the pre-#1089
+    behaviour for every existing caller): a `SessionConfig` restricting which bars the
+    counterfactual may ENTER on. #590 filtered off-session backtest *entries* out of the
+    coverage gap AFTER the simulation, which removed their count but never their
+    OCCUPANCY — the simulator still opened overnight positions and held them into RTH, so
+    the counterfactual was stuck in a trade while the RTH-gated live seat was flat and took
+    the in-session entry. That live trade then had no counterpart and was booked as
+    `unmatched_live` "possible overtrading" (issue #1089: 66-81% of the unmatched-live
+    trades on the blocked MNQ donchian seats occurred while the counterfactual was already
+    in a position). Gating entries BEFORE the simulation makes the counterfactual's position
+    state mirror what the live executor could actually have held.
 
     conservative_tp_fill defaults False so the shared caller execution_verify.py
     stays byte-identical; edge_validate's own verdict path passes True for the
@@ -338,6 +436,27 @@ def run_full_backtest(
 
     if len(signals) != len(df_1m):
         signals = signals.reindex(df_1m.index, fill_value=False)
+
+    # #1089: gate ENTRIES to the live seat's session BEFORE simulating, so the
+    # counterfactual's occupancy mirrors the live seat's.
+    #
+    # A mask failure DEFERS (returns {"error": ...}), it does not fall back to the ungated
+    # counterfactual. Falling back looked safe — ungated is the pre-#1089 behaviour — but it
+    # is not uniformly stricter: on seat 255 the ungated run scored HIGHER coverage (0.286 vs
+    # 0.233) and only unmatched_live moved the other way, so "ungated" is a different verdict,
+    # not a conservative one. Silently scoring a seat against a counterfactual the caller did
+    # not ask for is exactly the failure this module's contract forbids; insufficient or
+    # untrustworthy evidence DEFERS. (Cross-vendor review of PR #1141, HIGH.)
+    #
+    # An all-False mask is NOT a failure — a strategy that only fires off-session legitimately
+    # produces no in-session entries, and the caller already handles an empty trades_df.
+    if entry_session is not None:
+        try:
+            signals = mask_signals_to_entry_session(
+                signals, df_1m.index, entry_session, entry_session_grace_secs)
+        except Exception as e:
+            print(f"WARN: #1089 entry-session mask failed for {symbol}: {e} — DEFERRING")
+            return {"error": f"entry-session mask failed: {e}"}
 
     tp_ticks = int(params.get("tp_ticks", 40))
     sl_ticks = int(params.get("sl_ticks", 20))

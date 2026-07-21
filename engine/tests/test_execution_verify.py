@@ -2643,3 +2643,166 @@ def test_566_map_lagged_fill_pairs_own_signal_not_next():
             {"opened_at": datetime(2026, 1, 1, 14, 9, 40), "action": "Buy"}]   # bt1 + 280s
     mb, ml, ub, ul = pma._map_bt_to_live(bt, live, 180, expected_lag_secs=300.0)
     assert mb == {0, 1} and ml == {0, 1} and ub == set() and ul == set()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #1089: the counterfactual is entry-gated BEFORE simulation, so its OCCUPANCY
+# mirrors the live seat's. #590 removed off-session backtest ENTRIES from the
+# coverage gap after the fact, but the simulator still opened overnight positions
+# and held them into RTH — so it could not take the in-session entry the (flat)
+# live seat took, and that live trade was booked as unmatched_live "overtrading".
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _occupancy_stub_ev(signal_specs, hold_minutes):
+    """A backtest stub that HONORS entry_session and models position occupancy.
+
+    `signal_specs` are naive-UTC EntryTime strings. The stub walks them in order and takes a
+    trade only when it is FLAT and the bar survives the entry gate — the same two constraints
+    the real VectorizedBacktester applies. That is what makes this a reproduction of the #1089
+    signature rather than a test of the stub: with the gate OFF an overnight signal is taken
+    and blocks the in-session one; with the gate ON it is never taken and the in-session
+    signal fills.
+    """
+    from datetime import timedelta
+
+    class _EV:
+        @staticmethod
+        def run_full_backtest(stid, iid, params, eta, entry_session=None,
+                              entry_session_grace_secs=0, **kw):
+            # Bind pandas at CALL time: a sibling helper may have re-imported it since this
+            # stub was installed, and a trades_df built by a stale pandas instance is not
+            # datetimelike to the module under test (this suite's pollution hazard).
+            import pandas as pd
+            stamps = pd.to_datetime(pd.Series(signal_specs))
+            if entry_session is not None:
+                idx = pd.DatetimeIndex(stamps)
+                keep = _real_edge_validate().mask_signals_to_entry_session(
+                    pd.Series([True] * len(idx), index=idx), idx, entry_session,
+                    entry_session_grace_secs)
+                stamps = pd.Series([s for s, k in zip(stamps, list(keep)) if k])
+            rows, free_at = [], None
+            for i, s in enumerate(stamps):
+                if free_at is not None and s < free_at:
+                    continue                      # still in a position — cannot enter
+                free_at = s + timedelta(minutes=hold_minutes)
+                rows.append({"EntryTime": s, "Direction": "Long",
+                             "EntryPrice": 100.0, "ExitPrice": 101.0})
+            return {"trades_df": pd.DataFrame(rows)}
+
+        @staticmethod
+        def _get_instrument_config(iid, eta):
+            return {"tick_size": 0.25}
+
+    return _EV()
+
+
+_EDGE_VALIDATE_1089 = None
+
+
+def _real_edge_validate():
+    """Load scripts/edge_validate.py ONCE. Re-loading it per call re-binds its lazy pandas
+    import against whatever a sibling test left in sys.modules, which makes index objects
+    from two pandas instances collide (this suite's documented pollution hazard)."""
+    global _EDGE_VALIDATE_1089
+    if _EDGE_VALIDATE_1089 is None:
+        import importlib.util as _ilu
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "..", "..", "scripts", "edge_validate.py")
+        spec = _ilu.spec_from_file_location("edge_validate_for_1089", path)
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _EDGE_VALIDATE_1089 = mod
+    return _EDGE_VALIDATE_1089
+
+
+def _occupancy_seat(live_et_hour, live_et_minute=15):
+    mon = xv.date(2026, 6, 8)
+    from zoneinfo import ZoneInfo
+    from datetime import datetime as _dt
+    et = _dt(mon.year, mon.month, mon.day, live_et_hour, live_et_minute,
+             tzinfo=ZoneInfo("America/New_York"))
+    opened = et.astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
+    seat = _filter_seat()
+    seat["strategy_type_id"] = "donchian"
+    seat["instrument_id"] = "MNQ.v.0"
+    # Mirror the real blocked seats: donchian on a 5m entry bar, so the #566 expected-lag
+    # window is the one production actually uses.
+    seat["parameters"] = {"sl_ticks": 1682, "tp_ticks": 100, "base_timeframe": "5m"}
+    seat["live_roundtrips"] = [{
+        "opened_at": opened, "closed_at": None, "action": "Buy", "size": 1,
+        "entry_price": 100.0, "exit_price": 101.0,
+        "session_date": mon, "uncomputable": False,
+    }]
+    return seat
+
+
+def _install_occupancy_stubs(monkeypatch, signal_specs, hold_minutes):
+    monkeypatch.setattr(xv, "_import_edge_validate",
+                        lambda: _occupancy_stub_ev(signal_specs, hold_minutes))
+
+    class _PMA:
+        @staticmethod
+        def _map_bt_to_live(bt_entries, live_trades, tol, expected_lag_secs=0.0):
+            return _load_pma_real()._map_bt_to_live(
+                bt_entries, live_trades, tol, expected_lag_secs=expected_lag_secs)
+
+        @staticmethod
+        def detect_contract_roll_days(target_date, instruments):
+            return []
+
+    monkeypatch.setattr(xv, "_import_post_market_audit", lambda: _PMA())
+    # Real 1m bars for 2026-06-08 are not in the test cache, so the regime loader would return
+    # {} for every session — a TOTAL blackout, which error-defers the seat before matched/
+    # unmatched are reported. Supply synthetic closes so the pairing counts are observable.
+    monkeypatch.setattr(xv, "_load_session_closes",
+                        lambda iid, dates, keying=None: {d: [100.0, 101.0, 99.5, 102.0]
+                                                         for d in dates})
+
+
+class _OccGated(_Args):
+    """One-pair fixtures: min_matched/regimes/sessions are floored to 1 so the reported
+    `matched` count is observable (the real floors would collapse it to a defer)."""
+    no_session_filter = False
+    min_matched = 1
+    min_regimes = 1
+    min_sessions = 1
+
+
+class _OccUngated(_OccGated):
+    no_session_filter = True
+
+
+def test_1089_offsession_occupancy_no_longer_orphans_the_live_trade(real_pandas, real_session, monkeypatch):
+    """THE SIGNATURE. Backtest signals at 03:00 ET (off-session) and 10:10 ET, a 12h hold, and
+    one live entry at 10:15 ET.
+
+    UNGATED (--no-session-filter): the 03:00 entry is taken and still held at 10:10, so the
+    in-session signal is skipped and the live trade has no counterpart → unmatched_live=1.
+    GATED (default): 03:00 is never entered, 10:10 fills, and the live trade PAIRS.
+    """
+    mon = xv.date(2026, 6, 8)
+    specs = [_et_to_utc_str(mon, 3), _et_to_utc_str(mon, 10, 10)]
+    _install_occupancy_stubs(monkeypatch, specs, hold_minutes=12 * 60)
+
+    ungated = xv.compute_seat_verdict(_occupancy_seat(10), _OccUngated(), 0.0)
+    assert ungated["unmatched_live"] == 1, ungated   # the bug, reproduced
+    assert ungated["matched"] == 0, ungated
+
+    gated = xv.compute_seat_verdict(_occupancy_seat(10), _OccGated(), 0.0)
+    assert gated["unmatched_live"] == 0, gated       # occupancy repaired at source
+    assert gated["matched"] == 1, gated.get("reason")
+
+
+def test_1089_genuinely_extra_live_trade_stays_fail_closed(real_pandas, real_session, monkeypatch):
+    """Anti-suppression guard: a live trade with the counterfactual FLAT and no nearby signal
+    must STILL count toward unmatched_live with the gate active."""
+    mon = xv.date(2026, 6, 8)
+    # One in-session signal at 10:10 ET, a short hold, and a live entry at 14:30 ET — hours
+    # away, backtest flat. Nothing about the session gate may excuse it.
+    specs = [_et_to_utc_str(mon, 10, 10)]
+    _install_occupancy_stubs(monkeypatch, specs, hold_minutes=5)
+
+    res = xv.compute_seat_verdict(_occupancy_seat(14, 30), _OccGated(), 0.0)
+    assert res["unmatched_live"] == 1, res
+    assert res["matched"] == 0, res
