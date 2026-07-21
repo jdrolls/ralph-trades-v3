@@ -8,7 +8,11 @@ Type=oneshot
 # reads all campaign and account evidence, then appends only its own receipt.
 WorkingDirectory=/root/live/ralph-trades-v3
 EnvironmentFile=/root/live/ralph-trades-v3/engine/.env
-ExecStart=/usr/bin/env python3 /root/live/ralph-trades-v3/scripts/campaign_reverse_checks.py
+# Must run under the engine venv: campaign_reverse_checks.py imports
+# canary_deploy_verify, which imports `from sqlalchemy import text`. Bare
+# `python3` lacks sqlalchemy on ralph-discovery, so the run crashes with
+# "No module named 'sqlalchemy'" (fires a FAILED telegram, does zero work — #1158).
+ExecStart=/root/live/ralph-trades-v3/engine/.venv/bin/python /root/live/ralph-trades-v3/scripts/campaign_reverse_checks.py
 # Exit 2 = the check RAN and found degradation (reported via receipt + Telegram);
 # that is a successful watchdog run, not a unit failure. Exit 1 (a real producer
 # error) stays a systemd failure.
