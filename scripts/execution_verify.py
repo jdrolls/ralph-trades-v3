@@ -318,6 +318,75 @@ def _expected_entry_lag_secs(strategy_type_id, params) -> float:
     return _bar_period_secs(base_tf)
 
 
+def _load_1m_close_points(instrument_id):
+    """#1166: sorted (epoch_s, close) points from the backtest's own 1m bar source, for the
+    lag-aware fill-delta reference. Each close is stamped at its bar's CLOSE instant
+    (index + 60s; the DataLoader index is the bar open). The exact label convention matters
+    little for the MOVE estimate (both endpoints shift together under a trend), but it is
+    fixed here so the model is deterministic. Fail-safe by contract: any import/load failure
+    returns None (callers fall back to the raw, un-adjusted delta — missing data must NEVER
+    loosen the gate). Mirrors _load_session_closes' loader usage (cache-hit on second load).
+    """
+    symbol = str(instrument_id).split(".")[0]
+    try:
+        from src.data.loader import DataLoader
+        df = DataLoader().get_data(symbol)
+        if df is None or getattr(df, "empty", True) or "Close" not in df.columns:
+            print(f"WARN: #1166 1m closes unavailable for {symbol} — "
+                  f"fill-delta lag adjustment degrades to raw")
+            return None
+        idx = df.index
+        try:
+            if getattr(idx, "tz", None) is not None:
+                idx = idx.tz_convert("UTC").tz_localize(None)
+        except (TypeError, AttributeError):
+            pass
+        points = []
+        closes = df["Close"].to_numpy()
+        for ts, close in zip(idx, closes):
+            epoch = _epoch_seconds(ts)
+            if epoch is None or not _is_finite_number(close):
+                continue
+            points.append((float(epoch) + 60.0, float(close)))
+        points.sort(key=lambda p: p[0])
+        return points or None
+    except Exception as exc:
+        print(f"WARN: #1166 1m close load failed for {symbol}: {exc} — "
+              f"fill-delta lag adjustment degrades to raw")
+        return None
+
+
+def _lag_price_move(points, t0_s, t1_s):
+    """#1166: estimated market move between two instants, linearly interpolated on the 1m
+    close series. Returns 0.0 (raw fallback) when points are absent, either instant falls
+    outside the series, or any input is non-finite — the adjustment only ever rests on real
+    observed bars. Interpolation between consecutive closes stays within [min, max] of the
+    bracketing closes by construction, so the estimate cannot overshoot the observed range.
+    """
+    import bisect
+    if not points or not _is_finite_number(t0_s) or not _is_finite_number(t1_s):
+        return 0.0
+    times = [p[0] for p in points]
+
+    def _at(t):
+        i = bisect.bisect_left(times, t)
+        if i < len(points) and times[i] == t:
+            return points[i][1]
+        if i <= 0 or i >= len(points):
+            return None
+        (ta, pa), (tb, pb) = points[i - 1], points[i]
+        if tb <= ta:
+            return pa
+        frac = (t - ta) / (tb - ta)
+        return pa + frac * (pb - pa)
+
+    p0 = _at(float(t0_s))
+    p1 = _at(float(t1_s))
+    if p0 is None or p1 is None:
+        return 0.0
+    return p1 - p0
+
+
 def classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs,
                         expected_lag_secs=0.0) -> str:
     """
@@ -517,7 +586,9 @@ def _build_session_pairs(bt_entries_day, bt_trades_day, live_trades_day, mapped_
 
 def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_intersected,
                       min_matched=DEFAULT_MIN_MATCHED, cross_seat=False,
-                      expected_lag_secs=0.0) -> dict:
+                      expected_lag_secs=0.0,
+                      lag_price_move_fn=None, entry_timing_mode="signal_close",
+                      lag_aware=True) -> dict:
     """
     Accumulate per-session fidelity counts over the #589 rolling recent-N matched slice.
 
@@ -576,6 +647,14 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     # _result; both None when no scored pairs (mirrors live_pnl/bt_pnl -> gate skipped).
     entry_fill_deltas = []
     exit_fill_deltas = []
+    # #1166: raw (un-adjusted) siblings of the two lists above, kept for observability. The
+    # GATE consumes the adjusted medians; the raw medians ride along in the result/reason so
+    # a lag-adjusted pass is always auditable against what the raw model would have said.
+    entry_fill_deltas_raw = []
+    exit_fill_deltas_raw = []
+    # #1166: lag/anchor adjustment applies only to signal_close seats with the feature ON.
+    # 'next_bar_open' seats (and --no-lag-aware-fill-delta) take the raw path byte-identically.
+    _lag_adjust_active = bool(lag_aware) and (entry_timing_mode or "signal_close") == "signal_close"
 
     def _result(error_defer):
         # coverage = fraction of pairable backtest signals the live seat actually executed AND
@@ -597,6 +676,9 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
         # gate exactly as it skips the P&L gate — never a false pass on absent evidence.
         median_entry_fill_delta_ticks = _median(entry_fill_deltas) if entry_fill_deltas else None
         median_exit_fill_delta_ticks = _median(exit_fill_deltas) if exit_fill_deltas else None
+        # #1166: raw medians (pre lag/anchor adjustment) — display/audit only, never gated on.
+        median_entry_fill_delta_ticks_raw = _median(entry_fill_deltas_raw) if entry_fill_deltas_raw else None
+        median_exit_fill_delta_ticks_raw = _median(exit_fill_deltas_raw) if exit_fill_deltas_raw else None
         return {
             "t0": t0, "t1": t1, "t2": t2, "matched": matched,
             "unmatched_bt": unmatched_bt_total, "unmatched_live": unmatched_live_total,
@@ -607,6 +689,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             "pnl_gap": pnl_gap, "live_pnl": live_pnl, "bt_pnl": bt_pnl,
             "median_entry_fill_delta_ticks": median_entry_fill_delta_ticks,
             "median_exit_fill_delta_ticks": median_exit_fill_delta_ticks,
+            "median_entry_fill_delta_ticks_raw": median_entry_fill_delta_ticks_raw,
+            "median_exit_fill_delta_ticks_raw": median_exit_fill_delta_ticks_raw,
             "error_defer": error_defer,
         }
 
@@ -727,10 +811,60 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                 # -_bt_dir * ((live_exit - basis) - bt_exit). Divided by tick_size -> ticks.
                 if _is_finite_number(tick_size) and float(tick_size) > 0.0:
                     _ts = float(tick_size)
-                    entry_fill_deltas.append(
-                        _bt_dir * ((float(_le) - float(basis)) - float(_be)) / _ts)
-                    exit_fill_deltas.append(
-                        -_bt_dir * ((float(_lx) - float(basis)) - float(_bx)) / _ts)
+                    _raw_entry = _bt_dir * ((float(_le) - float(basis)) - float(_be)) / _ts
+                    _raw_exit = -_bt_dir * ((float(_lx) - float(basis)) - float(_bx)) / _ts
+                    entry_fill_deltas_raw.append(_raw_entry)
+                    exit_fill_deltas_raw.append(_raw_exit)
+                    if _lag_adjust_active:
+                        # #1166 leg 1 — LAG-AWARE ENTRY. The BT counterfactual fills at the
+                        # idealized next-bar-open price; a signal_close live entry physically
+                        # cannot fill before signal-compute + order round-trip (~seconds). On a
+                        # trending bar that timing gap IS the raw drift. Reference the market's
+                        # own move over the pair's ACTUAL lag (clamped to the expected window)
+                        # and score the live fill against the price that was attainable then.
+                        # lag_price_move_fn returns 0.0 on any missing/out-of-range data, so
+                        # absent bars degrade to the RAW delta — never a looser gate.
+                        _adj_move = 0.0
+                        _bt_t = bt_trade.get("entry_time_s")
+                        _lv_t = live_trade.get("opened_at_s")
+                        if lag_price_move_fn is not None and _is_finite_number(_bt_t) and _is_finite_number(_lv_t):
+                            _lag = min(max(float(_lv_t) - float(_bt_t), 0.0),
+                                       float(expected_lag_secs) + float(timing_tol_secs))
+                            try:
+                                _adj_move = float(lag_price_move_fn(float(_bt_t), float(_bt_t) + _lag))
+                            except Exception:
+                                _adj_move = 0.0
+                            if not _is_finite_number(_adj_move):
+                                _adj_move = 0.0
+                        _adj_bt_entry = float(_be) + _adj_move
+                        entry_fill_deltas.append(
+                            _bt_dir * ((float(_le) - float(basis)) - _adj_bt_entry) / _ts)
+                        # #1166 leg 2 — ANCHOR-AWARE EXIT. Two physical exit models exist and
+                        # the pair data cannot distinguish them:
+                        #   * BRACKET (TP/SL): NT ATM tick offsets anchor to the ACTUAL fill,
+                        #     so the live exit mechanically inherits the FULL entry drift
+                        #     (raw price units, direction-agnostic, lag move included) —
+                        #     reference = bt_exit + full_entry_drift.
+                        #   * ABSOLUTE (session-close flatten / signal exit): live and BT exit
+                        #     at the same market moment — reference = bt_exit unchanged.
+                        # abs(median)>band breaches on EITHER leg, so scoring a bracket exit
+                        # against the absolute reference breaches on inherited drift, and
+                        # scoring a flatten exit against the anchored reference FABRICATES a
+                        # divergence. Score each pair against whichever model it matches
+                        # better (min |delta|). Bounded slack: the anchored model grants at
+                        # most the entry drift — which the ENTRY leg has already penalized
+                        # (beyond lag) — so no divergence escapes both legs; a seat with
+                        # clean entries and genuinely divergent exits (the seat-193 shape:
+                        # entry ~0 → both models coincide) still breaches. No bar data
+                        # needed, so this applies even when the lag series is unavailable.
+                        _full_entry_drift = (float(_le) - float(basis)) - float(_be)
+                        _anchored_exit_delta = -_bt_dir * (
+                            (float(_lx) - float(basis)) - (float(_bx) + _full_entry_drift)) / _ts
+                        exit_fill_deltas.append(
+                            min((_raw_exit, _anchored_exit_delta), key=abs))
+                    else:
+                        entry_fill_deltas.append(_raw_entry)
+                        exit_fill_deltas.append(_raw_exit)
             if tier == "T0":
                 t0 += 1
             elif tier == "T1":
@@ -778,7 +912,12 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                              min_live_pnl=DEFAULT_MIN_LIVE_PNL,
                              median_entry_fill_delta_ticks=None,
                              median_exit_fill_delta_ticks=None,
-                             max_fill_delta_ticks=DEFAULT_MAX_FILL_DELTA_TICKS) -> (str, str):
+                             max_fill_delta_ticks=DEFAULT_MAX_FILL_DELTA_TICKS,
+                             # #1166: raw (pre lag/anchor adjustment) medians — DISPLAY ONLY.
+                             # The gate consumes the adjusted medians above; these ride into the
+                             # reason string so an adjusted verdict is auditable against raw.
+                             median_entry_fill_delta_ticks_raw=None,
+                             median_exit_fill_delta_ticks_raw=None) -> (str, str):
     """
     Convert accumulated fidelity counts into a fail-safe execution_status verdict.
 
@@ -851,6 +990,17 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
         # the P&L gate below (both must pass). Skipped when medians are absent (no scored pairs /
         # legacy positional callers), mirroring the P&L gate's None-guard, so it never false-passes
         # on missing evidence and keeps the old positional API byte-compatible. Fail-CLOSED.
+        def _fmt_leg(adjusted, raw):
+            # #1166: show "adjusted (raw X)" whenever a raw sibling exists and differs, so a
+            # lag/anchor-adjusted verdict is auditable against the un-adjusted model in every
+            # reason string. Falls back to the plain adjusted rendering otherwise.
+            if adjusted is None:
+                return "n/a"
+            base = format(float(adjusted), "+.2f")
+            if raw is not None and abs(float(raw) - float(adjusted)) > 1e-9:
+                return f"{base}t (raw {float(raw):+.2f}t)"
+            return f"{base}t"
+
         for _leg, _median_delta in (("entry", median_entry_fill_delta_ticks),
                                     ("exit", median_exit_fill_delta_ticks)):
             if _median_delta is not None and abs(float(_median_delta)) > float(max_fill_delta_ticks):
@@ -858,8 +1008,8 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                         f"exec_failed: median {_leg} fill delta {float(_median_delta):+.2f} ticks "
                         f"exceeds +/-{float(max_fill_delta_ticks):.2f} band over {matched} matched "
                         f"trade(s) — consistent adverse fill drift (P&L-orthogonal fidelity; "
-                        f"entry {('n/a' if median_entry_fill_delta_ticks is None else format(float(median_entry_fill_delta_ticks), '+.2f'))}t "
-                        f"exit {('n/a' if median_exit_fill_delta_ticks is None else format(float(median_exit_fill_delta_ticks), '+.2f'))}t)")
+                        f"entry {_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw)} "
+                        f"exit {_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw)})")
 
         t1_rate = t1 / matched  # #736: DEMOTED to a recorded diagnostic (no longer a hard gate).
 
@@ -1484,6 +1634,20 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # (matched_trades>0) and stay T1 instead of stranding coarse-bar seats at 0 matched (#566).
         expected_lag_secs = _expected_entry_lag_secs(strategy_type_id, params)
 
+        # #1166: lag-aware fill-delta inputs. Only signal_close seats get the adjustment
+        # (the fleet default; a 'next_bar_open' seat's BT reference already matches its
+        # dispatch timing). The 1m close series comes from the backtest's own bar source
+        # (cache-hit after run_full_backtest); None degrades the entry leg to raw deltas.
+        entry_timing_mode = _row_get(seat, "entry_timing_mode", "signal_close") or "signal_close"
+        lag_aware = not getattr(args, "no_lag_aware_fill_delta", False)
+        _lag_points = None
+        if lag_aware and entry_timing_mode == "signal_close":
+            _lag_points = _load_1m_close_points(instrument_id)
+        lag_price_move_fn = (
+            (lambda t0s, t1s: _lag_price_move(_lag_points, t0s, t1s))
+            if _lag_points else None
+        )
+
         cfg = ev._get_instrument_config(instrument_id, slippage_eta)
         if not cfg or not _is_finite_number(cfg.get("tick_size")):
             return _defer_result_dict(seat, "defer: missing instrument tick_size", True)
@@ -1641,6 +1805,9 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             min_matched=args.min_matched,
             cross_seat=bool(getattr(args, "cross_seat_fills", False)),
             expected_lag_secs=expected_lag_secs,
+            lag_price_move_fn=lag_price_move_fn,
+            entry_timing_mode=entry_timing_mode,
+            lag_aware=lag_aware,
         )
         if acc.get("error_defer"):
             return _defer_result_dict(seat, "defer: uncomputable matched trade tier", True)
@@ -1663,6 +1830,9 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             median_entry_fill_delta_ticks=acc.get("median_entry_fill_delta_ticks"),
             median_exit_fill_delta_ticks=acc.get("median_exit_fill_delta_ticks"),
             max_fill_delta_ticks=getattr(args, "max_fill_delta_ticks", DEFAULT_MAX_FILL_DELTA_TICKS),
+            # #1166: raw medians for the auditable "(raw X)" rendering in breach reasons.
+            median_entry_fill_delta_ticks_raw=acc.get("median_entry_fill_delta_ticks_raw"),
+            median_exit_fill_delta_ticks_raw=acc.get("median_exit_fill_delta_ticks_raw"),
         )
         return {
             "id": sid,
@@ -1694,6 +1864,9 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             # creeping toward the band is watchable before it trips — the #533 dead-gate class).
             "median_entry_fill_delta_ticks": acc.get("median_entry_fill_delta_ticks"),
             "median_exit_fill_delta_ticks": acc.get("median_exit_fill_delta_ticks"),
+            # #1166: raw siblings (pre lag/anchor adjustment) — audit trail for the adjusted gate.
+            "median_entry_fill_delta_ticks_raw": acc.get("median_entry_fill_delta_ticks_raw"),
+            "median_exit_fill_delta_ticks_raw": acc.get("median_exit_fill_delta_ticks_raw"),
             # #590 diagnostics (not persisted): off-session unmatched entries excluded from the
             # coverage gap, and whether the live-session filter actually resolved for this seat.
             # main() aggregates these to WARN on a fleet-wide silent no-op (the #533 dead-gate
@@ -1790,7 +1963,7 @@ def _load_seats(db, args):
         return db.execute(
             text(
                 "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
-                "ls.execution_evidence_reset_at, "
+                "ls.execution_evidence_reset_at, ls.entry_timing_mode, "
                 "ls.session_start, ls.session_end, ls.trading_days, "
                 "w.strategy_type_id, w.instrument_id, w.parameters, "
                 "w.best_session "
@@ -1814,7 +1987,7 @@ def _load_seats(db, args):
         return db.execute(
             text(
                 "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
-                "ls.execution_evidence_reset_at, "
+                "ls.execution_evidence_reset_at, ls.entry_timing_mode, "
                 "ls.session_start, ls.session_end, ls.trading_days, "
                 "w.strategy_type_id, w.instrument_id, w.parameters, "
                 "w.best_session "
@@ -1849,7 +2022,7 @@ def _load_seats(db, args):
     return db.execute(
         text(
             "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
-                "ls.execution_evidence_reset_at, "
+                "ls.execution_evidence_reset_at, ls.entry_timing_mode, "
                 "ls.session_start, ls.session_end, ls.trading_days, "
             "w.strategy_type_id, w.instrument_id, w.parameters, "
             "w.best_session "
@@ -1886,7 +2059,7 @@ def _load_historical_seats(db, args):
     return db.execute(
         text(
             "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
-            "ls.execution_evidence_reset_at, "
+            "ls.execution_evidence_reset_at, ls.entry_timing_mode, "
             "ls.session_start, ls.session_end, ls.trading_days, "
             "ls.role, ls.is_enabled, "
             "ls.t0_count AS stored_t0, ls.t1_count AS stored_t1, "
@@ -2057,6 +2230,8 @@ def _historical_row_record(seat, result):
         "pnl_gap": result.get("pnl_gap"),
         "median_entry_fill_delta_ticks": result.get("median_entry_fill_delta_ticks"),
         "median_exit_fill_delta_ticks": result.get("median_exit_fill_delta_ticks"),
+        "median_entry_fill_delta_ticks_raw": result.get("median_entry_fill_delta_ticks_raw"),
+        "median_exit_fill_delta_ticks_raw": result.get("median_exit_fill_delta_ticks_raw"),
         "stale_status": stale,
         "retry_recommended": retry,
         "candidate_category": "sufficient_evidence" if candidate_sufficient else "evidence_gap",
@@ -2372,6 +2547,9 @@ def _parse_args(argv=None):
                              "seat that verifies on a favorable market streak (winner's curse). "
                              "Median cancels symmetric copy-lag noise; only a drifted center fails. "
                              "Default = --band-ticks")
+    parser.add_argument("--no-lag-aware-fill-delta", action="store_true",
+                        help="#1166: disable the lag-aware entry + anchor-coupled exit "
+                             "fill-delta model and gate on raw deltas (pre-#1166 behavior)")
     parser.add_argument("--no-session-filter", action="store_true",
                         help="disable the #590 live-session filter on backtest entries (revert to "
                              "counting off-session backtest signals as unmatched_bt; for delta measurement)")
@@ -2842,6 +3020,12 @@ def main(argv=None):
                         f"off_session_bt_dropped={result.get('off_session_bt_dropped', 0)} "
                         f"live_pnl={result.get('live_pnl')} bt_pnl={result.get('bt_pnl')} "
                         f"pnl_gap={result.get('pnl_gap')} "
+                        # #1166: adjusted|raw fill-delta medians per leg so every fleet run
+                        # exposes what the lag/anchor model changed, breach or not.
+                        f"fill_delta_entry={result.get('median_entry_fill_delta_ticks')}"
+                        f"|raw={result.get('median_entry_fill_delta_ticks_raw')} "
+                        f"fill_delta_exit={result.get('median_exit_fill_delta_ticks')}"
+                        f"|raw={result.get('median_exit_fill_delta_ticks_raw')} "
                         f"regimes={result['regimes']} reason={result['reason']}"
                     )
             finally:
