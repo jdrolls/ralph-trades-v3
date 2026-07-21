@@ -3901,6 +3901,42 @@ def _is_data_fresh_for_strategy(strategy_tuple, target_date) -> tuple[str, str]:
     return "stale", f"{freshness_status}:{freshness_reason or 'unknown'}"
 
 
+# #1156 — the signal-comparison F_ verdicts (from classify_divergence) all derive from
+# comparing live trades against backtest signals GENERATED FROM THE IBKR DAILY BARS. When
+# those bars are stale/prior-session, the backtest emits ~0 signals for today's session, so a
+# faithful live trade reads as a phantom / extra / direction bug that isn't real. On 2026-07-20
+# this manufactured 70/70 phantom-signature strategies — every one on stale bars, zero on fresh.
+# ONLY these three are bar-derived; F_BUG_ACCOUNT_COLLISION / F_BUG_PHANTOM_DB_FILL /
+# F_BUG_RACE_FILL_MISS / F_COPY_TRADE_PNL_DIVERGENCE come from non-bar checks and must NOT be
+# downgraded on stale IBKR bars.
+_STALE_DOWNGRADABLE_F_CATEGORIES = frozenset({
+    "F_BUG_PHANTOM_TRADES",
+    "F_BUG_EXTRA_TRADES",
+    "F_BUG_DIRECTION_MISMATCH",
+})
+
+
+def downgrade_signal_divergence_on_stale_bars(
+    cat, explanation, strategy_tuple, target_date, freshness_fn=_is_data_fresh_for_strategy
+):
+    """#1156: a bar-derived signal-comparison BUG verdict cannot be attested when the
+    strategy's IBKR bars are stale — the backtest ran on prior-session data, so the
+    divergence is a data artifact, not an executor bug. Downgrade it to
+    G_DATA_QUALITY_DEGRADED (honest "can't attest", visible — NOT a silent A_MATCH).
+
+    ONLY fires when (a) cat is one of the three bar-derived F_ verdicts AND (b) the
+    authoritative freshness (same probe the signal_parity report uses) is 'stale'. Fresh
+    bars are byte-identical: a real phantom on fresh bars still surfaces as F_BUG. 'unknown'
+    (unreadable parquet) is deliberately NOT downgraded — operators must still see it.
+    Returns (cat, explanation)."""
+    if cat not in _STALE_DOWNGRADABLE_F_CATEGORIES:
+        return cat, explanation
+    status, reason = freshness_fn(strategy_tuple, target_date)
+    if status == "stale":
+        return "G_DATA_QUALITY_DEGRADED", f"[BARS STALE] {cat}: {explanation}; {reason}"
+    return cat, explanation
+
+
 def compute_signal_parity(
     strats,
     pos_map,
@@ -5527,6 +5563,14 @@ def main() -> int:
             cat, explanation = classify_strategy_log_based(
                 sid, stype, instr, live_trades, rejections, log_info
             )
+
+        # #1156: stale IBKR bars manufacture false phantom/extra/direction BUG verdicts from
+        # the backtest signal comparison — downgrade those (and only those) to
+        # G_DATA_QUALITY_DEGRADED so cat_f is not inflated by data artifacts. Fresh bars
+        # unaffected: a real bar-derived bug on fresh bars still surfaces as F_BUG.
+        cat, explanation = downgrade_signal_divergence_on_stale_bars(
+            cat, explanation, s, target_date
+        )
 
         categories[cat].append({
             "id": sid, "type": stype, "instr": instr, "account": account,
