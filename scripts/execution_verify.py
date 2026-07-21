@@ -823,7 +823,26 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                         # own move over the pair's ACTUAL lag (clamped to the expected window)
                         # and score the live fill against the price that was attainable then.
                         # lag_price_move_fn returns 0.0 on any missing/out-of-range data, so
-                        # absent bars degrade to the RAW delta — never a looser gate.
+                        # absent bars degrade to the RAW delta.
+                        #
+                        # #1168 — TWO-MODEL ENTRY (mirrors the anchor-aware exit leg below).
+                        # Two references exist for the same entry pair and the data cannot
+                        # distinguish which the live fill actually tracked:
+                        #   * RAW: live filled at the BT idealized next-bar-open price (fast fill,
+                        #     no material lag) — reference = bt_entry unchanged (_raw_entry).
+                        #   * LAG-ADJUSTED: the fill lagged and the market moved during it —
+                        #     reference = bt_entry + lag_move (_lag_adjusted_entry).
+                        # Scoring a raw-clean entry (live == BT idealized, _raw_entry ~ 0) ONLY
+                        # against the lag model FABRICATES a divergence on a trending bar: the lag
+                        # move is subtracted even though the fill demonstrably landed at the
+                        # idealized price. Symmetric abs(median)>band then exec_fails favorable,
+                        # net-profitable breakout seats (#1168: seats 255/256/257 — raw entry
+                        # ~0.0t inflated to -14..-29t). Score each pair against whichever model it
+                        # matches better (min |delta|), exactly as the exit leg does. This does
+                        # NOT waive genuine entry basis divergence: a seat whose RAW entry drifts
+                        # (e.g. #1168 seat 384, raw -10.68t with no lag credit) keeps that raw
+                        # magnitude and still breaches. When lag data is absent _adj_move==0.0, so
+                        # both models coincide and this degrades to the RAW delta.
                         _adj_move = 0.0
                         _bt_t = bt_trade.get("entry_time_s")
                         _lv_t = live_trade.get("opened_at_s")
@@ -837,8 +856,9 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             if not _is_finite_number(_adj_move):
                                 _adj_move = 0.0
                         _adj_bt_entry = float(_be) + _adj_move
+                        _lag_adjusted_entry = _bt_dir * ((float(_le) - float(basis)) - _adj_bt_entry) / _ts
                         entry_fill_deltas.append(
-                            _bt_dir * ((float(_le) - float(basis)) - _adj_bt_entry) / _ts)
+                            min((_raw_entry, _lag_adjusted_entry), key=abs))
                         # #1166 leg 2 — ANCHOR-AWARE EXIT. Two physical exit models exist and
                         # the pair data cannot distinguish them:
                         #   * BRACKET (TP/SL): NT ATM tick offsets anchor to the ACTUAL fill,
