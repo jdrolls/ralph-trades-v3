@@ -909,6 +909,62 @@ def test_accumulate_window_unbiased_seat_passes_fidelity_gate():
     assert status == "execution_verified", reason
 
 
+def test_1168_lag_inflated_clean_entry_no_longer_false_fails():
+    # #1168: a raw-CLEAN entry (live filled at the BT idealized price -> raw delta 0.0t) must NOT
+    # be exec_failed by the lag model alone. On a trending bar the lag adjustment subtracts the
+    # market's move, fabricating a large FAVORABLE entry delta (seats 255/256/257: raw ~0.0t
+    # inflated to -14..-29t) that the symmetric abs(median)>band gate then fails. The two-model
+    # min (mirroring the exit leg) scores the pair against whichever reference it matches better,
+    # so the raw-clean entry wins and the favorable, profitable seat verifies.
+    tick = 0.25
+    # +3.0 price move over the fill lag => lag-only long entry delta = -3.0/0.25 = -12 ticks
+    # (favorable, beyond the 8-tick band). Raw entry delta is 0 (live entry == BT idealized entry).
+    pairs = [_pair("Buy", "Buy", 5000.0 + i, 5020.0 + i, 5000.0 + i, 5020.0 + i,
+                   t_bt=1000.0, t_live=1003.0) for i in range(20)]
+    acc = xv.accumulate_window(
+        [_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True,
+        min_matched=20, lag_price_move_fn=lambda _a, _b: 3.0)
+    assert acc["median_entry_fill_delta_ticks_raw"] == 0.0
+    # WITHOUT #1168 this median would be -12.0 (lag model only) and the seat would exec_fail; the
+    # two-model min keeps the raw-clean 0.0 so the favorable, profitable seat verifies.
+    assert acc["median_entry_fill_delta_ticks"] == 0.0
+    assert acc["median_exit_fill_delta_ticks"] == 0.0
+    status, reason = xv.decide_execution_verdict(
+        acc["t0"], acc["t1"], acc["t2"], acc["matched"], 2, 3, acc["roll_intersected"], acc["pnl_gap"],
+        20, 0.90, 1, 3, acc["coverage"], 0.10, acc["unmatched_live"], 0.50, None, 0, 1.0,
+        live_pnl=acc["live_pnl"], bt_pnl=acc["bt_pnl"],
+        median_entry_fill_delta_ticks=acc["median_entry_fill_delta_ticks"],
+        median_exit_fill_delta_ticks=acc["median_exit_fill_delta_ticks"],
+        max_fill_delta_ticks=8.0)
+    assert status == "execution_verified", reason
+
+
+def test_1168_no_lag_path_byte_identical_and_exit_gate_unaffected():
+    # #1168 guard: the entry two-model min must not (a) diverge from prior behavior when there is
+    # no lag data, nor (b) leak into the exit leg. With lag_price_move_fn absent, _adj_move==0.0 so
+    # the lag-adjusted entry == raw entry and min() returns the shared value — byte-identical to the
+    # pre-#1168 entry path. Meanwhile a genuine adverse EXIT (live sells 3.0 below the modeled exit,
+    # a per-leg divergence that survives basis) still exec_fails: the entry change leaves the exit
+    # fidelity gate — the leg that carries the real signal — untouched.
+    tick = 0.25
+    pairs = [_pair("Buy", "Buy", 5000.0 + i, 5020.0 + i, 5000.0 + i, 5017.0 + i,
+                   t_bt=1000.0, t_live=1003.0) for i in range(20)]
+    acc = xv.accumulate_window(
+        [_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True,
+        min_matched=20)  # no lag_price_move_fn -> _adj_move 0.0, both entry models coincide
+    assert acc["median_entry_fill_delta_ticks"] == acc["median_entry_fill_delta_ticks_raw"] == 0.0
+    assert acc["median_exit_fill_delta_ticks"] == 12.0         # (5020 - 5017) / 0.25, adverse
+    status, reason = xv.decide_execution_verdict(
+        acc["t0"], acc["t1"], acc["t2"], acc["matched"], 2, 3, acc["roll_intersected"], acc["pnl_gap"],
+        20, 0.90, 1, 3, acc["coverage"], 0.10, acc["unmatched_live"], 0.50, None, 0, 1.0,
+        live_pnl=acc["live_pnl"], bt_pnl=acc["bt_pnl"],
+        median_entry_fill_delta_ticks=acc["median_entry_fill_delta_ticks"],
+        median_exit_fill_delta_ticks=acc["median_exit_fill_delta_ticks"],
+        max_fill_delta_ticks=8.0)
+    assert status == "exec_failed", reason
+    assert "exit" in reason and "adverse fill drift" in reason
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # _load_seats cohort + real-schema contract (issue #501)
 # ═══════════════════════════════════════════════════════════════════════════════
