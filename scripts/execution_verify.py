@@ -2474,6 +2474,31 @@ def _l3_audit(db, sid, verdict, action, t0, t1, t2, matched, coverage, reason):
         return False
 
 
+def l3_unmonitorable_alarm_line(unmonitorable, total, fleet_match_rate, fleet_sla):
+    """#1160: decide the unmonitorable-fleet message.
+
+    A high unmonitorable share is BENIGN evidence-starvation (thin live volume → seats defer to
+    'verifying') UNLESS the actually-scored fleet ALSO breaches the SLA. Only a real fleet breach
+    escalates to 'ALARM: l3_monitor' (which l3-monitor-wrapper.sh greps to fire the SYSTEMIC
+    telegram); a healthy or absent fleet match rate emits a non-alarming NOTE instead.
+
+    On 2026-07-20 this fired the false SYSTEMIC alarm: 3/5 unmonitorable (>50%) while
+    fleet_match_rate=0.721 was ABOVE the 0.50 SLA — no real breach. Returns the line to print,
+    or None when the >50% threshold is not met.
+    """
+    if not total or (unmonitorable / total) <= 0.5:
+        return None
+    rate_str = ("%.3f" % fleet_match_rate) if fleet_match_rate is not None else "n/a"
+    fleet_breaching = fleet_match_rate is not None and fleet_match_rate < fleet_sla
+    if fleet_breaching:
+        return (f"ALARM: l3_monitor — {unmonitorable}/{total} live seats unmonitorable "
+                f"(insufficient live evidence) AND fleet match rate {rate_str} below SLA "
+                f"{fleet_sla:.3f}; post-promotion fidelity cannot be attested")
+    return (f"NOTE: l3_monitor — {unmonitorable}/{total} live seats unmonitorable "
+            f"(insufficient live evidence); benign thin-volume defer — fleet match rate "
+            f"{rate_str} not below SLA {fleet_sla:.3f}, not a systemic breach")
+
+
 def run_l3_monitor(results, args):
     """#725 AC-7: L3 post-promotion fidelity monitor decision pass.
 
@@ -2603,9 +2628,13 @@ def run_l3_monitor(results, args):
               f"autodemote={autodemote} sla_action={sla_action} write_failures={write_failures}")
         if total == 0:
             print("WARN: l3_monitor loaded 0 seats — no role='live' is_enabled seats (no-op run)")
-        if total and (unmonitorable / total) > 0.5:
-            print(f"ALARM: l3_monitor — {unmonitorable}/{total} live seats unmonitorable "
-                  "(insufficient live evidence); post-promotion fidelity cannot be attested")
+        # #1160: only a REAL fleet breach escalates the unmonitorable share to a SYSTEMIC alarm;
+        # thin-volume evidence-starvation with a healthy fleet match rate is a NOTE, not an alarm.
+        _unmon_line = l3_unmonitorable_alarm_line(
+            unmonitorable, total, fleet_match_rate, cfg["fleet_sla"]
+        )
+        if _unmon_line:
+            print(_unmon_line)
         if write_failures:
             print(f"ALARM: l3_monitor — {write_failures} demote/audit/config write failure(s); "
                   "demotions may not have persisted")
