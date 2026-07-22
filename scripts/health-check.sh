@@ -150,6 +150,22 @@ worker_shortfall_alert() {
     printf 'WORKER SHORTFALL - %s worker(s) active (expected %s)\n' "$active_workers" "$expected_workers"
 }
 
+# issue #1186 — pure helper so the seated backtest-coverage floor is hermetically
+# testable (mirrors worker_shortfall_alert). Emits an alert line when the count of
+# seated winners missing a winner_fresh_trades payload exceeds the floor; empty
+# (healthy) otherwise. A non-integer missing count (e.g. an empty run_query result
+# from a DB hiccup) is treated as healthy so a transient DB failure cannot spam.
+seated_coverage_alert() {
+    local missing="$1"
+    local total="$2"
+    local floor="$3"
+
+    is_nonnegative_integer "$missing" || return 0
+    (( missing > floor )) || return 0
+    printf 'SEATED BACKTEST COVERAGE - %s/%s seated winners missing fresh_trades (floor %s); check --seated winner refresh (issue #1186)' \
+        "$missing" "${total:-?}" "$floor"
+}
+
 # Tests source the small worker-count helpers above; direct execution continues
 # through the full production health check below.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
@@ -324,6 +340,19 @@ if [[ -d "$PARQUET_CACHE_DIR" ]]; then
         ALERTS="${ALERTS}PARQUET STALE - ${PARQUET_STALE_COUNT} files >${PARQUET_STALE_THRESHOLD_DAYS}d: ${PARQUET_STALE_DETAIL}\n"
     fi
 fi
+
+# 15. Seated-winner backtest-history coverage (issue #1186).
+# Every winner seated on a live_strategies row (any is_enabled/role) is supposed to
+# carry a current winner_fresh_trades payload so its explorer "Current backtest
+# evidence" panel renders. The daily --seated refresh keeps this at full coverage;
+# a systemic regression (e.g. the refresh scope silently narrowing back to
+# is_enabled-only) shows up here as a growing missing count. The floor tolerates a
+# few seats transiently in-flight between a fresh seating and the next refresh.
+SEATED_COVERAGE_MISSING_FLOOR=5
+SEATED_MISSING=$(run_query "SELECT COUNT(DISTINCT ls.winner_id) FROM live_strategies ls WHERE ls.winner_id NOT IN (SELECT winner_id FROM winner_fresh_trades WHERE winner_id IS NOT NULL)")
+SEATED_TOTAL=$(run_query "SELECT COUNT(DISTINCT winner_id) FROM live_strategies")
+SEATED_ALERT="$(seated_coverage_alert "${SEATED_MISSING:-}" "${SEATED_TOTAL:-}" "$SEATED_COVERAGE_MISSING_FLOOR")"
+[[ -n "$SEATED_ALERT" ]] && ALERTS="${ALERTS}${SEATED_ALERT}\n"
 
 # --- Format message ---
 if [[ -n "$ALERTS" ]]; then
