@@ -3937,6 +3937,116 @@ def downgrade_signal_divergence_on_stale_bars(
     return cat, explanation
 
 
+def _raw_actionable_signal_index(strategy_type_id, instrument_id, params, target_date):
+    """#1170: recompute a strategy's RAW (pre-session-filter) actionable signal timestamps for
+    target_date, so the near-open phantom discriminator can tell a data-source timing divergence
+    from a genuine phantom. Returns a tz-naive pd.DatetimeIndex of bars carrying entry_long OR
+    entry_short, or None when it cannot be computed safely (MTF strategy, missing data, resample
+    too short, or any error) — None makes the caller fail LOUD (keep F_BUG). Mirrors
+    generate_signals_for_strategy's single-timeframe data prep (RESAMPLE_AGG / TF_OFFSET)."""
+    try:
+        from src.strategies import get_strategy
+
+        symbol = instrument_id.split(".")[0]
+        strategy = get_strategy(strategy_type_id)
+        p = params.copy()
+        p.pop("contract_size", None)
+        base_tf = p.get("base_timeframe", "1m")
+        # MTF strategies resample multiple frames — out of scope for this discriminator; fail loud.
+        if hasattr(strategy, "required_timeframes") and len(strategy.required_timeframes) > 1:
+            return None
+        df_1m = load_combined_data(symbol, target_date)
+        if df_1m.empty:
+            return None
+        if base_tf != "1m":
+            offset = TF_OFFSET.get(base_tf)
+            if not offset:
+                return None
+            data = df_1m.resample(offset).agg(RESAMPLE_AGG).dropna()
+            if len(data) < 50:
+                return None
+        else:
+            data = df_1m
+        signals = strategy.generate_signals(data, p)
+        if "entry_long" not in signals.columns and "entry_short" not in signals.columns:
+            return None
+        false_series = pd.Series(False, index=signals.index)
+        el = signals["entry_long"].fillna(False).astype(bool) if "entry_long" in signals.columns else false_series
+        es = signals["entry_short"].fillna(False).astype(bool) if "entry_short" in signals.columns else false_series
+        mask = el | es
+        return pd.DatetimeIndex([_ts_naive(t) for t in signals.index[mask]])
+    except Exception:
+        return None
+
+
+def reclassify_nearopen_datasource_phantom(
+    cat, explanation, live_trades, strategy_tuple, target_date, base_tf, raw_signal_fetcher
+):
+    """#1170: reclassify a near-open F_BUG_PHANTOM_TRADES to B_DATA_SOURCE when the backtest's
+    RAW (pre-session-filter) signals carried an actionable entry within ±1 base_tf bucket of the
+    live entry. Returns (cat, explanation).
+
+    Mechanism (reproduced 2026-07-21, strat 431 bb_squeeze MYM 5m): live runs on IBKR bars, the
+    audit backtest on the NT stitched cache. Near the open the two bar sources disagree by one
+    bucket, so the bb_squeeze release fires one bar apart — the backtest's raw entry_long landed
+    at 13:20 UTC (09:20 ET, correctly filtered as pre-open / non-entryable) while live entered
+    the 13:25 bucket (13:30:21, real +$50 fill). That is a DATA-SOURCE / timing divergence
+    (B_DATA_SOURCE, the same category used for contract-roll divergence), NOT a from-nothing
+    executor phantom. Same class as #823 (strat 227 MGC 15m, 2026-07-01).
+
+    This is POSITIVE evidence — the strategy demonstrably wanted to enter at the open in the
+    backtest — replacing the timing-only heuristic a prior revision used (Cato REQUEST_CHANGES,
+    PR #1172): a genuine phantom has NO raw backtest signal near the entry and stays F_BUG.
+
+    NARROW + LOUD — fires ONLY when (a) cat is F_BUG_PHANTOM_TRADES, (b) >=1 live trade, (c) NO
+    entry is entry_suspect, (d) EVERY live entry opened within the first base_tf bucket of the
+    session, AND (e) EVERY such entry has a raw backtest actionable signal within ±1 base_tf
+    bucket of its signal bar. Any unmet gate keeps F_BUG. `raw_signal_fetcher` is a 0-arg
+    callable returning a DatetimeIndex (or None → keep F_BUG); it is invoked ONLY after the cheap
+    gates (a)-(d) pass, so the signal recompute is paid only for genuine near-open candidates.
+    """
+    if cat != "F_BUG_PHANTOM_TRADES" or not live_trades:
+        return cat, explanation
+    if any(bool(lt.get("entry_suspect", False)) for lt in live_trades):
+        return cat, explanation
+    from src.live.session import get_session_config  # lazy import (parity with generate_signals_for_strategy)
+
+    session = get_session_config(
+        strategy_tuple[8] if len(strategy_tuple) > 8 else None,
+        strategy_tuple[9] if len(strategy_tuple) > 9 else None,
+        strategy_tuple[10] if len(strategy_tuple) > 10 else None,
+    )
+    session_start_dt, _ = _session_bounds_utc(target_date, session)
+    session_start_dt = _ts_naive(session_start_dt)
+    bucket = pd.Timedelta(minutes=TF_MINUTES.get(base_tf, 1))
+    boundary_end = session_start_dt + bucket
+    entries_ts = [_ts_naive(lt["opened_at"]) for lt in live_trades]
+    if not all(session_start_dt <= ts < boundary_end for ts in entries_ts):
+        return cat, explanation  # not a first-bucket near-open phantom
+
+    raw_idx = raw_signal_fetcher()
+    if raw_idx is None or len(raw_idx) == 0:
+        return cat, explanation  # cannot confirm the divergence → keep F_BUG (fail loud)
+
+    # A signal_close entry filled at ~T sits on the bar that CLOSED at its bucket edge, so the
+    # signal bar's label = floor(T, base_tf) − base_tf. Require a raw backtest actionable signal
+    # within ±1 bucket of that label for EVERY near-open entry.
+    bucket_freq = f"{TF_MINUTES.get(base_tf, 1)}min"
+
+    def _has_nearby_raw(entry_ts):
+        signal_bar_label = entry_ts.floor(bucket_freq) - bucket
+        return any(abs(rt - signal_bar_label) <= bucket for rt in raw_idx)
+
+    if all(_has_nearby_raw(ts) for ts in entries_ts):
+        return (
+            "B_DATA_SOURCE",
+            f"[NEAR-OPEN DATA-SOURCE PHASE #1170] {cat}: {explanation} — backtest raw signal "
+            "within 1 bar of the live entry but filtered pre-open (live IBKR vs audit NT-cache "
+            "bar phase shift at the open); reclassified from phantom",
+        )
+    return cat, explanation
+
+
 def compute_signal_parity(
     strats,
     pos_map,
@@ -5571,6 +5681,18 @@ def main() -> int:
         cat, explanation = downgrade_signal_divergence_on_stale_bars(
             cat, explanation, s, target_date
         )
+
+        # #1170: a near-open phantom whose backtest RAW signal sits within ±1 bar of the
+        # live entry (but was filtered pre-open) is a live-vs-audit bar-source phase shift,
+        # not an executor phantom — reclassify to B_DATA_SOURCE with POSITIVE evidence.
+        # Only meaningful in --run-backtests mode; the raw-signal recompute is lazy (invoked
+        # only after the cheap near-open gates pass), so intraday phantoms pay nothing.
+        if entries is not None:
+            cat, explanation = reclassify_nearopen_datasource_phantom(
+                cat, explanation, live_trades, s, target_date,
+                params.get("base_timeframe", "1m"),
+                lambda: _raw_actionable_signal_index(stype, instr, params, target_date),
+            )
 
         categories[cat].append({
             "id": sid, "type": stype, "instr": instr, "account": account,
