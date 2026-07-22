@@ -884,6 +884,9 @@ def compute_winner_results(
 def main():
     parser = argparse.ArgumentParser(description="Refresh winner scores on current data")
     parser.add_argument("--live", action="store_true", help="Only live-enabled winners")
+    parser.add_argument("--seated", action="store_true",
+                        help="All winners seated on a live_strategies row (any is_enabled/role), "
+                             "excluding archived — superset of --live (issue #1186)")
     parser.add_argument("--strategy-id", type=int, default=None, help="Single live_strategy.id")
     parser.add_argument("--winner-id", type=str, default=None, help="Single winner UUID")
     parser.add_argument("--limit", type=int, default=None, help="Max winners to process")
@@ -922,6 +925,30 @@ def main():
                 WHERE ls.id = :sid
             """)
             rows = db.execute(query, {"sid": args.strategy_id}).fetchall()
+        elif args.seated:
+            # issue #1186: every winner seated on a live_strategies row keeps a fresh
+            # backtest-history payload — regardless of ls.is_enabled or role. The --live
+            # scope's `is_enabled = true` filter froze payloads for ~150 disabled seats
+            # (bench + live + test) whose explorer pages stay live. This is the superset
+            # of --live: same JOIN, no is_enabled filter, still excluding archived winners.
+            seated_where = "WHERE w.status != 'archived'"
+            if args.before_vintage:
+                seated_where += " AND (w.fresh_score_at IS NULL OR w.fresh_score_at < CAST(:before_vintage AS timestamp))"
+            seated_order_by = (
+                "ORDER BY w.fresh_score_at ASC NULLS FIRST"
+                if args.stale_first
+                else "ORDER BY w.apex_potential_score DESC NULLS LAST"
+            )
+            query = text("""
+                SELECT DISTINCT w.id, w.strategy_type_id, w.instrument_id, w.parameters,
+                                w.apex_potential_score, w.created_at, w.status, w.fresh_score_at
+                FROM winners w
+                JOIN live_strategies ls ON ls.winner_id = w.id
+            """ + seated_where + "\n                " + seated_order_by)
+            rows = (
+                db.execute(query, {"before_vintage": args.before_vintage}).fetchall()
+                if args.before_vintage else db.execute(query).fetchall()
+            )
         elif args.live:
             live_where = "WHERE ls.is_enabled = true AND w.status != 'archived'"
             if args.before_vintage:
