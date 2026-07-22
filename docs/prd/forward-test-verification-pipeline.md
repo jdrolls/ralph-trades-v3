@@ -4,6 +4,8 @@
 > **Supersedes:** the ~2-week calendar bench soak as the pre-live gate.
 > **Grounding:** every current-state claim below was verified against the live codebase / dora Postgres / dora systemd on 2026-06-06 by eight read-only research+analysis agents. File:line refs are from that read, not from memory.
 
+> **⚠️ Update (2026-07-22 · #1174):** Two things changed since this 2026-06-06 draft. **(1)** The canonical go-forward model is now `docs/prd/pipeline-levels-rebuild.md` (Levels L0–L3), which supersedes this PRD's open phases P2–P5. **(2)** The **execution-verify gate is now fidelity-only** as of #1174 (PR #1175, merged & deployed): the realized-P&L gate (#736 net-P&L floor + edge-capture fraction) and the legacy `t1_rate ≥ 90%` tick-band gate were **REMOVED** — verification answers *"does live execute like the backtest?"* only, and **profitability moved to a separate, not-yet-built strategy-selection layer.** Current fidelity gate set (source of truth = `scripts/execution_verify.py::decide_execution_verdict`): **T0** (→ quarantine), **min-matched**, **coverage** (under-exec), **unmatched-live** (over-exec), **median entry/exit fill-delta**, and the **added p95 fill-delta tail guard** (`DEFAULT_FILL_DELTA_TAIL_MULT=4.0`). `t1_rate`, T2, seat regime/session counts, unscorable-rate, and `live_pnl`/`bt_pnl`/`pnl_gap` are recorded, **non-gating diagnostics**. §8.2 / §13 / §15 / §16 below that describe `t1_rate` or P&L-gap as **gating** are **SUPERSEDED** — see the inline `[#1174]` notes. Small-N tail-guard follow-up: **#1178**.
+
 ---
 
 ## 1. TL;DR
@@ -189,7 +191,8 @@ Conflation costs:
   | **T1 — match** | direction + entry/exit within a **basis-corrected** tick band + timing-within-Y + size | counts as match |
   | **T2 — slippage breach** | matched but outside the band | counts as miss |
 
-- **Pass condition:** `t0_count == 0` AND `t1_rate ≥ 90%` AND cumulative live-vs-backtest **P&L-gap within bound**, over **≥N matched trades** across **≥K named regime buckets** (trend / chop / high-vol / low-vol / news) AND **≥K distinct recent sessions**, AND the window **intersects ≥1 contract roll** (or a roll-replay).
+- **Pass condition [#1174 — fidelity-only; supersedes the `t1_rate`/P&L-gap condition below]:** `t0_count == 0` AND the **median entry/exit fill-delta within the ±band** AND the **p95 fill-delta ≤ `DEFAULT_FILL_DELTA_TAIL_MULT` (4.0) × band**, over **≥N matched trades**, plus the coverage (under-exec) and unmatched-live (over-exec) floors. Seat regime/session counts and the contract-roll intersection are **recorded, not gated** (#507).
+  - **SUPERSEDED (pre-#1174):** `t0_count == 0 AND t1_rate ≥ 90% AND cumulative live-vs-backtest P&L-gap within bound`, over ≥N matched trades across ≥K named regime buckets (trend / chop / high-vol / low-vol / news) AND ≥K distinct recent sessions AND a contract-roll intersection. The `t1_rate` and P&L-gap terms were **removed** from the gate; profitability moved to strategy selection. `t1_rate` / T2 / `pnl_gap` are recorded diagnostics.
 - **T0 polarity is fail-SAFE** *(Cato #3)*: a T0 **blocks** promotion immediately; the auto-filed issue + replay only **classify** it as real-vs-measurement-artifact. A genuine fatal must never ride through while "quarantined." (This reconciles "false-T0 shouldn't fail a good strategy" with "real T0 must block": promotion is held either way; the replay decides whether to clear or hard-fail.)
 - **Measurement-artifact guard** (memory: 2 of 3 past fidelity alarms were analyzer/log-parser bugs — #366, #384, #466): the diff tool's **false-positive rate is a tracked SLO**; T0s are confirmed by replay before counting against a strategy as *real*; "match" is a basis-corrected band, **never** byte-equality (#461).
 - **Reporting:** per-day match rate is the **heartbeat/display**; the **promotion decision is cumulative** with the min-count floor — never a per-day gate (a 1-trade day is noise).
@@ -254,7 +257,7 @@ Ranked; each with mitigation (S1–S9 from red-team, C1–C2 from cross-vendor d
 | **S6** | **Auto-bump thrash** starves slow strategies | Seat-tenure floor; slow-strategy quota; bump priority = progress-rate |
 | **S7** | **Unfiltered/unaudited promotion write** (the 43-row incident) | One guarded function: scoped WHERE, row-count cap, audit trigger, advisory lock, staggered re-enable |
 | **S8** | **Edge-validate still fill-optimistic** + adverse selection | Conservative-fill re-score (fail-safe on missing mark); K must include ≥1 high-vol/news bucket |
-| **S9** | **Gaming N** (burst-then-stop) + **biased P&L ruler** (#472/#473) | Require ≥K *distinct recent* sessions (no stale-burst credit); make #472/#473 fixes a prerequisite before the P&L-gap term is load-bearing — until then weight T0/T1 counts, not P&L magnitude |
+| **S9** | **Gaming N** (burst-then-stop) + **biased P&L ruler** (#472/#473) | Require ≥K *distinct recent* sessions (no stale-burst credit). **[#1174] The biased-P&L-ruler half is now moot:** the P&L-gap term was removed from the verification gate entirely (fidelity-only), so no P&L magnitude is load-bearing in verification; profitability moved to strategy selection. |
 
 ---
 
@@ -286,8 +289,8 @@ Ranked; each with mitigation (S1–S9 from red-team, C1–C2 from cross-vendor d
 
 1. **N (matched/OOS trades)** — per-strategy from trade variance, or a fleet default? Floor ~20–30.
 2. **K (regime buckets) + min count each** — which buckets, computed how (ATR percentile? VIX? session?).
-3. **T1-rate threshold** — 90% start; calibrate against the fleet's historical match distribution.
-4. **P&L-gap bound** — and gated behind #472/#473 fixes.
+3. ~~**T1-rate threshold**~~ — **[#1174] obsolete as a gate:** `t1_rate` is a recorded diagnostic, not a verdict input.
+4. ~~**P&L-gap bound**~~ — **[#1174] obsolete as a gate:** the realized-P&L gate was removed (fidelity-only); profitability moved to strategy selection. (New live tunable: `DEFAULT_FILL_DELTA_TAIL_MULT`, the p95 fill-delta tail-guard multiplier, = 4.0; small-N follow-up #1178.)
 5. **Tolerance band** — X ticks / Y bars, per instrument (basis-corrected).
 6. **Shadow-run match threshold X%** and the minimum graduation count.
 7. **Fleet-fidelity SLA threshold** and how it tightens the per-strategy gate.
@@ -313,7 +316,7 @@ Ranked; each with mitigation (S1–S9 from red-team, C1–C2 from cross-vendor d
 
 ## 15. Acceptance Criteria (for the build epic)
 
-1. A `live_strategies` row reaches `execution_verified` **only** on `t0_count==0 AND t1_rate≥threshold AND pnl_gap≤bound` over `≥N` matched trades across `≥K` regimes + a roll intersection — sourced from `nt_executions`.
+1. **[#1174 — fidelity-only]** A `live_strategies` row reaches `execution_verified` **only** on `t0_count==0 AND median entry/exit fill-delta within the ±band AND p95 fill-delta ≤ tail_mult×band` over `≥N` matched trades, plus the coverage and unmatched-live floors — sourced from `nt_executions`. **SUPERSEDED:** the pre-#1174 `t1_rate≥threshold AND pnl_gap≤bound` terms were removed; `t1_rate` / `pnl_gap` and the roll intersection are recorded diagnostics.
 2. A winner reaches `edge_validated` **only** on an OOS re-score (post-`discovery_data_end`) whose expectancy CI excludes zero, conservative-fill, fail-safe on missing mark.
 3. The DB **rejects** `role='live' AND is_enabled AND NOT execution_verified` (trigger-tested).
 4. Migration runs on the live fleet with **zero** unintended disables and **zero** silently-grandfathered-unverified live seats.
@@ -384,6 +387,8 @@ Optional accelerator: the **PreMarketCheck** test-trade rig can densify Layer-A 
 Status note (2026-06-07): the SHADOW phase shipped as a standalone archetype key + pooled accumulator + inherit-on-match logic + shadow recording path, read by nothing, with `INHERITANCE_ENABLED=False`. Cron wiring, the PreMarketCheck accelerator, and the `≥30`-graduation S1 shadow-run before retiring the soak remain follow-ups. Design notes: regime is pooled as coverage rather than included in the key, and the pooled-sessions floor is omitted in shadow because no persisted per-seat sessions count exists; both remain calibration tunables per §16.6.
 
 Activation note (2026-07-15): the operator explicitly overrode the historical-event rollout-confidence threshold and activated guarded inheritance. The live implementation retains exact instrument/archetype matching, a 20-match pooled floor, a 5-match per-seat floor, never-waived T0, current-run authorization, provenance, a promotion kill switch, and automatic bench revocation. Inheritance is admission-only after L3 promotion, where the live seat's own continuous fidelity monitor becomes authoritative. See `pipeline-levels-rebuild.md` §7 for the active contract.
+
+Fidelity-gate note (2026-07-22 · #1174): this section's per-seat and pooled floors are written against the pre-#1174 `t1_rate ≥ 0.90` model. Under the current **fidelity-only** gate, `t1_rate` is a recorded diagnostic — never a verdict input at either the per-seat or the pooled-archetype layer. The per-seat floor is now `t0==0` + median/p95 fill-delta within band (not `t1_rate`); the pooled `archetype_verified` floor (`≥20` pooled matched, `≥2` regimes, `≥3` contributing + `≥3` independently execution-verified anchor seats, every contributor `t0==0`) is the active contract in `pipeline-levels-rebuild.md` §7. Read the `t1_rate≥0.90` clauses above as historical.
 
 ---
 
