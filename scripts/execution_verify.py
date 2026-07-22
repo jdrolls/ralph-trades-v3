@@ -162,8 +162,18 @@ DEFAULT_MAX_FILL_DELTA_TICKS = float(DEFAULT_BAND_TICKS)   # |median signed per-
 # p95 ≈ the single worst fill (one outlier/linkage-artifact fill tripped it); 4.0 (32t) keeps the
 # genuine fat tails failing (dry-run caught p95 up to 276t) while sparing small-N clean-median seats.
 # Absent per-leg samples skip it, mirroring the median gate — never a false pass on missing evidence.
-# (Follow-up: a min-matched floor on the tail check for the small-N outlier-sensitivity.)
 DEFAULT_FILL_DELTA_TAIL_MULT = 4.0
+
+# #1178: min-matched FLOOR on the #9b tail guard. The p95 is outlier-sensitive at small matched-N:
+# at matched ~11-20, p95 ≈ the single worst fill, so ONE outlier/linkage-artifact fill trips
+# exec_failed even when the median (center) is clean. Below this floor the tail check is a no-op
+# (p95 still computed + recorded as a diagnostic; the median gate + coverage/unmatched-live guards
+# still apply), so the tail guard only gates once matched is large enough for p95 to describe a
+# genuine DISTRIBUTION tail rather than "the worst 1 of 12 fills". This structurally removes the
+# small-N sensitivity independent of the multiplier (which trades small-N false-fails against
+# large-N sensitivity). 20 chosen from the #1174 §6 dry-run: the small-N tail-fires clustered at
+# matched 11-13; a 20-pair floor needs ~2 fills in the top decile before the tail can gate.
+DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED = 20
 
 # regime classifier thresholds (PRD §13 tunables)
 REGIME_HIGH_VOL_RET_STD = 0.0015   # std of 1m simple returns above this => high_vol
@@ -986,7 +996,11 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                              # The gate consumes the adjusted medians above; these ride into the
                              # reason string so an adjusted verdict is auditable against raw.
                              median_entry_fill_delta_ticks_raw=None,
-                             median_exit_fill_delta_ticks_raw=None) -> (str, str):
+                             median_exit_fill_delta_ticks_raw=None,
+                             # #1178: min-matched floor on the #9b tail guard. Kept LAST so every
+                             # positional caller stays byte-compatible. Below this floor the tail
+                             # check is skipped (p95 stays a recorded diagnostic).
+                             fill_delta_tail_min_matched=DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED) -> (str, str):
     """
     Convert accumulated fidelity counts into a fail-safe execution_status verdict.
 
@@ -1089,10 +1103,16 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
         # the removed #736 realized-P&L gate provided. p95(|per-leg fill delta|) > tail_mult x band
         # on EITHER leg exec_fails. Absent per-leg p95 (no scored samples) skips it, mirroring the
         # median gate's None-skip — never a false fail/pass on missing evidence. Fail-CLOSED.
+        # #1178: only gate on the tail when matched is large enough for p95 to describe a genuine
+        # distribution tail. At small matched-N the p95 collapses onto the single worst fill, so one
+        # outlier/linkage-artifact fill would exec_fail a clean-median seat. Below the floor the p95
+        # remains recorded (result dict, entry/exit_fill_delta_p95_ticks) as a diagnostic — it is
+        # simply not gated. The median gate above and coverage/unmatched-live gates already ran.
         _tail_threshold = float(fill_delta_tail_mult) * float(max_fill_delta_ticks)
+        _tail_active = matched >= int(fill_delta_tail_min_matched)
         for _leg, _p95 in (("entry", entry_fill_delta_p95_ticks),
                            ("exit", exit_fill_delta_p95_ticks)):
-            if _p95 is not None and float(_p95) > _tail_threshold:
+            if _tail_active and _p95 is not None and float(_p95) > _tail_threshold:
                 return ("exec_failed",
                         f"exec_failed: {_leg} fill-delta p95 {float(_p95):.2f} ticks exceeds "
                         f"{float(fill_delta_tail_mult):.1f}x band ({_tail_threshold:.1f}) over "
@@ -1945,6 +1965,9 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             # #1166: raw medians for the auditable "(raw X)" rendering in breach reasons.
             median_entry_fill_delta_ticks_raw=acc.get("median_entry_fill_delta_ticks_raw"),
             median_exit_fill_delta_ticks_raw=acc.get("median_exit_fill_delta_ticks_raw"),
+            # #1178: min-matched floor on the #9b tail guard (small-N p95 outlier-sensitivity).
+            fill_delta_tail_min_matched=getattr(
+                args, "fill_delta_tail_min_matched", DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED),
         )
         return {
             "id": sid,
@@ -2670,6 +2693,14 @@ def _parse_args(argv=None):
                              "the seat exec_fails — catches a fat adverse slippage tail the median "
                              "hides. Pure-fidelity replacement for the removed #736 P&L gate. "
                              "Default = 4.0x band (calibrated from the #1174 §6 dry-run).")
+    parser.add_argument("--fill-delta-tail-min-matched", type=int,
+                        default=DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED,
+                        dest="fill_delta_tail_min_matched",
+                        help="#1178: min matched round-trips before the #9b fill-delta TAIL guard "
+                             "gates. Below this floor the p95 is outlier-sensitive (p95 ≈ the single "
+                             "worst fill at small N), so the tail check is a no-op (p95 recorded as a "
+                             "diagnostic; median + coverage/unmatched-live gates still apply). "
+                             "Default = 20.")
     parser.add_argument("--no-lag-aware-fill-delta", action="store_true",
                         help="#1166: disable the lag-aware entry + anchor-coupled exit "
                              "fill-delta model and gate on raw deltas (pre-#1166 behavior)")

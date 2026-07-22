@@ -79,11 +79,51 @@ def test_3_fat_tail_fails_even_with_good_median():
     # The tail guard (#9b): a clean median but a p95 beyond tail_mult x band exec_fails. tail_mult
     # 4.0 x band 8 = 32; p95 40 > 32 -> fail, even though the median is ~0. (A p95 just over the old
     # 2.0x threshold of 16-32 now correctly PASSES — the §6 recalibration.)
+    # #1178: matched set to 25 (>= the tail-guard floor) so the tail actually gates — the "genuine
+    # fat tail at large N" case. At the small default matched=12 the tail is now a no-op (test_9b_*).
     status, reason = _verdict(
+        matched=25, t1=25,
         median_entry_fill_delta_ticks=0.0, median_exit_fill_delta_ticks=0.0,
         entry_fill_delta_p95_ticks=40.0, exit_fill_delta_p95_ticks=2.0)
     assert status == "exec_failed", reason
     assert "p95" in reason and "tail" in reason
+
+
+def test_9b_small_n_fat_single_fill_verifies():
+    # #1178: small matched-N (12 < floor 20) with a fat single-fill p95 (40 > 4x band 32) must NOT
+    # exec_fail — at small N p95 ≈ the worst 1 fill, an outlier/linkage artifact, not a real tail.
+    # The median is clean, so with the tail guard inactive below the floor the seat VERIFIES.
+    status, reason = _verdict(
+        matched=12, t1=12,
+        median_entry_fill_delta_ticks=0.0, median_exit_fill_delta_ticks=0.0,
+        entry_fill_delta_p95_ticks=40.0, exit_fill_delta_p95_ticks=2.0)
+    assert status == "execution_verified", reason
+
+
+def test_9b_large_n_genuine_fat_tail_still_fails():
+    # #1178: at large matched-N (25 >= floor 20) a genuine fat tail (p95 40 > 32) STILL exec_fails —
+    # the floor removes small-N sensitivity without weakening the guard where p95 is representative.
+    status, reason = _verdict(
+        matched=25, t1=25,
+        median_entry_fill_delta_ticks=0.0, median_exit_fill_delta_ticks=0.0,
+        entry_fill_delta_p95_ticks=40.0, exit_fill_delta_p95_ticks=2.0)
+    assert status == "exec_failed", reason
+    assert "p95" in reason and "tail" in reason
+
+
+def test_9b_floor_boundary_exact_gates():
+    # #1178: matched == floor (20) is inclusive — the tail guard is active at exactly the floor.
+    status, reason = _verdict(
+        matched=20, t1=20, fill_delta_tail_min_matched=20,
+        median_entry_fill_delta_ticks=0.0, median_exit_fill_delta_ticks=0.0,
+        entry_fill_delta_p95_ticks=40.0, exit_fill_delta_p95_ticks=2.0)
+    assert status == "exec_failed", reason
+    # matched == floor - 1 (19) is below the floor -> tail inactive -> verifies.
+    status2, reason2 = _verdict(
+        matched=19, t1=19, fill_delta_tail_min_matched=20,
+        median_entry_fill_delta_ticks=0.0, median_exit_fill_delta_ticks=0.0,
+        entry_fill_delta_p95_ticks=40.0, exit_fill_delta_p95_ticks=2.0)
+    assert status2 == "execution_verified", reason2
 
 
 def test_3b_moderate_tail_under_4x_now_passes():
