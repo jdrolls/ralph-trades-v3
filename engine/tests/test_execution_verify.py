@@ -156,6 +156,10 @@ def _sessions_from_pairs(day0, pair_fn, count, start_epoch, per_day=5, unmatched
 
 
 def _decide_from_acc(acc, min_sessions=3, staleness_days=None):
+    # #1174: the t1_rate tick-band gate was REMOVED — genuine price divergence is now caught by
+    # the KEPT median/p95 fill-delta gates. Thread the accumulated fill-delta medians + p95 through
+    # so the self-heal degradation tests still exercise a real fidelity gate (they previously relied
+    # on the now-removed t1_rate gate).
     return xv.decide_execution_verdict(
         acc["t0"], acc["t1"], acc["t2"], acc["matched"], acc["regimes"],
         acc["sessions"], acc["roll_intersected"], acc["pnl_gap"],
@@ -163,6 +167,10 @@ def _decide_from_acc(acc, min_sessions=3, staleness_days=None):
         acc["coverage"], 0.10,
         acc["unmatched_live"], 0.50,
         staleness_days,
+        median_entry_fill_delta_ticks=acc.get("median_entry_fill_delta_ticks"),
+        median_exit_fill_delta_ticks=acc.get("median_exit_fill_delta_ticks"),
+        entry_fill_delta_p95_ticks=acc.get("entry_fill_delta_p95_ticks"),
+        exit_fill_delta_p95_ticks=acc.get("exit_fill_delta_p95_ticks"),
     )
 
 
@@ -544,8 +552,11 @@ def test_defer_failsafe():
     # matched below minimum -> defer
     status, _ = xv.decide_execution_verdict(0, 1, 0, 1, 1, 1, True, 0.0, 20, 0.90, 1, 1)
     assert status == "verifying"
-    # sessions below minimum -> defer (roll is no longer a gate; exercise a real remaining gate)
-    status, _ = xv.decide_execution_verdict(0, 20, 0, 20, 2, 1, True, 0.0, 20, 0.90, 2, 3)
+    # #1174: sessions/regimes are no longer gates — exercise a REAL remaining defer gate (coverage).
+    # coverage 0.05 < coverage_min 0.10 -> under-execution defer.
+    status, _ = xv.decide_execution_verdict(
+        0, 20, 0, 20, 2, 1, True, 0.0, 20, 0.90, 2, 3,
+        coverage=0.05, coverage_min=0.10)
     assert status == "verifying"
 
     bt, live = _pair("Buy", "Buy", None, 101.0, 100.0, 101.0)
@@ -572,6 +583,8 @@ def test_default_calibration_constants():
     assert xv.DEFAULT_MIN_SESSIONS == 3
     # #835 (H9): the P&L-orthogonal fill-fidelity band defaults to the tick band.
     assert xv.DEFAULT_MAX_FILL_DELTA_TICKS == float(xv.DEFAULT_BAND_TICKS)
+    # #1174 (§3c): the fill-delta tail-guard multiplier defaults to 2.0x the median band.
+    assert xv.DEFAULT_FILL_DELTA_TAIL_MULT == 2.0
 
 
 def test_roll_not_intersected_is_record_only_not_a_gate():
@@ -583,20 +596,22 @@ def test_roll_not_intersected_is_record_only_not_a_gate():
     assert status == "execution_verified", reason
 
 
-def test_min_regimes_parameter_gates_single_regime_window():
-    # The min_regimes PARAMETER governs the regime-diversity floor directly: an explicit floor of 1
-    # verifies a single-regime window; a floor of 2 (now the #835-restored DEFAULT) defers it. The
-    # production default is 2 (asserted in test_default_calibration_constants), so a single-regime
-    # window defers under the shipped configuration — this test pins the parameter's behavior.
+def test_seat_regime_count_demoted_to_diagnostic_1174():
+    # #1174 (§3b): the seat-level regime count is DEMOTED to a diagnostic — it no longer gates at
+    # the SEAT level (regime diversity is enforced at the ARCHETYPE layer: pooled_regimes >= 2). A
+    # single-regime window (regimes=1) now VERIFIES regardless of the min_regimes floor value, which
+    # is kept in the signature but no longer read. Both an explicit floor of 1 AND of 2 verify.
     status, reason = xv.decide_execution_verdict(
         0, 20, 0, 20, 1, 3, True, None, 20, 0.90, 1, 3, 0.20, 0.10,
     )
     assert status == "execution_verified", reason
-    # min_regimes=2 (the restored default) defers a single-regime window — the #835/H9 hazard fix.
-    status2, _ = xv.decide_execution_verdict(
+    # Even with min_regimes=2 (the historical default), a single-regime seat no longer defers.
+    status2, reason2 = xv.decide_execution_verdict(
         0, 20, 0, 20, 1, 3, True, None, 20, 0.90, 2, 3, 0.20, 0.10,
     )
-    assert status2 == "verifying"
+    assert status2 == "execution_verified", reason2
+    # regimes count still rides into the (non-gating) reason string as a diagnostic.
+    assert "regimes 1" in reason2
 
 
 def test_band_widening_4_to_8_reclassifies_borderline_slippage():
@@ -611,15 +626,22 @@ def test_band_widening_4_to_8_reclassifies_borderline_slippage():
 
 
 def test_band8_still_fails_genuine_exit_divergence():
-    # The faithful/divergent separation must survive the widening: a ~12-tick exit divergence
-    # (mirrors dora seat 221's 11-37t exits) is STILL T2 at band=8 -> exec_failed, not verified.
+    # The faithful/divergent separation must survive #1174: a ~12-tick exit divergence (mirrors dora
+    # seat 221's 11-37t exits) is caught by the KEPT median fill-delta gate (|median| > band=8) ->
+    # exec_failed, not verified. (Pre-#1174 this failed via the removed t1_rate gate; the T2 count
+    # is now diagnostic, so the median gate is what must catch it — thread the acc medians through.)
     tick = 0.25
     pairs = [_pair("Buy", "Buy", 5000.0 + i, 5010.0 + i, 5000.0 + i, 5013.0 + i) for i in range(20)]
     acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True, min_matched=20)
-    assert acc["t1"] == 0 and acc["t2"] == 20       # 12t > 8t band -> all T2
+    assert acc["t1"] == 0 and acc["t2"] == 20       # 12t > 8t band -> all T2 (diagnostic under #1174)
+    assert abs(acc["median_exit_fill_delta_ticks"]) > 8   # the median gate's input is the real signal
     status, reason = xv.decide_execution_verdict(
         acc["t0"], acc["t1"], acc["t2"], acc["matched"], 1, 1, True, None,
         20, 0.90, 1, 1, acc["coverage"], 0.10,
+        median_entry_fill_delta_ticks=acc.get("median_entry_fill_delta_ticks"),
+        median_exit_fill_delta_ticks=acc.get("median_exit_fill_delta_ticks"),
+        entry_fill_delta_p95_ticks=acc.get("entry_fill_delta_p95_ticks"),
+        exit_fill_delta_p95_ticks=acc.get("exit_fill_delta_p95_ticks"),
     )
     assert status == "exec_failed", reason
 
@@ -730,38 +752,41 @@ def test_pnl_realized_short_direction_and_divergence():
     assert acc["pnl_gap"] == -1.5
 
 
-def test_realized_pnl_gate_floor_fails_net_negative_seat():
-    # #736: a net-negative live seat exec_fails on the live-P&L floor REGARDLESS of t1_rate.
-    # This is the 5m adverse-selection case the gate must hold (a band-widen would graduate it).
+def test_1174_net_negative_but_faithful_seat_now_verifies():
+    # #1174 (§3a): the #736 net-P&L floor gate (#10) is REMOVED — verification answers FIDELITY, not
+    # profitability. A net-negative seat that never fatally diverges, trades a faithful count, and
+    # whose fill prices match the backtest now VERIFIES. Profitability is decided later, at strategy
+    # SELECTION. (This is the whole point of the change — was exec_failed, must now verify.)
     status, reason = xv.decide_execution_verdict(
         0, 20, 0, 20, 2, 3, True, None, 20, 0.90, 1, 3,
         coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50,
         live_pnl=-12.9, bt_pnl=8.0)
-    assert status == "exec_failed"
-    assert "live net P&L" in reason and "floor" in reason
+    assert status == "execution_verified", reason
+    # live_pnl / bt_pnl are still recorded (non-gating) in the reason string.
+    assert "live_pnl -12.9" in reason and "non-gating" in reason
 
 
-def test_realized_pnl_gate_fails_low_edge_capture():
-    # #736: a net-profitable seat that captures too LITTLE of the modeled edge exec_fails.
-    # live 4.0 vs BT 10.0 = 40% capture, below the 0.70 fraction.
+def test_1174_low_edge_capture_but_faithful_seat_now_verifies():
+    # #1174 (§3a): the #736 edge-capture fraction gate (#11) is REMOVED — under-capturing the
+    # modeled edge is a PERFORMANCE signal, not a fidelity divergence. A faithful seat that captures
+    # only 40% of the BT edge (live 4.0 vs BT 10.0) now VERIFIES.
     status, reason = xv.decide_execution_verdict(
         0, 5, 15, 20, 2, 3, True, None, 20, 0.90, 1, 3,
         coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50,
         live_pnl=4.0, bt_pnl=10.0, fidelity_fraction=0.70)
-    assert status == "exec_failed"
-    assert "below" in reason and "modeled edge" in reason
+    assert status == "execution_verified", reason
 
 
-def test_realized_pnl_gate_verifies_profitable_high_t2_seat():
-    # #736: the keystone case — a net-profitable seat that captures most of the edge VERIFIES
-    # even with a poor t1_rate (5/20 = 0.25, far below the old 0.90 gate) and mostly-T2. This is
-    # the net-profitable 15m archetype (seat 259/266 class) the old gate wrongly rejected.
+def test_1174_profitable_high_t2_seat_still_verifies():
+    # The keystone case survives #1174: a seat with a poor t1_rate (5/20 = 0.25) and mostly-T2 still
+    # VERIFIES (it always should — T1/T2 tier counts are diagnostics now, not a gate). The reason
+    # string records the diagnostic t1_rate and marks the P&L/tier metrics as non-gating.
     status, reason = xv.decide_execution_verdict(
         0, 5, 15, 20, 2, 3, True, None, 20, 0.90, 1, 3,
         coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50,
         live_pnl=9.0, bt_pnl=10.0, fidelity_fraction=0.70)
     assert status == "execution_verified"
-    assert "t1_rate 0.250" in reason and "diag" in reason
+    assert "t1_rate 0.250" in reason and "non-gating" in reason
 
 
 def test_realized_pnl_gate_verifies_when_bt_edge_nonpositive():
@@ -785,14 +810,17 @@ def test_realized_pnl_gate_t0_still_quarantines_before_pnl():
     assert status == "quarantined"
 
 
-def test_legacy_t1_rate_gate_preserved_when_pnl_absent():
-    # #736: legacy positional callers (live_pnl/bt_pnl None) keep the old t1_rate tick-band gate,
-    # byte-compatible. Low t1_rate -> exec_failed on the t1_rate threshold, not the pnl gate.
+def test_1174_t1_rate_gate_removed_low_t1_rate_now_verifies():
+    # #1174 (§3a): the legacy t1_rate tick-band gate is REMOVED along with the P&L gate. With no
+    # realized P&L supplied and a low t1_rate (5/20 = 0.25), a seat that never fatally diverges and
+    # trades a faithful count now VERIFIES — the T1/T2 tier ratio is a diagnostic, not a fidelity
+    # gate. Fidelity is measured by T0 + trade-count + fill-delta (median/p95), none of which trip
+    # here. (Pre-#1174 this exec_failed on the t1_rate threshold.)
     status, reason = xv.decide_execution_verdict(
         0, 5, 15, 20, 2, 3, True, None, 20, 0.90, 1, 3,
         coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50)
-    assert status == "exec_failed"
-    assert "T1 rate" in reason
+    assert status == "execution_verified", reason
+    assert "t1_rate 0.250" in reason and "non-gating" in reason
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1297,12 +1325,12 @@ def _decide(matched, matched_unscorable, cap=0.50):
         matched_unscorable, cap)
 
 
-def test_decide_unscorable_rate_gate_defers_when_mostly_unscorable():
-    # 15 of 20 paired trades unscorable (rate 0.75 > 0.50): verdict on the scorable 5 would be a
-    # biased sample -> DEFER (verifying), never quarantine, never silently verify.
+def test_1174_unscorable_rate_demoted_no_longer_defers():
+    # #1174 (§3b): the unscorable-paired rate (#7) is DEMOTED to a diagnostic — it is a sample-
+    # QUALITY signal, not a live-vs-BT divergence, so it no longer gates. A seat that is mostly
+    # unscorable (15 of 20, rate 0.75) but otherwise faithful now VERIFIES (was: verifying/defer).
     status, reason = _decide(matched=5, matched_unscorable=15)
-    assert status == "verifying", reason
-    assert "unscorable paired rate" in reason
+    assert status == "execution_verified", reason
 
 
 def test_decide_unscorable_rate_under_cap_verifies():
