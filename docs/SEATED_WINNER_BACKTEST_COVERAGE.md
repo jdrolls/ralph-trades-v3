@@ -48,7 +48,8 @@ were disabled seats.
 ## Regression guard
 
 `scripts/health-check.sh` (daily 12:00 UTC) emits a Telegram alert when the count of
-seated winners missing a payload exceeds a floor:
+seated-and-not-archived winners (the same population `--seated` refreshes) missing a
+payload exceeds a floor:
 
 ```
 SEATED BACKTEST COVERAGE - <missing>/<total> seated winners missing fresh_trades (floor 5); ...
