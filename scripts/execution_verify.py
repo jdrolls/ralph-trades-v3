@@ -153,6 +153,18 @@ DEFAULT_MIN_LIVE_PNL = 0.0         # live net realized P&L must be strictly abov
 # band exec_fails; medians absent (no scored pairs / legacy positional callers) skip the gate.
 DEFAULT_MAX_FILL_DELTA_TICKS = float(DEFAULT_BAND_TICKS)   # |median signed per-leg fill delta| ticks
 
+# #1174 (§3c) fill-delta TAIL guard multiplier. The median gate (DEFAULT_MAX_FILL_DELTA_TICKS)
+# only catches a drifted CENTER; a seat whose median is clean but whose p95 |per-leg fill delta|
+# is a fat adverse tail is still an execution-fidelity break (occasional large slippage the median
+# hides). This is the pure-fidelity replacement for the safety the removed #736 realized-P&L gate
+# used to provide. p95(|delta|) > TAIL_MULT x band on EITHER leg -> exec_failed. Calibrated to 4.0
+# from the #1174 §6 dry-run: the initial 2.0 (p95 threshold 16t) fail-closed on small-N seats where
+# p95 ≈ the single worst fill (one outlier/linkage-artifact fill tripped it); 4.0 (32t) keeps the
+# genuine fat tails failing (dry-run caught p95 up to 276t) while sparing small-N clean-median seats.
+# Absent per-leg samples skip it, mirroring the median gate — never a false pass on missing evidence.
+# (Follow-up: a min-matched floor on the tail check for the small-N outlier-sensitivity.)
+DEFAULT_FILL_DELTA_TAIL_MULT = 4.0
+
 # regime classifier thresholds (PRD §13 tunables)
 REGIME_HIGH_VOL_RET_STD = 0.0015   # std of 1m simple returns above this => high_vol
 REGIME_LOW_VOL_RET_STD  = 0.0004   # below this => low_vol
@@ -492,6 +504,26 @@ def _median(values):
     return (vals[mid - 1] + vals[mid]) / 2.0
 
 
+def _percentile(values, pct):
+    """#1174 (§3c): linear-interpolated percentile over `values` (need NOT be pre-sorted).
+
+    Returns 0.0 on an empty input (mirrors _median), so an absent per-leg sample yields a
+    p95 of 0.0 which never trips the tail guard — the gate is skipped upstream on absent
+    medians anyway, so this is belt-and-suspenders against a false fail on missing evidence.
+    """
+    vals = sorted(float(v) for v in values)
+    if not vals:
+        return 0.0
+    if len(vals) == 1:
+        return vals[0]
+    k = (len(vals) - 1) * (float(pct) / 100.0)
+    lo = int(math.floor(k))
+    hi = min(lo + 1, len(vals) - 1)
+    if lo == hi:
+        return vals[lo]
+    return vals[lo] + (vals[hi] - vals[lo]) * (k - lo)
+
+
 def _pair_parts(pair):
     if isinstance(pair, dict):
         return pair.get("bt_trade"), pair.get("live_trade")
@@ -679,6 +711,14 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
         # #1166: raw medians (pre lag/anchor adjustment) — display/audit only, never gated on.
         median_entry_fill_delta_ticks_raw = _median(entry_fill_deltas_raw) if entry_fill_deltas_raw else None
         median_exit_fill_delta_ticks_raw = _median(exit_fill_deltas_raw) if exit_fill_deltas_raw else None
+        # #1174 (§3c): p95 of |per-leg fill delta| over the SAME adjusted scored set the median
+        # gate consumes. None (not 0.0) when a leg has no scored samples so decide_execution_verdict
+        # skips the tail guard exactly as it skips the median gate — never a false pass on absent
+        # evidence. Fed alongside the medians into the verdict fn.
+        entry_fill_delta_p95_ticks = (
+            _percentile([abs(x) for x in entry_fill_deltas], 95) if entry_fill_deltas else None)
+        exit_fill_delta_p95_ticks = (
+            _percentile([abs(x) for x in exit_fill_deltas], 95) if exit_fill_deltas else None)
         return {
             "t0": t0, "t1": t1, "t2": t2, "matched": matched,
             "unmatched_bt": unmatched_bt_total, "unmatched_live": unmatched_live_total,
@@ -691,6 +731,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             "median_exit_fill_delta_ticks": median_exit_fill_delta_ticks,
             "median_entry_fill_delta_ticks_raw": median_entry_fill_delta_ticks_raw,
             "median_exit_fill_delta_ticks_raw": median_exit_fill_delta_ticks_raw,
+            "entry_fill_delta_p95_ticks": entry_fill_delta_p95_ticks,
+            "exit_fill_delta_p95_ticks": exit_fill_delta_p95_ticks,
             "error_defer": error_defer,
         }
 
@@ -933,6 +975,13 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                              median_entry_fill_delta_ticks=None,
                              median_exit_fill_delta_ticks=None,
                              max_fill_delta_ticks=DEFAULT_MAX_FILL_DELTA_TICKS,
+                             # #1174 (§3c): p95 of |per-leg fill delta| + the tail multiplier.
+                             # None p95 (no scored samples) skips the tail guard, mirroring the
+                             # median gate's None-skip. Kept positionally AFTER the existing #1166
+                             # raw-median kwargs so all callers stay byte-compatible.
+                             entry_fill_delta_p95_ticks=None,
+                             exit_fill_delta_p95_ticks=None,
+                             fill_delta_tail_mult=DEFAULT_FILL_DELTA_TAIL_MULT,
                              # #1166: raw (pre lag/anchor adjustment) medians — DISPLAY ONLY.
                              # The gate consumes the adjusted medians above; these ride into the
                              # reason string so an adjusted verdict is auditable against raw.
@@ -964,10 +1013,12 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                         f"defer: matched trades {matched} below minimum {needed_matched} "
                         f"within {int(match_staleness_days)}d staleness window")
             return ("verifying", f"defer: matched trades {matched} below minimum {needed_matched}")
-        if regimes < min_regimes:
-            return ("verifying", f"defer: regime buckets {regimes} below minimum {min_regimes}")
-        if sessions < min_sessions:
-            return ("verifying", f"defer: sessions {sessions} below minimum {min_sessions}")
+        # #1174 (§3b): seat-level regime (#3) and session (#4) counts are DEMOTED to diagnostics —
+        # computed and recorded, no longer gating. Regime diversity is enforced at the ARCHETYPE
+        # layer (archetype_verify.py: pooled_regimes >= 2), which is the correct place for it; a
+        # single seat need not span N regimes to have FAITHFUL execution. `regimes`/`sessions` still
+        # ride through into the result/reason so they remain watchable. (min_regimes/min_sessions
+        # stay in the signature — dead but harmless — so all positional callers are byte-compatible.)
         # roll_intersected: recorded (see result/persist), intentionally NOT a defer gate (#507).
         if coverage < coverage_min:
             return ("verifying",
@@ -992,13 +1043,13 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
         # for a linker/human pass. Denominator is the seat's OWN paired trades in the scored window
         # (matched + matched_unscorable), NOT the raw 90d load — so old/sibling fills cannot dilute a
         # current systematic gap. Never quarantine (can't classify them); never silently pass.
+        # #1174 (§3b): the unscorable-paired rate (#7) is DEMOTED to a diagnostic — it is a
+        # sample-QUALITY signal (how many paired round-trips were single-leg/uncomputable), not a
+        # live-vs-BT DIVERGENCE, so it no longer gates. Still computed and recorded so a seat whose
+        # fill-linkage is degrading stays watchable. (uncomputable_rate_max stays in the signature —
+        # dead but harmless — for positional-caller byte-compatibility.)
         paired_total = matched + int(matched_unscorable)
         unscorable_rate = (int(matched_unscorable) / paired_total) if paired_total > 0 else 0.0
-        if unscorable_rate > uncomputable_rate_max:
-            return ("verifying",
-                    f"defer: unscorable paired rate {unscorable_rate:.3f} above max "
-                    f"{uncomputable_rate_max:.3f} ({matched_unscorable} of {paired_total} paired "
-                    f"trades single-leg/uncomputable — fill-linkage gap, cannot assess fidelity)")
 
         # #835 (H9): P&L-ORTHOGONAL execution-fidelity gate — restores a fidelity check the #736
         # realized-P&L gate cannot provide. The median SIGNED adverse fill delta (ticks) per leg is
@@ -1006,10 +1057,11 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
         # winner's-curse case: verifies on a favorable market streak while the fill process is
         # sloppy) exec_fails even when net P&L clears the floor/fraction. Symmetric per-trade slip
         # NOISE cancels in the median (the #718 false-fail class stays passing); only a drifted
-        # CENTER beyond ±max_fill_delta_ticks on EITHER leg fails. Runs alongside — not instead of —
-        # the P&L gate below (both must pass). Skipped when medians are absent (no scored pairs /
-        # legacy positional callers), mirroring the P&L gate's None-guard, so it never false-passes
-        # on missing evidence and keeps the old positional API byte-compatible. Fail-CLOSED.
+        # CENTER beyond ±max_fill_delta_ticks on EITHER leg fails. #1174: this median gate + the
+        # #9b tail guard below are now the CORE price-fidelity check (the #736 realized-P&L gate was
+        # removed — fidelity, not performance). Skipped when medians are absent (no scored pairs /
+        # legacy positional callers), so it never false-passes on missing evidence and keeps the old
+        # positional API byte-compatible. Fail-CLOSED.
         def _fmt_leg(adjusted, raw):
             # #1166: show "adjusted (raw X)" whenever a raw sibling exists and differs, so a
             # lag/anchor-adjusted verdict is auditable against the un-adjusted model in every
@@ -1031,39 +1083,41 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                         f"entry {_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw)} "
                         f"exit {_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw)})")
 
-        t1_rate = t1 / matched  # #736: DEMOTED to a recorded diagnostic (no longer a hard gate).
-
-        # #736: realized-P&L fidelity gate. The t1_rate tick-band gate was mis-specified in BOTH
-        # directions (#718, dora-validated 2026-06-20): it rejected the net-profitable 15m
-        # archetypes (seat 259 +$14.9k/45d @ t1_rate 0.29) while a band-widen would have graduated
-        # the net-negative 5m adverse-selection losers. The criterion that actually measures
-        # execution fidelity is realized economics: a faithful seat is net profitable AND captures
-        # most of the modeled edge. When live_pnl/bt_pnl are supplied (production path), gate on
-        # them and treat t1_rate / T2 as diagnostics. Legacy positional callers (live_pnl/bt_pnl
-        # None) fall back to the prior t1_rate gate so the old API stays byte-compatible.
-        if live_pnl is not None and bt_pnl is not None:
-            if live_pnl <= min_live_pnl:
+        # #1174 (§3c) — fill-delta TAIL guard (#9b). The median gate above only catches a drifted
+        # CENTER; a seat with a clean median but a fat adverse p95 tail (occasional large slippage)
+        # is still an execution-fidelity break. This is the pure-fidelity replacement for the safety
+        # the removed #736 realized-P&L gate provided. p95(|per-leg fill delta|) > tail_mult x band
+        # on EITHER leg exec_fails. Absent per-leg p95 (no scored samples) skips it, mirroring the
+        # median gate's None-skip — never a false fail/pass on missing evidence. Fail-CLOSED.
+        _tail_threshold = float(fill_delta_tail_mult) * float(max_fill_delta_ticks)
+        for _leg, _p95 in (("entry", entry_fill_delta_p95_ticks),
+                           ("exit", exit_fill_delta_p95_ticks)):
+            if _p95 is not None and float(_p95) > _tail_threshold:
                 return ("exec_failed",
-                        f"exec_failed: live net P&L {live_pnl:.4f} <= floor {min_live_pnl:.4f} over "
-                        f"{matched} matched trade(s) (t1_rate {t1_rate:.3f}, T2 {t2} diag)")
-            # Only enforce the edge-capture fraction when the BT counterfactual modeled a positive
-            # edge. If bt_pnl <= 0 the model itself was unprofitable, so a net-positive live seat
-            # (already past the floor above) cannot be failed for "capturing too little" of a non-
-            # existent edge — it executed FAVORABLY vs the model, which is faithful-and-profitable.
-            if bt_pnl > 0 and live_pnl < fidelity_fraction * bt_pnl:
-                captured = live_pnl / bt_pnl
-                return ("exec_failed",
-                        f"exec_failed: live P&L {live_pnl:.4f} below {fidelity_fraction:.2f}xBT "
-                        f"{bt_pnl:.4f} (captured {captured:.1%} of modeled edge over {matched} "
-                        f"matched; t1_rate {t1_rate:.3f}, T2 {t2} diag)")
-            return ("execution_verified",
-                    f"execution_verified: live P&L {live_pnl:.4f} vs BT {bt_pnl:.4f} over {matched} "
-                    f"matched trade(s) (t1_rate {t1_rate:.3f}, T2 {t2} diag)")
+                        f"exec_failed: {_leg} fill-delta p95 {float(_p95):.2f} ticks exceeds "
+                        f"{float(fill_delta_tail_mult):.1f}x band ({_tail_threshold:.1f}) over "
+                        f"{matched} matched trade(s) — fat adverse slippage tail (P&L-orthogonal "
+                        f"fidelity; median entry "
+                        f"{_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw)} "
+                        f"exit {_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw)})")
 
-        # Legacy fallback (no realized P&L supplied): prior t1_rate tick-band gate, unchanged.
-        if t1_rate < t1_rate_threshold:
-            return ("exec_failed", f"exec_failed: T1 rate {t1_rate:.3f} below threshold {t1_rate_threshold:.3f}")
-        return ("execution_verified", f"execution_verified: T1 rate {t1_rate:.3f} over {matched} matched trade(s)")
+        # #1174 (§3a): the #736 realized-P&L gate (net-P&L floor #10 + edge-capture fraction #11)
+        # and the legacy t1_rate tick-band gate are REMOVED. Verification answers FIDELITY only —
+        # "does live execute like the backtest?" — and a seat that never fatally diverges (T0),
+        # executes a faithful COUNT of trades in both directions (coverage / unmatched_live), and
+        # whose fill PRICES match the backtest in center (median) AND tail (p95) is execution-
+        # verified regardless of whether it was profitable. PROFITABILITY is decided later, at
+        # strategy SELECTION (pick backtested strategies within a certified archetype by their
+        # BACKTEST metrics). live_pnl / bt_pnl / t1_rate / T2 remain COMPUTED and RECORDED as
+        # non-gating diagnostics (valuable for selection + debugging); the gate no longer reads them.
+        t1_rate = (t1 / matched) if matched else 0.0  # recorded diagnostic only.
+        return ("execution_verified",
+                f"execution_verified: fidelity gates passed (matched {matched}, coverage "
+                f"{coverage:.3f}, unmatched_live_rate {unmatched_live_rate:.3f}, entry Δ "
+                f"{_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw)}, exit Δ "
+                f"{_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw)}; "
+                f"regimes {regimes}/sessions {sessions}/t1_rate {t1_rate:.3f}/live_pnl {live_pnl}/"
+                f"bt_pnl {bt_pnl} recorded, non-gating)")
     except Exception as exc:
         return ("verifying", f"defer: verdict computation error: {exc}")
 
@@ -1867,6 +1921,10 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             median_entry_fill_delta_ticks=acc.get("median_entry_fill_delta_ticks"),
             median_exit_fill_delta_ticks=acc.get("median_exit_fill_delta_ticks"),
             max_fill_delta_ticks=getattr(args, "max_fill_delta_ticks", DEFAULT_MAX_FILL_DELTA_TICKS),
+            # #1174 (§3c): p95 tail guard. None p95 (no scored samples) skips it in the verdict fn.
+            entry_fill_delta_p95_ticks=acc.get("entry_fill_delta_p95_ticks"),
+            exit_fill_delta_p95_ticks=acc.get("exit_fill_delta_p95_ticks"),
+            fill_delta_tail_mult=getattr(args, "fill_delta_tail_mult", DEFAULT_FILL_DELTA_TAIL_MULT),
             # #1166: raw medians for the auditable "(raw X)" rendering in breach reasons.
             median_entry_fill_delta_ticks_raw=acc.get("median_entry_fill_delta_ticks_raw"),
             median_exit_fill_delta_ticks_raw=acc.get("median_exit_fill_delta_ticks_raw"),
@@ -1904,6 +1962,10 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             # #1166: raw siblings (pre lag/anchor adjustment) — audit trail for the adjusted gate.
             "median_entry_fill_delta_ticks_raw": acc.get("median_entry_fill_delta_ticks_raw"),
             "median_exit_fill_delta_ticks_raw": acc.get("median_exit_fill_delta_ticks_raw"),
+            # #1174 (§3c) diagnostics (not persisted): p95 |per-leg fill delta| — the tail-guard
+            # input, surfaced so a seat creeping toward the tail threshold is watchable in dry-runs.
+            "entry_fill_delta_p95_ticks": acc.get("entry_fill_delta_p95_ticks"),
+            "exit_fill_delta_p95_ticks": acc.get("exit_fill_delta_p95_ticks"),
             # #590 diagnostics (not persisted): off-session unmatched entries excluded from the
             # coverage gap, and whether the live-session filter actually resolved for this seat.
             # main() aggregates these to WARN on a fleet-wide silent no-op (the #533 dead-gate
@@ -2584,6 +2646,13 @@ def _parse_args(argv=None):
                              "seat that verifies on a favorable market streak (winner's curse). "
                              "Median cancels symmetric copy-lag noise; only a drifted center fails. "
                              "Default = --band-ticks")
+    parser.add_argument("--fill-delta-tail-mult", type=float, default=DEFAULT_FILL_DELTA_TAIL_MULT,
+                        dest="fill_delta_tail_mult",
+                        help="#1174 (§3c) fill-delta TAIL guard: p95(|per-leg fill delta|) must be "
+                             "within this multiple of --max-fill-delta-ticks (band) on EITHER leg or "
+                             "the seat exec_fails — catches a fat adverse slippage tail the median "
+                             "hides. Pure-fidelity replacement for the removed #736 P&L gate. "
+                             "Default = 4.0x band (calibrated from the #1174 §6 dry-run).")
     parser.add_argument("--no-lag-aware-fill-delta", action="store_true",
                         help="#1166: disable the lag-aware entry + anchor-coupled exit "
                              "fill-delta model and gate on raw deltas (pre-#1166 behavior)")
