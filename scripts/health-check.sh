@@ -348,9 +348,13 @@ fi
 # a systemic regression (e.g. the refresh scope silently narrowing back to
 # is_enabled-only) shows up here as a growing missing count. The floor tolerates a
 # few seats transiently in-flight between a fresh seating and the next refresh.
+# Measure the SAME population --seated refreshes: seated AND not archived. Archived
+# winners are intentionally out-of-scope for the refresh, so counting them as
+# "missing" would keep the alert permanently tripped (7 archived seats sit above the
+# floor at steady state — verified 2026-07-22 post-deploy: non-archived missing = 0).
 SEATED_COVERAGE_MISSING_FLOOR=5
-SEATED_MISSING=$(run_query "SELECT COUNT(DISTINCT ls.winner_id) FROM live_strategies ls WHERE ls.winner_id NOT IN (SELECT winner_id FROM winner_fresh_trades WHERE winner_id IS NOT NULL)")
-SEATED_TOTAL=$(run_query "SELECT COUNT(DISTINCT winner_id) FROM live_strategies")
+SEATED_MISSING=$(run_query "SELECT COUNT(DISTINCT ls.winner_id) FROM live_strategies ls JOIN winners w ON w.id = ls.winner_id WHERE w.status != 'archived' AND ls.winner_id NOT IN (SELECT winner_id FROM winner_fresh_trades WHERE winner_id IS NOT NULL)")
+SEATED_TOTAL=$(run_query "SELECT COUNT(DISTINCT ls.winner_id) FROM live_strategies ls JOIN winners w ON w.id = ls.winner_id WHERE w.status != 'archived'")
 SEATED_ALERT="$(seated_coverage_alert "${SEATED_MISSING:-}" "${SEATED_TOTAL:-}" "$SEATED_COVERAGE_MISSING_FLOOR")"
 [[ -n "$SEATED_ALERT" ]] && ALERTS="${ALERTS}${SEATED_ALERT}\n"
 
