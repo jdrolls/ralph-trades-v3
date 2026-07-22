@@ -46,7 +46,7 @@ def _verdict(**kw):
         median_entry_fill_delta_ticks=1.0, median_exit_fill_delta_ticks=1.0,
         max_fill_delta_ticks=BAND,
         entry_fill_delta_p95_ticks=2.0, exit_fill_delta_p95_ticks=2.0,
-        fill_delta_tail_mult=2.0,
+        fill_delta_tail_mult=4.0,  # #1174 §6-calibrated default
     )
     base.update(kw)
     return ev.decide_execution_verdict(
@@ -77,12 +77,22 @@ def test_2_fill_delta_drift_still_fails():
 
 def test_3_fat_tail_fails_even_with_good_median():
     # The tail guard (#9b): a clean median but a p95 beyond tail_mult x band exec_fails. tail_mult
-    # 2.0 x band 8 = 16; p95 17 > 16 -> fail, even though the median is ~0.
+    # 4.0 x band 8 = 32; p95 40 > 32 -> fail, even though the median is ~0. (A p95 just over the old
+    # 2.0x threshold of 16-32 now correctly PASSES — the §6 recalibration.)
     status, reason = _verdict(
         median_entry_fill_delta_ticks=0.0, median_exit_fill_delta_ticks=0.0,
-        entry_fill_delta_p95_ticks=17.0, exit_fill_delta_p95_ticks=2.0)
+        entry_fill_delta_p95_ticks=40.0, exit_fill_delta_p95_ticks=2.0)
     assert status == "exec_failed", reason
     assert "p95" in reason and "tail" in reason
+
+
+def test_3b_moderate_tail_under_4x_now_passes():
+    # #1174 §6 recalibration: a p95 of 20t (over the old 2.0x=16 threshold, under the new 4.0x=32)
+    # now VERIFIES — this is the small-N outlier-sensitivity the dry-run surfaced.
+    status, reason = _verdict(
+        median_entry_fill_delta_ticks=0.0, median_exit_fill_delta_ticks=0.0,
+        entry_fill_delta_p95_ticks=20.0, exit_fill_delta_p95_ticks=20.0)
+    assert status == "execution_verified", reason
 
 
 def test_4_overtrading_still_defers():

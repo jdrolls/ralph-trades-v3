@@ -583,8 +583,9 @@ def test_default_calibration_constants():
     assert xv.DEFAULT_MIN_SESSIONS == 3
     # #835 (H9): the P&L-orthogonal fill-fidelity band defaults to the tick band.
     assert xv.DEFAULT_MAX_FILL_DELTA_TICKS == float(xv.DEFAULT_BAND_TICKS)
-    # #1174 (§3c): the fill-delta tail-guard multiplier defaults to 2.0x the median band.
-    assert xv.DEFAULT_FILL_DELTA_TAIL_MULT == 2.0
+    # #1174 (§3c): the fill-delta tail-guard multiplier — calibrated to 4.0x the median band from
+    # the §6 dry-run (2.0 was outlier-sensitive at small matched-N).
+    assert xv.DEFAULT_FILL_DELTA_TAIL_MULT == 4.0
 
 
 def test_roll_not_intersected_is_record_only_not_a_gate():

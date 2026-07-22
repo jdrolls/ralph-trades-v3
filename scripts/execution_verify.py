@@ -157,10 +157,13 @@ DEFAULT_MAX_FILL_DELTA_TICKS = float(DEFAULT_BAND_TICKS)   # |median signed per-
 # only catches a drifted CENTER; a seat whose median is clean but whose p95 |per-leg fill delta|
 # is a fat adverse tail is still an execution-fidelity break (occasional large slippage the median
 # hides). This is the pure-fidelity replacement for the safety the removed #736 realized-P&L gate
-# used to provide. p95(|delta|) > TAIL_MULT x band on EITHER leg -> exec_failed. Starting value 2.0;
-# calibrate in the §6 dry-run (loosen if it fails seats whose medians AND tails are benign). Absent
-# per-leg samples skip it, mirroring the median gate — never a false pass on missing evidence.
-DEFAULT_FILL_DELTA_TAIL_MULT = 2.0
+# used to provide. p95(|delta|) > TAIL_MULT x band on EITHER leg -> exec_failed. Calibrated to 4.0
+# from the #1174 §6 dry-run: the initial 2.0 (p95 threshold 16t) fail-closed on small-N seats where
+# p95 ≈ the single worst fill (one outlier/linkage-artifact fill tripped it); 4.0 (32t) keeps the
+# genuine fat tails failing (dry-run caught p95 up to 276t) while sparing small-N clean-median seats.
+# Absent per-leg samples skip it, mirroring the median gate — never a false pass on missing evidence.
+# (Follow-up: a min-matched floor on the tail check for the small-N outlier-sensitivity.)
+DEFAULT_FILL_DELTA_TAIL_MULT = 4.0
 
 # regime classifier thresholds (PRD §13 tunables)
 REGIME_HIGH_VOL_RET_STD = 0.0015   # std of 1m simple returns above this => high_vol
@@ -2649,7 +2652,7 @@ def _parse_args(argv=None):
                              "within this multiple of --max-fill-delta-ticks (band) on EITHER leg or "
                              "the seat exec_fails — catches a fat adverse slippage tail the median "
                              "hides. Pure-fidelity replacement for the removed #736 P&L gate. "
-                             "Default = 2.0x band; calibrate in the §6 dry-run.")
+                             "Default = 4.0x band (calibrated from the #1174 §6 dry-run).")
     parser.add_argument("--no-lag-aware-fill-delta", action="store_true",
                         help="#1166: disable the lag-aware entry + anchor-coupled exit "
                              "fill-delta model and gate on raw deltas (pre-#1166 behavior)")
