@@ -3937,6 +3937,49 @@ def downgrade_signal_divergence_on_stale_bars(
     return cat, explanation
 
 
+def _daily_bar_present_for_strategy(strategy_tuple, target_date) -> tuple[bool, str]:
+    """#1155: does the day-of daily-bar parquet exist for this strategy's instrument?
+
+    The --run-backtests counterfactual generates today's-session signals from the IBKR daily-bar
+    export (data/daily_bars/{YYYYMMDD}_{symbol}.parquet — same path load_combined_data() reads).
+    When that file is absent at run time (not yet landed / never exported), the backtest emits 0
+    signals for the session, so a faithful live trade reads as a phantom/extra/direction bug that
+    isn't real. This is DISTINCT from bar STALENESS (#1156): when the daily bar is missing,
+    load_combined_data() falls back to the stitched cache, and if that cache is intraday-fresh the
+    freshness probe returns 'fresh' -> the #1156 stale-downgrade never fires, yet the backtest
+    (which needs the daily bar) still got BT=0. Returns (present, reason)."""
+    symbol = strategy_tuple[2].split(".")[0]
+    daily_path = f"data/daily_bars/{target_date.strftime('%Y%m%d')}_{symbol}.parquet"
+    if os.path.exists(daily_path):
+        return True, "ok"
+    return False, f"no daily-bar export for {symbol} on {target_date.strftime('%Y%m%d')}"
+
+
+def downgrade_signal_divergence_on_missing_daily_bar(
+    cat, explanation, strategy_tuple, target_date, presence_fn=_daily_bar_present_for_strategy
+):
+    """#1155: a bar-derived signal-comparison BUG verdict cannot be attested when the strategy's
+    day-of daily bar is MISSING — the --run-backtests counterfactual ran with no bars for the
+    instrument's session (synthetic BT=0), so the divergence is a data-availability artifact, not
+    an executor bug. Downgrade it to G_DATA_QUALITY_DEGRADED (honest "can't attest", visible — NOT
+    a silent A_MATCH).
+
+    ONLY fires when (a) cat is one of the three bar-derived F_ verdicts (same set #1156 downgrades —
+    the non-bar F_COPY_TRADE_PNL_DIVERGENCE / F_BUG_ACCOUNT_COLLISION / F_BUG_PHANTOM_DB_FILL /
+    F_BUG_RACE_FILL_MISS come from non-bar checks and are untouched) AND (b) the day-of daily-bar
+    parquet is absent. Present bars are byte-identical: a real phantom with the daily bar present
+    still surfaces as F_BUG. Complements #1156 — which catches STALE (present-but-old) bars; this
+    catches MISSING bars, the hole where the cache fallback reads 'fresh'. On 2026-07-20 this
+    signature manufactured 70 phantoms on ES/NQ/SI/YM (daily bars landed ~36m after the batch);
+    2026-07-21 recurred on GC/SI/YM. Returns (cat, explanation)."""
+    if cat not in _STALE_DOWNGRADABLE_F_CATEGORIES:
+        return cat, explanation
+    present, reason = presence_fn(strategy_tuple, target_date)
+    if not present:
+        return "G_DATA_QUALITY_DEGRADED", f"[DAILY BAR MISSING] {cat}: {explanation}; {reason}"
+    return cat, explanation
+
+
 def _raw_actionable_signal_index(strategy_type_id, instrument_id, params, target_date):
     """#1170: recompute a strategy's RAW (pre-session-filter) actionable signal timestamps for
     target_date, so the near-open phantom discriminator can tell a data-source timing divergence
@@ -5681,6 +5724,20 @@ def main() -> int:
         cat, explanation = downgrade_signal_divergence_on_stale_bars(
             cat, explanation, s, target_date
         )
+
+        # #1155: a MISSING day-of daily-bar parquet for the instrument makes the --run-backtests
+        # counterfactual invalid (synthetic BT=0), so a faithful live trade reads as a
+        # phantom/extra/direction bug. The #1156 stale-downgrade above does NOT catch this: when the
+        # daily bar is absent, load_combined_data() falls back to the stitched cache, and an
+        # intraday-fresh cache makes the freshness probe read 'fresh' -> no downgrade, while the
+        # backtest still got 0 signals. Downgrade those bar-derived F_ verdicts to
+        # G_DATA_QUALITY_DEGRADED so an absent-instrument-bar day is not misattributed as N
+        # independent execution bugs. Scoped to run-backtests mode (entries is not None): a
+        # log-based phantom does not consume the daily bar, so it must stay F_BUG.
+        if entries is not None:
+            cat, explanation = downgrade_signal_divergence_on_missing_daily_bar(
+                cat, explanation, s, target_date
+            )
 
         # #1170: a near-open phantom whose backtest RAW signal sits within ±1 bar of the
         # live entry (but was filtered pre-open) is a live-vs-audit bar-source phase shift,
