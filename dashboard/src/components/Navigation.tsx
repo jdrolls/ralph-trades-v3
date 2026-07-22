@@ -79,8 +79,10 @@ export default function Navigation() {
                 return (
                   <div key={group.name} className="relative" onMouseEnter={() => setOpenGroup(group.name)} onMouseLeave={() => setOpenGroup(null)}>
                     <button type="button" onClick={() => setOpenGroup(open ? null : group.name)} aria-expanded={open} className={linkClass(active || open)}>{group.name} <span aria-hidden="true">▾</span></button>
-                    {open && <div className="absolute left-0 top-full z-50 mt-1 w-48 rounded-lg border border-ralph-border bg-ralph-card p-1 shadow-lg">
-                      {group.links.map((link) => <Link key={link.href} href={link.href} className={`block px-3 py-2 text-sm rounded transition-colors ${isLinkActive(pathname, link.href) ? 'text-ralph-accent bg-ralph-accent/10' : 'text-ralph-muted hover:text-ralph-text hover:bg-ralph-bg'}`}>{link.name}</Link>)}
+                    {open && <div className="absolute left-0 top-full z-50 w-48 pt-1">
+                      <div className="rounded-lg border border-ralph-border bg-ralph-card p-1 shadow-lg">
+                        {group.links.map((link) => <Link key={link.href} href={link.href} className={`block px-3 py-2 text-sm rounded transition-colors ${isLinkActive(pathname, link.href) ? 'text-ralph-accent bg-ralph-accent/10' : 'text-ralph-muted hover:text-ralph-text hover:bg-ralph-bg'}`}>{link.name}</Link>)}
+                      </div>
                     </div>}
                   </div>
                 );
