@@ -1174,6 +1174,23 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, regimes, pnl
             {"sid": sid},
         )
         _guard(res)
+    elif verdict == "execution_verified" and current_status in ("exec_failed", "quarantined"):
+        # #1173: exec_failed / quarantined are terminal-fail states that the FT-pipeline transition
+        # guard (migrate_2026-06-16_session_aware_verification_guard.sql) allows to leave ONLY via
+        # 'verifying' — a direct exec_failed/quarantined -> execution_verified write is ILLEGAL by
+        # design and makes the guard RAISE, rolling back the whole per-seat commit so the recovered
+        # verdict is discarded every run. When a gate-logic correction (#1166/#1168, and any future
+        # one) recomputes a previously-failed seat as execution_verified, walk it through the legal
+        # intermediate 'verifying' transition first (exec_failed/quarantined -> verifying is
+        # permitted), then the final verifying -> execution_verified write below completes the legal
+        # path in the same transaction. (A currently-exec_failed/quarantined seat is by construction
+        # NOT role='live'+is_enabled — the cross-product invariant forbids that state — so the
+        # intermediate 'verifying' write never trips the edge_validated cross-product check.)
+        res = db.execute(
+            text("UPDATE live_strategies SET execution_status='verifying' WHERE id=:sid"),
+            {"sid": sid},
+        )
+        _guard(res)
 
     verified_at = datetime.now().replace(tzinfo=None) if verdict == "execution_verified" else None
     res = db.execute(

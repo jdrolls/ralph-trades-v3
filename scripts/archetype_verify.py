@@ -838,7 +838,16 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
             ":key,:key_schema,:fingerprint,:fp_schema,:lifecycle,:status,:reason,:run_id,:run_at,"
             ":config_version,:threshold_version,CAST(:seat_ids AS jsonb),CAST(:winner_ids AS jsonb),"
             "now(),now(),:last_real_signal) ON CONFLICT "
-            "(archetype_key,key_schema_version,execution_fingerprint,fingerprint_schema_version) DO NOTHING RETURNING id"
+            "(archetype_key,key_schema_version,execution_fingerprint,fingerprint_schema_version) "
+            # #1173 (secondary): was DO NOTHING, which left the parent row's status columns frozen at
+            # first-insert values — a certificate first inserted as certifying/archetype_unverified
+            # kept reading stale even after its verdict reached archetype_verified/certified (the
+            # authoritative state lived only in archetype_verdicts + the event stream). Refresh the
+            # parent's lifecycle_status/status/reason + last_observed_at on every re-observation so
+            # any consumer reading archetype_certificates directly gets the current verdict. Mirrors
+            # the archetype_verdicts DO UPDATE pattern above.
+            "DO UPDATE SET lifecycle_status=EXCLUDED.lifecycle_status,status=EXCLUDED.status,"
+            "reason=EXCLUDED.reason,last_observed_at=now() RETURNING id"
         ), {"key": key, "key_schema": ARCHETYPE_KEY_SCHEMA_VERSION, "fingerprint": fingerprint,
             "fp_schema": EXECUTION_FINGERPRINT_SCHEMA_VERSION, "lifecycle": lifecycle,
             "status": pooled["status"], "reason": pooled["reason"], "run_id": "archetype_verify/v2",
