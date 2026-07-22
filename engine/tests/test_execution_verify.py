@@ -548,6 +548,44 @@ def test_persist_exec_failed_can_remain_exec_failed_after_reverification():
     assert params["m"] == 20
 
 
+def test_persist_exec_failed_recovers_to_verified_via_intermediate_verifying():
+    # #1173: an exec_failed seat whose recomputed verdict is execution_verified must NOT be written
+    # directly (the FT transition guard forbids exec_failed -> execution_verified and rolls the
+    # commit back). _persist walks it through the legal intermediate 'verifying' first, then the
+    # final 'verifying -> execution_verified' write — two UPDATEs, exactly like the pending path.
+    db = _FakeDB(rowcount=1)
+    xv._persist(db, 254, "exec_failed", "execution_verified", 0, 20, 0, 20, 3, 0.0, "recovered", False)
+    assert len(db.calls) == 2
+    first_stmt, first_params = db.calls[0]
+    second_stmt, second_params = db.calls[1]
+    assert "execution_status='verifying'" in first_stmt
+    assert first_params["sid"] == 254
+    # the intermediate write is a bare literal 'verifying', NOT a direct verified jump
+    assert not ("execution_status=:s" in first_stmt and first_params.get("s") == "execution_verified")
+    assert second_params["s"] == "execution_verified"
+    assert second_params["fr"] == "recovered"
+
+
+def test_persist_quarantined_recovers_to_verified_via_intermediate_verifying():
+    # #1173: same legal-walk for a quarantined seat whose recomputed verdict is execution_verified
+    # (quarantined -> execution_verified is also illegal; quarantined -> verifying is permitted).
+    db = _FakeDB(rowcount=1)
+    xv._persist(db, 258, "quarantined", "execution_verified", 0, 20, 0, 20, 3, 0.0, "recovered", False)
+    assert len(db.calls) == 2
+    assert "execution_status='verifying'" in db.calls[0][0]
+    assert db.calls[1][1]["s"] == "execution_verified"
+
+
+def test_persist_exec_failed_to_verifying_stays_single_update():
+    # #1173 must NOT change the ordinary exec_failed -> verifying re-verification path (a legal
+    # single transition) into two writes — the intermediate step is ONLY for the illegal
+    # exec_failed/quarantined -> execution_verified jump.
+    db = _FakeDB(rowcount=1)
+    xv._persist(db, 123, "exec_failed", "verifying", 0, 0, 0, 0, 0, 0.0, "needs more", False)
+    assert len(db.calls) == 1
+    assert db.calls[0][1]["s"] == "verifying"
+
+
 def test_defer_failsafe():
     # matched below minimum -> defer
     status, _ = xv.decide_execution_verdict(0, 1, 0, 1, 1, 1, True, 0.0, 20, 0.90, 1, 1)
