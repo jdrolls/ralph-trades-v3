@@ -3,6 +3,10 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SCRIPT="$ROOT/scripts/weekend_winner_refresh.sh"
+BASH_RUNNER=(bash)
+if shopt -s patsub_replacement 2>/dev/null; then
+    BASH_RUNNER=(bash -O patsub_replacement)
+fi
 PASS=0; FAIL=0
 ok() { echo "  PASS: $1"; PASS=$((PASS + 1)); }
 bad() { echo "  FAIL: $1"; FAIL=$((FAIL + 1)); }
@@ -26,6 +30,7 @@ if [[ "$1" == "-" ]]; then
         thin) echo 'ERROR|ES: span=59.0d<60.0d'; exit 1 ;;
         unreadable) echo 'ERROR|ES: parquet unreadable'; exit 1 ;;
         stale-mtime) echo 'ERROR|newest cohort parquet is 49.0h old'; exit 1 ;;
+        escape) echo 'ERROR|A<B&C>D'; exit 1 ;;
         warning) echo 'WARNING|ES: span 123.0d is below target 300.0d'; exit 0 ;;
         *) echo 'OK|ES|span=301.0d'; echo 'OK|newest-cache|age=0.0h'; exit 0 ;;
     esac
@@ -55,6 +60,9 @@ EOF
     cat > "$FIXTURE/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$CURL_LOG"
+for arg in "$@"; do
+    [[ "$arg" == text=* ]] && printf '%s\n' "${arg#text=}" >> "$CURL_TEXT_LOG"
+done
 printf '%s\n' "${CURL_HTTP_CODE:-200}"
 exit "${CURL_EXIT_CODE:-0}"
 EOF
@@ -75,14 +83,14 @@ run_wrapper() {
     local mode="$1"; shift
     CASE_MODE="$mode" ENGINE_ACTIVE="${ENGINE_ACTIVE:-1}" FLOCK_FAIL_FD="${FLOCK_FAIL_FD:-}" CURL_EXIT_CODE="${CURL_EXIT_CODE:-0}" CURL_HTTP_CODE="${CURL_HTTP_CODE:-200}" \
     SYSTEMCTL_LOG="$FIXTURE/systemctl.log" SYSTEMCTL_STATE="$FIXTURE/systemctl-state" \
-    PYTHON_LOG="$FIXTURE/python.log" CURL_LOG="$FIXTURE/curl.log" \
+    PYTHON_LOG="$FIXTURE/python.log" CURL_LOG="$FIXTURE/curl.log" CURL_TEXT_LOG="$FIXTURE/curl-text.log" \
     PATH="$FIXTURE/bin:$PATH" RALPH_ENGINE_DIR="$FIXTURE/engine" \
     WEEKEND_REFRESH_PSQL="$FIXTURE/bin/psql" WEEKEND_REFRESH_PYTHON="$FIXTURE/bin/python" \
     WEEKEND_REFRESH_SYSTEMCTL="$FIXTURE/bin/systemctl" WEEKEND_REFRESH_LOG="$FIXTURE/log" \
     WEEKEND_REFRESH_CACHE_DIR="$FIXTURE/engine/data/nt_exports/cache" WEEKEND_REFRESH_STATE_DIR="$FIXTURE/engine/state" \
     WEEKEND_REFRESH_LOCK="$FIXTURE/weekend.lock" NIGHTLY_BATCH_LOCK="$FIXTURE/nightly.lock" \
     WEEKEND_REFRESH_COMPLETION_MARKER="$FIXTURE/engine/state/complete" \
-    bash "$SCRIPT" "$@" >/dev/null 2>&1
+    "${BASH_RUNNER[@]}" "$SCRIPT" "$@" >/dev/null 2>&1
 }
 
 assert_preflight_failure() {
@@ -125,6 +133,21 @@ preflight_diagnostic_is_html_escaped() {
         ok 'preflight diagnostic HTML-escapes comparators'
     else
         bad "preflight diagnostic escaping (curl=$(cat "$FIXTURE/curl.log" 2>/dev/null))"
+    fi
+    rm -rf "$FIXTURE"
+}
+
+preflight_diagnostic_escapes_all_html_metacharacters_with_patsub_replacement() {
+    local rc=0 text escaped
+    make_fixture
+    run_wrapper escape || rc=$?
+    text="$(cat "$FIXTURE/curl-text.log" 2>/dev/null)"
+    escaped="${text#*<pre>}"
+    escaped="${escaped%%</pre>*}"
+    if [[ "$rc" -ne 0 && "$escaped" == 'ERROR|A&lt;B&amp;C&gt;D' ]]; then
+        ok 'preflight escapes <, &, and > exactly with patsub_replacement enabled'
+    else
+        bad "preflight exact escaping (rc=$rc; escaped=$escaped)"
     fi
     rm -rf "$FIXTURE"
 }
@@ -205,6 +228,7 @@ assert_preflight_failure 'unreadable cache alerts before any engine state read/s
 assert_preflight_failure 'stale newest cohort mtime alerts before any engine state read/stop' stale-mtime
 preflight_notification_failure_still_aborts
 preflight_diagnostic_is_html_escaped
+preflight_diagnostic_escapes_all_html_metacharacters_with_patsub_replacement
 success_reaches_refresh_and_restart
 warning_is_nonfatal
 refresh_failure_restarts_without_marker

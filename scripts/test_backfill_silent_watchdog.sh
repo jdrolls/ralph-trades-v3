@@ -4,6 +4,10 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WATCHDOG="$SCRIPT_DIR/backfill_silent_watchdog.sh"
+BASH_RUNNER=(bash)
+if shopt -s patsub_replacement 2>/dev/null; then
+    BASH_RUNNER=(bash -O patsub_replacement)
+fi
 PASS=0
 FAIL=0
 
@@ -29,12 +33,16 @@ case "${CASE_MODE:-healthy}" in
   stale-end)   printf 'FINGERPRINT|stale-fp\nDETAIL|ES:end_age=4.0d>3d\n'; exit 1 ;;
   missing)     printf 'FINGERPRINT|missing-fp\nDETAIL|NQ:missing\n'; exit 1 ;;
   changed)     printf 'FINGERPRINT|changed-fp\nDETAIL|ES:missing;NQ:span=27.0d<300d\n'; exit 1 ;;
+  escape)      printf 'FINGERPRINT|escape-fp\nDETAIL|A<B&C>D\n'; exit 1 ;;
   *) exit 9 ;;
 esac
 EOF
     cat >"$T/bin/curl" <<'EOF'
 #!/bin/bash
 echo "CURL_INVOKED $*" >>"$CURL_LOG"
+for arg in "$@"; do
+  [[ "$arg" == text=* ]] && printf '%s\n' "${arg#text=}" >>"$CURL_TEXT_LOG"
+done
 printf '%s\n' "${CURL_HTTP_CODE:-200}"
 exit "${CURL_EXIT_CODE:-0}"
 EOF
@@ -43,12 +51,12 @@ EOF
 
 run_watchdog() {
     local mode="$1"
-    CASE_MODE="$mode" CURL_LOG="$T/curl.log" PATH="$T/bin:$PATH" \
+    CASE_MODE="$mode" CURL_LOG="$T/curl.log" CURL_TEXT_LOG="$T/curl-text.log" PATH="$T/bin:$PATH" \
       TELEGRAM_BOT_TOKEN='' TELEGRAM_CHAT_ID='' \
       RALPH_ENGINE_DIR="$T/engine" RALPH_ENV_FILE="$T/engine/.env" \
       RALPH_CACHE_DIR="$T/engine/data/nt_exports/cache" RALPH_STATE_DIR="$T/state" \
       RALPH_WATCHDOG_PSQL="$T/bin/psql" RALPH_WATCHDOG_PYTHON="$T/bin/python" \
-      bash "$WATCHDOG" >"$T/stdout.log" 2>"$T/stderr.log"
+      "${BASH_RUNNER[@]}" "$WATCHDOG" >"$T/stdout.log" 2>"$T/stderr.log"
 }
 
 scenario_zero_column_inspector_uses_index_rows() {
@@ -110,6 +118,18 @@ scenario_diagnostic_is_html_escaped() {
       && ok "watchdog diagnostic HTML-escapes comparators" || bad "watchdog diagnostic escaping"
     rm -rf "$T"
 }
+scenario_diagnostic_escapes_all_html_metacharacters_with_patsub_replacement() {
+    local text escaped
+    make_fixture
+    run_watchdog escape
+    text="$(cat "$T/curl-text.log" 2>/dev/null)"
+    escaped="${text#*<pre>}"
+    escaped="${escaped%%</pre>*}"
+    [[ "$escaped" == 'A&lt;B&amp;C&gt;D' ]] \
+      && ok "watchdog escapes <, &, and > exactly with patsub_replacement enabled" \
+      || bad "watchdog exact escaping (escaped=$escaped)"
+    rm -rf "$T"
+}
 scenario_missing_creds() {
     make_fixture
     : >"$T/engine/.env"
@@ -128,6 +148,7 @@ scenario_alert missing missing-fp "missing active-symbol file alerts"
 scenario_dedup_changed_recovery
 scenario_send_failure
 scenario_diagnostic_is_html_escaped
+scenario_diagnostic_escapes_all_html_metacharacters_with_patsub_replacement
 scenario_missing_creds
 echo "Results: $PASS passed, $FAIL failed"
 (( FAIL == 0 ))

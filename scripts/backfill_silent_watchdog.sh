@@ -53,11 +53,7 @@ send_telegram() {
     fi
 }
 html_escape() {
-    local escaped="$1"
-    escaped="${escaped//&/&amp;}"
-    escaped="${escaped//</&lt;}"
-    escaped="${escaped//>/&gt;}"
-    printf '%s' "$escaped"
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
 }
 
 ACTIVE_SQL="SELECT DISTINCT symbol FROM instruments WHERE active = true ORDER BY symbol"
