@@ -22,6 +22,10 @@ _spec.loader.exec_module(xv)
 
 
 def _restore_real(module_name):
+    loaded = sys.modules.get(module_name)
+    if isinstance(loaded, types.ModuleType):
+        return loaded
+
     # Drop the (possibly-mocked) module AND every cached submodule so importlib rebuilds the real
     # package. Popping only the top name leaves mocked submodules behind, so a real pandas
     # re-import under sibling pollution (test_bar_export_alert mocks pandas+numpy at import) hits
@@ -2968,6 +2972,8 @@ def _install_occupancy_stubs(monkeypatch, signal_specs, hold_minutes):
     monkeypatch.setattr(xv, "_load_session_closes",
                         lambda iid, dates, keying=None: {d: [100.0, 101.0, 99.5, 102.0]
                                                          for d in dates})
+    # Keep #1089 focused on occupancy; real bars can trigger pollution-sensitive imports.
+    monkeypatch.setattr(xv, "_load_1m_close_points", lambda instrument_id: None)
 
 
 class _OccGated(_Args):
