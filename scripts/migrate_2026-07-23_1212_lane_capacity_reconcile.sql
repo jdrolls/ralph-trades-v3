@@ -15,16 +15,38 @@ SET LOCAL lock_timeout = '3s';
 SET LOCAL statement_timeout = '30s';
 
 -- New literal guard: this is the complete currently-supported closed set plus #1212.
-ALTER TABLE forward_test_bench DROP CONSTRAINT IF EXISTS bench_retire_reason_chk;
-ALTER TABLE forward_test_bench ADD CONSTRAINT bench_retire_reason_chk CHECK (
-  retire_reason IS NULL OR retire_reason::text = ANY (ARRAY[
-    'decay','timeout','rule_violation','quarantine','upstream_demoted','rotated_out',
-    'cross_firm_collapse','edge_rejected_post_verify','allocator_release_certified',
-    'allocator_replacement','allocator_rollback','over_capacity_reconcile'
-  ]::text[])
-);
+-- The recreate only proceeds from EXACTLY the expected eleven-literal pre-state; the
+-- twelve-literal post-state (idempotent re-apply) is left untouched; anything else is
+-- a drifted closed set that must be re-reviewed, never silently narrowed by a
+-- hard-coded allowlist.
 DO $$
+DECLARE
+  live_literals text[];
+  expected_pre text[] := ARRAY[
+    'allocator_release_certified','allocator_replacement','allocator_rollback',
+    'cross_firm_collapse','decay','edge_rejected_post_verify','quarantine',
+    'rotated_out','rule_violation','timeout','upstream_demoted']::text[];
+  expected_post text[] := ARRAY[
+    'allocator_release_certified','allocator_replacement','allocator_rollback',
+    'cross_firm_collapse','decay','edge_rejected_post_verify','over_capacity_reconcile',
+    'quarantine','rotated_out','rule_violation','timeout','upstream_demoted']::text[];
 BEGIN
+  SELECT array_agg(DISTINCT m[1] ORDER BY m[1]) INTO live_literals
+  FROM pg_constraint c, regexp_matches(pg_get_constraintdef(c.oid), '''([a-z_]+)''::text', 'g') m
+  WHERE c.conrelid='forward_test_bench'::regclass AND c.conname='bench_retire_reason_chk';
+  IF live_literals = expected_post THEN
+    RAISE NOTICE '#1212: retire-reason closed set already extended — leaving constraint untouched';
+  ELSIF live_literals = expected_pre THEN
+    EXECUTE 'ALTER TABLE forward_test_bench DROP CONSTRAINT bench_retire_reason_chk';
+    EXECUTE $ddl$ALTER TABLE forward_test_bench ADD CONSTRAINT bench_retire_reason_chk CHECK (
+      retire_reason IS NULL OR retire_reason::text = ANY (ARRAY[
+        'decay','timeout','rule_violation','quarantine','upstream_demoted','rotated_out',
+        'cross_firm_collapse','edge_rejected_post_verify','allocator_release_certified',
+        'allocator_replacement','allocator_rollback','over_capacity_reconcile'
+      ]::text[]))$ddl$;
+  ELSE
+    RAISE EXCEPTION '#1212 refused: bench_retire_reason_chk closed set drifted from expected literals (found %)', live_literals;
+  END IF;
   IF NOT EXISTS (
     SELECT 1 FROM pg_constraint WHERE conrelid='forward_test_bench'::regclass
       AND conname='bench_retire_reason_chk'
@@ -162,13 +184,18 @@ BEGIN
     SELECT 1 FROM expected e LEFT JOIN lanes l USING(target_id) WHERE l.lanes IS DISTINCT FROM e.before_lanes
   ) THEN RAISE EXCEPTION '#1212 refused: expected before-count mismatch'; END IF;
 
+  -- execution_status is pinned to each seat's probed value: the selection policy
+  -- (exec_failed before verifying, lowest matched) is only valid for the states it
+  -- was computed against. ANY status transition since the probe — graduation,
+  -- exec_failed->verifying recovery (#1173), verifying->exec_failed — re-opens the
+  -- selection and must refuse for operator re-review.
   IF EXISTS (SELECT 1 FROM (VALUES
-      (382,256,'0ae8b0a3-431f-4015-9275-47b2a41f7ad2'::uuid,48),(410,267,'0dbacd8a-c6e1-4377-b8a1-057294b232a3'::uuid,38),
-      (542,399,'39c66bb9-70ef-4cbe-b14d-d55b8d8ad310'::uuid,172),(389,254,'bdb6d021-09e1-4a84-a6cf-3dbaec9f4228'::uuid,6),
-      (477,334,'686818ee-4ea6-49f2-85d6-e999de118f3f'::uuid,107),(392,250,'56fffcd7-1239-4466-a03e-aa9aa996189c'::uuid,20)
-    ) m(live_id,bench_id,winner_id,sim_account_id)
+      (382,256,'0ae8b0a3-431f-4015-9275-47b2a41f7ad2'::uuid,48,'exec_failed'),(410,267,'0dbacd8a-c6e1-4377-b8a1-057294b232a3'::uuid,38,'exec_failed'),
+      (542,399,'39c66bb9-70ef-4cbe-b14d-d55b8d8ad310'::uuid,172,'verifying'),(389,254,'bdb6d021-09e1-4a84-a6cf-3dbaec9f4228'::uuid,6,'exec_failed'),
+      (477,334,'686818ee-4ea6-49f2-85d6-e999de118f3f'::uuid,107,'verifying'),(392,250,'56fffcd7-1239-4466-a03e-aa9aa996189c'::uuid,20,'exec_failed')
+    ) m(live_id,bench_id,winner_id,sim_account_id,pinned_status)
     LEFT JOIN live_strategies s ON s.id=m.live_id AND s.winner_id=m.winner_id AND s.sim_account_id=m.sim_account_id
-    WHERE s.id IS NULL OR s.role<>'bench' OR NOT s.is_enabled OR s.verification_pin OR s.execution_status='execution_verified') THEN
+    WHERE s.id IS NULL OR s.role<>'bench' OR NOT s.is_enabled OR s.verification_pin OR s.execution_status IS DISTINCT FROM m.pinned_status) THEN
     RAISE EXCEPTION '#1212 refused: manifest live identity/state drift';
   END IF;
   IF EXISTS (SELECT 1 FROM (VALUES
