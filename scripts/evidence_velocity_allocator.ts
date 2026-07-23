@@ -22,6 +22,10 @@ export type Blocker = 'candidate_supply' | 'capacity' | 'research_cap' | 'firm_l
 
 export type FreshnessInput = {
   catalog_as_of: string | null;
+  /** Hash stored on the sole persisted is_current catalog snapshot. */
+  persisted_catalog_hash: string | null;
+  /** Hash recomputed from current authorities by the canonical export/snapshot pipeline. */
+  catalog_content_hash: string | null;
   archetype_verifier_as_of: string | null;
   seat_evidence_as_of: string | null;
   max_age_hours: number;
@@ -176,8 +180,15 @@ function ageHours(value: string | null, asOf: string): number | null {
 
 export function assessFreshness(input: FreshnessInput, inputAsOf: string): Freshness {
   const blockers: string[] = [];
+  // A content-addressed catalog is fresh only when the persisted is_current snapshot
+  // matches a hash recomputed from current authoritative facts through the canonical
+  // export/snapshot pipeline. Its timestamp is intentionally not age-gated: a stable
+  // catalog may be old, while a changed authority whose sync did not run must fail closed.
+  if (!input.catalog_as_of || !input.persisted_catalog_hash || !input.catalog_content_hash ||
+      input.persisted_catalog_hash !== input.catalog_content_hash) blockers.push('catalog_stale');
+  // archetype_verifier and seat_evidence are time-series producers and retain their age gates.
   for (const [name, timestamp] of Object.entries({
-    catalog: input.catalog_as_of, archetype_verifier: input.archetype_verifier_as_of,
+    archetype_verifier: input.archetype_verifier_as_of,
     seat_evidence: input.seat_evidence_as_of,
   })) {
     const age = ageHours(timestamp, inputAsOf);
@@ -531,8 +542,8 @@ export function validateExactTargets<T extends ExactTargetRow>(rows: T[]): Array
   });
 }
 
-async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: number): Promise<PlannerInput> {
-  const snapshots = await sql<{ id: number; created_at: string }[]>`SELECT id,created_at::text FROM archetype_catalog_snapshots WHERE is_current=true ORDER BY id`;
+async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: number, catalogContentHash: string | null): Promise<PlannerInput> {
+  const snapshots = await sql<{ id: number; created_at: string; snapshot_hash: string }[]>`SELECT id,created_at::text,snapshot_hash FROM archetype_catalog_snapshots WHERE is_current=true ORDER BY id`;
   if (snapshots.length !== 1) throw new Error(`expected exactly one current catalog snapshot, found ${snapshots.length}`);
   type LoadedTargetRow = ExactTargetRow & Record<string, any>;
   const targetRows = validateExactTargets(await sql<LoadedTargetRow[]>`SELECT t.target_id,t.target_identity,t.strategy_type_id,t.instrument_id,t.contract_scale,t.bracket_band,
@@ -649,20 +660,28 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
   const verifierAsOf = verifierTimes.some((value) => !value) ? null : [...verifierTimes].sort()[0] ?? null;
   const seatAsOf = seatTimes.some((value) => !value) ? null : [...seatTimes].sort()[0] ?? null;
   const seats: Seat[] = seatRows.map((row) => ({ ...row, evidence: { execution_status: row.execution_status, t0_count: row.t0_count, expected_counterfactual_signal: row.expected_counterfactual_signal, signal_emitted: row.signal_emitted, expected_gate_blocked: row.expected_gate_blocked, live_orders: row.live_orders, broker_fills: row.broker_fills, nt_fills: row.nt_fills, reconciled_fills: row.reconciled_fills, matched: row.matched, unmatched_bt: row.unmatched_bt, unmatched_live: row.unmatched_live, reason: row.fail_reason, fresh: true } }));
-  return { input_as_of: inputAsOf, freshness: { catalog_as_of: snapshots[0].created_at, archetype_verifier_as_of: verifierAsOf, seat_evidence_as_of: seatAsOf, max_age_hours: maxAgeHours }, targets, candidates, seats, available_account_ids: availableAccounts.map((account) => account.id) };
+  return { input_as_of: inputAsOf, freshness: { catalog_as_of: snapshots[0].created_at,
+    persisted_catalog_hash: snapshots[0].snapshot_hash, catalog_content_hash: catalogContentHash,
+    archetype_verifier_as_of: verifierAsOf, seat_evidence_as_of: seatAsOf, max_age_hours: maxAgeHours },
+  targets, candidates, seats, available_account_ids: availableAccounts.map((account) => account.id) };
 }
 async function main(): Promise<void> {
   const mode = parseMode(); const record = process.argv.includes('--record'); const apply = process.argv.includes('--apply');
   const confirm = process.argv.includes('--confirm'); const expectedHash = option('--plan-hash');
   const inputAsOf = option('--input-as-of'); const maxAgeHours = Number(option('--max-age-hours') ?? '26');
+  const suppliedCatalogContentHash = option('--catalog-content-hash');
+  const catalogContentHash = suppliedCatalogContentHash && /^sha256:[a-f0-9]{64}$/.test(suppliedCatalogContentHash)
+    ? suppliedCatalogContentHash : null;
   if (!inputAsOf) throw new Error('--input-as-of is required for a deterministic plan');
+  // Missing or malformed verification deliberately builds a catalog_stale plan
+  // instead of treating a present persisted snapshot as fresh.
   if (!Number.isFinite(maxAgeHours) || maxAgeHours < 0) throw new Error('--max-age-hours must be non-negative');
   if (apply && (!record || !confirm || !expectedHash)) throw new Error('--apply requires --record --confirm --plan-hash');
   if (apply && mode === 'observe') throw new Error('--apply requires --mode bounded_write|campaign');
   const url = process.env.DATABASE_URL; if (!url) throw new Error('DATABASE_URL is required');
   const sql = postgres(url, { max: 1 });
   try {
-    const plan = buildPlan(await loadInput(sql, inputAsOf, maxAgeHours)); const hash = planHash(plan);
+    const plan = buildPlan(await loadInput(sql, inputAsOf, maxAgeHours, catalogContentHash)); const hash = planHash(plan);
     if (apply && expectedHash !== hash) throw new Error('--plan-hash does not match generated plan');
     let planId: number | null = null;
     if (record) planId = await sql.begin((tx) => persistEvidenceVelocityPlan(tx, hash, mode, plan));

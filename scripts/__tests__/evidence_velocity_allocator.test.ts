@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { allocateTargets, applySelectedCertifiedReleases, buildPlan, classifyEvidence, classifySeat, persistEvidenceVelocityPlan, planHash, validateExactTargets, type Action, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
+import { allocateTargets, applySelectedCertifiedReleases, assessFreshness, buildPlan, classifyEvidence, classifySeat, persistEvidenceVelocityPlan, planHash, validateExactTargets, type Action, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
 
 const asOf = '2026-07-17T12:00:00.000Z';
 const evidence: ExecutionEvidence = { execution_status: 'execution_verified', t0_count: 0, expected_counterfactual_signal: true, signal_emitted: true, expected_gate_blocked: false, live_orders: 1, broker_fills: 1, nt_fills: 1, reconciled_fills: 1, matched: 1, unmatched_bt: 0, unmatched_live: 0, reason: null, fresh: true };
@@ -7,7 +7,8 @@ const seat: Seat = { id: 1, winner_id: '00000000-0000-0000-0000-000000000001', s
 function target(id: string, extra: Partial<CatalogTarget> = {}): CatalogTarget { return { target_id: id, archetype_key: `key-${id}`, fingerprint: `fp-${id}`, candidate_supply: 4, edge_validated_supply: 4, lifecycle_status: 'candidate_backed', catalog_blockers: [], pooled_matched: 10, certification_threshold: 20, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, current_lanes: 0, low_frequency: false, certificate_current_exact: false, inherited_same_fingerprint: false, ...extra }; }
 function candidate(targetId: string, n: number, extra: Partial<Candidate> = {}): Candidate { return { target_id: targetId, winner_id: `winner-${targetId}-${n}`, empirical_matched_velocity: n, projected_certification_days: 10 - n, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, low_frequency: false, legal: { data: true, edge: true, firm: true, instrument: true, session: true, roll: true, stop: true, enrollment: true }, ...extra }; }
 function accounts(n = 4): string[] { return Array.from({ length: n }, (_, i) => `account-${i + 1}`); }
-function input(extra: Partial<PlannerInput> = {}): PlannerInput { return { input_as_of: asOf, freshness: { catalog_as_of: asOf, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 }, targets: [target('t1')], candidates: [1, 2, 3, 4].map((n) => candidate('t1', n)), seats: [], available_account_ids: accounts(), ...extra }; }
+const catalogHash = `sha256:${'a'.repeat(64)}`;
+function input(extra: Partial<PlannerInput> = {}): PlannerInput { return { input_as_of: asOf, freshness: { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 }, targets: [target('t1')], candidates: [1, 2, 3, 4].map((n) => candidate('t1', n)), seats: [], available_account_ids: accounts(), ...extra }; }
 function exactRow(extra: Record<string, unknown> = {}) {
   const target_identity = { strategy_type_id: 'orb', instrument_id: 'MNQ.v.0', contract_scale: 'micro', bracket_band: 'tight' };
   const hasher = new Bun.CryptoHasher('sha256'); hasher.update(JSON.stringify({ bracket_band: 'tight', contract_scale: 'micro', instrument_id: 'MNQ.v.0', strategy_type_id: 'orb' }));
@@ -229,9 +230,24 @@ describe('#1099 evidence velocity planner', () => {
     const allocation = allocateTargets(input({ targets: [target('t1', { inherited_same_fingerprint: true })] }))[0];
     expect(allocation.lanes.every((lane) => lane.winner_id === null)).toBe(true); expect(allocation.blockers).toContain('inherited_same_fingerprint');
   });
-  test('stale catalog blocks writes and records blocked data', () => {
-    const plan = buildPlan(input({ seats: [{ ...seat, target_id: null }], freshness: { catalog_as_of: '2026-07-15T00:00:00Z', archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 1 } }));
-    expect(plan.freshness.fresh).toBe(false); expect(plan.actions[0]).toMatchObject({ classification: 'blocked_data', disposition: 'blocked' }); expect(plan.target_allocations[0].blockers).toContain('blocked_data');
+  test('stale seat_evidence blocks writes and records blocked data', () => {
+    const plan = buildPlan(input({ seats: [{ ...seat, target_id: null }], freshness: { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: '2026-07-15T00:00:00Z', max_age_hours: 1 } }));
+    expect(plan.freshness.fresh).toBe(false); expect(plan.freshness.blockers).toContain('seat_evidence_stale'); expect(plan.actions[0]).toMatchObject({ classification: 'blocked_data', disposition: 'blocked' }); expect(plan.target_allocations[0].blockers).toContain('blocked_data');
+  });
+  test('#1198: a wall-clock-old catalog is fresh only when canonical content verification matches', () => {
+    const fresh = assessFreshness({ catalog_as_of: '2026-07-12T00:00:00.000Z', persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 }, asOf);
+    expect(fresh).toEqual({ fresh: true, blockers: [] });
+  });
+  test('#1198: missing or mismatched catalog content verification fails closed', () => {
+    const base = { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 };
+    expect(assessFreshness({ ...base, catalog_content_hash: null }, asOf).blockers).toEqual(['catalog_stale']);
+    expect(assessFreshness({ ...base, catalog_content_hash: `sha256:${'b'.repeat(64)}` }, asOf).blockers).toEqual(['catalog_stale']);
+    expect(assessFreshness({ ...base, catalog_as_of: null }, asOf).blockers).toEqual(['catalog_stale']);
+  });
+  test('#1198: genuine verifier and seat producer staleness retain their age gates', () => {
+    const base = { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 };
+    expect(assessFreshness({ ...base, archetype_verifier_as_of: '2026-07-12T00:00:00.000Z' }, asOf).blockers).toEqual(['archetype_verifier_stale']);
+    expect(assessFreshness({ ...base, seat_evidence_as_of: '2026-07-12T00:00:00.000Z' }, asOf).blockers).toEqual(['seat_evidence_stale']);
   });
   test('rolls back the complete selected release set when a later action refuses', async () => {
     const released = new Set<number>(); const actions: Action[] = [

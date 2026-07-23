@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #1099 wrapper integration harness. Stubs bun/curl and never opens a DB or network.
+# #1099/#1198 wrapper integration harness. Stubs bun/Python/curl and never opens a DB or network.
 # Run: bash scripts/__tests__/forward-test-bench-refresh-wrapper.test.sh
 set -uo pipefail
 
@@ -14,13 +14,13 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 PROJECT="$WORK/project"
 STUB="$WORK/stubbin"
-mkdir -p "$PROJECT/scripts" "$STUB"
+mkdir -p "$PROJECT/scripts" "$PROJECT/engine/.venv/bin" "$STUB"
 cp "$WRAPPER" "$PROJECT/scripts/forward-test-bench-refresh-wrapper.sh"
 
 cat > "$STUB/bun" <<'EOF'
 #!/usr/bin/env bash
 set -eu
-printf 'DATABASE_URL=%s ARGS=' "${DATABASE_URL:-}" >> "$BUN_LOG"
+printf 'BUN DATABASE_URL=%s ARGS=' "${DATABASE_URL:-}" >> "$BUN_LOG"
 printf '%q ' "$@" >> "$BUN_LOG"
 printf '\n' >> "$BUN_LOG"
 case "$1" in
@@ -30,12 +30,47 @@ case "$1" in
   *) echo "unexpected bun script: $1" >&2; exit 97 ;;
 esac
 EOF
+cat > "$PROJECT/engine/.venv/bin/python" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+printf 'PYTHON BIN=%s ARGS=' "$0" >> "$BUN_LOG"
+printf '%q ' "$@" >> "$BUN_LOG"
+printf '\n' >> "$BUN_LOG"
+write_output() {
+  local content="$1" output=""
+  shift
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = '--output' ]; then output="$2"; break; fi
+    shift
+  done
+  [ -n "$output" ] || { echo 'missing --output' >&2; exit 98; }
+  printf '%s\n' "$content" > "$output"
+}
+case "$1" in
+  */archetype_catalog_export.py)
+    write_output '{"source":"stub"}' "$@"
+    exit "${EXPORT_RC:-0}"
+    ;;
+  */archetype_catalog_snapshot.py)
+    write_output '{"snapshot_hash":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}' "$@"
+    exit "${SNAPSHOT_RC:-0}"
+    ;;
+  */archetype_catalog_sync.py)
+    exit "${VALIDATE_RC:-0}"
+    ;;
+  -)
+    printf '%s\n' 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    exit "${HASH_RC:-0}"
+    ;;
+  *) echo "unexpected Python script: $1" >&2; exit 97 ;;
+esac
+EOF
 cat > "$STUB/curl" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$CURL_LOG"
 exit 0
 EOF
-chmod +x "$STUB/bun" "$STUB/curl"
+chmod +x "$STUB/bun" "$PROJECT/engine/.venv/bin/python" "$STUB/curl"
 
 run_case() {
     : > "$WORK/bun.log"
@@ -43,52 +78,83 @@ run_case() {
     BUN_LOG="$WORK/bun.log" CURL_LOG="$WORK/curl.log" \
     BUN_BIN="$STUB/bun" DATABASE_URL='postgres://stub/no-network' \
     TELEGRAM_BOT_TOKEN='token' TELEGRAM_CHAT_ID='chat' \
-    REFRESH_RC="$1" ALLOCATOR_RC="$2" RECONCILE_RC=0 \
+    REFRESH_RC="$1" ALLOCATOR_RC="$2" EXPORT_RC="$3" SNAPSHOT_RC="$4" VALIDATE_RC="$5" HASH_RC="$6" RECONCILE_RC=0 \
     PATH="$STUB:$PATH" bash "$PROJECT/scripts/forward-test-bench-refresh-wrapper.sh"
 }
 
-echo "═══ #1099 forward-test-bench-refresh wrapper stub harness ═══"
+line_for() { grep -n "$1" "$WORK/bun.log" | head -1 | cut -d: -f1; }
 
-# Refresh success records an observe plan, in order, without success Telegram noise.
+echo "═══ #1099/#1198 forward-test-bench-refresh wrapper stub harness ═══"
+
+# A successful run must verify current source content before recording a plan.
 set +e
-run_case 0 0 >/dev/null 2>&1
+run_case 0 0 0 0 0 0 >/dev/null 2>&1
 RC=$?
 set -e
-[ "$RC" -eq 0 ] || die "Case1 — successful refresh + allocator should exit 0 (got $RC)"
-REFRESH_LINE="$(grep -n 'refresh_bench.ts' "$WORK/bun.log" | cut -d: -f1)"
-ALLOCATOR_LINE="$(grep -n 'evidence_velocity_allocator.ts' "$WORK/bun.log" | cut -d: -f1)"
+[ "$RC" -eq 0 ] || die "Case1 — successful refresh + verification + allocator should exit 0 (got $RC)"
+REFRESH_LINE="$(line_for 'refresh_bench.ts')"
+EXPORT_LINE="$(line_for 'archetype_catalog_export.py')"
+SNAPSHOT_LINE="$(line_for 'archetype_catalog_snapshot.py')"
+VALIDATE_LINE="$(line_for 'archetype_catalog_sync.py')"
+HASH_LINE="$(line_for 'ARGS=- ' )"
+ALLOCATOR_LINE="$(line_for 'evidence_velocity_allocator.ts')"
 [ -n "$REFRESH_LINE" ] || die "Case1 — refresh was not called"
+[ -n "$EXPORT_LINE" ] && [ -n "$SNAPSHOT_LINE" ] && [ -n "$VALIDATE_LINE" ] && [ -n "$HASH_LINE" ] || die "Case1 — canonical catalog verification pipeline incomplete"
 [ -n "$ALLOCATOR_LINE" ] || die "Case1 — allocator was not called"
-[ "$ALLOCATOR_LINE" -gt "$REFRESH_LINE" ] || die "Case1 — allocator must run after refresh"
+[ "$REFRESH_LINE" -lt "$EXPORT_LINE" ] && [ "$EXPORT_LINE" -lt "$SNAPSHOT_LINE" ] && [ "$SNAPSHOT_LINE" -lt "$VALIDATE_LINE" ] && [ "$VALIDATE_LINE" -lt "$HASH_LINE" ] && [ "$HASH_LINE" -lt "$ALLOCATOR_LINE" ] || die "Case1 — refresh, export, snapshot, validation, hash, allocator ordering violated"
+grep -Fq "$PROJECT/engine/.venv/bin/python" "$WORK/bun.log" || die "Case1 — catalog pipeline must use the engine venv Python"
 grep -Fq -- '--mode observe' "$WORK/bun.log" || die "Case1 — allocator must use observe mode"
 grep -Fq -- '--record' "$WORK/bun.log" || die "Case1 — allocator must persist its plan"
+grep -Fq -- '--catalog-content-hash sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "$WORK/bun.log" || die "Case1 — allocator missing verified catalog hash"
 grep -Fq -- '--input-as-of' "$WORK/bun.log" || die "Case1 — allocator needs deterministic input-as-of"
 grep -Fq -- '--max-age-hours 26' "$WORK/bun.log" || die "Case1 — allocator freshness window missing"
-grep -Fq 'DATABASE_URL=postgres://stub/no-network' "$WORK/bun.log" || die "Case1 — allocator must inherit DATABASE_URL"
+grep -Fq 'BUN DATABASE_URL=postgres://stub/no-network' "$WORK/bun.log" || die "Case1 — allocator must inherit DATABASE_URL"
 ! grep -Fq -- '--apply' "$WORK/bun.log" || die "Case1 — wrapper must never invoke --apply"
 [ ! -s "$WORK/curl.log" ] || die "Case1 — successful run must not add Telegram spam"
-ok "Case1 — refresh success records observe-only plan with no --apply"
+ok "Case1 — canonical content verification precedes observe-only plan recording"
 
-# A failed refresh preserves its existing fail-loud behavior and never reaches allocator.
+# A failed refresh preserves its existing fail-loud behavior and never reaches verification/allocator.
 set +e
-run_case 41 0 >/dev/null 2>&1
+run_case 41 0 0 0 0 0 >/dev/null 2>&1
 RC=$?
 set -e
 [ "$RC" -eq 41 ] || die "Case2 — refresh failure should propagate exit 41 (got $RC)"
+! grep -Fq 'archetype_catalog_export.py' "$WORK/bun.log" || die "Case2 — verification ran after refresh failure"
 ! grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case2 — allocator ran after refresh failure"
 grep -Fq 'forward-test-bench-refresh FAILED' "$WORK/curl.log" || die "Case2 — refresh failure Telegram missing"
-ok "Case2 — refresh failure skips allocator and remains loud"
+ok "Case2 — refresh failure skips catalog verification and allocator"
 
-# The allocator is mandatory integration: failure marks the existing service failed.
+# The allocator remains mandatory after successful content verification.
 set +e
-run_case 0 42 >/dev/null 2>&1
+run_case 0 42 0 0 0 0 >/dev/null 2>&1
 RC=$?
 set -e
 [ "$RC" -eq 42 ] || die "Case3 — allocator failure should propagate exit 42 (got $RC)"
+grep -Fq 'archetype_catalog_sync.py' "$WORK/bun.log" || die "Case3 — verification was not invoked"
 grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case3 — allocator was not invoked"
 grep -Fq 'evidence-velocity-allocator FAILED' "$WORK/curl.log" || die "Case3 — allocator failure Telegram missing"
 ! grep -Fq -- '--apply' "$WORK/bun.log" || die "Case3 — failure path must never invoke --apply"
 ok "Case3 — allocator failure sends named Telegram and fails service"
+
+# Every canonical verification stage is a hard gate; no stale plan may be recorded after it fails.
+for case_name in export snapshot validation hash; do
+    export_rc=0 snapshot_rc=0 validate_rc=0 hash_rc=0
+    case "$case_name" in
+      export) export_rc=43 ;;
+      snapshot) snapshot_rc=44 ;;
+      validation) validate_rc=45 ;;
+      hash) hash_rc=46 ;;
+    esac
+    set +e
+    run_case 0 0 "$export_rc" "$snapshot_rc" "$validate_rc" "$hash_rc" >/dev/null 2>&1
+    RC=$?
+    set -e
+    case "$case_name" in export) expected_rc=43;; snapshot) expected_rc=44;; validation) expected_rc=45;; hash) expected_rc=46;; esac
+    [ "$RC" -eq "$expected_rc" ] || die "Case4/$case_name — expected exit $expected_rc (got $RC)"
+    ! grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case4/$case_name — allocator ran after verification failure"
+    grep -Fq 'catalog content verification FAILED' "$WORK/curl.log" || die "Case4/$case_name — failure Telegram missing"
+done
+ok "Case4 — exporter, snapshot, validation, and hash failures abort loudly before allocator"
 
 # A missing BUN_BIN must retain the wrapper's existing loud 127 contract.
 : > "$WORK/curl.log"
@@ -99,8 +165,8 @@ TELEGRAM_BOT_TOKEN='token' TELEGRAM_CHAT_ID='chat' \
 bash "$PROJECT/scripts/forward-test-bench-refresh-wrapper.sh" >/dev/null 2>&1
 RC=$?
 set -e
-[ "$RC" -eq 127 ] || die "Case4 — missing bun should exit 127 (got $RC)"
-grep -Fq 'bun not found' "$WORK/curl.log" || die "Case4 — missing bun Telegram missing"
-ok "Case4 — missing bun fails loud without a real invocation"
+[ "$RC" -eq 127 ] || die "Case5 — missing bun should exit 127 (got $RC)"
+grep -Fq 'bun not found' "$WORK/curl.log" || die "Case5 — missing bun Telegram missing"
+ok "Case5 — missing bun fails loud without a real invocation"
 
 echo "═══ stub harness PASSED ($PASS checks) ═══"
