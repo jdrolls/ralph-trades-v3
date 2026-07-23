@@ -4632,6 +4632,13 @@ export async function predicateRetireGraduatedPromoted(sql: Sql, opts: CliOption
      WHERE status = 'graduated'
        AND retire_reason IS NULL
        AND retired_at IS NULL
+       -- Require BOTH graduation phases complete. status='graduated' alone is not proof:
+       -- predicateGraduateEval sets status='graduated' stamping only graduated_eval_at, and
+       -- predicateGraduatePa independently stamps only graduated_pa_at — so a one-phase row is
+       -- still 'graduated'. Retiring it here would terminate the forward-test before its other
+       -- phase completes. Only a fully (eval+pa) graduated, gone-live row is a completed test.
+       AND graduated_eval_at IS NOT NULL
+       AND graduated_pa_at IS NOT NULL
        AND EXISTS (
              SELECT 1 FROM live_strategies ls
               WHERE ls.winner_id = forward_test_bench.winner_id

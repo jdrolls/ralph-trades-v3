@@ -108,6 +108,12 @@ SQL
   if [ "$drift" = "drift" ]; then
     p -c "UPDATE forward_test_bench SET status='testing', graduated_eval_at=NULL, graduated_pa_at=NULL WHERE id=242" >/dev/null
   fi
+  # Stamp-drift variant: row 265 stays status='graduated' but is only one-phase (pa pending),
+  # so the both-stamp manifest guard must refuse (an incompletely graduated row is not a
+  # completed forward-test and must not be retired).
+  if [ "$drift" = "stampdrift" ]; then
+    p -c "UPDATE forward_test_bench SET graduated_pa_at=NULL WHERE id=265" >/dev/null
+  fi
   # Install the real audit surface; it must observe, not heal, the divergence.
   p < "$ROOT/scripts/migrate_2026-07-15_evidence_velocity_allocator.sql" >/dev/null
 }
@@ -149,5 +155,16 @@ eq "$(q "SELECT count(*) FROM evidence_velocity_ledger_reconciliation_decisions 
 eq "$(q "SELECT count(*) FROM forward_test_bench WHERE retire_reason='allocator_release_certified'")" '0'
 eq "$(q "SELECT concat_ws(',',bench_without_live,ledger_divergence) FROM audit_evidence_velocity_allocator()")" '8,8'
 echo "PASS: fail-closed refusal on manifest drift, no partial write"
+
+# ================= Stamp-drifted fixture: one-phase graduated row must refuse =================
+provision ft1216_stampdrift stampdrift
+set +e
+out="$(p < "$MIG" 2>&1)"; rc=$?
+set -e
+[ "$rc" -ne 0 ] || { echo 'expected #1216 refusal on one-phase (stamp) drift' >&2; exit 1; }
+printf '%s\n' "$out" | grep -Fq '#1216 refused' || { echo "expected a #1216 refusal message, got:" >&2; printf '%s\n' "$out" >&2; exit 1; }
+eq "$(q "SELECT count(*) FROM evidence_velocity_ledger_reconciliation_decisions WHERE decision_key LIKE '1216:%'")" '0'
+eq "$(q "SELECT count(*) FROM forward_test_bench WHERE retire_reason='allocator_release_certified'")" '0'
+echo "PASS: fail-closed refusal on one-phase graduation, no partial write"
 
 echo "ALL #1216 MIGRATION TESTS PASSED"

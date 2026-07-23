@@ -928,6 +928,21 @@ describe('Scenario 9: #798 — graduation keyed to execution fidelity, not perfo
     }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
   });
 
+  test('#1216: does NOT retire a one-phase graduated row (only eval, pa pending)', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      const { benchId } = await seed1216(tx as unknown as ReturnType<typeof postgres>,
+        { benchStatus: 'graduated', liveRole: 'live', liveEnabled: true });
+      // Roll back one graduation phase: status stays 'graduated' but PA is not done.
+      await tx`UPDATE forward_test_bench SET graduated_pa_at = NULL WHERE id = ${benchId}`;
+      const retired = await mod.predicateRetireGraduatedPromoted(tx as never, { firm: 'apex' } as never);
+      expect(retired.map((r) => r.bench_row_id)).not.toContain(benchId);
+      const row = await tx<{ status: string }[]>`SELECT status FROM forward_test_bench WHERE id = ${benchId}`;
+      expect(row[0].status).toBe('graduated');
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
+
   test('#1216: does NOT retire when the role=live seat is disabled', async () => {
     const mod = await import('../refresh_bench.ts');
     await sql.begin(async (tx) => {
