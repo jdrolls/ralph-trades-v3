@@ -2338,7 +2338,7 @@ export function planOverCapacityDrain(
     const chosen = eligible.slice(0, excess);
     const shortfall = excess - chosen.length;
     if (shortfall > 0) {
-      notes.push(`over_capacity: firm ${firm} short ${shortfall} retirable seats (pinned/verified/open-position protected)`);
+      notes.push(`over_capacity: firm ${firm} short ${shortfall} retirable seats (pinned/verified/open-position/graduated-occupancy protected)`);
     }
     selected.push(...chosen);
     perFirm.set(firm, { firm, target, active_total, excess, planned: 0, deferred: 0, shortfall });
