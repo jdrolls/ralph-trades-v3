@@ -1,0 +1,12 @@
+{
+  "runtime_role": "ralph",
+  "description": "Tables the ralph runtime role must be able to write. Checked by scripts/check_runtime_privileges.ts. Add an entry whenever a runtime code path (archetype_verify, executor, audit, evidence-velocity allocator) INSERTs/UPDATEs/DELETEs a postgres-owned table. SELECT-only reads are covered by ALTER DEFAULT PRIVILEGES (scripts/migrate_2026-07-22_default_privileges.sql) and need no entry.",
+  "required_table_privileges": [
+    { "table": "archetype_certificate_events", "privileges": ["SELECT", "INSERT"] },
+    { "table": "archetype_catalog_snapshots", "privileges": ["SELECT", "INSERT", "UPDATE"] },
+    { "table": "archetype_catalog_targets", "privileges": ["SELECT", "INSERT", "UPDATE"] },
+    { "table": "evidence_velocity_plans", "privileges": ["SELECT", "INSERT"] },
+    { "table": "evidence_velocity_actions", "privileges": ["SELECT", "INSERT"] },
+    { "table": "evidence_velocity_repair_cycles", "privileges": ["SELECT", "INSERT"] }
+  ]
+}
