@@ -16,6 +16,16 @@ All documents for the Ralph Trades prop farming strategy.
 | [10-FIRM-EXPANSION-RESEARCH.md](10-FIRM-EXPANSION-RESEARCH.md) | Browser-verified research on 12 candidate firms — 2026-04-23 |
 | [16-INSTRUMENT-AVAILABILITY-MATRIX.md](16-INSTRUMENT-AVAILABILITY-MATRIX.md) | Per-firm tradable/payout instrument matrix (#698) — generated from `engine/src/core/firm_instrument_matrix.py`, drift-tested — 2026-06-20 |
 
+## Evidence-velocity shadow gate (#1099)
+
+The read-only shadow gate evaluates persisted allocator plans and requires three distinct completed NY RTH sessions with at least one clean, fresh, unapplied `observe` plan each. It validates the plan schema, action/change-cap, and allocation-lane invariants. Weekend and holiday plans collapse onto the most recent completed session after the 16:15 ET settle margin, so reruns cannot inflate session count.
+
+```bash
+bun scripts/evidence_velocity_shadow_gate.ts --as-of "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --assert
+```
+
+A green verdict is a precondition for bounded-write activation, not activation itself; the evaluator cannot write or arm anything.
+
 **Created:** 2026-04-12
 **Last updated:** 2026-04-23 (added docs 08–10, flywheel policy + verification gate + firm expansion research)
 **Status:** v1.1 — flywheel policy in force, 4 firms active (Apex/Tradeify/MFFU/Lucid)
