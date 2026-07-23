@@ -1,0 +1,9 @@
+[Unit]
+Description=Ralph weekend full-population winner refresh timer (issue #1199)
+
+[Timer]
+OnCalendar=Fri *-*-* 22:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

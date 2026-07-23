@@ -1,254 +1,262 @@
 #!/bin/bash
-# Weekend Winner Refresh Orchestrator — V4.1.9
+# Weekend full-population winner refresh (issue #1199).
 #
-# Runs every Friday 22:00 UTC (1 hour after futures market close).
-# Full sequence:
-#   1. Pre-flight checks (markets closed, no open positions)
-#   2. Stop ralph-engine (free CPU/memory for refresh)
-#   3. Run IBKR backfill (fresh data, ~2-3 hours)
-#   4. Run bulk_refresh_winners.py --all (~2 hours with 14 workers)
-#   5. Restart ralph-engine
-#
-# Safety: EXIT trap guarantees engine restart even on crash/timeout.
-# Telegram: sends start, progress, completion, and error alerts.
+# Data backfill is deliberately separate and runs on the gateway-owning host.
+# This discovery-host wrapper only validates the existing stitched cache, then
+# pauses the engine and runs bulk_refresh_winners.py --all unchanged.
 
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ENGINE_DIR="$(dirname "$SCRIPT_DIR")/engine"
-ENV_FILE="$ENGINE_DIR/.env"
+ENGINE_DIR="${RALPH_ENGINE_DIR:-$(dirname "$SCRIPT_DIR")/engine}"
+ENV_FILE="${RALPH_ENV_FILE:-$ENGINE_DIR/.env}"
+CACHE_DIR="${WEEKEND_REFRESH_CACHE_DIR:-$ENGINE_DIR/data/nt_exports/cache}"
+STATE_DIR="${WEEKEND_REFRESH_STATE_DIR:-$ENGINE_DIR/state}"
+WORK_LOG="${WEEKEND_REFRESH_LOG:-$ENGINE_DIR/weekend_refresh.log}"
+REFRESH_LOG="${WEEKEND_REFRESH_OUTPUT_LOG:-$ENGINE_DIR/weekend_refresh_output.log}"
+COMPLETION_MARKER="${WEEKEND_REFRESH_COMPLETION_MARKER:-$STATE_DIR/.weekend_winner_refresh_completed}"
+WEEKEND_LOCK="${WEEKEND_REFRESH_LOCK:-/tmp/ralph-weekend-refresh.lock}"
+NIGHTLY_LOCK="${NIGHTLY_BATCH_LOCK:-/tmp/ralph-nightly-batch.lock}"
+PSQL="${WEEKEND_REFRESH_PSQL:-psql}"
+PYTHON="${WEEKEND_REFRESH_PYTHON:-$ENGINE_DIR/.venv/bin/python}"
+SYSTEMCTL="${WEEKEND_REFRESH_SYSTEMCTL:-systemctl}"
+ENGINE_UNIT="${WEEKEND_REFRESH_ENGINE_UNIT:-ralph-engine}"
+HARD_FLOOR_DAYS="${WEEKEND_REFRESH_HARD_FLOOR_DAYS:-60}"
+WARN_FLOOR_DAYS="${WEEKEND_REFRESH_WARN_FLOOR_DAYS:-300}"
+MAX_NEWEST_MTIME_HOURS="${WEEKEND_REFRESH_MAX_MTIME_HOURS:-48}"
+WORKERS="${WEEKEND_REFRESH_WORKERS:-14}"
+REFRESH_TIMEOUT="${WEEKEND_REFRESH_TIMEOUT:-50400}" # 14h
+QUIESCE_ATTEMPTS="${WEEKEND_REFRESH_QUIESCE_ATTEMPTS:-30}"
+QUIESCE_SLEEP="${WEEKEND_REFRESH_QUIESCE_SLEEP:-2}"
 
-WORK_LOG="$ENGINE_DIR/weekend_refresh.log"
-LOCK_FILE="/tmp/ralph-weekend-refresh.lock"
-
-# Load Telegram credentials
+TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
+TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
 if [[ -f "$ENV_FILE" ]]; then
-    TELEGRAM_BOT_TOKEN=$(grep '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | cut -d= -f2-)
-    TELEGRAM_CHAT_ID=$(grep '^TELEGRAM_CHAT_ID=' "$ENV_FILE" | cut -d= -f2-)
+    [[ -n "$TELEGRAM_BOT_TOKEN" ]] || TELEGRAM_BOT_TOKEN="$(grep '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | cut -d= -f2- || true)"
+    [[ -n "$TELEGRAM_CHAT_ID" ]] || TELEGRAM_CHAT_ID="$(grep '^TELEGRAM_CHAT_ID=' "$ENV_FILE" | cut -d= -f2- || true)"
 fi
 
-timestamp() {
-    date -u '+%Y-%m-%dT%H:%M:%SZ'
-}
-
+timestamp() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
 log() {
+    mkdir -p "$(dirname "$WORK_LOG")"
     echo "[$(timestamp)] $1" | tee -a "$WORK_LOG"
 }
-
 send_telegram() {
     local msg="$1"
-    if [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]]; then
-        curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            -d chat_id="$TELEGRAM_CHAT_ID" \
-            -d parse_mode="HTML" \
-            --data-urlencode "text=${msg}" \
-            > /dev/null 2>&1 || true
+    local http_code curl_exit=0
+    if [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]]; then
+        http_code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d chat_id="$TELEGRAM_CHAT_ID" -d parse_mode="HTML" \
+            --data-urlencode "text=${msg}" --max-time 30 2>/dev/null)" || curl_exit=$?
+        if [[ "$curl_exit" -ne 0 ]]; then
+            log "ERROR: Telegram curl failed (exit $curl_exit); notification not delivered"
+            return 1
+        fi
+        if [[ "$http_code" != "200" ]]; then
+            log "ERROR: Telegram HTTP $http_code; notification not delivered"
+            return 1
+        fi
+    else
+        log "WARNING: Telegram credentials unavailable; notification not delivered"
+        return 1
     fi
 }
+html_escape() {
+    local escaped="$1"
+    escaped="${escaped//&/&amp;}"
+    escaped="${escaped//</&lt;}"
+    escaped="${escaped//>/&gt;}"
+    printf '%s' "$escaped"
+}
+systemctl_user() { "$SYSTEMCTL" --user "$@"; }
 
 ENGINE_WAS_RUNNING=false
-
+DISRUPTIVE_RUN_STARTED=false
+PREFLIGHT_FAILURE_REPORTED=false
 cleanup_and_restart_engine() {
     local exit_code=$?
-    log "Cleanup: exit_code=$exit_code"
-
-    if [[ "$ENGINE_WAS_RUNNING" == "true" ]]; then
-        log "Restarting ralph-engine..."
-        if systemctl --user start ralph-engine 2>>"$WORK_LOG"; then
-            log "ralph-engine restarted successfully"
-        else
-            log "ERROR: ralph-engine restart failed"
-            send_telegram "❌ <b>Weekend Refresh: Engine restart FAILED</b>\nManual intervention required: <code>systemctl --user start ralph-engine</code>"
+    trap - EXIT
+    if [[ "$DISRUPTIVE_RUN_STARTED" == "true" && "$ENGINE_WAS_RUNNING" == "true" ]]; then
+        log "Restarting $ENGINE_UNIT..."
+        local restart_exit=0
+        systemctl_user start "$ENGINE_UNIT" 2>>"$WORK_LOG" || restart_exit=$?
+        if [[ "$restart_exit" -ne 0 ]]; then
+            log "ERROR: $ENGINE_UNIT restart failed (exit $restart_exit)"
+            send_telegram "❌ <b>Weekend Refresh: Engine restart FAILED</b>%0AManual intervention: <code>systemctl --user start ${ENGINE_UNIT}</code>"
+            [[ "$exit_code" -ne 0 ]] || exit_code="$restart_exit"
         fi
     fi
-
-    # Release lock
-    rm -f "$LOCK_FILE"
-
-    if [[ "$exit_code" -ne 0 ]]; then
-        send_telegram "❌ <b>Weekend Refresh: FAILED</b>\nExit code: ${exit_code}\nCheck log: ${WORK_LOG}"
+    if [[ "$exit_code" -ne 0 && "$PREFLIGHT_FAILURE_REPORTED" != "true" ]]; then
+        send_telegram "❌ <b>Weekend Refresh: FAILED</b>%0AExit code: ${exit_code}%0ACheck log: ${WORK_LOG}"
     fi
-
     exit "$exit_code"
 }
-
 trap cleanup_and_restart_engine EXIT
-trap 'log "Received SIGTERM, cleaning up"; exit 143' TERM
-trap 'log "Received SIGINT, cleaning up"; exit 130' INT
+trap 'log "Received SIGTERM"; exit 143' TERM
+trap 'log "Received SIGINT"; exit 130' INT
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Lock (prevent concurrent runs)
-# ═══════════════════════════════════════════════════════════════════════════
-if [[ -f "$LOCK_FILE" ]]; then
-    EXISTING_PID=$(cat "$LOCK_FILE" 2>/dev/null || echo "")
-    if [[ -n "$EXISTING_PID" ]] && kill -0 "$EXISTING_PID" 2>/dev/null; then
-        log "Another instance is running (PID $EXISTING_PID), exiting"
-        exit 0
-    fi
-    log "Stale lock file, removing"
-    rm -f "$LOCK_FILE"
+# Hold both locks for the process lifetime. Pathnames are not cleanup targets;
+# closing these descriptors releases the kernel-owned locks.
+exec 8>"$WEEKEND_LOCK"
+if ! flock -n 8; then
+    log "SKIPPED: another weekend refresh holds $WEEKEND_LOCK"
+    exit 0
 fi
-echo $$ > "$LOCK_FILE"
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Pre-flight checks
-# ═══════════════════════════════════════════════════════════════════════════
-log "═══════════════════════════════════════════════════════════════════════"
-log "Weekend Winner Refresh — Starting"
-log "═══════════════════════════════════════════════════════════════════════"
-
-send_telegram "🚀 <b>Weekend Winner Refresh Started</b>
-$(timestamp)
-Sequence: stop engine → IBKR backfill → bulk refresh → restart engine"
-
-# Check: no open live positions (safety)
-OPEN_POS=$(PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -tAc \
-    "SELECT COUNT(*) FROM live_positions WHERE closed_at IS NULL" 2>/dev/null || echo "0")
-OPEN_POS="${OPEN_POS:-0}"
-log "Open live positions: $OPEN_POS"
-if [[ "$OPEN_POS" -gt 0 ]]; then
-    log "WARNING: $OPEN_POS open live positions — refresh doesn't affect them, continuing"
+exec 9>"$NIGHTLY_LOCK"
+if ! flock -n 9; then
+    log "SKIPPED: nightly batch holds $NIGHTLY_LOCK"
+    exit 0
 fi
 
-# Check: engine currently running?
-if systemctl --user is-active ralph-engine > /dev/null 2>&1; then
+# Exact --all population: every non-archived winner, including winners whose
+# instrument is now inactive. Query failure and an empty cohort are fatal.
+COHORT_SQL="SELECT DISTINCT split_part(instrument_id, '.', 1) FROM winners WHERE status != 'archived' ORDER BY 1"
+COHORT_SYMBOLS=""
+QUERY_EXIT=0
+COHORT_SYMBOLS="$(PGPASSWORD="${PGPASSWORD:-ralph}" "$PSQL" -h localhost -U ralph -d ralph -tAc "$COHORT_SQL" 2>>"$WORK_LOG")" || QUERY_EXIT=$?
+if [[ "$QUERY_EXIT" -ne 0 || -z "${COHORT_SYMBOLS//[[:space:]]/}" ]]; then
+    log "ERROR: cache preflight could not load the non-archived winner cohort (exit $QUERY_EXIT)"
+    PREFLIGHT_FAILURE_REPORTED=true
+    send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0ACould not query the non-archived winner cohort (exit ${QUERY_EXIT}). Engine was not touched."
+    [[ "$QUERY_EXIT" -ne 0 ]] || QUERY_EXIT=1
+    exit "$QUERY_EXIT"
+fi
+COHORT_ARGS=()
+while IFS= read -r symbol; do
+    [[ -n "$symbol" ]] && COHORT_ARGS+=("$symbol")
+done <<<"$COHORT_SYMBOLS"
+
+PREFLIGHT_OUTPUT=""
+PREFLIGHT_EXIT=0
+PREFLIGHT_OUTPUT="$("$PYTHON" - "$CACHE_DIR" "$HARD_FLOOR_DAYS" "$WARN_FLOOR_DAYS" "$MAX_NEWEST_MTIME_HOURS" "${COHORT_ARGS[@]}" <<'PY'
+import sys
+import time
+from pathlib import Path
+
+import pandas as pd
+
+cache_dir = Path(sys.argv[1])
+hard_floor = float(sys.argv[2])
+warn_floor = float(sys.argv[3])
+max_mtime_hours = float(sys.argv[4])
+symbols = sys.argv[5:]
+errors = []
+warnings = []
+mtimes = []
+
+for symbol in symbols:
+    path = cache_dir / f"{symbol}_stitched.parquet"
+    if not path.is_file():
+        errors.append(f"{symbol}: missing {path.name}")
+        continue
+    try:
+        frame = pd.read_parquet(path, columns=[])
+        if frame.empty:
+            raise ValueError("empty parquet")
+        index = pd.to_datetime(frame.index, utc=True, errors="raise")
+        span_days = (index.max() - index.min()).total_seconds() / 86400
+        mtimes.append(path.stat().st_mtime)
+    except Exception as exc:
+        errors.append(f"{symbol}: unreadable {path.name}: {exc}")
+        continue
+    if span_days < hard_floor:
+        errors.append(f"{symbol}: span {span_days:.1f}d is below hard floor {hard_floor:.1f}d")
+    elif span_days < warn_floor:
+        warnings.append(f"{symbol}: span {span_days:.1f}d is below target {warn_floor:.1f}d")
+    else:
+        print(f"OK|{symbol}|span={span_days:.1f}d")
+
+if mtimes:
+    newest_age_hours = (time.time() - max(mtimes)) / 3600
+    if newest_age_hours >= max_mtime_hours:
+        errors.append(
+            f"newest cohort parquet is {newest_age_hours:.1f}h old "
+            f"(must be <{max_mtime_hours:.1f}h)"
+        )
+    else:
+        print(f"OK|newest-cache|age={newest_age_hours:.1f}h")
+else:
+    errors.append("no readable cohort parquet files")
+
+for warning in warnings:
+    print(f"WARNING|{warning}")
+for error in errors:
+    print(f"ERROR|{error}")
+raise SystemExit(1 if errors else 0)
+PY
+)" || PREFLIGHT_EXIT=$?
+
+while IFS= read -r line; do
+    [[ -n "$line" ]] && log "Cache preflight: $line"
+done <<<"$PREFLIGHT_OUTPUT"
+if [[ "$PREFLIGHT_EXIT" -ne 0 ]]; then
+    log "ERROR: cache preflight failed; engine was not queried or stopped"
+    PREFLIGHT_FAILURE_REPORTED=true
+    send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0A<pre>$(html_escape "$PREFLIGHT_OUTPUT")</pre>%0AEngine was not touched."
+    exit "$PREFLIGHT_EXIT"
+fi
+
+log "Weekend Winner Refresh — cache preflight passed"
+send_telegram "🚀 <b>Weekend Winner Refresh STARTING</b>%0ACache preflight passed. Sequence: stop engine → full-population refresh → restart engine"
+
+ENGINE_STATE=""
+ENGINE_STATE_EXIT=0
+ENGINE_STATE="$(systemctl_user show "$ENGINE_UNIT" -p ActiveState --value 2>>"$WORK_LOG")" || ENGINE_STATE_EXIT=$?
+if [[ "$ENGINE_STATE_EXIT" -ne 0 || ( "$ENGINE_STATE" != "active" && "$ENGINE_STATE" != "inactive" && "$ENGINE_STATE" != "failed" ) ]]; then
+    log "ERROR: cannot establish $ENGINE_UNIT state (exit $ENGINE_STATE_EXIT, state=${ENGINE_STATE:-unknown}); refusing to refresh"
+    exit 1
+elif [[ "$ENGINE_STATE" == "active" ]]; then
     ENGINE_WAS_RUNNING=true
-    log "ralph-engine is running (will stop for refresh)"
+    log "$ENGINE_UNIT is running and will be stopped"
 else
-    log "ralph-engine is not running"
+    log "$ENGINE_UNIT is not running (state=$ENGINE_STATE)"
 fi
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Step 1: Stop engine
-# ═══════════════════════════════════════════════════════════════════════════
+DISRUPTIVE_RUN_STARTED=true
 if [[ "$ENGINE_WAS_RUNNING" == "true" ]]; then
-    log "Stopping ralph-engine..."
-    if ! systemctl --user stop ralph-engine 2>>"$WORK_LOG"; then
-        log "WARNING: systemctl stop failed, trying pkill"
-        pkill -f 'src.coordinator --workers' 2>/dev/null || true
+    log "Stopping $ENGINE_UNIT..."
+    STOP_EXIT=0
+    systemctl_user stop "$ENGINE_UNIT" 2>>"$WORK_LOG" || STOP_EXIT=$?
+    if [[ "$STOP_EXIT" -ne 0 ]]; then
+        log "ERROR: systemd stop failed (exit $STOP_EXIT); refusing to refresh"
+        exit "$STOP_EXIT"
     fi
-
-    # Wait for workers to fully terminate
-    for i in $(seq 1 30); do
-        WORKERS=$(pgrep -f 'src.coordinator --workers' 2>/dev/null | wc -l)
-        if [[ "$WORKERS" -eq 0 ]]; then
+    QUIESCED=false
+    for ((attempt = 1; attempt <= QUIESCE_ATTEMPTS; attempt++)); do
+        ENGINE_STATE=""
+        ENGINE_STATE_EXIT=0
+        ENGINE_STATE="$(systemctl_user show "$ENGINE_UNIT" -p ActiveState --value 2>>"$WORK_LOG")" || ENGINE_STATE_EXIT=$?
+        if [[ "$ENGINE_STATE_EXIT" -eq 0 && ( "$ENGINE_STATE" == "inactive" || "$ENGINE_STATE" == "failed" ) ]]; then
+            QUIESCED=true
             break
         fi
-        sleep 2
+        sleep "$QUIESCE_SLEEP"
     done
-
-    WORKERS=$(pgrep -f 'src.coordinator --workers' 2>/dev/null | wc -l)
-    if [[ "$WORKERS" -gt 0 ]]; then
-        log "WARNING: $WORKERS workers still running, sending SIGKILL"
-        pkill -9 -f 'src.coordinator --workers' 2>/dev/null || true
-        sleep 2
+    if [[ "$QUIESCED" != "true" ]]; then
+        log "ERROR: $ENGINE_UNIT did not quiesce after systemd stop; refusing to refresh"
+        exit 1
     fi
-    log "Engine stopped. Free memory:"
-    free -h | tee -a "$WORK_LOG"
 fi
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Step 2: IBKR Backfill (updates parquet cache)
-# ═══════════════════════════════════════════════════════════════════════════
-log ""
-log "─── Step 2: IBKR Backfill ─────────────────────────────────────────────"
-BACKFILL_LOG="$ENGINE_DIR/ibkr_backfill.log"
-
-cd "$ENGINE_DIR"
-source .venv/bin/activate
-
-BACKFILL_START=$(date +%s)
-log "Starting IBKR backfill (90 days, 20-day chunks)"
-
-if timeout 21600 python3 -u "$SCRIPT_DIR/ibkr_backfill.py" \
-    --wait-for-gateway \
-    --days 90 \
-    2>&1 | tee -a "$BACKFILL_LOG" | tail -200 >> "$WORK_LOG"; then
-    BACKFILL_END=$(date +%s)
-    BACKFILL_MIN=$(( (BACKFILL_END - BACKFILL_START) / 60 ))
-    log "Backfill completed in ${BACKFILL_MIN} minutes"
-else
-    BACKFILL_EXIT=$?
-    log "ERROR: Backfill failed (exit $BACKFILL_EXIT)"
-    send_telegram "⚠ <b>Weekend Refresh: Backfill FAILED</b> (exit $BACKFILL_EXIT)
-Continuing to winner refresh with existing data..."
-    # Don't abort — we can still refresh with existing data
-fi
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Step 3: Bulk winner refresh (parallel)
-# ═══════════════════════════════════════════════════════════════════════════
-log ""
-log "─── Step 3: Bulk Winner Refresh ───────────────────────────────────────"
-
-WORKERS=${WEEKEND_REFRESH_WORKERS:-14}
-
-# V4.1.16 (issue #426): the internal `timeout` is the ONLY ceiling (systemd
-# TimeoutStartSec=0). Empirically the full ~9.4k-winner rescore committed 7,040
-# winners in the 10h budget (~11.7/min across 14 workers) before exit 124 —
-# ~13.5h is needed for the whole set under v6.0.0 Databento full-history.
-# Default to 14h with headroom; override via env without editing the unit.
-# Workers commit per-winner, so a partial run is NOT lost: the next weekly run's
-# `--stale-days` filter skips winners scored since, so coverage compounds.
-REFRESH_TIMEOUT=${WEEKEND_REFRESH_TIMEOUT:-50400}   # 14h (was 36000 = 10h)
-log "Starting bulk refresh with $WORKERS parallel workers (timeout ${REFRESH_TIMEOUT}s)"
-
+mkdir -p "$STATE_DIR"
+log "Starting bulk_refresh_winners.py --all with $WORKERS workers (timeout ${REFRESH_TIMEOUT}s)"
 REFRESH_START=$(date +%s)
-REFRESH_LOG="$ENGINE_DIR/weekend_refresh_output.log"
-
-# gotcha #81 family: capture the REAL exit code of `timeout` explicitly via
-# PIPESTATUS[0]. The prior `if <pipeline>; else REFRESH_EXIT=$?` form happened to
-# report 124 correctly ONLY because `set -o pipefail` is active and $? was read
-# with no intervening command — both fragile preconditions. PIPESTATUS[0] is
-# unambiguous regardless of pipefail or future refactors, and lets us branch
-# success / timeout(124) / other-failure with a step-named alert for each.
-timeout "$REFRESH_TIMEOUT" python3 "$SCRIPT_DIR/bulk_refresh_winners.py" \
-    --all \
-    --workers "$WORKERS" \
-    --trigger weekly \
-    2>&1 | tee "$REFRESH_LOG" | tail -300 >> "$WORK_LOG"
+timeout "$REFRESH_TIMEOUT" "$PYTHON" "$SCRIPT_DIR/bulk_refresh_winners.py" \
+    --all --workers "$WORKERS" --trigger weekly \
+    2>&1 | tee "$REFRESH_LOG" | tail -300 >>"$WORK_LOG"
 REFRESH_EXIT=${PIPESTATUS[0]}
+REFRESH_MIN=$(( ($(date +%s) - REFRESH_START) / 60 ))
 
-REFRESH_END=$(date +%s)
-REFRESH_MIN=$(( (REFRESH_END - REFRESH_START) / 60 ))
-
-if [[ "$REFRESH_EXIT" -eq 0 ]]; then
-    log "Bulk refresh completed in ${REFRESH_MIN} minutes"
-elif [[ "$REFRESH_EXIT" -eq 124 ]]; then
-    log "ERROR: Step 3 Bulk Winner Refresh TIMED OUT after ${REFRESH_MIN} min (exit 124)"
-    send_telegram "❌ <b>Weekend Refresh: Step 3 (Bulk Winner Refresh) TIMED OUT</b>
-Exit 124 after ${REFRESH_MIN} min (budget ${REFRESH_TIMEOUT}s).
-Partial scores were committed per-winner; next weekly run resumes the rest.
-Raise <code>WEEKEND_REFRESH_TIMEOUT</code> if this recurs. Engine restart via EXIT trap."
-    exit 124
-else
-    log "ERROR: Step 3 Bulk Winner Refresh FAILED after ${REFRESH_MIN} min (exit $REFRESH_EXIT)"
-    send_telegram "❌ <b>Weekend Refresh: Step 3 (Bulk Winner Refresh) FAILED</b>
-Exit ${REFRESH_EXIT} after ${REFRESH_MIN} min.
-Engine restart via EXIT trap."
+if [[ "$REFRESH_EXIT" -ne 0 ]]; then
+    if [[ "$REFRESH_EXIT" -eq 124 ]]; then
+        log "ERROR: full-population refresh timed out after ${REFRESH_MIN}m"
+    else
+        log "ERROR: full-population refresh failed after ${REFRESH_MIN}m (exit $REFRESH_EXIT)"
+    fi
     exit "$REFRESH_EXIT"
 fi
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Step 4: Engine restart (handled by EXIT trap)
-# ═══════════════════════════════════════════════════════════════════════════
-log ""
-log "─── Step 4: Engine restart (via trap) ────────────────────────────────"
-
-# Summary
-TOTAL_END=$(date +%s)
-TOTAL_START_FILE="/tmp/weekend_refresh_start.$$"
-echo "$BACKFILL_START" > "$TOTAL_START_FILE"
-TOTAL_MIN=$(( (TOTAL_END - BACKFILL_START) / 60 ))
-rm -f "$TOTAL_START_FILE"
-
-log "Weekend refresh sequence complete (${TOTAL_MIN} min total)"
-
-# Send success summary (engine restart happens in trap)
-send_telegram "✅ <b>Weekend Winner Refresh Complete</b>
-Backfill: ${BACKFILL_MIN:-?} min
-Refresh: ${REFRESH_MIN:-?} min
-Total: ${TOTAL_MIN} min
-Engine will now restart..."
-
+touch "$COMPLETION_MARKER"
+log "Weekend full-population refresh complete (${REFRESH_MIN}m); completion marker written"
+send_telegram "✅ <b>Weekend Winner Refresh Complete</b>%0AFull population refreshed in ${REFRESH_MIN}m. Engine restart follows."
 exit 0

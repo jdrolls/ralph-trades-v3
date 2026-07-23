@@ -1111,6 +1111,56 @@ Key settings:
 - `MemoryMax=20G` - Memory limit
 - `Nice=5` - Lower priority than system processes
 
+### Weekend Full-Population Winner Refresh
+
+`ralph-weekend-refresh.timer` belongs to the **ralph-discovery user-systemd
+instance** (root's `systemctl --user`), not the money-path host and not system
+systemd. It runs Friday at 22:00 UTC and refreshes every non-archived winner.
+
+```bash
+# Run these on ralph-discovery.
+systemctl --user status ralph-weekend-refresh.timer
+systemctl --user list-timers ralph-weekend-refresh.timer
+journalctl --user -u ralph-weekend-refresh.service --since "7 days ago"
+
+# Manual full sweep. The service owns engine stop/restart and both batch locks.
+systemctl --user start ralph-weekend-refresh.service
+systemctl --user status ralph-weekend-refresh.service
+```
+
+The wrapper first queries the exact `--all` cohort and inspects every cohort
+`*_stitched.parquet` with the engine venv. Missing/unreadable data, a newest
+cohort file at least 48 hours old, or less than 60 days of history fails before
+the engine is queried or stopped and sends a failure alert. Spans below the
+300-day target are loud warnings but do not block the sweep. There is no IBKR
+gateway/backfill call on discovery. A successful sweep alone writes
+`engine/state/.weekend_winner_refresh_completed`; the daily health check does
+not enforce the 90% population floor until that marker exists.
+
+After a completed sweep, verify freshness coverage and payload-table size from
+an authenticated `psql` session:
+
+```sql
+SELECT
+  COUNT(DISTINCT w.id) FILTER (
+    WHERE wft.computed_at >= NOW() - INTERVAL '8 days'
+  ) AS fresh_non_archived,
+  COUNT(DISTINCT w.id) AS total_non_archived,
+  ROUND(
+    100.0 * COUNT(DISTINCT w.id) FILTER (
+      WHERE wft.computed_at >= NOW() - INTERVAL '8 days'
+    ) / NULLIF(COUNT(DISTINCT w.id), 0),
+    1
+  ) AS coverage_pct
+FROM winners w
+LEFT JOIN winner_fresh_trades wft ON wft.winner_id = w.id
+WHERE w.status != 'archived';
+
+SELECT
+  COUNT(*) AS payload_rows,
+  pg_size_pretty(pg_total_relation_size('winner_fresh_trades')) AS total_size;
+```
+
 ---
 
 ## Database Backup & Restore
