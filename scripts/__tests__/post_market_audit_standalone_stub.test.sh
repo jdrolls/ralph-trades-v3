@@ -100,9 +100,10 @@ cleanup
 # S6: ownership/wedge guards live on the dedicated ralph-live systemd units.
 grep -q '^ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/post-market-audit-standalone.sh$' "$SERVICE_UNIT" \
   && grep -q '^TimeoutStartSec=2700$' "$SERVICE_UNIT" \
-  && grep -qxF 'OnCalendar=Mon..Fri *-*-* 14:25:00 America/Denver' "$TIMER_UNIT" \
+  && grep -qxF 'OnCalendar=Mon..Fri *-*-* 15:05:00 America/Denver' "$TIMER_UNIT" \
+  && ! grep -qxF 'OnCalendar=Mon..Fri *-*-* 14:25:00 America/Denver' "$TIMER_UNIT" \
   && grep -qxF 'Persistent=true' "$TIMER_UNIT" \
-  && ok "S6 service owns standalone runner with 2700s cap and persistent 14:25 MT timer" \
+  && ok "S6 service owns standalone runner with 2700s cap and persistent 15:05 MT timer" \
   || bad "S6 dedicated service/timer ownership contract changed"
 
 echo "=================================================================="
