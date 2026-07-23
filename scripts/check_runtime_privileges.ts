@@ -123,8 +123,14 @@ function psqlPrefix(): string {
 }
 
 function runScalar(sql: string): string {
-  const command = `${psqlPrefix()} -tAqc ${shellQuote(sql)}`;
-  const result = spawnSync('bash', ['-c', command], { encoding: 'utf8' });
+  // Feed SQL over stdin (`-f -`) rather than as a `-c <sql>` argument. When the
+  // psql prefix is `ssh dora '<psql>'`, appending `-c <shell-quoted-sql>` does
+  // not survive the ssh boundary: ssh flattens its remote args and the SQL
+  // reaches the remote shell unquoted (parens/quotes break it). stdin, by
+  // contrast, is forwarded through ssh verbatim, so this works over the ssh hop
+  // and for a direct local psql prefix alike.
+  const command = `${psqlPrefix()} -tAqf -`;
+  const result = spawnSync('bash', ['-c', command], { encoding: 'utf8', input: sql });
   if (result.error || result.status !== 0) {
     const detail = (result.stderr || result.error?.message || 'unknown psql failure').trim();
     throw new PsqlError(`psql query failed (status=${String(result.status)}): ${detail.slice(0, 500)}`);
