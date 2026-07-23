@@ -1073,32 +1073,26 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
 
 
 def _position_window_applies(max_positions, bt_count, live_count) -> bool:
-    """Gate for the #895 position-window (max_positions) model. Apply ONLY when BOTH hold:
+    """Gate the positive-evidence max_positions replay (#895, generalized by #1195).
 
-      * the seat is SINGLE-position (``max_positions == 1``). The model's premise is that live
-        PROVABLY could not re-enter while holding — true only at a cap of 1. A pyramiding seat
-        (``max_positions > 1``) could legitimately stack another concurrent position, and
-        ``max_positions is None`` = no cap (faithful execution, executor.py:1474), so on either
-        of those a BT re-entry inside a held window is NOT an un-takeable position-cap decline —
-        suppressing it would MASK a real "live under-stacked / missed re-entry" divergence
-        (corroborated Forge + Engineer MED, #895 review). Those seats stay byte-identical.
-      * the seat shows the C_FLAT_GATE / grid signature: a signal-only BT count exceeding live's
-        by the ratio, with ``live_count > 0``.
+    Apply whenever a single-position seat has more signal-only BT entries than
+    live entries.  The replay itself suppresses only signals strictly inside an
+    observed live-held-position window, so the old grid-only ``>10x`` threshold
+    was unnecessary and left ordinary held-position sequences (sid 561: 6 vs 1)
+    exposed as false Category I findings.
 
-    All 302 live seats today are max_positions=1 (grid_scalp 322/329 included) or the lone
-    uncapped NULL; this gate future-proofs the >1 case both verifiers flagged.
+    Pyramiding (``max_positions > 1``) and uncapped (``None``) seats stay
+    unchanged: they could legitimately stack while another position is open.
+    No live entry also remains a no-op because there is no positive window
+    evidence to replay.
     """
-    return (
-        live_count > 0
-        and bt_count > live_count * C_FLAT_GATE_BT_LIVE_RATIO
-        and max_positions == 1
-    )
+    return live_count > 0 and bt_count > live_count and max_positions == 1
 
 
 def apply_position_window_to_bt_entries(entries, live_trades, timing_tolerance_secs=0):
-    """#761 follow-up (#895) — model live's max_positions / position-holding in the BT
-    counterfactual for grid-like seats. The signal-only BT counterfactual emits at EVERY grid
-    level, while live holds one position and cannot re-enter until that position exits. Drop BT
+    """#761 follow-up (#895/#1195) — model live's max_positions / position-holding in the BT
+    counterfactual. The signal-only BT counterfactual can emit additional entries while live
+    holds one position and cannot re-enter until that position exits. Drop BT
     re-entries that fall STRICTLY INSIDE a window where live PROVABLY held an open position (from
     live's OWN live_positions entry/exit fills), so the BT declines the same re-entries live's
     position cap declined — collapsing grid_scalp C_FLAT_GATE (BT>>live, seats 322/329) to
@@ -1541,6 +1535,57 @@ def _record_risk_gate_cutoff(patterns: dict, sid: int, line: str) -> None:
     cur = patterns["risk_gate_cutoff_ts_by_strategy"].get(sid)
     if cur is None or ts < cur:
         patterns["risk_gate_cutoff_ts_by_strategy"][sid] = ts
+
+
+def hydrate_persisted_max_drawdown_evidence(db, target_date: date, log_info: dict) -> int:
+    """Carry durable max-drawdown disables across audit-day log boundaries (#1195).
+
+    ``RiskManager._disabled_strategies`` survives strategy hot reloads, so a seat
+    disabled yesterday can remain blocked all of today without emitting another
+    per-strategy ``max_drawdown_hit_disabling`` journal marker.  Replay only the
+    persisted non-real breaker event whose current effective P&L still breaches
+    its positive configured threshold.  Recovered seats therefore remain loud,
+    while a genuinely disabled seat feeds the existing positive-evidence A2 model.
+
+    Returns the number of strategy IDs added.  The caller deliberately treats a
+    query failure as no extra evidence (Category I stays loud rather than masking).
+    """
+    if log_info is None:
+        return 0
+
+    _, audit_end = _mt_business_day_utc_range(target_date)
+    rows = db.execute(text("""
+        WITH latest_non_real_blowout AS (
+            SELECT DISTINCT ON (strategy_id)
+                   strategy_id, occurred_at
+            FROM blowout_events
+            WHERE reason = 'max_drawdown_hit_disabling'
+            ORDER BY strategy_id, occurred_at DESC
+        )
+        SELECT be.strategy_id, be.occurred_at
+        FROM latest_non_real_blowout be
+        JOIN live_strategies ls ON ls.id = be.strategy_id
+        WHERE be.occurred_at <= :audit_end
+          AND ls.is_enabled = true
+          AND ls.max_drawdown IS NOT NULL
+          AND ls.max_drawdown > 0
+          AND COALESCE(ls.total_pnl, 0) + COALESCE(ls.historical_pnl, 0)
+                <= -ls.max_drawdown
+    """), {"audit_end": audit_end}).fetchall()
+
+    disabled = log_info.setdefault("emergency_disabled_strategy_ids", set())
+    cutoffs = log_info.setdefault("risk_gate_cutoff_ts_by_strategy", {})
+    added = 0
+    for row in rows:
+        sid = int(row[0])
+        cutoff = _ts_naive(row[1]).to_pydatetime()
+        if sid not in disabled:
+            added += 1
+        disabled.add(sid)
+        current = cutoffs.get(sid)
+        if current is None or cutoff < current:
+            cutoffs[sid] = cutoff
+    return added
 
 
 def _line_within_mt_day(line: str, utc_start: datetime, utc_end: datetime) -> bool:
@@ -5599,6 +5644,24 @@ def main() -> int:
     # NEXT day) are silently missed by the legacy date-substring grep.
     log_info = parse_executor_logs(target_date.isoformat(), target_date=target_date)
 
+    # #1195: a max-drawdown disable can predate this audit day's journal while
+    # remaining latched in RiskManager across a strategy hot reload. Hydrate the
+    # immutable breaker event only while current effective P&L still breaches;
+    # on read failure leave Category I loud rather than guessing suppression.
+    db_risk_evidence = SyncSessionLocal()
+    try:
+        hydrate_persisted_max_drawdown_evidence(
+            db_risk_evidence, target_date, log_info
+        )
+    except Exception as exc:
+        print(
+            f"persisted_max_drawdown_evidence_unavailable: {exc} — "
+            "leaving Category I fail-loud",
+            file=sys.stderr,
+        )
+    finally:
+        db_risk_evidence.close()
+
     if args.run_backtests:
         print(f"\n⏳ Running backtest signal generation for {len(strats)} strategies...")
         print(f"   (this may take 3-5 minutes — use without --run-backtests for fast mode)")
@@ -5681,13 +5744,11 @@ def main() -> int:
                 entries, gate_note = apply_risk_gate_to_bt_entries(
                     entries, sid, log_info, live_trades, _gate_tol
                 )
-                # #895 — model live's max_positions / position-holding for grid-like seats:
-                # collapse the signal-only BT's in-position grid re-entries that live's
-                # position cap declined (grid_scalp C_FLAT_GATE BT>>live -> A_MATCH). GATED by
-                # _position_window_applies: only single-position seats (max_positions == 1) with
-                # the count-ratio grid signature — so every non-grid AND every pyramiding/uncapped
-                # seat is byte-identical (anti-masking). Positive-evidence-only (no live position
-                # => no-op inside the function).
+                # #895/#1195 — model live's max_positions / position-holding:
+                # collapse signal-only BT re-entries strictly inside a proven live-held
+                # position window. GATED by _position_window_applies: only single-position
+                # seats (max_positions == 1) with BT>live; pyramiding/uncapped seats stay
+                # byte-identical. Positive-evidence-only (no live position => no-op).
                 _max_positions = s[12] if len(s) > 12 else None
                 if _position_window_applies(_max_positions, len(entries), len(live_trades)):
                     entries, pw_note = apply_position_window_to_bt_entries(
