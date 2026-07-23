@@ -30,6 +30,10 @@ TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
 BUN_BIN="${BUN_BIN:-$(command -v bun || true)}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# The catalog exporter imports engine modules and SQLAlchemy, both supplied by the
+# engine venv on ralph-discovery. Do not fall back to host /usr/bin/python3.
+CATALOG_PYTHON_BIN="${CATALOG_PYTHON_BIN:-${PROJECT_ROOT}/engine/.venv/bin/python}"
+CATALOG_EXPECT_DATABASE="${CATALOG_EXPECT_DATABASE:-ralph}"
 
 send_tg() {
     [ -z "${TELEGRAM_BOT_TOKEN}" ] && return 0
@@ -87,6 +91,82 @@ if [ "${EXIT_CODE}" -ne 0 ]; then
     exit "${EXIT_CODE}"
 fi
 
+# #1198: Content-addressed snapshots have no wall-clock freshness guarantee.
+# Before recording a plan, rebuild the canonical catalog from current authorities
+# in the engine venv, validate it through the snapshot pipeline, and pass its hash
+# to the allocator for equality against the persisted is_current snapshot. Export
+# is repeatable-read/read-only; sync is deliberately validation-only (no --apply).
+if [ ! -x "${CATALOG_PYTHON_BIN}" ]; then
+    _msg="🚨 catalog content verification ABORTED: engine venv Python not executable (${CATALOG_PYTHON_BIN}); allocator was not invoked"
+    send_tg "${_msg}"
+    echo "${_msg}" >&2
+    exit 127
+fi
+CATALOG_WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/forward-test-catalog.XXXXXX")" || {
+    _msg="🚨 catalog content verification ABORTED: unable to create temporary artifact directory; allocator was not invoked"
+    send_tg "${_msg}"
+    echo "${_msg}" >&2
+    exit 1
+}
+trap 'rm -rf "${CATALOG_WORKDIR}"' EXIT
+CATALOG_SOURCE="${CATALOG_WORKDIR}/source.json"
+CATALOG_SNAPSHOT="${CATALOG_WORKDIR}/snapshot.json"
+CATALOG_VERIFY_EXIT=0
+"${CATALOG_PYTHON_BIN}" "${PROJECT_ROOT}/scripts/archetype_catalog_export.py" \
+    --database-url "${DATABASE_URL:-}" \
+    --expect-database "${CATALOG_EXPECT_DATABASE}" \
+    --output "${CATALOG_SOURCE}" \
+    || CATALOG_VERIFY_EXIT=$?
+if [ "${CATALOG_VERIFY_EXIT}" -ne 0 ]; then
+    send_tg "🚨 catalog content verification FAILED during export (exit=${CATALOG_VERIFY_EXIT}) — allocator was not invoked"
+    exit "${CATALOG_VERIFY_EXIT}"
+fi
+chmod 0444 "${CATALOG_SOURCE}" || {
+    send_tg "🚨 catalog content verification FAILED while locking export artifact — allocator was not invoked"
+    exit 1
+}
+
+CATALOG_VERIFY_EXIT=0
+"${CATALOG_PYTHON_BIN}" "${PROJECT_ROOT}/scripts/archetype_catalog_snapshot.py" \
+    --input "${CATALOG_SOURCE}" \
+    --output "${CATALOG_SNAPSHOT}" \
+    || CATALOG_VERIFY_EXIT=$?
+if [ "${CATALOG_VERIFY_EXIT}" -ne 0 ]; then
+    send_tg "🚨 catalog content verification FAILED during snapshot (exit=${CATALOG_VERIFY_EXIT}) — allocator was not invoked"
+    exit "${CATALOG_VERIFY_EXIT}"
+fi
+chmod 0444 "${CATALOG_SNAPSHOT}" || {
+    send_tg "🚨 catalog content verification FAILED while locking snapshot artifact — allocator was not invoked"
+    exit 1
+}
+
+CATALOG_VERIFY_EXIT=0
+"${CATALOG_PYTHON_BIN}" "${PROJECT_ROOT}/scripts/archetype_catalog_sync.py" "${CATALOG_SNAPSHOT}" \
+    || CATALOG_VERIFY_EXIT=$?
+if [ "${CATALOG_VERIFY_EXIT}" -ne 0 ]; then
+    send_tg "🚨 catalog content verification FAILED during validation (exit=${CATALOG_VERIFY_EXIT}) — allocator was not invoked"
+    exit "${CATALOG_VERIFY_EXIT}"
+fi
+
+CATALOG_HASH=""
+CATALOG_VERIFY_EXIT=0
+CATALOG_HASH="$("${CATALOG_PYTHON_BIN}" - "${CATALOG_SNAPSHOT}" <<'PY'
+import json
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    snapshot_hash = json.load(handle).get("snapshot_hash")
+if not isinstance(snapshot_hash, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", snapshot_hash):
+    raise SystemExit("snapshot_hash is not a canonical SHA-256 hash")
+print(snapshot_hash)
+PY
+)" || CATALOG_VERIFY_EXIT=$?
+if [ "${CATALOG_VERIFY_EXIT}" -ne 0 ]; then
+    send_tg "🚨 catalog content verification FAILED while reading snapshot hash (exit=${CATALOG_VERIFY_EXIT}) — allocator was not invoked"
+    exit "${CATALOG_VERIFY_EXIT}"
+fi
+
 # #1099: this is deliberately part of the existing 00:00 UTC bench-refresh
 # service, not a new timer. The prior chain has already produced its inputs:
 # link-roundtrip (22:35) -> execution-verify (22:45) -> edge-validate (23:45)
@@ -97,6 +177,7 @@ ALLOCATOR_EXIT=0
 "${BUN_BIN}" "${PROJECT_ROOT}/scripts/evidence_velocity_allocator.ts" \
     --mode observe \
     --record \
+    --catalog-content-hash "${CATALOG_HASH}" \
     --input-as-of "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --max-age-hours 26 \
     || ALLOCATOR_EXIT=$?

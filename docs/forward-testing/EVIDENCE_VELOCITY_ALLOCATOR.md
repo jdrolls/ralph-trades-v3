@@ -15,13 +15,13 @@ link roundtrip 22:35 UTC
      -> allocator: observe + record
 ```
 
-The allocator is called only after `refresh_bench.ts full --emit-telegram` succeeds inside the existing 00:00 wrapper. There is no new timer: adding one would race the already ordered producer chain. Refresh failure skips the allocator; allocator failure fails that same service and sends a named Telegram failure. Successful allocator runs do not add Telegram noise.
+The allocator is called only after `refresh_bench.ts full --emit-telegram` succeeds inside the existing 00:00 wrapper. Before it records a plan, the wrapper runs the canonical read-only catalog exporter, deterministic snapshot builder, and dry-run validator using the engine venv; it passes the resulting snapshot hash to the allocator. There is no new timer: adding one would race the already ordered producer chain. Refresh or catalog-verification failure skips the allocator; allocator failure fails that same service and sends a named Telegram failure. Successful allocator runs do not add Telegram noise.
 
 The old 136 figure was a count-only planning baseline, not a historical manifest. It is corrected by the catalog's current generated universe. **Observation dated 2026-07-17:** the catalog had 990 keys and 1,485 exact targets. Those are reporting observations, never runtime constants: the current catalog snapshot is the source of truth.
 
 ## Inputs, classification, and persisted shape
 
-The CLI reads the one current catalog snapshot and its targets, current archetype verdict/certificate facts, enabled bench/live seat and position state, and execution evidence. Freshness is assessed independently for the catalog, archetype verifier, and seat evidence at the supplied `input_as_of` time.
+The CLI reads the one current catalog snapshot and its targets, current archetype verdict/certificate facts, enabled bench/live seat and position state, and execution evidence. Freshness is assessed at the supplied `input_as_of`: the catalog is fresh only when the persisted current snapshot hash exactly matches a hash rebuilt from current authoritative inputs by `archetype_catalog_export.py` → `archetype_catalog_snapshot.py`; `archetype_verifier` and `seat_evidence` retain independent age gates.
 
 Its classifier is an ordered, total partition: no counterfactual signal; signal not emitted; expected gate block; order not sent; broker not filled; fill not reconciled; fidelity failed; healthy accruing; certified; blocked data; or unknown/degraded. It does not infer health from missing data.
 
@@ -39,28 +39,51 @@ The plan body and every action payload are JSONB **objects**. Postgres.js caller
 
 `--apply` is never valid for `observe`; it requires `--record --confirm --plan-hash` and either `bounded_write` or `campaign`. The scheduled wrapper contains no `--apply`, bounded mode, or campaign mode.
 
-The scheduled record uses `--max-age-hours 26`. A stale or missing catalog, verifier, or seat source blocks writes. Even a fresh explicit write is stopped by the database's **at most 10 seat changes per UTC day** breaker, checks flat/open-position state and ledger invariants, and records an inverse manifest before it reports success.
+The scheduled record uses `--max-age-hours 26`. Catalog snapshot age is intentionally exempt: an old snapshot with a matching recomputed content hash is fresh, while a missing hash, missing snapshot, or hash mismatch is `catalog_stale`. A stale verifier or seat source still blocks on its 26-hour age gate. Even a fresh explicit write is stopped by the database's **at most 10 seat changes per UTC day** breaker, checks flat/open-position state and ledger invariants, and records an inverse manifest before it reports success.
 
 Before an operator can request bounded writes, three distinct **real shadow sessions** must be observed end-to-end: the existing producer chain completes, the allocator records a fresh plan, and the resulting evidence is reviewed without an unresolved classifier/freshness failure. Synthetic smoke orders, manual SQL, and repeated checks of one session do not satisfy this activation gate.
 
 ## Operator commands
 
-Run from the repository root with the intended `DATABASE_URL` exported. The timestamp is mandatory so a plan is deterministic.
+Run from the repository root with the intended `DATABASE_URL` exported. The timestamp is mandatory so a plan is deterministic. **Direct allocator calls must supply a current canonical content verification; omitting `--catalog-content-hash` fails closed.** Use the same read-only pipeline as the wrapper (the engine venv, not host `/usr/bin/python3`):
+
+```bash
+AS_OF="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+CATALOG_PYTHON_BIN="${CATALOG_PYTHON_BIN:-$PWD/engine/.venv/bin/python}"
+CATALOG_EXPECT_DATABASE="${CATALOG_EXPECT_DATABASE:-ralph}"
+CATALOG_WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/evidence-velocity-catalog.XXXXXX")"
+trap 'rm -rf "$CATALOG_WORKDIR"' EXIT
+SOURCE_JSON="$CATALOG_WORKDIR/source.json"
+SNAPSHOT_JSON="$CATALOG_WORKDIR/snapshot.json"
+
+"$CATALOG_PYTHON_BIN" scripts/archetype_catalog_export.py \
+  --database-url "$DATABASE_URL" --expect-database "$CATALOG_EXPECT_DATABASE" --output "$SOURCE_JSON"
+chmod 0444 "$SOURCE_JSON"
+"$CATALOG_PYTHON_BIN" scripts/archetype_catalog_snapshot.py --input "$SOURCE_JSON" --output "$SNAPSHOT_JSON"
+chmod 0444 "$SNAPSHOT_JSON"
+"$CATALOG_PYTHON_BIN" scripts/archetype_catalog_sync.py "$SNAPSHOT_JSON" # validation only; never add --apply
+CATALOG_CONTENT_HASH="$("$CATALOG_PYTHON_BIN" - "$SNAPSHOT_JSON" <<'PY'
+import json
+import sys
+print(json.load(open(sys.argv[1], encoding="utf-8"))["snapshot_hash"])
+PY
+)"
+```
 
 Dry-run (no persistence):
 
 ```bash
-AS_OF="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 "${BUN_BIN:-bun}" scripts/evidence_velocity_allocator.ts \
-  --mode observe --input-as-of "$AS_OF" --max-age-hours 26
+  --mode observe --catalog-content-hash "$CATALOG_CONTENT_HASH" \
+  --input-as-of "$AS_OF" --max-age-hours 26
 ```
 
 Record the initial, write-free plan:
 
 ```bash
-AS_OF="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 "${BUN_BIN:-bun}" scripts/evidence_velocity_allocator.ts \
-  --mode observe --record --input-as-of "$AS_OF" --max-age-hours 26
+  --mode observe --record --catalog-content-hash "$CATALOG_CONTENT_HASH" \
+  --input-as-of "$AS_OF" --max-age-hours 26
 ```
 
 An explicit bounded apply is not a scheduled command. After the three-session gate, first record a new bounded plan for review. Do not try to promote the prior observe plan: plan rows are immutable, including mode. Capture the returned hash, then rerun with the same input time and hash. If source changes make the hash differ, the apply refuses and the new plan must be reviewed again.
@@ -69,11 +92,13 @@ An explicit bounded apply is not a scheduled command. After the three-session ga
 AS_OF="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 PLAN_JSON="$(mktemp "${TMPDIR:-/tmp}/evidence-velocity-plan.XXXXXX")"
 "${BUN_BIN:-bun}" scripts/evidence_velocity_allocator.ts \
-  --mode bounded_write --record --input-as-of "$AS_OF" --max-age-hours 26 | tee "$PLAN_JSON"
+  --mode bounded_write --record --catalog-content-hash "$CATALOG_CONTENT_HASH" \
+  --input-as-of "$AS_OF" --max-age-hours 26 | tee "$PLAN_JSON"
 PLAN_HASH="$(jq -er '.plan_hash' "$PLAN_JSON")" # review this exact plan before continuing
 
 "${BUN_BIN:-bun}" scripts/evidence_velocity_allocator.ts \
   --mode bounded_write --record --apply --confirm --plan-hash "$PLAN_HASH" \
+  --catalog-content-hash "$CATALOG_CONTENT_HASH" \
   --input-as-of "$AS_OF" --max-age-hours 26
 ```
 
