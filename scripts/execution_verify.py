@@ -1262,8 +1262,8 @@ def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_s
 
     Assumption: position-open = earliest entry-side fill, position-close = latest
     exit-side fill; quantity-weighted averages are used when multiple same-side
-    fills exist. Missing entry-side or exit-side fill price marks the trade
-    uncomputable so the caller can error-defer.
+    fills exist. Each leg must reconcile exactly to abs(position.quantity), or
+    the trade is uncomputable so the caller can error-defer.
 
     #666 CROSS-SEAT mode: by default (cross_seat=False) fills are scoped to THIS seat's
     own live_strategy_id — byte-identical to the historical behaviour. When cross_seat=True
@@ -1361,14 +1361,21 @@ def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_s
             pos_qty = int(qty)
         except Exception:
             pos_qty = 0
+        if isinstance(qty, bool) or pos_qty == 0 or qty != pos_qty:
+            pos_qty = 0
         action = "Buy" if pos_qty > 0 else "Sell"
         exit_side = "Sell" if action == "Buy" else "Buy"
-        opened_at = _row_get(first, "opened_at")
-        closed_at = _row_get(first, "closed_at")
+        position_opened_at = _row_get(first, "opened_at")
+        position_closed_at = _row_get(first, "closed_at")
+        expected_fill_qty = abs(pos_qty)
 
-        def _weighted(side):
+        def _valid_leg(side):
+            """Return (weighted_price, fills), or None for corrupt/incomplete evidence."""
+            if expected_fill_qty <= 0:
+                return None
             total_q = 0
             total_pxq = 0.0
+            leg_fills = []
             for fill in fills:
                 # issue #505: nt_executions.side is recorded as Long/Short on this schema
                 # (NT vocabulary), but `side` here is the Buy/Sell action derived from the
@@ -1381,25 +1388,42 @@ def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_s
                 price = _row_get(fill, "price")
                 fill_qty = _row_get(fill, "fill_quantity")
                 if not _is_finite_number(price):
-                    continue
-                # A malformed/non-positive fill_quantity poisons the side -> None (uncomputable
-                # -> DEFER). Silently defaulting to 1 (SFH-2) would mis-weight the average and
-                # could nudge a borderline T2 into the T1 band — a false pass on bad data.
+                    return None
+                # A malformed/non-positive/non-integral fill quantity poisons the whole leg.
+                # Silently defaulting to 1 (SFH-2) would mis-weight the average and could nudge
+                # a borderline T2 into the T1 band — a false pass on bad data.
                 try:
-                    fq = abs(int(fill_qty))
+                    fq = int(fill_qty)
                 except Exception:
                     return None
-                if fq <= 0:
+                if isinstance(fill_qty, bool) or fq <= 0 or fill_qty != fq:
                     return None
                 total_q += fq
                 total_pxq += float(price) * fq
-            if total_q <= 0:
+                leg_fills.append(fill)
+            # A complete-looking position with either too few or too many linked contracts is
+            # corrupt ground truth. Do not average it into an apparently usable price.
+            if total_q != expected_fill_qty:
                 return None
-            return total_pxq / total_q
+            return total_pxq / total_q, leg_fills
 
-        entry_price = _weighted(action)
-        exit_price = _weighted(exit_side)
-        uncomputable = entry_price is None or exit_price is None
+        entry_leg = _valid_leg(action)
+        exit_leg = _valid_leg(exit_side)
+        uncomputable = entry_leg is None or exit_leg is None
+        entry_price = entry_leg[0] if entry_leg is not None else None
+        exit_price = exit_leg[0] if exit_leg is not None else None
+        if not uncomputable:
+            entry_times = [_row_get(fill, "nt_time") for fill in entry_leg[1]]
+            exit_times = [_row_get(fill, "nt_time") for fill in exit_leg[1]]
+            # nt_time is authoritative when available. The live_positions values are retained
+            # only as a safe fallback for malformed/missing timestamps in legacy evidence.
+            opened_at = min(entry_times) if all(ts is not None for ts in entry_times) else position_opened_at
+            closed_at = max(exit_times) if all(ts is not None for ts in exit_times) else position_closed_at
+        else:
+            # Keep the stored timestamps only so existing pairing/uncomputable accounting can
+            # retain this evidence; `uncomputable` prevents it from ever being scored.
+            opened_at = position_opened_at
+            closed_at = position_closed_at
         # Naive-UTC date is the non-wrap default; compute_seat_verdict RE-KEYS this (and the BT
         # side) via the shared session-aware src.live.session.session_date so a cross-midnight
         # (ASIA) session's legs pair (#629). Byte-identical for non-wrap sessions.
