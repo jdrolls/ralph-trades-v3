@@ -7,10 +7,9 @@ Type=oneshot
 WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
 EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
 ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/sunday-ibkr-backfill.sh
-# 365-day full re-baseline across the instrument universe overran the 2h cap
-# (Jun 21 2026 run SIGTERM'd at status=15/TERM). Widen to 4h — runs Sunday night
-# with no contention, so the headroom is free.
-TimeoutStartSec=14400
+# A 365-day full-universe re-baseline is intentionally allowed to finish;
+# the timer and flock prevent overlapping runs.
+TimeoutStartSec=0
 
 [Install]
 WantedBy=default.target
