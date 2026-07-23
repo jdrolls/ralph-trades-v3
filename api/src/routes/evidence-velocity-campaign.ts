@@ -26,7 +26,8 @@ router.get('/api/forward-test/campaign', async (c) => {
       FROM archetype_catalog_snapshots WHERE is_current=true ORDER BY id` as any[];
     if (snapshots.length !== 1) throw new Error(`expected exactly one current catalog snapshot, found ${snapshots.length}`);
     const snapshot = snapshots[0];
-    const [targets, history, plans, actionCounts, dailyMutations, freshness, persistedBlockers, auditRows, capacityRows, reverseCheckRows] = await Promise.all([
+    const [targets, history, plans, actionCounts, dailyMutations, freshness, persistedBlockers, auditRows, capacityRows, reverseCheckRows,
+      canaryConfigRows, canaryLatestEventRows] = await Promise.all([
       sql`SELECT t.archetype_key AS key,t.target_id,t.target_identity,t.strategy_type_id,t.instrument_id,t.identity_unavailable,
         st.category AS strategy_category,t.execution_fingerprint,t.fingerprint_schema_version,t.lifecycle_status,t.lane,t.blockers,
         COALESCE(av.pooled_matched,0)::int AS pooled_matched,COALESCE(av.pooled_regimes,0)::int AS pooled_regimes,
@@ -105,10 +106,15 @@ router.get('/api/forward-test/campaign', async (c) => {
         ) proven ON true`,
       sql`SELECT id,receipt_hash,run_at,status,plan_id,checks,payload
         FROM evidence_velocity_campaign_reverse_check_results ORDER BY run_at DESC,id DESC LIMIT 1`,
+      sql`SELECT id,mode,max_actions_per_run,updated_at,updated_by FROM canary_rollout_config ORDER BY id LIMIT 1`,
+      sql`SELECT DISTINCT ON (feature_name) id,event_hash,feature_name,action,from_phase,to_phase,
+        target_commit,rollback_to_commit,created_at
+        FROM canary_rollout_events ORDER BY feature_name,created_at DESC,id DESC`,
     ]) as any[];
     return c.json(buildEvidenceVelocityCampaign({ snapshot, targets, fingerprint_history: history, plans, action_counts: actionCounts,
       daily_mutations: dailyMutations, producer_freshness: freshness, persisted_blockers: persistedBlockers,
-      audit: auditRows[0], capacity: capacityRows[0], reverse_check: reverseCheckRows[0] }, { limit, offset }));
+      audit: auditRows[0], capacity: capacityRows[0], reverse_check: reverseCheckRows[0],
+      canary_config: canaryConfigRows[0], canary_latest_events: canaryLatestEventRows }, { limit, offset }));
   } catch (error) {
     console.error('Evidence velocity campaign projection error:', error);
     return c.json({ error: 'evidence velocity campaign data-contract failure' }, 500);
