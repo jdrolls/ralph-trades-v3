@@ -116,8 +116,9 @@ QUERY_EXIT=0
 COHORT_SYMBOLS="$(PGPASSWORD="${PGPASSWORD:-ralph}" "$PSQL" -h localhost -U ralph -d ralph -tAc "$COHORT_SQL" 2>>"$WORK_LOG")" || QUERY_EXIT=$?
 if [[ "$QUERY_EXIT" -ne 0 || -z "${COHORT_SYMBOLS//[[:space:]]/}" ]]; then
     log "ERROR: cache preflight could not load the non-archived winner cohort (exit $QUERY_EXIT)"
-    PREFLIGHT_FAILURE_REPORTED=true
-    send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0ACould not query the non-archived winner cohort (exit ${QUERY_EXIT}). Engine was not touched."
+    if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0ACould not query the non-archived winner cohort (exit ${QUERY_EXIT}). Engine was not touched."; then
+        PREFLIGHT_FAILURE_REPORTED=true
+    fi
     [[ "$QUERY_EXIT" -ne 0 ]] || QUERY_EXIT=1
     exit "$QUERY_EXIT"
 fi
@@ -191,8 +192,9 @@ while IFS= read -r line; do
 done <<<"$PREFLIGHT_OUTPUT"
 if [[ "$PREFLIGHT_EXIT" -ne 0 ]]; then
     log "ERROR: cache preflight failed; engine was not queried or stopped"
-    PREFLIGHT_FAILURE_REPORTED=true
-    send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0A<pre>$(html_escape "$PREFLIGHT_OUTPUT")</pre>%0AEngine was not touched."
+    if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0A<pre>$(html_escape "$PREFLIGHT_OUTPUT")</pre>%0AEngine was not touched."; then
+        PREFLIGHT_FAILURE_REPORTED=true
+    fi
     exit "$PREFLIGHT_EXIT"
 fi
 

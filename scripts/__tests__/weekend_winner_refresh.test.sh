@@ -106,8 +106,9 @@ preflight_notification_failure_still_aborts() {
     CURL_EXIT_CODE=7 run_wrapper thin || rc=$?
     if [[ "$rc" -ne 0 ]] \
         && ! grep -q -- ' stop ' "$FIXTURE/systemctl.log" 2>/dev/null \
-        && ! grep -q -- ' show ' "$FIXTURE/systemctl.log" 2>/dev/null; then
-        ok 'preflight aborts before engine access when Telegram delivery fails'
+        && ! grep -q -- ' show ' "$FIXTURE/systemctl.log" 2>/dev/null \
+        && [[ "$(wc -l < "$FIXTURE/curl.log")" -eq 2 ]]; then
+        ok 'preflight aborts before engine access and retries failed Telegram delivery'
     else
         bad "preflight notification failure (rc=$rc; systemctl=$(cat "$FIXTURE/systemctl.log" 2>/dev/null))"
     fi
