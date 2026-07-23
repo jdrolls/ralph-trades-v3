@@ -56,7 +56,11 @@ type RetireReason =
   // #1216 — a fully-graduated bench row whose winner already holds a healthy role='live'
   // seat is a completed forward-test; retiring it clears the permanent bench_without_live
   // ledger divergence. Mirrors the #1112 owner-repair reason for a graduated→live row.
-  | 'allocator_release_certified';
+  | 'allocator_release_certified'
+  // #1223 — retire-to-target drain: seats retired because the firm's bench occupancy
+  // exceeds forward_test_config.target_bench_size (or the firm is disabled → target 0).
+  // Literal already present in bench_retire_reason_chk since #1212/PR #1215.
+  | 'over_capacity_reconcile';
 
 interface CliOptions {
   command: Command | null;
@@ -663,6 +667,7 @@ Commands:
   update            Update sim_trade_count, forward_scores, hit-rate for testing/graduated rows
   graduate          Run graduation predicates; testing -> graduated where qualified
   retire            Run retirement predicates; testing/graduated -> retired/failed where qualified
+                    Includes the #1223 over-capacity drain to forward_test_config.target_bench_size (max ${MASS_DISABLE_THRESHOLD}/run without --wipe-bench).
   enroll            Fill empty bench seats by enrolling top-N firm/phase winners
   enroll-verification-cohort
                     Enroll explicit pinned verification winners on distinct bench seats
@@ -1988,6 +1993,9 @@ async function runRetire(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
   await retirePredicate(sql, opts, summary, 'timeout',        predicateRetireTimeout);
   await retirePredicate(sql, opts, summary, 'quarantine',     predicateFailQuarantine);
   await retirePredicate(sql, opts, summary, 'rule_violation', predicateFailDllBreach);
+  // #1223 — retire-to-target drain runs LAST so natural attrition (decay/timeout/
+  // quarantine/DLL) this cycle counts toward the target before capacity is enforced.
+  await retireOverCapacity(sql, opts, summary);
 }
 
 type RetirePredicateRow = {
@@ -2257,6 +2265,173 @@ async function predicateFailDllBreach(sql: Sql, opts: CliOptions): Promise<Retir
                winner_id,
                (graduated_pa_at IS NOT NULL OR graduated_eval_at IS NOT NULL) AS was_graduated
   `;
+}
+
+// ============================================================================
+// STEP 2b: RETIRE-TO-TARGET DRAIN — issue #1223
+// Enrollment tops up when active occupancy < target_bench_size but nothing ever
+// drained when occupancy > target, so lowering the target stopped growth without
+// shrinking the bench. This drain retires status='testing' rows lowest-evidence-first
+// down to the effective per-firm target (enabled ? target_bench_size : 0), capped
+// per run at MASS_DISABLE_THRESHOLD unless --wipe-bench. Occupancy counts
+// testing+graduated — the same semantics enrollment uses — but only 'testing' rows
+// are retired; graduated rows are owned by allocator-release reconciliation.
+// ============================================================================
+
+export interface DrainConfigRow { firm: string; target_bench_size: number; enabled: boolean; }
+export interface DrainOccupancyRow { firm: string; active_total: number; }
+export interface DrainCandidate {
+  bench_row_id: number;
+  firm: string;
+  winner_id: string;
+  sim_account_id: number;
+  verification_pin: boolean;
+  execution_verified: boolean;
+  matched_trades: number;
+  open_position: boolean;
+  enrolled_at: Date | string;
+}
+export interface DrainFirmSummary {
+  firm: string; target: number; active_total: number; excess: number;
+  planned: number; deferred: number; shortfall: number;
+}
+export interface OverCapacityDrainPlan {
+  retire: DrainCandidate[];
+  perFirm: DrainFirmSummary[];
+  notes: string[];
+}
+
+export function planOverCapacityDrain(
+  cfg: DrainConfigRow[],
+  occupancy: DrainOccupancyRow[],
+  candidates: DrainCandidate[],
+  opts: { wipeBench: boolean },
+  threshold: number = MASS_DISABLE_THRESHOLD,
+): OverCapacityDrainPlan {
+  const configs = new Map(cfg.map((row) => [row.firm, row]));
+  const occupancyByFirm = new Map(occupancy.map((row) => [row.firm, row.active_total]));
+  const firms = new Set([...occupancyByFirm.keys(), ...candidates.map((row) => row.firm)]);
+  const notes: string[] = [];
+  const perFirm = new Map<string, DrainFirmSummary>();
+  const selected: DrainCandidate[] = [];
+
+  const enrolledAt = (value: Date | string): number => new Date(value).getTime();
+  const rank = (a: DrainCandidate, b: DrainCandidate): number =>
+    Number(a.execution_verified) - Number(b.execution_verified)
+    || a.matched_trades - b.matched_trades
+    || enrolledAt(b.enrolled_at) - enrolledAt(a.enrolled_at)
+    || a.bench_row_id - b.bench_row_id;
+
+  for (const firm of [...firms].sort()) {
+    const config = configs.get(firm);
+    if (!config) {
+      notes.push(`over_capacity: firm ${firm} has bench rows but no forward_test_config row; skipped`);
+      continue;
+    }
+    const target = config.enabled ? config.target_bench_size : 0;
+    const active_total = occupancyByFirm.get(firm) ?? 0;
+    const excess = Math.max(0, active_total - target);
+    const eligible = candidates
+      .filter((row) => row.firm === firm && !row.verification_pin && !row.open_position
+        && (!config.enabled || !row.execution_verified))
+      .sort(rank);
+    const chosen = eligible.slice(0, excess);
+    const shortfall = excess - chosen.length;
+    if (shortfall > 0) {
+      notes.push(`over_capacity: firm ${firm} short ${shortfall} retirable seats (pinned/verified/open-position/graduated-occupancy protected)`);
+    }
+    selected.push(...chosen);
+    perFirm.set(firm, { firm, target, active_total, excess, planned: 0, deferred: 0, shortfall });
+  }
+
+  const globallyRanked = selected.sort((a, b) =>
+    Number(a.execution_verified) - Number(b.execution_verified)
+    || a.matched_trades - b.matched_trades
+    || a.bench_row_id - b.bench_row_id);
+  const retire = globallyRanked.slice(0, opts.wipeBench ? Infinity : threshold);
+  const plannedIds = new Set(retire.map((row) => row.bench_row_id));
+  for (const row of selected) {
+    const summary = perFirm.get(row.firm)!;
+    if (plannedIds.has(row.bench_row_id)) summary.planned += 1;
+    else summary.deferred += 1;
+  }
+
+  return { retire, perFirm: [...perFirm.values()].sort((a, b) => a.firm.localeCompare(b.firm)), notes };
+}
+
+async function retireOverCapacity(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  try {
+    const firmFilter = opts.firm ? sql`WHERE firm = ${opts.firm}` : sql``;
+    const benchFirmFilter = opts.firm ? sql`AND b.firm = ${opts.firm}` : sql``;
+    const cfg = await sql<DrainConfigRow[]>`
+      SELECT firm, target_bench_size, enabled FROM forward_test_config ${firmFilter}
+    `;
+    const occupancy = await sql<DrainOccupancyRow[]>`
+      SELECT firm, COUNT(*)::int AS active_total FROM forward_test_bench
+       WHERE status IN ('testing','graduated') ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
+       GROUP BY firm
+    `;
+    const candidates = await sql<DrainCandidate[]>`
+      SELECT b.id AS bench_row_id, b.firm, b.winner_id, b.sim_account_id,
+             b.verification_pin, b.enrolled_at,
+             COALESCE(ls.execution_status = 'execution_verified', false) AS execution_verified,
+             COALESCE(ls.matched_trades, 0)::int AS matched_trades,
+             EXISTS (
+               SELECT 1 FROM live_positions lp
+                 JOIN live_strategies ls2 ON lp.live_strategy_id = ls2.id
+                WHERE ls2.sim_account_id = b.sim_account_id
+                  AND ls2.role = 'bench'
+                  AND lp.closed_at IS NULL
+             ) AS open_position
+        FROM forward_test_bench b
+        LEFT JOIN live_strategies ls
+          ON ls.sim_account_id = b.sim_account_id
+         AND ls.winner_id = b.winner_id
+         AND ls.role = 'bench'
+       WHERE b.status = 'testing' ${benchFirmFilter}
+    `;
+    const plan = planOverCapacityDrain(cfg, occupancy, candidates, { wipeBench: opts.wipeBench });
+    for (const note of plan.notes) process.stderr.write(`refresh_bench: ${note}\n`);
+    if (opts.dryRun) {
+      emitDrySql(opts, 'RETIRE predicate=over_capacity_reconcile (plan)', {
+        per_firm: plan.perFirm,
+        seats: plan.retire.map((r) => ({ firm: r.firm, bench_row_id: r.bench_row_id, winner_id: r.winner_id, sim_account_id: r.sim_account_id, matched_trades: r.matched_trades, execution_verified: r.execution_verified })),
+        wipe_bench: opts.wipeBench,
+      });
+      return;
+    }
+    if (plan.retire.length === 0) return;
+
+    // Atomicity (silent-failure F2): retire and companion bench stand-down commit together.
+    const ids = plan.retire.map((r) => r.bench_row_id);
+    const { rows, disabled } = await sql.begin(async (tx) => {
+      const retiredRows = await (tx as unknown as Sql)<RetirePredicateRow[]>`
+        UPDATE forward_test_bench
+           SET status = 'retired', retired_at = now(), retire_reason = 'over_capacity_reconcile'
+         WHERE id IN ${(tx as unknown as Sql)(ids)}
+           AND status = 'testing'
+           -- Verification-pinned rows are operator-managed and inert to daily retire predicates.
+           AND verification_pin = false
+           AND NOT EXISTS (
+                 SELECT 1 FROM live_positions lp
+                   JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+                  WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                    AND ls.role = 'bench'
+                    AND lp.closed_at IS NULL
+           )
+         RETURNING id AS bench_row_id, sim_account_id, winner_id,
+                   (graduated_pa_at IS NOT NULL OR graduated_eval_at IS NOT NULL) AS was_graduated
+      `;
+      const disableResult = retiredRows.length > 0
+        ? await disableBenchLiveStrategyPairs(tx as unknown as Sql, retiredRows.map((r) => ({ winner_id: r.winner_id, sim_account_id: r.sim_account_id })), opts)
+        : { disabled: 0, disabledPairs: [], skipped: [] } satisfies BenchPairDisableResult;
+      return { rows: retiredRows, disabled: disableResult };
+    });
+    for (const r of rows) summary.retirements.push({ bench_row_id: r.bench_row_id, reason: 'over_capacity_reconcile', was_graduated: r.was_graduated });
+    for (const skip of disabled.skipped) summary.rowErrors.push(`retire(over_capacity_reconcile) disable skipped winner=${skip.winner_id} seat=${skip.sim_account_id}: ${skip.reason}`);
+  } catch (e) {
+    pushRowError(summary, 'retire(over_capacity_reconcile)', e);
+  }
 }
 
 // ============================================================================

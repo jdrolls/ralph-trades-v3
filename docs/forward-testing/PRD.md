@@ -1095,6 +1095,15 @@ UPDATE forward_test_bench SET status='retired', retired_at = now(), retire_reaso
 WHERE status='testing'
   AND (CURRENT_DATE - enrolled_at::date) > 60;
 
+-- RETIRE_OVER_CAPACITY (#1223: testing → retired, reason=over_capacity_reconcile)
+-- Runs LAST in RETIRE. Drains testing rows lowest-evidence-first (unverified first,
+-- ascending live_strategies.matched_trades) down to the effective per-firm target
+-- (forward_test_config.enabled ? target_bench_size : 0). Occupancy counts
+-- testing+graduated (enrollment's semantics); only testing rows retire. Pinned,
+-- open-position, and (on enabled firms) execution-verified seats are protected.
+-- Batch capped at MASS_DISABLE_THRESHOLD per run unless --wipe-bench (#375 guard
+-- honored, never bypassed).
+
 -- RETIRE_EDGE_REJECTED_POST_VERIFY (testing/graduated → retired, reason=edge_rejected_post_verify)
 -- Releases execution-verified bench seats whose winner later flips to edge_rejected;
 -- preserves latched execution evidence while freeing the bench slot.
