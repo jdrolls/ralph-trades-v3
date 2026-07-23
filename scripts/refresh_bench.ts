@@ -128,6 +128,7 @@ export const DIVERSITY_MIN_UNIQUE_STRATEGY_TYPES = 4;     // strict-mode floor (
 export const DIVERSITY_CANDIDATE_POOL_SIZE = 100;         // top-N candidates fetched before filtering
 export const DEFAULT_TARGET_N = 30;                       // #488 / PRD §13 floor 20-30 for execution verification
 export const DEFAULT_COVERAGE_QUORUM = 3;                 // #558 Phase 2 — distinct winners per archetype
+export const EXACT_TARGET_LANE_CAP = 4;                   // #1214 — hard cap per current-snapshot exact target
 // Issue #988 — bounded depth stack.  Keep the fraction explicit and below 40% so
 // near-verified archetypes gain additive evidence without turning the bench into a
 // single-archetype pool.
@@ -2972,6 +2973,76 @@ export function slFloorVerdict(
   return { ok: true };
 }
 
+/**
+ * #1214 — per-exact-target lane cap verdict.
+ *
+ * `currentLanes` is the MAXIMUM enabled-bench-lane count across every current-snapshot exact
+ * catalog target the candidate maps to, or `null` when the candidate maps to NO catalog target.
+ * A candidate outside the catalog is out of scope for the allocator's four-lane invariant and
+ * enrolls normally — that is correct scoping, not a fail-open.
+ */
+export function laneCapVerdict(currentLanes: number | null):
+  { ok: true } | { ok: false; reason: 'exact_target_lane_cap' } {
+  if (currentLanes === null) return { ok: true };
+  if (!Number.isFinite(currentLanes)) return { ok: false, reason: 'exact_target_lane_cap' };
+  return currentLanes >= EXACT_TARGET_LANE_CAP ? { ok: false, reason: 'exact_target_lane_cap' } : { ok: true };
+}
+
+async function checkExactTargetLaneCap(
+  sql: Sql,
+  winnerOrCandidate: string | Pick<Candidate, 'archetype_key' | 'strategy_type_id' | 'instrument_id'>,
+): Promise<{ ok: true } | { ok: false; reason: 'exact_target_lane_cap' }> {
+  let cand: Pick<Candidate, 'archetype_key' | 'strategy_type_id' | 'instrument_id'>;
+  if (typeof winnerOrCandidate === 'string') {
+    const winners = await sql<{
+      instrument_id: string;
+      strategy_type_id: string;
+      contract_size: number | null;
+      sl_ticks: number | null;
+    }[]>`
+      SELECT w.instrument_id,
+             w.strategy_type_id,
+             w.contract_size,
+             CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+                  THEN (w.parameters->>'sl_ticks')::float
+                  ELSE NULL END AS sl_ticks
+      FROM winners w
+      WHERE w.id = ${winnerOrCandidate}
+    `;
+    const winner = winners[0];
+    if (!winner) return { ok: true };
+    cand = {
+      archetype_key: deriveArchetypeKey(
+        winner.instrument_id,
+        winner.contract_size == null ? null : Number(winner.contract_size),
+        winner.strategy_type_id,
+        winner.sl_ticks == null ? null : Number(winner.sl_ticks),
+      ),
+      strategy_type_id: winner.strategy_type_id,
+      instrument_id: winner.instrument_id,
+    };
+  } else {
+    cand = winnerOrCandidate;
+  }
+  if (cand.archetype_key == null || cand.archetype_key.trim() === '') return { ok: true };
+  const rows = await sql<{ current_lanes: number | null }[]>`
+    SELECT COALESCE(max(
+      COALESCE((SELECT count(*) FROM live_strategies cls JOIN winners cw ON cw.id=cls.winner_id
+        JOIN archetype_verdicts cav ON cav.archetype_key=cls.archetype_key AND cav.key_schema_version=t.key_schema_version
+          AND cav.execution_fingerprint=t.execution_fingerprint AND cav.fingerprint_schema_version=t.fingerprint_schema_version
+        WHERE cls.role='bench' AND cls.is_enabled=true AND cls.archetype_key=t.archetype_key
+          AND cw.strategy_type_id=t.strategy_type_id AND cw.instrument_id=t.instrument_id),0)::int
+    ), NULL)::int AS current_lanes
+    FROM archetype_catalog_targets t
+    WHERE t.snapshot_id IN (SELECT id FROM archetype_catalog_snapshots WHERE is_current=true)
+      AND t.archetype_key = ${cand.archetype_key}
+      AND t.strategy_type_id = ${cand.strategy_type_id}
+      AND t.instrument_id = ${cand.instrument_id}
+  `;
+  const currentLanes = rows[0]?.current_lanes == null ? null : Number(rows[0].current_lanes);
+  return laneCapVerdict(currentLanes);
+}
+
 async function checkSlFloor(
   sql: Sql,
   winnerId: string,
@@ -3222,6 +3293,11 @@ async function tryEnrollOne(
     return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'zombie_enabled_seat' };
   }
 
+  const laneCap = await checkExactTargetLaneCap(sql, cand.winner_id);
+  if (!laneCap.ok) {
+    return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: laneCap.reason };
+  }
+
   try {
     await assertNoLookAheadLeakage(sql, cand.winner_id);
     await assertNoContractRoll(sql, cand.instrument_id, opts.allowRollTest);
@@ -3377,6 +3453,14 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
           }
           console.warn(`⚠️  [#653] --allow-sub-floor OVERRIDE: verification-cohort enrolling winner=${winnerId} despite ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}).`);
         }
+      }
+
+      const laneCap = await checkExactTargetLaneCap(sql, winnerId);
+      if (!laneCap.ok) {
+        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: laneCap.reason };
+        summary.enrollments.push(res);
+        process.stdout.write(`verification-cohort skip winner=${winnerId} reason=${laneCap.reason}\n`);
+        continue;
       }
 
       const seat = seats[nextSeatIndex] ?? null;
@@ -4083,6 +4167,19 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
         return 3;
       }
       console.warn(`⚠️  [#653] --allow-sub-floor OVERRIDE: --re-enroll winner=${winnerId} despite ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}).`);
+    }
+  }
+
+  // Issue #1214 — per-exact-target four-lane cap (fail-closed). Same posture as the
+  // #653 floor above: --re-enroll INSERTs a bench seat + enables a role='bench'
+  // live_strategies row WITHOUT routing through tryEnrollOne, so an operator re-enroll
+  // onto an already-full exact target would silently recreate the over-capacity state
+  // that #1212 had to reconcile by hand. Retire a seat on that target first.
+  {
+    const laneCap = await checkExactTargetLaneCap(sql, winnerId);
+    if (!laneCap.ok) {
+      process.stderr.write(`refresh_bench: --re-enroll refused — winner ${winnerId} ${laneCap.reason}: its exact catalog target already holds ${EXACT_TARGET_LANE_CAP} enabled bench lanes; retire a seat on that target first\n`);
+      return 3;
     }
   }
 

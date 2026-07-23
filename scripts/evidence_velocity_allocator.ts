@@ -17,7 +17,7 @@ export const SEAT_CLASSIFICATIONS = [
 export type SeatClassification = typeof SEAT_CLASSIFICATIONS[number];
 export type Disposition = 'keep' | 'repair' | 'replace_candidate' | 'release_certified' | 'blocked';
 export type PlannerMode = 'observe' | 'bounded_write' | 'campaign';
-export type Blocker = 'candidate_supply' | 'capacity' | 'research_cap' | 'firm_legality' | 'instrument_legality' |
+export type Blocker = 'candidate_supply' | 'capacity' | 'research_cap' | 'lane_over_capacity' | 'firm_legality' | 'instrument_legality' |
   'session_legality' | 'roll_legality' | 'stop_legality' | 'enrollment_legality' |
   'edge_legality' | 'zero_valid_candidate' | 'inherited_same_fingerprint' | 'certified_exact' | 'blocked_data';
 
@@ -289,8 +289,11 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
     if (current.length !== target.current_lanes) {
       throw new Error(`current exact lane count mismatch for ${target.target_id}: expected ${target.current_lanes}, found ${current.length}`);
     }
-    if (current.length > 4) throw new Error(`current exact lane count exceeds four for ${target.target_id}`);
-    for (const [index, seat] of current.entries()) {
+    if (current.length > 4) allocation.blockers.push('lane_over_capacity');
+    // #1214: the target is frozen above capacity. Persist only four current lanes
+    // because the immutable plan-body DB invariant requires exactly four; seats 5+
+    // remain real input evidence but are deliberately not represented as a fifth lane.
+    for (const [index, seat] of current.slice(0, 4).entries()) {
       allocation.lanes.push({ lane: index + 1, winner_id: seat.winner_id, sim_account_id: seat.sim_account_id,
         blocker: null, reason: 'current_exact' });
     }

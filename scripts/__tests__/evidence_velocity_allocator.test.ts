@@ -7,6 +7,15 @@ const seat: Seat = { id: 1, winner_id: '00000000-0000-0000-0000-000000000001', s
 function target(id: string, extra: Partial<CatalogTarget> = {}): CatalogTarget { return { target_id: id, archetype_key: `key-${id}`, fingerprint: `fp-${id}`, candidate_supply: 4, edge_validated_supply: 4, lifecycle_status: 'candidate_backed', catalog_blockers: [], pooled_matched: 10, certification_threshold: 20, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, current_lanes: 0, low_frequency: false, certificate_current_exact: false, inherited_same_fingerprint: false, ...extra }; }
 function candidate(targetId: string, n: number, extra: Partial<Candidate> = {}): Candidate { return { target_id: targetId, winner_id: `winner-${targetId}-${n}`, empirical_matched_velocity: n, projected_certification_days: 10 - n, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, low_frequency: false, legal: { data: true, edge: true, firm: true, instrument: true, session: true, roll: true, stop: true, enrollment: true }, ...extra }; }
 function accounts(n = 4): string[] { return Array.from({ length: n }, (_, i) => `account-${i + 1}`); }
+function currentSeats(n: number): Seat[] {
+  return Array.from({ length: n }, (_, i) => ({
+    ...seat,
+    id: i + 1,
+    winner_id: `current-winner-${i + 1}`,
+    sim_account_id: `current-account-${i + 1}`,
+    target_id: 't1',
+  }));
+}
 const catalogHash = `sha256:${'a'.repeat(64)}`;
 function input(extra: Partial<PlannerInput> = {}): PlannerInput { return { input_as_of: asOf, freshness: { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 }, targets: [target('t1')], candidates: [1, 2, 3, 4].map((n) => candidate('t1', n)), seats: [], available_account_ids: accounts(), ...extra }; }
 function campaignAction(key: string, disposition: Action['disposition'], extra: Partial<Action> = {}): Action {
@@ -89,6 +98,39 @@ describe('#1099 evidence velocity planner', () => {
     expect(new Set(lanes.map((lane) => lane.winner_id)).size).toBe(lanes.length);
     expect(new Set(lanes.map((lane) => lane.sim_account_id)).size).toBe(lanes.length);
     expect(allocations.every((row) => row.lanes.length === 4)).toBe(true);
+  });
+  test('soft-blocks an over-capacity target at exactly four represented current lanes', () => {
+    const allocation = allocateTargets(input({
+      targets: [target('t1', { current_lanes: 5 })],
+      seats: currentSeats(5),
+      candidates: [1, 2, 3, 4].map((n) => candidate('t1', n)),
+      available_account_ids: accounts(4),
+    }))[0];
+    expect(allocation.blockers).toContain('lane_over_capacity');
+    expect(allocation.lanes).toHaveLength(4);
+    expect(allocation.lanes.every((lane) => lane.reason === 'current_exact')).toBe(true);
+    expect(allocation.lanes.some((lane) => lane.reason === 'selected')).toBe(false);
+    expect(allocation.lanes.map((lane) => lane.winner_id)).toEqual([
+      'current-winner-1', 'current-winner-2', 'current-winner-3', 'current-winner-4',
+    ]);
+  });
+  test('keeps an exactly-four-lane target unchanged', () => {
+    const allocation = allocateTargets(input({
+      targets: [target('t1', { current_lanes: 4 })],
+      seats: currentSeats(4),
+      candidates: [1, 2, 3, 4].map((n) => candidate('t1', n)),
+      available_account_ids: accounts(4),
+    }))[0];
+    expect(allocation.blockers).not.toContain('lane_over_capacity');
+    expect(allocation.lanes).toHaveLength(4);
+    expect(allocation.lanes.every((lane) => lane.reason === 'current_exact')).toBe(true);
+    expect(allocation.lanes.some((lane) => lane.reason === 'selected')).toBe(false);
+  });
+  test('still throws on a target current-lane count mismatch', () => {
+    expect(() => allocateTargets(input({
+      targets: [target('t1', { current_lanes: 4 })],
+      seats: currentSeats(5),
+    }))).toThrow('current exact lane count mismatch for t1: expected 4, found 5');
   });
   test('makes capacity and target-specific machine-readable legality blockers explicit', () => {
     expect(allocateTargets(input({ candidates: [], targets: [target('t1', { candidate_supply: 0, edge_validated_supply: 0 })] }))[0].blockers).toContain('candidate_supply');
@@ -381,5 +423,34 @@ describe('#1142 pipeline-boundary seat evidence', () => {
   });
   test('derives the counterfactual only when verifier coverage exists', () => {
     expect(expectedCounterfactualSignal(null, null)).toBeNull(); expect(expectedCounterfactualSignal(0, 0)).toBe(false); expect(expectedCounterfactualSignal(0, 1)).toBe(true);
+  });
+});
+
+describe('#1214 lane-over-capacity migration allowlists', () => {
+  test('widens both table checks and both plan-body function allowlists', async () => {
+    const migration = await Bun.file(
+      new URL('../migrate_2026-07-23_evidence_velocity_lane_over_capacity.sql', import.meta.url),
+    ).text();
+    const allocationsCheck = migration.match(
+      /ADD CONSTRAINT evidence_velocity_target_allocations_blocker_known_check[\s\S]*?;/,
+    )?.[0] ?? '';
+    const blockersCheck = migration.match(
+      /ADD CONSTRAINT evidence_velocity_target_blockers_blocker_known_check[\s\S]*?;/,
+    )?.[0] ?? '';
+    const fn = migration.match(
+      /CREATE OR REPLACE FUNCTION assert_evidence_velocity_plan_body_valid\(p_body jsonb\) RETURNS void AS \$\$[\s\S]*?END \$\$ LANGUAGE plpgsql;/,
+    )?.[0] ?? '';
+    const targetAllowlist = fn.match(
+      /jsonb_array_elements\(a->'blockers'\)[\s\S]*?NOT IN \([\s\S]*?\)\s*\)/,
+    )?.[0] ?? '';
+    const laneAllowlist = fn.match(
+      /l->>'blocker' NOT IN \([\s\S]*?\)/,
+    )?.[0] ?? '';
+    expect(allocationsCheck).toContain("'lane_over_capacity'");
+    expect(blockersCheck).toContain("'lane_over_capacity'");
+    for (const allowlist of [targetAllowlist, laneAllowlist]) {
+      expect(allowlist).toContain("'lane_over_capacity'");
+      expect(allowlist).toContain("'research_cap'");
+    }
   });
 });
