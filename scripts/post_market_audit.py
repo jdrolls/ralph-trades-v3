@@ -141,7 +141,18 @@ COPY_TRADE_PNL_TOLERANCE_DOLLARS = 1.0
 
 # Point value per full price point. Used only by the post-market copy-trade
 # parity audit when reconstructing mirror P&L from nt_executions.
+#
+# SINGLE SOURCE OF TRUTH: this map must mirror
+# ``ApexPhaseSimulator.INSTRUMENT_CONFIG[root]["point_value"]`` (engine/src/core/apex.py)
+# exactly — same roots, same values. A root missing here (the #1191 bug: the entire
+# rates/currency complex — ZT/ZN/ZB/ZF/UB, 6E/6B/6C/6A/6J, SR3, QM, ... — was absent)
+# makes ``reconstruct_copy_trade_mirror_pnl`` return $0.00 + a "missing point value"
+# warning, which force-flags a spurious F_COPY_TRADE_PNL_DIVERGENCE finding. The
+# ``test_copy_trade_point_value_map_matches_apex_instrument_config`` drift-guard
+# enforces this parity at test time (loud failure if apex adds a root or a value
+# drifts) without importing the heavy apex module into the money-path runtime.
 COPY_TRADE_POINT_VALUE_BY_ROOT = {
+    # Index futures
     "ES": 50.0,
     "MES": 5.0,
     "NQ": 20.0,
@@ -150,15 +161,35 @@ COPY_TRADE_POINT_VALUE_BY_ROOT = {
     "MYM": 0.5,
     "RTY": 50.0,
     "M2K": 5.0,
+    # Energy
     "CL": 1000.0,
     "MCL": 100.0,
     "NG": 10000.0,
+    "MNG": 100.0,
+    "QM": 500.0,
+    # Metals
     "GC": 100.0,
     "MGC": 10.0,
     "SI": 5000.0,
     "SIL": 1000.0,
     "HG": 25000.0,
     "PL": 50.0,
+    # Rates (2Y/5Y/10Y notes, 30Y bonds, SOFR) — #1191: were entirely missing
+    "ZT": 2000.0,
+    "ZF": 1000.0,
+    "ZN": 1000.0,
+    "ZB": 1000.0,
+    "UB": 1000.0,
+    "SR3": 2500.0,
+    # Currencies
+    "6E": 125000.0,
+    "M6E": 10000.0,
+    "6B": 62500.0,
+    "M6B": 6250.0,
+    "6A": 100000.0,
+    "M6A": 10000.0,
+    "6C": 100000.0,
+    "6J": 12500000.0,
 }
 
 
