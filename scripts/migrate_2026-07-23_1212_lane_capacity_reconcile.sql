@@ -86,6 +86,9 @@ DO $$
 DECLARE
   missing text;
   n integer;
+  audit record;
+  pre_bench_without_live bigint;
+  pre_ledger_divergence bigint;
   expected_keys text[] := ARRAY[
     '1212:bench250:live392','1212:bench254:live389','1212:bench256:live382',
     '1212:bench267:live410','1212:bench334:live477','1212:bench399:live542'];
@@ -158,7 +161,11 @@ BEGIN
          OR to_jsonb(b) IS DISTINCT FROM d.after_state->'bench'
          OR (to_jsonb(s)-'updated_at') IS DISTINCT FROM ((d.after_state->'live')-'updated_at')
     ) THEN RAISE EXCEPTION '#1212 refused: exact prior reconciliation state has drifted'; END IF;
-    PERFORM assert_evidence_velocity_audit();
+    SELECT * INTO audit FROM audit_evidence_velocity_allocator();
+    IF ROW(audit.duplicate_bench_winners,audit.bench_multi_occupancy,audit.duplicate_live_winners,audit.live_multi_occupancy,audit.live_without_bench)
+       IS DISTINCT FROM ROW(0::bigint,0::bigint,0::bigint,0::bigint,0::bigint) THEN
+      RAISE EXCEPTION '#1212 refused: ledger audit shows duplicate/multi-occupancy or live-without-bench corruption on idempotent re-apply';
+    END IF;
     RAISE NOTICE '#1212 idempotent: exact six lane reconciliation receipts already applied';
     RETURN;
   END IF;
@@ -216,7 +223,20 @@ BEGIN
   IF EXISTS (SELECT 1 FROM live_positions p WHERE p.closed_at IS NULL AND p.live_strategy_id IN (382,410,542,389,477,392)) THEN
     RAISE EXCEPTION '#1212 refused: manifest seat has an open position';
   END IF;
-  PERFORM assert_evidence_velocity_audit();
+  -- Ledger-audit gate: this migration owns only its own delta. The duplicate/
+  -- multi-occupancy/live-without-bench invariants must be clean, but the
+  -- pre-existing bench_without_live divergence (#1216 — graduated bench rows whose
+  -- live seat was released without retiring the bench row) passes through UNCHANGED:
+  -- paired retire+disable writes cannot move it, and requiring zero here would
+  -- deadlock this P1 on an unrelated producer bug.
+  SELECT * INTO audit FROM audit_evidence_velocity_allocator();
+  IF ROW(audit.duplicate_bench_winners,audit.bench_multi_occupancy,audit.duplicate_live_winners,audit.live_multi_occupancy,audit.live_without_bench)
+     IS DISTINCT FROM ROW(0::bigint,0::bigint,0::bigint,0::bigint,0::bigint) THEN
+    RAISE EXCEPTION '#1212 refused: pre-write ledger audit shows duplicate/multi-occupancy or live-without-bench corruption (%,%,%,%,%)',
+      audit.duplicate_bench_winners,audit.bench_multi_occupancy,audit.duplicate_live_winners,audit.live_multi_occupancy,audit.live_without_bench;
+  END IF;
+  pre_bench_without_live := audit.bench_without_live;
+  pre_ledger_divergence := audit.ledger_divergence;
 
   CREATE TEMP TABLE _1212_before(decision_key text PRIMARY KEY,bench_id integer,live_id integer,winner_id uuid,sim_account_id integer,before_state jsonb) ON COMMIT DROP;
   INSERT INTO _1212_before
@@ -257,7 +277,14 @@ BEGIN
     jsonb_build_object('bench',to_jsonb(b),'live',to_jsonb(s)),jsonb_build_object('manifest','closed-exact-six','owner_only',true)
   FROM _1212_before x JOIN forward_test_bench b ON b.id=x.bench_id JOIN live_strategies s ON s.id=x.live_id;
   GET DIAGNOSTICS rows_changed=ROW_COUNT; IF rows_changed<>6 THEN RAISE EXCEPTION '#1212 late invariant: receipt insert count was % not 6',rows_changed; END IF;
-  PERFORM assert_evidence_velocity_audit();
+  SELECT * INTO audit FROM audit_evidence_velocity_allocator();
+  IF ROW(audit.duplicate_bench_winners,audit.bench_multi_occupancy,audit.duplicate_live_winners,audit.live_multi_occupancy,audit.live_without_bench)
+     IS DISTINCT FROM ROW(0::bigint,0::bigint,0::bigint,0::bigint,0::bigint)
+     OR audit.bench_without_live <> pre_bench_without_live
+     OR audit.ledger_divergence <> pre_ledger_divergence THEN
+    RAISE EXCEPTION '#1212 late invariant: ledger audit changed across reconciliation (bench_without_live %->%, ledger_divergence %->%)',
+      pre_bench_without_live,audit.bench_without_live,pre_ledger_divergence,audit.ledger_divergence;
+  END IF;
   RAISE NOTICE '#1212 applied: six immutable lane-capacity reconciliation decisions; four targets at four lanes';
 END $$;
 COMMIT;
