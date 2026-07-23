@@ -809,7 +809,7 @@ describe('Scenario 9: #798 — graduation keyed to execution fidelity, not perfo
   // the permanent bench_without_live ledger divergence. Non-matching rows stay put.
   async function seed1216(
     tx: ReturnType<typeof postgres>,
-    o: { benchStatus: 'testing' | 'graduated'; liveRole: 'live' | 'bench'; liveEnabled: boolean; firm?: string }
+    o: { benchStatus: 'testing' | 'graduated'; liveRole: 'live' | 'bench'; liveEnabled: boolean; firm?: string; liveExecStatus?: string }
   ): Promise<{ benchId: number; saId: number }> {
     const firm = o.firm ?? 'apex';
     // forward_test_bench.firm FKs forward_test_config; ensure the firm row exists.
@@ -841,7 +841,7 @@ describe('Scenario 9: #798 — graduation keyed to execution fidelity, not perfo
       RETURNING id
     `;
     // live_strategies_verified_at_chk: execution_verified_at set iff status='execution_verified'.
-    const execStatus = o.liveRole === 'live' ? 'execution_verified' : 'verifying';
+    const execStatus = o.liveExecStatus ?? (o.liveRole === 'live' ? 'execution_verified' : 'verifying');
     const verifiedAt = execStatus === 'execution_verified' ? new Date() : null;
     await tx`
       INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, role, execution_status, execution_verified_at)
@@ -907,6 +907,23 @@ describe('Scenario 9: #798 — graduation keyed to execution fidelity, not perfo
       expect(retired.map((r) => r.bench_row_id)).not.toContain(benchId);
       const row = await tx<{ status: string }[]>`SELECT status FROM forward_test_bench WHERE id = ${benchId}`;
       expect(row[0].status).toBe('testing');
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
+
+  test('#1216: does NOT retire when the role=live seat is not execution_verified', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      // A live+enabled seat that is not execution_verified is normally rejected by the
+      // FT-pipeline invariant trigger (that is itself a defense); disable triggers for this
+      // rolled-back tx so we can seed the odd state and prove the predicate's own filter skips it.
+      await tx`SET LOCAL session_replication_role = replica`;
+      const { benchId } = await seed1216(tx as unknown as ReturnType<typeof postgres>,
+        { benchStatus: 'graduated', liveRole: 'live', liveEnabled: true, liveExecStatus: 'verifying' });
+      const retired = await mod.predicateRetireGraduatedPromoted(tx as never, { firm: 'apex' } as never);
+      expect(retired.map((r) => r.bench_row_id)).not.toContain(benchId);
+      const row = await tx<{ status: string }[]>`SELECT status FROM forward_test_bench WHERE id = ${benchId}`;
+      expect(row[0].status).toBe('graduated');
       throw new Error('intentional rollback');
     }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
   });

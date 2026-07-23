@@ -1974,6 +1974,14 @@ async function observeSim(sql: Sql, row: BenchRow): Promise<SimObservation> {
 // ============================================================================
 
 async function runRetire(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  // #1216 — retire graduated-and-gone-live rows FIRST, before the decay/timeout predicates.
+  // A row promoted to role='live' in a prior cycle's STEP 6 loses benchSeatVerified (which keys
+  // on a role='bench' seat), so `NOT benchSeatVerified` in predicateRetireDecay/Timeout would
+  // otherwise let those predicates retire it under 'decay'/'timeout' before this producer runs.
+  // Running first stamps the correct 'allocator_release_certified' reason. (Within a cycle RETIRE
+  // precedes PROMOTE, so a row promoted THIS cycle is caught at the start of the NEXT cycle's
+  // RETIRE — never preempted, since no retire predicate runs after STEP 6.)
+  await retireGraduatedPromoted(sql, opts, summary);
   await retirePredicate(sql, opts, summary, 'edge_rejected_post_verify', predicateRetireEdgeRejectedPostVerify);
   await retirePredicate(sql, opts, summary, 'decay',          predicateRetireDecay);
   await retirePredicate(sql, opts, summary, 'timeout',        predicateRetireTimeout);
@@ -4489,11 +4497,6 @@ async function rotateFirm(
 async function runGraduate(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
   await graduatePhase(sql, opts, summary, 'eval', predicateGraduateEval);
   await graduatePhase(sql, opts, summary, 'pa', predicateGraduatePa);
-  // #1216 — after both phases latch status='graduated', retire rows whose winner is already
-  // live (role='live'), clearing the permanent bench_without_live ledger divergence. Runs
-  // here (not STEP 2 RETIRE) so a row that graduates THIS cycle is retired same-cycle, and
-  // so it never touches the healthy live seat via the STEP 2 disable-companion path.
-  await retireGraduatedPromoted(sql, opts, summary);
 }
 
 async function retireGraduatedPromoted(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
@@ -4635,6 +4638,11 @@ export async function predicateRetireGraduatedPromoted(sql: Sql, opts: CliOption
                 AND ls.sim_account_id = forward_test_bench.sim_account_id
                 AND ls.role = 'live'
                 AND ls.is_enabled = true
+                -- Only retire when the live seat is genuinely proven. A role='live' seat that is
+                -- still 'verifying'/'exec_failed'/quarantined is NOT a completed promotion, so the
+                -- bench row stays visible rather than being silently retired. Mirrors the #1216
+                -- reconciliation migration's per-row manifest (role='live' AND execution_verified).
+                AND ls.execution_status = 'execution_verified'
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
      RETURNING id AS bench_row_id

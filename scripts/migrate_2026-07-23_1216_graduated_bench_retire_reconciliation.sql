@@ -36,10 +36,16 @@ DECLARE
     '1216:bench279:live422','1216:bench317:live460','1216:bench330:live473',
     '1216:bench347:live490'];
 BEGIN
-  PERFORM pg_advisory_xact_lock(1216121647);
+  -- Use the ALLOCATOR's established coordination key (1163218053, per #1112) — NOT a #1216-local
+  -- key — so this repair serializes against the evidence-velocity allocator and refresh_bench
+  -- runtime writers. That prevents a concurrent offsetting forward_test_bench write from moving
+  -- the audit counters between the before/after snapshots and masking a non-own delta.
+  PERFORM pg_advisory_xact_lock(1163218053);
   -- SHARE conflicts with the ROW EXCLUSIVE lock taken by INSERT/UPDATE/DELETE, so a prop
   -- link or enabled occupant cannot appear between validation and the exact seven-row repair.
-  LOCK TABLE prop_farm_accounts, live_strategies IN SHARE MODE;
+  -- forward_test_bench is locked in SHARE MODE too so the audit's full-table scans can't race a
+  -- concurrent bench writer (the own-delta proof depends on nothing else mutating FTB meanwhile).
+  LOCK TABLE prop_farm_accounts, live_strategies, forward_test_bench IN SHARE MODE;
 
   -- ---- Required source columns present ----
   SELECT string_agg(t||'.'||c, ', ' ORDER BY t,c) INTO missing
@@ -89,14 +95,29 @@ BEGIN
           IS DISTINCT FROM expected_keys THEN
       RAISE EXCEPTION '#1216 refused: partial or mismatched prior #1216 reconciliation decision set';
     END IF;
+    -- Validate the receipts' own shape (type/phase/key<->id binding) AND that the live current
+    -- state still matches every stored after_state object, exactly as #1112 does.
+    IF EXISTS (
+      SELECT 1 FROM evidence_velocity_ledger_reconciliation_decisions d
+      WHERE d.decision_key LIKE '1216:%'
+        AND (d.repair_phase <> 'repair'
+          OR d.decision_type <> 'release_promoted_live'
+          OR d.decision_key <> '1216:bench'||d.bench_id||':live'||d.live_strategy_id)
+    ) THEN
+      RAISE EXCEPTION '#1216 refused: prior #1216 receipt shape/binding drift';
+    END IF;
     IF EXISTS (
       SELECT 1 FROM evidence_velocity_ledger_reconciliation_decisions d
       LEFT JOIN forward_test_bench b ON b.id=d.bench_id
       LEFT JOIN live_strategies s ON s.id=d.live_strategy_id
+      LEFT JOIN sim_accounts sa ON sa.id=d.sim_account_id
+      LEFT JOIN winners w ON w.id=d.winner_id
       WHERE d.decision_key LIKE '1216:%'
-        AND (b.id IS NULL OR s.id IS NULL
+        AND (b.id IS NULL OR s.id IS NULL OR sa.id IS NULL OR w.id IS NULL
           OR to_jsonb(b) IS DISTINCT FROM d.after_state->'bench'
-          OR to_jsonb(s) IS DISTINCT FROM d.after_state->'live')
+          OR to_jsonb(s) IS DISTINCT FROM d.after_state->'live'
+          OR to_jsonb(sa) IS DISTINCT FROM d.after_state->'account'
+          OR to_jsonb(w) IS DISTINCT FROM d.after_state->'winner')
     ) THEN
       RAISE EXCEPTION '#1216 refused: exact prior #1216 reconciliation state has drifted';
     END IF;
