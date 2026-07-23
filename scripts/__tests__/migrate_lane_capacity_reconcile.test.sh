@@ -98,6 +98,11 @@ eq "$(q "SELECT count(*) FROM forward_test_bench WHERE retire_reason='over_capac
 eq "$(q "SELECT count(*) FROM live_strategies WHERE id IN (382,410,542,389,477,392) AND NOT is_enabled")" 6
 eq "$(q "SELECT pg_get_constraintdef(oid) LIKE '%over_capacity_reconcile%' FROM pg_constraint WHERE conrelid='forward_test_bench'::regclass AND conname='bench_retire_reason_chk'")" t
 applied_checksum="$(business_checksum)"; out="$(p < "$ROOT/scripts/migrate_2026-07-23_1212_lane_capacity_reconcile.sql" 2>&1)"; printf '%s\n' "$out" | grep -Fq '#1212 idempotent'; eq "$(business_checksum)" "$applied_checksum"
+# Adversarial drill: the idempotency comparator must NOT be a no-op — post-apply drift
+# (a retired seat re-enabled behind the receipts' back) must refuse, and restoring the
+# state must return the re-apply to a clean idempotent NOTICE.
+p -c 'UPDATE live_strategies SET is_enabled=true WHERE id=382' >/dev/null; refuse 'prior reconciliation state has drifted'; p -c 'UPDATE live_strategies SET is_enabled=false WHERE id=382' >/dev/null
+out="$(p < "$ROOT/scripts/migrate_2026-07-23_1212_lane_capacity_reconcile.sql" 2>&1)"; printf '%s\n' "$out" | grep -Fq '#1212 idempotent'; eq "$(business_checksum)" "$applied_checksum"
 # Runtime has broad source rights but no receipt mutation rights (revoked by the migration).
 if rp -c "INSERT INTO evidence_velocity_lane_reconciliation_decisions(decision_key,repair_phase,decision_type,bench_id,live_strategy_id,winner_id,sim_account_id,source_evidence,before_state,after_state,provenance) VALUES('x','repair','retire_over_capacity',1,1,'00000000-0000-4000-8000-000000000001',1,'{}','{}','{}','{}')" >/dev/null 2>&1; then echo 'runtime INSERT unexpectedly succeeded' >&2; exit 1; fi
 if rp -c "UPDATE evidence_velocity_lane_reconciliation_decisions SET repair_phase='repair'" >/dev/null 2>&1; then echo 'runtime UPDATE unexpectedly succeeded' >&2; exit 1; fi

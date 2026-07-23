@@ -99,6 +99,12 @@ DECLARE
   rows_changed integer;
 BEGIN
   PERFORM pg_advisory_xact_lock(1212072326);
+  -- live_positions is deliberately table-locked (unlike #1112, whose seats were already
+  -- disabled): Postgres cannot row-lock against INSERTs, and only the SHARE lock closes
+  -- the race where a fill opens a position on a manifest seat between the open-position
+  -- check and the disable (gotcha #83). Executor impact is bounded: lock_timeout=3s means
+  -- THIS migration aborts if the lock is contended, and once held the block spans only
+  -- this millisecond-scale DO block, well under the executor's write-retry tolerance.
   LOCK TABLE live_strategies, forward_test_bench, live_positions IN SHARE MODE;
 
   SELECT string_agg(t||'.'||c, ', ' ORDER BY t,c) INTO missing
