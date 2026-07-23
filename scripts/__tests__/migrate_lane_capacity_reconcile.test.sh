@@ -55,6 +55,10 @@ INSERT INTO archetype_catalog_targets(snapshot_id,target_id,archetype_key,execut
 INSERT INTO archetype_verdicts(archetype_key,execution_fingerprint,key_schema_version,fingerprint_schema_version) VALUES('stoch_pop','fp-a','v1','v1'),('target-b','fp-b','v1','v1'),('target-c','fp-c','v1','v1'),('target-d','fp-d','v1','v1');
 INSERT INTO winners(id,run_id,instrument_id,strategy_type_id,parameters) VALUES
 ('0ae8b0a3-431f-4015-9275-47b2a41f7ad2','10000000-0000-0000-0000-000000000001','NQ','st-a','{"sl_ticks":1}'),('0dbacd8a-c6e1-4377-b8a1-057294b232a3','10000000-0000-0000-0000-000000000001','NQ','st-a','{"sl_ticks":1}'),('39c66bb9-70ef-4cbe-b14d-d55b8d8ad310','10000000-0000-0000-0000-000000000001','NQ','st-a','{"sl_ticks":1}'),('bdb6d021-09e1-4a84-a6cf-3dbaec9f4228','10000000-0000-0000-0000-000000000001','NQ','st-b','{"sl_ticks":1}'),('686818ee-4ea6-49f2-85d6-e999de118f3f','10000000-0000-0000-0000-000000000001','NQ','st-c','{"sl_ticks":1}'),('56fffcd7-1239-4466-a03e-aa9aa996189c','10000000-0000-0000-0000-000000000001','NQ','st-d','{"sl_ticks":1}');
+-- Pre-existing ledger divergence (#1216 prod shape): a graduated bench row with NO
+-- live seat. The migration must pass it through UNCHANGED, not refuse on it.
+INSERT INTO winners(id,run_id,instrument_id,strategy_type_id,parameters) VALUES('77777777-0000-4000-8000-000000000777','10000000-0000-0000-0000-000000000001','NQ','st-orphan','{"sl_ticks":1}');
+INSERT INTO forward_test_bench(id,winner_id,sim_account_id,status) VALUES(700,'77777777-0000-4000-8000-000000000777',700,'graduated');
 INSERT INTO forward_test_bench(id,winner_id,sim_account_id,status) VALUES(256,'0ae8b0a3-431f-4015-9275-47b2a41f7ad2',48,'testing'),(267,'0dbacd8a-c6e1-4377-b8a1-057294b232a3',38,'testing'),(399,'39c66bb9-70ef-4cbe-b14d-d55b8d8ad310',172,'testing'),(254,'bdb6d021-09e1-4a84-a6cf-3dbaec9f4228',6,'testing'),(334,'686818ee-4ea6-49f2-85d6-e999de118f3f',107,'testing'),(250,'56fffcd7-1239-4466-a03e-aa9aa996189c',20,'testing');
 INSERT INTO live_strategies(id,winner_id,sim_account_id,is_enabled,role,archetype_key,execution_status,matched_trades) VALUES(382,'0ae8b0a3-431f-4015-9275-47b2a41f7ad2',48,true,'bench','stoch_pop','exec_failed',0),(410,'0dbacd8a-c6e1-4377-b8a1-057294b232a3',38,true,'bench','stoch_pop','exec_failed',0),(542,'39c66bb9-70ef-4cbe-b14d-d55b8d8ad310',172,true,'bench','stoch_pop','verifying',0),(389,'bdb6d021-09e1-4a84-a6cf-3dbaec9f4228',6,true,'bench','target-b','exec_failed',0),(477,'686818ee-4ea6-49f2-85d6-e999de118f3f',107,true,'bench','target-c','verifying',0),(392,'56fffcd7-1239-4466-a03e-aa9aa996189c',20,true,'bench','target-d','exec_failed',0);
 WITH seed(target_key,stype,n) AS (VALUES ('stoch_pop','st-a',4),('target-b','st-b',4),('target-c','st-c',4),('target-d','st-d',4)), rows AS (SELECT target_key,stype,(row_number() over())::int AS x FROM seed,generate_series(1,n))
@@ -96,6 +100,9 @@ eq "$(q "SELECT string_agg(target_id||':'||lanes,',' ORDER BY target_id) FROM (S
 eq "$(q "SELECT count(*) FROM evidence_velocity_lane_reconciliation_decisions WHERE decision_type='retire_over_capacity'")" 6
 eq "$(q "SELECT count(*) FROM forward_test_bench WHERE retire_reason='over_capacity_reconcile'")" 6
 eq "$(q "SELECT count(*) FROM live_strategies WHERE id IN (382,410,542,389,477,392) AND NOT is_enabled")" 6
+# Pre-existing divergence passed through untouched (#1216 pass-through gate).
+eq "$(q "SELECT status||'|'||coalesce(retire_reason,'null') FROM forward_test_bench WHERE id=700")" 'graduated|null'
+eq "$(q "SELECT bench_without_live||'|'||ledger_divergence FROM audit_evidence_velocity_allocator()")" '1|1'
 eq "$(q "SELECT pg_get_constraintdef(oid) LIKE '%over_capacity_reconcile%' FROM pg_constraint WHERE conrelid='forward_test_bench'::regclass AND conname='bench_retire_reason_chk'")" t
 applied_checksum="$(business_checksum)"; out="$(p < "$ROOT/scripts/migrate_2026-07-23_1212_lane_capacity_reconcile.sql" 2>&1)"; printf '%s\n' "$out" | grep -Fq '#1212 idempotent'; eq "$(business_checksum)" "$applied_checksum"
 # Adversarial drill: the idempotency comparator must NOT be a no-op — post-apply drift
