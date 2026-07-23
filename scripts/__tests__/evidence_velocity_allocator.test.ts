@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { allocateTargets, applySelectedCertifiedReleases, buildPlan, classifyEvidence, classifySeat, persistEvidenceVelocityPlan, planHash, validateExactTargets, type Action, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
+import { allocateTargets, applySelectedCertifiedReleases, assessFreshness, buildPlan, classifyEvidence, classifySeat, persistEvidenceVelocityPlan, planHash, validateExactTargets, type Action, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
 
 const asOf = '2026-07-17T12:00:00.000Z';
 const evidence: ExecutionEvidence = { execution_status: 'execution_verified', t0_count: 0, expected_counterfactual_signal: true, signal_emitted: true, expected_gate_blocked: false, live_orders: 1, broker_fills: 1, nt_fills: 1, reconciled_fills: 1, matched: 1, unmatched_bt: 0, unmatched_live: 0, reason: null, fresh: true };
@@ -229,9 +229,18 @@ describe('#1099 evidence velocity planner', () => {
     const allocation = allocateTargets(input({ targets: [target('t1', { inherited_same_fingerprint: true })] }))[0];
     expect(allocation.lanes.every((lane) => lane.winner_id === null)).toBe(true); expect(allocation.blockers).toContain('inherited_same_fingerprint');
   });
-  test('stale catalog blocks writes and records blocked data', () => {
-    const plan = buildPlan(input({ seats: [{ ...seat, target_id: null }], freshness: { catalog_as_of: '2026-07-15T00:00:00Z', archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 1 } }));
-    expect(plan.freshness.fresh).toBe(false); expect(plan.actions[0]).toMatchObject({ classification: 'blocked_data', disposition: 'blocked' }); expect(plan.target_allocations[0].blockers).toContain('blocked_data');
+  test('stale seat_evidence blocks writes and records blocked data', () => {
+    const plan = buildPlan(input({ seats: [{ ...seat, target_id: null }], freshness: { catalog_as_of: asOf, archetype_verifier_as_of: asOf, seat_evidence_as_of: '2026-07-15T00:00:00Z', max_age_hours: 1 } }));
+    expect(plan.freshness.fresh).toBe(false); expect(plan.freshness.blockers).toContain('seat_evidence_stale'); expect(plan.actions[0]).toMatchObject({ classification: 'blocked_data', disposition: 'blocked' }); expect(plan.target_allocations[0].blockers).toContain('blocked_data');
+  });
+  test('#1198: a wall-clock-old catalog is fresh when verdict/seat producers are current (content-addressed, not age-gated)', () => {
+    // Catalog snapshot 120h old but archetype_verifier + seat_evidence fresh — must NOT trip catalog_stale.
+    const fresh = assessFreshness({ catalog_as_of: '2026-07-12T00:00:00.000Z', archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 }, asOf);
+    expect(fresh.fresh).toBe(true); expect(fresh.blockers).toEqual([]);
+  });
+  test('#1198: an absent catalog still fails closed (catalog_stale), and verdict/seat age gates still fire', () => {
+    expect(assessFreshness({ catalog_as_of: null, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 }, asOf).blockers).toEqual(['catalog_stale']);
+    expect(assessFreshness({ catalog_as_of: asOf, archetype_verifier_as_of: '2026-07-12T00:00:00.000Z', seat_evidence_as_of: asOf, max_age_hours: 26 }, asOf).blockers).toEqual(['archetype_verifier_stale']);
   });
   test('rolls back the complete selected release set when a later action refuses', async () => {
     const released = new Set<number>(); const actions: Action[] = [

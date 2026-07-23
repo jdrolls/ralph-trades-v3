@@ -176,8 +176,23 @@ function ageHours(value: string | null, asOf: string): number | null {
 
 export function assessFreshness(input: FreshnessInput, inputAsOf: string): Freshness {
   const blockers: string[] = [];
+  // Catalog is a CONTENT-ADDRESSED snapshot (archetype_catalog_snapshots): its producer
+  // (archetype_catalog_sync.py) only emits a NEW snapshot when the content hash changes, so a
+  // stable, correct catalog is fresh BY CONSTRUCTION and can never satisfy a wall-clock age gate.
+  // Age-gating it (#1198) tripped `catalog_stale` permanently and blocked the #1099 allocator.
+  // We therefore fail-close only on an ABSENT catalog, never on wall-clock age. Safety of exempting
+  // age: (a) loadInput hard-fails unless exactly one is_current snapshot exists and validateExactTargets
+  // enforces per-target consistency, so structural corruption still blocks regardless of this gate;
+  // (b) certification/eligibility flow from the age-gated verdict/seat producers below (via the
+  // certificate_current_exact join), never from catalog age — a stale catalog can only UNDER-enumerate
+  // the target universe (fail-safe: it misses newly-graduated targets, it can never certify one).
+  // The "inputs changed but sync never ran" coverage gap is best closed producer-side (schedule the
+  // sync) and is tracked separately; it is not a reason to keep a semantically-wrong age gate here.
+  if (input.catalog_as_of === null) blockers.push('catalog_stale');
+  // archetype_verifier and seat_evidence ARE time-series producers that refresh daily — they keep the
+  // age gate so a genuine pipeline stall in either still blocks writes.
   for (const [name, timestamp] of Object.entries({
-    catalog: input.catalog_as_of, archetype_verifier: input.archetype_verifier_as_of,
+    archetype_verifier: input.archetype_verifier_as_of,
     seat_evidence: input.seat_evidence_as_of,
   })) {
     const age = ageHours(timestamp, inputAsOf);
