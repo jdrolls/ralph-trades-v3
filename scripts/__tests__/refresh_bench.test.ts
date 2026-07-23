@@ -802,4 +802,138 @@ describe('Scenario 9: #798 — graduation keyed to execution fidelity, not perfo
       throw new Error('intentional rollback');
     }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
   });
+
+  // ── #1216: predicateRetireGraduatedPromoted ───────────────────────────────
+  // A fully-graduated bench row whose winner already holds a healthy role='live',
+  // is_enabled seat must be retired (reason='allocator_release_certified'), clearing
+  // the permanent bench_without_live ledger divergence. Non-matching rows stay put.
+  async function seed1216(
+    tx: ReturnType<typeof postgres>,
+    o: { benchStatus: 'testing' | 'graduated'; liveRole: 'live' | 'bench'; liveEnabled: boolean; firm?: string }
+  ): Promise<{ benchId: number; saId: number }> {
+    const firm = o.firm ?? 'apex';
+    // forward_test_bench.firm FKs forward_test_config; ensure the firm row exists.
+    await tx`
+      INSERT INTO forward_test_config (firm, target_bench_size, target_pa_slots, target_eval_slots, enabled)
+      VALUES (${firm}, 5, 3, 2, true) ON CONFLICT (firm) DO NOTHING
+    `;
+    // sim_accounts.role is a separate closed set from live_strategies.role; the predicate
+    // keys only on the live_strategies seat role, so the account role is immaterial here.
+    const sa = await tx<{ id: number }[]>`
+      INSERT INTO sim_accounts (name, tradovate_account_id, environment, is_active, balance, role)
+      VALUES ('test_sa_1216_' || gen_random_uuid()::text, 'TST-1216-' || substr(gen_random_uuid()::text,1,8),
+              'demo', true, 50000, 'bench')
+      RETURNING id
+    `;
+    const run = await tx<{ id: string }[]>`
+      INSERT INTO runs (id, parameters, parameter_hash, backtest_start, backtest_end)
+      VALUES (gen_random_uuid(), '{}'::jsonb, 'h_' || gen_random_uuid()::text,
+              NOW() - INTERVAL '90 days', NOW() - INTERVAL '60 days')
+      RETURNING id
+    `;
+    // A live+enabled live_strategies row requires its winner be edge_validated
+    // (FT-pipeline invariant trigger), so stamp edge_status explicitly.
+    const w = await tx<{ id: string }[]>`
+      INSERT INTO winners (id, run_id, strategy_type_id, instrument_id, parameters, net_profit,
+                           trials_at_discovery, status, validated_at, phase1_score, phase2_score, edge_status)
+      VALUES (gen_random_uuid(), ${run[0].id}, 'test_1216', 'NQ.v.0', '{}'::jsonb, 500, 100,
+              'validated', NOW() - INTERVAL '50 days', 0.85, 0.85, 'edge_validated')
+      RETURNING id
+    `;
+    // live_strategies_verified_at_chk: execution_verified_at set iff status='execution_verified'.
+    const execStatus = o.liveRole === 'live' ? 'execution_verified' : 'verifying';
+    const verifiedAt = execStatus === 'execution_verified' ? new Date() : null;
+    await tx`
+      INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, role, execution_status, execution_verified_at)
+      VALUES (${w[0].id}, ${sa[0].id}, ${o.liveEnabled}, ${o.liveRole}, ${execStatus}, ${verifiedAt})
+    `;
+    // A graduated row carries both graduation stamps, mirroring the prod #1216 rows.
+    const gradStamp = o.benchStatus === 'graduated' ? new Date() : null;
+    const bench = await tx<{ id: number }[]>`
+      INSERT INTO forward_test_bench (
+        winner_id, firm, sim_account_id, status, backtest_expectancy_per_trade,
+        backtest_pa_score_at_enrollment, backtest_eval_score_at_enrollment,
+        backtest_training_end_date, expected_weekly_trades, enrolled_at,
+        graduated_eval_at, graduated_pa_at,
+        forward_score_pa, forward_score_eval, sim_trade_count,
+        sim_eligible_session_count, sim_session_count, quarantine_events
+      ) VALUES (
+        ${w[0].id}, ${firm}, ${sa[0].id}, ${o.benchStatus}, 5.00, 0.85, 0.85,
+        (NOW() - INTERVAL '20 days')::date, 10, NOW() - INTERVAL '20 days',
+        ${gradStamp}, ${gradStamp},
+        0.85, 0.85, 100, 4, 4, 0
+      )
+      RETURNING id
+    `;
+    return { benchId: bench[0].id, saId: sa[0].id };
+  }
+
+  test('#1216: retires a graduated bench row whose winner holds a role=live enabled seat', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      const { benchId } = await seed1216(tx as unknown as ReturnType<typeof postgres>,
+        { benchStatus: 'graduated', liveRole: 'live', liveEnabled: true });
+      const retired = await mod.predicateRetireGraduatedPromoted(tx as never, { firm: 'apex' } as never);
+      expect(retired.map((r) => r.bench_row_id)).toContain(benchId);
+      const row = await tx<{ status: string; retire_reason: string | null; retired_at: Date | null }[]>`
+        SELECT status, retire_reason, retired_at FROM forward_test_bench WHERE id = ${benchId}
+      `;
+      expect(row[0].status).toBe('retired');
+      expect(row[0].retire_reason).toBe('allocator_release_certified');
+      expect(row[0].retired_at).not.toBeNull();
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
+
+  test('#1216: does NOT retire a graduated row whose only seat is role=bench', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      const { benchId } = await seed1216(tx as unknown as ReturnType<typeof postgres>,
+        { benchStatus: 'graduated', liveRole: 'bench', liveEnabled: true });
+      const retired = await mod.predicateRetireGraduatedPromoted(tx as never, { firm: 'apex' } as never);
+      expect(retired.map((r) => r.bench_row_id)).not.toContain(benchId);
+      const row = await tx<{ status: string }[]>`SELECT status FROM forward_test_bench WHERE id = ${benchId}`;
+      expect(row[0].status).toBe('graduated');
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
+
+  test('#1216: does NOT retire a testing row even with a role=live seat', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      const { benchId } = await seed1216(tx as unknown as ReturnType<typeof postgres>,
+        { benchStatus: 'testing', liveRole: 'live', liveEnabled: true });
+      const retired = await mod.predicateRetireGraduatedPromoted(tx as never, { firm: 'apex' } as never);
+      expect(retired.map((r) => r.bench_row_id)).not.toContain(benchId);
+      const row = await tx<{ status: string }[]>`SELECT status FROM forward_test_bench WHERE id = ${benchId}`;
+      expect(row[0].status).toBe('testing');
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
+
+  test('#1216: does NOT retire when the role=live seat is disabled', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      const { benchId } = await seed1216(tx as unknown as ReturnType<typeof postgres>,
+        { benchStatus: 'graduated', liveRole: 'live', liveEnabled: false });
+      const retired = await mod.predicateRetireGraduatedPromoted(tx as never, { firm: 'apex' } as never);
+      expect(retired.map((r) => r.bench_row_id)).not.toContain(benchId);
+      const row = await tx<{ status: string }[]>`SELECT status FROM forward_test_bench WHERE id = ${benchId}`;
+      expect(row[0].status).toBe('graduated');
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
+
+  test('#1216: opts.firm scopes the retirement (mismatched firm is left graduated)', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      const { benchId } = await seed1216(tx as unknown as ReturnType<typeof postgres>,
+        { benchStatus: 'graduated', liveRole: 'live', liveEnabled: true, firm: 'tradeify' });
+      const retired = await mod.predicateRetireGraduatedPromoted(tx as never, { firm: 'apex' } as never);
+      expect(retired.map((r) => r.bench_row_id)).not.toContain(benchId);
+      const row = await tx<{ status: string }[]>`SELECT status FROM forward_test_bench WHERE id = ${benchId}`;
+      expect(row[0].status).toBe('graduated');
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
 });

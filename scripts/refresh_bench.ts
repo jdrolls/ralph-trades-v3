@@ -52,7 +52,11 @@ type RetireReason =
   | 'upstream_demoted'
   | 'rotated_out'
   | 'cross_firm_collapse'
-  | 'edge_rejected_post_verify';
+  | 'edge_rejected_post_verify'
+  // #1216 — a fully-graduated bench row whose winner already holds a healthy role='live'
+  // seat is a completed forward-test; retiring it clears the permanent bench_without_live
+  // ledger divergence. Mirrors the #1112 owner-repair reason for a graduated→live row.
+  | 'allocator_release_certified';
 
 interface CliOptions {
   command: Command | null;
@@ -4485,6 +4489,26 @@ async function rotateFirm(
 async function runGraduate(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
   await graduatePhase(sql, opts, summary, 'eval', predicateGraduateEval);
   await graduatePhase(sql, opts, summary, 'pa', predicateGraduatePa);
+  // #1216 — after both phases latch status='graduated', retire rows whose winner is already
+  // live (role='live'), clearing the permanent bench_without_live ledger divergence. Runs
+  // here (not STEP 2 RETIRE) so a row that graduates THIS cycle is retired same-cycle, and
+  // so it never touches the healthy live seat via the STEP 2 disable-companion path.
+  await retireGraduatedPromoted(sql, opts, summary);
+}
+
+async function retireGraduatedPromoted(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  try {
+    if (opts.dryRun) {
+      emitDrySql(opts, 'RETIRE predicate=allocator_release_certified', { firm: opts.firm });
+      return;
+    }
+    const rows = await predicateRetireGraduatedPromoted(sql, opts);
+    for (const r of rows) {
+      summary.retirements.push({ bench_row_id: r.bench_row_id, reason: 'allocator_release_certified', was_graduated: true });
+    }
+  } catch (e) {
+    pushRowError(summary, 'retire(allocator_release_certified)', e);
+  }
 }
 
 type GraduatePredicateFn = (sql: Sql, opts: CliOptions) => Promise<{ bench_row_id: number }[]>;
@@ -4576,6 +4600,41 @@ export async function predicateGraduatePa(sql: Sql, opts: CliOptions): Promise<{
               WHERE ls.sim_account_id = forward_test_bench.sim_account_id
                 AND ls.role = 'bench'
                 AND lp.closed_at IS NULL
+           )
+       ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
+     RETURNING id AS bench_row_id
+  `;
+}
+
+export async function predicateRetireGraduatedPromoted(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number }[]> {
+  // #1216 — stale terminal-row leak. Graduation (predicateGraduateEval/Pa above) latches
+  // status='graduated' but never retires the bench row. Once the winner is fully graduated
+  // AND already holds a healthy role='live', is_enabled seat on the same account, the
+  // forward-test is complete — yet audit_evidence_velocity_allocator().bench_without_live
+  // only matches a role='bench' seat, so the graduated-and-gone-live row is flagged as
+  // divergence forever. Retire it (terminal, reason='allocator_release_certified' — the
+  // #1112 precedent for a graduated→live-promoted bench row).
+  //
+  // This mutates ONLY forward_test_bench. The role='live' seat is healthy and MUST NOT be
+  // touched, so this predicate is deliberately NOT routed through retirePredicate /
+  // disableBenchLiveStrategyPairs (STEP 2), which stands down the companion role='bench'
+  // seat — there is no bench seat here, and disabling the live seat would strand a proven
+  // live strategy. The shared open-bench-position race clause is likewise omitted: it keys
+  // on role='bench' and can never match these rows.
+  return sql<{ bench_row_id: number }[]>`
+    UPDATE forward_test_bench
+       SET status = 'retired',
+           retired_at = now(),
+           retire_reason = 'allocator_release_certified'
+     WHERE status = 'graduated'
+       AND retire_reason IS NULL
+       AND retired_at IS NULL
+       AND EXISTS (
+             SELECT 1 FROM live_strategies ls
+              WHERE ls.winner_id = forward_test_bench.winner_id
+                AND ls.sim_account_id = forward_test_bench.sim_account_id
+                AND ls.role = 'live'
+                AND ls.is_enabled = true
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
      RETURNING id AS bench_row_id
