@@ -121,6 +121,18 @@ BEGIN
     ) THEN
       RAISE EXCEPTION '#1216 refused: exact prior #1216 reconciliation state has drifted';
     END IF;
+    -- Independent of what the receipts claim: assert the seven benches are ACTUALLY retired with
+    -- allocator_release_certified and their winner/account bindings match the receipts. A
+    -- corrupted-but-namespace-correct receipt set must NOT let us return "idempotent" while the
+    -- leak still stands.
+    IF (SELECT count(*) FROM evidence_velocity_ledger_reconciliation_decisions d
+        JOIN forward_test_bench b
+          ON b.id=d.bench_id AND b.winner_id=d.winner_id AND b.sim_account_id=d.sim_account_id
+        WHERE d.decision_key LIKE '1216:%'
+          AND b.status='retired' AND b.retire_reason='allocator_release_certified' AND b.retired_at IS NOT NULL
+       ) <> 7 THEN
+      RAISE EXCEPTION '#1216 refused: prior #1216 receipts present but the seven benches are not all retired as allocator_release_certified';
+    END IF;
     RAISE NOTICE '#1216 idempotent: exact seven decision receipts already applied';
     RETURN;
   END IF;

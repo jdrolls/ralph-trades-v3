@@ -968,4 +968,65 @@ describe('Scenario 9: #798 — graduation keyed to execution fidelity, not perfo
       throw new Error('intentional rollback');
     }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
   });
+
+  // Adversarial correlation: the predicate's EXISTS keys on BOTH winner_id AND sim_account_id.
+  // Prove that protection is load-bearing — a live seat that matches only one column must NOT retire.
+  async function seedAdversarial(
+    tx: ReturnType<typeof postgres>, mode: 'diff-account' | 'diff-winner'
+  ): Promise<{ benchId: number }> {
+    await tx`INSERT INTO forward_test_config (firm, target_bench_size, target_pa_slots, target_eval_slots, enabled)
+             VALUES ('apex', 5, 3, 2, true) ON CONFLICT (firm) DO NOTHING`;
+    const mkAcct = async () => (await tx<{ id: number }[]>`
+      INSERT INTO sim_accounts (name, tradovate_account_id, environment, is_active, balance, role)
+      VALUES ('adv_' || gen_random_uuid()::text, 'ADV-' || substr(gen_random_uuid()::text,1,8), 'demo', true, 50000, 'bench')
+      RETURNING id`)[0].id;
+    const run = (await tx<{ id: string }[]>`
+      INSERT INTO runs (id, parameters, parameter_hash, backtest_start, backtest_end)
+      VALUES (gen_random_uuid(), '{}'::jsonb, 'h_' || gen_random_uuid()::text, NOW() - INTERVAL '90 days', NOW() - INTERVAL '60 days')
+      RETURNING id`)[0].id;
+    const mkWinner = async () => (await tx<{ id: string }[]>`
+      INSERT INTO winners (id, run_id, strategy_type_id, instrument_id, parameters, net_profit, trials_at_discovery, status, validated_at, phase1_score, phase2_score, edge_status)
+      VALUES (gen_random_uuid(), ${run}, 'test_1216', 'NQ.v.0', '{}'::jsonb, 500, 100, 'validated', NOW() - INTERVAL '50 days', 0.85, 0.85, 'edge_validated')
+      RETURNING id`)[0].id;
+    const saBench = await mkAcct();
+    const wBench = await mkWinner();
+    // Live seat placement: matches exactly ONE of the bench row's (winner, account) columns.
+    const liveWinner = mode === 'diff-winner' ? await mkWinner() : wBench;
+    const liveAcct = mode === 'diff-account' ? await mkAcct() : saBench;
+    await tx`INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, role, execution_status, execution_verified_at)
+             VALUES (${liveWinner}, ${liveAcct}, true, 'live', 'execution_verified', ${new Date()})`;
+    const bench = await tx<{ id: number }[]>`
+      INSERT INTO forward_test_bench (winner_id, firm, sim_account_id, status, backtest_expectancy_per_trade,
+        backtest_pa_score_at_enrollment, backtest_eval_score_at_enrollment, backtest_training_end_date,
+        expected_weekly_trades, enrolled_at, graduated_eval_at, graduated_pa_at, forward_score_pa, forward_score_eval,
+        sim_trade_count, sim_eligible_session_count, sim_session_count, quarantine_events)
+      VALUES (${wBench}, 'apex', ${saBench}, 'graduated', 5.00, 0.85, 0.85, (NOW() - INTERVAL '20 days')::date, 10,
+        NOW() - INTERVAL '20 days', NOW(), NOW(), 0.85, 0.85, 100, 4, 4, 0)
+      RETURNING id`;
+    return { benchId: bench[0].id };
+  }
+
+  test('#1216: does NOT retire when the role=live seat is the same winner on a DIFFERENT account', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      const { benchId } = await seedAdversarial(tx as unknown as ReturnType<typeof postgres>, 'diff-account');
+      const retired = await mod.predicateRetireGraduatedPromoted(tx as never, { firm: 'apex' } as never);
+      expect(retired.map((r) => r.bench_row_id)).not.toContain(benchId);
+      const row = await tx<{ status: string }[]>`SELECT status FROM forward_test_bench WHERE id = ${benchId}`;
+      expect(row[0].status).toBe('graduated');
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
+
+  test('#1216: does NOT retire when the role=live seat is a DIFFERENT winner on the same account', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      const { benchId } = await seedAdversarial(tx as unknown as ReturnType<typeof postgres>, 'diff-winner');
+      const retired = await mod.predicateRetireGraduatedPromoted(tx as never, { firm: 'apex' } as never);
+      expect(retired.map((r) => r.bench_row_id)).not.toContain(benchId);
+      const row = await tx<{ status: string }[]>`SELECT status FROM forward_test_bench WHERE id = ${benchId}`;
+      expect(row[0].status).toBe('graduated');
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
 });

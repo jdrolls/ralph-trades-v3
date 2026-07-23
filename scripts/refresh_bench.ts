@@ -4497,6 +4497,12 @@ async function rotateFirm(
 async function runGraduate(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
   await graduatePhase(sql, opts, summary, 'eval', predicateGraduateEval);
   await graduatePhase(sql, opts, summary, 'pa', predicateGraduatePa);
+  // #1216 note: retiring a graduated-and-gone-live bench row is intentionally NOT done here.
+  // The role='live' promotion happens in STEP 6 (after this), so at end-of-GRADUATE the seat is
+  // still role='bench' and no row would match. Reconciliation instead runs FIRST in STEP 2 RETIRE
+  // (see retireGraduatedPromoted in runRetire) so a prior-cycle promotion is retired with the
+  // correct reason before decay/timeout can preempt it. Cleanup is therefore a RETIRE-phase
+  // concern (the `retire` and `full` commands), not the standalone `graduate` command.
 }
 
 async function retireGraduatedPromoted(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
