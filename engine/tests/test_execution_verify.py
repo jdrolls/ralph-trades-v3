@@ -499,25 +499,29 @@ def test_basis_corrected_band_not_byte_equality():
 def test_persist_rowcount_two_raises():
     db = _FakeDB(rowcount=2)
     with pytest.raises(RuntimeError):
-        xv._persist(db, 123, "verifying", "exec_failed", 0, 0, 0, 0, 0, 0.0, "bad", False)
+        xv._persist(db, 123, "verifying", "exec_failed", 0, 0, 0, 0, 0, 0, 0, 0.0, "bad", False)
 
 
 def test_persist_rowcount_one_ok():
     db = _FakeDB(rowcount=1)
-    xv._persist(db, 123, "verifying", "exec_failed", 0, 0, 0, 0, 0, 0.0, "bad", False)
+    xv._persist(db, 123, "verifying", "exec_failed", 0, 0, 0, 7, 3, 4, 0, 0.0, "bad", False)
     assert len(db.calls) == 1
     assert db.calls[0][1]["s"] == "exec_failed"
+    assert "unmatched_bt=:ubt, unmatched_live=:ulive" in db.calls[0][0]
+    assert db.calls[0][1]["m"] == 7
+    assert db.calls[0][1]["ubt"] == 3
+    assert db.calls[0][1]["ulive"] == 4
 
 
 def test_persist_dry_run_noop():
     db = _FakeDB(rowcount=1)
-    xv._persist(db, 123, "verifying", "exec_failed", 0, 0, 0, 0, 0, 0.0, "bad", True)
+    xv._persist(db, 123, "verifying", "exec_failed", 0, 0, 0, 0, 0, 0, 0, 0.0, "bad", True)
     assert db.calls == []
 
 
 def test_persist_pending_uses_two_updates_and_no_direct_verify_jump(real_sqlalchemy):
     db = _FakeDB(rowcount=1)
-    xv._persist(db, 123, "pending", "execution_verified", 0, 20, 0, 20, 2, 0.0, "ok", False)
+    xv._persist(db, 123, "pending", "execution_verified", 0, 20, 0, 20, 0, 0, 2, 0.0, "ok", False)
     assert len(db.calls) == 2
     first_stmt, first_params = db.calls[0]
     second_stmt, second_params = db.calls[1]
@@ -529,7 +533,7 @@ def test_persist_pending_uses_two_updates_and_no_direct_verify_jump(real_sqlalch
 
 def test_persist_exec_failed_can_defer_back_to_verifying_for_reverification():
     db = _FakeDB(rowcount=1)
-    xv._persist(db, 123, "exec_failed", "verifying", 0, 0, 0, 0, 0, 0.0, "needs more evidence", False)
+    xv._persist(db, 123, "exec_failed", "verifying", 0, 0, 0, 0, 0, 0, 0, 0.0, "needs more evidence", False)
     assert len(db.calls) == 1
     stmt, params = db.calls[0]
     assert "execution_status=:s" in stmt
@@ -539,7 +543,7 @@ def test_persist_exec_failed_can_defer_back_to_verifying_for_reverification():
 
 def test_persist_exec_failed_can_remain_exec_failed_after_reverification():
     db = _FakeDB(rowcount=1)
-    xv._persist(db, 123, "exec_failed", "exec_failed", 0, 2, 18, 20, 2, -50.0, "still failed", False)
+    xv._persist(db, 123, "exec_failed", "exec_failed", 0, 2, 18, 20, 0, 0, 2, -50.0, "still failed", False)
     assert len(db.calls) == 1
     stmt, params = db.calls[0]
     assert "execution_status=:s" in stmt
@@ -554,7 +558,8 @@ def test_persist_exec_failed_recovers_to_verified_via_intermediate_verifying():
     # commit back). _persist walks it through the legal intermediate 'verifying' first, then the
     # final 'verifying -> execution_verified' write — two UPDATEs, exactly like the pending path.
     db = _FakeDB(rowcount=1)
-    xv._persist(db, 254, "exec_failed", "execution_verified", 0, 20, 0, 20, 3, 0.0, "recovered", False)
+    # #1142: 14-arg signature (unmatched_bt/unmatched_live after matched).
+    xv._persist(db, 254, "exec_failed", "execution_verified", 0, 20, 0, 20, 0, 0, 3, 0.0, "recovered", False)
     assert len(db.calls) == 2
     first_stmt, first_params = db.calls[0]
     second_stmt, second_params = db.calls[1]
@@ -570,7 +575,7 @@ def test_persist_quarantined_recovers_to_verified_via_intermediate_verifying():
     # #1173: same legal-walk for a quarantined seat whose recomputed verdict is execution_verified
     # (quarantined -> execution_verified is also illegal; quarantined -> verifying is permitted).
     db = _FakeDB(rowcount=1)
-    xv._persist(db, 258, "quarantined", "execution_verified", 0, 20, 0, 20, 3, 0.0, "recovered", False)
+    xv._persist(db, 258, "quarantined", "execution_verified", 0, 20, 0, 20, 0, 0, 3, 0.0, "recovered", False)
     assert len(db.calls) == 2
     assert "execution_status='verifying'" in db.calls[0][0]
     assert db.calls[1][1]["s"] == "execution_verified"
@@ -581,9 +586,40 @@ def test_persist_exec_failed_to_verifying_stays_single_update():
     # single transition) into two writes — the intermediate step is ONLY for the illegal
     # exec_failed/quarantined -> execution_verified jump.
     db = _FakeDB(rowcount=1)
-    xv._persist(db, 123, "exec_failed", "verifying", 0, 0, 0, 0, 0, 0.0, "needs more", False)
+    xv._persist(db, 123, "exec_failed", "verifying", 0, 0, 0, 0, 0, 0, 0, 0.0, "needs more", False)
     assert len(db.calls) == 1
     assert db.calls[0][1]["s"] == "verifying"
+
+
+def test_1142_persist_seat_result_writes_null_unmatched_when_evidence_absent():
+    # #1142: a result carrying no computed backtest signal set must persist NULL, not 0.
+    # A 0 reads downstream as a VERIFIED zero-opportunity window (expected_counterfactual_signal
+    # = false -> no_counterfactual_signal), which would be a fabricated diagnosis.
+    class _Dry:
+        dry_run = False
+
+    db = _FakeDB(rowcount=1)
+    xv.persist_seat_result(db, {
+        "id": 123, "status": "exec_failed", "current_status": "verifying",
+        "t0": 0, "t1": 0, "t2": 0, "matched": 0, "regimes": 0, "pnl_gap": 0.0,
+        "reason": "no evidence",
+    }, _Dry())
+    params = db.calls[-1][1]
+    assert params["ubt"] is None and params["ulive"] is None
+
+
+def test_1142_persist_seat_result_writes_computed_unmatched_counts():
+    class _Dry:
+        dry_run = False
+
+    db = _FakeDB(rowcount=1)
+    xv.persist_seat_result(db, {
+        "id": 123, "status": "exec_failed", "current_status": "verifying",
+        "t0": 0, "t1": 0, "t2": 0, "matched": 5, "unmatched_bt": 3, "unmatched_live": 2,
+        "regimes": 0, "pnl_gap": 0.0, "reason": "counts",
+    }, _Dry())
+    params = db.calls[-1][1]
+    assert params["ubt"] == 3 and params["ulive"] == 2
 
 
 def test_defer_failsafe():

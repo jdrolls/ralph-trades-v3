@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { allocateTargets, applySelectedCertifiedReleases, assessFreshness, buildPlan, classifyEvidence, classifySeat, persistEvidenceVelocityPlan, planHash, validateExactTargets, type Action, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
+import { allocateTargets, applySelectedCertifiedReleases, assessFreshness, buildPlan, classifyEvidence, classifySeat, expectedCounterfactualSignal, persistEvidenceVelocityPlan, planHash, validateExactTargets, type Action, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
 
 const asOf = '2026-07-17T12:00:00.000Z';
 const evidence: ExecutionEvidence = { execution_status: 'execution_verified', t0_count: 0, expected_counterfactual_signal: true, signal_emitted: true, expected_gate_blocked: false, live_orders: 1, broker_fills: 1, nt_fills: 1, reconciled_fills: 1, matched: 1, unmatched_bt: 0, unmatched_live: 0, reason: null, fresh: true };
@@ -260,5 +260,27 @@ describe('#1099 evidence velocity planner', () => {
   test('accepts only explicit already-applied idempotency as a non-applied release outcome', async () => {
     const action: Action = { key: 'release-idempotent', disposition: 'release_certified', classification: 'certified', live_strategy_id: 1, winner_id: seat.winner_id, fingerprint: 'fp-1', reason: 'certified', projected_days: null };
     expect(await applySelectedCertifiedReleases([action], async (operation) => operation(async () => [{ applied: false, detail: 'idempotent: already applied' }]))).toEqual([{ applied: false, detail: 'idempotent: already applied' }]);
+  });
+});
+
+describe('#1142 pipeline-boundary seat evidence', () => {
+  test('derives a verified zero-opportunity window and keeps the seat unblocked', () => {
+    const expected = expectedCounterfactualSignal(0, 0);
+    const action = classifySeat({ ...seat, matched_trades: 0, evidence: { ...evidence, matched: 0, unmatched_bt: 0, expected_counterfactual_signal: expected, signal_emitted: null, expected_gate_blocked: false, live_orders: 0, broker_fills: 0, nt_fills: 0, reconciled_fills: 0 } }, asOf);
+    expect(expected).toBe(false); expect(action).toMatchObject({ classification: 'no_counterfactual_signal', disposition: 'keep' }); expect(action.disposition).not.toBe('blocked');
+  });
+  test('classifies an expected signal that was not emitted', () => {
+    expect(classifySeat({ ...seat, evidence: { ...evidence, expected_counterfactual_signal: true, signal_emitted: false } }, asOf)).toMatchObject({ classification: 'signal_not_emitted', disposition: 'keep' });
+  });
+  test('classifies a current gate block before the order-not-sent fallback', () => {
+    expect(classifySeat({ ...seat, evidence: { ...evidence, expected_counterfactual_signal: true, signal_emitted: true, expected_gate_blocked: true, live_orders: 0 } }, asOf)).toMatchObject({ classification: 'expected_gate_block', disposition: 'keep' });
+  });
+  test('keeps missing verifier evidence unknown and blocked', () => {
+    const expected = expectedCounterfactualSignal(null, null);
+    expect(expected).toBeNull();
+    expect(classifySeat({ ...seat, matched_trades: 0, evidence: { ...evidence, execution_status: 'verifying', t0_count: 0, expected_counterfactual_signal: expected, signal_emitted: null, expected_gate_blocked: false, live_orders: 0, broker_fills: 0, nt_fills: 0, reconciled_fills: 0, matched: null, unmatched_bt: null, unmatched_live: null } }, asOf)).toMatchObject({ classification: 'unknown_degraded', disposition: 'blocked' });
+  });
+  test('derives the counterfactual only when verifier coverage exists', () => {
+    expect(expectedCounterfactualSignal(null, null)).toBeNull(); expect(expectedCounterfactualSignal(0, 0)).toBe(false); expect(expectedCounterfactualSignal(0, 1)).toBe(true);
   });
 });

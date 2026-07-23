@@ -1307,6 +1307,10 @@ class StrategyExecutor:
                 global_daily_loss_limit=global_daily_loss_limit,
             )
         )
+        # #1142: retain current per-seat gate evidence for the allocator without
+        # turning a diagnostic write failure into a trading-loop failure.
+        self._risk_block_accum: dict[tuple[int, str], dict] = {}
+        self._risk_block_flush_at: float = 0.0
 
         # Strategy modules (lazy loaded)
         self._strategy_modules: dict[str, object] = {}
@@ -1322,6 +1326,57 @@ class StrategyExecutor:
         # Hot-reload: check for strategy changes every 60s
         self._last_reload_check: float = 0.0
         self._reload_interval: float = 60.0
+
+    def _accumulate_risk_block_events(self, reasons: dict[int, str]) -> None:
+        """Best-effort, bounded persistence of current per-seat risk blocks (#1142)."""
+        try:
+            # Naive-UTC is this file's storage convention for every other timestamp;
+            # only session_date is ET, because that is the trading-session boundary.
+            observed_at = datetime.utcnow()
+            session_date = datetime.now(ET).date()
+            for live_strategy_id, reason in reasons.items():
+                # Keyed by session_date too, so a flush spanning the ET session
+                # boundary never attributes yesterday's blocks to today's row.
+                key = (live_strategy_id, session_date, reason)
+                entry = self._risk_block_accum.get(key)
+                if entry is None:
+                    self._risk_block_accum[key] = {"count": 1, "first_at": observed_at, "last_at": observed_at}
+                else:
+                    entry["count"] += 1
+                    entry["last_at"] = observed_at
+            dropped = 0
+            while len(self._risk_block_accum) > 5000:
+                self._risk_block_accum.pop(next(iter(self._risk_block_accum)))
+                dropped += 1
+            if dropped:
+                log.warning("risk_block_accumulator_capped: dropped_oldest=%d retained=%d", dropped, len(self._risk_block_accum))
+
+            now = _time_mod.monotonic()
+            if not self._risk_block_accum or now < self._risk_block_flush_at:
+                return
+            from sqlalchemy import text
+            with get_db() as db:
+                for (live_strategy_id, entry_session_date, reason), entry in self._risk_block_accum.items():
+                    last_at = entry["last_at"]
+                    db.execute(
+                        text("""
+                            INSERT INTO live_risk_block_events
+                              (live_strategy_id, session_date, reason, block_count, first_blocked_at, last_blocked_at)
+                            VALUES (:sid, :session_date, :reason, :block_count, :first_at, :last_at)
+                            ON CONFLICT (live_strategy_id, session_date, reason) DO UPDATE
+                            SET block_count = live_risk_block_events.block_count + EXCLUDED.block_count,
+                                last_blocked_at = GREATEST(live_risk_block_events.last_blocked_at, EXCLUDED.last_blocked_at)
+                        """),
+                        {"sid": live_strategy_id, "session_date": entry_session_date, "reason": reason,
+                         "block_count": entry["count"], "first_at": entry["first_at"], "last_at": last_at},
+                    )
+            self._risk_block_accum.clear()
+            self._risk_block_flush_at = now + 60.0
+        except Exception as exc:  # noqa: BLE001 — diagnostic persistence must never interrupt trading
+            self._risk_block_flush_at = _time_mod.monotonic() + 60.0
+            while len(self._risk_block_accum) > 5000:
+                self._risk_block_accum.pop(next(iter(self._risk_block_accum)))
+            log.warning("risk_block_event_flush_failed: retained=%d error=%s", len(self._risk_block_accum), str(exc))
 
     @staticmethod
     def _feature_router_from_db(db: object) -> FeatureRouter:
@@ -12265,6 +12320,10 @@ class StrategyExecutor:
                 # self.concurrent_dispatch, else serially. All gating already ran
                 # above; this is the only place the broker is hit for entries.
                 await self._dispatch_collected(to_dispatch)
+
+                # #1142: diagnostic gate evidence is recorded AFTER dispatch so its
+                # throttled DB write can never sit in front of an order send (#409).
+                self._accumulate_risk_block_events(_dbg_risk_reasons)
 
                 # V4.1.5: Log pipeline stats every 5 minutes for diagnosis
                 if not hasattr(self, '_last_pipeline_log'):
