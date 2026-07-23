@@ -238,11 +238,11 @@ def upsert_score(
         INSERT INTO winner_firm_scores
             (winner_id, firm, account_size, eval_pass_rate, eval_avg_days,
              eval_score, pa_survival_rate, pa_avg_cycles, pa_avg_extracted,
-             pa_score, contract_compatible, data_end_timestamp,
+             pa_score, pa_consistency_violation_rate, contract_compatible, data_end_timestamp,
              score_version, error_message, scoring_duration_ms,
              news_safe, news_pct_pnl, news_n_trades_in_lockout, scored_at)
         VALUES
-            (:wid, :firm, :acct, :epr, :ead, :es, :psr, :pac, :pae, :ps,
+            (:wid, :firm, :acct, :epr, :ead, :es, :psr, :pac, :pae, :ps, :pvr,
              :cc, :det, :ver, NULL, :dur,
              :news_safe, :news_pct_pnl, :news_n, NOW())
         ON CONFLICT (winner_id, firm, account_size)
@@ -254,6 +254,7 @@ def upsert_score(
             pa_avg_cycles = EXCLUDED.pa_avg_cycles,
             pa_avg_extracted = EXCLUDED.pa_avg_extracted,
             pa_score = EXCLUDED.pa_score,
+            pa_consistency_violation_rate = EXCLUDED.pa_consistency_violation_rate,
             contract_compatible = EXCLUDED.contract_compatible,
             data_end_timestamp = EXCLUDED.data_end_timestamp,
             score_version = EXCLUDED.score_version,
@@ -268,7 +269,8 @@ def upsert_score(
         "epr": result["eval_pass_rate"], "ead": result["eval_avg_days"],
         "es": result["eval_score"], "psr": result["pa_survival_rate"],
         "pac": result["pa_avg_cycles"], "pae": result["pa_avg_extracted"],
-        "ps": result["pa_score"], "cc": bool(result["contract_compatible"]),
+        "ps": result["pa_score"], "pvr": result.get("pa_violation_rate", 0.0),
+        "cc": bool(result["contract_compatible"]),
         "det": data_end_ts, "ver": CURRENT_SCORE_VERSION, "dur": duration_ms,
         # News-exposure columns: only populated for firm='bulenox' by the
         # scorer (V4.1.33 / issue #186). For all other firms the result dict

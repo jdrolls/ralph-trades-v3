@@ -46,7 +46,7 @@ from src.core.news_exposure import compute_news_exposure
 # Bump CURRENT_SCORE_VERSION when any FirmConfig field changes or when the
 # scoring math changes. The nightly sweep re-scores rows where
 # score_version < CURRENT_SCORE_VERSION.
-CURRENT_SCORE_VERSION = 5  # V4.1.33 (issue #186) — Bulenox news-lockout-aware scoring; news_safe / news_pct_pnl persisted for firm='bulenox'
+CURRENT_SCORE_VERSION = 6  # V5.2 (issue #405) — consistency-aware score_for_pa; pa_consistency_violation_rate persisted
 
 
 # ==============================================================================
@@ -1110,6 +1110,7 @@ def score_winner_for_firm(
             "pa_avg_cycles": 0.0,
             "pa_avg_extracted": 0.0,
             "pa_score": 0.0,
+            "pa_violation_rate": 0.0,
             "apex_score": apex_score,
             "winner_mode": winner_mode,
             "news_safe": None,
@@ -1197,6 +1198,7 @@ def score_winner_for_firm(
             "pa_avg_cycles": 0.0,
             "pa_avg_extracted": 0.0,
             "pa_score": 0.0,
+            "pa_violation_rate": 0.0,
             "apex_score": apex_score,
             "winner_mode": winner_mode,
             "data_end_timestamp": data_end_timestamp,
@@ -1241,7 +1243,12 @@ def score_winner_for_firm(
         market_edge,
     )
     pa_score_val = score_for_pa(
-        {"survival_rate_90d": pa_result["survival_rate"], "avg_total_extracted": pa_result["avg_total_extracted"]},
+        {
+            "survival_rate_90d": pa_result["survival_rate"],
+            "avg_total_extracted": pa_result["avg_total_extracted"],
+            "avg_payout_cycles": pa_result["avg_payout_cycles"],
+            "consistency_violation_rate": pa_result["consistency_violation_rate"],
+        },
     )
 
     return {
@@ -1254,6 +1261,7 @@ def score_winner_for_firm(
         "pa_avg_cycles": pa_result["avg_payout_cycles"],
         "pa_avg_extracted": pa_result["avg_total_extracted"],
         "pa_score": pa_score_val,
+        "pa_violation_rate": pa_result["consistency_violation_rate"],
         "apex_score": apex_score,
         "winner_mode": winner_mode,
         "data_end_timestamp": data_end_timestamp,
@@ -1394,6 +1402,7 @@ def score_winner_all_firms_batched(
             "eval_pass_rate": 0.0, "eval_avg_days": 0.0, "eval_score": 0.0,
             "pa_survival_rate": 0.0, "pa_avg_cycles": 0.0,
             "pa_avg_extracted": 0.0, "pa_score": 0.0,
+            "pa_violation_rate": 0.0,
             "apex_score": apex_score, "winner_mode": winner_mode,
         }
         for p in valid_pairs:
@@ -1449,6 +1458,7 @@ def score_winner_all_firms_batched(
                 "eval_pass_rate": 0.0, "eval_avg_days": 0.0, "eval_score": 0.0,
                 "pa_survival_rate": 0.0, "pa_avg_cycles": 0.0,
                 "pa_avg_extracted": 0.0, "pa_score": 0.0,
+                "pa_violation_rate": 0.0,
                 "apex_score": apex_score, "winner_mode": winner_mode,
                 "news_safe": news_safe,
                 "news_pct_pnl": news_pct_pnl,
@@ -1468,8 +1478,12 @@ def score_winner_all_firms_batched(
                 market_edge,
             )
             pa_score_val = score_for_pa(
-                {"survival_rate_90d": pa_result["survival_rate"],
-                 "avg_total_extracted": pa_result["avg_total_extracted"]},
+                {
+                    "survival_rate_90d": pa_result["survival_rate"],
+                    "avg_total_extracted": pa_result["avg_total_extracted"],
+                    "avg_payout_cycles": pa_result["avg_payout_cycles"],
+                    "consistency_violation_rate": pa_result["consistency_violation_rate"],
+                },
             )
             results[(firm, size)] = {
                 "error": None,
@@ -1481,6 +1495,7 @@ def score_winner_all_firms_batched(
                 "pa_avg_cycles": pa_result["avg_payout_cycles"],
                 "pa_avg_extracted": pa_result["avg_total_extracted"],
                 "pa_score": pa_score_val,
+                "pa_violation_rate": pa_result["consistency_violation_rate"],
                 "apex_score": apex_score,
                 "winner_mode": winner_mode,
                 "news_safe": news_safe,

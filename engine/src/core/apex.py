@@ -1983,18 +1983,38 @@ def score_for_eval(eval_result: dict, market_edge: dict) -> float:
 
 def score_for_pa(pa_result: dict) -> float:
     """
-    V5.1 PA mode scoring — dollar extraction EV.
+    V5.2 PA mode scoring — withdrawal-eligible dollar extraction EV (issue #405).
 
-    Score = survival_rate × avg_total_extracted.
-    This is the expected dollar extraction per PA account.
+    Score = survival_rate × avg_total_extracted
+            × consistency_factor × cycle_factor
 
-    Unlike eval scoring (0-100 normalized), this returns raw dollar EV
-    which is the actual business metric.
+    - consistency_factor = (1 - consistency_violation_rate)^2
+      Penalizes strategies whose simulated daily-P&L distribution trips the
+      firm's max-day/total-profit consistency rule. violation_rate is computed
+      by the PA sim per payout-cycle attempt under the FIRM's
+      pa_consistency_threshold (bulenox 0.40 ≠ apex 0.50), so this term is
+      firm-parameterized via the sim inputs. Squared: violating on half the
+      cycle attempts costs 75% of the score.
+    - cycle_factor = avg_payout_cycles / (avg_payout_cycles + 1)
+      N smaller completed payout cycles beat one large unwithdrawable
+      balance: at equal extraction, more cycles always scores higher.
+
+    Still dollar-scaled (both factors ≤ 1), so downstream dollar thresholds
+    (settings.ralph_min_pa_extraction_ev) keep their semantics — the score is
+    now "consistency-adjusted extraction EV".
+
+    Keys are accessed strictly: a caller passing a stripped dict (the pre-#405
+    bug) must fail loudly with KeyError, not silently score with the old formula.
     """
-    survival_rate = pa_result.get("survival_rate_90d", 0)
-    avg_extracted = pa_result.get("avg_total_extracted", 0)
+    survival_rate = pa_result["survival_rate_90d"]
+    avg_extracted = pa_result["avg_total_extracted"]
+    avg_cycles = pa_result["avg_payout_cycles"]
+    violation_rate = pa_result["consistency_violation_rate"]
 
-    return survival_rate * avg_extracted
+    consistency_factor = (1.0 - violation_rate) ** 2
+    cycle_factor = avg_cycles / (avg_cycles + 1.0)
+
+    return survival_rate * avg_extracted * consistency_factor * cycle_factor
 
 
 def _run_eval_simulation(
