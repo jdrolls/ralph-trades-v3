@@ -14,6 +14,7 @@ coincidence can't be false-labelled a match.
 from __future__ import annotations
 
 import importlib.util
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -47,8 +48,9 @@ def _live(open_hhmm, close_hhmm=None, action="Buy"):
 
 
 # ── _position_window_applies gate: single-position seats only (anti-masking) ──
-def test_gate_applies_for_single_position_grid_signature():
-    # max_positions == 1 AND BT > live * ratio AND live > 0.
+def test_gate_applies_for_single_position_divergence():
+    # #1195: positive held-window evidence applies below the old grid-only 10x ratio.
+    assert M._position_window_applies(1, 6, 1) is True
     assert M._position_window_applies(1, 154, 1) is True
 
 
@@ -64,10 +66,9 @@ def test_gate_skips_uncapped_seat_max_positions_none():
     assert M._position_window_applies(None, 154, 1) is False
 
 
-def test_gate_skips_non_grid_low_ratio():
-    # BT not >> live -> not the C_FLAT_GATE signature -> byte-identical classification.
-    assert M._position_window_applies(1, 9, 1) is False       # 9 == 1*ratio-1, not strictly >
-    assert M._position_window_applies(1, 20, 3) is False       # 20 <= 3*10
+def test_gate_skips_when_bt_does_not_exceed_live():
+    assert M._position_window_applies(1, 1, 1) is False
+    assert M._position_window_applies(1, 3, 3) is False
 
 
 def test_gate_skips_zero_live():
@@ -104,6 +105,35 @@ def test_grid_reentries_inside_held_window_are_suppressed():
     # strictly inside -> suppressed. 16:00 kept (boundary == closed_at, not strictly inside).
     assert [str(e["time"].time()) for e in out] == ["14:00:00", "16:00:00"]
     assert "suppressed 3 BT re-entries" in note and "max_positions model" in note
+
+
+def test_sid_561_shape_does_not_raise_expected_not_emitted(monkeypatch):
+    # #1195 live evidence: one M2K position opened with the first signal and remained
+    # held through five later signal-only BT entries. The positive held window reduces
+    # BT=6 to BT=1 before signal parity, so no Category I finding remains.
+    live = [_live("14:55", None)]
+    bt = [
+        _e("14:55"), _e("15:00"), _e("16:55"),
+        _e("17:40"), _e("18:15"), _e("19:15"),
+    ]
+    assert M._position_window_applies(1, len(bt), len(live)) is True
+    out, note = M.apply_position_window_to_bt_entries(bt, live, timing_tolerance_secs=60)
+    assert len(out) == 1
+    assert "suppressed 5 BT re-entries" in note
+
+    monkeypatch.setattr(M, "_is_data_fresh_for_strategy", lambda *_: ("fresh", "ok"))
+    records = M.compute_signal_parity(
+        strats=[(561,)],
+        pos_map={561: live},
+        log_info={"signal_emit_by_strategy": {561: 1}},
+        bench_strategy_ids=set(),
+        target_date=date(2026, 6, 22),
+        run_backtests=True,
+        bt_entry_counts={561: len(out)},
+    )
+    _, findings = M.render_signal_parity(records)
+    assert records[0]["expected_but_not_emitted"] == 0
+    assert findings == []
 
 
 def test_grid_scalp_shape_collapses_to_a_match():

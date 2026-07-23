@@ -10,7 +10,7 @@ the BT count, and is bounded by live's actual gate-fire timestamp (never specula
 from __future__ import annotations
 
 import importlib.util
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -44,6 +44,76 @@ def _dt(hhmm):
 
 
 ENTRIES = [_e("14:00"), _e("14:30"), _e("15:00"), _e("15:30"), _e("16:00")]
+
+
+class _RowsResult:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def fetchall(self):
+        return self._rows
+
+
+class _RiskEvidenceDb:
+    def __init__(self, rows):
+        self.rows = rows
+        self.statement = ""
+        self.params = None
+
+    def execute(self, statement, params):
+        self.statement = str(statement)
+        self.params = params
+        return _RowsResult(self.rows)
+
+
+# ── #1195 persisted cross-day max-drawdown evidence ─────────────────────────
+def test_persisted_prior_day_breach_filters_next_day_entries():
+    db = _RiskEvidenceDb([(278, datetime(2026, 6, 21, 13, 47, 27))])
+    log = {
+        "emergency_disabled_strategy_ids": set(),
+        "risk_gate_cutoff_ts_by_strategy": {},
+    }
+
+    added = M.hydrate_persisted_max_drawdown_evidence(db, date(2026, 6, 22), log)
+    out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 278, log)
+
+    assert added == 1
+    assert log["emergency_disabled_strategy_ids"] == {278}
+    assert out == []
+    assert "emergency_disable" in note
+
+
+def test_persisted_query_requires_current_breach_and_excludes_future_events():
+    db = _RiskEvidenceDb([])  # recovered/future rows are excluded by the SQL predicate
+    log = {
+        "emergency_disabled_strategy_ids": set(),
+        "risk_gate_cutoff_ts_by_strategy": {},
+    }
+
+    added = M.hydrate_persisted_max_drawdown_evidence(db, date(2026, 6, 22), log)
+
+    assert added == 0
+    assert log["emergency_disabled_strategy_ids"] == set()
+    assert "WITH latest_non_real_blowout AS" in db.statement
+    assert "ORDER BY strategy_id, occurred_at DESC" in db.statement
+    assert "COALESCE(ls.total_pnl, 0) + COALESCE(ls.historical_pnl, 0)" in db.statement
+    assert "<= -ls.max_drawdown" in db.statement
+    assert "be.occurred_at <= :audit_end" in db.statement
+    assert db.params["audit_end"].date() == date(2026, 6, 23)
+
+
+def test_persisted_evidence_preserves_earlier_live_log_cutoff():
+    db = _RiskEvidenceDb([(278, datetime(2026, 6, 22, 15, 0))])
+    earlier = datetime(2026, 6, 22, 14, 30)
+    log = {
+        "emergency_disabled_strategy_ids": {278},
+        "risk_gate_cutoff_ts_by_strategy": {278: earlier},
+    }
+
+    added = M.hydrate_persisted_max_drawdown_evidence(db, date(2026, 6, 22), log)
+
+    assert added == 0
+    assert log["risk_gate_cutoff_ts_by_strategy"][278] == earlier
 
 
 # ── anti-masking: no evidence => never suppress ──────────────────────────────
