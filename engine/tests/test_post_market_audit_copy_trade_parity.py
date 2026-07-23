@@ -88,6 +88,75 @@ def test_reconstruct_copy_trade_mirror_pnl_si_roundtrips():
     assert [round(rt["pnl"], 2) for rt in result["roundtrips"]] == [-100.00, -425.00]
 
 
+def _load_apex_instrument_config():
+    """Load ApexPhaseSimulator.INSTRUMENT_CONFIG (the single source of truth for
+    per-root point values) from the engine, resolving the src.* import path the
+    same way the audit script does at runtime."""
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    engine_dir = repo_root / "engine"
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    from src.core.apex import ApexPhaseSimulator  # noqa: E402
+
+    return ApexPhaseSimulator.INSTRUMENT_CONFIG
+
+
+def test_copy_trade_point_value_map_matches_apex_instrument_config():
+    """#1191 drift guard: COPY_TRADE_POINT_VALUE_BY_ROOT must mirror the engine's
+    ApexPhaseSimulator.INSTRUMENT_CONFIG exactly — same roots, same values. This
+    is the single-source-of-truth enforcement: a root added to apex, or a value
+    drifting between the two maps, fails here loudly rather than silently emitting
+    a 'missing point value' warning that force-flags a spurious copy-trade finding."""
+    audit = load_post_market_audit_module()
+    copy_trade_map = audit.COPY_TRADE_POINT_VALUE_BY_ROOT
+    apex_map = {
+        root: cfg["point_value"]
+        for root, cfg in _load_apex_instrument_config().items()
+    }
+
+    missing_from_copy_trade = sorted(set(apex_map) - set(copy_trade_map))
+    assert not missing_from_copy_trade, (
+        "roots in apex INSTRUMENT_CONFIG but missing from COPY_TRADE_POINT_VALUE_BY_ROOT "
+        f"(would emit 'missing point value' warnings): {missing_from_copy_trade}"
+    )
+
+    extra_in_copy_trade = sorted(set(copy_trade_map) - set(apex_map))
+    assert not extra_in_copy_trade, (
+        "roots in COPY_TRADE_POINT_VALUE_BY_ROOT not present in apex INSTRUMENT_CONFIG: "
+        f"{extra_in_copy_trade}"
+    )
+
+    value_mismatches = {
+        root: (copy_trade_map[root], apex_map[root])
+        for root in copy_trade_map
+        if copy_trade_map[root] != apex_map[root]
+    }
+    assert not value_mismatches, (
+        f"point-value drift between copy-trade map and apex (root: (copy, apex)): {value_mismatches}"
+    )
+
+
+def test_reconstruct_copy_trade_mirror_pnl_zt_rates_no_missing_point_value_warning():
+    """#1191 regression: ZT (2-Year T-Note, point_value=2000) must reconstruct a real
+    roundtrip P&L with NO 'missing point value' warning. Reproduces strategy 558 pos
+    9585 (SimCT-Goat-2): Short 2 @ 102.7890625 -> Long 2 @ 102.78515625 = +$15.62,
+    matching the source live_positions.realized_pnl. Before the fix ZT was absent from
+    the map, so this returned $0.00 + a warning that force-flagged the finding."""
+    audit = load_post_market_audit_module()
+    result = audit.reconstruct_copy_trade_mirror_pnl(
+        [
+            _fill("Short", 102.7890625, _utc(2026, 7, 22, 14, 16), quantity=2),
+            _fill("Long", 102.78515625, _utc(2026, 7, 22, 20, 1), quantity=2),
+        ],
+        "ZT",
+    )
+    assert result["warnings"] == []
+    assert round(result["pnl"], 2) == 15.62
+    assert [round(rt["pnl"], 2) for rt in result["roundtrips"]] == [15.62]
+
+
 def test_alpha_wolf_copy_trade_parity_flags_source_positive_mirror_negative_and_suspect():
     """2026-07-06 issue shape: source +2475, mirror -525, suspect source entry."""
     audit = load_post_market_audit_module()
