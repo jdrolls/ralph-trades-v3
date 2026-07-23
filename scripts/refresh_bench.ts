@@ -52,7 +52,11 @@ type RetireReason =
   | 'upstream_demoted'
   | 'rotated_out'
   | 'cross_firm_collapse'
-  | 'edge_rejected_post_verify';
+  | 'edge_rejected_post_verify'
+  // #1216 — a fully-graduated bench row whose winner already holds a healthy role='live'
+  // seat is a completed forward-test; retiring it clears the permanent bench_without_live
+  // ledger divergence. Mirrors the #1112 owner-repair reason for a graduated→live row.
+  | 'allocator_release_certified';
 
 interface CliOptions {
   command: Command | null;
@@ -1970,6 +1974,14 @@ async function observeSim(sql: Sql, row: BenchRow): Promise<SimObservation> {
 // ============================================================================
 
 async function runRetire(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  // #1216 — retire graduated-and-gone-live rows FIRST, before the decay/timeout predicates.
+  // A row promoted to role='live' in a prior cycle's STEP 6 loses benchSeatVerified (which keys
+  // on a role='bench' seat), so `NOT benchSeatVerified` in predicateRetireDecay/Timeout would
+  // otherwise let those predicates retire it under 'decay'/'timeout' before this producer runs.
+  // Running first stamps the correct 'allocator_release_certified' reason. (Within a cycle RETIRE
+  // precedes PROMOTE, so a row promoted THIS cycle is caught at the start of the NEXT cycle's
+  // RETIRE — never preempted, since no retire predicate runs after STEP 6.)
+  await retireGraduatedPromoted(sql, opts, summary);
   await retirePredicate(sql, opts, summary, 'edge_rejected_post_verify', predicateRetireEdgeRejectedPostVerify);
   await retirePredicate(sql, opts, summary, 'decay',          predicateRetireDecay);
   await retirePredicate(sql, opts, summary, 'timeout',        predicateRetireTimeout);
@@ -4485,6 +4497,27 @@ async function rotateFirm(
 async function runGraduate(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
   await graduatePhase(sql, opts, summary, 'eval', predicateGraduateEval);
   await graduatePhase(sql, opts, summary, 'pa', predicateGraduatePa);
+  // #1216 note: retiring a graduated-and-gone-live bench row is intentionally NOT done here.
+  // The role='live' promotion happens in STEP 6 (after this), so at end-of-GRADUATE the seat is
+  // still role='bench' and no row would match. Reconciliation instead runs FIRST in STEP 2 RETIRE
+  // (see retireGraduatedPromoted in runRetire) so a prior-cycle promotion is retired with the
+  // correct reason before decay/timeout can preempt it. Cleanup is therefore a RETIRE-phase
+  // concern (the `retire` and `full` commands), not the standalone `graduate` command.
+}
+
+async function retireGraduatedPromoted(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  try {
+    if (opts.dryRun) {
+      emitDrySql(opts, 'RETIRE predicate=allocator_release_certified', { firm: opts.firm });
+      return;
+    }
+    const rows = await predicateRetireGraduatedPromoted(sql, opts);
+    for (const r of rows) {
+      summary.retirements.push({ bench_row_id: r.bench_row_id, reason: 'allocator_release_certified', was_graduated: true });
+    }
+  } catch (e) {
+    pushRowError(summary, 'retire(allocator_release_certified)', e);
+  }
 }
 
 type GraduatePredicateFn = (sql: Sql, opts: CliOptions) => Promise<{ bench_row_id: number }[]>;
@@ -4576,6 +4609,53 @@ export async function predicateGraduatePa(sql: Sql, opts: CliOptions): Promise<{
               WHERE ls.sim_account_id = forward_test_bench.sim_account_id
                 AND ls.role = 'bench'
                 AND lp.closed_at IS NULL
+           )
+       ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
+     RETURNING id AS bench_row_id
+  `;
+}
+
+export async function predicateRetireGraduatedPromoted(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number }[]> {
+  // #1216 — stale terminal-row leak. Graduation (predicateGraduateEval/Pa above) latches
+  // status='graduated' but never retires the bench row. Once the winner is fully graduated
+  // AND already holds a healthy role='live', is_enabled seat on the same account, the
+  // forward-test is complete — yet audit_evidence_velocity_allocator().bench_without_live
+  // only matches a role='bench' seat, so the graduated-and-gone-live row is flagged as
+  // divergence forever. Retire it (terminal, reason='allocator_release_certified' — the
+  // #1112 precedent for a graduated→live-promoted bench row).
+  //
+  // This mutates ONLY forward_test_bench. The role='live' seat is healthy and MUST NOT be
+  // touched, so this predicate is deliberately NOT routed through retirePredicate /
+  // disableBenchLiveStrategyPairs (STEP 2), which stands down the companion role='bench'
+  // seat — there is no bench seat here, and disabling the live seat would strand a proven
+  // live strategy. The shared open-bench-position race clause is likewise omitted: it keys
+  // on role='bench' and can never match these rows.
+  return sql<{ bench_row_id: number }[]>`
+    UPDATE forward_test_bench
+       SET status = 'retired',
+           retired_at = now(),
+           retire_reason = 'allocator_release_certified'
+     WHERE status = 'graduated'
+       AND retire_reason IS NULL
+       AND retired_at IS NULL
+       -- Require BOTH graduation phases complete. status='graduated' alone is not proof:
+       -- predicateGraduateEval sets status='graduated' stamping only graduated_eval_at, and
+       -- predicateGraduatePa independently stamps only graduated_pa_at — so a one-phase row is
+       -- still 'graduated'. Retiring it here would terminate the forward-test before its other
+       -- phase completes. Only a fully (eval+pa) graduated, gone-live row is a completed test.
+       AND graduated_eval_at IS NOT NULL
+       AND graduated_pa_at IS NOT NULL
+       AND EXISTS (
+             SELECT 1 FROM live_strategies ls
+              WHERE ls.winner_id = forward_test_bench.winner_id
+                AND ls.sim_account_id = forward_test_bench.sim_account_id
+                AND ls.role = 'live'
+                AND ls.is_enabled = true
+                -- Only retire when the live seat is genuinely proven. A role='live' seat that is
+                -- still 'verifying'/'exec_failed'/quarantined is NOT a completed promotion, so the
+                -- bench row stays visible rather than being silently retired. Mirrors the #1216
+                -- reconciliation migration's per-row manifest (role='live' AND execution_verified).
+                AND ls.execution_status = 'execution_verified'
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
      RETURNING id AS bench_row_id
