@@ -1,6 +1,22 @@
 -- #1214: `lane_over_capacity` freezes only the affected exact target instead of
 -- aborting the allocator. Also repairs #1148 / PR #1151's omitted `research_cap`
 -- entries in both assert_evidence_velocity_plan_body_valid inline allowlists.
+--
+-- DEPLOY ORDER — apply this migration BEFORE (or with) the code that can emit the new
+-- literal. The new allowlists are a strict superset, so applying early is always safe;
+-- applying late means a plan carrying `lane_over_capacity` RAISEs inside
+-- assert_evidence_velocity_plan_body_valid on the persist trigger and aborts the nightly
+-- allocator transaction — the same failure class #1214 exists to remove.
+--
+-- Both tables are owned by `postgres`, not `ralph`, so apply as the owner:
+--   ssh ralph-live "sudo -n -u postgres psql -d ralph -v ON_ERROR_STOP=1 -f -" \
+--     < scripts/migrate_2026-07-23_evidence_velocity_lane_over_capacity.sql
+-- Pre-flight identity + closed-set probe (read-only), per the 2026-07-15 convention:
+--   SELECT current_database(), current_setting('port');
+--   SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+--     WHERE conrelid IN ('evidence_velocity_target_allocations'::regclass,
+--                        'evidence_velocity_target_blockers'::regclass) AND contype='c';
+-- Re-runnable: every statement is DROP IF EXISTS + ADD, or CREATE OR REPLACE.
 BEGIN;
 
 ALTER TABLE evidence_velocity_target_allocations

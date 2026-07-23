@@ -39,6 +39,10 @@ describe('wiring — both authoritative enrollment paths enforce the exact-targe
     src.indexOf('async function runEnrollVerificationCohort'),
     src.indexOf('async function resolveVerificationCohortFirm'),
   );
+  const reEnrollBody = src.slice(
+    src.indexOf('async function reEnrollOne'),
+    src.indexOf('async function isInstrumentActive'),
+  );
   const helper = src.slice(
     src.indexOf('async function checkExactTargetLaneCap'),
     src.indexOf('type EnrollmentScope'),
@@ -57,6 +61,19 @@ describe('wiring — both authoritative enrollment paths enforce the exact-targe
   test('runEnrollVerificationCohort checks the cap after its sl-floor guard', () => {
     expect(cohortBody).toContain('checkExactTargetLaneCap(sql, winnerId)');
     expect(cohortBody.indexOf('checkSlFloor(sql, winnerId)')).toBeLessThan(cohortBody.indexOf('checkExactTargetLaneCap'));
+  });
+
+  // The three paths below are EVERY path that INSERTs a forward_test_bench row and
+  // enables a role='bench' live_strategies row. If a fourth is ever added, it needs
+  // this guard too — otherwise #1214's over-capacity recurrence hole reopens.
+  test('reEnrollOne (--re-enroll operator path) checks the cap before its leakage guards', () => {
+    expect(reEnrollBody).toContain('checkExactTargetLaneCap(sql, winnerId)');
+    expect(reEnrollBody.indexOf('checkSlFloor(sql, winnerId)')).toBeLessThan(reEnrollBody.indexOf('checkExactTargetLaneCap'));
+    expect(reEnrollBody.indexOf('checkExactTargetLaneCap')).toBeLessThan(reEnrollBody.indexOf('INSERT INTO forward_test_bench'));
+  });
+
+  test('every bench-seat producer is covered — exactly three call sites', () => {
+    expect(src.split('await checkExactTargetLaneCap(').length - 1).toBe(3);
   });
 
   test('helper mirrors the authoritative exact-lane discriminators', () => {

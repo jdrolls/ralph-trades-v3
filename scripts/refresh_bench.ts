@@ -4170,6 +4170,19 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
     }
   }
 
+  // Issue #1214 — per-exact-target four-lane cap (fail-closed). Same posture as the
+  // #653 floor above: --re-enroll INSERTs a bench seat + enables a role='bench'
+  // live_strategies row WITHOUT routing through tryEnrollOne, so an operator re-enroll
+  // onto an already-full exact target would silently recreate the over-capacity state
+  // that #1212 had to reconcile by hand. Retire a seat on that target first.
+  {
+    const laneCap = await checkExactTargetLaneCap(sql, winnerId);
+    if (!laneCap.ok) {
+      process.stderr.write(`refresh_bench: --re-enroll refused — winner ${winnerId} ${laneCap.reason}: its exact catalog target already holds ${EXACT_TARGET_LANE_CAP} enabled bench lanes; retire a seat on that target first\n`);
+      return 3;
+    }
+  }
+
   // Step 3: re-run guards.
   try {
     await assertNoLookAheadLeakage(sql, winnerId);
