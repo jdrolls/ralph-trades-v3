@@ -735,6 +735,19 @@ rc=0; ( NIGHTLY_BATCH_JOBS="ibkr-backfill" run_batch ) >/dev/null 2>&1 || rc=$?
     && ok "explicit override dispatches the backfill end-to-end" || bad "explicit ibkr-backfill override did not dispatch (rc=$rc)"
 rm -rf "$T"
 
+# S40 — #1199: the scheduled winner producer covers every seated winner. Pin
+# the dispatcher itself and reject any scheduled refresh_winner_scores producer
+# that narrows back to --live.
+echo "S40: scheduled winner refresh uses --seated, never --live"
+grep -qF 'refresh_winner_scores.py --seated --trigger weekly' "$SRC" \
+    && ok "winner-refresh dispatcher uses --seated" || bad "winner-refresh dispatcher is not --seated"
+if rg -n 'refresh_winner_scores\.py --live' "$THIS_DIR" \
+    --glob '*.sh' --glob '*.service' --glob '*.timer' >/dev/null 2>&1; then
+    bad "a scheduled refresh_winner_scores producer still uses --live"
+else
+    ok "no scheduled refresh_winner_scores producer uses --live"
+fi
+
 echo "═══════════════════════════════"
 echo "PASS=$PASS FAIL=$FAIL"
 [[ "$FAIL" == "0" ]] && { echo "ALL PASS"; exit 0; } || { echo "FAILURES PRESENT"; exit 1; }

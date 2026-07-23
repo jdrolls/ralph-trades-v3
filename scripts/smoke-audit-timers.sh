@@ -102,7 +102,7 @@ if [ "$BOX" = "discovery" ]; then
         ralph-edge-validate ralph-firm-score ralph-ft-funnel
         ralph-health-check ralph-winner-refresh
     )
-    HEAVY=( ralph-nightly-batch )   # pauses + restarts the discovery engine (#535)
+    HEAVY=( ralph-nightly-batch ralph-weekend-refresh ) # pause + restart discovery engine (#535, #1199)
 else # live
     SAFE=(
         ralph-backfill-silent-watchdog ralph-db-backup ralph-stats-refresh

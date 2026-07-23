@@ -166,6 +166,28 @@ seated_coverage_alert() {
         "$missing" "${total:-?}" "$floor"
 }
 
+# issue #1199 — ratio-based full-population freshness floor. The completed
+# weekend-sweep marker gates this check so daily health runs cannot page before
+# the first authoritative --all sweep has completed.
+population_coverage_alert() {
+    local fresh="$1"
+    local total="$2"
+    local floor="$3"
+    local sweep_complete="$4"
+    local percent
+
+    [[ "$sweep_complete" == "1" ]] || return 0
+    is_nonnegative_integer "$fresh" || return 0
+    is_nonnegative_integer "$total" || return 0
+    is_nonnegative_integer "$floor" || return 0
+    (( total > 0 && fresh <= total && floor <= 100 )) || return 0
+    (( fresh * 100 < total * floor )) || return 0
+
+    percent="$(awk -v fresh="$fresh" -v total="$total" 'BEGIN { printf "%.1f", fresh * 100 / total }')"
+    printf 'WINNER POPULATION COVERAGE - %s/%s fresh (%s%%), below %s%% floor in 8-day window; check weekend full-population sweep (issue #1199)' \
+        "$fresh" "$total" "$percent" "$floor"
+}
+
 # Tests source the small worker-count helpers above; direct execution continues
 # through the full production health check below.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
@@ -357,6 +379,19 @@ SEATED_MISSING=$(run_query "SELECT COUNT(DISTINCT ls.winner_id) FROM live_strate
 SEATED_TOTAL=$(run_query "SELECT COUNT(DISTINCT ls.winner_id) FROM live_strategies ls JOIN winners w ON w.id = ls.winner_id WHERE w.status != 'archived'")
 SEATED_ALERT="$(seated_coverage_alert "${SEATED_MISSING:-}" "${SEATED_TOTAL:-}" "$SEATED_COVERAGE_MISSING_FLOOR")"
 [[ -n "$SEATED_ALERT" ]] && ALERTS="${ALERTS}${SEATED_ALERT}\n"
+
+# 16. Full non-archived population coverage, gated until one successful weekend
+# sweep has established the population. DISTINCT winners avoids join
+# multiplicity and archived winners are explicitly outside the --all cohort.
+POPULATION_COVERAGE_FLOOR="${WINNER_POPULATION_COVERAGE_FLOOR:-90}"
+WEEKEND_SWEEP_MARKER="${WEEKEND_REFRESH_COMPLETION_MARKER:-$ENGINE_DIR/state/.weekend_winner_refresh_completed}"
+POPULATION_SWEEP_COMPLETE=0
+[[ -f "$WEEKEND_SWEEP_MARKER" ]] && POPULATION_SWEEP_COMPLETE=1
+POPULATION_COVERAGE="$(run_query "SELECT COUNT(DISTINCT w.id) FILTER (WHERE wft.computed_at >= NOW() - INTERVAL '8 days'), COUNT(DISTINCT w.id) FROM winners w LEFT JOIN winner_fresh_trades wft ON wft.winner_id = w.id WHERE w.status != 'archived'")"
+POPULATION_FRESH="$(echo "$POPULATION_COVERAGE" | cut -d'|' -f1)"
+POPULATION_TOTAL="$(echo "$POPULATION_COVERAGE" | cut -d'|' -f2)"
+POPULATION_ALERT="$(population_coverage_alert "${POPULATION_FRESH:-}" "${POPULATION_TOTAL:-}" "$POPULATION_COVERAGE_FLOOR" "$POPULATION_SWEEP_COMPLETE")"
+[[ -n "$POPULATION_ALERT" ]] && ALERTS="${ALERTS}${POPULATION_ALERT}\n"
 
 # --- Format message ---
 if [[ -n "$ALERTS" ]]; then

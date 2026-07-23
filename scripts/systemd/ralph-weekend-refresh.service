@@ -1,0 +1,14 @@
+[Unit]
+Description=Ralph weekend full-population winner refresh (issue #1199)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3
+Environment=PYTHONPATH=%h/live/ralph-trades-v3/engine
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/weekend_winner_refresh.sh
+# The wrapper's 14h refresh budget leaves two hours for shutdown/restart.
+TimeoutStartSec=16h
+TimeoutStopSec=300
+KillMode=mixed

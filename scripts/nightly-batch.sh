@@ -437,7 +437,7 @@ job_command() {
         # the run lands in the post-close window (futures near the daily halt → the
         # live executor is mostly idle). refresh_winner_scores caps eff at os.cpu_count
         # and --workers 1 stays byte-identical. Override via WINNER_REFRESH_WORKERS.
-        winner-refresh)   echo "$VENV_PY $SCRIPT_DIR/refresh_winner_scores.py --live --trigger weekly --workers ${WINNER_REFRESH_WORKERS:-8}";;
+        winner-refresh)   echo "$VENV_PY $SCRIPT_DIR/refresh_winner_scores.py --seated --trigger weekly --workers ${WINNER_REFRESH_WORKERS:-8}";;
         # #598 session-grid scorer — RE-RANK RESEARCH ONLY (writes additive winners.best_session
         # columns no picker/executor reads). WRAPPED (not inlined) because the scorer prints
         # "🚨 ALARM"/"🚨 persist anomaly" but ALWAYS exits 0 — the wrapper greps for 🚨 and pages
