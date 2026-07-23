@@ -8,6 +8,16 @@
 > **Supersedes:** the open phases (P2–P5) of `docs/prd/forward-test-verification-pipeline.md`; this PRD is the canonical go-forward model. The nightly-batch PRD (`docs/prd/nightly-batch-orchestration.md`) is a dependency, not superseded.
 > **GitHub epic:** the issue titled "[epic] Rebuild the strategy verification pipeline: reduce 7 gates to Levels L0–L3"
 
+> **⚠️ Update (2026-07-22 · #1174, PR #1175 — merged & deployed):** The **L2 verification gate is now fidelity-only.** Verification answers a single question — *"does live execute like the backtest?"* — and no longer scores profitability. The **#736 realized-P&L gate** (net-P&L floor #10 + edge-capture fraction #11) and the **legacy `t1_rate` tick-band gate** were **REMOVED**; a faithful-but-unprofitable seat now verifies. **Profitability moved to a separate, not-yet-built *strategy-selection* layer** (pick backtested strategies within a certified archetype by their backtest metrics).
+>
+> **Fidelity-vs-performance split.** L2 = *execution fidelity* (this PRD). *Performance* (is the strategy worth trading?) is a downstream selection concern, deliberately out of the verification gate.
+>
+> **Current L2 gate set** (source of truth = `scripts/execution_verify.py::decide_execution_verdict`):
+> - **Gating:** T0 fatal (→ quarantine), min-matched, coverage (under-execution, #5), unmatched-live (over-execution, #6), median entry/exit fill-delta (#8/#9), and the **added p95 fill-delta tail guard** (#9b, `DEFAULT_FILL_DELTA_TAIL_MULT=4.0`).
+> - **Demoted to recorded, non-gating diagnostics:** seat regime count (#3), session count (#4), unscorable-paired rate (#7), plus `t1_rate`, T2, `live_pnl`/`bt_pnl`/`pnl_gap`, and roll-intersection.
+>
+> Sections below that describe the realized-P&L gate or `t1_rate` as **gating** are **SUPERSEDED** — read them as the pre-#1174 historical design. Inline `[#1174]` notes mark where the current model differs. Small-N p95 tail-guard follow-up: **#1178**.
+
 ---
 
 ## 0. TL;DR
@@ -152,7 +162,8 @@ A strategy loses money live for one of five irreducible reasons. Each maps to ex
   | **T1 — match** | direction + entry/exit within a basis-corrected tick band + timing-within-Y + size | counts as match |
   | **T2 — slippage breach** | matched but outside the band | counts as miss |
 
-- **Per-seat pass condition (operator update 2026-07-15):** `t0_count == 0` AND **live net realized P&L > 0** AND **live P&L ≥ `FIDELITY_FRACTION` (default 0.70) × the BT-counterfactual P&L** — the realized-`pnl_gap` gate — over **≥10 matched trades** across **≥K named regime buckets** AND **≥K distinct recent sessions**, plus the existing coverage / overtrading / unscorable floors. Archetype-inherited seats retain their reduced Layer-B floor; the shared archetype proof itself retains ≥20 pooled matches. `t1_rate` and T2 are **recorded diagnostics, no longer a hard gate**: #718 proved (dora, 2026-06-20) the `t1_rate ≥ 90%` tick-band was mis-specified in *both* directions — it rejected the net-profitable 15m archetypes (seat 259 +188.8/contract @ t1_rate 0.10) while a band-widen would have graduated the net-negative 5m adverse-selection losers. Realized P&L is frame-internal, so the #472/#473 marking offsets cancel. Roll intersection is recorded, not gated (#507).
+- **Per-seat pass condition [#1174 — fidelity-only; supersedes the #736 realized-P&L model below]:** `t0_count == 0` AND the **median entry/exit fill-delta within the ±`DEFAULT_MAX_FILL_DELTA_TICKS` band** (#8/#9) AND the **p95 fill-delta ≤ `DEFAULT_FILL_DELTA_TAIL_MULT` (4.0) × band** (the #9b tail guard), over **≥10 matched trades** (`DEFAULT_MIN_MATCHED`), plus the coverage (#5 under-exec) and unmatched-live (#6 over-exec) floors. Seat-level regime and session counts are recorded but **no longer gate** — regime diversity is enforced at the archetype layer (`archetype_verify.py: pooled_regimes ≥ 2`), the correct place for it; a single faithful seat need not span N regimes. Archetype-inherited seats retain their reduced Layer-B floor; the shared archetype proof itself retains ≥20 pooled matches.
+  - **SUPERSEDED (pre-#1174 model):** the operator-update 2026-07-15 realized-P&L gate — `live net realized P&L > 0` AND `live P&L ≥ FIDELITY_FRACTION (0.70) × BT-counterfactual P&L` (the realized-`pnl_gap`/#736 gate) — was **REMOVED** by #1174: a faithful-but-unprofitable seat now verifies, and **profitability moved to the not-yet-built *strategy-selection* layer**, not the verification gate. `t1_rate` and T2 were already recorded diagnostics before #1174: #718 proved (dora, 2026-06-20) the `t1_rate ≥ 90%` tick-band was mis-specified in *both* directions — it rejected the net-profitable 15m archetypes (seat 259 +188.8/contract @ t1_rate 0.10) while a band-widen would have graduated the net-negative 5m adverse-selection losers. `live_pnl`/`bt_pnl`/`pnl_gap` stay computed and recorded (non-gating). Roll intersection is recorded, not gated (#507).
 - **T0 polarity is fail-SAFE:** a T0 blocks promotion immediately; the auto-filed issue + replay only *classify* it as real-vs-measurement-artifact. A genuine fatal never rides through while "quarantined."
 - **Measurement-artifact guard:** the diff tool's false-positive rate is a tracked SLO; T0s are confirmed by replay before counting as real; "match" is a basis-corrected band, never byte-equality.
 - **Per-day match rate is the display heartbeat; the promotion decision is cumulative** with the min-count floor — never a per-day gate (a 1-trade day is noise).
@@ -180,7 +191,7 @@ The current per-seat ≥20 floor re-proves Layer A ~28 times. Layer A is the exp
 **Archetype key** (from columns/tags that already exist): `instrument_root | contract_scale | entry_mechanic | bracket_band`, × regime as coverage (not in the key).
 
 **Pooled verdict + inherit-on-match:**
-1. **Archetype evidence accumulator** pools matched-trade evidence across all seats sharing an exact archetype key. The active floor is `≥20` pooled matched trades, `≥2` regimes, `≥3` distinct contributing seats, `≥3` already execution-verified seats, and every contributor individually at `t0==0`. The verified-seat requirement anchors the pooled order-path proof in seats that already cleared the ordinary realized-P&L fidelity gate. `t1_rate` remains diagnostic, not a verdict input.
+1. **Archetype evidence accumulator** pools matched-trade evidence across all seats sharing an exact archetype key. The active floor is `≥20` pooled matched trades, `≥2` regimes, `≥3` distinct contributing seats, `≥3` already execution-verified seats, and every contributor individually at `t0==0`. The verified-seat requirement anchors the pooled order-path proof in seats that already cleared the ordinary per-seat fidelity gate (**[#1174]** the fidelity gate — median + p95 fill-delta — not the removed realized-P&L gate). `t1_rate` remains diagnostic, not a verdict input.
 2. **Inheritance:** an edge-validated L1 seat whose exact archetype is `archetype_verified` promotes `verifying → execution_verified` after `≥5` of its own matched trades, `≥1` regime, and `t0==0`, instead of re-paying the full ordinary gate. This small sample validates its individual signal wiring and fatal-error absence; strategy alpha remains winner-specific and is not inherited. **The hard per-seat `t0==0` gate is never waived.**
 3. **Compression:** ≥20-per-seat → ≥20-per-archetype + ≥(2–5)-per-seat. With ~28 winners spanning ~6 archetypes, the dominant term collapses ~4–5×. This is what makes graduation physically possible.
 
@@ -189,7 +200,7 @@ The current per-seat ≥20 floor re-proves Layer A ~28 times. Layer A is the exp
 **Added risks (from prior PRD §16.5, still load-bearing):**
 - **S10 Archetype mis-grouping** — two strategies share a key but one has an execution pathology (signals cluster at the cash open where slippage is worst). Mitigation: per-seat Layer-B floor + never-waived per-seat `t0==0` + keep bracket-band/regime in the key.
 - **S11 Synthetic ≠ real-signal execution** — a dense test-trade campaign proves order-path mechanics, not real signal-time conditions. Mitigation: archetype verdict counts real pooled fills only.
-- **S12 Pooling masks a bad seat** — a clean archetype average hides one diverging seat. Mitigation: the pooled realized-P&L verdict (#736 basis) requires every contributing seat to individually pass `t0==0` and a per-seat net-positive realized-P&L floor; ≥M distinct contributors.
+- **S12 Pooling masks a bad seat** — a clean archetype average hides one diverging seat. Mitigation: every contributing seat must individually pass `t0==0` and its own **per-seat fidelity gate** (median + p95 fill-delta) — **[#1174]** this was a per-seat net-positive realized-P&L floor under the now-removed #736 model; ≥M distinct contributors.
 
 ---
 
@@ -274,7 +285,7 @@ Every migration carries the `information_schema` existence + row-COUNT default I
 
 ## 14. Acceptance Criteria
 
-1. A `live_strategies` row reaches **L2** only on `t0_count==0 AND live_pnl>0 AND live_pnl ≥ FIDELITY_FRACTION×bt_pnl` (the realized-`pnl_gap` gate, #736; `t1_rate`/T2 demoted to diagnostics) over `≥10` matched trades (or the reduced Layer-B floor for a proven inherited archetype) across `≥K` regimes + coverage/overtrading floors — sourced from `nt_executions`. The reusable archetype verdict retains its ≥20 pooled-match floor.
+1. **[#1174 — fidelity-only]** A `live_strategies` row reaches **L2** only on `t0_count==0 AND median entry/exit fill-delta within the ±band AND p95 fill-delta ≤ tail_mult×band` over `≥10` matched trades (or the reduced Layer-B floor for a proven inherited archetype), plus the coverage (under-exec) and unmatched-live (over-exec) floors — sourced from `nt_executions`. Seat regime/session counts, `t1_rate`, T2, and `live_pnl`/`bt_pnl`/`pnl_gap` are recorded, non-gating diagnostics. **SUPERSEDED:** the pre-#1174 realized-P&L gate (`live_pnl>0 AND live_pnl ≥ FIDELITY_FRACTION×bt_pnl`, #736) was removed — profitability is now a separate strategy-selection concern. The reusable archetype verdict retains its ≥20 pooled-match floor.
 2. An archetype reaches `archetype_verified` only on `≥20` pooled matched trades, `≥2` regimes, `≥3` enabled contributing bench seats, `≥3` independently execution-verified anchors, and every contributor at `t0==0`. Inherited descendants cannot count as anchors; `t1_rate` remains diagnostic.
 3. A winner reaches **L1** only on an OOS re-score (post-`discovery_data_end`) whose expectancy CI excludes zero, conservative-fill, fail-safe on missing mark — sourced from `refresh_winner_scores.py`, never `winner_reeval.py`.
 4. The DB **rejects** `role='live' AND is_enabled AND NOT execution_verified` (trigger-tested).
@@ -293,19 +304,20 @@ Every migration carries the `information_schema` existence + row-COUNT default I
 2. **HARD_MIN_MATCHED** (per-seat Layer-B floor when archetype verified) — 2–5.
 3. **M** (min distinct seats per archetype).
 4. **K** (regime buckets) + min count each — which buckets, computed how (ATR percentile? VIX? session?).
-5. **T1-rate threshold** — 90% start; calibrate against fleet historical match distribution.
-6. **P&L-gap bound** — gated behind #472/#473 P&L-marking fixes (prerequisite; until then weight T0/T1 counts, not P&L magnitude).
-7. **Tolerance band** — X ticks / Y bars, per instrument (basis-corrected).
+5. ~~**T1-rate threshold**~~ — **[#1174] obsolete as a gate:** `t1_rate` is a recorded diagnostic, not a verdict input (#718). No longer calibrated for gating.
+6. ~~**P&L-gap bound**~~ — **[#1174] obsolete as a gate:** the realized-P&L/#736 gate was removed (fidelity-only); profitability moved to strategy selection. `pnl_gap` stays a recorded diagnostic. (Deps #472/#473 are CLOSED.)
+7. **Tolerance band** — X ticks / Y bars, per instrument, basis-corrected (`DEFAULT_MAX_FILL_DELTA_TICKS`); this median-fill-delta band is now a **core** gate (#1174, #8/#9).
 8. **Fleet-fidelity SLA threshold** and how it tightens the per-strategy L2 gate.
 9. **Seat-tenure floor + slow-strategy quota** for the auto-bump loop.
 10. **Promotion diversity cap values** (§8) — starting points given; calibrate against fleet size + per-firm tradable matrix.
+11. **`DEFAULT_FILL_DELTA_TAIL_MULT`** (p95 fill-delta tail-guard multiplier, #1174 / #9b) — **4.0** from the §6 dry-run calibration; small-N outlier-sensitivity follow-up in **#1178** (min-matched floor on the tail check).
 
 ---
 
 ## 16. Prerequisites / Dependencies
 
 - **Nightly-batch parallelization** (`docs/prd/nightly-batch-orchestration.md` Phases 1–2) — clears the L0 backlog and makes L1/L2 verdicts accrue. PRs #537–#547 largely shipped; #548 (kill wrapper process group on timeout) outstanding.
-- **#472/#473 (P&L-marking fixes)** — prerequisite for the L2 P&L-gap term being load-bearing. Until then, weight T0/T1 counts.
+- ~~**#472/#473 (P&L-marking fixes)**~~ — **[#1174] no longer a prerequisite:** the L2 realized-P&L gate was removed (fidelity-only), so no P&L-gap term is load-bearing in verification; `pnl_gap` is a recorded diagnostic. (Both deps are since CLOSED.)
 - **Instrument-availability + per-firm tradable matrix** (#698, ✅ shipped) — prerequisite for the promotion diversity caps' hard-exclude rule and for the archetype-coverage campaign picking tradable instruments. Canonical matrix: [`docs/prop-farming/16-INSTRUMENT-AVAILABILITY-MATRIX.md`](../prop-farming/16-INSTRUMENT-AVAILABILITY-MATRIX.md), consumable API `engine/src/core/firm_instrument_matrix.py` (`is_payout_safe_excluded(firm, instrument)` for hard-excludes, `is_tradable(firm, instrument)` for candidate selection).
 - **Clean-tree / primary-checkout (#443)** — prerequisite for the build epic.
 
