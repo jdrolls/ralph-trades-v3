@@ -12,13 +12,9 @@
 #   python3 ... || EXIT_CODE=$?
 #
 # This test stubs python3 + curl + nc + systemctl + the ENV file, runs the
-# wrapper with `set -e` active in subshell, and asserts:
-#   1. The STARTING Telegram fires before any redirect (gotcha #81 doctrine —
-#      silence becomes diagnostic).
-#   2. When the python3 stub exits non-zero, the wrapper does NOT abort early
-#      — it captures the exit code and continues to the failure-Telegram block.
-#   3. The wrapper sends the FAILED Telegram with `Exit code:` line.
-#   4. The wrapper exits with the non-zero exit code from python3.
+# wrapper with `set -e` active in subshell, and asserts both outcomes:
+#   1. A failing python3 stub sends FAILED with its exit code and propagates it.
+#   2. A successful python3 stub sends COMPLETED and exits 0 without FAILED.
 #
 # Run: bash scripts/test_sunday_backfill_set_e.sh
 # Exit: 0 on PASS, non-zero on any FAIL. Designed for CI consumption.
@@ -27,9 +23,15 @@ set -uo pipefail  # NB: NOT `set -e` — we want to surface assertion failures e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WRAPPER="$SCRIPT_DIR/sunday-ibkr-backfill.sh"
+SERVICE_UNIT="$SCRIPT_DIR/ralph-sunday-ibkr-backfill.service"
 
 if [[ ! -f "$WRAPPER" ]]; then
     echo "FAIL: wrapper not found at $WRAPPER"
+    exit 1
+fi
+
+if [[ ! -f "$SERVICE_UNIT" ]]; then
+    echo "FAIL: service unit not found at $SERVICE_UNIT"
     exit 1
 fi
 
@@ -41,7 +43,7 @@ fi
 #   - A fake engine layout the wrapper expects: $SCRIPT_DIR/../engine/.env,
 #     $SCRIPT_DIR/../engine/.venv/bin/activate, $SCRIPT_DIR/../engine/ibkr_backfill.log.
 #   - Stubs that record their invocations to a transcript file so we can assert
-#     order-of-operations (STARTING-before-redirect, FAILED-after-python).
+#     order-of-operations (STARTING-before-redirect, terminal alert-after-python).
 
 TEST_TMP="$(mktemp -d)"
 trap 'rm -rf "$TEST_TMP"' EXIT
@@ -85,6 +87,14 @@ EOF
 # 2. Stub binaries that record their invocations.
 # ---------------------------------------------------------------------------
 
+# flock stub — the wrapper acquires its lock with `flock -n 9`. Model a
+# successfully acquired lock so this hermetic harness reaches the Python path.
+cat > "$STUB_BIN/flock" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+chmod +x "$STUB_BIN/flock"
+
 # nc stub — exit 0 so the IB Gateway pre-flight passes and we reach the python3
 # call (which is the actual surface gotcha #81 protects).
 cat > "$STUB_BIN/nc" <<EOF
@@ -94,19 +104,19 @@ exit 0
 EOF
 chmod +x "$STUB_BIN/nc"
 
-# python3 stub — exit non-zero to simulate the failure mode that the original
-# bug masked. Also write a fake error line to mimic real backfill output so the
-# tail-of-log block in the FAILED Telegram has something to grab.
+# python3 stub — controlled per run to exercise both terminal paths. On failure
+# it writes a fake error line so the FAILED Telegram's tail-of-log has content.
 cat > "$STUB_BIN/python3" <<EOF
 #!/bin/bash
 echo "python3 \$@" >> "$TRANSCRIPT"
-echo "[ERROR] simulated IBKR connect timeout" >&2
-exit 42
+if [ "\$PYTHON_STUB_EXIT" -ne 0 ]; then
+    echo "[ERROR] simulated IBKR connect timeout" >&2
+fi
+exit "\$PYTHON_STUB_EXIT"
 EOF
 chmod +x "$STUB_BIN/python3"
 
-# curl stub — record the Telegram payload so we can assert STARTING and FAILED
-# both fired AND the FAILED came AFTER python3.
+# curl stub — record the Telegram payload so we can assert terminal-alert order.
 cat > "$STUB_BIN/curl" <<EOF
 #!/bin/bash
 # Record the full curl invocation including the --data-urlencode body.
@@ -124,17 +134,21 @@ EOF
 chmod +x "$STUB_BIN/systemctl"
 
 # ---------------------------------------------------------------------------
-# 3. Run the wrapper with stubs prepended to $PATH.
+# 3. Run each terminal path with stubs prepended to $PATH.
 # ---------------------------------------------------------------------------
 
 WRAPPER_OUT="$TEST_TMP/wrapper.stdout"
 WRAPPER_ERR="$TEST_TMP/wrapper.stderr"
 
-# Using a subshell so we can capture exit code without `set -e` interfering.
-WRAPPER_EXIT=0
-(
-    PATH="$STUB_BIN:$PATH" bash "$TEST_SCRIPTS/sunday-ibkr-backfill.sh"
-) > "$WRAPPER_OUT" 2> "$WRAPPER_ERR" || WRAPPER_EXIT=$?
+run_wrapper() {
+    local python_exit="$1"
+
+    : > "$TRANSCRIPT"
+    WRAPPER_EXIT=0
+    (
+        PATH="$STUB_BIN:$PATH" PYTHON_STUB_EXIT="$python_exit" bash "$TEST_SCRIPTS/sunday-ibkr-backfill.sh"
+    ) > "$WRAPPER_OUT" 2> "$WRAPPER_ERR" || WRAPPER_EXIT=$?
+}
 
 # ---------------------------------------------------------------------------
 # 4. Assertions — fail fast and loud.
@@ -149,14 +163,25 @@ pass() {
     echo "PASS: $1"
 }
 
+# Static regression guard: systemd's canonical unlimited start-timeout value is 0.
+if grep -Fxq 'TimeoutStartSec=0' "$SERVICE_UNIT"; then
+    pass "service unit uses canonical unlimited TimeoutStartSec=0"
+else
+    fail "service unit must contain canonical TimeoutStartSec=0"
+fi
+
+# Exercise the original failure path first.
+run_wrapper 42
+FAILURE_EXIT="$WRAPPER_EXIT"
+
 # Assertion 1: wrapper must propagate the python3 non-zero exit code.
 # This is THE gotcha #81 assertion — under the bug, `set -e` aborts at python3
 # and the script never reaches `exit "$EXIT_CODE"`, but since `set -e` itself
 # causes a non-zero exit we'd still see ≠0. So we assert the SPECIFIC code 42.
-if [ "$WRAPPER_EXIT" -eq 42 ]; then
+if [ "$FAILURE_EXIT" -eq 42 ]; then
     pass "wrapper propagated python3 exit code 42 (recovery operator captured)"
 else
-    fail "wrapper exit code was $WRAPPER_EXIT, expected 42 (python3 stub's exit)"
+    fail "wrapper exit code was $FAILURE_EXIT, expected 42 (python3 stub's exit)"
 fi
 
 # Assertion 2: STARTING Telegram fired (gotcha #81 doctrine — silence is
@@ -199,12 +224,43 @@ else
     fail "python3 stub was NEVER invoked — wrapper aborted before reaching the call we are guarding"
 fi
 
+# Exercise the successful path in a fresh transcript so FAILED must be absent.
+run_wrapper 0
+SUCCESS_EXIT="$WRAPPER_EXIT"
+
+# Assertion 6: wrapper exits successfully when python3 succeeds.
+if [ "$SUCCESS_EXIT" -eq 0 ]; then
+    pass "wrapper exited 0 after successful python3"
+else
+    fail "wrapper exit code was $SUCCESS_EXIT, expected 0 after successful python3"
+fi
+
+# Assertion 7: COMPLETED Telegram fires only after python3 completes.
+if grep -q "COMPLETED" "$TRANSCRIPT"; then
+    PYTHON_LINE=$(grep -n "^python3" "$TRANSCRIPT" | head -1 | cut -d: -f1)
+    COMPLETED_LINE=$(grep -n "COMPLETED" "$TRANSCRIPT" | head -1 | cut -d: -f1)
+    if [ -n "$PYTHON_LINE" ] && [ -n "$COMPLETED_LINE" ] && [ "$COMPLETED_LINE" -gt "$PYTHON_LINE" ]; then
+        pass "COMPLETED Telegram fired AFTER successful python3"
+    else
+        fail "COMPLETED Telegram in transcript but order is wrong (python3 line: ${PYTHON_LINE:-?}, COMPLETED line: ${COMPLETED_LINE:-?})"
+    fi
+else
+    fail "COMPLETED Telegram NOT in transcript after successful python3"
+fi
+
+# Assertion 8: success must not emit a failure alert.
+if grep -q "FAILED" "$TRANSCRIPT"; then
+    fail "FAILED Telegram fired after successful python3"
+else
+    pass "FAILED Telegram did not fire after successful python3"
+fi
+
 # ---------------------------------------------------------------------------
 # 5. Verdict.
 # ---------------------------------------------------------------------------
 echo ""
 if [ "$FAIL_COUNT" -eq 0 ]; then
-    echo "All assertions passed (gotcha #81 recovery operator + STARTING signal verified)"
+    echo "All assertions passed (gotcha #81 failure recovery, success completion, and unlimited timeout verified)"
     exit 0
 else
     echo "$FAIL_COUNT assertion(s) failed"
