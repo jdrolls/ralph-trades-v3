@@ -152,7 +152,7 @@ for symbol in symbols:
         continue
     try:
         frame = pd.read_parquet(path, columns=[])
-        if frame.empty:
+        if len(frame.index) == 0:
             raise ValueError("empty parquet")
         index = pd.to_datetime(frame.index, utc=True, errors="raise")
         span_days = (index.max() - index.min()).total_seconds() / 86400

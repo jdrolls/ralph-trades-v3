@@ -51,6 +51,18 @@ run_watchdog() {
       bash "$WATCHDOG" >"$T/stdout.log" 2>"$T/stderr.log"
 }
 
+scenario_zero_column_inspector_uses_index_rows() {
+    if ! grep -Fq 'frame = pd.read_parquet(path, columns=[])' "$WATCHDOG"; then
+        bad "watchdog inspector retains zero-column parquet read"
+    elif grep -Fq 'if frame.empty:' "$WATCHDOG"; then
+        bad "watchdog inspector does not use column-sensitive frame.empty"
+    elif grep -Fq 'if len(frame.index) == 0:' "$WATCHDOG"; then
+        ok "watchdog inspector uses index row count for zero-column parquet reads"
+    else
+        bad "watchdog inspector checks zero-column parquet emptiness by index length"
+    fi
+}
+
 scenario_healthy() {
     make_fixture
     local rc=0; run_watchdog healthy || rc=$?
@@ -108,6 +120,7 @@ scenario_missing_creds() {
 }
 
 echo "Running backfill_silent_watchdog.sh regression tests..."
+scenario_zero_column_inspector_uses_index_rows
 scenario_healthy
 scenario_alert thin thin-fp "one thin symbol among fresh files alerts"
 scenario_alert stale-end stale-fp "stale data end alerts"

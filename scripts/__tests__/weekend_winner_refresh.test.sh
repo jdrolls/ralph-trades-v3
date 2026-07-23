@@ -129,6 +129,18 @@ preflight_diagnostic_is_html_escaped() {
     rm -rf "$FIXTURE"
 }
 
+zero_column_inspector_uses_index_rows() {
+    if ! grep -Fq 'frame = pd.read_parquet(path, columns=[])' "$SCRIPT"; then
+        bad 'preflight inspector retains zero-column parquet read'
+    elif grep -Fq 'if frame.empty:' "$SCRIPT"; then
+        bad 'preflight inspector does not use column-sensitive frame.empty'
+    elif grep -Fq 'if len(frame.index) == 0:' "$SCRIPT"; then
+        ok 'preflight inspector uses index row count for zero-column parquet reads'
+    else
+        bad 'preflight inspector checks zero-column parquet emptiness by index length'
+    fi
+}
+
 success_reaches_refresh_and_restart() {
     local rc=0
     make_fixture
@@ -186,6 +198,7 @@ refresh_failure_restarts_without_marker() {
 }
 
 echo 'weekend_winner_refresh regression tests'
+zero_column_inspector_uses_index_rows
 assert_preflight_failure 'query failure alerts before any engine state read/stop' query-fail
 assert_preflight_failure 'thin cache alerts before any engine state read/stop' thin
 assert_preflight_failure 'unreadable cache alerts before any engine state read/stop' unreadable
