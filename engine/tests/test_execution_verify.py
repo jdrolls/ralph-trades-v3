@@ -1500,6 +1500,57 @@ def test_load_roundtrips_single_leg_still_uncomputable():
     assert trades[0]["uncomputable"] is True
 
 
+def test_load_roundtrips_uses_fill_times_and_quantity_weighted_split_legs():
+    # lp timestamps can be stale; nt_executions is the source of truth for both timestamps
+    # and prices. Two fills per leg reconcile exactly to the two-contract position.
+    stale_open = xv.datetime(2026, 6, 1, 9, 0)
+    stale_close = xv.datetime(2026, 6, 1, 9, 1)
+    entry_early = xv.datetime(2026, 6, 3, 16, 51, 5)
+    entry_late = xv.datetime(2026, 6, 3, 16, 52, 5)
+    exit_early = xv.datetime(2026, 6, 3, 16, 53, 5)
+    exit_late = xv.datetime(2026, 6, 3, 16, 54, 5)
+    rows = [
+        _fill(3158, 2, stale_open, stale_close, "Long", 100.0, qty=1),
+        _fill(3158, 2, stale_open, stale_close, "Long", 102.0, qty=1),
+        _fill(3158, 2, stale_open, stale_close, "Short", 103.0, qty=1),
+        _fill(3158, 2, stale_open, stale_close, "Short", 105.0, qty=1),
+    ]
+    for row, nt_time in zip(rows, [entry_late, entry_early, exit_late, exit_early]):
+        row["nt_time"] = nt_time
+
+    trades = xv._load_live_roundtrips(_RoundtripDB(rows), 1, xv.date(2026, 6, 1))
+    t = trades[0]
+    assert t["uncomputable"] is False, t
+    assert t["entry_price"] == 101.0
+    assert t["exit_price"] == 104.0
+    assert t["opened_at"] == entry_early
+    assert t["closed_at"] == exit_late
+
+
+def test_load_roundtrips_overfilled_leg_is_uncomputable():
+    o = xv.datetime(2026, 6, 3, 16, 51, 5)
+    c = xv.datetime(2026, 6, 3, 16, 53, 8)
+    rows = [
+        _fill(3158, 2, o, c, "Long", 100.0, qty=2),
+        _fill(3158, 2, o, c, "Short", 101.0, qty=3),
+    ]
+    trades = xv._load_live_roundtrips(_RoundtripDB(rows), 1, xv.date(2026, 6, 1))
+    assert trades[0]["uncomputable"] is True
+    assert trades[0]["exit_price"] is None
+
+
+def test_load_roundtrips_underfilled_leg_is_uncomputable():
+    o = xv.datetime(2026, 6, 3, 16, 51, 5)
+    c = xv.datetime(2026, 6, 3, 16, 53, 8)
+    rows = [
+        _fill(3158, 2, o, c, "Long", 100.0, qty=1),
+        _fill(3158, 2, o, c, "Short", 101.0, qty=2),
+    ]
+    trades = xv._load_live_roundtrips(_RoundtripDB(rows), 1, xv.date(2026, 6, 1))
+    assert trades[0]["uncomputable"] is True
+    assert trades[0]["entry_price"] is None
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Cross-seat fill lookup (issue #666)
 # ═══════════════════════════════════════════════════════════════════════════════
