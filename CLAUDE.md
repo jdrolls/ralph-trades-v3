@@ -178,7 +178,7 @@ Cross-cutting rules that bite in nearly every session. The full catalog is in [d
 
 **#87 "trades can only be executed by administrators" on Rithmic = BLOWN ACCOUNT** — NOT a permission issue. Confirm via `SELECT account_name, status, blown_date FROM prop_farm_accounts WHERE account_name='<ACCT>'`. Do NOT chase Rithmic Risk Manager permission checks or firm support tickets — the account is gone.
 
-> See [docs/GOTCHAS.md](docs/GOTCHAS.md) for: engine internals (#3, #9-11, #13-15), live executor details (#16-21, #28-37, #41-42, #48, #51-53, #59-60, #63-65, #68, #70, #75, #85), CrossTrade integration (#17, #22, #28, #35, #70), IBKR / market data (#13, #26-27, #34, #39-42, #61-62, #75-77, #85), NinjaTrader integration (#23, #67, #69, #71-73, #80), dashboard internals (#24), API routing (#58), prop farm / multi-firm / copy-trade (#44-47, #49-50, #74, #79b, #82, #84), audit / post-market (#31, #66, #79, #86), instruments / contract months (#14, #20, #32, #78), deployment / cron (#38).
+> See [docs/GOTCHAS.md](docs/GOTCHAS.md) for: engine internals (#3, #9-11, #13-15), live executor details (#16-21, #28-37, #41-42, #48, #51-53, #59-60, #63-65, #68, #70, #75, #85), CrossTrade integration (#17, #22, #28, #35, #70), IBKR / market data (#13, #26-27, #34, #39-42, #61-62, #75-77, #85), NinjaTrader integration (#23, #67, #69, #71-73, #80), dashboard internals (#24), API routing (#58), prop farm / multi-firm / copy-trade (#44-47, #49-50, #74, #79b, #82, #84), **forward-test bench / FT pipeline (#100-101 — two-phase graduation trap, owner-only reconciliation migrations)**, audit / post-market (#31, #66, #79, #86), instruments / contract months (#14, #20, #32, #78), deployment / cron (#38).
 
 ## PR Review Routing
 
