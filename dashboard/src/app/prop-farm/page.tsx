@@ -49,6 +49,14 @@ function formatStatus(status: string): string {
   return status.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 }
 
+// Postgres DATE columns serialize as full ISO timestamps ('2026-07-23T00:00:00.000Z').
+// Render the calendar day only. Never Date-parse these: they carry no time zone
+// intent, and local-time parsing would shift the day backwards west of UTC.
+function formatDateOnly(value: string | null | undefined): string {
+  if (!value) return '—';
+  return value.slice(0, 10);
+}
+
 // Render a UTC timestamp as a coarse relative time ("2d ago", "3h ago", "just now").
 // Returns '—' for nullish input. Negative deltas (server clock skew) render as 'just now'.
 function formatRelativeTime(dateStr: string | null | undefined): string {
@@ -274,7 +282,11 @@ export default function PropFarmPage() {
     return mult * ((aVal as number) - (bVal as number));
   });
 
-  const payoutSnapshotDates = Array.from(new Set(payoutEligibility.map((row) => row.snapshot_date))).sort();
+  // snapshot_date is a postgres DATE, which the API serializes as a full ISO
+  // timestamp ('2026-07-23T00:00:00.000Z'). Show just the calendar day.
+  const payoutSnapshotDates = Array.from(
+    new Set(payoutEligibility.map((row) => formatDateOnly(row.snapshot_date)))
+  ).sort();
 
   if (loading) {
     return <div className="text-ralph-muted">Loading prop farm data...</div>;
@@ -381,7 +393,7 @@ export default function PropFarmPage() {
                           {row.withdrawable_amount != null ? `$${Number(row.withdrawable_amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '—'}
                         </td>
                         <td className="px-4 py-2 text-ralph-muted text-xs max-w-md">{row.binding_constraint_detail || row.binding_constraint || '—'}</td>
-                        <td className="px-4 py-2 text-ralph-muted">{row.next_eligible_date || '—'}</td>
+                        <td className="px-4 py-2 text-ralph-muted">{formatDateOnly(row.next_eligible_date)}</td>
                         <td className="px-4 py-2">
                           {row.data_quality_flags && row.data_quality_flags.length > 0 && (
                             <div className="flex flex-wrap gap-1">
@@ -420,7 +432,7 @@ export default function PropFarmPage() {
                       </div>
                       <div className="flex items-start justify-between gap-3">
                         <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Next Eligible</div>
-                        <div className="text-sm min-w-0 break-words text-right text-ralph-muted">{row.next_eligible_date || '—'}</div>
+                        <div className="text-sm min-w-0 break-words text-right text-ralph-muted">{formatDateOnly(row.next_eligible_date)}</div>
                       </div>
                       {row.data_quality_flags && row.data_quality_flags.length > 0 && (
                         <div className="flex items-start justify-between gap-3">
