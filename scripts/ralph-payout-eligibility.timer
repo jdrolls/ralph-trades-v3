@@ -1,0 +1,11 @@
+[Unit]
+Description=Ralph payout eligibility daily timer (issues #1225 #1227)
+
+[Timer]
+# Run after ralph-prop-farm-balance's 13:20 UTC refresh so eligibility uses
+# the latest firm balance rather than a pre-refresh snapshot.
+OnCalendar=Mon..Fri *-*-* 14:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

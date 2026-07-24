@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
-import { api, PropFarmAccount, PropFarmSummary, PropFarmPayout, PropFarmDecision } from '@/lib/api';
+import { api, PropFarmAccount, PropFarmSummary, PropFarmPayout, PropFarmDecision, PayoutEligibility } from '@/lib/api';
 import AddPayoutModal from '@/components/AddPayoutModal';
 import AddDecisionModal from '@/components/AddDecisionModal';
 
@@ -36,6 +36,13 @@ const STATUS_COLORS: Record<string, string> = {
   blown: 'bg-red-500/20 text-red-400 border-red-500/30',
   payout_received: 'bg-cyan-500/20 text-cyan-400 border-cyan-500/30',
   closed: 'bg-gray-500/20 text-gray-400 border-gray-500/30',
+};
+
+
+const PAYOUT_VERDICT_COLORS: Record<PayoutEligibility['verdict'], string> = {
+  eligible: 'bg-green-500/20 text-green-400 border-green-500/30',
+  not_eligible: 'bg-amber-500/20 text-amber-400 border-amber-500/30',
+  cannot_determine: 'bg-gray-500/20 text-gray-400 border-gray-500/30',
 };
 
 function formatStatus(status: string): string {
@@ -152,6 +159,7 @@ export default function PropFarmPage() {
   const [accounts, setAccounts] = useState<PropFarmAccount[]>([]);
   const [payouts, setPayouts] = useState<PropFarmPayout[]>([]);
   const [decisions, setDecisions] = useState<PropFarmDecision[]>([]);
+  const [payoutEligibility, setPayoutEligibility] = useState<PayoutEligibility[]>([]);
   const [loading, setLoading] = useState(true);
   const [filterFirm, setFilterFirm] = useState<string>('');
   // Default to 'active' — the synthetic filter showing every account that is
@@ -165,18 +173,20 @@ export default function PropFarmPage() {
 
   const fetchData = useCallback(async () => {
     try {
-      const [summaryData, accountsData, payoutsData, decisionsData] = await Promise.all([
+      const [summaryData, accountsData, payoutsData, decisionsData, payoutEligibilityData] = await Promise.all([
         api.propFarmSummary(),
         // 'active' is a client-side composite (not-closed, not-blown), so it is
         // never sent to the API as a status — we fetch all and filter locally.
         api.propFarmAccounts({ status: (filterStatus && filterStatus !== 'active') ? filterStatus : undefined, firm: filterFirm || undefined }),
         api.propFarmPayouts(),
         api.propFarmDecisions(),
+        api.propFarmPayoutEligibility(),
       ]);
       setSummary(summaryData);
       setAccounts(accountsData);
       setPayouts(payoutsData);
       setDecisions(decisionsData);
+      setPayoutEligibility(payoutEligibilityData);
     } catch (error) {
       console.error('Failed to fetch prop farm data:', error);
     } finally {
@@ -264,6 +274,8 @@ export default function PropFarmPage() {
     return mult * ((aVal as number) - (bVal as number));
   });
 
+  const payoutSnapshotDates = Array.from(new Set(payoutEligibility.map((row) => row.snapshot_date))).sort();
+
   if (loading) {
     return <div className="text-ralph-muted">Loading prop farm data...</div>;
   }
@@ -328,6 +340,104 @@ export default function PropFarmPage() {
           )}
         </>
       )}
+
+      {/* Payout Eligibility Section */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-4 flex-wrap">
+          <h2 className="text-lg font-semibold text-ralph-text">Payout Eligibility</h2>
+          <span className="text-ralph-muted text-sm">
+            Snapshot: {payoutSnapshotDates.length > 0 ? payoutSnapshotDates.join(', ') : '—'}
+          </span>
+        </div>
+        <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+          <div className="hidden lg:block">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="text-left text-ralph-muted border-b border-ralph-border">
+                    <th className="px-4 py-2">Account</th>
+                    <th className="px-4 py-2">Firm</th>
+                    <th className="px-4 py-2">Verdict</th>
+                    <th className="px-4 py-2">Withdrawable</th>
+                    <th className="px-4 py-2">Binding Constraint</th>
+                    <th className="px-4 py-2">Next Eligible</th>
+                    <th className="px-4 py-2">Data Quality</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {payoutEligibility.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-8 text-center text-ralph-muted">
+                        No payout eligibility snapshots available yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    payoutEligibility.map((row) => (
+                      <tr key={row.account_id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50 align-top">
+                        <td className="px-4 py-2 text-ralph-text font-mono text-xs">{row.account_name || `#${row.account_id}`}</td>
+                        <td className="px-4 py-2"><Badge text={row.firm.toUpperCase()} colorClass={FIRM_COLORS[row.firm] || ''} /></td>
+                        <td className="px-4 py-2"><Badge text={formatStatus(row.verdict)} colorClass={PAYOUT_VERDICT_COLORS[row.verdict]} /></td>
+                        <td className="px-4 py-2 text-ralph-success font-medium">
+                          {row.withdrawable_amount != null ? `$${Number(row.withdrawable_amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '—'}
+                        </td>
+                        <td className="px-4 py-2 text-ralph-muted text-xs max-w-md">{row.binding_constraint_detail || row.binding_constraint || '—'}</td>
+                        <td className="px-4 py-2 text-ralph-muted">{row.next_eligible_date || '—'}</td>
+                        <td className="px-4 py-2">
+                          {row.data_quality_flags && row.data_quality_flags.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {row.data_quality_flags.map((flag) => <span key={flag} className="px-1.5 py-0.5 text-xs text-ralph-muted bg-ralph-bg border border-ralph-border rounded">{flag}</span>)}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div className="lg:hidden">
+            {payoutEligibility.length === 0 ? (
+              <div className="px-4 py-8 text-center text-ralph-muted">No payout eligibility snapshots available yet.</div>
+            ) : (
+              <div className="divide-y divide-ralph-border">
+                {payoutEligibility.map((row) => (
+                  <div key={row.account_id} className="p-4">
+                    <div className="flex items-start justify-between gap-3 mb-2">
+                      <div className="text-ralph-text font-mono text-sm font-medium">{row.account_name || `#${row.account_id}`}</div>
+                      <Badge text={formatStatus(row.verdict)} colorClass={PAYOUT_VERDICT_COLORS[row.verdict]} />
+                    </div>
+                    <div className="flex items-center gap-2 mb-3">
+                      <Badge text={row.firm.toUpperCase()} colorClass={FIRM_COLORS[row.firm] || ''} />
+                      <span className="text-ralph-success text-sm font-medium">
+                        {row.withdrawable_amount != null ? `$${Number(row.withdrawable_amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '—'}
+                      </span>
+                    </div>
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Binding Constraint</div>
+                        <div className="text-sm min-w-0 break-words text-right text-ralph-muted">{row.binding_constraint_detail || row.binding_constraint || '—'}</div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Next Eligible</div>
+                        <div className="text-sm min-w-0 break-words text-right text-ralph-muted">{row.next_eligible_date || '—'}</div>
+                      </div>
+                      {row.data_quality_flags && row.data_quality_flags.length > 0 && (
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Data Quality</div>
+                          <div className="flex flex-wrap justify-end gap-1">
+                            {row.data_quality_flags.map((flag) => <span key={flag} className="px-1.5 py-0.5 text-xs text-ralph-muted bg-ralph-bg border border-ralph-border rounded">{flag}</span>)}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
 
       {/* Filters */}
       <div className="flex items-center gap-4">
