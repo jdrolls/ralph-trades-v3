@@ -1,0 +1,16 @@
+[Unit]
+Description=Ralph prop-farm payout eligibility and activation SLA monitor (issues #1225 #1227)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+Environment=PYTHONPATH=%h/live/ralph-trades-v3/engine
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
+ExecStart=%h/live/ralph-trades-v3/engine/.venv/bin/python -m src.jobs.payout_eligibility
+TimeoutStartSec=300
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

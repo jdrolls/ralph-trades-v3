@@ -868,6 +868,7 @@ export const api = {
     }),
   propFarmSummary: () => fetchAPI<PropFarmSummary>('/api/prop-farm/summary'),
   propFarmPayouts: () => fetchAPI<PropFarmPayout[]>('/api/prop-farm/payouts'),
+  propFarmPayoutEligibility: () => fetchAPI<PayoutEligibility[]>('/api/prop-farm/payout-eligibility'),
   propFarmCreatePayout: (data: { account_id: number; amount: number; payout_date: string; processing_days?: number; notes?: string }) =>
     fetchAPI<PropFarmPayout>('/api/prop-farm/payouts', {
       method: 'POST',
@@ -1314,6 +1315,33 @@ export interface PropFarmSummary {
     total_accounts: number;
     active_accounts: number;
   }>;
+}
+
+// One row per funded account, as computed by the Python payout-eligibility job
+// (engine/src/jobs/payout_eligibility.py). Every rule lives there; this is a
+// read-only projection. NUMERIC columns arrive from postgres as strings.
+export interface PayoutEligibility {
+  account_id: number;
+  account_name: string | null;
+  firm: string;
+  status: string;
+  snapshot_date: string;
+  verdict: 'eligible' | 'not_eligible' | 'cannot_determine';
+  withdrawable_amount: string | null;
+  payout_ordinal: number | null;
+  total_profit: string | null;
+  max_day_profit: string | null;
+  max_day_date: string | null;
+  consistency_ratio: string | null;
+  consistency_threshold: string | null;
+  qualifying_days: number | null;
+  qualifying_days_required: number | null;
+  buffer_above_floor: string | null;
+  binding_constraint: string | null;
+  binding_constraint_detail: string | null;
+  next_eligible_date: string | null;
+  data_quality_flags: string[] | null;
+  computed_at: string;
 }
 
 export interface PropFarmPayout {

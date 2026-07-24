@@ -466,4 +466,23 @@ router.get('/api/prop-farm/candidates', async (c) => {
   return c.json({ candidates, pagination: { total: candidates.length, limit, offset, hasMore: false } });
 });
 
+// Read-only: Python owns all payout rule calculations; this only exposes the
+// newest persisted result for each account. authMiddleware permits GET routes.
+router.get('/api/prop-farm/payout-eligibility', async (c) => {
+  const snapshots = await sql`
+    SELECT pes.*, pfa.account_name, pfa.firm, pfa.status
+      FROM payout_eligibility_snapshots pes
+      JOIN prop_farm_accounts pfa ON pfa.id = pes.account_id
+      JOIN (
+        SELECT account_id, MAX(snapshot_date) AS snapshot_date
+          FROM payout_eligibility_snapshots
+         GROUP BY account_id
+      ) latest
+        ON latest.account_id = pes.account_id
+       AND latest.snapshot_date = pes.snapshot_date
+     ORDER BY pfa.firm, pfa.account_name NULLS LAST, pes.account_id
+  `;
+  return c.json(snapshots);
+});
+
 export default router;
