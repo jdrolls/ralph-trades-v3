@@ -3022,3 +3022,191 @@ def test_1089_genuinely_extra_live_trade_stays_fail_closed(real_pandas, real_ses
     res = xv.compute_seat_verdict(_occupancy_seat(14, 30), _OccGated(), 0.0)
     assert res["unmatched_live"] == 1, res
     assert res["matched"] == 0, res
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #1245 — fill-delta observability (pure-adjusted medians, p95 siblings, --dump-pairs,
+# honest direction wording). Every assertion here is about what the scorer RECORDS and
+# SAYS; none of it may move a verdict. See test_1245_verdict_invariance_* below.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _1245_lagged_acc(dump_pairs=False, seat_id=None):
+    # 20 raw-clean long entries (live fills at the BT idealized price) on a trending bar:
+    # lag_price_move_fn returns +3.0, so the pure-LAG-ADJUSTED entry is -12.0t while raw is
+    # 0.0t. The shipped mixture takes min(|raw|,|adj|) = raw = 0.0t. That three-way split is
+    # exactly what #1245 must expose. Exits are clean in both models.
+    tick = 0.25
+    pairs = [_pair("Buy", "Buy", 5000.0 + i, 5020.0 + i, 5000.0 + i, 5020.0 + i,
+                   t_bt=1000.0, t_live=1003.0) for i in range(20)]
+    return xv.accumulate_window(
+        [_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True,
+        min_matched=20, lag_price_move_fn=lambda _a, _b: 3.0,
+        dump_pairs=dump_pairs, seat_id=seat_id)
+
+
+def test_1245_pure_adjusted_medians_recorded_alongside_raw_and_mixture():
+    # The gap #1244 had to hand-patch the scorer to close: raw and mixture were recorded,
+    # the consistently-applied adjusted model was not, so a breach could not be attributed.
+    acc = _1245_lagged_acc()
+    assert acc["median_entry_fill_delta_ticks_raw"] == 0.0        # un-adjusted model
+    assert acc["median_entry_fill_delta_ticks"] == 0.0            # mixture — what the gate reads
+    assert acc["median_entry_fill_delta_ticks_adj"] == -12.0      # NEW: pure adjusted (+3.0/0.25)
+    # All three keys must exist on the exit leg too, even when the models coincide.
+    assert acc["median_exit_fill_delta_ticks_adj"] == acc["median_exit_fill_delta_ticks"] == 0.0
+
+
+def test_1245_p95_raw_and_adjusted_differ_where_the_models_differ():
+    # p95 is taken over abs(x). The entry leg's models disagree (0.0 vs -12.0), so their tails
+    # must differ; the gated p95 must keep tracking the MIXTURE, not either sibling.
+    acc = _1245_lagged_acc()
+    assert acc["entry_fill_delta_p95_ticks"] == 0.0        # gated tail — mixture, unchanged
+    assert acc["entry_fill_delta_p95_ticks_raw"] == 0.0
+    assert acc["entry_fill_delta_p95_ticks_adj"] == 12.0   # NEW: magnitude of the adjusted tail
+
+
+def test_1245_adj_selection_counts_and_scored_pair_denominator():
+    # How often the mixture actually preferred the adjusted value. Here the raw entry is
+    # strictly closer to zero on every pair, so the adjusted model is never selected — a leg
+    # scored purely raw despite the adjustment being ON, which the old output could not show.
+    acc = _1245_lagged_acc()
+    assert acc["n_scored_pairs"] == 20
+    assert acc["n_entry_adj_selected"] == 0
+    assert acc["n_exit_adj_selected"] == 0
+
+
+def test_1245_adj_series_equals_raw_when_adjustment_inactive():
+    # 'next_bar_open' seats and --no-lag-aware-fill-delta take the raw path. Both models
+    # coincide there, so the adjusted series must be the raw series — recorded explicitly,
+    # never None-by-omission (a None would read as "no evidence" to #1246's labeling tool).
+    tick = 0.25
+    pairs = [_pair("Buy", "Buy", 5000.0 + i, 5020.0 + i, 5000.0 + i, 5017.0 + i,
+                   t_bt=1000.0, t_live=1003.0) for i in range(20)]
+    acc = xv.accumulate_window(
+        [_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True,
+        min_matched=20, lag_aware=False)
+    assert acc["median_entry_fill_delta_ticks_adj"] == acc["median_entry_fill_delta_ticks_raw"]
+    assert acc["median_exit_fill_delta_ticks_adj"] == acc["median_exit_fill_delta_ticks_raw"] == 12.0
+    assert acc["n_scored_pairs"] == 20
+
+
+def test_1245_dump_pairs_off_emits_nothing(capsys):
+    # Acceptance criterion: absent the flag, stdout is byte-identical to before.
+    _1245_lagged_acc(dump_pairs=False)
+    assert capsys.readouterr().out == ""
+
+
+def test_1245_dump_pairs_on_emits_one_line_per_scored_pair(capsys):
+    acc = _1245_lagged_acc(dump_pairs=True, seat_id=588)
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("PAIR ")]
+    assert len(lines) == acc["n_scored_pairs"] == 20
+    first = lines[0]
+    # Every field #1246's classifiers need must be present and parseable.
+    for token in ("seat=588", "sess=2026-01-01", "tier=", "dir=L", "basis=",
+                  "bt_e=", "lv_e=", "bt_x=", "lv_x=",
+                  "d_e=", "d_x=", "d_e_adj=", "d_x_adj=", "bt_t=", "lv_t=", "dt_s="):
+        assert token in first, first
+    fields = dict(tok.split("=", 1) for tok in first.split() if "=" in tok)
+    assert float(fields["d_e"]) == 0.0            # raw entry delta
+    assert float(fields["d_e_adj"]) == -12.0      # pure-adjusted entry delta
+    assert float(fields["dt_s"]) == 3.0           # 1003.0 - 1000.0
+
+
+def test_1245_reason_says_favorable_for_a_negative_median():
+    # #1244: 8 of 10 breaching seats have FAVORABLE (negative) medians while the string
+    # asserted "adverse", actively misdirecting triage. The gate is symmetric by design and
+    # stays symmetric — only the wording is fixed.
+    status, reason = xv.decide_execution_verdict(
+        0, 20, 0, 20, 2, 3, False, None, 20, 0.90, 1, 3, 1.0, 0.10, 0, 0.50, None, 0, 1.0,
+        median_entry_fill_delta_ticks=-12.0,
+        median_exit_fill_delta_ticks=0.0,
+        max_fill_delta_ticks=8.0)
+    assert status == "exec_failed", reason
+    assert "favorable fill drift" in reason, reason
+    assert "adverse" not in reason, reason
+
+
+def test_1245_reason_still_says_adverse_for_a_positive_median():
+    status, reason = xv.decide_execution_verdict(
+        0, 20, 0, 20, 2, 3, False, None, 20, 0.90, 1, 3, 1.0, 0.10, 0, 0.50, None, 0, 1.0,
+        median_entry_fill_delta_ticks=12.0,
+        median_exit_fill_delta_ticks=0.0,
+        max_fill_delta_ticks=8.0)
+    assert status == "exec_failed", reason
+    assert "adverse fill drift" in reason, reason
+
+
+def test_1245_tail_reason_is_two_sided_not_adverse():
+    # The tail guard's p95 is over abs(x) — a MAGNITUDE tail — so it cannot assert direction.
+    # It now reports a two-sided tail and carries the signed median for the direction.
+    status, reason = xv.decide_execution_verdict(
+        0, 40, 0, 40, 2, 3, False, None, 20, 0.90, 1, 3, 1.0, 0.10, 0, 0.50, None, 0, 1.0,
+        median_entry_fill_delta_ticks=0.0,
+        median_exit_fill_delta_ticks=-1.0,
+        max_fill_delta_ticks=8.0,
+        exit_fill_delta_p95_ticks=44.0,
+        fill_delta_tail_mult=4.0,
+        fill_delta_tail_min_matched=20)
+    assert status == "exec_failed", reason
+    assert "fat two-sided fill-delta tail" in reason, reason
+    assert "fat adverse slippage tail" not in reason, reason
+    assert "favorable" in reason, reason           # signed median direction rides along
+
+
+def test_1245_reason_renders_all_three_models():
+    # _fmt_leg must show mixture (raw X / adj Y) so a breach is attributable from the reason
+    # string alone — the thing whose absence made #1244 a hand-patching exercise.
+    _status, reason = xv.decide_execution_verdict(
+        0, 20, 0, 20, 2, 3, False, None, 20, 0.90, 1, 3, 1.0, 0.10, 0, 0.50, None, 0, 1.0,
+        median_entry_fill_delta_ticks=-12.0,
+        median_exit_fill_delta_ticks=0.0,
+        max_fill_delta_ticks=8.0,
+        median_entry_fill_delta_ticks_raw=-25.06,
+        median_entry_fill_delta_ticks_adj=-4.45)
+    assert "raw -25.06" in reason, reason
+    assert "adj -4.45" in reason, reason
+
+
+def test_1245_verdict_invariance_new_kwargs_do_not_move_a_verdict():
+    # Load-bearing: this issue is observability ONLY. Feeding the new adj medians must produce
+    # the same (status, gate outcome) as omitting them — the wording differs, the verdict cannot.
+    common = dict(
+        median_entry_fill_delta_ticks=0.0,
+        median_exit_fill_delta_ticks=0.0,
+        max_fill_delta_ticks=8.0,
+        exit_fill_delta_p95_ticks=10.0,
+        fill_delta_tail_mult=4.0,
+        fill_delta_tail_min_matched=20)
+    base_status, _ = xv.decide_execution_verdict(
+        0, 20, 0, 20, 2, 3, False, None, 20, 0.90, 1, 3, 1.0, 0.10, 0, 0.50, None, 0, 1.0,
+        **common)
+    with_adj_status, _ = xv.decide_execution_verdict(
+        0, 20, 0, 20, 2, 3, False, None, 20, 0.90, 1, 3, 1.0, 0.10, 0, 0.50, None, 0, 1.0,
+        median_entry_fill_delta_ticks_adj=-999.0,   # absurd value; must not gate
+        median_exit_fill_delta_ticks_adj=+999.0,
+        **common)
+    assert base_status == with_adj_status == "execution_verified"
+
+
+def test_1245_dump_pairs_does_not_change_the_accumulator():
+    # The dump is a print, not a computation. Every recorded number must be identical with
+    # the flag on and off.
+    off = _1245_lagged_acc(dump_pairs=False)
+    on = _1245_lagged_acc(dump_pairs=True, seat_id=1)
+    assert off == on
+
+
+def test_1245_verified_seat_reason_also_renders_all_three_models():
+    # Caught in review: the two BREACH strings got the three-model rendering but the
+    # execution_verified string did not. That is the seat-461 shape — a seat that PASSES while
+    # one model zeroes a large divergence (exit Δ +0.00t, raw -25.06t) — i.e. exactly the
+    # masked-false-pass class #1247 must surface. The passing string needs `adj` most of all.
+    status, reason = xv.decide_execution_verdict(
+        0, 20, 0, 20, 2, 3, False, None, 20, 0.90, 1, 3, 1.0, 0.10, 0, 0.50, None, 0, 1.0,
+        median_entry_fill_delta_ticks=0.0,
+        median_exit_fill_delta_ticks=0.0,
+        max_fill_delta_ticks=8.0,
+        median_exit_fill_delta_ticks_raw=-25.06,
+        median_exit_fill_delta_ticks_adj=0.0)
+    assert status == "execution_verified", reason
+    assert "raw -25.06" in reason, reason
