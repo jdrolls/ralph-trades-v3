@@ -3194,3 +3194,19 @@ def test_1245_dump_pairs_does_not_change_the_accumulator():
     off = _1245_lagged_acc(dump_pairs=False)
     on = _1245_lagged_acc(dump_pairs=True, seat_id=1)
     assert off == on
+
+
+def test_1245_verified_seat_reason_also_renders_all_three_models():
+    # Caught in review: the two BREACH strings got the three-model rendering but the
+    # execution_verified string did not. That is the seat-461 shape — a seat that PASSES while
+    # one model zeroes a large divergence (exit Δ +0.00t, raw -25.06t) — i.e. exactly the
+    # masked-false-pass class #1247 must surface. The passing string needs `adj` most of all.
+    status, reason = xv.decide_execution_verdict(
+        0, 20, 0, 20, 2, 3, False, None, 20, 0.90, 1, 3, 1.0, 0.10, 0, 0.50, None, 0, 1.0,
+        median_entry_fill_delta_ticks=0.0,
+        median_exit_fill_delta_ticks=0.0,
+        max_fill_delta_ticks=8.0,
+        median_exit_fill_delta_ticks_raw=-25.06,
+        median_exit_fill_delta_ticks_adj=0.0)
+    assert status == "execution_verified", reason
+    assert "raw -25.06" in reason, reason

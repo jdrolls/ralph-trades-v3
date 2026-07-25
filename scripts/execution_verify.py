@@ -1253,8 +1253,12 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
         return ("execution_verified",
                 f"execution_verified: fidelity gates passed (matched {matched}, coverage "
                 f"{coverage:.3f}, unmatched_live_rate {unmatched_live_rate:.3f}, entry Δ "
-                f"{_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw)}, exit Δ "
-                f"{_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw)}; "
+                # #1245: the VERIFIED-seat string needs the three-model rendering most. A seat
+                # that PASSES while one model zeroes a large divergence (seat 461: exit Δ +0.00t
+                # with raw -25.06t) is exactly the masked-false-pass class #1247 has to surface,
+                # and the pure-adjusted median is what identifies which model did the masking.
+                f"{_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw, median_entry_fill_delta_ticks_adj)}, exit Δ "
+                f"{_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw, median_exit_fill_delta_ticks_adj)}; "
                 f"regimes {regimes}/sessions {sessions}/t1_rate {t1_rate:.3f}/live_pnl {live_pnl}/"
                 f"bt_pnl {bt_pnl} recorded, non-gating)")
     except Exception as exc:
