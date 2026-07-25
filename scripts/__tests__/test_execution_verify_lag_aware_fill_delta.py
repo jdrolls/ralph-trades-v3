@@ -34,12 +34,15 @@ BAND = 8
 _SPLIT = 1500.0
 
 
-def _pair(action, t_bt, bt_entry, live_entry, bt_exit, live_exit):
+def _pair(action, t_bt, bt_entry, live_entry, bt_exit, live_exit, exit_model="bracket"):
     return {
         "bt_trade": {"action": action, "size": 1, "entry_price": bt_entry,
                      "exit_price": bt_exit, "entry_time_s": float(t_bt)},
         "live_trade": {"action": action, "size": 1, "entry_price": live_entry,
-                       "exit_price": live_exit, "opened_at_s": float(t_bt) + 5.0},
+                       "exit_price": live_exit, "opened_at_s": float(t_bt) + 5.0,
+                       # #1247: these fixtures model ATM bracket exits unless explicitly
+                       # overridden to a flatten/signal exit below.
+                       "exit_model": exit_model},
     }
 
 
@@ -63,7 +66,7 @@ def _directional_lag_fn(move):
     return lambda t0, t1: move if t0 < _SPLIT else -move
 
 
-def _pure_lag_pairs(extra_adverse=0.0, live_exit_shift=None):
+def _pure_lag_pairs(extra_adverse=0.0, live_exit_shift=None, exit_model="bracket"):
     """2 long + 2 short, each entering 10 ticks (2.5) worse in its own direction — the
     direction-mixed shape that defeats the per-session basis correction (basis medians
     to 0.0) exactly as on the real seat. Exits default to bracket-anchored (shifted by
@@ -72,10 +75,10 @@ def _pure_lag_pairs(extra_adverse=0.0, live_exit_shift=None):
     shift_l = drift if live_exit_shift is None else live_exit_shift
     shift_s = -drift if live_exit_shift is None else -live_exit_shift
     return [
-        _pair("Buy", 1000.0, 100.0, 100.0 + drift, 110.0, 110.0 + shift_l),
-        _pair("Buy", 1100.0, 100.0, 100.0 + drift, 110.0, 110.0 + shift_l),
-        _pair("Sell", 2000.0, 100.0, 100.0 - drift, 90.0, 90.0 + shift_s),
-        _pair("Sell", 2100.0, 100.0, 100.0 - drift, 90.0, 90.0 + shift_s),
+        _pair("Buy", 1000.0, 100.0, 100.0 + drift, 110.0, 110.0 + shift_l, exit_model),
+        _pair("Buy", 1100.0, 100.0, 100.0 + drift, 110.0, 110.0 + shift_l, exit_model),
+        _pair("Sell", 2000.0, 100.0, 100.0 - drift, 90.0, 90.0 + shift_s, exit_model),
+        _pair("Sell", 2100.0, 100.0, 100.0 - drift, 90.0, 90.0 + shift_s, exit_model),
     ]
 
 
@@ -99,7 +102,8 @@ def test_genuine_adverse_entry_beyond_lag_still_breaches():
 def test_absolute_exit_not_fabricated_into_breach():
     # Flatten-style exit: live exits at the SAME price as BT despite the lag-drifted entry.
     # The anchored reference alone would fabricate a +10t exit divergence; min-|delta| keeps 0.
-    acc = _run(_pure_lag_pairs(live_exit_shift=0.0), fn=_directional_lag_fn(2.5))
+    acc = _run(_pure_lag_pairs(live_exit_shift=0.0, exit_model="absolute"),
+               fn=_directional_lag_fn(2.5))
     assert abs(acc["median_exit_fill_delta_ticks_raw"]) < 1e-9
     assert abs(acc["median_exit_fill_delta_ticks"]) < 1e-9
 

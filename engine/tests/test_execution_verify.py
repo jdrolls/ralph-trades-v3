@@ -1032,10 +1032,23 @@ def test_1168_lag_inflated_clean_entry_no_longer_false_fails():
         [_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True,
         min_matched=20, lag_price_move_fn=lambda _a, _b: 3.0)
     assert acc["median_entry_fill_delta_ticks_raw"] == 0.0
-    # WITHOUT #1168 this median would be -12.0 (lag model only) and the seat would exec_fail; the
-    # two-model min keeps the raw-clean 0.0 so the favorable, profitable seat verifies.
-    assert acc["median_entry_fill_delta_ticks"] == 0.0
+    # #1247 SUPERSEDES the gated half of this test. The min(|raw|,|adj|) mixture #1168 shipped is
+    # not order-safe (the median of per-pair minima is bounded by NEITHER single-model median),
+    # so #1247 removed it from both legs and applies the lag model with the MEASURED lag. On this
+    # fixture the observed lag is a real 3s with a real +3.0 move, so the gated entry median is
+    # now the lag-adjusted -12.0t — i.e. this fixture's seat exec_fails again under the default
+    # path. That re-exposure of the #1168 false-fail class is a KNOWN, deliberate consequence of
+    # #1247 and is called out on the PR; it is NOT silently accepted here. #1168's protection is
+    # still pinned below on the rollback lever, so a regression in the legacy path is caught.
+    assert acc["median_entry_fill_delta_ticks"] == -12.0
     assert acc["median_exit_fill_delta_ticks"] == 0.0
+    # Pre-#1247 behaviour, byte-for-byte, on the rollback lever (--no-evidence-based-fill-model).
+    acc_legacy = xv.accumulate_window(
+        [_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True,
+        min_matched=20, lag_price_move_fn=lambda _a, _b: 3.0, evidence_based=False)
+    assert acc_legacy["median_entry_fill_delta_ticks"] == 0.0
+    assert acc_legacy["median_exit_fill_delta_ticks"] == 0.0
+    acc = acc_legacy
     status, reason = xv.decide_execution_verdict(
         acc["t0"], acc["t1"], acc["t2"], acc["matched"], 2, 3, acc["roll_intersected"], acc["pnl_gap"],
         20, 0.90, 1, 3, acc["coverage"], 0.10, acc["unmatched_live"], 0.50, None, 0, 1.0,
@@ -3031,7 +3044,7 @@ def test_1089_genuinely_extra_live_trade_stays_fail_closed(real_pandas, real_ses
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-def _1245_lagged_acc(dump_pairs=False, seat_id=None):
+def _1245_lagged_acc(dump_pairs=False, seat_id=None, evidence_based=True):
     # 20 raw-clean long entries (live fills at the BT idealized price) on a trending bar:
     # lag_price_move_fn returns +3.0, so the pure-LAG-ADJUSTED entry is -12.0t while raw is
     # 0.0t. The shipped mixture takes min(|raw|,|adj|) = raw = 0.0t. That three-way split is
@@ -3042,7 +3055,7 @@ def _1245_lagged_acc(dump_pairs=False, seat_id=None):
     return xv.accumulate_window(
         [_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True,
         min_matched=20, lag_price_move_fn=lambda _a, _b: 3.0,
-        dump_pairs=dump_pairs, seat_id=seat_id)
+        dump_pairs=dump_pairs, seat_id=seat_id, evidence_based=evidence_based)
 
 
 def test_1245_pure_adjusted_medians_recorded_alongside_raw_and_mixture():
@@ -3050,8 +3063,13 @@ def test_1245_pure_adjusted_medians_recorded_alongside_raw_and_mixture():
     # the consistently-applied adjusted model was not, so a breach could not be attributed.
     acc = _1245_lagged_acc()
     assert acc["median_entry_fill_delta_ticks_raw"] == 0.0        # un-adjusted model
-    assert acc["median_entry_fill_delta_ticks"] == 0.0            # mixture — what the gate reads
-    assert acc["median_entry_fill_delta_ticks_adj"] == -12.0      # NEW: pure adjusted (+3.0/0.25)
+    assert acc["median_entry_fill_delta_ticks_adj"] == -12.0      # pure adjusted (+3.0/0.25)
+    # #1247: the GATED series is no longer the min-abs mixture — it is the evidence-chosen model
+    # (here the lag-adjusted one, because the pairs carry a real measured lag). The mixture value
+    # this line used to assert is still reachable on the rollback lever, asserted just below, so
+    # #1245's three-way-split contract stays pinned on both paths.
+    assert acc["median_entry_fill_delta_ticks"] == -12.0          # gated — evidence-chosen model
+    assert _1245_lagged_acc(evidence_based=False)["median_entry_fill_delta_ticks"] == 0.0
     # All three keys must exist on the exit leg too, even when the models coincide.
     assert acc["median_exit_fill_delta_ticks_adj"] == acc["median_exit_fill_delta_ticks"] == 0.0
 
@@ -3060,9 +3078,12 @@ def test_1245_p95_raw_and_adjusted_differ_where_the_models_differ():
     # p95 is taken over abs(x). The entry leg's models disagree (0.0 vs -12.0), so their tails
     # must differ; the gated p95 must keep tracking the MIXTURE, not either sibling.
     acc = _1245_lagged_acc()
-    assert acc["entry_fill_delta_p95_ticks"] == 0.0        # gated tail — mixture, unchanged
+    # #1247: the gated tail tracks the EVIDENCE-CHOSEN model (lag-adjusted here), not the mixture.
+    assert acc["entry_fill_delta_p95_ticks"] == 12.0       # gated tail — evidence-chosen model
     assert acc["entry_fill_delta_p95_ticks_raw"] == 0.0
-    assert acc["entry_fill_delta_p95_ticks_adj"] == 12.0   # NEW: magnitude of the adjusted tail
+    assert acc["entry_fill_delta_p95_ticks_adj"] == 12.0   # magnitude of the adjusted tail
+    # Pre-#1247 mixture tail, still pinned on the rollback lever.
+    assert _1245_lagged_acc(evidence_based=False)["entry_fill_delta_p95_ticks"] == 0.0
 
 
 def test_1245_adj_selection_counts_and_scored_pair_denominator():
