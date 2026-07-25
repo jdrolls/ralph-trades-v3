@@ -1,0 +1,119 @@
+{
+ "reviewer": "orchestrator (independent re-derivation of every predicate from raw prices)",
+ "reviewed_at": "2026-07-25T23:10:00Z",
+ "agreement_rate": 0.9,
+ "reviewed": [
+  {
+   "index": 0,
+   "agree": false,
+   "note": "seat 255: bt_move=-1702.00t vs live_move=-1038.00t (both OTHER, 664t apart). Spec routes both-OTHER to GENUINE_SLIPPAGE, but a 664-tick internal divergence is a mismatched pairing, not fill quality. Label is spec-correct; the bucket is too broad. Tracked by the new internal_move_divergence_ticks diagnostic."
+  },
+  {
+   "index": 1,
+   "agree": true,
+   "note": "seat 254: both TP, identical -94.90 offset on both legs, residual 97.95 after basis +3.05 -> FRAME_OFFSET correct."
+  },
+  {
+   "index": 2,
+   "agree": true,
+   "note": "seat 419: offset -8.00 on both legs is fully explained by basis -7.9924 (residual 0.0076) -> correctly NOT a frame offset; both TP -> GENUINE_SLIPPAGE."
+  },
+  {
+   "index": 3,
+   "agree": true,
+   "note": "seat 254: identical +22.00 offset, residual 19.58 after basis -> FRAME_OFFSET."
+  },
+  {
+   "index": 4,
+   "agree": true,
+   "note": "seat 588: offset -0.26 == basis -0.2583; both TP -> GENUINE_SLIPPAGE. Basis clause working."
+  },
+  {
+   "index": 5,
+   "agree": true,
+   "note": "seat 461: identical -14.40 offset, residual 16.27 -> FRAME_OFFSET."
+  },
+  {
+   "index": 6,
+   "agree": true,
+   "note": "seat 256: identical -8.20 offset, basis -24.34, residual 16.14 -> FRAME_OFFSET."
+  },
+  {
+   "index": 7,
+   "agree": true,
+   "note": "seat 254: bt TP(+100) vs live OTHER(-793.6) -> leg_mismatch_partial. Correctly NOT forced."
+  },
+  {
+   "index": 8,
+   "agree": true,
+   "note": "seat 255: identical -8.20 offset, residual 16.39 -> FRAME_OFFSET."
+  },
+  {
+   "index": 9,
+   "agree": true,
+   "note": "seat 461: identical +7.00 offset, residual 7.68 (> 8*0.25=2.0) -> FRAME_OFFSET."
+  },
+  {
+   "index": 10,
+   "agree": true,
+   "note": "seat 563 YM: identical +0.80 offset, basis -20.97, residual 21.77 > 8.0 -> FRAME_OFFSET."
+  },
+  {
+   "index": 11,
+   "agree": true,
+   "note": "seat 434 MYM: both SL, offsets +28.60/+27.10 (c1=1.50<=2), internal moves 1.50t apart, residual 20.49 > 8.0 -> FRAME_OFFSET."
+  },
+  {
+   "index": 12,
+   "agree": true,
+   "note": "seat 254: offset -0.20 == basis -0.17; both TP -> GENUINE_SLIPPAGE."
+  },
+  {
+   "index": 13,
+   "agree": true,
+   "note": "seat 588: both SL (bt -32.68 within the +/-2t tolerance of -31), 1.68t residual -> GENUINE_SLIPPAGE. Tolerance behaving as specified."
+  },
+  {
+   "index": 14,
+   "agree": true,
+   "note": "seat 400 UB: both OTHER, 3.84t internal divergence \u2014 small, plausibly a non-bracket exit -> GENUINE_SLIPPAGE accepted."
+  },
+  {
+   "index": 15,
+   "agree": true,
+   "note": "seat 255: identical +33.70 offset, residual 24.61 -> FRAME_OFFSET."
+  },
+  {
+   "index": 16,
+   "agree": true,
+   "note": "seat 404: both TP (214.00 / 214.40), offsets -77.60/-77.70 (c1=0.10), residual 71.29 -> FRAME_OFFSET."
+  },
+  {
+   "index": 17,
+   "agree": false,
+   "note": "seat 461: bt_move=-216.80t vs live_move=-173.20t (both OTHER, 43.6t apart) with off_e=-0.90 but off_x=+10.00 \u2014 the legs do not share a coherent exit geometry. Same both-OTHER over-absorption as index 0."
+  },
+  {
+   "index": 18,
+   "agree": true,
+   "note": "seat 287: offsets -61.53 == basis -61.5328 exactly; both TP -> GENUINE_SLIPPAGE. Strong evidence clause 3 prevents basis-explained offsets being mislabeled."
+  },
+  {
+   "index": 19,
+   "agree": true,
+   "note": "seat 287: bt OTHER(-36.92) vs live TP(+13.00) -> leg_mismatch_partial."
+  }
+ ],
+ "disagreements": [
+  {
+   "index": 0,
+   "agree": false,
+   "note": "seat 255: bt_move=-1702.00t vs live_move=-1038.00t (both OTHER, 664t apart). Spec routes both-OTHER to GENUINE_SLIPPAGE, but a 664-tick internal divergence is a mismatched pairing, not fill quality. Label is spec-correct; the bucket is too broad. Tracked by the new internal_move_divergence_ticks diagnostic."
+  },
+  {
+   "index": 17,
+   "agree": false,
+   "note": "seat 461: bt_move=-216.80t vs live_move=-173.20t (both OTHER, 43.6t apart) with off_e=-0.90 but off_x=+10.00 \u2014 the legs do not share a coherent exit geometry. Same both-OTHER over-absorption as index 0."
+  }
+ ]
+}
