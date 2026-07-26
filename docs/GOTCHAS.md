@@ -253,6 +253,8 @@ ssh ralph-live "cat ~/live/ralph-trades-v3/scripts/migrate_<name>.sql \
 
 **98. On ralph-live and ralph-discovery, Postgres listens on 127.0.0.1 only — cross-box queries must SSH-hop, not connect to the tailscale IP** *(2026-07-20)* — `PGPASSWORD=ralph psql -h 100.92.182.40 ...` from ralph-discovery (or the Mac) fails `Connection refused`: the money-path Postgres binds loopback, by design. To query ralph-live's DB from another box, hop over SSH: `printf '%s\n' "$SQL" | ssh -o BatchMode=yes ubuntu@100.92.182.40 "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -t -A -f -"` (pass SQL on **stdin** with `psql -f -` to avoid nested-quote mangling through the SSH command string). discovery→ralph-live SSH as `ubuntu@` works passwordless. Relevant when a scheduled job on the engine box needs to read the money-path DB (e.g. the archetype-publication report). See also the `ssh dora`→ralph-live alias caveat in CLAUDE.md (issue #675).
 
+**102. `execution_verify.py --dry-run --live-monitor` must never mutate the live money path** *(2026-07-25, issues #1253, #725, #1074, #1247)* — The L3 monitor used to read `ft_pipeline_config.l3_monitor_autodemote_enabled`, not `--dry-run`, so a `--dry-run --live-monitor` invocation auto-demoted 12 live seats on 2026-07-25. As of #1253, `--dry-run` hard-wins and suppresses demotes, the L2-multiplier tighten, and `l3_fidelity_events` audit inserts. **Operator rule:** an armed `--live-monitor` run now prints `⚠ WILL MUTATE: N candidate seat(s)` before it writes — if you see that line and did not intend to write, kill the run.
+
 ---
 
 ## Gotcha lifecycle

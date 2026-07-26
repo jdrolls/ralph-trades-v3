@@ -100,6 +100,15 @@ class Args:
     enable_autodemote = False
 
 
+class DryRunArgs:
+    dry_run = True
+    enable_autodemote = False
+
+
+class DryRunAutodemoteArgs(DryRunArgs):
+    enable_autodemote = True
+
+
 def _results():
     # one exec_failed (re-verify demote), one quarantined (terminal demote),
     # one verifying (no action), one execution_verified (healthy).
@@ -174,3 +183,39 @@ def test_fleet_sla_breach_tightens_only_when_autodemote(monkeypatch):
     assert len(fake_on.update_config_calls) == 1, "autodemote mode tightens the L2 gate on SLA breach"
     new_mult = fake_on.update_config_calls[0]["m"]
     assert 1.0 < new_mult <= 1.10, f"tighten must be a bounded raise, got {new_mult}"
+
+
+def test_dry_run_suppresses_all_writes(monkeypatch):
+    fake = FakeDB(autodemote=True, sla=0.90)
+    _patch_session(monkeypatch, fake)
+    rc = ev.run_l3_monitor(_results(), DryRunArgs())
+    assert fake.demote_calls == []
+    assert fake.update_config_calls == []
+    assert fake.audit_actions == []
+    assert fake.commits == 0
+    assert rc == 0
+
+
+def test_dry_run_overrides_enable_autodemote(monkeypatch):
+    fake = FakeDB(autodemote=False)
+    _patch_session(monkeypatch, fake)
+    ev.run_l3_monitor(_results(), DryRunAutodemoteArgs())
+    assert fake.demote_calls == []
+
+
+def test_dry_run_summary_reports_suppression(monkeypatch, capsys):
+    fake = FakeDB(autodemote=True)
+    _patch_session(monkeypatch, fake)
+    ev.run_l3_monitor(_results(), DryRunArgs())
+    stdout = capsys.readouterr().out
+    assert "autodemote=False (suppressed by --dry-run)" in stdout
+    assert "DRY-RUN: autodemote SUPPRESSED — 2 candidate seat(s) would have been eligible" in stdout
+
+
+def test_armed_run_prints_will_mutate_banner(monkeypatch, capsys):
+    fake = FakeDB(autodemote=True)
+    _patch_session(monkeypatch, fake)
+    ev.run_l3_monitor(_results(), Args())
+    stdout = capsys.readouterr().out
+    assert "WILL MUTATE: 2 candidate seat(s)" in stdout
+    assert len(fake.demote_calls) == 2
