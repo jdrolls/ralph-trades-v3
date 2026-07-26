@@ -137,7 +137,20 @@ fi
 CURRENT_JOB_PID=""
 
 ts() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
-logline() { echo "$(ts) $*" >>"$LOG_FILE" 2>/dev/null || true; }
+# #1222: every logline goes to $LOG_FILE **and** stderr. systemd captures stderr into the
+# journal, so a failing run now names the failed job and its exit code there — before this,
+# all diagnostics were file-only and the journal held nothing but systemd's own
+# "status=1/FAILURE" line (4 failures in 6 runs, Jul 15-21, zero journal diagnosis).
+# The stderr write is INDEPENDENT of the file write: if $LOG_FILE is unwritable the journal
+# copy must still land.
+logline() {
+    local line="$(ts) $*"
+    echo "$line" >>"$LOG_FILE" 2>/dev/null || true
+    # `|| true` preserves the old one-liner's contract: logline ALWAYS returns 0, so it
+    # can never become the return status of a caller whose last statement it is (e.g.
+    # restore_engine's success branch) if stderr is ever a closed pipe.
+    echo "$line" >&2 || true
+}
 
 # Telegram sender — fail-safe; captures HTTP code (feedback_curl_silent_telegram_failure).
 # A non-200 ALSO echoes to stderr so the systemd journal records the delivery failure.
@@ -153,7 +166,6 @@ send_telegram() {
         --data-urlencode "text=${text}" 2>/dev/null || echo "000")
     if [[ "$code" != "200" ]]; then
         logline "WARN: Telegram send returned HTTP $code"
-        echo "$(ts) WARN: Telegram send returned HTTP $code" >&2
     fi
 }
 
@@ -182,7 +194,6 @@ preflight_user_bus() {
         local msg="🆘 <b>nightly-batch ABORTED — cannot manage $ENGINE_UNIT</b>%0ALoadState='${loadstate:-<empty>}' (need 'loaded'). The systemd user bus is unreachable or the unit is not installed here. This MUST be a --user unit (~/.config/systemd/user/), not system-level. NO state was touched."
         send_telegram "$msg"
         logline "FATAL preflight: '$SYSTEMCTL show $ENGINE_UNIT' LoadState='${loadstate:-<empty>}' (need loaded) — wrong/incomplete install. Aborting before any state change."
-        echo "$(ts) FATAL: $ENGINE_UNIT LoadState='${loadstate:-<empty>}' (need loaded) — aborting (must be a loaded --user unit)" >&2
         return 1
     fi
     return 0
@@ -235,7 +246,6 @@ restore_engine() {
         logline "Discovery engine restored — nightly batch done, discovery resumed"
     else
         logline "[restore] FATAL: engine NOT active after start (eng rc=$eng_rc, reconciler rc=$rec_rc)"
-        echo "$(ts) FATAL: engine not active after restore (rc=$eng_rc)" >&2
         send_telegram "🆘 <b>CRITICAL: nightly-batch could NOT restore the discovery engine</b> (start rc=$eng_rc). Discovery is DOWN — manual fix: <code>systemctl --user start $ENGINE_UNIT</code>"
     fi
 }
@@ -283,7 +293,6 @@ pause_engine() {
         $SYSTEMCTL stop "$ENGINE_UNIT" 2>>"$LOG_FILE" || true
         if engine_is_active; then
             logline "[pause] WARN: engine STILL active — batch will run in contention"
-            echo "$(ts) WARN: engine still active after two stop attempts — batch running in contention" >&2
             send_telegram "⚠️ <b>nightly-batch: could not stop the discovery engine</b> — running in contention (jobs may starve as on 2026-06-08)."
         fi
     fi
@@ -310,7 +319,6 @@ reassert_engine_paused() {
     $SYSTEMCTL stop "$ENGINE_UNIT" 2>>"$LOG_FILE" || true
     if engine_is_active; then
         logline "[pause:$key] WARN: engine STILL active after re-stop — '$key' runs in contention"
-        echo "$(ts) WARN: engine still active before $key — running in contention" >&2
         send_telegram "⚠️ <b>nightly-batch: engine crept back up before ${key}</b> — re-pause failed; this job runs in contention (as on 2026-06-22)."
     fi
 }
@@ -519,7 +527,6 @@ main() {
     # force-start). Disarm traps so the EXIT trap does not start the engine.
     if ! should_run_now; then
         logline "[guard] not in the post-close run window (weekday & ET>=16:00) — skipping batch (no-op)"
-        echo "$(ts) nightly-batch: outside run window — skipping (no engine state touched)" >&2
         trap - EXIT INT TERM
         return 0
     fi
@@ -631,7 +638,6 @@ main() {
                     # the human, but make the lost gate row greppable in the journal with an
                     # ALARM token (matching the wrapper's own ALARM-token convention).
                     logline "[job:$key] ALARM: could not write timeout audit-runs error row — PMC gate signal lost"
-                    echo "$(ts) ALARM: could not write timeout audit-runs error row for $key" >&2
                 fi
             fi
             send_telegram "🚨 <b>Post-market audit ${be_reason}</b> — fidelity verdict NOT produced today. Audit is best-effort, so the batch is NOT marked FAILED; re-run manually: <code>bash scripts/post-market-audit-wrapper.sh</code>"
