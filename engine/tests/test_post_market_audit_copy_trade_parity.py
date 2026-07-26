@@ -1059,6 +1059,130 @@ def test_load_copy_trade_parity_findings_filters_mocked_records_to_actionable_f_
     assert {f["kind"] for f in findings} == {"F_COPY_TRADE_PNL_DIVERGENCE"}
 
 
+def test_fully_dark_mirror_downgrades_clean_parity_gap_to_visible_data_degraded():
+    audit = load_post_market_audit_module()
+    position = _position(8801, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 1), 100.0)
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 10, 14, 1), account=SOURCE, classification="matched_position_exit"),
+    ]
+
+    records = audit.build_copy_trade_parity_records([position], [], source_fills)
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "G_DATA_QUALITY_DEGRADED"
+    assert "[MIRROR TELEMETRY ABSENT]" in records[0]["degraded_reason"]
+    assert MIRROR in records[0]["degraded_reason"]
+
+
+def test_mirror_telemetry_on_another_root_keeps_position_gap_actionable_f():
+    audit = load_post_market_audit_module()
+    position = _position(8802, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 1), 100.0)
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 10, 14, 1), account=SOURCE, classification="matched_position_exit"),
+    ]
+    mirror_fills = [
+        {**_fill("Long", 22000.0, _utc(2026, 7, 10, 16, 0)), "instrument": "NQ SEP26"},
+    ]
+
+    records = audit.build_copy_trade_parity_records([position], mirror_fills, source_fills)
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+
+
+def test_fully_dark_mirror_with_entry_suspect_stays_actionable_f():
+    audit = load_post_market_audit_module()
+    position = _position(
+        8803, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 1), 100.0, entry_suspect=True,
+    )
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 10, 14, 1), account=SOURCE, classification="matched_position_exit"),
+    ]
+
+    records = audit.build_copy_trade_parity_records([position], [], source_fills)
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+
+
+def test_fully_dark_mirror_with_missing_source_diagnostics_stays_actionable_f():
+    audit = load_post_market_audit_module()
+    position = _position(8804, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 1), 100.0)
+
+    records = audit.build_copy_trade_parity_records([position], [], [])
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+
+
+def test_degraded_copy_trade_records_are_excluded_from_actionable_autofiler(monkeypatch):
+    audit = load_post_market_audit_module()
+    position = _position(8805, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 1), 100.0)
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 10, 14, 1), account=SOURCE, classification="matched_position_exit"),
+    ]
+    degraded_records = audit.build_copy_trade_parity_records([position], [], source_fills)
+
+    assert audit.build_copy_trade_parity_findings([position], [], source_fills) == []
+    monkeypatch.setattr(audit, "load_copy_trade_parity_records", lambda _db, _date: degraded_records)
+    assert audit.load_copy_trade_parity_findings(object(), date(2026, 7, 10)) == []
+
+
+def test_print_copy_trade_parity_keeps_degraded_record_visible(capsys):
+    audit = load_post_market_audit_module()
+    position = _position(8806, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 1), 100.0)
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 10, 14, 1), account=SOURCE, classification="matched_position_exit"),
+    ]
+    records = audit.build_copy_trade_parity_records([position], [], source_fills)
+
+    audit.print_copy_trade_parity(records)
+
+    out = capsys.readouterr().out
+    assert "copy-trade parity unverifiable (mirror telemetry absent)" in out
+    assert "⚑ [G_DATA_QUALITY_DEGRADED]" in out
+    assert "[MIRROR TELEMETRY ABSENT]" in out
+
+
+def test_copy_trade_records_never_leak_private_grouping_keys():
+    audit = load_post_market_audit_module()
+    dark_mirror = "DARK-MIRROR"
+    active_mirror = "ACTIVE-MIRROR"
+    complete_mirror = "COMPLETE-MIRROR"
+    positions = [
+        {**_position(8811, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 1), 100.0), "mirror_account": dark_mirror},
+        {**_position(8812, _utc(2026, 7, 10, 15, 0), _utc(2026, 7, 10, 15, 1), 100.0), "mirror_account": active_mirror},
+        {**_position(8813, _utc(2026, 7, 10, 16, 0), _utc(2026, 7, 10, 16, 1), 100.0), "mirror_account": complete_mirror},
+    ]
+    source_fills = [
+        fill
+        for position_id, hour in [(8811, 14), (8812, 15), (8813, 16)]
+        for fill in [
+            _fill("Long", 62.000, _utc(2026, 7, 10, hour, 0), account=SOURCE, classification="matched_order", matched_position_id=position_id),
+            _fill("Short", 62.020, _utc(2026, 7, 10, hour, 1), account=SOURCE, classification="matched_position_exit", matched_position_id=position_id),
+        ]
+    ]
+    mirror_fills = [
+        {**_fill("Long", 22000.0, _utc(2026, 7, 10, 15, 30), account=active_mirror), "instrument": "NQ SEP26"},
+        _fill("Long", 62.000, _utc(2026, 7, 10, 16, 0), account=complete_mirror),
+        _fill("Short", 62.015, _utc(2026, 7, 10, 16, 1), account=complete_mirror),
+    ]
+
+    records = audit.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
+
+    assert {record["kind"] for record in records} == {
+        "F_COPY_TRADE_PNL_DIVERGENCE",
+        "B_COPY_TRADE_VARIANCE",
+        "G_DATA_QUALITY_DEGRADED",
+    }
+    assert all(not key.startswith("_") for record in records for key in record)
+
+
 def test_2026_07_09_copy_trade_fixture_pins_one_f_and_four_b_records():
     audit = load_post_market_audit_module()
     positions = []
