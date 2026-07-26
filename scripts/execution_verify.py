@@ -2920,7 +2920,8 @@ def _parse_args(argv=None):
     parser.add_argument("--enable-autodemote", action="store_true",
                         help="#725: force-enable auto-demote for THIS --live-monitor run, "
                              "overriding ft_pipeline_config.l3_monitor_autodemote_enabled (which "
-                             "defaults FALSE = observe-only). Used by the AC-7 fixture test.")
+                             "defaults FALSE = observe-only). Used by the AC-7 fixture test. "
+                             "--dry-run overrides it.")
     parser.add_argument("--historical-rescore", action="store_true",
                         help="#960: read-only historical re-score/report mode. Loads historical "
                              "role='bench' and role='live' seats with usable real fills, excludes "
@@ -2930,7 +2931,10 @@ def _parse_args(argv=None):
     parser.add_argument("--historical-report-jsonl", default=None,
                         help="#960: JSONL output path for --historical-rescore. Defaults to "
                              "./reports/execution_verify_historical_<utc>.jsonl")
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="suppress ALL persistence in every mode, including --live-monitor "
+                             "auto-demote; overrides ft_pipeline_config.l3_monitor_autodemote_enabled "
+                             "and --enable-autodemote.")
     parser.add_argument("--workers", type=int, default=1, help="Backtest compute worker processes")
     parser.add_argument("--chunk-size", type=int, default=10,
                         help="Seats per compute/persist chunk")
@@ -3046,17 +3050,42 @@ def run_l3_monitor(results, args):
     write_failures = 0
     try:
         cfg = _read_l3_config(db)
+        dry_run = bool(getattr(args, "dry_run", False))
+        autodemote_requested = (
+            cfg["autodemote_enabled"] or bool(getattr(args, "enable_autodemote", False))
+        )
+        # #1253: --dry-run HARD-WINS. A flag named --dry-run must never write, and this branch
+        # (unlike the bench _persist path) previously ignored it — 12 live seats were demoted by a
+        # "dry" run on 2026-07-25. The config flag AND --enable-autodemote are both overridden.
+        autodemote = autodemote_requested and not dry_run
+
+        def _audit(*a, **kw):
+            """#1253: under --dry-run, audit rows are printed, never written."""
+            if dry_run:
+                action = kw.get("action", a[3] if len(a) > 3 else "unknown")
+                print(f"DRY-RUN: would audit l3_fidelity_events action={action}")
+                return True
+            return _l3_audit(*a, **kw)
+
         # A config-read failure left a durable trace: audit 'config_error' so the fail-safe
         # (observe-only) trigger is visible in l3_fidelity_events, not just in stdout.
         if not cfg["config_ok"]:
-            if not _l3_audit(db, None, "config", "config_error", None, None, None, None, None,
-                             "ft_pipeline_config read failed/missing — failed to OBSERVE-ONLY"):
+            if not _audit(db, None, "config", "config_error", None, None, None, None, None,
+                          "ft_pipeline_config read failed/missing — failed to OBSERVE-ONLY"):
                 write_failures += 1
         # --enable-autodemote is an explicit per-run OPERATOR override (used by the AC-7 fixture
         # and deliberate manual runs); it intentionally takes effect even if the config flag is
         # off. The "NEVER fail toward auto-demoting" guarantee scopes to the CONFIG-DRIVEN path
         # (nightly prod, which never passes this flag): a config-read failure yields observe-only.
-        autodemote = cfg["autodemote_enabled"] or getattr(args, "enable_autodemote", False)
+        # --dry-run outranks both this explicit override and the config-driven path.
+
+        candidates = sum(1 for r in results if r.get("status") in ("quarantined", "exec_failed"))
+        if autodemote:
+            print(f"⚠ WILL MUTATE: {candidates} candidate seat(s) eligible for auto-demote "
+                  "(live money path; --dry-run NOT set)")
+        elif dry_run and autodemote_requested:
+            print(f"DRY-RUN: autodemote SUPPRESSED — {candidates} candidate seat(s) would have "
+                  "been eligible")
 
         # Fleet match rate over seats that actually ran a backtest counterfactual.
         cov_seats = [r for r in results
@@ -3101,8 +3130,8 @@ def run_l3_monitor(results, args):
                         print(f"⚠ l3_monitor demote failed for seat {sid} — rolled back: {exc}")
                 else:
                     observed += 1
-                    if not _l3_audit(db, sid, status, "observed", t0, t1, t2, matched,
-                                     coverage, f"observe-only: would demote to {target} ({reason})"):
+                    if not _audit(db, sid, status, "observed", t0, t1, t2, matched,
+                                  coverage, f"observe-only: would demote to {target} ({reason})"):
                         write_failures += 1
                     print(f"L3 OBSERVE seat {sid}: would demote to {target} (verdict={status})")
             elif status == "verifying":
@@ -3116,8 +3145,8 @@ def run_l3_monitor(results, args):
         if fleet_match_rate is not None and fleet_match_rate < cfg["fleet_sla"]:
             reason = (f"L3 fleet match rate {fleet_match_rate:.3f} < SLA {cfg['fleet_sla']:.3f} "
                       f"over {len(cov_seats)} scored live seat(s)")
-            if not _l3_audit(db, None, "fleet", "sla_breach", None, None, None,
-                             tot_matched, fleet_match_rate, reason):
+            if not _audit(db, None, "fleet", "sla_breach", None, None, None,
+                          tot_matched, fleet_match_rate, reason):
                 write_failures += 1
             if autodemote:
                 # Tighten the per-strategy L2 gate (raise multiplier). BLAST RADIUS: every
@@ -3145,12 +3174,16 @@ def run_l3_monitor(results, args):
             print(f"L3 FLEET SLA BREACH: {reason} — {sla_action}")
 
         total = len(results)
+        autodemote_summary = (
+            "False (suppressed by --dry-run)"
+            if dry_run and autodemote_requested else str(autodemote)
+        )
         print("L3_MONITOR_SUMMARY")
         print(f"total={total} breaches={breaches} demoted={demoted} "
               f"deferred_open_position={deferred} observed={observed} healthy={healthy} "
               f"verifying={unmonitorable} fleet_match_rate="
               f"{('%.3f' % fleet_match_rate) if fleet_match_rate is not None else 'n/a'} "
-              f"autodemote={autodemote} sla_action={sla_action} write_failures={write_failures}")
+              f"autodemote={autodemote_summary} sla_action={sla_action} write_failures={write_failures}")
         if total == 0:
             print("WARN: l3_monitor loaded 0 seats — no role='live' is_enabled seats (no-op run)")
         # #1160: only a REAL fleet breach escalates the unmonitorable share to a SYSTEMIC alarm;
