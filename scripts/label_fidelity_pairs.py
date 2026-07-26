@@ -24,15 +24,28 @@ from execution_fidelity_evidence import canonical_json, content_hash  # noqa: E4
 __all__ = [
     "_percentile", "analyze_pairs", "classify_pair", "gate_decision",
     "load_geometry_json", "parse_dump", "persist_calibration", "main",
+    "GATE_FILL_MODELS",
 ]
 
 SCHEMA_VERSION = "fidelity-gate-calibration/v1"
+# #1265: the replicated gate values were hardcoded to the min-abs mixture, so the report was
+# byte-identical whether the scorer ran with or without --no-evidence-based-fill-model — the
+# calibration gate could not score ANY fill-model change.  The selection is now a parameter:
+#   min-abs      the scorer's pre-#1247 mixture (default; preserves prior behavior exactly)
+#   raw          the unadjusted per-leg deltas
+#   lag-adjusted the lag/anchor-adjusted per-leg deltas
+#   dump         the scorer's OWN gated values, read verbatim off the PAIR line
+GATE_FILL_MODELS = ("min-abs", "raw", "lag-adjusted", "dump")
 MECHANISMS = ("BRACKET_FLIP", "FRAME_OFFSET", "GENUINE_SLIPPAGE", "UNCLASSIFIED")
 CLEARING_ORDER = ("BRACKET_FLIP", "FRAME_OFFSET", "BRACKET_FLIP+FRAME_OFFSET")
 SUMMARY_RE = re.compile(r"^seat (?P<seat>\d+): (?P<status>[a-z_]+) matched=(?P<matched>\d+)")
 NUMERIC_PAIR_FIELDS = frozenset({
     "basis", "bt_e", "lv_e", "bt_x", "lv_x", "d_e", "d_x", "d_e_adj",
     "d_x_adj", "bt_t", "lv_t", "dt_s",
+    # #1265: the scorer does not emit these today.  Parsing them numerically when it does is
+    # what makes gate_fill_model="dump" replicate the model that actually produced the dump,
+    # instead of re-deriving a mixture the scorer may no longer use.
+    "d_e_gate", "d_x_gate",
 })
 REQUIRED_CLASSIFIER_FIELDS = ("bt_e", "lv_e", "bt_x", "lv_x", "basis", "d_e", "d_x", "d_e_adj", "d_x_adj")
 
@@ -142,11 +155,29 @@ def _leg(move_ticks: float, sl_ticks: float, tp_ticks: float, tolerance: float) 
     return "OTHER"
 
 
+def _gate_values(pair: dict[str, Any], gate_fill_model: str) -> tuple[float | None, float | None]:
+    """Select the pair's replicated gate values under the requested fill model (#1265)."""
+    if gate_fill_model == "dump":
+        # The scorer's own gated values, taken verbatim — no re-derivation, so a scorer-side
+        # model change is reflected rather than masked.
+        return pair.get("d_e_gate"), pair.get("d_x_gate")
+    d_e, d_x = float(pair["d_e"]), float(pair["d_x"])
+    d_e_adj, d_x_adj = float(pair["d_e_adj"]), float(pair["d_x_adj"])
+    if gate_fill_model == "raw":
+        return d_e, d_x
+    if gate_fill_model == "lag-adjusted":
+        return d_e_adj, d_x_adj
+    return min((d_e, d_e_adj), key=abs), min((d_x, d_x_adj), key=abs)
+
+
 def classify_pair(
     pair: dict[str, Any], geometry: dict[str, Any] | None, *,
     band_ticks: float = 8.0, leg_tolerance_ticks: float = 2.0,
+    gate_fill_model: str = "min-abs",
 ) -> dict[str, Any]:
     """Return the complete, JSON-safe #1246 label record for one scored pair."""
+    if gate_fill_model not in GATE_FILL_MODELS:
+        raise ValueError(f"unknown gate_fill_model {gate_fill_model!r}; expected one of {', '.join(GATE_FILL_MODELS)}")
     record = {
         "seat": pair.get("seat"), "session": pair.get("session"), "tier": pair.get("tier"),
         "direction": pair.get("direction"),
@@ -158,15 +189,15 @@ def classify_pair(
         "internal_move_divergence_ticks": None, "bt_leg": None, "live_leg": None,
         "gate_entry": None, "gate_exit": None, "label": "UNCLASSIFIED",
         "label_reason": "missing_geometry", "frame_offset_source": None,
+        # #1265: every record carries the model that produced its gate values, so a labeled
+        # set is never ambiguous about which fill model it replicates.
+        "gate_fill_model": gate_fill_model,
     }
     if not _geometry_valid(geometry) or not all(_finite(pair.get(key)) for key in REQUIRED_CLASSIFIER_FIELDS):
         return record
-    # Gate values are emitted alongside labels because the scorer gates this mixture,
-    # rather than raw deltas alone (#1246).
-    d_e, d_x = float(pair["d_e"]), float(pair["d_x"])
-    d_e_adj, d_x_adj = float(pair["d_e_adj"]), float(pair["d_x_adj"])
-    record["gate_entry"] = min((d_e, d_e_adj), key=abs)
-    record["gate_exit"] = min((d_x, d_x_adj), key=abs)
+    # Gate values are emitted alongside labels because the scorer gates a selected value,
+    # rather than raw deltas alone (#1246); the selection itself is a parameter (#1265).
+    record["gate_entry"], record["gate_exit"] = _gate_values(pair, gate_fill_model)
     tick_size = float(geometry["tick_size"])
     sl_ticks, tp_ticks = float(geometry["sl_ticks"]), float(geometry["tp_ticks"])
     direction = 1.0 if pair.get("direction") == "L" else -1.0
@@ -290,10 +321,21 @@ def analyze_pairs(
     band_ticks: float = 8.0, tail_mult: float = 4.0, tail_min_matched: int = 20,
     leg_tolerance_ticks: float = 2.0, max_fp: float = 0.05, max_fn: float = 0.10,
     min_cohort_seats: int = 3, model_id: str | None = None,
+    gate_fill_model: str = "min-abs",
 ) -> dict[str, Any]:
     """Build the offline report; this function deliberately has no I/O or DB access."""
+    if gate_fill_model not in GATE_FILL_MODELS:
+        raise ValueError(f"unknown gate_fill_model {gate_fill_model!r}; expected one of {', '.join(GATE_FILL_MODELS)}")
     geometry, summaries = geometry or {}, summaries or {}
-    labeled = [classify_pair(pair, geometry.get(int(pair["seat"])), band_ticks=band_ticks, leg_tolerance_ticks=leg_tolerance_ticks) for pair in pairs]
+    # #1265: fail LOUD rather than silently re-deriving a mixture the scorer may not have used.
+    # A quiet fallback here is precisely the masking defect this parameter exists to remove.
+    if gate_fill_model == "dump" and not any(_finite(pair.get("d_e_gate")) and _finite(pair.get("d_x_gate")) for pair in pairs):
+        raise ValueError(
+            "gate_fill_model='dump' requires scorer-emitted d_e_gate/d_x_gate on the PAIR lines, "
+            "and this dump carries none; re-run execution_verify.py with a version that emits them, "
+            f"or pass an explicit --gate-fill-model ({', '.join(m for m in GATE_FILL_MODELS if m != 'dump')})"
+        )
+    labeled = [classify_pair(pair, geometry.get(int(pair["seat"])), band_ticks=band_ticks, leg_tolerance_ticks=leg_tolerance_ticks, gate_fill_model=gate_fill_model) for pair in pairs]
     invalid_gate = [record for record in labeled if not _finite(record["gate_entry"]) or not _finite(record["gate_exit"])]
     if invalid_gate:
         raise ValueError(f"{len(invalid_gate)} pair(s) lack finite fill-delta fields required for the gate")
@@ -348,6 +390,9 @@ def analyze_pairs(
         state, reason = "observe_only", "insufficient_cohort"
     return {
         "schema_version": SCHEMA_VERSION, "geometry_source": geometry_source,
+        # #1265: top-level so content_hash(report) — which becomes calibration_hash — differs
+        # between fill models.  Without this, two models collide onto one calibration row.
+        "gate_fill_model": gate_fill_model,
         "labeled_count": len(labeled), "label_histogram": dict(sorted(Counter(record["label"] for record in labeled).items())),
         "seats_without_geometry": sorted(seat for seat in by_seat if not _geometry_valid(geometry.get(seat))),
         "seats": seat_reports, "pairs": labeled,
@@ -369,6 +414,20 @@ def _engine(url: str) -> Any:
     return sqlalchemy_create_engine(url, pool_pre_ping=True)
 
 
+def _executable(statement: str) -> Any:
+    """Wrap raw SQL in an executable clause, deferring the SQLAlchemy import (#1246, #1265).
+
+    #1246 wrapped only the persistence statement, so `load_geometry_database` passed a bare
+    string to `db.execute` and every --database-url geometry run died with
+    ObjectNotExecutableError under SQLAlchemy 2.x (#1265) — which is why both persisted
+    calibration rows carry geometry_source=json.  Both call sites now share this one seam.
+    """
+    if text is None:
+        from sqlalchemy import text as sqlalchemy_text
+        return sqlalchemy_text(statement)
+    return text(statement)
+
+
 def load_geometry_database(database_url: str, seat_ids: list[int]) -> dict[int, dict[str, Any]]:
     """Issue exactly the approved read-only geometry SELECT when explicitly requested."""
     if not seat_ids:
@@ -382,7 +441,7 @@ def load_geometry_database(database_url: str, seat_ids: list[int]) -> dict[int, 
         LEFT JOIN instruments i ON i.id = w.instrument_id
        WHERE ls.id = ANY(:seat_ids)"""
     with engine.connect() as db:
-        rows = db.execute(query, {"seat_ids": seat_ids}).fetchall()
+        rows = db.execute(_executable(query), {"seat_ids": seat_ids}).fetchall()
     return {int(row[0]): {"symbol": row[1], "tick_size": row[2], "sl_ticks": row[3], "tp_ticks": row[4], "db_execution_status": row[5], "role": row[6]} for row in rows}
 
 
@@ -410,11 +469,7 @@ def persist_calibration(db: Any, report: dict[str, Any]) -> tuple[str, bool]:
     ) ON CONFLICT (calibration_hash) DO NOTHING"""
     # #1246: SQLAlchemy 2.x rejects bare SQL strings, so persistence must construct an
     # executable clause without making non-persistence labeling import SQLAlchemy.
-    if text is None:
-        from sqlalchemy import text as sqlalchemy_text
-        statement = sqlalchemy_text(statement)
-    else:
-        statement = text(statement)
+    statement = _executable(statement)
     if db.in_transaction():
         result = db.execute(statement, params)
     else:
@@ -459,6 +514,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fill-delta-tail-mult", type=float, default=4.0)
     parser.add_argument("--fill-delta-tail-min-matched", type=int, default=20)
     parser.add_argument("--leg-tolerance-ticks", type=float, default=2.0)
+    # #1265: A/B runs must replicate the fill model that actually produced the dump.
+    parser.add_argument("--gate-fill-model", choices=GATE_FILL_MODELS, default="min-abs")
     parser.add_argument("--pairs-jsonl")
     parser.add_argument("--no-embed-pairs", action="store_true")
     parser.add_argument("--report-json")
@@ -512,7 +569,7 @@ def main(argv: list[str] | None = None) -> int:
         if not 0 <= args.max_fp <= 1 or not 0 <= args.max_fn <= 1 or args.min_cohort_seats <= 0:
             raise ValueError("SLO rates must be in [0, 1] and min cohort must be positive")
         model_id = args.model_id or "execution_verify@" + (args.scorer_commit or "unknown")
-        report = analyze_pairs(pairs, geometry, summaries, geometry_source=geometry_source, band_ticks=args.band_ticks, tail_mult=args.fill_delta_tail_mult, tail_min_matched=args.fill_delta_tail_min_matched, leg_tolerance_ticks=args.leg_tolerance_ticks, max_fp=args.max_fp, max_fn=args.max_fn, min_cohort_seats=args.min_cohort_seats, model_id=model_id)
+        report = analyze_pairs(pairs, geometry, summaries, geometry_source=geometry_source, band_ticks=args.band_ticks, tail_mult=args.fill_delta_tail_mult, tail_min_matched=args.fill_delta_tail_min_matched, leg_tolerance_ticks=args.leg_tolerance_ticks, max_fp=args.max_fp, max_fn=args.max_fn, min_cohort_seats=args.min_cohort_seats, model_id=model_id, gate_fill_model=args.gate_fill_model)
         labeled_pairs = report["pairs"]
         if args.sample_for_review is not None:
             if not 0 <= args.sample_for_review <= len(labeled_pairs):

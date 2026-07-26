@@ -310,3 +310,129 @@ def test_apply_review_without_persistence_does_not_touch_db_factory(tmp_path: Pa
     monkeypatch.setattr(lfp, "create_engine", forbidden)
 
     assert lfp.main(["--apply-review", str(review_path), "--report-json", str(report_path)]) == 0
+
+
+# --- #1265: swappable gate fill-model replication -----------------------------------------
+
+def _gated(seat: int, *, d_e: float, d_x: float, d_e_adj: float, d_x_adj: float, **extra) -> dict:
+    """A pair whose raw and lag-adjusted legs disagree enough to move the gate verdict."""
+    return {**pair(seat, d_e=d_e, d_x=d_x, d_e_adj=d_e_adj, d_x_adj=d_x_adj), **extra}
+
+
+def test_min_abs_is_the_default_and_preserves_prior_gate_values() -> None:
+    source = _gated(1, d_e=2.0, d_x=1.0, d_e_adj=-0.5, d_x_adj=-0.25)
+    default = lfp.classify_pair(source, ES)
+    explicit = lfp.classify_pair(source, ES, gate_fill_model="min-abs")
+    assert default["gate_entry"] == explicit["gate_entry"] == pytest.approx(-0.5)
+    assert default["gate_exit"] == explicit["gate_exit"] == pytest.approx(-0.25)
+    assert default["gate_fill_model"] == "min-abs"
+
+
+@pytest.mark.parametrize(
+    ("model", "entry", "exit_"),
+    [("min-abs", -0.5, -0.25), ("raw", 2.0, 1.0), ("lag-adjusted", -0.5, -0.25)],
+)
+def test_each_fill_model_selects_its_own_gate_values(model: str, entry: float, exit_: float) -> None:
+    result = lfp.classify_pair(
+        _gated(1, d_e=2.0, d_x=1.0, d_e_adj=-0.5, d_x_adj=-0.25), ES, gate_fill_model=model)
+    assert result["gate_entry"] == pytest.approx(entry)
+    assert result["gate_exit"] == pytest.approx(exit_)
+    assert result["gate_fill_model"] == model
+
+
+def test_gate_verdict_is_sensitive_to_the_fill_model() -> None:
+    """The #1265 defect: the replicated verdict was identical under every fill model."""
+    pairs = [_gated(1, d_e=20.0, d_x=0.0, d_e_adj=0.5, d_x_adj=0.0) for _ in range(3)]
+    summaries = {1: {"status": "execution_verified", "matched": 3, "reason": None}}
+    lenient = lfp.analyze_pairs(pairs, {1: ES}, summaries, gate_fill_model="min-abs")
+    strict = lfp.analyze_pairs(pairs, {1: ES}, summaries, gate_fill_model="raw")
+    lenient_verdict = lenient["seats"]["1"]["gate_verdict"]
+    strict_verdict = strict["seats"]["1"]["gate_verdict"]
+    assert lenient_verdict["status"] == "PASS"
+    assert strict_verdict["status"] == "FAIL"
+    assert strict_verdict["kind"] == "median" and strict_verdict["leg"] == "entry"
+    # The scorer said execution_verified, so only the strict replication disagrees with it.
+    assert lenient["replication_disagreements"] == []
+    assert [item["seat"] for item in strict["replication_disagreements"]] == [1]
+
+
+def test_report_records_the_model_and_two_models_do_not_share_a_calibration_hash() -> None:
+    pairs = [_gated(1, d_e=20.0, d_x=0.0, d_e_adj=0.5, d_x_adj=0.0)]
+    lenient = lfp.analyze_pairs(pairs, {1: ES}, {}, gate_fill_model="min-abs")
+    strict = lfp.analyze_pairs(pairs, {1: ES}, {}, gate_fill_model="raw")
+    assert lenient["gate_fill_model"] == "min-abs" and strict["gate_fill_model"] == "raw"
+    assert lfp.content_hash(lenient) != lfp.content_hash(strict)
+
+
+def test_dump_model_reads_scorer_emitted_gate_values() -> None:
+    source = _gated(1, d_e=20.0, d_x=1.0, d_e_adj=0.5, d_x_adj=0.25,
+                    d_e_gate=9.5, d_x_gate=-3.25)
+    result = lfp.classify_pair(source, ES, gate_fill_model="dump")
+    assert result["gate_entry"] == pytest.approx(9.5)
+    assert result["gate_exit"] == pytest.approx(-3.25)
+    assert result["gate_fill_model"] == "dump"
+
+
+def test_dump_model_fails_loudly_when_the_dump_carries_no_gated_values() -> None:
+    pairs = [_gated(1, d_e=2.0, d_x=1.0, d_e_adj=-0.5, d_x_adj=-0.25)]
+    with pytest.raises(ValueError, match="d_e_gate/d_x_gate"):
+        lfp.analyze_pairs(pairs, {1: ES}, {}, gate_fill_model="dump")
+
+
+def test_parser_reads_scorer_emitted_gate_fields_numerically() -> None:
+    line = (
+        "PAIR seat=588 sess=2026-07-25 tier=T1 dir=L basis=0 "
+        "bt_e=7419.0961 lv_e=7419.5 bt_x=7427.0961 lv_x=7411.75 "
+        "d_e=+1.6156 d_x=-61.3844 d_e_adj=+0.4000 d_x_adj=-2.0000 "
+        "d_e_gate=+0.4000 d_x_gate=-61.3844 bt_t=1 lv_t=2 dt_s=1.0"
+    )
+    pairs, _ = lfp.parse_dump(line)
+    assert pairs[0]["d_e_gate"] == pytest.approx(0.4)
+    assert pairs[0]["d_x_gate"] == pytest.approx(-61.3844)
+
+
+@pytest.mark.parametrize("call", ["classify", "analyze"])
+def test_unknown_fill_model_is_rejected(call: str) -> None:
+    with pytest.raises(ValueError, match="unknown gate_fill_model"):
+        if call == "classify":
+            lfp.classify_pair(pair(1), ES, gate_fill_model="bogus")
+        else:
+            lfp.analyze_pairs([pair(1)], {1: ES}, {}, gate_fill_model="bogus")
+
+
+def test_load_geometry_database_executes_a_text_clause_not_a_string(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1265: the bare-string execute raised ObjectNotExecutableError under SQLAlchemy 2.x."""
+    sqlalchemy = pytest.importorskip("sqlalchemy")
+
+    class Result:
+        def fetchall(self): return [(7, "ES", 0.25, 31.0, 32.0, "verified", "bench")]
+    class FakeDB:
+        def __init__(self): self.statement = None; self.params = None
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def execute(self, statement, params):
+            self.statement, self.params = statement, params
+            return Result()
+    class FakeEngine:
+        def __init__(self): self.db = FakeDB()
+        def connect(self): return self.db
+
+    engine = FakeEngine()
+    monkeypatch.setattr(lfp, "text", None)
+    monkeypatch.setattr(lfp, "create_engine", lambda url, *, pool_pre_ping: engine)
+    geometry = lfp.load_geometry_database("postgresql://ignored", [7])
+
+    assert not isinstance(engine.db.statement, str)
+    assert isinstance(engine.db.statement, sqlalchemy.sql.elements.TextClause)
+    assert engine.db.params == {"seat_ids": [7]}
+    assert geometry == {7: {"symbol": "ES", "tick_size": 0.25, "sl_ticks": 31.0,
+                            "tp_ticks": 32.0, "db_execution_status": "verified", "role": "bench"}}
+
+
+def test_load_geometry_database_short_circuits_without_seats(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args, **kwargs):
+        raise AssertionError("no engine may be constructed for an empty seat list")
+    monkeypatch.setattr(lfp, "create_engine", forbidden)
+    assert lfp.load_geometry_database("postgresql://ignored", []) == {}
