@@ -46,15 +46,34 @@ python3 scripts/label_fidelity_pairs.py --apply-review review.json --report-json
   --persist-calibration --database-url "$DBURL"
 ```
 
-## Gate replication is exact
+## Gate replication is exact — for the fill model you select
 
-The tool reconstructs the series the scorer actually gates on from the `PAIR` line alone —
-`gate_entry = min(d_e, d_e_adj, key=abs)`, `gate_exit = min(d_x, d_x_adj, key=abs)` — and
+The tool reconstructs the series the scorer actually gates on from the `PAIR` line and
 re-implements `_median` / `_percentile` / the three-step fail order verbatim. On all 21 seats
 the reconstructed medians and p95s match the scorer's own reported values to 4 decimal places,
 and the replicated verdict matches the scorer's verdict for **21/21** seats
 (`replication_disagreements: []`). Any seat where replication disagreed would be excluded from
 both FP/FN denominators rather than silently coerced.
+
+**The selection is a parameter, not a constant (#1265).** It was originally hardcoded to
+`min(d_e, d_e_adj, key=abs)` / `min(d_x, d_x_adj, key=abs)` — the scorer's pre-#1247 mixture —
+which made the replicated verdict byte-identical whether the scorer ran with or without
+`--no-evidence-based-fill-model`. The calibration gate therefore could not score a fill-model
+change at all, and would equally have masked a genuine regression. Pick the model that actually
+produced the dump with `--gate-fill-model`:
+
+| `--gate-fill-model` | Replicated gate values |
+|---|---|
+| `min-abs` (default) | `min(d_e, d_e_adj, key=abs)` / `min(d_x, d_x_adj, key=abs)` — the pre-#1247 mixture |
+| `raw` | `d_e` / `d_x` |
+| `lag-adjusted` | `d_e_adj` / `d_x_adj` |
+| `dump` | the scorer's own gated values, read verbatim from the `PAIR` line's `d_e_gate` / `d_x_gate` |
+
+`dump` is the faithful option once `execution_verify.py` emits `d_e_gate` / `d_x_gate` (it does
+not today); until then it fails loudly rather than silently falling back to a mixture the scorer
+may not have used. The chosen model is recorded on every label record and at the top level of the
+report, so it feeds `content_hash` — two fill models can never collide onto one
+`fidelity_evaluator_calibrations` row.
 
 ## The three classifiers
 
