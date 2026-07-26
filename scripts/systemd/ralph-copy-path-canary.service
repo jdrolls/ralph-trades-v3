@@ -1,0 +1,17 @@
+# Operator-activated deploy step (ralph-live): copy unit, then enable its timer.
+# Ships inert twice over — the timer is not enabled, and the canary itself
+# requires COPY_PATH_CANARY_ENABLED=1 in engine/.env to place any real order.
+[Unit]
+Description=Ralph daily rotating copy-path canary (#1268)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/copy-path-canary-wrapper.sh
+# Outer backstop above the wrapper's COPY_PATH_CANARY_TIMEOUT default of 420s.
+TimeoutStartSec=480
+
+[Install]
+WantedBy=default.target
