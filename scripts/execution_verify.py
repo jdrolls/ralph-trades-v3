@@ -175,6 +175,45 @@ DEFAULT_FILL_DELTA_TAIL_MULT = 4.0
 # matched 11-13; a 20-pair floor needs ~2 fills in the top decile before the tail can gate.
 DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED = 20
 
+# #1248 (M1): BRACKET_FLIP tolerance, in ticks, for matching a realized move against a configured
+# bracket leg. The geometry is EXACT on real data — seat 588's ES trend_mtf pair moves +32.00t
+# (== tp_ticks) on the backtest side and -31.00t (== -sl_ticks) live, to the tick — so this only
+# has to absorb fill rounding, not model error. ±2 ticks per #1244/#1246's worked examples.
+DEFAULT_BRACKET_FLIP_TOL_TICKS = 2.0
+
+# #1248 (M1): flip-direction ASYMMETRY diagnostic. A bracket flip is scored per direction:
+# BT-hit-TP/live-hit-SL vs BT-hit-SL/live-hit-TP. A SYMMETRIC split is ordinary strategy variance
+# (the same bracket resolving either way around a coin-flip edge); a ONE-SIDED split is the
+# signature of a real execution defect — live systematically hitting stops where the backtest hits
+# targets (e.g. a stop placed at the wrong offset). That asymmetry is therefore worth GATING on.
+#
+# The threshold is DELIBERATELY UNSET (None => diagnostic recorded, gate inert). #1248's acceptance
+# criteria require the number to be "justified from child 2's labeled set rather than invented",
+# and #1246 (which builds that labeled set and populates `fidelity_evaluator_calibrations`) is
+# still OPEN with the table at ZERO rows. Every other constant in this gate was eyeballed off a
+# dry-run cohort, which is exactly how #1197 reached a confident wrong conclusion. Shipping the
+# machinery with no number is the honest state: #1246 sets it, calibrated, in one line.
+DEFAULT_BRACKET_FLIP_ASYMMETRY_MAX = None
+# Minimum flips before the asymmetry ratio means anything (2 flips split 2-0 is not evidence).
+# Same small-N discipline as the #1178 tail-guard floor.
+DEFAULT_BRACKET_FLIP_ASYMMETRY_MIN_FLIPS = 10
+
+# #1248: the flip diagnostics, named ONCE. `accumulate_window`'s result must survive TWO
+# projections before it reaches the fleet print line and the historical report — and a key
+# present in the accumulator but missing from either projection arrives as None downstream,
+# silently. That gotcha "cost a full #1244 run" (see the #1245 note at the second projection).
+# Both projections copy this tuple in a loop, so adding a key here can never desync them.
+BRACKET_FLIP_RESULT_KEYS = (
+    "bracket_flip_count",
+    "bracket_flip_rate",
+    "bracket_flip_bt_tp_live_sl",
+    "bracket_flip_bt_sl_live_tp",
+    "bracket_flip_direction_skew",
+    "bracket_flip_unclassifiable_pairs",
+    "bracket_flip_candidate_pairs",
+    "bracket_flip_excluded",
+)
+
 # regime classifier thresholds (PRD §13 tunables)
 REGIME_HIGH_VOL_RET_STD = 0.0015   # std of 1m simple returns above this => high_vol
 REGIME_LOW_VOL_RET_STD  = 0.0004   # below this => low_vol
@@ -674,6 +713,100 @@ def select_gated_exit_delta(raw_delta, adjusted_delta, *, evidence_based=False,
     if evidence_based:
         return adjusted_delta if exit_model == "bracket" else raw_delta
     return min((raw_delta, adjusted_delta), key=abs)
+def _bracket_ticks_from_params(params):
+    """#1248: pull (sl_ticks, tp_ticks) out of a winner's `parameters` blob.
+
+    Returns (None, None) unless BOTH are present, finite and > 0 — a half-configured bracket
+    cannot classify a leg, and a zero/negative offset is not a bracket. The caller treats a
+    None pair as "classifier is a no-op for this seat" and COUNTS the skipped pairs; absent
+    parameters are never silently read as "not a flip and therefore fine" (#1248 AC 8).
+    """
+    if not isinstance(params, dict):
+        return (None, None)
+    out = []
+    for key in ("sl_ticks", "tp_ticks"):
+        val = params.get(key)
+        if not _is_finite_number(val) or float(val) <= 0.0:
+            return (None, None)
+        out.append(float(val))
+    return (out[0], out[1])
+
+
+def _bracket_leg(move_ticks, sl_ticks, tp_ticks, tol_ticks):
+    """#1248: which configured bracket leg does a realized directional move correspond to?
+
+    `move_ticks` is signed in the TRADE's direction (positive = the trade went the way it was
+    taken). A take-profit exit lands at +tp_ticks; a stop-loss exit lands at -sl_ticks. Anything
+    else (a session flatten, a signal exit, a partial) is OTHER and never participates in a flip.
+    """
+    if not _is_finite_number(move_ticks):
+        return "OTHER"
+    m = float(move_ticks)
+    if abs(m - float(tp_ticks)) <= float(tol_ticks):
+        return "TP"
+    if abs(m + float(sl_ticks)) <= float(tol_ticks):
+        return "SL"
+    return "OTHER"
+
+
+def classify_bracket_flip(bt_entry, bt_exit, live_entry, live_exit, bt_dir, tick_size,
+                          sl_ticks, tp_ticks, tol_ticks=DEFAULT_BRACKET_FLIP_TOL_TICKS):
+    """#1248 (M1): did the backtest and the live trade resolve OPPOSITE legs of the same bracket?
+
+    The exit fill-delta conflates two different things:
+
+      1. FILL-PRICE SLIPPAGE — live exit price vs backtest exit price for the SAME exit event.
+         This is what the fidelity gate intends to measure.
+      2. BRACKET-OUTCOME DIVERGENCE — live and backtest resolving opposite legs of the same
+         bracket (one hit take-profit, the other hit stop-loss). Nothing was slipped; the trade
+         went the other way.
+
+    Case 2 was being scored as case 1, and it is STRUCTURAL, not incidental: a flip ALWAYS
+    produces |exit delta| ~ tp_ticks + sl_ticks, so any seat whose bracket legs sum above the
+    tail threshold (4.0 x 8 = 32 ticks) breaches on EVERY single flip regardless of fill quality
+    — and every one of #1244's ten seats has a bracket sum above it (ES 63 ... NQ 549). A ~5%
+    flip rate then puts p95 over the line on a seat whose fills are perfect. Worked example,
+    seat 588 (ES trend_mtf, tick 0.25, sl 31, tp 32): BT 7419.0961 -> 7427.0961 = +8.00pts =
+    +32t = exactly tp_ticks; live 7419.5 -> 7411.75 = -7.75pts = -31t = exactly -sl_ticks; the
+    entry delta is 0.0 (the fill is PERFECT) and the 63-tick "slippage" is just 32 + 31.
+
+    That is a STRATEGY-OUTCOME property — precisely what #1174 §3a removed the P&L gates in order
+    to stop measuring. It re-entered through the tail guard.
+
+    Deliberately BASIS-FREE and PRICE-BAND-FREE. Each side's move is computed inside its OWN
+    frame (exit - entry), so a per-session basis offset — or a whole contract-month frame offset
+    (#1249/M2, e.g. seat 253 where both sides hit TP at +100t on frames $12.73 apart) — cancels
+    exactly and cannot manufacture or mask a flip. Tier is never consulted: T1 is defined partly
+    by the price band, so filtering on it would make the gate score only pairs that already
+    passed it (#1248's circular-filter gotcha).
+
+    Returns a dict:
+      classifiable — both bracket offsets and all four prices were usable
+      flip         — classifiable AND the two sides resolved different legs, both in {TP, SL}
+      bt_leg / live_leg — "TP" | "SL" | "OTHER" | None
+      direction    — "bt_tp_live_sl" | "bt_sl_live_tp" | None (only set on a flip)
+    """
+    miss = {"classifiable": False, "flip": False, "bt_leg": None, "live_leg": None,
+            "direction": None}
+    if sl_ticks is None or tp_ticks is None:
+        return miss
+    if not (_is_finite_number(tick_size) and float(tick_size) > 0.0):
+        return miss
+    for price in (bt_entry, bt_exit, live_entry, live_exit):
+        if not _is_finite_number(price):
+            return miss
+    ts = float(tick_size)
+    d = float(bt_dir)
+    bt_move = (float(bt_exit) - float(bt_entry)) * d / ts
+    live_move = (float(live_exit) - float(live_entry)) * d / ts
+    bt_leg = _bracket_leg(bt_move, sl_ticks, tp_ticks, tol_ticks)
+    live_leg = _bracket_leg(live_move, sl_ticks, tp_ticks, tol_ticks)
+    flip = (bt_leg != live_leg) and bt_leg in ("TP", "SL") and live_leg in ("TP", "SL")
+    direction = None
+    if flip:
+        direction = "bt_tp_live_sl" if bt_leg == "TP" else "bt_sl_live_tp"
+    return {"classifiable": True, "flip": flip, "bt_leg": bt_leg, "live_leg": live_leg,
+            "direction": direction}
 
 
 def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_intersected,
@@ -685,7 +818,14 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                       # scored pair (see the `--dump-pairs` flag); `seat_id` only labels those
                       # lines. Both default off/None so every existing caller — including the
                       # positional legacy ones — is byte-identical.
-                      dump_pairs=False, seat_id=None, evidence_based=True) -> dict:
+                      dump_pairs=False, seat_id=None, evidence_based=True,
+                      # #1248 (M1): bracket geometry from the winner's `parameters`, plus the
+                      # exclusion flag. Kept LAST and defaulted so every existing caller —
+                      # including the positional ones in the tests — is byte-identical, and so a
+                      # seat with no configured bracket degrades to today's behaviour exactly.
+                      sl_ticks=None, tp_ticks=None,
+                      bracket_flip_exclusion=False,
+                      bracket_flip_tol_ticks=DEFAULT_BRACKET_FLIP_TOL_TICKS) -> dict:
     """
     Accumulate per-session fidelity counts over the #589 rolling recent-N matched slice.
 
@@ -765,6 +905,20 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     # A leg where this is 0 is scored purely raw regardless of the adjustment being ON.
     n_entry_adj_selected = 0
     n_exit_adj_selected = 0
+    # #1248 (M1): bracket-outcome flip accounting. Every pair that reaches the fill-delta block is
+    # a flip CANDIDATE — that count is the stable denominator for the flip rate, so the rate reads
+    # the same whether or not the exclusion flag actually removed the flips from the accumulators.
+    # (len(entry_fill_deltas_raw) shrinks under exclusion; this does not.)
+    n_bracket_candidate_pairs = 0
+    bracket_flip_count = 0
+    bracket_flip_bt_tp_live_sl = 0
+    bracket_flip_bt_sl_live_tp = 0
+    # Pairs the classifier could not judge — no sl_ticks/tp_ticks on the winner, or an unusable
+    # price/tick_size. Counted and REPORTED rather than silently treated as "not a flip and
+    # therefore fine" (#1248 AC 8): a fleet-wide jump here means the geometry source regressed,
+    # which would make the whole exclusion a silent no-op (the #533 dead-gate class).
+    bracket_flip_unclassifiable_pairs = 0
+    _bracket_exclusion_active = bool(bracket_flip_exclusion)
     # #1166: lag/anchor adjustment applies only to signal_close seats with the feature ON.
     # 'next_bar_open' seats (and --no-lag-aware-fill-delta) take the raw path byte-identically.
     _lag_adjust_active = bool(lag_aware) and (entry_timing_mode or "signal_close") == "signal_close"
@@ -820,6 +974,16 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             _percentile([abs(x) for x in entry_fill_deltas_adj], 95) if entry_fill_deltas_adj else None)
         exit_fill_delta_p95_ticks_adj = (
             _percentile([abs(x) for x in exit_fill_deltas_adj], 95) if exit_fill_deltas_adj else None)
+        # #1248 (M1): flip rate over the STABLE candidate denominator (see the counter comment),
+        # and the direction skew that separates ordinary strategy variance from a real execution
+        # defect. skew = majority_direction / total_flips, so 0.5 is perfectly symmetric and 1.0 is
+        # entirely one-sided. None below one flip — a ratio over an empty set is not a diagnostic.
+        bracket_flip_rate = (
+            (bracket_flip_count / n_bracket_candidate_pairs)
+            if n_bracket_candidate_pairs > 0 else None)
+        bracket_flip_direction_skew = (
+            (max(bracket_flip_bt_tp_live_sl, bracket_flip_bt_sl_live_tp) / bracket_flip_count)
+            if bracket_flip_count > 0 else None)
         return {
             "t0": t0, "t1": t1, "t2": t2, "matched": matched,
             "unmatched_bt": unmatched_bt_total, "unmatched_live": unmatched_live_total,
@@ -854,6 +1018,17 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             "n_exit_bracket": n_exit_bracket,
             "n_exit_flatten": n_exit_flatten,
             "n_exit_unresolved": n_exit_unresolved,
+            # #1248 (M1): bracket-outcome flip diagnostics. Recorded on BOTH paths — the
+            # classifier always runs, only the EXCLUSION is flag-gated — so one nightly cycle
+            # comparing the two paths reads straight off these keys.
+            "bracket_flip_count": bracket_flip_count,
+            "bracket_flip_rate": bracket_flip_rate,
+            "bracket_flip_bt_tp_live_sl": bracket_flip_bt_tp_live_sl,
+            "bracket_flip_bt_sl_live_tp": bracket_flip_bt_sl_live_tp,
+            "bracket_flip_direction_skew": bracket_flip_direction_skew,
+            "bracket_flip_unclassifiable_pairs": bracket_flip_unclassifiable_pairs,
+            "bracket_flip_candidate_pairs": n_bracket_candidate_pairs,
+            "bracket_flip_excluded": _bracket_exclusion_active,
             "error_defer": error_defer,
         }
 
@@ -1010,8 +1185,38 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                     _ts = float(tick_size)
                     _raw_entry = _bt_dir * ((float(_le) - float(basis)) - float(_be)) / _ts
                     _raw_exit = -_bt_dir * ((float(_lx) - float(basis)) - float(_bx)) / _ts
-                    entry_fill_deltas_raw.append(_raw_entry)
-                    exit_fill_deltas_raw.append(_raw_exit)
+                    # #1248 (M1): classify the pair's bracket outcome BEFORE it enters any
+                    # fill-delta accumulator. Runs unconditionally (the diagnostic is always
+                    # recorded); only the EXCLUSION below is flag-gated, so a single nightly
+                    # cycle can compare both paths off the same counters. Uses the RAW prices,
+                    # not the basis-corrected deltas — each side's move is frame-internal, so
+                    # basis and contract-frame offsets cancel by construction.
+                    _flip = classify_bracket_flip(
+                        _be, _bx, _le, _lx, _bt_dir, tick_size,
+                        sl_ticks, tp_ticks, tol_ticks=bracket_flip_tol_ticks)
+                    n_bracket_candidate_pairs += 1
+                    if not _flip["classifiable"]:
+                        bracket_flip_unclassifiable_pairs += 1
+                    elif _flip["flip"]:
+                        bracket_flip_count += 1
+                        if _flip["direction"] == "bt_tp_live_sl":
+                            bracket_flip_bt_tp_live_sl += 1
+                        else:
+                            bracket_flip_bt_sl_live_tp += 1
+                    # A flip is a bracket-OUTCOME divergence, not a fill-price divergence: the
+                    # exit "slippage" it manufactures is mechanically tp_ticks + sl_ticks
+                    # regardless of how good the fills were. Drop it from the fill-delta
+                    # accumulators (all six lists, so the raw/adjusted audit trail stays
+                    # consistent with the mixture the gate reads) and keep it as its own metric.
+                    # It stays in `matched`, in the tier counts and in the realized-P&L sums —
+                    # it IS a real matched trade; it just is not evidence about fill quality.
+                    _flip_pair_excluded = bool(_flip["flip"] and _bracket_exclusion_active)
+                    if _flip_pair_excluded:
+                        _skip_deltas = True
+                    else:
+                        _skip_deltas = False
+                        entry_fill_deltas_raw.append(_raw_entry)
+                        exit_fill_deltas_raw.append(_raw_exit)
                     if _lag_adjust_active:
                         # #1166 leg 1 — LAG-AWARE ENTRY. The BT counterfactual fills at the
                         # idealized next-bar-open price; a signal_close live entry physically
@@ -1054,23 +1259,27 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                                 _adj_move = 0.0
                         _adj_bt_entry = float(_be) + _adj_move
                         _lag_adjusted_entry = _bt_dir * ((float(_le) - float(basis)) - _adj_bt_entry) / _ts
-                        # #1247 selection now lives INSIDE the seam (#1265), so the gated
-                        # value and the d_e_gate the dump reports can never describe
-                        # different models.
+                        # #1247 selection lives INSIDE the seam (#1265), so the gated value and
+                        # the d_e_gate the dump reports can never describe different models.
+                        # #1248 + #1265 INTERACTION: the gated value is computed into a LOCAL and
+                        # appended only if the pair survives the flip exclusion. The dump then
+                        # reports the local. Reading entry_fill_deltas[-1] instead — as main did
+                        # before this branch existed — would print the PREVIOUS pair's gate value
+                        # on any line whose own pair was excluded, silently mislabeling exactly
+                        # the rows a labeling pass most wants to see.
                         _gated_entry = select_gated_entry_delta(
                             _raw_entry, _lag_adjusted_entry, evidence_based=evidence_based)
-                        entry_fill_deltas.append(_gated_entry)
-                        # #1245: record the pure-adjusted value and whether the mixture preferred
-                        # it. Read-only bookkeeping — the append above is untouched.
-                        entry_fill_deltas_adj.append(_lag_adjusted_entry)
-                        # #1265: ask the SEAM's own answer ("did the selection reject the raw
-                        # value?") instead of re-deriving abs(adj) < abs(raw). Identical under the
-                        # shipped min-abs model — min returns the first minimal element, so an
-                        # equal-magnitude adjusted value is not selected either way — but a
-                        # counter that re-derives would describe the OLD model the moment the
-                        # seam is swapped, which is the exact failure #1265 exists to remove.
-                        if _gated_entry != _raw_entry:
-                            n_entry_adj_selected += 1
+                        _d_e_adj = _lag_adjusted_entry
+                        if not _skip_deltas:
+                            entry_fill_deltas.append(_gated_entry)
+                            # #1245: record the pure-adjusted value and whether the selection
+                            # preferred it. Read-only bookkeeping.
+                            entry_fill_deltas_adj.append(_lag_adjusted_entry)
+                            # #1265: ask the SEAM's own answer ("did the selection reject the raw
+                            # value?") instead of re-deriving abs(adj) < abs(raw); a re-derivation
+                            # would describe the OLD model the moment the seam is swapped.
+                            if _gated_entry != _raw_entry:
+                                n_entry_adj_selected += 1
                         # #1166 leg 2 — ANCHOR-AWARE EXIT. Two physical exit models exist and
                         # the pair data cannot distinguish them:
                         #   * BRACKET (TP/SL): NT ATM tick offsets anchor to the ACTUAL fill,
@@ -1097,30 +1306,37 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                         _gated_exit = select_gated_exit_delta(
                             _raw_exit, _anchored_exit_delta,
                             evidence_based=evidence_based, exit_model=seat_exit_model)
-                        exit_fill_deltas.append(_gated_exit)
-                        # #1245: pure-anchored exit sibling + mixture-selection count.
-                        exit_fill_deltas_adj.append(_anchored_exit_delta)
-                        # #1265: same coupling as the entry leg — the counter reports the seam's
-                        # actual selection, not a re-derived min-abs comparison.
-                        if _gated_exit != _raw_exit:
-                            n_exit_adj_selected += 1
+                        _d_x_adj = _anchored_exit_delta
+                        if not _skip_deltas:
+                            exit_fill_deltas.append(_gated_exit)
+                            # #1245: pure-anchored exit sibling + selection count.
+                            exit_fill_deltas_adj.append(_anchored_exit_delta)
+                            # #1265: same coupling as the entry leg — the counter reports the
+                            # seam's actual selection, not a re-derived min-abs comparison.
+                            if _gated_exit != _raw_exit:
+                                n_exit_adj_selected += 1
                     else:
                         # #1265: the two models coincide on this branch, so the seam is passed
                         # the same value twice. Routing it through anyway keeps "every value the
                         # gate scores came from the seam" true — which is what makes d_e_gate /
                         # d_x_gate a faithful report of the model rather than a recomputation.
-                        entry_fill_deltas.append(select_gated_entry_delta(
-                            _raw_entry, _raw_entry, evidence_based=evidence_based))
-                        exit_fill_deltas.append(select_gated_exit_delta(
+                        _gated_entry = select_gated_entry_delta(
+                            _raw_entry, _raw_entry, evidence_based=evidence_based)
+                        _gated_exit = select_gated_exit_delta(
                             _raw_exit, _raw_exit, evidence_based=evidence_based,
-                            exit_model=seat_exit_model))
+                            exit_model=seat_exit_model)
                         # #1245: adjustment inactive ('next_bar_open' seats and
                         # --no-lag-aware-fill-delta) — the two models coincide, so the adjusted
                         # series IS the raw series. Appending keeps all three lists the same
                         # length (n_scored_pairs is a shared denominator) and makes
                         # median_adj == median_raw explicit rather than None-by-omission.
-                        entry_fill_deltas_adj.append(_raw_entry)
-                        exit_fill_deltas_adj.append(_raw_exit)
+                        _d_e_adj = _raw_entry
+                        _d_x_adj = _raw_exit
+                        if not _skip_deltas:
+                            entry_fill_deltas.append(_gated_entry)
+                            exit_fill_deltas.append(_gated_exit)
+                            entry_fill_deltas_adj.append(_raw_entry)
+                            exit_fill_deltas_adj.append(_raw_exit)
                     # #1245: per-pair dump behind --dump-pairs. Everything needed to classify a
                     # pair by hand (or by #1246's labeling tool) without re-patching this file:
                     # both sides' four prices, the session basis that was subtracted from both
@@ -1144,10 +1360,21 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             f"bt_e={float(_be):.6g} lv_e={float(_le):.6g} "
                             f"bt_x={float(_bx):.6g} lv_x={float(_lx):.6g} "
                             f"d_e={_raw_entry:+.4f} d_x={_raw_exit:+.4f} "
-                            f"d_e_adj={entry_fill_deltas_adj[-1]:+.4f} "
-                            f"d_x_adj={exit_fill_deltas_adj[-1]:+.4f} "
-                            f"d_e_gate={entry_fill_deltas[-1]:+.4f} "
-                            f"d_x_gate={exit_fill_deltas[-1]:+.4f} "
+                            f"d_e_adj={_d_e_adj:+.4f} "
+                            f"d_x_adj={_d_x_adj:+.4f} "
+                            # #1265 gate fields, read from the LOCALS the seam produced for THIS
+                            # pair rather than from series[-1] — an excluded pair (#1248) never
+                            # reaches the series, so series[-1] would report a different pair.
+                            f"d_e_gate={_gated_entry:+.4f} "
+                            f"d_x_gate={_gated_exit:+.4f} "
+                            # #1248: the bracket-outcome label for this pair, so a labeling
+                            # pass (#1246) reads it straight off the dump instead of
+                            # re-deriving the geometry. `excluded` says whether the flip
+                            # exclusion actually removed it from the accumulators.
+                            f"bt_leg={_flip['bt_leg']} lv_leg={_flip['live_leg']} "
+                            f"flip={'1' if _flip['flip'] else '0'} "
+                            f"flip_excluded={'1' if _flip_pair_excluded else '0'} "
+
                             f"bt_t={_d_bt_t} lv_t={_d_lv_t} "
                             f"dt_s={'None' if _d_dt is None else format(_d_dt, '.1f')}"
                         )
@@ -1222,9 +1449,24 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                              # Kept LAST so every positional caller stays byte-compatible.
                              median_entry_fill_delta_ticks_adj=None,
                              median_exit_fill_delta_ticks_adj=None,
+                             # #1247: which model each leg was scored against + the exit evidence split.
                              entry_model_selected=None,
                              exit_model_selected=None,
-                             exit_model_evidence=None) -> (str, str):
+                             exit_model_evidence=None,
+                             # #1248 (M1): bracket-outcome flip diagnostics + the separate
+                             # flip-direction ASYMMETRY gate. Kept LAST so every positional
+                             # caller stays byte-compatible; all default to the no-signal /
+                             # no-gate values so a legacy caller behaves exactly as before.
+                             bracket_flip_count=0,
+                             bracket_flip_rate=None,
+                             bracket_flip_bt_tp_live_sl=0,
+                             bracket_flip_bt_sl_live_tp=0,
+                             bracket_flip_direction_skew=None,
+                             bracket_flip_unclassifiable_pairs=0,
+                             bracket_flip_excluded=False,
+                             bracket_flip_asymmetry_max=DEFAULT_BRACKET_FLIP_ASYMMETRY_MAX,
+                             bracket_flip_asymmetry_min_flips=(
+                                 DEFAULT_BRACKET_FLIP_ASYMMETRY_MIN_FLIPS)) -> (str, str):
     """
     Convert accumulated fidelity counts into a fail-safe execution_status verdict.
 
@@ -1334,6 +1576,26 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
             return (f"; models entry={entry_model_selected or 'n/a'} "
                     f"exit={exit_model_selected or 'n/a'}{ev}")
 
+        def _fmt_flips():
+            # #1248: bracket-outcome flip summary, appended to EVERY fill-delta verdict string
+            # (both breaches and the verified string). A flip is the one thing that can move a
+            # p95 tail by tp_ticks + sl_ticks with perfect fills, so a reader triaging a tail
+            # breach needs the flip count in the same sentence as the tail. `excl` records
+            # whether the exclusion path was actually active for this run — without it, a
+            # nightly comparison of the two paths cannot tell which one produced a line.
+            parts = [f"bracket_flips {int(bracket_flip_count)}"]
+            if bracket_flip_rate is not None:
+                parts.append(f"rate {float(bracket_flip_rate):.3f}")
+            if int(bracket_flip_count) > 0:
+                parts.append(f"TP->SL {int(bracket_flip_bt_tp_live_sl)}/"
+                             f"SL->TP {int(bracket_flip_bt_sl_live_tp)}")
+                if bracket_flip_direction_skew is not None:
+                    parts.append(f"skew {float(bracket_flip_direction_skew):.2f}")
+            if int(bracket_flip_unclassifiable_pairs) > 0:
+                parts.append(f"unclassifiable {int(bracket_flip_unclassifiable_pairs)}")
+            parts.append("excluded" if bracket_flip_excluded else "not excluded")
+            return "; ".join(parts)
+
         def _direction_word(value):
             # #1245: both fill-delta gates compare MAGNITUDE (abs), but the strings asserted
             # "adverse" unconditionally. Adverse orientation is defined where the deltas are
@@ -1354,7 +1616,8 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                         f"trade(s) — consistent {_direction_word(_median_delta)} fill drift "
                         f"(P&L-orthogonal fidelity; "
                         f"entry {_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw, median_entry_fill_delta_ticks_adj)} "
-                        f"exit {_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw, median_exit_fill_delta_ticks_adj)}{_fmt_models()})")
+                        f"exit {_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw, median_exit_fill_delta_ticks_adj)}{_fmt_models()}; "
+                        f"{_fmt_flips()})")
 
         # #1174 (§3c) — fill-delta TAIL guard (#9b). The median gate above only catches a drifted
         # CENTER; a seat with a clean median but a fat adverse p95 tail (occasional large slippage)
@@ -1387,7 +1650,44 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                         f"{_tail_dir} (P&L-orthogonal "
                         f"fidelity; median entry "
                         f"{_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw, median_entry_fill_delta_ticks_adj)} "
-                        f"exit {_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw, median_exit_fill_delta_ticks_adj)}{_fmt_models()})")
+                        f"exit {_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw, median_exit_fill_delta_ticks_adj)}{_fmt_models()}; "
+                        f"{_fmt_flips()})")
+
+        # #1248 (M1) — flip-direction ASYMMETRY gate, deliberately SEPARATE from the fill-delta
+        # metrics above. Excluding flips from the fill-delta arrays makes those gates strictly
+        # MORE PERMISSIVE, so the flip rate must not simply be discarded: it is how you would
+        # detect a genuine execution defect that CAUSES wrong-bracket hits (a stop placed at the
+        # wrong offset looks exactly like a high flip rate). A SYMMETRIC split is ordinary
+        # strategy variance; a ONE-SIDED one — live systematically hitting stops where the
+        # backtest hits targets — is not.
+        #
+        # `bracket_flip_asymmetry_max` is None by default, so this is a RECORDED DIAGNOSTIC and
+        # the gate is inert. The threshold must come from the labeled set, and #1248 explicitly
+        # requires it be "justified from the labeled set rather than invented". Eyeballing a
+        # number off a dry-run cohort is precisely how #1197 reached a confident wrong
+        # conclusion. Fail-CLOSED once a threshold IS set; no-op until then.
+        #
+        # The labeled set now EXISTS: #1256 shipped the corpus, #1257 wrote the first real
+        # calibration row, and #1258 published the per-seat mechanism report. What it does not
+        # yet contain is a flip-ONLY counterfactual — its FP definition removes BRACKET_FLIP and
+        # FRAME_OFFSET together, while this flag removes flips alone, and the two disagree on
+        # seat 311 (flip-only p95 28.59 clears; flip+frame 32.92 does not, because dropping the
+        # small FRAME_OFFSET pairs re-weights the percentile upward). Score that counterfactual
+        # before setting a threshold here or turning the exclusion on.
+        if (bracket_flip_asymmetry_max is not None
+                and int(bracket_flip_count) >= int(bracket_flip_asymmetry_min_flips)
+                and bracket_flip_direction_skew is not None
+                and float(bracket_flip_direction_skew) > float(bracket_flip_asymmetry_max)):
+            _skew_dir = ("live hitting STOPS where backtest hits TARGETS"
+                         if int(bracket_flip_bt_tp_live_sl) >= int(bracket_flip_bt_sl_live_tp)
+                         else "live hitting TARGETS where backtest hits STOPS")
+            return ("exec_failed",
+                    f"exec_failed: bracket-flip direction skew "
+                    f"{float(bracket_flip_direction_skew):.2f} exceeds max "
+                    f"{float(bracket_flip_asymmetry_max):.2f} over "
+                    f"{int(bracket_flip_count)} flip(s) — one-sided bracket divergence "
+                    f"({_skew_dir}), the signature of a mis-placed bracket offset rather than "
+                    f"ordinary strategy variance ({_fmt_flips()})")
 
         # #1174 (§3a): the #736 realized-P&L gate (net-P&L floor #10 + edge-capture fraction #11)
         # and the legacy t1_rate tick-band gate are REMOVED. Verification answers FIDELITY only —
@@ -1408,6 +1708,10 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                 # and the pure-adjusted median is what identifies which model did the masking.
                 f"{_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw, median_entry_fill_delta_ticks_adj)}, exit Δ "
                 f"{_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw, median_exit_fill_delta_ticks_adj)}; "
+                # #1248: the VERIFIED string carries the flip summary too — a seat that
+                # graduates BECAUSE flips were excluded must say so on the line that graduates
+                # it, or the exclusion is an invisible loosening of a money-path promotion gate.
+                f"{_fmt_flips()}; "
                 f"regimes {regimes}/sessions {sessions}/t1_rate {t1_rate:.3f}/live_pnl {live_pnl}/"
                 f"bt_pnl {bt_pnl} recorded, non-gating{_fmt_models()})")
     except Exception as exc:
@@ -2107,6 +2411,9 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # (matched_trades>0) and stay T1 instead of stranding coarse-bar seats at 0 matched (#566).
         expected_lag_secs = _expected_entry_lag_secs(strategy_type_id, params)
 
+        # #1248 (M1): the configured bracket offsets that define this seat's TP and SL legs.
+        _bracket_sl_ticks, _bracket_tp_ticks = _bracket_ticks_from_params(params)
+
         # #1166: lag-aware fill-delta inputs. Only signal_close seats get the adjustment
         # (the fleet default; a 'next_bar_open' seat's BT reference already matches its
         # dispatch timing). The 1m close series comes from the backtest's own bar source
@@ -2287,6 +2594,15 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             # #1245: per-pair observability, off unless --dump-pairs is passed.
             dump_pairs=bool(getattr(args, "dump_pairs", False)),
             seat_id=sid,
+            # #1248 (M1): bracket geometry from the winner's own `parameters` (present on
+            # 25,263 rows). Missing/half-configured -> (None, None) -> the classifier is a
+            # no-op for every pair on this seat and the skipped pairs are COUNTED, never
+            # silently read as "not a flip and therefore fine".
+            sl_ticks=_bracket_sl_ticks,
+            tp_ticks=_bracket_tp_ticks,
+            bracket_flip_exclusion=bool(getattr(args, "bracket_flip_exclusion", False)),
+            bracket_flip_tol_ticks=float(getattr(
+                args, "bracket_flip_tol_ticks", DEFAULT_BRACKET_FLIP_TOL_TICKS)),
         )
         if acc.get("error_defer"):
             return _defer_result_dict(seat, "defer: uncomputable matched trade tier", True)
@@ -2327,6 +2643,20 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             exit_model_selected=acc.get("exit_model_selected"),
             exit_model_evidence=(acc.get("n_exit_bracket"), acc.get("n_exit_flatten"),
                                  acc.get("n_exit_unresolved")),
+            # #1248 (M1): flip diagnostics into every reason string + the (default-inert)
+            # flip-direction asymmetry gate.
+            bracket_flip_count=acc.get("bracket_flip_count", 0),
+            bracket_flip_rate=acc.get("bracket_flip_rate"),
+            bracket_flip_bt_tp_live_sl=acc.get("bracket_flip_bt_tp_live_sl", 0),
+            bracket_flip_bt_sl_live_tp=acc.get("bracket_flip_bt_sl_live_tp", 0),
+            bracket_flip_direction_skew=acc.get("bracket_flip_direction_skew"),
+            bracket_flip_unclassifiable_pairs=acc.get("bracket_flip_unclassifiable_pairs", 0),
+            bracket_flip_excluded=acc.get("bracket_flip_excluded", False),
+            bracket_flip_asymmetry_max=getattr(
+                args, "bracket_flip_asymmetry_max", DEFAULT_BRACKET_FLIP_ASYMMETRY_MAX),
+            bracket_flip_asymmetry_min_flips=getattr(
+                args, "bracket_flip_asymmetry_min_flips",
+                DEFAULT_BRACKET_FLIP_ASYMMETRY_MIN_FLIPS),
         )
         return {
             "id": sid,
@@ -2383,6 +2713,10 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             "n_exit_bracket": acc.get("n_exit_bracket"),
             "n_exit_flatten": acc.get("n_exit_flatten"),
             "n_exit_unresolved": acc.get("n_exit_unresolved"),
+            # #1248 (M1) diagnostics (not persisted — no columns): bracket-outcome flip counts,
+            # rate, direction split, skew, unclassifiable count and whether the exclusion path
+            # was active. Projection 1 of 2 — see BRACKET_FLIP_RESULT_KEYS.
+            **{_k: acc.get(_k) for _k in BRACKET_FLIP_RESULT_KEYS},
             # #590 diagnostics (not persisted): off-session unmatched entries excluded from the
             # coverage gap, and whether the live-session filter actually resolved for this seat.
             # main() aggregates these to WARN on a fleet-wide silent no-op (the #533 dead-gate
@@ -2767,6 +3101,9 @@ def _historical_row_record(seat, result):
         "n_exit_bracket": result.get("n_exit_bracket"),
         "n_exit_flatten": result.get("n_exit_flatten"),
         "n_exit_unresolved": result.get("n_exit_unresolved"),
+        # #1248 (M1): projection 2 of 2 — the one the #1245 note above warns about. Copied from
+        # the SAME key tuple as projection 1, so the two cannot drift.
+        **{_k: result.get(_k) for _k in BRACKET_FLIP_RESULT_KEYS},
         "stale_status": stale,
         "retry_recommended": retry,
         "candidate_category": "sufficient_evidence" if candidate_sufficient else "evidence_gap",
@@ -3111,6 +3448,39 @@ def _parse_args(argv=None):
                              "verdict actually scored (d_e_gate/d_x_gate, #1265), timing gap) so "
                              "a breach is attributable without patching this file. Observability "
                              "only — no verdict changes. Off by default (no output).")
+    # #1248 (M1) — bracket-outcome flip classification. The CLASSIFIER always runs and its
+    # counts always ride into the result/reason; only the EXCLUSION is flag-gated, and it is
+    # OFF by default. That is the money-path rollout contract from #1248: land behind a flag,
+    # run one nightly cycle with both paths, compare, then remove the flag. A default-ON
+    # exclusion would loosen a live promotion gate the moment this merged, with no comparison.
+    parser.add_argument("--bracket-flip-exclusion", action="store_true",
+                        help="#1248: EXCLUDE bracket-outcome flips (backtest and live resolved "
+                             "opposite legs of the same bracket — one hit TP, the other hit SL) "
+                             "from the fill-delta accumulators. A flip mechanically produces an "
+                             "exit delta of tp_ticks + sl_ticks with PERFECT fills, so every "
+                             "seat whose bracket sums above the tail threshold (32t) breaches on "
+                             "every flip regardless of fill quality. Off by default: the flip "
+                             "counts are recorded on both paths so one nightly cycle can compare "
+                             "them before this becomes the default.")
+    parser.add_argument("--bracket-flip-tol-ticks", type=float,
+                        default=DEFAULT_BRACKET_FLIP_TOL_TICKS,
+                        help="#1248: tolerance (ticks) when matching a realized move to a "
+                             "configured bracket leg. The geometry is exact to the tick on real "
+                             "data; this only absorbs fill rounding. "
+                             f"Default {DEFAULT_BRACKET_FLIP_TOL_TICKS}.")
+    parser.add_argument("--bracket-flip-asymmetry-max", type=float,
+                        default=DEFAULT_BRACKET_FLIP_ASYMMETRY_MAX,
+                        help="#1248: max flip-direction skew (majority direction / total flips, "
+                             "0.5 = symmetric, 1.0 = entirely one-sided) before exec_failed. A "
+                             "one-sided split is the signature of a mis-placed bracket offset; a "
+                             "symmetric one is ordinary strategy variance. UNSET by default — "
+                             "the threshold must come from #1246's labeled set, which does not "
+                             "exist yet, and inventing one is how #1197 went wrong.")
+    parser.add_argument("--bracket-flip-asymmetry-min-flips", type=int,
+                        default=DEFAULT_BRACKET_FLIP_ASYMMETRY_MIN_FLIPS,
+                        help="#1248: minimum flips before the asymmetry gate can fire (small-N "
+                             "floor, same discipline as --fill-delta-tail-min-matched). "
+                             f"Default {DEFAULT_BRACKET_FLIP_ASYMMETRY_MIN_FLIPS}.")
     parser.add_argument("--no-session-filter", action="store_true",
                         help="disable the #590 live-session filter on backtest entries (revert to "
                              "counting off-session backtest signals as unmatched_bt; for delta measurement)")
@@ -3637,6 +4007,15 @@ def main(argv=None):
                         f"exit_model={result.get('exit_model_selected')} "
                         f"(b{result.get('n_exit_bracket')}/f{result.get('n_exit_flatten')}"
                         f"/u{result.get('n_exit_unresolved')}) "
+                        # #1248: flips on the fleet line. Without these a p95 that MOVED between
+                        # the two nightly paths is un-attributable from the fleet output alone —
+                        # which is the whole point of landing the exclusion behind a flag.
+                        f"flips={result.get('bracket_flip_count')}"
+                        f"/{result.get('bracket_flip_candidate_pairs')}"
+                        f"|tp_sl={result.get('bracket_flip_bt_tp_live_sl')}"
+                        f"/sl_tp={result.get('bracket_flip_bt_sl_live_tp')}"
+                        f"|unclass={result.get('bracket_flip_unclassifiable_pairs')}"
+                        f"|excl={result.get('bracket_flip_excluded')} "
                         f"regimes={result['regimes']} reason={result['reason']}"
                     )
             finally:
