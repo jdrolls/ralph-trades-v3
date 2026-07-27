@@ -1662,11 +1662,18 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
         # backtest hits targets — is not.
         #
         # `bracket_flip_asymmetry_max` is None by default, so this is a RECORDED DIAGNOSTIC and
-        # the gate is inert. The threshold must come from #1246's labeled set (still OPEN;
-        # `fidelity_evaluator_calibrations` currently has zero rows), and #1248 explicitly
+        # the gate is inert. The threshold must come from the labeled set, and #1248 explicitly
         # requires it be "justified from the labeled set rather than invented". Eyeballing a
         # number off a dry-run cohort is precisely how #1197 reached a confident wrong
         # conclusion. Fail-CLOSED once a threshold IS set; no-op until then.
+        #
+        # The labeled set now EXISTS: #1256 shipped the corpus, #1257 wrote the first real
+        # calibration row, and #1258 published the per-seat mechanism report. What it does not
+        # yet contain is a flip-ONLY counterfactual — its FP definition removes BRACKET_FLIP and
+        # FRAME_OFFSET together, while this flag removes flips alone, and the two disagree on
+        # seat 311 (flip-only p95 28.59 clears; flip+frame 32.92 does not, because dropping the
+        # small FRAME_OFFSET pairs re-weights the percentile upward). Score that counterfactual
+        # before setting a threshold here or turning the exclusion on.
         if (bracket_flip_asymmetry_max is not None
                 and int(bracket_flip_count) >= int(bracket_flip_asymmetry_min_flips)
                 and bracket_flip_direction_skew is not None
