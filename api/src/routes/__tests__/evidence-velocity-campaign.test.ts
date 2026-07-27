@@ -51,7 +51,18 @@ function healthyResponses(overrides: Record<string, any> = {}) {
     overrides.audit ?? [{ duplicate_bench_winners: 0, bench_multi_occupancy: 0, duplicate_live_winners: 0, live_multi_occupancy: 0, bench_without_live: 0, live_without_bench: 0, ledger_divergence: 0 }],
     overrides.capacity ?? [{ configured_numbered_accounts: 8, active_bench_accounts: 8, occupied_active_bench_seats: 2, cold_spares: 6, safe_capacity_ceiling: null, measured_at: null }],
     overrides.reverseCheck ?? [], overrides.canaryConfig ?? [], overrides.canaryEvents ?? [],
+    overrides.activationModes ?? activationModes(), overrides.activationTransitions ?? [],
   ];
+}
+// #1240: the ten #1100 activation stages as the migration seeds them — stages 1-2
+// armed, 3-10 disarmed. `armed` names the contiguous prefix that should be enabled.
+const ACTIVATION_STAGES = ['catalog_report_only', 'controller_observe_only', 'controller_bounded_write', 'controller_full_campaign',
+  'remediation_judge_observe_only', 'auto_file', 'auto_patch_draft_pr', 'auto_merge_classifier_infra',
+  'auto_merge_sim_canary_executor', 'full_automatic_rollout'];
+function activationModes(armed = 2, extraEnabled: string[] = []) {
+  return ACTIVATION_STAGES.map((mode, index) => ({ mode, stage: index + 1,
+    enabled: index < armed || extraEnabled.includes(mode),
+    updated_at: now.toISOString(), updated_by: 'migration:#1240', rollback_procedure: 'disable via campaign_activation_controls.ts disable' }));
 }
 const canaryCheck = (ok = true, extra: Record<string, unknown> = {}) => ({
   id: 'canary_expected_commit_and_canary_first_verified', blocking: true, ok,
@@ -244,8 +255,8 @@ describe('authenticated evidence-velocity campaign projection', () => {
       certification_current_fingerprint_validity: true, certification_current_fingerprint_evidence_provenance: true,
       low_frequency_target_share: 0.25, low_frequency_share_tolerance: 0.05,
       simultaneous_safe_capacity_required: true, issue_1097_remediation_or_canary_required: true,
-      observe_only_current_mode: true, identity_available: true });
-    expect(body.slo.checks).toHaveLength(13);
+      observe_only_current_mode: true, identity_available: true, activation_stage_chain_contiguous: true });
+    expect(body.slo.checks).toHaveLength(14);
     expect(body.slo.checks.every((check: any) => typeof check.id === 'string' && typeof check.blocking === 'boolean' && 'ok' in check && 'evidence' in check)).toBe(true);
     expect(body.slo.stop_conditions).toEqual(expect.arrayContaining([
       'controller_mutations_per_day_at_most_10',
@@ -321,7 +332,9 @@ describe('authenticated evidence-velocity campaign projection', () => {
   test('does not contain phantom controller, audit, capacity, remediation, or target columns', async () => {
     responses = healthyResponses();
     expect((await router.request('/api/forward-test/campaign', { headers: auth })).status).toBe(200);
-    expect(queries).toHaveLength(13);
+    expect(queries).toHaveLength(15);
+    expect(queries[13]).toContain('FROM campaign_activation_modes');
+    expect(queries[14]).toContain('FROM campaign_activation_transitions');
     expect(queries[0]).toContain('FROM archetype_catalog_snapshots');
     expect(queries[1]).toContain('FROM archetype_catalog_targets');
     expect(queries[2]).toContain('FROM archetype_certificate_events');
@@ -568,5 +581,43 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
       const body = await campaign(rows);
       expect(JSON.stringify(body)).not.toContain('unavailable_by_dependency');
     }
+  });
+
+  // #1240: activation is a ten-stage registry, not one derived observe-only boolean.
+  test('projects all ten activation stages with the armed contiguous prefix', async () => {
+    const body = await campaign(healthyResponses());
+    expect(body.activation_readiness.modes).toHaveLength(10);
+    expect(body.activation_readiness.modes.map((mode: any) => mode.mode)).toEqual(ACTIVATION_STAGES);
+    expect(body.activation_readiness).toMatchObject({ registry_complete: true, armed_stage: 2,
+      armed_mode: 'controller_observe_only', out_of_order: [], unknown_modes: [] });
+    expect(body.slo.stop_conditions).not.toContain('activation_stage_chain_contiguous');
+  });
+
+  test('blocks when a stage is armed above its prerequisite prefix', async () => {
+    const body = await campaign(healthyResponses({ activationModes: activationModes(2, ['auto_merge_sim_canary_executor']) }));
+    expect(body.activation_readiness).toMatchObject({ armed_stage: 2, out_of_order: ['auto_merge_sim_canary_executor'] });
+    expect(body.slo.stop_conditions).toContain('activation_stage_chain_contiguous');
+    expect(body.slo.alerts).toContain('activation_stage_armed_above_prerequisite');
+    expect(body.overall).toBe('blocked');
+  });
+
+  test('never reports a partial or unknown-keyed registry as a complete all-off default', async () => {
+    const partial = await campaign(healthyResponses({ activationModes: activationModes().slice(0, 4) }));
+    expect(partial.activation_readiness.registry_complete).toBe(false);
+    expect(partial.activation_readiness.armed_stage).toBe(0);
+    expect(partial.activation_readiness.modes.filter((mode: any) => !mode.present)).toHaveLength(6);
+    expect(partial.activation_readiness.modes.every((mode: any) => mode.present || mode.enabled === null)).toBe(true);
+
+    const unknown = await campaign(healthyResponses({ activationModes: [...activationModes(), { mode: 'rogue_mode', stage: 11, enabled: true }] }));
+    expect(unknown.activation_readiness).toMatchObject({ registry_complete: false, unknown_modes: ['rogue_mode'] });
+  });
+
+  test('surfaces the append-only transition receipts alongside the current state', async () => {
+    const transition = { id: 5, mode: 'controller_bounded_write', previous_enabled: false, new_enabled: true,
+      actor: 'jdrolls', reason: 'shadow gate met', rollback_procedure: 'disable controller_bounded_write',
+      transitioned_at: now.toISOString(), rolled_back_from: null };
+    const body = await campaign(healthyResponses({ activationModes: activationModes(3), activationTransitions: [transition] }));
+    expect(body.activation_readiness.armed_stage).toBe(3);
+    expect(body.activation_readiness.recent_transitions).toEqual([transition]);
   });
 });

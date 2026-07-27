@@ -95,7 +95,8 @@ Forward-testing in live sim is the only artifact that observes all of these.
 | 23:00 daily | `ralph-data-refresh.timer` | Tradovate data fetch |
 | 23:30 daily | `ralph-winner-reeval.timer` | Winner degradation check |
 | 00:30 daily | `ralph-live-eval.timer` | Live vs backtest comparison |
-| Fri 22:00 | `ralph-weekend-refresh.timer` | Engine stop → backfill → bulk refresh → restart (12h timeout) |
+| Fri 22:00 | `ralph-weekend-refresh.timer` | Cache preflight → engine stop → full-population bulk refresh → restart (no discovery-local backfill) |
+| Sat/Sun 14:00 | `ralph-weekend-refresh-catchup.timer` | Catch-up retry of the above; skips when a sweep succeeded within 96h |
 | Sun 22:30 | `ralph-sunday-ibkr-backfill.timer` | IBKR weekly backfill |
 | Mon 11:00 | `ralph-winner-refresh.timer` | Weekly winner score refresh |
 | 12:00 daily | `ralph-health-check.timer` | System health |

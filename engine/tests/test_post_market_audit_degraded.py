@@ -103,3 +103,90 @@ def test_degraded_recommendation_prevents_false_clean_all_clear() -> None:
     assert rec.startswith("AUDIT-DEGRADED:")
     assert "treat this run as PARTIAL" in rec
     assert "No actionable issues found" not in rec
+
+
+def test_mirror_telemetry_absence_is_counted_separately_from_signal_degradation() -> None:
+    audit = load_post_market_audit_module()
+    categories = {
+        "G_DATA_QUALITY_DEGRADED": [
+            {"degraded_cause": "mirror_telemetry_absent"},
+            {"degraded_cause": "mirror_telemetry_absent"},
+        ],
+    }
+
+    degraded = audit.compute_audit_degradation(categories, enabled_strategy_count=10, run_backtests=True)
+
+    assert degraded["degraded_signal_count"] == 0
+    assert degraded["mirror_telemetry_absent_count"] == 2
+    assert degraded["enabled_strategy_count"] == 10
+    assert degraded["degraded"] is False
+
+
+def test_mixed_degraded_items_split_signal_and_mirror_telemetry_counts() -> None:
+    audit = load_post_market_audit_module()
+    categories = {
+        "G_DATA_QUALITY_DEGRADED": [
+            {"degraded_cause": "mirror_telemetry_absent"},
+            {"id": 2},
+            {"id": 3},
+            {"degraded_cause": "mirror_telemetry_absent"},
+        ],
+    }
+
+    degraded = audit.compute_audit_degradation(categories, enabled_strategy_count=10, run_backtests=True)
+
+    assert degraded["degraded_signal_count"] == 2
+    assert degraded["mirror_telemetry_absent_count"] == 2
+    assert (
+        degraded["degraded_signal_count"] + degraded["mirror_telemetry_absent_count"]
+        == len(categories["G_DATA_QUALITY_DEGRADED"])
+    )
+
+
+def test_non_telemetry_degraded_items_keep_prior_degradation_semantics() -> None:
+    audit = load_post_market_audit_module()
+    categories = {"G_DATA_QUALITY_DEGRADED": [{"id": 1}, {"id": 2}]}
+
+    degraded = audit.compute_audit_degradation(categories, enabled_strategy_count=10, run_backtests=True)
+
+    assert degraded == {
+        "degraded": False,
+        "blocked_count": 0,
+        "degraded_signal_count": 2,
+        "mirror_telemetry_absent_count": 0,
+        "enabled_strategy_count": 10,
+        "coverage_pct": 0.0,
+        "severity": None,
+        "stale_items": [],
+    }
+
+
+def test_mirror_telemetry_absence_prints_copy_trade_line_not_stale_bars(capsys) -> None:
+    audit = load_post_market_audit_module()
+    degradation = audit.compute_audit_degradation(
+        {"G_DATA_QUALITY_DEGRADED": [{"degraded_cause": "mirror_telemetry_absent"}]},
+        enabled_strategy_count=10,
+        run_backtests=True,
+    )
+
+    audit.print_audit_degradation(degradation)
+    out = capsys.readouterr().out
+
+    assert "copy-trade parity unverifiable" in out
+    assert "mirror execution telemetry absent for the session" in out
+    assert "prior-session bars" not in out
+
+
+def test_mirror_telemetry_absence_recommends_copy_trade_investigation() -> None:
+    audit = load_post_market_audit_module()
+    degradation = audit.compute_audit_degradation(
+        {"G_DATA_QUALITY_DEGRADED": [{"degraded_cause": "mirror_telemetry_absent"}]},
+        enabled_strategy_count=10,
+        run_backtests=True,
+    )
+
+    rec = audit.audit_degradation_recommendation(degradation)
+
+    assert rec is not None
+    assert rec.startswith("AUDIT-DEGRADED-COPY-TRADE:")
+    assert "follower execution stream is absent" in rec

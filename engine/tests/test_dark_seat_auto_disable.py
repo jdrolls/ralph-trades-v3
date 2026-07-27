@@ -1,0 +1,236 @@
+"""Database-free regression tests for the #1243 dark-seat actuator."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+import unittest
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+_ACTUATOR = Path(__file__).resolve().parents[2] / "scripts" / "dark_seat_auto_disable.py"
+_SPEC = importlib.util.spec_from_file_location("dark_seat_auto_disable", _ACTUATOR)
+assert _SPEC is not None and _SPEC.loader is not None
+actuator = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = actuator
+_SPEC.loader.exec_module(actuator)
+
+
+class FakeRow:
+    def __init__(self, **values: object) -> None:
+        self._mapping = values
+
+
+class FakeResult:
+    def __init__(self, rows: list[FakeRow] | None = None, *, rowcount: int = 0) -> None:
+        self.rows = rows or []
+        self.rowcount = rowcount
+
+    def fetchall(self) -> list[FakeRow]:
+        return self.rows
+
+    def fetchone(self) -> FakeRow | None:
+        return self.rows[0] if self.rows else None
+
+
+class ActionDb:
+    """Records only the narrow query surface used by execute_actions."""
+
+    def __init__(self, *, open_seats: set[int] = set(), update_rowcounts: list[int] | None = None) -> None:
+        self.open_seats = open_seats
+        self.update_rowcounts = list(update_rowcounts or [])
+        self.calls: list[tuple[str, dict[str, object]]] = []
+
+    def execute(self, statement: object, params: dict[str, object]) -> FakeResult:
+        sql = str(statement)
+        self.calls.append((sql, params))
+        if "FROM live_positions" in sql:
+            return FakeResult([FakeRow(has_open_position=params["id"] in self.open_seats)])
+        if "UPDATE live_strategies" in sql:
+            return FakeResult(rowcount=self.update_rowcounts.pop(0))
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+    @property
+    def updates(self) -> list[tuple[str, dict[str, object]]]:
+        return [call for call in self.calls if "UPDATE live_strategies" in call[0]]
+
+
+class HistoryDb:
+    """Stub rows for load_follower_histories; it has no engine or connection."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, object]]] = []
+
+    def execute(self, statement: object, params: dict[str, object]) -> FakeResult:
+        sql = str(statement)
+        self.calls.append((sql, params))
+        if "FROM prop_farm_accounts" in sql:
+            return FakeResult([FakeRow(
+                account_name="PA-follower", firm="Apex", master_name="BROKER-MASTER", sim_account_id=7,
+            )])
+        if "master_fills" in sql:
+            return FakeResult([FakeRow(master_fills=1, mirror_fills=0, has_snapshot=True)])
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+
+class DarkSeatAutoDisableTests(unittest.TestCase):
+    def setUp(self) -> None:
+        start = datetime(2026, 7, 13, 13, 30, tzinfo=timezone.utc)
+        self.window = actuator.SessionWindow(start, start + timedelta(days=1))
+
+    def observation(self, state: str) -> object:
+        facts = {
+            "DARK": (1, 0, True),
+            "HEALTHY": (1, 1, True),
+            "SKIPPED": (0, 0, False),
+        }[state]
+        return actuator.WindowObservation(self.window, *facts)
+
+    def follower(self, states: list[str], *, sim_account_id: int = 7) -> object:
+        return actuator.FollowerObservation(
+            "PA-follower", "Apex", "MASTER", sim_account_id,
+            tuple(self.observation(state) for state in states),
+        )
+
+    def seat(self, seat_id: int = 11) -> object:
+        return actuator.SeatCandidate(seat_id, "PA-follower", "Apex", "MASTER", 2)
+
+    def test_threshold_dark_windows_is_a_candidate(self) -> None:
+        candidates = actuator.evaluate_auto_disable([self.follower(["DARK", "DARK"])], 2, 1)
+        self.assertEqual(1, len(candidates))
+        self.assertEqual(2, candidates[0].sessions)
+
+    def test_one_less_than_threshold_is_not_a_candidate(self) -> None:
+        candidates = actuator.evaluate_auto_disable([self.follower(["DARK"])], 2, 1)
+        self.assertEqual((), candidates)
+
+    def test_healthy_window_resets_dark_streak(self) -> None:
+        candidates = actuator.evaluate_auto_disable(
+            [self.follower(["DARK", "HEALTHY", "DARK", "DARK"])], 2, 1)
+        self.assertEqual((), candidates)
+
+    def test_skipped_windows_are_transparent_to_dark_streak(self) -> None:
+        candidates = actuator.evaluate_auto_disable(
+            [self.follower(["DARK", "SKIPPED", "DARK"])], 2, 1)
+        self.assertEqual(1, len(candidates))
+        self.assertEqual(2, candidates[0].sessions)
+
+    def test_open_position_is_skipped_without_an_update(self) -> None:
+        db = ActionDb(open_seats={11})
+        disabled, skipped, cap_exceeded = actuator.execute_actions(
+            db, [self.seat()], enabled=True, dry_run=False, max_disables=5)
+        self.assertEqual([], disabled)
+        self.assertEqual([self.seat()], skipped)
+        self.assertFalse(cap_exceeded)
+        self.assertEqual([], db.updates)
+
+    def test_kill_switch_only_exact_one_enables_writes(self) -> None:
+        payload = {
+            "followers_checked": 0, "candidates": 0, "disabled": 0, "skipped_open_position": 0,
+            "errors": 0, "cap_exceeded": False, "max_disables": 5, "enabled": False,
+            "dry_run": False, "disabled_seats": [], "skipped_open_seats": [],
+        }
+        observed_enabled: list[bool] = []
+
+        def fake_run(*args: object) -> tuple[int, dict[str, object]]:
+            observed_enabled.append(args[5])
+            return 0, payload
+
+        for value, expected in ((None, False), ("0", False), ("1", True), ("01", False)):
+            env = {} if value is None else {"DARK_SEAT_AUTO_DISABLE_ENABLED": value}
+            with patch.dict(os.environ, env, clear=True), patch.object(actuator, "run", fake_run), \
+                    patch.object(sys, "argv", [str(_ACTUATOR)]), patch("sys.stdout", new_callable=StringIO):
+                self.assertEqual(0, actuator.main())
+            self.assertEqual(expected, observed_enabled.pop())
+
+        for enabled in (False,):
+            db = ActionDb(update_rowcounts=[1])
+            disabled, _, _ = actuator.execute_actions(
+                db, [self.seat()], enabled=enabled, dry_run=False, max_disables=5)
+            self.assertEqual([], disabled)
+            self.assertEqual([], db.updates)
+
+    def test_dry_run_never_writes_even_when_enabled(self) -> None:
+        db = ActionDb(update_rowcounts=[1])
+        disabled, _, _ = actuator.execute_actions(
+            db, [self.seat()], enabled=True, dry_run=True, max_disables=5)
+        self.assertEqual([], disabled)
+        self.assertEqual([], db.updates)
+
+    def test_cap_exceeded_performs_no_disables_and_reports_alarm(self) -> None:
+        db = ActionDb(update_rowcounts=[1, 1])
+        disabled, _, cap_exceeded = actuator.execute_actions(
+            db, [self.seat(11), self.seat(12)], enabled=True, dry_run=False, max_disables=1)
+        self.assertEqual([], disabled)
+        self.assertTrue(cap_exceeded)
+        self.assertEqual([], db.updates)
+        payload = {
+            "followers_checked": 2, "candidates": 2, "disabled": 0, "skipped_open_position": 0,
+            "errors": 0, "cap_exceeded": True, "max_disables": 1, "enabled": True,
+            "dry_run": False, "disabled_seats": [], "skipped_open_seats": [],
+        }
+        lines = actuator._output_lines(payload, False)
+        self.assertTrue(any("DISABLE_CAP_EXCEEDED" in line for line in lines))
+
+    def test_session_windows_are_dst_safe_at_spring_and_fall_boundaries(self) -> None:
+        eastern = ZoneInfo("America/New_York")
+        # The endpoints straddle Mar 8 (spring forward) and Nov 1 (fall back) in 2026.
+        for now in (datetime(2026, 3, 10, 18, tzinfo=timezone.utc),
+                    datetime(2026, 11, 3, 18, tzinfo=timezone.utc)):
+            windows = actuator.trailing_session_windows(now, 5)
+            oldest_first = tuple(reversed(windows))
+            self.assertEqual(5, len(windows))
+            for window in windows:
+                for boundary in (window.start, window.end):
+                    local = boundary.astimezone(eastern)
+                    self.assertEqual((9, 30), (local.hour, local.minute))
+            for earlier, later in zip(oldest_first, oldest_first[1:]):
+                self.assertEqual(earlier.end, later.start)
+                self.assertLess(earlier.start, earlier.end)
+
+    def test_master_resolution_uses_broker_override_for_master_fills(self) -> None:
+        db = HistoryDb()
+        with patch.object(actuator, "_text", lambda sql: sql):
+            histories = actuator.load_follower_histories(db, None, (self.window,))
+        self.assertIn("COALESCE(sa.broker_account_name, sa.name)", db.calls[0][0])
+        self.assertEqual("BROKER-MASTER", histories[0].master_name)
+        self.assertEqual("BROKER-MASTER", db.calls[1][1]["master_name"])
+
+    def test_main_emits_exactly_one_summary_on_all_paths(self) -> None:
+        normal = {
+            "followers_checked": 1, "candidates": 0, "disabled": 0, "skipped_open_position": 0,
+            "errors": 0, "cap_exceeded": False, "max_disables": 5, "enabled": False,
+            "dry_run": False, "disabled_seats": [], "skipped_open_seats": [],
+        }
+        capped = dict(normal, candidates=6, cap_exceeded=True)
+        cases = ((0, normal), (0, normal), (1, capped))  # success, no candidates, cap exceeded
+        for code, payload in cases:
+            with patch.object(actuator, "run", return_value=(code, payload)), \
+                    patch.object(sys, "argv", [str(_ACTUATOR)]), patch("sys.stdout", new_callable=StringIO) as out:
+                self.assertEqual(code, actuator.main())
+            self.assertEqual(1, sum(line.startswith("SUMMARY:") for line in out.getvalue().splitlines()))
+        with patch.object(actuator, "run", side_effect=RuntimeError("read failed")), \
+                patch.object(sys, "argv", [str(_ACTUATOR)]), patch("sys.stdout", new_callable=StringIO) as out:
+            self.assertEqual(1, actuator.main())
+        self.assertEqual(1, sum(line.startswith("SUMMARY:") for line in out.getvalue().splitlines()))
+
+    def test_guarded_update_includes_id_and_enabled_predicate_and_rerun_is_noop(self) -> None:
+        db = ActionDb(update_rowcounts=[0])
+        disabled, skipped, cap_exceeded = actuator.execute_actions(
+            db, [self.seat()], enabled=True, dry_run=False, max_disables=5)
+        self.assertEqual([], disabled)
+        self.assertEqual([], skipped)
+        self.assertFalse(cap_exceeded)
+        self.assertEqual(1, len(db.updates))
+        statement = db.updates[0][0]
+        self.assertIn("id = :id", statement)
+        self.assertIn("is_enabled = TRUE", statement)
+
+
+if __name__ == "__main__":
+    unittest.main()

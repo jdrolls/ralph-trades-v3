@@ -654,6 +654,9 @@ def _build_session_pairs(bt_entries_day, bt_trades_day, live_trades_day, mapped_
                 "entry_price": live_src.get("entry_price"),
                 "exit_price": live_src.get("exit_price"),
                 "opened_at_s": _epoch_seconds(live_src.get("opened_at")),
+                # #1247: which physical exit order filled selects the exit reference model
+                # from evidence, never from which per-pair number is more lenient.
+                "exit_model": live_src.get("exit_model"),
                 # #690: thread the single-leg flag so accumulate_window can EXCLUDE a paired-but-
                 # uncomputable round-trip from tier scoring (it has no entry XOR exit price -> not
                 # classifiable) without error-deferring the seat. Its BT partner stays "covered"
@@ -665,6 +668,51 @@ def _build_session_pairs(bt_entries_day, bt_trades_day, live_trades_day, mapped_
     return pairs
 
 
+# #1265: this is the ONE place that decides which fill-delta value the execution-fidelity gate
+# scores. It is a named seam so an A/B fill-model change (#1247) swaps one function instead of
+# being re-derived by every offline consumer, and so --dump-pairs d_e_gate/d_x_gate fields are
+# provably the gated value rather than a coincidentally-equal recomputation. Shipped model is min
+# |delta| (#1168 entry, #1166 leg 2 exit).
+def select_gated_entry_delta(raw_delta, adjusted_delta, *, evidence_based=False):
+    """Select the entry fill-delta value consumed by the execution-fidelity gate.
+
+    #1265 made this the single seam every gated value flows through, so d_e_gate reports
+    the model that actually scored rather than a recomputation. #1247 makes the SELECTION
+    evidence-based instead of magnitude-based:
+
+    * evidence_based — the lag model is applied with the MEASURED lag and left to stand.
+      At ~zero observed lag `_adj_move` is ~0 so it degrades to the raw delta by
+      construction, and `_lag_price_move` already returns 0.0 when bar data is missing.
+      No magnitude escape hatch.
+    * otherwise — the pre-#1247 min-abs mixture, byte-for-byte, as a one-cycle rollback.
+
+    min(|raw|,|adj|) per pair was never order-safe: the median of per-pair minima is
+    bounded by neither single-model median, so it produced medians WORSE than the better
+    model (false fail) and zeroed genuine divergence (false pass).
+    """
+    if evidence_based:
+        return adjusted_delta
+    return min((raw_delta, adjusted_delta), key=abs)
+
+
+def select_gated_exit_delta(raw_delta, adjusted_delta, *, evidence_based=False,
+                            exit_model=None):
+    """Select the exit fill-delta value consumed by the execution-fidelity gate.
+
+    #1247: which physical model applies is RECOVERABLE from order identity, so it is read
+    rather than guessed. `exit_model` comes from :func:`_resolve_exit_model`:
+
+    * "bracket"  — the exit fill's order_id matched the position's stop/take-profit order.
+      NT ATM offsets anchor to the ACTUAL entry fill, so the exit mechanically inherits the
+      entry drift and the ANCHORED reference is physically correct.
+    * anything else (including "unresolved") — the ABSOLUTE reference, which grants NO
+      slack. Fail-closed: unresolved identity must never buy bracket leniency.
+
+    With evidence_based off this is the pre-#1247 min-abs mixture, byte-for-byte.
+    """
+    if evidence_based:
+        return adjusted_delta if exit_model == "bracket" else raw_delta
+    return min((raw_delta, adjusted_delta), key=abs)
 def _bracket_ticks_from_params(params):
     """#1248: pull (sl_ticks, tp_ticks) out of a winner's `parameters` blob.
 
@@ -770,7 +818,7 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                       # scored pair (see the `--dump-pairs` flag); `seat_id` only labels those
                       # lines. Both default off/None so every existing caller — including the
                       # positional legacy ones — is byte-identical.
-                      dump_pairs=False, seat_id=None,
+                      dump_pairs=False, seat_id=None, evidence_based=True,
                       # #1248 (M1): bracket geometry from the winner's `parameters`, plus the
                       # exclusion flag. Kept LAST and defaulted so every existing caller —
                       # including the positional ones in the tests — is byte-identical, and so a
@@ -797,6 +845,9 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     conservative — it can only DEFER/quarantine more, never verify more; the 90-day staleness
     LOAD window still bounds how old a fatal pooled T0 can be. Single-seat keeps the recent-N
     self-heal verbatim.
+
+    #1247 `evidence_based` chooses one evidence-backed model per leg per seat. False is a
+    rollback-only compatibility lever that restores the pre-#1247 per-pair min-abs mixture.
     """
     t0 = 0
     t1 = 0
@@ -841,10 +892,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     # a lag-adjusted pass is always auditable against what the raw model would have said.
     entry_fill_deltas_raw = []
     exit_fill_deltas_raw = []
-    # #1245: PURE-ADJUSTED siblings. The gate reads the MIXTURE (entry/exit_fill_deltas =
-    # min(|raw|,|adjusted|) per pair); the raw lists above record what the un-adjusted model
+    # #1245: PURE-ADJUSTED siblings. Before #1247 the gate read the MIXTURE (entry/exit_fill_deltas
+    # = min(|raw|,|adjusted|) per pair); the raw lists above record what the un-adjusted model
     # would have said. Neither answers "what would a CONSISTENTLY-applied adjusted model say?",
-    # so a breach cannot be attributed to the adjusted model versus the per-pair mixing itself
+    # so a breach could not be attributed to the adjusted model versus the per-pair mixing itself
     # (the #1247/M3 order-safety question). These lists close that gap. Observability only —
     # nothing gates on them. When the adjustment is inactive both models coincide, so the raw
     # value is appended and median_adj == median_raw by construction.
@@ -871,6 +922,12 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     # #1166: lag/anchor adjustment applies only to signal_close seats with the feature ON.
     # 'next_bar_open' seats (and --no-lag-aware-fill-delta) take the raw path byte-identically.
     _lag_adjust_active = bool(lag_aware) and (entry_timing_mode or "signal_close") == "signal_close"
+    # #1247: initialised before _result() closes over the evidence provenance below.
+    n_exit_bracket = 0
+    n_exit_flatten = 0
+    n_exit_unresolved = 0
+    entry_model_selected = "lag_adjusted" if _lag_adjust_active else "raw"
+    seat_exit_model = "absolute"
 
     def _result(error_defer):
         # coverage = fraction of pairable backtest signals the live seat actually executed AND
@@ -953,6 +1010,14 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             "n_entry_adj_selected": n_entry_adj_selected,
             "n_exit_adj_selected": n_exit_adj_selected,
             "n_scored_pairs": len(entry_fill_deltas_raw),
+            # #1247: which model each leg was scored against, and the physical evidence
+            # split that chose the exit model. Recorded so a verdict can be audited without
+            # re-running the scorer.
+            "entry_model_selected": entry_model_selected,
+            "exit_model_selected": seat_exit_model,
+            "n_exit_bracket": n_exit_bracket,
+            "n_exit_flatten": n_exit_flatten,
+            "n_exit_unresolved": n_exit_unresolved,
             # #1248 (M1): bracket-outcome flip diagnostics. Recorded on BOTH paths — the
             # classifier always runs, only the EXCLUSION is flag-gated — so one nightly cycle
             # comparing the two paths reads straight off these keys.
@@ -1018,6 +1083,40 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             matched_unscorable += 1
             continue
         selected_by_session.setdefault(item["session_index"], []).append(item)
+
+    # #1247: per-seat exit-model evidence split. One model per leg per seat, chosen by the
+    # DOMINANT physical evidence across that seat's scored pairs — never per-pair by
+    # magnitude (which is not order-safe: the median of per-pair minima is bounded by
+    # neither single-model median). "unresolved" is grouped with "absolute" because the
+    # fail-closed fallback is the reference that grants no slack.
+    for _items in selected_by_session.values():
+        for _item in _items:
+            # A `pair` is dict-shaped on the production path but 2-TUPLE-shaped for the legacy
+            # positional callers the engine test-suite exercises — go through _pair_parts (the
+            # same accessor the scoring loop uses) instead of assuming the dict shape, and treat
+            # anything that does not yield a live_trade dict carrying an explicit label as
+            # UNRESOLVED (fail-closed: no bracket slack from an unlabelled pair).
+            _lt = None
+            try:
+                _, _lt = _pair_parts(_item.get("pair"))
+            except Exception:
+                _lt = None
+            _m = _lt.get("exit_model") if isinstance(_lt, dict) else None
+            if _m == "bracket":
+                n_exit_bracket += 1
+            elif _m == "absolute":
+                n_exit_flatten += 1
+            else:
+                n_exit_unresolved += 1
+    # Strict majority required for the anchored (slack-granting) model. A tie falls to
+    # absolute — fail-closed.
+    seat_exit_model = ("bracket"
+                       if n_exit_bracket > (n_exit_flatten + n_exit_unresolved)
+                       else "absolute")
+    entry_model_selected = "lag_adjusted" if _lag_adjust_active else "raw"
+    if not evidence_based:
+        entry_model_selected = "mixture"
+        seat_exit_model = "mixture"
 
     # Span start = earliest session_date among sessions holding a SELECTED pair, computed in the
     # SAME basis as the `session_date >= span_start_date` comparison below. (#589 review: the
@@ -1140,8 +1239,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                         # move is subtracted even though the fill demonstrably landed at the
                         # idealized price. Symmetric abs(median)>band then exec_fails favorable,
                         # net-profitable breakout seats (#1168: seats 255/256/257 — raw entry
-                        # ~0.0t inflated to -14..-29t). Score each pair against whichever model it
-                        # matches better (min |delta|), exactly as the exit leg does. This does
+                        # ~0.0t inflated to -14..-29t). #1247 supersedes per-pair selection with
+                        # one evidence-based lag model for the seat. This does
                         # NOT waive genuine entry basis divergence: a seat whose RAW entry drifts
                         # (e.g. #1168 seat 384, raw -10.68t with no lag credit) keeps that raw
                         # magnitude and still breaches. When lag data is absent _adj_move==0.0, so
@@ -1160,17 +1259,26 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                                 _adj_move = 0.0
                         _adj_bt_entry = float(_be) + _adj_move
                         _lag_adjusted_entry = _bt_dir * ((float(_le) - float(basis)) - _adj_bt_entry) / _ts
-                        # #1248: `_d_e_adj`/`_d_x_adj` mirror what WOULD be appended, so the
-                        # --dump-pairs line stays complete for a pair the flip exclusion drops
-                        # (the excluded pairs are exactly the ones a labeling pass wants to see).
+                        # #1247 selection lives INSIDE the seam (#1265), so the gated value and
+                        # the d_e_gate the dump reports can never describe different models.
+                        # #1248 + #1265 INTERACTION: the gated value is computed into a LOCAL and
+                        # appended only if the pair survives the flip exclusion. The dump then
+                        # reports the local. Reading entry_fill_deltas[-1] instead — as main did
+                        # before this branch existed — would print the PREVIOUS pair's gate value
+                        # on any line whose own pair was excluded, silently mislabeling exactly
+                        # the rows a labeling pass most wants to see.
+                        _gated_entry = select_gated_entry_delta(
+                            _raw_entry, _lag_adjusted_entry, evidence_based=evidence_based)
                         _d_e_adj = _lag_adjusted_entry
                         if not _skip_deltas:
-                            entry_fill_deltas.append(
-                                min((_raw_entry, _lag_adjusted_entry), key=abs))
-                            # #1245: record the pure-adjusted value and whether the mixture
+                            entry_fill_deltas.append(_gated_entry)
+                            # #1245: record the pure-adjusted value and whether the selection
                             # preferred it. Read-only bookkeeping.
                             entry_fill_deltas_adj.append(_lag_adjusted_entry)
-                            if abs(_lag_adjusted_entry) < abs(_raw_entry):
+                            # #1265: ask the SEAM's own answer ("did the selection reject the raw
+                            # value?") instead of re-deriving abs(adj) < abs(raw); a re-derivation
+                            # would describe the OLD model the moment the seam is swapped.
+                            if _gated_entry != _raw_entry:
                                 n_entry_adj_selected += 1
                         # #1166 leg 2 — ANCHOR-AWARE EXIT. Two physical exit models exist and
                         # the pair data cannot distinguish them:
@@ -1183,8 +1291,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                         # abs(median)>band breaches on EITHER leg, so scoring a bracket exit
                         # against the absolute reference breaches on inherited drift, and
                         # scoring a flatten exit against the anchored reference FABRICATES a
-                        # divergence. Score each pair against whichever model it matches
-                        # better (min |delta|). Bounded slack: the anchored model grants at
+                        # divergence. #1247 resolves physical order identity and chooses one
+                        # seat-level model from dominant evidence. Bounded slack: the anchored model grants at
                         # most the entry drift — which the ENTRY leg has already penalized
                         # (beyond lag) — so no divergence escapes both legs; a seat with
                         # clean entries and genuinely divergent exits (the seat-193 shape:
@@ -1193,15 +1301,30 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                         _full_entry_drift = (float(_le) - float(basis)) - float(_be)
                         _anchored_exit_delta = -_bt_dir * (
                             (float(_lx) - float(basis)) - (float(_bx) + _full_entry_drift)) / _ts
+                        # #1247: the seat's resolved exit model decides the reference;
+                        # #1265's seam remains the single point every gated value passes.
+                        _gated_exit = select_gated_exit_delta(
+                            _raw_exit, _anchored_exit_delta,
+                            evidence_based=evidence_based, exit_model=seat_exit_model)
                         _d_x_adj = _anchored_exit_delta
                         if not _skip_deltas:
-                            exit_fill_deltas.append(
-                                min((_raw_exit, _anchored_exit_delta), key=abs))
-                            # #1245: pure-anchored exit sibling + mixture-selection count.
+                            exit_fill_deltas.append(_gated_exit)
+                            # #1245: pure-anchored exit sibling + selection count.
                             exit_fill_deltas_adj.append(_anchored_exit_delta)
-                            if abs(_anchored_exit_delta) < abs(_raw_exit):
+                            # #1265: same coupling as the entry leg — the counter reports the
+                            # seam's actual selection, not a re-derived min-abs comparison.
+                            if _gated_exit != _raw_exit:
                                 n_exit_adj_selected += 1
                     else:
+                        # #1265: the two models coincide on this branch, so the seam is passed
+                        # the same value twice. Routing it through anyway keeps "every value the
+                        # gate scores came from the seam" true — which is what makes d_e_gate /
+                        # d_x_gate a faithful report of the model rather than a recomputation.
+                        _gated_entry = select_gated_entry_delta(
+                            _raw_entry, _raw_entry, evidence_based=evidence_based)
+                        _gated_exit = select_gated_exit_delta(
+                            _raw_exit, _raw_exit, evidence_based=evidence_based,
+                            exit_model=seat_exit_model)
                         # #1245: adjustment inactive ('next_bar_open' seats and
                         # --no-lag-aware-fill-delta) — the two models coincide, so the adjusted
                         # series IS the raw series. Appending keeps all three lists the same
@@ -1210,8 +1333,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                         _d_e_adj = _raw_entry
                         _d_x_adj = _raw_exit
                         if not _skip_deltas:
-                            entry_fill_deltas.append(_raw_entry)
-                            exit_fill_deltas.append(_raw_exit)
+                            entry_fill_deltas.append(_gated_entry)
+                            exit_fill_deltas.append(_gated_exit)
                             entry_fill_deltas_adj.append(_raw_entry)
                             exit_fill_deltas_adj.append(_raw_exit)
                     # #1245: per-pair dump behind --dump-pairs. Everything needed to classify a
@@ -1220,6 +1343,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                     # legs, the raw and adjusted per-leg deltas, and the timing gap. Emitted
                     # AFTER both model branches so d_*_adj is always populated. Guarded by the
                     # flag — absent it, stdout is byte-identical to before.
+                    # #1265: gate fields are read from the appended entry_fill_deltas /
+                    # exit_fill_deltas series, never recomputed, so they follow whichever fill model
+                    # scored either branch. Offline replication must read them instead of re-deriving
+                    # a mixture, which froze the #1246 calibration harness at min-abs.
                     if dump_pairs:
                         _d_bt_t = bt_trade.get("entry_time_s")
                         _d_lv_t = live_trade.get("opened_at_s")
@@ -1235,6 +1362,11 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             f"d_e={_raw_entry:+.4f} d_x={_raw_exit:+.4f} "
                             f"d_e_adj={_d_e_adj:+.4f} "
                             f"d_x_adj={_d_x_adj:+.4f} "
+                            # #1265 gate fields, read from the LOCALS the seam produced for THIS
+                            # pair rather than from series[-1] — an excluded pair (#1248) never
+                            # reaches the series, so series[-1] would report a different pair.
+                            f"d_e_gate={_gated_entry:+.4f} "
+                            f"d_x_gate={_gated_exit:+.4f} "
                             # #1248: the bracket-outcome label for this pair, so a labeling
                             # pass (#1246) reads it straight off the dump instead of
                             # re-deriving the geometry. `excluded` says whether the flip
@@ -1242,6 +1374,7 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             f"bt_leg={_flip['bt_leg']} lv_leg={_flip['live_leg']} "
                             f"flip={'1' if _flip['flip'] else '0'} "
                             f"flip_excluded={'1' if _flip_pair_excluded else '0'} "
+
                             f"bt_t={_d_bt_t} lv_t={_d_lv_t} "
                             f"dt_s={'None' if _d_dt is None else format(_d_dt, '.1f')}"
                         )
@@ -1316,6 +1449,10 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                              # Kept LAST so every positional caller stays byte-compatible.
                              median_entry_fill_delta_ticks_adj=None,
                              median_exit_fill_delta_ticks_adj=None,
+                             # #1247: which model each leg was scored against + the exit evidence split.
+                             entry_model_selected=None,
+                             exit_model_selected=None,
+                             exit_model_evidence=None,
                              # #1248 (M1): bracket-outcome flip diagnostics + the separate
                              # flip-direction ASYMMETRY gate. Kept LAST so every positional
                              # caller stays byte-compatible; all default to the no-signal /
@@ -1409,8 +1546,8 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
             # #1166: show "mixture (raw X)" whenever a raw sibling exists and differs, so a
             # lag/anchor-adjusted verdict is auditable against the un-adjusted model in every
             # reason string. Falls back to the plain rendering otherwise.
-            # #1245: also render the PURE-ADJUSTED sibling when it differs, so all three models
-            # — the mixture the gate reads, raw, and consistently-adjusted — appear together.
+            # #1245: also render the PURE-ADJUSTED sibling when it differs, so the gated model,
+            # raw, and consistently-adjusted series appear together.
             if mixture is None:
                 return "n/a"
             base = format(float(mixture), "+.2f")
@@ -1422,6 +1559,22 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
             if parts:
                 return f"{base}t ({' / '.join(parts)}t)"
             return f"{base}t"
+
+        def _fmt_models():
+            # #1247: the chosen model per leg plus the physical evidence that chose it.
+            # A seat whose exits are 90% bracket / 10% flatten is scored as a bracket seat
+            # with the minority NOTED — never silently mixed.
+            if entry_model_selected is None and exit_model_selected is None:
+                return ""
+            ev = ""
+            if exit_model_evidence:
+                try:
+                    _b, _f, _u = exit_model_evidence
+                    ev = f" [bracket {int(_b)}/flatten {int(_f)}/unresolved {int(_u)}]"
+                except Exception:
+                    ev = ""
+            return (f"; models entry={entry_model_selected or 'n/a'} "
+                    f"exit={exit_model_selected or 'n/a'}{ev}")
 
         def _fmt_flips():
             # #1248: bracket-outcome flip summary, appended to EVERY fill-delta verdict string
@@ -1463,7 +1616,7 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                         f"trade(s) — consistent {_direction_word(_median_delta)} fill drift "
                         f"(P&L-orthogonal fidelity; "
                         f"entry {_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw, median_entry_fill_delta_ticks_adj)} "
-                        f"exit {_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw, median_exit_fill_delta_ticks_adj)}; "
+                        f"exit {_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw, median_exit_fill_delta_ticks_adj)}{_fmt_models()}; "
                         f"{_fmt_flips()})")
 
         # #1174 (§3c) — fill-delta TAIL guard (#9b). The median gate above only catches a drifted
@@ -1497,7 +1650,7 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                         f"{_tail_dir} (P&L-orthogonal "
                         f"fidelity; median entry "
                         f"{_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw, median_entry_fill_delta_ticks_adj)} "
-                        f"exit {_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw, median_exit_fill_delta_ticks_adj)}; "
+                        f"exit {_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw, median_exit_fill_delta_ticks_adj)}{_fmt_models()}; "
                         f"{_fmt_flips()})")
 
         # #1248 (M1) — flip-direction ASYMMETRY gate, deliberately SEPARATE from the fill-delta
@@ -1553,7 +1706,7 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                 # it, or the exclusion is an invisible loosening of a money-path promotion gate.
                 f"{_fmt_flips()}; "
                 f"regimes {regimes}/sessions {sessions}/t1_rate {t1_rate:.3f}/live_pnl {live_pnl}/"
-                f"bt_pnl {bt_pnl} recorded, non-gating)")
+                f"bt_pnl {bt_pnl} recorded, non-gating{_fmt_models()})")
     except Exception as exc:
         return ("verifying", f"defer: verdict computation error: {exc}")
 
@@ -1575,6 +1728,40 @@ def _row_get(row, key, default=None):
         return getattr(row, key)
     except Exception:
         return default
+
+
+def _resolve_exit_model(first_row, exit_fills):
+    """#1247: identify WHICH physical exit order actually filled, from data — never from
+    which number is kinder.
+
+    * BRACKET  — the exit fill's order_id matches the position's stop or take-profit order.
+                 NT ATM bracket offsets anchor to the ACTUAL entry fill, so the exit
+                 mechanically inherits the entry drift -> the ANCHORED reference is correct.
+    * ABSOLUTE — the exit fill's order_id resolves and matches NEITHER bracket leg
+                 (session-close flatten / signal exit) -> the RAW reference is correct.
+    * UNRESOLVED — identity cannot be established (no bracket ids recorded on the position,
+                 or an exit fill carries no order_id). FAIL-CLOSED: treated as ABSOLUTE by
+                 the caller, i.e. the reference that grants NO slack. Never "whichever
+                 number is smaller".
+    """
+    try:
+        stop_id = _row_get(first_row, "stop_order_id")
+        tp_id = _row_get(first_row, "take_profit_order_id")
+        bracket_ids = {str(x) for x in (stop_id, tp_id) if x is not None and str(x) != ""}
+        if not bracket_ids:
+            return "unresolved"
+        if not exit_fills:
+            return "unresolved"
+        order_ids = [_row_get(f, "fill_order_id") for f in exit_fills]
+        if any(o is None or str(o) == "" for o in order_ids):
+            return "unresolved"
+        if any(str(o) in bracket_ids for o in order_ids):
+            return "bracket"
+        return "absolute"
+    except Exception:
+        # Legacy/unit-test rows can lack the new SELECT columns. Missing identity is never
+        # allowed to grant bracket slack or crash reconstruction.
+        return "unresolved"
 
 
 def _epoch_seconds(ts) -> Optional[float]:
@@ -1712,7 +1899,10 @@ def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_s
                 "SELECT lp.id AS position_id, lp.quantity AS position_quantity, "
                 "lp.opened_at AS opened_at, lp.closed_at AS closed_at, "
                 "ne.nt_time AS nt_time, ne.side AS side, ne.price AS price, "
-                "ne.quantity AS fill_quantity, sib.contract_size AS source_contract_size "
+                "ne.quantity AS fill_quantity, sib.contract_size AS source_contract_size, "
+                "ne.order_id AS fill_order_id, "
+                "lp.stop_order_id AS stop_order_id, "
+                "lp.take_profit_order_id AS take_profit_order_id "
                 "FROM nt_executions ne "
                 "JOIN live_positions lp ON ne.matched_position_id = lp.id "
                 "JOIN live_strategies sib ON lp.live_strategy_id = sib.id "
@@ -1756,7 +1946,10 @@ def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_s
                 "SELECT lp.id AS position_id, lp.quantity AS position_quantity, "
                 "lp.opened_at AS opened_at, lp.closed_at AS closed_at, "
                 "ne.nt_time AS nt_time, ne.side AS side, ne.price AS price, "
-                "ne.quantity AS fill_quantity "
+                "ne.quantity AS fill_quantity, "
+                "ne.order_id AS fill_order_id, "
+                "lp.stop_order_id AS stop_order_id, "
+                "lp.take_profit_order_id AS take_profit_order_id "
                 "FROM nt_executions ne "
                 "JOIN live_positions lp ON ne.matched_position_id = lp.id "
                 "WHERE lp.live_strategy_id = :sid AND lp.opened_at >= :start "
@@ -1828,6 +2021,7 @@ def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_s
 
         entry_leg = _valid_leg(action)
         exit_leg = _valid_leg(exit_side)
+        exit_model = _resolve_exit_model(first, exit_leg[1]) if exit_leg is not None else "unresolved"
         uncomputable = entry_leg is None or exit_leg is None
         entry_price = entry_leg[0] if entry_leg is not None else None
         exit_price = exit_leg[0] if exit_leg is not None else None
@@ -1862,6 +2056,7 @@ def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_s
             "expected_size": expected_size,
             "entry_price": entry_price,
             "exit_price": exit_price,
+            "exit_model": exit_model,
             "session_date": session_date,
             "uncomputable": uncomputable,
         })
@@ -2218,6 +2413,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # (cache-hit after run_full_backtest); None degrades the entry leg to raw deltas.
         entry_timing_mode = _row_get(seat, "entry_timing_mode", "signal_close") or "signal_close"
         lag_aware = not getattr(args, "no_lag_aware_fill_delta", False)
+        evidence_based = not getattr(args, "no_evidence_based_fill_model", False)
         _lag_points = None
         if lag_aware and entry_timing_mode == "signal_close":
             _lag_points = _load_1m_close_points(instrument_id)
@@ -2387,6 +2583,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             lag_price_move_fn=lag_price_move_fn,
             entry_timing_mode=entry_timing_mode,
             lag_aware=lag_aware,
+            evidence_based=evidence_based,
             # #1245: per-pair observability, off unless --dump-pairs is passed.
             dump_pairs=bool(getattr(args, "dump_pairs", False)),
             seat_id=sid,
@@ -2434,6 +2631,11 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             # #1245: pure-adjusted medians for the "(raw X / adj Y)" rendering in breach reasons.
             median_entry_fill_delta_ticks_adj=acc.get("median_entry_fill_delta_ticks_adj"),
             median_exit_fill_delta_ticks_adj=acc.get("median_exit_fill_delta_ticks_adj"),
+            # #1247: evidence-based model selection provenance for the reason string.
+            entry_model_selected=acc.get("entry_model_selected"),
+            exit_model_selected=acc.get("exit_model_selected"),
+            exit_model_evidence=(acc.get("n_exit_bracket"), acc.get("n_exit_flatten"),
+                                 acc.get("n_exit_unresolved")),
             # #1248 (M1): flip diagnostics into every reason string + the (default-inert)
             # flip-direction asymmetry gate.
             bracket_flip_count=acc.get("bracket_flip_count", 0),
@@ -2499,6 +2701,11 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             "n_entry_adj_selected": acc.get("n_entry_adj_selected"),
             "n_exit_adj_selected": acc.get("n_exit_adj_selected"),
             "n_scored_pairs": acc.get("n_scored_pairs"),
+            "entry_model_selected": acc.get("entry_model_selected"),
+            "exit_model_selected": acc.get("exit_model_selected"),
+            "n_exit_bracket": acc.get("n_exit_bracket"),
+            "n_exit_flatten": acc.get("n_exit_flatten"),
+            "n_exit_unresolved": acc.get("n_exit_unresolved"),
             # #1248 (M1) diagnostics (not persisted — no columns): bracket-outcome flip counts,
             # rate, direction split, skew, unclassifiable count and whether the exclusion path
             # was active. Projection 1 of 2 — see BRACKET_FLIP_RESULT_KEYS.
@@ -2882,6 +3089,11 @@ def _historical_row_record(seat, result):
         "n_entry_adj_selected": result.get("n_entry_adj_selected"),
         "n_exit_adj_selected": result.get("n_exit_adj_selected"),
         "n_scored_pairs": result.get("n_scored_pairs"),
+        "entry_model_selected": result.get("entry_model_selected"),
+        "exit_model_selected": result.get("exit_model_selected"),
+        "n_exit_bracket": result.get("n_exit_bracket"),
+        "n_exit_flatten": result.get("n_exit_flatten"),
+        "n_exit_unresolved": result.get("n_exit_unresolved"),
         # #1248 (M1): projection 2 of 2 — the one the #1245 note above warns about. Copied from
         # the SAME key tuple as projection 1, so the two cannot drift.
         **{_k: result.get(_k) for _k in BRACKET_FLIP_RESULT_KEYS},
@@ -3218,10 +3430,16 @@ def _parse_args(argv=None):
     parser.add_argument("--no-lag-aware-fill-delta", action="store_true",
                         help="#1166: disable the lag-aware entry + anchor-coupled exit "
                              "fill-delta model and gate on raw deltas (pre-#1166 behavior)")
+    parser.add_argument("--no-evidence-based-fill-model", action="store_true",
+                        help="#1247: restore the pre-#1247 per-pair min(|raw|,|adjusted|) "
+                             "fill-delta mixture on BOTH legs. Rollback lever only — the "
+                             "mixture is not order-safe and both false-fails and masks "
+                             "genuine divergence. Kept for one nightly comparison cycle.")
     parser.add_argument("--dump-pairs", action="store_true",
                         help="#1245: print one PAIR line per scored pair (both sides' prices, "
-                             "session basis, raw + adjusted per-leg deltas, timing gap) so a "
-                             "breach is attributable without patching this file. Observability "
+                             "session basis, raw + adjusted per-leg deltas, the gated values the "
+                             "verdict actually scored (d_e_gate/d_x_gate, #1265), timing gap) so "
+                             "a breach is attributable without patching this file. Observability "
                              "only — no verdict changes. Off by default (no output).")
     # #1248 (M1) — bracket-outcome flip classification. The CLASSIFIER always runs and its
     # counts always ride into the result/reason; only the EXCLUSION is flag-gated, and it is
@@ -3279,7 +3497,8 @@ def _parse_args(argv=None):
     parser.add_argument("--enable-autodemote", action="store_true",
                         help="#725: force-enable auto-demote for THIS --live-monitor run, "
                              "overriding ft_pipeline_config.l3_monitor_autodemote_enabled (which "
-                             "defaults FALSE = observe-only). Used by the AC-7 fixture test.")
+                             "defaults FALSE = observe-only). Used by the AC-7 fixture test. "
+                             "--dry-run overrides it.")
     parser.add_argument("--historical-rescore", action="store_true",
                         help="#960: read-only historical re-score/report mode. Loads historical "
                              "role='bench' and role='live' seats with usable real fills, excludes "
@@ -3289,7 +3508,10 @@ def _parse_args(argv=None):
     parser.add_argument("--historical-report-jsonl", default=None,
                         help="#960: JSONL output path for --historical-rescore. Defaults to "
                              "./reports/execution_verify_historical_<utc>.jsonl")
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="suppress ALL persistence in every mode, including --live-monitor "
+                             "auto-demote; overrides ft_pipeline_config.l3_monitor_autodemote_enabled "
+                             "and --enable-autodemote.")
     parser.add_argument("--workers", type=int, default=1, help="Backtest compute worker processes")
     parser.add_argument("--chunk-size", type=int, default=10,
                         help="Seats per compute/persist chunk")
@@ -3405,17 +3627,42 @@ def run_l3_monitor(results, args):
     write_failures = 0
     try:
         cfg = _read_l3_config(db)
+        dry_run = bool(getattr(args, "dry_run", False))
+        autodemote_requested = (
+            cfg["autodemote_enabled"] or bool(getattr(args, "enable_autodemote", False))
+        )
+        # #1253: --dry-run HARD-WINS. A flag named --dry-run must never write, and this branch
+        # (unlike the bench _persist path) previously ignored it — 12 live seats were demoted by a
+        # "dry" run on 2026-07-25. The config flag AND --enable-autodemote are both overridden.
+        autodemote = autodemote_requested and not dry_run
+
+        def _audit(*a, **kw):
+            """#1253: under --dry-run, audit rows are printed, never written."""
+            if dry_run:
+                action = kw.get("action", a[3] if len(a) > 3 else "unknown")
+                print(f"DRY-RUN: would audit l3_fidelity_events action={action}")
+                return True
+            return _l3_audit(*a, **kw)
+
         # A config-read failure left a durable trace: audit 'config_error' so the fail-safe
         # (observe-only) trigger is visible in l3_fidelity_events, not just in stdout.
         if not cfg["config_ok"]:
-            if not _l3_audit(db, None, "config", "config_error", None, None, None, None, None,
-                             "ft_pipeline_config read failed/missing — failed to OBSERVE-ONLY"):
+            if not _audit(db, None, "config", "config_error", None, None, None, None, None,
+                          "ft_pipeline_config read failed/missing — failed to OBSERVE-ONLY"):
                 write_failures += 1
         # --enable-autodemote is an explicit per-run OPERATOR override (used by the AC-7 fixture
         # and deliberate manual runs); it intentionally takes effect even if the config flag is
         # off. The "NEVER fail toward auto-demoting" guarantee scopes to the CONFIG-DRIVEN path
         # (nightly prod, which never passes this flag): a config-read failure yields observe-only.
-        autodemote = cfg["autodemote_enabled"] or getattr(args, "enable_autodemote", False)
+        # --dry-run outranks both this explicit override and the config-driven path.
+
+        candidates = sum(1 for r in results if r.get("status") in ("quarantined", "exec_failed"))
+        if autodemote:
+            print(f"⚠ WILL MUTATE: {candidates} candidate seat(s) eligible for auto-demote "
+                  "(live money path; --dry-run NOT set)")
+        elif dry_run and autodemote_requested:
+            print(f"DRY-RUN: autodemote SUPPRESSED — {candidates} candidate seat(s) would have "
+                  "been eligible")
 
         # Fleet match rate over seats that actually ran a backtest counterfactual.
         cov_seats = [r for r in results
@@ -3460,8 +3707,8 @@ def run_l3_monitor(results, args):
                         print(f"⚠ l3_monitor demote failed for seat {sid} — rolled back: {exc}")
                 else:
                     observed += 1
-                    if not _l3_audit(db, sid, status, "observed", t0, t1, t2, matched,
-                                     coverage, f"observe-only: would demote to {target} ({reason})"):
+                    if not _audit(db, sid, status, "observed", t0, t1, t2, matched,
+                                  coverage, f"observe-only: would demote to {target} ({reason})"):
                         write_failures += 1
                     print(f"L3 OBSERVE seat {sid}: would demote to {target} (verdict={status})")
             elif status == "verifying":
@@ -3475,8 +3722,8 @@ def run_l3_monitor(results, args):
         if fleet_match_rate is not None and fleet_match_rate < cfg["fleet_sla"]:
             reason = (f"L3 fleet match rate {fleet_match_rate:.3f} < SLA {cfg['fleet_sla']:.3f} "
                       f"over {len(cov_seats)} scored live seat(s)")
-            if not _l3_audit(db, None, "fleet", "sla_breach", None, None, None,
-                             tot_matched, fleet_match_rate, reason):
+            if not _audit(db, None, "fleet", "sla_breach", None, None, None,
+                          tot_matched, fleet_match_rate, reason):
                 write_failures += 1
             if autodemote:
                 # Tighten the per-strategy L2 gate (raise multiplier). BLAST RADIUS: every
@@ -3504,12 +3751,16 @@ def run_l3_monitor(results, args):
             print(f"L3 FLEET SLA BREACH: {reason} — {sla_action}")
 
         total = len(results)
+        autodemote_summary = (
+            "False (suppressed by --dry-run)"
+            if dry_run and autodemote_requested else str(autodemote)
+        )
         print("L3_MONITOR_SUMMARY")
         print(f"total={total} breaches={breaches} demoted={demoted} "
               f"deferred_open_position={deferred} observed={observed} healthy={healthy} "
               f"verifying={unmonitorable} fleet_match_rate="
               f"{('%.3f' % fleet_match_rate) if fleet_match_rate is not None else 'n/a'} "
-              f"autodemote={autodemote} sla_action={sla_action} write_failures={write_failures}")
+              f"autodemote={autodemote_summary} sla_action={sla_action} write_failures={write_failures}")
         if total == 0:
             print("WARN: l3_monitor loaded 0 seats — no role='live' is_enabled seats (no-op run)")
         # #1160: only a REAL fleet breach escalates the unmonitorable share to a SYSTEMIC alarm;
@@ -3746,6 +3997,9 @@ def main(argv=None):
                         f"adj_sel={result.get('n_entry_adj_selected')}"
                         f"/{result.get('n_exit_adj_selected')} "
                         f"scored_pairs={result.get('n_scored_pairs')} "
+                        f"exit_model={result.get('exit_model_selected')} "
+                        f"(b{result.get('n_exit_bracket')}/f{result.get('n_exit_flatten')}"
+                        f"/u{result.get('n_exit_unresolved')}) "
                         # #1248: flips on the fleet line. Without these a p95 that MOVED between
                         # the two nightly paths is un-attributable from the fleet output alone —
                         # which is the whole point of landing the exclusion behind a flag.
