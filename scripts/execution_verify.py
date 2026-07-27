@@ -626,6 +626,21 @@ def _build_session_pairs(bt_entries_day, bt_trades_day, live_trades_day, mapped_
     return pairs
 
 
+# #1265: this is the ONE place that decides which fill-delta value the execution-fidelity gate
+# scores. It is a named seam so an A/B fill-model change (#1247) swaps one function instead of
+# being re-derived by every offline consumer, and so --dump-pairs d_e_gate/d_x_gate fields are
+# provably the gated value rather than a coincidentally-equal recomputation. Shipped model is min
+# |delta| (#1168 entry, #1166 leg 2 exit).
+def select_gated_entry_delta(raw_delta, adjusted_delta):
+    """Select the entry fill-delta value consumed by the execution-fidelity gate."""
+    return min((raw_delta, adjusted_delta), key=abs)
+
+
+def select_gated_exit_delta(raw_delta, adjusted_delta):
+    """Select the exit fill-delta value consumed by the execution-fidelity gate."""
+    return min((raw_delta, adjusted_delta), key=abs)
+
+
 def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_intersected,
                       min_matched=DEFAULT_MIN_MATCHED, cross_seat=False,
                       expected_lag_secs=0.0,
@@ -953,12 +968,18 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                                 _adj_move = 0.0
                         _adj_bt_entry = float(_be) + _adj_move
                         _lag_adjusted_entry = _bt_dir * ((float(_le) - float(basis)) - _adj_bt_entry) / _ts
-                        entry_fill_deltas.append(
-                            min((_raw_entry, _lag_adjusted_entry), key=abs))
+                        _gated_entry = select_gated_entry_delta(_raw_entry, _lag_adjusted_entry)
+                        entry_fill_deltas.append(_gated_entry)
                         # #1245: record the pure-adjusted value and whether the mixture preferred
                         # it. Read-only bookkeeping — the append above is untouched.
                         entry_fill_deltas_adj.append(_lag_adjusted_entry)
-                        if abs(_lag_adjusted_entry) < abs(_raw_entry):
+                        # #1265: ask the SEAM's own answer ("did the selection reject the raw
+                        # value?") instead of re-deriving abs(adj) < abs(raw). Identical under the
+                        # shipped min-abs model — min returns the first minimal element, so an
+                        # equal-magnitude adjusted value is not selected either way — but a
+                        # counter that re-derives would describe the OLD model the moment the
+                        # seam is swapped, which is the exact failure #1265 exists to remove.
+                        if _gated_entry != _raw_entry:
                             n_entry_adj_selected += 1
                         # #1166 leg 2 — ANCHOR-AWARE EXIT. Two physical exit models exist and
                         # the pair data cannot distinguish them:
@@ -981,15 +1002,21 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                         _full_entry_drift = (float(_le) - float(basis)) - float(_be)
                         _anchored_exit_delta = -_bt_dir * (
                             (float(_lx) - float(basis)) - (float(_bx) + _full_entry_drift)) / _ts
-                        exit_fill_deltas.append(
-                            min((_raw_exit, _anchored_exit_delta), key=abs))
+                        _gated_exit = select_gated_exit_delta(_raw_exit, _anchored_exit_delta)
+                        exit_fill_deltas.append(_gated_exit)
                         # #1245: pure-anchored exit sibling + mixture-selection count.
                         exit_fill_deltas_adj.append(_anchored_exit_delta)
-                        if abs(_anchored_exit_delta) < abs(_raw_exit):
+                        # #1265: same coupling as the entry leg — the counter reports the seam's
+                        # actual selection, not a re-derived min-abs comparison.
+                        if _gated_exit != _raw_exit:
                             n_exit_adj_selected += 1
                     else:
-                        entry_fill_deltas.append(_raw_entry)
-                        exit_fill_deltas.append(_raw_exit)
+                        # #1265: the two models coincide on this branch, so the seam is passed
+                        # the same value twice. Routing it through anyway keeps "every value the
+                        # gate scores came from the seam" true — which is what makes d_e_gate /
+                        # d_x_gate a faithful report of the model rather than a recomputation.
+                        entry_fill_deltas.append(select_gated_entry_delta(_raw_entry, _raw_entry))
+                        exit_fill_deltas.append(select_gated_exit_delta(_raw_exit, _raw_exit))
                         # #1245: adjustment inactive ('next_bar_open' seats and
                         # --no-lag-aware-fill-delta) — the two models coincide, so the adjusted
                         # series IS the raw series. Appending keeps all three lists the same
@@ -1003,6 +1030,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                     # legs, the raw and adjusted per-leg deltas, and the timing gap. Emitted
                     # AFTER both model branches so d_*_adj is always populated. Guarded by the
                     # flag — absent it, stdout is byte-identical to before.
+                    # #1265: gate fields are read from the appended entry_fill_deltas /
+                    # exit_fill_deltas series, never recomputed, so they follow whichever fill model
+                    # scored either branch. Offline replication must read them instead of re-deriving
+                    # a mixture, which froze the #1246 calibration harness at min-abs.
                     if dump_pairs:
                         _d_bt_t = bt_trade.get("entry_time_s")
                         _d_lv_t = live_trade.get("opened_at_s")
@@ -1018,6 +1049,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             f"d_e={_raw_entry:+.4f} d_x={_raw_exit:+.4f} "
                             f"d_e_adj={entry_fill_deltas_adj[-1]:+.4f} "
                             f"d_x_adj={exit_fill_deltas_adj[-1]:+.4f} "
+                            f"d_e_gate={entry_fill_deltas[-1]:+.4f} "
+                            f"d_x_gate={exit_fill_deltas[-1]:+.4f} "
                             f"bt_t={_d_bt_t} lv_t={_d_lv_t} "
                             f"dt_s={'None' if _d_dt is None else format(_d_dt, '.1f')}"
                         )
@@ -2894,8 +2927,9 @@ def _parse_args(argv=None):
                              "fill-delta model and gate on raw deltas (pre-#1166 behavior)")
     parser.add_argument("--dump-pairs", action="store_true",
                         help="#1245: print one PAIR line per scored pair (both sides' prices, "
-                             "session basis, raw + adjusted per-leg deltas, timing gap) so a "
-                             "breach is attributable without patching this file. Observability "
+                             "session basis, raw + adjusted per-leg deltas, the gated values the "
+                             "verdict actually scored (d_e_gate/d_x_gate, #1265), timing gap) so "
+                             "a breach is attributable without patching this file. Observability "
                              "only — no verdict changes. Off by default (no output).")
     parser.add_argument("--no-session-filter", action="store_true",
                         help="disable the #590 live-session filter on backtest entries (revert to "
