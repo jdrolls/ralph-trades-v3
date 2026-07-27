@@ -39,6 +39,32 @@ The plan body and every action payload are JSONB **objects**. Postgres.js caller
 
 `--apply` is never valid for `observe`; it requires `--record --confirm --plan-hash` and either `bounded_write` or `campaign`. The scheduled wrapper contains no `--apply`, bounded mode, or campaign mode.
 
+The planner modes are now one leg of a fail-closed, ten-stage activation chain
+(#1240), persisted in `campaign_activation_modes`. The migration seeds only
+`catalog_report_only` and `controller_observe_only` armed. `bounded_write`
+requires `controller_bounded_write`; `campaign` requires
+`controller_full_campaign`. The remaining stages govern the remediation and
+automatic-rollout surfaces:
+
+| Stage | Activation mode | Initial state |
+|---:|---|---|
+| 1 | `catalog_report_only` | armed |
+| 2 | `controller_observe_only` | armed |
+| 3 | `controller_bounded_write` | disabled |
+| 4 | `controller_full_campaign` | disabled |
+| 5 | `remediation_judge_observe_only` | disabled |
+| 6 | `auto_file` | disabled |
+| 7 | `auto_patch_draft_pr` | disabled |
+| 8 | `auto_merge_classifier_infra` | disabled |
+| 9 | `auto_merge_sim_canary_executor` | disabled |
+| 10 | `full_automatic_rollout` | disabled |
+
+Every transition goes through `set_campaign_activation_mode(...)`, records an
+append-only receipt with actor, reason, evidence, and rollback procedure, and
+enforces a contiguous chain. Arming above a disabled prerequisite or disarming
+below an armed dependent is refused. The campaign API reports the contiguous
+armed prefix and treats an out-of-order row as a blocking condition.
+
 The scheduled record uses `--max-age-hours 26`. Catalog snapshot age is intentionally exempt: an old snapshot with a matching recomputed content hash is fresh, while a missing hash, missing snapshot, or hash mismatch is `catalog_stale`. A stale verifier or seat source still blocks on its 26-hour age gate. Even a fresh explicit write is stopped by the database's **at most 10 seat changes per UTC day** breaker, checks flat/open-position state and ledger invariants, and records an inverse manifest before it reports success.
 
 Before an operator can request bounded writes, three distinct **real shadow sessions** must be observed end-to-end: the existing producer chain completes, the allocator records a fresh plan, and the resulting evidence is reviewed without an unresolved classifier/freshness failure. Synthetic smoke orders, manual SQL, and repeated checks of one session do not satisfy this activation gate.
@@ -119,7 +145,13 @@ psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 \
 
 ## Deployment and verification
 
-Apply the reviewed #1099 persistence migration through the normal migration workflow before deploying this wrapper. Deploy the wrapper through the normal git-only release path; do not add, enable, or modify a timer. On the next existing 00:00 run, verify the existing service exits successfully and an observe-mode immutable plan appears:
+Apply the reviewed #1099 persistence migration and runtime grants first, then
+apply `scripts/migrate_2026-07-27_campaign_activation_controls.sql` **before
+pulling code that imports the activation registry**. The allocator fails closed
+when the registry is missing. Deploy the wrapper through the normal git-only
+release path; do not add, enable, or modify a timer. On the next existing 00:00
+run, verify the existing service exits successfully and an observe-mode
+immutable plan appears:
 
 ```bash
 journalctl --user -u forward-test-bench-refresh --since 'today 00:00 UTC' --no-pager
@@ -130,6 +162,31 @@ psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
 ```
 
 The first plan must show `mode = observe`; no applied action is expected. If the allocator exits nonzero, the wrapper sends `evidence-velocity-allocator FAILED` and exits nonzero so systemd exposes the failure.
+
+Inspect activation state and receipts without changing them:
+
+```bash
+"${BUN_BIN:-bun}" scripts/campaign_activation_controls.ts status
+"${BUN_BIN:-bun}" scripts/campaign_activation_controls.ts history --limit 20
+```
+
+An operator-authorized transition requires all three audit strings. Enable
+stages in ascending order and disable them in descending order:
+
+```bash
+"${BUN_BIN:-bun}" scripts/campaign_activation_controls.ts enable \
+  --mode controller_bounded_write \
+  --actor '<operator>' --reason '<reviewed evidence>' \
+  --rollback-procedure '<exact rollback procedure>'
+```
+
+Rollback records a new linked transition; it never edits the original receipt:
+
+```bash
+"${BUN_BIN:-bun}" scripts/campaign_activation_controls.ts rollback \
+  --transition <TRANSITION_ID> \
+  --actor '<operator>' --reason '<rollback reason>'
+```
 
 ### Runtime privilege boundary
 
