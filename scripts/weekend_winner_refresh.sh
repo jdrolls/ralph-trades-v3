@@ -513,7 +513,12 @@ stop_refresh() {
         sleep 1
         waited=$(( waited + 1 ))
     done
-    kill -KILL -- "-$REFRESH_PID" 2>/dev/null || true
+    # Only escalate if the ORIGINAL group is still alive. An unconditional group SIGKILL can
+    # land on an unrelated process group if TERM already emptied this one and the PGID was
+    # recycled in between.
+    if kill -0 -- "-$REFRESH_PID" 2>/dev/null; then
+        kill -KILL -- "-$REFRESH_PID" 2>/dev/null || true
+    fi
 }
 trap 'log "Received SIGTERM; stopping refresh"; stop_refresh; exit 143' TERM
 trap 'log "Received SIGINT; stopping refresh"; stop_refresh; exit 130' INT
