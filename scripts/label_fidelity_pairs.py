@@ -42,7 +42,7 @@ _REQUIRED_TOKENS = frozenset({
 _FLOAT_TOKENS = frozenset({
     "basis", "bt_e", "lv_e", "bt_x", "lv_x", "d_e", "d_x", "d_e_adj", "d_x_adj",
 })
-_OPTIONAL_FLOAT_TOKENS = frozenset({"bt_t", "lv_t", "dt_s"})
+_OPTIONAL_FLOAT_TOKENS = frozenset({"bt_t", "lv_t", "dt_s", "d_e_gate", "d_x_gate"})
 
 
 def _parse_float(value: str) -> float:
@@ -256,7 +256,7 @@ def _row_for_pair(
         "direction": pair["direction"],
         "bt_dir": pair["bt_dir"],
         "inputs": inputs,
-        "deltas": {key: pair[key] for key in ("d_e", "d_x", "d_e_adj", "d_x_adj")},
+        "deltas": {key: pair[key] for key in ("d_e", "d_x", "d_e_adj", "d_x_adj", "d_e_gate", "d_x_gate") if key in pair},
         "timing": {key: pair[key] for key in ("bt_t", "lv_t", "dt_s")},
         "classification": classification,
         "label": classification["label"],

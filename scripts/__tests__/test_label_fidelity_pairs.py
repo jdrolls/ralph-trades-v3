@@ -28,6 +28,7 @@ def pair_line(
         f"PAIR seat={seat} sess=2026-07-14 tier=T1 dir={direction} basis={basis} "
         f"bt_e={bt_e} lv_e={lv_e} bt_x={bt_x} lv_x={lv_x} "
         "d_e=+0.0000 d_x=+0.0000 d_e_adj=+0.0000 d_x_adj=+0.0000 "
+        "d_e_gate=+0.0000 d_x_gate=+0.0000 "
         "bt_t=1000.0 lv_t=1060.0 dt_s=60.0"
     )
 
@@ -74,7 +75,7 @@ def test_mixed_stream_emits_one_row_per_pair_and_is_auditable(tmp_path: Path):
         assert row["label"] == row["classification"]["label"]
         assert required_inputs <= row["inputs"].keys()
         assert all(row["inputs"][key] is not None for key in required_inputs)
-        assert set(row["deltas"]) == {"d_e", "d_x", "d_e_adj", "d_x_adj"}
+        assert set(row["deltas"]) == {"d_e", "d_x", "d_e_adj", "d_x_adj", "d_e_gate", "d_x_gate"}
 
 
 def test_malformed_pair_is_retained_and_counted(tmp_path: Path):
