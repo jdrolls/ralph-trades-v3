@@ -19,6 +19,7 @@ make_fixture() {
 
     cat > "$FIXTURE/bin/psql" <<'EOF'
 #!/usr/bin/env bash
+echo "$*" >> "$PSQL_LOG"
 [[ "${CASE_MODE:-}" == query-fail ]] && exit 7
 echo ES
 EOF
@@ -83,7 +84,8 @@ run_wrapper() {
     local mode="$1"; shift
     CASE_MODE="$mode" ENGINE_ACTIVE="${ENGINE_ACTIVE:-1}" FLOCK_FAIL_FD="${FLOCK_FAIL_FD:-}" CURL_EXIT_CODE="${CURL_EXIT_CODE:-0}" CURL_HTTP_CODE="${CURL_HTTP_CODE:-200}" \
     SYSTEMCTL_LOG="$FIXTURE/systemctl.log" SYSTEMCTL_STATE="$FIXTURE/systemctl-state" \
-    PYTHON_LOG="$FIXTURE/python.log" CURL_LOG="$FIXTURE/curl.log" CURL_TEXT_LOG="$FIXTURE/curl-text.log" \
+    PSQL_LOG="$FIXTURE/psql.log" PYTHON_LOG="$FIXTURE/python.log" CURL_LOG="$FIXTURE/curl.log" CURL_TEXT_LOG="$FIXTURE/curl-text.log" \
+    WEEKEND_REFRESH_SKIP_IF_COMPLETED_WITHIN_HOURS="${WEEKEND_REFRESH_SKIP_IF_COMPLETED_WITHIN_HOURS:-}" \
     PATH="$FIXTURE/bin:$PATH" RALPH_ENGINE_DIR="$FIXTURE/engine" \
     WEEKEND_REFRESH_PSQL="$FIXTURE/bin/psql" WEEKEND_REFRESH_PYTHON="$FIXTURE/bin/python" \
     WEEKEND_REFRESH_SYSTEMCTL="$FIXTURE/bin/systemctl" WEEKEND_REFRESH_LOG="$FIXTURE/log" \
@@ -164,6 +166,77 @@ zero_column_inspector_uses_index_rows() {
     fi
 }
 
+marker_mtime() {
+    stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"
+}
+
+completion_marker_skip_avoids_all_work() {
+    local rc=0
+    make_fixture
+    touch "$FIXTURE/engine/state/complete"
+    WEEKEND_REFRESH_SKIP_IF_COMPLETED_WITHIN_HOURS=96 run_wrapper healthy || rc=$?
+    if [[ "$rc" -eq 0 ]] \
+        && grep -q -- 'SKIPPED: full-population sweep completed' "$FIXTURE/log" \
+        && [[ ! -s "$FIXTURE/systemctl.log" ]] \
+        && [[ ! -s "$FIXTURE/psql.log" ]] \
+        && [[ ! -s "$FIXTURE/python.log" ]] \
+        && [[ ! -s "$FIXTURE/curl.log" ]] \
+        && [[ ! -e "$FIXTURE/weekend.lock" && ! -e "$FIXTURE/nightly.lock" ]]; then
+        ok 'fresh completion marker skips before locks, preflight, engine work, or Telegram'
+    else
+        bad "fresh marker skip (rc=$rc; log=$(cat "$FIXTURE/log" 2>/dev/null))"
+    fi
+    rm -rf "$FIXTURE"
+}
+
+stale_completion_marker_runs_and_is_rewritten() {
+    local rc=0 mtime=0
+    make_fixture
+    touch -t 200001010000 "$FIXTURE/engine/state/complete"
+    WEEKEND_REFRESH_SKIP_IF_COMPLETED_WITHIN_HOURS=96 run_wrapper healthy || rc=$?
+    mtime="$(marker_mtime "$FIXTURE/engine/state/complete" 2>/dev/null || echo 0)"
+    if [[ "$rc" -eq 0 ]] \
+        && grep -q -- '^- ' "$FIXTURE/python.log" \
+        && grep -q -- 'bulk_refresh_winners.py --all' "$FIXTURE/python.log" \
+        && [[ "$mtime" -gt 946684800 ]]; then
+        ok 'stale completion marker proceeds through preflight and is rewritten'
+    else
+        bad "stale marker run (rc=$rc; mtime=$mtime; python=$(cat "$FIXTURE/python.log" 2>/dev/null))"
+    fi
+    rm -rf "$FIXTURE"
+}
+
+missing_completion_marker_runs() {
+    local rc=0
+    make_fixture
+    WEEKEND_REFRESH_SKIP_IF_COMPLETED_WITHIN_HOURS=96 run_wrapper healthy || rc=$?
+    if [[ "$rc" -eq 0 ]] \
+        && grep -q -- '^- ' "$FIXTURE/python.log" \
+        && grep -q -- 'bulk_refresh_winners.py --all' "$FIXTURE/python.log" \
+        && [[ -f "$FIXTURE/engine/state/complete" ]]; then
+        ok 'missing completion marker runs the first catch-up sweep'
+    else
+        bad "missing marker run (rc=$rc; python=$(cat "$FIXTURE/python.log" 2>/dev/null))"
+    fi
+    rm -rf "$FIXTURE"
+}
+
+completion_marker_guard_is_disabled_by_default() {
+    local rc=0
+    make_fixture
+    touch "$FIXTURE/engine/state/complete"
+    run_wrapper healthy || rc=$?
+    if [[ "$rc" -eq 0 ]] \
+        && grep -q -- '^- ' "$FIXTURE/python.log" \
+        && grep -q -- 'bulk_refresh_winners.py --all' "$FIXTURE/python.log" \
+        && ! grep -q -- 'SKIPPED: full-population sweep completed' "$FIXTURE/log"; then
+        ok 'completion marker guard is disabled by default for the Friday sweep'
+    else
+        bad "default guard posture (rc=$rc; log=$(cat "$FIXTURE/log" 2>/dev/null))"
+    fi
+    rm -rf "$FIXTURE"
+}
+
 success_reaches_refresh_and_restart() {
     local rc=0
     make_fixture
@@ -229,6 +302,10 @@ assert_preflight_failure 'stale newest cohort mtime alerts before any engine sta
 preflight_notification_failure_still_aborts
 preflight_diagnostic_is_html_escaped
 preflight_diagnostic_escapes_all_html_metacharacters_with_patsub_replacement
+completion_marker_skip_avoids_all_work
+stale_completion_marker_runs_and_is_rewritten
+missing_completion_marker_runs
+completion_marker_guard_is_disabled_by_default
 success_reaches_refresh_and_restart
 warning_is_nonfatal
 refresh_failure_restarts_without_marker

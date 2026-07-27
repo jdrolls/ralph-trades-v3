@@ -15,6 +15,7 @@ STATE_DIR="${WEEKEND_REFRESH_STATE_DIR:-$ENGINE_DIR/state}"
 WORK_LOG="${WEEKEND_REFRESH_LOG:-$ENGINE_DIR/weekend_refresh.log}"
 REFRESH_LOG="${WEEKEND_REFRESH_OUTPUT_LOG:-$ENGINE_DIR/weekend_refresh_output.log}"
 COMPLETION_MARKER="${WEEKEND_REFRESH_COMPLETION_MARKER:-$STATE_DIR/.weekend_winner_refresh_completed}"
+SKIP_IF_COMPLETED_WITHIN_HOURS="${WEEKEND_REFRESH_SKIP_IF_COMPLETED_WITHIN_HOURS:-0}"
 WEEKEND_LOCK="${WEEKEND_REFRESH_LOCK:-/tmp/ralph-weekend-refresh.lock}"
 NIGHTLY_LOCK="${NIGHTLY_BATCH_LOCK:-/tmp/ralph-nightly-batch.lock}"
 PSQL="${WEEKEND_REFRESH_PSQL:-psql}"
@@ -88,6 +89,19 @@ cleanup_and_restart_engine() {
     exit "$exit_code"
 }
 trap cleanup_and_restart_engine EXIT
+if [[ "$SKIP_IF_COMPLETED_WITHIN_HOURS" =~ ^[0-9]+$ ]] \
+    && (( 10#$SKIP_IF_COMPLETED_WITHIN_HOURS > 0 )) \
+    && [[ -e "$COMPLETION_MARKER" ]]; then
+    MARKER_MTIME="$(stat -c %Y "$COMPLETION_MARKER" 2>/dev/null || stat -f %m "$COMPLETION_MARKER" 2>/dev/null)"
+    if [[ "$MARKER_MTIME" =~ ^[0-9]+$ ]]; then
+        MARKER_AGE_SECONDS=$(( $(date +%s) - MARKER_MTIME ))
+        if (( MARKER_AGE_SECONDS < 10#$SKIP_IF_COMPLETED_WITHIN_HOURS * 3600 )); then
+            MARKER_AGE_HOURS="$(awk -v seconds="$MARKER_AGE_SECONDS" 'BEGIN { printf "%.1f", seconds / 3600 }')"
+            log "SKIPPED: full-population sweep completed ${MARKER_AGE_HOURS}h ago (within ${SKIP_IF_COMPLETED_WITHIN_HOURS}h catch-up window)"
+            exit 0
+        fi
+    fi
+fi
 trap 'log "Received SIGTERM"; exit 143' TERM
 trap 'log "Received SIGINT"; exit 130' INT
 
