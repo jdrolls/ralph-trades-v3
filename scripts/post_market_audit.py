@@ -5860,7 +5860,11 @@ def main() -> int:
                         f"[ROLL DAY] {divergence_explanation} — expected divergence across contract change"
                     )
                 cat = "G_DATA_QUALITY_DEGRADED"
-                explanation = f"{divergence_cat}: {divergence_explanation}; {error}"
+                # #1155 — carry the same visible downgrade prefix the [BARS STALE] (#1156) and
+                # [DAILY BAR MISSING] (#1155) paths use, so a human or LLM reading the
+                # PER-STRATEGY SUMMARY sees at a glance that this row's F_ text is a retained
+                # pre-downgrade label, not a live Category-F finding.
+                explanation = f"[BT DATA DEGRADED] {divergence_cat}: {divergence_explanation}; {error}"
             elif error and error.startswith("BT_DATA_STALE"):
                 # V4.1.15: BT feed doesn't cover today's session — cannot classify.
                 # Prevents false "phantom_trades" reports when weekly backfill is
@@ -6135,6 +6139,16 @@ def main() -> int:
         f"  {'⚠' if rollup['findings'] else '✓'} FINDINGS (Category F / I): "
         f"{rollup['findings']} strategies"
     )
+    # #1155 — AUTHORITATIVE machine-readable Category F/I count for the verdict layer.
+    # post-market-audit-wrapper.sh used to derive cat_f by text-grepping this artifact for
+    # "F_BUG|CATEGORY F|...", which also matched the PRE-DOWNGRADE explanation text that the
+    # BT_DATA_DEGRADED / [BARS STALE] (#1156) / [DAILY BAR MISSING] (#1155) paths deliberately
+    # retain on rows whose FINAL category is G_DATA_QUALITY_DEGRADED. On 2026-07-24 that shipped
+    # cat_f=28 for a session whose real finding count was 6 (25 of the hits were degraded NQ/YM
+    # rows), which is the false-recurrence signature this issue kept reopening on. Emit the
+    # rollup's OWN count so consumers key on classification, never on prose. Machine-readable
+    # contract: exactly one line, `AUDIT_CAT_F_COUNT=<int>`, at column 0.
+    print(f"\nAUDIT_CAT_F_COUNT={rollup['findings']}")
 
     audit_degradation = compute_audit_degradation(
         categories,
