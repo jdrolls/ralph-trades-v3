@@ -51,6 +51,11 @@ _OPTIONAL_FLOAT_TOKENS = frozenset({"bt_t", "lv_t", "dt_s"})
 _ABSENT_OK_FLOAT_TOKENS = frozenset({"d_e_gate", "d_x_gate"})
 
 
+def _finite(value: Any) -> bool:
+    """True only for a real, usable number -- None and nan/inf are both unusable."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def _parse_float(value: str) -> float:
     return float(value)
 
@@ -272,7 +277,12 @@ def _row_for_pair(
         "gate": {
             "d_e_gate": pair["d_e_gate"],
             "d_x_gate": pair["d_x_gate"],
-            "present": pair["d_e_gate"] is not None or pair["d_x_gate"] is not None,
+            # Keyed on FINITE, not merely non-None. The scorer formats with :+.4f, so an
+            # infinite delta renders as "+inf" and parses fine -- but _json_safe writes
+            # non-finite floats as null. Keying on `is not None` would then emit
+            # present=true beside a null value, which is precisely the ambiguity this flag
+            # exists to remove. A non-finite gate is no usable gate.
+            "present": _finite(pair["d_e_gate"]) or _finite(pair["d_x_gate"]),
         },
         "timing": {key: pair[key] for key in ("bt_t", "lv_t", "dt_s")},
         "classification": classification,

@@ -173,3 +173,27 @@ def test_malformed_row_carries_the_gate_block_shape(tmp_path: Path):
     rc, rows, _ = run_cli(tmp_path, "PAIR seat=1 garbage", PARAMS)
     assert rc == 0
     assert rows[0]["gate"] == {"d_e_gate": None, "d_x_gate": None, "present": False}
+
+
+@pytest.mark.parametrize("bad", ["+inf", "-inf", "nan"])
+def test_non_finite_gate_is_not_reported_as_present(tmp_path: Path, bad: str):
+    """A non-finite gate serializes to null via _json_safe. Reporting present=true beside a
+    null value would recreate the ambiguity `present` exists to remove -- so it must be false."""
+    stream = pair_line(1) + f" d_e_gate={bad} d_x_gate={bad}"
+    rc, rows, summary = run_cli(tmp_path, stream, PARAMS)
+    assert rc == 0
+    gate = rows[0]["gate"]
+    assert gate["d_e_gate"] is None and gate["d_x_gate"] is None
+    assert gate["present"] is False, "null value must never be labeled present"
+    assert summary["gate_present_rows"] == 0
+    assert summary["gate_blind"] is True
+
+
+def test_one_finite_leg_still_counts_as_present(tmp_path: Path):
+    """Half-usable is still usable: one finite leg is real gate evidence."""
+    stream = pair_line(1) + " d_e_gate=+inf d_x_gate=-3.2500"
+    rc, rows, summary = run_cli(tmp_path, stream, PARAMS)
+    assert rc == 0
+    assert rows[0]["gate"]["d_x_gate"] == -3.25
+    assert rows[0]["gate"]["present"] is True
+    assert summary["gate_present_rows"] == 1
