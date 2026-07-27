@@ -15,7 +15,42 @@ export interface CampaignInput {
   reverse_check?: Record<string, any>;
   canary_config?: Record<string, any>;
   canary_latest_events?: Array<Record<string, any>>;
+  /** #1240: the ten #1100 activation stages and their append-only transition receipts. */
+  activation_modes?: Array<Record<string, any>>;
+  activation_transitions?: Array<Record<string, any>>;
   now?: Date;
+}
+
+/** #1240 activation stages, in the order each must be armed. Mirrors
+ *  scripts/campaign_activation_controls.ts::CAMPAIGN_ACTIVATION_MODES — a change
+ *  to one is a change to both. */
+export const CAMPAIGN_ACTIVATION_STAGES = [
+  'catalog_report_only', 'controller_observe_only', 'controller_bounded_write', 'controller_full_campaign',
+  'remediation_judge_observe_only', 'auto_file', 'auto_patch_draft_pr', 'auto_merge_classifier_infra',
+  'auto_merge_sim_canary_executor', 'full_automatic_rollout',
+] as const;
+
+/** Projects the persisted registry without ever inventing an armed default: an
+ *  absent, partial, or unknown-keyed registry is `complete:false`, not "all off". */
+function activationProjection(input: CampaignInput) {
+  const rows = input.activation_modes ?? null;
+  const byMode = new Map((rows ?? []).map((row) => [String(row.mode), row]));
+  const modes = CAMPAIGN_ACTIVATION_STAGES.map((mode, index) => {
+    const row = byMode.get(mode);
+    return { mode, stage: index + 1, present: !!row, enabled: row ? row.enabled === true : null,
+      updated_at: row?.updated_at ?? null, updated_by: row?.updated_by ?? null,
+      rollback_procedure: row?.rollback_procedure ?? null };
+  });
+  const unknown = [...byMode.keys()].filter((mode) => !CAMPAIGN_ACTIVATION_STAGES.includes(mode as any)).sort();
+  const complete = rows !== null && modes.every((mode) => mode.present) && unknown.length === 0;
+  // The armed stage is the highest CONTIGUOUS enabled prefix, so an out-of-order
+  // row can never advertise a higher stage than the chain actually supports.
+  let armed_stage = 0;
+  if (complete) for (const mode of modes) { if (mode.enabled === true && mode.stage === armed_stage + 1) armed_stage = mode.stage; else break; }
+  const out_of_order = complete ? modes.filter((mode) => mode.enabled === true && mode.stage > armed_stage).map((mode) => mode.mode) : [];
+  return { complete, unknown_modes: unknown, modes, armed_stage,
+    armed_mode: armed_stage ? CAMPAIGN_ACTIVATION_STAGES[armed_stage - 1] : null, out_of_order,
+    recent_transitions: input.activation_transitions ?? [] };
 }
 
 const THRESHOLDS = { matched_trades: 20, regimes: 2, distinct_seats: 3, verified_seats: 3 } as const;
@@ -223,6 +258,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
   const capacityExceeded = capacityMeasured
     && number(observedCapacity.active_bench_accounts) > number(observedCapacity.safe_capacity_ceiling);
   const observeOnly = latestPlan?.mode === 'observe';
+  const activation = activationProjection(input);
   const remediation = remediationProjection(input, now);
   const mutationRows = input.daily_mutations ?? [];
   const mutationDays = mutationRows.map((row) => ({
@@ -277,6 +313,12 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
         unresolved_rollouts: remediation.unresolved_rollouts,
         indeterminate_events: remediation.indeterminate_events, deploy_verification: remediation.deploy_verification } },
     { id: 'observe_only_current_mode', blocking: true, ok: observeOnly, evidence: { plan_id: latestPlan?.id ?? null, mode: latestPlan?.mode ?? null } },
+    // #1240: a stage armed above the contiguous enabled prefix means some lower
+    // stage was disarmed underneath it — the campaign is running a control it has
+    // not earned. That is a stop condition regardless of overall plan health.
+    { id: 'activation_stage_chain_contiguous', blocking: true, ok: activation.out_of_order.length === 0,
+      evidence: { armed_stage: activation.armed_stage, armed_mode: activation.armed_mode,
+        out_of_order: activation.out_of_order, registry_complete: activation.complete } },
     { id: 'identity_available', blocking: true, ok: identityAvailable, evidence: { unavailable_target_ids: exact.filter((target) => target.identity_unavailable).map((target) => target.target_id) } },
   ];
   const alertId: Record<string, string> = {
@@ -288,6 +330,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     safe_capacity_ceiling_exceeded: 'safe_capacity_ceiling_exceeded',
     issue_1097_remediation_or_canary_required: 'issue_1097_remediation_or_canary_unavailable',
     observe_only_current_mode: 'activation_not_observe_only',
+    activation_stage_chain_contiguous: 'activation_stage_armed_above_prerequisite',
   };
   const alerts = checks.filter((check) => !check.ok).map((check) => alertId[check.id] ?? check.id);
   const stop_conditions = checks.filter((check) => check.blocking && !check.ok).map((check) => check.id);
@@ -326,8 +369,12 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       low_frequency_target_share: LOW_FREQUENCY_SHARE_LIMIT, low_frequency_share_tolerance: LOW_FREQUENCY_SHARE_TOLERANCE,
       simultaneous_safe_capacity_required: true,
       safe_capacity_ceiling_exceeded: true,
-      issue_1097_remediation_or_canary_required: true, observe_only_current_mode: true, identity_available: true },
+      issue_1097_remediation_or_canary_required: true, observe_only_current_mode: true, identity_available: true,
+      activation_stage_chain_contiguous: true },
       checks, alerts, stop_conditions },
-    activation_readiness: { observe_only: observeOnly, ready: overall === 'healthy' && observeOnly, blockers: stop_conditions },
+    activation_readiness: { observe_only: observeOnly, ready: overall === 'healthy' && observeOnly, blockers: stop_conditions,
+      registry_complete: activation.complete, unknown_modes: activation.unknown_modes,
+      armed_stage: activation.armed_stage, armed_mode: activation.armed_mode, out_of_order: activation.out_of_order,
+      modes: activation.modes, recent_transitions: activation.recent_transitions },
   };
 }
