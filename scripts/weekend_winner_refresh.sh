@@ -46,6 +46,7 @@ fi
 # aborts that handler after it has already cleared its own trap, leaving a stopped engine down.
 # Failing here — before anything disruptive — is the only safe place to catch it.
 for _setting in WEEKEND_REFRESH_HARD_FLOOR_DAYS:HARD_FLOOR_DAYS WEEKEND_REFRESH_MAX_EXCLUDED_PCT:MAX_EXCLUDED_PCT \
+    WEEKEND_REFRESH_WARN_FLOOR_DAYS:WARN_FLOOR_DAYS WEEKEND_REFRESH_MAX_MTIME_HOURS:MAX_NEWEST_MTIME_HOURS \
     WEEKEND_REFRESH_WORKERS:WORKERS WEEKEND_REFRESH_TIMEOUT:REFRESH_TIMEOUT \
     WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS:WATCHDOG_INTERVAL_SECONDS \
     WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS:HEARTBEAT_INTERVAL_SECONDS \
@@ -53,11 +54,16 @@ for _setting in WEEKEND_REFRESH_HARD_FLOOR_DAYS:HARD_FLOOR_DAYS WEEKEND_REFRESH_
     WEEKEND_REFRESH_QUIESCE_ATTEMPTS:QUIESCE_ATTEMPTS WEEKEND_REFRESH_QUIESCE_SLEEP:QUIESCE_SLEEP; do
     _env_name="${_setting%%:*}"
     _var_name="${_setting#*:}"
-    if ! [[ "${!_var_name}" =~ ^[0-9]+$ ]]; then
-        echo "ERROR: ${_env_name} must be a non-negative integer (got '${!_var_name}')" >&2
+    # Leading zeros are rejected rather than accepted: bash arithmetic reads "08" as invalid
+    # octal, which would abort the quiesce/restart loops that must survive to restart the engine.
+    # This also blocks non-integer floats like `nan`, which Python's float() accepts and which
+    # would silently disable the freshness comparison in the preflight heredoc.
+    if ! [[ "${!_var_name}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        echo "ERROR: ${_env_name} must be a non-negative integer without leading zeros (got '${!_var_name}')" >&2
         exit 1
     fi
 done
+unset _setting _env_name _var_name
 if (( QUIESCE_ATTEMPTS < 1 )); then
     echo "ERROR: WEEKEND_REFRESH_QUIESCE_ATTEMPTS must be at least 1" >&2
     exit 1
@@ -344,21 +350,25 @@ COHORT_WINNERS_TOTAL=""
 REFRESH_TOTAL=0
 COHORT_WINNERS_TOTAL="$(count_stale_winners "")" || COHORT_WINNERS_TOTAL=""
 REFRESH_TOTAL="$(count_stale_winners " AND split_part(instrument_id, '.', 1) = ANY(string_to_array('${SURVIVING_CSV}', ','))")" || REFRESH_TOTAL=""
-if [[ "$COHORT_WINNERS_TOTAL" =~ ^[0-9]+$ && "$REFRESH_TOTAL" =~ ^[0-9]+$ && "$COHORT_WINNERS_TOTAL" -gt 0 && "$REFRESH_TOTAL" -le "$COHORT_WINNERS_TOTAL" ]]; then
-    EXCLUDED_WINNERS=$(( COHORT_WINNERS_TOTAL - REFRESH_TOTAL ))
-    EXCLUDED_WINNER_PCT=$(( EXCLUDED_WINNERS * 100 / COHORT_WINNERS_TOTAL ))
-    log "Refresh cohort size: ${REFRESH_TOTAL}/${COHORT_WINNERS_TOTAL} stale winners (${EXCLUDED_WINNER_PCT}% excluded by winner count) across ${SURVIVING_CSV}"
-else
-    # Never fail OPEN on a sizing failure: fall back to the root-share measure, which is
-    # coarse but still fail-closed, and say so loudly.
-    log "WARNING: could not size the winner cohort; falling back to the ${EXCLUDED_PCT}% instrument-root share for the exclusion ceiling and disabling watchdog ETA"
-    EXCLUDED_WINNERS=""
-    EXCLUDED_WINNER_PCT="$EXCLUDED_PCT"
-    REFRESH_TOTAL=0
+if ! [[ "$COHORT_WINNERS_TOTAL" =~ ^[0-9]+$ && "$REFRESH_TOTAL" =~ ^[0-9]+$ && "$COHORT_WINNERS_TOTAL" -gt 0 && "$REFRESH_TOTAL" -le "$COHORT_WINNERS_TOTAL" ]]; then
+    # A gate that cannot measure must fail CLOSED. Falling back to the coarse instrument-root
+    # share would let a transient DB fault stop the engine and refresh a cohort excluding far
+    # more of the population than the ceiling allows — the exact silent-partial-coverage failure
+    # #1276 exists to prevent. The Sat/Sun catch-up retries, so aborting costs hours, not a week.
+    log "ERROR: could not size the winner cohort (total='${COHORT_WINNERS_TOTAL:-empty}', surviving='${REFRESH_TOTAL:-empty}'); engine was not queried or stopped"
+    if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0ACould not size the winner cohort, so the exclusion ceiling cannot be enforced. Engine was not touched."; then
+        PREFLIGHT_FAILURE_REPORTED=true
+    fi
+    exit 1
 fi
-if (( EXCLUDED_WINNER_PCT > 10#$MAX_EXCLUDED_PCT )); then
-    log "ERROR: excluded winner share ${EXCLUDED_WINNER_PCT}% exceeds ceiling ${MAX_EXCLUDED_PCT}%; engine was not queried or stopped"
-    if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0AExcluded ${EXCLUDED_WINNERS:-$COHORT_EXCLUDED} winners (${EXCLUDED_WINNER_PCT}%), above the ${MAX_EXCLUDED_PCT}% ceiling.%0AInstruments: <pre>$(html_escape "$EXCLUDED_SUMMARY")</pre>%0AEngine was not touched."; then
+EXCLUDED_WINNERS=$(( COHORT_WINNERS_TOTAL - REFRESH_TOTAL ))
+EXCLUDED_WINNER_PCT=$(( EXCLUDED_WINNERS * 100 / COHORT_WINNERS_TOTAL ))
+log "Refresh cohort size: ${REFRESH_TOTAL}/${COHORT_WINNERS_TOTAL} stale winners (${EXCLUDED_WINNER_PCT}% excluded by winner count) across ${SURVIVING_CSV}"
+# Compare products rather than the rounded-down percentage: 26/101 excluded floors to 25 and
+# would slip under a 25% ceiling despite a true rate of 25.74%.
+if (( EXCLUDED_WINNERS * 100 > MAX_EXCLUDED_PCT * COHORT_WINNERS_TOTAL )); then
+    log "ERROR: excluded winner share ${EXCLUDED_WINNER_PCT}% (${EXCLUDED_WINNERS}/${COHORT_WINNERS_TOTAL}) exceeds ceiling ${MAX_EXCLUDED_PCT}%; engine was not queried or stopped"
+    if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0AExcluded ${EXCLUDED_WINNERS} winners (${EXCLUDED_WINNER_PCT}%), above the ${MAX_EXCLUDED_PCT}% ceiling.%0AInstruments: <pre>$(html_escape "$EXCLUDED_SUMMARY")</pre>%0AEngine was not touched."; then
         PREFLIGHT_FAILURE_REPORTED=true
     fi
     exit 1
@@ -486,10 +496,27 @@ run_refresh() {
     fi
     exit "${PIPESTATUS[0]}"
 }
+# Enable job control so the backgrounded scorer lands in its OWN process group (PGID ==
+# REFRESH_PID). Signalling only the subshell PID would leave `timeout`, python, its worker pool,
+# `tee` and `tail` alive — cleanup would then restart the engine while the scorer kept running
+# and writing. Killing the negative PID signals the whole group.
+set -m
 run_refresh &
 REFRESH_PID=$!
-trap 'log "Received SIGTERM; stopping refresh"; kill "$REFRESH_PID" 2>/dev/null; exit 143' TERM
-trap 'log "Received SIGINT; stopping refresh"; kill "$REFRESH_PID" 2>/dev/null; exit 130' INT
+set +m
+stop_refresh() {
+    [[ -n "$REFRESH_PID" ]] || return 0
+    kill -TERM -- "-$REFRESH_PID" 2>/dev/null || kill -TERM "$REFRESH_PID" 2>/dev/null || true
+    # Give the pool a moment to unwind, then make sure nothing in the group survives.
+    local waited=0
+    while (( waited < 30 )) && kill -0 -- "-$REFRESH_PID" 2>/dev/null; do
+        sleep 1
+        waited=$(( waited + 1 ))
+    done
+    kill -KILL -- "-$REFRESH_PID" 2>/dev/null || true
+}
+trap 'log "Received SIGTERM; stopping refresh"; stop_refresh; exit 143' TERM
+trap 'log "Received SIGINT; stopping refresh"; stop_refresh; exit 130' INT
 REFRESH_EXIT=0
 wait "$REFRESH_PID" || REFRESH_EXIT=$?
 REFRESH_PID=""

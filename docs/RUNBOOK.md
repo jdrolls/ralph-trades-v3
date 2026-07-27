@@ -1169,7 +1169,7 @@ A catch-up that actually *does* work therefore means the Friday run failed — c
 
 | Environment variable | Default | Purpose |
 |---|---:|---|
-| `WEEKEND_REFRESH_MAX_EXCLUDED_PCT` | `25` | Abort when excluded **winners** exceed this integer percentage of the stale population. Measured in winners, not instrument roots — roots hold wildly unequal populations (ES and NQ alone are ~2,600 of ~20,000), so a root-share ceiling would pass a sweep that skipped most of the population and then write a completion marker as if it were full. If the sizing query fails the gate falls back to the coarser root share and says so loudly; it never fails open. |
+| `WEEKEND_REFRESH_MAX_EXCLUDED_PCT` | `25` | Abort when excluded **winners** exceed this integer percentage of the stale population. Measured in winners, not instrument roots — roots hold wildly unequal populations (ES and NQ alone are ~2,600 of ~20,000), so a root-share ceiling would pass a sweep that skipped most of the population and then write a completion marker as if it were full. If the sizing query fails the sweep **aborts** before the engine is touched — a ceiling that cannot measure must not let the run proceed, and the Sat/Sun catch-up retries. |
 | `WEEKEND_REFRESH_TIMEOUT` | `0` | `0` is unbounded; a non-zero value restores the `timeout` escape hatch. |
 | `WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS` | `300` | Progress-poll interval; `0` disables the watchdog. |
 | `WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS` | `3600` | Minimum interval between watchdog heartbeat Telegrams. |

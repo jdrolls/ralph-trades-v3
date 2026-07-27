@@ -181,9 +181,13 @@ watchdog_stalls_before_first_commit() {
     if [[ "$rc" -eq 0 ]] && grep -q 'Weekend Refresh STALL' "$FIXTURE/curl.log"; then ok 'a refresh that never commits its first winner still trips the stall alert'; else bad "pre-first-commit stall (rc=$rc; curl=$(grep -c STALL "$FIXTURE/curl.log" 2>/dev/null))"; fi
     rm -rf "$FIXTURE"
 }
-cohort_sizing_failure_is_nonfatal() {
+cohort_sizing_failure_fails_closed() {
+    # A ceiling that cannot measure must not let the sweep proceed on the coarser root share —
+    # that is how a transient DB fault would stop the engine and silently under-refresh.
     local rc=0; make_fixture; COHORT_SIZE_FAIL=1 run_wrapper healthy || rc=$?
-    if [[ "$rc" -eq 0 ]] && grep -q 'could not size the winner cohort' "$FIXTURE/log" && grep -q 'bulk_refresh_winners.py --all' "$FIXTURE/python.log"; then ok 'cohort-sizing query failure warns but does not block the sweep'; else bad "cohort sizing failure (rc=$rc)"; fi
+    # python.log is non-empty here: the preflight heredoc already ran. What must NOT appear is
+    # the bulk refresh itself, and the engine must never have been touched.
+    if [[ "$rc" -ne 0 && ! -s "$FIXTURE/systemctl.log" ]] && ! grep -q 'bulk_refresh_winners.py --all' "$FIXTURE/python.log" && grep -q 'could not size the winner cohort' "$FIXTURE/log"; then ok 'cohort-sizing failure fails closed before the engine is touched'; else bad "cohort sizing failure (rc=$rc)"; fi
     rm -rf "$FIXTURE"
 }
 malformed_surviving_cohort_aborts() {
@@ -224,8 +228,9 @@ nonnumeric_tunable_aborts_before_engine_touch() {
 sigterm_during_refresh_restarts_engine() {
     # An unbounded run makes `systemctl stop` a routine operation. Bash defers traps during a
     # FOREGROUND command, so this asserts the refresh is waited on, not run in the foreground.
-    local rc=0 pid script_pid=""; make_fixture
-    BULK_SLEEP=30 run_wrapper healthy & pid=$!
+    local rc=0 pid script_pid="" survivors=0; make_fixture
+    # A distinctive duration so the survivor check cannot collide with unrelated sleeps.
+    BULK_SLEEP=98765 run_wrapper healthy & pid=$!
     # $pid is run_wrapper's subshell; the wrapper script itself is its child. Signal the
     # script, not the subshell, or the trap under test never sees anything.
     for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -236,7 +241,38 @@ sigterm_during_refresh_restarts_engine() {
     sleep 2
     kill -TERM "${script_pid:-$pid}" 2>/dev/null
     wait "$pid" 2>/dev/null || rc=$?
-    if [[ "$rc" -ne 0 ]] && grep -q 'Received SIGTERM; stopping refresh' "$FIXTURE/log" && grep -q -- '--user start ralph-engine' "$FIXTURE/systemctl.log"; then ok 'SIGTERM during the refresh restarts the engine instead of leaving it down'; else bad "sigterm handling (rc=$rc)"; fi
+    sleep 1
+    # Killing only the subshell PID would leave the scorer (and its pool) alive while cleanup
+    # restarts the engine. The process-group kill must reap the whole tree.
+    survivors="$(pgrep -f 'sleep 98765' 2>/dev/null | wc -l | tr -d ' ')"
+    pkill -f 'sleep 98765' 2>/dev/null
+    if [[ "$rc" -ne 0 && "$survivors" -eq 0 ]] && grep -q 'Received SIGTERM; stopping refresh' "$FIXTURE/log" && grep -q -- '--user start ralph-engine' "$FIXTURE/systemctl.log"; then ok 'SIGTERM reaps the whole scorer process group and restarts the engine'; else bad "sigterm handling (rc=$rc; survivors=$survivors)"; fi
+    rm -rf "$FIXTURE"
+}
+
+ceiling_rejects_rounded_down_breach() {
+    # 26/101 excluded floors to 25% and would slip under a 25% ceiling on a percentage
+    # comparison; the product comparison must catch the true 25.74%.
+    local rc=0; make_fixture; COHORT_SIZE_TOTAL=101 COHORT_SIZE=75 run_wrapper partial || rc=$?
+    if [[ "$rc" -ne 0 && ! -s "$FIXTURE/systemctl.log" ]] && grep -q 'exceeds ceiling' "$FIXTURE/log"; then ok 'ceiling catches a breach that rounds down to exactly the limit'; else bad "rounded-down ceiling breach (rc=$rc)"; fi
+    rm -rf "$FIXTURE"
+}
+ceiling_allows_exactly_at_limit() {
+    # 25/100 is exactly 25% and must still pass — `>` not `>=`.
+    local rc=0; make_fixture; COHORT_SIZE_TOTAL=100 COHORT_SIZE=75 run_wrapper partial || rc=$?
+    if [[ "$rc" -eq 0 ]] && grep -q 'bulk_refresh_winners.py --all' "$FIXTURE/python.log"; then ok 'an exclusion share exactly at the ceiling is allowed'; else bad "at-limit ceiling (rc=$rc)"; fi
+    rm -rf "$FIXTURE"
+}
+nan_freshness_tunable_is_rejected() {
+    # float("nan") makes `newest_age_hours >= nan` false, silently disabling the global
+    # stale-cache gate. The integer validation must reject it before the engine is touched.
+    local rc=0; make_fixture; WEEKEND_REFRESH_MAX_MTIME_HOURS=nan run_wrapper healthy || rc=$?
+    if [[ "$rc" -ne 0 && ! -s "$FIXTURE/systemctl.log" && ! -s "$FIXTURE/python.log" ]]; then ok 'a nan freshness threshold is rejected before the engine is touched'; else bad "nan tunable (rc=$rc)"; fi
+    rm -rf "$FIXTURE"
+}
+leading_zero_tunable_is_rejected() {
+    local rc=0; make_fixture; WEEKEND_REFRESH_QUIESCE_ATTEMPTS=08 run_wrapper healthy || rc=$?
+    if [[ "$rc" -ne 0 && ! -s "$FIXTURE/systemctl.log" ]]; then ok 'a leading-zero tunable is rejected rather than read as bad octal'; else bad "leading-zero tunable (rc=$rc)"; fi
     rm -rf "$FIXTURE"
 }
 
@@ -266,7 +302,7 @@ explicit_timeout_override_wraps
 watchdog_stall_alerts_once
 watchdog_reports_winner_total_not_instrument_count
 watchdog_stalls_before_first_commit
-cohort_sizing_failure_is_nonfatal
+cohort_sizing_failure_fails_closed
 malformed_surviving_cohort_aborts
 watchdog_query_failure_is_nonfatal
 engine_resume_assertion
@@ -274,5 +310,9 @@ excluded_mtime_does_not_mask_stale_survivors
 low_root_share_but_high_winner_share_aborts
 nonnumeric_tunable_aborts_before_engine_touch
 sigterm_during_refresh_restarts_engine
+ceiling_rejects_rounded_down_breach
+ceiling_allows_exactly_at_limit
+nan_freshness_tunable_is_rejected
+leading_zero_tunable_is_rejected
 echo "PASS=$PASS FAIL=$FAIL"
 (( FAIL == 0 ))
