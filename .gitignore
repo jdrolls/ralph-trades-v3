@@ -166,3 +166,6 @@ engine/.venv-local/
 # old box (dora after migration) to make live-trading-check.sh a no-op there.
 # Must NEVER be committed — it is per-host and would gate a live host if deployed.
 /.ralph-decommissioned
+
+# Hermetic weekend-refresh test fixtures (created under the repo root by the stub harness)
+.weekend-winner-refresh.*

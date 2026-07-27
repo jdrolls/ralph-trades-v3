@@ -587,6 +587,14 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="No DB writes")
     parser.add_argument("--no-telegram", action="store_true", help="Skip Telegram")
     parser.add_argument(
+        "--instruments", type=str, default=None,
+        help="Comma-separated instrument roots to refresh (for example ES,NQ)",
+    )
+    parser.add_argument(
+        "--stale-first", action="store_true",
+        help="Process oldest fresh_score_at values first",
+    )
+    parser.add_argument(
         "--stale-days", type=int, default=1,
         help="Only refresh winners whose fresh_score_at is older than N days (default: 1). "
              "Use 0 to force refresh everything (bypass stale filter).",
@@ -596,6 +604,12 @@ def main():
     if not args.all and not args.live:
         print("ERROR: must specify --all or --live")
         sys.exit(1)
+
+    instruments = None
+    if args.instruments is not None:
+        instruments = [symbol.strip() for symbol in args.instruments.split(",") if symbol.strip()]
+        if not instruments:
+            parser.error("--instruments must contain at least one instrument root")
 
     n_workers = args.workers or max(1, mp.cpu_count() - 2)
 
@@ -619,6 +633,16 @@ def main():
             f"OR w.fresh_score_at < NOW() - INTERVAL '{int(args.stale_days)} days')"
         )
 
+    instrument_clause = ""
+    query_params = {}
+    if instruments is not None:
+        instrument_clause = " AND split_part(w.instrument_id, '.', 1) = ANY(:instruments)"
+        query_params["instruments"] = instruments
+    order_by = (
+        "w.fresh_score_at ASC NULLS FIRST"
+        if args.stale_first else "w.apex_potential_score DESC NULLS LAST"
+    )
+
     with get_db() as db:
         if args.live:
             query = text(f"""
@@ -627,8 +651,8 @@ def main():
                 FROM winners w
                 JOIN live_strategies ls ON ls.winner_id = w.id
                 WHERE ls.is_enabled = true AND w.status != 'archived'
-                {stale_clause}
-                ORDER BY w.apex_potential_score DESC NULLS LAST
+                {stale_clause}{instrument_clause}
+                ORDER BY {order_by}
             """)
         else:
             # Note: bare table query uses 'fresh_score_at' without 'w.' alias
@@ -638,11 +662,11 @@ def main():
                        apex_potential_score, created_at
                 FROM winners w
                 WHERE status != 'archived'
-                {stale_clause_bare}
-                ORDER BY apex_potential_score DESC NULLS LAST
+                {stale_clause_bare}{instrument_clause}
+                ORDER BY {order_by}
             """)
 
-        rows = db.execute(query).fetchall()
+        rows = db.execute(query, query_params).fetchall()
         cols = ["id", "strategy_type_id", "instrument_id", "parameters",
                 "apex_potential_score", "created_at"]
         all_winners = [dict(zip(cols, row)) for row in rows]

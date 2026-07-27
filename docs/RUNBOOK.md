@@ -1136,15 +1136,44 @@ systemctl --user status ralph-weekend-refresh-catchup.service
 ```
 
 The wrapper first queries the exact `--all` cohort and inspects every cohort
-`*_stitched.parquet` with the engine venv. Missing/unreadable data, a newest
-cohort file at least 48 hours old, or less than 60 days of history fails before
-the engine is queried or stopped and sends a failure alert. Spans below the
-300-day target are loud warnings but do not block the sweep. There is no IBKR
-gateway/backfill call on discovery. A successful sweep alone writes
-`engine/state/.weekend_winner_refresh_completed`; the daily health check does
-not enforce the 90% population floor until that marker exists. The catch-up
-service skips quietly before taking locks or touching the engine when that marker
-is newer than 96 hours.
+`*_stitched.parquet` with the engine venv. Missing, unreadable, or less-than-60-day
+instruments are excluded individually; their winners are not passed to the scorer.
+The wrapper fails before the engine is queried or stopped when no instruments
+survive, exclusions exceed the configured ceiling, the newest readable cohort file
+is at least 48 hours old, or no cohort parquet is readable. Spans below the
+300-day target are loud warnings but do not block the sweep. Exclusions are named
+in the log and STARTING/Complete Telegrams. There is no IBKR gateway/backfill call
+on discovery.
+
+The refresh is intentionally unbounded and normally takes about **26–33 hours**
+for the current full population. The wrapper watchdog logs processed/total, rate,
+and ETA every poll, sends heartbeats at a lower cadence, and sends one stall alert
+per episode when no weekly score commit arrives within the threshold. A failed
+watchdog query is loud but never kills the refresh. Because the refresh is waited on rather
+than run in the foreground, a `systemctl --user stop ralph-weekend-refresh.service` mid-run is
+safe: the wrapper catches SIGTERM promptly, stops the scorer, and restarts `ralph-engine` on
+its way out. A successful sweep alone writes
+`engine/state/.weekend_winner_refresh_completed` for the surviving cohort; the
+daily health check does not enforce the 90% population floor until that marker
+exists. The catch-up service skips quietly before taking locks or touching the
+engine when that marker is newer than 96 hours.
+
+Because the Friday sweep now runs unbounded (roughly Fri 22:00 → Sun 06:00 UTC),
+the Saturday 14:00 catch-up normally fires *while the Friday run is still in
+flight*. That is expected and safe: the completion marker is still stale at that
+point, so the skip guard does not trigger, and the catch-up instead exits 0 at the
+weekend `flock` with `SKIPPED: another weekend refresh holds ...`. The Sunday
+14:00 catch-up then sees a marker only a few hours old and skips on the guard.
+A catch-up that actually *does* work therefore means the Friday run failed — check
+`journalctl --user -u ralph-weekend-refresh.service` before assuming it is routine.
+
+| Environment variable | Default | Purpose |
+|---|---:|---|
+| `WEEKEND_REFRESH_MAX_EXCLUDED_PCT` | `25` | Abort when excluded **winners** exceed this integer percentage of the stale population. Measured in winners, not instrument roots — roots hold wildly unequal populations (ES and NQ alone are ~2,600 of ~20,000), so a root-share ceiling would pass a sweep that skipped most of the population and then write a completion marker as if it were full. If the sizing query fails the sweep **aborts** before the engine is touched — a ceiling that cannot measure must not let the run proceed, and the Sat/Sun catch-up retries. |
+| `WEEKEND_REFRESH_TIMEOUT` | `0` | `0` is unbounded; a non-zero value restores the `timeout` escape hatch. |
+| `WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS` | `300` | Progress-poll interval; `0` disables the watchdog. |
+| `WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS` | `3600` | Minimum interval between watchdog heartbeat Telegrams. |
+| `WEEKEND_REFRESH_STALL_MINUTES` | `45` | Alert when no weekly score commit has occurred for this long. |
 
 After a completed sweep, verify freshness coverage and payload-table size from
 an authenticated `psql` session:
