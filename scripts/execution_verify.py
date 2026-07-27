@@ -968,12 +968,18 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                                 _adj_move = 0.0
                         _adj_bt_entry = float(_be) + _adj_move
                         _lag_adjusted_entry = _bt_dir * ((float(_le) - float(basis)) - _adj_bt_entry) / _ts
-                        entry_fill_deltas.append(
-                            select_gated_entry_delta(_raw_entry, _lag_adjusted_entry))
+                        _gated_entry = select_gated_entry_delta(_raw_entry, _lag_adjusted_entry)
+                        entry_fill_deltas.append(_gated_entry)
                         # #1245: record the pure-adjusted value and whether the mixture preferred
                         # it. Read-only bookkeeping — the append above is untouched.
                         entry_fill_deltas_adj.append(_lag_adjusted_entry)
-                        if abs(_lag_adjusted_entry) < abs(_raw_entry):
+                        # #1265: ask the SEAM's own answer ("did the selection reject the raw
+                        # value?") instead of re-deriving abs(adj) < abs(raw). Identical under the
+                        # shipped min-abs model — min returns the first minimal element, so an
+                        # equal-magnitude adjusted value is not selected either way — but a
+                        # counter that re-derives would describe the OLD model the moment the
+                        # seam is swapped, which is the exact failure #1265 exists to remove.
+                        if _gated_entry != _raw_entry:
                             n_entry_adj_selected += 1
                         # #1166 leg 2 — ANCHOR-AWARE EXIT. Two physical exit models exist and
                         # the pair data cannot distinguish them:
@@ -996,11 +1002,13 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                         _full_entry_drift = (float(_le) - float(basis)) - float(_be)
                         _anchored_exit_delta = -_bt_dir * (
                             (float(_lx) - float(basis)) - (float(_bx) + _full_entry_drift)) / _ts
-                        exit_fill_deltas.append(
-                            select_gated_exit_delta(_raw_exit, _anchored_exit_delta))
+                        _gated_exit = select_gated_exit_delta(_raw_exit, _anchored_exit_delta)
+                        exit_fill_deltas.append(_gated_exit)
                         # #1245: pure-anchored exit sibling + mixture-selection count.
                         exit_fill_deltas_adj.append(_anchored_exit_delta)
-                        if abs(_anchored_exit_delta) < abs(_raw_exit):
+                        # #1265: same coupling as the entry leg — the counter reports the seam's
+                        # actual selection, not a re-derived min-abs comparison.
+                        if _gated_exit != _raw_exit:
                             n_exit_adj_selected += 1
                     else:
                         # #1265: the two models coincide on this branch, so the seam is passed

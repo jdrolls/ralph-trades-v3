@@ -3263,9 +3263,10 @@ def _1265_split_drift_acc(**kwargs):
     # Half the pairs fill their live entry 3.0 points high, half fill it clean. A CONSTANT entry
     # offset is absorbed by the session basis (both exit models then coincide and nothing is
     # observable), so the drift has to VARY across the pair set — that variation is what makes
-    # the anchored exit model disagree with the raw one. Here the drifted half reads raw exit
-    # +6.0t vs anchored +12.0t, so the shipped min-abs model gates them at +6.0t and the whole
-    # set's gated median is 3.0t, while the pure-anchored median is 6.0t.
+    # the anchored exit model disagree with the raw one. Worked numbers: basis is the median
+    # entry drift = 1.5, so EVERY pair reads raw exit +6.0t, while the anchored model reads
+    # +12.0t on the drifted half and 0.0t on the clean half. The shipped min-abs model therefore
+    # gates at 6.0t / 0.0t (median 3.0t) against a pure-anchored median of 6.0t.
     pairs = [_pair("Buy", "Buy", 5000.0 + i, 5020.0 + i,
                    5000.0 + i + (3.0 if i < 10 else 0.0), 5020.0 + i,
                    t_bt=1000.0, t_live=1003.0) for i in range(20)]
@@ -3296,6 +3297,23 @@ def test_1265_swapped_exit_fixture_separates_the_two_models_under_shipped_behavi
     acc = _1265_split_drift_acc()
     assert acc["median_exit_fill_delta_ticks"] == 3.0        # shipped min-abs mixture
     assert acc["median_exit_fill_delta_ticks_adj"] == 6.0    # pure-anchored model differs
+
+
+def test_1265_adj_selection_counters_follow_the_seam_not_a_re_derivation(monkeypatch):
+    # Raised in independent review: n_entry_adj_selected / n_exit_adj_selected are the same class
+    # of defect #1265 removes — they used to re-derive abs(adj) < abs(raw), so once the seam is
+    # swapped they would keep describing the OLD model's selection. Under the shipped model this
+    # fixture selects the adjusted value zero times; force the seam to always take it and the
+    # counters must report all 20 pairs, on both legs.
+    assert _1245_lagged_acc()["n_entry_adj_selected"] == 0        # shipped model baseline
+    monkeypatch.setattr(xv, "select_gated_entry_delta", lambda raw, adj: adj)
+    monkeypatch.setattr(xv, "select_gated_exit_delta", lambda raw, adj: adj)
+    acc = _1265_split_drift_acc()
+    # Every pair's anchored exit differs from its raw exit here (+12.0t on the drifted half,
+    # 0.0t on the clean half, against a uniform +6.0t raw), so a seam that always takes the
+    # adjusted value is recorded as having done so on all 20 — on both legs.
+    assert acc["n_entry_adj_selected"] == 20
+    assert acc["n_exit_adj_selected"] == 20
 
 
 def test_1265_selection_seam_is_the_shipped_min_abs_model():
