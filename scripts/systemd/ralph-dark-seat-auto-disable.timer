@@ -1,0 +1,10 @@
+# Operator-activated deploy step (ralph-live): copy unit, then enable this timer.
+[Unit]
+Description=Ralph daily copier-dark live seat auto-disable actuator (#1243)
+
+[Timer]
+OnCalendar=*-*-* 22:15:00 UTC
+Persistent=false
+
+[Install]
+WantedBy=timers.target

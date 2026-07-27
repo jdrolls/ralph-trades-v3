@@ -748,6 +748,35 @@ else
     ok "no scheduled refresh_winner_scores producer uses --live"
 fi
 
+# S41 — #1222: every batch diagnostic reaches stderr, which systemd captures in
+# the user journal. The file and journal copies must agree, and paired logline/echo
+# calls must not duplicate the final failure verdict.
+echo "S41: logline mirrors diagnostics to stderr journal (#1222)"
+make_sandbox
+rc=0; ( FAIL_JOB="execution-verify-wrapper" NIGHTLY_BATCH_JOBS="link-roundtrip exec-verify" run_batch ) >/dev/null 2>"$T/stderr.log" || rc=$?
+[[ "$rc" == "1" ]] && ok "failing journal-visibility run exits 1" || bad "expected failure exit 1, got $rc"
+grep -qF "===== nightly-batch START" "$T/stderr.log" && ok "stderr has batch START marker" || bad "stderr missing batch START marker"
+grep -qF "[job:exec-verify] START" "$T/stderr.log" && ok "stderr has exec-verify START" || bad "stderr missing exec-verify START"
+grep -qF "[job:exec-verify] FAILED rc=1" "$T/stderr.log" && ok "stderr names failed job and exit code" || bad "stderr missing named failure rc=1"
+grep -qF "nightly-batch FINISHED with 1 failure(s)" "$T/stderr.log" && ok "stderr has batch failure verdict" || bad "stderr missing batch failure verdict"
+finished_count=$(grep -cF "nightly-batch FINISHED with" "$T/stderr.log" || true)
+[[ "$finished_count" == "1" ]] && ok "stderr has one final failure verdict (no duplicate)" || bad "stderr has $finished_count final failure verdicts (want 1)"
+file_job_lines=0
+missing_job_lines=0
+while IFS= read -r line; do
+    file_job_lines=$((file_job_lines + 1))
+    grep -qF "$line" "$T/stderr.log" || missing_job_lines=$((missing_job_lines + 1))
+done < <(grep -F "[job:" "$T/engine/nightly_batch.log")
+[[ "$file_job_lines" -gt 0 && "$missing_job_lines" == "0" ]] && ok "every file [job:] line reaches stderr" || bad "$missing_job_lines of $file_job_lines file [job:] lines missing from stderr"
+rm -rf "$T"
+
+make_sandbox
+rc=0; ( run_batch ) >/dev/null 2>"$T/stderr.log" || rc=$?
+[[ "$rc" == "0" ]] && ok "clean journal-visibility run exits 0" || bad "expected clean exit 0, got $rc"
+grep -qF "===== nightly-batch COMPLETE" "$T/stderr.log" && ok "stderr has batch COMPLETE marker" || bad "stderr missing batch COMPLETE marker"
+grep -qE '\[job:[^]]+\] OK' "$T/stderr.log" && ok "stderr has per-job OK lines" || bad "stderr missing per-job OK lines"
+rm -rf "$T"
+
 echo "═══════════════════════════════"
 echo "PASS=$PASS FAIL=$FAIL"
 [[ "$FAIL" == "0" ]] && { echo "ALL PASS"; exit 0; } || { echo "FAILURES PRESENT"; exit 1; }

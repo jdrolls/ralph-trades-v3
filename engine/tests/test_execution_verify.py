@@ -3087,10 +3087,14 @@ def test_1245_p95_raw_and_adjusted_differ_where_the_models_differ():
 
 
 def test_1245_adj_selection_counts_and_scored_pair_denominator():
+    # #1247: this test characterises the pre-#1247 MIN-ABS MIXTURE by name, so it is
+    # pinned to evidence_based=False. That keeps it testing exactly what it claims and
+    # doubles as the regression test for --no-evidence-based-fill-model, the one-cycle
+    # rollback lever. The evidence-based path is covered by the #1247 suite.
     # How often the mixture actually preferred the adjusted value. Here the raw entry is
     # strictly closer to zero on every pair, so the adjusted model is never selected — a leg
     # scored purely raw despite the adjustment being ON, which the old output could not show.
-    acc = _1245_lagged_acc()
+    acc = _1245_lagged_acc(evidence_based=False)
     assert acc["n_scored_pairs"] == 20
     assert acc["n_entry_adj_selected"] == 0
     assert acc["n_exit_adj_selected"] == 0
@@ -3215,6 +3219,150 @@ def test_1245_dump_pairs_does_not_change_the_accumulator():
     off = _1245_lagged_acc(dump_pairs=False)
     on = _1245_lagged_acc(dump_pairs=True, seat_id=1)
     assert off == on
+
+
+def test_1265_dump_pairs_emits_the_gated_value_selected_by_the_mixture(capsys):
+    # #1247: this test characterises the pre-#1247 MIN-ABS MIXTURE by name, so it is
+    # pinned to evidence_based=False. That keeps it testing exactly what it claims and
+    # doubles as the regression test for --no-evidence-based-fill-model, the one-cycle
+    # rollback lever. The evidence-based path is covered by the #1247 suite.
+    # #1265 pins the selected gate value, not merely its raw/pure-adjusted inputs: this lagged
+    # fixture has raw entry 0.0t and pure-adjusted entry -12.0t, so the min-abs mixture selects raw.
+    _1245_lagged_acc(dump_pairs=True, seat_id=588, evidence_based=False)
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("PAIR "))
+    fields = dict(tok.split("=", 1) for tok in line.split() if "=" in tok)
+    assert "d_e_gate" in fields and "d_x_gate" in fields
+    assert float(fields["d_e_gate"]) == 0.0
+    assert float(fields["d_e_gate"]) == float(fields["d_e"])
+    assert float(fields["d_e_adj"]) == -12.0
+
+
+def test_1265_dump_pairs_gate_matches_the_accumulator_the_gate_reads(capsys):
+    # #1265 makes the dump an exact projection of the gate's appended series, so its per-pair
+    # medians must equal the accumulator medians that decide_execution_verdict consumes.
+    from statistics import median
+
+    acc = _1245_lagged_acc(dump_pairs=True, seat_id=588)
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("PAIR ")]
+    fields = [dict(tok.split("=", 1) for tok in line.split() if "=" in tok) for line in lines]
+    assert median(float(pair["d_e_gate"]) for pair in fields) == acc["median_entry_fill_delta_ticks"]
+    assert median(float(pair["d_x_gate"]) for pair in fields) == acc["median_exit_fill_delta_ticks"]
+
+
+def test_1265_dump_pairs_gate_follows_the_raw_branch_when_adjustment_is_inactive(capsys):
+    # #1265 also covers the inactive else-branch: with lag_aware=False, gate values must be raw,
+    # and the non-zero exit delta proves this is not a vacuous equality between zero-valued fields.
+    tick = 0.25
+    pairs = [_pair("Buy", "Buy", 5000.0 + i, 5020.0 + i, 5000.0 + i, 5017.0 + i,
+                   t_bt=1000.0, t_live=1003.0) for i in range(20)]
+    xv.accumulate_window(
+        [_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True,
+        min_matched=20, lag_aware=False, dump_pairs=True, seat_id=1265)
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("PAIR ")]
+    assert lines
+    for line in lines:
+        fields = dict(tok.split("=", 1) for tok in line.split() if "=" in tok)
+        assert float(fields["d_e_gate"]) == float(fields["d_e"])
+        assert float(fields["d_x_gate"]) == float(fields["d_x"])
+        assert float(fields["d_x_gate"]) != 0.0
+
+
+def test_1265_dump_pairs_gate_emit_does_not_change_the_accumulator():
+    # #1265 is observability only: adding reads from the appended series and printing them must
+    # leave every accumulator value—and therefore every eventual verdict input—unchanged.
+    off = _1245_lagged_acc(dump_pairs=False)
+    on = _1245_lagged_acc(dump_pairs=True, seat_id=1265)
+    assert off == on
+
+
+def test_1265_dump_gate_follows_a_swapped_entry_selection_model(monkeypatch, capsys):
+    # This is the test #1265 exists for — a consumer that re-derives min(|d_e|,|d_e_adj|) would
+    # still print 0.0 here and fail, rather than following the scorer's swapped selection model.
+    monkeypatch.setattr(xv, "select_gated_entry_delta",
+                        lambda raw, adj, **_kw: adj)  # #1247 widened the seam contract
+    acc = _1245_lagged_acc(dump_pairs=True, seat_id=588)
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("PAIR "))
+    fields = dict(tok.split("=", 1) for tok in line.split() if "=" in tok)
+    assert float(fields["d_e_gate"]) == -12.0
+    assert float(fields["d_e"]) == 0.0
+    assert float(fields["d_e_adj"]) == -12.0
+    assert acc["median_entry_fill_delta_ticks"] == -12.0
+
+
+def _1265_split_drift_acc(**kwargs):
+    # Half the pairs fill their live entry 3.0 points high, half fill it clean. A CONSTANT entry
+    # offset is absorbed by the session basis (both exit models then coincide and nothing is
+    # observable), so the drift has to VARY across the pair set — that variation is what makes
+    # the anchored exit model disagree with the raw one. Worked numbers: basis is the median
+    # entry drift = 1.5, so EVERY pair reads raw exit +6.0t, while the anchored model reads
+    # +12.0t on the drifted half and 0.0t on the clean half. The shipped min-abs model therefore
+    # gates at 6.0t / 0.0t (median 3.0t) against a pure-anchored median of 6.0t.
+    pairs = [_pair("Buy", "Buy", 5000.0 + i, 5020.0 + i,
+                   5000.0 + i + (3.0 if i < 10 else 0.0), 5020.0 + i,
+                   t_bt=1000.0, t_live=1003.0) for i in range(20)]
+    return xv.accumulate_window(
+        [_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, 0.25, 180, True,
+        min_matched=20, lag_price_move_fn=lambda _a, _b: 3.0, **kwargs)
+
+
+def test_1265_dump_gate_follows_a_swapped_exit_selection_model(monkeypatch, capsys):
+    # Exit-leg mirror of the entry test. Under the SHIPPED min-abs model this fixture gates the
+    # first pair at +6.0t (median 3.0t); a consumer re-deriving min(|d_x|,|d_x_adj|) would print
+    # that and pass. Swap the seam and both the dump and the accumulator must move to the
+    # anchored model — per pair (+12.0t) AND at the median (6.0t).
+    monkeypatch.setattr(xv, "select_gated_exit_delta",
+                        lambda raw, adj, **_kw: adj)  # #1247 widened the seam contract
+    acc = _1265_split_drift_acc(dump_pairs=True, seat_id=1265)
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("PAIR "))
+    fields = dict(tok.split("=", 1) for tok in line.split() if "=" in tok)
+    assert float(fields["d_x_gate"]) == 12.0     # follows the swapped (anchored) model
+    assert float(fields["d_x"]) == 6.0           # raw sibling unmoved
+    assert float(fields["d_x_adj"]) == 12.0      # pure-anchored sibling unmoved
+    assert acc["median_exit_fill_delta_ticks"] == 6.0
+
+
+def test_1265_swapped_exit_fixture_separates_the_two_models_under_shipped_behavior():
+    # #1247: this test characterises the pre-#1247 MIN-ABS MIXTURE by name, so it is
+    # pinned to evidence_based=False. That keeps it testing exactly what it claims and
+    # doubles as the regression test for --no-evidence-based-fill-model, the one-cycle
+    # rollback lever. The evidence-based path is covered by the #1247 suite.
+    # Guards the test above from going vacuous. If the shipped min-abs model ever started gating
+    # this fixture at the anchored value, the swapped-model assertions would still pass while
+    # proving nothing. Pin the un-swapped baseline the swap is measured against.
+    acc = _1265_split_drift_acc(evidence_based=False)
+    assert acc["median_exit_fill_delta_ticks"] == 3.0        # shipped min-abs mixture
+    assert acc["median_exit_fill_delta_ticks_adj"] == 6.0    # pure-anchored model differs
+
+
+def test_1265_adj_selection_counters_follow_the_seam_not_a_re_derivation(monkeypatch):
+    # #1247: this test characterises the pre-#1247 MIN-ABS MIXTURE by name, so it is
+    # pinned to evidence_based=False. That keeps it testing exactly what it claims and
+    # doubles as the regression test for --no-evidence-based-fill-model, the one-cycle
+    # rollback lever. The evidence-based path is covered by the #1247 suite.
+    # Raised in independent review: n_entry_adj_selected / n_exit_adj_selected are the same class
+    # of defect #1265 removes — they used to re-derive abs(adj) < abs(raw), so once the seam is
+    # swapped they would keep describing the OLD model's selection. Under the shipped model this
+    # fixture selects the adjusted value zero times; force the seam to always take it and the
+    # counters must report all 20 pairs, on both legs.
+    assert _1245_lagged_acc(evidence_based=False)["n_entry_adj_selected"] == 0  # mixture baseline
+    monkeypatch.setattr(xv, "select_gated_entry_delta",
+                        lambda raw, adj, **_kw: adj)  # #1247 widened the seam contract
+    monkeypatch.setattr(xv, "select_gated_exit_delta",
+                        lambda raw, adj, **_kw: adj)  # #1247 widened the seam contract
+    acc = _1265_split_drift_acc(evidence_based=False)
+    # Every pair's anchored exit differs from its raw exit here (+12.0t on the drifted half,
+    # 0.0t on the clean half, against a uniform +6.0t raw), so a seam that always takes the
+    # adjusted value is recorded as having done so on all 20 — on both legs.
+    assert acc["n_entry_adj_selected"] == 20
+    assert acc["n_exit_adj_selected"] == 20
+
+
+def test_1265_selection_seam_is_the_shipped_min_abs_model():
+    # #1265 keeps the named seam behavior-identical: ties retain the raw (first) value and a
+    # strictly smaller adjusted magnitude wins, for both independently patchable gate legs.
+    for selector in (xv.select_gated_entry_delta, xv.select_gated_exit_delta):
+        assert selector(-3.0, 3.0) == -3.0
+        assert selector(5.0, -2.0) == -2.0
 
 
 def test_1245_verified_seat_reason_also_renders_all_three_models():

@@ -1,0 +1,16 @@
+{
+  "461": {
+    "named_by": "#1257 AC3 (the known false-negative instance) and #1256 as the verified-seat exemplar",
+    "in_corpus": false,
+    "scorer_verdict": "verifying",
+    "matched": 0,
+    "fill_delta_entry": null,
+    "fill_delta_exit": null,
+    "role": "bench",
+    "is_enabled": false,
+    "execution_evidence_reset_at": "2026-07-25T22:49:01.263039Z",
+    "why_absent": "The seat's fill evidence is floored at execution_evidence_reset_at (execution_verify _effective_window_start), a stamp written by #1253's rogue --dry-run --live-monitor demotion on 2026-07-25. Every fill predates that epoch, so the seat scores matched=0 and produces no pairs to label or gate.",
+    "why_not_in_fn_numerator": "A false negative requires the gate to PASS the seat while it carries material genuine slippage. This seat is not passed -- it defers at matched=0 with every fill-delta statistic None. There is no scored evidence to classify, so placing it in the FN numerator would assert a measurement that was never taken.",
+    "how_to_include": "Clear seat 461's execution_evidence_reset_at (a production write, out of scope for a read-only calibration), re-harvest the corpus per scripts/__fixtures__/fidelity_corpus/README.md with 461 in the seat list, and re-run this calibration."
+  }
+}
