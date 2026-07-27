@@ -1,7 +1,7 @@
 # Labeled fidelity-pair corpus (#1256)
 
-`corpus_2026-07-27.jsonl` — 697 labeled backtest/live pairs across 15 seats.
-`summary_2026-07-27.json` — label counts, per-seat breakdown, malformed/missing counters,
+`corpus_2026-07-27_43seat.jsonl` — 697 labeled backtest/live pairs across 15 seats.
+`summary_2026-07-27_43seat.json` — label counts, per-seat breakdown, malformed/missing counters,
 and the gate-provenance counters described below.
 
 Produced by `scripts/label_fidelity_pairs.py` (this issue) from
@@ -37,12 +37,20 @@ mistake.
 
 | | seats | pairs |
 |---|---|---|
-| `exec_failed` (the error direction #1244 names) | 253, 255, 375, 404, 417, 419, 426, 563, 567, 588 | 401 |
-| `execution_verified` (the false-negative direction) | 256, 287, 311, 321, 449 | 296 |
-| **total** | **15** | **697** |
+| `exec_failed` (the error direction #1244 names) | 22 seats | — |
+| `execution_verified` (the false-negative direction) | 14 seats | — |
+| `verifying` (deferred upstream — neither direction) | 7 seats | — |
+| **total** | **43** | **1160** |
 
-Labels: `GENUINE_SLIPPAGE` 469 · `FRAME_OFFSET` 175 · `BRACKET_FLIP` 53 · `UNCLASSIFIED` 0.
+Labels: `GENUINE_SLIPPAGE` 806 · `FRAME_OFFSET` 276 · `BRACKET_FLIP` 78 · `UNCLASSIFIED` 0.
 Zero malformed lines, zero seats missing parameters.
+
+**Both error directions are measurable in this vintage.** The prior 15-seat corpus sampled
+five seats that were `execution_verified` when it was built; all five had since failed or
+deferred, leaving the false-negative denominator empty. This vintage draws its passing
+seats from the live `execution_status='execution_verified' AND is_enabled` population
+(30 seats at harvest time) and re-derives every verdict from the SAME run, so ground truth
+matches the evidence rather than a stored historical verdict.
 
 `UNCLASSIFIED` is 0 because every scored pair in this run parsed cleanly and had
 resolvable `sl_ticks`/`tp_ticks`/`tick_size` — **not** because the label was coerced away.
