@@ -1126,6 +1126,13 @@ journalctl --user -u ralph-weekend-refresh.service --since "7 days ago"
 # Manual full sweep. The service owns engine stop/restart and both batch locks.
 systemctl --user start ralph-weekend-refresh.service
 systemctl --user status ralph-weekend-refresh.service
+
+# Catch-up retries run Saturday and Sunday at 14:00 UTC.
+systemctl --user status ralph-weekend-refresh-catchup.timer
+systemctl --user list-timers ralph-weekend-refresh-catchup.timer
+journalctl --user -u ralph-weekend-refresh-catchup.service --since "7 days ago"
+systemctl --user start ralph-weekend-refresh-catchup.service
+systemctl --user status ralph-weekend-refresh-catchup.service
 ```
 
 The wrapper first queries the exact `--all` cohort and inspects every cohort
@@ -1135,7 +1142,9 @@ the engine is queried or stopped and sends a failure alert. Spans below the
 300-day target are loud warnings but do not block the sweep. There is no IBKR
 gateway/backfill call on discovery. A successful sweep alone writes
 `engine/state/.weekend_winner_refresh_completed`; the daily health check does
-not enforce the 90% population floor until that marker exists.
+not enforce the 90% population floor until that marker exists. The catch-up
+service skips quietly before taking locks or touching the engine when that marker
+is newer than 96 hours.
 
 After a completed sweep, verify freshness coverage and payload-table size from
 an authenticated `psql` session:
