@@ -126,3 +126,50 @@ def test_both_or_neither_parameter_source_is_an_argument_error(tmp_path: Path):
     with pytest.raises(SystemExit) as both:
         lfp.main(["--out", str(out_path), "--params-json", str(params_path), "--from-db"])
     assert both.value.code != 0
+
+
+def gated_pair_line(seat: int, d_e_gate: str, d_x_gate: str) -> str:
+    """A post-#1271 PAIR line: the scorer emits the gate deltas it actually scored."""
+    return pair_line(seat) + f" d_e_gate={d_e_gate} d_x_gate={d_x_gate}"
+
+
+def test_scorer_emitted_gate_deltas_are_retained_verbatim(tmp_path: Path):
+    """#1271 emits d_e_gate/d_x_gate; the corpus must keep them, not re-derive a mixture."""
+    stream = gated_pair_line(1, "-4.2500", "+7.7500")
+    rc, rows, summary = run_cli(tmp_path, stream, PARAMS)
+    assert rc == 0
+    assert rows[0]["gate"] == {"d_e_gate": -4.25, "d_x_gate": 7.75, "present": True}
+    # Retained verbatim -- NOT min(raw, adj) of the +0.0000 deltas on the line.
+    assert rows[0]["gate"]["d_e_gate"] != rows[0]["deltas"]["d_e"]
+    assert summary["gate_present_rows"] == 1
+    assert summary["gate_blind"] is False
+
+
+def test_pre_1271_dump_without_gate_tokens_is_flagged_gate_blind(tmp_path: Path):
+    """A pre-#1271 corpus must announce its blindness, not look complete."""
+    stream = "\n".join([pair_line(1), pair_line(2)])
+    rc, rows, summary = run_cli(tmp_path, stream, PARAMS)
+    assert rc == 0
+    assert all(row["gate"] == {"d_e_gate": None, "d_x_gate": None, "present": False} for row in rows)
+    assert summary["gate_present_rows"] == 0
+    assert summary["gate_blind"] is True
+
+
+def test_zero_gate_delta_is_distinguished_from_an_absent_one(tmp_path: Path):
+    """0.0 means 'the scorer scored zero'; absent means 'unknown'. Conflating them
+    understates fill-model divergence, which is the #1265 defect this guards."""
+    stream = "\n".join([gated_pair_line(1, "+0.0000", "+0.0000"), pair_line(2)])
+    rc, rows, summary = run_cli(tmp_path, stream, PARAMS)
+    assert rc == 0
+    scored, absent = rows[0], rows[1]
+    assert scored["gate"] == {"d_e_gate": 0.0, "d_x_gate": 0.0, "present": True}
+    assert absent["gate"]["present"] is False
+    assert summary["gate_present_rows"] == 1
+    assert summary["gate_blind"] is False
+
+
+def test_malformed_row_carries_the_gate_block_shape(tmp_path: Path):
+    """Every emitted row has the same shape, so a consumer never KeyErrors on 'gate'."""
+    rc, rows, _ = run_cli(tmp_path, "PAIR seat=1 garbage", PARAMS)
+    assert rc == 0
+    assert rows[0]["gate"] == {"d_e_gate": None, "d_x_gate": None, "present": False}

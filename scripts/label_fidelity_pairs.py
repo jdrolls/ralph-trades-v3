@@ -43,6 +43,12 @@ _FLOAT_TOKENS = frozenset({
     "basis", "bt_e", "lv_e", "bt_x", "lv_x", "d_e", "d_x", "d_e_adj", "d_x_adj",
 })
 _OPTIONAL_FLOAT_TOKENS = frozenset({"bt_t", "lv_t", "dt_s"})
+# #1265/#1271: the scorer emits the gate deltas it ACTUALLY scored. Retaining them verbatim is
+# what lets a labeled corpus judge a fill-model change; re-deriving a mixture here is precisely
+# the blindness #1271 removed at the producer. These are absent-tolerant rather than required —
+# a dump from a pre-#1271 scorer simply has no such token — but absence is recorded and counted,
+# never silently read as "no gate divergence".
+_ABSENT_OK_FLOAT_TOKENS = frozenset({"d_e_gate", "d_x_gate"})
 
 
 def _parse_float(value: str) -> float:
@@ -94,6 +100,8 @@ def _parse_pair_line(line: str) -> tuple[dict[str, Any] | None, str | None]:
             values[key] = _parse_float(tokens[key])
         for key in _OPTIONAL_FLOAT_TOKENS:
             values[key] = _parse_optional_float(tokens[key])
+        for key in _ABSENT_OK_FLOAT_TOKENS:
+            values[key] = _parse_optional_float(tokens[key]) if key in tokens else None
         return values, None
     except (TypeError, ValueError) as exc:
         return None, str(exc)
@@ -120,6 +128,7 @@ def _malformed_row(line_no: int, error: str, band_ticks: float, leg_tolerance_ti
             "band_ticks": band_ticks, "leg_tolerance_ticks": leg_tolerance_ticks,
         },
         "deltas": {"d_e": None, "d_x": None, "d_e_adj": None, "d_x_adj": None},
+        "gate": {"d_e_gate": None, "d_x_gate": None, "present": False},
         "timing": {"bt_t": None, "lv_t": None, "dt_s": None},
         "classification": classification,
         "label": classification["label"],
@@ -257,6 +266,14 @@ def _row_for_pair(
         "bt_dir": pair["bt_dir"],
         "inputs": inputs,
         "deltas": {key: pair[key] for key in ("d_e", "d_x", "d_e_adj", "d_x_adj")},
+        # #1265/#1271: the scorer's own gated values, verbatim. `present` distinguishes "the
+        # scorer scored 0.0" from "this dump predates gate emission" — without it a null reads
+        # as agreement and the corpus silently understates fill-model divergence.
+        "gate": {
+            "d_e_gate": pair["d_e_gate"],
+            "d_x_gate": pair["d_x_gate"],
+            "present": pair["d_e_gate"] is not None or pair["d_x_gate"] is not None,
+        },
         "timing": {key: pair[key] for key in ("bt_t", "lv_t", "dt_s")},
         "classification": classification,
         "label": classification["label"],
@@ -282,12 +299,18 @@ def _summary_dict(
     total_pair_lines: int, rows_emitted: int, malformed_lines: int,
     missing_params_seats: set[int], label_counts: Counter[str],
     seat_label_counts: dict[int | None, Counter[str]],
+    gate_present_rows: int = 0,
 ) -> dict[str, Any]:
     return {
         "total_pair_lines": total_pair_lines,
         "rows_emitted": rows_emitted,
         "malformed_lines": malformed_lines,
         "missing_params_seats": len(missing_params_seats),
+        "gate_present_rows": gate_present_rows,
+        # #1271: a corpus with no scorer-emitted gate deltas cannot score a fill-model change.
+        # Surfaced as a first-class flag so downstream calibration (#1257) refuses it loudly
+        # instead of re-deriving a mixture and reporting a confident, blind FP/FN rate.
+        "gate_blind": rows_emitted > 0 and gate_present_rows == 0,
         "label_counts": {label: label_counts[label] for label in LABELS},
         "seat_label_counts": {
             str(seat_id): {label: counts[label] for label in LABELS if counts[label]}
@@ -300,7 +323,8 @@ def _summary_dict(
 
 def _print_summary(summary: dict[str, Any]) -> None:
     print("LABEL_FIDELITY_PAIRS_SUMMARY")
-    for key in ("total_pair_lines", "rows_emitted", "malformed_lines", "missing_params_seats"):
+    for key in ("total_pair_lines", "rows_emitted", "malformed_lines", "missing_params_seats",
+                "gate_present_rows", "gate_blind"):
         print(f"{key}={summary[key]}")
     print("label_counts:")
     for label, count in summary["label_counts"].items():
@@ -359,6 +383,7 @@ def main(argv: list[str] | None = None) -> int:
         total_pair_lines = len(parsed_pairs)
         malformed_lines = 0
         missing_params_seats: set[int] = set()
+        gate_present_rows = 0
         label_counts: Counter[str] = Counter()
         seat_label_counts: dict[int | None, Counter[str]] = defaultdict(Counter)
 
@@ -376,9 +401,12 @@ def main(argv: list[str] | None = None) -> int:
                 _write_jsonl_row(out, row)
                 label_counts[row["label"]] += 1
                 seat_label_counts[row["seat_id"]][row["label"]] += 1
+                if row["gate"]["present"]:
+                    gate_present_rows += 1
 
         summary = _summary_dict(total_pair_lines, total_pair_lines, malformed_lines,
-                                missing_params_seats, label_counts, seat_label_counts)
+                                missing_params_seats, label_counts, seat_label_counts,
+                                gate_present_rows)
         if args.summary_out:
             with open(args.summary_out, "w", encoding="utf-8") as summary_out:
                 json.dump(summary, summary_out, sort_keys=True, indent=2)
