@@ -15,6 +15,7 @@
 > **Current L2 gate set** (source of truth = `scripts/execution_verify.py::decide_execution_verdict`):
 > - **Gating:** T0 fatal (→ quarantine), min-matched, coverage (under-execution, #5), unmatched-live (over-execution, #6), median entry/exit fill-delta (#8/#9), and the **added p95 fill-delta tail guard** (#9b, `DEFAULT_FILL_DELTA_TAIL_MULT=4.0`).
 > - **Demoted to recorded, non-gating diagnostics:** seat regime count (#3), session count (#4), unscorable-paired rate (#7), plus `t1_rate`, T2, `live_pnl`/`bt_pnl`/`pnl_gap`, and roll-intersection.
+> - **Offline fidelity analysis (#1265):** `execution_verify.py --dump-pairs` emits `d_e_gate` / `d_x_gate` from the scorer's actual gated series. Calibration and labeling consumers must use those fields rather than reconstructing the gate from raw and adjusted deltas; the selection seam may change while the raw fields remain stable.
 >
 > Sections below that describe the realized-P&L gate or `t1_rate` as **gating** are **SUPERSEDED** — read them as the pre-#1174 historical design. Inline `[#1174]` notes mark where the current model differs. Small-N p95 tail-guard follow-up: **#1178**.
 

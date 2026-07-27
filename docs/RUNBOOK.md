@@ -1638,6 +1638,14 @@ ssh ralph-live '~/live/ralph-trades-v3/scripts/audit_runs_today.sh post_market t
 ssh ralph-live '~/live/ralph-trades-v3/scripts/audit_runs_today.sh all 7'
 ```
 
+The audit artifact's authoritative Category F/I verdict count is the anchored
+`AUDIT_CAT_F_COUNT=<n>` line emitted from the final category rollup. Consumers
+must not count `F_BUG` or `CATEGORY F` prose across the whole artifact: degraded
+rows intentionally retain their pre-downgrade explanation, and the legacy grep
+inflated `cat_f` with those explanations (#1155). The wrapper prefers the
+anchored token and emits a warning before using its legacy fallback for older
+artifacts.
+
 If the Mac-side reverse-check fires, the runbook is:
 1. SSH to dora and run the helper manually — confirm the missing entry.
 2. Check `journalctl -u cron` (or equivalent) for the dora-side 22:00 UTC run.

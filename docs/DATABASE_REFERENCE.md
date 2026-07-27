@@ -946,6 +946,27 @@ Only the explicit sync stage writes catalog snapshots and targets. The pipeline 
 `scripts/migrate_2026-07-15_archetype_catalog_completion.sql`
 **Test:** `scripts/__tests__/migrate_archetype_catalog.test.sh` (disposable postgres:16)
 
+### Campaign activation controls (issue #1240)
+
+The evidence-velocity campaign uses a fail-closed ten-stage registry rather than
+inferring activation from the latest plan mode.
+
+| Object | Purpose |
+|--------|---------|
+| `campaign_activation_modes` | Current state for each canonical stage (`mode`, unique `stage`, `enabled`, last actor/time, rollback procedure). The migration seeds stages 1–2 armed and stages 3–10 disabled. |
+| `campaign_activation_transitions` | Append-only transition receipts with previous/new state, actor, reason, rollback procedure, JSONB evidence, timestamp, and optional `rolled_back_from` link. A trigger rejects UPDATE and DELETE. |
+| `set_campaign_activation_mode(...)` | Sole sanctioned write path. It row-locks the registry, requires nonblank audit fields and object evidence, enforces prerequisite/dependent ordering, and makes same-state requests receipt-free no-ops. |
+
+The runtime role `ralph` receives `SELECT` on both tables and `EXECUTE` on the
+`SECURITY DEFINER` transition function, but no direct table DML. Rollback is a
+new forward transition linked to the receipt being reversed. The allocator
+maps `observe`, `bounded_write`, and `campaign` to stages 2, 3, and 4 and fails
+closed if the registry is absent or incomplete.
+
+**Migration:** `scripts/migrate_2026-07-27_campaign_activation_controls.sql`
+**Tests:** `scripts/__tests__/migrate_campaign_activation_controls.test.sh` +
+`scripts/__tests__/campaign_activation_controls.test.ts`
+
 ### `fill_detection_metrics` - Fast-poll entry-fill detection telemetry (issue #751)
 
 Append-only instrumentation table — one row per `fast_poll_entry_fill_detected` event in
