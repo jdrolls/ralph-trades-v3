@@ -202,3 +202,15 @@ def test_mirrored_constants_match_the_scorer_source():
     """The mirror is only safe while it matches; drift must fail loudly."""
     problems = cal.assert_constants(str(_SCRIPTS / "execution_verify.py"))
     assert problems == [], f"gate constants drifted from the scorer: {problems}"
+
+
+def test_row_with_only_one_finite_gate_leg_is_rejected():
+    """A scored pair feeds BOTH leg series in the scorer. One finite leg means the dump is
+    not faithful -- and would make `matched` (which decides tail_active) disagree with the
+    sample count the p95 is actually taken over."""
+    rows = [row(1, GENUINE_SLIPPAGE, 1.0, 1.0) for _ in range(5)]
+    rows.append({"seat_id": 1, "label": GENUINE_SLIPPAGE, "source_line_no": 6,
+                 "gate": {"d_e_gate": 3.0, "d_x_gate": None, "present": True},
+                 "deltas": {}})
+    with pytest.raises(RuntimeError, match="one finite gate leg"):
+        cal.calibrate(rows, {1: "exec_failed"}, min_cohort_seats=1)

@@ -20,7 +20,6 @@ import argparse
 import json
 import math
 import os
-import statistics
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -36,7 +35,6 @@ from fidelity_pair_classifier import (  # noqa: E402
     FRAME_OFFSET,
     GENUINE_SLIPPAGE,
     LABELS,
-    UNCLASSIFIED,
 )
 
 SCHEMA_VERSION = "fidelity-gate-calibration/v1"
@@ -184,6 +182,19 @@ def assert_corpus_is_gate_aware(rows: list[dict[str, Any]]) -> None:
         raise RuntimeError(
             f"corpus is partially gate-blind: {present}/{len(rows)} rows carry gate values. "
             "A mixed-vintage corpus would silently weight the gate-bearing subset; re-harvest."
+        )
+    # A scored pair contributes to BOTH leg series in the scorer, so a row carrying only one
+    # finite leg cannot have come from a faithful dump. Left unchecked it would make `matched`
+    # (which decides tail_active) disagree with the sample count the p95 is taken over --
+    # gating a tail on a population size that series never had.
+    partial = [r.get("source_line_no") for r in rows
+               if (_finite((r.get("gate") or {}).get("d_e_gate"))
+                   != _finite((r.get("gate") or {}).get("d_x_gate")))]
+    if partial:
+        raise RuntimeError(
+            f"{len(partial)} corpus row(s) carry only one finite gate leg (first at source_line_no "
+            f"{partial[0]}). matched would then disagree with the series the p95 is taken over; "
+            "the dump is not faithful, re-harvest rather than scoring it."
         )
 
 
