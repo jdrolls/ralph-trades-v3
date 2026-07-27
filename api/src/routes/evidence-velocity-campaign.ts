@@ -27,7 +27,7 @@ router.get('/api/forward-test/campaign', async (c) => {
     if (snapshots.length !== 1) throw new Error(`expected exactly one current catalog snapshot, found ${snapshots.length}`);
     const snapshot = snapshots[0];
     const [targets, history, plans, actionCounts, dailyMutations, freshness, persistedBlockers, auditRows, capacityRows, reverseCheckRows,
-      canaryConfigRows, canaryLatestEventRows] = await Promise.all([
+      canaryConfigRows, canaryLatestEventRows, activationModeRows, activationTransitionRows] = await Promise.all([
       sql`SELECT t.archetype_key AS key,t.target_id,t.target_identity,t.strategy_type_id,t.instrument_id,t.identity_unavailable,
         st.category AS strategy_category,t.execution_fingerprint,t.fingerprint_schema_version,t.lifecycle_status,t.lane,t.blockers,
         COALESCE(av.pooled_matched,0)::int AS pooled_matched,COALESCE(av.pooled_regimes,0)::int AS pooled_regimes,
@@ -110,11 +110,18 @@ router.get('/api/forward-test/campaign', async (c) => {
       sql`SELECT DISTINCT ON (feature_name) id,event_hash,feature_name,action,from_phase,to_phase,
         target_commit,rollback_to_commit,created_at
         FROM canary_rollout_events ORDER BY feature_name,created_at DESC,id DESC`,
+      // #1240: the ten #1100 activation stages plus their append-only transition
+      // receipts. Read-only here — the audited SQL function is the only write path.
+      sql`SELECT mode,stage,enabled,updated_at,updated_by,rollback_procedure
+        FROM campaign_activation_modes ORDER BY stage`,
+      sql`SELECT id,mode,previous_enabled,new_enabled,actor,reason,rollback_procedure,transitioned_at,rolled_back_from
+        FROM campaign_activation_transitions ORDER BY transitioned_at DESC,id DESC LIMIT 50`,
     ]) as any[];
     return c.json(buildEvidenceVelocityCampaign({ snapshot, targets, fingerprint_history: history, plans, action_counts: actionCounts,
       daily_mutations: dailyMutations, producer_freshness: freshness, persisted_blockers: persistedBlockers,
       audit: auditRows[0], capacity: capacityRows[0], reverse_check: reverseCheckRows[0],
-      canary_config: canaryConfigRows[0], canary_latest_events: canaryLatestEventRows }, { limit, offset }));
+      canary_config: canaryConfigRows[0], canary_latest_events: canaryLatestEventRows,
+      activation_modes: activationModeRows, activation_transitions: activationTransitionRows }, { limit, offset }));
   } catch (error) {
     console.error('Evidence velocity campaign projection error:', error);
     return c.json({ error: 'evidence velocity campaign data-contract failure' }, 500);

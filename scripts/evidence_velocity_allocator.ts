@@ -8,6 +8,7 @@
  * repair-ledger records. Rollback is the inverse path for applied actions.
  */
 import postgres from 'postgres';
+import { assertPlannerModeActivated, loadActivationStates } from './campaign_activation_controls.ts';
 
 export const SEAT_CLASSIFICATIONS = [
   'no_counterfactual_signal', 'signal_not_emitted', 'expected_gate_block',
@@ -877,6 +878,12 @@ async function main(): Promise<void> {
       process.stdout.write(JSON.stringify({ plan_id: existingPlanId, outcomes }, null, 2) + '\n');
       return;
     }
+    // #1240: the planner's write scope is one leg of the #1100 activation-control
+    // registry, so a mode is usable only while its stage is explicitly armed. The
+    // rollback path above is deliberately NOT gated — reversing an applied action
+    // must stay available after its stage has been disarmed. Missing registry rows
+    // throw rather than defaulting to armed; apply the migration before this code.
+    assertPlannerModeActivated(await loadActivationStates(sql), mode);
     const plan = buildPlan(await loadInput(sql, inputAsOf!, maxAgeHours, catalogContentHash)); const hash = planHash(plan);
     if (apply && expectedHash !== hash) throw new Error('--plan-hash does not match generated plan');
     let planId: number | null = null;

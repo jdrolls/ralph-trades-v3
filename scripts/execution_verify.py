@@ -626,6 +626,21 @@ def _build_session_pairs(bt_entries_day, bt_trades_day, live_trades_day, mapped_
     return pairs
 
 
+# #1265: this is the ONE place that decides which fill-delta value the execution-fidelity gate
+# scores. It is a named seam so an A/B fill-model change (#1247) swaps one function instead of
+# being re-derived by every offline consumer, and so --dump-pairs d_e_gate/d_x_gate fields are
+# provably the gated value rather than a coincidentally-equal recomputation. Shipped model is min
+# |delta| (#1168 entry, #1166 leg 2 exit).
+def select_gated_entry_delta(raw_delta, adjusted_delta):
+    """Select the entry fill-delta value consumed by the execution-fidelity gate."""
+    return min((raw_delta, adjusted_delta), key=abs)
+
+
+def select_gated_exit_delta(raw_delta, adjusted_delta):
+    """Select the exit fill-delta value consumed by the execution-fidelity gate."""
+    return min((raw_delta, adjusted_delta), key=abs)
+
+
 def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_intersected,
                       min_matched=DEFAULT_MIN_MATCHED, cross_seat=False,
                       expected_lag_secs=0.0,
@@ -953,12 +968,18 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                                 _adj_move = 0.0
                         _adj_bt_entry = float(_be) + _adj_move
                         _lag_adjusted_entry = _bt_dir * ((float(_le) - float(basis)) - _adj_bt_entry) / _ts
-                        entry_fill_deltas.append(
-                            min((_raw_entry, _lag_adjusted_entry), key=abs))
+                        _gated_entry = select_gated_entry_delta(_raw_entry, _lag_adjusted_entry)
+                        entry_fill_deltas.append(_gated_entry)
                         # #1245: record the pure-adjusted value and whether the mixture preferred
                         # it. Read-only bookkeeping — the append above is untouched.
                         entry_fill_deltas_adj.append(_lag_adjusted_entry)
-                        if abs(_lag_adjusted_entry) < abs(_raw_entry):
+                        # #1265: ask the SEAM's own answer ("did the selection reject the raw
+                        # value?") instead of re-deriving abs(adj) < abs(raw). Identical under the
+                        # shipped min-abs model — min returns the first minimal element, so an
+                        # equal-magnitude adjusted value is not selected either way — but a
+                        # counter that re-derives would describe the OLD model the moment the
+                        # seam is swapped, which is the exact failure #1265 exists to remove.
+                        if _gated_entry != _raw_entry:
                             n_entry_adj_selected += 1
                         # #1166 leg 2 — ANCHOR-AWARE EXIT. Two physical exit models exist and
                         # the pair data cannot distinguish them:
@@ -981,15 +1002,21 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                         _full_entry_drift = (float(_le) - float(basis)) - float(_be)
                         _anchored_exit_delta = -_bt_dir * (
                             (float(_lx) - float(basis)) - (float(_bx) + _full_entry_drift)) / _ts
-                        exit_fill_deltas.append(
-                            min((_raw_exit, _anchored_exit_delta), key=abs))
+                        _gated_exit = select_gated_exit_delta(_raw_exit, _anchored_exit_delta)
+                        exit_fill_deltas.append(_gated_exit)
                         # #1245: pure-anchored exit sibling + mixture-selection count.
                         exit_fill_deltas_adj.append(_anchored_exit_delta)
-                        if abs(_anchored_exit_delta) < abs(_raw_exit):
+                        # #1265: same coupling as the entry leg — the counter reports the seam's
+                        # actual selection, not a re-derived min-abs comparison.
+                        if _gated_exit != _raw_exit:
                             n_exit_adj_selected += 1
                     else:
-                        entry_fill_deltas.append(_raw_entry)
-                        exit_fill_deltas.append(_raw_exit)
+                        # #1265: the two models coincide on this branch, so the seam is passed
+                        # the same value twice. Routing it through anyway keeps "every value the
+                        # gate scores came from the seam" true — which is what makes d_e_gate /
+                        # d_x_gate a faithful report of the model rather than a recomputation.
+                        entry_fill_deltas.append(select_gated_entry_delta(_raw_entry, _raw_entry))
+                        exit_fill_deltas.append(select_gated_exit_delta(_raw_exit, _raw_exit))
                         # #1245: adjustment inactive ('next_bar_open' seats and
                         # --no-lag-aware-fill-delta) — the two models coincide, so the adjusted
                         # series IS the raw series. Appending keeps all three lists the same
@@ -1003,6 +1030,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                     # legs, the raw and adjusted per-leg deltas, and the timing gap. Emitted
                     # AFTER both model branches so d_*_adj is always populated. Guarded by the
                     # flag — absent it, stdout is byte-identical to before.
+                    # #1265: gate fields are read from the appended entry_fill_deltas /
+                    # exit_fill_deltas series, never recomputed, so they follow whichever fill model
+                    # scored either branch. Offline replication must read them instead of re-deriving
+                    # a mixture, which froze the #1246 calibration harness at min-abs.
                     if dump_pairs:
                         _d_bt_t = bt_trade.get("entry_time_s")
                         _d_lv_t = live_trade.get("opened_at_s")
@@ -1018,6 +1049,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             f"d_e={_raw_entry:+.4f} d_x={_raw_exit:+.4f} "
                             f"d_e_adj={entry_fill_deltas_adj[-1]:+.4f} "
                             f"d_x_adj={exit_fill_deltas_adj[-1]:+.4f} "
+                            f"d_e_gate={entry_fill_deltas[-1]:+.4f} "
+                            f"d_x_gate={exit_fill_deltas[-1]:+.4f} "
                             f"bt_t={_d_bt_t} lv_t={_d_lv_t} "
                             f"dt_s={'None' if _d_dt is None else format(_d_dt, '.1f')}"
                         )
@@ -2894,8 +2927,9 @@ def _parse_args(argv=None):
                              "fill-delta model and gate on raw deltas (pre-#1166 behavior)")
     parser.add_argument("--dump-pairs", action="store_true",
                         help="#1245: print one PAIR line per scored pair (both sides' prices, "
-                             "session basis, raw + adjusted per-leg deltas, timing gap) so a "
-                             "breach is attributable without patching this file. Observability "
+                             "session basis, raw + adjusted per-leg deltas, the gated values the "
+                             "verdict actually scored (d_e_gate/d_x_gate, #1265), timing gap) so "
+                             "a breach is attributable without patching this file. Observability "
                              "only — no verdict changes. Off by default (no output).")
     parser.add_argument("--no-session-filter", action="store_true",
                         help="disable the #590 live-session filter on backtest entries (revert to "
@@ -2920,7 +2954,8 @@ def _parse_args(argv=None):
     parser.add_argument("--enable-autodemote", action="store_true",
                         help="#725: force-enable auto-demote for THIS --live-monitor run, "
                              "overriding ft_pipeline_config.l3_monitor_autodemote_enabled (which "
-                             "defaults FALSE = observe-only). Used by the AC-7 fixture test.")
+                             "defaults FALSE = observe-only). Used by the AC-7 fixture test. "
+                             "--dry-run overrides it.")
     parser.add_argument("--historical-rescore", action="store_true",
                         help="#960: read-only historical re-score/report mode. Loads historical "
                              "role='bench' and role='live' seats with usable real fills, excludes "
@@ -2930,7 +2965,10 @@ def _parse_args(argv=None):
     parser.add_argument("--historical-report-jsonl", default=None,
                         help="#960: JSONL output path for --historical-rescore. Defaults to "
                              "./reports/execution_verify_historical_<utc>.jsonl")
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="suppress ALL persistence in every mode, including --live-monitor "
+                             "auto-demote; overrides ft_pipeline_config.l3_monitor_autodemote_enabled "
+                             "and --enable-autodemote.")
     parser.add_argument("--workers", type=int, default=1, help="Backtest compute worker processes")
     parser.add_argument("--chunk-size", type=int, default=10,
                         help="Seats per compute/persist chunk")
@@ -3046,17 +3084,42 @@ def run_l3_monitor(results, args):
     write_failures = 0
     try:
         cfg = _read_l3_config(db)
+        dry_run = bool(getattr(args, "dry_run", False))
+        autodemote_requested = (
+            cfg["autodemote_enabled"] or bool(getattr(args, "enable_autodemote", False))
+        )
+        # #1253: --dry-run HARD-WINS. A flag named --dry-run must never write, and this branch
+        # (unlike the bench _persist path) previously ignored it — 12 live seats were demoted by a
+        # "dry" run on 2026-07-25. The config flag AND --enable-autodemote are both overridden.
+        autodemote = autodemote_requested and not dry_run
+
+        def _audit(*a, **kw):
+            """#1253: under --dry-run, audit rows are printed, never written."""
+            if dry_run:
+                action = kw.get("action", a[3] if len(a) > 3 else "unknown")
+                print(f"DRY-RUN: would audit l3_fidelity_events action={action}")
+                return True
+            return _l3_audit(*a, **kw)
+
         # A config-read failure left a durable trace: audit 'config_error' so the fail-safe
         # (observe-only) trigger is visible in l3_fidelity_events, not just in stdout.
         if not cfg["config_ok"]:
-            if not _l3_audit(db, None, "config", "config_error", None, None, None, None, None,
-                             "ft_pipeline_config read failed/missing — failed to OBSERVE-ONLY"):
+            if not _audit(db, None, "config", "config_error", None, None, None, None, None,
+                          "ft_pipeline_config read failed/missing — failed to OBSERVE-ONLY"):
                 write_failures += 1
         # --enable-autodemote is an explicit per-run OPERATOR override (used by the AC-7 fixture
         # and deliberate manual runs); it intentionally takes effect even if the config flag is
         # off. The "NEVER fail toward auto-demoting" guarantee scopes to the CONFIG-DRIVEN path
         # (nightly prod, which never passes this flag): a config-read failure yields observe-only.
-        autodemote = cfg["autodemote_enabled"] or getattr(args, "enable_autodemote", False)
+        # --dry-run outranks both this explicit override and the config-driven path.
+
+        candidates = sum(1 for r in results if r.get("status") in ("quarantined", "exec_failed"))
+        if autodemote:
+            print(f"⚠ WILL MUTATE: {candidates} candidate seat(s) eligible for auto-demote "
+                  "(live money path; --dry-run NOT set)")
+        elif dry_run and autodemote_requested:
+            print(f"DRY-RUN: autodemote SUPPRESSED — {candidates} candidate seat(s) would have "
+                  "been eligible")
 
         # Fleet match rate over seats that actually ran a backtest counterfactual.
         cov_seats = [r for r in results
@@ -3101,8 +3164,8 @@ def run_l3_monitor(results, args):
                         print(f"⚠ l3_monitor demote failed for seat {sid} — rolled back: {exc}")
                 else:
                     observed += 1
-                    if not _l3_audit(db, sid, status, "observed", t0, t1, t2, matched,
-                                     coverage, f"observe-only: would demote to {target} ({reason})"):
+                    if not _audit(db, sid, status, "observed", t0, t1, t2, matched,
+                                  coverage, f"observe-only: would demote to {target} ({reason})"):
                         write_failures += 1
                     print(f"L3 OBSERVE seat {sid}: would demote to {target} (verdict={status})")
             elif status == "verifying":
@@ -3116,8 +3179,8 @@ def run_l3_monitor(results, args):
         if fleet_match_rate is not None and fleet_match_rate < cfg["fleet_sla"]:
             reason = (f"L3 fleet match rate {fleet_match_rate:.3f} < SLA {cfg['fleet_sla']:.3f} "
                       f"over {len(cov_seats)} scored live seat(s)")
-            if not _l3_audit(db, None, "fleet", "sla_breach", None, None, None,
-                             tot_matched, fleet_match_rate, reason):
+            if not _audit(db, None, "fleet", "sla_breach", None, None, None,
+                          tot_matched, fleet_match_rate, reason):
                 write_failures += 1
             if autodemote:
                 # Tighten the per-strategy L2 gate (raise multiplier). BLAST RADIUS: every
@@ -3145,12 +3208,16 @@ def run_l3_monitor(results, args):
             print(f"L3 FLEET SLA BREACH: {reason} — {sla_action}")
 
         total = len(results)
+        autodemote_summary = (
+            "False (suppressed by --dry-run)"
+            if dry_run and autodemote_requested else str(autodemote)
+        )
         print("L3_MONITOR_SUMMARY")
         print(f"total={total} breaches={breaches} demoted={demoted} "
               f"deferred_open_position={deferred} observed={observed} healthy={healthy} "
               f"verifying={unmonitorable} fleet_match_rate="
               f"{('%.3f' % fleet_match_rate) if fleet_match_rate is not None else 'n/a'} "
-              f"autodemote={autodemote} sla_action={sla_action} write_failures={write_failures}")
+              f"autodemote={autodemote_summary} sla_action={sla_action} write_failures={write_failures}")
         if total == 0:
             print("WARN: l3_monitor loaded 0 seats — no role='live' is_enabled seats (no-op run)")
         # #1160: only a REAL fleet breach escalates the unmonitorable share to a SYSTEMIC alarm;

@@ -1,0 +1,15 @@
+# Operator-activated deploy step (ralph-live): copy unit, then enable its timer.
+[Unit]
+Description=Ralph copier-dark live seat auto-disable actuator (#1243)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/dark-seat-auto-disable-wrapper.sh
+# Outer hung-DB backstop; wrapper's DARK_SEAT_AUTO_DISABLE_TIMEOUT defaults to 60s.
+TimeoutStartSec=90
+
+[Install]
+WantedBy=default.target

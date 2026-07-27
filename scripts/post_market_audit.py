@@ -2074,6 +2074,7 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
             "degraded": False,
             "blocked_count": 0,
             "degraded_signal_count": 0,
+            "mirror_telemetry_absent_count": 0,
             "enabled_strategy_count": enabled_strategy_count,
             "coverage_pct": 0.0,
             "severity": None,
@@ -2082,12 +2083,22 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
 
     data_quality_items = list(categories.get("G_DATA_QUALITY", []))
     blocked_count = len(data_quality_items)
-    degraded_signal_count = len(categories.get("G_DATA_QUALITY_DEGRADED", []))
-    if blocked_count <= 0 and degraded_signal_count <= 0:
+    degraded_items = list(categories.get("G_DATA_QUALITY_DEGRADED", []))
+    mirror_telemetry_absent_count = sum(
+        1 for item in degraded_items
+        if item.get("degraded_cause") == "mirror_telemetry_absent"
+    )
+    degraded_signal_count = len(degraded_items) - mirror_telemetry_absent_count
+    if (
+        blocked_count <= 0
+        and degraded_signal_count <= 0
+        and mirror_telemetry_absent_count <= 0
+    ):
         return {
             "degraded": False,
             "blocked_count": 0,
             "degraded_signal_count": 0,
+            "mirror_telemetry_absent_count": 0,
             "enabled_strategy_count": enabled_strategy_count,
             "coverage_pct": 0.0,
             "severity": None,
@@ -2115,6 +2126,7 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
         "degraded": is_blocked,
         "blocked_count": blocked_count,
         "degraded_signal_count": degraded_signal_count,
+        "mirror_telemetry_absent_count": mirror_telemetry_absent_count,
         "enabled_strategy_count": enabled_strategy_count,
         "coverage_pct": round((blocked_count / enabled_strategy_count) * 100, 1) if enabled_strategy_count else 0.0,
         "severity": (
@@ -2128,17 +2140,39 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
 
 def audit_degradation_recommendation(degradation: dict) -> str | None:
     """Return the recommendation that prevents a degraded run from looking clean."""
+    mirror_telemetry_absent_count = degradation.get("mirror_telemetry_absent_count", 0)
     if degradation.get("degraded"):
-        return (
+        recommendation = (
             "AUDIT-DEGRADED: Backtest signal comparison was blocked by "
             f"G_DATA_QUALITY for {degradation['blocked_count']}/{degradation['enabled_strategy_count']} strategies — "
             "treat this run as PARTIAL, inspect the stale daily-bar table, and fix exporter/data freshness before claiming full fidelity."
         )
+        if mirror_telemetry_absent_count > 0:
+            recommendation += (
+                f" Copy-trade parity also could not be attested for {mirror_telemetry_absent_count} "
+                "strategies because the follower execution stream is absent; this is a copier/telemetry problem, "
+                "not an executor-fidelity problem."
+            )
+        return recommendation
     if degradation.get("degraded_signal_count", 0) > 0:
-        return (
+        recommendation = (
             "AUDIT-DEGRADED-SIGNAL: Signal comparison ran on prior-session bars for "
             f"{degradation['degraded_signal_count']}/{degradation['enabled_strategy_count']} strategies — "
             "today's IBKR bars stale; signal-comparison verdicts are lower-confidence but execution-fidelity verdicts (DB↔NT) remain authoritative."
+        )
+        if mirror_telemetry_absent_count > 0:
+            recommendation += (
+                f" Copy-trade parity also could not be attested for {mirror_telemetry_absent_count} "
+                "strategies because the follower execution stream is absent; this is a copier/telemetry problem, "
+                "not an executor-fidelity problem."
+            )
+        return recommendation
+    if mirror_telemetry_absent_count > 0:
+        return (
+            "AUDIT-DEGRADED-COPY-TRADE: Copy-trade parity could not be attested for "
+            f"{mirror_telemetry_absent_count}/{degradation['enabled_strategy_count']} strategies because "
+            "the follower execution stream is absent; this is a copier/telemetry problem, "
+            "not an executor-fidelity problem."
         )
     return None
 
@@ -2148,7 +2182,12 @@ def print_audit_degradation(degradation: dict) -> None:
     is_audit_degraded = degradation.get("degraded", False)
     blocked = degradation.get("blocked_count", 0)
     degraded_signal_count = degradation.get("degraded_signal_count", 0)
-    if not is_audit_degraded and degraded_signal_count <= 0:
+    mirror_telemetry_absent_count = degradation.get("mirror_telemetry_absent_count", 0)
+    if (
+        not is_audit_degraded
+        and degraded_signal_count <= 0
+        and mirror_telemetry_absent_count <= 0
+    ):
         return
 
     total = degradation["enabled_strategy_count"]
@@ -2168,6 +2207,12 @@ def print_audit_degradation(degradation: dict) -> None:
             "  ⚠ DEGRADED  G_DATA_QUALITY_DEGRADED  "
             f"{degraded_signal_count} strategies — signal comparison ran on prior-session bars "
             "(today's IBKR bars stale)"
+        )
+    if mirror_telemetry_absent_count > 0:
+        print(
+            "  ⚑ DEGRADED  G_DATA_QUALITY_DEGRADED  "
+            f"{mirror_telemetry_absent_count} strategies — copy-trade parity unverifiable "
+            "(mirror execution telemetry absent for the session)"
         )
 
     stale_items = degradation.get("stale_items", [])
@@ -2974,7 +3019,9 @@ def build_copy_trade_parity_records(
 
     ``source_positions`` rows must include source/mirror account names plus the
     source live_position window. ``mirror_fills`` are raw nt_executions rows with
-    ``classification='mirror'``. Returns both actionable ``F_*`` records and
+    ``classification='mirror'``. Returns actionable ``F_*`` records, honest
+    ``G_DATA_QUALITY_DEGRADED`` records when a mirror account is completely dark
+    for the session (visible "can't attest", not a silent pass), and
     benign-but-visible ``B_COPY_TRADE_VARIANCE`` context records. No DB writes;
     this is pure audit logic.
     """
@@ -2986,6 +3033,12 @@ def build_copy_trade_parity_records(
         root = _copy_trade_instrument_root(fill.get("instrument"))
         if account and root:
             mirror_by_account_root[(account, root)].append((idx, fill))
+    # #1191: a mirror account with no classified fills anywhere in this session
+    # cannot attest copy-trade parity. Keep that account-level condition distinct
+    # from a real per-position replication gap on an otherwise-live stream.
+    mirror_accounts_with_telemetry = {
+        account for account, _root in mirror_by_account_root
+    }
 
     source_by_account_root: dict[tuple[str, str], list[tuple[int, dict]]] = defaultdict(list)
     for idx, fill in enumerate(source_fills or []):
@@ -3473,6 +3526,12 @@ def build_copy_trade_parity_records(
             or missing_or_bad_mirror_fills
             or delayed_mirror_lifecycle
         )
+        actionable_beyond_mirror_fills = (
+            entry_suspect
+            or sign_mismatch
+            or missing_or_bad_source_fills
+            or delayed_mirror_lifecycle
+        )
         variance = (
             abs(diff) > pnl_tolerance
             or sign_mismatch
@@ -3501,6 +3560,10 @@ def build_copy_trade_parity_records(
             "entry_suspect_count": 0,
             "positions": [],
             "_has_actionable": False,
+            "_has_actionable_beyond_mirror": False,
+            "_mirror_telemetry_absent": (
+                mirror_account not in mirror_accounts_with_telemetry
+            ),
             "_has_variance": False,
         })
         group["source_pnl"] += source_pnl
@@ -3516,6 +3579,9 @@ def build_copy_trade_parity_records(
             )
         group["entry_suspect_count"] += 1 if entry_suspect else 0
         group["_has_actionable"] = group["_has_actionable"] or actionable
+        group["_has_actionable_beyond_mirror"] = (
+            group["_has_actionable_beyond_mirror"] or actionable_beyond_mirror_fills
+        )
         group["_has_variance"] = group["_has_variance"] or variance
         group["positions"].append({
             "position_id": pos.get("position_id"),
@@ -3551,6 +3617,8 @@ def build_copy_trade_parity_records(
             and ((group["source_pnl"] > 0) != (group["mirror_pnl"] > 0))
         )
         has_actionable = group.pop("_has_actionable")
+        has_actionable_beyond_mirror = group.pop("_has_actionable_beyond_mirror")
+        mirror_telemetry_absent = group.pop("_mirror_telemetry_absent")
         group_fill_variance = (
             group["source_fill_pnl"] is not None
             and (
@@ -3565,7 +3633,15 @@ def build_copy_trade_parity_records(
             or group_fill_variance
         )
         if has_actionable:
-            group["kind"] = "F_COPY_TRADE_PNL_DIVERGENCE"
+            if mirror_telemetry_absent and not has_actionable_beyond_mirror:
+                group["kind"] = "G_DATA_QUALITY_DEGRADED"
+                group["degraded_reason"] = (
+                    "[MIRROR TELEMETRY ABSENT] mirror account "
+                    f"{group['mirror_account']} contributed no classified mirror fills "
+                    "in the session; copy-trade parity cannot be attested"
+                )
+            else:
+                group["kind"] = "F_COPY_TRADE_PNL_DIVERGENCE"
             records.append(group)
         elif has_variance:
             group["kind"] = "B_COPY_TRADE_VARIANCE"
@@ -3733,10 +3809,13 @@ def print_copy_trade_parity(records: list[dict]) -> None:
 
     findings = [r for r in records if r.get("kind") == "F_COPY_TRADE_PNL_DIVERGENCE"]
     contexts = [r for r in records if r.get("kind") == "B_COPY_TRADE_VARIANCE"]
+    degraded = [r for r in records if r.get("kind") == "G_DATA_QUALITY_DEGRADED"]
     if findings:
         print(f"  ⚠ {len(findings)} copy-trade parity failure(s)")
     if contexts:
         print(f"  · {len(contexts)} complete copy-trade variance context record(s)")
+    if degraded:
+        print(f"  ⚑ {len(degraded)} copy-trade parity unverifiable (mirror telemetry absent)")
     for f in records:
         source_fill_part = (
             f" source_fill_pnl=${f['source_fill_pnl']:,.2f}"
@@ -3746,14 +3825,23 @@ def print_copy_trade_parity(records: list[dict]) -> None:
             f" copy_slippage_pnl=${f['copy_slippage_pnl']:,.2f}"
             if f.get("copy_slippage_pnl") is not None else ""
         )
-        marker = "⚠" if f.get("kind") == "F_COPY_TRADE_PNL_DIVERGENCE" else "·"
+        if f.get("kind") == "F_COPY_TRADE_PNL_DIVERGENCE":
+            marker = "⚠"
+        elif f.get("kind") == "B_COPY_TRADE_VARIANCE":
+            marker = "·"
+        else:
+            marker = "⚑"
+        degraded_reason = (
+            f" degraded_reason={f['degraded_reason']}"
+            if f.get("degraded_reason") else ""
+        )
         print(
             f"  {marker} [{f.get('kind')}] sid={f['live_strategy_id']} "
             f"source={f.get('source_account') or '?'} mirror={f.get('mirror_account') or '?'} "
             f"instr={f.get('instrument') or '?'} source_pnl=${f['source_pnl']:,.2f} "
             f"mirror_pnl=${f['mirror_pnl']:,.2f}{source_fill_part}{slippage_part} "
             f"diff=${f['diff']:,.2f} "
-            f"entry_suspect={f.get('entry_suspect_count', 0)}"
+            f"entry_suspect={f.get('entry_suspect_count', 0)}{degraded_reason}"
         )
         for p in f.get("positions", [])[:8]:
             fills_desc = ", ".join(
@@ -5772,7 +5860,11 @@ def main() -> int:
                         f"[ROLL DAY] {divergence_explanation} — expected divergence across contract change"
                     )
                 cat = "G_DATA_QUALITY_DEGRADED"
-                explanation = f"{divergence_cat}: {divergence_explanation}; {error}"
+                # #1155 — carry the same visible downgrade prefix the [BARS STALE] (#1156) and
+                # [DAILY BAR MISSING] (#1155) paths use, so a human or LLM reading the
+                # PER-STRATEGY SUMMARY sees at a glance that this row's F_ text is a retained
+                # pre-downgrade label, not a live Category-F finding.
+                explanation = f"[BT DATA DEGRADED] {divergence_cat}: {divergence_explanation}; {error}"
             elif error and error.startswith("BT_DATA_STALE"):
                 # V4.1.15: BT feed doesn't cover today's session — cannot classify.
                 # Prevents false "phantom_trades" reports when weekly backfill is
@@ -5859,14 +5951,28 @@ def main() -> int:
         sid = int(f["live_strategy_id"])
         s = sid_to_strat_for_copy.get(sid)
         cat = f.get("kind") or "F_COPY_TRADE_PNL_DIVERGENCE"
-        if cat not in {"F_COPY_TRADE_PNL_DIVERGENCE", "B_COPY_TRADE_VARIANCE"}:
+        if cat not in {
+            "F_COPY_TRADE_PNL_DIVERGENCE",
+            "B_COPY_TRADE_VARIANCE",
+            "G_DATA_QUALITY_DEGRADED",
+        }:
             continue
-        label = (
-            "copy-trade parity failure"
-            if cat == "F_COPY_TRADE_PNL_DIVERGENCE"
-            else "copy-trade complete fill variance"
+        if cat == "F_COPY_TRADE_PNL_DIVERGENCE":
+            label = "copy-trade parity failure"
+        elif cat == "B_COPY_TRADE_VARIANCE":
+            label = "copy-trade complete fill variance"
+        else:
+            label = "copy-trade parity unverifiable (mirror telemetry absent)"
+        degraded_reason = f.get("degraded_reason")
+        explanation = (
+            f"{label}: source {f.get('source_account') or '?'} "
+            f"${f['source_pnl']:,.2f} vs mirror {f.get('mirror_account') or '?'} "
+            f"${f['mirror_pnl']:,.2f} (diff ${f['diff']:,.2f}, "
+            f"entry_suspect={f.get('entry_suspect_count', 0)})"
         )
-        categories[cat].append({
+        if degraded_reason:
+            explanation += f"; {degraded_reason}"
+        category_item = {
             "id": sid,
             "type": s[1] if s is not None else "unknown",
             "instr": s[2] if s is not None else f.get("instrument", "?"),
@@ -5875,15 +5981,13 @@ def main() -> int:
             "live_count": len(f.get("positions", [])),
             "live_pnl": float(f.get("source_pnl") or 0.0),
             "rejections": 0,
-            "explanation": (
-                f"{label}: source {f.get('source_account') or '?'} "
-                f"${f['source_pnl']:,.2f} vs mirror {f.get('mirror_account') or '?'} "
-                f"${f['mirror_pnl']:,.2f} (diff ${f['diff']:,.2f}, "
-                f"entry_suspect={f.get('entry_suspect_count', 0)})"
-            ),
+            "explanation": explanation,
             "bt_entries": None,
             "live_trades": pos_map.get(sid, []),
-        })
+        }
+        if cat == "G_DATA_QUALITY_DEGRADED":
+            category_item["degraded_cause"] = "mirror_telemetry_absent"
+        categories[cat].append(category_item)
 
     # Issue #312 — Signal-Emission Parity. Compute BEFORE the summary
     # so Category I can appear alongside A-H in the all_cats roster, and
@@ -6035,6 +6139,16 @@ def main() -> int:
         f"  {'⚠' if rollup['findings'] else '✓'} FINDINGS (Category F / I): "
         f"{rollup['findings']} strategies"
     )
+    # #1155 — AUTHORITATIVE machine-readable Category F/I count for the verdict layer.
+    # post-market-audit-wrapper.sh used to derive cat_f by text-grepping this artifact for
+    # "F_BUG|CATEGORY F|...", which also matched the PRE-DOWNGRADE explanation text that the
+    # BT_DATA_DEGRADED / [BARS STALE] (#1156) / [DAILY BAR MISSING] (#1155) paths deliberately
+    # retain on rows whose FINAL category is G_DATA_QUALITY_DEGRADED. On 2026-07-24 that shipped
+    # cat_f=28 for a session whose real finding count was 6 (25 of the hits were degraded NQ/YM
+    # rows), which is the false-recurrence signature this issue kept reopening on. Emit the
+    # rollup's OWN count so consumers key on classification, never on prose. Machine-readable
+    # contract: exactly one line, `AUDIT_CAT_F_COUNT=<int>`, at column 0.
+    print(f"\nAUDIT_CAT_F_COUNT={rollup['findings']}")
 
     audit_degradation = compute_audit_degradation(
         categories,

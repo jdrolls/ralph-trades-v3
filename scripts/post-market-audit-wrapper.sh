@@ -18,7 +18,18 @@ STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 rc=0
 bash "$SCRIPT_DIR/run_full_post_market_audit.sh" "$AUDIT_DATE" > "$ARTIFACT" 2>&1 || rc=$?
 
-CAT_F=$(grep -cE "CATEGORY F|F_BUG|EXECUTION-LOGIC BUG|phantom trade|missing risk-gate|direction mismatch mid" "$ARTIFACT" || true)
+# #1155 — PREFER the audit's own authoritative Category F/I count. The legacy text-grep below
+# also matched the pre-downgrade "F_BUG_*:" explanation text that post_market_audit.py retains
+# on rows whose FINAL category is G_DATA_QUALITY_DEGRADED, so a bar-starved session shipped
+# cat_f=28 when the real finding count was 6 (2026-07-24 artifact). The token is emitted by
+# post_market_audit.py right after the FINDINGS rollup.
+CAT_F="$(grep -oE '^AUDIT_CAT_F_COUNT=[0-9]+$' "$ARTIFACT" 2>/dev/null | tail -1 | cut -d= -f2)"
+if [[ -z "$CAT_F" ]]; then
+    # Fall back LOUDLY (never silently): a pre-#1155 artifact, or an audit that died before the
+    # rollup. The legacy grep can only over-count, so the fallback stays fail-loud, not fail-open.
+    echo "WARN: artifact carries no AUDIT_CAT_F_COUNT — falling back to legacy text-grep cat_f (may be inflated by downgraded rows)"
+    CAT_F=$(grep -cE "CATEGORY F|F_BUG|EXECUTION-LOGIC BUG|phantom trade|missing risk-gate|direction mismatch mid" "$ARTIFACT" || true)
+fi
 
 # A grep ERROR (artifact unreadable/vanished) prints nothing — distinct from a clean
 # zero match. A non-numeric count must take the ERROR path, never ship a malformed
