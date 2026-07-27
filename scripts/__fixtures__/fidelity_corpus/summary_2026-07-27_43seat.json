@@ -1,0 +1,198 @@
+{
+  "gate_blind": false,
+  "gate_present_rows": 1160,
+  "label_counts": {
+    "BRACKET_FLIP": 78,
+    "FRAME_OFFSET": 276,
+    "GENUINE_SLIPPAGE": 806,
+    "UNCLASSIFIED": 0
+  },
+  "malformed_lines": 0,
+  "missing_params_seats": 0,
+  "rows_emitted": 1160,
+  "seat_label_counts": {
+    "253": {
+      "BRACKET_FLIP": 8,
+      "FRAME_OFFSET": 15,
+      "GENUINE_SLIPPAGE": 39
+    },
+    "255": {
+      "BRACKET_FLIP": 1,
+      "FRAME_OFFSET": 54,
+      "GENUINE_SLIPPAGE": 33
+    },
+    "256": {
+      "FRAME_OFFSET": 51,
+      "GENUINE_SLIPPAGE": 21
+    },
+    "258": {
+      "FRAME_OFFSET": 45,
+      "GENUINE_SLIPPAGE": 26
+    },
+    "287": {
+      "BRACKET_FLIP": 13,
+      "FRAME_OFFSET": 8,
+      "GENUINE_SLIPPAGE": 61
+    },
+    "294": {
+      "GENUINE_SLIPPAGE": 11
+    },
+    "311": {
+      "BRACKET_FLIP": 15,
+      "FRAME_OFFSET": 2,
+      "GENUINE_SLIPPAGE": 69
+    },
+    "321": {
+      "BRACKET_FLIP": 3,
+      "FRAME_OFFSET": 2,
+      "GENUINE_SLIPPAGE": 29
+    },
+    "323": {
+      "GENUINE_SLIPPAGE": 13
+    },
+    "365": {
+      "GENUINE_SLIPPAGE": 14
+    },
+    "375": {
+      "BRACKET_FLIP": 3,
+      "FRAME_OFFSET": 1,
+      "GENUINE_SLIPPAGE": 14
+    },
+    "379": {
+      "FRAME_OFFSET": 1,
+      "GENUINE_SLIPPAGE": 16
+    },
+    "386": {
+      "BRACKET_FLIP": 3,
+      "FRAME_OFFSET": 4,
+      "GENUINE_SLIPPAGE": 12
+    },
+    "391": {
+      "BRACKET_FLIP": 4,
+      "FRAME_OFFSET": 6,
+      "GENUINE_SLIPPAGE": 25
+    },
+    "400": {
+      "GENUINE_SLIPPAGE": 17
+    },
+    "401": {
+      "BRACKET_FLIP": 3,
+      "FRAME_OFFSET": 3,
+      "GENUINE_SLIPPAGE": 12
+    },
+    "404": {
+      "BRACKET_FLIP": 3,
+      "FRAME_OFFSET": 10,
+      "GENUINE_SLIPPAGE": 16
+    },
+    "416": {
+      "FRAME_OFFSET": 1,
+      "GENUINE_SLIPPAGE": 10
+    },
+    "417": {
+      "FRAME_OFFSET": 3,
+      "GENUINE_SLIPPAGE": 23
+    },
+    "419": {
+      "BRACKET_FLIP": 3,
+      "FRAME_OFFSET": 9,
+      "GENUINE_SLIPPAGE": 26
+    },
+    "426": {
+      "BRACKET_FLIP": 1,
+      "FRAME_OFFSET": 6,
+      "GENUINE_SLIPPAGE": 18
+    },
+    "433": {
+      "FRAME_OFFSET": 1,
+      "GENUINE_SLIPPAGE": 12
+    },
+    "434": {
+      "BRACKET_FLIP": 1,
+      "FRAME_OFFSET": 5,
+      "GENUINE_SLIPPAGE": 12
+    },
+    "441": {
+      "FRAME_OFFSET": 1,
+      "GENUINE_SLIPPAGE": 9
+    },
+    "444": {
+      "FRAME_OFFSET": 3,
+      "GENUINE_SLIPPAGE": 10
+    },
+    "446": {
+      "FRAME_OFFSET": 3,
+      "GENUINE_SLIPPAGE": 9
+    },
+    "456": {
+      "FRAME_OFFSET": 4,
+      "GENUINE_SLIPPAGE": 9
+    },
+    "462": {
+      "BRACKET_FLIP": 1,
+      "FRAME_OFFSET": 1,
+      "GENUINE_SLIPPAGE": 11
+    },
+    "484": {
+      "FRAME_OFFSET": 5,
+      "GENUINE_SLIPPAGE": 9
+    },
+    "485": {
+      "FRAME_OFFSET": 3,
+      "GENUINE_SLIPPAGE": 9
+    },
+    "489": {
+      "BRACKET_FLIP": 3,
+      "FRAME_OFFSET": 3,
+      "GENUINE_SLIPPAGE": 14
+    },
+    "491": {
+      "BRACKET_FLIP": 3,
+      "FRAME_OFFSET": 4,
+      "GENUINE_SLIPPAGE": 13
+    },
+    "502": {
+      "BRACKET_FLIP": 1,
+      "FRAME_OFFSET": 1,
+      "GENUINE_SLIPPAGE": 15
+    },
+    "505": {
+      "BRACKET_FLIP": 2,
+      "GENUINE_SLIPPAGE": 15
+    },
+    "558": {
+      "GENUINE_SLIPPAGE": 6
+    },
+    "559": {
+      "GENUINE_SLIPPAGE": 8
+    },
+    "560": {
+      "GENUINE_SLIPPAGE": 6
+    },
+    "563": {
+      "BRACKET_FLIP": 1,
+      "FRAME_OFFSET": 8,
+      "GENUINE_SLIPPAGE": 37
+    },
+    "567": {
+      "FRAME_OFFSET": 2,
+      "GENUINE_SLIPPAGE": 10
+    },
+    "588": {
+      "BRACKET_FLIP": 4,
+      "FRAME_OFFSET": 8,
+      "GENUINE_SLIPPAGE": 61
+    },
+    "596": {
+      "BRACKET_FLIP": 1,
+      "FRAME_OFFSET": 1,
+      "GENUINE_SLIPPAGE": 15
+    },
+    "620": {
+      "BRACKET_FLIP": 1,
+      "FRAME_OFFSET": 2,
+      "GENUINE_SLIPPAGE": 11
+    }
+  },
+  "total_pair_lines": 1160
+}

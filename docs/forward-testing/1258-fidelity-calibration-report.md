@@ -1,7 +1,7 @@
 # Fidelity gate calibration report (#1258)
 
-- Corpus: `corpus_2026-07-27.jsonl` · Model: `execution_verify@62f7f52`
-- Calibration row hash: `sha256:8741dfe0d90ac5d7c17032b03a44700baaae3d172797fa51b16a88840288eaf2`
+- Corpus: `corpus_2026-07-27_43seat.jsonl` · Model: `execution_verify@f74e32c`
+- Calibration row hash: `sha256:a2a6654c5b31d00090a4a4896fa32022d43dd8c7f8c41995feb32d84a2384d46`
 - Gate: band ±8.0t · tail 4.0× = 32.0t · tail floor matched ≥ 20
 
 > Judge every gate change by false-positive / false-negative rate against this labeled set, never by how many seats graduated. A change that graduates seats without moving FP/FN is a threshold weakening wearing a bug fix's clothes.
@@ -10,9 +10,9 @@
 
 | label | pairs |
 |---|---:|
-| `BRACKET_FLIP` | 53 |
-| `FRAME_OFFSET` | 175 |
-| `GENUINE_SLIPPAGE` | 469 |
+| `BRACKET_FLIP` | 78 |
+| `FRAME_OFFSET` | 276 |
+| `GENUINE_SLIPPAGE` | 806 |
 | `UNCLASSIFIED` | 0 |
 
 **UNCLASSIFIED population: 0.** UNCLASSIFIED is 0: every scored pair parsed cleanly and had resolvable sl_ticks/tp_ticks/tick_size. Per #1246 the size of this population is itself a finding -- zero means the classifier is not silently absorbing ill-formed pairs, NOT that the label was coerced away. The retention path is exercised by the #1256 test suite.
@@ -26,8 +26,8 @@
 | outcome | seats |
 |---|---|
 | clears honestly | [588] |
-| clears ONLY by tail deactivation (not a fix) | [419, 426] |
-| stays failed | [253, 255, 375, 404, 417, 563, 567] |
+| clears ONLY by tail deactivation (not a fix) | [426] |
+| stays failed | [253, 255, 375, 404, 417, 419, 563, 567] |
 
 #1244 named [375, 417, 567] as seats that must stay failed. Confirmed: **[375, 417, 567]**. Violated: **none**.
 
@@ -37,16 +37,16 @@ What must be fixed for each seat to clear. These are the falsifiable claims that
 
 | seat | verdict | matched | breaches | requires | clears? | residual p95 e/x |
 |---:|---|---:|---|---|---|---|
-| 253 | exec_failed | 62 | tail_entry, tail_exit | — | ❌ no | 67.9 / 122.4 |
-| 255 | exec_failed | 88 | tail_entry, tail_exit | — | ❌ no | 160.1 / 1189.7 |
-| 375 | exec_failed | 18 | median_entry, median_exit | — | ❌ no | 274.1 / 311.8 |
-| 404 | exec_failed | 29 | tail_entry, tail_exit | — | ❌ no | 130.1 / 128.9 |
-| 417 | exec_failed | 26 | median_exit, tail_entry, tail_exit | — | ❌ no | 142.8 / 469.1 |
-| 419 | exec_failed | 25 | median_entry, tail_entry, tail_exit | BRACKET_FLIP, FRAME_OFFSET | ⚠️ only by deactivating tail | 41.0 / 48.9 |
-| 426 | exec_failed | 25 | tail_entry, tail_exit | FRAME_OFFSET | ⚠️ only by deactivating tail | 50.1 / 217.2 |
-| 563 | exec_failed | 43 | tail_entry | — | ❌ no | 35.9 / 6.1 |
-| 567 | exec_failed | 12 | median_exit | — | ❌ no | 75.4 / 426.3 |
-| 588 | exec_failed | 73 | tail_exit | BRACKET_FLIP | ✅ yes | 7.4 / 11.1 |
+| 253 | exec_failed | 62 | tail_entry, tail_exit | — | ❌ no | 98.7 / 155.5 |
+| 255 | exec_failed | 88 | median_entry, tail_entry, tail_exit | — | ❌ no | 174.1 / 1257.7 |
+| 375 | exec_failed | 18 | median_entry, median_exit | — | ❌ no | 312.9 / 569.0 |
+| 404 | exec_failed | 29 | median_entry, tail_entry, tail_exit | — | ❌ no | 130.1 / 128.9 |
+| 417 | exec_failed | 26 | median_exit, tail_entry, tail_exit | — | ❌ no | 142.8 / 472.9 |
+| 419 | exec_failed | 38 | tail_entry, tail_exit | — | ❌ no | 123.9 / 171.4 |
+| 426 | exec_failed | 25 | tail_entry, tail_exit | FRAME_OFFSET | ⚠️ only by deactivating tail | 50.1 / 254.4 |
+| 563 | exec_failed | 46 | tail_entry | — | ❌ no | 47.1 / 5.9 |
+| 567 | exec_failed | 12 | median_entry, median_exit | — | ❌ no | 126.8 / 475.2 |
+| 588 | exec_failed | 73 | tail_exit | BRACKET_FLIP | ✅ yes | 7.6 / 11.1 |
 
 ## Per-seat mechanism breakdown
 
@@ -56,81 +56,81 @@ Share of each seat's p95 tail carried by each mechanism. `p95 if removed` is the
 
 Labels: `BRACKET_FLIP` 8 · `FRAME_OFFSET` 15 · `GENUINE_SLIPPAGE` 39
 
-**entry** — p95 93.69t, median +0.00t, 16 pair(s) over 32t
+**entry** — p95 118.24t, median -1.13t, 20 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 8 | 1 | 93.39 | +0.00 |
-| `FRAME_OFFSET` | 15 | 3 | 84.76 | -0.00 |
-| `GENUINE_SLIPPAGE` | 39 | 12 | 123.50 | -0.00 |
+| `BRACKET_FLIP` | 8 | 3 | 104.40 | -1.90 |
+| `FRAME_OFFSET` | 15 | 3 | 113.21 | +0.00 |
+| `GENUINE_SLIPPAGE` | 39 | 14 | 124.04 | -2.19 |
 
-**exit** — p95 151.22t, median +0.00t, 14 pair(s) over 32t
+**exit** — p95 155.00t, median -0.71t, 17 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 8 | 7 | 112.32 | -0.83 |
-| `FRAME_OFFSET` | 15 | 0 | 152.42 | -0.43 |
-| `GENUINE_SLIPPAGE` | 39 | 7 | 152.54 | +0.00 |
+| `BRACKET_FLIP` | 8 | 8 | 155.14 | -1.11 |
+| `FRAME_OFFSET` | 15 | 0 | 155.28 | -1.06 |
+| `GENUINE_SLIPPAGE` | 39 | 9 | 153.00 | +0.00 |
 
 ### Seat 255 — exec_failed, 88 pairs
 
 Labels: `BRACKET_FLIP` 1 · `FRAME_OFFSET` 54 · `GENUINE_SLIPPAGE` 33
 
-**entry** — p95 235.14t, median -3.94t, 46 pair(s) over 32t
+**entry** — p95 267.91t, median -17.75t, 53 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 1 | 1 | 235.40 | -4.16 |
-| `FRAME_OFFSET` | 54 | 40 | 159.07 | +0.00 |
-| `GENUINE_SLIPPAGE` | 33 | 5 | 293.51 | -35.86 |
+| `BRACKET_FLIP` | 1 | 1 | 270.29 | -17.76 |
+| `FRAME_OFFSET` | 54 | 43 | 173.88 | -0.01 |
+| `GENUINE_SLIPPAGE` | 33 | 9 | 318.87 | -46.40 |
 
-**exit** — p95 759.97t, median -0.00t, 13 pair(s) over 32t
+**exit** — p95 764.75t, median -0.00t, 13 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 1 | 1 | 643.80 | -0.00 |
-| `FRAME_OFFSET` | 54 | 0 | 1640.99 | -0.00 |
+| `BRACKET_FLIP` | 1 | 1 | 673.17 | -0.00 |
+| `FRAME_OFFSET` | 54 | 0 | 1789.93 | -0.00 |
 | `GENUINE_SLIPPAGE` | 33 | 12 | 0.50 | -0.00 |
 
 ### Seat 375 — exec_failed, 18 pairs
 
 Labels: `BRACKET_FLIP` 3 · `FRAME_OFFSET` 1 · `GENUINE_SLIPPAGE` 14
 
-**entry** — p95 276.89t, median -23.65t, 14 pair(s) over 32t
+**entry** — p95 329.66t, median -84.08t, 15 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 3 | 3 | 273.94 | -0.00 |
-| `FRAME_OFFSET` | 1 | 1 | 276.89 | -47.30 |
-| `GENUINE_SLIPPAGE` | 14 | 10 | 273.51 | +86.36 |
+| `BRACKET_FLIP` | 3 | 3 | 330.20 | -52.89 |
+| `FRAME_OFFSET` | 1 | 1 | 316.89 | -52.89 |
+| `GENUINE_SLIPPAGE` | 14 | 11 | 329.88 | -244.37 |
 
-**exit** — p95 380.74t, median -10.71t, 7 pair(s) over 32t
+**exit** — p95 568.18t, median -10.71t, 7 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 3 | 3 | 308.76 | -11.69 |
-| `FRAME_OFFSET` | 1 | 0 | 390.70 | -11.53 |
-| `GENUINE_SLIPPAGE` | 14 | 4 | 509.10 | +275.22 |
+| `BRACKET_FLIP` | 3 | 3 | 568.77 | -11.69 |
+| `FRAME_OFFSET` | 1 | 0 | 568.38 | -11.53 |
+| `GENUINE_SLIPPAGE` | 14 | 4 | 550.00 | +550.00 |
 
 ### Seat 404 — exec_failed, 29 pairs
 
 Labels: `BRACKET_FLIP` 3 · `FRAME_OFFSET` 10 · `GENUINE_SLIPPAGE` 16
 
-**entry** — p95 140.14t, median -4.09t, 18 pair(s) over 32t
+**entry** — p95 167.25t, median -29.15t, 19 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 3 | 2 | 144.46 | -5.15 |
-| `FRAME_OFFSET` | 10 | 8 | 125.73 | -0.00 |
-| `GENUINE_SLIPPAGE` | 16 | 8 | 136.30 | -55.60 |
+| `BRACKET_FLIP` | 3 | 2 | 144.46 | -22.41 |
+| `FRAME_OFFSET` | 10 | 8 | 160.36 | -6.21 |
+| `GENUINE_SLIPPAGE` | 16 | 9 | 202.05 | -56.81 |
 
-**exit** — p95 395.67t, median -1.00t, 4 pair(s) over 32t
+**exit** — p95 430.60t, median -1.00t, 4 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 3 | 3 | 20.98 | -6.65 |
-| `FRAME_OFFSET` | 10 | 0 | 402.16 | -12.01 |
-| `GENUINE_SLIPPAGE` | 16 | 1 | 394.97 | +0.00 |
+| `BRACKET_FLIP` | 3 | 3 | 20.98 | -8.82 |
+| `FRAME_OFFSET` | 10 | 0 | 432.69 | -12.53 |
+| `GENUINE_SLIPPAGE` | 16 | 1 | 430.40 | +0.00 |
 
 ### Seat 417 — exec_failed, 26 pairs
 
@@ -141,34 +141,34 @@ Labels: `FRAME_OFFSET` 3 · `GENUINE_SLIPPAGE` 23
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
 | `FRAME_OFFSET` | 3 | 2 | 142.77 | -6.89 |
-| `GENUINE_SLIPPAGE` | 23 | 12 | 104.59 | -30.13 |
+| `GENUINE_SLIPPAGE` | 23 | 12 | 107.06 | -30.13 |
 
-**exit** — p95 467.76t, median -9.45t, 3 pair(s) over 32t
+**exit** — p95 472.44t, median -9.45t, 3 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `FRAME_OFFSET` | 3 | 0 | 469.11 | -10.31 |
+| `FRAME_OFFSET` | 3 | 0 | 472.93 | -10.31 |
 | `GENUINE_SLIPPAGE` | 23 | 3 | 0.63 | +0.00 |
 
-### Seat 419 — exec_failed, 25 pairs
+### Seat 419 — exec_failed, 38 pairs
 
-Labels: `BRACKET_FLIP` 1 · `FRAME_OFFSET` 5 · `GENUINE_SLIPPAGE` 19
+Labels: `BRACKET_FLIP` 3 · `FRAME_OFFSET` 9 · `GENUINE_SLIPPAGE` 26
 
-**entry** — p95 51.85t, median -8.60t, 4 pair(s) over 32t
-
-| mechanism | pairs | over threshold | p95 if removed | median if removed |
-|---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 1 | 0 | 52.79 | -8.67 |
-| `FRAME_OFFSET` | 5 | 1 | 38.89 | -4.16 |
-| `GENUINE_SLIPPAGE` | 19 | 3 | 44.72 | -8.85 |
-
-**exit** — p95 129.14t, median -1.22t, 2 pair(s) over 32t
+**entry** — p95 110.04t, median -7.38t, 8 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 1 | 1 | 31.48 | -1.39 |
-| `FRAME_OFFSET` | 5 | 0 | 155.89 | -2.55 |
-| `GENUINE_SLIPPAGE` | 19 | 1 | 115.48 | +0.00 |
+| `BRACKET_FLIP` | 3 | 1 | 96.59 | -8.60 |
+| `FRAME_OFFSET` | 9 | 1 | 125.37 | -6.16 |
+| `GENUINE_SLIPPAGE` | 26 | 6 | 77.80 | -6.31 |
+
+**exit** — p95 211.65t, median -2.19t, 8 pair(s) over 32t
+
+| mechanism | pairs | over threshold | p95 if removed | median if removed |
+|---|---:|---:|---:|---:|
+| `BRACKET_FLIP` | 3 | 3 | 97.01 | -2.38 |
+| `FRAME_OFFSET` | 9 | 0 | 212.21 | -2.87 |
+| `GENUINE_SLIPPAGE` | 26 | 5 | 210.66 | +0.00 |
 
 ### Seat 426 — exec_failed, 25 pairs
 
@@ -178,75 +178,75 @@ Labels: `BRACKET_FLIP` 1 · `FRAME_OFFSET` 6 · `GENUINE_SLIPPAGE` 18
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 1 | 1 | 35.03 | +0.00 |
+| `BRACKET_FLIP` | 1 | 1 | 35.23 | +0.00 |
 | `FRAME_OFFSET` | 6 | 0 | 50.13 | +0.00 |
 | `GENUINE_SLIPPAGE` | 18 | 2 | 83.43 | +11.19 |
 
-**exit** — p95 178.25t, median -0.33t, 3 pair(s) over 32t
+**exit** — p95 204.57t, median -1.65t, 4 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 1 | 1 | 34.41 | -0.34 |
-| `FRAME_OFFSET` | 6 | 0 | 217.17 | -0.33 |
-| `GENUINE_SLIPPAGE` | 18 | 2 | 150.32 | +0.00 |
+| `BRACKET_FLIP` | 1 | 1 | 35.41 | -1.74 |
+| `FRAME_OFFSET` | 6 | 0 | 254.41 | -2.01 |
+| `GENUINE_SLIPPAGE` | 18 | 3 | 226.70 | +0.00 |
 
-### Seat 563 — exec_failed, 43 pairs
+### Seat 563 — exec_failed, 46 pairs
 
-Labels: `BRACKET_FLIP` 1 · `FRAME_OFFSET` 7 · `GENUINE_SLIPPAGE` 35
+Labels: `BRACKET_FLIP` 1 · `FRAME_OFFSET` 8 · `GENUINE_SLIPPAGE` 37
 
-**entry** — p95 35.11t, median +0.00t, 6 pair(s) over 32t
-
-| mechanism | pairs | over threshold | p95 if removed | median if removed |
-|---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 1 | 0 | 35.23 | +0.00 |
-| `FRAME_OFFSET` | 7 | 3 | 35.45 | +0.00 |
-| `GENUINE_SLIPPAGE` | 35 | 3 | 34.37 | -10.29 |
-
-**exit** — p95 6.85t, median -1.40t, 2 pair(s) over 32t
+**entry** — p95 45.06t, median -0.45t, 7 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 1 | 1 | 5.65 | -1.52 |
-| `FRAME_OFFSET` | 7 | 0 | 27.79 | -2.11 |
-| `GENUINE_SLIPPAGE` | 35 | 1 | 125.00 | +0.00 |
+| `BRACKET_FLIP` | 1 | 0 | 45.26 | -0.56 |
+| `FRAME_OFFSET` | 8 | 3 | 46.82 | +0.00 |
+| `GENUINE_SLIPPAGE` | 37 | 4 | 39.36 | -10.78 |
+
+**exit** — p95 6.65t, median -1.76t, 2 pair(s) over 32t
+
+| mechanism | pairs | over threshold | p95 if removed | median if removed |
+|---|---:|---:|---:|---:|
+| `BRACKET_FLIP` | 1 | 1 | 5.59 | -1.88 |
+| `FRAME_OFFSET` | 8 | 0 | 20.29 | -2.44 |
+| `GENUINE_SLIPPAGE` | 37 | 1 | 115.60 | -0.00 |
 
 ### Seat 567 — exec_failed, 12 pairs
 
 Labels: `FRAME_OFFSET` 2 · `GENUINE_SLIPPAGE` 10
 
-**entry** — p95 95.80t, median +0.00t, 4 pair(s) over 32t
+**entry** — p95 123.53t, median -12.51t, 5 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `FRAME_OFFSET` | 2 | 1 | 75.40 | +0.00 |
-| `GENUINE_SLIPPAGE` | 10 | 3 | 82.28 | -55.16 |
+| `FRAME_OFFSET` | 2 | 1 | 126.84 | +0.00 |
+| `GENUINE_SLIPPAGE` | 10 | 4 | 82.28 | -55.16 |
 
-**exit** — p95 413.34t, median -14.19t, 2 pair(s) over 32t
+**exit** — p95 473.10t, median -14.19t, 2 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `FRAME_OFFSET` | 2 | 0 | 426.26 | -14.71 |
+| `FRAME_OFFSET` | 2 | 0 | 475.15 | -14.71 |
 | `GENUINE_SLIPPAGE` | 10 | 2 | 0.00 | +0.00 |
 
 ### Seat 588 — exec_failed, 73 pairs
 
 Labels: `BRACKET_FLIP` 4 · `FRAME_OFFSET` 8 · `GENUINE_SLIPPAGE` 61
 
-**entry** — p95 8.21t, median +0.00t, 0 pair(s) over 32t
+**entry** — p95 8.21t, median -0.10t, 0 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 4 | 0 | 7.37 | +0.00 |
-| `FRAME_OFFSET` | 8 | 0 | 6.24 | +0.00 |
-| `GENUINE_SLIPPAGE` | 61 | 0 | 19.49 | -0.32 |
+| `BRACKET_FLIP` | 4 | 0 | 7.59 | +0.00 |
+| `FRAME_OFFSET` | 8 | 0 | 6.89 | -0.10 |
+| `GENUINE_SLIPPAGE` | 61 | 0 | 19.49 | -0.44 |
 
-**exit** — p95 44.00t, median -0.00t, 5 pair(s) over 32t
+**exit** — p95 63.00t, median -0.74t, 5 pair(s) over 32t
 
 | mechanism | pairs | over threshold | p95 if removed | median if removed |
 |---|---:|---:|---:|---:|
-| `BRACKET_FLIP` | 4 | 4 | 11.13 | -0.00 |
-| `FRAME_OFFSET` | 8 | 0 | 46.38 | +0.00 |
-| `GENUINE_SLIPPAGE` | 61 | 1 | 63.00 | -0.53 |
+| `BRACKET_FLIP` | 4 | 4 | 11.13 | -0.74 |
+| `FRAME_OFFSET` | 8 | 0 | 63.00 | -0.74 |
+| `GENUINE_SLIPPAGE` | 61 | 1 | 64.51 | -0.53 |
 
 ## 20-pair hand verification
 
