@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import random
 import sys
 from collections import Counter, defaultdict
@@ -30,7 +29,6 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 from calibrate_fidelity_gate import (  # noqa: E402
     BRACKET_FLIP,
-    EXPLANATORY_LABELS,
     FRAME_OFFSET,
     GENUINE_SLIPPAGE,
     LABELS,
