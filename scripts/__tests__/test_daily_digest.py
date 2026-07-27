@@ -1,6 +1,9 @@
+import io
 import json
+import os
 import subprocess
 import sys
+import urllib.error
 import tempfile
 import unittest
 from pathlib import Path
@@ -231,6 +234,110 @@ class DailyDigestTests(unittest.TestCase):
         timer = (ROOT / "scripts" / "systemd" / "ralph-daily-digest.timer").read_text()
         self.assertIn("OnCalendar=Mon..Fri *-*-* 18:10:00 America/Denver", timer)
         self.assertIn("Persistent=true", timer)
+
+
+class TelegramDigestTests(unittest.TestCase):
+    @staticmethod
+    def _tagged_text(line_count: int = 120) -> str:
+        return "\n".join(f"<b>strategy-{index:03d}</b> {'x' * 60}" for index in range(line_count))
+
+    @staticmethod
+    def _without_header(part: str) -> str:
+        return part.split("\n", 1)[1] if part.startswith("(") else part
+
+    def test_short_message_is_unchanged_without_part_header(self):
+        text = "📬 <b>Quiet daily digest</b>"
+        self.assertEqual([text], daily_digest.split_for_telegram(text))
+
+    def test_long_message_splits_within_telegram_unit_limit(self):
+        parts = daily_digest.split_for_telegram(self._tagged_text())
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(
+            daily_digest.telegram_length(part) <= daily_digest.TELEGRAM_MAX_UNITS
+            for part in parts
+        ))
+
+    def test_split_parts_keep_html_tags_balanced(self):
+        for part in daily_digest.split_for_telegram(self._tagged_text()):
+            self.assertEqual(part.count("<b>"), part.count("</b>"))
+
+    def test_split_parts_reassemble_all_lines_without_truncation(self):
+        text = "\n".join(
+            f"<b>strategy-{index:03d}</b> {'x' * 60}" if index % 3 else ""
+            for index in range(120)
+        )
+        parts = daily_digest.split_for_telegram(text)
+        self.assertEqual(text, "\n".join(self._without_header(part) for part in parts))
+
+    def test_blank_lines_survive_chunk_boundaries(self):
+        text = "\n".join(
+            [("<b>section %d</b>: value" % index) if index % 3 else "" for index in range(600)]
+        )
+        parts = daily_digest.split_for_telegram(text)
+        rebuilt = "\n".join(self._without_header(part) for part in parts)
+        self.assertEqual(text, rebuilt)
+        self.assertEqual(
+            sum(line == "" for line in text.split("\n")),
+            sum(line == "" for line in rebuilt.split("\n")),
+        )
+
+    def test_chunk_of_only_blank_lines_is_not_dropped(self):
+        text = f"{'x' * 10}\n\n\n{'y' * 10}"
+        parts = daily_digest.split_for_telegram(text, budget=10)
+        contents = [self._without_header(part) for part in parts]
+        rebuilt = "\n".join(contents)
+        self.assertEqual(["x" * 10, "\n", "y" * 10], contents)
+        self.assertEqual(text, rebuilt)
+        self.assertEqual(len(text.split("\n")), len(rebuilt.split("\n")))
+
+    def test_excess_parts_report_exact_omitted_line_count(self):
+        lines = [f"<b>strategy-{index:03d}</b> {'x' * 70}" for index in range(500)]
+        parts = daily_digest.split_for_telegram("\n".join(lines))
+        self.assertEqual(daily_digest.TELEGRAM_MAX_PARTS, len(parts))
+        contents = [self._without_header(part) for part in parts]
+        last_content, marker = contents[-1].split("\n\n⚠️ ", 1)
+        delivered_lines = "\n".join([*contents[:-1], last_content]).split("\n")
+        omitted = len(lines) - len(delivered_lines)
+        self.assertIn("TRUNCATED", marker)
+        self.assertIn(f"{omitted} more lines omitted", marker)
+
+    def test_single_long_line_is_hard_sliced(self):
+        text = "x" * (daily_digest.TELEGRAM_PART_BUDGET + 100)
+        parts = daily_digest.split_for_telegram(text)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(
+            daily_digest.telegram_length(part) <= daily_digest.TELEGRAM_MAX_UNITS
+            for part in parts
+        ))
+
+    def test_telegram_length_uses_utf16_code_units(self):
+        self.assertEqual(3, daily_digest.telegram_length("📬a"))
+
+    def test_send_telegram_surfaces_telegram_error_description(self):
+        error = urllib.error.HTTPError(
+            "https://api.telegram.org/bottest/sendMessage",
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"ok":false,"description":"message is too long"}'),
+        )
+        with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "token", "TELEGRAM_CHAT_ID": "chat"}), \
+             mock.patch("daily_digest.urlrequest.urlopen", side_effect=error):
+            with self.assertRaisesRegex(RuntimeError, "message is too long"):
+                daily_digest.send_telegram("short message")
+
+    def test_send_telegram_posts_once_per_part(self):
+        response = mock.MagicMock(status=200)
+        text = self._tagged_text()
+        expected_parts = len(daily_digest.split_for_telegram(text))
+        with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "token", "TELEGRAM_CHAT_ID": "chat"}), \
+             mock.patch("daily_digest.urlrequest.urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value = response
+            daily_digest.send_telegram(text)
+            self.assertEqual(expected_parts, urlopen.call_count)
+            urlopen.reset_mock()
+            daily_digest.send_telegram("short message")
+            self.assertEqual(1, urlopen.call_count)
 
 
 if __name__ == "__main__":
