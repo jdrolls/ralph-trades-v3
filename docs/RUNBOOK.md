@@ -1149,7 +1149,10 @@ The refresh is intentionally unbounded and normally takes about **26–33 hours*
 for the current full population. The wrapper watchdog logs processed/total, rate,
 and ETA every poll, sends heartbeats at a lower cadence, and sends one stall alert
 per episode when no weekly score commit arrives within the threshold. A failed
-watchdog query is loud but never kills the refresh. A successful sweep alone writes
+watchdog query is loud but never kills the refresh. Because the refresh is waited on rather
+than run in the foreground, a `systemctl --user stop ralph-weekend-refresh.service` mid-run is
+safe: the wrapper catches SIGTERM promptly, stops the scorer, and restarts `ralph-engine` on
+its way out. A successful sweep alone writes
 `engine/state/.weekend_winner_refresh_completed` for the surviving cohort; the
 daily health check does not enforce the 90% population floor until that marker
 exists. The catch-up service skips quietly before taking locks or touching the
@@ -1166,7 +1169,7 @@ A catch-up that actually *does* work therefore means the Friday run failed — c
 
 | Environment variable | Default | Purpose |
 |---|---:|---|
-| `WEEKEND_REFRESH_MAX_EXCLUDED_PCT` | `25` | Abort when excluded instruments exceed this integer percentage of the cohort. |
+| `WEEKEND_REFRESH_MAX_EXCLUDED_PCT` | `25` | Abort when excluded **winners** exceed this integer percentage of the stale population. Measured in winners, not instrument roots — roots hold wildly unequal populations (ES and NQ alone are ~2,600 of ~20,000), so a root-share ceiling would pass a sweep that skipped most of the population and then write a completion marker as if it were full. If the sizing query fails the gate falls back to the coarser root share and says so loudly; it never fails open. |
 | `WEEKEND_REFRESH_TIMEOUT` | `0` | `0` is unbounded; a non-zero value restores the `timeout` escape hatch. |
 | `WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS` | `300` | Progress-poll interval; `0` disables the watchdog. |
 | `WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS` | `3600` | Minimum interval between watchdog heartbeat Telegrams. |

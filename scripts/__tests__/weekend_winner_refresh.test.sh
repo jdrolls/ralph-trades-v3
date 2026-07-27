@@ -24,7 +24,9 @@ if [[ "$*" == *winner_score_history* ]]; then
 fi
 if [[ "$*" == *"count(*) FROM winners"* ]]; then
     [[ "${COHORT_SIZE_FAIL:-0}" == 1 ]] && exit 7
-    echo "${COHORT_SIZE:-1200}"
+    # The surviving-cohort query is the one carrying the split_part instrument filter; the
+    # unfiltered one sizes the whole stale population. The ceiling compares the two.
+    if [[ "$*" == *split_part* ]]; then echo "${COHORT_SIZE:-1200}"; else echo "${COHORT_SIZE_TOTAL:-1200}"; fi
     exit 0
 fi
 [[ "${CASE_MODE:-}" == query-fail ]] && exit 7
@@ -96,7 +98,7 @@ run_wrapper() {
     local mode="$1"; shift
     CASE_MODE="$mode" ENGINE_ACTIVE="${ENGINE_ACTIVE:-1}" NEVER_ACTIVE="${NEVER_ACTIVE:-0}" FLOCK_FAIL_FD="${FLOCK_FAIL_FD:-}" CURL_EXIT_CODE="${CURL_EXIT_CODE:-0}" CURL_HTTP_CODE="${CURL_HTTP_CODE:-200}" \
     TELEGRAM_BOT_TOKEN=stub-token TELEGRAM_CHAT_ID=stub-chat \
-    WATCHDOG_QUERY_FAIL="${WATCHDOG_QUERY_FAIL:-0}" WATCHDOG_PROGRESS="${WATCHDOG_PROGRESS:-0|0}" BULK_SLEEP="${BULK_SLEEP:-0}" COHORT_SIZE="${COHORT_SIZE:-1200}" COHORT_SIZE_FAIL="${COHORT_SIZE_FAIL:-0}" \
+    WATCHDOG_QUERY_FAIL="${WATCHDOG_QUERY_FAIL:-0}" WATCHDOG_PROGRESS="${WATCHDOG_PROGRESS:-0|0}" BULK_SLEEP="${BULK_SLEEP:-0}" COHORT_SIZE="${COHORT_SIZE:-1200}" COHORT_SIZE_TOTAL="${COHORT_SIZE_TOTAL:-1200}" COHORT_SIZE_FAIL="${COHORT_SIZE_FAIL:-0}" \
     SYSTEMCTL_LOG="$FIXTURE/systemctl.log" SYSTEMCTL_STATE="$FIXTURE/systemctl-state" PSQL_LOG="$FIXTURE/psql.log" PYTHON_LOG="$FIXTURE/python.log" TIMEOUT_LOG="$FIXTURE/timeout.log" CURL_LOG="$FIXTURE/curl.log" CURL_TEXT_LOG="$FIXTURE/curl-text.log" \
     WEEKEND_REFRESH_SKIP_IF_COMPLETED_WITHIN_HOURS="${WEEKEND_REFRESH_SKIP_IF_COMPLETED_WITHIN_HOURS:-}" WEEKEND_REFRESH_MAX_EXCLUDED_PCT="${WEEKEND_REFRESH_MAX_EXCLUDED_PCT:-25}" WEEKEND_REFRESH_TIMEOUT="${WEEKEND_REFRESH_TIMEOUT:-0}" \
     WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS="${WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS:-0}" WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS="${WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS:-3600}" WEEKEND_REFRESH_STALL_MINUTES="${WEEKEND_REFRESH_STALL_MINUTES:-45}" WEEKEND_REFRESH_QUIESCE_ATTEMPTS="${WEEKEND_REFRESH_QUIESCE_ATTEMPTS:-2}" WEEKEND_REFRESH_QUIESCE_SLEEP="${WEEKEND_REFRESH_QUIESCE_SLEEP:-0}" \
@@ -160,8 +162,8 @@ partial_exclusion_proceeds() {
     rm -rf "$FIXTURE"
 }
 all_excluded_aborts() { local rc=0; make_fixture; run_wrapper all-excluded || rc=$?; if [[ "$rc" -ne 0 && ! -s "$FIXTURE/systemctl.log" ]] && [[ -s "$FIXTURE/curl.log" ]]; then ok 'all exclusions abort before engine access'; else bad "all excluded (rc=$rc)"; fi; rm -rf "$FIXTURE"; }
-ceiling_breach_aborts() { local rc=0; make_fixture; run_wrapper ceiling || rc=$?; if [[ "$rc" -ne 0 && ! -s "$FIXTURE/systemctl.log" ]] && grep -q '33%' "$FIXTURE/curl.log"; then ok 'exclusion ceiling breach aborts with percentage'; else bad "ceiling breach (rc=$rc)"; fi; rm -rf "$FIXTURE"; }
-ceiling_honoured_just_under_limit() { local rc=0; make_fixture; WEEKEND_REFRESH_MAX_EXCLUDED_PCT=34 run_wrapper ceiling || rc=$?; if [[ "$rc" -eq 0 ]] && grep -q 'bulk_refresh_winners.py --all' "$FIXTURE/python.log"; then ok 'raised ceiling permits partial cohort'; else bad "ceiling honoured (rc=$rc)"; fi; rm -rf "$FIXTURE"; }
+ceiling_breach_aborts() { local rc=0; make_fixture; COHORT_SIZE_TOTAL=1200 COHORT_SIZE=800 run_wrapper ceiling || rc=$?; if [[ "$rc" -ne 0 && ! -s "$FIXTURE/systemctl.log" ]] && grep -q '33%' "$FIXTURE/curl.log"; then ok 'exclusion ceiling breach aborts with percentage'; else bad "ceiling breach (rc=$rc)"; fi; rm -rf "$FIXTURE"; }
+ceiling_honoured_just_under_limit() { local rc=0; make_fixture; WEEKEND_REFRESH_MAX_EXCLUDED_PCT=34 COHORT_SIZE_TOTAL=1200 COHORT_SIZE=800 run_wrapper ceiling || rc=$?; if [[ "$rc" -eq 0 ]] && grep -q 'bulk_refresh_winners.py --all' "$FIXTURE/python.log"; then ok 'raised ceiling permits partial cohort'; else bad "ceiling honoured (rc=$rc)"; fi; rm -rf "$FIXTURE"; }
 unbounded_by_default() { local rc=0; make_fixture; run_wrapper healthy || rc=$?; if [[ "$rc" -eq 0 && ! -s "$FIXTURE/timeout.log" ]] && grep -q 'bulk_refresh_winners.py --all' "$FIXTURE/python.log"; then ok 'default refresh is unbounded'; else bad "unbounded default (rc=$rc)"; fi; rm -rf "$FIXTURE"; }
 explicit_timeout_override_wraps() { local rc=0; make_fixture; WEEKEND_REFRESH_TIMEOUT=60 run_wrapper healthy || rc=$?; if [[ "$rc" -eq 0 ]] && grep -q '^60 ' "$FIXTURE/timeout.log"; then ok 'explicit timeout override wraps refresh'; else bad "timeout override (rc=$rc)"; fi; rm -rf "$FIXTURE"; }
 watchdog_stall_alerts_once() {
@@ -171,7 +173,7 @@ watchdog_stall_alerts_once() {
 }
 watchdog_reports_winner_total_not_instrument_count() {
     local rc=0; make_fixture; BULK_SLEEP=1 WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS=1 COHORT_SIZE=1200 WATCHDOG_PROGRESS='300|1' run_wrapper healthy || rc=$?
-    if [[ "$rc" -eq 0 ]] && grep -q 'Refresh cohort size: 1200 stale winners' "$FIXTURE/log" && grep -q 'processed 300/1200' "$FIXTURE/log"; then ok 'watchdog denominator is the winner count, not the instrument count'; else bad "watchdog total (rc=$rc; log=$(grep -i 'watchdog\|cohort size' "$FIXTURE/log" 2>/dev/null))"; fi
+    if [[ "$rc" -eq 0 ]] && grep -q 'Refresh cohort size: 1200/1200 stale winners' "$FIXTURE/log" && grep -q 'processed 300/1200' "$FIXTURE/log"; then ok 'watchdog denominator is the winner count, not the instrument count'; else bad "watchdog total (rc=$rc; log=$(grep -i 'watchdog\|cohort size' "$FIXTURE/log" 2>/dev/null))"; fi
     rm -rf "$FIXTURE"
 }
 watchdog_stalls_before_first_commit() {
@@ -181,7 +183,7 @@ watchdog_stalls_before_first_commit() {
 }
 cohort_sizing_failure_is_nonfatal() {
     local rc=0; make_fixture; COHORT_SIZE_FAIL=1 run_wrapper healthy || rc=$?
-    if [[ "$rc" -eq 0 ]] && grep -q 'could not size the refresh cohort' "$FIXTURE/log" && grep -q 'bulk_refresh_winners.py --all' "$FIXTURE/python.log"; then ok 'cohort-sizing query failure warns but does not block the sweep'; else bad "cohort sizing failure (rc=$rc)"; fi
+    if [[ "$rc" -eq 0 ]] && grep -q 'could not size the winner cohort' "$FIXTURE/log" && grep -q 'bulk_refresh_winners.py --all' "$FIXTURE/python.log"; then ok 'cohort-sizing query failure warns but does not block the sweep'; else bad "cohort sizing failure (rc=$rc)"; fi
     rm -rf "$FIXTURE"
 }
 malformed_surviving_cohort_aborts() {
@@ -197,6 +199,44 @@ watchdog_query_failure_is_nonfatal() {
 engine_resume_assertion() {
     local rc=0; make_fixture; NEVER_ACTIVE=1 run_wrapper healthy || rc=$?
     if [[ "$rc" -ne 0 ]] && grep -q 'Engine restart FAILED' "$FIXTURE/curl.log"; then ok 'engine restart requires active state'; else bad "engine restart assertion (rc=$rc)"; fi
+    rm -rf "$FIXTURE"
+}
+
+# --- guards added from the cross-vendor review of PR #1282 ---
+excluded_mtime_does_not_mask_stale_survivors() {
+    # Structural assertion (the stub harness replaces python wholesale, so the heredoc's own
+    # logic is not otherwise reachable): only surviving files may feed the global mtime check.
+    if grep -Fq 'file_mtime = path.stat().st_mtime' "$SCRIPT" && grep -Fq 'mtimes.append(file_mtime)' "$SCRIPT" && ! grep -Fq 'mtimes.append(path.stat().st_mtime)' "$SCRIPT"; then ok 'global freshness check consumes surviving-file mtimes only'; else bad 'excluded-file mtime can still mask stale survivors'; fi
+}
+low_root_share_but_high_winner_share_aborts() {
+    # 1 of 4 roots excluded clears a 25% ROOT ceiling, but that root holds two-thirds of the
+    # winners. The ceiling must fail closed on the winner share, which is the population the
+    # completion marker claims to have refreshed.
+    local rc=0; make_fixture; COHORT_SIZE_TOTAL=1200 COHORT_SIZE=400 run_wrapper partial || rc=$?
+    if [[ "$rc" -ne 0 && ! -s "$FIXTURE/systemctl.log" ]] && grep -q 'excluded winner share 66%' "$FIXTURE/log"; then ok 'ceiling fails closed on winner share even when the root share passes'; else bad "winner-share ceiling (rc=$rc)"; fi
+    rm -rf "$FIXTURE"
+}
+nonnumeric_tunable_aborts_before_engine_touch() {
+    local rc=0; make_fixture; WEEKEND_REFRESH_QUIESCE_ATTEMPTS=oops run_wrapper healthy || rc=$?
+    if [[ "$rc" -ne 0 && ! -s "$FIXTURE/systemctl.log" && ! -s "$FIXTURE/python.log" ]]; then ok 'a non-numeric tunable aborts before the engine can be stopped'; else bad "tunable validation (rc=$rc)"; fi
+    rm -rf "$FIXTURE"
+}
+sigterm_during_refresh_restarts_engine() {
+    # An unbounded run makes `systemctl stop` a routine operation. Bash defers traps during a
+    # FOREGROUND command, so this asserts the refresh is waited on, not run in the foreground.
+    local rc=0 pid script_pid=""; make_fixture
+    BULK_SLEEP=30 run_wrapper healthy & pid=$!
+    # $pid is run_wrapper's subshell; the wrapper script itself is its child. Signal the
+    # script, not the subshell, or the trap under test never sees anything.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        script_pid="$(pgrep -P "$pid" 2>/dev/null | head -1)"
+        [[ -n "$script_pid" ]] && break
+        sleep 0.5
+    done
+    sleep 2
+    kill -TERM "${script_pid:-$pid}" 2>/dev/null
+    wait "$pid" 2>/dev/null || rc=$?
+    if [[ "$rc" -ne 0 ]] && grep -q 'Received SIGTERM; stopping refresh' "$FIXTURE/log" && grep -q -- '--user start ralph-engine' "$FIXTURE/systemctl.log"; then ok 'SIGTERM during the refresh restarts the engine instead of leaving it down'; else bad "sigterm handling (rc=$rc)"; fi
     rm -rf "$FIXTURE"
 }
 
@@ -230,5 +270,9 @@ cohort_sizing_failure_is_nonfatal
 malformed_surviving_cohort_aborts
 watchdog_query_failure_is_nonfatal
 engine_resume_assertion
+excluded_mtime_does_not_mask_stale_survivors
+low_root_share_but_high_winner_share_aborts
+nonnumeric_tunable_aborts_before_engine_touch
+sigterm_during_refresh_restarts_engine
 echo "PASS=$PASS FAIL=$FAIL"
 (( FAIL == 0 ))

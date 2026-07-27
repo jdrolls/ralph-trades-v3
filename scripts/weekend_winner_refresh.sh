@@ -41,6 +41,28 @@ if [[ -f "$ENV_FILE" ]]; then
     [[ -n "$TELEGRAM_CHAT_ID" ]] || TELEGRAM_CHAT_ID="$(grep '^TELEGRAM_CHAT_ID=' "$ENV_FILE" | cut -d= -f2- || true)"
 fi
 
+# Validate every numeric tunable BEFORE the engine can be stopped. These values are used as
+# bare arithmetic inside the EXIT handler's restart loop; under `set -u` a non-numeric value
+# aborts that handler after it has already cleared its own trap, leaving a stopped engine down.
+# Failing here — before anything disruptive — is the only safe place to catch it.
+for _setting in WEEKEND_REFRESH_HARD_FLOOR_DAYS:HARD_FLOOR_DAYS WEEKEND_REFRESH_MAX_EXCLUDED_PCT:MAX_EXCLUDED_PCT \
+    WEEKEND_REFRESH_WORKERS:WORKERS WEEKEND_REFRESH_TIMEOUT:REFRESH_TIMEOUT \
+    WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS:WATCHDOG_INTERVAL_SECONDS \
+    WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS:HEARTBEAT_INTERVAL_SECONDS \
+    WEEKEND_REFRESH_STALL_MINUTES:STALL_MINUTES \
+    WEEKEND_REFRESH_QUIESCE_ATTEMPTS:QUIESCE_ATTEMPTS WEEKEND_REFRESH_QUIESCE_SLEEP:QUIESCE_SLEEP; do
+    _env_name="${_setting%%:*}"
+    _var_name="${_setting#*:}"
+    if ! [[ "${!_var_name}" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: ${_env_name} must be a non-negative integer (got '${!_var_name}')" >&2
+        exit 1
+    fi
+done
+if (( QUIESCE_ATTEMPTS < 1 )); then
+    echo "ERROR: WEEKEND_REFRESH_QUIESCE_ATTEMPTS must be at least 1" >&2
+    exit 1
+fi
+
 timestamp() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
 log() {
     mkdir -p "$(dirname "$WORK_LOG")"
@@ -198,7 +220,7 @@ for symbol in symbols:
             raise ValueError("empty parquet")
         index = pd.to_datetime(frame.index, utc=True, errors="raise")
         span_days = (index.max() - index.min()).total_seconds() / 86400
-        mtimes.append(path.stat().st_mtime)
+        file_mtime = path.stat().st_mtime
     except Exception as exc:
         exclusions.append((symbol, f"unreadable {path.name}: {exc}"))
         continue
@@ -206,6 +228,11 @@ for symbol in symbols:
         exclusions.append((symbol, f"span {span_days:.1f}d is below hard floor {hard_floor:.1f}d"))
     else:
         surviving.append(symbol)
+        # Only SURVIVING files feed the global freshness check. Counting the mtime of an
+        # excluded file would let one freshly-written but too-short parquet hold max(mtimes)
+        # current while every instrument actually being scored is stale, so the global
+        # fail-closed gate would pass on data none of the refreshed instruments use.
+        mtimes.append(file_mtime)
         if span_days < warn_floor:
             warnings.append(f"{symbol}: span {span_days:.1f}d is below target {warn_floor:.1f}d")
         else:
@@ -221,7 +248,7 @@ if mtimes:
     else:
         print(f"OK|newest-cache|age={newest_age_hours:.1f}h")
 else:
-    global_fatals.append("no readable cohort parquet files")
+    global_fatals.append("no surviving cohort parquet files")
 
 for warning in warnings:
     print(f"WARNING|{warning}")
@@ -298,9 +325,40 @@ if [[ ! "$SURVIVING_CSV" =~ ^[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*$ ]]; then
     fi
     exit 1
 fi
-if (( EXCLUDED_PCT > 10#$MAX_EXCLUDED_PCT )); then
-    log "ERROR: excluded share ${EXCLUDED_PCT}% exceeds ceiling ${MAX_EXCLUDED_PCT}%; engine was not queried or stopped"
-    if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0AExcluded ${COHORT_EXCLUDED}/${COHORT_TOTAL} (${EXCLUDED_PCT}%), above ${MAX_EXCLUDED_PCT}% ceiling: <pre>$(html_escape "$EXCLUDED_SUMMARY")</pre>%0AEngine was not touched."; then
+# The ceiling must be measured in WINNERS, not instrument roots. Roots carry wildly unequal
+# populations — ES and NQ alone hold ~2,600 of ~20,000 non-archived winners — so a root-share
+# ceiling would happily pass a sweep that skipped most of the population and then write a
+# completion marker as if it were full. Size both cohorts here, BEFORE the engine is touched,
+# so the gate and the watchdog denominator come from the same measurement.
+count_stale_winners() {
+    local predicate="$1" raw
+    raw="$(PGPASSWORD="${PGPASSWORD:-ralph}" "$PSQL" -h localhost -U ralph -d ralph -tAc \
+        "SELECT count(*) FROM winners WHERE status != 'archived'
+         AND (fresh_score_at IS NULL OR fresh_score_at < NOW() - INTERVAL '1 days')${predicate}" \
+        2>>"$WORK_LOG")" || return 1
+    raw="${raw//[[:space:]]/}"
+    [[ "$raw" =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "$raw"
+}
+COHORT_WINNERS_TOTAL=""
+REFRESH_TOTAL=0
+COHORT_WINNERS_TOTAL="$(count_stale_winners "")" || COHORT_WINNERS_TOTAL=""
+REFRESH_TOTAL="$(count_stale_winners " AND split_part(instrument_id, '.', 1) = ANY(string_to_array('${SURVIVING_CSV}', ','))")" || REFRESH_TOTAL=""
+if [[ "$COHORT_WINNERS_TOTAL" =~ ^[0-9]+$ && "$REFRESH_TOTAL" =~ ^[0-9]+$ && "$COHORT_WINNERS_TOTAL" -gt 0 && "$REFRESH_TOTAL" -le "$COHORT_WINNERS_TOTAL" ]]; then
+    EXCLUDED_WINNERS=$(( COHORT_WINNERS_TOTAL - REFRESH_TOTAL ))
+    EXCLUDED_WINNER_PCT=$(( EXCLUDED_WINNERS * 100 / COHORT_WINNERS_TOTAL ))
+    log "Refresh cohort size: ${REFRESH_TOTAL}/${COHORT_WINNERS_TOTAL} stale winners (${EXCLUDED_WINNER_PCT}% excluded by winner count) across ${SURVIVING_CSV}"
+else
+    # Never fail OPEN on a sizing failure: fall back to the root-share measure, which is
+    # coarse but still fail-closed, and say so loudly.
+    log "WARNING: could not size the winner cohort; falling back to the ${EXCLUDED_PCT}% instrument-root share for the exclusion ceiling and disabling watchdog ETA"
+    EXCLUDED_WINNERS=""
+    EXCLUDED_WINNER_PCT="$EXCLUDED_PCT"
+    REFRESH_TOTAL=0
+fi
+if (( EXCLUDED_WINNER_PCT > 10#$MAX_EXCLUDED_PCT )); then
+    log "ERROR: excluded winner share ${EXCLUDED_WINNER_PCT}% exceeds ceiling ${MAX_EXCLUDED_PCT}%; engine was not queried or stopped"
+    if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0AExcluded ${EXCLUDED_WINNERS:-$COHORT_EXCLUDED} winners (${EXCLUDED_WINNER_PCT}%), above the ${MAX_EXCLUDED_PCT}% ceiling.%0AInstruments: <pre>$(html_escape "$EXCLUDED_SUMMARY")</pre>%0AEngine was not touched."; then
         PREFLIGHT_FAILURE_REPORTED=true
     fi
     exit 1
@@ -397,14 +455,7 @@ watchdog() {
 }
 
 mkdir -p "$STATE_DIR"
-if ! [[ "$REFRESH_TIMEOUT" =~ ^[0-9]+$ ]]; then
-    log "ERROR: WEEKEND_REFRESH_TIMEOUT must be a non-negative integer"
-    exit 1
-fi
-if ! [[ "$WATCHDOG_INTERVAL_SECONDS" =~ ^[0-9]+$ && "$HEARTBEAT_INTERVAL_SECONDS" =~ ^[0-9]+$ && "$STALL_MINUTES" =~ ^[0-9]+$ ]]; then
-    log "ERROR: watchdog settings must be non-negative integers"
-    exit 1
-fi
+# Numeric tunables were validated at the top of the script, before the engine could be stopped.
 if [[ "$REFRESH_TIMEOUT" -eq 0 ]]; then
     log "Starting bulk_refresh_winners.py --all with $WORKERS workers (unbounded)"
 else
@@ -412,35 +463,38 @@ else
 fi
 REFRESH_START=$(date +%s)
 REFRESH_START_TIMESTAMP="$(date -u '+%Y-%m-%d %H:%M:%S+00')"
-# The watchdog reports winners processed, so its denominator must be the WINNER count for the
-# surviving cohort — COHORT_TOTAL counts instruments and would render "4000/39". Mirror the
-# scorer's own default --stale-days 1 predicate so the two agree on what "remaining" means.
-REFRESH_TOTAL=0
-REFRESH_TOTAL_SQL="SELECT count(*) FROM winners WHERE status != 'archived'
-    AND (fresh_score_at IS NULL OR fresh_score_at < NOW() - INTERVAL '1 days')
-    AND split_part(instrument_id, '.', 1) = ANY(string_to_array('${SURVIVING_CSV}', ','))"
-REFRESH_TOTAL_RAW="$(PGPASSWORD="${PGPASSWORD:-ralph}" "$PSQL" -h localhost -U ralph -d ralph -tAc "$REFRESH_TOTAL_SQL" 2>>"$WORK_LOG")" || true
-REFRESH_TOTAL_RAW="${REFRESH_TOTAL_RAW//[[:space:]]/}"
-if [[ "$REFRESH_TOTAL_RAW" =~ ^[0-9]+$ ]]; then
-    REFRESH_TOTAL="$REFRESH_TOTAL_RAW"
-    log "Refresh cohort size: ${REFRESH_TOTAL} stale winners across ${SURVIVING_CSV}"
-else
-    log "WARNING: could not size the refresh cohort (got '${REFRESH_TOTAL_RAW:-empty}'); watchdog ETA will be unavailable"
-fi
+# REFRESH_TOTAL was measured before the engine was stopped, alongside the exclusion ceiling.
 if (( WATCHDOG_INTERVAL_SECONDS > 0 )); then
     watchdog "$REFRESH_START" "$REFRESH_START_TIMESTAMP" "$REFRESH_TOTAL" &
     WATCHDOG_PID=$!
 fi
-if [[ "$REFRESH_TIMEOUT" -eq 0 ]]; then
-    "$PYTHON" "$SCRIPT_DIR/bulk_refresh_winners.py" \
-        --all --workers "$WORKERS" --trigger weekly --instruments "$SURVIVING_CSV" --stale-first \
-        2>&1 | tee "$REFRESH_LOG" | tail -300 >>"$WORK_LOG"
-else
-    timeout "$REFRESH_TIMEOUT" "$PYTHON" "$SCRIPT_DIR/bulk_refresh_winners.py" \
-        --all --workers "$WORKERS" --trigger weekly --instruments "$SURVIVING_CSV" --stale-first \
-        2>&1 | tee "$REFRESH_LOG" | tail -300 >>"$WORK_LOG"
-fi
-REFRESH_EXIT=${PIPESTATUS[0]}
+# Run the scorer in the BACKGROUND and `wait` on it rather than calling it in the foreground.
+# Bash defers trapped signals until a foreground command finishes, so with an unbounded ~30h
+# run a `systemctl stop` (KillMode=mixed → SIGTERM to this shell only) would be swallowed until
+# TimeoutStopSec expired and systemd SIGKILLed the whole cgroup — skipping the EXIT trap and
+# leaving the trading engine stopped. `wait` IS interruptible, so the TERM handler below runs
+# promptly, kills the scorer, and lets cleanup_and_restart_engine bring the engine back.
+run_refresh() {
+    if [[ "$REFRESH_TIMEOUT" -eq 0 ]]; then
+        "$PYTHON" "$SCRIPT_DIR/bulk_refresh_winners.py" \
+            --all --workers "$WORKERS" --trigger weekly --instruments "$SURVIVING_CSV" --stale-first \
+            2>&1 | tee "$REFRESH_LOG" | tail -300 >>"$WORK_LOG"
+    else
+        timeout "$REFRESH_TIMEOUT" "$PYTHON" "$SCRIPT_DIR/bulk_refresh_winners.py" \
+            --all --workers "$WORKERS" --trigger weekly --instruments "$SURVIVING_CSV" --stale-first \
+            2>&1 | tee "$REFRESH_LOG" | tail -300 >>"$WORK_LOG"
+    fi
+    exit "${PIPESTATUS[0]}"
+}
+run_refresh &
+REFRESH_PID=$!
+trap 'log "Received SIGTERM; stopping refresh"; kill "$REFRESH_PID" 2>/dev/null; exit 143' TERM
+trap 'log "Received SIGINT; stopping refresh"; kill "$REFRESH_PID" 2>/dev/null; exit 130' INT
+REFRESH_EXIT=0
+wait "$REFRESH_PID" || REFRESH_EXIT=$?
+REFRESH_PID=""
+trap 'log "Received SIGTERM"; exit 143' TERM
+trap 'log "Received SIGINT"; exit 130' INT
 stop_watchdog
 REFRESH_MIN=$(( ($(date +%s) - REFRESH_START) / 60 ))
 
