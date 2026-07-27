@@ -1,4 +1,6 @@
 {
+  "gate_blind": false,
+  "gate_present_rows": 697,
   "label_counts": {
     "BRACKET_FLIP": 53,
     "FRAME_OFFSET": 175,
