@@ -1,9 +1,9 @@
 #!/bin/bash
-# Weekend full-population winner refresh (issue #1199).
+# Weekend full-population winner refresh (issues #1199, #1276, #1277).
 #
 # Data backfill is deliberately separate and runs on the gateway-owning host.
-# This discovery-host wrapper only validates the existing stitched cache, then
-# pauses the engine and runs bulk_refresh_winners.py --all unchanged.
+# This discovery-host wrapper validates the existing stitched cache, then pauses
+# the engine and refreshes only the cohort whose cache passed preflight.
 
 set -uo pipefail
 
@@ -25,8 +25,12 @@ ENGINE_UNIT="${WEEKEND_REFRESH_ENGINE_UNIT:-ralph-engine}"
 HARD_FLOOR_DAYS="${WEEKEND_REFRESH_HARD_FLOOR_DAYS:-60}"
 WARN_FLOOR_DAYS="${WEEKEND_REFRESH_WARN_FLOOR_DAYS:-300}"
 MAX_NEWEST_MTIME_HOURS="${WEEKEND_REFRESH_MAX_MTIME_HOURS:-48}"
+MAX_EXCLUDED_PCT="${WEEKEND_REFRESH_MAX_EXCLUDED_PCT:-25}"
 WORKERS="${WEEKEND_REFRESH_WORKERS:-14}"
-REFRESH_TIMEOUT="${WEEKEND_REFRESH_TIMEOUT:-50400}" # 14h
+REFRESH_TIMEOUT="${WEEKEND_REFRESH_TIMEOUT:-0}"
+WATCHDOG_INTERVAL_SECONDS="${WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS:-300}"
+HEARTBEAT_INTERVAL_SECONDS="${WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS:-3600}"
+STALL_MINUTES="${WEEKEND_REFRESH_STALL_MINUTES:-45}"
 QUIESCE_ATTEMPTS="${WEEKEND_REFRESH_QUIESCE_ATTEMPTS:-30}"
 QUIESCE_SLEEP="${WEEKEND_REFRESH_QUIESCE_SLEEP:-2}"
 
@@ -67,18 +71,44 @@ html_escape() {
 }
 systemctl_user() { "$SYSTEMCTL" --user "$@"; }
 
+WATCHDOG_PID=""
+stop_watchdog() {
+    if [[ -n "$WATCHDOG_PID" ]]; then
+        kill "$WATCHDOG_PID" 2>/dev/null || true
+        wait "$WATCHDOG_PID" 2>/dev/null || true
+        WATCHDOG_PID=""
+    fi
+}
+
 ENGINE_WAS_RUNNING=false
 DISRUPTIVE_RUN_STARTED=false
 PREFLIGHT_FAILURE_REPORTED=false
 cleanup_and_restart_engine() {
     local exit_code=$?
+    local restart_exit=0 attempt ENGINE_STATE ENGINE_STATE_EXIT
     trap - EXIT
+    stop_watchdog
     if [[ "$DISRUPTIVE_RUN_STARTED" == "true" && "$ENGINE_WAS_RUNNING" == "true" ]]; then
         log "Restarting $ENGINE_UNIT..."
-        local restart_exit=0
         systemctl_user start "$ENGINE_UNIT" 2>>"$WORK_LOG" || restart_exit=$?
-        if [[ "$restart_exit" -ne 0 ]]; then
+        if [[ "$restart_exit" -eq 0 ]]; then
+            for ((attempt = 1; attempt <= QUIESCE_ATTEMPTS; attempt++)); do
+                ENGINE_STATE=""
+                ENGINE_STATE_EXIT=0
+                ENGINE_STATE="$(systemctl_user show "$ENGINE_UNIT" -p ActiveState --value 2>>"$WORK_LOG")" || ENGINE_STATE_EXIT=$?
+                if [[ "$ENGINE_STATE_EXIT" -eq 0 && "$ENGINE_STATE" == "active" ]]; then
+                    break
+                fi
+                sleep "$QUIESCE_SLEEP"
+            done
+            if [[ "${ENGINE_STATE:-}" != "active" || "$ENGINE_STATE_EXIT" -ne 0 ]]; then
+                restart_exit=1
+                log "ERROR: $ENGINE_UNIT restart did not become active (exit $ENGINE_STATE_EXIT, state=${ENGINE_STATE:-unknown})"
+            fi
+        else
             log "ERROR: $ENGINE_UNIT restart failed (exit $restart_exit)"
+        fi
+        if [[ "$restart_exit" -ne 0 ]]; then
             send_telegram "❌ <b>Weekend Refresh: Engine restart FAILED</b>%0AManual intervention: <code>systemctl --user start ${ENGINE_UNIT}</code>"
             [[ "$exit_code" -ne 0 ]] || exit_code="$restart_exit"
         fi
@@ -151,14 +181,16 @@ hard_floor = float(sys.argv[2])
 warn_floor = float(sys.argv[3])
 max_mtime_hours = float(sys.argv[4])
 symbols = sys.argv[5:]
-errors = []
+exclusions = []
 warnings = []
 mtimes = []
+surviving = []
+global_fatals = []
 
 for symbol in symbols:
     path = cache_dir / f"{symbol}_stitched.parquet"
     if not path.is_file():
-        errors.append(f"{symbol}: missing {path.name}")
+        exclusions.append((symbol, f"missing {path.name}"))
         continue
     try:
         frame = pd.read_parquet(path, columns=[])
@@ -168,37 +200,67 @@ for symbol in symbols:
         span_days = (index.max() - index.min()).total_seconds() / 86400
         mtimes.append(path.stat().st_mtime)
     except Exception as exc:
-        errors.append(f"{symbol}: unreadable {path.name}: {exc}")
+        exclusions.append((symbol, f"unreadable {path.name}: {exc}"))
         continue
     if span_days < hard_floor:
-        errors.append(f"{symbol}: span {span_days:.1f}d is below hard floor {hard_floor:.1f}d")
-    elif span_days < warn_floor:
-        warnings.append(f"{symbol}: span {span_days:.1f}d is below target {warn_floor:.1f}d")
+        exclusions.append((symbol, f"span {span_days:.1f}d is below hard floor {hard_floor:.1f}d"))
     else:
-        print(f"OK|{symbol}|span={span_days:.1f}d")
+        surviving.append(symbol)
+        if span_days < warn_floor:
+            warnings.append(f"{symbol}: span {span_days:.1f}d is below target {warn_floor:.1f}d")
+        else:
+            print(f"OK|{symbol}|span={span_days:.1f}d")
 
 if mtimes:
     newest_age_hours = (time.time() - max(mtimes)) / 3600
     if newest_age_hours >= max_mtime_hours:
-        errors.append(
+        global_fatals.append(
             f"newest cohort parquet is {newest_age_hours:.1f}h old "
             f"(must be <{max_mtime_hours:.1f}h)"
         )
     else:
         print(f"OK|newest-cache|age={newest_age_hours:.1f}h")
 else:
-    errors.append("no readable cohort parquet files")
+    global_fatals.append("no readable cohort parquet files")
 
 for warning in warnings:
     print(f"WARNING|{warning}")
-for error in errors:
+for symbol, reason in exclusions:
+    print(f"EXCLUDE|{symbol}|{reason}")
+for error in global_fatals:
     print(f"ERROR|{error}")
-raise SystemExit(1 if errors else 0)
+print(f"SURVIVING|{','.join(surviving)}")
+print(f"COHORT|{len(symbols)}|{len(exclusions)}")
+raise SystemExit(1 if global_fatals else 0)
 PY
 )" || PREFLIGHT_EXIT=$?
 
+SURVIVING_CSV=""
+COHORT_TOTAL=""
+COHORT_EXCLUDED=""
+EXCLUDED_DETAILS=()
+PREFLIGHT_VERDICT_INVALID=false
 while IFS= read -r line; do
     [[ -n "$line" ]] && log "Cache preflight: $line"
+    case "$line" in
+        EXCLUDE\|*)
+            exclusion="${line#EXCLUDE|}"
+            exclusion_symbol="${exclusion%%|*}"
+            exclusion_reason="${exclusion#*|}"
+            if [[ -z "$exclusion_symbol" || "$exclusion_reason" == "$exclusion" ]]; then
+                PREFLIGHT_VERDICT_INVALID=true
+            else
+                EXCLUDED_DETAILS+=("$exclusion_symbol: $exclusion_reason")
+            fi
+            ;;
+        SURVIVING\|*) SURVIVING_CSV="${line#SURVIVING|}" ;;
+        COHORT\|*)
+            cohort_counts="${line#COHORT|}"
+            COHORT_TOTAL="${cohort_counts%%|*}"
+            COHORT_EXCLUDED="${cohort_counts#*|}"
+            [[ "$COHORT_EXCLUDED" == "$cohort_counts" ]] && PREFLIGHT_VERDICT_INVALID=true
+            ;;
+    esac
 done <<<"$PREFLIGHT_OUTPUT"
 if [[ "$PREFLIGHT_EXIT" -ne 0 ]]; then
     log "ERROR: cache preflight failed; engine was not queried or stopped"
@@ -207,9 +269,45 @@ if [[ "$PREFLIGHT_EXIT" -ne 0 ]]; then
     fi
     exit "$PREFLIGHT_EXIT"
 fi
+if [[ "$PREFLIGHT_VERDICT_INVALID" == "true" || ! "$COHORT_TOTAL" =~ ^[0-9]+$ || ! "$COHORT_EXCLUDED" =~ ^[0-9]+$ || "$COHORT_TOTAL" -eq 0 || "$COHORT_EXCLUDED" -gt "$COHORT_TOTAL" || ! "$MAX_EXCLUDED_PCT" =~ ^[0-9]+$ ]]; then
+    log "ERROR: cache preflight emitted an invalid verdict; engine was not queried or stopped"
+    if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0AInvalid cache preflight verdict. Engine was not touched."; then
+        PREFLIGHT_FAILURE_REPORTED=true
+    fi
+    exit 1
+fi
+EXCLUDED_PCT=$(( COHORT_EXCLUDED * 100 / COHORT_TOTAL ))
+EXCLUDED_SUMMARY="none"
+if [[ "${#EXCLUDED_DETAILS[@]}" -gt 0 ]]; then
+    EXCLUDED_SUMMARY="$(IFS='; '; echo "${EXCLUDED_DETAILS[*]}")"
+    log "WARNING: excluding ${EXCLUDED_SUMMARY} (${COHORT_EXCLUDED}/${COHORT_TOTAL}, ${EXCLUDED_PCT}%)"
+fi
+if [[ -z "$SURVIVING_CSV" ]]; then
+    log "ERROR: cache preflight left no surviving instruments; engine was not queried or stopped"
+    if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0ANo surviving instruments after exclusions: <pre>$(html_escape "$EXCLUDED_SUMMARY")</pre>%0AEngine was not touched."; then
+        PREFLIGHT_FAILURE_REPORTED=true
+    fi
+    exit 1
+fi
+# SURVIVING_CSV is interpolated into the watchdog's cohort-sizing SQL below, so constrain it to
+# the instrument-root alphabet before it is trusted anywhere.
+if [[ ! "$SURVIVING_CSV" =~ ^[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*$ ]]; then
+    log "ERROR: cache preflight returned a malformed surviving cohort ('${SURVIVING_CSV}'); engine was not queried or stopped"
+    if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0AMalformed surviving cohort: <pre>$(html_escape "$SURVIVING_CSV")</pre>%0AEngine was not touched."; then
+        PREFLIGHT_FAILURE_REPORTED=true
+    fi
+    exit 1
+fi
+if (( EXCLUDED_PCT > 10#$MAX_EXCLUDED_PCT )); then
+    log "ERROR: excluded share ${EXCLUDED_PCT}% exceeds ceiling ${MAX_EXCLUDED_PCT}%; engine was not queried or stopped"
+    if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0AExcluded ${COHORT_EXCLUDED}/${COHORT_TOTAL} (${EXCLUDED_PCT}%), above ${MAX_EXCLUDED_PCT}% ceiling: <pre>$(html_escape "$EXCLUDED_SUMMARY")</pre>%0AEngine was not touched."; then
+        PREFLIGHT_FAILURE_REPORTED=true
+    fi
+    exit 1
+fi
 
-log "Weekend Winner Refresh — cache preflight passed"
-send_telegram "🚀 <b>Weekend Winner Refresh STARTING</b>%0ACache preflight passed. Sequence: stop engine → full-population refresh → restart engine"
+log "Weekend Winner Refresh — cache preflight passed; surviving cohort: $SURVIVING_CSV"
+send_telegram "🚀 <b>Weekend Winner Refresh STARTING</b>%0ASurviving cohort: $(html_escape "$SURVIVING_CSV")%0AExcluded: $(html_escape "$EXCLUDED_SUMMARY") (${COHORT_EXCLUDED}/${COHORT_TOTAL}, ${EXCLUDED_PCT}%). Sequence: stop engine → refresh → restart engine"
 
 ENGINE_STATE=""
 ENGINE_STATE_EXIT=0
@@ -250,25 +348,118 @@ if [[ "$ENGINE_WAS_RUNNING" == "true" ]]; then
     fi
 fi
 
+watchdog() {
+    # run_epoch drives elapsed/rate/ETA arithmetic; run_stamp is the SQL-literal form of the
+    # same instant and is ONLY ever interpolated into the query. Keep them distinct — feeding
+    # the timestamp string into $(( )) aborts the whole watchdog on its first poll.
+    local run_epoch="$1" run_stamp="$2" total="$3" last_heartbeat=0 stalled=false
+    local query_output="" query_exit=0 processed="" since_commit="" now=0 elapsed=0 rate="" eta=""
+    while true; do
+        query_exit=0
+        query_output="$(PGPASSWORD="${PGPASSWORD:-ralph}" "$PSQL" -h localhost -U ralph -d ralph -tAc "SELECT count(*), COALESCE(EXTRACT(EPOCH FROM (NOW() - MAX(computed_at)))::bigint, -1) FROM winner_score_history WHERE trigger_type = 'weekly' AND computed_at >= '${run_stamp}'" 2>>"$WORK_LOG")" || query_exit=$?
+        if [[ "$query_exit" -ne 0 || ! "$query_output" =~ ^[[:space:]]*[0-9]+\|[-]?[0-9]+[[:space:]]*$ ]]; then
+            log "ERROR: refresh watchdog progress query failed (exit $query_exit, output=${query_output:-empty}); refresh continues"
+        else
+            query_output="${query_output//[[:space:]]/}"
+            processed="${query_output%%|*}"
+            since_commit="${query_output#*|}"
+            now="$(date +%s)"
+            elapsed=$(( now - run_epoch ))
+            rate="$(awk -v done="$processed" -v seconds="$elapsed" 'BEGIN { printf "%.1f", done * 60 / (seconds > 0 ? seconds : 1) }')"
+            eta="unknown"
+            if (( total > processed && processed > 0 )); then
+                eta="$(awk -v remaining="$((total - processed))" -v done="$processed" -v seconds="$elapsed" 'BEGIN { printf "%.1fm", remaining * seconds / done / 60 }')"
+            elif (( total == processed )); then
+                eta="0.0m"
+            fi
+            log "Refresh watchdog: processed ${processed}/${total}; rate ${rate} winners/min; ETA ${eta}; last commit ${since_commit}s ago"
+            if (( now - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS )); then
+                send_telegram "ℹ️ <b>Weekend Refresh heartbeat</b>%0AProcessed ${processed}/${total}; ${rate} winners/min; ETA ${eta}." || true
+                last_heartbeat="$now"
+            fi
+            # since_commit is -1 until the run's FIRST winner commits. Falling back to elapsed
+            # keeps a refresh that hangs before writing anything from being invisible to the
+            # stall detector — that hang is exactly the failure mode the timeout used to catch.
+            if (( since_commit < 0 )); then
+                since_commit="$elapsed"
+            fi
+            if (( since_commit > STALL_MINUTES * 60 )); then
+                if [[ "$stalled" != "true" ]]; then
+                    send_telegram "⚠️ <b>Weekend Refresh STALL</b>%0ANo weekly score commit for ${since_commit}s; refresh remains running." || true
+                    stalled=true
+                fi
+            else
+                stalled=false
+            fi
+        fi
+        sleep "$WATCHDOG_INTERVAL_SECONDS"
+    done
+}
+
 mkdir -p "$STATE_DIR"
-log "Starting bulk_refresh_winners.py --all with $WORKERS workers (timeout ${REFRESH_TIMEOUT}s)"
+if ! [[ "$REFRESH_TIMEOUT" =~ ^[0-9]+$ ]]; then
+    log "ERROR: WEEKEND_REFRESH_TIMEOUT must be a non-negative integer"
+    exit 1
+fi
+if ! [[ "$WATCHDOG_INTERVAL_SECONDS" =~ ^[0-9]+$ && "$HEARTBEAT_INTERVAL_SECONDS" =~ ^[0-9]+$ && "$STALL_MINUTES" =~ ^[0-9]+$ ]]; then
+    log "ERROR: watchdog settings must be non-negative integers"
+    exit 1
+fi
+if [[ "$REFRESH_TIMEOUT" -eq 0 ]]; then
+    log "Starting bulk_refresh_winners.py --all with $WORKERS workers (unbounded)"
+else
+    log "Starting bulk_refresh_winners.py --all with $WORKERS workers (timeout ${REFRESH_TIMEOUT}s)"
+fi
 REFRESH_START=$(date +%s)
-timeout "$REFRESH_TIMEOUT" "$PYTHON" "$SCRIPT_DIR/bulk_refresh_winners.py" \
-    --all --workers "$WORKERS" --trigger weekly \
-    2>&1 | tee "$REFRESH_LOG" | tail -300 >>"$WORK_LOG"
+REFRESH_START_TIMESTAMP="$(date -u '+%Y-%m-%d %H:%M:%S+00')"
+# The watchdog reports winners processed, so its denominator must be the WINNER count for the
+# surviving cohort — COHORT_TOTAL counts instruments and would render "4000/39". Mirror the
+# scorer's own default --stale-days 1 predicate so the two agree on what "remaining" means.
+REFRESH_TOTAL=0
+REFRESH_TOTAL_SQL="SELECT count(*) FROM winners WHERE status != 'archived'
+    AND (fresh_score_at IS NULL OR fresh_score_at < NOW() - INTERVAL '1 days')
+    AND split_part(instrument_id, '.', 1) = ANY(string_to_array('${SURVIVING_CSV}', ','))"
+REFRESH_TOTAL_RAW="$(PGPASSWORD="${PGPASSWORD:-ralph}" "$PSQL" -h localhost -U ralph -d ralph -tAc "$REFRESH_TOTAL_SQL" 2>>"$WORK_LOG")" || true
+REFRESH_TOTAL_RAW="${REFRESH_TOTAL_RAW//[[:space:]]/}"
+if [[ "$REFRESH_TOTAL_RAW" =~ ^[0-9]+$ ]]; then
+    REFRESH_TOTAL="$REFRESH_TOTAL_RAW"
+    log "Refresh cohort size: ${REFRESH_TOTAL} stale winners across ${SURVIVING_CSV}"
+else
+    log "WARNING: could not size the refresh cohort (got '${REFRESH_TOTAL_RAW:-empty}'); watchdog ETA will be unavailable"
+fi
+if (( WATCHDOG_INTERVAL_SECONDS > 0 )); then
+    watchdog "$REFRESH_START" "$REFRESH_START_TIMESTAMP" "$REFRESH_TOTAL" &
+    WATCHDOG_PID=$!
+fi
+if [[ "$REFRESH_TIMEOUT" -eq 0 ]]; then
+    "$PYTHON" "$SCRIPT_DIR/bulk_refresh_winners.py" \
+        --all --workers "$WORKERS" --trigger weekly --instruments "$SURVIVING_CSV" --stale-first \
+        2>&1 | tee "$REFRESH_LOG" | tail -300 >>"$WORK_LOG"
+else
+    timeout "$REFRESH_TIMEOUT" "$PYTHON" "$SCRIPT_DIR/bulk_refresh_winners.py" \
+        --all --workers "$WORKERS" --trigger weekly --instruments "$SURVIVING_CSV" --stale-first \
+        2>&1 | tee "$REFRESH_LOG" | tail -300 >>"$WORK_LOG"
+fi
 REFRESH_EXIT=${PIPESTATUS[0]}
+stop_watchdog
 REFRESH_MIN=$(( ($(date +%s) - REFRESH_START) / 60 ))
 
 if [[ "$REFRESH_EXIT" -ne 0 ]]; then
     if [[ "$REFRESH_EXIT" -eq 124 ]]; then
         log "ERROR: full-population refresh timed out after ${REFRESH_MIN}m"
+        if send_telegram "❌ <b>Weekend Refresh FAILED: timed out</b>%0ARefresh exceeded the explicit ${REFRESH_TIMEOUT}s timeout after ${REFRESH_MIN}m."; then PREFLIGHT_FAILURE_REPORTED=true; fi
+    elif [[ "$REFRESH_EXIT" -ge 128 ]]; then
+        REFRESH_SIGNAL=$(( REFRESH_EXIT - 128 ))
+        log "ERROR: full-population refresh was killed by signal ${REFRESH_SIGNAL} after ${REFRESH_MIN}m"
+        if send_telegram "❌ <b>Weekend Refresh FAILED: killed by signal</b>%0ASignal ${REFRESH_SIGNAL} after ${REFRESH_MIN}m."; then PREFLIGHT_FAILURE_REPORTED=true; fi
     else
         log "ERROR: full-population refresh failed after ${REFRESH_MIN}m (exit $REFRESH_EXIT)"
+        if send_telegram "❌ <b>Weekend Refresh FAILED: process error</b>%0AExit ${REFRESH_EXIT} after ${REFRESH_MIN}m."; then PREFLIGHT_FAILURE_REPORTED=true; fi
     fi
     exit "$REFRESH_EXIT"
 fi
 
 touch "$COMPLETION_MARKER"
-log "Weekend full-population refresh complete (${REFRESH_MIN}m); completion marker written"
-send_telegram "✅ <b>Weekend Winner Refresh Complete</b>%0AFull population refreshed in ${REFRESH_MIN}m. Engine restart follows."
+log "Weekend full-population refresh complete (${REFRESH_MIN}m); completion marker written for surviving cohort (${COHORT_EXCLUDED} excluded)"
+send_telegram "✅ <b>Weekend Winner Refresh Complete</b>%0ASurviving cohort refreshed in ${REFRESH_MIN}m. Excluded: $(html_escape "$EXCLUDED_SUMMARY") (${COHORT_EXCLUDED}/${COHORT_TOTAL}, ${EXCLUDED_PCT}%). Engine restart follows."
 exit 0
