@@ -188,11 +188,15 @@ DEFAULT_BRACKET_FLIP_TOL_TICKS = 2.0
 # targets (e.g. a stop placed at the wrong offset). That asymmetry is therefore worth GATING on.
 #
 # The threshold is DELIBERATELY UNSET (None => diagnostic recorded, gate inert). #1248's acceptance
-# criteria require the number to be "justified from child 2's labeled set rather than invented",
-# and #1246 (which builds that labeled set and populates `fidelity_evaluator_calibrations`) is
-# still OPEN with the table at ZERO rows. Every other constant in this gate was eyeballed off a
-# dry-run cohort, which is exactly how #1197 reached a confident wrong conclusion. Shipping the
-# machinery with no number is the honest state: #1246 sets it, calibrated, in one line.
+# criteria require the number to be "justified from child 2's labeled set rather than invented".
+# #1246 shipped that labeled set (43 seats, 1160 pairs) and #1248's own flip-only counterfactual
+# (scripts/score_bracket_flip_exclusion.py, docs/forward-testing/
+# 1248-bracket-flip-exclusion-counterfactual.md) checked it: only 2 of 43 seats carry enough
+# flips (>= DEFAULT_BRACKET_FLIP_ASYMMETRY_MIN_FLIPS below) to say anything, and both are close
+# to symmetric — no seat in the corpus demonstrates the one-sided signature this gate exists to
+# catch. Every other constant in this gate was eyeballed off a dry-run cohort, which is exactly
+# how #1197 reached a confident wrong conclusion. Staying at None with no positive example to
+# calibrate against is the honest state; re-score against a future corpus vintage before setting it.
 DEFAULT_BRACKET_FLIP_ASYMMETRY_MAX = None
 # Minimum flips before the asymmetry ratio means anything (2 flips split 2-0 is not evidence).
 # Same small-N discipline as the #1178 tail-guard floor.
@@ -1668,12 +1672,19 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
         # conclusion. Fail-CLOSED once a threshold IS set; no-op until then.
         #
         # The labeled set now EXISTS: #1256 shipped the corpus, #1257 wrote the first real
-        # calibration row, and #1258 published the per-seat mechanism report. What it does not
-        # yet contain is a flip-ONLY counterfactual — its FP definition removes BRACKET_FLIP and
-        # FRAME_OFFSET together, while this flag removes flips alone, and the two disagree on
-        # seat 311 (flip-only p95 28.59 clears; flip+frame 32.92 does not, because dropping the
-        # small FRAME_OFFSET pairs re-weights the percentile upward). Score that counterfactual
-        # before setting a threshold here or turning the exclusion on.
+        # calibration row, and #1258 published the per-seat mechanism report. The flip-ONLY
+        # counterfactual this comment used to call for — scored by
+        # scripts/score_bracket_flip_exclusion.py, docs/forward-testing/
+        # 1248-bracket-flip-exclusion-counterfactual.md — says NO on both open questions:
+        #   * flip-only exclusion's own false-positive rate is 0.15 (3/20), still over the 0.05
+        #     SLO, so `--bracket-flip-exclusion` STAYS off by default.
+        #   * only 2 of 43 labeled seats clear `bracket_flip_asymmetry_min_flips`, and both are
+        #     close to symmetric (skew 0.53, 0.62) — no seat demonstrates the one-sided signature
+        #     this gate exists to catch, so there is no labeled case to calibrate a threshold
+        #     against. `bracket_flip_asymmetry_max` STAYS None.
+        # Both are snapshots of the current corpus, not permanent verdicts — re-run that script
+        # against a fresh vintage before revisiting either default, rather than eyeballing a
+        # number the way #1197 did.
         if (bracket_flip_asymmetry_max is not None
                 and int(bracket_flip_count) >= int(bracket_flip_asymmetry_min_flips)
                 and bracket_flip_direction_skew is not None
@@ -3453,6 +3464,10 @@ def _parse_args(argv=None):
     # OFF by default. That is the money-path rollout contract from #1248: land behind a flag,
     # run one nightly cycle with both paths, compare, then remove the flag. A default-ON
     # exclusion would loosen a live promotion gate the moment this merged, with no comparison.
+    # It also stays off on the EVIDENCE now: scripts/score_bracket_flip_exclusion.py scored the
+    # flip-only counterfactual against #1256's labeled corpus and its false-positive rate (0.15,
+    # 3/20) still exceeds the 0.05 SLO — see docs/forward-testing/
+    # 1248-bracket-flip-exclusion-counterfactual.md. Not just unproven; measured and short.
     parser.add_argument("--bracket-flip-exclusion", action="store_true",
                         help="#1248: EXCLUDE bracket-outcome flips (backtest and live resolved "
                              "opposite legs of the same bracket — one hit TP, the other hit SL) "
