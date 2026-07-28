@@ -15,7 +15,7 @@ detection signature:
 | **A. Broker-side PARTIAL fill of a working SL/TP bracket** | Most common on micros (M2K, MES, MNQ, MCL) | YES — broker eventually completes the order | None. Watch broker GUI; alert dedup will resolve. |
 | **B. Genuine rejected SL/TP order at the broker** | Rare. Bulenox/Rithmic on blown account hits this. | NO | Flatten manually on broker GUI. Investigate broker connectivity / account status. |
 | **C. Copy-trade replication latency exceeded the 10s anti-flap window** | Goat Tradovate at >8s propagation (gotcha #84) | YES — broker catches up | None. If alerts keep firing on same firm, widen the anti-flap delays. |
-| **D. The instrument is not selected in the NT Copier for that follower** | Structural since the copier's mid-2026 update (gotcha #103, issue #1243) | NO — silent forever | Add the instrument to the follower's copier list on `nt-windows`. |
+| **D. The instrument is not selected in the Apex Copier for that follower** | Structural since the copier's mid-2026 update (gotcha #103, issue #1243) | NO — silent forever | Add the instrument to the follower's copier list on `nt-windows`. |
 
 **Default operator response: open the broker GUI for the follower account and
 look at "Working orders" for that symbol.** This single observation
