@@ -11,6 +11,7 @@ EVID_MIG="${EVID_MIG:-$REPO_ROOT/scripts/migrate_2026-06-07_ft_verdict_evidence_
 SESSION_MIG="${SESSION_MIG:-$REPO_ROOT/scripts/migrate_2026-06-16_session_aware_verification_guard.sql}"
 CAP_MIG="${CAP_MIG:-$REPO_ROOT/scripts/migrate_2026-06-20_promotion_diversity_caps.sql}"
 GRANT_MIG="${GRANT_MIG:-$REPO_ROOT/scripts/migrate_2026-07-24_bench_to_live_verdict_grant.sql}"
+NULLWIN_MIG="${NULLWIN_MIG:-$REPO_ROOT/scripts/migrate_2026-07-28_verdict_grant_null_session_window.sql}"
 CONTAINER="${CONTAINER:-vg1238_migtest}"
 IMAGE="${IMAGE:-postgres:16}"
 PW="${PW:-vg1238test}"
@@ -24,7 +25,7 @@ cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 command -v docker >/dev/null 2>&1 || die "docker not available on this host"
-for f in "$AUDIT_MIG" "$MIG" "$HARD_MIG" "$PIN_MIG" "$EVID_MIG" "$SESSION_MIG" "$CAP_MIG" "$GRANT_MIG"; do
+for f in "$AUDIT_MIG" "$MIG" "$HARD_MIG" "$PIN_MIG" "$EVID_MIG" "$SESSION_MIG" "$CAP_MIG" "$GRANT_MIG" "$NULLWIN_MIG"; do
   [ -f "$f" ] || die "migration not found: $f"
 done
 
@@ -90,10 +91,10 @@ INSERT INTO instruments(id,symbol,active) VALUES ('ES','ES',true);
 SQL
 ok "fixture schema loaded"
 
-for f in "$AUDIT_MIG" "$MIG" "$HARD_MIG" "$PIN_MIG" "$EVID_MIG" "$SESSION_MIG" "$CAP_MIG" "$GRANT_MIG"; do
+for f in "$AUDIT_MIG" "$MIG" "$HARD_MIG" "$PIN_MIG" "$EVID_MIG" "$SESSION_MIG" "$CAP_MIG" "$GRANT_MIG" "$NULLWIN_MIG"; do
   docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$f" >/dev/null 2>&1 || die "migration failed: $f"
 done
-ok "#375/#485/#492/#520/#530/#641/#724 chain and #1238 migration loaded"
+ok "#375/#485/#492/#520/#530/#641/#724 chain and the #1238 + #1304 migrations loaded"
 
 # Enforce the real trigger chain; every verified fixture INSERT is verified-from-birth and disabled.
 psql_db >/dev/null <<'SQL' || die "fixture grant data"
@@ -242,8 +243,91 @@ END $$;
 SQL
 ok "T11 — sub-floor and missing-floor winners fail closed"
 
-# T12 — idempotent re-apply also executes its structural self-check.
-docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$GRANT_MIG" >/dev/null 2>&1 || die "T12 grant migration re-apply"
-ok "T12 — grant migration re-applies cleanly and self-check passes"
+# ── #1304 fixture: a NULL/NULL bench verdict and a half-open one. ────────────
+# NULL/NULL is the executor's default window (get_session_config -> RTH 09:30-16:00 ET),
+# which is how 13 of 18 execution_verified bench rows are stored in production.
+psql_db >/dev/null <<'SQL' || die "#1304 fixture data"
+INSERT INTO winners(id,name,instrument_id,parameters,strategy_type_id,edge_status) VALUES
+ ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','W10-nullwin','ES','{"sl_ticks":10}','globex','edge_validated'),
+ ('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb','W11-halfopen','ES','{"sl_ticks":10}','halfopen','edge_validated');
+INSERT INTO sim_accounts(id,name,role) VALUES (210,'firm-210','copy_master'), (211,'firm-211','copy_master');
+INSERT INTO prop_farm_accounts(sim_account_id,status) VALUES (210,'funded'),(211,'funded');
+INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status,execution_verified_at,
+                            entry_timing_mode,session_start,session_end,trading_days)
+VALUES
+ ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',100,'bench',false,'execution_verified',now(),'signal_close',NULL,NULL,'Mon,Tue,Wed,Thu,Fri'),
+ ('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',100,'bench',false,'execution_verified',now(),'signal_close','09:30',NULL,'Mon,Tue,Wed,Thu,Fri');
+SQL
+ok "#1304 fixture data loaded (NULL/NULL and half-open bench verdicts)"
+
+# T13 — #1304: a NULL/NULL verdict grants, carries NULL forward, and audits NULL.
+# The audit assertion is load-bearing: verification_grant_events.session_start/end were
+# NOT NULL under #1238, so without the DROP NOT NULL this INSERT would abort the grant.
+psql_db >/dev/null <<'SQL' || die "T13 NULL/NULL grant"
+DO $$
+DECLARE r record;
+BEGIN
+  SELECT * INTO r FROM grant_bench_execution_verdict('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',210,1,500,1000,'tester','globex verdict');
+  IF NOT r.granted OR r.live_strategy_id IS NULL THEN RAISE EXCEPTION 'NULL/NULL verdict was not granted'; END IF;
+  IF r.detail NOT LIKE '%NULL/NULL (executor default RTH 09:30-16:00 ET)%' THEN
+    RAISE EXCEPTION 'detail did not name the default window: %', r.detail;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM live_strategies WHERE id=r.live_strategy_id AND is_enabled=false
+                 AND role='live' AND execution_status='execution_verified'
+                 AND inherited_status='granted_from_bench'
+                 AND session_start IS NULL AND session_end IS NULL) THEN
+    RAISE EXCEPTION 'granted row did not carry the NULL/NULL window forward verbatim';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM verification_grant_events WHERE target_live_strategy_id=r.live_strategy_id
+                 AND session_start IS NULL AND session_end IS NULL AND actor='tester') THEN
+    RAISE EXCEPTION 'grant audit row missing or did not record the NULL window';
+  END IF;
+END $$;
+SQL
+ok "T13 — NULL/NULL verdict grants, carries the window forward, and audits it as NULL"
+
+# T14 — a half-open window is corruption, not a default, and stays refused.
+psql_db >/dev/null <<'SQL' || die "T14 half-open window"
+DO $$ BEGIN
+  BEGIN PERFORM * FROM grant_bench_execution_verdict('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',211,1,1,1,'a','r'); RAISE EXCEPTION 'not refused';
+  EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT LIKE '%half-open session window%' THEN RAISE; END IF; END;
+END $$;
+SQL
+ok "T14 — half-open session window (one NULL bound) is refused"
+
+# T15 — the guarded deploy path enables a NULL/NULL granted row (money-path parity with
+# the three NULL/NULL seats already enabled in production).
+psql_db >/dev/null <<'SQL' || die "T15 promote NULL/NULL"
+DO $$
+DECLARE v_id int; v_promoted boolean;
+BEGIN
+  SELECT id INTO v_id FROM live_strategies WHERE winner_id='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' AND sim_account_id=210;
+  SELECT promoted INTO v_promoted FROM promote_live_strategy(ARRAY[v_id], 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 1, 'test');
+  IF v_promoted IS DISTINCT FROM true OR NOT EXISTS (SELECT 1 FROM live_strategies WHERE id=v_id AND is_enabled=true AND role='live') THEN
+    RAISE EXCEPTION 'promote did not enable the NULL/NULL granted row';
+  END IF;
+END $$;
+SQL
+ok "T15 — promote_live_strategy deploys the NULL/NULL granted row"
+
+# T12 — idempotent re-apply also executes each structural self-check. Re-applied in CHAIN
+# ORDER on purpose: #1238 CREATE OR REPLACEs the function, so re-running it alone would
+# reinstate the NULL-window refusal #1304 removes. The post-check proves the tail wins.
+for f in "$GRANT_MIG" "$NULLWIN_MIG"; do
+  docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$f" >/dev/null 2>&1 || die "T12 migration re-apply: $f"
+done
+psql_db >/dev/null <<'SQL' || die "T12 post-reapply state"
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_proc WHERE proname='grant_bench_execution_verdict'
+             AND prosrc LIKE '%has no complete session window%') THEN
+    RAISE EXCEPTION 're-applying the chain reinstated the #1304 NULL-window refusal';
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='verification_grant_events'
+             AND column_name IN ('session_start','session_end') AND is_nullable='NO') THEN
+    RAISE EXCEPTION 're-applying the chain restored NOT NULL on the audit session columns';
+  END IF;
+END $$;
+SQL
+ok "T12 — #1238+#1304 re-apply cleanly in chain order and the #1304 tail wins"
 
 echo "═══ ALL $PASS ASSERTIONS PASSED ═══"
