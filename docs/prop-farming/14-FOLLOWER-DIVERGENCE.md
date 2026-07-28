@@ -15,10 +15,18 @@ detection signature:
 | **A. Broker-side PARTIAL fill of a working SL/TP bracket** | Most common on micros (M2K, MES, MNQ, MCL) | YES — broker eventually completes the order | None. Watch broker GUI; alert dedup will resolve. |
 | **B. Genuine rejected SL/TP order at the broker** | Rare. Bulenox/Rithmic on blown account hits this. | NO | Flatten manually on broker GUI. Investigate broker connectivity / account status. |
 | **C. Copy-trade replication latency exceeded the 10s anti-flap window** | Goat Tradovate at >8s propagation (gotcha #84) | YES — broker catches up | None. If alerts keep firing on same firm, widen the anti-flap delays. |
+| **D. The instrument is not selected in the NT Copier for that follower** | Structural since the copier's mid-2026 update (gotcha #103, issue #1243) | NO — silent forever | Add the instrument to the follower's copier list on `nt-windows`. |
 
 **Default operator response: open the broker GUI for the follower account and
 look at "Working orders" for that symbol.** This single observation
 disambiguates A vs B vs C in seconds.
+
+**Cause D does not look like the others and this playbook will not find it.** A/B/C all assume
+the follower took *some* position that then diverged. In D the follower never receives the order
+at all, so there is no divergence to triage — `nt_executions` simply has no mirror rows while the
+sim master fills normally, and the follower's `nt_account_snapshots` keep arriving on schedule.
+If the follower side is *empty* rather than *different*, stop reading this doc and check the NT
+Copier's per-account instrument list first (gotcha #103).
 
 ## Why CRITICAL — Follower Has No Stop is misleading
 
