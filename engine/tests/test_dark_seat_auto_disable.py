@@ -78,6 +78,30 @@ class HistoryDb:
         raise AssertionError(f"unexpected SQL: {sql}")
 
 
+class CanaryExclusionTests(unittest.TestCase):
+    """#1268: a canary mirror must not reset a seat's dark streak."""
+
+    def test_mirror_count_excludes_the_canary_instrument(self) -> None:
+        db = HistoryDb()
+        windows = actuator.trailing_session_windows(
+            datetime(2026, 7, 27, 20, 0, tzinfo=timezone.utc), 2
+        )
+        actuator.load_follower_histories(db, None, windows)
+        window_calls = [c for c in db.calls if "master_fills" in c[0]]
+        self.assertTrue(window_calls, "expected at least one window query")
+        sql, params = window_calls[0]
+        self.assertIn("SPLIT_PART(ne.instrument", sql)
+        self.assertEqual(params["canary_symbol"], "MES")
+
+    def test_canary_symbol_honours_env_override(self) -> None:
+        with patch.dict(os.environ, {"COPY_PATH_CANARY_INSTRUMENT": "m2k "}):
+            self.assertEqual(actuator.canary_symbol(), "M2K")
+
+    def test_canary_symbol_strips_contract_month(self) -> None:
+        with patch.dict(os.environ, {"COPY_PATH_CANARY_INSTRUMENT": "MES SEP26"}):
+            self.assertEqual(actuator.canary_symbol(), "MES")
+
+
 class DarkSeatAutoDisableTests(unittest.TestCase):
     def setUp(self) -> None:
         start = datetime(2026, 7, 13, 13, 30, tzinfo=timezone.utc)

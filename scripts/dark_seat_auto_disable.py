@@ -21,6 +21,20 @@ _DEFAULT_MIN_MASTER_FILLS = 1
 _DEFAULT_MAX_DISABLES = 5
 _NEW_YORK = ZoneInfo("America/New_York")
 
+# The #1268 copy-path canary places one mirror fill per morning on the follower.
+# Counting it here would mark the session HEALTHY and reset the dark streak for
+# EVERY seat on that account -- masking the strategy-specific copy failure this
+# actuator exists to catch. The canary carries its own FAIL_NO_MIRROR alarm, so
+# it does not need to feed this one. Kept in sync with copy_path_canary.py's
+# COPY_PATH_CANARY_INSTRUMENT default.
+_DEFAULT_CANARY_INSTRUMENT = "MES"
+
+
+def canary_symbol() -> str:
+    """Base symbol excluded from mirror counts (see the note above)."""
+    raw = os.getenv("COPY_PATH_CANARY_INSTRUMENT", _DEFAULT_CANARY_INSTRUMENT)
+    return raw.split(" ", 1)[0].strip().upper()
+
 
 @dataclass(frozen=True)
 class SessionWindow:
@@ -188,6 +202,7 @@ def load_follower_histories(
               AND ne.nt_time >= :window_start AND ne.nt_time < :window_end) AS master_fills,
           (SELECT COUNT(*)::integer FROM nt_executions ne
             WHERE ne.account = :account_name AND ne.classification = 'mirror'
+              AND UPPER(SPLIT_PART(ne.instrument, ' ', 1)) <> :canary_symbol
               AND ne.nt_time >= :window_start AND ne.nt_time < :window_end) AS mirror_fills,
           EXISTS(SELECT 1 FROM nt_account_snapshots nas
             WHERE nas.account_name = :account_name
@@ -203,6 +218,7 @@ def load_follower_histories(
         for window in windows:
             result = db.execute(window_query, {
                 "master_name": master, "account_name": follower,
+                "canary_symbol": canary_symbol(),
                 "window_start": window.start, "window_end": window.end,
             }).fetchone()
             if result is None:

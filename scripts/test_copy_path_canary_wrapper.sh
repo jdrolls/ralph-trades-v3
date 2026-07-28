@@ -1,0 +1,170 @@
+#!/bin/bash
+# test_copy_path_canary_wrapper.sh — stub harness for copy-path-canary-wrapper.sh (#1268).
+#
+# Grep and `bash -n` prove a line exists; they do not prove control flow reaches
+# it. This harness runs the real wrapper against stubbed python3/curl/timeout in
+# a scratch tree and asserts the behaviour that actually matters:
+#   1. a fake venv + PASS run exits 0 and sends no Telegram
+#   2. FAIL_NO_MIRROR fires an ALARM Telegram
+#   3. an un-flattenable position escalates to SYSTEM-CRITICAL, outranking ALARM
+#   4. exit 124 (timeout) warns that a position may still be open
+#   5. a missing venv aborts loudly with a Telegram and non-zero exit
+#   6. gotcha #81 — a non-zero python3 exit is CAPTURED, not swallowed by set -e
+set -uo pipefail
+
+WRAPPER="$(cd "$(dirname "$0")" && pwd)/copy-path-canary-wrapper.sh"
+PASS=0
+FAIL=0
+
+pass() { echo "  ✓ $1"; PASS=$((PASS + 1)); }
+fail() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
+
+# Build a scratch repo tree: <root>/scripts/<wrapper> + <root>/engine/.venv
+# `python3` and `curl` are shadowed by stubs on PATH; the wrapper never knows.
+make_tree() {
+    local root="$1" with_venv="$2" py_exit="$3" py_stdout="$4"
+    mkdir -p "$root/scripts" "$root/engine" "$root/stubs"
+    cp "$WRAPPER" "$root/scripts/copy-path-canary-wrapper.sh"
+    # The wrapper reads config + Telegram creds from engine/.env.
+    printf 'TELEGRAM_BOT_TOKEN=stub-token\nTELEGRAM_CHAT_ID=stub-chat\n' > "$root/engine/.env"
+    if [[ "$with_venv" == "yes" ]]; then
+        mkdir -p "$root/engine/.venv/bin"
+        printf '#!/bin/bash\ntrue\n' > "$root/engine/.venv/bin/activate"
+    fi
+    cat > "$root/stubs/python3" <<STUB
+#!/bin/bash
+cat <<'PAYLOAD'
+${py_stdout}
+PAYLOAD
+exit ${py_exit}
+STUB
+    # Record every Telegram send so assertions can inspect them.
+    cat > "$root/stubs/curl" <<STUB
+#!/bin/bash
+echo "CURL_CALLED \$*" >> "$root/telegram.log"
+exit 0
+STUB
+    # Pass-through timeout: run the command, preserve its exit code.
+    cat > "$root/stubs/timeout" <<'STUB'
+#!/bin/bash
+shift            # drop the duration argument
+"$@"
+STUB
+    # macOS has no flock; the real Linux host does. Stub it so the harness runs
+    # anywhere. Case 0 below covers the genuinely-missing-flock branch.
+    printf '#!/bin/bash\nexit 0\n' > "$root/stubs/flock"
+    chmod +x "$root/stubs/python3" "$root/stubs/curl" "$root/stubs/timeout" "$root/stubs/flock"
+}
+
+run_wrapper() {
+    local root="$1"
+    ( PATH="$root/stubs:$PATH" bash "$root/scripts/copy-path-canary-wrapper.sh" \
+        > "$root/stdout.log" 2>&1 )
+    echo $?
+}
+
+echo "── 0. missing flock aborts loudly (never a silent skip) ──────"
+ROOT="$(mktemp -d)"
+make_tree "$ROOT" yes 0 "SUMMARY: verdict=PASS"
+rm -f "$ROOT/stubs/flock"
+# Drop the stub and keep the normal PATH: flock then resolves only if the host
+# genuinely ships it. macOS does not, which is what makes this case runnable.
+if command -v flock > /dev/null 2>&1; then
+    echo "  – skipped: this host HAS flock, cannot simulate absence via PATH"
+else
+    RC="$(run_wrapper "$ROOT")"
+    [[ "$RC" == "1" ]] && pass "exit 1 when flock is unavailable" || fail "expected exit 1, got $RC"
+    if grep -q "CURL_CALLED" "$ROOT/telegram.log" 2>/dev/null; then
+        pass "missing-flock Telegram fired (not a silent exit 0)"
+    else
+        fail "silent skip on missing flock — the #1268 failure mode"
+    fi
+fi
+rm -rf "$ROOT"
+
+echo "── 1. healthy PASS run ───────────────────────────────────────"
+ROOT="$(mktemp -d)"
+make_tree "$ROOT" yes 0 "SUMMARY: verdict=PASS leader=SimCT-Goat-2 flat_verified=True"
+RC="$(run_wrapper "$ROOT")"
+[[ "$RC" == "0" ]] && pass "exit 0 on PASS" || fail "expected exit 0, got $RC"
+if [[ ! -f "$ROOT/telegram.log" ]]; then
+    pass "no Telegram on a clean PASS (silence is the healthy signal)"
+else
+    fail "PASS run should not page: $(cat "$ROOT/telegram.log")"
+fi
+grep -q "verdict=PASS" "$ROOT/engine/copy_path_canary.log" \
+    && pass "summary written to the run log" || fail "summary missing from log"
+rm -rf "$ROOT"
+
+echo "── 2. FAIL_NO_MIRROR pages an ALARM ──────────────────────────"
+ROOT="$(mktemp -d)"
+make_tree "$ROOT" yes 1 "🚨 ALARM: copy-path-canary FAIL_NO_MIRROR — follower silent
+SUMMARY: verdict=FAIL_NO_MIRROR leader=SimCT-Goat-2 flat_verified=True"
+RC="$(run_wrapper "$ROOT")"
+[[ "$RC" == "1" ]] && pass "non-zero exit propagates" || fail "expected exit 1, got $RC"
+if grep -q "ALARM" "$ROOT/telegram.log" 2>/dev/null; then
+    pass "ALARM Telegram fired"
+else
+    fail "no ALARM Telegram sent"
+fi
+rm -rf "$ROOT"
+
+echo "── 3. un-flattenable position escalates to SYSTEM-CRITICAL ───"
+ROOT="$(mktemp -d)"
+make_tree "$ROOT" yes 1 "🚨 SYSTEM-CRITICAL: copy-path-canary COULD NOT VERIFY FLAT — POSITION NOT FLAT
+🚨 ALARM: copy-path-canary FAIL_NO_MIRROR — follower silent
+SUMMARY: verdict=FAIL_NO_MIRROR flat_verified=False"
+RC="$(run_wrapper "$ROOT")"
+if grep -q "SYSTEM-CRITICAL" "$ROOT/telegram.log" 2>/dev/null; then
+    pass "SYSTEM-CRITICAL Telegram fired"
+else
+    fail "no SYSTEM-CRITICAL Telegram sent"
+fi
+# The critical branch must WIN, not send both messages.
+if [[ "$(grep -c CURL_CALLED "$ROOT/telegram.log" 2>/dev/null || echo 0)" == "1" ]]; then
+    pass "SYSTEM-CRITICAL outranks ALARM (single page, not two)"
+else
+    fail "expected exactly one page, got $(grep -c CURL_CALLED "$ROOT/telegram.log" 2>/dev/null || echo 0)"
+fi
+rm -rf "$ROOT"
+
+echo "── 4. timeout warns a position may be open ───────────────────"
+ROOT="$(mktemp -d)"
+make_tree "$ROOT" yes 124 ""
+RC="$(run_wrapper "$ROOT")"
+[[ "$RC" == "124" ]] && pass "exit 124 propagates" || fail "expected exit 124, got $RC"
+if grep -qi "TIMED.OUT" "$ROOT/telegram.log" 2>/dev/null; then
+    pass "timeout Telegram fired"
+else
+    fail "no timeout Telegram sent"
+fi
+rm -rf "$ROOT"
+
+echo "── 5. missing venv aborts loudly ─────────────────────────────"
+ROOT="$(mktemp -d)"
+make_tree "$ROOT" no 0 ""
+RC="$(run_wrapper "$ROOT")"
+[[ "$RC" == "1" ]] && pass "exit 1 when venv is absent" || fail "expected exit 1, got $RC"
+if grep -q "CURL_CALLED" "$ROOT/telegram.log" 2>/dev/null; then
+    pass "abort Telegram fired"
+else
+    fail "silent abort — no Telegram sent"
+fi
+rm -rf "$ROOT"
+
+echo "── 6. gotcha #81 — non-zero exit is captured, not swallowed ──"
+ROOT="$(mktemp -d)"
+make_tree "$ROOT" yes 3 "SUMMARY: verdict=ERROR flat_verified=False"
+RC="$(run_wrapper "$ROOT")"
+if [[ "$RC" == "3" ]]; then
+    pass "exit 3 captured through set -e (the #81 trap)"
+else
+    fail "exit code swallowed: expected 3, got $RC"
+fi
+grep -q "FAILED with exit code 3" "$ROOT/engine/copy_path_canary.log" \
+    && pass "failure recorded in the run log" || fail "failure not logged"
+rm -rf "$ROOT"
+
+echo
+echo "═══ stub harness: ${PASS} passed, ${FAIL} failed ═══"
+[[ "$FAIL" -eq 0 ]] || exit 1

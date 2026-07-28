@@ -1,0 +1,15 @@
+# Operator-activated deploy step (ralph-live): copy unit, then enable this timer.
+#
+# 12:45 UTC on weekdays leaves the full 150s hold plus flatten/verify margin
+# ahead of the 13:30 UTC session open, and sits after the 12:30 UTC
+# live-trading-check.sh cron so its Gate 6 follower-connectivity verdict is
+# already on the record when the canary fires.
+[Unit]
+Description=Ralph daily rotating copy-path canary (#1268)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 12:45:00 UTC
+Persistent=false
+
+[Install]
+WantedBy=timers.target
