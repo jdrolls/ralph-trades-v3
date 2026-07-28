@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import datetime as dt
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
 from src.core.firm_configs import get_firm_config
+from src.jobs import payout_eligibility
 from src.jobs.payout_eligibility import (
     AccountSnapshot,
     DailyPnl,
@@ -15,7 +17,12 @@ from src.jobs.payout_eligibility import (
     activation_sla_alert,
     compute_eligibility,
     derive_daily_pnl,
+    build_telegram_message,
+    chunk_message,
     format_percent,
+    send_telegram,
+    should_notify,
+    telegram_length,
 )
 
 TODAY = dt.date(2026, 7, 23)
@@ -194,3 +201,80 @@ def test_qualifying_days_detail_defers_to_the_firms_own_count() -> None:
     assert "qualifying_days_proxy" in result.data_quality_flags
     # Consistency still outranks it, so the operator sees the real blocker first.
     assert result.binding_constraint == "consistency"
+
+
+def notification_result(**overrides: object) -> SimpleNamespace:
+    values: dict[str, object] = {"verdict": "eligible", "account_id": 24, "withdrawable_amount": Decimal("1500"), "binding_constraint_detail": None}
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_alerts_are_sent_when_no_funded_accounts_exist() -> None:
+    assert should_notify([], ["🚨 alert"])
+    assert build_telegram_message([], ["🚨 alert"]) == "🚨 alert"
+
+
+def test_message_matches_the_legacy_single_account_format() -> None:
+    result = notification_result(binding_constraint_detail="needs $10.00 additional profit")
+    assert build_telegram_message([result], ["⚠️ alert"]) == "ELIGIBLE #24: withdrawable $1,500.00 — needs $10.00 additional profit\n⚠️ alert"
+
+
+def test_chunking_keeps_every_chunk_under_the_limit_and_preserves_lines() -> None:
+    lines = [f"{index}:" + "x" * 900 for index in range(20)]
+    chunks = chunk_message("\n".join(lines))
+    assert all(telegram_length(chunk) <= 4096 for chunk in chunks)
+    assert all(chunk for chunk in chunks)
+    assert [line for chunk in chunks for line in chunk.splitlines()] == lines
+
+
+def test_a_single_oversized_line_is_split_not_dropped() -> None:
+    line = "x" * 10_000
+    chunks = chunk_message(line)
+    assert "".join(chunks) == line
+    assert all(telegram_length(chunk) <= 4096 for chunk in chunks)
+
+
+def test_telegram_length_counts_utf16_code_units() -> None:
+    emoji = "🚨" * 2_049
+    assert len(emoji) == 2_049
+    assert telegram_length(emoji) == 4_098
+    assert len(chunk_message(emoji)) > 1
+
+
+def test_send_failure_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(payout_eligibility, "TELEGRAM_BOT_TOKEN", "token")
+    monkeypatch.setattr(payout_eligibility, "TELEGRAM_CHAT_ID", "chat")
+    response = SimpleNamespace(status_code=400, text="bad request")
+    monkeypatch.setattr(payout_eligibility.requests, "post", lambda *args, **kwargs: response)
+    assert send_telegram("message", False) is False
+    def raise_post(*args: object, **kwargs: object) -> None: raise requests_error
+    requests_error = RuntimeError("network down")
+    monkeypatch.setattr(payout_eligibility.requests, "post", raise_post)
+    assert send_telegram("message", False) is False
+
+
+def test_missing_credentials_is_a_failure_but_explicit_optout_is_not(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(payout_eligibility, "TELEGRAM_BOT_TOKEN", "")
+    monkeypatch.setattr(payout_eligibility, "TELEGRAM_CHAT_ID", "")
+    assert send_telegram("message", False) is False
+    assert send_telegram("message", True) is True
+
+
+def test_all_chunks_are_posted_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(payout_eligibility, "TELEGRAM_BOT_TOKEN", "token")
+    monkeypatch.setattr(payout_eligibility, "TELEGRAM_CHAT_ID", "chat")
+    message = "\n".join(("a" * 4096, "b" * 4096, "c" * 4096))
+    posted: list[str] = []
+    def post(*args: object, **kwargs: object) -> SimpleNamespace:
+        payload = kwargs["json"]  # type: ignore[index]
+        posted.append(payload["text"])  # type: ignore[index]
+        return SimpleNamespace(status_code=200, text="ok")
+    monkeypatch.setattr(payout_eligibility.requests, "post", post)
+    assert send_telegram(message, False) is True
+    assert posted == ["a" * 4096, "b" * 4096, "c" * 4096]
+    assert all(telegram_length(payload) <= 4096 for payload in posted)
+    responses = iter((SimpleNamespace(status_code=200, text="ok"), SimpleNamespace(status_code=400, text="bad request")))
+    posted.clear()
+    monkeypatch.setattr(payout_eligibility.requests, "post", lambda *args, **kwargs: (posted.append(kwargs["json"]["text"]) or next(responses)))
+    assert send_telegram(message, False) is False
+    assert posted == ["a" * 4096, "b" * 4096]

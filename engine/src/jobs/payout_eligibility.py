@@ -340,15 +340,63 @@ def json_default(value: Any) -> Any:
     raise TypeError(f"Not JSON serializable: {type(value).__name__}")
 
 
-def send_telegram(message: str, no_telegram: bool) -> None:
-    if no_telegram: return
+TELEGRAM_MAX_CHARS = 4096  # Telegram sendMessage limit, in UTF-16 code units
+
+
+def should_notify(results: list[EligibilityResult], alerts: list[str]) -> bool:
+    """Notify when there is any funded-account result or activation-SLA alert."""
+    return bool(results or alerts)
+
+
+def build_telegram_message(results: list[EligibilityResult], alerts: list[str]) -> str:
+    """Build the operator-facing payout and activation-SLA notification text."""
+    message = "\n".join(f"{r.verdict.upper()} #{r.account_id}: withdrawable {format_money(r.withdrawable_amount) if r.withdrawable_amount is not None else 'unknown'}" + (f" — {r.binding_constraint_detail}" if r.binding_constraint_detail else "") for r in results)
+    return message + ("\n" if message else "") + "\n".join(alerts) if alerts else message
+
+
+def telegram_length(text: str) -> int:
+    """Return the Telegram message length in UTF-16 code units."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def chunk_message(text: str, limit: int = TELEGRAM_MAX_CHARS) -> list[str]:
+    """Split text on lines, hard-splitting only lines that exceed Telegram's limit."""
+    if not text: return []
+    if limit <= 0: raise ValueError("limit must be positive")
+    chunks: list[str] = []; current = ""
+    def append_piece(piece: str) -> None:
+        nonlocal current
+        if current: chunks.append(current)
+        current = piece
+    for line in text.split("\n"):
+        if telegram_length(line) <= limit:
+            candidate = f"{current}\n{line}" if current else line
+            if telegram_length(candidate) <= limit: current = candidate
+            else: append_piece(line)
+            continue
+        if current: chunks.append(current); current = ""
+        piece = ""
+        for char in line:
+            if telegram_length(char) > limit: raise ValueError("limit cannot contain one Unicode character")
+            if telegram_length(piece + char) > limit: chunks.append(piece); piece = char
+            else: piece += char
+        if piece: chunks.append(piece)
+    if current: chunks.append(current)
+    return chunks
+
+
+def send_telegram(message: str, no_telegram: bool) -> bool:
+    if no_telegram: return True
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        log.info("telegram_skipped: TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not configured"); return
-    try:
-        response = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", json={"chat_id": TELEGRAM_CHAT_ID, "text": message}, timeout=TELEGRAM_HTTP_TIMEOUT)
-        if response.status_code != 200: log.error("telegram_send_non_200: status=%d body=%s", response.status_code, response.text[:300])
-    except Exception as exc:
-        log.warning("telegram_send_exception: %s", exc)
+        log.error("telegram_not_configured: TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not configured"); return False
+    for chunk in chunk_message(message):
+        try:
+            response = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk}, timeout=TELEGRAM_HTTP_TIMEOUT)
+            if response.status_code != 200:
+                log.error("telegram_send_non_200: status=%d body=%s", response.status_code, response.text[:300]); return False
+        except Exception as exc:
+            log.warning("telegram_send_exception: %s", exc); return False
+    return True
 
 
 def parse_args() -> argparse.Namespace:
@@ -395,7 +443,9 @@ def run(args: argparse.Namespace) -> int:
     else:
         for result in results: print(f"#{result.account_id}: {result.verdict}; withdrawable {format_money(result.withdrawable_amount) if result.withdrawable_amount is not None else 'unknown'}; blocker {result.binding_constraint or 'none'}")
         for alert in alerts: print(alert)
-    if results and not args.dry_run: send_telegram("\n".join(f"{r.verdict.upper()} #{r.account_id}: withdrawable {format_money(r.withdrawable_amount) if r.withdrawable_amount is not None else 'unknown'}" + (f" — {r.binding_constraint_detail}" if r.binding_constraint_detail else "") for r in results) + ("\n" + "\n".join(alerts) if alerts else ""), args.no_telegram)
+    if should_notify(results, alerts) and not args.dry_run:
+        if not send_telegram(build_telegram_message(results, alerts), args.no_telegram):
+            errors += 1; log.error("payout_eligibility_notification_failed: results=%d alerts=%d", len(results), len(alerts))
     log.info("payout_eligibility_complete: accounts=%d sla_alerts=%d errors=%d", len(results), len(alerts), errors)
     return 0 if errors == 0 else 1
 
