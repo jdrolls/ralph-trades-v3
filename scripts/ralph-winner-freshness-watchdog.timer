@@ -1,0 +1,12 @@
+[Unit]
+Description=Ralph winner freshness population watchdog timer (issue #1278)
+
+[Timer]
+# The weekend sweep fires Fri 22:00 UTC and its catch-up Sat/Sun 14:00 UTC, so
+# this daily mid-afternoon check reliably observes the post-sweep state. 16:30
+# avoids the other ralph-* timers (14:15 firm-score, 15:00 backfill-silent).
+OnCalendar=*-*-* 16:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
