@@ -519,7 +519,7 @@ def split_for_telegram(
     return [f"({index}/{total})\n{chunk}" for index, (chunk, _) in enumerate(chunks, start=1)]
 
 
-def send_telegram(text: str) -> None:
+def send_telegram(text: str) -> int:
     token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat:
         raise RuntimeError("TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID missing")
@@ -543,6 +543,7 @@ def send_telegram(text: str) -> None:
                 description = None
             detail = description if isinstance(description, str) and description else raw_body[:200] or str(exc)
             raise RuntimeError(f"Telegram HTTP {exc.code} on part {index}/{total}: {detail}") from exc
+    return len(parts)
 
 
 def default_state_path() -> Path:
@@ -594,6 +595,21 @@ def acknowledge_delivery(state_path: Path, target: date, fingerprint: str) -> No
             os.unlink(temp_name)
 
 
+def record_delivery_receipt(conn, target: date, fingerprint: str, part_count: int) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO daily_digest_deliveries (trading_date, fingerprint, part_count)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (trading_date)
+            DO UPDATE SET fingerprint = EXCLUDED.fingerprint,
+                          part_count = EXCLUDED.part_count,
+                          delivered_at = clock_timestamp()
+            """,
+            (target, fingerprint, part_count),
+        )
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Ralph post-market daily digest")
     parser.add_argument("--date", type=date.fromisoformat, help="Mountain calendar date (default: today)")
@@ -629,8 +645,18 @@ def main(argv=None) -> int:
             if already_delivered(state_path, target, fingerprint):
                 log.info("daily digest already delivered for %s; identical fingerprint skipped", target.isoformat())
                 return 0
-            send_telegram(message)
+            part_count = send_telegram(message)
             acknowledge_delivery(state_path, target, fingerprint)
+            try:
+                with db_connect() as receipt_conn:
+                    record_delivery_receipt(receipt_conn, target, fingerprint, part_count)
+                    receipt_conn.commit()
+            except Exception as exc:
+                # The message IS delivered and the ledger IS acknowledged — a receipt
+                # failure must stay loud (systemd fails the oneshot, and the campaign
+                # reverse check goes red) without implying the digest was lost.
+                log.exception("delivery receipt write failed: %s", exc)
+                return 1
         return 0
     except Exception as exc:
         # Digest failures must stay loud so systemd marks the oneshot failed.
