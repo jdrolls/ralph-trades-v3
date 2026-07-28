@@ -310,7 +310,7 @@
     "bracket_flip_asymmetry_max": null,
     "bracket_flip_asymmetry_reason": "only 2 seat(s) clear the 10-flip floor (['287', '311']); no positive (one-sided) example exists in the corpus to calibrate a threshold against -- leave DEFAULT_BRACKET_FLIP_ASYMMETRY_MAX at None",
     "bracket_flip_exclusion_default": false,
-    "bracket_flip_exclusion_reason": "flip-only false_positive_rate 0.15 exceeds the 0.05 SLO (3/20); leave --bracket-flip-exclusion off by default"
+    "bracket_flip_exclusion_reason": "flip-only false_positive_rate 0.15 exceeds the 0.05 SLO (3/20) over 78 labeled flip(s); leave --bracket-flip-exclusion off by default"
   },
   "schema_version": "bracket-flip-exclusion-counterfactual/v1"
 }

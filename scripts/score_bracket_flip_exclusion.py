@@ -171,19 +171,39 @@ def build_report(
 
     direction = flip_direction_stats(rows, min_flips=asymmetry_min_flips)
 
+    # A corpus carrying NO flips at all yields a flip-only FP rate of 0.0 -- removing zero
+    # pairs cannot clear a seat -- which sails through the SLO and would recommend turning a
+    # money-path exclusion ON with literally zero evidence about that exclusion. That is a
+    # vacuous truth, and it is the exact shape of the failure this epic exists to prevent:
+    # "a change that graduates seats without moving FP/FN is a threshold weakening wearing a
+    # bug fix's clothes". Require the corpus to actually CONTAIN flips before the rate means
+    # anything, the same small-N discipline as the #1178 tail floor and the asymmetry gate's
+    # own min-flips floor.
+    total_flips = direction["fleet"]["flips"]
+    has_flip_evidence = total_flips > 0
     exclusion_supported = (
-        flip_only_fp["rate"] is not None
+        has_flip_evidence
+        and flip_only_fp["rate"] is not None
         and flip_only_fp["rate"] <= max_fp
         and flip_only["report"]["cohort"]["seats"] >= min_cohort_seats
     )
-    exclusion_reason = (
-        f"flip-only false_positive_rate {flip_only_fp['rate']} exceeds the {max_fp} SLO "
-        f"({flip_only_fp['numerator']}/{flip_only_fp['denominator']}); leave "
-        "--bracket-flip-exclusion off by default"
-        if not exclusion_supported else
-        f"flip-only false_positive_rate {flip_only_fp['rate']} is within the {max_fp} SLO "
-        f"({flip_only_fp['numerator']}/{flip_only_fp['denominator']})"
-    )
+    if not has_flip_evidence:
+        exclusion_reason = (
+            "corpus contains ZERO BRACKET_FLIP pairs, so the flip-only false_positive_rate "
+            f"({flip_only_fp['rate']}) is vacuous -- removing no pairs cannot clear a seat. "
+            "This is an absence of evidence, NOT evidence the exclusion is safe; leave "
+            "--bracket-flip-exclusion off by default and re-score against a corpus that "
+            "actually contains flips")
+    elif not exclusion_supported:
+        exclusion_reason = (
+            f"flip-only false_positive_rate {flip_only_fp['rate']} exceeds the {max_fp} SLO "
+            f"({flip_only_fp['numerator']}/{flip_only_fp['denominator']}) over {total_flips} "
+            "labeled flip(s); leave --bracket-flip-exclusion off by default")
+    else:
+        exclusion_reason = (
+            f"flip-only false_positive_rate {flip_only_fp['rate']} is within the {max_fp} SLO "
+            f"({flip_only_fp['numerator']}/{flip_only_fp['denominator']}) over {total_flips} "
+            "labeled flip(s)")
 
     seats_clearing_floor = direction["seats_clearing_min_flips_floor"]
     threshold_supported = len(seats_clearing_floor) >= 2 and any(
@@ -191,6 +211,12 @@ def build_report(
     ) and any(
         stats["skew"] is not None and stats["skew"] < 0.8 for stats in seats_clearing_floor.values()
     )
+    # NOTE the asymmetry recommendation is deliberately BINARY: "is a threshold calibratable
+    # at all?", never a proposed number. Choosing the value needs a decision about how much
+    # one-sidedness is tolerable, weighed against the labeled cases -- that is a separate
+    # judgement, not an arithmetic consequence of this corpus. So `bracket_flip_asymmetry_max`
+    # below stays None in BOTH branches, and the supported-branch reason says so explicitly
+    # rather than implying a number was computed and withheld.
     threshold_reason = (
         f"only {len(seats_clearing_floor)} seat(s) clear the "
         f"{asymmetry_min_flips}-flip floor ({sorted(seats_clearing_floor)}); no positive "
@@ -198,7 +224,11 @@ def build_report(
         "leave DEFAULT_BRACKET_FLIP_ASYMMETRY_MAX at None"
         if not threshold_supported else
         f"{len(seats_clearing_floor)} seat(s) clear the {asymmetry_min_flips}-flip floor "
-        "and span both symmetric and one-sided skew -- a threshold is calibratable"
+        "and span both symmetric and one-sided skew -- a threshold is now CALIBRATABLE. This "
+        "script does not pick the value: that requires deciding how much one-sidedness is "
+        "tolerable against the labeled cases, which is a judgement call, not arithmetic. "
+        "Read per_seat skew in flip_direction and set DEFAULT_BRACKET_FLIP_ASYMMETRY_MAX "
+        "deliberately"
     )
 
     return {

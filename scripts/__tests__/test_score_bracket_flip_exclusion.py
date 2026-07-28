@@ -160,6 +160,29 @@ def test_build_report_recommends_against_exclusion_when_fp_exceeds_slo():
     assert "exceeds the" in rec["bracket_flip_exclusion_reason"]
 
 
+def test_build_report_detects_the_reverse_disagreement_direction():
+    """`cleared_by_flip_only_only` is a REACHABLE path, not a formality.
+
+    Removing the FRAME_OFFSET pairs alongside the flips drops `matched` from 27 to 22 and
+    re-weights the p95 upward onto the surviving fat genuine pairs, so the COMBINED removal
+    leaves the seat failed while the narrower flip-only removal clears it. The real 43-seat
+    corpus happens to show this set empty, so without a synthetic case nothing would prove
+    the code can populate it at all.
+    """
+    rows = ([scored_row(1, GENUINE_SLIPPAGE, 1.0, 1.0) for _ in range(20)]
+            + [scored_row(1, GENUINE_SLIPPAGE, 0.0, 40.0) for _ in range(2)]
+            + [scored_row(1, FRAME_OFFSET, 0.0, 1.0) for _ in range(5)]
+            + [scored_row(1, BRACKET_FLIP, 0.0, 300.0) for _ in range(2)])
+    verdicts = {1: "exec_failed"}
+
+    report = sbe.build_report(rows, verdicts, corpus_id="synthetic", min_cohort_seats=1)
+
+    assert 1 in report["flip_only_counterfactual"]["false_positives"]["seats"]
+    assert 1 not in report["combined_counterfactual"]["false_positives"]["seats"]
+    assert report["counterfactual_disagreement"]["cleared_by_flip_only_only"] == [1]
+    assert report["counterfactual_disagreement"]["cleared_by_combined_only"] == []
+
+
 def test_build_report_asymmetry_threshold_stays_none_without_a_positive_example():
     """Every flip-heavy seat here is symmetric (skew 0.5) -- there is no one-sided example to
     calibrate a threshold against, so the recommendation must stay inert."""
@@ -173,6 +196,55 @@ def test_build_report_asymmetry_threshold_stays_none_without_a_positive_example(
     rec = report["recommendation"]
     assert rec["bracket_flip_asymmetry_max"] is None
     assert "no positive" in rec["bracket_flip_asymmetry_reason"]
+
+
+def test_zero_flip_corpus_must_not_vacuously_recommend_enabling_the_exclusion():
+    """A corpus with NO flips scores a flip-only FP rate of 0.0 -- removing zero pairs cannot
+    clear a seat -- which passes the SLO numerically while carrying zero evidence about the
+    exclusion. Recommending ON from that is a vacuous truth, and exactly the "graduates seats
+    without moving FP/FN" failure the epic's guardrail forbids. Absence of evidence must read
+    as absence of evidence."""
+    rows = [scored_row(1, GENUINE_SLIPPAGE, 50.0, 0.0) for _ in range(25)]
+    verdicts = {1: "exec_failed"}
+
+    report = sbe.build_report(rows, verdicts, corpus_id="synthetic", min_cohort_seats=1)
+
+    assert report["flip_direction"]["fleet"]["flips"] == 0
+    assert report["flip_direction"]["fleet"]["skew"] is None
+    assert report["flip_direction"]["seats_clearing_min_flips_floor"] == {}
+    # Removing zero pairs cannot clear anything, so flip-only finds no false positive...
+    assert report["flip_only_counterfactual"]["false_positives"]["seats"] == []
+    assert report["flip_only_counterfactual"]["false_positives"]["rate"] == 0.0
+    # ...and that 0.0 must NOT be read as "within SLO, safe to enable".
+    rec = report["recommendation"]
+    assert rec["bracket_flip_exclusion_default"] is False
+    assert "vacuous" in rec["bracket_flip_exclusion_reason"]
+    assert rec["bracket_flip_asymmetry_max"] is None
+
+
+def test_flip_evidence_gate_does_not_suppress_a_genuinely_supported_recommendation():
+    """The zero-flip guard must not make the recommendation unreachable.
+
+    Both seats FAIL on a genuine-slippage median breach and each also carries flips that are
+    NOT load-bearing for that breach -- so removing the flips clears neither seat, the
+    flip-only FP rate is a real 0/2, and the recommendation is supported by evidence rather
+    than by the absence of it. Distinguishing this from the zero-flip case is the whole point
+    of the `has_flip_evidence` guard.
+    """
+    rows = []
+    for seat in (1, 2):
+        rows += [scored_row(seat, GENUINE_SLIPPAGE, 50.0, 0.0) for _ in range(_CLEAN_PAIRS)]
+        rows += [scored_row(seat, BRACKET_FLIP, 50.0, 0.0) for _ in range(2)]
+    verdicts = {1: "exec_failed", 2: "exec_failed"}
+
+    report = sbe.build_report(rows, verdicts, corpus_id="synthetic", min_cohort_seats=1)
+
+    assert report["flip_direction"]["fleet"]["flips"] == 4
+    fp = report["flip_only_counterfactual"]["false_positives"]
+    assert fp["seats"] == [] and fp["denominator"] == 2 and fp["rate"] == 0.0
+    rec = report["recommendation"]
+    assert rec["bracket_flip_exclusion_default"] is True
+    assert "is within the" in rec["bracket_flip_exclusion_reason"]
 
 
 # --------------------------------------------------------------------------------- real corpus
