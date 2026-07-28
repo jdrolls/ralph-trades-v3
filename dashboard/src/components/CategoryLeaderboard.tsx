@@ -20,6 +20,14 @@ interface CategoryLeaderboardProps {
   onSort?: (key: string) => void;
 }
 
+function evidenceHealthColor(score: number | null): string {
+  if (score == null) return 'text-zinc-600';
+  if (score >= 70) return 'text-green-400';
+  if (score >= 50) return 'text-teal-400';
+  if (score >= 30) return 'text-yellow-400';
+  return 'text-red-400';
+}
+
 const STATUS_COLORS: Record<FirmCategory['eligibility_status'], string> = {
   Eligible: 'text-green-400 border-green-500/30 bg-green-500/10',
   Stale: 'text-amber-400 border-amber-500/30 bg-amber-500/10',
@@ -90,7 +98,7 @@ function CategoryDetails({ category, mobile = false }: { category: FirmCategory;
     </div>
   );
   if (mobile) return <div className="bg-zinc-900/60 border-t border-ralph-border px-4 py-5">{content}</div>;
-  return <tr className="bg-zinc-900/60"><td colSpan={11} className="px-8 py-5">{content}</td></tr>;
+  return <tr className="bg-zinc-900/60"><td colSpan={13} className="px-8 py-5">{content}</td></tr>;
 }
 
 export default function CategoryLeaderboard({
@@ -122,6 +130,8 @@ export default function CategoryLeaderboard({
               <th className="px-3 py-3 text-left">Representative</th>
               <th className="px-3 py-3 text-left">Status</th>
               <SortHeader label="Score" sortKey="optimization_score" sortConfig={sortConfig} onSort={onSort} title="Current display score; hover Updated for ranking provenance" />
+              <SortHeader label="30d" sortKey="recent_score" sortConfig={sortConfig} onSort={onSort} title="Last-30-day re-backtest score. 0.0 can mean net-losing OR fewer than 10 trades in the window." />
+              <SortHeader label="Forward" sortKey="forward_score" sortConfig={sortConfig} onSort={onSort} title="Out-of-sample score from discovery date forward." />
               <SortHeader label="Pass Rate" sortKey="pass_rate" sortConfig={sortConfig} onSort={onSort} title="Representative winner pass/survival rate" />
               <SortHeader label="Duration" sortKey="avg_days" sortConfig={sortConfig} onSort={onSort} title="Representative winner duration" />
               <th className="px-3 py-3 text-right">Updated / cutoff</th>
@@ -143,6 +153,22 @@ export default function CategoryLeaderboard({
                     </td>
                     <td className="px-3 py-3"><Status category={category} /></td>
                     <td className="px-3 py-3 text-right font-bold text-teal-400" title={category.display_score_provenance}>{category.display_score == null ? '—' : Number(category.display_score).toFixed(1)}</td>
+                    <td
+                      className={`px-3 py-3 text-right font-mono tabular-nums ${evidenceHealthColor(category.recent_score)}`}
+                      title={category.recent_score === 0
+                        ? '0.0 — net-losing over the window OR fewer than 10 trades'
+                        : `Recent 30-day score${category.recent_score_at ? ` scored ${new Date(category.recent_score_at).toLocaleDateString()}` : ''}`}
+                    >
+                      {category.recent_score == null ? '—' : Number(category.recent_score).toFixed(1)}
+                    </td>
+                    <td
+                      className={`px-3 py-3 text-right font-mono tabular-nums ${evidenceHealthColor(category.forward_score)}`}
+                      title={category.forward_score === 0
+                        ? '0.0 — net-losing since discovery OR fewer than 10 trades'
+                        : `Out-of-sample score from discovery date forward${category.forward_score_at ? ` scored ${new Date(category.forward_score_at).toLocaleDateString()}` : ''}`}
+                    >
+                      {category.forward_score == null ? '—' : Number(category.forward_score).toFixed(1)}
+                    </td>
                     <td className="px-3 py-3 text-right font-mono">{category.pass_rate == null ? '—' : `${Number(category.pass_rate).toFixed(0)}%`}</td>
                     <td className="px-3 py-3 text-right font-mono" title={category.duration_label}>{category.duration == null ? '—' : `${Number(category.duration).toFixed(1)}${category.duration_unit === 'days' ? 'd' : ' cycles'}`}</td>
                     <td className="px-3 py-3 text-right"><Updated category={category} /><div className="text-[10px] text-zinc-600">cutoff {category.fresh_data_end ? new Date(category.fresh_data_end).toLocaleDateString() : 'unknown'}</div></td>
@@ -165,6 +191,8 @@ export default function CategoryLeaderboard({
             ['Representative', category.best_winner_name || '—'],
             ['Status', category.eligibility_status],
             ['Score', category.display_score == null ? '—' : Number(category.display_score).toFixed(1)],
+            ['30d', category.recent_score == null ? '—' : Number(category.recent_score).toFixed(1)],
+            ['Forward', category.forward_score == null ? '—' : Number(category.forward_score).toFixed(1)],
             ['Pass Rate', category.pass_rate == null ? '—' : `${Number(category.pass_rate).toFixed(0)}%`],
             [category.duration_label, category.duration == null ? '—' : `${Number(category.duration).toFixed(1)} ${category.duration_unit}`],
             ['Updated', formatRelativeTime(category.rescored_at)?.label || 'Unknown'],

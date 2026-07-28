@@ -19,6 +19,10 @@ const fixtureBaseline = {
   best_winner_name: 'Honest current winner',
   best_winner_params: {},
   display_score: 100,
+  recent_score: 12.5,
+  recent_score_at: '2099-07-14T00:00:00Z',
+  forward_score: 61.2,
+  forward_score_at: '2099-07-14T00:00:00Z',
   ranking_score: 2.75,
   discovery_score: 99.33,
   ranking_provenance: 'fresh_net_profit / abs(fresh_max_drawdown)',
@@ -89,6 +93,8 @@ describe('GET /api/categories/firm/:firm normalized contract', () => {
     expect(body.categories[0]).toMatchObject({
       category_key: 'orb:NQ.v.0:1m',
       display_score: 100,
+      recent_score: 12.5,
+      forward_score: 61.2,
       ranking_score: 2.75,
       eligibility_status: 'Eligible',
       stale: false,
@@ -167,6 +173,15 @@ describe('GET /api/categories/firm/:firm normalized contract', () => {
     const body = await (await router.request('/api/categories/firm/bulenox')).json();
     expect(body.categories[0].eligibility_status).toBe('Ineligible');
     expect(body.categories[0].status_reason).toContain('incompatible');
+  });
+
+  test('recent and forward score sorts use their normalized columns', async () => {
+    await router.request('/api/categories/firm/apex?sort=recent');
+    expect(allSql()).toContain('recent_score DESC NULLS LAST');
+
+    queries.length = 0;
+    await router.request('/api/categories/firm/tradeify?sort=forward');
+    expect(allSql()).toContain('forward_score DESC NULLS LAST');
   });
 
   test('sort keys are whitelisted and retain deterministic secondary keys', async () => {
