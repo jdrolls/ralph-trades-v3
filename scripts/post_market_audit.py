@@ -1538,14 +1538,17 @@ def _record_risk_gate_cutoff(patterns: dict, sid: int, line: str) -> None:
 
 
 def hydrate_persisted_max_drawdown_evidence(db, target_date: date, log_info: dict) -> int:
-    """Carry durable max-drawdown disables across audit-day log boundaries (#1195).
+    """Carry durable max-drawdown disables across audit-day log boundaries (#1195, #1230).
 
     ``RiskManager._disabled_strategies`` survives strategy hot reloads, so a seat
     disabled yesterday can remain blocked all of today without emitting another
-    per-strategy ``max_drawdown_hit_disabling`` journal marker.  Replay only the
-    persisted non-real breaker event whose current effective P&L still breaches
-    its positive configured threshold.  Recovered seats therefore remain loud,
-    while a genuinely disabled seat feeds the existing positive-evidence A2 model.
+    per-strategy ``max_drawdown_hit_disabling`` journal marker.  Replay the start
+    of the current unbroken latch run: the earliest breaker event after the last
+    live entry in the audit window.  A later entry proves the latch was released;
+    duplicate breaker events after an executor restart must not advance the cutoff.
+    Only use a run whose current effective P&L still breaches its positive configured
+    threshold.  Recovered seats therefore remain loud, while a genuinely disabled
+    seat feeds the existing positive-evidence A2 model.
 
     Returns the number of strategy IDs added.  The caller deliberately treats a
     query failure as no extra evidence (Category I stays loud rather than masking).
@@ -1555,18 +1558,27 @@ def hydrate_persisted_max_drawdown_evidence(db, target_date: date, log_info: dic
 
     _, audit_end = _mt_business_day_utc_range(target_date)
     rows = db.execute(text("""
-        WITH latest_non_real_blowout AS (
-            SELECT DISTINCT ON (strategy_id)
-                   strategy_id, occurred_at
-            FROM blowout_events
-            WHERE reason = 'max_drawdown_hit_disabling'
-            ORDER BY strategy_id, occurred_at DESC
+        WITH last_live_entry AS (
+            SELECT lp.live_strategy_id AS strategy_id,
+                   MAX(lp.opened_at) AS last_entry_at
+            FROM live_positions lp
+            WHERE lp.opened_at <= :audit_end
+            GROUP BY lp.live_strategy_id
+        ),
+        latch_run_start AS (
+            SELECT be.strategy_id, MIN(be.occurred_at) AS occurred_at
+            FROM blowout_events be
+            LEFT JOIN last_live_entry le ON le.strategy_id = be.strategy_id
+            WHERE be.reason = 'max_drawdown_hit_disabling'
+              AND be.occurred_at <= :audit_end
+              AND (le.last_entry_at IS NULL
+                   OR be.occurred_at > (le.last_entry_at AT TIME ZONE 'UTC'))
+            GROUP BY be.strategy_id
         )
-        SELECT be.strategy_id, be.occurred_at
-        FROM latest_non_real_blowout be
-        JOIN live_strategies ls ON ls.id = be.strategy_id
-        WHERE be.occurred_at <= :audit_end
-          AND ls.is_enabled = true
+        SELECT r.strategy_id, r.occurred_at
+        FROM latch_run_start r
+        JOIN live_strategies ls ON ls.id = r.strategy_id
+        WHERE ls.is_enabled = true
           AND ls.max_drawdown IS NOT NULL
           AND ls.max_drawdown > 0
           AND COALESCE(ls.total_pnl, 0) + COALESCE(ls.historical_pnl, 0)
