@@ -45,7 +45,7 @@ SELECT pg_advisory_xact_lock(1163218053);
 -- migration did not create, e.g. a mid-run refresh enrollment). Snapshot the
 -- audit BEFORE any write; the postcondition compares against it.
 CREATE TEMP TABLE _audit_before ON COMMIT DROP AS
-SELECT audit_evidence_velocity_allocator() AS snap;
+SELECT * FROM audit_evidence_velocity_allocator();
 
 -- Rotation set: testing bench rows whose paired bench seat is exec_failed.
 -- Pin exclusion on BOTH sides; open-position exclusion per gotcha #83.
@@ -139,16 +139,20 @@ BEGIN
   -- must not CREATE divergence. Standing divergence passes through unchanged
   -- (assert-clean would wrongly block on divergence this migration did not
   -- cause); a decrease is also acceptable (retiring a divergent row heals it).
-  IF (SELECT (snap).bench_without_live FROM _audit_before)
-       < (audit_evidence_velocity_allocator()).bench_without_live
-     OR (SELECT (snap).live_without_bench FROM _audit_before)
-       < (audit_evidence_velocity_allocator()).live_without_bench
-     OR (SELECT (snap).ledger_divergence FROM _audit_before)
-       < (audit_evidence_velocity_allocator()).ledger_divergence
-  THEN
-    RAISE EXCEPTION 'exec_failed rotation: audit divergence GREW (before=%, after=%) — this migration created ledger divergence, aborting',
-      (SELECT snap FROM _audit_before), audit_evidence_velocity_allocator();
-  END IF;
+  DECLARE
+    before_row _audit_before%ROWTYPE;
+    after_row  RECORD;
+  BEGIN
+    SELECT * INTO before_row FROM _audit_before;
+    SELECT * INTO after_row  FROM audit_evidence_velocity_allocator();
+    IF before_row.bench_without_live < after_row.bench_without_live
+       OR before_row.live_without_bench < after_row.live_without_bench
+       OR before_row.ledger_divergence < after_row.ledger_divergence
+    THEN
+      RAISE EXCEPTION 'exec_failed rotation: audit divergence GREW (before=%, after=%) — this migration created ledger divergence, aborting',
+        before_row, after_row;
+    END IF;
+  END;
 END;
 $$;
 
