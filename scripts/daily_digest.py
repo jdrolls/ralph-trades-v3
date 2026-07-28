@@ -22,6 +22,7 @@ import tempfile
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
 from zoneinfo import ZoneInfo
@@ -30,6 +31,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ENGINE_DIR = REPO_ROOT / "engine"
 MOUNTAIN = ZoneInfo("America/Denver")
 log = logging.getLogger("daily_digest")
+
+# Telegram sendMessage caps `text` at 4096 UTF-16 code units. Leave room for the
+# "(i/n)" part header this module prepends when a digest must be split.
+TELEGRAM_MAX_UNITS = 4096
+TELEGRAM_PART_BUDGET = 3900
+TELEGRAM_MAX_PARTS = 4
 
 
 def load_dotenv(path: Path) -> None:
@@ -421,14 +428,121 @@ def db_connect():
     )
 
 
+def telegram_length(text: str) -> int:
+    """Telegram measures `text` in UTF-16 code units, not Python characters."""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text)
+
+
+def split_for_telegram(
+    text: str,
+    budget: int = TELEGRAM_PART_BUDGET,
+    max_parts: int = TELEGRAM_MAX_PARTS,
+) -> list[str]:
+    """Split a rendered digest into Telegram-sized parts on line boundaries.
+
+    Every `<b>` tag this module emits opens and closes inside a single line, so
+    splitting on newlines can never strand an unbalanced tag. Overflow past
+    `max_parts` is reported loudly in-band rather than dropped silently.
+    """
+    if telegram_length(text) <= budget:
+        return [text]
+    if budget <= 0 or max_parts <= 0:
+        raise ValueError("Telegram split budget and part count must be positive")
+
+    lines = text.split("\n")
+    header_reserve = telegram_length(f"({max_parts}/{max_parts})\n")
+
+    def pack(limit: int) -> list[tuple[str, set[int]]]:
+        chunks: list[tuple[str, set[int]]] = []
+        current = ""
+        current_lines: set[int] = set()
+        started: bool = False
+
+        def append_current() -> None:
+            nonlocal current, current_lines, started
+            if started:
+                chunks.append((current, current_lines))
+            current = ""
+            current_lines = set()
+            started = False
+
+        for line_number, line in enumerate(lines):
+            line_units = telegram_length(line)
+            if line_units > limit:
+                append_current()
+                piece = ""
+                piece_units = 0
+                for character in line:
+                    character_units = 2 if ord(character) > 0xFFFF else 1
+                    if piece and piece_units + character_units > limit:
+                        chunks.append((piece, {line_number}))
+                        piece = ""
+                        piece_units = 0
+                    piece += character
+                    piece_units += character_units
+                if piece:
+                    chunks.append((piece, {line_number}))
+                continue
+
+            candidate = line if not started else f"\n{line}"
+            if started and telegram_length(current) + telegram_length(candidate) > limit:
+                append_current()
+                current = line
+                current_lines = {line_number}
+                started = True
+            else:
+                current += candidate
+                current_lines.add(line_number)
+                started = True
+        append_current()
+        return chunks
+
+    content_limit = min(budget, TELEGRAM_MAX_UNITS - header_reserve)
+    chunks = pack(content_limit)
+    if len(chunks) > max_parts:
+        marker_reserve = telegram_length(
+            f"\n\n⚠️ <b>TRUNCATED</b>: {len(lines)} more lines omitted "
+            f"(digest exceeded {max_parts} Telegram parts)"
+        )
+        chunks = pack(min(content_limit, TELEGRAM_MAX_UNITS - header_reserve - marker_reserve))
+        omitted_lines = set().union(*(line_numbers for _, line_numbers in chunks[max_parts:]))
+        marker = (
+            f"\n\n⚠️ <b>TRUNCATED</b>: {len(omitted_lines)} more lines omitted "
+            f"(digest exceeded {max_parts} Telegram parts)"
+        )
+        chunks = chunks[:max_parts]
+        chunks[-1] = (chunks[-1][0] + marker, chunks[-1][1])
+
+    total = len(chunks)
+    if total == 1:
+        return [chunks[0][0]]
+    return [f"({index}/{total})\n{chunk}" for index, (chunk, _) in enumerate(chunks, start=1)]
+
+
 def send_telegram(text: str) -> None:
     token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat:
         raise RuntimeError("TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID missing")
-    payload = urlparse.urlencode({"chat_id": chat, "text": text, "parse_mode": "HTML", "disable_web_page_preview": "true"}).encode()
-    with urlrequest.urlopen(urlrequest.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=payload, method="POST"), timeout=15) as response:
-        if not 200 <= response.status < 300:
-            raise RuntimeError(f"Telegram HTTP {response.status}")
+    parts = split_for_telegram(text)
+    total = len(parts)
+    for index, part in enumerate(parts, start=1):
+        payload = urlparse.urlencode({"chat_id": chat, "text": part, "parse_mode": "HTML", "disable_web_page_preview": "true"}).encode()
+        try:
+            with urlrequest.urlopen(urlrequest.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=payload, method="POST"), timeout=15) as response:
+                if not 200 <= response.status < 300:
+                    raise RuntimeError(f"Telegram HTTP {response.status}")
+        except urlerror.HTTPError as exc:
+            try:
+                raw_body = exc.read().decode("utf-8", errors="replace")
+            except OSError:
+                raw_body = ""
+            try:
+                error_payload = json.loads(raw_body)
+                description = error_payload.get("description") if isinstance(error_payload, dict) else None
+            except json.JSONDecodeError:
+                description = None
+            detail = description if isinstance(description, str) and description else raw_body[:200] or str(exc)
+            raise RuntimeError(f"Telegram HTTP {exc.code} on part {index}/{total}: {detail}") from exc
 
 
 def default_state_path() -> Path:
