@@ -171,13 +171,15 @@ export default function LeaderboardPage() {
     setLoading(true);
     try {
       // Map sort key for category view
-      const categorySortMap: Record<string, 'score' | 'variants' | 'newest' | 'name' | 'pass_rate' | 'avg_days'> = {
+      const categorySortMap: Record<string, 'score' | 'variants' | 'newest' | 'name' | 'pass_rate' | 'avg_days' | 'recent' | 'forward'> = {
         'optimization_score': 'score',
         'variant_count': 'variants',
         'last_discovered': 'newest',
         'strategy_type_id': 'name',
         'pass_rate': 'pass_rate',
         'avg_days': 'avg_days',
+        'recent_score': 'recent',
+        'forward_score': 'forward',
       };
 
       if (viewMode === 'candidate') {

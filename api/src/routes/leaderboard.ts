@@ -615,6 +615,8 @@ router.get('/api/categories/firm/:firm', async (c) => {
       variants: sql`variant_count`,
       name: sql`strategy_type_id`,
       newest: sql`rescored_at`,
+      recent: sql`recent_score`,
+      forward: sql`forward_score`,
     };
     const sortExpr = Object.prototype.hasOwnProperty.call(sortExprMap, sort)
       ? sortExprMap[sort]
@@ -674,6 +676,9 @@ router.get('/api/categories/firm/:firm', async (c) => {
           name AS best_winner_name,
           parameters AS best_winner_params,
           fresh_score AS display_score,
+          recent_score,
+          recent_score_at,
+          forward_score,
           uncapped_risk_adjusted AS ranking_score,
           discovery_score,
           'fresh_net_profit / abs(fresh_max_drawdown)'::text AS ranking_provenance,
@@ -734,6 +739,8 @@ router.get('/api/categories/firm/:firm', async (c) => {
         semantics: {
           ranking_score: 'Uncapped current net profit divided by absolute current max drawdown',
           display_score: 'Capped current refresh score; display only',
+          recent_score: 'Last-30-day re-backtest proxy score (0-100); 0.0 can also mean fewer than 10 trades in the window',
+          forward_score: 'Out-of-sample proxy score from the winner discovery date forward (0-100)',
           pass_rate: 'Representative winner stored Apex pass rate (percentage points)',
           duration: phase === 'pa'
             ? 'Apex evaluation days associated with the representative PA winner; Apex PA cycles are not persisted'
@@ -758,6 +765,8 @@ router.get('/api/categories/firm/:firm', async (c) => {
     variants: sql`variant_count`,
     name: sql`strategy_type_id`,
     newest: sql`rescored_at`,
+    recent: sql`recent_score`,
+    forward: sql`forward_score`,
   };
   const sortExpr = Object.prototype.hasOwnProperty.call(sortExprMap, sort)
     ? sortExprMap[sort]
@@ -773,6 +782,9 @@ router.get('/api/categories/firm/:firm', async (c) => {
         w.instrument_id,
         COALESCE(w.base_timeframe, r.base_timeframe, '1m') AS timeframe,
         w.apex_potential_score AS discovery_score,
+        w.recent_score,
+        w.recent_score_at,
+        w.forward_score,
         ${scoreCol} AS firm_score,
         ${passRateCol} AS firm_pass_rate,
         ${durationCol} AS firm_duration,
@@ -823,6 +835,9 @@ router.get('/api/categories/firm/:firm', async (c) => {
         name AS best_winner_name,
         parameters AS best_winner_params,
         firm_score AS display_score,
+        recent_score,
+        recent_score_at,
+        forward_score,
         firm_score AS ranking_score,
         discovery_score,
         'winner_firm_scores current firm score'::text AS ranking_provenance,
@@ -882,6 +897,8 @@ router.get('/api/categories/firm/:firm', async (c) => {
       semantics: {
         ranking_score: 'Current firm score for the representative winner',
         display_score: 'Current firm score for the representative winner',
+        recent_score: 'Last-30-day re-backtest proxy score (0-100); 0.0 can also mean fewer than 10 trades in the window',
+        forward_score: 'Out-of-sample proxy score from the winner discovery date forward (0-100)',
         pass_rate: 'Representative winner pass/survival rate (percentage points)',
         duration: phase === 'pa' ? 'Representative winner average PA cycles' : 'Representative winner average eval days to pass',
         universe: 'All active winner categories for the selected phase; status explains firm eligibility',

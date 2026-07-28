@@ -368,6 +368,9 @@ export interface FirmCategory {
   best_winner_name: string | null;
   best_winner_params: Record<string, unknown> | null;
   display_score: number | null;
+  recent_score: number | null;
+  recent_score_at: string | null;
+  forward_score: number | null;
   ranking_score: number | null;
   discovery_score: number | null;
   ranking_provenance: string;
@@ -395,7 +398,7 @@ export interface FirmCategoryParams {
   instrument?: string;
   hide_stale?: boolean;
   eligible_only?: boolean;
-  sort?: 'score' | 'variants' | 'newest' | 'name' | 'pass_rate' | 'avg_days';
+  sort?: 'score' | 'variants' | 'newest' | 'name' | 'pass_rate' | 'avg_days' | 'recent' | 'forward';
   order?: 'asc' | 'desc';
 }
 
@@ -406,6 +409,8 @@ export interface FirmCategoriesResponse extends PaginatedResponse<FirmCategory> 
   semantics: {
     ranking_score: string;
     display_score: string;
+    recent_score: string;
+    forward_score: string;
     pass_rate: string;
     duration: string;
     universe: string;
