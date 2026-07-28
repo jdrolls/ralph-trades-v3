@@ -201,3 +201,43 @@ def test_markdown_renders_and_carries_the_guardrail():
     assert "# Fidelity gate calibration report (#1258)" in md
     assert "threshold weakening wearing a bug fix's clothes" in md
     assert "## 20-pair hand verification" in md
+
+
+MIS_PAIRED = rep.MIS_PAIRED
+
+
+def test_hand_classify_detects_mis_paired_and_agrees_with_classifier():
+    import fidelity_pair_classifier as classifier
+
+    fixtures = [
+        inputs(bt_x=101.5, lv_x=99.0),  # flip
+        inputs(lv_e=105.0, lv_x=106.5),  # frame offset
+        inputs(bt_x=101.5, lv_x=102.0),  # in-span genuine slippage
+        inputs(bt_x=101.5, lv_x=105.0),  # +6t versus +20t: over the 10t bracket span
+    ]
+    expected = [BRACKET_FLIP, FRAME_OFFSET, GENUINE_SLIPPAGE, MIS_PAIRED]
+    for fixture, want in zip(fixtures, expected):
+        hand, workings = rep.hand_classify(fixture, bt_dir=1)
+        machine = classifier.classify_pair(
+            fixture["bt_e"], fixture["bt_x"], fixture["lv_e"], fixture["lv_x"], 1,
+            fixture["tick_size"], fixture["sl_ticks"], fixture["tp_ticks"], fixture["basis"],
+            band_ticks=fixture["band_ticks"], leg_tolerance_ticks=fixture["leg_tolerance_ticks"],
+        ).label
+        assert hand == machine == want
+        if want == MIS_PAIRED:
+            assert workings["internal_move_divergence_ticks"] > workings["mis_pairing_bound_ticks"]
+
+
+def test_hand_classify_honors_and_defaults_mis_pairing_multiplier():
+    over_span = inputs(bt_x=101.5, lv_x=105.0)
+    assert rep.hand_classify(over_span, bt_dir=1)[0] == MIS_PAIRED
+    over_span["mis_pairing_divergence_mult"] = 100.0
+    assert rep.hand_classify(over_span, bt_dir=1)[0] == GENUINE_SLIPPAGE
+
+
+def test_predict_fix_can_name_mis_paired_as_the_minimal_explanation():
+    rows = [corpus_row(1, GENUINE_SLIPPAGE, 1.0, 1.0, line=i) for i in range(25)]
+    rows += [corpus_row(1, MIS_PAIRED, 500.0, 500.0, line=100 + i) for i in range(3)]
+    fx = rep.predict_fix(rows, max_fill_delta_ticks=8.0, tail_mult=4.0, tail_min_matched=20)
+    assert fx["clears"] is True
+    assert fx["requires"] == [MIS_PAIRED]

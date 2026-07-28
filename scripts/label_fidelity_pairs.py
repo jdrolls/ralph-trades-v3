@@ -3,7 +3,8 @@
 
 This tool is read-only: it consumes ``execution_verify.py --dump-pairs`` output and
 optionally resolves existing per-seat parameters with one read-only database query.
-It never invokes execution verification or changes database state.
+It never invokes execution verification or changes database state. Re-label an existing
+corpus offline with ``label_fidelity_pairs.py corpus.jsonl --relabel-corpus --out relabeled.jsonl``.
 """
 from __future__ import annotations
 
@@ -29,11 +30,13 @@ def _import_classifier():
 _classifier = _import_classifier()
 BRACKET_FLIP = _classifier.BRACKET_FLIP
 FRAME_OFFSET = _classifier.FRAME_OFFSET
+MIS_PAIRED = _classifier.MIS_PAIRED
 GENUINE_SLIPPAGE = _classifier.GENUINE_SLIPPAGE
 UNCLASSIFIED = _classifier.UNCLASSIFIED
 LABELS = _classifier.LABELS
 DEFAULT_BAND_TICKS = _classifier.DEFAULT_BAND_TICKS
 DEFAULT_LEG_TOLERANCE_TICKS = _classifier.DEFAULT_LEG_TOLERANCE_TICKS
+DEFAULT_MIS_PAIRING_DIVERGENCE_MULT = _classifier.DEFAULT_MIS_PAIRING_DIVERGENCE_MULT
 
 _REQUIRED_TOKENS = frozenset({
     "seat", "sess", "tier", "dir", "basis", "bt_e", "lv_e", "bt_x", "lv_x",
@@ -112,11 +115,15 @@ def _parse_pair_line(line: str) -> tuple[dict[str, Any] | None, str | None]:
         return None, str(exc)
 
 
-def _malformed_row(line_no: int, error: str, band_ticks: float, leg_tolerance_ticks: float) -> dict[str, Any]:
+def _malformed_row(
+    line_no: int, error: str, band_ticks: float, leg_tolerance_ticks: float,
+    mis_pairing_divergence_mult: float,
+) -> dict[str, Any]:
     """Retain a malformed PAIR as an auditable UNCLASSIFIED output row."""
     classification = _classifier.Classification(
         label=UNCLASSIFIED,
         reason="malformed_pair_line",
+        mis_pairing_divergence_mult=mis_pairing_divergence_mult,
         tolerance_ticks=leg_tolerance_ticks,
         band_ticks=band_ticks,
         diagnostics={"parse_error": error},
@@ -131,6 +138,7 @@ def _malformed_row(line_no: int, error: str, band_ticks: float, leg_tolerance_ti
             "bt_e": None, "bt_x": None, "lv_e": None, "lv_x": None, "basis": None,
             "tick_size": None, "sl_ticks": None, "tp_ticks": None,
             "band_ticks": band_ticks, "leg_tolerance_ticks": leg_tolerance_ticks,
+            "mis_pairing_divergence_mult": mis_pairing_divergence_mult,
         },
         "deltas": {"d_e": None, "d_x": None, "d_e_adj": None, "d_x_adj": None},
         "gate": {"d_e_gate": None, "d_x_gate": None, "present": False},
@@ -233,10 +241,13 @@ def _resolve_params_from_db(seat_ids: Iterable[int]) -> dict[int, dict[str, Any]
             pass
 
 
-def _missing_params_classification(band_ticks: float, leg_tolerance_ticks: float) -> dict[str, Any]:
+def _missing_params_classification(
+    band_ticks: float, leg_tolerance_ticks: float, mis_pairing_divergence_mult: float,
+) -> dict[str, Any]:
     return _classifier.Classification(
         label=UNCLASSIFIED,
         reason="missing_seat_params",
+        mis_pairing_divergence_mult=mis_pairing_divergence_mult,
         tolerance_ticks=leg_tolerance_ticks,
         band_ticks=band_ticks,
     ).as_dict()
@@ -244,7 +255,7 @@ def _missing_params_classification(band_ticks: float, leg_tolerance_ticks: float
 
 def _row_for_pair(
     pair: dict[str, Any], params: dict[str, Any] | None, line_no: int,
-    band_ticks: float, leg_tolerance_ticks: float,
+    band_ticks: float, leg_tolerance_ticks: float, mis_pairing_divergence_mult: float,
 ) -> dict[str, Any]:
     inputs = {
         "bt_e": pair["bt_e"], "bt_x": pair["bt_x"], "lv_e": pair["lv_e"],
@@ -254,14 +265,18 @@ def _row_for_pair(
         "tp_ticks": None if params is None else params.get("tp_ticks"),
         "band_ticks": band_ticks,
         "leg_tolerance_ticks": leg_tolerance_ticks,
+        "mis_pairing_divergence_mult": mis_pairing_divergence_mult,
     }
     if params is None:
-        classification = _missing_params_classification(band_ticks, leg_tolerance_ticks)
+        classification = _missing_params_classification(
+            band_ticks, leg_tolerance_ticks, mis_pairing_divergence_mult,
+        )
     else:
         classification = _classifier.classify_pair(
             inputs["bt_e"], inputs["bt_x"], inputs["lv_e"], inputs["lv_x"], pair["bt_dir"],
             inputs["tick_size"], inputs["sl_ticks"], inputs["tp_ticks"], inputs["basis"],
             band_ticks=band_ticks, leg_tolerance_ticks=leg_tolerance_ticks,
+            mis_pairing_divergence_mult=mis_pairing_divergence_mult,
         ).as_dict()
     return {
         "seat_id": pair["seat_id"],
@@ -289,6 +304,40 @@ def _row_for_pair(
         "label": classification["label"],
         "source_line_no": line_no,
     }
+
+
+def _relabel_corpus_row(
+    row: dict[str, Any], line_no: int, band_ticks: float, leg_tolerance_ticks: float,
+    mis_pairing_divergence_mult: float,
+) -> tuple[dict[str, Any], bool]:
+    """Reclassify one existing corpus row, preserving every non-label field verbatim."""
+    recorded_inputs = row.get("inputs")
+    if not isinstance(recorded_inputs, dict):
+        raise ValueError("corpus row has no object inputs field")
+
+    inputs = dict(recorded_inputs)
+    inputs["mis_pairing_divergence_mult"] = mis_pairing_divergence_mult
+    row_band_ticks = inputs.get("band_ticks", band_ticks)
+    row_leg_tolerance_ticks = inputs.get("leg_tolerance_ticks", leg_tolerance_ticks)
+    missing_params = any(inputs.get(key) is None for key in ("tick_size", "sl_ticks", "tp_ticks"))
+    if missing_params:
+        classification = _missing_params_classification(
+            row_band_ticks, row_leg_tolerance_ticks, mis_pairing_divergence_mult,
+        )
+    else:
+        classification = _classifier.classify_pair(
+            inputs.get("bt_e"), inputs.get("bt_x"), inputs.get("lv_e"), inputs.get("lv_x"),
+            row.get("bt_dir"), inputs.get("tick_size"), inputs.get("sl_ticks"),
+            inputs.get("tp_ticks"), inputs.get("basis"),
+            band_ticks=row_band_ticks, leg_tolerance_ticks=row_leg_tolerance_ticks,
+            mis_pairing_divergence_mult=mis_pairing_divergence_mult,
+        ).as_dict()
+
+    relabeled = dict(row)
+    relabeled["inputs"] = inputs
+    relabeled["classification"] = classification
+    relabeled["label"] = classification["label"]
+    return relabeled, missing_params
 
 
 def _json_safe(value: Any) -> Any:
@@ -350,9 +399,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Label execution_verify --dump-pairs output without changing database state."
     )
     parser.add_argument("pairs_file", nargs="?", default="-", metavar="PAIRS_FILE",
-                        help="PAIR dump file, or - for stdin (default: -)")
+                        help="PAIR dump file, or existing corpus with --relabel-corpus (default: -)")
     parser.add_argument("--out", required=True, help="output JSONL path")
-    source = parser.add_mutually_exclusive_group(required=True)
+    parser.add_argument("--relabel-corpus", action="store_true",
+                        help="reclassify an existing JSONL corpus offline")
+    source = parser.add_mutually_exclusive_group(required=False)
     source.add_argument("--params-json", help="offline JSON map of seat parameters")
     source.add_argument("--from-db", action="store_true",
                         help="read seat parameters with one read-only SELECT")
@@ -361,11 +412,22 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help=f"frame-offset basis band in ticks (default: {DEFAULT_BAND_TICKS})")
     parser.add_argument("--leg-tolerance-ticks", type=float, default=DEFAULT_LEG_TOLERANCE_TICKS,
                         help=f"bracket/frame tolerance in ticks (default: {DEFAULT_LEG_TOLERANCE_TICKS})")
+    parser.add_argument("--mis-pairing-divergence-mult", type=float,
+                        default=DEFAULT_MIS_PAIRING_DIVERGENCE_MULT,
+                        help="multiplier on the sl_ticks + tp_ticks bracket span (default: "
+                             f"{DEFAULT_MIS_PAIRING_DIVERGENCE_MULT})")
     args = parser.parse_args(argv)
     if not math.isfinite(args.band_ticks) or args.band_ticks < 0:
         parser.error("--band-ticks must be a finite value >= 0")
     if not math.isfinite(args.leg_tolerance_ticks) or args.leg_tolerance_ticks < 0:
         parser.error("--leg-tolerance-ticks must be a finite value >= 0")
+    if not math.isfinite(args.mis_pairing_divergence_mult) or args.mis_pairing_divergence_mult < 0:
+        parser.error("--mis-pairing-divergence-mult must be a finite value >= 0")
+    if args.relabel_corpus:
+        if args.params_json or args.from_db:
+            parser.error("--relabel-corpus cannot be used with --params-json or --from-db")
+    elif not args.params_json and not args.from_db:
+        parser.error("exactly one of --params-json or --from-db is required unless --relabel-corpus is set")
     return args
 
 
@@ -380,15 +442,30 @@ def main(argv: list[str] | None = None) -> int:
             close_input = True
 
         parsed_pairs: list[tuple[int, dict[str, Any] | None, str | None]] = []
-        for line_no, line in enumerate(input_fh, start=1):
-            if line.startswith("PAIR "):
-                pair, error = _parse_pair_line(line)
-                parsed_pairs.append((line_no, pair, error))
+        if args.relabel_corpus:
+            for line_no, line in enumerate(input_fh, start=1):
+                try:
+                    corpus_row = json.loads(line)
+                    if not isinstance(corpus_row, dict):
+                        raise ValueError("corpus line must be a JSON object")
+                    parsed_pairs.append((line_no, corpus_row, None))
+                except (ValueError, json.JSONDecodeError) as exc:
+                    parsed_pairs.append((line_no, None, str(exc)))
+        else:
+            for line_no, line in enumerate(input_fh, start=1):
+                if line.startswith("PAIR "):
+                    pair, error = _parse_pair_line(line)
+                    parsed_pairs.append((line_no, pair, error))
         if close_input:
             input_fh.close()
 
-        valid_ids = [pair["seat_id"] for _, pair, error in parsed_pairs if pair is not None and error is None]
-        params_by_seat = _load_params_json(args.params_json) if args.params_json else _resolve_params_from_db(valid_ids)
+        valid_ids = [] if args.relabel_corpus else [
+            pair["seat_id"] for _, pair, error in parsed_pairs if pair is not None and error is None
+        ]
+        params_by_seat = (
+            {} if args.relabel_corpus else
+            (_load_params_json(args.params_json) if args.params_json else _resolve_params_from_db(valid_ids))
+        )
 
         total_pair_lines = len(parsed_pairs)
         malformed_lines = 0
@@ -401,17 +478,39 @@ def main(argv: list[str] | None = None) -> int:
             for line_no, pair, error in parsed_pairs:
                 if pair is None:
                     malformed_lines += 1
-                    row = _malformed_row(line_no, error or "unknown parse error", args.band_ticks,
-                                         args.leg_tolerance_ticks)
+                    row = _malformed_row(
+                        line_no, error or "unknown parse error", args.band_ticks,
+                        args.leg_tolerance_ticks, args.mis_pairing_divergence_mult,
+                    )
+                elif args.relabel_corpus:
+                    try:
+                        row, missing_params = _relabel_corpus_row(
+                            pair, line_no, args.band_ticks, args.leg_tolerance_ticks,
+                            args.mis_pairing_divergence_mult,
+                        )
+                    except ValueError as exc:
+                        malformed_lines += 1
+                        row = _malformed_row(
+                            line_no, str(exc), args.band_ticks, args.leg_tolerance_ticks,
+                            args.mis_pairing_divergence_mult,
+                        )
+                    else:
+                        if missing_params and isinstance(row.get("seat_id"), int) and not isinstance(
+                            row["seat_id"], bool
+                        ):
+                            missing_params_seats.add(row["seat_id"])
                 else:
                     params = params_by_seat.get(pair["seat_id"])
                     if params is None:
                         missing_params_seats.add(pair["seat_id"])
-                    row = _row_for_pair(pair, params, line_no, args.band_ticks, args.leg_tolerance_ticks)
+                    row = _row_for_pair(
+                        pair, params, line_no, args.band_ticks, args.leg_tolerance_ticks,
+                        args.mis_pairing_divergence_mult,
+                    )
                 _write_jsonl_row(out, row)
                 label_counts[row["label"]] += 1
                 seat_label_counts[row["seat_id"]][row["label"]] += 1
-                if row["gate"]["present"]:
+                if (row.get("gate") or {}).get("present"):
                     gate_present_rows += 1
 
         summary = _summary_dict(total_pair_lines, total_pair_lines, malformed_lines,

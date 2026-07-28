@@ -473,3 +473,149 @@ def test_classifier_is_pure_and_repeatable():
     second = classify(**pair)
     assert first == second
     assert pair == SEAT_588  # inputs untouched
+
+
+# --------------------------------------------------------------------------------------
+# AC — #1285 MIS_PAIRED: bracket-span-scaled pairing-artifact detection
+# --------------------------------------------------------------------------------------
+
+# seat 505 — ES-ish 0.25 tick geometry: sl=45/tp=137 gives a 182-tick span. The
+# corpus pair's internal moves were about -52.8t and +144.0t, a 196.8-tick divergence.
+SEAT_505_MIS_PAIRED = dict(
+    bt_e=5000.0, bt_x=4986.8,
+    lv_e=5000.0, lv_x=5036.0,
+    bt_dir=1, tick_size=0.25, sl_ticks=45, tp_ticks=137,
+    basis=0.0, band_ticks=8.0,
+)
+
+# seat 485 — sl=244/tp=40 gives a 284-tick span. Its roughly 206-tick divergence is
+# large, but remains geometrically possible for this instrument's own bracket.
+SEAT_485_INSIDE_ITS_OWN_BRACKET = dict(
+    bt_e=1000.0, bt_x=1000.0,
+    lv_e=1000.0, lv_x=1020.6,
+    bt_dir=1, tick_size=0.1, sl_ticks=244, tp_ticks=40,
+    basis=0.0, band_ticks=8.0,
+)
+
+
+def test_seat_505_shape_is_mis_paired_beyond_its_bracket_span():
+    result = classify(**SEAT_505_MIS_PAIRED)
+    assert result.label == fpc.MIS_PAIRED
+    assert result.reason == "internal_move_divergence_exceeds_bracket_span"
+    assert math.isclose(result.bt_move_ticks, -52.8, abs_tol=1e-9)
+    assert math.isclose(result.live_move_ticks, 144.0, abs_tol=1e-9)
+    assert math.isclose(result.internal_move_divergence_ticks, 196.8, abs_tol=1e-9)
+    assert result.mis_pairing_bound_ticks == 182.0
+    assert result.diagnostics["bracket_span_ticks"] == 182.0
+
+
+def test_seat_485_large_divergence_inside_own_bracket_stays_genuine_slippage_not_flat_bound():
+    result = classify(**SEAT_485_INSIDE_ITS_OWN_BRACKET)
+    assert result.internal_move_divergence_ticks > 200.0
+    assert result.internal_move_divergence_ticks < 284.0
+    assert result.mis_pairing_bound_ticks == 284.0
+    assert result.label == fpc.GENUINE_SLIPPAGE
+
+
+def test_bracket_flip_outranks_mis_paired_at_the_bracket_span_boundary():
+    tick, sl, tp = 0.25, 45.0, 137.0
+    result = fpc.classify_pair(
+        bt_e=5000.0, bt_x=5000.0 - sl * tick,
+        lv_e=5000.0, lv_x=5000.0 + tp * tick,
+        bt_dir=1, tick_size=tick, sl_ticks=sl, tp_ticks=tp, basis=0.0, band_ticks=8.0,
+    )
+    assert result.internal_move_divergence_ticks == result.mis_pairing_bound_ticks == sl + tp
+    assert result.label == fpc.BRACKET_FLIP
+
+
+def test_divergence_exactly_at_bracket_span_stays_genuine_slippage():
+    """The strict `>` preserves equality; this is also the #1285 mutation sentinel."""
+    result = fpc.classify_pair(
+        bt_e=5000.0, bt_x=5000.0,
+        lv_e=5000.0, lv_x=5000.0 + 182.0 * 0.25,
+        bt_dir=1, tick_size=0.25, sl_ticks=45.0, tp_ticks=137.0,
+        basis=0.0, band_ticks=8.0,
+    )
+    assert result.internal_move_divergence_ticks == result.mis_pairing_bound_ticks == 182.0
+    assert result.label == fpc.GENUINE_SLIPPAGE
+
+
+def test_frame_offset_never_reaches_mis_paired_label_and_bounds_its_internal_divergence():
+    """FRAME_OFFSET clause 2 bounds divergence by leg tolerance before this branch."""
+    for direction in (1, -1):
+        for move_delta in (-2.0, -1.0, 0.0, 1.0, 2.0):
+            tick = 0.25
+            result = fpc.classify_pair(
+                bt_e=5000.0, bt_x=5008.0,
+                lv_e=5004.0, lv_x=5012.0 + move_delta * tick,
+                bt_dir=direction, tick_size=tick, sl_ticks=31.0, tp_ticks=32.0,
+                basis=0.0, band_ticks=8.0,
+            )
+            assert result.label == fpc.FRAME_OFFSET
+            assert result.internal_move_divergence_ticks <= result.tolerance_ticks
+            assert result.label != fpc.MIS_PAIRED
+
+
+def test_mis_pairing_multiplier_zero_and_large_endpoints():
+    non_flip_non_frame_pairs = (
+        SEAT_485_INSIDE_ITS_OWN_BRACKET,
+        {
+            "bt_e": 5000.0, "bt_x": 5000.0,
+            "lv_e": 5000.0, "lv_x": 5001.25,
+            "bt_dir": 1, "tick_size": 0.25, "sl_ticks": 10.0, "tp_ticks": 10.0,
+            "basis": 0.0, "band_ticks": 8.0,
+        },
+    )
+    for pair in non_flip_non_frame_pairs:
+        assert classify(**pair).label == fpc.GENUINE_SLIPPAGE
+        assert classify(**pair, mis_pairing_divergence_mult=0.0).label == fpc.MIS_PAIRED
+        assert classify(**pair, mis_pairing_divergence_mult=1_000_000.0).label == fpc.GENUINE_SLIPPAGE
+
+
+def test_invalid_mis_pairing_multiplier_is_unclassified_and_predicate_agrees():
+    for mult in (float("nan"), -1.0):
+        result = classify(**SEAT_505_MIS_PAIRED, mis_pairing_divergence_mult=mult)
+        assert result.label == fpc.UNCLASSIFIED
+        assert result.reason == "invalid_mis_pairing_mult"
+        assert fpc.is_unclassified(**SEAT_505_MIS_PAIRED, mis_pairing_divergence_mult=mult)
+
+
+def test_classify_pair_eleven_existing_positional_args_remains_compatible():
+    pair = SEAT_485_INSIDE_ITS_OWN_BRACKET
+    existing_args = tuple(pair[key] for key in (
+        "bt_e", "bt_x", "lv_e", "lv_x", "bt_dir", "tick_size", "sl_ticks", "tp_ticks",
+        "basis", "band_ticks",
+    )) + (fpc.DEFAULT_LEG_TOLERANCE_TICKS,)
+    assert len(existing_args) == 11
+    assert fpc.classify_pair(*existing_args).label == fpc.GENUINE_SLIPPAGE
+
+
+def test_labels_are_the_closed_five_tuple_and_all_results_belong_to_it():
+    assert fpc.LABELS == (
+        fpc.BRACKET_FLIP, fpc.FRAME_OFFSET, fpc.MIS_PAIRED,
+        fpc.GENUINE_SLIPPAGE, fpc.UNCLASSIFIED,
+    )
+    for pair in (SEAT_588, SEAT_253, SEAT_505_MIS_PAIRED, SEAT_485_INSIDE_ITS_OWN_BRACKET):
+        result = classify(**pair)
+        assert result.label in fpc.LABELS
+        assert result.mis_pairing_bound_ticks is not None
+        assert result.mis_pairing_divergence_mult == fpc.DEFAULT_MIS_PAIRING_DIVERGENCE_MULT
+
+
+def test_mis_paired_predicate_agrees_with_classifier_outside_flip_and_frame_offset():
+    for pair in (
+        SEAT_505_MIS_PAIRED,
+        SEAT_485_INSIDE_ITS_OWN_BRACKET,
+        {
+            "bt_e": 5000.0, "bt_x": 5000.0,
+            "lv_e": 5000.0, "lv_x": 5045.5,
+            "bt_dir": 1, "tick_size": 0.25, "sl_ticks": 45.0, "tp_ticks": 137.0,
+            "basis": 0.0, "band_ticks": 8.0,
+        },
+    ):
+        result = classify(**pair)
+        assert result.label not in (fpc.BRACKET_FLIP, fpc.FRAME_OFFSET)
+        assert fpc.is_mis_paired(
+            result.bt_move_ticks, result.live_move_ticks,
+            pair["sl_ticks"], pair["tp_ticks"],
+        ) == (result.label == fpc.MIS_PAIRED)

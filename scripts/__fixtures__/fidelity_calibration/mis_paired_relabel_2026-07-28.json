@@ -1,0 +1,175 @@
+{
+  "after_5_label": {
+    "false_negatives": {
+      "denominator": 14,
+      "numerator": 2,
+      "rate": 0.14285714285714285,
+      "seats": [
+        416,
+        505
+      ]
+    },
+    "false_positives": {
+      "denominator": 19,
+      "excluded_tail_deactivated": [
+        426,
+        489,
+        491
+      ],
+      "numerator": 6,
+      "rate": 0.3157894736842105,
+      "seats": [
+        287,
+        311,
+        391,
+        401,
+        456,
+        588
+      ]
+    },
+    "label_histogram": {
+      "BRACKET_FLIP": 78,
+      "FRAME_OFFSET": 276,
+      "GENUINE_SLIPPAGE": 745,
+      "MIS_PAIRED": 61,
+      "UNCLASSIFIED": 0
+    },
+    "slo_breached": [
+      "false_positive_rate 0.3158 > 0.05",
+      "false_negative_rate 0.1429 > 0.1"
+    ]
+  },
+  "before_4_label": {
+    "false_negatives": {
+      "denominator": 14,
+      "numerator": 1,
+      "rate": 0.07142857142857142,
+      "seats": [
+        416
+      ]
+    },
+    "false_positives": {
+      "denominator": 19,
+      "excluded_tail_deactivated": [
+        426,
+        489,
+        491
+      ],
+      "numerator": 2,
+      "rate": 0.10526315789473684,
+      "seats": [
+        456,
+        588
+      ]
+    },
+    "label_histogram": {
+      "BRACKET_FLIP": 78,
+      "FRAME_OFFSET": 276,
+      "GENUINE_SLIPPAGE": 806,
+      "MIS_PAIRED": 0,
+      "UNCLASSIFIED": 0
+    },
+    "slo_breached": [
+      "false_positive_rate 0.1053 > 0.05"
+    ]
+  },
+  "control_5_label_corpus_mis_paired_not_explanatory": {
+    "false_negatives": {
+      "denominator": 14,
+      "numerator": 2,
+      "rate": 0.14285714285714285,
+      "seats": [
+        416,
+        505
+      ]
+    },
+    "false_positives": {
+      "denominator": 19,
+      "excluded_tail_deactivated": [
+        426,
+        489,
+        491
+      ],
+      "numerator": 2,
+      "rate": 0.10526315789473684,
+      "seats": [
+        456,
+        588
+      ]
+    },
+    "label_histogram": {
+      "BRACKET_FLIP": 78,
+      "FRAME_OFFSET": 276,
+      "GENUINE_SLIPPAGE": 745,
+      "MIS_PAIRED": 61,
+      "UNCLASSIFIED": 0
+    },
+    "slo_breached": [
+      "false_positive_rate 0.1053 > 0.05",
+      "false_negative_rate 0.1429 > 0.1"
+    ]
+  },
+  "corpus": "scripts/__fixtures__/fidelity_corpus/corpus_2026-07-27_43seat.jsonl",
+  "findings": {
+    "floor_verdict": "The #1178 min-matched floor is NOT what masked seat 505. tail_active stays False for all 14 passing seats before and after; the newly exposed breach arrives through the 8-tick median gate, which the floor does not govern. Masking was real but the pairing layer, not the floor, was doing it. Do not lower the floor on this evidence.",
+    "fn_is_a_data_result": "FN 1/14 -> 2/14 holds in the control run too, so it is independent of the choice to count MIS_PAIRED as explanatory. Seat 505 joins seat 416.",
+    "fn_mechanism": "Seat 505's genuine-only median_entry moves 0.9447 -> 17.6024 ticks once its five mis-paired pairs are removed: the artifacts were diluting the median toward zero. The breach is median_entry, NOT a tail breach.",
+    "fn_moved": true,
+    "fp_is_definitional": "FP 2/19 -> 6/19 is entirely a consequence of adding MIS_PAIRED to EXPLANATORY_LABELS. The control run over the same relabeled corpus returns 2/19 with the identical seat list. Zero data content; must not be used to argue the gate is too strict.",
+    "fp_new_seats": [
+      287,
+      311,
+      391,
+      401
+    ],
+    "replication_disagreements": 0
+  },
+  "gate_parameters_unchanged": {
+    "fill_delta_tail_min_matched": 20,
+    "fill_delta_tail_mult": 4.0,
+    "max_fill_delta_ticks": 8.0,
+    "tail_threshold_ticks": 32.0
+  },
+  "issue": 1285,
+  "regeneration": "python3 scripts/label_fidelity_pairs.py <corpus> --relabel-corpus --out relabeled.jsonl && python3 scripts/calibrate_fidelity_gate.py relabeled.jsonl --verdicts-json <verdicts> --report-json after.json",
+  "relabel": {
+    "mis_paired_per_seat": {
+      "253": 5,
+      "255": 2,
+      "258": 2,
+      "287": 7,
+      "311": 4,
+      "321": 1,
+      "375": 3,
+      "386": 5,
+      "391": 4,
+      "401": 3,
+      "404": 1,
+      "417": 3,
+      "419": 2,
+      "434": 1,
+      "441": 1,
+      "446": 1,
+      "456": 1,
+      "462": 1,
+      "489": 1,
+      "491": 1,
+      "502": 2,
+      "505": 5,
+      "567": 2,
+      "588": 1,
+      "596": 2
+    },
+    "mis_pairing_divergence_mult": 1.0,
+    "note": "Zero BRACKET_FLIP or FRAME_OFFSET pairs moved -- the new label is strictly a refinement of GENUINE_SLIPPAGE, which is what the precedence order predicts.",
+    "pairs_reclassified": 61,
+    "reclassified_from": {
+      "GENUINE_SLIPPAGE": 61
+    },
+    "reclassified_to": {
+      "MIS_PAIRED": 61
+    }
+  },
+  "schema_version": "fidelity-mis-paired-relabel/v1",
+  "verdicts": "scripts/__fixtures__/fidelity_calibration/gate_verdicts_2026-07-27_43seat.json"
+}
