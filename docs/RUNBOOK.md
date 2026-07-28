@@ -1111,6 +1111,25 @@ Key settings:
 - `MemoryMax=20G` - Memory limit
 - `Nice=5` - Lower priority than system processes
 
+### Unit-Install Drift Detection
+
+The daily health check compares declared timers in
+`scripts/systemd/UNITS_MANIFEST.tsv` with the user-systemd units actually enabled
+on the box. A unit merged into the repository but never installed is otherwise
+silently inert: `ralph-weekend-refresh-catchup.timer` was the worked example in
+#1275 / #1199.
+
+Manifest rows declare one target: `discovery`, `live`, `both`, or `none`.
+`none` deliberately ships inert and never pages; units without a manifest row
+are reported as informational unclassified units and never page. Add a manifest
+row whenever adding a unit to `scripts/systemd/`.
+
+On the target box, install a missing unit with:
+
+```bash
+systemctl --user daemon-reload && systemctl --user enable --now <unit>
+```
+
 ### Weekend Full-Population Winner Refresh
 
 `ralph-weekend-refresh.timer` belongs to the **ralph-discovery user-systemd
