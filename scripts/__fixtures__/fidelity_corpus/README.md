@@ -92,6 +92,26 @@ currently calls verified, and 21 of seat 449's 22 pairs label `GENUINE_SLIPPAGE`
 **To add 461 once #1253's damage is remediated:** restore its evidence epoch, then re-run
 the regeneration command below with `461` in the seat list. Nothing else changes.
 
+## Re-labeling this vintage after a classifier change (#1285)
+
+A classifier change does not require a fresh harvest. Every row records the `inputs` that
+produced its label, so the corpus can be re-classified offline — no DB, no live box:
+
+```bash
+python3 scripts/label_fidelity_pairs.py corpus_2026-07-27_43seat.jsonl \
+  --relabel-corpus --out relabeled.jsonl --summary-out relabeled_summary.json
+```
+
+Only `inputs.mis_pairing_divergence_mult`, `classification` and `label` are rewritten;
+`deltas`, `gate`, `timing` and every identifier survive verbatim. At a large
+`--mis-pairing-divergence-mult` the pass is label-identical across all 1160 rows, which is what
+makes it safe to trust as a re-derivation rather than a rewrite.
+
+**This file is kept at its #1284 labels on purpose.** It is the vintage #1285's evidence is
+quoted against, so it is not overwritten in place. The re-labeled outcome lives as a compact
+report at `../fidelity_calibration/mis_paired_relabel_2026-07-28.json`, with the analysis in
+`docs/forward-testing/1285-mis-paired-label.md`.
+
 ## Regeneration
 
 Read-only throughout. `--live-monitor` is never passed (see #1253 — it mutates production
