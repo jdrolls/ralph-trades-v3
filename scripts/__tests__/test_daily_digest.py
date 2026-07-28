@@ -52,6 +52,22 @@ class FakeConnection:
     def set_session(self, **_kwargs):
         pass
 
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, *_args):
+            pass
+
+    def cursor(self):
+        return self.Cursor()
+
+    def commit(self):
+        pass
+
     def __enter__(self):
         return self
 
@@ -235,6 +251,35 @@ class DailyDigestTests(unittest.TestCase):
         self.assertIn("OnCalendar=Mon..Fri *-*-* 18:10:00 America/Denver", timer)
         self.assertIn("Persistent=true", timer)
 
+    def test_record_delivery_receipt_upserts_target_with_ordered_params(self):
+        class RecordingCursor:
+            def __init__(self):
+                self.execute_args = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, *args):
+                self.execute_args = args
+
+        class RecordingConnection:
+            def __init__(self):
+                self.cursor_instance = RecordingCursor()
+
+            def cursor(self):
+                return self.cursor_instance
+
+        target = __import__("datetime").date(2026, 7, 18)
+        conn = RecordingConnection()
+        daily_digest.record_delivery_receipt(conn, target, "fingerprint", 2)
+        sql, params = conn.cursor_instance.execute_args
+        self.assertIn("ON CONFLICT (trading_date)", sql)
+        self.assertIn("DO UPDATE SET", sql)
+        self.assertEqual((target, "fingerprint", 2), params)
+
 
 class TelegramDigestTests(unittest.TestCase):
     @staticmethod
@@ -338,6 +383,16 @@ class TelegramDigestTests(unittest.TestCase):
             urlopen.reset_mock()
             daily_digest.send_telegram("short message")
             self.assertEqual(1, urlopen.call_count)
+
+    def test_send_telegram_returns_part_count(self):
+        response = mock.MagicMock(status=200)
+        text = self._tagged_text()
+        expected_parts = len(daily_digest.split_for_telegram(text))
+        with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "token", "TELEGRAM_CHAT_ID": "chat"}), \
+             mock.patch("daily_digest.urlrequest.urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value = response
+            self.assertEqual(1, daily_digest.send_telegram("short message"))
+            self.assertEqual(expected_parts, daily_digest.send_telegram(text))
 
 
 if __name__ == "__main__":

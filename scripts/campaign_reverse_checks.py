@@ -98,6 +98,21 @@ def evaluate_checks(
     )
     deploy_ok = deploy_result == "pass" or deploy_not_applicable
 
+    digest = database.get("digest") if isinstance(database.get("digest"), dict) else {}
+    delivered_at = digest.get("delivered_at")
+    if not digest or not delivered_at:
+        digest_ok = False
+        digest_reason = "no_delivery_receipt"
+    elif parse_timestamp(delivered_at) is None:
+        digest_ok = False
+        digest_reason = "unparseable_delivered_at"
+    elif is_fresh(delivered_at, now):
+        digest_ok = True
+        digest_reason = "ok"
+    else:
+        digest_ok = False
+        digest_reason = "delivery_stale"
+
     return [
         {"id": "daily_producers_and_controller_fresh", "blocking": True, "ok": freshness_ok,
          "evidence": {"plan_id": plan.get("id"), "controller_input_as_of": plan.get("input_as_of"),
@@ -109,6 +124,10 @@ def evaluate_checks(
         {"id": "canary_expected_commit_and_canary_first_verified", "blocking": True, "ok": deploy_ok,
          "evidence": deploy_verification if isinstance(deploy_verification, dict)
          else {"result": "fail", "reasons": ["malformed_deploy_verification"]}},
+        {"id": "daily_digest_delivered_within_26h", "blocking": True, "ok": digest_ok,
+         "evidence": {"last_trading_date": digest.get("trading_date"), "delivered_at": delivered_at,
+                      "part_count": digest.get("part_count"), "max_age_hours": MAX_FRESHNESS_HOURS,
+                      "reason": digest_reason}},
     ]
 
 
@@ -165,7 +184,9 @@ SELECT jsonb_build_object(
   'ledger', jsonb_build_object('planned_count',COALESCE((SELECT count(*) FROM mutation_actions),0),
     'applied_count',COALESCE((SELECT count(*) FROM mutation_actions WHERE applied_at IS NOT NULL),0)),
   'accounts', jsonb_build_object('ralph_names',COALESCE((SELECT jsonb_agg(name ORDER BY name) FROM active_ralph),'[]'::jsonb),
-    'nt_names',COALESCE((SELECT jsonb_agg(account_name ORDER BY account_name) FROM nt_current),'[]'::jsonb))
+    'nt_names',COALESCE((SELECT jsonb_agg(account_name ORDER BY account_name) FROM nt_current),'[]'::jsonb)),
+  'digest', COALESCE((SELECT jsonb_build_object('trading_date',trading_date,'delivered_at',delivered_at,'part_count',part_count)
+    FROM daily_digest_deliveries ORDER BY trading_date DESC LIMIT 1), '{}'::jsonb)
 )::text;
 """
     env = os.environ.copy()

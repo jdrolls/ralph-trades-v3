@@ -19,6 +19,7 @@ def healthy_payload(now: str):
                       ("catalog", "archetype_verifier", "seat_evidence")],
         "ledger": {"planned_count": 2, "applied_count": 2},
         "accounts": {"ralph_names": ["SimRalph-1", "SimRalph-2"], "nt_names": ["SimRalph-1", "SimRalph-2"]},
+        "digest": {"trading_date": "2026-07-18", "delivered_at": now, "part_count": 1},
     }
 
 
@@ -50,6 +51,7 @@ def test_reverse_checks_fail_loud_for_stale_ledger_and_account_disagreement():
         "daily_producers_and_controller_fresh",
         "allocator_planned_writes_equal_applied_writes",
         "nt_crosstrade_ralph_account_namespace_reconciled",
+        "daily_digest_delivered_within_26h",
     }
 
 
@@ -69,6 +71,53 @@ def test_canary_deploy_verification_is_blocking_after_a_promotion():
     )
     failed = {check["id"] for check in checks if not check["ok"]}
     assert failed == {"canary_expected_commit_and_canary_first_verified"}
+
+
+def test_missing_digest_receipt_is_blocking_and_fails_closed():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    del payload["digest"]
+    check = next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "daily_digest_delivered_within_26h")
+    assert not check["ok"]
+    assert check["blocking"]
+    assert check["evidence"]["reason"] == "no_delivery_receipt"
+
+
+def test_stale_digest_receipt_fails_reverse_check():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["digest"]["delivered_at"] = "2026-07-17T12:59:59+00:00"
+    check = next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "daily_digest_delivered_within_26h")
+    assert not check["ok"]
+    assert check["evidence"]["reason"] == "delivery_stale"
+
+
+def test_unparseable_digest_receipt_fails_reverse_check():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["digest"]["delivered_at"] = "not-a-timestamp"
+    check = next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "daily_digest_delivered_within_26h")
+    assert not check["ok"]
+    assert check["evidence"]["reason"] == "unparseable_delivered_at"
+
+
+def test_fresh_digest_receipt_passes_reverse_check():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    check = next(check for check in module.evaluate_checks(
+        healthy_payload(now.isoformat()), ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "daily_digest_delivered_within_26h")
+    assert check["ok"]
+    assert check["evidence"]["reason"] == "ok"
 
 
 def test_producer_has_no_money_path_write_statement():
