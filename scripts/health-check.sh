@@ -188,6 +188,34 @@ population_coverage_alert() {
         "$fresh" "$total" "$percent" "$floor"
 }
 
+# issue #1199 — a timer merged into scripts/systemd/ can remain silently inert
+# when nobody enables it on its target box. Compare declared target units with
+# user-systemd's enabled state so that install drift pages an identifiable box;
+# unknown boxes stay silent because their intended schedule cannot be known.
+detect_ralph_box() {
+    # RALPH_BOX env override wins (lets the unit file / tests pin it explicitly).
+    if [[ -n "${RALPH_BOX:-}" ]]; then printf '%s' "$RALPH_BOX"; return 0; fi
+    # ORDER IS LOAD-BEARING: ralph-live also carries a RETIRED user ralph-engine.service
+    # (see issue #675), so the money-path system unit must be tested FIRST or the live
+    # box misidentifies itself as discovery.
+    if systemctl cat ralph-live.service >/dev/null 2>&1; then printf 'live'; return 0; fi
+    if systemctl --user cat ralph-engine.service >/dev/null 2>&1; then printf 'discovery'; return 0; fi
+    printf 'unknown'
+}
+
+unit_install_drift_alert() {
+    local missing="$1"   # space-separated unit names expected on this box but not enabled
+    local box="$2"       # discovery | live | unknown
+    local units=()
+
+    read -r -a units <<< "$missing"
+    (( ${#units[@]} > 0 )) || return 0
+    [[ -n "$box" && "$box" != "unknown" ]] || return 0
+
+    printf 'SYSTEMD UNIT DRIFT - %s unit(s) shipped but not enabled on %s: %s; run: systemctl --user daemon-reload && systemctl --user enable --now %s (issue #1199)' \
+        "${#units[@]}" "$box" "${units[*]}" "${units[*]}"
+}
+
 # Tests source the small worker-count helpers above; direct execution continues
 # through the full production health check below.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
@@ -393,6 +421,43 @@ POPULATION_TOTAL="$(echo "$POPULATION_COVERAGE" | cut -d'|' -f2)"
 POPULATION_ALERT="$(population_coverage_alert "${POPULATION_FRESH:-}" "${POPULATION_TOTAL:-}" "$POPULATION_COVERAGE_FLOOR" "$POPULATION_SWEEP_COMPLETE")"
 [[ -n "$POPULATION_ALERT" ]] && ALERTS="${ALERTS}${POPULATION_ALERT}\n"
 
+# 17. Declared user-systemd timers must be enabled on their assigned box.
+MANIFEST="$SCRIPT_DIR/systemd/UNITS_MANIFEST.tsv"
+RALPH_BOX_DETECTED="unknown"
+UNIT_UNCLASSIFIED_COUNT=0
+if [[ -f "$MANIFEST" ]]; then
+    RALPH_BOX_DETECTED="$(detect_ralph_box)"
+    UNIT_MISSING=""
+
+    while IFS=$'\t' read -r unit box reason || [[ -n "${unit:-}" ]]; do
+        [[ -z "${unit//[[:space:]]/}" || "$unit" == \#* ]] && continue
+        if [[ "$box" == "$RALPH_BOX_DETECTED" || "$box" == "both" ]]; then
+            if ! systemctl --user is-enabled "$unit" >/dev/null 2>&1; then
+                UNIT_MISSING="${UNIT_MISSING:+${UNIT_MISSING} }$unit"
+            fi
+        fi
+    done < "$MANIFEST"
+
+    for unit_path in "$SCRIPT_DIR/systemd"/*.timer; do
+        [[ -f "$unit_path" ]] || continue
+        unit="$(basename "$unit_path")"
+        unit_listed=0
+        while IFS=$'\t' read -r manifest_unit _ || [[ -n "${manifest_unit:-}" ]]; do
+            [[ -z "${manifest_unit//[[:space:]]/}" || "$manifest_unit" == \#* ]] && continue
+            if [[ "$manifest_unit" == "$unit" ]]; then
+                unit_listed=1
+                break
+            fi
+        done < "$MANIFEST"
+        if [[ "$unit_listed" == "0" ]]; then
+            UNIT_UNCLASSIFIED_COUNT=$((UNIT_UNCLASSIFIED_COUNT + 1))
+        fi
+    done
+
+    UNIT_DRIFT_ALERT="$(unit_install_drift_alert "$UNIT_MISSING" "$RALPH_BOX_DETECTED")"
+    [[ -n "$UNIT_DRIFT_ALERT" ]] && ALERTS="${ALERTS}${UNIT_DRIFT_ALERT}\n"
+fi
+
 # --- Format message ---
 if [[ -n "$ALERTS" ]]; then
     HEADER="RALPH ENGINE HEALTH CHECK"
@@ -420,7 +485,8 @@ Winners: ${TOTAL_WINNERS}
   Completed: ${COMPLETED}
 New winners (24h): ${NEW_WINNERS}
 Refined (24h): ${COMPLETED_24H}
-Parquet cache: $([[ "${PARQUET_STALE_COUNT:-0}" -gt 0 ]] && echo "${PARQUET_STALE_COUNT} STALE" || echo "ok")"
+Parquet cache: $([[ "${PARQUET_STALE_COUNT:-0}" -gt 0 ]] && echo "${PARQUET_STALE_COUNT} STALE" || echo "ok")
+Systemd units: ${RALPH_BOX_DETECTED} box, ${UNIT_UNCLASSIFIED_COUNT} unclassified"
 
 if [[ -n "$ALERTS" ]]; then
     MESSAGE="${MESSAGE}
