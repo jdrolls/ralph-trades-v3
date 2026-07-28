@@ -94,8 +94,10 @@ def test_persisted_query_requires_current_breach_and_excludes_future_events():
 
     assert added == 0
     assert log["emergency_disabled_strategy_ids"] == set()
-    assert "WITH latest_non_real_blowout AS" in db.statement
-    assert "ORDER BY strategy_id, occurred_at DESC" in db.statement
+    assert "MIN(be.occurred_at)" in db.statement
+    assert "last_live_entry" in db.statement
+    assert "DISTINCT ON" not in db.statement
+    assert "occurred_at DESC" not in db.statement
     assert "COALESCE(ls.total_pnl, 0) + COALESCE(ls.historical_pnl, 0)" in db.statement
     assert "<= -ls.max_drawdown" in db.statement
     assert "be.occurred_at <= :audit_end" in db.statement
@@ -114,6 +116,46 @@ def test_persisted_evidence_preserves_earlier_live_log_cutoff():
 
     assert added == 0
     assert log["risk_gate_cutoff_ts_by_strategy"][278] == earlier
+
+
+def test_latch_run_start_survives_duplicate_restart_breaker_event():
+    # #1230: duplicate 07-23 breaker emission after an executor restart must not
+    # advance the cutoff beyond an earlier same-session BT entry.
+    db = _RiskEvidenceDb([(278, datetime(2026, 7, 21, 13, 47, 27))])
+    log = {
+        "emergency_disabled_strategy_ids": {278},
+        "risk_gate_cutoff_ts_by_strategy": {278: datetime(2026, 7, 23, 13, 31, 11)},
+    }
+    entries = [
+        {"time": pd.Timestamp("2026-07-23 13:31:00", tz="UTC"), "action": "Buy"},
+    ]
+
+    added = M.hydrate_persisted_max_drawdown_evidence(db, date(2026, 7, 23), log)
+    out, note = M.apply_risk_gate_to_bt_entries(entries, 278, log)
+
+    assert added == 0
+    assert "MIN(be.occurred_at)" in db.statement
+    assert "be.occurred_at > (le.last_entry_at AT TIME ZONE 'UTC')" in db.statement
+    assert "occurred_at DESC" not in db.statement
+    assert log["risk_gate_cutoff_ts_by_strategy"][278] == datetime(2026, 7, 21, 13, 47, 27)
+    assert out == []
+    assert "emergency_disable" in note
+
+
+def test_breaker_event_before_a_later_live_entry_is_not_hydrated():
+    # A later live entry proves the max-drawdown latch was released, so an earlier
+    # breaker event supplies no positive evidence for suppression.
+    db = _RiskEvidenceDb([])
+    log = {
+        "emergency_disabled_strategy_ids": set(),
+        "risk_gate_cutoff_ts_by_strategy": {},
+    }
+
+    added = M.hydrate_persisted_max_drawdown_evidence(db, date(2026, 7, 23), log)
+
+    assert "be.occurred_at > (le.last_entry_at AT TIME ZONE 'UTC')" in db.statement
+    assert added == 0
+    assert log["emergency_disabled_strategy_ids"] == set()
 
 
 # ── anti-masking: no evidence => never suppress ──────────────────────────────
