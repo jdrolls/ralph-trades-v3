@@ -371,6 +371,7 @@ export interface FirmCategory {
   recent_score: number | null;
   recent_score_at: string | null;
   forward_score: number | null;
+  forward_score_at: string | null;
   ranking_score: number | null;
   discovery_score: number | null;
   ranking_provenance: string;

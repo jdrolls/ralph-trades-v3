@@ -161,7 +161,12 @@ export default function CategoryLeaderboard({
                     >
                       {category.recent_score == null ? '—' : Number(category.recent_score).toFixed(1)}
                     </td>
-                    <td className={`px-3 py-3 text-right font-mono tabular-nums ${evidenceHealthColor(category.forward_score)}`} title="Out-of-sample score from discovery date forward.">
+                    <td
+                      className={`px-3 py-3 text-right font-mono tabular-nums ${evidenceHealthColor(category.forward_score)}`}
+                      title={category.forward_score === 0
+                        ? '0.0 — net-losing since discovery OR fewer than 10 trades'
+                        : `Out-of-sample score from discovery date forward${category.forward_score_at ? ` scored ${new Date(category.forward_score_at).toLocaleDateString()}` : ''}`}
+                    >
                       {category.forward_score == null ? '—' : Number(category.forward_score).toFixed(1)}
                     </td>
                     <td className="px-3 py-3 text-right font-mono">{category.pass_rate == null ? '—' : `${Number(category.pass_rate).toFixed(0)}%`}</td>

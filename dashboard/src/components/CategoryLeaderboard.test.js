@@ -9,7 +9,7 @@ const row = {
   category_key: 'orb:NQ.v.0:1m', firm: 'apex', phase: 'eval',
   variant_count: 4, compatible_count: 3, best_winner_id: 'winner-1',
   best_winner_name: 'Honest winner', best_winner_params: {}, display_score: 100,
-  recent_score: 12.5, recent_score_at: '2026-07-14T00:00:00Z', forward_score: 61.2,
+  recent_score: 12.5, recent_score_at: '2026-07-14T00:00:00Z', forward_score: 61.2, forward_score_at: '2026-07-14T00:00:00Z',
   ranking_score: 2.5, discovery_score: 99.33,
   ranking_provenance: 'uncapped current risk adjusted',
   display_score_provenance: 'capped display score', pass_rate: 82, duration: 4.3,
@@ -55,6 +55,12 @@ describe('firm-category dashboard contract', () => {
     const html = render({ ...row, recent_score: 0 });
     expect(html).toContain('0.0');
     expect(html).toContain('net-losing over the window OR fewer than 10 trades');
+  });
+
+  test('a zero forward score discloses the same trade-window ambiguity', () => {
+    const html = render({ ...row, forward_score: 0 });
+    expect(html).toContain('0.0');
+    expect(html).toContain('net-losing since discovery OR fewer than 10 trades');
   });
 
   test('stale state and freshness provenance are visible in both layouts', () => {

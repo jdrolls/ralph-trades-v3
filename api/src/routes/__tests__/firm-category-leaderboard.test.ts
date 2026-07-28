@@ -22,6 +22,7 @@ const fixtureBaseline = {
   recent_score: 12.5,
   recent_score_at: '2099-07-14T00:00:00Z',
   forward_score: 61.2,
+  forward_score_at: '2099-07-14T00:00:00Z',
   ranking_score: 2.75,
   discovery_score: 99.33,
   ranking_provenance: 'fresh_net_profit / abs(fresh_max_drawdown)',
