@@ -58,12 +58,12 @@ If the follower shows `disconnected` or `error`:
 - Confirm the account is logged in at the broker (Rithmic Trader / Tradovate Trader app).
 - If still failing, file a CrossTrade support ticket — do NOT proceed.
 
-### 4b. Select the traded instrument(s) in the NT Copier — REQUIRED, and silently fails if skipped
+### 4b. Select the traded instrument(s) in the Apex Copier — REQUIRED, and silently fails if skipped
 
 **This is the step that caused the 2026-07-10 → 2026-07-27 Tradeify blackout (issue #1243).**
 
 CrossTrade only delivers orders to the *sim master*. The fan-out from the sim master to real
-follower accounts is done by the **NT Copier addon on `nt-windows`** — no Ralph DB row controls
+follower accounts is done by the **Apex Copier addon** (NinjaTrader, v10.7.x — the "Copy Trading" window, NOT the CrossTrade web UI) running inside NinjaTrader on `nt-windows` — no Ralph DB row controls
 it, and Ralph has no visibility into its routing table.
 
 Since the copier's mid-2026 update there is **no "copy all instruments" option**. Each follower
@@ -71,7 +71,7 @@ account carries an explicit instrument list, and an account with the copier enab
 instrument selected mirrors nothing, with no error anywhere** — the sim master fills normally
 and the follower side stays empty.
 
-1. RDP/console into `nt-windows` and open the NT Copier addon configuration.
+1. RDP/console into `nt-windows` and open NinjaTrader → the Apex Copier "Copy Trading" window. Its tab list is persisted in `CopyTrading.xml`.
 2. For the follower account added in step 4, add **every instrument the assigned strategy trades**
    (e.g. `MNQ` for a Donchian MNQ seat). Base symbol, matching what the strategy actually sends.
 3. Confirm the account shows enabled *and* the instrument list is non-empty. An enabled account
@@ -150,7 +150,7 @@ ssh ralph-live "cd ~/live/ralph-trades-v3 && bash scripts/copy_trade_silent_chec
 It alerts if the account is still silent 48 hours later. A clean run means the wiring is healthy.
 
 If it DOES alert despite a completed checklist, re-trace steps 4–7. Two most common causes, in
-order: (1) the NT Copier instrument list for this account is empty or missing the traded symbol
+order: (1) the Apex Copier instrument list for this account is empty or missing the traded symbol
 (step 4b — this is the #1243 signature and by far the most likely), or (2) a CrossTrade follower
 that shows green-dot connected but is actually paused due to a firm-side disconnect the
 CrossTrade UI doesn't reflect in real-time.
