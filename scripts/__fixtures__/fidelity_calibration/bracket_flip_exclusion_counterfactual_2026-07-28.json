@@ -1,0 +1,316 @@
+{
+  "cohort": {
+    "failed_seats": [
+      253,
+      255,
+      258,
+      287,
+      311,
+      375,
+      386,
+      391,
+      401,
+      404,
+      417,
+      419,
+      426,
+      441,
+      456,
+      489,
+      491,
+      502,
+      563,
+      567,
+      588,
+      596
+    ],
+    "pairs": 1160,
+    "passed_seats": [
+      294,
+      323,
+      365,
+      379,
+      400,
+      416,
+      433,
+      444,
+      446,
+      462,
+      484,
+      485,
+      505,
+      620
+    ],
+    "seats": 42
+  },
+  "combined_counterfactual": {
+    "calibration_state": "observe_only",
+    "explanatory_labels": [
+      "BRACKET_FLIP",
+      "FRAME_OFFSET",
+      "MIS_PAIRED"
+    ],
+    "false_negatives": {
+      "denominator": 14,
+      "not_computable_reason": null,
+      "numerator": 2,
+      "rate": 0.14285714285714285,
+      "seats": [
+        416,
+        505
+      ]
+    },
+    "false_positives": {
+      "denominator": 19,
+      "excluded_tail_deactivated": [
+        426,
+        489,
+        491
+      ],
+      "numerator": 6,
+      "rate": 0.3157894736842105,
+      "seats": [
+        287,
+        311,
+        391,
+        401,
+        456,
+        588
+      ]
+    }
+  },
+  "corpus_id": "corpus43_2026-07-27",
+  "counterfactual_disagreement": {
+    "cleared_by_both": [
+      311,
+      401,
+      588
+    ],
+    "cleared_by_combined_only": [
+      287,
+      391,
+      456
+    ],
+    "cleared_by_flip_only_only": [],
+    "note": "seats in 'cleared_by_combined_only' still fail once ONLY flip pairs are removed -- their FRAME_OFFSET/MIS_PAIRED pairs are load-bearing for the breach and --bracket-flip-exclusion alone would not clear them."
+  },
+  "flip_direction": {
+    "fleet": {
+      "bt_sl_live_tp": 23,
+      "bt_tp_live_sl": 55,
+      "flips": 78,
+      "other_direction_pairs": 0,
+      "skew": 0.7051282051282052
+    },
+    "min_flips_floor": 10,
+    "per_seat": {
+      "253": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 8,
+        "flips": 8,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "255": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 1,
+        "flips": 1,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "287": {
+        "bt_sl_live_tp": 8,
+        "bt_tp_live_sl": 5,
+        "flips": 13,
+        "other_direction_pairs": 0,
+        "skew": 0.6153846153846154
+      },
+      "311": {
+        "bt_sl_live_tp": 8,
+        "bt_tp_live_sl": 7,
+        "flips": 15,
+        "other_direction_pairs": 0,
+        "skew": 0.5333333333333333
+      },
+      "321": {
+        "bt_sl_live_tp": 2,
+        "bt_tp_live_sl": 1,
+        "flips": 3,
+        "other_direction_pairs": 0,
+        "skew": 0.6666666666666666
+      },
+      "375": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 3,
+        "flips": 3,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "386": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 3,
+        "flips": 3,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "391": {
+        "bt_sl_live_tp": 2,
+        "bt_tp_live_sl": 2,
+        "flips": 4,
+        "other_direction_pairs": 0,
+        "skew": 0.5
+      },
+      "401": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 3,
+        "flips": 3,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "404": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 3,
+        "flips": 3,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "419": {
+        "bt_sl_live_tp": 1,
+        "bt_tp_live_sl": 2,
+        "flips": 3,
+        "other_direction_pairs": 0,
+        "skew": 0.6666666666666666
+      },
+      "426": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 1,
+        "flips": 1,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "434": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 1,
+        "flips": 1,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "462": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 1,
+        "flips": 1,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "489": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 3,
+        "flips": 3,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "491": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 3,
+        "flips": 3,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "502": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 1,
+        "flips": 1,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "505": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 2,
+        "flips": 2,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "563": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 1,
+        "flips": 1,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "588": {
+        "bt_sl_live_tp": 2,
+        "bt_tp_live_sl": 2,
+        "flips": 4,
+        "other_direction_pairs": 0,
+        "skew": 0.5
+      },
+      "596": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 1,
+        "flips": 1,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      },
+      "620": {
+        "bt_sl_live_tp": 0,
+        "bt_tp_live_sl": 1,
+        "flips": 1,
+        "other_direction_pairs": 0,
+        "skew": 1.0
+      }
+    },
+    "seats_clearing_min_flips_floor": {
+      "287": {
+        "bt_sl_live_tp": 8,
+        "bt_tp_live_sl": 5,
+        "flips": 13,
+        "other_direction_pairs": 0,
+        "skew": 0.6153846153846154
+      },
+      "311": {
+        "bt_sl_live_tp": 8,
+        "bt_tp_live_sl": 7,
+        "flips": 15,
+        "other_direction_pairs": 0,
+        "skew": 0.5333333333333333
+      }
+    }
+  },
+  "flip_only_counterfactual": {
+    "calibration_state": "observe_only",
+    "explanatory_labels": [
+      "BRACKET_FLIP"
+    ],
+    "false_negatives": {
+      "denominator": 14,
+      "not_computable_reason": null,
+      "numerator": 2,
+      "rate": 0.14285714285714285,
+      "seats": [
+        416,
+        505
+      ]
+    },
+    "false_positives": {
+      "denominator": 20,
+      "excluded_tail_deactivated": [
+        489,
+        491
+      ],
+      "numerator": 3,
+      "rate": 0.15,
+      "seats": [
+        311,
+        401,
+        588
+      ]
+    }
+  },
+  "recommendation": {
+    "bracket_flip_asymmetry_max": null,
+    "bracket_flip_asymmetry_reason": "only 2 seat(s) clear the 10-flip floor (['287', '311']); no positive (one-sided) example exists in the corpus to calibrate a threshold against -- leave DEFAULT_BRACKET_FLIP_ASYMMETRY_MAX at None",
+    "bracket_flip_exclusion_default": false,
+    "bracket_flip_exclusion_reason": "flip-only false_positive_rate 0.15 exceeds the 0.05 SLO (3/20); leave --bracket-flip-exclusion off by default"
+  },
+  "schema_version": "bracket-flip-exclusion-counterfactual/v1"
+}

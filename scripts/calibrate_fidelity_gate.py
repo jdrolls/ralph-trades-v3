@@ -210,8 +210,19 @@ def score_seat(
     max_fill_delta_ticks: float,
     tail_mult: float,
     tail_min_matched: int,
+    explanatory_labels: tuple[str, ...] = EXPLANATORY_LABELS,
 ) -> dict[str, Any]:
-    """Replicate the gate for one seat, plus the FP and FN counterfactuals."""
+    """Replicate the gate for one seat, plus the FP and FN counterfactuals.
+
+    `explanatory_labels` controls which mechanism labels the FP counterfactual removes.
+    Defaults to the module's (BRACKET_FLIP, FRAME_OFFSET, MIS_PAIRED) -- #1257's FP
+    definition. #1248 passes `(BRACKET_FLIP,)` alone to score the flip-ONLY counterfactual,
+    because that is what `execution_verify.py --bracket-flip-exclusion` actually removes in
+    production -- FRAME_OFFSET and MIS_PAIRED pairs are never excluded by that flag. The two
+    counterfactuals can disagree (a seat's FRAME_OFFSET/MIS_PAIRED pairs still re-weight the
+    remaining tail once only flips are dropped), so scoring only the combined set would not
+    show what the flag itself does.
+    """
 
     def series(rows: Iterable[dict[str, Any]]) -> tuple[list[float], list[float], int]:
         entry: list[float] = []
@@ -235,7 +246,7 @@ def score_seat(
     full = run(seat_rows)
 
     # FP counterfactual: drop the pairs whose divergence is a known non-slippage mechanism.
-    kept = [r for r in seat_rows if r["label"] not in EXPLANATORY_LABELS]
+    kept = [r for r in seat_rows if r["label"] not in explanatory_labels]
     without_mechanisms = run(kept)
 
     # FN counterfactual: score the GENUINE_SLIPPAGE pairs on their own. If that subset
@@ -308,6 +319,7 @@ def calibrate(
     model_id: str | None = None,
     corpus_id: str | None = None,
     absent_seats: dict[str, Any] | None = None,
+    explanatory_labels: tuple[str, ...] = EXPLANATORY_LABELS,
 ) -> dict[str, Any]:
     assert_corpus_is_gate_aware(rows)
 
@@ -332,7 +344,8 @@ def calibrate(
     for seat_id in sorted(by_seat):
         seat_rows = by_seat[seat_id]
         scored = score_seat(seat_rows, max_fill_delta_ticks=max_fill_delta_ticks,
-                            tail_mult=tail_mult, tail_min_matched=tail_min_matched)
+                            tail_mult=tail_mult, tail_min_matched=tail_min_matched,
+                            explanatory_labels=explanatory_labels)
         replicated = scored["gate_full"]["verdict"]
         actual = actual_verdicts.get(seat_id)
 
@@ -424,9 +437,10 @@ def calibrate(
             "fill_delta_tail_min_matched": tail_min_matched,
             "tail_threshold_ticks": tail_mult * max_fill_delta_ticks,
         },
+        "explanatory_labels": list(explanatory_labels),
         "definitions": {
             "false_positive": "seat the gate FAILS whose breach is entirely explained by "
-                              "BRACKET_FLIP, FRAME_OFFSET, or MIS_PAIRED pairs",
+                              f"{', '.join(explanatory_labels)} pairs",
             "false_negative": "seat the gate PASSES whose GENUINE_SLIPPAGE pairs alone "
                               "would breach the gate, de-contaminated of pairing artifacts per #1285",
             "fp_denominator": "failed seats in corpus, excluding those that clear only "
@@ -596,6 +610,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tail-min-matched", type=int, default=DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED)
     parser.add_argument("--absent-seat-json",
                         help="evidence for seats named by the issue but absent from the corpus")
+    parser.add_argument("--explanatory-labels",
+                        help="comma-separated mechanism labels the FP counterfactual removes "
+                             f"(default: {','.join(EXPLANATORY_LABELS)}). #1248 passes "
+                             "BRACKET_FLIP alone to score what --bracket-flip-exclusion "
+                             "actually removes in production, as opposed to the combined "
+                             "#1257 FP definition.")
     parser.add_argument("--agreement-rate", type=float,
                         help="20-pair hand-verification agreement rate, if one was performed")
     parser.add_argument("--assert-constants", metavar="SCORER_PY",
@@ -628,6 +648,17 @@ def main(argv: list[str] | None = None) -> int:
             with open(args.absent_seat_json, encoding="utf-8") as fh:
                 absent = json.load(fh)
 
+        if args.explanatory_labels:
+            explanatory_labels = tuple(
+                label.strip() for label in args.explanatory_labels.split(",") if label.strip())
+            unknown = [label for label in explanatory_labels if label not in LABELS]
+            if unknown:
+                raise RuntimeError(
+                    f"unknown label(s) in --explanatory-labels: {unknown}; valid labels are "
+                    f"{list(LABELS)}")
+        else:
+            explanatory_labels = EXPLANATORY_LABELS
+
         missing = [s for s in seat_ids if s not in verdicts]
         if missing:
             raise RuntimeError(
@@ -645,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
             model_id=args.model_id,
             corpus_id=args.corpus_id or os.path.basename(args.corpus),
             absent_seats=absent,
+            explanatory_labels=explanatory_labels,
         )
 
         rep = result["report"]

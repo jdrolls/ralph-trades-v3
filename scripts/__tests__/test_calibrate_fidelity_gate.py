@@ -325,15 +325,20 @@ def test_1285_seat_505_false_negative_is_a_median_breach_not_a_tail_breach():
     assert seat["gate_genuine_only"]["median_entry"] > 2 * cal.DEFAULT_MAX_FILL_DELTA_TICKS
 
 
-def test_1285_false_positive_move_is_definitional_and_reversible(monkeypatch):
+def test_1285_false_positive_move_is_definitional_and_reversible():
     """Scoring the SAME relabelled corpus with MIS_PAIRED not explanatory returns the original
-    FP seats. The 0.3158 rate therefore carries zero data and must not argue the gate is strict."""
+    FP seats. The 0.3158 rate therefore carries zero data and must not argue the gate is strict.
+
+    Uses the `explanatory_labels` override directly (#1248) rather than monkeypatching the
+    module constant -- the override is now a first-class parameter precisely so a caller can
+    score an alternate mechanism set without mutating global state.
+    """
     verdicts = {int(k): v for k, v in json.loads(_VERDICTS_43.read_text()).items()}
     evidence = json.loads(_RELABEL_EVIDENCE.read_text())
     rows = _relabelled_43seat_corpus()
 
-    monkeypatch.setattr(cal, "EXPLANATORY_LABELS", (BRACKET_FLIP, FRAME_OFFSET))
-    control = cal.calibrate(rows, verdicts)["report"]
+    control = cal.calibrate(
+        rows, verdicts, explanatory_labels=(BRACKET_FLIP, FRAME_OFFSET))["report"]
 
     assert control["false_positives"]["seats"] == evidence["before_4_label"]["false_positives"]["seats"] == [456, 588]
     # FN is label-driven, so it does NOT revert — that is what makes it a data result.
