@@ -14,7 +14,7 @@ For 6 days the account silently received zero fills while the sim master fired t
 
 **Root cause classification:** the new-account workflow lived in operator memory, not in a written checklist. The Ralph-side and CrossTrade-side wiring are independent and there was no forcing function ensuring both were completed before the account was marked active.
 
-**Detection now:** `scripts/check_copy_trade_silent.ts` runs daily at 06:45 MT and Telegrams the operator if any account in `status IN (eval, eval_passed, pa_active, funded)` older than 48 hours has zero lifetime fills or stale-fill silence ≥ 7 days. This catches the case where the checklist below is forgotten in the future.
+**Detection — ⚠️ NOT CURRENTLY WIRED (verified 2026-07-27, issue #1243).** `scripts/check_copy_trade_silent.ts` and its wrapper `scripts/copy_trade_silent_check.sh` exist in the repo and implement exactly the right predicate: Telegram the operator if any account in `status IN (eval, eval_passed, pa_active, funded)` older than 48 hours has zero lifetime fills or stale-fill silence ≥ 7 days. **But no schedule invokes them.** There is no systemd timer (user or system) on `ralph-live` or `ralph-discovery`, no crontab entry on either box or the Mac, and no Mac LaunchAgent. The "06:45 MT daily" cadence described below and in this doc's history was written as intent and never deployed — which is why the 2026-07-10 → 2026-07-27 Tradeify blackout ran 17 days with no page. **Until this is scheduled, treat step 7's manual end-to-end verification as the only forcing function.** Wiring it is tracked with the copy-path canary in [#1268](https://github.com/jdrolls/ralph-trades-v3/issues/1268).
 
 ---
 
@@ -57,6 +57,31 @@ If the follower shows `disconnected` or `error`:
 - Confirm the account credentials are correct in the broker's CrossTrade integration page.
 - Confirm the account is logged in at the broker (Rithmic Trader / Tradovate Trader app).
 - If still failing, file a CrossTrade support ticket — do NOT proceed.
+
+### 4b. Select the traded instrument(s) in the NT Copier — REQUIRED, and silently fails if skipped
+
+**This is the step that caused the 2026-07-10 → 2026-07-27 Tradeify blackout (issue #1243).**
+
+CrossTrade only delivers orders to the *sim master*. The fan-out from the sim master to real
+follower accounts is done by the **NT Copier addon on `nt-windows`** — no Ralph DB row controls
+it, and Ralph has no visibility into its routing table.
+
+Since the copier's mid-2026 update there is **no "copy all instruments" option**. Each follower
+account carries an explicit instrument list, and an account with the copier enabled but **no
+instrument selected mirrors nothing, with no error anywhere** — the sim master fills normally
+and the follower side stays empty.
+
+1. RDP/console into `nt-windows` and open the NT Copier addon configuration.
+2. For the follower account added in step 4, add **every instrument the assigned strategy trades**
+   (e.g. `MNQ` for a Donchian MNQ seat). Base symbol, matching what the strategy actually sends.
+3. Confirm the account shows enabled *and* the instrument list is non-empty. An enabled account
+   with an empty list looks correctly configured at a glance — read the list, not the toggle.
+
+**Re-run this step whenever a follower's strategy is swapped to a different instrument.** The
+selection is per-account *and* per-instrument, so an account can copy MNQ correctly while
+silently dropping every ES trade — which presents as intermittent copying, not a clean outage.
+
+See gotcha #103 in `docs/GOTCHAS.md` for the diagnostic signature.
 
 ### 5. Verify the instrument is enabled at the firm
 
@@ -113,17 +138,28 @@ If steps 2 or 3 fail and step 1 succeeded:
 
 **Do not mark the account "verified" until all three checks pass.**
 
-### 8. Wait for the daily silent-follower watchdog to confirm
+### 8. Confirm with the silent-follower watchdog — ⚠️ currently manual
 
-The 06:45 MT cron (`copy_trade_silent_check.sh`) will Telegram an alert if the account is still silent 48 hours later. If you complete all of the above and don't get an alert the next morning, the wiring is healthy.
+**The watchdog is not scheduled** (see the warning at the top of this doc). Until it is wired,
+run it by hand the morning after setup:
 
-If you DO get an alert despite completing the checklist, re-trace steps 4–7 — most often it's a CrossTrade follower that shows green-dot connected but is actually paused due to a firm-side disconnect that the CrossTrade UI doesn't reflect in real-time.
+```bash
+ssh ralph-live "cd ~/live/ralph-trades-v3 && bash scripts/copy_trade_silent_check.sh"
+```
+
+It alerts if the account is still silent 48 hours later. A clean run means the wiring is healthy.
+
+If it DOES alert despite a completed checklist, re-trace steps 4–7. Two most common causes, in
+order: (1) the NT Copier instrument list for this account is empty or missing the traded symbol
+(step 4b — this is the #1243 signature and by far the most likely), or (2) a CrossTrade follower
+that shows green-dot connected but is actually paused due to a firm-side disconnect the
+CrossTrade UI doesn't reflect in real-time.
 
 ---
 
 ## Why the watchdog catches forgotten steps
 
-`scripts/check_copy_trade_silent.ts` runs a single SQL query at 06:45 MT daily:
+`scripts/check_copy_trade_silent.ts` runs a single SQL query (intended cadence: 06:45 MT daily — not currently scheduled):
 
 ```sql
 WITH candidates AS (
