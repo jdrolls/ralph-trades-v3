@@ -40,6 +40,13 @@ SET LOCAL statement_timeout = '120s';
 -- Single-writer FT serialization (same key every runtime FT writer contends).
 SELECT pg_advisory_xact_lock(1163218053);
 
+-- Own-delta baseline (#1212 lesson: audit gates must pass STANDING divergence
+-- through — assert-clean here would block the rotation on divergence this
+-- migration did not create, e.g. a mid-run refresh enrollment). Snapshot the
+-- audit BEFORE any write; the postcondition compares against it.
+CREATE TEMP TABLE _audit_before ON COMMIT DROP AS
+SELECT audit_evidence_velocity_allocator() AS snap;
+
 -- Rotation set: testing bench rows whose paired bench seat is exec_failed.
 -- Pin exclusion on BOTH sides; open-position exclusion per gotcha #83.
 CREATE TEMP TABLE _rotation_set ON COMMIT DROP AS
@@ -128,11 +135,19 @@ BEGIN
     RAISE EXCEPTION 'exec_failed rotation: % rotated seats have open positions — aborting', bad;
   END IF;
 
-  -- Own-delta contract (gotcha #101 / #1216): the paired retire+disable must
-  -- leave the evidence-velocity ledger audit clean. If the audit assertion
-  -- function exists, run it; a dirtied ledger aborts the rotation.
-  IF EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'assert_evidence_velocity_audit') THEN
-    PERFORM assert_evidence_velocity_audit();
+  -- Own-delta contract (gotcha #101 / #1216 / #1212): the paired retire+disable
+  -- must not CREATE divergence. Standing divergence passes through unchanged
+  -- (assert-clean would wrongly block on divergence this migration did not
+  -- cause); a decrease is also acceptable (retiring a divergent row heals it).
+  IF (SELECT (snap).bench_without_live FROM _audit_before)
+       < (audit_evidence_velocity_allocator()).bench_without_live
+     OR (SELECT (snap).live_without_bench FROM _audit_before)
+       < (audit_evidence_velocity_allocator()).live_without_bench
+     OR (SELECT (snap).ledger_divergence FROM _audit_before)
+       < (audit_evidence_velocity_allocator()).ledger_divergence
+  THEN
+    RAISE EXCEPTION 'exec_failed rotation: audit divergence GREW (before=%, after=%) — this migration created ledger divergence, aborting',
+      (SELECT snap FROM _audit_before), audit_evidence_velocity_allocator();
   END IF;
 END;
 $$;
