@@ -1,8 +1,10 @@
 # Labeled fidelity-pair corpus (#1256)
 
-`corpus_2026-07-27_43seat.jsonl` — 697 labeled backtest/live pairs across 15 seats.
+`corpus_2026-07-27_43seat.jsonl` — 1160 labeled backtest/live pairs across 42 seats.
 `summary_2026-07-27_43seat.json` — label counts, per-seat breakdown, malformed/missing counters,
 and the gate-provenance counters described below.
+
+**Not to be confused with `scripts/fixtures/fidelity_eval_labeled_corpus.json`.** That is a *different* artifact — the #1097 fidelity-*evaluator* operator-labeling corpus, which is intentionally an empty array until an operator hand-labels evidence bundles. THIS directory (`scripts/__fixtures__/fidelity_corpus/`) holds the #1256 labeled backtest/live **pair** corpus. Issue #1263 was filed against the wrong path on exactly this confusion.
 
 Produced by `scripts/label_fidelity_pairs.py` (this issue) from
 `scripts/execution_verify.py --dump-pairs` output (#1245), labeled with
@@ -22,7 +24,7 @@ report whether or not the scorer's model had changed, so it could not score a fi
 change at all. #1247/#1248 are fill-model changes. A `gate_blind: true` corpus cannot judge
 them and 2c should refuse it rather than report a confident, blind FP/FN rate.
 
-**Honest note on this vintage:** for all 697 pairs here the scorer's own gate values are
+**Honest note on this vintage:** for all 1160 pairs here the scorer's own gate values are
 identical to the min-abs re-derivation (`max|diff| = 0.0000`). That is expected — main's
 scorer still uses the min-abs mixture today, so the two coincide. The `gate` block changes
 no label and no finding in this corpus. It exists so that the moment #1247 lands and the
@@ -37,10 +39,10 @@ mistake.
 
 | | seats | pairs |
 |---|---|---|
-| `exec_failed` (the error direction #1244 names) | 22 seats | — |
-| `execution_verified` (the false-negative direction) | 14 seats | — |
-| `verifying` (deferred upstream — neither direction) | 7 seats | — |
-| **total** | **43** | **1160** |
+| `exec_failed` (the error direction #1244 names) | 22 | 825 |
+| `execution_verified` (the false-negative direction) | 14 | 191 |
+| `verifying` (deferred upstream — neither direction) | 6 | 144 |
+| **total** | **42** | **1160** |
 
 Labels: `GENUINE_SLIPPAGE` 806 · `FRAME_OFFSET` 276 · `BRACKET_FLIP` 78 · `UNCLASSIFIED` 0.
 Zero malformed lines, zero seats missing parameters.
@@ -83,11 +85,11 @@ The evidence exists but is epoch-fenced — 461 has **80** matched fills before 
 stamp and **0** after it. Recovering them means clearing 461's `execution_evidence_reset_at`,
 which is a production **write** and out of scope for a read-only labeling tool.
 
-So the corpus satisfies the requirement in substance by sampling **five** currently
-`execution_verified` seats instead, spanning 461's own profile and beyond: 449 (`role='live'`,
-NQ `trend_mtf`), 311/287 (ES `trend_mtf`), 256 (MNQ `donchian`), 321 (RTY `orb`). The
-false-negative direction is measurable — 296 of the 697 pairs come from seats the gate
-currently calls verified, and 21 of seat 449's 22 pairs label `GENUINE_SLIPPAGE`.
+So the corpus satisfies the requirement in substance by drawing its passing seats from the live
+`execution_verified` population. This vintage carries **14** such seats — 294, 323, 365, 379,
+400, 416, 433, 444, 446, 462, 484, 485, 505, 620 — contributing 191 pairs. The
+false-negative direction is measurable — 191 of the 1160 pairs come from seats the gate
+currently calls verified, and 17 of seat 400's 17 pairs label `GENUINE_SLIPPAGE`.
 
 **To add 461 once #1253's damage is remediated:** restore its evidence epoch, then re-run
 the regeneration command below with `461` in the seat list. Nothing else changes.
@@ -133,11 +135,12 @@ ln -sfn /root/live/ralph-trades-v3/.env         .env
 ln -sfn /root/live/ralph-trades-v3/engine/.env  engine/.env
 ln -sfn /root/live/ralph-trades-v3/engine/.venv engine/.venv
 
-# 1. Dump pairs, one seat at a time. Failed seats then verified seats.
+# 1. Dump pairs, one seat at a time. Failed seats, then verified, then verifying seats.
 cd /root/ic1256_gate/engine
 : > /root/ic1256_gate/pairs_all.txt
-for S in 253 255 375 404 417 419 426 563 567 588 \
-         449 311 256 321 287; do
+for S in 253 255 258 287 311 375 386 391 401 404 417 419 426 441 456 489 491 502 \
+         563 567 588 596 294 323 365 379 400 416 433 444 446 462 484 485 505 620 \
+         256 321 434 558 559 560; do
   ../engine/.venv/bin/python -u ../scripts/execution_verify.py \
     --strategy-id $S --cross-seat-fills --include-failed --dry-run --dump-pairs \
     >> /root/ic1256_gate/pairs_all.txt 2>&1
@@ -156,7 +159,7 @@ instead.
 
 ## Read-only verification (empirical, not by flag name)
 
-`live_strategies` state for all 16 seats touched or named by this run (the 15 harvested plus
+`live_strategies` state for all 43 seats touched or named by this run (the 42 harvested plus
 461) was snapshotted immediately before the run and diffed immediately after it. The diff was
 **identical** — zero rows mutated:
 
@@ -164,7 +167,9 @@ instead.
 # before and after the run
 SELECT id, role, is_enabled, execution_status, execution_evidence_reset_at, updated_at
 FROM live_strategies
-WHERE id IN (253,255,375,404,417,419,426,563,567,588,449,311,256,321,287,461) ORDER BY id;
+WHERE id IN (253,255,256,258,287,294,311,321,323,365,375,379,386,391,400,401,404,416,417,
+             419,426,433,434,441,444,446,456,462,484,485,489,491,502,505,558,559,560,563,567,
+             588,596,620,461) ORDER BY id;
 ```
 
 Two independent guarantees back that up, and neither relies on a flag name:

@@ -2,6 +2,8 @@
 
 # Fidelity evaluator labeled corpus
 
+**Not the #1256 labeled pair corpus.** This file documents the #1097 fidelity-*evaluator* operator-labeling corpus, which is *deliberately* an empty JSON array until an operator hand-labels evidence bundles — an empty array here is the designed initial state, not a missing artifact. The #1256 labeled backtest/live **pair** corpus is a different artifact and lives at `scripts/__fixtures__/fidelity_corpus/`.
+
 `fidelity_eval_labeled_corpus.json` deliberately starts as an empty JSON array. An operator must review immutable evidence bundles and add at least the configured minimum number of labels before calibration can leave `observe_only`.
 
 Each array item has this shape:
