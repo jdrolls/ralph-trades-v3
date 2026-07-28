@@ -214,3 +214,40 @@ def test_row_with_only_one_finite_gate_leg_is_rejected():
                  "deltas": {}})
     with pytest.raises(RuntimeError, match="one finite gate leg"):
         cal.calibrate(rows, {1: "exec_failed"}, min_cohort_seats=1)
+
+
+MIS_PAIRED = cal.MIS_PAIRED
+
+
+def test_mis_paired_is_explanatory_and_dropped_for_fp_counterfactual():
+    rows = [row(1, GENUINE_SLIPPAGE, 1.0, 1.0) for _ in range(25)]
+    rows += [row(1, MIS_PAIRED, 500.0, 500.0) for _ in range(3)]
+    assert MIS_PAIRED in cal.EXPLANATORY_LABELS
+    scored = cal.score_seat(rows, max_fill_delta_ticks=8.0, tail_mult=4.0, tail_min_matched=20)
+    assert scored["gate_full"]["verdict"] == "exec_failed"
+    assert scored["gate_without_mechanisms"]["verdict"] == "execution_verified"
+    assert cal.calibrate(rows, {1: "exec_failed"}, min_cohort_seats=1)["report"]["false_positives"]["seats"] == [1]
+
+
+def test_mis_paired_pairs_are_excluded_from_genuine_only_fn_counterfactual():
+    # The material breach is entirely pairing noise; genuine-only must not call it a missed fill defect.
+    rows = [row(1, MIS_PAIRED, 50.0, 0.0) for _ in range(25)]
+    scored = cal.score_seat(rows, max_fill_delta_ticks=8.0, tail_mult=4.0, tail_min_matched=20)
+    assert scored["gate_genuine_only"]["verdict"] == "execution_verified"
+    out = cal.calibrate(rows, {1: "execution_verified"}, min_cohort_seats=1)
+    assert out["report"]["false_negatives"]["seats"] == []
+
+
+def test_gate_constants_remain_pinned_for_1285():
+    assert cal.DEFAULT_MAX_FILL_DELTA_TICKS == 8.0
+    assert cal.DEFAULT_FILL_DELTA_TAIL_MULT == 4.0
+    assert cal.DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED == 20
+
+
+def test_mis_paired_tail_deactivation_is_not_a_false_positive():
+    rows = [row(1, GENUINE_SLIPPAGE, 0.0, 0.0) for _ in range(14)]
+    rows += [row(1, GENUINE_SLIPPAGE, 500.0, 0.0) for _ in range(5)]
+    rows += [row(1, MIS_PAIRED, 0.0, 0.0) for _ in range(6)]
+    scored = cal.score_seat(rows, max_fill_delta_ticks=8.0, tail_mult=4.0, tail_min_matched=20)
+    assert scored["gate_without_mechanisms"]["tail_active"] is False
+    assert scored["clears_only_because_tail_deactivated"] is True

@@ -197,3 +197,96 @@ def test_one_finite_leg_still_counts_as_present(tmp_path: Path):
     assert rows[0]["gate"]["d_x_gate"] == -3.25
     assert rows[0]["gate"]["present"] is True
     assert summary["gate_present_rows"] == 1
+
+
+@pytest.mark.parametrize("bad", ["-1", "nan"])
+def test_mis_pairing_divergence_mult_is_validated(tmp_path: Path, bad: str):
+    with pytest.raises(SystemExit) as exc:
+        lfp.main(["--out", str(tmp_path / "out.jsonl"), "--relabel-corpus",
+                  "--mis-pairing-divergence-mult", bad])
+    assert exc.value.code != 0
+
+
+def test_mis_pairing_divergence_mult_is_recorded_in_emitted_rows(tmp_path: Path):
+    rc, rows, _ = run_cli(tmp_path, pair_line(1), PARAMS)
+    assert rc == 0
+    assert rows[0]["inputs"]["mis_pairing_divergence_mult"] == 1.0
+
+
+def _corpus_row_for_relabel() -> dict:
+    return {
+        "seat_id": 1, "session_date": "2026-07-14", "tier": "T1", "direction": "L",
+        "bt_dir": 1,
+        # BT is +6t; live is +20t. This exceeds the 4t + 6t bracket span without a flip.
+        "inputs": {"bt_e": 100.0, "bt_x": 101.5, "lv_e": 100.0, "lv_x": 105.0,
+                   "basis": 0.0, "tick_size": 0.25, "sl_ticks": 4.0, "tp_ticks": 6.0,
+                   "band_ticks": 8.0, "leg_tolerance_ticks": 2.0},
+        "deltas": {"d_e": 1.25, "d_x": 17.5, "d_e_adj": 1.25, "d_x_adj": 17.5},
+        "gate": {"d_e_gate": 1.25, "d_x_gate": 17.5, "present": True},
+        "timing": {"bt_t": 1000.0, "lv_t": 1060.0, "dt_s": 60.0},
+        "classification": {"label": lfp.GENUINE_SLIPPAGE},
+        "label": lfp.GENUINE_SLIPPAGE,
+        "source_line_no": 77,
+    }
+
+
+def _relabel(tmp_path: Path, rows: list[object], *extra: str) -> tuple[int, list[dict], dict]:
+    corpus_path = tmp_path / "corpus.jsonl"
+    out_path = tmp_path / "relabeled.jsonl"
+    summary_path = tmp_path / "summary.json"
+    corpus_path.write_text("\n".join(
+        item if isinstance(item, str) else json.dumps(item) for item in rows
+    ) + "\n", encoding="utf-8")
+    rc = lfp.main([str(corpus_path), "--relabel-corpus", "--out", str(out_path),
+                   "--summary-out", str(summary_path), *extra])
+    return (rc,
+            [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()],
+            json.loads(summary_path.read_text(encoding="utf-8")))
+
+
+def test_relabel_corpus_reclassifies_and_preserves_non_label_fields(tmp_path: Path):
+    original = _corpus_row_for_relabel()
+    rc, rows, summary = _relabel(tmp_path, [original])
+    assert rc == 0
+    relabeled = rows[0]
+    assert relabeled["label"] == lfp.MIS_PAIRED
+    assert relabeled["inputs"]["mis_pairing_divergence_mult"] == 1.0
+    for key in ("deltas", "gate", "timing", "seat_id", "source_line_no"):
+        assert relabeled[key] == original[key]
+    assert summary["gate_present_rows"] == 1 and summary["gate_blind"] is False
+
+
+def test_relabel_corpus_huge_multiplier_preserves_existing_label_and_fields(tmp_path: Path):
+    original = _corpus_row_for_relabel()
+    rc, rows, _ = _relabel(tmp_path, [original], "--mis-pairing-divergence-mult", "1000")
+    assert rc == 0
+    relabeled = rows[0]
+    assert relabeled["label"] == original["label"]
+    assert {key: relabeled[key] for key in original if key not in {"inputs", "classification", "label"}} == {
+        key: original[key] for key in original if key not in {"inputs", "classification", "label"}
+    }
+    assert {key: relabeled["inputs"][key] for key in original["inputs"]} == original["inputs"]
+
+
+def test_relabel_corpus_rejects_sources_and_dump_path_still_requires_one(tmp_path: Path):
+    params_path = tmp_path / "params.json"
+    params_path.write_text(json.dumps(PARAMS), encoding="utf-8")
+    out_path = tmp_path / "out.jsonl"
+    with pytest.raises(SystemExit):
+        lfp.main(["--out", str(out_path), "--relabel-corpus", "--from-db"])
+    with pytest.raises(SystemExit):
+        lfp.main(["--out", str(out_path), "--relabel-corpus", "--params-json", str(params_path)])
+    with pytest.raises(SystemExit):
+        lfp.main(["--out", str(out_path)])
+
+
+def test_relabel_corpus_retains_malformed_and_missing_params_rows(tmp_path: Path):
+    missing = _corpus_row_for_relabel()
+    missing["seat_id"] = 999
+    missing["inputs"]["sl_ticks"] = None
+    rc, rows, summary = _relabel(tmp_path, ["not valid json", missing])
+    assert rc == 0
+    assert [row["label"] for row in rows] == [lfp.UNCLASSIFIED, lfp.UNCLASSIFIED]
+    assert rows[1]["classification"]["reason"] == "missing_seat_params"
+    assert summary["malformed_lines"] == 1
+    assert summary["missing_params_seats"] == 1

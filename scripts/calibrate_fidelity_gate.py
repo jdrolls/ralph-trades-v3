@@ -7,10 +7,11 @@ FP/FN instead of by how many seats graduated.
 
 Definitions, exactly as #1257 states them:
 
-  FP  a seat the gate FAILS whose breach is entirely explained by BRACKET_FLIP or
-      FRAME_OFFSET pairs -- i.e. removing those pairs makes the seat pass.
-  FN  a seat the gate PASSES that nonetheless carries material GENUINE_SLIPPAGE --
-      i.e. its GENUINE_SLIPPAGE pairs alone would breach the gate.
+  FP  a seat the gate FAILS whose breach is entirely explained by BRACKET_FLIP,
+      FRAME_OFFSET, or MIS_PAIRED pairs -- i.e. removing those pairs makes the seat pass.
+  FN  a seat the gate PASSES that nonetheless carries material GENUINE_SLIPPAGE,
+      de-contaminated of pairing artifacts per #1285 -- i.e. its GENUINE_SLIPPAGE pairs
+      alone would breach the gate.
 
 Read-only against the corpus; the ONLY write is the optional calibration INSERT.
 """
@@ -33,6 +34,7 @@ from execution_fidelity_evidence import canonical_json, content_hash  # noqa: E4
 from fidelity_pair_classifier import (  # noqa: E402
     BRACKET_FLIP,
     FRAME_OFFSET,
+    MIS_PAIRED,
     GENUINE_SLIPPAGE,
     LABELS,
 )
@@ -46,8 +48,8 @@ DEFAULT_MAX_FILL_DELTA_TICKS = 8.0
 DEFAULT_FILL_DELTA_TAIL_MULT = 4.0
 DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED = 20
 
-# The mechanisms whose removal defines a false positive.
-EXPLANATORY_LABELS = (BRACKET_FLIP, FRAME_OFFSET)
+# The non-fill-quality mechanisms whose removal defines a false positive (#1285).
+EXPLANATORY_LABELS = (BRACKET_FLIP, FRAME_OFFSET, MIS_PAIRED)
 
 # SLO the calibration is judged against. Exceeding either keeps the row observe_only.
 DEFAULT_MAX_FP = 0.05
@@ -424,9 +426,9 @@ def calibrate(
         },
         "definitions": {
             "false_positive": "seat the gate FAILS whose breach is entirely explained by "
-                              "BRACKET_FLIP or FRAME_OFFSET pairs",
+                              "BRACKET_FLIP, FRAME_OFFSET, or MIS_PAIRED pairs",
             "false_negative": "seat the gate PASSES whose GENUINE_SLIPPAGE pairs alone "
-                              "would breach the gate",
+                              "would breach the gate, de-contaminated of pairing artifacts per #1285",
             "fp_denominator": "failed seats in corpus, excluding those that clear only "
                               "because removing pairs deactivated the #1178 tail guard",
         },

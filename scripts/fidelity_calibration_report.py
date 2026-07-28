@@ -30,8 +30,10 @@ if str(_SCRIPT_DIR) not in sys.path:
 from calibrate_fidelity_gate import (  # noqa: E402
     BRACKET_FLIP,
     FRAME_OFFSET,
+    MIS_PAIRED,
     GENUINE_SLIPPAGE,
     LABELS,
+    EXPLANATORY_LABELS,
     _finite,
     _gate_legs,
     _median,
@@ -60,7 +62,7 @@ DEFAULT_SEED = 1258
 #
 # Deliberately NOT a call into fidelity_pair_classifier. Verifying the classifier by
 # running the classifier measures nothing. These predicates are written out from the
-# #1246/#1255 SPEC so a disagreement means the spec and the implementation diverge.
+# #1246/#1255/#1285 SPEC so a disagreement means the spec and the implementation diverge.
 
 def _hand_resolve_leg(move_ticks: float, sl: float, tp: float, tol: float) -> str:
     """TP checked first: a degenerate bracket with tp == -sl has coinciding windows and
@@ -88,6 +90,10 @@ def hand_classify(inputs: dict[str, Any], bt_dir: Any) -> tuple[str, dict[str, A
     basis = float(inputs["basis"])
     band = float(inputs["band_ticks"])
     tol = float(inputs["leg_tolerance_ticks"])
+    mult = inputs.get("mis_pairing_divergence_mult", 1.0)
+    if not _finite(mult) or float(mult) < 0:
+        return UNCLASSIFIED, {"why": "ill-formed: mis_pairing_divergence_mult must be finite and >= 0"}
+    mult = float(mult)
     direction = 1 if int(bt_dir) > 0 else -1
 
     # move_ticks: signed progress in the trade's own direction.
@@ -118,7 +124,15 @@ def hand_classify(inputs: dict[str, Any], bt_dir: Any) -> tuple[str, dict[str, A
         workings["why"] = "both legs shifted by the same basis-surviving offset"
         return FRAME_OFFSET, workings
 
-    workings["why"] = "well-formed, neither a flip nor a frame offset"
+    bound = mult * (sl + tp)
+    divergence = abs(bt_move - live_move)
+    workings.update({"mis_pairing_bound_ticks": bound,
+                     "internal_move_divergence_ticks": divergence})
+    if divergence > bound:
+        workings["why"] = "internal move divergence exceeds the bracket span"
+        return MIS_PAIRED, workings
+
+    workings["why"] = "well-formed, neither a flip, a frame offset, nor a mis-pairing"
     return GENUINE_SLIPPAGE, workings
 
 
@@ -157,7 +171,7 @@ def hand_verify(rows: list[dict[str, Any]], n: int, seed: int) -> dict[str, Any]
         "disagreements": disagreements,
         "checks": checks,
         "method": (
-            "Labels re-derived from the #1246/#1255 SPEC in this module, not by calling "
+            "Labels re-derived from the #1246/#1255/#1285 SPEC in this module, not by calling "
             "fidelity_pair_classifier. Verifying the classifier by running the classifier "
             "would measure nothing; a disagreement here means spec and implementation diverge."
         ),
@@ -225,7 +239,7 @@ def predict_fix(seat_rows: list[dict[str, Any]], *, max_fill_delta_ticks: float,
                 tail_mult: float, tail_min_matched: int) -> dict[str, Any]:
     """Which mechanism would have to be fixed for this seat to clear.
 
-    Searches single mechanisms first, then the pair, and reports the SMALLEST removal
+    Searches single mechanisms first, then pairs and the triple, and reports the SMALLEST removal
     that clears. A removal that clears only by dropping matched below the #1178 floor is
     reported as `tail_deactivated` -- it is not a fix, it is the evidence being switched
     off, and #1244's children must not be allowed to claim it as one.
@@ -240,8 +254,12 @@ def predict_fix(seat_rows: list[dict[str, Any]], *, max_fill_delta_ticks: float,
     if full["verdict"] != "exec_failed":
         return {"clears": True, "requires": [], "note": "seat already passes the gate"}
 
-    candidates: list[tuple[str, ...]] = [(BRACKET_FLIP,), (FRAME_OFFSET,),
-                                         (BRACKET_FLIP, FRAME_OFFSET)]
+    candidates: list[tuple[str, ...]] = [
+        (BRACKET_FLIP,), (FRAME_OFFSET,), (MIS_PAIRED,),
+        (BRACKET_FLIP, FRAME_OFFSET), (BRACKET_FLIP, MIS_PAIRED),
+        (FRAME_OFFSET, MIS_PAIRED),
+        (BRACKET_FLIP, FRAME_OFFSET, MIS_PAIRED),
+    ]
     for combo in candidates:
         kept = [r for r in seat_rows if r["label"] not in combo]
         res = run(kept)
@@ -265,7 +283,7 @@ def predict_fix(seat_rows: list[dict[str, Any]], *, max_fill_delta_ticks: float,
                     "is still above threshold."),
             }
 
-    kept = [r for r in seat_rows if r["label"] not in (BRACKET_FLIP, FRAME_OFFSET)]
+    kept = [r for r in seat_rows if r["label"] not in EXPLANATORY_LABELS]
     res = run(kept)
     return {
         "clears": False,
@@ -275,7 +293,7 @@ def predict_fix(seat_rows: list[dict[str, Any]], *, max_fill_delta_ticks: float,
         "residual_p95_exit": res["p95_exit"],
         "residual_median_entry": res["median_entry"],
         "residual_median_exit": res["median_exit"],
-        "note": ("no removal of BRACKET_FLIP and/or FRAME_OFFSET clears this seat -- the "
+        "note": ("no removal of BRACKET_FLIP, FRAME_OFFSET, and/or MIS_PAIRED clears this seat -- the "
                  "breach survives on GENUINE_SLIPPAGE alone. If the labels are right, the "
                  "gate is doing its job here and the seat must stay failed."),
     }
