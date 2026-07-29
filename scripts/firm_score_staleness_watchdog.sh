@@ -72,12 +72,13 @@ fi
 
 # send_telegram returns 0 only on confirmed delivery.
 send_telegram() {
-    local msg="$1" notify_status
+    local msg="$1" notify_status=0
+    # gotcha #81: under `set -e` a bare `cmd; rc=$?` never reaches the capture —
+    # the shell aborts first. Bind the capture to the command with `||`.
     TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
         "$SCRIPT_DIR/notify.sh" --type firm_score_stale --subject winner_firm_scores \
         --severity CRITICAL --source scripts/firm_score_staleness_watchdog.sh \
-        --message "$msg" --parse-mode HTML --timeout 30
-    notify_status=$?
+        --message "$msg" --parse-mode HTML --timeout 30 || notify_status=$?
     if [[ "$notify_status" -ne 0 ]]; then
         echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog ERROR: curl exit=$notify_status — alert NOT delivered" >&2
         return 1

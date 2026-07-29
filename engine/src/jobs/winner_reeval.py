@@ -8,6 +8,7 @@ Compares current metrics to original and flags degradation.
 import asyncio
 import logging
 import os
+import sys
 from datetime import datetime, date
 
 import requests

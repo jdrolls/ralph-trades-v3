@@ -505,7 +505,8 @@ TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
     "$SCRIPT_DIR/notify.sh" --type "health_check" --subject "ralph_engine" \
     --severity "$NOTIFY_SEVERITY" --source "scripts/health-check.sh" \
     --message "<pre>${MESSAGE}</pre>" --parse-mode HTML --timeout 15 \
-    > /dev/null 2>&1
+    > /dev/null 2>&1 || true   # parity: the original `curl -s` (no -f) never aborted
+                               # this `set -e` script on an HTTP error either
 
 echo "Health check complete"
 echo "$MESSAGE"
