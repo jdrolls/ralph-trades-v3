@@ -3244,6 +3244,57 @@ async function checkSlFloor(
   return { ...verdict, slTicks, floor };
 }
 
+/**
+ * Issue #1324 — per-firm instrument ban check (fail-closed).
+ *
+ * The sibling of `isInstrumentActive()`: that one enforces the GLOBAL ban
+ * (`instruments.active=false`), this one enforces the PER-FIRM ban that
+ * `instruments.active` structurally cannot express — an instrument that is
+ * globally active and legal on other firms, but that THIS firm will not trade.
+ * Tradeify carries no US treasuries; a ZN seat there had every order rejected
+ * with a max-qty-0 rule while `instruments.active` said ZN was perfectly fine.
+ *
+ * Truth lives in `firm_instrument_policy`, materialized from the Python matrix
+ * (firm_instrument_matrix.per_firm_disallowed_cells()) by
+ * migrate_2026-07-29_firm_instrument_policy.sql, and read through the shared
+ * `firm_instrument_block_reason()` SQL function so TS and Python cannot drift.
+ *
+ * Checks BOTH the caller-declared firm AND every firm the seat's sim_account
+ * actually maps to. The declared firm is a label; the account binding is the
+ * fact, and a mismatched label must not smuggle a banned pair onto a real
+ * account. Blocks if EITHER bans the instrument.
+ *
+ * Feature-detected: a DB without the migration applied yields no reason (the
+ * gate is inert rather than crashing enrollment) — the migration's own
+ * structural verify is what proves it installed.
+ */
+async function firmInstrumentBlockReason(
+  sql: Sql,
+  firm: string | null,
+  instrumentId: string,
+  seat: number | null,
+): Promise<string | null> {
+  const installed = await sql<{ present: boolean }[]>`
+    SELECT EXISTS(
+      SELECT 1 FROM pg_proc WHERE proname = 'firm_instrument_block_reason'
+    ) AS present
+  `;
+  if (installed[0]?.present !== true) return null;
+
+  const rows = await sql<{ reason: string | null }[]>`
+    SELECT firm_instrument_block_reason(f.firm, ${instrumentId}) AS reason
+      FROM (
+        SELECT ${firm}::text AS firm
+        UNION
+        SELECT pf.firm FROM prop_farm_accounts pf WHERE pf.sim_account_id = ${seat}::int
+      ) f
+     WHERE firm_instrument_block_reason(f.firm, ${instrumentId}) IS NOT NULL
+     ORDER BY 1
+     LIMIT 1
+  `;
+  return rows[0]?.reason ?? null;
+}
+
 type EnrollmentScope = 'diversified' | 'coverage';
 
 interface BenchEnrollmentOptions {
@@ -3272,6 +3323,17 @@ async function enrollCandidateIntoVerifiedFreeSeat(
   const dailyLossLimit = options.dailyLossLimit ?? null;
   const maxDrawdown = options.maxDrawdown ?? null;
   await assertNotLiveOnRealAccount(sql, seat);
+  // #1324 — refuse a (firm, instrument) pair the firm will not trade. Sits at the
+  // single enrollment chokepoint so every caller inherits it, ahead of the two-ledger
+  // write: a banned pair must never reach forward_test_bench or live_strategies.
+  {
+    const banned = await firmInstrumentBlockReason(sql, firm, cand.instrument_id, seat);
+    if (banned !== null) {
+      throw new Error(
+        `refusing enrollment of winner=${cand.winner_id} onto seat=${seat}: ${banned}`,
+      );
+    }
+  }
   const occupied = await sql<{ exists: boolean }[]>`
     SELECT EXISTS (
       SELECT 1 FROM forward_test_bench
@@ -4392,6 +4454,19 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
     return 3;
   }
   await assertNotLiveOnRealAccount(sql, seat);
+
+  // Issue #1324 — per-firm instrument ban (fail-closed). Same posture as the #653
+  // floor and #1214 lane cap above: --re-enroll INSERTs a bench seat WITHOUT routing
+  // through enrollCandidateIntoVerifiedFreeSeat, so the chokepoint gate does not
+  // cover it. Checked here, AFTER seat selection, so the seat's real account binding
+  // is included — not just the firm recorded on the retired row.
+  {
+    const banned = await firmInstrumentBlockReason(sql, r.firm, instrumentId, seat);
+    if (banned !== null) {
+      process.stderr.write(`refresh_bench: --re-enroll refused — winner ${winnerId} on seat ${seat}: ${banned}\n`);
+      return 3;
+    }
+  }
 
   if (dryRun) {
     // 're_enroll' is not in the Command union; use 'enroll' for the dry-run emitter scaffolding.

@@ -25,8 +25,16 @@ honors that — it does NOT reintroduce a hardcoded global ban set:
     A globally-inactive instrument is DISALLOWED for every firm (the engine
     produces no winners for it, so no firm can trade it).
   * PER-FIRM layer   = overrides ONLY where we have evidence — ALLOWED from
-    live-fill ground truth, or a documented CAVEAT. Everything else resolves to
-    UNKNOWN (needs operator verification), which is an HONEST state, not a guess.
+    live-fill ground truth, DISALLOWED from a documented firm product ban, or a
+    documented CAVEAT. Everything else resolves to UNKNOWN (needs operator
+    verification), which is an HONEST state, not a guess.
+
+A per-firm DISALLOWED cell is the case `instruments.active` cannot express: the
+instrument is globally tradable and legal on other firms, but THIS firm will not
+trade it. Those cells are materialized into the `firm_instrument_policy` table
+(migrate_2026-07-29_firm_instrument_policy.sql) so the SQL enforcement path —
+promotion_cap_block_reason(), bench enrollment — sees the same bans this module
+does. `per_firm_disallowed_cells()` is the seed contract; a drift test pins it.
 
 Provenance + an as-of date accompany every non-UNKNOWN assertion. When a firm
 changes its tradable set, update FIRM_OVERRIDES here (and re-render the doc) —
@@ -166,6 +174,33 @@ _LIVE_FILL = f"live-fill evidence (role='live' seat), dora prod {AS_OF}; payout-
 # availability is DB-driven, not a hardcoded set).
 _APEX_METALS = f"operator report (#698) + instruments.active=t + apex bench seats, {AS_OF}; supersedes stale AGENTS.md ban"
 
+# ------------------------------------------------------------------------------
+# Per-firm DISALLOWED evidence (#1324). The FIRST per-firm ban in the matrix —
+# a firm-specific restriction `instruments.active` structurally cannot express
+# (ZN is globally active and traded fine on other firms; only Tradeify bans it).
+#
+# Tradeify carries NO US treasury/rates products. Its supported-products article
+# enumerates a CLOSED list ("only products listed in the tables above are
+# supported") whose full symbol set is:
+#   6A 6B 6C 6E 6J 6S CL EMD ES GC GF HE HG LE M2K M6A M6E MCL MES MGC MNQ MYM
+#   NG NKD NQ PA PL QG QM QO RTY SI YM ZC ZL ZM ZS ZW  (+ EUREX index/bond)
+# The only bond futures offered are EUREX (FGBL/FGBM/FGBS/FGBX); the entire CBOT
+# treasury complex (ZN/ZB/ZF/ZT/UB) is absent. CBOT appears as a supported
+# exchange only because of the grains (ZC/ZL/ZM/ZS/ZW) — NOT the rates board.
+#
+# Confirmed the expensive way on 2026-07-28: seat 560 (ZN on TDFYSL50762429131)
+# had all six orders broker-rejected with
+#   "Your maximum order quantity has been met... Limit: 0 Current: 2.
+#    Scope: ZNU6 Rule #3527"
+# — a max-qty-0 rule, i.e. the product is not enabled on the account at all.
+_TRADEIFY_NO_RATES = (
+    "Tradeify supported-products article (help.tradeify.co art. 10468222, "
+    "article-dated 2026-05-20, re-read 2026-07-29) lists a CLOSED product set "
+    "containing NO US treasury futures — only EUREX bond futures. Corroborated "
+    "by broker rejection 'max order quantity Limit: 0 Scope: ZNU6 Rule #3527' on "
+    "seat 560, 2026-07-28 (#1324)."
+)
+
 # Live-fill sets below were derived from the CORRECT firm join
 # (prop_farm_accounts.sim_account_id = live_strategies.sim_account_id) on dora
 # prod 2026-06-20 — see the --audit SQL note. Note metals appear live on
@@ -208,6 +243,13 @@ FIRM_OVERRIDES: dict[str, dict[str, tuple[str, str]]] = {
         "QM": (ALLOWED, _LIVE_FILL),
         "RTY": (ALLOWED, _LIVE_FILL),
         "YM": (ALLOWED, _LIVE_FILL),
+        # Rates family — the whole CBOT treasury board is absent from Tradeify's
+        # closed product list (#1324). Globally active, allowed elsewhere, banned here.
+        "UB": (DISALLOWED, _TRADEIFY_NO_RATES),
+        "ZB": (DISALLOWED, _TRADEIFY_NO_RATES),
+        "ZF": (DISALLOWED, _TRADEIFY_NO_RATES),
+        "ZN": (DISALLOWED, _TRADEIFY_NO_RATES),
+        "ZT": (DISALLOWED, _TRADEIFY_NO_RATES),
     },
     # mffu / lucid / blueguardian / blusky / tradeday: no live seats yet — every
     # globally-active cell resolves to UNKNOWN (needs operator verification).
@@ -299,8 +341,35 @@ def is_payout_safe_excluded(firm: str, instrument_id: str) -> bool:
 
     UNKNOWN does NOT hard-exclude (it is a verification gap, not a known ban) —
     surface UNKNOWN seats for operator review instead of silently excluding them.
+
+    Two independent things resolve DISALLOWED (#1324):
+      * GLOBAL — `instruments.active = false` (mirrored in SQL by that column).
+      * PER-FIRM — a DISALLOWED cell in FIRM_OVERRIDES. `instruments.active`
+        structurally CANNOT express this (the instrument is globally active and
+        legal on other firms), so the SQL enforcement path mirrors it through the
+        materialized `firm_instrument_policy` table instead. Keep that table's
+        seed in lockstep with `per_firm_disallowed_cells()` — the equivalence
+        test pins it.
     """
     return availability(firm, instrument_id).state == DISALLOWED
+
+
+def per_firm_disallowed_cells() -> tuple[tuple[str, str, str], ...]:
+    """Every per-firm DISALLOWED cell as (firm, symbol, provenance), sorted.
+
+    The seed contract for the SQL `firm_instrument_policy` table. Global bans are
+    deliberately EXCLUDED — those already enforce via `instruments.active=false`,
+    and duplicating them into the per-firm table would create two sources of
+    truth for the same ban.
+    """
+    return tuple(
+        sorted(
+            (firm, symbol, prov)
+            for firm, cells in FIRM_OVERRIDES.items()
+            for symbol, (state, prov) in cells.items()
+            if state == DISALLOWED
+        )
+    )
 
 
 # ==============================================================================
