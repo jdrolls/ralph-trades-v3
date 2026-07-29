@@ -541,6 +541,67 @@ def _is_stop_through_market_error(error_msg: str) -> bool:
     return any(p in lower for p in _STOP_THROUGH_MARKET_PATTERNS)
 
 
+# Issue #1307: CrossTrade/NT can transiently fail its front-month instrument
+# lookup before placing an order. Retry this narrow, pre-placement class once;
+# all other rejections retain their existing handling below.
+_TRANSIENT_QUOTE_PATTERNS = ("failed to quote instrument",)
+_TRANSIENT_QUOTE_RETRY_DELAY_S = 1.0
+_TRANSIENT_QUOTE_RETRY_MAX_AGE_S = 5.0
+
+
+def _is_transient_quote_error(error_msg: str) -> bool:
+    """Return True when CrossTrade rejected its pre-placement quote lookup."""
+    if not error_msg:
+        return False
+    lower = error_msg.lower()
+    return any(p in lower for p in _TRANSIENT_QUOTE_PATTERNS)
+
+
+def _transient_retry_price_guard_ok(
+    original_price: Optional[float],
+    fresh_price: Optional[float],
+    sl_ticks: Optional[float],
+    tick_size: Optional[float],
+) -> bool:
+    """Fail closed unless the fresh quote remains within half the SL distance.
+
+    An unbounded retry is exactly the materially different trade from the
+    backtest fill that this guard exists to refuse; a bound we cannot compute
+    is not a bound.
+    """
+    if original_price is None or fresh_price is None or sl_ticks is None or tick_size is None:
+        return False
+    try:
+        original = float(original_price)
+        fresh = float(fresh_price)
+        stop_ticks = float(sl_ticks)
+        tick = float(tick_size)
+    except (TypeError, ValueError):
+        return False
+    from math import isfinite
+    if stop_ticks <= 0 or tick <= 0 or not all(isfinite(value) for value in (
+        original, fresh, stop_ticks, tick,
+    )):
+        return False
+    return abs(fresh - original) <= (stop_ticks / 2.0) * tick
+
+
+def _transient_retry_within_age(
+    elapsed_s: float,
+    max_age_s: float = _TRANSIENT_QUOTE_RETRY_MAX_AGE_S,
+) -> bool:
+    """Return whether the original signal is old enough to retry safely."""
+    try:
+        elapsed = float(elapsed_s)
+        maximum = float(max_age_s)
+    except (TypeError, ValueError):
+        return False
+    from math import isfinite
+    if not isfinite(elapsed) or not isfinite(maximum):
+        return False
+    return 0.0 <= elapsed <= maximum
+
+
 # #564/#570: fallback for the stale-fill move multiple when config can't be read.
 # MUST mirror config.Settings.ralph_stale_fill_move_mult's default. #570 (v2)
 # dropped 2.5 -> 1.5: the exit-kind gate (bracket-only) + the frame-consistent
@@ -3610,19 +3671,99 @@ class StrategyExecutor:
         # HERE (where entry_price lives): "limit" needs a bracket (tp+sl>0) AND a
         # positive reference price; otherwise it degrades to atomic and is tagged
         # honestly (Verifier-Fidelity: tag what actually ran).
+        original_entry_price = entry_price
         _order_format_used: Optional[str] = None
-        if self.broker == "crosstrade":
-            _order_format_used = self._resolve_crosstrade_order_format(strategy)
-            if _order_format_used == "limit" and not self._crosstrade_limit_eligible(
-                tp_ticks, sl_ticks, entry_price, getattr(strategy, "tick_size", None),
+        for attempt in range(1, 3):
+            _order_format_used = None
+            if self.broker == "crosstrade":
+                _order_format_used = self._resolve_crosstrade_order_format(strategy)
+                if _order_format_used == "limit" and not self._crosstrade_limit_eligible(
+                    tp_ticks, sl_ticks, entry_price, getattr(strategy, "tick_size", None),
+                ):
+                    _order_format_used = "atomic"
+                result = await self._execute_crosstrade(
+                    strategy, action, quantity, tp_ticks, sl_ticks, instrument,
+                    entry_price=entry_price, order_format=_order_format_used,
+                )
+            else:
+                result = await self._execute_tradovate(strategy, action, quantity, tp_ticks, sl_ticks)
+
+            if getattr(result, "status", "") != "Rejected":
+                break
+
+            err = getattr(result, "error", "") or ""
+            if not (
+                attempt == 1
+                and self.broker == "crosstrade"
+                and _is_transient_quote_error(err)
+                and not _is_stop_through_market_error(err)
             ):
-                _order_format_used = "atomic"
-            result = await self._execute_crosstrade(
-                strategy, action, quantity, tp_ticks, sl_ticks, instrument,
-                entry_price=entry_price, order_format=_order_format_used,
+                break
+
+            # #1307: this error is emitted during CrossTrade/NT front-month lookup,
+            # before an order reaches the exchange, so retrying cannot double-submit
+            # a partially accepted bracket. Asynchronous NT rejections bypass this
+            # synchronous path (#658); reconciliation remains their backstop.
+            await asyncio.sleep(_TRANSIENT_QUOTE_RETRY_DELAY_S)
+            fresh_price: Optional[float] = None
+            try:
+                _fresh_bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                if not _fresh_bars.empty:
+                    fresh_price = float(_fresh_bars.iloc[-1]["Close"])
+            except Exception as _e:
+                log.debug("entry_price_estimate_failed: strategy_id=%d err=%s", strategy.id, str(_e))
+
+            elapsed = (datetime.now(MT) - sent_time).total_seconds()
+            refusal_action: Optional[str] = None
+            refusal_reason: Optional[str] = None
+            if not _transient_retry_within_age(elapsed):
+                refusal_action = "refused_stale"
+                refusal_reason = "stale_signal"
+            elif fresh_price is None:
+                refusal_action = "refused_price_unavailable"
+                refusal_reason = "price_unavailable"
+            elif not _transient_retry_price_guard_ok(
+                original_entry_price, fresh_price, sl_ticks, getattr(strategy, "tick_size", None),
+            ):
+                refusal_action = "refused_price_moved"
+                refusal_reason = "price_moved"
+
+            if refusal_action is not None:
+                log.warning(
+                    "transient_quote_retry_refused: strategy_id=%d instrument=%s "
+                    "reason=%s elapsed_s=%.2f orig_price=%s fresh_price=%s error=%s",
+                    strategy.id, instrument, refusal_reason, elapsed, original_entry_price,
+                    fresh_price, err,
+                )
+                self._record_rejection_event(
+                    event_type="entry_rejection_retry",
+                    strategy_id=strategy.id,
+                    instrument=instrument,
+                    reason=err,
+                    action_taken=refusal_action,
+                )
+                break
+
+            try:
+                # Preserve the rejected pre-placement attempt in the audit trail.
+                self._record_order(strategy, signal, result, entry_timing_mode=mode)
+            except Exception as e:
+                log.error("record_order_failed: strategy_id=%d error=%s", strategy.id, str(e))
+            self._record_rejection_event(
+                event_type="entry_rejection_retry",
+                strategy_id=strategy.id,
+                instrument=instrument,
+                reason=err,
+                action_taken="retry_attempted",
             )
-        else:
-            result = await self._execute_tradovate(strategy, action, quantity, tp_ticks, sl_ticks)
+            log.warning(
+                "transient_quote_retry: strategy_id=%d instrument=%s attempt=%d "
+                "elapsed_s=%.2f orig_price=%s fresh_price=%s error=%s",
+                strategy.id, instrument, attempt + 1, elapsed, original_entry_price,
+                fresh_price, err,
+            )
+            # Rebuild a marketable limit bracket from the post-delay quote.
+            entry_price = fresh_price
 
         # Check for rejection
         if getattr(result, "status", "") == "Rejected":
