@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Verifying dashboard changes against real VPS data — use the render-proof pattern.** Pages hang through `ssh -L` tunnels because they fan out to many slow endpoints. Curl the endpoint via the dashboard proxy, write a static HTML that renders the JSON, screenshot. Procedure: [docs/VPS_VERIFICATION.md](docs/VPS_VERIFICATION.md).
 
-**Gotchas live in [docs/GOTCHAS.md](docs/GOTCHAS.md).** A condensed "blast-radius" subset is inline below; the full catalog (87+ entries, grouped by subsystem) is in `docs/GOTCHAS.md`. Read on demand when working in a specific subsystem.
+**Gotchas live in [docs/GOTCHAS.md](docs/GOTCHAS.md).** A condensed "blast-radius" subset is inline below; the full catalog (110+ entries, grouped by subsystem) is in `docs/GOTCHAS.md`. Read on demand when working in a specific subsystem.
 
 **Deploy parity (Mac ↔ ralph-live ↔ ralph-discovery) is monitored AND self-heals — assume it works, but check the log if a merge isn't live.** A **daily** Mac launchctl job (`com.jdrolls.parity-check`, 02:00 MT) runs `~/live/scripts/ralph-parity-selfheal.sh`, which calls the read-only `scripts/check-deploy-parity.sh` (hashes the canonical file set + asserts `HEAD == origin/main` on both hosts). On drift it **auto-pulls whichever host — ralph-live, ralph-discovery, or the Mac primary — is clean and cleanly behind origin/main** (`git pull --ff-only`), then re-verifies. **Telegram is exception-only now**: a single alert fires ONLY when an auto-pull can't restore parity (dirty/diverged tree, host unreachable, or still-mismatched after the pull). Success and auto-heal are silent — see `~/Library/Logs/ralph-parity-selfheal.log`. So if a recent merge isn't taking effect, first check whether the daily run already pulled it (the deploy plane is the more common culprit than the merge being wrong); a `🚨 [parity-selfheal]` Telegram means it couldn't and needs you. (Was every-30-min STARTING/OK/FAILED Telegram via `check-deploy-parity-cron.sh` until 2026-06-22; that wrapper is now superseded.) Full doc: [docs/DEPLOYMENT_PARITY.md](docs/DEPLOYMENT_PARITY.md). Issue [#290](https://github.com/jdrolls/ralph-trades-v3/issues/290) (2026-05-17) for the receipts.
 
@@ -178,7 +178,9 @@ Cross-cutting rules that bite in nearly every session. The full catalog is in [d
 
 **#87 "trades can only be executed by administrators" on Rithmic = BLOWN ACCOUNT** — NOT a permission issue. Confirm via `SELECT account_name, status, blown_date FROM prop_farm_accounts WHERE account_name='<ACCT>'`. Do NOT chase Rithmic Risk Manager permission checks or firm support tickets — the account is gone.
 
-> See [docs/GOTCHAS.md](docs/GOTCHAS.md) for: engine internals (#3, #9-11, #13-15), live executor details (#16-21, #28-37, #41-42, #48, #51-53, #59-60, #63-65, #68, #70, #75, #85), CrossTrade integration (#17, #22, #28, #35, #70), IBKR / market data (#13, #26-27, #34, #39-42, #61-62, #75-77, #85), NinjaTrader integration (#23, #67, #69, #71-73, #80), dashboard internals (#24), API routing (#58), prop farm / multi-firm / copy-trade (#44-47, #49-50, #74, #79b, #82, #84), **forward-test bench / FT pipeline (#100-101 — two-phase graduation trap, owner-only reconciliation migrations)**, audit / post-market (#31, #66, #79, #86), instruments / contract months (#14, #20, #32, #78), deployment / cron (#38).
+**Alerting goes through the chokepoint — never write a fresh `api.telegram.org` curl (issue #1310).** As of 2026-07-29 all ~63 non-money-path callers send via `scripts/notify.sh` (bash) or `notify()` from `scripts/notify.py` (python), which delivers AND appends an append-only `alert_fires` audit row. The only two sanctioned exceptions are `engine/src/live/{executor,risk}.py` (money path, log-write-only). A new inline curl silently bypasses the audit log and starves the #1311/#1312 routines that read it. Severity matters: INFO/DIGEST map to `DeliveryAction.BATCH` and **there is no batch drain**, so an INFO alert is logged and never sent — use WARNING or above for anything that must reach a phone. See gotchas #104-105.
+
+> See [docs/GOTCHAS.md](docs/GOTCHAS.md) for: engine internals (#3, #9-11, #13-15), live executor details (#16-21, #28-37, #41-42, #48, #51-53, #59-60, #63-65, #68, #70, #75, #85), CrossTrade integration (#17, #22, #28, #35, #70), IBKR / market data (#13, #26-27, #34, #39-42, #61-62, #75-77, #85), NinjaTrader integration (#23, #67, #69, #71-73, #80), dashboard internals (#24), API routing (#58), prop farm / multi-firm / copy-trade (#44-47, #49-50, #74, #79b, #82, #84), **forward-test bench / FT pipeline (#100-101 — two-phase graduation trap, owner-only reconciliation migrations)**, audit / post-market (#31, #66, #79, #86), instruments / contract months (#14, #20, #32, #78), deployment / cron (#38, **#104-105 — systemd shell-outs get the system python3; widening a notify-helper signature aborts under `set -u`**).
 
 ## PR Review Routing
 
@@ -234,7 +236,7 @@ ssh ralph-discovery "systemctl --user restart ralph-engine"
 |----------|---------|
 | [AGENTS.md](AGENTS.md) | **Start here** - Full context for AI agents |
 | [docs/INDEX.md](docs/INDEX.md) | Documentation navigation hub |
-| [docs/GOTCHAS.md](docs/GOTCHAS.md) | Full gotcha catalog (87+ entries, grouped by subsystem) |
+| [docs/GOTCHAS.md](docs/GOTCHAS.md) | Full gotcha catalog (110+ entries, grouped by subsystem) |
 | [docs/EXTENDING.md](docs/EXTENDING.md) | Adding strategies (single-TF, multi-TF) |
 | [docs/RUNBOOK.md](docs/RUNBOOK.md) | Operations playbook |
 | [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) | Bug tracker with fixes |
