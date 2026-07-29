@@ -77,6 +77,11 @@ touch "$FAKE_ENGINE/ibkr_backfill.log"
 TEST_SCRIPTS="$TEST_TMP/scripts"
 mkdir -p "$TEST_SCRIPTS"
 cp "$WRAPPER" "$TEST_SCRIPTS/sunday-ibkr-backfill.sh"
+# #1310: the script now delivers through the notify chokepoint, so the temp
+# scripts dir needs it too — otherwise every Telegram assertion below fails
+# against a script that physically cannot send.
+cp "$(dirname "$WRAPPER")/notify.sh" "$(dirname "$WRAPPER")/notify.endpoint" "$TEST_SCRIPTS/"
+chmod +x "$TEST_SCRIPTS/notify.sh"
 # Wrapper expects ibkr_backfill.py at $SCRIPT_DIR/ibkr_backfill.py. Stub it too.
 cat > "$TEST_SCRIPTS/ibkr_backfill.py" <<'EOF'
 # Real script — replaced by stub on $PATH at runtime, but file must exist for
