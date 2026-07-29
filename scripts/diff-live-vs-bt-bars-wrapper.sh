@@ -44,29 +44,14 @@ send_tg() {
         echo "[diff-live-vs-bt-bars] WARN: TELEGRAM_CHAT_ID empty or placeholder — Telegram silenced" >&2
         return 0
     fi
-    local http_status
-    http_status="$(curl -s -o /dev/null -w '%{http_code}' \
-        -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d "chat_id=${TELEGRAM_CHAT_ID}" \
-        --data-urlencode "text=$1" \
-        || echo "000")"
-    case "${http_status}" in
-        2*)
-            : # success
-            ;;
-        000)
-            echo "[diff-live-vs-bt-bars] ERROR: Telegram POST network failure (curl exit non-zero)" >&2
-            ;;
-        401|403)
-            echo "[diff-live-vs-bt-bars] ERROR: Telegram POST ${http_status} — credential rejected" >&2
-            ;;
-        429)
-            echo "[diff-live-vs-bt-bars] ERROR: Telegram POST 429 — rate limited" >&2
-            ;;
-        *)
-            echo "[diff-live-vs-bt-bars] ERROR: Telegram POST status ${http_status}" >&2
-            ;;
-    esac
+    if ! TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" \
+        --type diff_live_vs_bt_bars_failed --subject - --severity CRITICAL \
+        --source scripts/diff-live-vs-bt-bars-wrapper.sh --message "$1" \
+        --parse-mode none --timeout 15 --silent-on-missing-creds; then
+        echo "[diff-live-vs-bt-bars] ERROR: Telegram POST failed" >&2
+    fi
+    return 0
 }
 
 # Pick the Python binary: prefer the engine venv (has sqlalchemy + pandas),

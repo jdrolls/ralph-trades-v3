@@ -13,6 +13,8 @@ run_backup() {
     local mode="$1"
     T="$(mktemp -d)"; TG="$T/telegram"; mkdir -p "$T/bin" "$T/repo/scripts" "$T/repo/engine"
     cp "$ROOT/scripts/backup-money-path-tables.sh" "$T/repo/scripts/"
+    cp "$ROOT/scripts/notify.sh" "$ROOT/scripts/notify.endpoint" "$T/repo/scripts/"
+    chmod +x "$T/repo/scripts/notify.sh"
     printf 'TELEGRAM_BOT_TOKEN=x\nTELEGRAM_CHAT_ID=y\n' > "$T/repo/engine/.env"
     printf '#!/bin/bash\nexit 0\n' > "$T/bin/flock"
     cat > "$T/bin/curl" <<EOF
@@ -65,6 +67,8 @@ run_backfill() {
     local mode="$1"
     T="$(mktemp -d)"; TG="$T/telegram"; mkdir -p "$T/bin" "$T/repo/scripts" "$T/repo/engine/.venv/bin"
     cp "$ROOT/scripts/daily-ibkr-backfill.sh" "$T/repo/scripts/"
+    cp "$ROOT/scripts/notify.sh" "$ROOT/scripts/notify.endpoint" "$T/repo/scripts/"
+    chmod +x "$T/repo/scripts/notify.sh"
     printf 'TELEGRAM_BOT_TOKEN=x\nTELEGRAM_CHAT_ID=y\n' > "$T/repo/engine/.env"
     if [[ "$mode" == setupfail ]]; then
         printf 'return 13\n' > "$T/repo/engine/.venv/bin/activate"

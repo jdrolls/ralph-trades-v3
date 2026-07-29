@@ -38,9 +38,9 @@ import sys
 from decimal import Decimal
 from typing import Optional
 
-import requests
-
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
+
+from notify import notify
 
 from sqlalchemy import text  # noqa: E402
 
@@ -379,15 +379,41 @@ def send_telegram(message: str, no_telegram: bool) -> None:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         logger.info("Telegram not configured (TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID); skipping send")
         return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    if "NULL balance" in message:
+        alert_type, severity = "prop_balance_unmeasurable", "CRITICAL"
+    elif "UNKNOWN firm/size" in message:
+        alert_type, severity = "prop_balance_unknown_firm_exempt", "CRITICAL"
+    elif "AUTO-BLOWN REFUSED" in message:
+        alert_type, severity = "prop_balance_breach_refused_open", "CRITICAL"
+    elif "ACCOUNT BLOWN" in message:
+        alert_type, severity = "prop_balance_account_blown", "CRITICAL"
+    elif "skipping" in message:
+        alert_type = (
+            "prop_balance_snapshot_stale"
+            if "NT snapshot stale" in message
+            else "prop_balance_snapshot_sanity_rejected"
+        )
+        severity = "WARNING"
+    elif "FAILED at fetch_accounts" in message:
+        alert_type, severity = "prop_balance_fetch_failure", "CRITICAL"
+    elif "FAILED for" in message:
+        alert_type, severity = "prop_balance_account_update_failure", "CRITICAL"
+    elif "FAILED (fatal)" in message:
+        alert_type, severity = "prop_balance_fatal_failure", "CRITICAL"
+    else:
+        alert_type, severity = "prop_balance_update_notification", "INFO"
+    account_match = re.search(
+        r"(?:Prop balance: |Account: )([^\n(]+)", message
+    )
+    subject_id = account_match.group(1).strip() if account_match else "-"
     try:
-        requests.post(
-            url,
-            json={
-                "chat_id": TELEGRAM_CHAT_ID,
-                "text": message,
-                "parse_mode": "HTML",
-            },
+        notify(
+            alert_type,
+            subject_id,
+            severity,
+            message,
+            source="scripts/update_prop_farm_balances.py",
+            parse_mode="HTML",
             timeout=10,
         )
     except Exception as exc:

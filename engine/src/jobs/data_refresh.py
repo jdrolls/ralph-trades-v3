@@ -52,47 +52,37 @@ TELEGRAM_HTTP_TIMEOUT = 10
 
 
 def send_telegram_alert(message: str) -> None:
-    """POST to Telegram with HTTP-code branching.
-
-    Per feedback_curl_silent_telegram_failure.md — never trust requests.post()
-    silently. Capture status_code and log loudly on non-200 so a broken
-    Telegram channel cannot itself become a silent-failure surface.
-
-    No parse_mode: a stray `<` in a symbol name or error body would otherwise
-    cause Telegram to return 400 and lose the alert (same hazard documented
-    in eval_threshold_monitor.send_telegram).
-    """
+    """Send the zero-bars alert through the shared notification chokepoint."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         log.info("telegram_skipped: TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not configured")
         return
-    # Local import so the rest of the job runs even if `requests` is unavailable
-    # in some restricted env (the pre-existing code did not depend on it).
+    # Preserve the existing restricted-environment short-circuit even though
+    # the chokepoint itself uses urllib for delivery.
     try:
-        import requests
+        import requests  # noqa: F401
     except ImportError:  # pragma: no cover
         log.warning("telegram_send_skipped: requests library not available")
         return
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    try:
-        resp = requests.post(
-            url,
-            json={
-                "chat_id": TELEGRAM_CHAT_ID,
-                "text": message,
-            },
-            timeout=TELEGRAM_HTTP_TIMEOUT,
-        )
-        if resp.status_code != 200:
-            log.error(
-                "telegram_send_non_200: status=%d body=%s",
-                resp.status_code,
-                resp.text[:300],
-            )
-        else:
-            log.debug("telegram_send_ok")
-    except Exception as exc:
-        log.warning("telegram_send_exception: %s", exc)
+    scripts_dir = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "../../../scripts")
+    )
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from notify import notify
+
+    alert_type = (
+        "data_refresh_fatal" if "FAILED (fatal)" in message else "data_refresh_zero_bars"
+    )
+    notify(
+        alert_type,
+        "-",
+        "CRITICAL",
+        message,
+        source="engine/src/jobs/data_refresh.py",
+        parse_mode=None,
+        timeout=TELEGRAM_HTTP_TIMEOUT,
+    )
 
 
 def _bars_in_cache(fetcher: TradovateDataFetcher, symbol: str) -> int:

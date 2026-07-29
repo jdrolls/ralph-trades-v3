@@ -40,9 +40,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
-from urllib import parse as urlparse
-from urllib import request as urlrequest
-
+from notify import notify
 from notification_policy import DeliveryAction, Severity, decide_delivery, dedup_window_minutes
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -116,38 +114,28 @@ def mark_fired(state: dict, trigger_id: str) -> None:
     state.setdefault("fired", {})[trigger_id] = datetime.now(timezone.utc).isoformat()
 
 
-def send_telegram(alert: Alert, dry_run: bool = False) -> bool:
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
+def send_telegram(alert: Alert, dry_run: bool = False, *, decision=None) -> bool:
     severity = Severity(str(alert.severity).upper()) if not isinstance(alert.severity, Severity) else alert.severity
     icon = {Severity.CRITICAL: "🚨", Severity.WARNING: "⚠️", Severity.INFO: "ℹ️", Severity.DIGEST: "📬"}.get(severity, "•")
     text = f"{icon} <b>{alert.title}</b>\n{alert.body}"
 
     if dry_run:
         log.info("[dry-run] would send: %s", text.replace("\n", " | "))
-        return True
 
-    if not token or not chat_id:
-        log.warning("Telegram creds missing — alert NOT sent: %s", alert.trigger_id)
-        return False
-
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = urlparse.urlencode({
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": "true",
-    }).encode()
-    req = urlrequest.Request(url, data=payload, method="POST")
-    try:
-        with urlrequest.urlopen(req, timeout=10) as resp:
-            ok = 200 <= resp.status < 300
-            if not ok:
-                log.warning("Telegram HTTP %s for %s", resp.status, alert.trigger_id)
-            return ok
-    except Exception as exc:
-        log.warning("Telegram send failed for %s: %s", alert.trigger_id, exc)
-        return False
+    delivered = notify(
+        alert_type_for(alert.trigger_id),
+        alert.trigger_id,
+        severity,
+        text,
+        source="scripts/notification_dispatcher.py",
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        timeout=10,
+        enforce_policy=True,
+        decision=decision,
+        dry_run=dry_run,
+    )
+    return delivered or dry_run
 
 
 def db_connect():
@@ -443,7 +431,7 @@ def run(dry_run: bool = False, test: bool = False) -> int:
             continue
         if inside_window:
             continue
-        if send_telegram(alert, dry_run=dry_run):
+        if send_telegram(alert, dry_run=dry_run, decision=decision):
             mark_fired(state, alert.trigger_id)
             fired_count += 1
             log.info("fired %s (severity=%s)", alert.trigger_id, alert.severity)

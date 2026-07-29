@@ -38,6 +38,8 @@ TELEGRAM_CHAT_ID=stub-chat
 EOF
     touch "$fake_engine/ft_funnel.log"
     cp "$WRAPPER" "$fake_scripts/ft-funnel-wrapper.sh"
+    cp "$SCRIPT_DIR/notify.sh" "$SCRIPT_DIR/notify.endpoint" "$fake_scripts/"
+    chmod +x "$fake_scripts/notify.sh"
     echo "# stub" > "$fake_scripts/ft_funnel.py"
 
     case "$mode" in

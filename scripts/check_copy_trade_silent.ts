@@ -357,35 +357,29 @@ async function postTelegram(
     );
     return { ok: true, reason: 'placeholder_creds_skipped' };
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
   try {
-    const res = await fetch(
-      `https://api.telegram.org/bot${token}/sendMessage`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: html,
-          parse_mode: 'HTML',
-          disable_web_page_preview: true,
-        }),
-        signal: controller.signal,
-      },
-    );
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      return {
-        ok: false,
-        reason: `non-2xx ${res.status}: ${body.slice(0, 200)}`,
-      };
-    }
-    return { ok: true };
+    const notifier = Bun.spawn([
+      `${import.meta.dir}/notify.sh`,
+      '--type', 'copy_trade_silent',
+      '--subject', '-',
+      '--severity', 'WARNING',
+      '--source', 'scripts/check_copy_trade_silent.ts',
+      '--message-stdin',
+      '--parse-mode', 'HTML',
+      '--disable-preview',
+      '--timeout', '10',
+    ], {
+      env: process.env,
+      stdin: html,
+      stdout: 'ignore',
+      stderr: 'inherit',
+    });
+    const exitCode = await notifier.exited;
+    return exitCode === 0
+      ? { ok: true }
+      : { ok: false, reason: `notify.sh exited ${exitCode}` };
   } catch (e) {
     return { ok: false, reason: (e as Error).message };
-  } finally {
-    clearTimeout(timer);
   }
 }
 

@@ -93,14 +93,11 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 
 send_telegram() {
-    local msg="$1"
-    if [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]]; then
-        curl -s --max-time 15 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            -d chat_id="$TELEGRAM_CHAT_ID" \
-            -d parse_mode="HTML" \
-            --data-urlencode "text=${msg}" \
-            > /dev/null 2>&1 || true
-    fi
+    local msg="$1" alert_type="$2" severity="$3"
+    TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" --type "$alert_type" --subject - --severity "$severity" \
+        --source scripts/edge-validate-wrapper.sh --message "$msg" --parse-mode HTML \
+        --timeout 15 --silent-on-missing-creds > /dev/null 2>&1 || true
 }
 
 html_escape() {
@@ -117,7 +114,7 @@ if [[ ! -x "$ENGINE_DIR/.venv/bin/python3" && ! -f "$ENGINE_DIR/.venv/bin/activa
 engine venv not found at ${ENGINE_DIR}/.venv — cannot run edge_validate.py.
 Fix the venv and re-run: <code>scripts/edge-validate-wrapper.sh</code>"
     echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: engine venv missing — aborting" >> "$LOG_FILE"
-    send_telegram "$MSG"
+    send_telegram "$MSG" edge_validate_aborted CRITICAL
     exit 1
 fi
 
@@ -163,7 +160,7 @@ if [ "$EXIT_CODE" -eq 0 ]; then
         send_telegram "🚨 <b>${LABEL}: SYSTEMIC-BREAK ALARM</b>
 Run exited 0 but flagged a systemic error-defer rate — suspect a config/loader/data break, NOT benign 'no OOS data yet'.
 <pre>$(html_escape "$ALARM")</pre>
-$(html_escape "$SUMMARY")"
+$(html_escape "$SUMMARY")" edge_validate_systemic_break CRITICAL
     else
         : # Clean completion is log-only; systemic-break remains loud above.
     fi

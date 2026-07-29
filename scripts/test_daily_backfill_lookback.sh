@@ -80,6 +80,8 @@ EOF
     local test_scripts="$test_tmp/scripts"
     mkdir -p "$test_scripts"
     cp "$WRAPPER" "$test_scripts/daily-ibkr-backfill.sh"
+    cp "$SCRIPT_DIR/notify.sh" "$SCRIPT_DIR/notify.endpoint" "$test_scripts/"
+    chmod +x "$test_scripts/notify.sh"
     cat > "$test_scripts/ibkr_backfill.py" <<'EOF'
 # argv[0] target — replaced by the python3 stub on $PATH at runtime.
 EOF

@@ -51,6 +51,8 @@
 # =============================================================================
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # ---- args -------------------------------------------------------------------
 BOX=""
 DO_RUN=0
@@ -148,17 +150,15 @@ send_tg() {
     [ "$DO_TELEGRAM" -eq 1 ] || return 0
     [ -z "$TELEGRAM_BOT_TOKEN" ] && return 0
     [ -z "$TELEGRAM_CHAT_ID" ]  && return 0
-    local http_code telegram_rc
-    http_code=""
-    telegram_rc=0
-    # --max-time bounds a hung call (feedback_curl_silent_telegram_failure).
-    http_code="$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' -X POST \
-        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=$1")" || telegram_rc=$?
+    local telegram_rc=0
+    # --timeout bounds a hung call (feedback_curl_silent_telegram_failure).
+    TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" \
+        --type smoke_audit_timers_status --subject "$BOX" --severity INFO \
+        --source scripts/smoke-audit-timers.sh --message "$1" \
+        --parse-mode none --timeout 15 --silent-on-missing-creds || telegram_rc=$?
     if [ "$telegram_rc" -ne 0 ]; then
-        echo "WARN: smoke-audit Telegram transport failed (rc=$telegram_rc)" >&2
-    elif [[ ! "$http_code" =~ ^2[0-9][0-9]$ ]]; then
-        echo "WARN: smoke-audit Telegram returned HTTP ${http_code:-missing}" >&2
+        echo "WARN: smoke-audit Telegram delivery failed (rc=$telegram_rc)" >&2
     fi
 }
 

@@ -386,16 +386,35 @@ def chunk_message(text: str, limit: int = TELEGRAM_MAX_CHARS) -> list[str]:
 
 
 def send_telegram(message: str, no_telegram: bool) -> bool:
-    if no_telegram: return True
+    if no_telegram:
+        return True
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        log.error("telegram_not_configured: TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not configured"); return False
+        log.error("telegram_not_configured: TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not configured")
+        return False
+
+    scripts_dir = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "../../../scripts")
+    )
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from notify import notify
+
+    if "PA activation overdue" in message:
+        alert_type = "payout_activation_sla"
+        severity = "CRITICAL" if "CRITICAL / stalled" in message else "WARNING"
+    else:
+        alert_type, severity = "payout_eligibility_reached", "INFO"
     for chunk in chunk_message(message):
-        try:
-            response = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk}, timeout=TELEGRAM_HTTP_TIMEOUT)
-            if response.status_code != 200:
-                log.error("telegram_send_non_200: status=%d body=%s", response.status_code, response.text[:300]); return False
-        except Exception as exc:
-            log.warning("telegram_send_exception: %s", exc); return False
+        if not notify(
+            alert_type,
+            "-",
+            severity,
+            chunk,
+            source="engine/src/jobs/payout_eligibility.py",
+            parse_mode=None,
+            timeout=TELEGRAM_HTTP_TIMEOUT,
+        ):
+            return False
     return True
 
 

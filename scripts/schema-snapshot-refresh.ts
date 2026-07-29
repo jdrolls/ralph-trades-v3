@@ -153,25 +153,28 @@ async function postTelegram(text: string): Promise<TgPostResult> {
     return { ok: false, status: 0, detail: 'missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID' };
   }
 
-  // Follow feedback_curl_silent_telegram_failure.md: capture HTTP status, do
-  // NOT trust curl exit code (curl returns 0 on 401/404/429/5xx).
-  // Using fetch() with explicit status check is the cleanest equivalent.
-  let res: Response;
   try {
-    res = await fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ chat_id: TG_CHAT, text }).toString(),
+    const notifier = Bun.spawn([
+      join(__dirname, 'notify.sh'),
+      '--type', 'schema_snapshot_drift',
+      '--subject', 'dora',
+      '--severity', 'WARNING',
+      '--source', 'scripts/schema-snapshot-refresh.ts',
+      '--message-stdin',
+      '--parse-mode', 'none',
+    ], {
+      env: process.env,
+      stdin: text,
+      stdout: 'ignore',
+      stderr: 'inherit',
     });
+    const exitCode = await notifier.exited;
+    return exitCode === 0
+      ? { ok: true, status: 200, detail: 'sent' }
+      : { ok: false, status: 0, detail: `notify.sh exited ${exitCode}` };
   } catch (e) {
     return { ok: false, status: 0, detail: `network failure: ${(e as Error).message}` };
   }
-
-  const body = await res.text();
-  if (res.status < 200 || res.status >= 300) {
-    return { ok: false, status: res.status, detail: body.slice(0, 300) };
-  }
-  return { ok: true, status: res.status, detail: 'sent' };
 }
 
 function formatDriftMessage(

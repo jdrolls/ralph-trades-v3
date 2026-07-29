@@ -38,19 +38,15 @@ fi
 
 send_telegram() {
     local msg="$1"
-    local http_code curl_exit=0
-    http_code="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
-        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d chat_id="$TELEGRAM_CHAT_ID" -d parse_mode="HTML" \
-        --data-urlencode "text=${msg}" --max-time 30 2>/dev/null)" || curl_exit=$?
-    if [[ "$curl_exit" -ne 0 ]]; then
-        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') watchdog ERROR: curl exit=$curl_exit — alert NOT delivered" >&2
+    if ! TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" \
+        --type active_instrument_cache_unhealthy --subject - --severity CRITICAL \
+        --source scripts/backfill_silent_watchdog.sh --message "$msg" \
+        --parse-mode HTML --timeout 30; then
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') watchdog ERROR: Telegram alert NOT delivered" >&2
         return 1
     fi
-    if [[ "$http_code" != "200" ]]; then
-        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') watchdog ERROR: Telegram HTTP $http_code — alert NOT delivered" >&2
-        return 1
-    fi
+    return 0
 }
 html_escape() {
     printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'

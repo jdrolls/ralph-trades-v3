@@ -59,42 +59,25 @@ if [[ -z "$TG_CHAT" ]]; then
   exit 3
 fi
 
-# ── Telegram post helper with HTTP-code + body-OK branch ───────────────────
-# Captures the status code so silent HTTP 401/404/429/5xx do not mask failure
-# (feedback_curl_silent_telegram_failure.md, F4-F7 + F3 cron incidents).
-# Also greps the JSON response body for `"ok":true` — the Bot API can return
-# HTTP 200 with `{"ok":false,...}` in obscure edge cases (PR #291 review C2 +
-# silent-failure F5). Defense in depth: HTTP 200 alone is no longer sufficient.
+# ── Telegram post helper ───────────────────────────────────────────────────
+# Delivery and response validation are centralized in notify.sh.
 post_tg() {
-  local text="$1"
-  local body_file http_code curl_exit
-  body_file="$(mktemp -t parity-tg-body-XXXXXX)"
-  curl_exit=0
-  http_code="$(curl -s -o "$body_file" -w '%{http_code}' \
-    -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-    -d "chat_id=${TG_CHAT}" \
-    --data-urlencode "text=${text}" \
-    --max-time 10)" || curl_exit=$?
-  if [[ $curl_exit -ne 0 ]]; then
-    echo "TELEGRAM_POST_FAILED curl_exit=${curl_exit} text=${text:0:80}" >&2
-    rm -f "$body_file"
+  local text="$1" alert_type severity
+  case "$text" in
+    *" STARTING "*) alert_type="deploy_parity_starting"; severity="INFO" ;;
+    *" OK — "*) alert_type="deploy_parity_ok"; severity="INFO" ;;
+    *" HUNG "*) alert_type="deploy_parity_hung"; severity="CRITICAL" ;;
+    *) alert_type="deploy_parity_failed"; severity="CRITICAL" ;;
+  esac
+  if ! TELEGRAM_BOT_TOKEN="$TG_TOKEN" TELEGRAM_CHAT_ID="$TG_CHAT" \
+    "$SCRIPT_DIR/notify.sh" \
+    --type "$alert_type" --subject - --severity "$severity" \
+    --source scripts/check-deploy-parity-cron.sh --message "$text" \
+    --parse-mode none --timeout 10; then
+    echo "TELEGRAM_POST_FAILED text=${text:0:80}" >&2
     return 1
   fi
-  if [[ "$http_code" != "200" ]]; then
-    echo "TELEGRAM_POST_FAILED http_code=${http_code} text=${text:0:80}" >&2
-    rm -f "$body_file"
-    return 1
-  fi
-  # HTTP 200 — also require body to assert `"ok":true`. A 200 with
-  # `{"ok":false,...}` is the body-level-failure class the F5 review caught.
-  if ! grep -q '"ok":true' "$body_file"; then
-    local body_excerpt
-    body_excerpt="$(head -c 200 "$body_file")"
-    echo "TELEGRAM_POST_FAILED http_code=200 body_ok=false body=${body_excerpt}" >&2
-    rm -f "$body_file"
-    return 1
-  fi
-  rm -f "$body_file"
+
   return 0
 }
 

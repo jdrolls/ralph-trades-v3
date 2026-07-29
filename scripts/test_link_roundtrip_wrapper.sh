@@ -42,6 +42,8 @@ TELEGRAM_CHAT_ID=stub-chat
 EOF
     touch "$fake_engine/link_roundtrip.log"
     cp "$WRAPPER" "$fake_scripts/link-roundtrip-wrapper.sh"
+    cp "$SCRIPT_DIR/notify.sh" "$SCRIPT_DIR/notify.endpoint" "$fake_scripts/"
+    chmod +x "$fake_scripts/notify.sh"
     echo "# stub" > "$fake_scripts/link_roundtrip_fills.py"
 
     case "$mode" in

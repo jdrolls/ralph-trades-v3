@@ -50,38 +50,23 @@ send_tg() {
         return 1
     fi
 
-    local http_status
-    http_status="$(curl -s -o /dev/null -w '%{http_code}' \
-        -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d "chat_id=${TELEGRAM_CHAT_ID}" \
-        --data-urlencode "text=${text}" \
-        || echo "000")"
+    local type="schema_snapshot_refresh_failed"
+    if [[ "$text" == "🗂️  schema-snapshot-refresh STARTING"* ]]; then
+        type="schema_snapshot_refresh_starting"
+    elif [[ "$text" == "🚨 schema-snapshot-refresh UNKNOWN-EXIT"* ]]; then
+        type="schema_snapshot_refresh_unknown_exit"
+    fi
 
-    case "${http_status}" in
-        2*)
-            return 0
-            ;;
-        000)
-            echo "ERROR: Telegram POST network failure (curl could not connect)" >&2
-            return 1
-            ;;
-        401|403)
-            echo "ERROR: Telegram POST auth failed (status=${http_status}) — TELEGRAM_BOT_TOKEN rejected" >&2
-            return 1
-            ;;
-        404)
-            echo "ERROR: Telegram POST 404 — bot token wrong or chat_id missing" >&2
-            return 1
-            ;;
-        429)
-            echo "ERROR: Telegram POST rate-limited (429)" >&2
-            return 1
-            ;;
-        *)
-            echo "ERROR: Telegram POST returned HTTP ${http_status}" >&2
-            return 1
-            ;;
-    esac
+    if TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" --type "$type" --subject "-" --severity \
+        "$([[ "$type" == "schema_snapshot_refresh_starting" ]] && echo INFO || echo CRITICAL)" \
+        --source "scripts/schema-snapshot-refresh.sh" --message "$text" \
+        --parse-mode none --timeout 15; then
+        return 0
+    fi
+
+    echo "ERROR: Telegram POST not delivered" >&2
+    return 1
 }
 
 # STARTING heartbeat (silence is diagnostic).

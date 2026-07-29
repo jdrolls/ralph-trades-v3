@@ -34,6 +34,8 @@ TELEGRAM_CHAT_ID=stub-chat
 EOF
     touch "$LOGFILE"
     cp "$WRAPPER" "$fake_scripts/account-snapshot-liveness-wrapper.sh"
+    cp "$SCRIPT_DIR/notify.sh" "$SCRIPT_DIR/notify.endpoint" "$fake_scripts/"
+    chmod +x "$fake_scripts/notify.sh"
     echo "# stub" > "$fake_scripts/account_snapshot_liveness.py"
 
     case "$mode" in

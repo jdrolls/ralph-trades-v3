@@ -36,12 +36,11 @@ CATALOG_PYTHON_BIN="${CATALOG_PYTHON_BIN:-${PROJECT_ROOT}/engine/.venv/bin/pytho
 CATALOG_EXPECT_DATABASE="${CATALOG_EXPECT_DATABASE:-ralph}"
 
 send_tg() {
-    [ -z "${TELEGRAM_BOT_TOKEN}" ] && return 0
-    [ -z "${TELEGRAM_CHAT_ID}"  ] && return 0
-    curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d "chat_id=${TELEGRAM_CHAT_ID}" \
-        --data-urlencode "text=$1" \
-        >/dev/null || true
+    local msg="$1" alert_type="$2" severity="$3"
+    TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" --type "$alert_type" --subject - --severity "$severity" \
+        --source scripts/forward-test-bench-refresh-wrapper.sh --message "$msg" \
+        --parse-mode none --silent-on-missing-creds >/dev/null || true
 }
 
 # Fail loud if bun could not be resolved (issue #867). The old hardcoded
@@ -136,7 +135,7 @@ if [ "${CATALOG_VERIFY_EXIT}" -ne 0 ]; then
     exit "${CATALOG_VERIFY_EXIT}"
 fi
 chmod 0444 "${CATALOG_SNAPSHOT}" || {
-    send_tg "🚨 catalog content verification FAILED while locking snapshot artifact — allocator was not invoked"
+    send_tg "🚨 catalog content verification FAILED while locking snapshot artifact — allocator was not invoked" forward_test_bench_catalog_lock_failed CRITICAL
     exit 1
 }
 

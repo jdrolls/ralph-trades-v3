@@ -39,6 +39,8 @@ TELEGRAM_CHAT_ID=stub-chat
 EOF
     touch "$LOGFILE"
     cp "$WRAPPER" "$fake_scripts/overnight-follower-heartbeat-wrapper.sh"
+    cp "$SCRIPT_DIR/notify.sh" "$SCRIPT_DIR/notify.endpoint" "$fake_scripts/"
+    chmod +x "$fake_scripts/notify.sh"
     echo "# stub" > "$fake_scripts/overnight_follower_heartbeat.py"
 
     case "$mode" in

@@ -91,9 +91,9 @@ fi
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log() { echo "[$(ts)] canary: $*" >&2; }
 
-# Telegram send with HTTP-code branching (memory feedback_curl_silent_telegram_failure).
+# Telegram send through the repository delivery chokepoint.
 send_telegram() {
-    local msg="$1"
+    local msg="$1" alert_type severity
     if [[ "$DRY_RUN" == "1" ]]; then
         log "DRY-RUN: would send Telegram: ${msg:0:120}"
         return 0
@@ -102,14 +102,18 @@ send_telegram() {
         log "ERROR: missing TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID — cannot alert"
         return 1
     fi
-    local http_code
-    http_code=$(curl -s -o /tmp/canary-tg.out -w '%{http_code}' \
-        -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d "chat_id=${TELEGRAM_CHAT_ID}" \
-        -d "parse_mode=HTML" \
-        --data-urlencode "text=${msg}" 2>/dev/null) || http_code="000"
-    if [[ "$http_code" != "200" ]]; then
-        log "ERROR: telegram send failed http=$http_code resp=$(cat /tmp/canary-tg.out 2>/dev/null | head -c 200)"
+    case "$msg" in
+        *"DB unreachable"*) alert_type="canary_db_unreachable"; severity="WARNING" ;;
+        *"audit table missing"*) alert_type="canary_audit_table_missing"; severity="WARNING" ;;
+        *"query failed"*) alert_type="canary_query_failed"; severity="WARNING" ;;
+        *) alert_type="canary_live_strategies_mass_change"; severity="CRITICAL" ;;
+    esac
+    if ! TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" \
+        --type "$alert_type" --subject - --severity "$severity" \
+        --source scripts/canary_live_strategies_mass_change.sh --message "$msg" \
+        --parse-mode HTML --timeout 15; then
+        log "ERROR: telegram send failed"
         return 1
     fi
     log "telegram sent ok"

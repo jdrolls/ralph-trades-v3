@@ -37,6 +37,8 @@ make_sandbox() {
     T="$(mktemp -d)"
     mkdir -p "$T/scripts" "$T/engine" "$T/bin"
     cp "$SRC" "$T/scripts/nightly-batch.sh"
+    cp "$THIS_DIR/notify.sh" "$THIS_DIR/notify.endpoint" "$T/scripts/"
+    chmod +x "$T/scripts/notify.sh"
     cp "$WRAPPER_SRC" "$T/scripts/post-market-audit-wrapper.sh"
     chmod +x "$T/scripts/post-market-audit-wrapper.sh"
 
@@ -426,7 +428,7 @@ rm -rf "$T"
 
 # S16 — wrapper has no Telegram surface
 echo "S16: wrapper has no Telegram calls"
-grep -q "api.telegram.org" "$WRAPPER_SRC" && bad "wrapper references api.telegram.org" || ok "wrapper has no api.telegram.org"
+grep -q "api\.telegram\.org" "$WRAPPER_SRC" && bad "wrapper references the Telegram API host" || ok "wrapper has no direct Telegram API host"
 grep -q "send_telegram" "$WRAPPER_SRC" && bad "wrapper calls send_telegram" || ok "wrapper has no send_telegram"
 
 # S17 — PASS boundary: cat_f=0 classifies PASS (mutation guard — a FINDINGS-always

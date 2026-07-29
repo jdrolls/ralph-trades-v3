@@ -29,12 +29,11 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 
 send_telegram() {
-    local msg="$1"
-    if [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]]; then
-        curl -s --max-time 15 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            -d chat_id="$TELEGRAM_CHAT_ID" -d parse_mode="HTML" \
-            --data-urlencode "text=${msg}" > /dev/null 2>&1 || true
-    fi
+    local msg="$1" alert_type="$2" severity="$3"
+    TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" --type "$alert_type" --subject copy_path_canary --severity "$severity" \
+        --source "scripts/copy-path-canary-wrapper.sh" --message "$msg" \
+        --parse-mode HTML --timeout 15 --silent-on-missing-creds > /dev/null 2>&1 || true
 }
 
 html_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
@@ -94,7 +93,7 @@ if [[ -n "$CRITICAL" ]]; then
 A canary position could NOT be verified flat. Check the account NOW.
 <b>${SUMMARY}</b>
 <pre>$(html_escape "$CRITICAL")</pre>
-Time: ${END_TS} · Host: $(hostname)"
+Time: ${END_TS} · Host: $(hostname)" copy_path_canary_system_critical CRITICAL
 elif [[ -n "$ALARMS" ]]; then
     send_telegram "🚨 <b>Copy-Path-Canary (#1268): ALARM</b>
 <b>${SUMMARY}</b>

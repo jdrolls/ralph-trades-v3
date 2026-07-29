@@ -8,6 +8,7 @@ Compares current metrics to original and flags degradation.
 import asyncio
 import logging
 import os
+import sys
 from datetime import datetime, date
 
 import requests
@@ -41,32 +42,37 @@ def _get_db():
 
 
 def send_telegram(message: str, no_telegram: bool = False) -> None:
-    """POST to Telegram with HTTP-code branching (silent-failure prevention).
-
-    Mirrors ``eval_threshold_monitor.send_telegram`` — never trust
-    ``requests.post`` silently; log loudly on non-200. No parse_mode.
-    """
+    """Send re-evaluation alerts through the shared notification chokepoint."""
     if no_telegram:
         return
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         log.info("telegram_skipped: TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not configured")
         return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    try:
-        resp = requests.post(
-            url,
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": message},
-            timeout=TELEGRAM_HTTP_TIMEOUT,
-        )
-        if resp.status_code != 200:
-            log.error(
-                "telegram_send_non_200: status=%d body=%s",
-                resp.status_code, resp.text[:300],
-            )
-        else:
-            log.debug("telegram_send_ok")
-    except Exception as exc:
-        log.warning("telegram_send_exception: %s", exc)
+
+    import sys
+
+    scripts_dir = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "../../../scripts")
+    )
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from notify import notify
+
+    if "ALL " in message and "failed to re-evaluate" in message:
+        alert_type, severity = "winner_reeval_failure", "CRITICAL"
+    elif "AUTO-KILL" in message and ("DISABLED" in message or "FAILURE" in message):
+        alert_type, severity = "winner_reeval_auto_kill", "CRITICAL"
+    else:
+        alert_type, severity = "winner_reeval_degraded", "WARNING"
+    notify(
+        alert_type,
+        "-",
+        severity,
+        message,
+        source="engine/src/jobs/winner_reeval.py",
+        parse_mode=None,
+        timeout=TELEGRAM_HTTP_TIMEOUT,
+    )
 
 
 def should_hard_kill(

@@ -46,18 +46,17 @@ elif [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
     # The journal remains a visible second channel when the unit lacks its .env.
     echo "WARN: Telegram creds are unset; skipping post-market audit baseline Telegram" >&2
 else
-    http_code=""
     telegram_rc=0
-    # --max-time bounds a hung Telegram call (feedback_curl_silent_telegram_failure;
+    # --timeout bounds a hung Telegram call (feedback_curl_silent_telegram_failure;
     # matches nightly-batch.sh's send_telegram()) so a network stall can't eat into
     # the audit's TimeoutStartSec budget after the audit itself already completed.
-    http_code="$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' -X POST \
-        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=$verdict_line")" || telegram_rc=$?
+    TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" \
+        --type post_market_audit_baseline --subject "$AUDIT_DATE" --severity DIGEST \
+        --source scripts/post-market-audit-standalone.sh --message "$verdict_line" \
+        --parse-mode none --timeout 15 || telegram_rc=$?
     if [[ "$telegram_rc" != "0" ]]; then
-        echo "WARN: post-market audit Telegram transport failed (rc=$telegram_rc)" >&2
-    elif [[ ! "$http_code" =~ ^2[0-9][0-9]$ ]]; then
-        echo "WARN: post-market audit Telegram returned HTTP ${http_code:-missing}" >&2
+        echo "WARN: post-market audit Telegram delivery failed (rc=$telegram_rc)" >&2
     fi
 fi
 

@@ -39,14 +39,11 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 
 send_telegram() {
-    local msg="$1"
-    if [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]]; then
-        curl -s --max-time 15 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            -d chat_id="$TELEGRAM_CHAT_ID" \
-            -d parse_mode="HTML" \
-            --data-urlencode "text=${msg}" \
-            > /dev/null 2>&1 || true
-    fi
+    local msg="$1" alert_type="$2" severity="$3"
+    TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" --type "$alert_type" --subject - --severity "$severity" \
+        --source scripts/l3-monitor-wrapper.sh --message "$msg" --parse-mode HTML \
+        --timeout 15 --silent-on-missing-creds > /dev/null 2>&1 || true
 }
 
 html_escape() {
@@ -67,7 +64,7 @@ if [[ ! -x "$ENGINE_DIR/.venv/bin/python3" && ! -f "$ENGINE_DIR/.venv/bin/activa
 engine venv not found at ${ENGINE_DIR}/.venv — cannot run execution_verify.py --live-monitor.
 Fix the venv and re-run: <code>scripts/l3-monitor-wrapper.sh</code>"
     echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: engine venv missing — aborting" >> "$LOG_FILE"
-    send_telegram "$MSG"
+    send_telegram "$MSG" l3_monitor_aborted CRITICAL
     exit 1
 fi
 

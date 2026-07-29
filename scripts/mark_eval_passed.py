@@ -83,8 +83,6 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Optional
 
-import requests
-
 # Make `from src...` imports work whether the script is invoked from the
 # repo root (`python3 scripts/mark_eval_passed.py`) or as a module
 # (`python -m scripts.mark_eval_passed`). Mirrors scripts/scan_eval_near_misses.py.
@@ -93,6 +91,7 @@ _ENGINE_SRC = _REPO_ROOT / "engine"
 if str(_ENGINE_SRC) not in sys.path:
     sys.path.insert(0, str(_ENGINE_SRC))
 
+from notify import notify
 from sqlalchemy import text  # noqa: E402
 from sqlalchemy.exc import SQLAlchemyError  # noqa: E402
 
@@ -185,13 +184,7 @@ def format_money(value: Decimal) -> str:
 
 
 def send_telegram(message: str, no_telegram: bool) -> tuple[bool, str]:
-    """POST to Telegram with HTTP-code branching.
-
-    Mirrors `scripts/scan_eval_near_misses.send_telegram` — returns
-    (ok, audit_line). NEVER returns True on a non-200 response.
-
-    Per feedback_curl_silent_telegram_failure.md: silence is diagnostic,
-    not success.
+    """POST to Telegram through the notification chokepoint.
 
     Per eval_threshold_monitor M3 (issue #340): we do NOT set parse_mode.
     A stray '<' in a Telegram message body otherwise causes 400.
@@ -205,26 +198,39 @@ def send_telegram(message: str, no_telegram: bool) -> tuple[bool, str]:
         )
         return False, "SKIPPED:env_missing"
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    if "account_id=" in message:
+        alert_type = "manual_eval_pass_account_not_found"
+    elif "gotcha-#83 trigger raised" in message:
+        alert_type = "manual_eval_pass_trigger_refused"
+    elif "open sim-master position" in message:
+        alert_type = "manual_eval_pass_open_position_refused"
+    elif "broker not flat" in message:
+        alert_type = "manual_eval_pass_broker_not_flat_refused"
+    elif "RACE" in message:
+        alert_type = "manual_eval_pass_update_race"
+    elif "status=" in message and "REFUSED" in message:
+        alert_type = "manual_eval_pass_wrong_status_refused"
+    elif "EVAL PASS" in message:
+        alert_type = "manual_eval_pass_claimed"
+    else:
+        alert_type = "manual_eval_pass_failure"
+    severity = "INFO" if "EVAL PASS (manual override" in message else "CRITICAL"
     try:
-        resp = requests.post(
-            url,
-            json={
-                "chat_id": TELEGRAM_CHAT_ID,
-                "text": message,
-            },
+        delivered = notify(
+            alert_type,
+            "-",
+            severity,
+            message,
+            source="scripts/mark_eval_passed.py",
+            parse_mode=None,
             timeout=TELEGRAM_HTTP_TIMEOUT,
         )
-        if resp.status_code != 200:
-            log.error(
-                "telegram_send: FAILED:%d body=%s",
-                resp.status_code,
-                resp.text[:300],
-            )
-            return False, f"FAILED:{resp.status_code}"
+        if not delivered:
+            log.error("telegram_send: FAILED:delivery")
+            return False, "FAILED:delivery"
         log.info("telegram_send: OK")
         return True, "OK"
-    except requests.RequestException as exc:
+    except Exception as exc:
         log.error(
             "telegram_send: FAILED:exception type=%s msg=%s",
             type(exc).__name__,

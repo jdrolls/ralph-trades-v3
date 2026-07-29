@@ -76,17 +76,13 @@ log() {
 }
 send_telegram() {
     local msg="$1"
-    local http_code curl_exit=0
     if [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]]; then
-        http_code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            -d chat_id="$TELEGRAM_CHAT_ID" -d parse_mode="HTML" \
-            --data-urlencode "text=${msg}" --max-time 30 2>/dev/null)" || curl_exit=$?
-        if [[ "$curl_exit" -ne 0 ]]; then
-            log "ERROR: Telegram curl failed (exit $curl_exit); notification not delivered"
-            return 1
-        fi
-        if [[ "$http_code" != "200" ]]; then
-            log "ERROR: Telegram HTTP $http_code; notification not delivered"
+        if ! TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+            "$SCRIPT_DIR/notify.sh" \
+            --type weekend_winner_refresh_alert --subject winner_refresh --severity CRITICAL \
+            --source scripts/weekend_winner_refresh.sh --message "$msg" \
+            --parse-mode HTML --timeout 30; then
+            log "ERROR: Telegram delivery failed; notification not delivered"
             return 1
         fi
     else

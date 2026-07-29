@@ -1593,24 +1593,30 @@ export async function postTelegram(html: string): Promise<void> {
     return;
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, text: html, parse_mode: 'HTML', disable_web_page_preview: true }),
-      signal: controller.signal,
+    const notifier = Bun.spawn([
+      `${import.meta.dir}/notify.sh`,
+      '--type', 'refresh_bench',
+      '--subject', '-',
+      '--severity', 'INFO',
+      '--source', 'scripts/refresh_bench.ts',
+      '--message-stdin',
+      '--parse-mode', 'HTML',
+      '--disable-preview',
+      '--timeout', '10',
+    ], {
+      env: process.env,
+      stdin: html,
+      stdout: 'ignore',
+      stderr: 'inherit',
     });
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      process.stderr.write(`refresh_bench: Telegram POST non-2xx (${res.status}): ${body.slice(0, 256)}\n`);
+    const exitCode = await notifier.exited;
+    if (exitCode !== 0) {
+      process.stderr.write(`refresh_bench: Telegram POST failed: notify.sh exited ${exitCode}\n`);
     }
   } catch (e) {
     const err = e as Error;
     process.stderr.write(`refresh_bench: Telegram POST failed: ${err.message}\n`);
-  } finally {
-    clearTimeout(timer);
   }
 }
 

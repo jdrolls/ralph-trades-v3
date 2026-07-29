@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Telegram notification chokepoint with best-effort append-only audit rows."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+from typing import Any
+from urllib import parse as urlparse
+from urllib import request as urlrequest
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
+ENGINE_DIR = REPO_ROOT / "engine"
+
+# Self-bootstrapping import: engine jobs and services/ modules import this chokepoint
+# by absolute path without scripts/ already on sys.path.
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from notification_policy import DeliveryAction, Severity, decide_delivery  # noqa: E402
+
+log = logging.getLogger("notify")
+
+
+def load_dotenv(path: Path) -> None:
+    """Best-effort .env loader so cron callers work without a pre-export.
+
+    Deliberately duplicated from `notification_dispatcher.load_dotenv` rather than
+    imported: the dispatcher is itself a `notify()` caller (#1310 wave 3), so a
+    top-level import here would be circular.
+    """
+    if not path.exists():
+        return
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def db_connect():
+    """Return a psycopg2 connection. Imported lazily so delivery stays stdlib-only."""
+    import psycopg2  # type: ignore
+
+    return psycopg2.connect(
+        host=os.environ.get("POSTGRES_HOST", "localhost"),
+        port=int(os.environ.get("POSTGRES_PORT", "5432")),
+        user=os.environ.get("POSTGRES_USER", "ralph"),
+        password=os.environ.get("POSTGRES_PASSWORD", "ralph"),
+        dbname=os.environ.get("POSTGRES_DB", "ralph"),
+    )
+
+
+def _severity_text(severity: Severity | str) -> str:
+    return severity.value if isinstance(severity, Severity) else str(severity).strip().upper()
+
+
+def _load_telegram_environment() -> None:
+    """Mirror the dispatcher dotenv fallback without replacing exported values."""
+    load_dotenv(ENGINE_DIR / ".env")
+    load_dotenv(REPO_ROOT / ".env")
+
+
+def should_fire(alert_type: str, subject_id: str, window_minutes: int) -> bool:
+    """Synchronously apply the alert_dedup CTE, failing open on every error."""
+    sql = """
+        INSERT INTO alert_dedup (alert_type, subject_id, first_fired, last_fired)
+        VALUES (%s, %s, NOW(), NOW())
+        ON CONFLICT (alert_type, subject_id) DO UPDATE
+          SET last_fired = NOW(),
+              first_fired = CASE
+                  WHEN NOW() - alert_dedup.first_fired
+                       >= make_interval(mins => %s)
+                  THEN NOW()
+                  ELSE alert_dedup.first_fired
+              END
+        RETURNING (xmax = 0 OR first_fired = last_fired) AS should_fire
+    """
+    try:
+        with db_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (alert_type, subject_id, window_minutes))
+                row = cur.fetchone()
+        if row is None:
+            log.warning(
+                "alert_dedup_no_returning_row: alert_type=%s subject_id=%s",
+                alert_type,
+                subject_id,
+            )
+            return True
+        return bool(row[0])
+    except Exception as exc:
+        log.warning(
+            "alert_dedup_should_fire_error: alert_type=%s subject_id=%s error=%s",
+            alert_type,
+            subject_id,
+            exc,
+        )
+        return True
+
+
+def send_telegram(
+    message: str,
+    *,
+    parse_mode: str | None = "HTML",
+    disable_web_page_preview: bool = False,
+    timeout: int = 15,
+) -> bool:
+    """Send one Telegram message, returning false for every transport failure."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
+    if not token or not chat_id:
+        log.warning("Telegram creds missing — alert NOT sent")
+        return False
+
+    payload: dict[str, str] = {"chat_id": chat_id, "text": message}
+    if parse_mode is not None:
+        payload["parse_mode"] = parse_mode
+    if disable_web_page_preview:
+        payload["disable_web_page_preview"] = "true"
+    encoded = urlparse.urlencode(payload).encode()
+    req = urlrequest.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=encoded,
+        method="POST",
+    )
+    try:
+        with urlrequest.urlopen(req, timeout=timeout) as response:
+            status = getattr(response, "status", response.getcode())
+            if not 200 <= status < 300:
+                log.warning("Telegram HTTP %s", status)
+                return False
+            return True
+    except Exception as exc:
+        log.warning("Telegram send failed: %s", exc)
+        return False
+
+
+def write_alert_fire(
+    *,
+    alert_type: str,
+    subject_id: str,
+    severity: str,
+    delivery_action: str,
+    delivered: bool,
+    source: str,
+    message_hash: str,
+    payload: dict | None,
+) -> None:
+    """Append an audit row; this must never affect notification delivery.
+
+    psycopg2 is deliberately imported here so delivery remains stdlib-only and
+    logging failures, including an unavailable driver or table, are swallowed.
+    """
+    try:
+        with db_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO alert_fires
+                        (alert_type, subject_id, severity, delivery_action, delivered,
+                         source, message_hash, payload)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                    """,
+                    (
+                        alert_type,
+                        subject_id,
+                        severity,
+                        delivery_action,
+                        delivered,
+                        source,
+                        message_hash,
+                        json.dumps(payload) if payload is not None else None,
+                    ),
+                )
+    except Exception as exc:
+        log.warning("alert_fires_write_failed: %s", exc)
+
+
+def _append_alert_fire(**row: Any) -> None:
+    """Defend delivery even if the best-effort writer is monkeypatched/broken."""
+    try:
+        write_alert_fire(**row)
+    except Exception as exc:
+        log.warning("alert_fires_write_failed: %s", exc)
+
+
+def notify(
+    alert_type: str,
+    subject_id: str,
+    severity,
+    message: str,
+    *,
+    source: str,
+    dedup_minutes: int | None = None,
+    payload: dict | None = None,
+    parse_mode: str | None = "HTML",
+    disable_web_page_preview: bool = False,
+    timeout: int = 15,
+    enforce_policy: bool = False,
+    first_detection: bool = False,
+    reminder: bool = False,
+    routine_success: bool = False,
+    decision=None,
+    dry_run: bool = False,
+) -> bool:
+    """Apply policy/dedup, attempt transport, then append one audit row."""
+    policy_decision = decision or decide_delivery(
+        severity,
+        first_detection=first_detection,
+        reminder=reminder,
+        routine_success=routine_success,
+    )
+    effective_action = (
+        policy_decision.action if enforce_policy else DeliveryAction.IMMEDIATE
+    )
+    effective_payload = dict(payload) if payload is not None else None
+    if not enforce_policy:
+        if effective_payload is None:
+            effective_payload = {}
+        effective_payload["policy_advice"] = {
+            "action": policy_decision.action.value,
+            "reason": policy_decision.reason,
+        }
+
+    delivered = False
+    if effective_action is DeliveryAction.IMMEDIATE:
+        fire_now = True
+        if dedup_minutes is not None:
+            fire_now = should_fire(alert_type, subject_id, dedup_minutes)
+        if fire_now and not dry_run:
+            _load_telegram_environment()
+            if not os.environ.get("TELEGRAM_BOT_TOKEN") or not os.environ.get(
+                "TELEGRAM_CHAT_ID"
+            ):
+                log.warning("Telegram creds missing — alert NOT sent: %s", alert_type)
+            else:
+                delivered = send_telegram(
+                    message,
+                    parse_mode=parse_mode,
+                    disable_web_page_preview=disable_web_page_preview,
+                    timeout=timeout,
+                )
+
+    _append_alert_fire(
+        alert_type=alert_type,
+        subject_id=subject_id,
+        severity=_severity_text(severity),
+        delivery_action=effective_action.value,
+        delivered=delivered,
+        source=source,
+        message_hash=hashlib.sha256(message.encode()).hexdigest(),
+        payload=effective_payload,
+    )
+    return delivered
+
+
+def _parse_payload(raw: str | None) -> dict | None:
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(f"invalid JSON payload: {exc.msg}") from exc
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError("payload must be a JSON object")
+    return parsed
+
+
+def _parse_bool(raw: str) -> bool:
+    value = raw.strip().lower()
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    raise argparse.ArgumentTypeError("expected true or false")
+
+
+def _message_from_args(args: argparse.Namespace) -> str:
+    if args.message is not None:
+        return args.message
+    if args.message_file is not None:
+        return Path(args.message_file).read_text()
+    if args.message_stdin:
+        return sys.stdin.read()
+    return ""
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Send or log a Telegram notification")
+    parser.add_argument("--type", required=True, dest="alert_type")
+    parser.add_argument("--subject", required=True, dest="subject_id")
+    parser.add_argument(
+        "--severity", required=True, choices=[severity.value for severity in Severity]
+    )
+    parser.add_argument("--source", required=True)
+    message_group = parser.add_mutually_exclusive_group()
+    message_group.add_argument("--message")
+    message_group.add_argument("--message-file")
+    message_group.add_argument("--message-stdin", action="store_true")
+    parser.add_argument("--dedup-minutes", type=int)
+    # `Markdown` is Telegram's legacy mode, NOT interchangeable with MarkdownV2
+    # (different escaping rules) — callers that used it must keep it for parity.
+    parser.add_argument(
+        "--parse-mode", choices=["HTML", "Markdown", "MarkdownV2", "none"], default="HTML"
+    )
+    parser.add_argument("--disable-preview", action="store_true")
+    parser.add_argument("--timeout", type=int, default=15)
+    parser.add_argument("--payload", type=_parse_payload)
+    parser.add_argument("--enforce-policy", action="store_true")
+    parser.add_argument("--first-detection", action="store_true")
+    parser.add_argument("--reminder", action="store_true")
+    parser.add_argument("--routine-success", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--log-only", action="store_true")
+    parser.add_argument("--delivered", type=_parse_bool)
+    parser.add_argument(
+        "--delivery-action",
+        choices=[action.value for action in DeliveryAction],
+    )
+    args = parser.parse_args(argv)
+    message = _message_from_args(args)
+
+    if args.log_only:
+        if args.delivered is None or args.delivery_action is None:
+            parser.error("--log-only requires --delivered and --delivery-action")
+        _append_alert_fire(
+            alert_type=args.alert_type,
+            subject_id=args.subject_id,
+            severity=args.severity,
+            delivery_action=args.delivery_action,
+            delivered=args.delivered,
+            source=args.source,
+            message_hash=hashlib.sha256(message.encode()).hexdigest(),
+            payload=args.payload,
+        )
+        return 0
+
+    delivered = notify(
+        args.alert_type,
+        args.subject_id,
+        args.severity,
+        message,
+        source=args.source,
+        dedup_minutes=args.dedup_minutes,
+        payload=args.payload,
+        parse_mode=None if args.parse_mode == "none" else args.parse_mode,
+        disable_web_page_preview=args.disable_preview,
+        timeout=args.timeout,
+        enforce_policy=args.enforce_policy,
+        first_detection=args.first_detection,
+        reminder=args.reminder,
+        routine_success=args.routine_success,
+        dry_run=args.dry_run,
+    )
+    return 0 if delivered or args.dry_run else 1
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    sys.exit(main())
