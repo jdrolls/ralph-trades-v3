@@ -1078,7 +1078,9 @@ class LiveStrategy:
     # 'next_bar_open' — order is deferred until the next bar prints in the
     # live md_feed; the deferred dispatch fires from
     # StrategyExecutor._process_pending_next_bar_entries on the tick after
-    # the next bar's close is observed. Default value is 'signal_close' so
+    # the next bar's close is observed. This is executor dispatch ONLY; never
+    # use it to infer backtest fills (see execution_verify._backtest_entry_semantic).
+    # Default value is 'signal_close' so
     # any defensively-constructed in-memory LiveStrategy (tests, future
     # refactors) inherits legacy semantics. DB-side NOT NULL + CHECK
     # constraint (migration v4-1-44) is the canonical guarantee.
