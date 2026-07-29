@@ -10,3 +10,4 @@ ralph-daily-ibkr-backfill.timer	live	IBKR daily bar backfill on the IB Gateway b
 ralph-copy-path-canary.timer	none	ships inert by design (#1268); armed manually only
 ralph-repeat-alert-killer.timer	none	ships inert by design (#1311); needs a reviewed dry-run against >=7d of real alert_fires before arming
 ralph-critical-alert-promoter.timer	none	ships inert by design (#1312); defers to #1311's precedent, armed only after #1311's live week
+ralph-schema-snapshot-refresh.timer	live	weekly schema column+function drift detector and migration-applied assertion, Sun 04:00 UTC (#263, #1303)

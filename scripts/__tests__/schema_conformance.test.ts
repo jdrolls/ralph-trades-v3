@@ -68,6 +68,7 @@ function loadSnapshot(): SchemaSnapshot {
   const columns = new Map<string, Set<string>>();
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
+    if (line.startsWith('FUNCTION|')) continue; // #1303 function-identity lines are not columns
     const [table, col] = line.split('|');
     if (!table || !col) continue;
     tables.add(table);
