@@ -29,7 +29,7 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 
 send_telegram() {
-    local msg="$1" alert_type="$2" severity="$3"
+    local msg="$1" alert_type="${2:-dark_seat_auto_disable}" severity="${3:-WARNING}"
     TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
         "$SCRIPT_DIR/notify.sh" --type "$alert_type" --subject dark_seat_auto_disable --severity "$severity" \
         --source "scripts/dark-seat-auto-disable-wrapper.sh" --message "$msg" \

@@ -34,6 +34,7 @@ from sqlalchemy import bindparam, text
 
 from src.database.connection import SyncSessionLocal
 import execution_fidelity_evidence as fidelity_evidence
+from notify import notify  # noqa: E402
 # NOTE: src.strategies and src.core.apex are lazy-imported inside
 # generate_signals_for_strategy() — only loaded when --run-backtests is passed.
 

@@ -25,6 +25,10 @@ trap 'rm -rf "$WORK"' EXIT
 # Fake repo layout the wrapper resolves: scripts/ + engine/.venv/bin/activate + engine/.env
 mkdir -p "$WORK/scripts" "$WORK/engine/.venv/bin"
 cp "$WRAP" "$WORK/scripts/l3-monitor-wrapper.sh"
+# #1310: the wrapper now delivers through the notify chokepoint, so the
+# temp repo needs it too or the wrapper silently sends nothing.
+cp "$REPO_ROOT/scripts/notify.sh" "$REPO_ROOT/scripts/notify.endpoint" "$WORK/scripts/"
+chmod +x "$WORK/scripts/notify.sh"
 echo "# fake venv activate" > "$WORK/engine/.venv/bin/activate"
 printf 'TELEGRAM_BOT_TOKEN=tok\nTELEGRAM_CHAT_ID=chat\n' > "$WORK/engine/.env"
 

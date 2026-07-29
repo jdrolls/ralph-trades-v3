@@ -93,7 +93,7 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 
 send_telegram() {
-    local msg="$1" alert_type="$2" severity="$3"
+    local msg="$1" alert_type="${2:-edge_validate}" severity="${3:-WARNING}"
     TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
         "$SCRIPT_DIR/notify.sh" --type "$alert_type" --subject - --severity "$severity" \
         --source scripts/edge-validate-wrapper.sh --message "$msg" --parse-mode HTML \

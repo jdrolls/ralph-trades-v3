@@ -27,6 +27,10 @@ from urllib import parse as urlparse
 from urllib import request as urlrequest
 from zoneinfo import ZoneInfo
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from notify import notify  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ENGINE_DIR = REPO_ROOT / "engine"
 MOUNTAIN = ZoneInfo("America/Denver")

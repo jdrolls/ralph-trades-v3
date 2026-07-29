@@ -35,7 +35,7 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 
 send_telegram() {
-    local msg="$1" alert_type="$2" severity="$3"
+    local msg="$1" alert_type="${2:-dark_follower_liveness}" severity="${3:-WARNING}"
     TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
         "$SCRIPT_DIR/notify.sh" --type "$alert_type" --subject dark_follower --severity "$severity" \
         --source "scripts/dark-follower-liveness-wrapper.sh" --message "$msg" \

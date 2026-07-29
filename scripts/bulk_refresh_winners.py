@@ -42,6 +42,9 @@ from typing import Optional
 from collections import defaultdict
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from notify import notify  # noqa: E402
 
 # Tag this process as a background worker so the DataLoader preloads sensibly
 os.environ.setdefault("RALPH_BULK_REFRESH", "1")

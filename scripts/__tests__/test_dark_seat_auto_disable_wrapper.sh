@@ -16,6 +16,9 @@ PROJECT="$WORK/project"
 STUB="$WORK/stubbin"
 mkdir -p "$PROJECT/scripts" "$PROJECT/engine" "$STUB"
 cp "$WRAPPER" "$PROJECT/scripts/dark-seat-auto-disable-wrapper.sh"
+# #1310: wrapper delivers via the notify chokepoint.
+cp "$REPO_ROOT/scripts/notify.sh" "$REPO_ROOT/scripts/notify.endpoint" "$PROJECT/scripts/"
+chmod +x "$PROJECT/scripts/notify.sh"
 printf 'TELEGRAM_BOT_TOKEN=token\nTELEGRAM_CHAT_ID=chat\n' > "$PROJECT/engine/.env"
 
 cat > "$STUB/flock" <<'EOF'
