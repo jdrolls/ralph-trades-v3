@@ -184,6 +184,69 @@ run_check "cat $FIXTURE/live-functions.txt"
 [[ "$STATUS" == "0" && "$OUTPUT" == *"skipped same-file drop"* ]] || die "statement-start DROP FUNCTION IF EXISTS after create must suppress foo: $OUTPUT"
 ok "real statement-start create then drop remains suppressed"
 
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+cat > "$FIXTURE/scripts/migrate_2026-07-20_drop_block_comment.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION foo() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
+/*
+DROP FUNCTION foo();
+*/
+SQL
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"MISSING IN PROD: foo"* ]] || die "DROP FUNCTION text in a later block comment must not suppress missing foo: $OUTPUT"
+ok "later multiline block-comment DROP FUNCTION does not suppress a persistent function"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+cat > "$FIXTURE/scripts/migrate_2026-07-21_drop_single_line_block_comment.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION foo() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
+/* DROP FUNCTION foo(); */
+SQL
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"MISSING IN PROD: foo"* ]] || die "DROP FUNCTION text in a single-line block comment must not suppress missing foo: $OUTPUT"
+ok "single-line block-comment DROP FUNCTION does not suppress a persistent function"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+cat > "$FIXTURE/scripts/migrate_2026-07-22_real_drop_after_block_comment.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION foo() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
+/* unrelated note */
+DROP FUNCTION IF EXISTS foo();
+SQL
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "0" && "$OUTPUT" == *"skipped same-file drop"* ]] || die "real DROP after a block comment must suppress foo: $OUTPUT"
+ok "real DROP after block comment remains suppressed"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+printf 'CREATE OR REPLACE FUNCTION "foo"() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;\n' > "$FIXTURE/scripts/migrate_2026-07-23_quoted_function.sql"
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"MISSING IN PROD: foo"* && "$OUTPUT" != *'MISSING IN PROD: "foo"'* ]] || die "quoted function declaration must fail loudly without quotes in its name: $OUTPUT"
+ok "quoted function identifier is extracted without quotes"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+printf 'CREATE FUNCTION public."foo"() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;\n' > "$FIXTURE/scripts/migrate_2026-07-24_schema_quoted_function.sql"
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"MISSING IN PROD: foo"* ]] || die "schema-qualified quoted function declaration must be extracted: $OUTPUT"
+ok "schema-qualified quoted function identifier is extracted"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+cat > "$FIXTURE/scripts/migrate_2026-07-25_quoted_drop.sql" <<'SQL'
+CREATE FUNCTION "foo"() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
+DROP FUNCTION IF EXISTS "foo"();
+SQL
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "0" && "$OUTPUT" == *"skipped same-file drop"* ]] || die "quoted DROP FUNCTION after quoted CREATE must suppress foo: $OUTPUT"
+ok "quoted DROP suppresses quoted CREATE"
+
 if [[ "$(id -u)" -eq 0 ]]; then
     echo "  ↷ skipped (root) unreadable migration fails closed"
 else

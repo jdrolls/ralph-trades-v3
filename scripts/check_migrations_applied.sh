@@ -42,9 +42,12 @@ fatal() {
     exit 2
 }
 
-# Accept the unquoted PostgreSQL identifier form used by migrations. The match
-# deliberately ends at the function name, which makes extraction unambiguous.
-CREATE_FUNCTION_RE='create[[:space:]]+((or[[:space:]]+replace)[[:space:]]+)?function[[:space:]]+(public[[:space:]]*\.[[:space:]]*)?[a-z_][a-z0-9_]*'
+# Accept the PostgreSQL identifier forms used by migrations, including quoted
+# public schema and function names. The match deliberately ends at the function
+# name, which makes extraction unambiguous.
+SQL_IDENTIFIER='("[a-z_][a-z0-9_]*"|[a-z_][a-z0-9_]*)'
+PUBLIC_SCHEMA='(public|"public")'
+CREATE_FUNCTION_RE="create[[:space:]]+((or[[:space:]]+replace)[[:space:]]+)?function[[:space:]]+(${PUBLIC_SCHEMA}[[:space:]]*\.[[:space:]]*)?${SQL_IDENTIFIER}"
 
 WORK_DIR="$(mktemp -d)" || fatal "failed to create temporary workspace"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -70,22 +73,41 @@ for migration in $MIGRATIONS_GLOB; do
     [[ -r "$migration" ]] || fatal "migration file is not readable: $migration"
 
     # Preserve physical line numbers while removing SQL that cannot be a real
-    # top-level DROP statement. A raw grep sees `-- DROP FUNCTION ...` comments
-    # and dollar-quoted function bodies, which can suppress a still-persistent
-    # declaration and make this checker fail open. The comment removal is
-    # deliberately simple: line comments beginning with -- or following
-    # whitespace are sufficient for migration-style SQL and retain line count.
+    # top-level DROP statement. A raw grep sees `-- DROP FUNCTION ...` line
+    # comments, `/* ... */` block comments, and dollar-quoted function bodies,
+    # which can suppress a still-persistent declaration and make this checker
+    # fail open. The comment removal is deliberately simple: line comments
+    # beginning with -- or following whitespace are sufficient for
+    # migration-style SQL and retain line count.
     if ! awk '
-        function without_line_comment(line) {
-            sub(/^[[:space:]]*--.*/, "", line)
-            sub(/[[:space:]]--.*/, "", line)
-            return line
+        function line_comment_start(line) {
+            if (match(line, /^[[:space:]]*--/)) {
+                return RSTART
+            }
+            if (match(line, /[[:space:]]--/)) {
+                return RSTART
+            }
+            return 0
+        }
+        function first_token(first, candidate) {
+            if (candidate > 0 && (first == 0 || candidate < first)) {
+                return candidate
+            }
+            return first
         }
         {
-            line = without_line_comment($0)
+            line = $0
             visible = ""
             while (length(line) > 0) {
-                if (delimiter != "") {
+                if (in_block_comment) {
+                    closing = index(line, "*/")
+                    if (closing == 0) {
+                        line = ""
+                        break
+                    }
+                    line = substr(line, closing + 2)
+                    in_block_comment = 0
+                } else if (delimiter != "") {
                     closing = index(line, delimiter)
                     if (closing == 0) {
                         line = ""
@@ -93,13 +115,32 @@ for migration in $MIGRATIONS_GLOB; do
                     }
                     line = substr(line, closing + length(delimiter))
                     delimiter = ""
-                } else if (match(line, /\$\$|\$[[:alpha:]_][[:alnum:]_]*\$/)) {
-                    visible = visible substr(line, 1, RSTART - 1)
-                    delimiter = substr(line, RSTART, RLENGTH)
-                    line = substr(line, RSTART + RLENGTH)
                 } else {
-                    visible = visible line
-                    line = ""
+                    block_start = index(line, "/*")
+                    dollar_start = 0
+                    if (match(line, /\$\$|\$[[:alpha:]_][[:alnum:]_]*\$/)) {
+                        dollar_start = RSTART
+                        dollar_delimiter = substr(line, RSTART, RLENGTH)
+                    }
+                    comment_start = line_comment_start(line)
+                    token_start = first_token(block_start, dollar_start)
+                    token_start = first_token(token_start, comment_start)
+
+                    if (token_start == 0) {
+                        visible = visible line
+                        line = ""
+                    } else if (token_start == comment_start) {
+                        visible = visible substr(line, 1, comment_start - 1)
+                        line = ""
+                    } else if (token_start == block_start) {
+                        visible = visible substr(line, 1, block_start - 1)
+                        line = substr(line, block_start + 2)
+                        in_block_comment = 1
+                    } else {
+                        visible = visible substr(line, 1, dollar_start - 1)
+                        delimiter = dollar_delimiter
+                        line = substr(line, dollar_start + length(delimiter))
+                    }
                 }
             }
             print visible
@@ -117,9 +158,10 @@ for migration in $MIGRATIONS_GLOB; do
 
     while IFS= read -r declaration; do
         extracted_declaration_count=$((extracted_declaration_count + 1))
-        function_name="$(printf '%s' "$declaration" | tr '[:upper:]' '[:lower:]' | grep -Eo '[a-z_][a-z0-9_]*$')"
-        create_pattern="create[[:space:]]+((or[[:space:]]+replace)[[:space:]]+)?function[[:space:]]+(public[[:space:]]*\.[[:space:]]*)?${function_name}([[:space:]]*\(|[^[:alnum:]_]|$)"
-        drop_pattern="drop[[:space:]]+function([[:space:]]+if[[:space:]]+exists)?[[:space:]]+(public[[:space:]]*\.[[:space:]]*)?${function_name}([[:space:]]*\(|[^[:alnum:]_]|$)"
+        function_name="$(printf '%s' "$declaration" | tr '[:upper:]' '[:lower:]' | sed -E 's/.*\.[[:space:]]*//; s/.*[[:space:]]+//; s/^"//; s/"$//')"
+        function_identifier="(\"${function_name}\"|${function_name})"
+        create_pattern="create[[:space:]]+((or[[:space:]]+replace)[[:space:]]+)?function[[:space:]]+(${PUBLIC_SCHEMA}[[:space:]]*\.[[:space:]]*)?${function_identifier}([[:space:]]*\(|[^[:alnum:]_]|$)"
+        drop_pattern="drop[[:space:]]+function([[:space:]]+if[[:space:]]+exists)?[[:space:]]+(${PUBLIC_SCHEMA}[[:space:]]*\.[[:space:]]*)?${function_identifier}([[:space:]]*\(|[^[:alnum:]_]|$)"
 
         if grep -Ein "$create_pattern" "$migration" > "$CREATE_MATCHES_FILE"; then
             last_create_line="$(awk -F: 'NR == 1 || $1 > line { line = $1 } END { print line }' "$CREATE_MATCHES_FILE")"
