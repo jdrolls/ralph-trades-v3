@@ -29,7 +29,7 @@ set -euo pipefail
 EXIT_CODE=0
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
-BUN_BIN="${BUN_BIN:-/home/administrator/.bun/bin/bun}"
+BUN_BIN="${BUN_BIN:-$HOME/.bun/bin/bun}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 

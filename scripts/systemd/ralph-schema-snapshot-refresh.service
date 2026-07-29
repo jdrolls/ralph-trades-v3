@@ -1,0 +1,45 @@
+[Unit]
+Description=Ralph Schema-Snapshot Drift Detector (issues #263, #1303) — weekly column + SQL-function drift plus a migration-applied assertion
+Documentation=https://github.com/jdrolls/ralph-trades-v3/issues/1303
+After=network.target postgresql.service
+# Source spec: GitHub issue #263 (FU-2026-05-22-SCHEMA-SNAPSHOT-CRON), extended by #1303.
+#
+# Detects drift between the live ralph schema and the committed
+# scripts/__tests__/fixtures/dora_schema_snapshot.txt — both information_schema.columns
+# AND public pg_proc function identities (#1303; the column-only differ was blind to any
+# migration that only did CREATE OR REPLACE FUNCTION). The wrapper additionally runs
+# scripts/check_migrations_applied.sh, which asserts every migration-declared function
+# actually exists in prod and that no deferred migration's precondition has expired.
+#
+# On drift, a missing function, or an expired deferral: Telegram alert with a summary.
+# Resolution: operator refreshes the snapshot (one-liner in the header of
+# scripts/__tests__/schema_conformance.test.ts) and/or applies the missing migration.
+#
+# BOX: ralph-live — the money-path DB this queries is local there, so psql needs no ssh hop.
+#
+# DEPLOY HISTORY (#1303): this pair previously lived at scripts/ralph-schema-snapshot-refresh.*,
+# outside scripts/systemd/ — the only directory the deploy path installs units from — and was
+# absent from UNITS_MANIFEST.tsv. It was therefore NEVER installed on any box
+# (`systemctl --user is-enabled` returned not-found on BOTH ralph-live and ralph-discovery),
+# which is why the committed fixture had silently accumulated 369 rows of column drift.
+# It also referenced a hardcoded absolute home directory for a user that does not exist on
+# the target box, plus a top-level .env that is not present there either.
+# Do not reintroduce absolute home paths here — use %h. A test enforces this.
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3
+# fail-loud on missing env (no leading `-`) — a leading dash would let systemd start the
+# unit without TELEGRAM_BOT_TOKEN, producing exactly the silent-cron failure mode this
+# wrapper's hardening exists to prevent. Telegram creds live in engine/.env on ralph-live.
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
+# Wrapper applies gotcha #81 EXIT_CODE pattern + STARTING heartbeat +
+# HTTP-status-aware Telegram POSTs (feedback_curl_silent_telegram_failure.md), and
+# composes the migrations-check exit so a clean drift run cannot mask a migrations failure.
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/schema-snapshot-refresh.sh
+# Read-only psql aggregates + diff + at most three Telegram POSTs. Steady-state
+# runtime <10s. 600s ceiling is generous slack.
+TimeoutStartSec=600
+# NO [Install] section — driven exclusively by the timer (enable the TIMER, not the
+# service), matching ralph-post-market-audit.service.
+# Manual one-off: systemctl --user start ralph-schema-snapshot-refresh.service
