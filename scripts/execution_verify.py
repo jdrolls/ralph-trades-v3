@@ -345,6 +345,48 @@ def _lag_interval_distance(delta_secs, expected_lag_secs):
     return 0.0
 
 
+BT_ENTRY_NEXT_BAR_OPEN = "next_bar_open"
+BT_ENTRY_SIGNAL_CLOSE = "signal_close"  # not produced by any current backtest path
+
+
+def _backtest_entry_semantic(strategy_type_id, params) -> str:
+    """What instant does the BACKTEST model the entry fill at?
+
+    This is NOT `live_strategies.entry_timing_mode` — that column controls how the LIVE
+    EXECUTOR dispatches (executor.py:3282) and says nothing about the backtest. Selecting a
+    fidelity model off it (issue #1323) branched the whole lag/anchor adjustment on a label
+    that misdescribes the backtest for 100% of seats.
+
+    `engine/src/backtest/vectorized.py` fills at `opens[i + entry_offset]` — the OPEN of the
+    bar following the signal bar — for every strategy shape. There is no signal-close fill path.
+    This return must be revisited if vectorized.py ever grows a genuine signal-close fill mode.
+    """
+    # Keep this seam strategy-shaped even though every current vectorized path shares the
+    # same next-bar-open behavior. `strategy_type_id` and `params` become meaningful only when
+    # the backtester actually supports a distinct fill semantic.
+    return BT_ENTRY_NEXT_BAR_OPEN
+
+
+def _use_backtest_entry_semantic(override="auto") -> bool:
+    """Whether this run should use the backtester semantic instead of the legacy label.
+
+    `auto` follows Step 2's htf_entry_index_fix rollout flag. The sibling branch may not yet
+    provide that setting, so an unavailable config import or attribute deliberately preserves
+    the legacy path. The explicit CLI modes are re-score controls and never consult config.
+    """
+    if override == "legacy":
+        return False
+    if override == "next_bar_open":
+        return True
+    if override != "auto":
+        return False
+    try:
+        from src.config import get_settings  # type: ignore
+        return bool(getattr(get_settings(), "htf_entry_index_fix"))
+    except (ImportError, AttributeError):
+        return False
+
+
 def _expected_entry_lag_secs(strategy_type_id, params) -> float:
     """#566: expected directional live-vs-BT entry lag (seconds) = the strategy's ENTRY bar period.
 
@@ -829,7 +871,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                       # seat with no configured bracket degrades to today's behaviour exactly.
                       sl_ticks=None, tp_ticks=None,
                       bracket_flip_exclusion=False,
-                      bracket_flip_tol_ticks=DEFAULT_BRACKET_FLIP_TOL_TICKS) -> dict:
+                      bracket_flip_tol_ticks=DEFAULT_BRACKET_FLIP_TOL_TICKS,
+                      # #1323: auto follows htf_entry_index_fix; legacy / next_bar_open are
+                      # explicit re-score overrides. Kept last for positional compatibility.
+                      backtest_entry_semantic="auto", strategy_type_id=None, params=None) -> dict:
     """
     Accumulate per-session fidelity counts over the #589 rolling recent-N matched slice.
 
@@ -923,9 +968,16 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     # which would make the whole exclusion a silent no-op (the #533 dead-gate class).
     bracket_flip_unclassifiable_pairs = 0
     _bracket_exclusion_active = bool(bracket_flip_exclusion)
-    # #1166: lag/anchor adjustment applies only to signal_close seats with the feature ON.
-    # 'next_bar_open' seats (and --no-lag-aware-fill-delta) take the raw path byte-identically.
-    _lag_adjust_active = bool(lag_aware) and (entry_timing_mode or "signal_close") == "signal_close"
+    # #1323: until htf_entry_index_fix is enabled, retain the legacy executor-dispatch-label
+    # branch byte-for-byte. Once enabled (or explicitly forced for a re-score), choose from the
+    # backtest fill semantic instead: current vectorized backtests are always next-bar-open.
+    if _use_backtest_entry_semantic(backtest_entry_semantic):
+        _lag_adjust_active = (
+            bool(lag_aware)
+            and _backtest_entry_semantic(strategy_type_id, params) == BT_ENTRY_SIGNAL_CLOSE
+        )
+    else:
+        _lag_adjust_active = bool(lag_aware) and (entry_timing_mode or "signal_close") == "signal_close"
     # #1247: initialised before _result() closes over the evidence provenance below.
     n_exit_bracket = 0
     n_exit_flatten = 0
@@ -2425,15 +2477,24 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # #1248 (M1): the configured bracket offsets that define this seat's TP and SL legs.
         _bracket_sl_ticks, _bracket_tp_ticks = _bracket_ticks_from_params(params)
 
-        # #1166: lag-aware fill-delta inputs. Only signal_close seats get the adjustment
-        # (the fleet default; a 'next_bar_open' seat's BT reference already matches its
-        # dispatch timing). The 1m close series comes from the backtest's own bar source
-        # (cache-hit after run_full_backtest); None degrades the entry leg to raw deltas.
+        # `live_strategies.entry_timing_mode` describes EXECUTOR dispatch ONLY. Never infer a
+        # backtest fill instant from it; use _backtest_entry_semantic once #1323's gated path is on.
         entry_timing_mode = _row_get(seat, "entry_timing_mode", "signal_close") or "signal_close"
         lag_aware = not getattr(args, "no_lag_aware_fill_delta", False)
         evidence_based = not getattr(args, "no_evidence_based_fill_model", False)
+        backtest_entry_semantic = getattr(args, "backtest_entry_semantic", "auto")
+        if _use_backtest_entry_semantic(backtest_entry_semantic):
+            _lag_adjust_active = (
+                lag_aware
+                and _backtest_entry_semantic(strategy_type_id, params) == BT_ENTRY_SIGNAL_CLOSE
+            )
+        else:
+            # #1323 rollout OFF: preserve the legacy selection exactly until Step 2 lands.
+            _lag_adjust_active = lag_aware and entry_timing_mode == "signal_close"
+        # The 1m close series comes from the backtest's own bar source (cache-hit after
+        # run_full_backtest); None degrades the entry leg to raw deltas.
         _lag_points = None
-        if lag_aware and entry_timing_mode == "signal_close":
+        if _lag_adjust_active:
             _lag_points = _load_1m_close_points(instrument_id)
         lag_price_move_fn = (
             (lambda t0s, t1s: _lag_price_move(_lag_points, t0s, t1s))
@@ -2614,6 +2675,9 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             bracket_flip_exclusion=bool(getattr(args, "bracket_flip_exclusion", False)),
             bracket_flip_tol_ticks=float(getattr(
                 args, "bracket_flip_tol_ticks", DEFAULT_BRACKET_FLIP_TOL_TICKS)),
+            backtest_entry_semantic=backtest_entry_semantic,
+            strategy_type_id=strategy_type_id,
+            params=params,
         )
         if acc.get("error_defer"):
             return _defer_result_dict(seat, "defer: uncomputable matched trade tier", True)
@@ -3448,6 +3512,12 @@ def _parse_args(argv=None):
     parser.add_argument("--no-lag-aware-fill-delta", action="store_true",
                         help="#1166: disable the lag-aware entry + anchor-coupled exit "
                              "fill-delta model and gate on raw deltas (pre-#1166 behavior)")
+    parser.add_argument("--backtest-entry-semantic",
+                        choices=("auto", "legacy", "next_bar_open"), default="auto",
+                        help="#1323: choose the lag/anchor selection source: auto follows "
+                             "htf_entry_index_fix (falling back to legacy when unavailable); "
+                             "legacy forces live executor dispatch labels; next_bar_open forces "
+                             "the current vectorized backtest fill semantic for a re-score.")
     parser.add_argument("--no-evidence-based-fill-model", action="store_true",
                         help="#1247: restore the pre-#1247 per-pair min(|raw|,|adjusted|) "
                              "fill-delta mixture on BOTH legs. Rollback lever only — the "
