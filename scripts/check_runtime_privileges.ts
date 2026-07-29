@@ -119,7 +119,16 @@ function psqlPrefix(): string {
   if (override) return override;
 
   const localPsql = 'PGPASSWORD=ralph psql -h localhost -U ralph -d ralph';
-  return hostname() === 'dora' ? localPsql : `ssh dora ${shellQuote(localPsql)}`;
+  // Locality detection (gotcha #107, issues #1303/#1344). RALPH_DB_LOCAL=1 is the
+  // authoritative signal, set by whichever systemd unit runs this on ralph-live —
+  // the box hostname there is `vps-20eea485`, NOT `dora`, so a hostname-only gate
+  // NEVER selects the local branch in production and the check ssh-to-selfs (`ssh
+  // dora` does not resolve on the box) and dies with a CONNECTION ERROR. The
+  // hostname test is retained only as a legacy fallback; it is never true on any
+  // current box. Same contract as scripts/schema-snapshot-refresh.ts and
+  // scripts/check_migrations_applied.sh.
+  const dbIsLocal = process.env.RALPH_DB_LOCAL === '1' || hostname() === 'dora';
+  return dbIsLocal ? localPsql : `ssh dora ${shellQuote(localPsql)}`;
 }
 
 function runScalar(sql: string): string {
