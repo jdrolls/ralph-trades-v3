@@ -62,10 +62,40 @@ if [[ -z "$TYPE" || -z "$SUBJECT" || -z "$SEVERITY" || -z "$SOURCE" || -z "$MESS
     exit 1
 fi
 
+# Resolve the interpreter used for the alert_fires audit row.
+#
+# The row writer imports psycopg2, which lives ONLY in the engine virtualenv on
+# both VPS boxes — /usr/bin/python3 does not have it. Because log_delivery
+# discards its own output and is `|| true`-guarded (a log failure must never
+# suppress a delivery), a bare `python3` here fails completely silently: the
+# alert still sends, but alert_fires stays empty forever. That defeats the whole
+# point of #1310 and starves #1311/#1312 of their only input.
+#
+# Prefer the venv interpreter; fall back to python3 so dev machines and the stub
+# harnesses (which have no venv) keep working. RALPH_NOTIFY_PYTHON overrides,
+# matching the RALPH_NOTIFY_CURL / RALPH_GH_BIN seam convention.
+resolve_notify_python() {
+    if [[ -n "${RALPH_NOTIFY_PYTHON:-}" ]]; then
+        printf '%s' "$RALPH_NOTIFY_PYTHON"
+        return 0
+    fi
+    local venv_python="$SCRIPT_DIR/../engine/.venv/bin/python"
+    if [[ -x "$venv_python" ]]; then
+        printf '%s' "$venv_python"
+        return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        printf '%s' python3
+        return 0
+    fi
+    return 1
+}
+
 log_delivery() {
     local delivered="$1"
-    if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$MESSAGE" | python3 "$SCRIPT_DIR/notify.py" --log-only --message-stdin \
+    local py
+    if py="$(resolve_notify_python)"; then
+        printf '%s' "$MESSAGE" | "$py" "$SCRIPT_DIR/notify.py" --log-only --message-stdin \
           --type "$TYPE" --subject "$SUBJECT" --severity "$SEVERITY" --source "$SOURCE" \
           --delivered "$delivered" --delivery-action immediate \
           ${PAYLOAD:+--payload "$PAYLOAD"} >/dev/null 2>&1 || true
