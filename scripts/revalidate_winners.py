@@ -41,6 +41,7 @@ from src.database.connection import get_db
 from src.data.loader import DataLoader
 from src.strategies import get_strategy
 from src.backtest.vectorized import VectorizedBacktester
+from src.backtest.signal_align import align_signals_to_1m
 from src.core.apex import ApexPhaseSimulator
 
 # Scoring functions — match engine's score_for_eval and score_for_pa
@@ -119,9 +120,9 @@ def run_full_backtest(strategy_type_id: str, instrument_id: str, params: dict) -
     except Exception as e:
         return {"error": f"Signal gen: {e}"}
 
-    # V5.1.4: Reindex signals to 1m if needed
-    if len(signals) != len(df_1m):
-        signals = signals.reindex(df_1m.index, fill_value=False)
+    signals, entry_offset_bars = align_signals_to_1m(
+        signals, df_1m.index, base_timeframe=base_tf
+    )
 
     # Run backtest
     tp_ticks = int(params.get("tp_ticks", 40))
@@ -129,7 +130,10 @@ def run_full_backtest(strategy_type_id: str, instrument_id: str, params: dict) -
 
     bt = VectorizedBacktester(inst_config)
     try:
-        trades_df = bt.run(df_1m, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks)
+        trades_df = bt.run(
+            df_1m, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks,
+            entry_offset_bars=entry_offset_bars,
+        )
     except Exception as e:
         return {"error": f"Backtest: {e}"}
 

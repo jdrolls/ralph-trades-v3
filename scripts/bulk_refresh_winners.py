@@ -189,6 +189,7 @@ def _worker_process_instruments(args):
     from src.data.loader import DataLoader
     from src.strategies import get_strategy
     from src.backtest.vectorized import VectorizedBacktester
+    from src.backtest.signal_align import align_signals_to_1m
     from src.core.apex import ApexPhaseSimulator
     from refresh_winner_scores import build_fresh_trades_payload
 
@@ -371,11 +372,15 @@ def _worker_process_instruments(args):
                     except Exception:
                         return None
 
-                    if len(signals) != len(df_win):
-                        signals = signals.reindex(df_win.index, fill_value=False)
+                    signals, entry_offset_bars = align_signals_to_1m(
+                        signals, df_win.index, base_timeframe=base_tf
+                    )
 
                     try:
-                        trades_df = bt.run(df_win, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks)
+                        trades_df = bt.run(
+                            df_win, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks,
+                            entry_offset_bars=entry_offset_bars,
+                        )
                     except Exception:
                         return None
 

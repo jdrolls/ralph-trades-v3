@@ -368,6 +368,7 @@ def generate_signals_for_strategy(
     Lazy-imports src.strategies — only runs when --run-backtests is passed.
     """
     from src.strategies import get_strategy  # lazy import for performance
+    from src.backtest.signal_align import align_signals_to_1m
 
     symbol = instrument_id.split(".")[0]
     strategy = get_strategy(strategy_type_id)
@@ -410,9 +411,9 @@ def generate_signals_for_strategy(
     except Exception as e:
         return None, f"Signal generation failed: {e}"
 
-    # Reindex to 1m if needed (V5.1.4)
-    if len(signals) != len(df_1m):
-        signals = signals.reindex(df_1m.index, fill_value=False)
+    signals, _entry_offset_bars = align_signals_to_1m(
+        signals, df_1m.index, base_timeframe=base_tf
+    )
 
     from src.live.session import get_session_config  # lazy import: only --run-backtests
 

@@ -395,6 +395,7 @@ def run_full_backtest(
     from src.data.loader import DataLoader  # type: ignore
     from src.strategies import get_strategy  # type: ignore
     from src.backtest.vectorized import VectorizedBacktester  # type: ignore
+    from src.backtest.signal_align import align_signals_to_1m  # type: ignore
 
     symbol = instrument_id.split(".")[0]
     inst_config = _get_instrument_config(
@@ -434,8 +435,9 @@ def run_full_backtest(
     except Exception as e:
         return {"error": f"Signal gen: {e}"}
 
-    if len(signals) != len(df_1m):
-        signals = signals.reindex(df_1m.index, fill_value=False)
+    signals, entry_offset_bars = align_signals_to_1m(
+        signals, df_1m.index, base_timeframe=base_tf
+    )
 
     # #1089: gate ENTRIES to the live seat's session BEFORE simulating, so the
     # counterfactual's occupancy mirrors the live seat's.
@@ -463,7 +465,10 @@ def run_full_backtest(
 
     bt = VectorizedBacktester(inst_config)
     try:
-        trades_df = bt.run(df_1m, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks)
+        trades_df = bt.run(
+            df_1m, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks,
+            entry_offset_bars=entry_offset_bars,
+        )
     except Exception as e:
         return {"error": f"Backtest: {e}"}
 

@@ -410,6 +410,7 @@ def run_reeval_backtest(
     from src.strategies import STRATEGY_REGISTRY
     from src.data.loader import DataLoader
     from src.backtest.vectorized import VectorizedBacktester
+    from src.backtest.signal_align import align_signals_to_1m
     from src.core.apex import evaluate_strategy_for_apex
 
     strategy = STRATEGY_REGISTRY.get(strategy_type_id)
@@ -460,16 +461,18 @@ def run_reeval_backtest(
     except Exception as e:
         return {"error": f"Signal generation failed: {e}"}
 
-    # Reindex signals onto the 1m frame if the strategy returned a different length
-    # (mirrors main.py / refresh_winner_scores V5.1.4).
-    if hasattr(signals, "reindex") and len(signals) != len(df_1m):
-        signals = signals.reindex(df_1m.index, fill_value=False)
+    signals, entry_offset_bars = align_signals_to_1m(
+        signals, df_1m.index, base_timeframe=base_tf
+    )
 
     tp_ticks = int(params.get("tp_ticks", 40))
     sl_ticks = int(params.get("sl_ticks", 20))
     try:
         bt = VectorizedBacktester(inst_config)
-        trades_df = bt.run(df_1m, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks)
+        trades_df = bt.run(
+            df_1m, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks,
+            entry_offset_bars=entry_offset_bars,
+        )
     except Exception as e:
         return {"error": f"Backtest failed: {e}"}
 
