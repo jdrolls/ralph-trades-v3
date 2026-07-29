@@ -38,6 +38,7 @@ from src.core.apex import (
     ApexPhaseSimulator,
 )
 from src.core.news_exposure import compute_news_exposure
+from src.backtest.signal_align import align_signals_to_1m
 
 
 # ==============================================================================
@@ -1168,9 +1169,9 @@ def score_winner_for_firm(
     except Exception as e:
         return {"error": f"Signal gen: {e}"}
 
-    # V5.1.4: Reindex signals to 1m if needed
-    if len(signals) != len(df_1m):
-        signals = signals.reindex(df_1m.index, fill_value=False)
+    signals, entry_offset_bars = align_signals_to_1m(
+        signals, df_1m.index, base_timeframe=base_tf
+    )
 
     # Run backtest
     tp_ticks = int(params.get("tp_ticks", 40))
@@ -1178,7 +1179,10 @@ def score_winner_for_firm(
 
     bt = VectorizedBacktester(inst_config)
     try:
-        trades_df = bt.run(df_1m, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks)
+        trades_df = bt.run(
+            df_1m, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks,
+            entry_offset_bars=entry_offset_bars,
+        )
     except Exception as e:
         return {"error": f"Backtest: {e}"}
 
@@ -1382,14 +1386,18 @@ def score_winner_all_firms_batched(
             results[p] = {"error": f"Signal gen: {e}"}
         return results
 
-    if len(signals) != len(df_1m):
-        signals = signals.reindex(df_1m.index, fill_value=False)
+    signals, entry_offset_bars = align_signals_to_1m(
+        signals, df_1m.index, base_timeframe=base_tf
+    )
 
     tp_ticks = int(params.get("tp_ticks", 40))
     sl_ticks = int(params.get("sl_ticks", 20))
     bt = VectorizedBacktester(inst_config)
     try:
-        trades_df = bt.run(df_1m, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks)
+        trades_df = bt.run(
+            df_1m, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks,
+            entry_offset_bars=entry_offset_bars,
+        )
     except Exception as e:
         for p in valid_pairs:
             results[p] = {"error": f"Backtest: {e}"}

@@ -146,6 +146,14 @@ class Settings(BaseSettings):
         description="#571: require this many consecutive stale-tick detector probes for a root before sending the observe-only Telegram alert",
     )
 
+    # #1323: right-edge-labelled HTF signals are already known at their 1m
+    # label, so enter on that bar's open rather than one bar later. This is a
+    # kill-switch for re-pricing non-1m single-timeframe backtests.
+    htf_entry_index_fix: bool = Field(
+        default=True,
+        validation_alias="RALPH_HTF_ENTRY_INDEX_FIX",
+    )
+
     # V3.8: Timeframe exploration
     ralph_timeframe_exploration: bool = Field(
         default=True, description="Enable timeframe as hyperparameter"

@@ -67,6 +67,7 @@ from src.core.apex import (
 )
 from src.data.loader import DataLoader
 from src.backtest.vectorized import VectorizedBacktester
+from src.backtest.signal_align import align_signals_to_1m
 from src.strategies import get_strategy, STRATEGY_REGISTRY
 from src.utils.namer import generate_name
 from sqlalchemy import func as sa_func
@@ -795,38 +796,22 @@ class RalphEngine:
                 # Fallback: inline legacy logic for unregistered strategies
                 signals = self._generate_legacy_signals(df, st_id, params)
 
-            # V5.1.4 FIX: Align signals to 1m index for single-TF strategies
-            # Single-TF strategies with base_tf != "1m" generate signals on
-            # base_tf bars (e.g., 15m → N/15 entries), but the backtester
-            # simulates on 1m bars (N entries). Reindex signals to 1m so
-            # signal timestamps map to the correct 1m bars.
-            #
-            # #827: base_tf frames are now labelled at their CLOSE boundary
-            # (right edge, see loader.resample_to_timeframe). An exact-match
-            # reindex therefore lands a base_tf signal on the 1m bar AT the
-            # bucket close; the backtester's ``opens[i+1]`` entry is then the
-            # first 1m open after the HTF bar's data existed — causal, no
-            # look-ahead. (Left-labelled frames landed the signal at the bucket
-            # OPEN, so entry was up to 14 min early.)
-            if len(signals) != len(df) and not df.empty:
-                signals = signals.reindex(df.index, fill_value=False)
-
-            # #827 AC: after alignment the signal frame must be 1:1 with the 1m
-            # frame the backtester runs over — a length mismatch means a
-            # misaligned (empty/partial) reindex that would silently mis-map
-            # signals to the wrong bars. Fail safe (caught below -> no winner).
-            if not df.empty:
-                assert len(signals) == len(df), (
-                    "signal/df length mismatch after 1m reindex: "
-                    f"{len(signals)} != {len(df)}"
-                )
+            # Right-edge-labelled HTF bars are first knowable at their label.
+            # The shared helper aligns the signal frame and selects offset=0 only
+            # for that actual HTF-to-1m reindex; native-1m semantics stay offset=1.
+            signals, entry_offset_bars = align_signals_to_1m(
+                signals, df.index, base_timeframe=base_tf
+            )
 
             # 4. Run Backtest
             # V3.4.3 FIX: Support both tp_ticks/sl_ticks (new) and tp/sl (legacy)
             tp = int(params.get("tp_ticks", params.get("tp", 40)))
             sl = int(params.get("sl_ticks", params.get("sl", 20)))
 
-            trades_df = bt.run(df, signals, tp_ticks=tp, sl_ticks=sl)
+            trades_df = bt.run(
+                df, signals, tp_ticks=tp, sl_ticks=sl,
+                entry_offset_bars=entry_offset_bars,
+            )
 
             if trades_df.empty:
                 return {}
@@ -1026,20 +1011,16 @@ class RalphEngine:
         return base_result
 
     @staticmethod
-    def _align_signals_to_index(signals, index):
-        """C2/#828: align a signal frame to a target (1m) index.
+    def _align_signals_to_index(signals, index, base_timeframe=None, return_offset=False):
+        """Align signals through the shared HTF entry-offset contract.
 
-        Single-TF strategies with base_tf != '1m' emit signals on base_tf bars
-        (N/k rows); the backtester simulates on the 1m index (N rows). Reindex so
-        signal timestamps map to the correct 1m bars, filling gaps False. Mirrors
-        the V5.1.4 reindex in run_backtest (line ~730) that was ABSENT in WFV — its
-        absence made ``signals.iloc[split_idx:]`` slice a base_tf-length frame with
-        a 1m-scale index, yielding an empty/misaligned OOS set for the ~88% non-1m
-        winner class. Returns the reindexed signals; caller asserts alignment.
+        ``return_offset=False`` preserves this internal helper's historical
+        DataFrame return for callers/tests that only need alignment.
         """
-        if len(signals) != len(index):
-            signals = signals.reindex(index, fill_value=False)
-        return signals
+        aligned, entry_offset_bars = align_signals_to_1m(
+            signals, index, base_timeframe=base_timeframe
+        )
+        return (aligned, entry_offset_bars) if return_offset else aligned
 
     def _compute_holdout_boundary(self, symbol: str):
         """C2/#828: single source of truth for the train/holdout split boundary.
@@ -1263,7 +1244,9 @@ class RalphEngine:
         # reindex itself (a duplicate-label index raises) so we fail-closed with a
         # reject rather than crashing the worker.
         try:
-            signals = self._align_signals_to_index(signals, df.index)
+            signals, entry_offset_bars = self._align_signals_to_index(
+                signals, df.index, base_timeframe=base_tf, return_offset=True
+            )
         except Exception as e:
             log.warning("wfv_signal_reindex_error", error=str(e), base_tf=base_tf)
             return False, {"reason": "signal_alignment_error"}, True
@@ -1314,7 +1297,10 @@ class RalphEngine:
         sl = int(params.get("sl_ticks", params.get("sl", 20)))
 
         try:
-            trades_df = bt.run(oos_df, oos_signals, tp_ticks=tp, sl_ticks=sl)
+            trades_df = bt.run(
+                oos_df, oos_signals, tp_ticks=tp, sl_ticks=sl,
+                entry_offset_bars=entry_offset_bars,
+            )
         except Exception as e:
             log.warning("wfv_backtest_error", error=str(e))
             # Cannot compute OOS result → FAIL-CLOSED (#828).

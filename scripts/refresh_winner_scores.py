@@ -57,6 +57,7 @@ from src.database.connection import get_db, sync_engine
 from src.data.loader import DataLoader
 from src.strategies import get_strategy
 from src.backtest.vectorized import VectorizedBacktester
+from src.backtest.signal_align import align_signals_to_1m
 from src.core.apex import ApexPhaseSimulator
 from src.live.session import get_session_config
 
@@ -430,9 +431,9 @@ def run_backtest_on_window(
     except Exception as e:
         return {"error": f"Signal gen: {e}"}
 
-    # V5.1.4: Reindex signals to 1m if needed
-    if len(signals) != len(df_1m_filtered):
-        signals = signals.reindex(df_1m_filtered.index, fill_value=False)
+    signals, entry_offset_bars = align_signals_to_1m(
+        signals, df_1m_filtered.index, base_timeframe=base_tf
+    )
 
     # Run backtest
     tp_ticks = int(params.get("tp_ticks", 40))
@@ -440,7 +441,10 @@ def run_backtest_on_window(
 
     bt = VectorizedBacktester(inst_config)
     try:
-        trades_df = bt.run(df_1m_filtered, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks)
+        trades_df = bt.run(
+            df_1m_filtered, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks,
+            entry_offset_bars=entry_offset_bars,
+        )
     except Exception as e:
         return {"error": f"Backtest: {e}"}
 

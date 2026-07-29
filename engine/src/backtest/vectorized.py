@@ -101,6 +101,7 @@ def run_backtest_numba(
     eta_mult: np.ndarray,
     conservative_tp_fill: bool,
     realistic_fill: bool = False,
+    entry_offset_bars: int = 1,
 ) -> Tuple[
     np.ndarray,  # entry_indices
     np.ndarray,  # exit_indices
@@ -135,6 +136,10 @@ def run_backtest_numba(
             target with no slippage, preserving prior behavior byte-for-byte.
             See issue #494 (S8) — entries/stops/session exits already adverse;
             this closes the TP-optimistic gap behind an explicit flag.
+        entry_offset_bars: Number of 1m bars after a signal-bar label at which
+            to enter. Native 1m signals use 1 because their bar must close first;
+            right-edge-labelled HTF signals use 0 because their label is already
+            the completed bucket's first knowable instant.
         realistic_fill: When True, model STOP-LOSS gap-through — if a bar OPENS
             already beyond the resting stop (a true gap: overnight/session
             reopen or a fast bar), the fill is anchored to that gapped open
@@ -201,22 +206,35 @@ def run_backtest_numba(
                 i += 1
                 continue
 
+            # A delayed signal at the end of the frame has no executable bar.
+            # This is normally unreachable with offset=1 because the loop stops
+            # at n-1, but remains required when callers select another offset.
+            next_entry_idx = i + entry_offset_bars
+            if next_entry_idx < 0 or next_entry_idx >= n:
+                i += 1
+                continue
+
             # Check for entry
             if entry_long[i]:
                 position = 1
                 vol = volatility[i]
                 impact = eta * eta_mult[i] * vol
-                entry_price = opens[i + 1] * (1.0 + impact)
-                entry_idx = i + 1
-                i += 1
+                entry_price = opens[next_entry_idx] * (1.0 + impact)
+                entry_idx = next_entry_idx
+                # Resume ON the entry bar, not after it: the entry bar's own
+                # high/low must still be tested for TP/SL. With offset=1 this is
+                # identical to `i += 1` (next_entry_idx == i + 1); with offset=0
+                # `i += 1` would skip the entry bar's exit check entirely and
+                # make the backtest optimistic (#1323).
+                i = next_entry_idx
                 continue
             elif entry_short[i]:
                 position = -1
                 vol = volatility[i]
                 impact = eta * eta_mult[i] * vol
-                entry_price = opens[i + 1] * (1.0 - impact)
-                entry_idx = i + 1
-                i += 1
+                entry_price = opens[next_entry_idx] * (1.0 - impact)
+                entry_idx = next_entry_idx
+                i = next_entry_idx
                 continue
             else:
                 i += 1
@@ -572,7 +590,13 @@ class VectorizedBacktester:
         self._last_timing = {}
 
     def run(
-        self, data: pd.DataFrame, signals: pd.DataFrame, tp_ticks: int, sl_ticks: int
+        self,
+        data: pd.DataFrame,
+        signals: pd.DataFrame,
+        tp_ticks: int,
+        sl_ticks: int,
+        *,
+        entry_offset_bars: int = 1,
     ) -> pd.DataFrame:
         """
         Execute trades based on signals.
@@ -585,11 +609,18 @@ class VectorizedBacktester:
             signals: DataFrame with 'entry_long', 'entry_short', 'exit_long', 'exit_short' (bools)
             tp_ticks: Take Profit in ticks
             sl_ticks: Stop Loss in ticks
+            entry_offset_bars: Bars after the signal label at which to enter.
+                Defaults to 1 for byte-identical native-1m behavior.
 
         Returns:
             DataFrame of trades with CloseTime, Profit, MAE
         """
         t_start = time.perf_counter()
+
+        if isinstance(entry_offset_bars, bool) or not isinstance(entry_offset_bars, (int, np.integer)):
+            raise TypeError("entry_offset_bars must be an integer")
+        if entry_offset_bars < 0:
+            raise ValueError("entry_offset_bars must be non-negative")
 
         # Prepare arrays for speed
         opens = data["Open"].values.astype(np.float64)
@@ -700,6 +731,7 @@ class VectorizedBacktester:
             eta_mult,
             bool(self.conservative_tp_fill),
             bool(self.realistic_fill),
+            int(entry_offset_bars),
         )
 
         t_numba = time.perf_counter()
@@ -808,9 +840,20 @@ class VectorizedBacktesterLegacy:
         # #598: tod_slippage is primary-path-only; legacy Python fallback does not apply it.
 
     def run(
-        self, data: pd.DataFrame, signals: pd.DataFrame, tp_ticks: int, sl_ticks: int
+        self,
+        data: pd.DataFrame,
+        signals: pd.DataFrame,
+        tp_ticks: int,
+        sl_ticks: int,
+        *,
+        entry_offset_bars: int = 1,
     ) -> pd.DataFrame:
         """Legacy Python implementation - see V3.8.2 for original code."""
+        if isinstance(entry_offset_bars, bool) or not isinstance(entry_offset_bars, (int, np.integer)):
+            raise TypeError("entry_offset_bars must be an integer")
+        if entry_offset_bars < 0:
+            raise ValueError("entry_offset_bars must be non-negative")
+
         # Prepare arrays for speed
         opens = data["Open"].values
         highs = data["High"].values
@@ -876,21 +919,27 @@ class VectorizedBacktesterLegacy:
                 continue
 
             if position == 0:
+                next_entry_idx = i + entry_offset_bars
+                if next_entry_idx < 0 or next_entry_idx >= n:
+                    i += 1
+                    continue
                 if entry_long[i]:
                     position = 1
                     vol = volatility[i]
                     impact = self.eta * vol
-                    entry_price = opens[i + 1] * (1 + impact)
-                    entry_idx = i + 1
-                    i += 1
+                    entry_price = opens[next_entry_idx] * (1 + impact)
+                    entry_idx = next_entry_idx
+                    # See the njit kernel: resume ON the entry bar so its own
+                    # high/low is tested for TP/SL (#1323).
+                    i = next_entry_idx
                     continue
                 elif entry_short[i]:
                     position = -1
                     vol = volatility[i]
                     impact = self.eta * vol
-                    entry_price = opens[i + 1] * (1 - impact)
-                    entry_idx = i + 1
-                    i += 1
+                    entry_price = opens[next_entry_idx] * (1 - impact)
+                    entry_idx = next_entry_idx
+                    i = next_entry_idx
                     continue
                 else:
                     i += 1
