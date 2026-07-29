@@ -56,6 +56,12 @@ send_tg() {
         type="schema_snapshot_refresh_starting"
     elif [[ "$text" == "🚨 schema-snapshot-refresh UNKNOWN-EXIT"* ]]; then
         type="schema_snapshot_refresh_unknown_exit"
+    elif [[ "$text" == "🚨 check_migrations_applied FAILED"* ]]; then
+        # Distinct type: #1311's repeat-alert killer dedups on (alert_type, subject,
+        # severity) — folding this into schema_snapshot_refresh_failed would group two
+        # semantically distinct failure modes once #1311 arms. Mirrors the dedicated
+        # schema_snapshot_drift type in schema-snapshot-refresh.ts.
+        type="schema_snapshot_migrations_check_failed"
     fi
 
     if TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
