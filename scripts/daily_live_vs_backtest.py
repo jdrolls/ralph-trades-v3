@@ -27,10 +27,10 @@ import argparse
 import json
 import time
 import traceback
-import requests
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
+from notify import notify
 
 import pandas as pd
 import numpy as np
@@ -92,13 +92,22 @@ def send_telegram(message: str):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("  [Telegram not configured, skipping]")
         return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    if "partial, soft budget hit" in message:
+        alert_type, severity = "daily_live_vs_backtest_partial_failure", "CRITICAL"
+    elif "PARTIAL (time budget)" in message:
+        alert_type, severity = "daily_live_vs_backtest_partial_report", "WARNING"
+    else:
+        alert_type, severity = "daily_live_vs_backtest_fatal_failure", "CRITICAL"
     try:
-        requests.post(url, json={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": message,
-            "parse_mode": "HTML",
-        }, timeout=10)
+        notify(
+            alert_type,
+            "-",
+            severity,
+            message,
+            source="scripts/daily_live_vs_backtest.py",
+            parse_mode="HTML",
+            timeout=10,
+        )
     except Exception as e:
         print(f"  [Telegram error: {e}]")
 

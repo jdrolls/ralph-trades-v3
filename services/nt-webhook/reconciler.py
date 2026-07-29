@@ -555,14 +555,7 @@ def _notify_orphan_alert(
     pre_session_count: int = 0,
     partial_fill_count: int = 0,
 ) -> None:
-    """V4.1.18: Send Telegram alert when daily orphan count exceeds threshold.
-
-    Reads TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from env. Skips silently
-    if either is missing. Uses urllib (no extra deps).
-    """
-    import json as _json
-    import urllib.request
-
+    """Send the orphan-fill alert through the shared notification chokepoint."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
     if not token or not chat_id:
@@ -581,22 +574,29 @@ def _notify_orphan_alert(
         f"NT fills with no matching Ralph order/position — check post_market_audit.py for details.\n"
         f"Root cause is likely fast-SL race or partial-fill split."
     )
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = _json.dumps({"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}).encode()
-    try:
-        req = urllib.request.Request(
-            url, data=payload, headers={"Content-Type": "application/json"}, method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=10):
-            pass
+
+    scripts_dir = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "../../scripts")
+    )
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from notify import notify
+
+    if notify(
+        "nt_webhook_reconcile_mismatch",
+        "-",
+        "WARNING",
+        msg,
+        source="services/nt-webhook/reconciler.py",
+        parse_mode="HTML",
+        timeout=10,
+    ):
         log.info(
             "orphan_alert_sent: count=%d external=%d partial=%d",
             orphan_count,
             external_count,
             partial_fill_count,
         )
-    except Exception as e:
-        log.warning("orphan_alert_failed: %s", str(e))
 
 
 if __name__ == "__main__":

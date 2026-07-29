@@ -73,20 +73,15 @@ if [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
     exit 1
 fi
 
-# Returns success only when Telegram confirmed HTTP 200 delivery.
+# Returns success only when Telegram confirmed delivery.
 send_telegram() {
-    local msg="$1" http_code
-    http_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
-        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d chat_id="$TELEGRAM_CHAT_ID" \
-        -d parse_mode="HTML" \
-        --data-urlencode "text=${msg}" \
-        --max-time 30 2>/dev/null) || {
-        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') winner-freshness-watchdog ERROR: curl exit=$? — alert NOT delivered" >&2
-        return 1
-    }
-    if [[ "$http_code" != "200" ]]; then
-        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') winner-freshness-watchdog ERROR: Telegram HTTP $http_code — alert NOT delivered" >&2
+    local msg="$1"
+    if ! TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" \
+        --type winner_freshness_stale --subject winner_population --severity WARNING \
+        --source scripts/winner_freshness_watchdog.sh --message "$msg" \
+        --parse-mode HTML --timeout 30; then
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') winner-freshness-watchdog ERROR: Telegram delivery failed — alert NOT delivered" >&2
         return 1
     fi
 }

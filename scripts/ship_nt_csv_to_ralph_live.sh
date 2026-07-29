@@ -37,6 +37,7 @@
 
 set -uo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="${NT_CSV_SRC:-$HOME/live/ninjatrader/backtests/}"
 DEST_HOST="${NT_CSV_DEST_HOST:-dora}"
 DEST_PATH="${NT_CSV_DEST_PATH:-live/ninjatrader/backtests/}"   # relative to remote $HOME
@@ -55,20 +56,17 @@ TG_CHAT="${TELEGRAM_CHAT_ID:-${DORA_TELEGRAM_CHAT_ID:-}}"
 CURL="${CURL_BIN:-curl}"
 
 send_telegram() {
-  local text="$1" http_code curl_exit=0
+  local text="$1"
   if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
     log "TELEGRAM_CREDS_MISSING — cannot send alert (text: $text)"
     return 0
   fi
-  # Capture %{http_code}: curl -s exits 0 even on HTTP 4xx/5xx
-  # (feedback_curl_silent_telegram_failure).
-  http_code="$("$CURL" -s -o /dev/null -w '%{http_code}' \
-    -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-    -d "chat_id=${TG_CHAT}" --data-urlencode "text=${text}" --max-time 10)" || curl_exit=$?
-  if [ "$curl_exit" -ne 0 ]; then
-    log "TELEGRAM_POST_FAILED curl_exit=${curl_exit}"
-  elif [ "$http_code" != "200" ]; then
-    log "TELEGRAM_POST_FAILED http_code=${http_code}"
+  if ! TELEGRAM_BOT_TOKEN="$TG_TOKEN" TELEGRAM_CHAT_ID="$TG_CHAT" \
+    "$SCRIPT_DIR/notify.sh" \
+    --type nt_csv_ship_failed --subject nt_csv_bridge --severity CRITICAL \
+    --source scripts/ship_nt_csv_to_ralph_live.sh --message "$text" \
+    --parse-mode none --timeout 10 --silent-on-missing-creds; then
+    log "TELEGRAM_POST_FAILED"
   fi
 }
 

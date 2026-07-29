@@ -32,8 +32,6 @@ import os
 import subprocess
 import sys
 import time
-import urllib.parse
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -41,6 +39,7 @@ import pandas as pd
 
 # Add engine to path
 sys.path.insert(0, str(Path(__file__).parent.parent / "engine"))
+from notify import notify
 
 try:
     from ib_async import IB, ContFuture, Future
@@ -193,12 +192,21 @@ def send_telegram_alert(msg: str) -> None:
     if not token or not chat_id:
         log.warning("Telegram creds not found — skipping alert")
         return
-    data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}).encode()
+    alert_type = (
+        "ibkr_backfill_zero_bars"
+        if "ZERO bars written" in msg
+        else "ibkr_backfill_cache_stale"
+    )
     try:
-        with urllib.request.urlopen(
-            f"https://api.telegram.org/bot{token}/sendMessage", data=data, timeout=10
-        ):
-            pass
+        notify(
+            alert_type,
+            "-",
+            "WARNING",
+            msg,
+            source="scripts/ibkr_backfill.py",
+            parse_mode="HTML",
+            timeout=10,
+        )
     except Exception as exc:
         log.warning(f"Failed to send Telegram alert: {exc}")
 

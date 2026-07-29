@@ -58,10 +58,21 @@ run_query_full() {
 
 send_telegram() {
     local msg="$1"
-    curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d chat_id="$TELEGRAM_CHAT_ID" \
-        -d parse_mode="HTML" \
-        --data-urlencode "text=${msg}" \
+    local type="live_trading_alert"
+    local severity="WARNING"
+
+    if [[ "$msg" =~ Ralph\ CRITICAL\ —\ (GATE_[[:alnum:]_]+) ]]; then
+        type="live_trading_${BASH_REMATCH[1],,}"
+        severity="CRITICAL"
+    elif [[ "$msg" == *"All Systems OK"* ]]; then
+        type="live_trading_report"
+        severity="INFO"
+    fi
+
+    TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" --type "$type" --subject "ralph_live" \
+        --severity "$severity" --source "scripts/live-trading-check.sh" \
+        --message "$msg" --parse-mode HTML --timeout 15 \
         > /dev/null 2>&1
 }
 

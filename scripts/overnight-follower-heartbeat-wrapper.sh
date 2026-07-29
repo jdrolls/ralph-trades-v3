@@ -52,10 +52,11 @@ fi
 send_telegram() {
     local msg="$1"
     if [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]]; then
-        curl -s --max-time 15 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            -d chat_id="$TELEGRAM_CHAT_ID" \
-            -d parse_mode="HTML" \
-            --data-urlencode "text=${msg}" \
+        TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+            "$SCRIPT_DIR/notify.sh" \
+            --type overnight_follower_heartbeat_alert --subject funded_followers --severity CRITICAL \
+            --source scripts/overnight-follower-heartbeat-wrapper.sh --message "$msg" \
+            --parse-mode HTML --timeout 15 --silent-on-missing-creds \
             > /dev/null 2>&1 || true
     fi
 }

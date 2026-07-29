@@ -20,6 +20,8 @@ run_case() {
     printf 'TELEGRAM_BOT_TOKEN=stub-token\nTELEGRAM_CHAT_ID=stub-chat\n' > "$engine/.env"
     touch "$LOGFILE"
     cp "$WRAPPER" "$scripts/dark-follower-liveness-wrapper.sh"
+    cp "$SCRIPT_DIR/notify.sh" "$SCRIPT_DIR/notify.endpoint" "$scripts/"
+    chmod +x "$scripts/notify.sh"
     cat > "$bin/python3" <<EOF
 #!/bin/bash
 echo "python3 \$@" >> "$TRANSCRIPT"

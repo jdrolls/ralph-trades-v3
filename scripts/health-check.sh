@@ -496,10 +496,15 @@ $(echo -e "$ALERTS")"
 fi
 
 # --- Send Telegram ---
-curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-    -d chat_id="$TELEGRAM_CHAT_ID" \
-    -d parse_mode="HTML" \
-    --data-urlencode "text=<pre>${MESSAGE}</pre>" \
+if [[ -n "$ALERTS" ]]; then
+    NOTIFY_SEVERITY="WARNING"
+else
+    NOTIFY_SEVERITY="INFO"
+fi
+TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+    "$SCRIPT_DIR/notify.sh" --type "health_check" --subject "ralph_engine" \
+    --severity "$NOTIFY_SEVERITY" --source "scripts/health-check.sh" \
+    --message "<pre>${MESSAGE}</pre>" --parse-mode HTML --timeout 15 \
     > /dev/null 2>&1
 
 echo "Health check complete"

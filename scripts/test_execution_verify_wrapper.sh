@@ -39,6 +39,8 @@ TELEGRAM_CHAT_ID=stub-chat
 EOF
     touch "$fake_engine/execution_verify.log"
     cp "$WRAPPER" "$fake_scripts/execution-verify-wrapper.sh"
+    cp "$SCRIPT_DIR/notify.sh" "$SCRIPT_DIR/notify.endpoint" "$fake_scripts/"
+    chmod +x "$fake_scripts/notify.sh"
     echo "# stub" > "$fake_scripts/execution_verify.py"
 
     case "$mode" in

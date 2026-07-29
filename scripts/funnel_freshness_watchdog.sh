@@ -112,21 +112,20 @@ if [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
     exit 1
 fi
 
-# send_telegram returns 0 only on confirmed HTTP 200 delivery.
+# send_telegram returns 0 only when notify.sh confirms delivery.
 send_telegram() {
     local msg="$1"
-    local http_code
-    http_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
-        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d chat_id="$TELEGRAM_CHAT_ID" \
-        -d parse_mode="HTML" \
-        --data-urlencode "text=${msg}" \
-        --max-time 30 2>/dev/null) || {
-        err "curl exit=$? — alert NOT delivered"
-        return 1
-    }
-    if [[ "$http_code" != "200" ]]; then
-        err "Telegram HTTP $http_code — alert NOT delivered"
+    local type="funnel_stage_stalled"
+
+    if [[ "$msg" == *"Funnel evidence-rate collapse:"* ]]; then
+        type="funnel_evidence_rate_collapse"
+    fi
+
+    if ! TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" --type "$type" --subject "-" --severity CRITICAL \
+        --source "scripts/funnel_freshness_watchdog.sh" --message "$msg" \
+        --parse-mode HTML --timeout 30; then
+        err "Telegram alert NOT delivered"
         return 1
     fi
     return 0

@@ -44,14 +44,11 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 
 send_telegram() {
-    local msg="$1"
-    if [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]]; then
-        curl -s --max-time 15 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            -d chat_id="$TELEGRAM_CHAT_ID" \
-            -d parse_mode="HTML" \
-            --data-urlencode "text=${msg}" \
-            > /dev/null 2>&1 || true
-    fi
+    local msg="$1" alert_type="$2" severity="$3"
+    TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" --type "$alert_type" --subject "-" --severity "$severity" \
+        --source "scripts/account-snapshot-liveness-wrapper.sh" --message "$msg" \
+        --parse-mode HTML --timeout 15 --silent-on-missing-creds > /dev/null 2>&1 || true
 }
 
 html_escape() {
@@ -131,7 +128,7 @@ Exit 124 after the ${RUN_TIMEOUT}s budget (started ${START_TS}). Raise <code>ACC
 Started: ${START_TS}
 Finished: ${END_TS}
 Exit code: ${EXIT_CODE}
-<pre>${LOG_TAIL}</pre>"
+<pre>${LOG_TAIL}</pre>" account_snapshot_liveness_failed CRITICAL
     fi
 fi
 

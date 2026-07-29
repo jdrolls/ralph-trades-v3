@@ -42,6 +42,8 @@ TELEGRAM_CHAT_ID=stub-chat
 EOF
     touch "$fake_engine/reconcile_realized_pnl.log"
     cp "$WRAPPER" "$fake_scripts/reconcile-realized-pnl-wrapper.sh"
+    cp "$SCRIPT_DIR/notify.sh" "$SCRIPT_DIR/notify.endpoint" "$fake_scripts/"
+    chmod +x "$fake_scripts/notify.sh"
     echo "# stub" > "$fake_scripts/reconcile_realized_pnl.py"
 
     case "$mode" in

@@ -526,23 +526,18 @@ def send_telegram(text: str) -> int:
     parts = split_for_telegram(text)
     total = len(parts)
     for index, part in enumerate(parts, start=1):
-        payload = urlparse.urlencode({"chat_id": chat, "text": part, "parse_mode": "HTML", "disable_web_page_preview": "true"}).encode()
-        try:
-            with urlrequest.urlopen(urlrequest.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=payload, method="POST"), timeout=15) as response:
-                if not 200 <= response.status < 300:
-                    raise RuntimeError(f"Telegram HTTP {response.status}")
-        except urlerror.HTTPError as exc:
-            try:
-                raw_body = exc.read().decode("utf-8", errors="replace")
-            except OSError:
-                raw_body = ""
-            try:
-                error_payload = json.loads(raw_body)
-                description = error_payload.get("description") if isinstance(error_payload, dict) else None
-            except json.JSONDecodeError:
-                description = None
-            detail = description if isinstance(description, str) and description else raw_body[:200] or str(exc)
-            raise RuntimeError(f"Telegram HTTP {exc.code} on part {index}/{total}: {detail}") from exc
+        is_failure = "<b>Ralph Daily Digest FAILED</b>" in part
+        if not notify(
+            "daily_digest_failure" if is_failure else "daily_digest",
+            "-",
+            "CRITICAL" if is_failure else "DIGEST",
+            part,
+            source="scripts/daily_digest.py",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            timeout=15,
+        ):
+            raise RuntimeError(f"Telegram delivery failed on part {index}/{total}")
     return len(parts)
 
 

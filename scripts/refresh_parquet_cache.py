@@ -24,12 +24,15 @@ import argparse
 import os
 import sys
 import time
-import urllib.parse
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from notify import notify
+
 ENGINE_DIR = SCRIPT_DIR.parent / "engine"
 CACHE_DIR = ENGINE_DIR / "data" / "nt_exports" / "cache"
 ENV_FILE = ENGINE_DIR / ".env"
@@ -52,14 +55,21 @@ def send_telegram(msg: str) -> None:
     if not token or not chat_id:
         print("WARNING: Telegram credentials not found — skipping alert", file=sys.stderr)
         return
-    data = urllib.parse.urlencode(
-        {"chat_id": chat_id, "parse_mode": "HTML", "text": msg}
-    ).encode()
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/sendMessage", data=data
+    alert_type = (
+        "parquet_cache_directory_missing"
+        if "Parquet Cache Directory MISSING" in msg
+        else "parquet_cache_stale"
     )
     try:
-        urllib.request.urlopen(req, timeout=10)
+        notify(
+            alert_type,
+            "-",
+            "CRITICAL" if alert_type == "parquet_cache_directory_missing" else "WARNING",
+            msg,
+            source="scripts/refresh_parquet_cache.py",
+            parse_mode="HTML",
+            timeout=10,
+        )
     except Exception as exc:
         print(f"WARNING: Failed to send Telegram alert: {exc}", file=sys.stderr)
 

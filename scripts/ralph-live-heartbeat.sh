@@ -104,10 +104,11 @@ send_telegram() {
     if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
         return 0
     fi
-    curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d chat_id="$TELEGRAM_CHAT_ID" \
-        -d parse_mode="HTML" \
-        --data-urlencode "text=${msg}" \
+    TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" \
+        --type ralph_live_heartbeat_alert --subject ralph_live --severity CRITICAL \
+        --source scripts/ralph-live-heartbeat.sh --message "$msg" \
+        --parse-mode HTML --timeout 15 --silent-on-missing-creds \
         > /dev/null 2>&1 || true
 }
 
@@ -117,17 +118,14 @@ send_telegram() {
 # it needs a delivery result before consuming that state transition.
 send_telegram_checked() {
     local msg="$1"
-    local http_code
 
     [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] || return 1
 
-    http_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
-        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d chat_id="$TELEGRAM_CHAT_ID" \
-        -d parse_mode="HTML" \
-        --data-urlencode "text=${msg}" \
-        --max-time 30 2>/dev/null) || return 1
-    [[ "$http_code" == "200" ]]
+    TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" \
+        --type ralph_crosstrade_bridge_liveness --subject crosstrade_bridge --severity CRITICAL \
+        --source scripts/ralph-live-heartbeat.sh --message "$msg" \
+        --parse-mode HTML --timeout 30
 }
 
 log() {

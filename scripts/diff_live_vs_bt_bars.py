@@ -53,7 +53,6 @@ import argparse
 import json
 import os
 import statistics
-import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
@@ -61,6 +60,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from notify import notify
 
 
 # ----------------------------------------------------------------------------
@@ -520,40 +522,28 @@ def render_report(
 # ----------------------------------------------------------------------------
 
 def post_telegram(message: str) -> bool:
-    """POST a short summary to Telegram. Returns True on HTTP 200, False
-    otherwise (placeholder creds, network error, 4xx/5xx). Per
-    feedback_curl_silent_telegram_failure, we capture and branch on the
-    HTTP status — no silent `&& echo OK` chains.
-    """
+    """POST a short summary to Telegram via the notification chokepoint."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
     if not token or not chat_id or token.startswith("your_") or chat_id.startswith("your_"):
         print("telegram_skipped: placeholder or missing creds", file=sys.stderr)
         return False
 
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {"chat_id": chat_id, "text": message[:4096], "parse_mode": "Markdown"}
     try:
-        result = subprocess.run(
-            [
-                "curl",
-                "-sS",
-                "-o", "/dev/null",
-                "-w", "%{http_code}",
-                "-X", "POST",
-                "-H", "Content-Type: application/json",
-                "-d", json.dumps(payload),
-                url,
-            ],
-            capture_output=True, text=True, timeout=15,
+        delivered = notify(
+            "live_vs_backtest_bar_drift",
+            "-",
+            "WARNING",
+            message[:4096],
+            source="scripts/diff_live_vs_bt_bars.py",
+            parse_mode="Markdown",
+            timeout=15,
         )
     except Exception as e:
         print(f"telegram_post_failed: {e}", file=sys.stderr)
         return False
-
-    code = (result.stdout or "").strip()
-    if code != "200":
-        print(f"telegram_post_non_200: code={code} stderr={result.stderr.strip()}", file=sys.stderr)
+    if not delivered:
+        print("telegram_post_non_200: notification delivery failed", file=sys.stderr)
         return False
     return True
 

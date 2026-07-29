@@ -1,4 +1,5 @@
 #!/bin/bash
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source ~/live/ralph-trades-v3/engine/.env
 MSG="🌱 *Prop Farm Reminder*
 
@@ -10,7 +11,8 @@ Buy your second Tradeify Select 50K account:
 • Link copy trader for Wednesday trading
 • [View Strategy](http://ralph.rhds.dev/explorer/7763bd69-f856-41e3-abe7-58a2be6048be)"
 
-curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-  -d chat_id="${TELEGRAM_CHAT_ID}" \
-  -d parse_mode="Markdown" \
-  -d text="$MSG"
+TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+  "$SCRIPT_DIR/notify.sh" \
+  --type prop_farm_reminder --subject prop_farm --severity INFO \
+  --source scripts/prop-farm-reminder.sh --message "$MSG" \
+  --parse-mode Markdown --timeout 15

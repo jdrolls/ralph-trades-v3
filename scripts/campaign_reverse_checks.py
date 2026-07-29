@@ -21,8 +21,10 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+
+sys.path.insert(0, os.path.dirname(__file__))
+from notify import notify
 
 MAX_FRESHNESS_HOURS = 26
 EXPECTED_PRODUCERS = {"catalog", "archetype_verifier", "seat_evidence"}
@@ -259,19 +261,27 @@ def telegram_failure(message: str) -> bool:
     if not token or not chat_id:
         print("campaign_reverse_checks: Telegram credentials missing; failure alert was not delivered", file=sys.stderr)
         return False
-    request = Request(f"https://api.telegram.org/bot{token}/sendMessage", data=urlencode({
-        "chat_id": chat_id, "parse_mode": "HTML", "text": message,
-    }).encode(), method="POST")
+    alert_type = (
+        "campaign_reverse_check_degraded"
+        if "DEGRADED" in message
+        else "campaign_reverse_check_failure"
+    )
+    severity = "WARNING" if "DEGRADED" in message else "CRITICAL"
     try:
-        with urlopen(request, timeout=30) as response:
-            http_code = response.getcode()
-    except HTTPError as error:
-        http_code = error.code
+        delivered = notify(
+            alert_type,
+            "-",
+            severity,
+            message,
+            source="scripts/campaign_reverse_checks.py",
+            parse_mode="HTML",
+            timeout=30,
+        )
     except (URLError, TimeoutError) as error:
         print(f"campaign_reverse_checks: Telegram transport failure: {error}", file=sys.stderr)
         return False
-    if http_code != 200:
-        print(f"campaign_reverse_checks: Telegram HTTP {http_code}; failure alert was not delivered", file=sys.stderr)
+    if not delivered:
+        print("campaign_reverse_checks: Telegram delivery failed; failure alert was not delivered", file=sys.stderr)
         return False
     return True
 

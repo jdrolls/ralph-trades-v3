@@ -20,6 +20,8 @@ make_sandbox() {
     T="$(mktemp -d)"
     mkdir -p "$T/repo/scripts" "$T/repo/engine" "$T/bin"
     cp "$TARGET" "$T/repo/scripts/post-market-audit-standalone.sh"
+    cp "$REPO_DIR/scripts/notify.sh" "$REPO_DIR/scripts/notify.endpoint" "$T/repo/scripts/"
+    chmod +x "$T/repo/scripts/notify.sh"
 
     cat > "$T/repo/scripts/post-market-audit-wrapper.sh" <<'EOF'
 #!/usr/bin/env bash

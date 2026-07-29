@@ -113,17 +113,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def send_telegram(message: str, no_telegram: bool) -> None:
-    """POST to Telegram with HTTP-code branching.
-
-    feedback_curl_silent_telegram_failure.md — never trust `requests.post()`
-    silently. Capture status_code and log loudly on non-200 so a 401/429/5xx
-    doesn't masquerade as a clean send.
-
-    Mirrors `eval_threshold_monitor.send_telegram` behavior, including
-    deliberate omission of `parse_mode` (a stray `<` in an error_message
-    field would otherwise cause Telegram to return 400 and the alert
-    would be silently lost).
-    """
+    """Send fill-parity alerts through the shared notification chokepoint."""
     if no_telegram:
         log.info("telegram_skipped: --no-telegram set")
         return
@@ -132,26 +122,23 @@ def send_telegram(message: str, no_telegram: bool) -> None:
             "telegram_skipped: TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not configured"
         )
         return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    try:
-        resp = requests.post(
-            url,
-            json={
-                "chat_id": TELEGRAM_CHAT_ID,
-                "text": message,
-            },
-            timeout=TELEGRAM_HTTP_TIMEOUT,
-        )
-        if resp.status_code != 200:
-            log.error(
-                "telegram_send_non_200: status=%d body=%s",
-                resp.status_code,
-                resp.text[:300],
-            )
-        else:
-            log.debug("telegram_send_ok")
-    except Exception as exc:
-        log.warning("telegram_send_exception: %s", exc)
+
+    scripts_dir = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "../../../scripts")
+    )
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from notify import notify
+
+    notify(
+        "fill_parity_divergence",
+        "-",
+        "CRITICAL",
+        message,
+        source="engine/src/jobs/fill_parity_check.py",
+        parse_mode=None,
+        timeout=TELEGRAM_HTTP_TIMEOUT,
+    )
 
 
 def should_fire_order_alert(order_id: int) -> bool:

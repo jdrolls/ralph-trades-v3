@@ -46,6 +46,8 @@ TELEGRAM_CHAT_ID=stub-chat
 EOF
     touch "$fake_engine/edge_validate.log"
     cp "$WRAPPER" "$fake_scripts/edge-validate-wrapper.sh"
+    cp "$SCRIPT_DIR/notify.sh" "$SCRIPT_DIR/notify.endpoint" "$fake_scripts/"
+    chmod +x "$fake_scripts/notify.sh"
     echo "# stub" > "$fake_scripts/edge_validate.py"
 
     # python3 stub — behaviour varies by mode.

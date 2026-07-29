@@ -79,8 +79,6 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional
 
-import requests
-
 # Make `from src...` imports work whether the script is invoked from the
 # repo root (`python3 scripts/scan_eval_near_misses.py`) or as a module
 # (`python -m scripts.scan_eval_near_misses`).
@@ -89,6 +87,7 @@ _ENGINE_SRC = _REPO_ROOT / "engine"
 if str(_ENGINE_SRC) not in sys.path:
     sys.path.insert(0, str(_ENGINE_SRC))
 
+from notify import notify  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
 from src.database.connection import get_db  # noqa: E402
@@ -296,27 +295,30 @@ def send_telegram(message: str, no_telegram: bool) -> tuple[bool, str]:
         )
         return False, "SKIPPED:env_missing"
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    alert_type = (
+        "eval_near_miss_scan_failure"
+        if "FAILED" in message
+        else "eval_near_miss_scan_digest"
+    )
+    severity = "CRITICAL" if alert_type == "eval_near_miss_scan_failure" else "DIGEST"
+    date_match = re.search(r"\d{4}-\d{2}-\d{2}", message)
+    subject_id = date_match.group(0) if date_match else "-"
     try:
-        resp = requests.post(
-            url,
-            json={
-                "chat_id": TELEGRAM_CHAT_ID,
-                "text": message,
-                "parse_mode": "HTML",
-            },
+        delivered = notify(
+            alert_type,
+            subject_id,
+            severity,
+            message,
+            source="scripts/scan_eval_near_misses.py",
+            parse_mode="HTML",
             timeout=TELEGRAM_HTTP_TIMEOUT,
         )
-        if resp.status_code != 200:
-            log.error(
-                "telegram_send: FAILED:%d body=%s",
-                resp.status_code,
-                resp.text[:300],
-            )
-            return False, f"FAILED:{resp.status_code}"
+        if not delivered:
+            log.error("telegram_send: FAILED:delivery")
+            return False, "FAILED:delivery"
         log.info("telegram_send: OK")
         return True, "OK"
-    except requests.RequestException as exc:
+    except Exception as exc:
         log.error("telegram_send: FAILED:exception type=%s msg=%s", type(exc).__name__, exc)
         return False, f"FAILED:exception:{type(exc).__name__}"
 

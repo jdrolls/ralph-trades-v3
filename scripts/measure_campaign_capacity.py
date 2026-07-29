@@ -12,8 +12,12 @@ import subprocess
 import sys
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from notify import notify
 
 PRODUCER_VERSION = "capacity-measure/v1"
 
@@ -142,12 +146,21 @@ def send_telegram(message: str) -> int | None:
     if not token or not chat_id:
         print("measure_campaign_capacity: Telegram credentials missing; alert not delivered", file=sys.stderr)
         return None
-    request = Request(f"https://api.telegram.org/bot{token}/sendMessage", data=urlencode({
-        "chat_id": chat_id, "parse_mode": "HTML", "text": message,
-    }).encode(), method="POST")
+    alert_type = (
+        "campaign_capacity_new_proven_ceiling"
+        if "new proven ceiling" in message
+        else "campaign_capacity_enabled_seats_exceed_proven_ceiling"
+    )
     try:
-        with urlopen(request, timeout=30) as response:
-            return response.getcode()
+        return 200 if notify(
+            alert_type,
+            "-",
+            "WARNING",
+            message,
+            source="scripts/measure_campaign_capacity.py",
+            parse_mode="HTML",
+            timeout=30,
+        ) else None
     except HTTPError as error:
         return error.code
     except (URLError, TimeoutError) as error:

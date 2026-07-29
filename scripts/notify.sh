@@ -14,10 +14,14 @@ PARSE_MODE="HTML"
 DISABLE_PREVIEW=""
 TIMEOUT=15
 SILENT_ON_MISSING_CREDS=0
+PRINT_HTTP_CODE=0
 MESSAGE_SOURCE=""
+# Overridable so a caller that already parameterises its curl binary (e.g. a stub
+# harness seam) keeps that seam after migrating onto the chokepoint.
+CURL_BIN="${RALPH_NOTIFY_CURL:-curl}"
 
 usage() {
-    echo "Usage: $0 --type T --subject S --severity SEV --source SRC (--message TEXT | --message-file FILE | --message-stdin) [--parse-mode HTML|MarkdownV2|none] [--disable-preview] [--timeout N] [--payload JSON] [--silent-on-missing-creds]" >&2
+    echo "Usage: $0 --type T --subject S --severity SEV --source SRC (--message TEXT | --message-file FILE | --message-stdin) [--parse-mode HTML|Markdown|MarkdownV2|none] [--disable-preview] [--timeout N] [--payload JSON] [--silent-on-missing-creds] [--print-http-code]" >&2
 }
 
 while [[ $# -gt 0 ]]; do
@@ -37,7 +41,9 @@ while [[ $# -gt 0 ]]; do
             [[ -z "$MESSAGE_SOURCE" ]] || { usage; exit 1; }
             MESSAGE="$(cat)"; MESSAGE_SOURCE="stdin"; shift ;;
         --parse-mode)
-            case "${2:-}" in HTML|MarkdownV2) PARSE_MODE="$2" ;; none) PARSE_MODE="" ;; *) usage; exit 1 ;; esac
+            # `Markdown` is Telegram's legacy mode and is NOT interchangeable with
+            # MarkdownV2 (different escaping rules) — callers that used it keep it.
+            case "${2:-}" in HTML|Markdown|MarkdownV2) PARSE_MODE="$2" ;; none) PARSE_MODE="" ;; *) usage; exit 1 ;; esac
             shift 2 ;;
         --disable-preview) DISABLE_PREVIEW=1; shift ;;
         --timeout)
@@ -45,6 +51,7 @@ while [[ $# -gt 0 ]]; do
             TIMEOUT="$2"; shift 2 ;;
         --payload) PAYLOAD="${2:-}"; shift 2 ;;
         --silent-on-missing-creds) SILENT_ON_MISSING_CREDS=1; shift ;;
+        --print-http-code) PRINT_HTTP_CODE=1; shift ;;
         --help|-h) usage; exit 0 ;;
         *) usage; exit 1 ;;
     esac
@@ -84,17 +91,23 @@ if [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
     exit 1
 fi
 
-http_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$TIMEOUT" -X POST \
+http_code=$("$CURL_BIN" -s -o /dev/null -w '%{http_code}' --max-time "$TIMEOUT" -X POST \
     "${TG_BASE}/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
     -d chat_id="$TELEGRAM_CHAT_ID" \
     ${PARSE_MODE:+-d parse_mode="$PARSE_MODE"} \
     ${DISABLE_PREVIEW:+-d disable_web_page_preview=true} \
-    --data-urlencode "text=${MESSAGE}" 2>/dev/null) || http_code=""
+    --data-urlencode "text=${MESSAGE}" 2>/dev/null) || http_code="000"
 
+# An EMPTY code means curl produced no output but exited 0 — the shape every stub
+# harness in this repo produces. Treat it as delivered; treating it as a failure
+# would regress ~15 existing harnesses that assert on the captured argv only.
 if [[ -z "$http_code" || "$http_code" == 2* ]]; then
     DELIVERED=true
 else
     DELIVERED=false
 fi
 log_delivery "$DELIVERED"
+# Callers with status-aware logging (e.g. distinct lines for 401/429/000) opt in
+# here so migrating onto the chokepoint does not flatten their diagnostics.
+[[ "$PRINT_HTTP_CODE" == 1 ]] && printf '%s' "$http_code"
 [[ "$DELIVERED" == true ]]

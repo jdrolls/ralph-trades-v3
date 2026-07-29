@@ -49,24 +49,15 @@ os.environ.setdefault("RALPH_BULK_REFRESH", "1")
 
 def _telegram(message: str, disable_notification: bool = False):
     """Send Telegram message. Only main process should call this."""
-    import requests
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    chat = os.environ.get("TELEGRAM_CHAT_ID", "")
-    if not token or not chat:
-        return
-    try:
-        requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={
-                "chat_id": chat,
-                "text": message,
-                "parse_mode": "HTML",
-                "disable_notification": disable_notification,
-            },
-            timeout=10,
-        )
-    except Exception:
-        pass
+    notify(
+        "bulk_winner_refresh_update",
+        "-",
+        "DIGEST",
+        message,
+        source="scripts/bulk_refresh_winners.py",
+        parse_mode="HTML",
+        timeout=10,
+    )
 
 
 def persist_bulk_winner_refresh(

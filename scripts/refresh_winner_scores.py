@@ -25,7 +25,6 @@ import sys
 import os
 import argparse
 import json
-import requests
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
@@ -47,6 +46,8 @@ from functools import partial
 from typing import Optional
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
+
+from notify import notify
 
 import pandas as pd
 import numpy as np
@@ -103,14 +104,25 @@ def send_telegram(message: str, disable_notification: bool = False):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("[Telegram not configured, skipping]")
         return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    if "Systemic break:" in message:
+        alert_type, severity = "winner_refresh_systemic_break", "CRITICAL"
+    elif "Partial failure:" in message:
+        alert_type, severity = "winner_refresh_partial_failure", "CRITICAL"
+    elif "Critical Live Strategies:" in message:
+        alert_type, severity = "winner_refresh_critical_live_degradation", "WARNING"
+    else:
+        alert_type, severity = "winner_refresh_stale_input_bars", "WARNING"
     try:
-        requests.post(url, json={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": message,
-            "parse_mode": "HTML",
-            "disable_notification": disable_notification,
-        }, timeout=10)
+        if not notify(
+            alert_type,
+            "-",
+            severity,
+            message,
+            source="scripts/refresh_winner_scores.py",
+            parse_mode="HTML",
+            timeout=10,
+        ):
+            print("[Telegram error: notification not delivered]")
     except Exception as e:
         print(f"[Telegram error: {e}]")
 

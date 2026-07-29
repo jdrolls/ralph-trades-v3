@@ -49,25 +49,12 @@ Fidelity: $FIDELITY
 Traded: $STRATEGIES strategies, $TRADES trades
 📄 MEMORY/REPORTS/post-market/$AUDIT_DATE.md"
 
-HTTP=$(curl -s -o /tmp/tg_resp.$$ -w '%{http_code}' \
-    -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-    --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
-    --data-urlencode "text=${MSG}")
-RC=$?
-
-if [[ "$RC" -ne 0 ]]; then
-    echo "ERROR: curl exit $RC" >&2
-    cat /tmp/tg_resp.$$ >&2
-    rm -f /tmp/tg_resp.$$
+if ! TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+    "$SCRIPT_DIR/notify.sh" \
+    --type post_market_audit_verdict --subject "$AUDIT_DATE" --severity DIGEST \
+    --source scripts/send_post_market_telegram.sh --message "$MSG" \
+    --parse-mode none --timeout 15; then
+    echo "ERROR: Telegram delivery failed" >&2
     exit 1
 fi
-
-if [[ "$HTTP" != "200" ]]; then
-    echo "ERROR: Telegram HTTP $HTTP" >&2
-    cat /tmp/tg_resp.$$ >&2
-    rm -f /tmp/tg_resp.$$
-    exit 1
-fi
-
-rm -f /tmp/tg_resp.$$
 echo "telegram_sent: $ICON $VERDICT $AUDIT_DATE bugs=$BUG_COUNT issues=$ISSUES"

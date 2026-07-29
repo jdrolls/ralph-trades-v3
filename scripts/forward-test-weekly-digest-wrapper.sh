@@ -51,29 +51,12 @@ send_tg() {
         echo "[forward-test-weekly-digest] WARN: TELEGRAM_CHAT_ID empty or placeholder — Telegram silenced" >&2
         return 0
     fi
-    local http_status
-    http_status="$(curl -s -o /dev/null -w '%{http_code}' \
-        -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d "chat_id=${TELEGRAM_CHAT_ID}" \
-        --data-urlencode "text=$1" \
-        || echo "000")"
-    case "${http_status}" in
-        2*)
-            : # success
-            ;;
-        000)
-            echo "[forward-test-weekly-digest] ERROR: Telegram POST network failure (curl exit non-zero)" >&2
-            ;;
-        401|403)
-            echo "[forward-test-weekly-digest] ERROR: Telegram POST ${http_status} — credential rejected (token wrong or chat_id mismatch)" >&2
-            ;;
-        429)
-            echo "[forward-test-weekly-digest] ERROR: Telegram POST 429 — rate limited" >&2
-            ;;
-        *)
-            echo "[forward-test-weekly-digest] ERROR: Telegram POST status ${http_status}" >&2
-            ;;
-    esac
+    if ! TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" --type "$2" --subject - --severity "$3" \
+        --source scripts/forward-test-weekly-digest-wrapper.sh --message "$1" \
+        --parse-mode none --silent-on-missing-creds; then
+        echo "[forward-test-weekly-digest] ERROR: Telegram POST status unavailable" >&2
+    fi
 }
 
 # Fail loud if bun could not be resolved (issue #882, sibling of #867). The old
@@ -98,7 +81,7 @@ send_tg "🪑 forward-test-weekly-digest STARTING ($(date -u +%Y-%m-%dT%H:%M:%SZ
     || EXIT_CODE=$?
 
 if [ "${EXIT_CODE}" -ne 0 ]; then
-    send_tg "🚨 forward-test-weekly-digest FAILED (exit=${EXIT_CODE}) — investigate journalctl --user -u forward-test-weekly-digest"
+    send_tg "🚨 forward-test-weekly-digest FAILED (exit=${EXIT_CODE}) — investigate journalctl --user -u forward-test-weekly-digest" forward_test_weekly_digest_failed CRITICAL
     exit "${EXIT_CODE}"
 fi
 

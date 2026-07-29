@@ -36,6 +36,8 @@
 
 set -uo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # Post dora→ralph-live split (#808): the post-market audit + its JSONL log live on ralph-live.
 DORA_HOST="${DORA_HOST:-ralph-live}"
 DORA_AUDIT_HELPER="${DORA_AUDIT_HELPER:-\$HOME/live/ralph-trades-v3/scripts/audit_runs_today.sh}"
@@ -82,10 +84,18 @@ send_alert() {
         return 0
     fi
     if [[ -n "${TELEGRAM_FALLBACK_BOT:-}" && -n "${TELEGRAM_FALLBACK_CHAT:-}" ]]; then
-        if curl -fsS --max-time 10 -X POST \
-                "https://api.telegram.org/bot${TELEGRAM_FALLBACK_BOT}/sendMessage" \
-                -d chat_id="${TELEGRAM_FALLBACK_CHAT}" \
-                --data-urlencode "text=${title} — ${body}" \
+        local alert_type severity
+        case "$title" in
+            *"(TEST)"*) alert_type="audit_reverse_check_test"; severity="INFO" ;;
+            *"SSH FAILURE"*) alert_type="audit_reverse_check_ssh_failure"; severity="CRITICAL" ;;
+            *"UNEXPECTED ERROR"*) alert_type="audit_reverse_check_unexpected_error"; severity="CRITICAL" ;;
+            *) alert_type="audit_reverse_check_missing_post_market"; severity="CRITICAL" ;;
+        esac
+        if TELEGRAM_BOT_TOKEN="$TELEGRAM_FALLBACK_BOT" TELEGRAM_CHAT_ID="$TELEGRAM_FALLBACK_CHAT" \
+                "$SCRIPT_DIR/notify.sh" \
+                --type "$alert_type" --subject - --severity "$severity" \
+                --source scripts/audit_reverse_check.sh --message "${title} — ${body}" \
+                --parse-mode none --timeout 10 \
                 >/dev/null 2>&1; then
             log "alerted via Telegram fallback: ${title}"
             return 0

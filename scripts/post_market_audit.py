@@ -5133,22 +5133,27 @@ def _post_telegram_loud(
     """POST to Telegram with loud-on-non-200 error handling. Returns True
     iff Telegram returned HTTP 200. Reuses urlopen seam for test stubs.
     """
+    alert_type = (
+        "post_market_audit_daily_signal_parity_summary"
+        if caller_label == "send_daily_signal_parity_summary"
+        else "post_market_audit_signal_parity_hard"
+    )
+    severity = "DIGEST" if alert_type.endswith("summary") else "CRITICAL"
+    date_match = re.search(r"\d{4}-\d{2}-\d{2}", text_body)
+    subject_id = date_match.group(0) if date_match else "-"
     try:
-        import urllib.request
-        import urllib.parse
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        data = urllib.parse.urlencode({
-            "chat_id": chat_id,
-            "text": text_body,
-        }).encode()
-        req = urllib.request.Request(url, data=data, method="POST")
-        if transport is None:
-            transport = urllib.request.urlopen
-        with transport(req, timeout=15) as resp:
-            status = getattr(resp, "status", None)
-            body = resp.read(2048).decode("utf-8", errors="replace")
-        if status == 200:
+        delivered = notify(
+            alert_type,
+            subject_id,
+            severity,
+            text_body,
+            source="scripts/post_market_audit.py",
+            parse_mode=None,
+            timeout=15,
+        )
+        if delivered:
             return True
+        status, body = "delivery failure", ""
         print(
             f"{caller_label}: Telegram returned HTTP {status}: {body[:200]}",
             file=sys.stderr,

@@ -305,7 +305,11 @@ def main(argv: list[str] | None = None) -> int:
     message_group.add_argument("--message-file")
     message_group.add_argument("--message-stdin", action="store_true")
     parser.add_argument("--dedup-minutes", type=int)
-    parser.add_argument("--parse-mode", choices=["HTML", "MarkdownV2", "none"], default="HTML")
+    # `Markdown` is Telegram's legacy mode, NOT interchangeable with MarkdownV2
+    # (different escaping rules) — callers that used it must keep it for parity.
+    parser.add_argument(
+        "--parse-mode", choices=["HTML", "Markdown", "MarkdownV2", "none"], default="HTML"
+    )
     parser.add_argument("--disable-preview", action="store_true")
     parser.add_argument("--timeout", type=int, default=15)
     parser.add_argument("--payload", type=_parse_payload)

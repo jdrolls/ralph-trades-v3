@@ -152,20 +152,40 @@ logline() {
     echo "$line" >&2 || true
 }
 
-# Telegram sender — fail-safe; captures HTTP code (feedback_curl_silent_telegram_failure).
-# A non-200 ALSO echoes to stderr so the systemd journal records the delivery failure.
+# Telegram sender — fail-safe. Delivery failures also echo to stderr so the
+# systemd journal records them; missing credentials retain the legacy no-op.
 send_telegram() {
     local text="$1"
-    [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]] && return 0
-    local code
-    code=$(curl -s -o /dev/null -w '%{http_code}' \
-        --max-time 15 \
-        -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d "chat_id=${TELEGRAM_CHAT_ID}" \
-        -d "parse_mode=HTML" \
-        --data-urlencode "text=${text}" 2>/dev/null || echo "000")
-    if [[ "$code" != "200" ]]; then
-        logline "WARN: Telegram send returned HTTP $code"
+    local type="nightly_batch_notification"
+    local severity="INFO"
+
+    case "$text" in
+        *"nightly-batch ABORTED"*)
+            type="nightly_batch_preflight_aborted"; severity="CRITICAL" ;;
+        *"could NOT restore the discovery engine"*)
+            type="nightly_batch_engine_restore_failure"; severity="CRITICAL" ;;
+        *"could not stop the discovery engine"*)
+            type="nightly_batch_engine_pause_failure"; severity="WARNING" ;;
+        *"engine crept back up"*)
+            type="nightly_batch_engine_restarted"; severity="WARNING" ;;
+        *"Post-market audit findings"*)
+            type="nightly_batch_post_market_audit_findings"; severity="WARNING" ;;
+        *"Post-market audit verdict unavailable"*)
+            type="nightly_batch_post_market_audit_verdict_unavailable"; severity="WARNING" ;;
+        *"Post-market audit "*TIMEOUT*)
+            type="nightly_batch_post_market_audit_timeout"; severity="CRITICAL" ;;
+        *"Nightly batch DEGRADED"*)
+            type="nightly_batch_degraded"; severity="WARNING" ;;
+        *"Nightly batch FINISHED with"*)
+            type="nightly_batch_failed"; severity="CRITICAL" ;;
+    esac
+
+    if ! TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" --type "$type" --subject "ralph_engine" \
+        --severity "$severity" --source "scripts/nightly-batch.sh" \
+        --message "$text" --parse-mode HTML --timeout 15 \
+        --silent-on-missing-creds; then
+        logline "WARN: Telegram send not delivered"
     fi
 }
 

@@ -13,6 +13,8 @@
 # =============================================================================
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 REPO_DIR="${DEPLOY_POLLER_REPO:-$HOME/live/ralph-trades-v3}"
 STATE_DIR="${DEPLOY_POLLER_STATE:-$HOME/.ralph/deploy-poller}"
 AUTODEPLOY_BIN="${DEPLOY_POLLER_AUTODEPLOY:-$REPO_DIR/scripts/autodeploy.sh}"
@@ -71,11 +73,16 @@ send_tg() {
         return 0
     fi
 
-    http_status="$("${CURL}" -s -o /dev/null -w '%{http_code}' \
-        -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d "chat_id=${TELEGRAM_CHAT_ID}" \
-        --data-urlencode "text=$1" \
-        || echo "000")"
+    # #1310: delivery goes through the single chokepoint, which also appends the
+    # alert_fires audit row. --print-http-code keeps this caller's status-aware
+    # diagnostics; RALPH_NOTIFY_CURL preserves the ${CURL} stub seam.
+    http_status="$(RALPH_NOTIFY_CURL="${CURL}" \
+        TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN}" TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID}" \
+        "${SCRIPT_DIR}/notify.sh" \
+        --type deploy_poller_status --subject "-" --severity WARNING \
+        --source scripts/deploy_poller.sh --message "$1" \
+        --parse-mode none --print-http-code || true)"
+    [[ -n "${http_status}" ]] || http_status="000"
     case "${http_status}" in
         2*) log "Telegram POST succeeded (HTTP ${http_status})" ;;
         000) log "ERROR: Telegram POST network failure (curl exit non-zero)" ;;

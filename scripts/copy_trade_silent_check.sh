@@ -78,29 +78,14 @@ send_tg() {
         echo "[copy-trade-silent-check] WARN: TELEGRAM_CHAT_ID empty or placeholder — Telegram silenced" >&2
         return 0
     fi
-    local http_status
-    http_status="$(curl -s -o /dev/null -w '%{http_code}' \
-        -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d "chat_id=${TELEGRAM_CHAT_ID}" \
-        --data-urlencode "text=$1" \
-        || echo "000")"
-    case "${http_status}" in
-        2*)
-            : # success
-            ;;
-        000)
-            echo "[copy-trade-silent-check] ERROR: Telegram POST network failure (curl exit non-zero)" >&2
-            ;;
-        401|403)
-            echo "[copy-trade-silent-check] ERROR: Telegram POST ${http_status} — credential rejected (token wrong or chat_id mismatch)" >&2
-            ;;
-        429)
-            echo "[copy-trade-silent-check] ERROR: Telegram POST 429 — rate limited" >&2
-            ;;
-        *)
-            echo "[copy-trade-silent-check] ERROR: Telegram POST status ${http_status}" >&2
-            ;;
-    esac
+    if ! TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" \
+        --type copy_trade_silent_check_failed --subject - --severity CRITICAL \
+        --source scripts/copy_trade_silent_check.sh --message "$1" \
+        --parse-mode none --timeout 15 --silent-on-missing-creds; then
+        echo "[copy-trade-silent-check] ERROR: Telegram POST failed" >&2
+    fi
+    return 0
 }
 
 # STARTING ping removed 2026-05-29 to cut daily Telegram noise; only a real

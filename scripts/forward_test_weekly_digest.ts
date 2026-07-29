@@ -20,7 +20,7 @@
  *       • average gap_pct trend (or "insufficient data" if 0 retirements)
  *  4. Query LIVE `forward_test_bench` (money-path DB on ralph-live) via `ssh ralph-live "psql ..."` for current
  *     bench state (current_testing / graduated / retired per firm + targets).
- *  5. POST single Telegram message (HTML, <1500 chars) via api.telegram.org.
+ *  5. POST single Telegram message (HTML, <1500 chars) via scripts/notify.sh (#1310 chokepoint).
  *  6. Write Markdown summary to ~/.pai/MEMORY/LEARNING/forward_test/weekly/<YYYY-MM-DD>.md.
  *
  * Exit codes:
@@ -38,7 +38,7 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { execSync } from 'node:child_process';
 
 // ============================================================================
@@ -661,7 +661,7 @@ async function postTelegram(html: string): Promise<{ ok: boolean; reason?: strin
   }
   // CATO-R6 HIGH 1 hot-fix (2026-05-17, post-real-Cato re-audit):
   // Mirror wrapper hot-fix — detect placeholder values from .env.example.
-  // Without this, inner script hits api.telegram.org with placeholder token,
+  // Without this, inner script sends with a placeholder token,
   // gets 401, sets telegramOk=false, main returns 1. F7 wrapper then exits 1
   // and produces journalctl noise without any Telegram delivery. Treating
   // placeholder as ok-but-skipped matches wrapper semantics; operator-side
@@ -672,29 +672,29 @@ async function postTelegram(html: string): Promise<{ ok: boolean; reason?: strin
     );
     return { ok: true, reason: 'placeholder_creds_skipped' };
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: html,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-      }),
-      signal: controller.signal,
+    const notifier = Bun.spawn([
+      join(import.meta.dir, 'notify.sh'),
+      '--type', 'forward_test_weekly_digest',
+      '--subject', '-',
+      '--severity', 'DIGEST',
+      '--source', 'scripts/forward_test_weekly_digest.ts',
+      '--message-stdin',
+      '--parse-mode', 'HTML',
+      '--disable-preview',
+      '--timeout', '10',
+    ], {
+      env: process.env,
+      stdin: html,
+      stdout: 'ignore',
+      stderr: 'inherit',
     });
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      return { ok: false, reason: `non-2xx ${res.status}: ${body.slice(0, 200)}` };
-    }
-    return { ok: true };
+    const exitCode = await notifier.exited;
+    return exitCode === 0
+      ? { ok: true }
+      : { ok: false, reason: `notify.sh exited ${exitCode}` };
   } catch (e) {
     return { ok: false, reason: (e as Error).message };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
