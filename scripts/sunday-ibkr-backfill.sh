@@ -16,6 +16,23 @@ LOG_FILE="$ENGINE_DIR/ibkr_backfill.log"
 ENV_FILE="$ENGINE_DIR/.env"
 LOCK_FILE="/tmp/ralph-sunday-ibkr-backfill.lock"
 
+# Issue #1341 AC4 — post-success per-symbol coverage floor. A re-baseline that
+# exits 0 having repaired only SOME instruments is a partial success reported as
+# a full one; three weeks of that is how live-money PL and GC ended up scored
+# against 27-28 days of price history. Seams follow the RALPH_* convention so the
+# gate is stub-harnessable.
+SPAN_MIN_DAYS="${RALPH_SUNDAY_MIN_SPAN_DAYS:-60}"
+SPAN_CACHE_DIR="${RALPH_SUNDAY_CACHE_DIR:-$ENGINE_DIR/data/nt_exports/cache}"
+SPAN_PSQL="${RALPH_SUNDAY_PSQL:-psql}"
+SPAN_PYTHON="${RALPH_SUNDAY_SPAN_PYTHON:-$ENGINE_DIR/.venv/bin/python}"
+# Comma-separated symbols exempted from the floor (e.g. a genuinely newly listed
+# contract with less than SPAN_MIN_DAYS of history in existence). Empty by
+# default: every active instrument is in scope until an operator says otherwise.
+SPAN_EXEMPT="${RALPH_SUNDAY_SPAN_EXEMPT:-}"
+# Distinct exit code so an operator can tell "the backfill itself failed" (the
+# python exit code) from "the backfill ran but the re-baseline is incomplete".
+SPAN_FAIL_EXIT=65
+
 # Prevent concurrent runs (e.g. crontab + systemd timer both firing at 22:30).
 # The lock is released automatically when the script exits (fd 9 closes).
 exec 9>"$LOCK_FILE"
@@ -42,6 +59,132 @@ send_telegram() {
             --parse-mode HTML --timeout 15 --silent-on-missing-creds \
             > /dev/null 2>&1 || true
     fi
+}
+
+# Actionable-failure alerts go out at WARNING or above and do NOT swallow the
+# delivery status: INFO/DIGEST map to DeliveryAction.BATCH, there is no batch
+# drain, and a `>/dev/null 2>&1 || true` failure alert re-creates the silence
+# this whole issue is about (CLAUDE.md alerting rule, gotchas #104-105, #1341 AC1).
+send_telegram_alert() {
+    local msg="$1" severity="${2:-CRITICAL}" alert_type="${3:-sunday_ibkr_backfill_failed}" rc=0
+    if [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: Telegram credentials missing — ${alert_type} alert NOT delivered" >&2
+        return 0
+    fi
+    TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" \
+        --type "$alert_type" --subject ibkr_backfill --severity "$severity" \
+        --source scripts/sunday-ibkr-backfill.sh --message "$msg" \
+        --parse-mode HTML --timeout 20 || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: ${alert_type} alert delivery FAILED (notify.sh rc=$rc)" >&2
+    fi
+    return 0
+}
+
+# Issue #1341 AC4 — assert every ACTIVE instrument's stitched parquet spans at
+# least SPAN_MIN_DAYS after a nominally successful re-baseline. Returns 0 when
+# every active symbol clears the floor, 1 otherwise. It also returns 1 when the
+# gate CANNOT be evaluated (no symbol list, no interpreter, unreadable cache):
+# an unevaluatable coverage gate that returns success is the same silent
+# fail-open the issue was filed for.
+assert_cache_span_floor() {
+    local symbols query_exit=0 python_bin inspection inspect_exit=0 detail
+
+    query_exit=0
+    symbols="$(PGPASSWORD="${PGPASSWORD:-ralph}" "$SPAN_PSQL" -h 127.0.0.1 -U ralph -d ralph -tAc \
+        "SELECT DISTINCT symbol FROM instruments WHERE active = true ORDER BY symbol")" || query_exit=$?
+    if [[ "$query_exit" -ne 0 || -z "${symbols//[[:space:]]/}" ]]; then
+        send_telegram_alert "⚠️ <b>Sunday IBKR Backfill: COVERAGE GATE UNEVALUATED</b>
+The backfill exited 0 but the active-instrument query failed (exit=${query_exit}) or returned no rows.
+Per-symbol coverage is therefore UNVERIFIED — treat this run as NOT a confirmed re-baseline." \
+            WARNING sunday_ibkr_backfill_coverage_unevaluated
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: coverage gate unevaluated — active-instrument query failed (exit=$query_exit)" >&2
+        return 1
+    fi
+
+    local -a symbol_args=()
+    while IFS= read -r sym; do
+        [[ -n "${sym//[[:space:]]/}" ]] && symbol_args+=("$sym")
+    done <<<"$symbols"
+
+    if [[ -x "$SPAN_PYTHON" ]]; then
+        python_bin="$SPAN_PYTHON"
+    elif command -v python3 >/dev/null 2>&1; then
+        python_bin="python3"
+    else
+        send_telegram_alert "⚠️ <b>Sunday IBKR Backfill: COVERAGE GATE UNEVALUATED</b>
+No usable interpreter (${SPAN_PYTHON} not executable, python3 absent).
+Per-symbol coverage is UNVERIFIED — treat this run as NOT a confirmed re-baseline." \
+            WARNING sunday_ibkr_backfill_coverage_unevaluated
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: coverage gate unevaluated — no interpreter" >&2
+        return 1
+    fi
+
+    inspect_exit=0
+    inspection="$("$python_bin" - "$SPAN_CACHE_DIR" "$SPAN_MIN_DAYS" "$SPAN_EXEMPT" "${symbol_args[@]}" <<'PY'
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+cache_dir = Path(sys.argv[1])
+min_span_days = float(sys.argv[2])
+exempt = {s.strip() for s in sys.argv[3].split(",") if s.strip()}
+symbols = sorted(set(sys.argv[4:]) - exempt)
+
+short = []
+checked = 0
+for symbol in symbols:
+    path = cache_dir / f"{symbol}_stitched.parquet"
+    if not path.is_file():
+        short.append(f"{symbol}:missing")
+        continue
+    try:
+        frame = pd.read_parquet(path, columns=[])
+        if len(frame.index) == 0:
+            raise ValueError("empty")
+        index = pd.to_datetime(frame.index, utc=True, errors="raise")
+        span_days = (index.max() - index.min()).total_seconds() / 86400
+    except Exception as exc:  # unreadable is as bad as short — never pass it
+        short.append(f"{symbol}:unreadable={type(exc).__name__}")
+        continue
+    checked += 1
+    if span_days < min_span_days:
+        short.append(f"{symbol}:span={span_days:.1f}d<{min_span_days:g}d")
+
+print(f"CHECKED|{checked}")
+print(f"SHORT|{';'.join(short)}")
+raise SystemExit(1 if short else 0)
+PY
+)" || inspect_exit=$?
+
+    detail="$(printf '%s\n' "$inspection" | sed -n 's/^SHORT|//p' | head -1)"
+
+    if [[ "$inspect_exit" -eq 0 ]]; then
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') coverage gate PASSED: every active instrument spans >= ${SPAN_MIN_DAYS}d" >> "$LOG_FILE"
+        return 0
+    fi
+
+    if [[ -z "$detail" ]]; then
+        send_telegram_alert "⚠️ <b>Sunday IBKR Backfill: COVERAGE GATE UNEVALUATED</b>
+The parquet inspection exited ${inspect_exit} without structured detail (interpreter: ${python_bin}, cache: ${SPAN_CACHE_DIR}).
+Per-symbol coverage is UNVERIFIED — treat this run as NOT a confirmed re-baseline." \
+            WARNING sunday_ibkr_backfill_coverage_unevaluated
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: coverage gate unevaluated — inspection exit=$inspect_exit, no detail" >&2
+        return 1
+    fi
+
+    local escaped
+    escaped="$(printf '%s' "$detail" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
+    send_telegram_alert "⚠️ <b>Sunday IBKR Backfill: PARTIAL RE-BASELINE</b>
+The backfill exited 0 but these ACTIVE instruments are still below the ${SPAN_MIN_DAYS}d coverage floor:
+<pre>${escaped}</pre>
+Winners on these symbols are being scored against a short history. Do NOT treat this run as a completed re-baseline." \
+        WARNING sunday_ibkr_backfill_partial_rebaseline
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') coverage gate FAILED: $detail" >> "$LOG_FILE"
+    echo "ralph-sunday-ibkr-backfill coverage gate FAILED (floor ${SPAN_MIN_DAYS}d): $detail" >&2
+    return 1
 }
 
 START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -94,11 +237,22 @@ python3 -u "$SCRIPT_DIR/ibkr_backfill.py" \
 END_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
 if [ "$EXIT_CODE" -eq 0 ]; then
-    echo "$END_TS Backfill completed successfully" >> "$LOG_FILE"
-    send_telegram "✅ <b>Sunday IBKR Backfill: COMPLETED</b>
+    # AC4: the coverage gate runs BEFORE the COMPLETED alert so a partial
+    # re-baseline is never announced as a success. A gate failure downgrades the
+    # run to $SPAN_FAIL_EXIT, which fails the systemd unit and therefore also
+    # trips the ExecStopPost observer — two independent signals, not one.
+    SPAN_OK=0
+    assert_cache_span_floor || SPAN_OK=$?
+    if [ "$SPAN_OK" -eq 0 ]; then
+        echo "$END_TS Backfill completed successfully" >> "$LOG_FILE"
+        send_telegram "✅ <b>Sunday IBKR Backfill: COMPLETED</b>
 Started: ${START_TS}
 Finished: ${END_TS}
 Log: ${LOG_FILE}"
+    else
+        echo "$END_TS Backfill exited 0 but the ${SPAN_MIN_DAYS}d coverage gate FAILED" >> "$LOG_FILE"
+        EXIT_CODE="$SPAN_FAIL_EXIT"
+    fi
 else
     echo "$END_TS Backfill FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"
     # Issue #427: ALSO emit the failure + last log lines to stderr so the systemd
@@ -118,14 +272,17 @@ else
     # Order matters: ampersand must be replaced first.
     LOG_TAIL_RAW="$(tail -n 20 "$LOG_FILE" 2>/dev/null || echo '(unable to read log)')"
     LOG_TAIL="$(printf '%s' "$LOG_TAIL_RAW" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
-    send_telegram "❌ <b>Sunday IBKR Backfill: FAILED</b>
+    # CRITICAL, not INFO: this is the alert whose absence let three consecutive
+    # failures pass unnoticed (#1341 AC1). It also no longer swallows its own
+    # delivery status.
+    send_telegram_alert "❌ <b>Sunday IBKR Backfill: FAILED</b>
 Started: ${START_TS}
 Finished: ${END_TS}
 Exit code: ${EXIT_CODE}
 Log: ${LOG_FILE}
 
 <b>Last 20 log lines:</b>
-<pre>${LOG_TAIL}</pre>"
+<pre>${LOG_TAIL}</pre>" CRITICAL sunday_ibkr_backfill_failed
 fi
 
 exit "$EXIT_CODE"

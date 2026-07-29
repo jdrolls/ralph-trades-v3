@@ -1,0 +1,39 @@
+[Unit]
+Description=Ralph Sunday IBKR Backfill (disabled instruments)
+After=network.target
+
+[Service]
+Type=oneshot
+# %h (not /home/<user>) so the unit follows the deploy account. The pre-#1341
+# copy of this file lived in scripts/ — never installed by autodeploy — and
+# still said /home/administrator while the box ran /home/ubuntu: the drift that
+# let the installed unit and the repo unit disagree indefinitely.
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/sunday-ibkr-backfill.sh
+# A 365-day full-universe re-baseline is intentionally allowed to finish; the
+# timer and flock prevent overlapping runs. Do NOT reintroduce a finite cap: a
+# 4h cap SIGTERM'd three consecutive runs (Jul 4/11/18 2026, status=15/TERM) and
+# the Jul 25 success needed 10h39s. scripts/__tests__/sunday_backfill_failure_alert.test.sh
+# asserts this stays 0 (or >=14h) so a future unit rewrite cannot silently
+# reintroduce the cap (issue #1341 AC3).
+TimeoutStartSec=0
+# Issue #1341 AC1/AC2 — the systemd-level failure observer.
+#
+# WHY ExecStopPost= rather than OnFailure=: both are systemd-level (neither is
+# an in-script trap, which a status=15/TERM kill never reaches), but OnFailure=
+# requires a COMPANION unit. autodeploy's deploy_systemd_units() derives a unit
+# NAME from each changed file under scripts/systemd/ and requires that name be
+# registered in scripts/smoke-audit-timers.sh's per-box TIMER registry; a
+# companion .service with no paired .timer cannot be registered there and would
+# make every future units deploy report units_failed=1. ExecStopPost= lives on
+# THIS unit, needs no second unit, and systemd runs it "also when the service
+# failed to start up correctly and is shut down again" — so it fires for the
+# exact observed signal (start timeout -> SERVICE_RESULT=timeout,
+# EXIT_CODE=killed, EXIT_STATUS=TERM) as well as for a plain non-zero exit.
+#
+# The observer exits 0 unconditionally so it can never itself fail the unit.
+ExecStopPost=/bin/bash %h/live/ralph-trades-v3/scripts/notify-unit-failure.sh ralph-sunday-ibkr-backfill.service
+
+[Install]
+WantedBy=default.target
