@@ -49,9 +49,12 @@ const SNAPSHOT_PATH = join(
 const DRY_RUN = process.argv.includes('--dry-run');
 const VERBOSE = process.argv.includes('--verbose');
 
-// Locality detection — same pattern as scripts/forward_test_weekly_digest.ts.
-// On dora we hit local psql directly; on Mac we shell out via ssh.
-const ON_DORA = hostname() === 'dora';
+// Locality detection. RALPH_DB_LOCAL=1 is set by the systemd service on ralph-live:
+// that box's hostname is vps-20eea485, NOT "dora", so the hostname check alone never
+// selects the local branch in production and the unit would ssh-to-self (#1303).
+// The hostname fallback covers any legacy box literally named dora; Mac dev runs
+// (neither condition true) shell out via `ssh dora`.
+const ON_DORA = process.env.RALPH_DB_LOCAL === '1' || hostname() === 'dora';
 
 // Telegram creds — wrapper script also reads .env via systemd EnvironmentFile,
 // but allow process-env injection for stub-harness testing.

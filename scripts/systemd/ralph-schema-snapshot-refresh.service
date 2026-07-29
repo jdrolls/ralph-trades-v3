@@ -29,6 +29,10 @@ After=network.target postgresql.service
 [Service]
 Type=oneshot
 WorkingDirectory=%h/live/ralph-trades-v3
+# The DB is local on ralph-live. Hostname there is vps-20eea485 (not "dora"), so the
+# scripts cannot infer locality from hostname — without this they would ssh-to-self
+# on every run (#1303).
+Environment=RALPH_DB_LOCAL=1
 # fail-loud on missing env (no leading `-`) — a leading dash would let systemd start the
 # unit without TELEGRAM_BOT_TOKEN, producing exactly the silent-cron failure mode this
 # wrapper's hardening exists to prevent. Telegram creds live in engine/.env on ralph-live.

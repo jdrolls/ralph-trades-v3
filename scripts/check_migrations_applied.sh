@@ -42,10 +42,18 @@ LEDGER="${LEDGER:-$REPO_ROOT/scripts/migrations/DEFERRED_MIGRATIONS.tsv}"
 
 LIVE_FUNCTIONS_SQL="SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname='public' AND p.prokind='f'"
 if [[ -z "${RALPH_LIVE_FUNCTIONS_CMD+x}" ]]; then
-    if [[ "$(hostname)" == "dora" ]]; then
+    # RALPH_DB_LOCAL=1 is set by scripts/systemd/ralph-schema-snapshot-refresh.service:
+    # ralph-live's hostname is vps-20eea485, NOT "dora", so a hostname check can never
+    # select the local branch in production — and `ssh dora` from the box itself is
+    # ssh-to-self (#1303). The hostname fallback is kept for any legacy box literally
+    # named dora.
+    if [[ "${RALPH_DB_LOCAL:-0}" == "1" || "$(hostname)" == "dora" ]]; then
         RALPH_LIVE_FUNCTIONS_CMD="PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -A -t -c \"${LIVE_FUNCTIONS_SQL}\""
     else
-        RALPH_LIVE_FUNCTIONS_CMD="ssh dora 'PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -A -t -c \"${LIVE_FUNCTIONS_SQL}\"'"
+        # Outer double quotes: the SQL contains single-quoted literals ('public','f'),
+        # which terminate a single-quoted ssh wrapper and hand the remote shell
+        # unquoted SQL (probed live: psql syntax error at "nspname=public").
+        RALPH_LIVE_FUNCTIONS_CMD="ssh dora \"PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -A -t -c \\\"${LIVE_FUNCTIONS_SQL}\\\"\""
     fi
 fi
 
