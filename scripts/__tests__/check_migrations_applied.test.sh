@@ -32,7 +32,8 @@ SQL
 
 run_check() {
     local live_command="$1"
-    if OUTPUT="$(REPO_ROOT="$FIXTURE" MIGRATIONS_GLOB="$FIXTURE/scripts/migrate_*.sql" LEDGER="$FIXTURE/scripts/migrations/DEFERRED_MIGRATIONS.tsv" RALPH_LIVE_FUNCTIONS_CMD="$live_command" bash "$SCRIPT" 2>&1)"; then
+    local migrations_glob="${2:-$FIXTURE/scripts/migrate_*.sql}"
+    if OUTPUT="$(REPO_ROOT="$FIXTURE" MIGRATIONS_GLOB="$migrations_glob" LEDGER="$FIXTURE/scripts/migrations/DEFERRED_MIGRATIONS.tsv" RALPH_LIVE_FUNCTIONS_CMD="$live_command" bash "$SCRIPT" 2>&1)"; then
         STATUS=0
     else
         STATUS=$?
@@ -112,5 +113,49 @@ printf 'foo\n' > "$FIXTURE/live-functions.txt"
 run_check "cat $FIXTURE/live-functions.txt"
 [[ "$STATUS" == "0" ]] || die "public prefix and mixed case must match live foo: $OUTPUT"
 ok "public prefix and mixed-case declaration match"
+
+setup_fixture
+empty_glob="$FIXTURE/scripts/definitely_no_match_*.sql"
+run_check "cat $FIXTURE/live-functions.txt" "$empty_glob"
+[[ "$STATUS" == "2" && "$OUTPUT" == *"no migration files matched glob"* && "$OUTPUT" == *"$empty_glob"* ]] || die "empty glob must fail closed with 2 and name the glob (reproduced reviewer finding): $OUTPUT"
+ok "empty glob fails closed (reproduced reviewer finding)"
+
+setup_fixture
+printf '%s\n' '-- migration intentionally declares no functions' > "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "2" && "$OUTPUT" == *"no function declarations extracted from migration glob"* ]] || die "glob with no declarations must fail closed with 2: $OUTPUT"
+ok "matched migration files with no function declarations fail closed"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+cat > "$FIXTURE/scripts/migrate_2026-07-15_winner_name.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION generate_winner_name() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
+DROP FUNCTION IF EXISTS generate_winner_name();
+SQL
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "0" && "$OUTPUT" == *"skipped same-file drop"* ]] || die "drop after create must remain suppressed: $OUTPUT"
+ok "drop after create is suppressed"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+cat > "$FIXTURE/scripts/migrate_2026-07-16_drop_then_recreate.sql" <<'SQL'
+DROP FUNCTION IF EXISTS foo();
+CREATE OR REPLACE FUNCTION foo() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
+SQL
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"foo"* ]] || die "drop before create must not suppress missing foo: $OUTPUT"
+ok "drop before create is checked"
+
+if [[ "$(id -u)" -eq 0 ]]; then
+    echo "  ↷ skipped (root) unreadable migration fails closed"
+else
+    setup_fixture
+    chmod 000 "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+    run_check "cat $FIXTURE/live-functions.txt"
+    [[ "$STATUS" == "2" && "$OUTPUT" == *"migration file is not readable"* ]] || die "unreadable migration must fail closed with 2: $OUTPUT"
+    ok "unreadable migration fails closed"
+fi
 
 echo "PASS ($PASS assertions)"

@@ -14,6 +14,13 @@
 #
 # Gotcha #81: callers running under set -e must capture this command with
 # `cmd || RC=$?`; `cmd; RC=$?` aborts before the failure can be reported.
+#
+# KNOWN LIMIT: This check compares functions by proname only, so it cannot
+# detect a missing overload when that function name is already present.
+# scripts/schema-snapshot-refresh.ts instead keys functions by
+# proname(identity_arguments) and diffs the committed fixture, where a missing
+# overload surfaces as a Functions REMOVED drift alert. The checks are
+# complementary; neither should replace the other.
 # =============================================================================
 set -euo pipefail
 
@@ -51,21 +58,58 @@ DEFERRED_HOLDING_FILE="$WORK_DIR/deferred-holding.txt"
 : > "$DEFERRED_HOLDING_FILE"
 
 # An unmatched glob is a literal path in bash, so skip non-files explicitly.
+matched_file_count=0
+extracted_declaration_count=0
+DECLARATIONS_FILE="$WORK_DIR/declarations.txt"
+CREATE_MATCHES_FILE="$WORK_DIR/create-matches.txt"
+DROP_MATCHES_FILE="$WORK_DIR/drop-matches.txt"
 for migration in $MIGRATIONS_GLOB; do
     [[ -f "$migration" ]] || continue
+    matched_file_count=$((matched_file_count + 1))
+    [[ -r "$migration" ]] || fatal "migration file is not readable: $migration"
+
+    if grep -Eio "$CREATE_FUNCTION_RE" "$migration" > "$DECLARATIONS_FILE"; then
+        :
+    else
+        grep_status=$?
+        (( grep_status == 1 )) || fatal "failed to extract function declarations from migration: $migration"
+    fi
+
     while IFS= read -r declaration; do
+        extracted_declaration_count=$((extracted_declaration_count + 1))
         function_name="$(printf '%s' "$declaration" | tr '[:upper:]' '[:lower:]' | grep -Eo '[a-z_][a-z0-9_]*$')"
-        if grep -Eiq "drop[[:space:]]+function([[:space:]]+if[[:space:]]+exists)?[[:space:]]+(public[[:space:]]*\.[[:space:]]*)?${function_name}([[:space:]]*\(|[^[:alnum:]_]|$)" "$migration"; then
-            echo "info: skipped same-file drop: ${migration}:${function_name}"
-            continue
+        create_pattern="create[[:space:]]+((or[[:space:]]+replace)[[:space:]]+)?function[[:space:]]+(public[[:space:]]*\.[[:space:]]*)?${function_name}([[:space:]]*\(|[^[:alnum:]_]|$)"
+        drop_pattern="drop[[:space:]]+function([[:space:]]+if[[:space:]]+exists)?[[:space:]]+(public[[:space:]]*\.[[:space:]]*)?${function_name}([[:space:]]*\(|[^[:alnum:]_]|$)"
+
+        if grep -Ein "$create_pattern" "$migration" > "$CREATE_MATCHES_FILE"; then
+            last_create_line="$(awk -F: 'NR == 1 || $1 > line { line = $1 } END { print line }' "$CREATE_MATCHES_FILE")"
+        else
+            grep_status=$?
+            (( grep_status == 1 )) || fatal "failed to inspect function declarations in migration: $migration"
+            fatal "failed to locate extracted function declaration in migration: $migration"
         fi
+
+        if grep -Ein "$drop_pattern" "$migration" > "$DROP_MATCHES_FILE"; then
+            last_drop_line="$(awk -F: 'NR == 1 || $1 > line { line = $1 } END { print line }' "$DROP_MATCHES_FILE")"
+            if (( last_drop_line > last_create_line )); then
+                echo "info: skipped same-file drop: ${migration}:${function_name}"
+                continue
+            fi
+        else
+            grep_status=$?
+            (( grep_status == 1 )) || fatal "failed to inspect function drops in migration: $migration"
+        fi
+
         printf '%s\t%s\n' "$function_name" "$migration" >> "$DECLARED_SOURCE_FILE"
-    done < <(grep -Eio "$CREATE_FUNCTION_RE" "$migration" || true)
+    done < "$DECLARATIONS_FILE"
 done
 
 cut -f1 "$DECLARED_SOURCE_FILE" | LC_ALL=C sort -u > "$DECLARED_NAMES_FILE"
 declared_count="$(wc -l < "$DECLARED_NAMES_FILE" | tr -d '[:space:]')"
 [[ -n "$declared_count" ]] || declared_count=0
+
+(( matched_file_count > 0 )) || fatal "no migration files matched glob: ${MIGRATIONS_GLOB} (matched files: ${matched_file_count})"
+(( extracted_declaration_count > 0 )) || fatal "no function declarations extracted from migration glob: ${MIGRATIONS_GLOB} (extracted declarations: ${extracted_declaration_count}; matched files: ${matched_file_count})"
 
 if ! live_output="$(eval "$RALPH_LIVE_FUNCTIONS_CMD")"; then
     fatal "RALPH_LIVE_FUNCTIONS_CMD failed"
