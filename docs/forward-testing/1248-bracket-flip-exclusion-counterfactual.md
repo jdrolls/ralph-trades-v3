@@ -80,3 +80,17 @@ without conflating that confound with a genuine defect signature.
 - This closes the specific gap `execution_verify.py` flagged inline at the asymmetry gate
   (seat 311 was the named disagreement case; it is now scored, not just noted) and #1248's
   AC3/AC6.
+
+## Consequence for epic #1244's ten seats
+
+Because the exclusion stays off, **none of epic #1244's ten seats graduate**. The #1258
+calibration report predicted seat 588 would clear — that prediction was conditional on this
+exclusion being applied, and this document is the reason it was not. A 2026-07-29 read-only
+re-score on `ralph-discovery` at deploy HEAD `fa01262` confirms all ten still read
+`exec_failed` with `excl=False`; the per-seat table is recorded in
+[`1258-fidelity-calibration-report.md`](./1258-fidelity-calibration-report.md) under
+"Realized outcome under shipped defaults".
+
+Read the two documents together: #1258 says what *would* clear under each mechanism
+exclusion, this one says which exclusions the labeled corpus actually justifies turning on.
+Citing #1258's `clears?` column on its own overstates delivered behaviour.
