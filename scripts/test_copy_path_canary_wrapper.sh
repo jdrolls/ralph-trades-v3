@@ -25,6 +25,9 @@ make_tree() {
     local root="$1" with_venv="$2" py_exit="$3" py_stdout="$4"
     mkdir -p "$root/scripts" "$root/engine" "$root/stubs"
     cp "$WRAPPER" "$root/scripts/copy-path-canary-wrapper.sh"
+    # #1310: wrapper delivers through the notify chokepoint.
+    cp "$(dirname "$WRAPPER")/notify.sh" "$(dirname "$WRAPPER")/notify.endpoint" "$root/scripts/"
+    chmod +x "$root/scripts/notify.sh"
     # The wrapper reads config + Telegram creds from engine/.env.
     printf 'TELEGRAM_BOT_TOKEN=stub-token\nTELEGRAM_CHAT_ID=stub-chat\n' > "$root/engine/.env"
     if [[ "$with_venv" == "yes" ]]; then

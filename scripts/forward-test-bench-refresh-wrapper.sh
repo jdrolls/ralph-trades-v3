@@ -36,7 +36,7 @@ CATALOG_PYTHON_BIN="${CATALOG_PYTHON_BIN:-${PROJECT_ROOT}/engine/.venv/bin/pytho
 CATALOG_EXPECT_DATABASE="${CATALOG_EXPECT_DATABASE:-ralph}"
 
 send_tg() {
-    local msg="$1" alert_type="$2" severity="$3"
+    local msg="$1" alert_type="${2:-forward_test_bench_refresh}" severity="${3:-WARNING}"
     TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
         "$SCRIPT_DIR/notify.sh" --type "$alert_type" --subject - --severity "$severity" \
         --source scripts/forward-test-bench-refresh-wrapper.sh --message "$msg" \

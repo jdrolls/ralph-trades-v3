@@ -16,6 +16,9 @@ PROJECT="$WORK/project"
 STUB="$WORK/stubbin"
 mkdir -p "$PROJECT/scripts" "$PROJECT/engine/.venv/bin" "$STUB"
 cp "$WRAPPER" "$PROJECT/scripts/forward-test-bench-refresh-wrapper.sh"
+# #1310: wrapper delivers through the notify chokepoint.
+cp "$REPO_ROOT/scripts/notify.sh" "$REPO_ROOT/scripts/notify.endpoint" "$PROJECT/scripts/"
+chmod +x "$PROJECT/scripts/notify.sh"
 
 cat > "$STUB/bun" <<'EOF'
 #!/usr/bin/env bash

@@ -52,7 +52,7 @@ send_tg() {
         return 0
     fi
     if ! TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
-        "$SCRIPT_DIR/notify.sh" --type "$2" --subject - --severity "$3" \
+        "$SCRIPT_DIR/notify.sh" --type "${2:-forward_test_weekly_digest}" --subject - --severity "${3:-WARNING}" \
         --source scripts/forward-test-weekly-digest-wrapper.sh --message "$1" \
         --parse-mode none --silent-on-missing-creds; then
         echo "[forward-test-weekly-digest] ERROR: Telegram POST status unavailable" >&2

@@ -56,7 +56,7 @@ else
         --source scripts/post-market-audit-standalone.sh --message "$verdict_line" \
         --parse-mode none --timeout 15 || telegram_rc=$?
     if [[ "$telegram_rc" != "0" ]]; then
-        echo "WARN: post-market audit Telegram delivery failed (rc=$telegram_rc)" >&2
+        echo "WARN: post-market audit Telegram transport failed (rc=$telegram_rc)" >&2
     fi
 fi
 

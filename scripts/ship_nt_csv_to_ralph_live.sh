@@ -61,7 +61,11 @@ send_telegram() {
     log "TELEGRAM_CREDS_MISSING — cannot send alert (text: $text)"
     return 0
   fi
+  # RALPH_NOTIFY_CURL threads this script's existing ${CURL_BIN} seam through the
+  # chokepoint. Without it the stub harness's curl is bypassed and notify.sh
+  # reaches for the real one — the test then sees no send and the seam is dead.
   if ! TELEGRAM_BOT_TOKEN="$TG_TOKEN" TELEGRAM_CHAT_ID="$TG_CHAT" \
+    RALPH_NOTIFY_CURL="$CURL" \
     "$SCRIPT_DIR/notify.sh" \
     --type nt_csv_ship_failed --subject nt_csv_bridge --severity CRITICAL \
     --source scripts/ship_nt_csv_to_ralph_live.sh --message "$text" \

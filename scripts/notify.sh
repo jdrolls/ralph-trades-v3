@@ -121,12 +121,14 @@ if [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
     exit 1
 fi
 
+CURL_RC=0
 http_code=$("$CURL_BIN" -s -o /dev/null -w '%{http_code}' --max-time "$TIMEOUT" -X POST \
     "${TG_BASE}/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
     -d chat_id="$TELEGRAM_CHAT_ID" \
     ${PARSE_MODE:+-d parse_mode="$PARSE_MODE"} \
     ${DISABLE_PREVIEW:+-d disable_web_page_preview=true} \
-    --data-urlencode "text=${MESSAGE}" 2>/dev/null) || http_code="000"
+    --data-urlencode "text=${MESSAGE}" 2>/dev/null) || CURL_RC=$?
+[[ "$CURL_RC" -ne 0 ]] && http_code="000"
 
 # An EMPTY code means curl produced no output but exited 0 — the shape every stub
 # harness in this repo produces. Treat it as delivered; treating it as a failure
@@ -140,4 +142,11 @@ log_delivery "$DELIVERED"
 # Callers with status-aware logging (e.g. distinct lines for 401/429/000) opt in
 # here so migrating onto the chokepoint does not flatten their diagnostics.
 [[ "$PRINT_HTTP_CODE" == 1 ]] && printf '%s' "$http_code"
-[[ "$DELIVERED" == true ]]
+
+[[ "$DELIVERED" == true ]] && exit 0
+# Propagate curl's OWN exit status on a transport failure (28 timeout, 6 DNS, ...).
+# Pre-#1310 callers captured that number straight off curl and log it by value; a
+# flat 1 silently rewrites their diagnostics. An HTTP-level rejection — where curl
+# itself succeeded — stays 1, matching the old `curl -s` (no -f) exit-0 behavior.
+[[ "$CURL_RC" -ne 0 ]] && exit "$CURL_RC"
+exit 1
