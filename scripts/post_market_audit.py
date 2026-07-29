@@ -1719,6 +1719,9 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # Category I fidelity divergence. compute_signal_parity subtracts this
         # count as an EXPECTED-MISS class.
         "late_bucket_skip_by_strategy": defaultdict(int),
+        # Issue #1308 — attribute broker refusals per strategy, not as suppression.
+        "order_rejected_by_strategy": defaultdict(int),
+        "order_rejected_reasons_by_strategy": defaultdict(list),
         # Issue #837 — per-strategy count of actionable signals the executor
         # rejected because the market had already run in the signal's favor past
         # the bracket-scaled tolerance since the signal bar closed
@@ -1842,6 +1845,19 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                 patterns["risk_block_breakdown"].append(line)
             elif "order_rejected" in line:
                 patterns["order_rejected"].append(line)
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    sid = int(m.group(1))
+                    reason_match = re.search(r"error=(.*)$", line)
+                    reason = reason_match.group(1).strip()[:200] if reason_match else "unknown"
+                    patterns["order_rejected_by_strategy"][sid] += 1
+                    patterns["order_rejected_reasons_by_strategy"][sid].append(reason)
+                else:
+                    print(
+                        f"order_rejected_parse_miss: unparseable marker "
+                        f"(missing strategy_id=): {line.strip()[:200]}",
+                        file=sys.stderr,
+                    )
             elif "signal_bar_dedup_skip" in line:
                 patterns["signal_bar_dedup_skip"] += 1
                 m = re.search(r"strategy_id=(\d+)", line)
@@ -4331,6 +4347,8 @@ def compute_signal_parity(
     stale_move_reject_counts = (
         log_info.get("stale_signal_move_reject_by_strategy", {}) if log_info else {}
     )
+    rejection_counts = log_info.get("order_rejected_by_strategy", {}) if log_info else {}
+    rejection_reasons = log_info.get("order_rejected_reasons_by_strategy", {}) if log_info else {}
     # #969 — (sid, reason) firm-floor first/last timestamps captured at
     # parse time. A protective reason's span clearing the 1800s session
     # coverage threshold elevates an explainable count-demoted finding to
@@ -4349,6 +4367,8 @@ def compute_signal_parity(
         backtest = bt_counts.get(sid) if run_backtests else None
         late_bucket_skips = int(late_skip_counts.get(sid, 0))
         stale_move_rejects = int(stale_move_reject_counts.get(sid, 0))
+        broker_rejections = int(rejection_counts.get(sid, 0))
+        broker_rejection_reasons = list(rejection_reasons.get(sid, []) or [])
 
         # max(...,0) defends against the rare case where a position was
         # opened from a stale signal carried across an executor restart
@@ -4424,6 +4444,12 @@ def compute_signal_parity(
             and explainable_gate_hits >= emitted_but_not_executed
             and not loud_config_gate_fired
         )
+        # #1308 — broker-side attribution; leave gap and gate explainability intact.
+        emitted_gap_broker_rejected = (
+            emitted_but_not_executed >= 1
+            and broker_rejections >= emitted_but_not_executed
+            and not loud_config_gate_fired
+        )
         expected_gap_explainable = (
             expected_but_not_emitted >= 1
             and explainable_gate_hits >= (
@@ -4492,6 +4518,9 @@ def compute_signal_parity(
             # #837 — EXPECTED-MISS observability: stale-signal move-rejects also
             # subtracted (raw - late - stale_move = reported).
             "stale_move_rejects": stale_move_rejects,
+            "broker_rejections": broker_rejections,
+            "broker_rejection_reasons": broker_rejection_reasons,
+            "emitted_gap_broker_rejected": emitted_gap_broker_rejected,
             "suppression_gates_fired": gates,
             "top_gate": top_gate,
             "data_fresh": data_fresh,                  # legacy bool
@@ -4558,6 +4587,7 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
         # #837: same visibility guarantee for a row fully explained by a
         # stale-signal move-reject EXPECTED-MISS subtraction.
         or r.get("stale_move_rejects", 0) > 0
+        or r.get("broker_rejections", 0) > 0
     ]
     if interesting:
         lines.append(
@@ -4575,11 +4605,14 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                 if r["top_gate"] else ""
             )
             explain_flag = "  [explainable]" if r["explainable"] else ""
+            broker_rejected_flag = (
+                "  [broker-rejected]" if r.get("emitted_gap_broker_rejected") else ""
+            )
             lines.append(
                 f"  {r['strategy_id']:>4}  {r['signals_emitted_today']:>4}  "
                 f"{r['signals_executed_today']:>4}  {bt_cell:>4}  "
                 f"{r['emitted_but_not_executed']:>7}  "
-                f"{r['expected_but_not_emitted']:>7}  {gate_cell}{explain_flag}"
+                f"{r['expected_but_not_emitted']:>7}  {gate_cell}{explain_flag}{broker_rejected_flag}"
             )
     else:
         lines.append("  (no non-bench strategies had signals or fills today)")
@@ -4600,6 +4633,20 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                 f"id={r['strategy_id']}(raw={r.get('expected_but_not_emitted_raw', r['expected_but_not_emitted'])}"
                 f"-late={r['late_bucket_skips']}→{r['expected_but_not_emitted']})"
                 for r in sorted(late_rows, key=lambda x: x["strategy_id"])
+            )
+        )
+
+    # #1308 — show partial coverage too; it remains a Category I finding.
+    rejection_rows = [r for r in non_bench if r.get("broker_rejections", 0) > 0]
+    if rejection_rows:
+        lines.append(
+            "  ℹ #1308 broker-rejection attribution: "
+            + "; ".join(
+                f"id={r['strategy_id']}(emit_gap={r['emitted_but_not_executed']}, "
+                f"rejected={r['broker_rejections']}, reasons="
+                f"{(', '.join(dict.fromkeys(r.get('broker_rejection_reasons', []) or []))[:200] or 'unknown')}; "
+                f"{'fully-covered gap demoted from Category I' if r.get('emitted_gap_broker_rejected') else 'partial coverage; Category I remains eligible'})"
+                for r in sorted(rejection_rows, key=lambda x: x["strategy_id"])
             )
         )
 
@@ -4690,7 +4737,11 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
         if r["is_bench"]:
             continue
         emitted_gap_explainable = r.get("emitted_gap_explainable", r["explainable"])
-        if r["emitted_but_not_executed"] >= 1 and not emitted_gap_explainable:
+        if (
+            r["emitted_but_not_executed"] >= 1
+            and not emitted_gap_explainable
+            and not r.get("emitted_gap_broker_rejected", False)
+        ):
             loud_config_gate = _loud_firm_floor_config_gate(
                 r.get("suppression_gates_fired")
             )
@@ -4705,6 +4756,12 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                 )
                 if loud_config_gate else ""
             )
+            broker_rejection_detail = ""
+            if r.get("broker_rejections", 0) > 0:
+                reasons = ", ".join(dict.fromkeys(r.get("broker_rejection_reasons", []) or []))[:200] or "unknown"
+                broker_rejection_detail = (
+                    f" Broker rejected {r['broker_rejections']} order(s): {reasons}."
+                )
             findings.append({
                 "kind": "I_SUPPRESSION_DIVERGENCE",
                 "strategy_id": r["strategy_id"],
@@ -4716,6 +4773,7 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                     f"Engine emitted {r['signals_emitted_today']} signal(s) but only "
                     f"{r['signals_executed_today']} reached the broker. Top gate: "
                     f"{hard_top_gate or 'unknown'}."
+                    f"{broker_rejection_detail}"
                     f"{loud_config_detail}"
                 ),
             })

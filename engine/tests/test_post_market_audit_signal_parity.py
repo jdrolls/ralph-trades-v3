@@ -2047,3 +2047,73 @@ def test_969_fixture_loud_config_parse_compute_render_jsonl_telegram(
     assert f"Loud firm-floor config failure `{config_gate}`" in text
     assert "record top_gate remains `firm_floor_stale_snapshot`" in text
     assert "intentionally prevented protective-count D_RISK_GATE demotion" in text
+
+
+def _compute_1308_record(mod, emitted, executed, rejections=1, gates=None):
+    log_info = {
+        "signal_emit_by_strategy": {407: emitted},
+        "suppression_gates_by_strategy": {407: gates or {}},
+        "order_rejected_by_strategy": {407: rejections},
+        "order_rejected_reasons_by_strategy": {407: ["Failed to quote instrument MNQ SEP26"]},
+    }
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        return mod.compute_signal_parity(
+            [_strategy_tuple(407, "MNQ.v.0")], _pos_map_with(407, executed),
+            log_info, set(), date(2026, 7, 28), False,
+        )[0]
+
+
+def test_1308_parse_executor_logs_attributes_rejection(monkeypatch):
+    mod = load_post_market_audit_module()
+    fixture = (
+        "2026-07-28 14:00:07,590 ERROR src.live.executor: order_rejected: "
+        "strategy_id=407 instrument=MNQ.v.0 error=Failed to quote instrument MNQ SEP26\n"
+    )
+    _patch_journalctl_fixture(monkeypatch, mod, fixture)
+    patterns = mod.parse_executor_logs("2026-07-28", target_date=date(2026, 7, 28))
+    assert patterns["order_rejected_by_strategy"][407] == 1
+    assert "Failed to quote instrument MNQ SEP26" in patterns["order_rejected_reasons_by_strategy"][407]
+    assert patterns["order_rejected"] == [fixture.strip()]
+
+
+def test_1308_parse_executor_logs_rejection_parse_miss_is_loud(monkeypatch, capsys):
+    mod = load_post_market_audit_module()
+    _patch_journalctl_fixture(monkeypatch, mod, "ERROR order_rejected: error=quote failure\n")
+    patterns = mod.parse_executor_logs("2026-07-28", target_date=date(2026, 7, 28))
+    assert "order_rejected_parse_miss" in capsys.readouterr().err
+    assert not patterns["order_rejected_by_strategy"]
+
+
+def test_1308_compute_fully_covered_rejection_preserves_gate_fields():
+    r = _compute_1308_record(load_post_market_audit_module(), 5, 4)
+    assert r["emitted_but_not_executed"] == 1
+    assert r["broker_rejections"] == 1
+    assert r["emitted_gap_broker_rejected"] is True
+    assert r["explainable"] is False
+    assert r["emitted_gap_explainable"] is False
+
+
+def test_1308_render_fully_covered_rejection_demotes_with_attribution():
+    mod = load_post_market_audit_module()
+    lines, findings = mod.render_signal_parity([_compute_1308_record(mod, 5, 4)])
+    assert not any(f["kind"] == "I_SUPPRESSION_DIVERGENCE" for f in findings)
+    assert any("#1308 broker-rejection attribution" in line and "id=407" in line and "Failed to quote instrument MNQ SEP26" in line for line in lines)
+
+
+def test_1308_partial_rejection_cover_remains_category_i():
+    mod = load_post_market_audit_module()
+    r = _compute_1308_record(mod, 6, 4)
+    _lines, findings = mod.render_signal_parity([r])
+    hard = [f for f in findings if f["kind"] == "I_SUPPRESSION_DIVERGENCE"]
+    assert r["emitted_gap_broker_rejected"] is False
+    assert len(hard) == 1
+    assert "Broker rejected 1 order(s): Failed to quote instrument MNQ SEP26." in hard[0]["detail"]
+
+
+def test_1308_loud_config_gate_prevents_rejection_demotion():
+    mod = load_post_market_audit_module()
+    config_gate = next(iter(mod.FIRM_FLOOR_LOUD_CONFIG_GATES))
+    r = _compute_1308_record(mod, 5, 4, gates={config_gate: 1})
+    _lines, findings = mod.render_signal_parity([r])
+    assert r["emitted_gap_broker_rejected"] is False
+    assert any(f["kind"] == "I_SUPPRESSION_DIVERGENCE" for f in findings)
