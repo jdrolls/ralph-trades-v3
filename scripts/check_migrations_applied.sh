@@ -23,6 +23,9 @@
 # complementary; neither should replace the other.
 # KNOWN LIMIT: Declarations must keep `CREATE [OR REPLACE] FUNCTION <name>(` on
 # one line; split declarations are rejected loudly rather than skipped silently.
+# Identifier folding follows PostgreSQL: unquoted names are lowercased, while
+# double-quoted names have their quotes stripped but retain their exact case.
+# Never blanket-lowercase live names; pg_proc.proname is authoritative.
 # =============================================================================
 set -euo pipefail
 
@@ -42,6 +45,28 @@ fi
 fatal() {
     echo "FATAL: $*" >&2
     exit 2
+}
+
+# PostgreSQL folds unquoted identifiers but preserves the contents of quoted
+# identifiers. Callers pass one identifier token, not a schema-qualified name.
+normalize_identifier() {
+    local identifier="$1"
+
+    if [[ "$identifier" == \"*\" && "$identifier" == *\" ]]; then
+        printf '%s\n' "${identifier:1:${#identifier}-2}"
+    else
+        printf '%s\n' "$identifier" | tr '[:upper:]' '[:lower:]'
+    fi
+}
+
+# Extract the function token from a matched CREATE/DROP fragment, then apply
+# PostgreSQL identifier folding. Schema qualification is discarded separately.
+normalize_declaration_name() {
+    local declaration="$1"
+    local identifier
+
+    identifier="$(printf '%s' "$declaration" | sed -E 's/.*\.[[:space:]]*//; s/.*[[:space:]]+//')"
+    normalize_identifier "$identifier"
 }
 
 # Accept the PostgreSQL identifier forms used by migrations, including quoted
@@ -190,13 +215,20 @@ for migration in $MIGRATIONS_GLOB; do
 
     while IFS= read -r declaration; do
         extracted_declaration_count=$((extracted_declaration_count + 1))
-        function_name="$(printf '%s' "$declaration" | tr '[:upper:]' '[:lower:]' | sed -E 's/.*\.[[:space:]]*//; s/.*[[:space:]]+//; s/^"//; s/"$//')"
-        function_identifier="(\"${function_name}\"|${function_name})"
-        create_pattern="create[[:space:]]+((or[[:space:]]+replace)[[:space:]]+)?function[[:space:]]+(${PUBLIC_SCHEMA}[[:space:]]*\.[[:space:]]*)?${function_identifier}([[:space:]]*\(|[^[:alnum:]_]|$)"
-        drop_pattern="drop[[:space:]]+function([[:space:]]+if[[:space:]]+exists)?[[:space:]]+(${PUBLIC_SCHEMA}[[:space:]]*\.[[:space:]]*)?${function_identifier}([[:space:]]*\(|[^[:alnum:]_]|$)"
+        function_name="$(normalize_declaration_name "$declaration")"
 
-        if grep -Ein "$create_pattern" "$migration" > "$CREATE_MATCHES_FILE"; then
-            last_create_line="$(awk -F: 'NR == 1 || $1 > line { line = $1 } END { print line }' "$CREATE_MATCHES_FILE")"
+        # Locate the matching declaration by its PostgreSQL-normalized name,
+        # rather than with case-insensitive grep: quoted Foo and unquoted foo
+        # are distinct identifiers.
+        if grep -Ein "$CREATE_FUNCTION_RE" "$migration" > "$CREATE_MATCHES_FILE"; then
+            last_create_line=""
+            while IFS=: read -r candidate_line candidate_text; do
+                candidate_declaration="$(printf '%s\n' "$candidate_text" | grep -Eio "$CREATE_FUNCTION_RE" | head -n 1)"
+                [[ -n "$candidate_declaration" ]] || continue
+                [[ "$(normalize_declaration_name "$candidate_declaration")" == "$function_name" ]] || continue
+                [[ -z "$last_create_line" || "$candidate_line" -gt "$last_create_line" ]] && last_create_line="$candidate_line"
+            done < "$CREATE_MATCHES_FILE"
+            [[ -n "$last_create_line" ]] || fatal "failed to locate extracted function declaration in migration: $migration"
         else
             grep_status=$?
             (( grep_status == 1 )) || fatal "failed to inspect function declarations in migration: $migration"
@@ -205,9 +237,16 @@ for migration in $MIGRATIONS_GLOB; do
 
         # A same-file DROP only suppresses a declaration when it starts a SQL
         # statement line after comments and dollar-quoted bodies are removed.
-        if grep -Ein "^[[:space:]]*${drop_pattern}" "$DROP_SCAN_FILE" > "$DROP_MATCHES_FILE"; then
-            last_drop_line="$(awk -F: 'NR == 1 || $1 > line { line = $1 } END { print line }' "$DROP_MATCHES_FILE")"
-            if (( last_drop_line > last_create_line )); then
+        # Compare normalized names exactly to preserve quoted-identifier case.
+        if grep -Ein "^[[:space:]]*drop[[:space:]]+function([[:space:]]+if[[:space:]]+exists)?[[:space:]]+(${PUBLIC_SCHEMA}[[:space:]]*\.[[:space:]]*)?${SQL_IDENTIFIER}([[:space:]]*\(|[^[:alnum:]_]|$)" "$DROP_SCAN_FILE" > "$DROP_MATCHES_FILE"; then
+            last_drop_line=""
+            while IFS=: read -r candidate_line candidate_text; do
+                candidate_declaration="$(printf '%s\n' "$candidate_text" | grep -Eio "drop[[:space:]]+function([[:space:]]+if[[:space:]]+exists)?[[:space:]]+(${PUBLIC_SCHEMA}[[:space:]]*\.[[:space:]]*)?${SQL_IDENTIFIER}" | head -n 1)"
+                [[ -n "$candidate_declaration" ]] || continue
+                [[ "$(normalize_declaration_name "$candidate_declaration")" == "$function_name" ]] || continue
+                [[ -z "$last_drop_line" || "$candidate_line" -gt "$last_drop_line" ]] && last_drop_line="$candidate_line"
+            done < "$DROP_MATCHES_FILE"
+            if [[ -n "$last_drop_line" ]] && (( last_drop_line > last_create_line )); then
                 echo "info: skipped same-file drop: ${migration}:${function_name}"
                 continue
             fi
@@ -232,7 +271,7 @@ if ! live_output="$(eval "$RALPH_LIVE_FUNCTIONS_CMD")"; then
 fi
 
 while IFS= read -r live_name; do
-    live_name="$(printf '%s' "$live_name" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+    live_name="$(printf '%s' "$live_name" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
     [[ -n "$live_name" ]] || continue
     printf '%s\n' "$live_name" >> "$LIVE_FUNCTIONS_RAW_FILE"
 done <<< "$live_output"
@@ -293,7 +332,7 @@ while IFS=$'\t' read -r migration function_name precondition status note extra |
             ;;
     esac
 
-    function_name="$(printf '%s' "$function_name" | tr '[:upper:]' '[:lower:]')"
+    function_name="$(normalize_identifier "$function_name")"
     if (( precondition_holds )); then
         printf '%s\n' "$function_name" >> "$DEFERRED_HOLDING_FILE"
         deferred_count=$((deferred_count + 1))

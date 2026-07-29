@@ -248,6 +248,49 @@ run_check "cat $FIXTURE/live-functions.txt"
 ok "quoted DROP suppresses quoted CREATE"
 
 setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+printf 'CREATE FUNCTION "Foo"() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;\n' > "$FIXTURE/scripts/migrate_2026-07-31_quoted_case_sensitive.sql"
+printf 'foo\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"MISSING IN PROD: Foo"* && "$OUTPUT" != *'MISSING IN PROD: "Foo"'* ]] || die "quoted Foo must not silently match lowercase foo: $OUTPUT"
+ok "quoted declaration is case-sensitive and fails loudly"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+printf 'CREATE FUNCTION "Foo"() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;\n' > "$FIXTURE/scripts/migrate_2026-08-01_quoted_exact_case.sql"
+printf 'Foo\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "0" ]] || die "quoted Foo must match an exact-case live name: $OUTPUT"
+ok "quoted declaration matches its exact-case live function"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+printf 'CREATE OR REPLACE FUNCTION MyFunc() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;\n' > "$FIXTURE/scripts/migrate_2026-08-02_unquoted_fold.sql"
+printf 'myfunc\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "0" ]] || die "unquoted MyFunc must fold to lowercase: $OUTPUT"
+ok "unquoted declaration still folds"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+printf 'CREATE FUNCTION MyFunc() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;\n' > "$FIXTURE/scripts/migrate_2026-08-03_unquoted_case_mismatch.sql"
+printf 'MyFunc\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"MISSING IN PROD: myfunc"* ]] || die "unquoted MyFunc must not match case-preserved live MyFunc: $OUTPUT"
+ok "unquoted declaration does not match a differently-cased live entry"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+cat > "$FIXTURE/scripts/migrate_2026-08-04_quoted_drop_case.sql" <<'SQL'
+CREATE FUNCTION "Foo"() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
+DROP FUNCTION IF EXISTS "foo"();
+SQL
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"MISSING IN PROD: Foo"* && "$OUTPUT" != *"skipped same-file drop"* ]] || die "quoted lowercase DROP must not suppress quoted Foo CREATE: $OUTPUT"
+ok "quoted DROP suppresses only the same-case quoted CREATE"
+
+setup_fixture
 cat > "$FIXTURE/scripts/migrate_2026-07-26_split_declaration.sql" <<'SQL'
 CREATE OR REPLACE
 FUNCTION foo() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
