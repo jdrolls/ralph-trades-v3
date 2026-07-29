@@ -247,6 +247,57 @@ run_check "cat $FIXTURE/live-functions.txt"
 [[ "$STATUS" == "0" && "$OUTPUT" == *"skipped same-file drop"* ]] || die "quoted DROP FUNCTION after quoted CREATE must suppress foo: $OUTPUT"
 ok "quoted DROP suppresses quoted CREATE"
 
+setup_fixture
+cat > "$FIXTURE/scripts/migrate_2026-07-26_split_declaration.sql" <<'SQL'
+CREATE OR REPLACE
+FUNCTION foo() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
+SQL
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+printf 'foo\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "2" && "$OUTPUT" == *"migrate_2026-07-26_split_declaration.sql:1"* && "$OUTPUT" == *"declaration spans lines"* ]] || die "split CREATE OR REPLACE FUNCTION must fail closed: $OUTPUT"
+ok "split CREATE OR REPLACE FUNCTION declaration fails closed"
+
+setup_fixture
+cat > "$FIXTURE/scripts/migrate_2026-07-27_bare_split_declaration.sql" <<'SQL'
+CREATE
+FUNCTION foo() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
+SQL
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+printf 'foo\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "2" && "$OUTPUT" == *"migrate_2026-07-27_bare_split_declaration.sql:1"* && "$OUTPUT" == *"declaration spans lines"* ]] || die "split bare CREATE FUNCTION must fail closed: $OUTPUT"
+ok "split bare CREATE FUNCTION declaration fails closed"
+
+setup_fixture
+cat >> "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql" <<'SQL'
+-- historically this was CREATE OR REPLACE
+FUNCTION historical_helper() RETURNS void;
+SQL
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "0" ]] || die "split declaration text in a line comment must not fail closed: $OUTPUT"
+ok "split declaration text in a line comment does not trigger the detector"
+
+setup_fixture
+cat >> "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION body_example() RETURNS void AS $body$
+CREATE OR REPLACE
+FUNCTION historical_helper() RETURNS void;
+$body$ LANGUAGE sql;
+SQL
+printf 'body_example\n' >> "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "0" ]] || die "split declaration text in a dollar-quoted body must not fail closed: $OUTPUT"
+ok "split declaration text in a dollar-quoted body does not trigger the detector"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+printf 'CREATE OR REPLACE FUNCTION foo() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;\n' > "$FIXTURE/scripts/migrate_2026-07-30_single_line_declaration.sql"
+printf 'foo\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "0" ]] || die "single-line declaration must remain green: $OUTPUT"
+ok "single-line declaration remains unaffected"
+
 if [[ "$(id -u)" -eq 0 ]]; then
     echo "  ↷ skipped (root) unreadable migration fails closed"
 else

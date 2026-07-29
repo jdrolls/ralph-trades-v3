@@ -21,6 +21,8 @@
 # proname(identity_arguments) and diffs the committed fixture, where a missing
 # overload surfaces as a Functions REMOVED drift alert. The checks are
 # complementary; neither should replace the other.
+# KNOWN LIMIT: Declarations must keep `CREATE [OR REPLACE] FUNCTION <name>(` on
+# one line; split declarations are rejected loudly rather than skipped silently.
 # =============================================================================
 set -euo pipefail
 
@@ -147,6 +149,36 @@ for migration in $MIGRATIONS_GLOB; do
         }
     ' "$migration" > "$DROP_SCAN_FILE"; then
         fatal "failed to prepare function drop scan for migration: $migration"
+    fi
+
+    # grep extracts declarations one physical line at a time. Detect a CREATE
+    # prefix that continues with FUNCTION on the next sanitized line rather than
+    # silently omitting a valid but unreadable declaration.
+    if ! split_declaration_line="$(awk '
+        {
+            line = tolower($0)
+            if (pending_create_line) {
+                if (line ~ /^[[:space:]]*function([^[:alnum:]_]|$)/) {
+                    print pending_create_line
+                    exit
+                }
+                if (line !~ /^[[:space:]]*$/) {
+                    pending_create_line = 0
+                }
+            }
+            # The whitespace after `create` must be OPTIONAL: a line that is exactly
+            # `CREATE` (bare, no trailing space) is the split-declaration case too, and
+            # requiring [[:space:]]+ here made it fall through to the generic
+            # zero-declaration guard with a much less useful message.
+            if (line ~ /(^|[^[:alnum:]_])create([[:space:]]+or[[:space:]]+replace)?[[:space:]]*$/) {
+                pending_create_line = NR
+            }
+        }
+    ' "$DROP_SCAN_FILE")"; then
+        fatal "failed to inspect split function declarations in migration: $migration"
+    fi
+    if [[ -n "$split_declaration_line" ]]; then
+        fatal "migration declaration spans lines and therefore cannot be extracted: ${migration}:${split_declaration_line}; put CREATE [OR REPLACE] FUNCTION <name>( on a single line so the check can see it"
     fi
 
     if grep -Eio "$CREATE_FUNCTION_RE" "$migration" > "$DECLARATIONS_FILE"; then
