@@ -23,6 +23,13 @@
 # complementary; neither should replace the other.
 # KNOWN LIMIT: Declarations must keep `CREATE [OR REPLACE] FUNCTION <name>(` on
 # one line; split declarations are rejected loudly rather than skipped silently.
+# Declaration extraction and DROP scanning deliberately use two sanitized
+# views of each migration. The CREATE view strips comments but retains
+# dollar-quoted regions: migrate_2026-07-17_evidence_velocity_bench_reconciliation.sql
+# creates evidence_velocity_ledger_reconciliation_immutable inside DO $$ ... $$,
+# so stripping bodies would silently miss a real declaration. The DROP view also
+# strips dollar-quoted regions, so DROP text in function bodies cannot suppress a
+# declaration. Both views preserve physical line numbers for ordering comparisons.
 # Identifier folding follows PostgreSQL: unquoted names are lowercased, while
 # double-quoted names have their quotes stripped but retain their exact case.
 # Never blanket-lowercase live names; pg_proc.proname is authoritative.
@@ -93,20 +100,17 @@ extracted_declaration_count=0
 DECLARATIONS_FILE="$WORK_DIR/declarations.txt"
 CREATE_MATCHES_FILE="$WORK_DIR/create-matches.txt"
 DROP_MATCHES_FILE="$WORK_DIR/drop-matches.txt"
+CREATE_SCAN_FILE="$WORK_DIR/create-scan.sql"
 DROP_SCAN_FILE="$WORK_DIR/drop-scan.sql"
-for migration in $MIGRATIONS_GLOB; do
-    [[ -f "$migration" ]] || continue
-    matched_file_count=$((matched_file_count + 1))
-    [[ -r "$migration" ]] || fatal "migration file is not readable: $migration"
 
-    # Preserve physical line numbers while removing SQL that cannot be a real
-    # top-level DROP statement. A raw grep sees `-- DROP FUNCTION ...` line
-    # comments, `/* ... */` block comments, and dollar-quoted function bodies,
-    # which can suppress a still-persistent declaration and make this checker
-    # fail open. The comment removal is deliberately simple: line comments
-    # beginning with -- or following whitespace are sufficient for
-    # migration-style SQL and retain line count.
-    if ! awk '
+# sanitize_migration <strip-dollar-quoted-regions> <migration>
+# Leaves one output line per input line so CREATE and DROP line numbers remain
+# comparable even when their views deliberately retain different SQL text.
+sanitize_migration() {
+    local strip_dollar_quoted="$1"
+    local migration="$2"
+
+    awk -v strip_dollar_quoted="$strip_dollar_quoted" '
         function line_comment_start(line) {
             if (match(line, /^[[:space:]]*--/)) {
                 return RSTART
@@ -145,7 +149,7 @@ for migration in $MIGRATIONS_GLOB; do
                 } else {
                     block_start = index(line, "/*")
                     dollar_start = 0
-                    if (match(line, /\$\$|\$[[:alpha:]_][[:alnum:]_]*\$/)) {
+                    if (strip_dollar_quoted && match(line, /\$\$|\$[[:alpha:]_][[:alnum:]_]*\$/)) {
                         dollar_start = RSTART
                         dollar_delimiter = substr(line, RSTART, RLENGTH)
                     }
@@ -172,7 +176,20 @@ for migration in $MIGRATIONS_GLOB; do
             }
             print visible
         }
-    ' "$migration" > "$DROP_SCAN_FILE"; then
+    ' "$migration"
+}
+
+for migration in $MIGRATIONS_GLOB; do
+    [[ -f "$migration" ]] || continue
+    matched_file_count=$((matched_file_count + 1))
+    [[ -r "$migration" ]] || fatal "migration file is not readable: $migration"
+
+    # CREATE extraction must retain executable declarations inside DO $$ ... $$.
+    # DROP scanning removes those bodies so body text cannot act like a DROP.
+    if ! sanitize_migration 0 "$migration" > "$CREATE_SCAN_FILE"; then
+        fatal "failed to prepare function create extraction for migration: $migration"
+    fi
+    if ! sanitize_migration 1 "$migration" > "$DROP_SCAN_FILE"; then
         fatal "failed to prepare function drop scan for migration: $migration"
     fi
 
@@ -182,6 +199,15 @@ for migration in $MIGRATIONS_GLOB; do
     if ! split_declaration_line="$(awk '
         {
             line = tolower($0)
+            # The CREATE view retains DO bodies, where declarations execute, but
+            # function-source text is not a declaration. Skip a dollar-quoted
+            # function body while continuing to inspect the enclosing DO block.
+            if (function_body_delimiter != "") {
+                if (index($0, function_body_delimiter) > 0) {
+                    function_body_delimiter = ""
+                }
+                next
+            }
             if (pending_create_line) {
                 if (line ~ /^[[:space:]]*function([^[:alnum:]_]|$)/) {
                     print pending_create_line
@@ -198,15 +224,25 @@ for migration in $MIGRATIONS_GLOB; do
             if (line ~ /(^|[^[:alnum:]_])create([[:space:]]+or[[:space:]]+replace)?[[:space:]]*$/) {
                 pending_create_line = NR
             }
+            if (match(line, /create[[:space:]]+((or[[:space:]]+replace)[[:space:]]+)?function/)) {
+                after_function = substr($0, RSTART + RLENGTH)
+                if (match(after_function, /\$\$|\$[[:alpha:]_][[:alnum:]_]*\$/)) {
+                    candidate_delimiter = substr(after_function, RSTART, RLENGTH)
+                    after_delimiter = substr(after_function, RSTART + RLENGTH)
+                    if (index(after_delimiter, candidate_delimiter) == 0) {
+                        function_body_delimiter = candidate_delimiter
+                    }
+                }
+            }
         }
-    ' "$DROP_SCAN_FILE")"; then
+    ' "$CREATE_SCAN_FILE")"; then
         fatal "failed to inspect split function declarations in migration: $migration"
     fi
     if [[ -n "$split_declaration_line" ]]; then
         fatal "migration declaration spans lines and therefore cannot be extracted: ${migration}:${split_declaration_line}; put CREATE [OR REPLACE] FUNCTION <name>( on a single line so the check can see it"
     fi
 
-    if grep -Eio "$CREATE_FUNCTION_RE" "$migration" > "$DECLARATIONS_FILE"; then
+    if grep -Eio "$CREATE_FUNCTION_RE" "$CREATE_SCAN_FILE" > "$DECLARATIONS_FILE"; then
         :
     else
         grep_status=$?
@@ -220,7 +256,7 @@ for migration in $MIGRATIONS_GLOB; do
         # Locate the matching declaration by its PostgreSQL-normalized name,
         # rather than with case-insensitive grep: quoted Foo and unquoted foo
         # are distinct identifiers.
-        if grep -Ein "$CREATE_FUNCTION_RE" "$migration" > "$CREATE_MATCHES_FILE"; then
+        if grep -Ein "$CREATE_FUNCTION_RE" "$CREATE_SCAN_FILE" > "$CREATE_MATCHES_FILE"; then
             last_create_line=""
             while IFS=: read -r candidate_line candidate_text; do
                 candidate_declaration="$(printf '%s\n' "$candidate_text" | grep -Eio "$CREATE_FUNCTION_RE" | head -n 1)"

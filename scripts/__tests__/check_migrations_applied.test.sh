@@ -341,6 +341,72 @@ run_check "cat $FIXTURE/live-functions.txt"
 [[ "$STATUS" == "0" ]] || die "single-line declaration must remain green: $OUTPUT"
 ok "single-line declaration remains unaffected"
 
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+printf 'CREATE /* note */ OR REPLACE FUNCTION foo() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;\n' > "$FIXTURE/scripts/migrate_2026-08-05_inline_block_or_replace.sql"
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"MISSING IN PROD: foo"* ]] || die "inline block comment in CREATE OR REPLACE must extract foo: $OUTPUT"
+ok "inline block comment in CREATE OR REPLACE is extracted"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+printf 'CREATE /* note */ FUNCTION foo() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;\n' > "$FIXTURE/scripts/migrate_2026-08-06_inline_block_simple.sql"
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"MISSING IN PROD: foo"* ]] || die "inline block comment in CREATE FUNCTION must extract foo: $OUTPUT"
+ok "inline block comment in CREATE FUNCTION is extracted"
+
+setup_fixture
+printf '%s\n' '-- CREATE OR REPLACE FUNCTION commented_out() RETURNS void;' > "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "2" && "$OUTPUT" == *"no function declarations extracted from migration glob"* ]] || die "line-comment CREATE must not be extracted: $OUTPUT"
+ok "line-comment CREATE is not extracted"
+
+# Real-world case: migrate_2026-07-17_evidence_velocity_bench_reconciliation.sql
+# creates a function inside a DO $$ ... $$ block.
+setup_fixture
+cat > "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql" <<'SQL'
+DO $$
+CREATE OR REPLACE FUNCTION body_only() RETURNS void;
+$$;
+SQL
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"MISSING IN PROD: body_only"* ]] || die "CREATE FUNCTION inside DO block must be extracted and fail when absent: $OUTPUT"
+ok "CREATE FUNCTION inside a DO dollar-quoted block is a declaration"
+
+setup_fixture
+cat > "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql" <<'SQL'
+DO $$
+    CREATE OR REPLACE FUNCTION foo() RETURNS trigger LANGUAGE plpgsql AS $f$
+    BEGIN
+        RETURN NEW;
+    END
+    $f$;
+END $$;
+SQL
+printf 'foo\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "0" ]] || die "nested dollar-quote DO shape must find a present foo: $OUTPUT"
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"MISSING IN PROD: foo"* ]] || die "nested dollar-quote DO shape must fail when foo is absent: $OUTPUT"
+ok "nested dollar-quote DO shape extracts foo"
+
+setup_fixture
+cat > "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql" <<'SQL'
+CREATE FUNCTION real_function() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
+-- CREATE FUNCTION commented_out() RETURNS void;
+SQL
+printf 'real_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "0" ]] || die "commented-out declaration must not affect a present real declaration: $OUTPUT"
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"MISSING IN PROD: real_function"* && "$OUTPUT" != *"commented_out"* ]] || die "only the real declaration must be checked when absent: $OUTPUT"
+ok "real declaration plus commented-out declaration extracts only the real one"
+
 if [[ "$(id -u)" -eq 0 ]]; then
     echo "  ↷ skipped (root) unreadable migration fails closed"
 else
