@@ -144,7 +144,7 @@ async def test_ac3_specific_attribution_precedes_flatten_and_stamp_is_best_effor
     with patch("src.live.executor.get_db", side_effect=RuntimeError("DB unavailable")):
         with caplog.at_level(logging.WARNING, logger="src.live.executor"):
             StrategyExecutor._stamp_position_close_reason(
-                MagicMock(id=755), _CLOSE_REASON_NAKED_BRACKET, pos_id=123,
+                _make_stub(), strategy, _CLOSE_REASON_NAKED_BRACKET, pos_id=123,
             )
     assert any("position_close_reason_stamp_failed" in record.message for record in caplog.records)
 
