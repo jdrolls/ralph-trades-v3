@@ -44,7 +44,7 @@ from src.learning import (
     RefinementOptimizer,
     RefinementResult,
 )
-from src.learning.realism import check_sl_floor, compute_bar_range_realism_score  # Issues #314, #657
+from src.learning.realism import check_sl_floor, compute_bar_range_realism_score, load_instrument_sl_floors  # Issues #314, #657, #1336
 from src.core.apex import (
     evaluate_strategy_for_apex,
     evaluate_strategy_for_apex_v310,
@@ -191,6 +191,8 @@ class RalphEngine:
             contract_sizes=contract_sizes,
             instrument_contract_sizes=instrument_contract_sizes,
             instrument_param_overrides=INSTRUMENT_PARAM_OVERRIDES,
+            # Issue #1336: One-shot startup read; floor changes require engine restart.
+            instrument_sl_floors=load_instrument_sl_floors(),
         )
 
         self.regime_detector = create_default_detector()

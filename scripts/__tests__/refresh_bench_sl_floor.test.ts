@@ -36,6 +36,18 @@ describe('slFloorVerdict — fail-closed sl-floor predicate', () => {
     expect(slFloorVerdict(9, 10)).toEqual({ ok: false, reason: 'sub_sl_floor' });
   });
 
+  test('issue #1336 seat 755: PL sl_ticks=14 is sub-floor at the measured 20-tick floor', () => {
+    expect(slFloorVerdict(14, 20)).toEqual({ ok: false, reason: 'sub_sl_floor' });
+  });
+
+  test('PL measured-floor boundary passes at sl_ticks=20', () => {
+    expect(slFloorVerdict(20, 20)).toEqual({ ok: true });
+  });
+
+  test('RTY remains allowed when its slippage-dominated floor is 10', () => {
+    expect(slFloorVerdict(11, 10)).toEqual({ ok: true });
+  });
+
   test('unknown floor fails CLOSED (not allowed)', () => {
     expect(slFloorVerdict(20, null)).toEqual({ ok: false, reason: 'sl_floor_unknown' });
     expect(slFloorVerdict(20, NaN)).toEqual({ ok: false, reason: 'sl_floor_unknown' });
