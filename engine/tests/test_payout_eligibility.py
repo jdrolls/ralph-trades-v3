@@ -14,7 +14,9 @@ from src.jobs.payout_eligibility import (
     DailyPnl,
     EndOfDayBalance,
     PayoutRecord,
+    PriorSnapshot,
     activation_sla_alert,
+    classify_transition,
     compute_eligibility,
     derive_daily_pnl,
     build_telegram_message,
@@ -209,6 +211,12 @@ def notification_result(**overrides: object) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
+def transition_result(**overrides: object) -> SimpleNamespace:
+    values: dict[str, object] = {"verdict": "eligible", "account_id": 24, "withdrawable_amount": Decimal("1500"), "binding_constraint": None, "binding_constraint_detail": None}
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
 def test_alerts_are_sent_when_no_funded_accounts_exist() -> None:
     assert should_notify([], ["🚨 alert"])
     assert build_telegram_message([], ["🚨 alert"]) == "🚨 alert"
@@ -217,6 +225,88 @@ def test_alerts_are_sent_when_no_funded_accounts_exist() -> None:
 def test_message_matches_the_legacy_single_account_format() -> None:
     result = notification_result(binding_constraint_detail="needs $10.00 additional profit")
     assert build_telegram_message([result], ["⚠️ alert"]) == "ELIGIBLE #24: withdrawable $1,500.00 — needs $10.00 additional profit\n⚠️ alert"
+
+
+def test_transition_not_eligible_to_eligible_is_newly_eligible_and_changed() -> None:
+    transition = classify_transition(PriorSnapshot(dt.date(2026, 7, 22), "not_eligible", "consistency"), transition_result())
+    assert transition.newly_eligible and transition.changed
+
+
+def test_transition_eligible_to_eligible_is_not_newly_eligible_or_changed() -> None:
+    transition = classify_transition(PriorSnapshot(dt.date(2026, 7, 22), "eligible", None), transition_result())
+    assert not transition.newly_eligible and not transition.changed
+
+
+def test_transition_no_prior_eligible_is_newly_eligible_not_changed() -> None:
+    transition = classify_transition(None, transition_result())
+    assert transition.newly_eligible and not transition.changed
+
+
+def test_transition_no_prior_not_eligible_is_not_newly_eligible_or_changed() -> None:
+    transition = classify_transition(None, transition_result(verdict="not_eligible", binding_constraint="consistency"))
+    assert not transition.newly_eligible and not transition.changed
+
+
+def test_transition_same_verdict_with_changed_blocker_is_changed() -> None:
+    transition = classify_transition(PriorSnapshot(dt.date(2026, 7, 22), "not_eligible", "consistency"), transition_result(verdict="not_eligible", binding_constraint="drawdown_buffer"))
+    assert transition.changed and not transition.newly_eligible
+
+
+def test_empty_or_missing_transitions_preserve_legacy_message() -> None:
+    results = [notification_result(), notification_result(account_id=25, verdict="not_eligible", withdrawable_amount=None, binding_constraint_detail="blocked")]
+    alerts = ["⚠️ alert"]
+    legacy = build_telegram_message(results, alerts)
+    assert legacy == build_telegram_message(results, alerts, {}) == build_telegram_message(results, alerts, None)
+    assert legacy == "ELIGIBLE #24: withdrawable $1,500.00\nNOT_ELIGIBLE #25: withdrawable unknown — blocked\n⚠️ alert"
+
+
+def test_newly_eligible_transition_prepends_headline_and_preserves_body() -> None:
+    result = transition_result()
+    message = build_telegram_message([result], [], {24: classify_transition(PriorSnapshot(dt.date(2026, 7, 22), "not_eligible", "consistency"), result)}, {24: "bulenox BX-M103090050562"})
+    assert message.startswith("🟢 PAYOUT ELIGIBLE")
+    assert "bulenox BX-M103090050562 (#24): withdrawable $1,500.00" in message
+    assert message.count("Action: open the firm dashboard and request this payout now.") == 1
+    assert "ELIGIBLE #24: withdrawable $1,500.00" in message
+
+
+def test_newly_eligible_body_line_has_no_redundant_change_marker() -> None:
+    result = transition_result()
+    transition = classify_transition(PriorSnapshot(dt.date(2026, 7, 22), "not_eligible", "consistency"), result)
+    message = build_telegram_message([result], [], {result.account_id: transition})
+    headline = "\n".join((
+        "🟢 PAYOUT ELIGIBLE — request the withdrawal",
+        "#24: withdrawable $1,500.00",
+        "Action: open the firm dashboard and request this payout now.",
+    ))
+    assert message.startswith(headline + "\n\n")
+    assert "[changed since" not in message
+    assert message.removeprefix(headline + "\n\n") == build_telegram_message([result], [])
+
+
+def test_newly_eligible_headline_without_label_uses_account_id() -> None:
+    result = transition_result()
+    message = build_telegram_message([result], [], {24: classify_transition(None, result)}, {})
+    assert "#24: withdrawable $1,500.00" in message
+    assert "\n#24: withdrawable $1,500.00" in message
+
+
+def test_two_newly_eligible_headline_lines_are_sorted_with_one_action() -> None:
+    first, second = transition_result(account_id=25), transition_result(account_id=24)
+    message = build_telegram_message([first, second], [], {25: classify_transition(None, first), 24: classify_transition(None, second)}, {24: "firm B", 25: "firm A"})
+    assert message.index("firm B (#24): withdrawable $1,500.00") < message.index("firm A (#25): withdrawable $1,500.00")
+    assert message.count("Action: open the firm dashboard and request this payout now.") == 1
+
+
+def test_changed_not_eligible_transition_adds_marker() -> None:
+    result = transition_result(verdict="not_eligible", binding_constraint="drawdown_buffer")
+    message = build_telegram_message([result], [], {24: classify_transition(PriorSnapshot(dt.date(2026, 7, 22), "not_eligible", None), result)})
+    assert "[changed since 2026-07-22: verdict not_eligible -> not_eligible; blocker none -> drawdown_buffer]" in message
+
+
+def test_unchanged_transition_has_no_marker_and_preserves_line() -> None:
+    result = transition_result(verdict="not_eligible", binding_constraint="consistency")
+    transition = classify_transition(PriorSnapshot(dt.date(2026, 7, 22), "not_eligible", "consistency"), result)
+    assert build_telegram_message([result], [], {24: transition}) == build_telegram_message([result], [])
 
 
 def test_chunking_keeps_every_chunk_under_the_limit_and_preserves_lines() -> None:
