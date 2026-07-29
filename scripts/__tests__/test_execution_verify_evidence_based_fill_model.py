@@ -42,6 +42,11 @@ def _run(pairs, fn=None, evidence_based=True):
         min_matched=len(pairs), expected_lag_secs=900.0,
         lag_price_move_fn=fn, entry_timing_mode="signal_close", lag_aware=True,
         evidence_based=evidence_based,
+        # #1323: #1247's regression tests assert the LEGACY entry_timing_mode-
+        # selected lag model, which still exists behind the htf_entry_index_fix
+        # flag. Pin the selection source so the suite tests the model it was
+        # written for instead of inheriting the rollout flag's current state.
+        backtest_entry_semantic="legacy",
     )
 
 
@@ -130,7 +135,12 @@ def test_legacy_positional_call_is_byte_identical():
     pairs = _inherited_exit_pairs([None] * 4)
     session = {"session_date": datetime.date(2026, 7, 15), "pairs": pairs,
                "unmatched_bt": 0, "unmatched_live": 0, "session_bars": [100, 101]}
+    # #1323 added keyword-only params AFTER this positional tail; the positional
+    # prefix is unchanged, which is what this test pins. The selection source is
+    # passed by keyword so the assertion tests the legacy lag model, not the
+    # rollout flag's current state.
     result = ev.accumulate_window([session], BAND, TICK, 120, False, len(pairs), False,
-                                  900.0, None, "signal_close", True)
+                                  900.0, None, "signal_close", True,
+                                  backtest_entry_semantic="legacy")
     assert result["entry_model_selected"] == "lag_adjusted"
     assert result["exit_model_selected"] == "absolute"

@@ -58,6 +58,12 @@ def _run(pairs, fn=None, mode="signal_close", lag_aware=True):
         [session], BAND, TICK, 120, False,
         min_matched=len(pairs), expected_lag_secs=900.0,
         lag_price_move_fn=fn, entry_timing_mode=mode, lag_aware=lag_aware,
+        # #1323: these are #1166's regression tests — they assert the LEGACY
+        # entry_timing_mode-selected lag model, which still exists behind the
+        # htf_entry_index_fix flag. Pin the selection source explicitly so the
+        # suite keeps testing the model it was written for rather than
+        # inheriting whichever way the rollout flag happens to be set.
+        backtest_entry_semantic="legacy",
     )
 
 
