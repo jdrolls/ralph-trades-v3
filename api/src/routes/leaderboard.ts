@@ -1000,6 +1000,18 @@ router.get('/api/leaderboard/candidates', async (c) => {
       ? sql`AND trades_per_tradeable_day >= ${minTpd}`
       : sql``;
 
+  // #1325 — a winner that hard degradation barred from NEW account assignment must
+  // not be recommended for one. This endpoint is FindStrategy's pick source, so the
+  // skill inherits the gate without needing its own copy of the rule. The winner may
+  // still be trading on the account it already holds — that is deliberate; this
+  // filter is about NEW assignment only. Applied via NOT EXISTS rather than a view
+  // column so `candidate_leaderboard` does not have to be redefined.
+  const assignmentEligibleFilter = sql`AND NOT EXISTS (
+        SELECT 1 FROM winners w_ae
+         WHERE w_ae.id = candidate_leaderboard.winner_id
+           AND w_ae.assignment_eligible = FALSE
+      )`;
+
   try {
     const rows = (await sql`
       SELECT * FROM candidate_leaderboard
@@ -1016,6 +1028,7 @@ router.get('/api/leaderboard/candidates', async (c) => {
       ${newsFilter}
       ${contractFilter}
       ${minTpdFilter}
+      ${assignmentEligibleFilter}
       ORDER BY ${sql(sortColumn)} ${sortOrder} NULLS LAST, winner_id ASC
       LIMIT ${limit} OFFSET ${offset}
     `) as unknown as CandidateLeaderboardRow[];
@@ -1035,6 +1048,7 @@ router.get('/api/leaderboard/candidates', async (c) => {
       ${newsFilter}
       ${contractFilter}
       ${minTpdFilter}
+      ${assignmentEligibleFilter}
     `;
     const total = parseInt(countResult[0].count);
 
