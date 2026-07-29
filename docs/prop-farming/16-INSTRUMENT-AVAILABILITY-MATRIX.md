@@ -30,10 +30,34 @@ that and does **not** reintroduce a hardcoded global ban set:
 | Layer | Authority | Effect |
 |-------|-----------|--------|
 | **Global backbone** | a dated snapshot of `instruments.active` | a globally-inactive instrument is `disallowed` for **every** firm (the engine produces no winners for it) |
-| **Per-firm overrides** | evidence only (live-fill ground truth, documented caveats) | `allowed` / `caveat` cells with provenance; everything else resolves to `unknown` |
+| **Per-firm overrides** | evidence only (live-fill ground truth, published firm product lists, documented caveats) | `allowed` / `disallowed` / `caveat` cells with provenance; everything else resolves to `unknown` |
 
 `unknown` is an **honest state, not a guess** — it means "globally tradable, but not yet
 verified for this firm." Every non-`unknown` assertion carries provenance + an as-of date.
+
+### Per-firm bans and how they are enforced (#1324)
+
+A **per-firm `disallowed`** cell is the case `instruments.active` structurally cannot
+express: the instrument is globally active and legal on *other* firms, but **this** firm
+will not trade it. Tradeify carries no US treasury products — ZN is globally active and
+trades fine elsewhere, yet on Tradeify every order is rejected with a max-qty-0 rule.
+
+Because the SQL enforcement path cannot import Python, those cells are **materialized**
+into the `firm_instrument_policy` table by
+`scripts/migrate_2026-07-29_firm_instrument_policy.sql`, and read through the shared
+`firm_instrument_block_reason(firm, instrument_id)` function:
+
+| Ban type | Source of truth | SQL mirror |
+|---|---|---|
+| Global | `instruments.active = false` | the column itself |
+| Per-firm | `FIRM_OVERRIDES` → `per_firm_disallowed_cells()` | `firm_instrument_policy` |
+
+Both layers gate at two chokepoints: `promotion_cap_block_reason()` (bench → live
+promotion) and `enrollCandidateIntoVerifiedFreeSeat()` / `--re-enroll` in
+`scripts/refresh_bench.ts` (new bench assignment). A ban that is asserted in the matrix but
+missing from the table is **unenforced**, which is exactly the #1324 bug — so
+`engine/tests/test_firm_matrix_sql_equivalence.py` fails loud if the two ever diverge.
+Absence of a row means *no known ban* (`unknown`), which does **not** block.
 
 ## The four states
 
@@ -79,11 +103,11 @@ _Matrix as of 2026-06-20. Legend: ✅ allowed · 🚫 disallowed · ❔ unknown/
 | M6A | currencies | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
 | M6E | currencies | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
 | SR3 | rates | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 |
-| UB | rates | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| ZB | rates | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| ZF | rates | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| ZN | rates | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| ZT | rates | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| UB | rates | ❔ | 🚫 | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| ZB | rates | ❔ | 🚫 | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| ZF | rates | ❔ | 🚫 | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| ZN | rates | ❔ | 🚫 | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| ZT | rates | ❔ | 🚫 | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
 | ZC | agriculture | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
 | ZL | agriculture | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 |
 | ZM | agriculture | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 |
@@ -150,6 +174,13 @@ When a prop firm changes its tradable instruments, **edit the Python module, not
    `"SYMBOL": (ALLOWED|DISALLOWED|CAVEAT, "provenance + date")`. **Never add an
    `allowed`/`disallowed` cell without real provenance** — leave it absent so it resolves to
    `unknown`.
+
+   **Adding or removing a `DISALLOWED` cell is a two-file change.** It must also be seeded
+   into `scripts/migrate_2026-07-29_firm_instrument_policy.sql` (or a successor migration),
+   or the ban is inert — the matrix will report it while the gate keeps letting it through.
+   Never `UPDATE firm_instrument_policy` by hand: the table is a materialized view of the
+   Python matrix, and a re-apply re-asserts the seed over any manual edit.
+   `test_sql_seed_matches_python_per_firm_disallowed` fails loud on drift in either direction.
 2. **Global availability change** (an instrument turned on/off platform-wide) → that is the
    `instruments.active` flag in the DB (the #440 authority). Re-snapshot
    `_INSTRUMENTS_SNAPSHOT` and bump `AS_OF`.
