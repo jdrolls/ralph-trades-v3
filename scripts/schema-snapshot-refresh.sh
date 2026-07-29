@@ -22,6 +22,7 @@
 #   3 — psql dump failed (ssh, auth, network)
 #   4 — drift + Telegram POST failed (compound)
 #   5 — uncaught exception
+# A non-zero check_migrations_applied.sh exit also surfaces through this wrapper.
 # =============================================================================
 set -euo pipefail
 
@@ -69,9 +70,31 @@ send_tg() {
     return 1
 }
 
+# #1303 — the column-drift detector is blind to a migration that was committed but never
+# applied. Composite exit: a migrations failure must not be masked by a clean drift run.
+finish() {
+    local code="$1"
+    if [ "${code}" -eq 0 ] && [ "${MIG_EXIT}" -ne 0 ]; then
+        exit "${MIG_EXIT}"
+    fi
+    exit "${code}"
+}
+MIG_EXIT=0
+
 # STARTING heartbeat (silence is diagnostic).
 if ! send_tg "🗂️  schema-snapshot-refresh STARTING ($(date -u +%Y-%m-%dT%H:%M:%SZ))"; then
     echo "WARN: STARTING heartbeat send_tg returned non-zero — continuing run anyway" >&2
+fi
+
+# #1303 — a migration can be committed and never applied. The snapshot differ only
+# sees that as a missing FUNCTION| line if the fixture was refreshed AFTER the
+# migration landed; this check asserts it directly against the migration corpus.
+# Gotcha #81 capture pattern applies here too.
+bash "${MIGRATIONS_CHECK:-${PROJECT_ROOT}/scripts/check_migrations_applied.sh}" \
+    || MIG_EXIT=$?
+if [ "${MIG_EXIT}" -ne 0 ]; then
+    send_tg "🚨 check_migrations_applied FAILED (exit=${MIG_EXIT}) — a migration-declared SQL function is missing from prod, or a deferred-migration precondition expired. See issue #1303. journalctl --user -u ralph-schema-snapshot-refresh -n 200" \
+        || echo "WARN: migrations-check Telegram POST also failed — check journal manually" >&2
 fi
 
 # Gotcha #81: capture exit code via `|| EXIT_CODE=$?` (the `cmd; EXIT_CODE=$?`
@@ -83,21 +106,21 @@ case "${EXIT_CODE}" in
     0)
         # Silent success — no Telegram needed (STARTING already fired so silence
         # downstream is the success signal).
-        exit 0
+        finish 0
         ;;
     1)
         # Drift detected — TS script sent the Telegram alert inline. We still
         # exit non-zero so systemd marks the unit failed and the journal flags it.
-        exit 1
+        finish 1
         ;;
     2|3|4|5)
         send_tg "🚨 schema-snapshot-refresh FAILED (exit=${EXIT_CODE}) — investigate: journalctl --user -u ralph-schema-snapshot-refresh -n 200" \
             || echo "WARN: FAILED Telegram POST also failed — check journal manually" >&2
-        exit "${EXIT_CODE}"
+        finish "${EXIT_CODE}"
         ;;
     *)
         send_tg "🚨 schema-snapshot-refresh UNKNOWN-EXIT (exit=${EXIT_CODE}) — investigate journal" \
             || echo "WARN: FAILED Telegram POST also failed — check journal manually" >&2
-        exit "${EXIT_CODE}"
+        finish "${EXIT_CODE}"
         ;;
 esac

@@ -1,0 +1,11 @@
+# Deferred migration ledger for migration-declared PostgreSQL functions.
+# Format: migration<TAB>function<TAB>precondition<TAB>status<TAB>note.
+# status is open (actively deferred) or applied (historical provenance only).
+# Preconditions: pyconst:<repo-relative-path>:<NAME>:<expected> holds when the
+# named Python constant equals expected; absent:<repo-relative-path> holds when
+# that path does not exist. A deferral is a promise with an expiry — when the
+# precondition flips, this check fails loudly instead of the deferral rotting
+# silently. There are currently no open deferrals.
+#
+# Applied rows are receipts and do not affect checks.
+migrate_2026-07-12_inherited_bench_demotion.sql	demote_inherited_bench_strategy	pyconst:scripts/archetype_verify.py:INHERITANCE_OPERATOR_AUTHORIZED:False	applied	#989 deferred to the #723 flip cutover; precondition expired 2026-07-15 (#1091 flipped the flag) and went unnoticed for 13 days. Applied 2026-07-28 under #1303 — this row is the receipt.
