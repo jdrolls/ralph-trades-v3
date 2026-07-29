@@ -63,10 +63,50 @@ extracted_declaration_count=0
 DECLARATIONS_FILE="$WORK_DIR/declarations.txt"
 CREATE_MATCHES_FILE="$WORK_DIR/create-matches.txt"
 DROP_MATCHES_FILE="$WORK_DIR/drop-matches.txt"
+DROP_SCAN_FILE="$WORK_DIR/drop-scan.sql"
 for migration in $MIGRATIONS_GLOB; do
     [[ -f "$migration" ]] || continue
     matched_file_count=$((matched_file_count + 1))
     [[ -r "$migration" ]] || fatal "migration file is not readable: $migration"
+
+    # Preserve physical line numbers while removing SQL that cannot be a real
+    # top-level DROP statement. A raw grep sees `-- DROP FUNCTION ...` comments
+    # and dollar-quoted function bodies, which can suppress a still-persistent
+    # declaration and make this checker fail open. The comment removal is
+    # deliberately simple: line comments beginning with -- or following
+    # whitespace are sufficient for migration-style SQL and retain line count.
+    if ! awk '
+        function without_line_comment(line) {
+            sub(/^[[:space:]]*--.*/, "", line)
+            sub(/[[:space:]]--.*/, "", line)
+            return line
+        }
+        {
+            line = without_line_comment($0)
+            visible = ""
+            while (length(line) > 0) {
+                if (delimiter != "") {
+                    closing = index(line, delimiter)
+                    if (closing == 0) {
+                        line = ""
+                        break
+                    }
+                    line = substr(line, closing + length(delimiter))
+                    delimiter = ""
+                } else if (match(line, /\$\$|\$[[:alpha:]_][[:alnum:]_]*\$/)) {
+                    visible = visible substr(line, 1, RSTART - 1)
+                    delimiter = substr(line, RSTART, RLENGTH)
+                    line = substr(line, RSTART + RLENGTH)
+                } else {
+                    visible = visible line
+                    line = ""
+                }
+            }
+            print visible
+        }
+    ' "$migration" > "$DROP_SCAN_FILE"; then
+        fatal "failed to prepare function drop scan for migration: $migration"
+    fi
 
     if grep -Eio "$CREATE_FUNCTION_RE" "$migration" > "$DECLARATIONS_FILE"; then
         :
@@ -89,7 +129,9 @@ for migration in $MIGRATIONS_GLOB; do
             fatal "failed to locate extracted function declaration in migration: $migration"
         fi
 
-        if grep -Ein "$drop_pattern" "$migration" > "$DROP_MATCHES_FILE"; then
+        # A same-file DROP only suppresses a declaration when it starts a SQL
+        # statement line after comments and dollar-quoted bodies are removed.
+        if grep -Ein "^[[:space:]]*${drop_pattern}" "$DROP_SCAN_FILE" > "$DROP_MATCHES_FILE"; then
             last_drop_line="$(awk -F: 'NR == 1 || $1 > line { line = $1 } END { print line }' "$DROP_MATCHES_FILE")"
             if (( last_drop_line > last_create_line )); then
                 echo "info: skipped same-file drop: ${migration}:${function_name}"

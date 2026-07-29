@@ -148,6 +148,42 @@ run_check "cat $FIXTURE/live-functions.txt"
 [[ "$STATUS" == "1" && "$OUTPUT" == *"foo"* ]] || die "drop before create must not suppress missing foo: $OUTPUT"
 ok "drop before create is checked"
 
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+cat > "$FIXTURE/scripts/migrate_2026-07-17_drop_comment.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION foo() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
+-- we used to DROP FUNCTION foo() here
+SQL
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"foo"* ]] || die "DROP FUNCTION text in a later comment must not suppress missing foo: $OUTPUT"
+ok "later DROP FUNCTION comment does not suppress a persistent function"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+cat > "$FIXTURE/scripts/migrate_2026-07-18_drop_in_body.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION foo() RETURNS void AS $$
+BEGIN
+    PERFORM 'DROP FUNCTION foo()';
+END;
+$$ LANGUAGE plpgsql;
+SQL
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "1" && "$OUTPUT" == *"foo"* ]] || die "DROP FUNCTION text inside a dollar-quoted body must not suppress missing foo: $OUTPUT"
+ok "dollar-quoted DROP FUNCTION text does not suppress a persistent function"
+
+setup_fixture
+rm "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql"
+cat > "$FIXTURE/scripts/migrate_2026-07-19_real_drop.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION foo() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
+DROP FUNCTION IF EXISTS foo();
+SQL
+printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
+run_check "cat $FIXTURE/live-functions.txt"
+[[ "$STATUS" == "0" && "$OUTPUT" == *"skipped same-file drop"* ]] || die "statement-start DROP FUNCTION IF EXISTS after create must suppress foo: $OUTPUT"
+ok "real statement-start create then drop remains suppressed"
+
 if [[ "$(id -u)" -eq 0 ]]; then
     echo "  ↷ skipped (root) unreadable migration fails closed"
 else

@@ -9,7 +9,9 @@ SYSTEMD_DIR="$REPO_ROOT/scripts/systemd"
 SERVICE="$SYSTEMD_DIR/ralph-schema-snapshot-refresh.service"
 TIMER="$SYSTEMD_DIR/ralph-schema-snapshot-refresh.timer"
 MANIFEST="$SYSTEMD_DIR/UNITS_MANIFEST.tsv"
+SMOKE_AUDIT="$REPO_ROOT/scripts/smoke-audit-timers.sh"
 WRAPPER="$REPO_ROOT/scripts/schema-snapshot-refresh.sh"
+DEPLOY_CONSEQUENCE="unregistered → installed with enable_mode=none on both boxes → units_failed=1 → the detector stays inert exactly as in #1303"
 PASS=0
 
 ok() { echo "  ✓ $*"; PASS=$((PASS + 1)); }
@@ -27,6 +29,7 @@ ok "no stale top-level schema-snapshot unit copies remain"
 [[ -f "$MANIFEST" ]] \
     || die "unit manifest missing → autodeploy cannot classify or install the schema-snapshot timer → the detector remains inert"
 MANIFEST_FOUND=0
+MANIFEST_BOX=""
 while IFS=$'\t' read -r unit box reason; do
     [[ -z "${unit//[[:space:]]/}" || "$unit" == \#* ]] && continue
     [[ "$unit" == "ralph-schema-snapshot-refresh.timer" ]] || continue
@@ -34,6 +37,7 @@ while IFS=$'\t' read -r unit box reason; do
     [[ "$MANIFEST_FOUND" == "0" ]] \
         || die "schema-snapshot timer has duplicate manifest rows → deployment target is ambiguous → the detector can be installed on the wrong box"
     MANIFEST_FOUND=1
+    MANIFEST_BOX="$box"
     [[ "$box" == "discovery" || "$box" == "live" || "$box" == "both" || "$box" == "none" ]] \
         || die "schema-snapshot timer manifest box '$box' is invalid → autodeploy cannot route the detector predictably"
     [[ "$box" == "live" ]] \
@@ -42,6 +46,29 @@ done < "$MANIFEST"
 [[ "$MANIFEST_FOUND" == "1" ]] \
     || die "schema-snapshot timer is absent from UNITS_MANIFEST.tsv → autodeploy will never install it → the detector stays inert exactly as it was for #1303"
 ok "schema-snapshot timer is declared for ralph-live"
+
+[[ -f "$SMOKE_AUDIT" ]] \
+    || die "smoke-audit ownership source missing → $DEPLOY_CONSEQUENCE"
+if ! SMOKE_LIVE_EXPECTED="$(bash "$SMOKE_AUDIT" live --list-expected)"; then
+    die "could not query live smoke-audit ownership → $DEPLOY_CONSEQUENCE"
+fi
+if ! printf '%s\n' "$SMOKE_LIVE_EXPECTED" | grep -q $'^ralph-schema-snapshot-refresh\tSAFE$'; then
+    die "schema-snapshot timer is not registered as SAFE for live in smoke-audit-timers.sh → $DEPLOY_CONSEQUENCE"
+fi
+ok "smoke-audit registers schema-snapshot for live as SAFE"
+
+if ! SMOKE_DISCOVERY_EXPECTED="$(bash "$SMOKE_AUDIT" discovery --list-expected)"; then
+    die "could not query discovery smoke-audit ownership → $DEPLOY_CONSEQUENCE"
+fi
+if printf '%s\n' "$SMOKE_DISCOVERY_EXPECTED" | grep -q $'^ralph-schema-snapshot-refresh\t'; then
+    die "schema-snapshot timer is also registered for discovery → ownership conflict → $DEPLOY_CONSEQUENCE"
+fi
+ok "smoke-audit does not register schema-snapshot for discovery"
+
+SMOKE_BOX="$(printf '%s\n' "$SMOKE_LIVE_EXPECTED" | awk -F '\t' '$1 == "ralph-schema-snapshot-refresh" { print "live"; exit }')"
+[[ "$SMOKE_BOX" == "live" && "$MANIFEST_BOX" == "$SMOKE_BOX" ]] \
+    || die "UNITS_MANIFEST.tsv says '$MANIFEST_BOX' while smoke-audit-timers.sh says '${SMOKE_BOX:-missing}' — disagreement means one of the two sources is lying about where it runs → $DEPLOY_CONSEQUENCE"
+ok "manifest and smoke-audit ownership agree on live"
 
 for unit_file in "$SERVICE" "$TIMER"; do
     if offending_lines="$(grep -n -E '/home/(administrator|ubuntu)' "$unit_file")"; then
