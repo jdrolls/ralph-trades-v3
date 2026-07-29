@@ -3,6 +3,16 @@ alert_dedup|alert_type|text
 alert_dedup|first_fired|timestamp with time zone
 alert_dedup|last_fired|timestamp with time zone
 alert_dedup|subject_id|text
+alert_fires|alert_type|text
+alert_fires|delivered|boolean
+alert_fires|delivery_action|text
+alert_fires|fired_at|timestamp with time zone
+alert_fires|id|bigint
+alert_fires|message_hash|text
+alert_fires|payload|jsonb
+alert_fires|severity|text
+alert_fires|source|text
+alert_fires|subject_id|text
 apex_heatmap_phase1|avg_pass_rate|numeric
 apex_heatmap_phase1|best_pass_rate|numeric
 apex_heatmap_phase1|instrument_id|text
@@ -605,6 +615,11 @@ firm_hft_policy|firm|text
 firm_hft_policy|hft_allowed|boolean
 firm_hft_policy|note|text
 firm_hft_policy|updated_at|timestamp with time zone
+firm_instrument_policy|firm|text
+firm_instrument_policy|provenance|text
+firm_instrument_policy|state|text
+firm_instrument_policy|symbol|text
+firm_instrument_policy|updated_at|timestamp with time zone
 firm_score_runs|data_end_timestamp|timestamp without time zone
 firm_score_runs|errors|integer
 firm_score_runs|finished_at|timestamp without time zone
@@ -1000,6 +1015,160 @@ prop_farm_payouts|id|integer
 prop_farm_payouts|notes|text
 prop_farm_payouts|payout_date|date
 prop_farm_payouts|processing_days|integer
+quarantine_1323_ls|archetype_key|text
+quarantine_1323_ls|archetype_status|text
+quarantine_1323_ls|contract_size|numeric
+quarantine_1323_ls|created_at|timestamp without time zone
+quarantine_1323_ls|current_position|integer
+quarantine_1323_ls|daily_loss_limit|numeric
+quarantine_1323_ls|daily_pnl|numeric
+quarantine_1323_ls|entry_timing_mode|text
+quarantine_1323_ls|execution_evidence_reset_at|timestamp without time zone
+quarantine_1323_ls|execution_status|character varying
+quarantine_1323_ls|execution_verified_at|timestamp without time zone
+quarantine_1323_ls|executor_revision|text
+quarantine_1323_ls|fail_reason|text
+quarantine_1323_ls|historical_pnl|numeric
+quarantine_1323_ls|id|integer
+quarantine_1323_ls|inherited_status|text
+quarantine_1323_ls|is_enabled|boolean
+quarantine_1323_ls|l3_demote_reason|text
+quarantine_1323_ls|l3_demoted_at|timestamp without time zone
+quarantine_1323_ls|last_signal_time|timestamp without time zone
+quarantine_1323_ls|last_trade_date|date
+quarantine_1323_ls|matched_trades|integer
+quarantine_1323_ls|max_drawdown|numeric
+quarantine_1323_ls|max_positions|integer
+quarantine_1323_ls|orphan_quarantined_at|timestamp without time zone
+quarantine_1323_ls|pnl_gap|numeric
+quarantine_1323_ls|regime_buckets_covered|integer
+quarantine_1323_ls|role|character varying
+quarantine_1323_ls|session_end|time without time zone
+quarantine_1323_ls|session_start|time without time zone
+quarantine_1323_ls|sim_account_id|integer
+quarantine_1323_ls|t0_count|integer
+quarantine_1323_ls|t1_count|integer
+quarantine_1323_ls|t2_count|integer
+quarantine_1323_ls|total_pnl|numeric
+quarantine_1323_ls|trading_days|character varying
+quarantine_1323_ls|unmatched_bt|integer
+quarantine_1323_ls|unmatched_live|integer
+quarantine_1323_ls|updated_at|timestamp without time zone
+quarantine_1323_ls|verification_pin|boolean
+quarantine_1323_ls|winner_id|uuid
+quarantine_1323_uv|apex_potential_score|double precision
+quarantine_1323_uv|created_at|timestamp without time zone
+quarantine_1323_uv|hours_waiting|numeric
+quarantine_1323_uv|id|uuid
+quarantine_1323_uv|instrument_id|text
+quarantine_1323_uv|sharpe_ratio|real
+quarantine_1323_uv|strategy_type_id|text
+quarantine_1323_w|apex_avg_days|real
+quarantine_1323_w|apex_contracts|real
+quarantine_1323_w|apex_pass_rate|real
+quarantine_1323_w|apex_phase|integer
+quarantine_1323_w|apex_potential_score|double precision
+quarantine_1323_w|assignment_eligible|boolean
+quarantine_1323_w|assignment_ineligible_at|timestamp with time zone
+quarantine_1323_w|assignment_ineligible_reason|text
+quarantine_1323_w|bar_range_realism_score|double precision
+quarantine_1323_w|base_timeframe|character varying
+quarantine_1323_w|best_session|character varying
+quarantine_1323_w|contract_size|real
+quarantine_1323_w|created_at|timestamp without time zone
+quarantine_1323_w|critical_params|ARRAY
+quarantine_1323_w|deflated_sharpe|real
+quarantine_1323_w|deployed_at|timestamp without time zone
+quarantine_1323_w|discovery_data_end|timestamp without time zone
+quarantine_1323_w|discovery_realism_penalty|text
+quarantine_1323_w|discovery_source|character varying
+quarantine_1323_w|edge_status|character varying
+quarantine_1323_w|edge_validated_at|timestamp without time zone
+quarantine_1323_w|forward_score|real
+quarantine_1323_w|forward_score_at|timestamp without time zone
+quarantine_1323_w|fresh_data_end|timestamp without time zone
+quarantine_1323_w|fresh_max_drawdown|real
+quarantine_1323_w|fresh_net_profit|real
+quarantine_1323_w|fresh_profit_factor|real
+quarantine_1323_w|fresh_score|real
+quarantine_1323_w|fresh_score_at|timestamp without time zone
+quarantine_1323_w|fresh_total_trades|integer
+quarantine_1323_w|fresh_win_rate|real
+quarantine_1323_w|id|uuid
+quarantine_1323_w|instrument_id|text
+quarantine_1323_w|live_enabled|boolean
+quarantine_1323_w|name|character varying
+quarantine_1323_w|net_profit|real
+quarantine_1323_w|ninja_script|text
+quarantine_1323_w|notified_sheets|boolean
+quarantine_1323_w|notified_telegram|boolean
+quarantine_1323_w|oos_ci_low|double precision
+quarantine_1323_w|oos_expectancy|double precision
+quarantine_1323_w|oos_trade_count|integer
+quarantine_1323_w|parameters|jsonb
+quarantine_1323_w|phase1_score|double precision
+quarantine_1323_w|phase2_score|double precision
+quarantine_1323_w|phase3_score|double precision
+quarantine_1323_w|profit_factor|double precision
+quarantine_1323_w|recent_score|real
+quarantine_1323_w|recent_score_at|timestamp without time zone
+quarantine_1323_w|refined_improvement_pct|double precision
+quarantine_1323_w|refined_run_id|uuid
+quarantine_1323_w|refinement_claimed_at|timestamp without time zone
+quarantine_1323_w|refinement_status|character varying
+quarantine_1323_w|required_timeframes|ARRAY
+quarantine_1323_w|robustness_completed_at|timestamp without time zone
+quarantine_1323_w|robustness_queued_at|timestamp without time zone
+quarantine_1323_w|robustness_score|double precision
+quarantine_1323_w|robustness_validated|boolean
+quarantine_1323_w|rth_forward_score|real
+quarantine_1323_w|rth_fresh_score|real
+quarantine_1323_w|rth_net_ratio|real
+quarantine_1323_w|rth_realizable_net|real
+quarantine_1323_w|rth_scored_at|timestamp without time zone
+quarantine_1323_w|rth_total_trades|integer
+quarantine_1323_w|rule_version|character varying
+quarantine_1323_w|run_id|uuid
+quarantine_1323_w|sensitivity_scores|jsonb
+quarantine_1323_w|session_defer_count|integer
+quarantine_1323_w|session_grid_version|integer
+quarantine_1323_w|session_last_attempt_at|timestamp without time zone
+quarantine_1323_w|session_oos_pvalue|double precision
+quarantine_1323_w|session_scored_at|timestamp without time zone
+quarantine_1323_w|session_selected_window|character varying
+quarantine_1323_w|session_verdict_kind|character varying
+quarantine_1323_w|sessions_tried|integer
+quarantine_1323_w|sharpe_ratio|real
+quarantine_1323_w|sheets_row_id|text
+quarantine_1323_w|status|text
+quarantine_1323_w|strategy_type_id|text
+quarantine_1323_w|trades_per_tradeable_day|double precision
+quarantine_1323_w|trials_at_discovery|integer
+quarantine_1323_w|validated_at|timestamp without time zone
+quarantine_1323_w|winner_mode|character varying
+quarantine_1323_wft|computed_at|timestamp without time zone
+quarantine_1323_wft|data_end|timestamp without time zone
+quarantine_1323_wft|data_start|timestamp without time zone
+quarantine_1323_wft|trades|jsonb
+quarantine_1323_wft|window_days|integer
+quarantine_1323_wft|winner_id|uuid
+quarantine_1323_wsh|avg_trade|real
+quarantine_1323_wsh|computed_at|timestamp without time zone
+quarantine_1323_wsh|data_days|integer
+quarantine_1323_wsh|data_end|timestamp without time zone
+quarantine_1323_wsh|data_start|timestamp without time zone
+quarantine_1323_wsh|forward_score|real
+quarantine_1323_wsh|fresh_score|real
+quarantine_1323_wsh|id|integer
+quarantine_1323_wsh|max_drawdown|real
+quarantine_1323_wsh|net_profit|real
+quarantine_1323_wsh|notes|text
+quarantine_1323_wsh|profit_factor|real
+quarantine_1323_wsh|recent_score|real
+quarantine_1323_wsh|total_trades|integer
+quarantine_1323_wsh|trigger_type|character varying
+quarantine_1323_wsh|win_rate|real
+quarantine_1323_wsh|winner_id|uuid
 regime_history|adx_14d|real
 regime_history|atr_20d|real
 regime_history|atr_pct|real
@@ -1259,6 +1428,9 @@ winners|apex_contracts|real
 winners|apex_pass_rate|real
 winners|apex_phase|integer
 winners|apex_potential_score|double precision
+winners|assignment_eligible|boolean
+winners|assignment_ineligible_at|timestamp with time zone
+winners|assignment_ineligible_reason|text
 winners|bar_range_realism_score|double precision
 winners|base_timeframe|character varying
 winners|best_session|character varying
@@ -1486,6 +1658,7 @@ FUNCTION|executor_feature_flags_stamp_updated_at|
 FUNCTION|extract_timeframe|params jsonb
 FUNCTION|fidelity_evaluator_calibration_immutable|
 FUNCTION|fidelity_policy_decision_immutable|
+FUNCTION|firm_instrument_block_reason|p_firm text, p_instrument_id text
 FUNCTION|gen_random_bytes|integer
 FUNCTION|gen_random_uuid|
 FUNCTION|gen_salt|text
@@ -1498,6 +1671,7 @@ FUNCTION|live_strategies_audit_fn|
 FUNCTION|live_strategies_canary_isolation_guard|
 FUNCTION|live_strategies_verification_guard_fn|
 FUNCTION|lock_canary_rollout_config|
+FUNCTION|mark_winner_assignment_ineligible|p_winner_id uuid, p_reason text, p_actor text
 FUNCTION|pgp_armor_headers|text, OUT key text, OUT value text
 FUNCTION|pgp_key_id|bytea
 FUNCTION|pgp_pub_decrypt|bytea, bytea
@@ -1521,6 +1695,7 @@ FUNCTION|pgp_sym_encrypt_bytea|bytea, text, text
 FUNCTION|promote_live_strategy|p_target_ids integer[], p_winner_id uuid, p_max_rows integer, p_actor text
 FUNCTION|promotion_cap_block_reason|p_live_strategy_id integer, p_instrument_cap_fraction numeric, p_strategy_type_cap_fraction numeric
 FUNCTION|record_evidence_velocity_repair_cycle|p_plan_id bigint, p_live_strategy_id integer, p_fingerprint text, p_defect_signature text, p_outcome text, p_issue_reference text
+FUNCTION|restore_winner_assignment_eligibility|p_winner_id uuid, p_actor text
 FUNCTION|revoke_inherited_execution_provenance|
 FUNCTION|rollback_evidence_velocity_action|p_plan_id bigint, p_action_key text
 FUNCTION|run_exists|p_parameter_hash text, p_regime_id integer
