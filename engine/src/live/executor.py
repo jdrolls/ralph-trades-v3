@@ -695,6 +695,12 @@ def _stale_signal_adverse_move_ticks(
 _EXIT_KIND_BRACKET = "bracket"
 _EXIT_KIND_FLATTEN = "flatten"
 
+# #1337: persisted exit-attribution literals for live_positions.close_reason. exit_kind
+# ("bracket"/"flatten") was never persisted and every emergency flatten collapsed to
+# "flatten", so the post-market audit could not distinguish a naked-position remediation
+# from a DLL/session/eval flatten. These are the values written to the column.
+_CLOSE_REASON_NAKED_BRACKET = "naked_bracket_remediation"
+
 # #577: grace floor (seconds) for the exit-window anchor. When THIS position's real
 # entry fill cannot be matched in nt_executions (or fails the price-identity gate),
 # the exit window is floored at opened_at - this grace so a fast NT-side TP/SL exit
@@ -4282,6 +4288,74 @@ class StrategyExecutor:
         except Exception as e:
             log.warning("telegram_sl_reject_flatten_alert_failed: %s", str(e))
 
+    def _stamp_position_close_reason(
+        self, strategy: "LiveStrategy", reason: str, pos_id: Optional[int] = None,
+    ) -> None:
+        """#1337: best-effort, first-writer-wins position-close attribution. Its own
+        txn + try/except means a missing ``close_reason`` column (code deployed
+        before the additive migration) degrades to "attribution skipped" and can
+        NEVER block a position close."""
+        try:
+            from sqlalchemy import text
+
+            with get_db() as db:
+                if pos_id is None:
+                    result = db.execute(
+                        text("""
+                            UPDATE live_positions
+                            SET close_reason = :reason
+                            WHERE id = (
+                                SELECT id FROM live_positions
+                                WHERE live_strategy_id = :sid AND closed_at IS NULL
+                                ORDER BY opened_at DESC
+                                LIMIT 1
+                            )
+                            AND close_reason IS NULL
+                        """),
+                        {"reason": reason, "sid": strategy.id},
+                    )
+                else:
+                    result = db.execute(
+                        text("""
+                            UPDATE live_positions
+                            SET close_reason = :reason
+                            WHERE id = :pos_id AND close_reason IS NULL
+                        """),
+                        {"reason": reason, "pos_id": pos_id},
+                    )
+            if getattr(result, "rowcount", 0) == 0:
+                if pos_id is None:
+                    log.debug(
+                        "position_close_reason_stamp_noop: strategy_id=%d reason=%s",
+                        strategy.id, reason,
+                    )
+                else:
+                    log.debug(
+                        "position_close_reason_stamp_noop: strategy_id=%d pos_id=%d reason=%s",
+                        strategy.id, pos_id, reason,
+                    )
+            elif pos_id is None:
+                log.info(
+                    "position_close_reason_stamped: strategy_id=%d reason=%s",
+                    strategy.id, reason,
+                )
+            else:
+                log.info(
+                    "position_close_reason_stamped: strategy_id=%d pos_id=%d reason=%s",
+                    strategy.id, pos_id, reason,
+                )
+        except Exception as e:  # noqa: BLE001 — observability must never block a close
+            if pos_id is None:
+                log.warning(
+                    "position_close_reason_stamp_failed: strategy_id=%s reason=%s error=%s",
+                    getattr(strategy, "id", None), reason, str(e),
+                )
+            else:
+                log.warning(
+                    "position_close_reason_stamp_failed: strategy_id=%s pos_id=%s reason=%s error=%s",
+                    getattr(strategy, "id", None), pos_id, reason, str(e),
+                )
+
     def _handle_naked_bracket(
         self,
         strategy: LiveStrategy,
@@ -4362,6 +4436,7 @@ class StrategyExecutor:
         #    #658's _sl_reject_emergency_flatten.
         ok = False
         self._flatten_pending.add(strategy.id)
+        self._stamp_position_close_reason(strategy, _CLOSE_REASON_NAKED_BRACKET)
         try:
             log.error(
                 "naked_bracket_flatten_triggered: strategy_id=%d instrument=%s reason=%s",
@@ -11196,6 +11271,15 @@ class StrategyExecutor:
                 "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f exit_source=%s",
                 strategy.id, entry_price, exit_price, realized_pnl, exit_source,
             )
+
+        # #1337: durable exit attribution, best-effort AFTER the critical close and
+        # in its OWN txn + try/except (the #564 _mark_position_suspect precedent) so a
+        # missing close_reason column — code deployed before the additive migration
+        # migrate_2026-07-29_position_close_reason.sql — degrades to "attribution
+        # skipped" and can NEVER block a position close. First-writer-wins inside the
+        # helper preserves a specific naked_bracket_remediation stamp against this
+        # generic exit_kind.
+        self._stamp_position_close_reason(strategy, exit_kind, pos_id=pos.id)
 
         # Issue #975: a follower can partially fill a source-position exit after
         # the source has already closed. Check at T+5/T+15 without changing the

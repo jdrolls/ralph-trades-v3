@@ -475,13 +475,14 @@ class Settings(BaseSettings):
     # #575: Auto-flatten a naked position when a bracket entry FILLS but the
     # protective TP/SL never become trackable Working orders (CrossTrade
     # returned success but a 3x500ms CT REST poll found no matching orders).
-    # That is the naked-short condition that produced three operator-intervention
-    # incidents on gold (GC) in one day. Default OFF — first deploy ships
-    # alert-only (the immediate CRITICAL page is unconditional); flip ON after
-    # soak confirms the alert path fires accurately, since "no Working orders
-    # after the retry window" has a residual false-positive mode (CT REST
-    # indexing lag on a bracket that IS actually working).
-    ralph_auto_flatten_on_naked_bracket: bool = Field(default=False)
+    # The #1337 soak completed on 2026-07-29: all 7/7 confirmed-naked detections
+    # were true positives across a full trading day with dozens of healthy
+    # brackets and zero false positives. The unremediated seat-755 event lost
+    # $330 versus its designed $70 cap and locked the account at its daily loss
+    # limit. Retain this as a kill switch: set
+    # RALPH_AUTO_FLATTEN_ON_NAKED_BRACKET=false in engine/.env to revert without
+    # a code change.
+    ralph_auto_flatten_on_naked_bracket: bool = Field(default=True)
 
     # V4.1.29 (issue #159): IBKR keepUpToDate feed-freeze defenses.
     # Pre-export resubscribe sweeps stale instruments in the lead window

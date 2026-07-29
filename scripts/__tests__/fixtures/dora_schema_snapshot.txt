@@ -776,6 +776,7 @@ live_orders|status|character varying
 live_orders|stop_price|numeric
 live_orders|tradovate_order_id|bigint
 live_positions|avg_entry_price|numeric
+live_positions|close_reason|text
 live_positions|closed_at|timestamp without time zone
 live_positions|contract_symbol|character varying
 live_positions|current_price|numeric
