@@ -1,0 +1,28 @@
+# SHIPS DISABLED (#1311). Nothing in the change that added this file copies,
+# enables, or starts it — this is an inert repo file until an operator performs
+# the two-step arming described in ralph-repeat-alert-killer.timer.
+#
+# Target box: ralph-live. alert_fires lives in the money-path Postgres, which is
+# bound to 127.0.0.1 there. The job is read-only against that DB; its only
+# writes are `gh issue create` / `gh issue comment`.
+#
+# PREREQUISITE: `gh` must be installed AND authenticated for the ralph-live
+# service user (as of 2026-07-28 it is NOT — `command -v gh` returns nothing).
+# Without it the routine refuses to run live (exit 1) rather than silently
+# filing nothing. GH_TOKEN may be supplied through engine/.env, which is read
+# by EnvironmentFile below.
+[Unit]
+Description=Ralph repeat-alert killer — chronic alerts become tracked issues (#1311)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/repeat-alert-killer-wrapper.sh
+# Outer backstop above the wrapper's REPEAT_ALERT_KILLER_TIMEOUT default of
+# 600s, so the wrapper reports a diagnosable exit 124 first.
+TimeoutStartSec=660
+
+[Install]
+WantedBy=default.target

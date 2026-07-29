@@ -1,0 +1,21 @@
+# SHIPS INERT — operator enables this timer only after the preconditions in
+# ralph-critical-alert-promoter.service are met (see UNITS_MANIFEST.tsv box=none).
+#
+# 09:15 UTC (~03:15 MT) is 15 minutes AFTER #1311's 09:00 UTC repeat-alert
+# killer. That ordering is load-bearing, not cosmetic: this routine defers to
+# #1311's issues, so #1311 must have filed for the night before this one looks
+# for its marker. Otherwise a chronic CRITICAL gets an issue from each routine
+# on the same night — the exact duplicate-filing failure #1312 calls out.
+#
+# Persistent=false on purpose: a missed night is caught by the next run (the
+# 24h..7d selection window is wide), whereas a boot-time catch-up could fire
+# this routine BEFORE #1311's own catch-up and invert the precedence above.
+[Unit]
+Description=Ralph CRITICAL alert promoter, nightly at 09:15 UTC after the repeat-alert killer (#1312)
+
+[Timer]
+OnCalendar=*-*-* 09:15:00 UTC
+Persistent=false
+
+[Install]
+WantedBy=timers.target

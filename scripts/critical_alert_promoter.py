@@ -1,0 +1,851 @@
+#!/usr/bin/env python3
+"""R2 / issue #1312: promote unresolved CRITICAL alerts into tracked GitHub issues.
+
+A single CRITICAL is the highest-severity signal Ralph produces, and it has the
+weakest follow-through: it is seen on a phone during a day-job break and then
+lives only in Telegram scrollback. This routine reads ``alert_fires`` (the
+#1310 chokepoint log) and files an issue for any CRITICAL that is still
+unresolved a day later and is not already tracked.
+
+Selection (see :data:`SELECTION_SQL`):
+
+  * ``severity = 'CRITICAL'``
+  * ``fired_at`` older than ``--min-age-hours`` (default 24) so a live incident
+    is not double-tracked while it is still being worked, and newer than
+    ``--window-days`` (default 7) so the routine never excavates history.
+  * NOT acknowledged: no ``alert_dedup`` row for the key with ``ack_at`` set.
+    An ``ack_at`` stamp means a human deliberately handled the incident.
+
+PRECEDENCE WITH #1311 (repeat-alert killer) — the load-bearing rule:
+
+    #1311 WINS. If a repeat-alert issue already exists for the same
+    ``(alert_type, subject_id)``, this routine COMMENTS on it and files
+    nothing.
+
+Both markers are therefore checked before anything is filed::
+
+    <!-- routine:repeat-alert:{alert_type}:{subject_id} -->     (#1311, wins)
+    <!-- routine:critical-alert:{alert_type}:{subject_id} -->   (this routine)
+
+Getting that wrong makes every chronic CRITICAL generate two issues per night,
+which is the alert-noise problem inverted into the issue tracker.
+
+Write safety:
+
+  * Postgres access is READ-ONLY. The only writes are ``gh issue create`` and
+    ``gh issue comment``.
+  * FAIL-CLOSED on infrastructure problems. Unlike ``notify.py`` (which fails
+    open so a page is never lost), a broken database or a missing
+    ``alert_dedup`` table here means we cannot honour the acknowledgement skip
+    — so we file NOTHING and exit non-zero. The wrapper pages on that.
+  * At most one comment per ``(alert_type, subject_id)`` per repeat-alert
+    issue, guarded by its own marker. A routine that comments every night has
+    reproduced the problem it was built to solve.
+  * Files quietly: no Telegram from this script. The daily digest summarises.
+
+Usage::
+
+    python3 scripts/critical_alert_promoter.py --dry-run
+    python3 scripts/critical_alert_promoter.py --limit 5
+
+Exit code: 0 on a clean run (even when nothing is filed), 1 on error.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional, Sequence
+from urllib.parse import quote
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
+ENGINE_DIR = REPO_ROOT / "engine"
+
+DEFAULT_REPO = "jdrolls/ralph-trades-v3"
+DEFAULT_MIN_AGE_HOURS = 24
+DEFAULT_WINDOW_DAYS = 7
+DEFAULT_LIMIT = 5
+
+GH_TIMEOUT_SECONDS = 60
+# The repo carries a couple of dozen open issues; scanning them all and doing
+# exact substring matching locally is both cheap and deterministic. GitHub's
+# search index does not reliably match text inside HTML comments, so marker
+# lookup must NOT go through `gh issue list --search`. `repeat_alert_killer.py`
+# (#1311) scans the same way for the same reason — the two must agree or each
+# becomes blind to the other's issues.
+# Saturating this window is fail-CLOSED (see GitHubClient.list_open_issues): an
+# unseen older issue would mean a duplicate filing, so the run aborts instead.
+OPEN_ISSUE_SCAN_LIMIT = 500
+
+# ─── Markers ───────────────────────────────────────────────────────────────
+# Rendered into issue/comment bodies and matched back by exact substring.
+# Both fields go through `encode_marker_field` first (see render_marker).
+
+REPEAT_ALERT_MARKER = "<!-- routine:repeat-alert:{alert_type}:{subject_id} -->"
+CRITICAL_ALERT_MARKER = "<!-- routine:critical-alert:{alert_type}:{subject_id} -->"
+# Placed in the comment this routine leaves on a #1311 issue, so the next run
+# can see it already spoke and stay quiet.
+CRITICAL_NOTE_MARKER = "<!-- routine:critical-alert-note:{alert_type}:{subject_id} -->"
+
+BASE_LABELS = ("reliability", "P1")
+SILENT_FAILURE_LABEL = "silent-failure"
+
+# Actions the planner can choose for one candidate.
+ACTION_FILE = "file"
+ACTION_COMMENT = "comment-on-repeat-alert-issue"
+ACTION_SKIP_TRACKED = "skip-already-tracked"
+ACTION_SKIP_NOTED = "skip-repeat-alert-issue-already-noted"
+
+
+def _log(message: str) -> None:
+    """Single stdout channel — the wrapper tees this into the run log."""
+    print(f"critical-alert-promoter: {message}", flush=True)
+
+
+def _warn(message: str) -> None:
+    print(f"critical-alert-promoter: {message}", file=sys.stderr, flush=True)
+
+
+# ─── Selection ─────────────────────────────────────────────────────────────
+
+# The window bounds are computed in Python (:func:`selection_bounds`) and bound
+# as parameters, so the boundary semantics are unit-testable without Postgres.
+# The comparison operators below are mirrored EXACTLY by :func:`row_in_window`:
+#     fired_at >= oldest   (inclusive)
+#     fired_at <  newest   (exclusive)
+# `test_critical_alert_promoter.py` asserts both fragments appear here, so the
+# mirror cannot silently drift from the query.
+SELECTION_SQL = """
+SELECT af.alert_type,
+       af.subject_id,
+       count(*)                                     AS fires,
+       min(af.fired_at)                             AS first_fired,
+       max(af.fired_at)                             AS last_fired,
+       count(*) FILTER (WHERE af.delivered)         AS delivered_fires,
+       array_agg(DISTINCT af.source)                AS sources,
+       array_agg(DISTINCT af.delivery_action)       AS delivery_actions,
+       array_agg(af.fired_at ORDER BY af.fired_at)  AS fired_at_list
+  FROM alert_fires af
+ WHERE af.severity = 'CRITICAL'
+   AND af.fired_at >= %(oldest)s
+   AND af.fired_at < %(newest)s
+   AND NOT EXISTS (
+         SELECT 1
+           FROM alert_dedup ad
+          WHERE ad.alert_type = af.alert_type
+            AND ad.subject_id = af.subject_id
+            AND ad.ack_at IS NOT NULL
+       )
+ GROUP BY af.alert_type, af.subject_id
+ ORDER BY max(af.fired_at) DESC, count(*) DESC
+"""
+
+# `alert_dedup.acknowledge()` DELETEs its row rather than stamping `ack_at`, so
+# a deleted row is NOT an acknowledgement for our purposes — only an explicit
+# `ack_at` stamp is (issue #1312 states this explicitly). The NOT EXISTS above
+# is written that way deliberately; do not "simplify" it to a row-presence test.
+
+
+def selection_bounds(
+    now: datetime,
+    min_age_hours: int = DEFAULT_MIN_AGE_HOURS,
+    window_days: int = DEFAULT_WINDOW_DAYS,
+):
+    """Return ``(oldest, newest)`` for the selection window.
+
+    A fire is a candidate when ``oldest <= fired_at < newest``:
+
+      * ``newest = now - min_age_hours`` — anything younger is a live incident
+        still being worked, and must not be double-tracked.
+      * ``oldest = now - window_days`` — anything older is history.
+    """
+    if min_age_hours < 0:
+        raise ValueError("min_age_hours must be >= 0")
+    if window_days <= 0:
+        raise ValueError("window_days must be > 0")
+    newest = now - timedelta(hours=min_age_hours)
+    oldest = now - timedelta(days=window_days)
+    if oldest >= newest:
+        raise ValueError(
+            f"empty selection window: window_days={window_days} does not extend "
+            f"past min_age_hours={min_age_hours}"
+        )
+    return oldest, newest
+
+
+def row_in_window(fired_at: datetime, oldest: datetime, newest: datetime) -> bool:
+    """Python mirror of the ``fired_at >= oldest AND fired_at < newest`` clause.
+
+    Exists so the boundary contract (23h ago excluded, 25h ago included, 8d ago
+    excluded) is provable without a live database. Keep it byte-for-byte
+    equivalent to :data:`SELECTION_SQL`.
+    """
+    return oldest <= fired_at < newest
+
+
+@dataclass
+class Candidate:
+    """One ``(alert_type, subject_id)`` CRITICAL group inside the window."""
+
+    alert_type: str
+    subject_id: str
+    fires: int
+    first_fired: Optional[datetime]
+    last_fired: Optional[datetime]
+    delivered_fires: int
+    sources: list = field(default_factory=list)
+    delivery_actions: list = field(default_factory=list)
+    fired_at_list: list = field(default_factory=list)
+
+    @property
+    def key(self) -> str:
+        return f"{self.alert_type}:{self.subject_id}"
+
+    @property
+    def silent(self) -> bool:
+        """True when not one fire was actually delivered.
+
+        Every fire was dropped, batched, dedup-suppressed, or failed to send —
+        so the incident produced no observable signal at the time and earns the
+        ``silent-failure`` label.
+        """
+        return self.delivered_fires == 0
+
+    def labels(self) -> list:
+        out = list(BASE_LABELS)
+        if self.silent:
+            out.append(SILENT_FAILURE_LABEL)
+        return out
+
+
+def _as_list(value: Any) -> list:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [v for v in value if v is not None]
+    return [value]
+
+
+def fetch_candidates(conn, *, oldest: datetime, newest: datetime) -> list:
+    """Run :data:`SELECTION_SQL` and return :class:`Candidate` rows.
+
+    Read-only. Raises on any database error — see the fail-CLOSED note in the
+    module docstring.
+    """
+    with conn.cursor() as cur:
+        cur.execute(SELECTION_SQL, {"oldest": oldest, "newest": newest})
+        rows = cur.fetchall()
+
+    out = []
+    for row in rows or []:
+        out.append(
+            Candidate(
+                alert_type=str(row[0]),
+                subject_id=str(row[1]),
+                fires=int(row[2] or 0),
+                first_fired=row[3],
+                last_fired=row[4],
+                delivered_fires=int(row[5] or 0),
+                sources=[str(s) for s in _as_list(row[6])],
+                delivery_actions=[str(s) for s in _as_list(row[7])],
+                fired_at_list=_as_list(row[8]),
+            )
+        )
+    return out
+
+
+def assert_ack_table_present(conn) -> None:
+    """Fail CLOSED unless ``alert_dedup`` exists.
+
+    Without it the acknowledgement skip cannot be honoured, and filing issues
+    for incidents a human already handled is exactly the noise this routine is
+    supposed to prevent. Better to file nothing and page.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('public.alert_dedup')")
+        row = cur.fetchone()
+    if not row or row[0] is None:
+        raise RuntimeError(
+            "alert_dedup table is missing — cannot honour the ack_at skip. "
+            "Apply scripts/migrate_v4-1-38_alert_dedup.sql before running."
+        )
+
+
+# ─── Markers + issue bodies ────────────────────────────────────────────────
+
+
+def encode_marker_field(value: str) -> str:
+    """Percent-encode one marker field so no input can corrupt the marker.
+
+    Byte-identical to ``repeat_alert_killer.encode_marker_field`` — #1311
+    precedence is an exact string match against markers #1311 wrote, so the two
+    encoders must never diverge (a test asserts it).
+
+    ``quote(..., safe="")`` leaves only ``A-Za-z0-9_.-~`` alone and encodes every
+    other byte, including ``%`` itself (as ``%25``), which is what keeps the map
+    injective. Two consequences carry the idempotency guarantee:
+
+    * ``>`` becomes ``%3E``, so an alert name containing ``-->`` cannot
+      terminate the HTML comment early and truncate the marker.
+    * ``:`` becomes ``%3A``, so the field separator only ever appears BETWEEN
+      fields. Without it ``('copy_trade:divergence', 'seat-341')`` and
+      ``('copy_trade', 'divergence:seat-341')`` render the same marker, and the
+      second alert is reported as already-tracked forever.
+
+    Ordinary names are unchanged (``engine-stopped`` -> ``engine-stopped``), so
+    markers stay readable.
+    """
+    return quote(str(value), safe="")
+
+
+def render_marker(template: str, alert_type: str, subject_id: str) -> str:
+    """Render a marker template. The ONLY marker renderer — both write and
+    lookup go through here, so encoding can never be applied on one side only."""
+    return template.format(
+        alert_type=encode_marker_field(alert_type),
+        subject_id=encode_marker_field(subject_id),
+    )
+
+
+def _fmt_ts(value: Any) -> str:
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return str(value) if value is not None else "(unknown)"
+
+
+def _histogram(fired_at_list: Sequence) -> list:
+    """Per-UTC-day fire counts, oldest first."""
+    counter: Counter = Counter()
+    for value in fired_at_list:
+        if isinstance(value, datetime):
+            counter[value.astimezone(timezone.utc).date().isoformat()] += 1
+    return sorted(counter.items())
+
+
+def build_issue_title(candidate: Candidate, min_age_hours: int) -> str:
+    return (
+        f"[critical-alert] {candidate.alert_type} / {candidate.subject_id} "
+        f"unresolved >{min_age_hours}h"
+    )
+
+
+def build_issue_body(
+    candidate: Candidate,
+    *,
+    min_age_hours: int,
+    window_days: int,
+) -> str:
+    marker = render_marker(CRITICAL_ALERT_MARKER, candidate.alert_type, candidate.subject_id)
+    delivered = candidate.delivered_fires
+    suppressed = max(candidate.fires - delivered, 0)
+
+    lines = [
+        marker,
+        "",
+        f"A **CRITICAL** alert fired and is still unresolved more than "
+        f"{min_age_hours}h later with no tracked work attached to it.",
+        "",
+        "| field | value |",
+        "|---|---|",
+        f"| alert_type | `{candidate.alert_type}` |",
+        f"| subject_id | `{candidate.subject_id}` |",
+        "| severity | CRITICAL |",
+        f"| fires (last {window_days}d) | {candidate.fires} |",
+        f"| first seen | {_fmt_ts(candidate.first_fired)} |",
+        f"| last seen | {_fmt_ts(candidate.last_fired)} |",
+        f"| delivered / not delivered | {delivered} / {suppressed} |",
+        f"| delivery actions | {', '.join(candidate.delivery_actions) or '(none recorded)'} |",
+        f"| sources | {', '.join(candidate.sources) or '(none recorded)'} |",
+        "",
+    ]
+
+    histogram = _histogram(candidate.fired_at_list)
+    if histogram:
+        lines += ["### Fires by day (UTC)", "", "| day | fires |", "|---|---|"]
+        lines += [f"| {day} | {count} |" for day, count in histogram]
+        lines.append("")
+
+    if candidate.silent:
+        lines += [
+            "### Silent failure",
+            "",
+            "Not one of these fires was confirmed delivered — every one was dropped, "
+            "batched, dedup-suppressed, or failed to send. The `alert_fires` row is "
+            "the ONLY trace this incident left, which is why this issue carries "
+            f"`{SILENT_FAILURE_LABEL}`.",
+            "",
+        ]
+
+    lines += [
+        "### What to do",
+        "",
+        "1. Decide whether the underlying condition is still true.",
+        "2. If it was handled deliberately and needs no work, stamp the "
+        "acknowledgement so this routine stops selecting it:",
+        "",
+        "```sql",
+        "UPDATE alert_dedup SET ack_at = now()",
+        f" WHERE alert_type = '{candidate.alert_type}'",
+        f"   AND subject_id = '{candidate.subject_id}';",
+        "```",
+        "",
+        "3. Otherwise fix it and close this issue. Closing is manual — resolution "
+        "detection is deliberately out of scope (#1312 non-goals).",
+        "",
+        "---",
+        "",
+        "Filed automatically by `scripts/critical_alert_promoter.py` (#1312). "
+        "Part of #1309. Idempotent via the marker at the top of this body — "
+        "do not delete it.",
+    ]
+    return "\n".join(lines)
+
+
+def build_comment_body(candidate: Candidate, *, window_days: int) -> str:
+    """Comment left on an existing #1311 repeat-alert issue.
+
+    #1311 wins: the repeat-alert issue is the single tracking surface, and this
+    comment just attaches the CRITICAL-severity context to it.
+    """
+    marker = render_marker(CRITICAL_NOTE_MARKER, candidate.alert_type, candidate.subject_id)
+    lines = [
+        marker,
+        "",
+        "**CRITICAL alert promoter (#1312)**",
+        "",
+        f"`{candidate.alert_type}` / `{candidate.subject_id}` also qualifies as an "
+        "unresolved CRITICAL, but this repeat-alert issue (#1311) already tracks it, "
+        "so no separate issue was filed.",
+        "",
+        f"- CRITICAL fires in the last {window_days}d: **{candidate.fires}** "
+        f"({candidate.delivered_fires} delivered)",
+        f"- First seen: {_fmt_ts(candidate.first_fired)}",
+        f"- Last seen: {_fmt_ts(candidate.last_fired)}",
+        f"- Sources: {', '.join(candidate.sources) or '(none recorded)'}",
+    ]
+    if candidate.silent:
+        lines.append("- No fire was confirmed delivered — this was a **silent failure**.")
+    lines += [
+        "",
+        "This note is posted once per alert key; the routine will stay quiet on "
+        "subsequent runs.",
+    ]
+    return "\n".join(lines)
+
+
+# ─── GitHub client (the only write surface) ────────────────────────────────
+
+
+class GitHubError(RuntimeError):
+    pass
+
+
+class GitHubClient:
+    """Thin ``gh`` CLI wrapper. Substituted wholesale by the tests."""
+
+    def __init__(self, repo: str, gh_bin: str = "gh", timeout: int = GH_TIMEOUT_SECONDS):
+        self.repo = repo
+        self.gh_bin = gh_bin
+        self.timeout = timeout
+
+    def _run(self, args: Sequence) -> str:
+        cmd = [self.gh_bin] + list(args)
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+            )
+        except FileNotFoundError as exc:
+            raise GitHubError(f"{self.gh_bin} not found on PATH: {exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise GitHubError(f"gh timed out after {self.timeout}s: {' '.join(cmd)}") from exc
+        if proc.returncode != 0:
+            raise GitHubError(
+                f"gh exited {proc.returncode}: {' '.join(cmd)}\n{proc.stderr.strip()}"
+            )
+        return proc.stdout
+
+    def list_open_issues(self) -> list:
+        """Every open issue with its body, for local marker matching.
+
+        Raises :class:`GitHubError` when the scan window saturates: a tracking
+        issue could then be just outside it, and "did not see the marker" would
+        become a duplicate filing. Fail CLOSED — the run aborts and pages.
+        """
+        raw = self._run(
+            [
+                "issue",
+                "list",
+                "--repo",
+                self.repo,
+                "--state",
+                "open",
+                "--limit",
+                str(OPEN_ISSUE_SCAN_LIMIT),
+                "--json",
+                "number,title,body",
+            ]
+        )
+        try:
+            data = json.loads(raw or "[]")
+        except ValueError as exc:
+            raise GitHubError(f"gh issue list returned non-JSON: {exc}") from exc
+        if not isinstance(data, list):
+            raise GitHubError("gh issue list returned an unexpected shape")
+        if len(data) >= OPEN_ISSUE_SCAN_LIMIT:
+            raise GitHubError(
+                f"open-issue scan hit its {OPEN_ISSUE_SCAN_LIMIT}-issue window — cannot "
+                f"prove an existing tracking issue is not just outside it; filing nothing"
+            )
+        return data
+
+    def issue_comment_bodies(self, number: int) -> list:
+        raw = self._run(
+            ["issue", "view", str(number), "--repo", self.repo, "--json", "comments"]
+        )
+        try:
+            data = json.loads(raw or "{}")
+        except ValueError as exc:
+            raise GitHubError(f"gh issue view returned non-JSON: {exc}") from exc
+        return [str(c.get("body") or "") for c in (data.get("comments") or [])]
+
+    def create_issue(self, title: str, body: str, labels: Sequence) -> Optional[int]:
+        args = ["issue", "create", "--repo", self.repo, "--title", title, "--body", body]
+        for label in labels:
+            args += ["--label", label]
+        out = self._run(args).strip()
+        # `gh issue create` prints the new issue URL.
+        tail = out.rstrip("/").rsplit("/", 1)[-1] if out else ""
+        return int(tail) if tail.isdigit() else None
+
+    def add_comment(self, number: int, body: str) -> None:
+        self._run(["issue", "comment", str(number), "--repo", self.repo, "--body", body])
+
+
+def find_issue_with_marker(issues: Sequence, marker: str) -> Optional[int]:
+    """Lowest-numbered open issue whose body contains ``marker``, else None.
+
+    Exact substring match against the fetched bodies — never GitHub search,
+    which does not reliably index HTML comments.
+    """
+    matches = [
+        int(issue["number"])
+        for issue in issues
+        if marker in str(issue.get("body") or "") and issue.get("number") is not None
+    ]
+    return min(matches) if matches else None
+
+
+# ─── Planning: where the #1311 precedence rule lives ───────────────────────
+
+
+@dataclass
+class Plan:
+    candidate: Candidate
+    action: str
+    issue_number: Optional[int] = None
+    reason: str = ""
+
+
+def plan_candidate(candidate: Candidate, open_issues: Sequence) -> Plan:
+    """Decide what to do with one candidate. BOTH markers are checked here.
+
+    Order is the whole point:
+
+      1. Our own marker already open  -> skip. Idempotency; never re-file.
+      2. A #1311 repeat-alert issue open -> COMMENT on it, file nothing.
+         **#1311 wins.** This is the branch that stops a chronic CRITICAL from
+         generating two issues every night.
+      3. Neither -> file.
+    """
+    critical_marker = render_marker(
+        CRITICAL_ALERT_MARKER, candidate.alert_type, candidate.subject_id
+    )
+    repeat_marker = render_marker(
+        REPEAT_ALERT_MARKER, candidate.alert_type, candidate.subject_id
+    )
+
+    existing_critical = find_issue_with_marker(open_issues, critical_marker)
+    if existing_critical is not None:
+        return Plan(
+            candidate,
+            ACTION_SKIP_TRACKED,
+            existing_critical,
+            f"already tracked by #{existing_critical}",
+        )
+
+    repeat_issue = find_issue_with_marker(open_issues, repeat_marker)
+    if repeat_issue is not None:
+        return Plan(
+            candidate,
+            ACTION_COMMENT,
+            repeat_issue,
+            f"#1311 repeat-alert issue #{repeat_issue} takes precedence",
+        )
+
+    return Plan(candidate, ACTION_FILE, None, "no open issue carries either marker")
+
+
+@dataclass
+class Summary:
+    candidates: int = 0
+    filed: int = 0
+    commented: int = 0
+    skipped_tracked: int = 0
+    skipped_noted: int = 0
+    deferred_by_limit: int = 0
+    errors: int = 0
+    filed_issues: list = field(default_factory=list)
+    commented_issues: list = field(default_factory=list)
+
+    def line(self) -> str:
+        return (
+            f"SUMMARY: candidates={self.candidates} filed={self.filed} "
+            f"commented={self.commented} skipped_tracked={self.skipped_tracked} "
+            f"skipped_noted={self.skipped_noted} deferred_by_limit={self.deferred_by_limit} "
+            f"errors={self.errors}"
+        )
+
+
+def run(
+    conn,
+    github: GitHubClient,
+    *,
+    now: Optional[datetime] = None,
+    min_age_hours: int = DEFAULT_MIN_AGE_HOURS,
+    window_days: int = DEFAULT_WINDOW_DAYS,
+    limit: int = DEFAULT_LIMIT,
+    dry_run: bool = False,
+) -> Summary:
+    """Select, plan, and (unless ``dry_run``) act. Returns a :class:`Summary`.
+
+    ``limit`` bounds the number of GitHub WRITES per run (files + comments).
+    Skips are free and never consume it, so a backlog drains a few per night
+    instead of dumping everything at once.
+    """
+    now = now or datetime.now(timezone.utc)
+    oldest, newest = selection_bounds(now, min_age_hours, window_days)
+    _log(
+        f"window: {_fmt_ts(oldest)} <= fired_at < {_fmt_ts(newest)} "
+        f"(min_age_hours={min_age_hours} window_days={window_days} limit={limit})"
+    )
+
+    assert_ack_table_present(conn)
+    candidates = fetch_candidates(conn, oldest=oldest, newest=newest)
+
+    summary = Summary(candidates=len(candidates))
+    if not candidates:
+        _log("no unresolved CRITICAL alerts in the window")
+        return summary
+
+    open_issues = github.list_open_issues()
+    _log(f"scanned {len(open_issues)} open issues for markers")
+
+    writes = 0
+    for candidate in candidates:
+        plan = plan_candidate(candidate, open_issues)
+
+        if plan.action == ACTION_SKIP_TRACKED:
+            summary.skipped_tracked += 1
+            _log(f"skip  {candidate.key}: {plan.reason}")
+            continue
+
+        # A comment is only owed if we have not already left one.
+        if plan.action == ACTION_COMMENT and plan.issue_number is not None:
+            note_marker = render_marker(
+                CRITICAL_NOTE_MARKER, candidate.alert_type, candidate.subject_id
+            )
+            # Read-only, so --dry-run does it too: a dry run that claims it
+            # would comment on an issue it has already commented on is a lying
+            # preview, and the preview is what gets reviewed before go-live.
+            try:
+                already_noted = any(
+                    note_marker in body
+                    for body in github.issue_comment_bodies(plan.issue_number)
+                )
+            except GitHubError as exc:
+                # Cannot prove we have not already commented -> stay quiet.
+                summary.errors += 1
+                _warn(f"{candidate.key}: could not read #{plan.issue_number} comments ({exc}); skipping")
+                continue
+            if already_noted:
+                summary.skipped_noted += 1
+                _log(f"skip  {candidate.key}: #{plan.issue_number} already carries our note")
+                continue
+
+        if writes >= limit:
+            summary.deferred_by_limit += 1
+            _log(f"defer {candidate.key}: --limit {limit} reached")
+            continue
+
+        if dry_run:
+            if plan.action == ACTION_FILE:
+                summary.filed += 1
+                _log(
+                    f"[dry-run] would FILE {candidate.key} "
+                    f"labels={','.join(candidate.labels())} ({plan.reason})"
+                )
+            else:
+                summary.commented += 1
+                _log(f"[dry-run] would COMMENT on #{plan.issue_number} for {candidate.key} ({plan.reason})")
+            writes += 1
+            continue
+
+        try:
+            if plan.action == ACTION_FILE:
+                number = github.create_issue(
+                    build_issue_title(candidate, min_age_hours),
+                    build_issue_body(
+                        candidate, min_age_hours=min_age_hours, window_days=window_days
+                    ),
+                    candidate.labels(),
+                )
+                summary.filed += 1
+                if number is not None:
+                    summary.filed_issues.append(number)
+                _log(f"filed {candidate.key} -> #{number} ({plan.reason})")
+            else:
+                github.add_comment(
+                    int(plan.issue_number),
+                    build_comment_body(candidate, window_days=window_days),
+                )
+                summary.commented += 1
+                summary.commented_issues.append(int(plan.issue_number))
+                _log(f"commented on #{plan.issue_number} for {candidate.key} ({plan.reason})")
+        except GitHubError as exc:
+            summary.errors += 1
+            _warn(f"{candidate.key}: gh write failed ({exc})")
+            continue
+
+        writes += 1
+
+    return summary
+
+
+# ─── DB + CLI ──────────────────────────────────────────────────────────────
+
+
+def db_connect():
+    """Return a psycopg2 connection. Lazy import so the module is inspectable
+    (and unit-testable) on hosts without psycopg2 installed."""
+    import psycopg2  # type: ignore
+
+    return psycopg2.connect(
+        host=os.environ.get("POSTGRES_HOST", "localhost"),
+        port=int(os.environ.get("POSTGRES_PORT", "5432")),
+        user=os.environ.get("POSTGRES_USER", "ralph"),
+        password=os.environ.get("POSTGRES_PASSWORD", "ralph"),
+        dbname=os.environ.get("POSTGRES_DB", "ralph"),
+    )
+
+
+def _load_env() -> None:
+    """Best-effort ``engine/.env`` load, reusing notify.py's loader."""
+    try:
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS_DIR))
+        from notify import load_dotenv  # type: ignore
+
+        load_dotenv(ENGINE_DIR / ".env")
+    except Exception as exc:  # pragma: no cover - environment dependent
+        _warn(f"could not load engine/.env ({exc}); relying on the process environment")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="critical_alert_promoter.py",
+        description=(
+            "R2 (#1312): file a GitHub issue for every CRITICAL alert still "
+            "unresolved after --min-age-hours with no tracked work. #1311 wins: "
+            "an existing repeat-alert issue gets a comment, not a second issue."
+        ),
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print what would be filed/commented. Creates nothing. Required for the first run.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=DEFAULT_LIMIT,
+        help=f"Max GitHub writes (files + comments) per run (default {DEFAULT_LIMIT})",
+    )
+    parser.add_argument(
+        "--window-days",
+        type=int,
+        default=DEFAULT_WINDOW_DAYS,
+        help=f"Look back at most this many days (default {DEFAULT_WINDOW_DAYS})",
+    )
+    parser.add_argument(
+        "--min-age-hours",
+        type=int,
+        default=DEFAULT_MIN_AGE_HOURS,
+        help=(
+            "Ignore fires younger than this so live incidents are not double-tracked "
+            f"(default {DEFAULT_MIN_AGE_HOURS})"
+        ),
+    )
+    parser.add_argument(
+        "--repo",
+        default=os.environ.get("RALPH_GH_REPO", DEFAULT_REPO),
+        help=f"owner/name to file against (default {DEFAULT_REPO})",
+    )
+    parser.add_argument(
+        "--gh-bin",
+        default=os.environ.get("RALPH_GH_BIN", "gh"),
+        help="gh executable (default gh; override with RALPH_GH_BIN)",
+    )
+    return parser
+
+
+def main(argv: Optional[list] = None) -> int:
+    args = build_parser().parse_args(argv)
+    _load_env()
+
+    if args.limit < 0:
+        _warn("--limit must be >= 0")
+        return 1
+
+    conn = None
+    try:
+        conn = db_connect()
+        try:
+            conn.set_session(readonly=True)
+        except Exception:
+            # Older psycopg2 / pooled connections may refuse; the queries are
+            # SELECT-only regardless.
+            pass
+        summary = run(
+            conn,
+            GitHubClient(args.repo, gh_bin=args.gh_bin),
+            min_age_hours=args.min_age_hours,
+            window_days=args.window_days,
+            limit=args.limit,
+            dry_run=args.dry_run,
+        )
+    except Exception as exc:
+        _warn(f"run failed: {exc}")
+        return 1
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+
+    print(summary.line(), flush=True)
+    return 1 if summary.errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

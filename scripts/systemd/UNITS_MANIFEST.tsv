@@ -8,3 +8,5 @@ ralph-nightly-batch.timer	discovery	nightly engine batch jobs
 ralph-post-market-audit.timer	live	money-path post-market fidelity audit, 15:05 MT (#821, #1155)
 ralph-daily-ibkr-backfill.timer	live	IBKR daily bar backfill on the IB Gateway box
 ralph-copy-path-canary.timer	none	ships inert by design (#1268); armed manually only
+ralph-repeat-alert-killer.timer	none	ships inert by design (#1311); needs a reviewed dry-run against >=7d of real alert_fires before arming
+ralph-critical-alert-promoter.timer	none	ships inert by design (#1312); defers to #1311's precedent, armed only after #1311's live week

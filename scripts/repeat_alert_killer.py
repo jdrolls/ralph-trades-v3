@@ -1,0 +1,950 @@
+#!/usr/bin/env python3
+"""R1 repeat-alert killer — chronic alerts become tracked issues (#1311).
+
+Part of the notification-hygiene epic #1309, built on the ``alert_fires`` log
+that the #1310 chokepoint (``scripts/notify.py``) writes.
+
+An alert that fires eleven times is not a notification. It is a bug that has
+been reported eleven times and fixed zero times. Dedup only suppresses
+*duplicates inside a window*; a once-nightly alert that recurs for a month is
+never a duplicate and never gets escalated either. This routine escalates it:
+any ``(alert_type, subject_id)`` firing more than ``--threshold`` times in the
+trailing ``--window-days`` becomes ONE GitHub issue carrying its full fire
+history.
+
+Posture
+-------
+* **Read-only against Postgres.** The session is opened read-only and the only
+  statement is a SELECT. The only writes this program performs anywhere are
+  ``gh issue create`` and (rarely) ``gh issue comment``.
+* **Fail CLOSED on filing.** If the "does an issue already exist?" lookup
+  cannot be answered (no ``gh``, auth failure, API timeout), the candidate is
+  SKIPPED, not filed. The failure mode this routine must never have is spamming
+  the tracker — that is the very problem it was built to solve.
+* **One issue per (alert_type, subject_id), forever.** Idempotency is enforced
+  by a hidden marker in the issue body. Both marker fields are percent-encoded
+  (:func:`encode_marker_field`) so no alert name can inject the ``-->``
+  terminator or the ``:`` separator, and the lookup reads issue BODIES rather
+  than GitHub search — the search index does not reliably match text inside
+  HTML comments, and a missed marker means a duplicate filing.
+
+Grouping
+--------
+The reference query from #1311 is::
+
+    SELECT alert_type, subject_id, severity, count(*) AS fires,
+           min(fired_at) AS first_seen, max(fired_at) AS last_seen,
+           count(*) FILTER (WHERE delivered) AS delivered_fires
+    FROM alert_fires WHERE fired_at > now() - interval '7 days'
+    GROUP BY alert_type, subject_id, severity HAVING count(*) > 3
+    ORDER BY count(*) DESC;
+
+Those exact semantics are preserved, but the aggregation happens in
+:func:`group_fires` over the raw window rows instead of in SQL. One pass then
+produces the counts, the per-day histogram and the ``source`` breakdown from a
+single source of truth — and the grouping is unit-testable without a database.
+
+Usage::
+
+    python3 scripts/repeat_alert_killer.py --dry-run          # review first
+    python3 scripts/repeat_alert_killer.py --limit 5          # live
+
+Exit: 0 on a completed run (even with non-fatal gh errors — see ``errors=`` in
+the SUMMARY line), 1 when the run could not complete (DB unreachable, missing
+table, or ``gh`` unusable in live mode).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Optional, Sequence
+from urllib.parse import quote
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
+
+# This routine's own alert_type. Excluded from candidates by default: the
+# wrapper notifies through scripts/notify.sh, which appends an alert_fires row
+# per run, so a nightly timer would otherwise cross the threshold in four days
+# and file an issue about itself.
+ALERT_TYPE = "repeat-alert-killer"
+
+DEFAULT_WINDOW_DAYS = 7
+DEFAULT_THRESHOLD = 3
+DEFAULT_LIMIT = 5
+DEFAULT_GROWTH_FACTOR = 2.0
+DEFAULT_MAX_ROWS = 200_000
+DEFAULT_REPO = os.environ.get("RALPH_REPO", "jdrolls/ralph-trades-v3")
+
+GH_BIN = os.environ.get("RALPH_GH_BIN", "gh")
+GH_TIMEOUT_SECONDS = 60
+# One listing of every OPEN issue with its body per run, matched locally by
+# exact marker. Two reasons this is not `--search`:
+#   * GitHub's search index does not reliably match text inside HTML comments,
+#     so a marker that exists can come back as "no hits" — a duplicate filing.
+#   * The issues API is immediately consistent; the search index is not, so an
+#     issue filed seconds ago is invisible to search for minutes. That is
+#     exactly the window two back-to-back runs live in.
+# `critical_alert_promoter.py` (#1312) reaches the same conclusion and scans the
+# same way; the two routines must agree or #1311's issues become invisible to
+# #1312 and every chronic CRITICAL gets tracked twice.
+GH_OPEN_ISSUE_SCAN_LIMIT = 500
+
+# Marker fields are percent-encoded (see encode_marker_field), so they are drawn
+# from [A-Za-z0-9._~%-] and nothing else. The pattern can therefore neither be
+# truncated by an injected "-->" (">" is always encoded) nor mis-split by an
+# injected ":" (":" is always encoded).
+MARKER_FIELD_PATTERN = r"[A-Za-z0-9._~%-]*"
+MARKER_RE = re.compile(
+    rf"<!--\s*routine:repeat-alert:({MARKER_FIELD_PATTERN}):({MARKER_FIELD_PATTERN})\s*-->"
+)
+
+HISTOGRAM_BAR_WIDTH = 24
+HISTOGRAM_MAX_ROWS = 45
+
+COUNT_MARKER_RE = re.compile(r"routine:repeat-alert-count:(\d+)")
+
+FIRES_SQL = """
+    SELECT alert_type, subject_id, severity, fired_at, delivered, source
+    FROM alert_fires
+    WHERE fired_at > now() - make_interval(days => %s)
+    ORDER BY fired_at DESC
+    LIMIT %s
+"""
+
+
+def _warn(message: str) -> None:
+    """Single stderr channel. Never raises."""
+    try:
+        print(f"repeat-alert-killer: {message}", file=sys.stderr, flush=True)
+    except Exception:  # pragma: no cover - stderr closed
+        pass
+
+
+# ─── model ─────────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class RepeatCandidate:
+    """One chronic ``(alert_type, subject_id, severity)`` group in the window."""
+
+    alert_type: str
+    subject_id: str
+    severity: str
+    fires: int
+    first_seen: datetime
+    last_seen: datetime
+    delivered_fires: int
+    histogram: tuple[tuple[date, int], ...]
+    sources: tuple[tuple[str, int], ...]
+
+    @property
+    def suppressed_fires(self) -> int:
+        """Fires that were logged but never confirmed delivered."""
+        return self.fires - self.delivered_fires
+
+    @property
+    def is_critical(self) -> bool:
+        return self.severity.strip().upper() == "CRITICAL"
+
+
+# ─── database (read-only) ──────────────────────────────────────────────────
+
+
+def db_connect():
+    """psycopg2 connection using the repo-wide env convention (lazy import)."""
+    import psycopg2  # type: ignore  # lazy: this module imports without it
+
+    return psycopg2.connect(
+        host=os.environ.get("POSTGRES_HOST", "localhost"),
+        port=int(os.environ.get("POSTGRES_PORT", "5432")),
+        user=os.environ.get("POSTGRES_USER", "ralph"),
+        password=os.environ.get("POSTGRES_PASSWORD", "ralph"),
+        dbname=os.environ.get("POSTGRES_DB", "ralph"),
+    )
+
+
+def fetch_fires(conn, window_days: int, max_rows: int = DEFAULT_MAX_ROWS) -> tuple[list[tuple], bool]:
+    """Return ``(rows, truncated)`` for the trailing ``window_days``.
+
+    Newest-first with a hard LIMIT so a pathological alert storm cannot make
+    this routine the next outage. ``truncated`` is True when the cap was hit,
+    which means older fires are missing and counts are a LOWER bound.
+    """
+    try:
+        conn.set_session(readonly=True)
+    except Exception as exc:  # older drivers / pooled connections
+        _warn(f"could not force a read-only session ({exc}); the SELECT is still the only statement")
+    with conn.cursor() as cur:
+        cur.execute(FIRES_SQL, (int(window_days), int(max_rows)))
+        rows = list(cur.fetchall())
+    return rows, len(rows) >= int(max_rows)
+
+
+# ─── grouping (pure) ───────────────────────────────────────────────────────
+
+
+def _as_utc(value: Any) -> datetime:
+    """Normalise a ``fired_at`` to an aware UTC datetime. Raises on garbage."""
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, str):
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    else:
+        raise ValueError(f"fired_at is not a timestamp: {value!r}")
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _as_bool(value: Any) -> bool:
+    """Postgres booleans arrive as bool; text cursors can hand back 't'/'f'."""
+    if isinstance(value, str):
+        return value.strip().lower() in {"t", "true", "1", "yes", "y"}
+    return bool(value)
+
+
+def _unpack(row: Any) -> tuple[str, str, str, datetime, bool, str]:
+    """Accept a psycopg2 tuple row or a mapping (DictCursor / test fixture)."""
+    if isinstance(row, Mapping):
+        values = (
+            row.get("alert_type"),
+            row.get("subject_id"),
+            row.get("severity"),
+            row.get("fired_at"),
+            row.get("delivered"),
+            row.get("source"),
+        )
+    elif isinstance(row, Sequence) and not isinstance(row, (str, bytes)):
+        if len(row) < 6:
+            raise ValueError(f"alert_fires row has {len(row)} columns, expected 6")
+        values = tuple(row[:6])
+    else:
+        raise ValueError(f"unsupported alert_fires row type: {type(row).__name__}")
+
+    alert_type, subject_id, severity, fired_at, delivered, source = values
+    return (
+        str(alert_type),
+        str(subject_id),
+        str(severity).strip().upper(),
+        _as_utc(fired_at),
+        _as_bool(delivered),
+        str(source) if source else "unknown",
+    )
+
+
+def group_fires(
+    rows: Iterable[Any],
+    *,
+    threshold: int = DEFAULT_THRESHOLD,
+    exclude_alert_types: Iterable[str] = (),
+) -> list[RepeatCandidate]:
+    """Group window rows into chronic candidates.
+
+    Mirrors the #1311 reference SQL: group by ``(alert_type, subject_id,
+    severity)``, keep groups with ``count(*) > threshold`` (strictly greater),
+    order by fire count descending. Ties break on last-seen (most recent first)
+    then the key itself, so the ranking is deterministic run to run.
+    """
+    excluded = {str(item).strip().lower() for item in exclude_alert_types if str(item).strip()}
+    buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    for row in rows:
+        alert_type, subject_id, severity, fired_at, delivered, source = _unpack(row)
+        if alert_type.strip().lower() in excluded:
+            continue
+        key = (alert_type, subject_id, severity)
+        bucket = buckets.get(key)
+        if bucket is None:
+            bucket = {
+                "fires": 0,
+                "delivered": 0,
+                "first_seen": fired_at,
+                "last_seen": fired_at,
+                "days": {},
+                "sources": {},
+            }
+            buckets[key] = bucket
+        bucket["fires"] += 1
+        if delivered:
+            bucket["delivered"] += 1
+        if fired_at < bucket["first_seen"]:
+            bucket["first_seen"] = fired_at
+        if fired_at > bucket["last_seen"]:
+            bucket["last_seen"] = fired_at
+        day = fired_at.date()
+        bucket["days"][day] = bucket["days"].get(day, 0) + 1
+        bucket["sources"][source] = bucket["sources"].get(source, 0) + 1
+
+    candidates: list[RepeatCandidate] = []
+    for (alert_type, subject_id, severity), bucket in buckets.items():
+        if bucket["fires"] <= int(threshold):
+            continue
+        candidates.append(
+            RepeatCandidate(
+                alert_type=alert_type,
+                subject_id=subject_id,
+                severity=severity,
+                fires=bucket["fires"],
+                first_seen=bucket["first_seen"],
+                last_seen=bucket["last_seen"],
+                delivered_fires=bucket["delivered"],
+                histogram=tuple(sorted(bucket["days"].items())),
+                sources=tuple(sorted(bucket["sources"].items(), key=lambda item: (-item[1], item[0]))),
+            )
+        )
+
+    candidates.sort(
+        key=lambda c: (-c.fires, -c.last_seen.timestamp(), c.alert_type, c.subject_id, c.severity)
+    )
+    return candidates
+
+
+# ─── markers + rendering ───────────────────────────────────────────────────
+
+
+def encode_marker_field(value: str) -> str:
+    """Percent-encode one marker field so no input can corrupt the marker.
+
+    ``quote(..., safe="")`` leaves only ``A-Za-z0-9_.-~`` alone and encodes every
+    other byte — **including ``%`` itself** (as ``%25``). Three properties follow,
+    and the idempotency guarantee rests on all three:
+
+    * ``>`` becomes ``%3E``, so an injected ``-->`` can never terminate the HTML
+      comment early. Without this, ``subject_id='seat--> x'`` made
+      :data:`MARKER_RE` store a TRUNCATED marker while the lookup used the full
+      one: a guaranteed index miss, and a duplicate issue filed EVERY run.
+    * ``:`` becomes ``%3A``, so the field separator only ever appears BETWEEN
+      fields. Without this, ``('copy_trade:divergence', 'seat-341')`` and
+      ``('copy_trade', 'divergence:seat-341')`` rendered byte-identical markers
+      and collapsed two distinct alerts into one tracking issue.
+    * Encoding ``%`` keeps the map injective, so the two rules above cannot be
+      defeated by pre-encoded input (``'a%3Ab'`` encodes to ``'a%253Ab'``,
+      distinct from ``'a:b'`` -> ``'a%3Ab'``).
+
+    Common alert names are unchanged (``engine-stopped`` -> ``engine-stopped``),
+    so markers stay readable. ``critical_alert_promoter.py`` applies the same
+    scheme; the two must stay byte-identical (#1312 precedence depends on it).
+    """
+    return quote(str(value), safe="")
+
+
+def _render_marker(encoded_type: str, encoded_subject: str) -> str:
+    """Single renderer, so write and lookup cannot drift apart."""
+    return f"<!-- routine:repeat-alert:{encoded_type}:{encoded_subject} -->"
+
+
+def marker(alert_type: str, subject_id: str) -> str:
+    """The hidden idempotency marker carried by every filed issue.
+
+    Deliberately keyed on ``(alert_type, subject_id)`` and NOT severity: one
+    chronic alert deserves exactly one tracking issue even if it fires at
+    different severities across the window.
+    """
+    return _render_marker(encode_marker_field(alert_type), encode_marker_field(subject_id))
+
+
+def count_marker(fires: int) -> str:
+    """Machine-readable fire count, used to measure growth between runs."""
+    return f"<!-- routine:repeat-alert-count:{int(fires)} -->"
+
+
+def log_key(alert_type: str, subject_id: str) -> str:
+    """Human-readable ``(alert_type, subject_id)`` label for log lines only.
+
+    NOT a lookup key: marker matching goes through :func:`marker` alone. (This
+    used to be ``search_token``, feeding ``gh issue list --search``; that lookup
+    path is gone — see :data:`GH_OPEN_ISSUE_SCAN_LIMIT`.)
+    """
+    return f"{alert_type} / {subject_id}"
+
+
+def parse_recorded_count(texts: Iterable[str]) -> Optional[int]:
+    """Highest count marker across an issue body and its comments, or None."""
+    best: Optional[int] = None
+    for text in texts:
+        if not text:
+            continue
+        for match in COUNT_MARKER_RE.finditer(str(text)):
+            try:
+                value = int(match.group(1))
+            except ValueError:  # pragma: no cover - regex guarantees digits
+                continue
+            if best is None or value > best:
+                best = value
+    return best
+
+
+def should_comment(fires: int, recorded: Optional[int], growth_factor: float) -> bool:
+    """Comment only on MATERIAL growth — never on every run.
+
+    A routine that comments nightly has reproduced the exact fatigue it exists
+    to remove. Unknown prior count (marker edited away) means stay silent.
+    """
+    if recorded is None or recorded <= 0:
+        return False
+    return fires > recorded and fires >= recorded * float(growth_factor)
+
+
+def render_histogram(candidate: RepeatCandidate, window_start: date, window_end: date) -> str:
+    """Per-day fire histogram over the whole window, zero-days included."""
+    counts = dict(candidate.histogram)
+    days: list[date] = []
+    cursor = window_start
+    while cursor <= window_end:
+        days.append(cursor)
+        cursor += timedelta(days=1)
+    for day in counts:
+        if day not in days:
+            days.append(day)
+    days = sorted(set(days))
+
+    omitted = 0
+    if len(days) > HISTOGRAM_MAX_ROWS:
+        omitted = len(days) - HISTOGRAM_MAX_ROWS
+        days = days[-HISTOGRAM_MAX_ROWS:]
+
+    peak = max([count for count in counts.values()] or [0])
+    lines: list[str] = []
+    if omitted:
+        lines.append(f"({omitted} older day(s) omitted)")
+    for day in days:
+        count = counts.get(day, 0)
+        if count and peak:
+            width = max(1, round(count / peak * HISTOGRAM_BAR_WIDTH))
+        else:
+            width = 0
+        lines.append(f"{day.isoformat()} | {'#' * width} {count}")
+    return "\n".join(lines)
+
+
+def build_issue_title(candidate: RepeatCandidate, window_days: int) -> str:
+    return (
+        f"[repeat-alert] {candidate.alert_type} / {candidate.subject_id} "
+        f"fired {candidate.fires}x in {window_days}d"
+    )
+
+
+def issue_labels(candidate: RepeatCandidate) -> list[str]:
+    """``reliability`` always; ``P1`` for CRITICAL, otherwise ``P2``."""
+    return ["reliability", "P1" if candidate.is_critical else "P2"]
+
+
+def build_issue_body(
+    candidate: RepeatCandidate,
+    *,
+    window_days: int,
+    threshold: int,
+    now: datetime,
+) -> str:
+    window_end = now.astimezone(timezone.utc).date()
+    window_start = window_end - timedelta(days=int(window_days) - 1)
+    sources = "\n".join(f"- `{name}` ({count})" for name, count in candidate.sources) or "- (none recorded)"
+    return f"""Filed automatically by `scripts/repeat_alert_killer.py` (R1 routine). Part of #1309.
+
+This alert has fired repeatedly without being fixed. It is a bug report, not a
+notification. Dedup never suppressed it because the repeats fall outside any
+dedup window.
+
+| Field | Value |
+|---|---|
+| Alert type | `{candidate.alert_type}` |
+| Subject | `{candidate.subject_id}` |
+| Severity | `{candidate.severity}` |
+| Fires ({window_days}d) | **{candidate.fires}** (threshold: > {threshold}) |
+| First seen | {candidate.first_seen.isoformat()} |
+| Last seen | {candidate.last_seen.isoformat()} |
+| Delivered | {candidate.delivered_fires} |
+| Not delivered (dropped, batched, deduped or send failure) | {candidate.suppressed_fires} |
+
+### Fires per day (UTC)
+
+```
+{render_histogram(candidate, window_start, window_end)}
+```
+
+### Producing sources
+
+{sources}
+
+### What to do with this
+
+Fix the underlying condition, or change the alert so it stops firing without a
+human in the loop. Raising the dedup window is NOT a fix — it hides the count
+without removing the cause. Closing this issue is a human decision; the routine
+never closes or re-files.
+
+Data source: `alert_fires` (issue #1310 chokepoint, `scripts/notify.py`).
+
+{marker(candidate.alert_type, candidate.subject_id)}
+{count_marker(candidate.fires)}
+"""
+
+
+def build_comment_body(candidate: RepeatCandidate, recorded: int, window_days: int) -> str:
+    return f"""Fire count has materially grown: **{recorded} -> {candidate.fires}** in the trailing {window_days} days.
+
+- Last seen: {candidate.last_seen.isoformat()}
+- Delivered / not delivered: {candidate.delivered_fires} / {candidate.suppressed_fires}
+
+{count_marker(candidate.fires)}
+"""
+
+
+# ─── gh CLI seam (the only writes in this program) ─────────────────────────
+
+
+def _run_gh(args: Sequence[str], *, timeout: int = GH_TIMEOUT_SECONDS) -> tuple[int, str, str]:
+    """Run ``gh`` and return ``(returncode, stdout, stderr)``. Never raises.
+
+    Single seam for the whole program so tests can substitute a fake tracker.
+    """
+    try:
+        completed = subprocess.run(
+            [GH_BIN, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return completed.returncode, completed.stdout or "", completed.stderr or ""
+    except FileNotFoundError:
+        return 127, "", f"{GH_BIN} not found on PATH"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{GH_BIN} timed out after {timeout}s"
+    except Exception as exc:  # pragma: no cover - defensive
+        return 1, "", f"{GH_BIN} failed: {exc}"
+
+
+def gh_available() -> bool:
+    code, _, _ = _run_gh(["--version"], timeout=20)
+    return code == 0
+
+
+def load_marker_index(
+    repo: str, *, limit: int = GH_OPEN_ISSUE_SCAN_LIMIT
+) -> Optional[dict[str, int]]:
+    """Map ``marker -> issue number`` over EVERY open issue, or ``None``.
+
+    Built ONCE per run from `gh issue list --json number,body`, which reads the
+    issues API directly: immediately consistent, and no dependence on GitHub's
+    search index (which does not reliably match text inside HTML comments — see
+    :data:`GH_OPEN_ISSUE_SCAN_LIMIT`). Bodies are matched locally by exact
+    marker; markers are re-rendered from the parsed fields through
+    :func:`_render_marker`, so a hand-reflowed comment still matches what
+    :func:`marker` produces.
+
+    ``None`` means the index CANNOT BE TRUSTED — gh failed, the payload was
+    unusable, or the scan window was saturated so an older tracking issue may be
+    outside it. The caller treats that as fail-CLOSED and files nothing: filing
+    a duplicate is the one failure this routine may never have.
+    """
+    code, stdout, stderr = _run_gh(
+        [
+            "issue", "list",
+            "--repo", repo,
+            "--state", "open",
+            "--limit", str(limit),
+            "--json", "number,body",
+        ]
+    )
+    if code != 0:
+        _warn(f"marker index unavailable ({stderr.strip() or f'exit {code}'}); filing nothing this run")
+        return None
+    try:
+        items = json.loads(stdout or "[]")
+    except Exception as exc:
+        _warn(f"marker index returned invalid JSON ({exc}); filing nothing this run")
+        return None
+    if not isinstance(items, list):
+        _warn("marker index returned a non-list payload; filing nothing this run")
+        return None
+    if len(items) >= limit:
+        # Saturated: an existing tracking issue could be just outside the window
+        # and we would re-file it. Warn and file nothing rather than duplicate.
+        _warn(
+            f"marker index hit its {limit}-issue scan window — cannot prove an older "
+            f"tracking issue does not exist; filing nothing this run"
+        )
+        return None
+
+    index: dict[str, int] = {}
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        try:
+            number = int(item.get("number"))
+        except (TypeError, ValueError):
+            continue
+        for encoded_type, encoded_subject in MARKER_RE.findall(str(item.get("body") or "")):
+            index.setdefault(_render_marker(encoded_type, encoded_subject), number)
+    return index
+
+
+def find_open_issue(
+    alert_type: str,
+    subject_id: str,
+    *,
+    index: Optional[Mapping[str, int]],
+) -> tuple[str, Optional[int]]:
+    """Return ``("found", number)``, ``("absent", None)`` or ``("error", None)``.
+
+    ONE lookup: the run's marker index, built from fetched issue bodies. An
+    exact marker match is the only accepted proof of existence, and ``index is
+    None`` (an index that could not be trusted) is an ``"error"`` — never an
+    "absent" that would file a duplicate.
+    """
+    if index is None:
+        _warn(f"issue lookup unavailable for {log_key(alert_type, subject_id)}: no trustworthy marker index")
+        return "error", None
+    hit = index.get(marker(alert_type, subject_id))
+    if hit is None:
+        return "absent", None
+    return "found", int(hit)
+
+
+def fetch_issue_texts(number: int, *, repo: str) -> tuple[str, list[str]]:
+    """Return ``(status, [body, *comment_bodies])`` for growth measurement."""
+    code, stdout, stderr = _run_gh(
+        ["issue", "view", str(number), "--repo", repo, "--json", "body,comments"]
+    )
+    if code != 0:
+        _warn(f"issue view #{number} failed: {stderr.strip() or f'exit {code}'}")
+        return "error", []
+    try:
+        payload = json.loads(stdout or "{}")
+    except Exception as exc:
+        _warn(f"issue view #{number} returned invalid JSON: {exc}")
+        return "error", []
+    texts = [str(payload.get("body") or "")]
+    comments = payload.get("comments")
+    if isinstance(comments, list):
+        for comment in comments:
+            if isinstance(comment, Mapping):
+                texts.append(str(comment.get("body") or ""))
+    return "ok", texts
+
+
+def _with_body_file(body: str, build_args) -> tuple[int, str, str]:
+    """Pass a body via ``--body-file`` — no shell quoting, no length ceiling."""
+    handle = tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8")
+    try:
+        handle.write(body)
+        handle.close()
+        return _run_gh(build_args(handle.name))
+    finally:
+        try:
+            os.unlink(handle.name)
+        except OSError as exc:  # a leaked temp file is harmless; a lost run is not
+            _warn(f"could not remove temp body file {handle.name}: {exc}")
+
+
+def create_issue(title: str, body: str, labels: Sequence[str], *, repo: str) -> tuple[str, Optional[int]]:
+    """File one issue. Returns ``("created", number)`` or ``("error", None)``."""
+
+    def build(path: str) -> list[str]:
+        args = ["issue", "create", "--repo", repo, "--title", title, "--body-file", path]
+        for label in labels:
+            args += ["--label", label]
+        return args
+
+    code, stdout, stderr = _with_body_file(body, build)
+    if code != 0:
+        _warn(f"issue create failed for {title!r}: {stderr.strip() or f'exit {code}'}")
+        return "error", None
+    match = re.search(r"/issues/(\d+)", stdout or "")
+    if match:
+        return "created", int(match.group(1))
+    _warn(f"issue create returned no issue number for {title!r}: {stdout.strip()}")
+    return "created", None
+
+
+def comment_issue(number: int, body: str, *, repo: str) -> str:
+    """Comment on an existing issue. Returns ``"commented"`` or ``"error"``."""
+
+    def build(path: str) -> list[str]:
+        return ["issue", "comment", str(number), "--repo", repo, "--body-file", path]
+
+    code, _, stderr = _with_body_file(body, build)
+    if code != 0:
+        _warn(f"issue comment on #{number} failed: {stderr.strip() or f'exit {code}'}")
+        return "error"
+    return "commented"
+
+
+# ─── orchestration ─────────────────────────────────────────────────────────
+
+
+def process(
+    candidates: Sequence[RepeatCandidate],
+    *,
+    repo: str = DEFAULT_REPO,
+    window_days: int = DEFAULT_WINDOW_DAYS,
+    threshold: int = DEFAULT_THRESHOLD,
+    limit: int = DEFAULT_LIMIT,
+    growth_factor: float = DEFAULT_GROWTH_FACTOR,
+    dry_run: bool = False,
+    allow_comments: bool = True,
+    now: Optional[datetime] = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """File/report at most ``limit`` issues. Returns ``(summary, lines)``.
+
+    Never raises for a per-candidate failure: every gh error increments
+    ``errors`` and the candidate is skipped. Filing is fail-CLOSED — an
+    unanswerable existence lookup means "do not file".
+    """
+    moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    # One immediately-consistent lookup for the whole run; see load_marker_index.
+    # None means "not trustworthy" and every candidate then fails closed.
+    index: Optional[Mapping[str, int]] = load_marker_index(repo) if candidates else {}
+    lines: list[str] = []
+    filed = 0
+    commented = 0
+    existing = 0
+    deferred = 0
+    collisions = 0
+    errors = 0
+    seen_markers: set[str] = set()
+
+    for candidate in candidates:
+        needle = marker(candidate.alert_type, candidate.subject_id)
+        if needle in seen_markers:
+            # Same (type, subject) at a second severity. One chronic alert gets
+            # exactly one issue; the higher-firing severity group already won.
+            collisions += 1
+            lines.append(
+                f"SKIP marker-collision type={candidate.alert_type} subject={candidate.subject_id} "
+                f"severity={candidate.severity} fires={candidate.fires}"
+            )
+            continue
+        seen_markers.add(needle)
+
+        status, number = find_open_issue(
+            candidate.alert_type, candidate.subject_id, index=index
+        )
+
+        if status == "error":
+            errors += 1
+            if dry_run:
+                lines.append(
+                    f"UNVERIFIED type={candidate.alert_type} subject={candidate.subject_id} "
+                    f"fires={candidate.fires} (existence lookup failed; live run would NOT file)"
+                )
+            else:
+                lines.append(
+                    f"SKIP lookup-failed type={candidate.alert_type} subject={candidate.subject_id} "
+                    f"fires={candidate.fires} (fail-closed: not filing)"
+                )
+            continue
+
+        if status == "found":
+            existing += 1
+            if not allow_comments:
+                lines.append(
+                    f"EXISTS #{number} type={candidate.alert_type} subject={candidate.subject_id} "
+                    f"fires={candidate.fires} (comments disabled)"
+                )
+                continue
+            text_status, texts = fetch_issue_texts(int(number), repo=repo)
+            if text_status != "ok":
+                errors += 1
+                lines.append(f"EXISTS #{number} type={candidate.alert_type} (could not read for growth)")
+                continue
+            recorded = parse_recorded_count(texts)
+            if not should_comment(candidate.fires, recorded, growth_factor):
+                lines.append(
+                    f"EXISTS #{number} type={candidate.alert_type} subject={candidate.subject_id} "
+                    f"fires={candidate.fires} recorded={recorded} (no material growth; staying quiet)"
+                )
+                continue
+            if dry_run:
+                commented += 1
+                lines.append(
+                    f"WOULD COMMENT #{number} type={candidate.alert_type} subject={candidate.subject_id} "
+                    f"{recorded}->{candidate.fires}"
+                )
+                continue
+            body = build_comment_body(candidate, int(recorded or 0), window_days)
+            if comment_issue(int(number), body, repo=repo) == "commented":
+                commented += 1
+                lines.append(
+                    f"COMMENTED #{number} type={candidate.alert_type} subject={candidate.subject_id} "
+                    f"{recorded}->{candidate.fires}"
+                )
+            else:
+                errors += 1
+                lines.append(f"ERROR comment-failed #{number} type={candidate.alert_type}")
+            continue
+
+        # status == "absent" → candidate for a NEW issue, under the run cap.
+        if filed >= int(limit):
+            deferred += 1
+            lines.append(
+                f"DEFERRED type={candidate.alert_type} subject={candidate.subject_id} "
+                f"fires={candidate.fires} (limit={limit} reached; next run picks it up)"
+            )
+            continue
+
+        title = build_issue_title(candidate, window_days)
+        body = build_issue_body(candidate, window_days=window_days, threshold=threshold, now=moment)
+        labels = issue_labels(candidate)
+
+        if dry_run:
+            filed += 1
+            lines.append(
+                f"WOULD FILE type={candidate.alert_type} subject={candidate.subject_id} "
+                f"severity={candidate.severity} fires={candidate.fires} labels={','.join(labels)}"
+            )
+            lines.append(f"  title: {title}")
+            lines.append(f"  marker: {needle}")
+            continue
+
+        create_status, issue_number = create_issue(title, body, labels, repo=repo)
+        if create_status != "created":
+            errors += 1
+            lines.append(f"ERROR create-failed type={candidate.alert_type} subject={candidate.subject_id}")
+            continue
+        filed += 1
+        lines.append(
+            f"FILED #{issue_number if issue_number is not None else '?'} type={candidate.alert_type} "
+            f"subject={candidate.subject_id} severity={candidate.severity} fires={candidate.fires} "
+            f"labels={','.join(labels)}"
+        )
+
+    summary = {
+        "candidates": len(candidates),
+        "filed": filed,
+        "commented": commented,
+        "existing": existing,
+        "deferred": deferred,
+        "collisions": collisions,
+        "errors": errors,
+        "window_days": int(window_days),
+        "threshold": int(threshold),
+        "limit": int(limit),
+        "dry_run": bool(dry_run),
+    }
+    lines.append(
+        "SUMMARY: candidates={candidates} filed={filed} commented={commented} existing={existing} "
+        "deferred={deferred} collisions={collisions} errors={errors} window_days={window_days} "
+        "threshold={threshold} limit={limit} dry_run={dry_run_flag}".format(
+            dry_run_flag=1 if dry_run else 0, **{k: v for k, v in summary.items() if k != "dry_run"}
+        )
+    )
+    return summary, lines
+
+
+# ─── CLI ───────────────────────────────────────────────────────────────────
+
+
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return value
+
+
+def _non_negative_int(raw: str) -> int:
+    value = int(raw)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be zero or a positive integer")
+    return value
+
+
+def _growth_factor(raw: str) -> float:
+    value = float(raw)
+    if value <= 1.0:
+        raise argparse.ArgumentTypeError("must be greater than 1.0 (a factor of 1 comments every run)")
+    return value
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="repeat_alert_killer.py",
+        description="File a tracked issue for any alert firing repeatedly in the window (#1311).",
+    )
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Print what would be filed; create and comment nothing")
+    parser.add_argument("--window-days", type=_positive_int, default=DEFAULT_WINDOW_DAYS,
+                        help=f"Trailing window in days (default {DEFAULT_WINDOW_DAYS})")
+    parser.add_argument("--threshold", type=_non_negative_int, default=DEFAULT_THRESHOLD,
+                        help=f"Fire count a group must EXCEED (default {DEFAULT_THRESHOLD})")
+    parser.add_argument("--limit", type=_non_negative_int, default=DEFAULT_LIMIT,
+                        help=f"Max NEW issues filed per run (default {DEFAULT_LIMIT})")
+    parser.add_argument("--growth-factor", type=_growth_factor, default=DEFAULT_GROWTH_FACTOR,
+                        help=f"Comment on an existing issue only at this growth multiple "
+                             f"(default {DEFAULT_GROWTH_FACTOR})")
+    parser.add_argument("--no-comment", action="store_true",
+                        help="Never comment on existing issues, only file new ones")
+    parser.add_argument("--exclude-alert-type", action="append", default=None,
+                        help=f"Alert type to ignore (repeatable; defaults to {ALERT_TYPE!r} so the "
+                             f"routine cannot file an issue about its own notifications)")
+    parser.add_argument("--repo", default=DEFAULT_REPO, help=f"GitHub repo (default {DEFAULT_REPO})")
+    parser.add_argument("--max-rows", type=_positive_int, default=DEFAULT_MAX_ROWS,
+                        help=f"Hard cap on window rows read (default {DEFAULT_MAX_ROWS})")
+    parser.add_argument("--json", action="store_true", help="Print a machine-readable summary line")
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    excludes = args.exclude_alert_type if args.exclude_alert_type is not None else [ALERT_TYPE]
+
+    if not args.dry_run and not gh_available():
+        print("ALARM: repeat-alert-killer gh CLI unavailable — cannot file issues")
+        print("SUMMARY: candidates=0 filed=0 commented=0 existing=0 deferred=0 collisions=0 "
+              f"errors=1 window_days={args.window_days} threshold={args.threshold} "
+              f"limit={args.limit} dry_run=0")
+        return 1
+
+    conn = None
+    try:
+        conn = db_connect()
+        rows, truncated = fetch_fires(conn, args.window_days, args.max_rows)
+    except Exception as exc:
+        print(f"ALARM: repeat-alert-killer could not read alert_fires: {exc}")
+        print("SUMMARY: candidates=0 filed=0 commented=0 existing=0 deferred=0 collisions=0 "
+              f"errors=1 window_days={args.window_days} threshold={args.threshold} "
+              f"limit={args.limit} dry_run={1 if args.dry_run else 0}")
+        return 1
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+
+    if truncated:
+        _warn(f"row cap {args.max_rows} reached — counts are a LOWER bound for this window")
+
+    candidates = group_fires(rows, threshold=args.threshold, exclude_alert_types=excludes)
+    summary, lines = process(
+        candidates,
+        repo=args.repo,
+        window_days=args.window_days,
+        threshold=args.threshold,
+        limit=args.limit,
+        growth_factor=args.growth_factor,
+        dry_run=args.dry_run,
+        allow_comments=not args.no_comment,
+    )
+
+    for line in lines:
+        print(line)
+    if args.json:
+        summary["rows_read"] = len(rows)
+        summary["truncated"] = truncated
+        print(json.dumps(summary, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
