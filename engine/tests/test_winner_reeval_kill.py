@@ -150,7 +150,16 @@ def test_demote_write_failure_is_captured_not_swallowed():
 def test_no_live_seats_is_clean_noop():
     db = FakeDB(seats=(), demote_returns="demoted")
     out = wr._auto_disable_winner(db, "w-4", "hard degradation: test")
-    assert out == {"winner_id": "w-4", "disabled": [], "deferred": [], "errors": []}
+    # #1325 widened the contract with `kept` (money seats deliberately left running)
+    # and `assignment_blocked`. With no seats at all, both stay empty/None.
+    assert out == {
+        "winner_id": "w-4",
+        "disabled": [],
+        "deferred": [],
+        "errors": [],
+        "kept": [],
+        "assignment_blocked": None,
+    }
     assert db.demote_calls == []
 
 

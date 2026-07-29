@@ -102,20 +102,112 @@ def should_hard_kill(
     return True
 
 
-def _auto_disable_winner(db, winner_id: str, reason: str) -> dict:
-    """Orphan-safe (#83) auto-disable of every live seat for a winner.
+# Prop-account statuses that mean "this seat is on an account that costs real money
+# and is currently counting" — an eval burning its clock, or a funded account. A seat
+# on one of these is NEVER auto-removed (#1325 operator directive). 'blown'/'closed'
+# accounts are terminal: nothing is being burned, so the legacy cleanup still applies.
+MONEY_ACCOUNT_STATUSES = ("eval", "funded", "active", "passed", "pending_payout")
 
-    Reuses the shared ``demote_live_strategy()`` SQL function — the SAME
-    lock-protected, open-position-guarded primitive the L3 monitor uses. That
-    function takes advisory lock 1163218053 and REFUSES to disable any seat that
-    holds an OPEN live_positions row (closed_at IS NULL), returning demoted=FALSE
-    and auditing a 'deferred_open_position' event. So a degraded seat with an
-    open position is NEVER silently orphaned here — it is deferred and surfaced
-    for the operator.
 
-    Returns {disabled: [ids], deferred: [(id, reason)], errors: [(id, err)]}.
+def _money_seats_for_winner(db, winner_id: str) -> set:
+    """Seat ids whose sim_account maps to a LIVE-MONEY prop account.
+
+    Firm attribution goes through `prop_farm_accounts.sim_account_id =
+    live_strategies.sim_account_id` — NOT `prop_farm_accounts.id`, which is a
+    different id space and would mis-attribute on a coincidental collision (the
+    canonical chain, see firm_instrument_matrix._run_audit_cli).
+
+    Note a sim_account can carry MORE THAN ONE prop_farm_accounts row (an old blown
+    account and the current eval share the sim account). Any non-terminal row makes
+    the seat a money seat — the safe direction, since guessing wrong here means
+    stranding a paid account, which is the failure this whole change exists to stop.
     """
-    result = {"winner_id": winner_id, "disabled": [], "deferred": [], "errors": []}
+    rows = db.execute(
+        text(
+            """
+            SELECT DISTINCT ls.id AS seat_id
+              FROM live_strategies ls
+              JOIN prop_farm_accounts pf ON pf.sim_account_id = ls.sim_account_id
+             WHERE ls.winner_id = :wid
+               AND ls.is_enabled = TRUE
+               AND pf.status = ANY(:statuses)
+            """
+        ),
+        {"wid": winner_id, "statuses": list(MONEY_ACCOUNT_STATUSES)},
+    ).fetchall()
+    return {r[0] if not hasattr(r, "seat_id") else r.seat_id for r in rows}
+
+
+def _block_winner_assignment(db, winner_id: str, reason: str) -> dict:
+    """Bar a winner from NEW account assignment WITHOUT touching its existing seats.
+
+    The #1325 replacement for auto-removal on a money seat. Delegates to the
+    ``mark_winner_assignment_ineligible()`` SQL function, which takes the same
+    advisory lock as ``demote_live_strategy()`` and — deliberately — contains no
+    UPDATE against live_strategies at all.
+
+    Returns {newly_blocked: bool, detail: str} (or an 'error' key on failure).
+    """
+    try:
+        row = db.execute(
+            text(
+                "SELECT winner_id, newly_blocked, reason "
+                "FROM mark_winner_assignment_ineligible(:wid, :rs, :actor)"
+            ),
+            {"wid": winner_id, "rs": reason, "actor": "winner_reeval"},
+        ).fetchone()
+        db.commit()
+        newly = bool(row[1]) if row is not None else False
+        detail = row[2] if row is not None else "no row returned"
+        log.warning(
+            "winner_reeval_assignment_blocked: winner=%s newly=%s %s",
+            winner_id, newly, detail,
+        )
+        return {"newly_blocked": newly, "detail": detail}
+    except Exception as exc:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        log.error(
+            "winner_reeval_assignment_block_failed: winner=%s err=%s", winner_id, exc
+        )
+        return {"newly_blocked": False, "detail": str(exc), "error": str(exc)}
+
+
+def _auto_disable_winner(db, winner_id: str, reason: str) -> dict:
+    """Hard-degradation handling for a winner's live seats (#1325 semantics).
+
+    Two populations, two different actions:
+
+      * MONEY seats (the sim_account maps to a non-terminal prop_farm_accounts row —
+        a funded account or an eval burning its clock) are **never auto-removed**.
+        Per the 2026-07-29 operator directive on #1325: "a hard degradation on a live
+        money account should not auto-remove. It should notify me and let me decide."
+        Ripping the strategy off is the MORE expensive action — the account keeps
+        costing money while sitting flat, which is exactly what stranded Apex eval
+        APEX2573690000058 with zero enabled seats. These seats are counted as `kept`,
+        the winner is marked ineligible for NEW assignment, and the operator is paged.
+      * SIM-ONLY seats (no live-money account behind them) keep the legacy
+        orphan-safe disable via ``demote_live_strategy()`` — nothing is being burned,
+        so cleaning them up costs nothing.
+
+    ``demote_live_strategy()`` still owns the #83 open-position guard for the sim
+    path: it takes advisory lock 1163218053 and REFUSES to disable a seat holding an
+    OPEN live_positions row, returning demoted=FALSE with a 'deferred_open_position'
+    audit event.
+
+    Returns {disabled, deferred, errors, kept, assignment_blocked}.
+    """
+    result = {
+        "winner_id": winner_id,
+        "disabled": [],
+        "deferred": [],
+        "errors": [],
+        # #1325: seats deliberately LEFT RUNNING on a money account.
+        "kept": [],
+        "assignment_blocked": None,
+    }
 
     seats = db.execute(
         text(
@@ -129,8 +221,27 @@ def _auto_disable_winner(db, winner_id: str, reason: str) -> dict:
         {"wid": winner_id},
     ).fetchall()
 
+    money_seats = _money_seats_for_winner(db, winner_id)
+
+    # Any money seat at all => the winner is barred from new accounts. Do this FIRST,
+    # so a later failure on the sim-disable path cannot leave a degraded winner still
+    # eligible for fresh assignment.
+    if money_seats:
+        result["assignment_blocked"] = _block_winner_assignment(db, winner_id, reason)
+
     for seat in seats:
         sid = seat[0] if not hasattr(seat, "id") else seat.id
+        # #1325 — the money-seat carve-out. Record it as KEPT and move on; do not
+        # call demote_live_strategy() at all. Skipping the call (rather than calling
+        # it and ignoring the result) is what makes the guarantee structural.
+        if sid in money_seats:
+            result["kept"].append(sid)
+            log.warning(
+                "winner_reeval_seat_kept: seat=%s winner=%s on a live-money account — "
+                "NOT auto-removed (#1325); winner barred from new assignment instead",
+                sid, winner_id,
+            )
+            continue
         try:
             row = db.execute(
                 text(
@@ -627,10 +738,15 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
 
       * Telegram on degradation_flag TRANSITIONS (a winner that was not degraded
         on its prior eval and is now flagged) — degradation is no longer silent.
-      * A gated, orphan-safe AUTO-KILL: when ``ralph_degradation_auto_disable`` is
-        armed (DEFAULT FALSE / inert), every live seat of a hard-degraded winner
-        is disabled via ``demote_live_strategy()`` (which refuses to orphan an
-        open position, #83), with a Telegram alert on every kill and every defer.
+      * A gated hard-degradation response: when ``ralph_degradation_auto_disable``
+        is armed (DEFAULT FALSE, but TRUE in production via .env), a hard-degraded
+        winner is handled by ``_auto_disable_winner()``, which since #1325 splits
+        its seats:
+          - MONEY seats (funded / eval account behind them) are KEPT RUNNING and the
+            winner is barred from NEW assignment, with an operator-decision Telegram.
+            There is no auto-removal path on a money seat, at any threshold.
+          - SIM-ONLY seats keep the legacy orphan-safe ``demote_live_strategy()``
+            disable (#83 open-position guard intact).
     """
     settings = settings or get_settings()
 
@@ -746,6 +862,8 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
     disabled_total = []
     deferred_total = []
     errors_total = []
+    kept_total = []       # #1325: money seats deliberately left running
+    blocked_total = []    # #1325: winners newly barred from new assignment
     if getattr(settings, "ralph_degradation_auto_disable", False) and kill_candidates:
         with _get_db() as db:
             for wid, reasons in kill_candidates:
@@ -756,6 +874,41 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
                 disabled_total.extend([(wid, s) for s in outcome["disabled"]])
                 deferred_total.extend([(wid, s, r) for (s, r) in outcome["deferred"]])
                 errors_total.extend([(wid, s, e) for (s, e) in outcome["errors"]])
+                kept_total.extend([(wid, s, reason) for s in outcome["kept"]])
+                blk = outcome.get("assignment_blocked")
+                # Only page on the TRANSITION. A hard-degraded winner stays degraded
+                # every subsequent night; re-alerting nightly would train the operator
+                # to ignore the alert, which is how a real one gets missed.
+                if blk and blk.get("newly_blocked"):
+                    blocked_total.append((wid, reason))
+                if blk and blk.get("error"):
+                    errors_total.append((wid, None, f"assignment-block write failed: {blk['error']}"))
+
+        # #1325 — the operator decision page. This is the alert that replaces the
+        # silent removal: the seat is STILL TRADING, and a human has to decide.
+        if kept_total or blocked_total:
+            lines = [
+                "🟡 Ralph HARD DEGRADATION — seat KEPT, your call",
+                "",
+                "Per your #1325 directive, a degraded strategy on a live-money account "
+                "is NOT auto-removed. It is still trading right now.",
+                "",
+            ]
+            for wid, reason in blocked_total:
+                lines.append(f"winner={wid}")
+                lines.append(f"  {reason}")
+                seats_for_w = [s for (w, s, _r) in kept_total if w == wid]
+                if seats_for_w:
+                    lines.append(
+                        f"  seat(s) LEFT ENABLED: {', '.join(str(s) for s in seats_for_w)}"
+                    )
+                lines.append("  → barred from NEW account assignment")
+            lines.append("")
+            lines.append(
+                "Decide: leave it running, or pull it manually "
+                "(demote_live_strategy) and assign a replacement."
+            )
+            send_telegram("\n".join(lines), no_telegram)
 
         if disabled_total:
             send_telegram(
@@ -801,6 +954,11 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
         "auto_disabled": len(disabled_total),
         "auto_deferred_open_position": len(deferred_total),
         "auto_kill_errors": len(errors_total),
+        # #1325 — money seats left running, and winners barred from new assignment.
+        "money_seats_kept": len(kept_total),
+        "money_seats_kept_ids": [s for (_w, s, _r) in kept_total],
+        "assignment_blocked": len(blocked_total),
+        "assignment_blocked_ids": [w for (w, _r) in blocked_total],
         "timestamp": datetime.utcnow().isoformat(),
     }
 

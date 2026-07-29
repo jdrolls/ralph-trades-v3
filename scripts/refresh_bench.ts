@@ -2684,6 +2684,7 @@ async function runCoverageEnrollment(
        LIMIT 1
     ) roll ON true
    WHERE w.edge_status = 'edge_validated'
+     AND w.assignment_eligible IS NOT FALSE
      AND w.net_profit > 0
      AND w.trials_at_discovery > 0
      AND w.apex_potential_score IS NOT NULL
@@ -3334,6 +3335,24 @@ async function enrollCandidateIntoVerifiedFreeSeat(
       );
     }
   }
+  // #1325 — refuse a winner that hard degradation barred from NEW accounts. The
+  // candidate queries already filter on this; re-checking at the chokepoint is
+  // deliberate defense-in-depth, because a winner can be marked ineligible by the
+  // nightly winner_reeval BETWEEN candidate selection and this write.
+  {
+    const ineligible = await sql<{ reason: string | null }[]>`
+      SELECT assignment_ineligible_reason AS reason
+        FROM winners
+       WHERE id = ${cand.winner_id}
+         AND assignment_eligible = FALSE
+    `;
+    if (ineligible.length > 0) {
+      throw new Error(
+        `refusing enrollment of winner=${cand.winner_id} onto seat=${seat}: ` +
+        `winner is assignment-ineligible (#1325) — ${ineligible[0].reason ?? 'no reason recorded'}`,
+      );
+    }
+  }
   const occupied = await sql<{ exists: boolean }[]>`
     SELECT EXISTS (
       SELECT 1 FROM forward_test_bench
@@ -3896,6 +3915,7 @@ async function fetchWinnerSnapshot(sql: Sql, winnerId: string, firm: string, pha
       -- status filter wrongly excluded discovered-but-edge_validated winners (the regular picker
       -- benches discovered-status winners too, so this command was stricter than the picker).
       AND w.edge_status = 'edge_validated'
+      AND w.assignment_eligible IS NOT FALSE
       AND w.net_profit > 0
       AND w.trials_at_discovery > 0
       AND w.apex_potential_score IS NOT NULL
@@ -4445,6 +4465,24 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
   if (await isLiveOnRealAccount(sql, winnerId)) {
     process.stderr.write(`refresh_bench: --re-enroll refused — winner ${winnerId} already live on a real account\n`);
     return 3;
+  }
+
+  // Issue #1325 — a winner barred from NEW assignment by hard degradation must not be
+  // re-enrolled onto a fresh seat. --re-enroll is exactly a new assignment, and it
+  // bypasses the candidate queries that carry this filter.
+  {
+    const ineligible = await sql<{ reason: string | null }[]>`
+      SELECT assignment_ineligible_reason AS reason
+        FROM winners WHERE id = ${winnerId} AND assignment_eligible = FALSE
+    `;
+    if (ineligible.length > 0) {
+      process.stderr.write(
+        `refresh_bench: --re-enroll refused — winner ${winnerId} is assignment-ineligible (#1325): ` +
+        `${ineligible[0].reason ?? 'no reason recorded'}. Restore with ` +
+        `restore_winner_assignment_eligibility() if this is deliberate.\n`,
+      );
+      return 3;
+    }
   }
 
   // Step 4: find seat.
@@ -5150,6 +5188,7 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
     JOIN winners w ON w.id = ls.winner_id
     WHERE ls.execution_status = 'execution_verified'
       AND w.edge_status = 'edge_validated'
+      AND w.assignment_eligible IS NOT FALSE
       AND ls.role = 'bench'
       AND ls.is_enabled = TRUE
     ORDER BY ls.id
@@ -5366,6 +5405,7 @@ async function loadAutoBumpWaiting(sql: Sql): Promise<WaitingCandidate[]> {
            w.forward_score AS forward_score
       FROM winners w
      WHERE w.edge_status = 'edge_validated'
+       AND w.assignment_eligible IS NOT FALSE
        AND NOT EXISTS (
              SELECT 1 FROM forward_test_bench b
               WHERE b.winner_id = w.id
