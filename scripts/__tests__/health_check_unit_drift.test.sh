@@ -83,4 +83,98 @@ ok "manifest rows have valid fields, boxes, files, and reasons"
     || die "manifest must assign ralph-weekend-refresh-catchup.timer to discovery"
 ok "catchup timer is pinned to discovery"
 
+CHECKER="$REPO_ROOT/scripts/check-units-manifest.sh"
+[[ -f "$CHECKER" ]] || die "units manifest checker not found: $CHECKER"
+
+TEMP_DIRS=""
+cleanup_temp_dirs() {
+    local temp_dir
+    [[ -n "$TEMP_DIRS" ]] || return 0
+    while IFS= read -r temp_dir; do
+        [[ -n "$temp_dir" ]] || continue
+        rm -rf "$temp_dir"
+    done <<< "$TEMP_DIRS"
+}
+trap cleanup_temp_dirs EXIT
+
+new_temp_tree() {
+    TEMP_TREE="$(mktemp -d)" || die "could not create temporary systemd tree"
+    TEMP_DIRS+="$TEMP_TREE"$'\n'
+    cp -R "$REPO_ROOT/scripts/systemd/." "$TEMP_TREE/"
+}
+
+RC=0
+CHECK_OUTPUT="$(
+    cd "$REPO_ROOT"
+    bash scripts/check-units-manifest.sh
+)" || RC=$?
+[[ "$RC" == "0" ]] || die "checker must pass against the real repo tree (rc=$RC): $CHECK_OUTPUT"
+ok "units manifest checker passes against the real repo tree"
+
+shopt -s nullglob
+TIMER_PATHS=("$REPO_ROOT/scripts/systemd/"*.timer)
+shopt -u nullglob
+for timer_path in "${TIMER_PATHS[@]}"; do
+    unit="$(basename "$timer_path")"
+    ROW_COUNT="$(awk -F $'\t' -v unit="$unit" '!/^#/ && NF && $1 == unit { count++ } END { print count + 0 }' "$MANIFEST")"
+    [[ "$ROW_COUNT" == "1" ]] || die "every timer must have exactly one manifest row; $unit has $ROW_COUNT"
+done
+ok "every systemd timer has exactly one manifest row"
+
+ARCHETYPE_BOX="$(awk -F $'\t' '$1 == "ralph-archetype-verify.timer" { print $2 }' "$MANIFEST")"
+[[ "$ARCHETYPE_BOX" == "live" ]] \
+    || die "ralph-archetype-verify.timer must be assigned to live; got: $ARCHETYPE_BOX"
+ok "archetype verify timer is pinned to live"
+
+new_temp_tree
+awk -F $'\t' '$1 != "ralph-archetype-verify.timer"' "$TEMP_TREE/UNITS_MANIFEST.tsv" > "$TEMP_TREE/manifest.tmp"
+mv "$TEMP_TREE/manifest.tmp" "$TEMP_TREE/UNITS_MANIFEST.tsv"
+RC=0
+CHECK_OUTPUT="$(
+    UNITS_SYSTEMD_DIR="$TEMP_TREE" UNITS_MANIFEST_FILE="$TEMP_TREE/UNITS_MANIFEST.tsv" bash "$CHECKER"
+)" || RC=$?
+[[ "$RC" != "0" && "$CHECK_OUTPUT" == *"ralph-archetype-verify.timer"* ]] \
+    || die "deleted manifest row must fail and name ralph-archetype-verify.timer (rc=$RC): $CHECK_OUTPUT"
+ok "deleted manifest row fails loudly"
+
+new_temp_tree
+touch "$TEMP_TREE/ralph-mutation-probe.timer"
+RC=0
+CHECK_OUTPUT="$(
+    UNITS_SYSTEMD_DIR="$TEMP_TREE" UNITS_MANIFEST_FILE="$TEMP_TREE/UNITS_MANIFEST.tsv" bash "$CHECKER"
+)" || RC=$?
+[[ "$RC" != "0" && "$CHECK_OUTPUT" == *"ralph-mutation-probe.timer"* ]] \
+    || die "unlisted timer must fail and name ralph-mutation-probe.timer (rc=$RC): $CHECK_OUTPUT"
+ok "unlisted timer fails loudly"
+
+new_temp_tree
+awk -F $'\t' 'BEGIN { OFS = FS } $1 == "ralph-archetype-verify.timer" { $2 = "elsewhere" } { print }' \
+    "$TEMP_TREE/UNITS_MANIFEST.tsv" > "$TEMP_TREE/manifest.tmp"
+mv "$TEMP_TREE/manifest.tmp" "$TEMP_TREE/UNITS_MANIFEST.tsv"
+RC=0
+CHECK_OUTPUT="$(
+    UNITS_SYSTEMD_DIR="$TEMP_TREE" UNITS_MANIFEST_FILE="$TEMP_TREE/UNITS_MANIFEST.tsv" bash "$CHECKER"
+)" || RC=$?
+[[ "$RC" != "0" ]] || die "invalid box literal must fail (rc=$RC): $CHECK_OUTPUT"
+ok "invalid box literal fails"
+
+new_temp_tree
+awk -F $'\t' 'BEGIN { OFS = FS } $1 == "ralph-archetype-verify.timer" { $3 = "" } { print }' \
+    "$TEMP_TREE/UNITS_MANIFEST.tsv" > "$TEMP_TREE/manifest.tmp"
+mv "$TEMP_TREE/manifest.tmp" "$TEMP_TREE/UNITS_MANIFEST.tsv"
+RC=0
+CHECK_OUTPUT="$(
+    UNITS_SYSTEMD_DIR="$TEMP_TREE" UNITS_MANIFEST_FILE="$TEMP_TREE/UNITS_MANIFEST.tsv" bash "$CHECKER"
+)" || RC=$?
+[[ "$RC" != "0" ]] || die "empty reason must fail (rc=$RC): $CHECK_OUTPUT"
+ok "empty reason fails"
+
+new_temp_tree
+RC=0
+CHECK_OUTPUT="$(
+    UNITS_SYSTEMD_DIR="$TEMP_TREE" UNITS_MANIFEST_FILE="$TEMP_TREE/UNITS_MANIFEST.tsv" bash "$CHECKER"
+)" || RC=$?
+[[ "$RC" == "0" ]] || die "unmodified temporary tree must pass (rc=$RC): $CHECK_OUTPUT"
+ok "unmodified temporary tree passes"
+
 echo "PASS ($PASS assertions)"

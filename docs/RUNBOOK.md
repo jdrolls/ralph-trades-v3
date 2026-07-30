@@ -1120,9 +1120,11 @@ silently inert: `ralph-weekend-refresh-catchup.timer` was the worked example in
 #1275 / #1199.
 
 Manifest rows declare one target: `discovery`, `live`, `both`, or `none`.
-`none` deliberately ships inert and never pages; units without a manifest row
-are reported as informational unclassified units and never page. Add a manifest
-row whenever adding a unit to `scripts/systemd/`.
+Every `*.timer` in `scripts/systemd/` must have exactly one manifest row;
+`scripts/check-units-manifest.sh` enforces that contract bidirectionally.
+`none` is the deliberate-inert classification and must include a stated reason,
+never omission. Run `bash scripts/__tests__/health_check_unit_drift.test.sh` to
+cover the contract, including mutation cases.
 
 On the target box, install a missing unit with:
 

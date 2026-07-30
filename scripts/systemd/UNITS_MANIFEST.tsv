@@ -1,7 +1,7 @@
 # Systemd unit-install manifest for scripts/systemd/.
 # Format: unit<TAB>box<TAB>reason. box is discovery, live, both, or none.
 # discovery and live target that box; both targets both boxes; none ships deliberately inert and never alerts.
-# Unlisted units are reported as unclassified (informational only, never paging). Add a manifest row when adding a unit to scripts/systemd/.
+# Every *.timer in scripts/systemd/ must have exactly one row. scripts/check-units-manifest.sh enforces this bidirectionally and fails loudly on a missing row; a deliberately-inert unit uses none with a stated reason, never omission.
 ralph-weekend-refresh.timer	discovery	canonical full-population daily sweep incl. archived, 23:30 UTC (#1199, #1343)
 ralph-weekend-refresh-catchup.timer	discovery	Sat/Sun 14:00 UTC deep-failure net; inert unless 4+ consecutive daily sweeps fail (#1275, #1343)
 ralph-nightly-batch.timer	discovery	nightly engine batch jobs
@@ -12,3 +12,17 @@ ralph-copy-path-canary.timer	none	ships inert by design (#1268); armed manually 
 ralph-repeat-alert-killer.timer	none	ships inert by design (#1311); needs a reviewed dry-run against >=7d of real alert_fires before arming
 ralph-critical-alert-promoter.timer	none	ships inert by design (#1312); defers to #1311's precedent, armed only after #1311's live week
 ralph-schema-snapshot-refresh.timer	live	weekly schema column+function drift detector and migration-applied assertion, Sun 04:00 UTC (#263, #1303)
+ralph-archetype-verify.timer	live	FT-pipeline archetype-inheritance producer, Mon-Fri 23:55 UTC, enabled on ralph-live (#524, #1099)
+ralph-edge-validate.timer	discovery	FT-pipeline P1 edge-validate OOS re-score, enabled on ralph-discovery (#497)
+ralph-link-roundtrip.timer	live	round-trip fill linker feeding P2 execution-verify, enabled on ralph-live (#508)
+ralph-reconcile-realized-pnl.timer	live	realized-P&L reconciler against the money-path DB, enabled on ralph-live (#818)
+ralph-daily-digest.timer	live	post-market Telegram digest off the money-path DB, enabled on ralph-live (#800, #1100)
+ralph-db-backup.timer	live	daily pg_dump of the small money-path tables, enabled on ralph-live
+ralph-account-snapshot-liveness.timer	live	NT account-snapshot liveness pager, enabled on ralph-live (#1055)
+ralph-dark-follower-liveness.timer	live	connected dark-follower copier liveness pager, enabled on ralph-live (#1057)
+ralph-overnight-follower-heartbeat.timer	live	P3-E overnight follower-propagation heartbeat pager, enabled on ralph-live (#645)
+ralph-ft-funnel.timer	discovery	daily FT funnel surface; ran on ralph-discovery through 2026-07-23 then went dark with the timer disabled (#489)
+ralph-execution-verify.timer	none	superseded by the nightly-batch exec-verify job on discovery (#535); standalone timer enabled on no box
+ralph-coordinator-schedule.timer	none	discovery market-hours pause retired default-off (#1046); disabled on both boxes by design
+ralph-edge-validate-all.timer	none	never armed; hardcoded pre-split /home/administrator paths must be repaired before enabling (#729)
+ralph-dark-seat-auto-disable.timer	none	money-path actuator; kill switch DARK_SEAT_AUTO_DISABLE_ENABLED defaults off, arm manually (#1243)
