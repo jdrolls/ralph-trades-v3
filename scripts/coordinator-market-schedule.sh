@@ -45,6 +45,10 @@
 # 24/7 discovery safe. Set RALPH_COORDINATOR_MARKET_PAUSE=true to opt back
 # into the legacy pause.
 #
+# Daily winner sweeps hold their lock while the engine is intentionally stopped.
+# Before starting the engine, defer to that lock so this reconciler cannot resurrect
+# it mid-sweep (#1343; the #810 resurrection class).
+#
 # Deferred (issue #621): CPU-priority isolation (nice/CPUWeight) would protect
 # the executor regardless of the engine's schedule, but ralph-live (system
 # slice) and ralph-engine (user slice) sit in different cgroup subtrees, so
@@ -53,6 +57,7 @@
 set -uo pipefail
 
 PAUSE_ENABLED="${RALPH_COORDINATOR_MARKET_PAUSE:-false}"
+SWEEP_LOCK="${WEEKEND_REFRESH_LOCK:-/tmp/ralph-weekend-refresh.lock}"
 UNIT="ralph-engine.service"
 PAUSE_START=800     # 08:00 ET (HHMM, no leading zero so arithmetic is decimal)
 PAUSE_END=1615      # 16:15 ET
@@ -85,6 +90,10 @@ if [ "$market_hours" = true ]; then
   fi
 else
   if [ "$active" != "active" ]; then
+    if [ -e "$SWEEP_LOCK" ] && ! flock -n "$SWEEP_LOCK" -c true; then
+      echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') sweep holds $SWEEP_LOCK; deferring engine start to the sweep's own restart"
+      exit 0
+    fi
     echo "$ts off-hours (ET $now): starting $UNIT"
     systemctl --user start "$UNIT" \
       || echo "$ts ERROR: failed to start $UNIT (rc=$?) — discovery paused" >&2

@@ -2,12 +2,13 @@
 """
 Bulk Winner Score Refresh — V4.1.9 Parallel Edition
 
-Refreshes fresh/forward/recent scores for ALL non-archived winners using
-multiprocessing with instrument-level affinity (each worker owns a set of
+Refreshes fresh/forward/recent scores for all winners (including archived when
+requested) using multiprocessing with instrument-level affinity (each worker owns a set of
 instruments, keeping DataLoader hot across winners of the same symbol).
 
-Designed for weekend execution: expects the engine to be stopped so all
-CPU/memory resources are available for the refresh.
+Designed for exclusive execution (daily since #1343, weekly before): expects
+the engine to be stopped so all CPU/memory resources are available for the
+refresh.
 
 Architecture:
     Main process:
@@ -25,8 +26,8 @@ Architecture:
 
 Usage:
     cd ~/live/ralph-trades-v3/engine
-    python ../scripts/bulk_refresh_winners.py --all --workers 14 --trigger weekly
-    python ../scripts/bulk_refresh_winners.py --live                  # live only
+    python ../scripts/bulk_refresh_winners.py --all --include-archived --workers "$(nproc)" --trigger weekly
+    python ../scripts/bulk_refresh_winners.py --live                                    # live only
     python ../scripts/bulk_refresh_winners.py --all --dry-run        # no DB writes
 """
 
@@ -576,7 +577,11 @@ def _bin_pack_instruments(winners_by_instrument: dict, n_workers: int):
 
 def main():
     parser = argparse.ArgumentParser(description="Bulk winner score refresh (parallel)")
-    parser.add_argument("--all", action="store_true", help="Refresh ALL non-archived winners")
+    parser.add_argument("--all", action="store_true", help="Refresh ALL winners (non-archived by default)")
+    parser.add_argument(
+        "--include-archived", action="store_true",
+        help="With --all, include archived winners in the refresh population",
+    )
     parser.add_argument("--live", action="store_true", help="Refresh only live-enabled winners")
     parser.add_argument("--workers", type=int, default=None,
                         help="Number of parallel workers (default: cpu_count - 2)")
@@ -591,12 +596,12 @@ def main():
     )
     parser.add_argument(
         "--stale-first", action="store_true",
-        help="Process oldest fresh_score_at values first",
+        help="Process oldest recent_score_at values first",
     )
     parser.add_argument(
         "--stale-days", type=int, default=1,
-        help="Only refresh winners whose fresh_score_at is older than N days (default: 1). "
-             "Use 0 to force refresh everything (bypass stale filter).",
+        help="Only refresh winners whose recent_score_at is older than N days or is missing "
+             "(default: 1). Use 0 to force refresh everything (bypass stale filter).",
     )
     args = parser.parse_args()
 
@@ -622,14 +627,14 @@ def main():
     from src.database.connection import get_db
     from sqlalchemy import text
 
-    # V4.1.10: Stale-only filter — skip winners that are already fresh.
-    # With engine setting fresh_score_at=created_at at discovery time, a winner
-    # born in the last N days is already validated against current data.
+    # V4.1.10: Stale-only filter guarantees RECENCY coverage. Discovery stamps
+    # fresh_score_at=created_at, but a newly discovered winner has recent_score_at
+    # NULL and must be included even when it was discovered within the stale window.
     stale_clause = ""
     if args.stale_days > 0:
         stale_clause = (
-            " AND (w.fresh_score_at IS NULL "
-            f"OR w.fresh_score_at < NOW() - INTERVAL '{int(args.stale_days)} days')"
+            " AND (w.recent_score_at IS NULL "
+            f"OR w.recent_score_at < NOW() - INTERVAL '{int(args.stale_days)} days')"
         )
 
     instrument_clause = ""
@@ -637,8 +642,9 @@ def main():
     if instruments is not None:
         instrument_clause = " AND split_part(w.instrument_id, '.', 1) = ANY(:instruments)"
         query_params["instruments"] = instruments
+    # Use the same recency timestamp for stale ordering as the coverage gate.
     order_by = (
-        "w.fresh_score_at ASC NULLS FIRST"
+        "w.recent_score_at ASC NULLS FIRST"
         if args.stale_first else "w.apex_potential_score DESC NULLS LAST"
     )
 
@@ -654,13 +660,14 @@ def main():
                 ORDER BY {order_by}
             """)
         else:
-            # Note: bare table query uses 'fresh_score_at' without 'w.' alias
-            stale_clause_bare = stale_clause.replace("w.fresh_score_at", "fresh_score_at")
+            # Keep the bare-column variant for the unaliased SELECT fields.
+            stale_clause_bare = stale_clause.replace("w.recent_score_at", "recent_score_at")
+            archived_clause = "" if args.include_archived else " AND status != 'archived'"
             query = text(f"""
                 SELECT id, strategy_type_id, instrument_id, parameters,
                        apex_potential_score, created_at
                 FROM winners w
-                WHERE status != 'archived'
+                WHERE TRUE{archived_clause}
                 {stale_clause_bare}{instrument_clause}
                 ORDER BY {order_by}
             """)
@@ -673,7 +680,12 @@ def main():
     if args.limit:
         all_winners = all_winners[:args.limit]
 
-    print(f"Loaded {len(all_winners)} winners")
+    # Key the message on the branch that actually built the query: the --live
+    # branch always hard-filters archived regardless of --include-archived.
+    population_choice = (
+        "archived included" if not args.live and args.include_archived else "non-archived only"
+    )
+    print(f"Loaded {len(all_winners)} winners ({population_choice})")
 
     # Group by instrument
     by_instrument = defaultdict(list)

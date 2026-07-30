@@ -195,6 +195,57 @@ else
   FAIL=$((FAIL + 1))
 fi
 
+
+# ===== #1343: sweep-lock deferral guard ====================================
+# The keep-alive start branch must defer while the daily winner sweep holds
+# its lock (the #810 resurrection class), and must behave normally when the
+# lock is free or the lock file does not exist yet. flock is stubbed so the
+# harness stays hermetic and OS-independent.
+cat > "${STUBDIR}/flock" <<'STUB'
+#!/usr/bin/env bash
+# STUB_SWEEP_LOCKED=1 -> pretend another process holds the lock (flock -n fails).
+[ "${STUB_SWEEP_LOCKED:-0}" = "1" ] && exit 1
+exit 0
+STUB
+chmod +x "${STUBDIR}/flock"
+
+sweep_case() {
+  local present="$1" locked="$2" actions lockdir lock rc
+  actions="$(mktemp)"; lockdir="$(mktemp -d)"; lock="${lockdir}/sweep.lock"
+  [ "$present" = "1" ] && touch "$lock"
+  PATH="${STUBDIR}:${PATH}" \
+    STUB_ET_HHMM=2100 STUB_ET_DOW=1 STUB_ENGINE_ACTIVE=inactive \
+    STUB_SWEEP_LOCKED="$locked" WEEKEND_REFRESH_LOCK="$lock" \
+    RALPH_TEST_ACTIONS="$actions" \
+    bash "$SCRIPT" >/dev/null 2>&1
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "__SCRIPT_NONZERO_${rc}__"
+  elif [ -s "$actions" ]; then
+    tr '\n' ' ' < "$actions" | sed 's/ *$//'
+  else
+    echo "none"
+  fi
+  rm -f "$actions" "$lock"
+  rmdir "$lockdir" 2>/dev/null
+}
+
+assert_sweep() {
+  local label="$1" present="$2" locked="$3" expected="$4"
+  local got; got="$(sweep_case "$present" "$locked")"
+  if [ "$got" = "$expected" ]; then
+    echo "PASS: $label -> ${got}"
+    PASS=$((PASS + 1))
+  else
+    echo "FAIL: $label expected '${expected}' got '${got}'"
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+assert_sweep "sweep lock held -> engine start deferred"        1 1 none
+assert_sweep "sweep lock present but free -> engine starts"    1 0 start
+assert_sweep "sweep lock file absent -> engine starts"         0 1 start
+
 echo "---"
 echo "PASS=${PASS} FAIL=${FAIL}"
 

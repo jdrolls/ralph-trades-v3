@@ -1130,11 +1130,16 @@ On the target box, install a missing unit with:
 systemctl --user daemon-reload && systemctl --user enable --now <unit>
 ```
 
-### Weekend Full-Population Winner Refresh
+### Daily Full-Population Winner Refresh
 
 `ralph-weekend-refresh.timer` belongs to the **ralph-discovery user-systemd
 instance** (root's `systemctl --user`), not the money-path host and not system
-systemd. It runs Friday at 22:00 UTC and refreshes every non-archived winner.
+systemd. Since #1343 it runs **daily at 23:30 UTC** (after the 23:15 parquet
+sync lands the day's bars) and refreshes the full winner population —
+**including archived winners** by default (`WEEKEND_REFRESH_INCLUDE_ARCHIVED=true`);
+a dead strategy coming back to life is exactly the regime signal the daily
+recency series exists to catch. The unit filenames keep the historical
+`weekend-` prefix to avoid churning the smoke-audit registry and deploy rail.
 
 ```bash
 # Run these on ralph-discovery.
@@ -1164,8 +1169,12 @@ is at least 48 hours old, or no cohort parquet is readable. Spans below the
 in the log and STARTING/Complete Telegrams. There is no IBKR gateway/backfill call
 on discovery.
 
-The refresh is intentionally unbounded and normally takes about **26–33 hours**
-for the current full population. The wrapper watchdog logs processed/total, rate,
+The refresh is intentionally unbounded. On ralph-discovery with the engine
+paused and 12 workers it takes about **40 minutes** for the full population
+(measured 2026-07-29: 20,421 winners in 39m39s, ~520/min; the old **26–33 hour**
+figure was the pre-split dora box contending with the engine — expect times in
+that range again only if the sweep ever has to share cores with a running
+engine). The wrapper watchdog logs processed/total, rate,
 and ETA every poll, sends heartbeats at a lower cadence, and sends one stall alert
 per episode when no weekly score commit arrives within the threshold. A failed
 watchdog query is loud but never kills the refresh. Because the refresh is waited on rather
@@ -1198,14 +1207,17 @@ ssh ralph-discovery "cd ~/live/ralph-trades-v3 && \
 
 Override the path with `WEEKEND_REFRESH_COVERAGE_LEDGER` if needed.
 
-Because the Friday sweep now runs unbounded (roughly Fri 22:00 → Sun 06:00 UTC),
-the Saturday 14:00 catch-up normally fires *while the Friday run is still in
-flight*. That is expected and safe: the completion marker is still stale at that
-point, so the skip guard does not trigger, and the catch-up instead exits 0 at the
-weekend `flock` with `SKIPPED: another weekend refresh holds ...`. The Sunday
-14:00 catch-up then sees a marker only a few hours old and skips on the guard.
-A catch-up that actually *does* work therefore means the Friday run failed — check
-`journalctl --user -u ralph-weekend-refresh.service` before assuming it is routine.
+Under the daily cadence the Sat/Sun 14:00 catch-up timers are a deep-failure
+net, not a routine participant: every successful daily sweep refreshes the
+completion marker, so the catch-up's 96-hour skip guard keeps it inert until
+**four consecutive daily runs have failed**. The daily timer itself is the
+first-line retry (a failed Tuesday sweep is retried Wednesday 23:30). A
+catch-up that actually *does* work therefore means the sweep has been failing
+for days — check `journalctl --user -u ralph-weekend-refresh.service` before
+assuming it is routine. The engine-start reconciler
+(`coordinator-market-schedule.sh`) defers to the sweep lock while a sweep is
+in flight, so a mid-sweep reconciler fire logs a defer line instead of
+resurrecting the engine (#1343).
 
 | Environment variable | Default | Purpose |
 |---|---:|---|
