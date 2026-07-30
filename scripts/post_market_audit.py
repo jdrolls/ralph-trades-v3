@@ -580,10 +580,20 @@ def _lag_interval_distance(delta_secs, expected_lag_secs):
     keeps mutual-nearest correct. expected_lag_secs=0.0 (default) → abs(delta), byte-identical
     to the pre-#566 raw-gap behaviour for every post_market_audit caller.
 
-    #1339: execution_verify now caps only the lag-price-move CREDIT at its measured physical
-    envelope (`_physical_entry_lag_secs`), rather than at this interval's ceiling. This interval
-    distance itself remains the pairing/tier-timing semantic in both files.
-    KEEP IN SYNC with execution_verify._lag_interval_distance.
+    #1339: execution_verify caps the lag-price-move CREDIT at its measured physical envelope
+    (`_physical_entry_lag_secs`), rather than at this interval's ceiling.
+
+    #1323 step 2: execution_verify additionally scores the TIER TIMING judgment
+    (`classify_trade_tier`) against that same measured envelope, because this interval is FLAT
+    across the whole `[0, expected_lag]` plateau — passing a bar-wide `expected_lag_secs`
+    therefore scores a full-bar-late entry as on-time. The split is in the CALLER's choice of
+    `expected_lag_secs`, not in this arithmetic: PAIRING still passes the bar period (a late
+    execution must pair, or it goes silent into unmatched_live), TIER TIMING passes the
+    physical envelope. This function's behaviour is unchanged and both copies remain identical.
+
+    Every post_market_audit caller passes the 0.0 default (pairing only, `_map_bt_to_live`), so
+    the split above changes nothing here — but a future non-zero caller must pick the width
+    deliberately, per role. KEEP IN SYNC with execution_verify._lag_interval_distance.
     """
     if delta_secs < 0.0:
         return -delta_secs

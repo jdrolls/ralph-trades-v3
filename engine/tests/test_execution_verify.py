@@ -3475,3 +3475,107 @@ def test_1339_legacy_clamp_preserves_existing_accumulator_outputs():
         physical_lag_secs=60.0, late_entry_clamp=False, **common)
     for key in ("median_entry_fill_delta_ticks", "t0", "t1", "t2", "matched"):
         assert legacy[key] == omitted[key]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #1323 step 2 — tier TIMING scored against the measured physical envelope,
+# while PAIRING keeps the bar-wide window
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_1323_classify_tier_timing_lag_defaults_to_expected_lag():
+    # Omitting timing_lag_secs (and passing it as None) must be byte-identical to the
+    # pre-#1323-step-2 behaviour, where the bar-wide pairing window also judged timing.
+    bt, live = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, t_bt=0.0, t_live=270.0)
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180, expected_lag_secs=300.0) == "T1"
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180, expected_lag_secs=300.0,
+                                  timing_lag_secs=None) == "T1"
+
+
+@pytest.mark.parametrize(
+    ("entry_bar_secs", "t_live"),
+    [(300.0, 270.0), (900.0, 870.0)],
+)
+def test_1323_one_bar_late_entry_no_longer_scores_timing_ok(entry_bar_secs, t_live):
+    # A ~one-bar-late entry with otherwise CLEAN prices. The bar-wide window scores it
+    # on-time (the flat [0, expected_lag] plateau); the measured envelope does not.
+    # 15m is the starker case — the legacy window accepted up to +1080s.
+    bt, live = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, t_bt=0.0, t_live=t_live)
+    physical = xv._physical_entry_lag_secs(entry_bar_secs)
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180,
+                                  expected_lag_secs=entry_bar_secs) == "T1"
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180,
+                                  expected_lag_secs=entry_bar_secs,
+                                  timing_lag_secs=physical) == "T2"
+
+
+@pytest.mark.parametrize("t_live", [-60.0, 0.0, 10.0, 60.0, 200.0])
+def test_1323_on_time_and_fast_fills_unaffected_by_narrower_envelope(t_live):
+    # The measured on-time population sits at ~10s median / 60.8s p90 (#1339), and the
+    # window stays ASYMMETRIC — a FAST fill must not be demoted by recentring (#566 /
+    # PR #717 CRITICAL). Everything inside [-tol, physical + tol] is still T1.
+    bt, live = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, t_bt=0.0, t_live=t_live)
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180, expected_lag_secs=300.0,
+                                  timing_lag_secs=60.0) == "T1"
+
+
+def test_1323_narrower_timing_envelope_does_not_mask_a_price_divergence():
+    # The narrower envelope only ever moves a pair T1 -> T2; a price breach is still T2.
+    bt, live = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 106.0, t_bt=0.0, t_live=10.0)
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180, expected_lag_secs=300.0,
+                                  timing_lag_secs=60.0) == "T2"
+
+
+def _1323_late_and_on_time_sessions():
+    # Clean prices on BOTH pairs, so the tier is decided by timing alone.
+    on_time = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, t_bt=0.0, t_live=10.0)
+    one_bar_late = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0,
+                         t_bt=1000.0, t_live=1270.0)
+    return [_session(xv.date(2026, 1, 1), [on_time, one_bar_late], [100.0, 101.0])]
+
+
+def test_1323_accumulate_window_demotes_one_bar_late_pair_and_counts_it():
+    sessions = _1323_late_and_on_time_sessions()
+    common = dict(min_matched=2, expected_lag_secs=300.0,
+                  backtest_entry_semantic="next_bar_open")
+
+    measured = xv.accumulate_window(sessions, 8, 0.25, 180, True,
+                                    physical_lag_secs=60.0, **common)
+    legacy = xv.accumulate_window(sessions, 8, 0.25, 180, True, physical_lag_secs=60.0,
+                                  physical_timing_envelope=False, **common)
+
+    # Mutation check on the fix itself: flip the one flag and the demotion disappears.
+    assert (measured["t1"], measured["t2"]) == (1, 1)
+    assert (legacy["t1"], legacy["t2"]) == (2, 0)
+    assert measured["timing_demoted_pairs"] == 1
+    assert legacy["timing_demoted_pairs"] == 0
+    assert measured["tier_timing_lag_secs"] == 60.0
+    assert legacy["tier_timing_lag_secs"] == 300.0
+    assert measured["physical_timing_envelope"] is True
+    assert legacy["physical_timing_envelope"] is False
+    # PAIRING is untouched: the demoted pair is still MATCHED and reported, never dropped
+    # into unmatched_live — that would turn a visible divergence into a silent one.
+    assert measured["matched"] == legacy["matched"] == 2
+    assert measured["unmatched_live"] == legacy["unmatched_live"] == 0
+    # It is also still counted by the #1339 late-entry reporting, under both models.
+    assert measured["late_entry_pairs"] == legacy["late_entry_pairs"] == 1
+
+
+def test_1323_missing_physical_input_preserves_bar_wide_timing_judgment():
+    # Fail-safe: no physical envelope available -> byte-identical to the legacy judgment.
+    sessions = _1323_late_and_on_time_sessions()
+    common = dict(min_matched=2, expected_lag_secs=300.0,
+                  backtest_entry_semantic="next_bar_open")
+    acc = xv.accumulate_window(sessions, 8, 0.25, 180, True, **common)
+    assert acc["tier_timing_lag_secs"] == 300.0
+    assert acc["timing_demoted_pairs"] == 0
+    assert (acc["t1"], acc["t2"]) == (2, 0)
+
+
+def test_1323_expected_entry_lag_still_returns_the_bar_period_for_pairing(monkeypatch):
+    # The #1323-step-2 correction is to the PREMISE and the consumers, not the return: the
+    # pairing window must stay bar-wide or a late execution vanishes into unmatched_live.
+    _inject_fake_strategy_registry(monkeypatch, ["1m"])
+    lag = xv._expected_entry_lag_secs("stoch_pop", {"base_timeframe": "5m"})
+    assert lag == 300.0
+    assert xv._physical_entry_lag_secs(lag) < lag
