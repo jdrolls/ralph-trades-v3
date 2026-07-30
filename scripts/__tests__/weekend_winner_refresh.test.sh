@@ -422,5 +422,31 @@ ceiling_rejects_rounded_down_breach
 ceiling_allows_exactly_at_limit
 nan_freshness_tunable_is_rejected
 leading_zero_tunable_is_rejected
+
+# ===== #1343: daily cadence — archived-population plumbing ==================
+include_archived_default_passes_flag() {
+    # Default WEEKEND_REFRESH_INCLUDE_ARCHIVED=true must reach the scorer as
+    # --include-archived AND widen the cohort SQL to the archived-inclusive
+    # predicate. Both are asserted from the stubs' argv logs, not from exit 0.
+    local rc=0; make_fixture; run_wrapper healthy || rc=$?
+    if [[ "$rc" -eq 0 ]] && grep -q -- '--include-archived' "$FIXTURE/python.log" && grep -q 'WHERE TRUE' "$FIXTURE/psql.log"; then ok 'INCLUDE_ARCHIVED default reaches scorer argv and cohort SQL'; else bad "include-archived default (rc=$rc; argv=$(grep bulk_refresh "$FIXTURE/python.log" 2>/dev/null | tail -1))"; fi
+    rm -rf "$FIXTURE"
+}
+include_archived_false_omits_flag() {
+    local rc=0; make_fixture; WEEKEND_REFRESH_INCLUDE_ARCHIVED=false run_wrapper healthy || rc=$?
+    if [[ "$rc" -eq 0 ]] && ! grep -q -- '--include-archived' "$FIXTURE/python.log" && grep -q "status != 'archived'" "$FIXTURE/psql.log"; then ok 'INCLUDE_ARCHIVED=false omits the flag and keeps the non-archived cohort SQL'; else bad "include-archived false (rc=$rc)"; fi
+    rm -rf "$FIXTURE"
+}
+include_archived_invalid_aborts_before_engine() {
+    # A malformed toggle must die in the pre-engine validation block: no
+    # systemctl activity of any kind may have happened.
+    local rc=0; make_fixture; WEEKEND_REFRESH_INCLUDE_ARCHIVED=maybe run_wrapper healthy || rc=$?
+    if [[ "$rc" -ne 0 && ! -s "$FIXTURE/systemctl.log" ]]; then ok 'invalid INCLUDE_ARCHIVED aborts before the engine can be touched'; else bad "include-archived invalid (rc=$rc)"; fi
+    rm -rf "$FIXTURE"
+}
+include_archived_default_passes_flag
+include_archived_false_omits_flag
+include_archived_invalid_aborts_before_engine
+
 echo "PASS=$PASS FAIL=$FAIL"
 (( FAIL == 0 ))

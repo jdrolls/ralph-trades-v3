@@ -6,8 +6,9 @@ Refreshes fresh/forward/recent scores for all winners (including archived when
 requested) using multiprocessing with instrument-level affinity (each worker owns a set of
 instruments, keeping DataLoader hot across winners of the same symbol).
 
-Designed for weekend execution: expects the engine to be stopped so all
-CPU/memory resources are available for the refresh.
+Designed for exclusive execution (daily since #1343, weekly before): expects
+the engine to be stopped so all CPU/memory resources are available for the
+refresh.
 
 Architecture:
     Main process:
@@ -25,7 +26,7 @@ Architecture:
 
 Usage:
     cd ~/live/ralph-trades-v3/engine
-    python ../scripts/bulk_refresh_winners.py --all --include-archived --workers 14 --trigger weekly
+    python ../scripts/bulk_refresh_winners.py --all --include-archived --workers "$(nproc)" --trigger weekly
     python ../scripts/bulk_refresh_winners.py --live                                    # live only
     python ../scripts/bulk_refresh_winners.py --all --dry-run        # no DB writes
 """
@@ -679,8 +680,10 @@ def main():
     if args.limit:
         all_winners = all_winners[:args.limit]
 
+    # Key the message on the branch that actually built the query: the --live
+    # branch always hard-filters archived regardless of --include-archived.
     population_choice = (
-        "archived included" if args.all and args.include_archived else "non-archived only"
+        "archived included" if not args.live and args.include_archived else "non-archived only"
     )
     print(f"Loaded {len(all_winners)} winners ({population_choice})")
 

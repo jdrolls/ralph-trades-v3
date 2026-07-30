@@ -1,5 +1,10 @@
 #!/bin/bash
-# Weekend full-population winner refresh (issues #1199, #1276, #1277).
+# Daily full-population winner refresh (issues #1199, #1276, #1277, #1343).
+#
+# Runs daily at 23:30 UTC since #1343 (was Friday-weekly). The historical
+# "weekend" naming is retained in env vars (WEEKEND_REFRESH_*), lock/marker
+# paths, unit filenames, and notification strings for compatibility — tests,
+# the smoke-audit registry, and the deploy rail all key on those names.
 #
 # Data backfill is deliberately separate and runs on the gateway-owning host.
 # This discovery-host wrapper validates the existing stitched cache, then pauses
@@ -231,8 +236,8 @@ COHORT_SYMBOLS=""
 QUERY_EXIT=0
 COHORT_SYMBOLS="$(PGPASSWORD="${PGPASSWORD:-ralph}" "$PSQL" -h localhost -U ralph -d ralph -tAc "$COHORT_SQL" 2>>"$WORK_LOG")" || QUERY_EXIT=$?
 if [[ "$QUERY_EXIT" -ne 0 || -z "${COHORT_SYMBOLS//[[:space:]]/}" ]]; then
-    log "ERROR: cache preflight could not load the non-archived winner cohort (exit $QUERY_EXIT)"
-    if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0ACould not query the non-archived winner cohort (exit ${QUERY_EXIT}). Engine was not touched."; then
+    log "ERROR: cache preflight could not load the winner cohort (${COHORT_POPULATION_LABEL}; exit $QUERY_EXIT)"
+    if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0ACould not query the winner cohort (${COHORT_POPULATION_LABEL}; exit ${QUERY_EXIT}). Engine was not touched."; then
         PREFLIGHT_FAILURE_REPORTED=true
     fi
     [[ "$QUERY_EXIT" -ne 0 ]] || QUERY_EXIT=1
@@ -383,7 +388,8 @@ if [[ ! "$SURVIVING_CSV" =~ ^[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*$ ]]; then
     exit 1
 fi
 # The ceiling must be measured in WINNERS, not instrument roots. Roots carry wildly unequal
-# populations — ES and NQ alone hold ~2,600 of ~20,000 non-archived winners — so a root-share
+# populations — ES and NQ alone hold ~2,600 of ~28,000 winners (archived included, the
+# default population since #1343; ~20,000 non-archived) — so a root-share
 # ceiling would happily pass a sweep that skipped most of the population and then write a
 # completion marker as if it were full. Size both cohorts here, BEFORE the engine is touched,
 # so the gate and the watchdog denominator come from the same measurement.

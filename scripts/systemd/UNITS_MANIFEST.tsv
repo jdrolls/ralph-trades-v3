@@ -2,8 +2,8 @@
 # Format: unit<TAB>box<TAB>reason. box is discovery, live, both, or none.
 # discovery and live target that box; both targets both boxes; none ships deliberately inert and never alerts.
 # Unlisted units are reported as unclassified (informational only, never paging). Add a manifest row when adding a unit to scripts/systemd/.
-ralph-weekend-refresh.timer	discovery	canonical full-population weekend sweep, Fri 22:00 UTC (#1199)
-ralph-weekend-refresh-catchup.timer	discovery	bounded Sat/Sun 14:00 UTC retry when the Friday sweep fails (#1275)
+ralph-weekend-refresh.timer	discovery	canonical full-population daily sweep incl. archived, 23:30 UTC (#1199, #1343)
+ralph-weekend-refresh-catchup.timer	discovery	Sat/Sun 14:00 UTC deep-failure net; inert unless 4+ consecutive daily sweeps fail (#1275, #1343)
 ralph-nightly-batch.timer	discovery	nightly engine batch jobs
 ralph-post-market-audit.timer	live	money-path post-market fidelity audit, 15:05 MT (#821, #1155)
 ralph-daily-ibkr-backfill.timer	live	IBKR daily bar backfill on the IB Gateway box
