@@ -31,7 +31,8 @@ HARD_FLOOR_DAYS="${WEEKEND_REFRESH_HARD_FLOOR_DAYS:-60}"
 WARN_FLOOR_DAYS="${WEEKEND_REFRESH_WARN_FLOOR_DAYS:-300}"
 MAX_NEWEST_MTIME_HOURS="${WEEKEND_REFRESH_MAX_MTIME_HOURS:-48}"
 MAX_EXCLUDED_PCT="${WEEKEND_REFRESH_MAX_EXCLUDED_PCT:-25}"
-WORKERS="${WEEKEND_REFRESH_WORKERS:-14}"
+WORKERS="${WEEKEND_REFRESH_WORKERS:-$(nproc)}"
+INCLUDE_ARCHIVED="${WEEKEND_REFRESH_INCLUDE_ARCHIVED:-true}"
 REFRESH_TIMEOUT="${WEEKEND_REFRESH_TIMEOUT:-0}"
 WATCHDOG_INTERVAL_SECONDS="${WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS:-300}"
 HEARTBEAT_INTERVAL_SECONDS="${WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS:-3600}"
@@ -73,6 +74,10 @@ if (( QUIESCE_ATTEMPTS < 1 )); then
     echo "ERROR: WEEKEND_REFRESH_QUIESCE_ATTEMPTS must be at least 1" >&2
     exit 1
 fi
+if [[ "$INCLUDE_ARCHIVED" != "true" && "$INCLUDE_ARCHIVED" != "false" ]]; then
+    echo "ERROR: WEEKEND_REFRESH_INCLUDE_ARCHIVED must be true or false (got '$INCLUDE_ARCHIVED')" >&2
+    exit 1
+fi
 
 timestamp() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
 log() {
@@ -102,6 +107,8 @@ json_escape() {
     printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n\r\t'
 }
 systemctl_user() { "$SYSTEMCTL" --user "$@"; }
+
+log "Refresh configuration: workers=${WORKERS} include_archived=${INCLUDE_ARCHIVED} timeout=${REFRESH_TIMEOUT}s"
 
 # One run_id per sweep, stamped before anything can exclude an instrument, so the
 # preflight record and the outcome record join.
@@ -208,9 +215,18 @@ if ! flock -n 9; then
     exit 0
 fi
 
-# Exact --all population: every non-archived winner, including winners whose
-# instrument is now inactive. Query failure and an empty cohort are fatal.
-COHORT_SQL="SELECT DISTINCT split_part(instrument_id, '.', 1) FROM winners WHERE status != 'archived' ORDER BY 1"
+# Exact --all population follows INCLUDE_ARCHIVED and includes winners whose instrument
+# is now inactive. Query failure and an empty cohort are fatal.
+if [[ "$INCLUDE_ARCHIVED" == "true" ]]; then
+    INCLUDE_ARCHIVED_ARGS=(--include-archived)
+    COHORT_STATUS_PREDICATE="WHERE TRUE"
+    COHORT_POPULATION_LABEL="archived included"
+else
+    INCLUDE_ARCHIVED_ARGS=()
+    COHORT_STATUS_PREDICATE="WHERE status != 'archived'"
+    COHORT_POPULATION_LABEL="non-archived only"
+fi
+COHORT_SQL="SELECT DISTINCT split_part(instrument_id, '.', 1) FROM winners ${COHORT_STATUS_PREDICATE} ORDER BY 1"
 COHORT_SYMBOLS=""
 QUERY_EXIT=0
 COHORT_SYMBOLS="$(PGPASSWORD="${PGPASSWORD:-ralph}" "$PSQL" -h localhost -U ralph -d ralph -tAc "$COHORT_SQL" 2>>"$WORK_LOG")" || QUERY_EXIT=$?
@@ -372,10 +388,14 @@ fi
 # completion marker as if it were full. Size both cohorts here, BEFORE the engine is touched,
 # so the gate and the watchdog denominator come from the same measurement.
 count_stale_winners() {
+    # Must mirror the scorer's own selection exactly (bulk_refresh_winners.py --all):
+    # same archived predicate (INCLUDE_ARCHIVED) and same stale key (recent_score_at,
+    # default --stale-days 1) — otherwise the exclusion ceiling and the watchdog
+    # denominator are measured against a different population than the one refreshed.
     local predicate="$1" raw
     raw="$(PGPASSWORD="${PGPASSWORD:-ralph}" "$PSQL" -h localhost -U ralph -d ralph -tAc \
-        "SELECT count(*) FROM winners WHERE status != 'archived'
-         AND (fresh_score_at IS NULL OR fresh_score_at < NOW() - INTERVAL '1 days')${predicate}" \
+        "SELECT count(*) FROM winners ${COHORT_STATUS_PREDICATE}
+         AND (recent_score_at IS NULL OR recent_score_at < NOW() - INTERVAL '1 days')${predicate}" \
         2>>"$WORK_LOG")" || return 1
     raw="${raw//[[:space:]]/}"
     [[ "$raw" =~ ^[0-9]+$ ]] || return 1
@@ -410,7 +430,7 @@ if ! [[ "$COHORT_WINNERS_TOTAL" =~ ^[0-9]+$ && "$REFRESH_TOTAL" =~ ^[0-9]+$ && "
 fi
 EXCLUDED_WINNERS=$(( COHORT_WINNERS_TOTAL - REFRESH_TOTAL ))
 EXCLUDED_WINNER_PCT=$(( EXCLUDED_WINNERS * 100 / COHORT_WINNERS_TOTAL ))
-log "Refresh cohort size: ${REFRESH_TOTAL}/${COHORT_WINNERS_TOTAL} stale winners (${EXCLUDED_WINNER_PCT}% excluded by winner count) across ${SURVIVING_CSV}"
+log "Refresh cohort size: ${REFRESH_TOTAL}/${COHORT_WINNERS_TOTAL} stale winners (${COHORT_POPULATION_LABEL}; ${EXCLUDED_WINNER_PCT}% excluded by winner count) across ${SURVIVING_CSV}"
 # Record coverage BEFORE the exclusion ceiling can abort the run: an aborted sweep is
 # exactly the case where "which instruments were dropped, and why" has to survive.
 record_coverage preflight planned 0
@@ -538,10 +558,12 @@ run_refresh() {
     if [[ "$REFRESH_TIMEOUT" -eq 0 ]]; then
         "$PYTHON" "$SCRIPT_DIR/bulk_refresh_winners.py" \
             --all --workers "$WORKERS" --trigger weekly --instruments "$SURVIVING_CSV" --stale-first \
+            ${INCLUDE_ARCHIVED_ARGS[@]+"${INCLUDE_ARCHIVED_ARGS[@]}"} \
             2>&1 | tee "$REFRESH_LOG" | tail -300 >>"$WORK_LOG"
     else
         timeout "$REFRESH_TIMEOUT" "$PYTHON" "$SCRIPT_DIR/bulk_refresh_winners.py" \
             --all --workers "$WORKERS" --trigger weekly --instruments "$SURVIVING_CSV" --stale-first \
+            ${INCLUDE_ARCHIVED_ARGS[@]+"${INCLUDE_ARCHIVED_ARGS[@]}"} \
             2>&1 | tee "$REFRESH_LOG" | tail -300 >>"$WORK_LOG"
     fi
     exit "${PIPESTATUS[0]}"

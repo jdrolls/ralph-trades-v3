@@ -1,5 +1,5 @@
 [Unit]
-Description=Ralph weekend full-population winner refresh (issue #1199)
+Description=Ralph daily full-population winner refresh (issues #1199, #1343)
 After=network-online.target
 
 [Service]
