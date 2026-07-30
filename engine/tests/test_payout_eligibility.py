@@ -334,12 +334,7 @@ def test_telegram_length_counts_utf16_code_units() -> None:
 def test_send_failure_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(payout_eligibility, "TELEGRAM_BOT_TOKEN", "token")
     monkeypatch.setattr(payout_eligibility, "TELEGRAM_CHAT_ID", "chat")
-    response = SimpleNamespace(status_code=400, text="bad request")
-    monkeypatch.setattr(payout_eligibility.requests, "post", lambda *args, **kwargs: response)
-    assert send_telegram("message", False) is False
-    def raise_post(*args: object, **kwargs: object) -> None: raise requests_error
-    requests_error = RuntimeError("network down")
-    monkeypatch.setattr(payout_eligibility.requests, "post", raise_post)
+    monkeypatch.setitem(payout_eligibility.sys.modules, "notify", SimpleNamespace(notify=lambda *args, **kwargs: False))
     assert send_telegram("message", False) is False
 
 
@@ -355,16 +350,93 @@ def test_all_chunks_are_posted_in_order(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(payout_eligibility, "TELEGRAM_CHAT_ID", "chat")
     message = "\n".join(("a" * 4096, "b" * 4096, "c" * 4096))
     posted: list[str] = []
-    def post(*args: object, **kwargs: object) -> SimpleNamespace:
-        payload = kwargs["json"]  # type: ignore[index]
-        posted.append(payload["text"])  # type: ignore[index]
-        return SimpleNamespace(status_code=200, text="ok")
-    monkeypatch.setattr(payout_eligibility.requests, "post", post)
+    monkeypatch.setitem(payout_eligibility.sys.modules, "notify",
+        SimpleNamespace(notify=lambda *args, **kwargs: posted.append(args[3]) or True))
     assert send_telegram(message, False) is True
     assert posted == ["a" * 4096, "b" * 4096, "c" * 4096]
-    assert all(telegram_length(payload) <= 4096 for payload in posted)
-    responses = iter((SimpleNamespace(status_code=200, text="ok"), SimpleNamespace(status_code=400, text="bad request")))
+    assert all(telegram_length(chunk) <= 4096 for chunk in posted)
+    # A refused chunk stops the send rather than pressing on with a partial message.
     posted.clear()
-    monkeypatch.setattr(payout_eligibility.requests, "post", lambda *args, **kwargs: (posted.append(kwargs["json"]["text"]) or next(responses)))
+    def failing(*args: object, **kwargs: object) -> bool:
+        posted.append(args[3])  # type: ignore[arg-type]
+        return len(posted) == 1
+    monkeypatch.setitem(payout_eligibility.sys.modules, "notify", SimpleNamespace(notify=failing))
     assert send_telegram(message, False) is False
     assert posted == ["a" * 4096, "b" * 4096]
+
+
+def test_route_eligibility_empty_results_is_none() -> None:
+    assert payout_eligibility.route_eligibility([], None) is None
+
+
+def test_route_eligibility_not_eligible_is_status_info() -> None:
+    route = payout_eligibility.route_eligibility([notification_result(verdict="not_eligible")], None)
+    assert route == payout_eligibility.AlertRoute(payout_eligibility.ELIGIBILITY_STATUS_ALERT_TYPE, "INFO", "24")
+    assert route.alert_type != payout_eligibility.ELIGIBILITY_ALERT_TYPE
+
+
+def test_route_eligibility_eligible_is_critical() -> None:
+    assert payout_eligibility.route_eligibility([notification_result()], None) == payout_eligibility.AlertRoute(
+        payout_eligibility.ELIGIBILITY_ALERT_TYPE, "CRITICAL", "24")
+
+
+def test_route_eligibility_prefers_newly_eligible_account() -> None:
+    result = transition_result()
+    transition = classify_transition(PriorSnapshot(TODAY - dt.timedelta(days=1), "not_eligible", "consistency"), result)
+    route = payout_eligibility.route_eligibility([notification_result()], {24: transition})
+    assert route is not None and route.subject_id == "24"
+
+
+def test_route_eligibility_only_newly_eligible_accounts_are_subjects() -> None:
+    first, second = transition_result(account_id=24), transition_result(account_id=25)
+    transitions = {
+        24: classify_transition(PriorSnapshot(TODAY - dt.timedelta(days=1), "eligible", None), first),
+        25: classify_transition(PriorSnapshot(TODAY - dt.timedelta(days=1), "not_eligible", "consistency"), second),
+    }
+    route = payout_eligibility.route_eligibility([notification_result(account_id=24), notification_result(account_id=25)], transitions)
+    assert route is not None and route.subject_id == "25"
+
+
+def test_route_eligibility_missing_history_escalates() -> None:
+    other = transition_result(account_id=25)
+    route = payout_eligibility.route_eligibility([notification_result()], {
+        25: classify_transition(PriorSnapshot(TODAY - dt.timedelta(days=1), "not_eligible", "consistency"), other),
+    })
+    assert route == payout_eligibility.AlertRoute(payout_eligibility.ELIGIBILITY_ALERT_TYPE, "CRITICAL", "24")
+
+
+def test_route_activation_uses_alert_tier_and_account_subjects() -> None:
+    assert payout_eligibility.route_activation([]) is None
+    assert payout_eligibility.route_activation(["🚨 CRITICAL / stalled"], [25, 24, 25]) == payout_eligibility.AlertRoute(
+        payout_eligibility.ACTIVATION_ALERT_TYPE, "CRITICAL", "24,25")
+    assert payout_eligibility.route_activation(["🔶 WARNING"], [24]) == payout_eligibility.AlertRoute(
+        payout_eligibility.ACTIVATION_ALERT_TYPE, "WARNING", "24")
+
+
+def test_build_notifications_separates_eligibility_and_activation() -> None:
+    result = notification_result(binding_constraint_detail="verdict detail")
+    notifications = payout_eligibility.build_notifications([result], ["PA activation overdue"])
+    assert len(notifications) == 2
+    assert notifications[0][0].alert_type == payout_eligibility.ELIGIBILITY_ALERT_TYPE
+    assert "PA activation overdue" not in notifications[0][1]
+    assert "ELIGIBLE #24" not in notifications[1][1]
+    assert "verdict detail" not in notifications[1][1]
+
+
+def test_build_notifications_without_alerts_preserves_eligibility_body() -> None:
+    results = [notification_result()]
+    notifications = payout_eligibility.build_notifications(results, [])
+    assert len(notifications) == 1
+    assert notifications[0][1] == build_telegram_message(results, [])
+
+
+def test_send_telegram_passes_route_to_notify(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(payout_eligibility, "TELEGRAM_BOT_TOKEN", "token")
+    monkeypatch.setattr(payout_eligibility, "TELEGRAM_CHAT_ID", "chat")
+    calls: list[tuple[object, ...]] = []
+    monkeypatch.setitem(payout_eligibility.sys.modules, "notify", SimpleNamespace(notify=lambda *args, **kwargs: calls.append(args) or True))
+    route = payout_eligibility.AlertRoute("custom", "WARNING", "24")
+    assert send_telegram("message", False, route)
+    assert calls[-1][:3] == ("custom", "24", "WARNING")
+    assert send_telegram("message", False)
+    assert calls[-1][:3] == (payout_eligibility.ELIGIBILITY_STATUS_ALERT_TYPE, "-", "INFO")

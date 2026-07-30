@@ -12,7 +12,6 @@ from decimal import Decimal, ROUND_DOWN
 from typing import Any, Iterable, Optional
 from zoneinfo import ZoneInfo
 
-import requests
 from sqlalchemy import text
 
 from src.core.firm_configs import FirmConfig, get_firm_config
@@ -27,6 +26,9 @@ ACTIVATION_SLA_DAYS = 2
 BALANCE_STALE_DAYS = 2
 RECENT_TRADING_DAYS = 7
 MONEY_QUANTUM = Decimal("0.01")
+ELIGIBILITY_ALERT_TYPE = "payout_eligibility_reached"
+ELIGIBILITY_STATUS_ALERT_TYPE = "payout_eligibility_status"
+ACTIVATION_ALERT_TYPE = "payout_activation_sla"
 
 
 @dataclass(frozen=True)
@@ -110,6 +112,13 @@ class Transition:
     current_blocker: Optional[str]
     newly_eligible: bool
     changed: bool
+
+
+@dataclass(frozen=True)
+class AlertRoute:
+    alert_type: str
+    severity: str
+    subject_id: str
 
 
 def money(value: Any) -> Optional[Decimal]:
@@ -376,6 +385,41 @@ def should_notify(results: list[EligibilityResult], alerts: list[str]) -> bool:
     return bool(results or alerts)
 
 
+def route_eligibility(results: list[EligibilityResult], transitions: Optional[dict[int, Transition]]) -> Optional[AlertRoute]:
+    if not results:
+        return None
+    eligible = sorted(result.account_id for result in results if result.verdict == "eligible")
+    if eligible:
+        newly_eligible = [account_id for account_id in eligible if not transitions or (transition := transitions.get(account_id)) is None or transition.newly_eligible]
+        subject_ids = newly_eligible or eligible
+        return AlertRoute(ELIGIBILITY_ALERT_TYPE, "CRITICAL", ",".join(str(account_id) for account_id in subject_ids))
+    return AlertRoute(ELIGIBILITY_STATUS_ALERT_TYPE, "INFO", ",".join(str(result.account_id) for result in sorted(results, key=lambda result: result.account_id)))
+
+
+def route_activation(alerts: list[str], account_ids: Optional[list[int]] = None) -> Optional[AlertRoute]:
+    if not alerts:
+        return None
+    severity = "CRITICAL" if any("CRITICAL / stalled" in alert for alert in alerts) else "WARNING"
+    subject_id = ",".join(str(account_id) for account_id in sorted(set(account_ids or []))) or "-"
+    return AlertRoute(ACTIVATION_ALERT_TYPE, severity, subject_id)
+
+
+def build_notifications(
+    results: list[EligibilityResult], alerts: list[str], transitions: Optional[dict[int, Transition]] = None,
+    labels: Optional[dict[int, str]] = None, sla_account_ids: Optional[list[int]] = None,
+) -> list[tuple[AlertRoute, str]]:
+    notifications: list[tuple[AlertRoute, str]] = []
+    eligibility_route = route_eligibility(results, transitions)
+    eligibility_body = build_telegram_message(results, [], transitions, labels)
+    if eligibility_route is not None and eligibility_body:
+        notifications.append((eligibility_route, eligibility_body))
+    activation_route = route_activation(alerts, sla_account_ids or [])
+    activation_body = "\n".join(alerts)
+    if activation_route is not None and activation_body:
+        notifications.append((activation_route, activation_body))
+    return notifications
+
+
 def build_telegram_message(
     results: list[EligibilityResult], alerts: list[str], transitions: Optional[dict[int, Transition]] = None,
     labels: Optional[dict[int, str]] = None,
@@ -432,7 +476,7 @@ def chunk_message(text: str, limit: int = TELEGRAM_MAX_CHARS) -> list[str]:
     return chunks
 
 
-def send_telegram(message: str, no_telegram: bool) -> bool:
+def send_telegram(message: str, no_telegram: bool, route: Optional[AlertRoute] = None) -> bool:
     if no_telegram:
         return True
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -446,16 +490,12 @@ def send_telegram(message: str, no_telegram: bool) -> bool:
         sys.path.insert(0, scripts_dir)
     from notify import notify
 
-    if "PA activation overdue" in message:
-        alert_type = "payout_activation_sla"
-        severity = "CRITICAL" if "CRITICAL / stalled" in message else "WARNING"
-    else:
-        alert_type, severity = "payout_eligibility_reached", "INFO"
+    route = route or AlertRoute(ELIGIBILITY_STATUS_ALERT_TYPE, "INFO", "-")
     for chunk in chunk_message(message):
         if not notify(
-            alert_type,
-            "-",
-            severity,
+            route.alert_type,
+            route.subject_id,
+            route.severity,
             chunk,
             source="engine/src/jobs/payout_eligibility.py",
             parse_mode=None,
@@ -477,6 +517,7 @@ def parse_args() -> argparse.Namespace:
 
 def run(args: argparse.Namespace) -> int:
     today, results, alerts, errors = dt.datetime.now(ET).date(), [], [], 0
+    sla_account_ids: list[int] = []
     transitions: dict[int, Transition] = {}; labels: dict[int, str] = {}
     try:
         with get_db() as session:
@@ -512,7 +553,7 @@ def run(args: argparse.Namespace) -> int:
                         labels[account.id] = f"{account.firm} {account.account_name}" if account.account_name else account.firm
                         if not args.dry_run: session.execute(UPSERT_QUERY, result_params(result, today))
                     alert = activation_sla_alert(account, cfg, today, args.sla_days)
-                    if alert is not None: alerts.append(alert)
+                    if alert is not None: alerts.append(alert); sla_account_ids.append(account.id)
                 except Exception as exc:
                     errors += 1; log.exception("account_compute_failed: account_id=%s error=%s", account.id, exc)
             if not args.dry_run: session.commit()
@@ -523,8 +564,10 @@ def run(args: argparse.Namespace) -> int:
         for result in results: print(f"#{result.account_id}: {result.verdict}; withdrawable {format_money(result.withdrawable_amount) if result.withdrawable_amount is not None else 'unknown'}; blocker {result.binding_constraint or 'none'}")
         for alert in alerts: print(alert)
     if should_notify(results, alerts) and not args.dry_run:
-        if not send_telegram(build_telegram_message(results, alerts, transitions, labels), args.no_telegram):
-            errors += 1; log.error("payout_eligibility_notification_failed: results=%d alerts=%d", len(results), len(alerts))
+        for route, body in build_notifications(results, alerts, transitions, labels, sla_account_ids):
+            if not send_telegram(body, args.no_telegram, route):
+                errors += 1
+                log.error("payout_eligibility_notification_failed: alert_type=%s results=%d alerts=%d", route.alert_type, len(results), len(alerts))
     log.info("payout_eligibility_complete: accounts=%d sla_alerts=%d errors=%d", len(results), len(alerts), errors)
     return 0 if errors == 0 else 1
 
