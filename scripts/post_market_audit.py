@@ -191,6 +191,11 @@ COPY_TRADE_POINT_VALUE_BY_ROOT = {
     "M6A": 10000.0,
     "6C": 100000.0,
     "6J": 12500000.0,
+    # Agriculture — #1362: ZC/ZS added to apex's INSTRUMENT_CONFIG (were missing there
+    # entirely, causing every ZC/ZS winner to permanently error-defer); mirrored here
+    # per the same #1191 parity contract this map documents above.
+    "ZC": 50.0,
+    "ZS": 50.0,
 }
 
 

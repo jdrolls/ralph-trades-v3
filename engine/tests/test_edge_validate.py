@@ -408,6 +408,24 @@ def test_get_instrument_config_threads_conservative_tp_fill(monkeypatch):
     assert cfg_on["conservative_tp_fill"] is True
 
 
+def test_get_instrument_config_resolves_agriculture_symbols():
+    """#1362: ZC/ZS are `instruments.active=true` (migrate_v4-0_all.sql), allowed in
+    firm_instrument_matrix.py, and fully wired for data (IBKR/Databento backfill, roll
+    calendar) — but were missing from the REAL ApexPhaseSimulator.INSTRUMENT_CONFIG, so
+    every winner on either symbol permanently ERROR-deferred ("No instrument config for
+    ZC/ZS") in every consumer of this dict. This uses the real (non-monkeypatched) apex
+    module — the prior sibling test above only proves the plumbing works against a fake
+    dict, which would stay green even if the real dict regressed.
+    """
+    _restore_real("src.core.apex")
+    for symbol in ("ZC", "ZS"):
+        cfg = ev._get_instrument_config(f"{symbol}.v.0", 0.10)
+        assert cfg is not None, f"{symbol}: no instrument config resolved — #1362 regression"
+        assert cfg["point_value"] == 50.0
+        assert cfg["tick_size"] == pytest.approx(0.25)
+        assert cfg["fee"] == 2.5
+
+
 def test_persist_raises_on_multi_row_update():
     db = _FakeDB(rowcount=7)
     with pytest.raises(RuntimeError):
