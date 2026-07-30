@@ -23,7 +23,9 @@ set -uo pipefail  # NB: NOT `set -e` — we want to surface assertion failures e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WRAPPER="$SCRIPT_DIR/sunday-ibkr-backfill.sh"
-SERVICE_UNIT="$SCRIPT_DIR/ralph-sunday-ibkr-backfill.service"
+# The unit moved to scripts/systemd/ in #1341 so autodeploy actually installs it
+# (the scripts/ copy was never deployed and had drifted to /home/administrator).
+SERVICE_UNIT="$SCRIPT_DIR/systemd/ralph-sunday-ibkr-backfill.service"
 
 if [[ ! -f "$WRAPPER" ]]; then
     echo "FAIL: wrapper not found at $WRAPPER"
@@ -129,6 +131,35 @@ echo "curl \$@" >> "$TRANSCRIPT"
 EOF
 chmod +x "$STUB_BIN/curl"
 
+# psql stub — the #1341 AC4 coverage gate queries active instruments. Return two
+# symbols so the gate is genuinely evaluated rather than short-circuiting on an
+# empty list (which the gate treats as UNEVALUATED and fails loudly).
+cat > "$STUB_BIN/psql" <<EOF
+#!/bin/bash
+echo "psql \$@" >> "$TRANSCRIPT"
+printf 'GC\nPL\n'
+EOF
+chmod +x "$STUB_BIN/psql"
+
+# Span-inspection interpreter stub. The gate resolves
+# \$ENGINE_DIR/.venv/bin/python FIRST (falling back to python3 only if that is
+# not executable), so stubbing it here exercises the real seam order and keeps
+# the gate off the python3 stub that models the backfill itself. SPAN_STUB_SHORT
+# flips it to the partial-re-baseline verdict.
+cat > "$FAKE_ENGINE/.venv/bin/python" <<EOF
+#!/bin/bash
+echo "span-python \$@" >> "$TRANSCRIPT"
+if [ "\${SPAN_STUB_SHORT:-0}" -ne 0 ]; then
+    echo "CHECKED|1"
+    echo "SHORT|PL:span=28.0d<60d"
+    exit 1
+fi
+echo "CHECKED|2"
+echo "SHORT|"
+exit 0
+EOF
+chmod +x "$FAKE_ENGINE/.venv/bin/python"
+
 # systemctl stub — wrapper's --restart-engine path may shell out to systemctl.
 # Record but no-op.
 cat > "$STUB_BIN/systemctl" <<EOF
@@ -147,11 +178,13 @@ WRAPPER_ERR="$TEST_TMP/wrapper.stderr"
 
 run_wrapper() {
     local python_exit="$1"
+    local span_short="${2:-0}"
 
     : > "$TRANSCRIPT"
     WRAPPER_EXIT=0
     (
-        PATH="$STUB_BIN:$PATH" PYTHON_STUB_EXIT="$python_exit" bash "$TEST_SCRIPTS/sunday-ibkr-backfill.sh"
+        PATH="$STUB_BIN:$PATH" PYTHON_STUB_EXIT="$python_exit" SPAN_STUB_SHORT="$span_short" \
+            bash "$TEST_SCRIPTS/sunday-ibkr-backfill.sh"
     ) > "$WRAPPER_OUT" 2> "$WRAPPER_ERR" || WRAPPER_EXIT=$?
 }
 
@@ -258,6 +291,39 @@ if grep -q "FAILED" "$TRANSCRIPT"; then
     fail "FAILED Telegram fired after successful python3"
 else
     pass "FAILED Telegram did not fire after successful python3"
+fi
+
+# Assertion 9 (#1341 AC4): the coverage gate is actually evaluated on the
+# success path — if it silently no-ops, a partial re-baseline is still announced
+# as COMPLETED.
+if grep -q "^span-python" "$TRANSCRIPT"; then
+    pass "coverage gate ran on the success path"
+else
+    fail "coverage gate did NOT run on the success path — a partial re-baseline would still report COMPLETED"
+fi
+
+# Exercise the partial-re-baseline path: backfill exits 0 but a symbol is short.
+run_wrapper 0 1
+PARTIAL_EXIT="$WRAPPER_EXIT"
+
+# Assertion 10: a short symbol downgrades the run to the distinct coverage exit
+# code so systemd fails the unit (and the ExecStopPost observer also fires).
+if [ "$PARTIAL_EXIT" -eq 65 ]; then
+    pass "partial re-baseline exits 65 (coverage-gate failure, distinct from a backfill failure)"
+else
+    fail "partial re-baseline exit code was $PARTIAL_EXIT, expected 65"
+fi
+
+# Assertion 11: the partial run alerts and does NOT claim COMPLETED.
+if grep -q "PARTIAL RE-BASELINE" "$TRANSCRIPT"; then
+    pass "partial re-baseline sent the PARTIAL RE-BASELINE alert"
+else
+    fail "partial re-baseline sent no PARTIAL RE-BASELINE alert"
+fi
+if grep -q "COMPLETED" "$TRANSCRIPT"; then
+    fail "partial re-baseline still announced COMPLETED — the AC4 failure mode is not closed"
+else
+    pass "partial re-baseline did not announce COMPLETED"
 fi
 
 # ---------------------------------------------------------------------------
