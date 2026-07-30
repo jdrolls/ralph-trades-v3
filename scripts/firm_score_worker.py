@@ -23,11 +23,13 @@ Usage:
         [--firm tradeify]
         [--run-mode nightly|backfill|manual]
         [--dry-run]
+    python scripts/firm_score_worker.py --run-mode backfill --only-priority 1 --shard 0/8
 """
 from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
@@ -94,10 +96,24 @@ def valid_firm_size_pairs(firms: list[str], account_sizes: list[int]) -> list[tu
     return pairs
 
 
+def parse_only_priorities(value: str | None) -> set[int] | None:
+    """Parse and validate the queue priority filter supplied by the CLI."""
+    if value is None:
+        return None
+    try:
+        priorities = {int(part.strip()) for part in value.split(",")}
+    except ValueError as e:
+        raise ValueError("must be a comma-separated list drawn from 0,1,2") from e
+    if not priorities or priorities - {0, 1, 2}:
+        raise ValueError("must be a non-empty comma-separated list drawn from 0,1,2")
+    return priorities
+
+
 def build_priority_queue(
     db, firms: list[str], account_sizes: list[int],
     latest_bar_date: datetime | None,
     shard: tuple[int, int] | None = None,
+    only_priority: set[int] | None = None,
 ) -> list[tuple[str, str, int, int]]:
     """Return list of (winner_id, firm, account_size, priority) needing work.
 
@@ -132,6 +148,18 @@ def build_priority_queue(
     if shard is not None:
         n, m = shard
         shard_filter = f"AND (abs(hashtext(w.id::text)) % {m}) = {n}"
+
+    priority_predicates = {
+        0: "wfs.id IS NULL",
+        1: "wfs.score_version < :current_version",
+        2: (f"({stale_sql} IS NOT NULL "
+            "AND wfs.data_end_timestamp IS NOT NULL "
+            f"AND wfs.data_end_timestamp < {stale_sql})"),
+    }
+    selected_priorities = (0, 1, 2) if only_priority is None else tuple(sorted(only_priority))
+    selection_sql = "\n          OR ".join(
+        priority_predicates[priority] for priority in selected_priorities
+    )
 
     sql = f"""
         WITH winner_list AS (
@@ -169,11 +197,7 @@ def build_priority_queue(
          AND wfs.firm = n.firm
          AND wfs.account_size = n.account_size
         WHERE
-          wfs.id IS NULL
-          OR wfs.score_version < :current_version
-          OR ({stale_sql} IS NOT NULL
-              AND wfs.data_end_timestamp IS NOT NULL
-              AND wfs.data_end_timestamp < {stale_sql})
+          {selection_sql}
         ORDER BY
           CASE WHEN n.edge_status = 'edge_validated' THEN 0 ELSE 1 END ASC,
           priority ASC,
@@ -187,6 +211,13 @@ def build_priority_queue(
         "current_version": CURRENT_SCORE_VERSION,
     }).fetchall()
 
+    # The CASE priority labels have precedence (unscored, then version, then stale),
+    # so SQL predicate selection alone can still return a row labeled with a different
+    # priority. Drop it here to make --only-priority exact without changing the CASE.
+    priority_filtered = [
+        r for r in rows if only_priority is None or int(r[3]) in only_priority
+    ]
+
     # Issue #862 honest floor: exclude net-losing winners (causal fresh_profit_factor
     # < 1.0) from the funded scoring queue, using the SAME predicate as
     # score_winners_for_firms.py so this nightly writer can't resurrect a demoted
@@ -194,14 +225,14 @@ def build_priority_queue(
     # scored — matching the batch job's default; the coverage-gap is logged.
     # r[4]=apex_potential_score, r[5]=fresh_score, r[6]=fresh_profit_factor.
     kept = [
-        r for r in rows
+        r for r in priority_filtered
         if not fails_honest_floor(
             r[5], r[6], DEFAULT_MIN_FRESH_SCORE, DEFAULT_MIN_FRESH_PF, require_fresh=False
         )
     ]
-    excluded = len(rows) - len(kept)
+    excluded = len(priority_filtered) - len(kept)
     if excluded:
-        print(f"[honest-floor] excluded {excluded}/{len(rows)} scoring target(s) "
+        print(f"[honest-floor] excluded {excluded}/{len(priority_filtered)} scoring target(s) "
               f"(fresh_profit_factor < {DEFAULT_MIN_FRESH_PF}) — net-losers are not "
               f"re-scored as funded candidates (#862)")
 
@@ -322,6 +353,67 @@ def persist_winner_outcome(outcome: dict) -> None:
             raise
 
 
+def maybe_alert_divergence(
+    previous_remaining, run_mode: str, remaining: int, time_budget_hit: bool,
+    shard: tuple[int, int] | None,
+) -> bool:
+    """Alert when an unsharded run's durable backlog exceeds its predecessor.
+
+    Issue #1232: the nightly sweep hit its time cap every night while
+    unscored_remaining GREW (223,583 → 296,490 over ten runs) with no alarm. This
+    is that alarm.
+
+    ``previous_remaining`` is read by main()'s existing telemetry session rather
+    than here, so this function opens no DB session of its own — the #541 hygiene
+    guards assert this module's DB access stays in short-lived ``with get_db()``
+    blocks, and a second session at the tail would break that shape for a value
+    the telemetry session can hand over for free.
+
+    Sharded runs are skipped: each shard writes its own firm_score_runs row under
+    the same run_mode, so shard N would compare its shard-sized backlog against a
+    sibling shard's — spurious in both directions, during exactly the
+    ``--only-priority 1 --shard N/M`` backfill this alarm exists to motivate.
+    """
+    try:
+        if shard is not None:
+            print("Convergence check skipped because this run is sharded.")
+            return False
+        if previous_remaining is None or remaining <= previous_remaining:
+            return False
+
+        delta = remaining - previous_remaining
+        message = (
+            f"Firm-score backlog diverged: previous remaining={previous_remaining}, "
+            f"current remaining={remaining}, delta=+{delta}, run_mode={run_mode}, "
+            f"time_cap_hit={time_budget_hit}. Drain version-mismatch work with "
+            f"--only-priority 1 (issue #1232)."
+        )
+        print(f"🚨 FIRM SCORE SWEEP DIVERGED: {message}")
+        notify_script = Path(__file__).resolve().parent / "notify.sh"
+        try:
+            result = subprocess.run(
+                [
+                    str(notify_script),
+                    "--type", "firm_score_divergence",
+                    "--subject", "firm-score-sweep",
+                    "--severity", "WARNING",
+                    "--source", "firm_score_worker",
+                    "--message", message,
+                ],
+                timeout=30,
+                check=False,
+            )
+            if result.returncode != 0:
+                print(f"🚨 CRITICAL: convergence alert FAILED to send: exit "
+                      f"{result.returncode}")
+        except Exception as e:
+            print(f"🚨 CRITICAL: convergence alert FAILED to send: {e}")
+        return True
+    except Exception as e:
+        print(f"🚨 CRITICAL: convergence check FAILED: {e}")
+        return False
+
+
 def main():
     p = argparse.ArgumentParser(description="Nightly firm-score sweep")
     p.add_argument("--max-hours", type=float, default=DEFAULT_MAX_HOURS,
@@ -340,7 +432,17 @@ def main():
     p.add_argument("--shard", type=str, default=None,
                    help="Run only shard N/M (e.g. '0/8' through '7/8'). "
                         "Partitions by hash(winner_id). Lets N workers run in parallel.")
+    p.add_argument(
+        "--only-priority", type=str, default=None,
+        help="Only process comma-separated queue priorities from 0,1,2",
+    )
     args = p.parse_args()
+
+    try:
+        only_priority = parse_only_priorities(args.only_priority)
+    except ValueError as e:
+        print(f"ERROR: bad --only-priority {args.only_priority!r}: {e}")
+        sys.exit(1)
 
     shard: tuple[int, int] | None = None
     if args.shard:
@@ -379,6 +481,7 @@ def main():
     print(f"Latest data date (from daily_bars): {data_end_date}")
     print(f"Max hours: {args.max_hours}")
     print(f"Score version: {CURRENT_SCORE_VERSION}")
+    print(f"Priority filter: {sorted(only_priority) if only_priority is not None else 'all'}")
     print()
 
     run_id = None
@@ -394,7 +497,10 @@ def main():
             run_id = result.scalar()
             db.commit()
 
-        queue = build_priority_queue(db, firms, sizes, data_end_date, shard=shard)
+        queue_kwargs = {"shard": shard}
+        if only_priority is not None:
+            queue_kwargs["only_priority"] = only_priority
+        queue = build_priority_queue(db, firms, sizes, data_end_date, **queue_kwargs)
         total_needed = len(queue)
         if total_needed == 0:
             shard_tag = f" [shard {shard[0]}/{shard[1]}]" if shard else ""
@@ -554,10 +660,16 @@ def main():
     # internal time-cap reports the durable backlog rather than optimistic compute work.
     remaining = max(total_needed - (committed_scored + committed_errors), 0)
 
+    previous_remaining = None
     if not args.dry_run and run_id:
-        # Close telemetry in a separate short session. This intentionally happens after
-        # the compute/persist loop, never around expensive score computation.
         with get_db() as db:
+            # Read the preceding matching run's durable backlog BEFORE stamping our own,
+            # so the convergence check below needs no second DB session (#1232 / #541).
+            previous_remaining = db.execute(text("""
+                SELECT unscored_remaining FROM firm_score_runs
+                WHERE run_mode = :m AND id <> :id AND unscored_remaining IS NOT NULL
+                ORDER BY started_at DESC LIMIT 1
+            """), {"m": args.run_mode, "id": run_id}).scalar()
             db.execute(text("""
                 UPDATE firm_score_runs
                 SET finished_at = :f, scored = :s, errors = :e,
@@ -586,6 +698,14 @@ def main():
     print(f"  Slots remaining: {remaining}")
     if args.dry_run:
         print("  (dry-run — no changes persisted)")
+
+    # Check convergence only for persisted runs, after both telemetry and the human
+    # summary are complete. Divergence is operationally urgent but does not alter
+    # this worker's established exit-code semantics.
+    if not args.dry_run and run_id:
+        maybe_alert_divergence(
+            previous_remaining, args.run_mode, remaining, time_budget_hit, shard,
+        )
 
     # Escalate: a persist failure means firm scores silently did NOT land while the run
     # otherwise looks healthy. Surface it loudly and exit non-zero so the cron wrapper /

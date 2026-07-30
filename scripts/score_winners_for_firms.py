@@ -30,6 +30,7 @@ from sqlalchemy import text
 from src.database.connection import get_db
 from src.core.firm_configs import (
     ALL_FIRM_CONFIGS,
+    CURRENT_SCORE_VERSION,
     score_winner_for_firm,
     get_firm_config,
 )
@@ -351,7 +352,9 @@ def main():
                     **result,
                 })
 
-                # Persist to DB (upsert)
+                # Persist to DB (upsert). Issue #1232: omitting score_version mislabeled
+                # fresh rows, making them invisible to or needlessly re-queued by nightly
+                # version-mismatch scoring.
                 if not args.dry_run:
                     try:
                         db.execute(
@@ -361,12 +364,12 @@ def main():
                                      eval_avg_days, eval_score, pa_survival_rate,
                                      pa_avg_cycles, pa_avg_extracted, pa_score,
                                      pa_consistency_violation_rate,
-                                     contract_compatible, data_end_timestamp,
+                                     contract_compatible, data_end_timestamp, score_version,
                                      news_safe, news_pct_pnl,
                                      news_n_trades_in_lockout, scored_at)
                                 VALUES
                                     (:wid, :firm, :acct, :epr, :ead, :es,
-                                     :psr, :pac, :pae, :ps, :pvr, :cc, :det,
+                                     :psr, :pac, :pae, :ps, :pvr, :cc, :det, :ver,
                                      :news_safe, :news_pct_pnl, :news_n, NOW())
                                 ON CONFLICT (winner_id, firm, account_size)
                                 DO UPDATE SET
@@ -380,6 +383,7 @@ def main():
                                     pa_consistency_violation_rate = EXCLUDED.pa_consistency_violation_rate,
                                     contract_compatible = EXCLUDED.contract_compatible,
                                     data_end_timestamp = EXCLUDED.data_end_timestamp,
+                                    score_version = EXCLUDED.score_version,
                                     news_safe = EXCLUDED.news_safe,
                                     news_pct_pnl = EXCLUDED.news_pct_pnl,
                                     news_n_trades_in_lockout = EXCLUDED.news_n_trades_in_lockout,
@@ -402,6 +406,7 @@ def main():
                                 # the data this run scored on, so FindStrategy's
                                 # freshness gate reads a column that actually moves.
                                 "det": result.get("data_end_timestamp"),
+                                "ver": CURRENT_SCORE_VERSION,
                                 # News-exposure columns: V4.1.33 / issue #186.
                                 # Only firm='bulenox' populates these; other
                                 # firms return None and store NULL.

@@ -3,8 +3,8 @@
 Winner Revalidation Script
 
 Re-backtests all active (non-archived) winners against the full historical data
-to detect strategies that have gone stale. Compares the original optimization_score
-with the new score on updated data.
+to detect strategies that have gone stale. Staleness uses the canonical scoring
+functions in engine/src/core/apex.py, never a local proxy.
 
 Use after running IBKR backfill to catch winners that:
 1. Had scores inflated by signal/data misalignment bugs (fixed in V5.1.4)
@@ -13,15 +13,21 @@ Use after running IBKR backfill to catch winners that:
 
 Modes:
   --check    Score all winners, report stale ones (default, non-destructive)
-  --archive  Archive winners whose score dropped below threshold
+  --archive  Archive winners whose canonical score is below its mode's threshold
   --live     Only check winners currently enabled for live trading
+
+Thresholds:
+  --threshold     Eval-mode score threshold (0-100; default 30)
+  --pa-threshold  PA-mode dollar-EV threshold (required when PA winners are present)
 
 Usage:
     cd ~/live/ralph-trades-v3/engine
     python ../scripts/revalidate_winners.py --check
     python ../scripts/revalidate_winners.py --check --live
     python ../scripts/revalidate_winners.py --archive --threshold 30
+    python ../scripts/revalidate_winners.py --archive --threshold 30 --pa-threshold 500
 """
+from __future__ import annotations
 
 import sys
 import os
@@ -42,28 +48,41 @@ from src.data.loader import DataLoader
 from src.strategies import get_strategy
 from src.backtest.vectorized import VectorizedBacktester
 from src.backtest.signal_align import align_signals_to_1m
-from src.core.apex import ApexPhaseSimulator
-
-# Scoring functions — match engine's score_for_eval and score_for_pa
-# These must stay in sync with engine/src/main.py
-
-
-def score_for_eval(results: dict) -> float:
-    """V5.1 eval scoring: pass_rate * speed_score, 0-100."""
-    if not results or results.get("total_trades", 0) == 0:
-        return 0.0
-    pass_rate = results.get("apex_pass_rate", 0) or results.get("pass_rate", 0)
-    speed = results.get("speed_score", 50)
-    return pass_rate * speed / 100.0
+from src.core.apex import (
+    ApexPhaseSimulator,
+    evaluate_strategy_v5,
+    score_for_eval,
+    score_for_pa,
+)
 
 
-def score_for_pa(results: dict) -> float:
-    """V5.1 PA scoring: survival_rate * avg_extraction, dollar EV."""
-    if not results or results.get("total_trades", 0) == 0:
-        return 0.0
-    survival = results.get("survival_rate", 0) or results.get("apex_pass_rate", 0)
-    extraction = results.get("avg_extraction", 0)
-    return survival * extraction / 100.0
+def resolve_thresholds(
+    modes: list[str], eval_threshold: float, pa_threshold: float | None,
+) -> dict[str, float]:
+    """Validate mode-specific thresholds before any winner is scored."""
+    if any(mode != "eval" for mode in modes) and pa_threshold is None:
+        raise ValueError(
+            "PA-mode winners require --pa-threshold; refusing to apply the "
+            "0-100 eval threshold to dollar-EV PA scores."
+        )
+    thresholds = {"eval": eval_threshold}
+    if pa_threshold is not None:
+        thresholds["pa"] = pa_threshold
+    return thresholds
+
+
+def classify_winner(results: dict, mode: str, threshold: float) -> tuple[str, float | None]:
+    """Classify only successfully-produced canonical scores.
+
+    A canonical-scoring failure is an error, never stale: stale winners may be
+    archived, while a failed score has no trustworthy archive decision.
+    """
+    if results.get("winner_mode_score_source") != "canonical":
+        return "ERROR", None
+    new_score = results["eval_score"] if mode == "eval" else results["pa_score"]
+    if new_score is None:
+        return "ERROR", None
+    return ("OK" if new_score >= threshold else "STALE"), new_score
 
 
 def get_instrument_config(symbol: str) -> dict:
@@ -81,8 +100,10 @@ def get_instrument_config(symbol: str) -> dict:
     }
 
 
-def run_full_backtest(strategy_type_id: str, instrument_id: str, params: dict) -> dict:
-    """Run a full backtest for a winner and return results dict."""
+def run_full_backtest(
+    strategy_type_id: str, instrument_id: str, params: dict, *, winner_mode: str = "eval",
+) -> dict:
+    """Run a full backtest for a winner and return canonical mode scores."""
     symbol = instrument_id.split(".")[0]
     inst_config = get_instrument_config(symbol)
     if not inst_config:
@@ -145,6 +166,10 @@ def run_full_backtest(strategy_type_id: str, instrument_id: str, params: dict) -
             "data_start": str(df_1m.index[0]),
             "data_end": str(df_1m.index[-1]),
             "data_days": (df_1m.index[-1] - df_1m.index[0]).days,
+            "eval_score": 0.0,
+            "pa_score": 0.0,
+            "winner_mode_score": 0.0,
+            "winner_mode_score_source": "canonical",
         }
 
     # Compute results
@@ -157,7 +182,7 @@ def run_full_backtest(strategy_type_id: str, instrument_id: str, params: dict) -
     # Apex phase simulation metrics (simplified)
     avg_trade = net_profit / total_trades if total_trades > 0 else 0
 
-    return {
+    results = {
         "total_trades": total_trades,
         "wins": wins,
         "losses": losses,
@@ -173,6 +198,25 @@ def run_full_backtest(strategy_type_id: str, instrument_id: str, params: dict) -
         "data_end": str(df_1m.index[-1]),
         "data_days": (df_1m.index[-1] - df_1m.index[0]).days,
     }
+    try:
+        v5 = evaluate_strategy_v5(trades_df, symbol)
+        eval_score = score_for_eval(v5["eval"], v5["market_edge"])
+        pa_score = score_for_pa(v5["pa"])
+        results.update({
+            "eval_score": eval_score,
+            "pa_score": pa_score,
+            "winner_mode_score": eval_score if winner_mode == "eval" else pa_score,
+            "winner_mode_score_source": "canonical",
+        })
+    except Exception as e:
+        results.update({
+            "eval_score": None,
+            "pa_score": None,
+            "winner_mode_score": None,
+            "winner_mode_score_source": "canonical-failed",
+            "canonical_error": str(e)[:300],
+        })
+    return results
 
 
 def main():
@@ -180,7 +224,14 @@ def main():
     parser.add_argument("--check", action="store_true", default=True, help="Check mode (report only)")
     parser.add_argument("--archive", action="store_true", help="Archive stale winners")
     parser.add_argument("--live", action="store_true", help="Only check live-enabled winners")
-    parser.add_argument("--threshold", type=float, default=30.0, help="Min score threshold (default: 30)")
+    parser.add_argument(
+        "--threshold", type=float, default=30.0,
+        help="Minimum canonical eval score (0-100; default: 30)",
+    )
+    parser.add_argument(
+        "--pa-threshold", type=float, default=None,
+        help="Minimum canonical PA dollar-EV score (required for PA-mode winners)",
+    )
     parser.add_argument("--limit", type=int, default=None, help="Max winners to check")
     parser.add_argument("--instrument", type=str, default=None, help="Filter by instrument ID")
     args = parser.parse_args()
@@ -222,9 +273,18 @@ def main():
         if args.limit:
             winners = winners[:args.limit]
 
+        modes = [winner.get("winner_mode", "eval") for winner in winners]
+        try:
+            thresholds = resolve_thresholds(modes, args.threshold, args.pa_threshold)
+        except ValueError as e:
+            print(f"\nERROR: {e}")
+            sys.exit(1)
+
         total = len(winners)
         print(f"\nChecking {total} {'live' if args.live else 'active'} winners")
-        print(f"Score threshold: {args.threshold}")
+        print(f"Eval score threshold: {args.threshold}")
+        if any(mode != "eval" for mode in modes):
+            print(f"PA score threshold: {args.pa_threshold}")
 
         # Results tracking
         passed = 0
@@ -232,6 +292,8 @@ def main():
         errors = 0
         improved = 0
         stale_list = []
+        canonical_scoring_failed = False
+        canonical_scoring_failure_count = 0
 
         for i, winner in enumerate(winners, 1):
             wid = str(winner["id"])[:8]  # Short UUID
@@ -247,6 +309,7 @@ def main():
                 winner["strategy_type_id"],
                 winner["instrument_id"],
                 winner["parameters"],
+                winner_mode=mode,
             )
 
             if "error" in results:
@@ -260,22 +323,26 @@ def main():
             data_end = results.get("data_end", "?")
             data_days = results.get("data_days", 0)
 
-            # Compute new score (simplified — full Apex sim would be more accurate)
-            # Use net_profit / max_drawdown ratio as proxy score
-            mdd = results.get("max_drawdown", 1)
-            if mdd > 0 and trades > 0:
-                new_score = min(100, max(0, (net_pnl / mdd) * 20))  # Rough proxy
-            elif trades > 0 and net_pnl > 0:
-                new_score = min(100, net_pnl / 100)
-            else:
-                new_score = 0
+            threshold = thresholds["eval"] if mode == "eval" else thresholds["pa"]
+            status, new_score = classify_winner(results, mode, threshold)
+            score_source = results.get("winner_mode_score_source", "unknown")
+            if status == "ERROR":
+                canonical_scoring_failed = True
+                canonical_scoring_failure_count += 1
+                print(f"  ERROR: canonical scoring failed: "
+                      f"{results.get('canonical_error', 'missing canonical score')}")
+                errors += 1
+                continue
 
-            score_change = new_score - old_score
-            status = "OK" if new_score >= args.threshold else "STALE"
+            score_change = new_score - old_score if mode == "eval" else None
 
             print(f"  Trades: {trades}, Win Rate: {win_rate*100:.0f}%, Net P&L: ${net_pnl:.0f}")
             print(f"  Data: {data_days}d ending {data_end}")
-            print(f"  Score: {old_score:.1f} -> {new_score:.1f} ({score_change:+.1f}) [{status}]")
+            if score_change is None:
+                print(f"  Score [{score_source}/{mode}]: {new_score:.1f} [{status}]")
+            else:
+                print(f"  Score [{score_source}/{mode}]: {old_score:.1f} -> {new_score:.1f} "
+                      f"({score_change:+.1f}) [{status}]")
 
             if status == "STALE":
                 stale += 1
@@ -288,11 +355,12 @@ def main():
                     "trades": trades,
                     "net_pnl": net_pnl,
                     "win_rate": win_rate,
+                    "score_source": score_source,
                     "live_strategy_id": winner.get("live_strategy_id"),
                 })
             else:
                 passed += 1
-                if score_change > 5:
+                if score_change is not None and score_change > 5:
                     improved += 1
 
         # Summary
@@ -300,10 +368,14 @@ def main():
         print(f"REVALIDATION SUMMARY")
         print(f"{'=' * 80}")
         print(f"  Total checked: {total}")
-        print(f"  Passed (score >= {args.threshold}): {passed}")
-        print(f"  Stale (score < {args.threshold}): {stale}")
+        print(f"  Passed (mode score >= its threshold): {passed}")
+        print(f"  Stale (mode score < its threshold): {stale}")
         print(f"  Improved (score +5): {improved}")
         print(f"  Errors: {errors}")
+
+        if args.archive and canonical_scoring_failed:
+            print("\nERROR: refusing --archive because canonical scoring failed for "
+                  f"{canonical_scoring_failure_count} winner(s).")
 
         if stale_list:
             print(f"\n{'─' * 60}")
@@ -314,7 +386,7 @@ def main():
                       f"score {s['old_score']:.1f} -> {s['new_score']:.1f}, "
                       f"{s['trades']} trades, ${s['net_pnl']:.0f}{live_tag}")
 
-            if args.archive:
+            if args.archive and not canonical_scoring_failed:
                 print(f"\nArchiving {len(stale_list)} stale winners...")
                 for s in stale_list:
                     if s.get("live_strategy_id"):
@@ -338,6 +410,7 @@ def main():
                 "errors": errors,
                 "stale_winners": stale_list,
                 "threshold": args.threshold,
+                "pa_threshold": args.pa_threshold,
                 "timestamp": datetime.now().isoformat(),
             }, f, indent=2, default=str)
         print(f"\nResults saved to: {output_file}")
