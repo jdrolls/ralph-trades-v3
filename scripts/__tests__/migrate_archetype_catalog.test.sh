@@ -41,6 +41,11 @@ INSERT INTO archetype_verdicts VALUES
  ('ES|standard|type:trend|mid','archetype_verified',24,0,2,3,3,true,now(),'verified',now());
 SQL
 p < "$ROOT/scripts/migrate_2026-07-15_archetype_catalog.sql" >/dev/null
+# #1326: the certification-latch migration adds archetype_verdicts.latched_at plus the
+# archetype_shadow_verdicts.seat_regimes/seat_t2 columns the producer now writes and the
+# lifetime-evidence query now reads. Applied twice to assert idempotence.
+p < "$ROOT/scripts/migrate_2026-07-30_archetype_certification_latch.sql" >/dev/null
+p < "$ROOT/scripts/migrate_2026-07-30_archetype_certification_latch.sql" >/dev/null
 
 # #1108 grant migration must fail loudly for both missing role and missing
 # catalog objects before it executes any DCL.
@@ -382,6 +387,20 @@ HASH="$($PY -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_ha
 # Exercise the real scoped verifier persistence path: proof stays immutable while
 # exact-fingerprint divergence reopens, recertification appends, and a material
 # fingerprint change supersedes without erasing history.
+#
+# #1326: a failing pooled gate alone no longer reopens a certified archetype — only
+# positive divergence evidence does. The harness therefore passes a real divergent
+# contributor row for the reopen step, and adds a final absence-of-evidence step that
+# must LATCH instead of reopening. The producer's trailing metadata UPDATE needs these
+# live_strategies columns; they are added here, AFTER the read-only exporter snapshot
+# above, so no earlier assertion is disturbed.
+p >/dev/null <<'SQL'
+ALTER TABLE live_strategies ADD COLUMN IF NOT EXISTS id integer;
+ALTER TABLE live_strategies ADD COLUMN IF NOT EXISTS role text;
+ALTER TABLE live_strategies ADD COLUMN IF NOT EXISTS archetype_key text;
+ALTER TABLE live_strategies ADD COLUMN IF NOT EXISTS archetype_status text;
+ALTER TABLE live_strategies ADD COLUMN IF NOT EXISTS updated_at timestamp;
+SQL
 "$PY" - "$DATABASE_URL" "$ROOT" <<'PY'
 import datetime, importlib.util, os, sys
 from sqlalchemy import create_engine
@@ -394,12 +413,21 @@ Session = sessionmaker(bind=create_engine(url)); db = Session()
 key = 'ES|standard|type:lifecycle_test|mid'
 base = dict(pooled_matched=24, pooled_t0=0, pooled_regimes=2, distinct_seats=3,
             verified_seats=3, every_contributor_t0_zero=True)
-def publish(at, status):
+def diverged_row(seat_id=9101):
+    # #1326: positive divergence evidence — the only thing that may reopen a certified
+    # archetype. seat_execution_status is in av.DIVERGENCE_STATUSES.
+    return dict(archetype_key=key, live_strategy_id=seat_id, winner_id=None,
+                seat_t0=0, seat_execution_status='exec_failed',
+                last_signal_time=None, archetype_status='archetype_unverified')
+def publish(at, status, rows=None):
     pooled = dict(base, status=status, reason=status)
-    av._persist_live_archetype_state(db, [], {key: pooled}, at); db.commit()
+    counts = av._persist_live_archetype_state(db, rows or [], {key: pooled}, at)
+    db.commit()
+    return counts
 original_components = dict(av.EXECUTION_FINGERPRINT_COMPONENTS)
 publish(datetime.datetime(2026,7,16,1), 'archetype_verified')
-publish(datetime.datetime(2026,7,16,2), 'archetype_unverified')
+reopen_counts = publish(datetime.datetime(2026,7,16,2), 'archetype_unverified', [diverged_row()])
+assert reopen_counts == {'latched': 0, 'diverged': 1, 'reopened': 1}, reopen_counts
 publish(datetime.datetime(2026,7,16,3), 'archetype_verified')
 av.EXECUTION_FINGERPRINT_COMPONENTS = dict(original_components,
     executor_order_translation='cross_trade_executor/vNEXT')
@@ -407,9 +435,28 @@ publish(datetime.datetime(2026,7,16,4), 'archetype_verified')
 av.EXECUTION_FINGERPRINT_COMPONENTS = original_components
 publish(datetime.datetime(2026,7,16,5), 'archetype_verified')
 publish(datetime.datetime(2026,7,16,6), 'archetype_verified')
+# #1326: same failing gate as step 2, but with NO divergence evidence — must latch.
+latch_counts = publish(datetime.datetime(2026,7,16,7), 'archetype_unverified')
+assert latch_counts == {'latched': 1, 'diverged': 0, 'reopened': 0}, latch_counts
 db.close()
 PY
-[ "$(p -tAq -c "SELECT string_agg(event_type,',' ORDER BY source_run_at,id) FROM archetype_certificate_events WHERE archetype_key='ES|standard|type:lifecycle_test|mid'")" = 'certified,reopened,recertified,superseded,certified,superseded,recertified' ]
+EXPECTED_LIFECYCLE_EVENTS='certified,reopened,recertified,superseded,certified,superseded,recertified,latched'
+ACTUAL_LIFECYCLE_EVENTS="$(p -tAq -c "SELECT string_agg(event_type,',' ORDER BY source_run_at,id) FROM archetype_certificate_events WHERE archetype_key='ES|standard|type:lifecycle_test|mid'")"
+[ "$ACTUAL_LIFECYCLE_EVENTS" = "$EXPECTED_LIFECYCLE_EVENTS" ] || {
+  echo "FAIL: lifecycle event sequence" >&2
+  echo "  expected: $EXPECTED_LIFECYCLE_EVENTS" >&2
+  echo "  actual:   $ACTUAL_LIFECYCLE_EVENTS" >&2
+  exit 1
+}
+# #1326: the latched publication must leave the AUTHORITATIVE verdict row certified
+# (inherit_archetype_bench_strategy reads status+lifecycle_status, not the event stream)
+# and must stamp latched_at so an operator can tell latch-held from evidence-held.
+# NOTE: `||` renders a boolean as 'true'/'false' (NOT the 't'/'f' that concat_ws yields).
+# Verified by executing it — an unexecuted expected string is untested code.
+LATCH_STATE="$(p -tAq -c "SELECT status||'/'||lifecycle_status||'/'||(latched_at IS NOT NULL) FROM archetype_verdicts WHERE archetype_key='ES|standard|type:lifecycle_test|mid'")"
+EXPECTED_LATCH_STATE='archetype_verified/certified/true'
+[ "$LATCH_STATE" = "$EXPECTED_LATCH_STATE" ] || {
+  echo "FAIL: latched verdict row: expected $EXPECTED_LATCH_STATE, got $LATCH_STATE" >&2; exit 1; }
 [ "$(p -tAq -c "SELECT count(*) FROM archetype_certificates WHERE archetype_key='ES|standard|type:lifecycle_test|mid'")" = 2 ]
 [ "$(p -tAq -c "SELECT count(*) FROM archetype_certificates WHERE archetype_key='ES|standard|type:lifecycle_test|mid' AND superseded_at IS NOT NULL")" = 1 ]
 [ "$(p -tAq -c "SELECT count(*) FROM archetype_certificates WHERE archetype_key='ES|standard|type:lifecycle_test|mid' AND superseded_at IS NULL AND execution_fingerprint=(SELECT execution_fingerprint FROM archetype_verdicts WHERE archetype_key='ES|standard|type:lifecycle_test|mid')")" = 1 ]

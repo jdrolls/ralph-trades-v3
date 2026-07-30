@@ -90,6 +90,7 @@ DEMOTE_PNL_GAP_THRESHOLD = -50.0
 ARCHETYPE_MIN_MATCHED = 20
 ARCHETYPE_MIN_REGIMES = DEFAULT_MIN_REGIMES
 ARCHETYPE_T1_RATE = DEFAULT_T1_RATE_THRESHOLD
+DIVERGENCE_STATUSES = frozenset({"exec_failed", "quarantined"})
 GOLD_GATED_ROOTS = frozenset({"GC", "MGC", "SI", "SIL"})
 # #1098: semantic contract versions.  These values intentionally exclude git
 # revision and clock time: certificate identity changes only with material order
@@ -293,7 +294,59 @@ def derive_planning_key(instrument_id, contract_size, strategy_type, slippage_ti
         return "UNKNOWN|standard|type:unknown|unknown|unknown|unscored"
 
 
-def pool_archetype_evidence(contributors) -> dict:
+def merge_lifetime_contributors(current, lifetime_pairs):
+    """Merge current and immutable-ledger evidence without losing current proof."""
+    try:
+        merged = {}
+
+        def pair_key(item):
+            seat_id = item.get("id", item.get("seat_id"))
+            winner_id = item.get("winner_id", "")
+            return (seat_id, str(winner_id) if winner_id is not None else "")
+
+        for current_row in current or []:
+            if not isinstance(current_row, dict):
+                raise TypeError("current contributor is not a dict")
+            key = pair_key(current_row)
+            merged[key] = {
+                "id": key[0], "seat_id": key[0], "winner_id": current_row.get("winner_id", ""),
+                "matched": _safe_int(current_row.get("matched")),
+                "t0": _safe_int(current_row.get("t0")),
+                "t1": _safe_int(current_row.get("t1")),
+                "t2": _safe_int(current_row.get("t2")),
+                "regimes": _safe_int(current_row.get("regimes")),
+                "execution_status": current_row.get("execution_status"),
+                "inherited_status": current_row.get("inherited_status"),
+                "_current": True,
+            }
+        for lifetime_row in lifetime_pairs or []:
+            if not isinstance(lifetime_row, dict):
+                raise TypeError("lifetime contributor is not a dict")
+            key = (lifetime_row.get("live_strategy_id"), str(lifetime_row.get("winner_id"))
+                   if lifetime_row.get("winner_id") is not None else "")
+            row = merged.get(key)
+            if row is None:
+                row = {
+                    "id": key[0], "seat_id": key[0], "winner_id": lifetime_row.get("winner_id", ""),
+                    "matched": 0, "t0": 0, "t1": 0, "t2": 0, "regimes": 0,
+                    "execution_status": "verifying",
+                    "inherited_status": "inherited_from_archetype"
+                    if lifetime_row.get("is_inherited") else None,
+                    "_current": False,
+                }
+                merged[key] = row
+            for field in ("matched", "t0", "t1", "t2", "regimes"):
+                row[field] = max(_safe_int(row.get(field)), _safe_int(lifetime_row.get(field)))
+            if lifetime_row.get("ever_verified") or row.get("execution_status") == "execution_verified":
+                row["execution_status"] = "execution_verified"
+        for row in merged.values():
+            row.pop("_current", None)
+        return list(merged.values())
+    except Exception:
+        return list(current or [])
+
+
+def pool_archetype_evidence(contributors, lifetime_regimes=0) -> dict:
     """Pool persisted per-seat evidence for one archetype.
 
     Pooled sessions are intentionally omitted in shadow phase because no persisted
@@ -308,7 +361,10 @@ def pool_archetype_evidence(contributors) -> dict:
         pooled_t1 = sum(_safe_int(c.get("t1")) for c in eligible)
         pooled_t2 = sum(_safe_int(c.get("t2")) for c in eligible)
         distinct_seats = len(eligible)
-        pooled_regimes = max((_safe_int(c.get("regimes")) for c in eligible), default=0)
+        pooled_regimes = max(
+            max((_safe_int(c.get("regimes")) for c in eligible), default=0),
+            _safe_int(lifetime_regimes),
+        )
         # Check t0 over ALL contributors, not just the matched>0 `eligible` set (code-reviewer
         # hardening): a future producer that records t0>0 with matched==0 must still block the
         # pooled verdict — "no fatal hides in a pooled average" cannot depend on the eligibility
@@ -504,6 +560,76 @@ def _load_seats(db, args):
     ).fetchall()
 
 
+def _load_lifetime_evidence(db, args):
+    """Load fingerprint-scoped, append-only evidence for lifetime archetype pooling."""
+    try:
+        from sqlalchemy import text
+
+        params = {}
+        where = ""
+        if args.strategy_id is not None:
+            where = " WHERE sv.live_strategy_id = :strategy_id"
+            params["strategy_id"] = args.strategy_id
+        # MAX over a 0/1 CASE, NOT BOOL_OR: identical semantics, and it parses on both
+        # PostgreSQL (prod) and SQLite (the hermetic DB-path tests) with one query text.
+        # A dialect sniff via db.bind was deliberately rejected — Session.bind is a property
+        # that can raise, and any raise inside this function is swallowed by the except below
+        # into a WARN + empty result, silently disabling lifetime evidence in production.
+        bool_or = "MAX(CASE WHEN {condition} THEN 1 ELSE 0 END)"
+        ever_verified = bool_or.format(condition="sv.seat_execution_status = 'execution_verified'")
+        is_inherited = bool_or.format(
+            condition="COALESCE(ls.inherited_status, '') = 'inherited_from_archetype'"
+        )
+        result = db.execute(text(
+            "SELECT sv.archetype_key, sv.live_strategy_id, "
+            "COALESCE(CAST(sv.winner_id AS text), '') AS winner_key, "
+            "sv.execution_fingerprint AS fingerprint, "
+            "MAX(COALESCE(sv.seat_matched, 0)) AS matched, "
+            "MAX(COALESCE(sv.seat_t0, 0)) AS t0, "
+            "MAX(COALESCE(sv.seat_t1, 0)) AS t1, "
+            "MAX(COALESCE(sv.seat_t2, 0)) AS t2, "
+            "MAX(COALESCE(sv.seat_regimes, 0)) AS seat_regimes, "
+            "MAX(COALESCE(sv.pooled_regimes, 0)) AS run_pooled_regimes, "
+            f"{ever_verified} AS ever_verified, {is_inherited} AS is_inherited "
+            "FROM archetype_shadow_verdicts sv "
+            "LEFT JOIN live_strategies ls ON ls.id = sv.live_strategy_id" + where + " "
+            "GROUP BY 1, 2, 3, 4"
+        ), params).mappings().all()
+        lifetime = {}
+        for source in result:
+            key = _row_get(source, "archetype_key")
+            if not key:
+                continue
+            fingerprint = _row_get(source, "fingerprint")
+            if fingerprint is not None and fingerprint != derive_execution_fingerprint(key):
+                continue
+            entry = lifetime.setdefault(key, {"pairs": {}, "regimes": 0})
+            pair_key = (_row_get(source, "live_strategy_id"), _row_get(source, "winner_key", ""))
+            pair = entry["pairs"].setdefault(pair_key, {
+                "live_strategy_id": pair_key[0], "winner_id": pair_key[1],
+                "matched": 0, "t0": 0, "t1": 0, "t2": 0, "regimes": 0,
+                "ever_verified": False, "is_inherited": False,
+            })
+            for field, source_field in (
+                ("matched", "matched"), ("t0", "t0"), ("t1", "t1"),
+                ("t2", "t2"), ("regimes", "seat_regimes"),
+            ):
+                pair[field] = max(_safe_int(pair[field]), _safe_int(_row_get(source, source_field)))
+            pair["ever_verified"] = pair["ever_verified"] or bool(_row_get(source, "ever_verified"))
+            pair["is_inherited"] = pair["is_inherited"] or bool(_row_get(source, "is_inherited"))
+            entry["regimes"] = max(entry["regimes"], _safe_int(_row_get(source, "run_pooled_regimes")))
+        return {
+            key: {"pairs": list(entry["pairs"].values()), "regimes": entry["regimes"]}
+            for key, entry in lifetime.items()
+        }
+    except Exception as exc:
+        print(
+            "WARN: archetype_verify lifetime-evidence load failed; falling back to current-run "
+            f"evidence only: {exc}"
+        )
+        return {}
+
+
 def _load_inherited_verified_seats(db, args):
     """Load inherited bench admissions still governed by their source verdict.
 
@@ -618,7 +744,7 @@ def should_alarm_on_skips(loaded, skipped, threshold=SKIP_ALARM_FRACTION):
     return (skipped / loaded) >= threshold
 
 
-def _build_shadow_rows(seats):
+def _build_shadow_rows(seats, lifetime_by_key=None):
     seat_records = []
     groups = defaultdict(list)
     skipped = 0
@@ -664,7 +790,17 @@ def _build_shadow_rows(seats):
             skipped += 1
             print(f"WARN: archetype_verify skipped seat after row error: {exc}")
 
-    pooled_by_key = {key: pool_archetype_evidence(group) for key, group in groups.items()}
+    pooled_by_key = {}
+    for key in set(groups) | set(lifetime_by_key or {}):
+        try:
+            lifetime = (lifetime_by_key or {}).get(key) or {}
+            merged = merge_lifetime_contributors(groups.get(key, []), lifetime.get("pairs", []))
+            pooled_by_key[key] = pool_archetype_evidence(
+                merged, lifetime_regimes=lifetime.get("regimes", 0)
+            )
+        except Exception as exc:
+            print(f"WARN: archetype_verify lifetime pooling failed for {key}; using current-run evidence: {exc}")
+            pooled_by_key[key] = pool_archetype_evidence(groups.get(key, []))
     rows = []
     for seat in seat_records:
         try:
@@ -696,6 +832,8 @@ def _build_shadow_rows(seats):
                     "seat_matched": seat_matched,
                     "seat_t0": _safe_int(seat.get("t0")),
                     "seat_t1": _safe_int(seat.get("t1")),
+                    "seat_t2": _safe_int(seat.get("t2")),
+                    "seat_regimes": _safe_int(seat.get("regimes")),
                     "seat_t1_rate": seat_t1_rate,
                     "seat_execution_status": seat["execution_status"],
                     "seat_edge_status": seat["edge_status"],
@@ -721,13 +859,13 @@ def _insert_shadow_rows(db, rows, run_at=None):
         "run_at, archetype_key, key_schema_version, execution_fingerprint, fingerprint_schema_version, "
         "live_strategy_id, winner_id, instrument_root, entry_mechanic, bracket_band, contract_scale, "
         "pooled_matched, pooled_t0, pooled_t1, pooled_t2, pooled_regimes, distinct_seats, pooled_t1_rate, "
-        "archetype_status, seat_matched, seat_t0, seat_t1, seat_t1_rate, seat_execution_status, "
+        "archetype_status, seat_matched, seat_t0, seat_t1, seat_t2, seat_regimes, seat_t1_rate, seat_execution_status, "
         "seat_edge_status, inherited_status, inherit_reason, gold_gated, soak_outcome"
         ") VALUES ("
         ":run_at, :archetype_key, :key_schema_version, :execution_fingerprint, :fingerprint_schema_version, "
         ":live_strategy_id, :winner_id, :instrument_root, :entry_mechanic, :bracket_band, :contract_scale, "
         ":pooled_matched, :pooled_t0, :pooled_t1, :pooled_t2, :pooled_regimes, :distinct_seats, :pooled_t1_rate, "
-        ":archetype_status, :seat_matched, :seat_t0, :seat_t1, :seat_t1_rate, :seat_execution_status, "
+        ":archetype_status, :seat_matched, :seat_t0, :seat_t1, :seat_t2, :seat_regimes, :seat_t1_rate, :seat_execution_status, "
         ":seat_edge_status, :inherited_status, :inherit_reason, :gold_gated, :soak_outcome"
         ")"
     )
@@ -739,13 +877,23 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
     """Publish current verdicts/metadata without changing execution_status."""
     from sqlalchemy import text
 
+    counts = {"latched": 0, "diverged": 0, "reopened": 0}
     # This function is invoked only after main() proves a complete unscoped
     # producer snapshot. Scoped/partial runs never call it. Missing keys must stop
     # authorizing inheritance, but their immutable certificate events remain history.
+    # #1326: an absence of evidence is not evidence of divergence. Lifetime pooling
+    # normally keeps historical keys present; this exemption is the belt-and-suspenders leg.
     db.execute(text(
-        "UPDATE archetype_verdicts SET status='archetype_unverified', lifecycle_status='certifying', "
+        "UPDATE archetype_verdicts av SET status='archetype_unverified', lifecycle_status='certifying', "
         "reason='stale: absent from current complete producer run', updated_at=now() "
-        "WHERE source_run_at IS DISTINCT FROM :run_at"
+        "WHERE av.source_run_at IS DISTINCT FROM :run_at "
+        "AND NOT EXISTS (SELECT 1 FROM archetype_certificates c "
+        "JOIN archetype_certificate_events e ON e.certificate_id = c.id "
+        "WHERE c.archetype_key = av.archetype_key "
+        "AND c.execution_fingerprint = av.execution_fingerprint "
+        "AND c.key_schema_version = av.key_schema_version "
+        "AND c.fingerprint_schema_version = av.fingerprint_schema_version "
+        "AND e.resulting_lifecycle = 'certified')"
     ), {"run_at": run_at})
 
     upsert = text(
@@ -754,11 +902,11 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
         "verified_seats,every_contributor_t0_zero,source_run_at,reason,updated_at,"
         "key_schema_version,fingerprint_schema_version,execution_fingerprint,lifecycle_status,"
         "source_verifier_run_id,source_config_version,source_threshold_version,"
-        "contributing_seat_ids,contributing_winner_ids,first_observed_at,last_observed_at,last_real_signal_at"
+        "contributing_seat_ids,contributing_winner_ids,first_observed_at,last_observed_at,last_real_signal_at,latched_at"
         ") VALUES ("
         ":key,:status,:matched,:t0,:regimes,:seats,:verified,:every_t0,:run_at,:reason,now(),"
         ":key_schema,:fp_schema,:fingerprint,:lifecycle,:run_id,:config_version,:threshold_version,"
-        ":seat_ids,:winner_ids,now(),now(),:last_real_signal"
+        ":seat_ids,:winner_ids,now(),now(),:last_real_signal,:latched_at"
         ") ON CONFLICT (archetype_key) DO UPDATE SET "
         "status=EXCLUDED.status, pooled_matched=EXCLUDED.pooled_matched, "
         "pooled_t0=EXCLUDED.pooled_t0, pooled_regimes=EXCLUDED.pooled_regimes, "
@@ -770,7 +918,9 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
         "source_verifier_run_id=EXCLUDED.source_verifier_run_id, source_config_version=EXCLUDED.source_config_version, "
         "source_threshold_version=EXCLUDED.source_threshold_version, contributing_seat_ids=EXCLUDED.contributing_seat_ids, "
         "contributing_winner_ids=EXCLUDED.contributing_winner_ids, last_observed_at=now(), "
-        "last_real_signal_at=COALESCE(EXCLUDED.last_real_signal_at,archetype_verdicts.last_real_signal_at)"
+        "last_real_signal_at=COALESCE(EXCLUDED.last_real_signal_at,archetype_verdicts.last_real_signal_at), "
+        "latched_at=CASE WHEN EXCLUDED.lifecycle_status='certified' AND EXCLUDED.latched_at IS NULL "
+        "THEN NULL ELSE COALESCE(EXCLUDED.latched_at, archetype_verdicts.latched_at) END"
     )
     contributors_by_key = defaultdict(list)
     for row in rows:
@@ -816,20 +966,59 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
                 "first_observed": prior["first_observed_at"], "last_observed": prior["last_observed_at"],
                 "last_real_signal": prior["last_real_signal_at"], "new_fingerprint": fingerprint,
                 "idempotency": f"superseded:{prior['id']}:{fingerprint}"})
+        lifecycle = "certified" if pooled["status"] == "archetype_verified" else "certifying"
+        pooled_status = pooled["status"]
+        reason = pooled["reason"]
+        prior_certificate = db.execute(text(
+            "SELECT id FROM archetype_certificates WHERE archetype_key=:key "
+            "AND key_schema_version=:key_schema AND execution_fingerprint=:fingerprint "
+            "AND fingerprint_schema_version=:fp_schema"
+        ), {"key": key, "key_schema": ARCHETYPE_KEY_SCHEMA_VERSION, "fingerprint": fingerprint,
+            "fp_schema": EXECUTION_FINGERPRINT_SCHEMA_VERSION}).mappings().first()
+        pre_ever_certified = bool(prior_certificate and db.execute(text(
+            "SELECT 1 FROM archetype_certificate_events WHERE certificate_id=:certificate_id "
+            "AND resulting_lifecycle='certified' LIMIT 1"
+        ), {"certificate_id": prior_certificate["id"]}).scalar())
+        divergent = [
+            c for c in contributors
+            if _safe_int(c.get("seat_t0")) > 0
+            or str(c.get("seat_execution_status") or "") in DIVERGENCE_STATUSES
+        ]
+        latched = pre_ever_certified and lifecycle != "certified" and not divergent
+        if latched:
+            lifecycle = "certified"
+            pooled_status = "archetype_verified"
+            reason = (
+                "latched: #1326 certification is durable — no new divergence evidence "
+                "(no contributor with t0>0 or exec_failed/quarantined). "
+                "Current pooled gate result retained for audit: " + pooled["reason"]
+            )
+            counts["latched"] += 1
+        elif pre_ever_certified and lifecycle != "certified" and divergent:
+            counts["diverged"] += 1
+            reason = (
+                "de-certified on new divergence evidence: "
+                + "; ".join(
+                    f"seat {c.get('live_strategy_id')} winner {c.get('winner_id')} "
+                    f"status={c.get('seat_execution_status')} t0={_safe_int(c.get('seat_t0'))}"
+                    for c in divergent
+                )
+                + " | " + pooled["reason"]
+            )
         db.execute(upsert, {
-            "key": key, "status": pooled["status"], "matched": pooled["pooled_matched"],
+            "key": key, "status": pooled_status, "matched": pooled["pooled_matched"],
             "t0": pooled["pooled_t0"], "regimes": pooled["pooled_regimes"],
             "seats": pooled["distinct_seats"], "verified": pooled["verified_seats"],
             "every_t0": pooled["every_contributor_t0_zero"], "run_at": run_at,
-            "reason": pooled["reason"], "key_schema": ARCHETYPE_KEY_SCHEMA_VERSION,
+            "reason": reason, "key_schema": ARCHETYPE_KEY_SCHEMA_VERSION,
             "fp_schema": EXECUTION_FINGERPRINT_SCHEMA_VERSION, "fingerprint": fingerprint,
-            "lifecycle": "certified" if pooled["status"] == "archetype_verified" else "certifying",
+            "lifecycle": lifecycle,
             "run_id": "archetype_verify/v2", "config_version": "cross_trade_executor/v4.1",
             "threshold_version": "archetype_pool_thresholds/v1", "seat_ids": json.dumps(seat_ids),
             "winner_ids": json.dumps(winner_ids),
             "last_real_signal": last_real_signal,
+            "latched_at": run_at if latched else None,
         })
-        lifecycle = "certified" if pooled["status"] == "archetype_verified" else "certifying"
         certificate_id = db.execute(text(
             "INSERT INTO archetype_certificates (archetype_key,key_schema_version,execution_fingerprint,"
             "fingerprint_schema_version,lifecycle_status,status,reason,source_verifier_run_id,source_run_at,"
@@ -850,7 +1039,7 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
             "reason=EXCLUDED.reason,last_observed_at=now() RETURNING id"
         ), {"key": key, "key_schema": ARCHETYPE_KEY_SCHEMA_VERSION, "fingerprint": fingerprint,
             "fp_schema": EXECUTION_FINGERPRINT_SCHEMA_VERSION, "lifecycle": lifecycle,
-            "status": pooled["status"], "reason": pooled["reason"], "run_id": "archetype_verify/v2",
+            "status": pooled_status, "reason": reason, "run_id": "archetype_verify/v2",
             "run_at": run_at, "config_version": "cross_trade_executor/v4.1",
             "threshold_version": "archetype_pool_thresholds/v1", "seat_ids": json.dumps(seat_ids),
             "winner_ids": json.dumps(winner_ids),
@@ -868,7 +1057,7 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
                 "WHERE id=:certificate_id"
             ), {"certificate_id": certificate_id})
         latest_event = db.execute(text(
-            "SELECT id,resulting_lifecycle,status,reason,pooled_matched,pooled_t0,pooled_regimes,"
+            "SELECT id,event_type,resulting_lifecycle,status,reason,pooled_matched,pooled_t0,pooled_regimes,"
             "distinct_seats,verified_seats,contributing_seat_ids,contributing_winner_ids,last_real_signal_at "
             "FROM archetype_certificate_events WHERE certificate_id=:certificate_id "
             "ORDER BY created_at DESC,id DESC LIMIT 1"
@@ -878,8 +1067,19 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
             "AND resulting_lifecycle='certified' LIMIT 1"
         ), {"certificate_id": certificate_id}).scalar())
         prior_lifecycle = latest_event["resulting_lifecycle"] if latest_event else None
-        if prior_lifecycle == "certified" and lifecycle != "certified":
+        # `ever_certified` (read from the event stream, which the certificate INSERT above does
+        # not touch) is by construction equal to the `pre_ever_certified` probe that already
+        # decided the latch before the archetype_verdicts upsert. The latch is NOT recomputed
+        # here: recomputing it would need a second upsert, and two writes per key is how the
+        # persisted verdict and the certificate drift apart. Single decision point, above.
+        # archetype_certificate_events.event_type has no CHECK/enum (prod constraint probe:
+        # SELECT conname FROM pg_constraint WHERE conrelid='archetype_certificate_events'
+        # ::regclass AND contype='c' returns 0 rows), so the 'latched' literal is safe.
+        if latched:
+            event_type = "latched" if prior_lifecycle == "certified" else "recertified"
+        elif prior_lifecycle == "certified" and lifecycle != "certified":
             event_type = "reopened"
+            counts["reopened"] += 1
         elif lifecycle == "certified" and ever_certified and prior_lifecycle != "certified":
             event_type = "recertified"
         elif prior_lifecycle == lifecycle:
@@ -888,8 +1088,9 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
             event_type = lifecycle
         evidence_payload = {
             "lifecycle": lifecycle,
-            "status": pooled["status"],
-            "reason": pooled["reason"],
+            "status": pooled_status,
+            "reason": reason,
+            "latched": latched,
             "matched": pooled["pooled_matched"],
             "t0": pooled["pooled_t0"],
             "regimes": pooled["pooled_regimes"],
@@ -904,6 +1105,7 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
                 "lifecycle": latest_event["resulting_lifecycle"],
                 "status": latest_event["status"],
                 "reason": latest_event["reason"],
+                "latched": latest_event["event_type"] == "latched",
                 "matched": latest_event["pooled_matched"],
                 "t0": latest_event["pooled_t0"],
                 "regimes": latest_event["pooled_regimes"],
@@ -914,7 +1116,7 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
                 "last_real_signal": str(latest_event["last_real_signal_at"])[:10]
                 if latest_event["last_real_signal_at"] else None,
             }
-            if event_type == "observed" and evidence_payload == prior_payload:
+            if event_type in {"observed", "latched"} and evidence_payload == prior_payload:
                 continue
         evidence_hash = hashlib.sha256(
             json.dumps(evidence_payload, sort_keys=True, separators=(",", ":"), default=str).encode()
@@ -932,8 +1134,8 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
             "ON CONFLICT (idempotency_key) DO NOTHING"
         ), {"certificate_id": certificate_id, "key": key, "key_schema": ARCHETYPE_KEY_SCHEMA_VERSION,
             "fingerprint": fingerprint, "fp_schema": EXECUTION_FINGERPRINT_SCHEMA_VERSION,
-            "event_type": event_type, "lifecycle": lifecycle, "status": pooled["status"],
-            "reason": pooled["reason"], "run_id": "archetype_verify/v2", "run_at": run_at,
+            "event_type": event_type, "lifecycle": lifecycle, "status": pooled_status,
+            "reason": reason, "run_id": "archetype_verify/v2", "run_at": run_at,
             "config_version": "cross_trade_executor/v4.1", "threshold_version": "archetype_pool_thresholds/v1",
             "matched": pooled["pooled_matched"], "t0": pooled["pooled_t0"],
             "regimes": pooled["pooled_regimes"], "seats": pooled["distinct_seats"],
@@ -953,6 +1155,7 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
             "id": row["live_strategy_id"], "winner_id": row["winner_id"],
             "key": row["archetype_key"], "status": row["archetype_status"],
         })
+    return counts
 
 
 def apply_inherited_promotions(db, rows, run_at, *, dry_run, armed):
@@ -1024,7 +1227,9 @@ def main(argv=None) -> int:
     try:
         seats = _load_seats(db, args)
         loaded_seats = len(seats)
-        rows, pooled_by_key, skipped = _build_shadow_rows(seats)
+        lifetime_by_key = _load_lifetime_evidence(db, args)
+        rows, pooled_by_key, skipped = _build_shadow_rows(seats, lifetime_by_key)
+        latch_counts = {"latched": 0, "diverged": 0, "reopened": 0}
         run_at = datetime.utcnow()
         complete_snapshot = not scoped and loaded_seats > 0 and skipped == 0
         if not args.dry_run and not scoped and not complete_snapshot:
@@ -1036,7 +1241,7 @@ def main(argv=None) -> int:
         if not args.dry_run and complete_snapshot:
             try:
                 _insert_shadow_rows(db, rows, run_at)
-                _persist_live_archetype_state(db, rows, pooled_by_key, run_at)
+                latch_counts = _persist_live_archetype_state(db, rows, pooled_by_key, run_at) or latch_counts
                 db.commit()
             except Exception as exc:
                 db.rollback()
@@ -1069,7 +1274,14 @@ def main(argv=None) -> int:
         f"archetype_verified_count={archetype_verified_count} "
         f"would_inherit_count={would_inherit_count} "
         f"inherit_pending_count={inherit_pending_count} "
-        f"gold_gated_count={gold_gated_count}"
+        f"gold_gated_count={gold_gated_count} "
+        f"lifetime_keys={len(lifetime_by_key)} "
+        f"lifetime_only_keys={len(set(lifetime_by_key) - {r['archetype_key'] for r in rows})}"
+    )
+    print(
+        "LATCH_SUMMARY "
+        f"latched={latch_counts['latched']} diverged={latch_counts['diverged']} "
+        f"reopened={latch_counts['reopened']}"
     )
     print(
         "INHERITANCE_SUMMARY "

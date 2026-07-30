@@ -162,9 +162,11 @@ archetype_shadow_verdicts|run_at|timestamp without time zone
 archetype_shadow_verdicts|seat_edge_status|text
 archetype_shadow_verdicts|seat_execution_status|text
 archetype_shadow_verdicts|seat_matched|integer
+archetype_shadow_verdicts|seat_regimes|integer
 archetype_shadow_verdicts|seat_t0|integer
 archetype_shadow_verdicts|seat_t1|integer
 archetype_shadow_verdicts|seat_t1_rate|numeric
+archetype_shadow_verdicts|seat_t2|integer
 archetype_shadow_verdicts|soak_outcome|text
 archetype_shadow_verdicts|winner_id|uuid
 archetype_verdicts|archetype_key|text
@@ -176,6 +178,7 @@ archetype_verdicts|execution_fingerprint|text
 archetype_verdicts|fingerprint_schema_version|text
 archetype_verdicts|first_observed_at|timestamp without time zone
 archetype_verdicts|key_schema_version|text
+archetype_verdicts|latched_at|timestamp without time zone
 archetype_verdicts|last_observed_at|timestamp without time zone
 archetype_verdicts|last_real_signal_at|timestamp without time zone
 archetype_verdicts|lifecycle_status|text
