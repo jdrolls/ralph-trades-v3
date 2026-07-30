@@ -269,6 +269,11 @@ ssh ralph-live "cat ~/live/ralph-trades-v3/scripts/migrate_<name>.sql \
 
 **102. `execution_verify.py --dry-run --live-monitor` must never mutate the live money path** *(2026-07-25, issues #1253, #725, #1074, #1247)* — The L3 monitor used to read `ft_pipeline_config.l3_monitor_autodemote_enabled`, not `--dry-run`, so a `--dry-run --live-monitor` invocation auto-demoted 12 live seats on 2026-07-25. As of #1253, `--dry-run` hard-wins and suppresses demotes, the L2-multiplier tighten, and `l3_fidelity_events` audit inserts. **Operator rule:** an armed `--live-monitor` run now prints `⚠ WILL MUTATE: N candidate seat(s)` before it writes — if you see that line and did not intend to write, kill the run.
 
+**110. A per-item SAVEPOINT cannot isolate a lost DB connection** *(issue #1241)* — Once the
+session in `session_grid_score.py` is invalidated, every later item raises a derivative
+`PendingRollbackError` that buries the real cause. Batch loops must discriminate connection death
+from per-item data errors, abort at the first one, and retry the atomic pass on a fresh session.
+
 ---
 
 ## Gotcha lifecycle
