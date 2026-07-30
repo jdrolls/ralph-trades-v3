@@ -58,6 +58,83 @@ RETURNING id
 
 REQUIRED_FIELDS = ("execution_id", "account", "instrument", "side", "price", "quantity", "timestamp")
 
+# ── issue #1354: fill-identity guard for the degraded (empty order_id) path ──
+#
+# RalphFillsExporter composites execution_id as `{account}_{orderId}_{ts}`. When
+# NT re-fires Account.ExecutionUpdate on a broker RECONNECT it replays the
+# session's executions with `ex.Order` DETACHED, so orderId degrades to "" and
+# the id becomes `ACCOUNT__<ts>` — a DIFFERENT key for the SAME physical fill.
+# `nt_executions_execution_id_key` therefore cannot collapse the pair, and the
+# authoritative reconciliation surface admits a phantom fill.
+# (Confirmed 2026-07-29: Bulenox-Rithmic reconnected at 20:54:54.726Z and six
+# 13:3x fills were re-POSTed at 20:54:54.695–.720Z, all with order_id=''.)
+#
+# So when order_id is absent/empty we insert only if no row already carries the
+# same PHYSICAL fill identity — (account, instrument, side, quantity, price,
+# nt_time). The populated-order_id path keeps INSERT_SQL byte-identical: the
+# money path must not change shape, and two genuine same-millisecond partial
+# fills at one price legitimately share this tuple while carrying distinct
+# order ids. The guard is therefore scoped to the one degraded case that can
+# bypass the unique key. Casts are explicit so `numeric = numeric` and
+# `timestamptz = timestamptz` compare exactly rather than through a float.
+FILL_IDENTITY_INSERT_SQL = """
+INSERT INTO nt_executions
+    (execution_id, order_id, account, instrument, side, price, quantity, nt_time, raw_json)
+SELECT %s, %s, %s, %s, %s, %s::numeric, %s, %s::timestamptz, %s
+WHERE NOT EXISTS (
+    SELECT 1 FROM nt_executions
+     WHERE account    = %s
+       AND instrument = %s
+       AND side       = %s
+       AND quantity   = %s
+       AND price      = %s::numeric
+       AND nt_time    = %s::timestamptz
+)
+ON CONFLICT (execution_id) DO NOTHING
+RETURNING id
+"""
+
+
+def fill_order_id(payload) -> str:
+    """Normalized order_id for a /fills payload — "" when unresolvable.
+
+    The exporter sends `""` (not null) when `ex.Order` is detached, and a
+    whitespace-only value is just as unresolvable, so both collapse to "".
+    """
+    return str(payload.get("order_id") or "").strip()
+
+
+def fill_insert_plan(payload):
+    """Return (sql, params, guarded) for a /fills insert — issue #1354.
+
+    Pure and side-effect free so the routing decision is unit-testable without a
+    database: the empty-order_id payload MUST take the fill-identity guard, and
+    the normal path MUST keep the unchanged 9-parameter INSERT_SQL.
+    """
+    order_id = fill_order_id(payload)
+    core = (
+        payload["execution_id"],
+        order_id,
+        payload["account"],
+        payload["instrument"],
+        payload["side"],
+        payload["price"],
+        payload["quantity"],
+        payload["timestamp"],
+        Json(payload),
+    )
+    if order_id:
+        return INSERT_SQL, core, False
+    identity = (
+        payload["account"],
+        payload["instrument"],
+        payload["side"],
+        payload["quantity"],
+        payload["price"],
+        payload["timestamp"],
+    )
+    return FILL_IDENTITY_INSERT_SQL, core + identity, True
+
 # /account_snapshot — issue #201. Inserts into nt_account_snapshots; the
 # update_prop_farm_balances.py LATERAL-joins on the latest row per
 # account_name. cash_value and net_liquidation are NOT NULL; the rest are
@@ -172,28 +249,51 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": f"missing fields: {missing}"})
             return
 
+        sql, params, guarded = fill_insert_plan(payload)
+        if guarded:
+            # Loud, not silent: an unresolvable order_id means execution_id is NOT
+            # collision-stable for this fill (issue #1354), so the operator needs to
+            # see it whether or not the identity guard ends up suppressing the row.
+            log.warning(
+                "fill_order_id_unresolved: execution_id=%s account=%s instrument=%s "
+                "side=%s qty=%s px=%s nt_time=%s — ex.Order detached (NT reconnect "
+                "replay?); falling back to the fill-identity dedupe guard (#1354)",
+                payload["execution_id"],
+                payload["account"],
+                payload["instrument"],
+                payload["side"],
+                payload["quantity"],
+                payload["price"],
+                payload["timestamp"],
+            )
+
         try:
             with psycopg2.connect(DB_DSN) as conn:
                 with conn.cursor() as cur:
-                    cur.execute(
-                        INSERT_SQL,
-                        (
-                            payload["execution_id"],
-                            payload.get("order_id"),
-                            payload["account"],
-                            payload["instrument"],
-                            payload["side"],
-                            payload["price"],
-                            payload["quantity"],
-                            payload["timestamp"],
-                            Json(payload),
-                        ),
-                    )
+                    cur.execute(sql, params)
                     row = cur.fetchone()
                 conn.commit()
         except Exception:
             log.exception("db_insert_failed")
             self._send(500, {"error": "db insert failed"})
+            return
+
+        if row is None and guarded:
+            # The guard matched an existing physical fill — this POST is a replay of
+            # a fill already stored under its real order_id. Dropping it is the fix.
+            log.warning(
+                "fill_replay_suppressed: execution_id=%s account=%s instrument=%s "
+                "side=%s qty=%s px=%s nt_time=%s — empty order_id duplicates an "
+                "already-stored fill identity (#1354)",
+                payload["execution_id"],
+                payload["account"],
+                payload["instrument"],
+                payload["side"],
+                payload["quantity"],
+                payload["price"],
+                payload["timestamp"],
+            )
+            self._send(200, {"status": "replay_suppressed"})
             return
 
         if row is not None:
