@@ -53,7 +53,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION   = "v2026-07-03-issue752-orderupdate";
+        private const string ADDON_VERSION   = "v2026-07-30-issue1354-fill-identity-dedupe";
         // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from dora .env
         private const string AUTH_TOKEN      = "ba73e9204e28040cae9de0903aa8fdd55760c6e6cabb99e9f8c7a45ced8f10a1";
         private const string WEBHOOK_PRIMARY = "http://dora:8900/fills";
@@ -139,6 +139,16 @@ namespace NinjaTrader.NinjaScript.AddOns
         private readonly HashSet<string> _orderEventSeen = new HashSet<string>();
         private readonly object _orderSeenLock = new object();
 
+        // Fill-identity de-dup (issue #1354). Account.ExecutionUpdate re-fires the
+        // session's executions when a broker connection is re-established, and on
+        // that replay ex.Order is DETACHED — so the orderId-composited execution_id
+        // no longer matches the live row's and the DB unique key cannot dedupe it.
+        // Keyed on the PHYSICAL fill identity (account|instrument|side|qty|price|ms),
+        // which survives the detach. Per-addon-lifecycle and bounded by fills/day
+        // (~1k), same growth profile as _orderEventSeen above.
+        private readonly HashSet<string> _fillIdentitySeen = new HashSet<string>();
+        private readonly object _fillSeenLock = new object();
+
         // ── AddOn lifecycle ────────────────────────────────────────────────────
 
         protected override void OnStateChange()
@@ -204,6 +214,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     }
                     _subscribed.Clear();
                 }
+                lock (_fillSeenLock) { _fillIdentitySeen.Clear(); }   // issue #1354
                 _gridTimer?.Dispose();
                 _gridTimer = null;
                 _snapshotTimer?.Dispose();
@@ -251,8 +262,62 @@ namespace NinjaTrader.NinjaScript.AddOns
             string orderId   = ex.Order?.OrderId ?? "";
             string timestamp = DateTime.SpecifyKind(ex.Time, DateTimeKind.Utc).ToString("o");  // force UTC regardless of NT's DateTimeKind
 
-            // Stable unique execution ID from account + orderId + fill timestamp
+            // Unique execution ID from account + orderId + fill timestamp. NOT
+            // collision-stable when ex.Order is detached — see the #1354 block below.
             string executionId = $"{account}_{orderId}_{ex.Time:yyyyMMddHHmmssfff}";
+
+            // ── issue #1354: suppress broker-reconnect execution replay ──────────
+            // NT re-fires ExecutionUpdate for the session's executions when a broker
+            // connection is re-established, and on that replay `ex.Order` is DETACHED
+            // — so orderId degrades to "" and executionId becomes `ACCOUNT__<ts>`,
+            // a DIFFERENT key for the SAME physical fill. The DB's
+            // nt_executions_execution_id_key then cannot collapse the pair and a
+            // phantom fill lands on the authoritative reconciliation surface.
+            // (2026-07-29: Bulenox-Rithmic reconnected at 20:54:54.726Z; the six
+            // 13:3x MNQ fills were re-emitted at 20:54:54 with an empty order_id.)
+            //
+            // Dedupe on the PHYSICAL fill identity — which does not depend on
+            // ex.Order — in the spirit of the OrderUpdate handler's
+            // (order_id, order_state) dedupe below. Session-scoped, so an NT
+            // restart's replay is caught by the server-side fill-identity guard
+            // instead (services/nt-webhook/server.py FILL_IDENTITY_INSERT_SQL);
+            // that guard is the durable layer, this one stops the POST at the source.
+            //
+            // EVERY fill is RECORDED in the set, but only a fill with an
+            // UNRESOLVABLE OrderId is ever suppressed by it — the same scoping the
+            // server-side guard uses, and for the same reason: two genuine partial
+            // fills of a multi-lot order can share this identity (same price, same
+            // millisecond) while carrying the same real OrderId, and dropping one of
+            // those would lose a real fill. Those pass through untouched; only the
+            // detached-Order replay, which is never authoritative, is dropped.
+            string identityKey = string.Join("|",
+                account,
+                instrument,
+                side,
+                quantity.ToString(CultureInfo.InvariantCulture),
+                price.ToString("R", CultureInfo.InvariantCulture),
+                ex.Time.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture));
+            bool identityAlreadySeen;
+            lock (_fillSeenLock)
+            {
+                identityAlreadySeen = !_fillIdentitySeen.Add(identityKey);
+            }
+            if (string.IsNullOrEmpty(orderId))
+            {
+                // Never silent: an unresolvable OrderId means this fill's execution_id
+                // cannot collide with its own duplicate, so the identity guards are
+                // the only thing standing between it and a phantom row.
+                Log($"FILL_ORDER_UNRESOLVED account={account} instrument={instrument} " +
+                    $"side={side} qty={quantity} px={price} exec_id={executionId} — " +
+                    "ex.Order detached; execution_id is NOT collision-stable (issue #1354)");
+                if (identityAlreadySeen)
+                {
+                    Log($"FILL_REPLAY_SUPPRESSED account={account} instrument={instrument} " +
+                        $"side={side} qty={quantity} px={price} identity={identityKey} — " +
+                        "already exported this session (issue #1354)");
+                    return;
+                }
+            }
 
             // Fills before 14:30 UTC (09:30 ET) are NT connectivity tests — not Ralph orders.
             // The reconciler classifies them as pre_session_test; flag here for NT Output visibility.
