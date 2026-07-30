@@ -17,6 +17,7 @@ Run on dora's real py3.12 venv (the authoritative env):
 """
 
 import argparse
+from datetime import datetime
 import importlib.util
 import json
 import os
@@ -102,6 +103,8 @@ _DDL = [
         seat_matched INTEGER,
         seat_t0 INTEGER,
         seat_t1 INTEGER,
+        seat_t2 INTEGER,
+        seat_regimes INTEGER,
         seat_t1_rate REAL,
         seat_execution_status TEXT,
         seat_edge_status TEXT,
@@ -318,6 +321,48 @@ def test_build_shadow_rows_gold_archetype_inherits_when_floors_clear(db):
         assert by_id[sid]["inherit_reason"] == "seat status execution_verified not an inheritance candidate"
 
 
+def test_lifetime_evidence_db_path_keeps_rotated_off_verified_seats(db):
+    # #1326: current cohort has one seat; two ledger-only seats retain their credit.
+    _seed(db, [_winner("w-current", "MNQ.v.0")], [
+        _seat(1, "w-current", execution_status="execution_verified", regimes=2),
+    ])
+    key = av.derive_archetype_key("MNQ.v.0", 1.0, "donchian", "standard", 10)
+    fingerprint = av.derive_execution_fingerprint(key)
+    for sid, winner in ((2, "w-old-2"), (3, "w-old-3")):
+        db.execute(text(
+            "INSERT INTO archetype_shadow_verdicts (archetype_key, execution_fingerprint, "
+            "live_strategy_id, winner_id, pooled_regimes, seat_regimes, seat_matched, seat_t0, "
+            "seat_t1, seat_t2, seat_execution_status) VALUES "
+            "(:key, :fingerprint, :sid, :winner, 2, 2, 10, 0, 10, 0, 'execution_verified')"
+        ), {"key": key, "fingerprint": fingerprint, "sid": sid, "winner": winner})
+    db.commit()
+
+    lifetime = av._load_lifetime_evidence(db, _args())
+    rows, pooled_by_key, skipped = av._build_shadow_rows(av._load_seats(db, _args()), lifetime)
+    assert skipped == 0
+    assert len(rows) == 1
+    assert pooled_by_key[key]["distinct_seats"] == 3
+    assert pooled_by_key[key]["status"] == "archetype_verified"
+
+
+def test_lifetime_only_key_appears_in_pooled_results(db):
+    # #1326: a rotated-off archetype has no shadow row this run but remains pooled.
+    key = "NQ|standard|stop_breakout|wide"
+    db.execute(text(
+        "INSERT INTO archetype_shadow_verdicts (archetype_key, execution_fingerprint, live_strategy_id, "
+        "winner_id, pooled_regimes, seat_regimes, seat_matched, seat_t0, seat_t1, seat_t2, "
+        "seat_execution_status) VALUES (:key, :fingerprint, 50, 'w-old', 2, 2, 10, 0, 10, 0, "
+        "'execution_verified')"
+    ), {"key": key, "fingerprint": av.derive_execution_fingerprint(key)})
+    db.commit()
+
+    lifetime = av._load_lifetime_evidence(db, _args())
+    rows, pooled_by_key, skipped = av._build_shadow_rows([], lifetime)
+    assert skipped == 0
+    assert rows == []
+    assert key in pooled_by_key
+
+
 def test_insert_shadow_rows_persists_round_trip(db):
     _build_cohort(db)
     seats = av._load_seats(db, _args())
@@ -392,3 +437,181 @@ def test_full_main_path_is_money_safe_noop(db, monkeypatch):
         "fp_schema": av.EXECUTION_FINGERPRINT_SCHEMA_VERSION}).scalar()
     assert fingerprinted == len(rows)
     assert av.INHERITANCE_ENABLED is True
+
+
+# ── #1326: behavioural coverage of the certification latch in ──────────────────
+# _persist_live_archetype_state. The certificate/event machinery is pg-specific
+# (ON CONFLICT ... RETURNING, CAST(:x AS jsonb), now()), so SQLite cannot host it.
+# This fake replays the exact query sequence the function issues and captures the
+# params bound to the archetype_verdicts upsert and the event insert — the two
+# writes an operator and inherit_archetype_bench_strategy() actually read.
+# A source-regex test proves the branch EXISTS; only this proves it BEHAVES.
+
+class _LatchFakeResult:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def mappings(self):
+        return self
+
+    def all(self):
+        return list(self._rows)
+
+    def first(self):
+        return self._rows[0] if self._rows else None
+
+    def one(self):
+        return self._rows[0]
+
+    def scalar(self):
+        if not self._rows:
+            return None
+        row = self._rows[0]
+        return row["id"] if isinstance(row, dict) and "id" in row else row
+
+
+class _LatchFakeDB:
+    """Replays the certificate/event reads _persist_live_archetype_state performs."""
+
+    def __init__(self, *, ever_certified, prior_lifecycle):
+        self.ever_certified = ever_certified
+        self.prior_lifecycle = prior_lifecycle
+        self.verdict_upserts = []
+        self.event_inserts = []
+        self.sweep_sql = None
+
+    def execute(self, stmt, params=None):
+        sql = " ".join(str(stmt).split())
+        if sql.startswith("UPDATE archetype_verdicts av SET status='archetype_unverified'"):
+            self.sweep_sql = sql
+            return _LatchFakeResult([])
+        if sql.startswith("INSERT INTO archetype_verdicts"):
+            self.verdict_upserts.append(dict(params or {}))
+            return _LatchFakeResult([])
+        if "execution_fingerprint <> :fingerprint" in sql:
+            return _LatchFakeResult([])                      # nothing superseded
+        if sql.startswith("SELECT id FROM archetype_certificates"):
+            return _LatchFakeResult([{"id": 7}] if self.ever_certified else [])
+        if "SELECT 1 FROM archetype_certificate_events" in sql:
+            return _LatchFakeResult([1] if self.ever_certified else [])
+        if sql.startswith("INSERT INTO archetype_certificates"):
+            return _LatchFakeResult([{"id": 7}])
+        if sql.startswith("SELECT id,superseded_at FROM archetype_certificates"):
+            return _LatchFakeResult([{"id": 7, "superseded_at": None}])
+        if sql.startswith("SELECT id,event_type,resulting_lifecycle"):
+            if self.prior_lifecycle is None:
+                return _LatchFakeResult([])
+            return _LatchFakeResult([{
+                "id": 42, "event_type": "certified",
+                "resulting_lifecycle": self.prior_lifecycle,
+                "status": "archetype_verified", "reason": "prior",
+                "pooled_matched": 424, "pooled_t0": 0, "pooled_regimes": 3,
+                "distinct_seats": 5, "verified_seats": 3,
+                "contributing_seat_ids": [386, 401, 441, 442, 443],
+                "contributing_winner_ids": ["w1"], "last_real_signal_at": None,
+            }])
+        if sql.startswith("INSERT INTO archetype_certificate_events"):
+            self.event_inserts.append(dict(params or {}))
+            return _LatchFakeResult([])
+        if sql.startswith("UPDATE archetype_certificates SET superseded_at=NULL"):
+            return _LatchFakeResult([])
+        if sql.startswith("UPDATE live_strategies SET archetype_key"):
+            return _LatchFakeResult([])
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+
+_KEY = "MNQ|standard|stop_breakout|wide"
+
+
+def _failing_pooled(reason="archetype unverified: verified seats 2 >= 3 (#736 execution_verified)"):
+    return {
+        "status": "archetype_unverified", "reason": reason,
+        "pooled_matched": 366, "pooled_t0": 0, "pooled_t1": 300, "pooled_t2": 66,
+        "pooled_regimes": 3, "distinct_seats": 4, "pooled_t1_rate": 0.8,
+        "every_contributor_t0_zero": True, "verified_seats": 2,
+    }
+
+
+def _row(seat_id, *, status="verifying", t0=0):
+    return {
+        "archetype_key": _KEY, "live_strategy_id": seat_id, "winner_id": "w1",
+        "seat_t0": t0, "seat_execution_status": status, "last_signal_time": None,
+        "archetype_status": "archetype_unverified",
+    }
+
+
+def test_latch_holds_certification_when_gate_fails_without_divergence():
+    """#1326 AC1: absence of evidence must not revert a certified archetype."""
+    db = _LatchFakeDB(ever_certified=True, prior_lifecycle="certified")
+    run_at = datetime(2026, 7, 30, 23, 55)
+    counts = av._persist_live_archetype_state(
+        db, [_row(441), _row(631)], {_KEY: _failing_pooled()}, run_at)
+
+    assert counts == {"latched": 1, "diverged": 0, "reopened": 0}, counts
+    assert len(db.verdict_upserts) == 1, f"expected exactly one upsert, got {len(db.verdict_upserts)}"
+    upsert = db.verdict_upserts[0]
+    expected_status, expected_lifecycle = "archetype_verified", "certified"
+    assert upsert["status"] == expected_status, f"expected {expected_status!r}, got {upsert['status']!r}"
+    assert upsert["lifecycle"] == expected_lifecycle, f"expected {expected_lifecycle!r}, got {upsert['lifecycle']!r}"
+    assert upsert["latched_at"] == run_at, f"expected latched_at={run_at!r}, got {upsert['latched_at']!r}"
+    assert upsert["reason"].startswith("latched: #1326"), upsert["reason"]
+    # The failing gate result must survive in the reason for audit, not be erased.
+    assert "verified seats 2 >= 3" in upsert["reason"], upsert["reason"]
+    expected_event = "latched"
+    assert db.event_inserts[0]["event_type"] == expected_event, (
+        f"expected event_type={expected_event!r}, got {db.event_inserts[0]['event_type']!r}")
+
+
+def test_latch_yields_to_positive_divergence_and_names_the_contributor():
+    """#1326 AC1: reversion is allowed only with a verdict naming contributor + evidence."""
+    db = _LatchFakeDB(ever_certified=True, prior_lifecycle="certified")
+    counts = av._persist_live_archetype_state(
+        db, [_row(441), _row(443, status="exec_failed")],
+        {_KEY: _failing_pooled()}, datetime(2026, 7, 30, 23, 55))
+
+    assert counts["latched"] == 0, counts
+    assert counts["diverged"] == 1, counts
+    upsert = db.verdict_upserts[0]
+    expected_status, expected_lifecycle = "archetype_unverified", "certifying"
+    assert upsert["status"] == expected_status, f"expected {expected_status!r}, got {upsert['status']!r}"
+    assert upsert["lifecycle"] == expected_lifecycle, f"expected {expected_lifecycle!r}, got {upsert['lifecycle']!r}"
+    assert upsert["latched_at"] is None, upsert["latched_at"]
+    assert "de-certified on new divergence evidence" in upsert["reason"], upsert["reason"]
+    assert "seat 443" in upsert["reason"], upsert["reason"]
+    assert "status=exec_failed" in upsert["reason"], upsert["reason"]
+    assert "seat 441" not in upsert["reason"], "clean contributor must not be named as divergent"
+    expected_event = "reopened"
+    assert db.event_inserts[0]["event_type"] == expected_event, (
+        f"expected event_type={expected_event!r}, got {db.event_inserts[0]['event_type']!r}")
+
+
+def test_latch_yields_to_t0_divergence():
+    """#1326: a t0>0 fill-timing fatal is positive divergence and breaks the latch."""
+    db = _LatchFakeDB(ever_certified=True, prior_lifecycle="certified")
+    counts = av._persist_live_archetype_state(
+        db, [_row(441, t0=3)], {_KEY: _failing_pooled()}, datetime(2026, 7, 30, 23, 55))
+    assert counts["diverged"] == 1 and counts["latched"] == 0, counts
+    assert "t0=3" in db.verdict_upserts[0]["reason"], db.verdict_upserts[0]["reason"]
+
+
+def test_never_certified_archetype_is_not_latched_into_certification():
+    """#1326: the latch preserves earned certification; it never manufactures it."""
+    db = _LatchFakeDB(ever_certified=False, prior_lifecycle=None)
+    counts = av._persist_live_archetype_state(
+        db, [_row(441)], {_KEY: _failing_pooled()}, datetime(2026, 7, 30, 23, 55))
+    assert counts == {"latched": 0, "diverged": 0, "reopened": 0}, counts
+    upsert = db.verdict_upserts[0]
+    assert upsert["status"] == "archetype_unverified", upsert["status"]
+    assert upsert["lifecycle"] == "certifying", upsert["lifecycle"]
+    assert upsert["latched_at"] is None, upsert["latched_at"]
+
+
+def test_staleness_sweep_exempts_ever_certified_keys_at_runtime():
+    """#1326 AC1: the sweep that forces absent keys to certifying must skip latched ones."""
+    db = _LatchFakeDB(ever_certified=True, prior_lifecycle="certified")
+    av._persist_live_archetype_state(db, [_row(441)], {_KEY: _failing_pooled()},
+                                    datetime(2026, 7, 30, 23, 55))
+    expected_guard = "NOT EXISTS"
+    expected_certified = "e.resulting_lifecycle = 'certified'"
+    assert expected_guard in db.sweep_sql, f"expected {expected_guard!r} in sweep: {db.sweep_sql}"
+    assert expected_certified in db.sweep_sql, f"expected {expected_certified!r} in sweep: {db.sweep_sql}"

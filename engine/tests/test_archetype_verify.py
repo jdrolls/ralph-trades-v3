@@ -557,3 +557,130 @@ def test_decide_inheritance_none_matched_no_crash():
     status, reason = av.decide_inheritance(_seat(matched=None, t1=None), "archetype_verified", False)
     assert status == "inherit_pending"
     assert "own matched 0 < 5" in reason
+
+
+def test_pool_archetype_evidence_lifetime_regimes_arg_raises_pooled_regimes():
+    """#1326 lifetime archetype regime coverage supplements historical seat rows."""
+    contribs = _contributors(matched_each=10, regimes_each=1, count=3)
+    before = av.pool_archetype_evidence(contribs)
+    after = av.pool_archetype_evidence(contribs, lifetime_regimes=2)
+    assert before["pooled_regimes"] == 1
+    assert before["status"] == "archetype_unverified"
+    assert after["pooled_regimes"] == 2
+    assert after["status"] == "archetype_verified", after["reason"]
+
+
+def test_merge_lifetime_contributors_rotated_off_seat_keeps_credit():
+    """#1326 a rotated-off verified seat remains a lifetime contributor."""
+    current = [{"id": 1, "winner_id": "w1", "matched": 10, "t0": 0, "t1": 10,
+                "t2": 0, "regimes": 2, "execution_status": "execution_verified"}]
+    lifetime = [
+        {"live_strategy_id": 2, "winner_id": "w2", "matched": 10, "t0": 0, "t1": 10,
+         "t2": 0, "regimes": 2, "ever_verified": True, "is_inherited": False},
+        {"live_strategy_id": 3, "winner_id": "w3", "matched": 10, "t0": 0, "t1": 10,
+         "t2": 0, "regimes": 2, "ever_verified": True, "is_inherited": False},
+    ]
+    pooled = av.pool_archetype_evidence(av.merge_lifetime_contributors(current, lifetime))
+    assert pooled["status"] == "archetype_verified", pooled["reason"]
+    assert pooled["verified_seats"] == 3
+
+
+def test_merge_lifetime_contributors_takes_max_not_sum_per_pair():
+    """#1326 one seat/winner pair is never double counted across snapshots."""
+    merged = av.merge_lifetime_contributors(
+        [{"id": 1, "winner_id": "w", "matched": 5, "t0": 0, "t1": 5, "t2": 0,
+          "regimes": 2, "execution_status": "execution_verified"}],
+        [{"live_strategy_id": 1, "winner_id": "w", "matched": 50, "t0": 0, "t1": 50,
+          "t2": 0, "regimes": 2, "ever_verified": True, "is_inherited": False}],
+    )
+    pooled = av.pool_archetype_evidence(merged)
+    assert len(merged) == 1
+    assert merged[0]["matched"] == 50
+    assert pooled["distinct_seats"] == 1
+
+
+def test_merge_lifetime_contributors_inherited_descendant_still_excluded():
+    """#1326 inherited lifetime descendants cannot anchor their own source verdict."""
+    merged = av.merge_lifetime_contributors([], [
+        {"live_strategy_id": 1, "winner_id": "w", "matched": 20, "t0": 0, "t1": 20,
+         "t2": 0, "regimes": 2, "ever_verified": True, "is_inherited": True},
+    ])
+    pooled = av.pool_archetype_evidence(merged)
+    assert pooled["verified_seats"] == 0
+
+
+def test_merge_lifetime_contributors_lifetime_t0_is_never_waived():
+    """#1326 a historical T0 remains a fatal lifetime evidence fact."""
+    merged = av.merge_lifetime_contributors(_contributors(regimes_each=2), [
+        {"live_strategy_id": 99, "winner_id": "w99", "matched": 1, "t0": 1, "t1": 0,
+         "t2": 0, "regimes": 0, "ever_verified": False, "is_inherited": False},
+    ])
+    pooled = av.pool_archetype_evidence(merged)
+    assert pooled["every_contributor_t0_zero"] is False
+    assert pooled["status"] == "archetype_unverified"
+
+
+def test_merge_lifetime_contributors_current_status_wins_when_not_verified_lifetime():
+    """#1326 current proof and monotone historical proof both produce verified status."""
+    current_verified = av.merge_lifetime_contributors(
+        [{"id": 1, "matched": 1, "execution_status": "execution_verified"}],
+        [{"live_strategy_id": 1, "winner_id": "", "ever_verified": False}],
+    )
+    historical_verified = av.merge_lifetime_contributors(
+        [{"id": 2, "matched": 1, "execution_status": "exec_failed"}],
+        [{"live_strategy_id": 2, "winner_id": "", "ever_verified": True}],
+    )
+    assert current_verified[0]["execution_status"] == "execution_verified"
+    assert historical_verified[0]["execution_status"] == "execution_verified"
+
+
+def test_merge_lifetime_contributors_never_raises_and_falls_back():
+    """#1326 malformed lifetime ledger input cannot erase current-run evidence."""
+    current = [{"id": 1, "matched": 10}]
+    merged = av.merge_lifetime_contributors(current, [object(), {"winner_id": _BadStr()}])
+    assert merged == current
+
+
+def test_merge_lifetime_contributors_accepts_seat_id_or_id_key():
+    """#1326 current test helper's seat_id shape deduplicates ledger ids."""
+    current = _contributors(count=1)
+    merged = av.merge_lifetime_contributors(current, [
+        {"live_strategy_id": 1, "winner_id": "", "matched": 50, "t0": 0, "t1": 50,
+         "t2": 0, "regimes": 2, "ever_verified": True, "is_inherited": False},
+    ])
+    assert len(merged) == 1
+    assert merged[0]["matched"] == 50
+
+
+def test_staleness_sweep_exempts_ever_certified_keys():
+    """#1326 stale sweep cannot reopen a certificate merely for absent current rows."""
+    with open(_MOD_PATH) as f:
+        source = f.read()
+    expected_not_exists = "AND NOT EXISTS"
+    expected_certified = "e.resulting_lifecycle = 'certified'"
+    assert expected_not_exists in source, expected_not_exists
+    assert expected_certified in source, expected_certified
+
+
+def test_lifetime_evidence_query_scopes_fingerprint_and_joins_live_strategies():
+    """#1326 lifetime query scopes evidence to the current semantic fingerprint."""
+    with open(_MOD_PATH) as f:
+        source = f.read()
+    expected_ledger = "archetype_shadow_verdicts"
+    expected_join = "LEFT JOIN live_strategies"
+    expected_inherited = "inherited_from_archetype"
+    expected_fingerprint = "derive_execution_fingerprint(key)"
+    assert expected_ledger in source, expected_ledger
+    assert expected_join in source, expected_join
+    assert expected_inherited in source, expected_inherited
+    assert expected_fingerprint in source, expected_fingerprint
+
+
+def test_latch_requires_positive_divergence_literals():
+    """#1326 latch only opens on explicit fresh divergence evidence."""
+    expected_statuses = frozenset({"exec_failed", "quarantined"})
+    with open(_MOD_PATH) as f:
+        source = f.read()
+    expected_gate = "and not divergent"
+    assert av.DIVERGENCE_STATUSES == expected_statuses, expected_statuses
+    assert expected_gate in source, expected_gate
