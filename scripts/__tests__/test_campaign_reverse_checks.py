@@ -19,6 +19,7 @@ def healthy_payload(now: str):
                       ("catalog", "archetype_verifier", "seat_evidence")],
         "ledger": {"planned_count": 2, "applied_count": 2},
         "accounts": {"ralph_names": ["SimRalph-1", "SimRalph-2"], "nt_names": ["SimRalph-1", "SimRalph-2"]},
+        "capacity": {"active_bench_accounts": 2, "safe_capacity_ceiling": 3, "measured_at": now},
         "digest": {"trading_date": "2026-07-18", "delivered_at": now, "part_count": 1},
     }
 
@@ -45,6 +46,7 @@ def test_reverse_checks_fail_loud_for_stale_ledger_and_account_disagreement():
     payload = healthy_payload("2026-07-17T00:00:00+00:00")
     payload["ledger"] = {"planned_count": 2, "applied_count": 1}
     payload["accounts"]["nt_names"] = ["SimRalph-1"]
+    payload["capacity"]["measured_at"] = now.isoformat()
     checks = module.evaluate_checks(payload, ["SimRalph-1"], now, no_promotion())
     failed = {check["id"] for check in checks if not check["ok"]}
     assert failed == {
@@ -116,6 +118,52 @@ def test_fresh_digest_receipt_passes_reverse_check():
     check = next(check for check in module.evaluate_checks(
         healthy_payload(now.isoformat()), ["SimRalph-1", "SimRalph-2"], now, no_promotion()
     ) if check["id"] == "daily_digest_delivered_within_26h")
+    assert check["ok"]
+    assert check["evidence"]["reason"] == "ok"
+
+
+def test_missing_capacity_fails_closed_as_unmeasured():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    del payload["capacity"]
+    check = next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "configured_capacity_within_measured_safe_ceiling")
+    assert not check["ok"]
+    assert check["evidence"]["reason"] == "ceiling_unmeasured"
+
+
+def test_stale_capacity_evidence_fails_closed():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["capacity"]["measured_at"] = "2026-07-17T12:59:59+00:00"
+    check = next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "configured_capacity_within_measured_safe_ceiling")
+    assert not check["ok"]
+    assert check["evidence"]["reason"] == "ceiling_evidence_stale"
+
+
+def test_capacity_above_fresh_ceiling_fails_closed():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["capacity"]["active_bench_accounts"] = 4
+    check = next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "configured_capacity_within_measured_safe_ceiling")
+    assert not check["ok"]
+    assert check["evidence"]["reason"] == "ceiling_exceeded"
+
+
+def test_capacity_under_fresh_ceiling_passes():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    check = next(check for check in module.evaluate_checks(
+        healthy_payload(now.isoformat()), ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "configured_capacity_within_measured_safe_ceiling")
     assert check["ok"]
     assert check["evidence"]["reason"] == "ok"
 

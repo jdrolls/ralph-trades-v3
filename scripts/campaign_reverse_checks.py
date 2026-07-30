@@ -115,6 +115,21 @@ def evaluate_checks(
         digest_ok = False
         digest_reason = "delivery_stale"
 
+    capacity = database.get("capacity") if isinstance(database.get("capacity"), dict) else {}
+    ceiling_value = capacity.get("safe_capacity_ceiling")
+    safe_capacity_ceiling = ceiling_value if isinstance(ceiling_value, int) and not isinstance(ceiling_value, bool) else None
+    active_value = capacity.get("active_bench_accounts")
+    active_bench_accounts = active_value if isinstance(active_value, int) and not isinstance(active_value, bool) else 0
+    measured_at = capacity.get("measured_at")
+    if safe_capacity_ceiling is None or safe_capacity_ceiling <= 0:
+        capacity_reason = "ceiling_unmeasured"
+    elif not is_fresh(measured_at, now):
+        capacity_reason = "ceiling_evidence_stale"
+    elif active_bench_accounts > safe_capacity_ceiling:
+        capacity_reason = "ceiling_exceeded"
+    else:
+        capacity_reason = "ok"
+
     return [
         {"id": "daily_producers_and_controller_fresh", "blocking": True, "ok": freshness_ok,
          "evidence": {"plan_id": plan.get("id"), "controller_input_as_of": plan.get("input_as_of"),
@@ -130,6 +145,9 @@ def evaluate_checks(
          "evidence": {"last_trading_date": digest.get("trading_date"), "delivered_at": delivered_at,
                       "part_count": digest.get("part_count"), "max_age_hours": MAX_FRESHNESS_HOURS,
                       "reason": digest_reason}},
+        {"id": "configured_capacity_within_measured_safe_ceiling", "blocking": True, "ok": capacity_reason == "ok",
+         "evidence": {"active_bench_accounts": active_bench_accounts, "safe_capacity_ceiling": safe_capacity_ceiling,
+                      "measured_at": measured_at, "max_age_hours": MAX_FRESHNESS_HOURS, "reason": capacity_reason}},
     ]
 
 
@@ -178,6 +196,12 @@ WITH latest_plan AS (
 ), nt_current AS (
   SELECT DISTINCT ON (account_name) account_name FROM nt_account_snapshots
   WHERE account_name ~ '^SimRalph-[0-9]+$' ORDER BY account_name,received_at DESC,id DESC
+), capacity_counts AS (
+  SELECT count(*) FILTER (WHERE role='bench' AND is_active)::int AS active_bench_accounts FROM sim_accounts
+), proven_ceiling AS (
+  SELECT safe_capacity_ceiling, measured_at FROM campaign_safe_capacity_measurements
+  WHERE verdict='proven' AND safe_capacity_ceiling IS NOT NULL
+  ORDER BY measured_at DESC, id DESC LIMIT 1
 )
 SELECT jsonb_build_object(
   'plan', COALESCE((SELECT jsonb_build_object('id',id,'input_as_of',input_as_of,'generated_at',generated_at) FROM latest_plan), '{}'::jsonb),
@@ -187,6 +211,10 @@ SELECT jsonb_build_object(
     'applied_count',COALESCE((SELECT count(*) FROM mutation_actions WHERE applied_at IS NOT NULL),0)),
   'accounts', jsonb_build_object('ralph_names',COALESCE((SELECT jsonb_agg(name ORDER BY name) FROM active_ralph),'[]'::jsonb),
     'nt_names',COALESCE((SELECT jsonb_agg(account_name ORDER BY account_name) FROM nt_current),'[]'::jsonb)),
+  'capacity', jsonb_build_object(
+    'active_bench_accounts',(SELECT active_bench_accounts FROM capacity_counts),
+    'safe_capacity_ceiling',(SELECT safe_capacity_ceiling FROM proven_ceiling),
+    'measured_at',(SELECT measured_at FROM proven_ceiling)),
   'digest', COALESCE((SELECT jsonb_build_object('trading_date',trading_date,'delivered_at',delivered_at,'part_count',part_count)
     FROM daily_digest_deliveries ORDER BY trading_date DESC LIMIT 1), '{}'::jsonb)
 )::text;

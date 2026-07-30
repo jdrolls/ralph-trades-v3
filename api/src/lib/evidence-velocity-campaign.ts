@@ -254,9 +254,13 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
   const audit = input.audit;
   const auditTotal = audit ? Object.values(audit).reduce((sum, value) => sum + Math.max(0, number(value)), 0) : Number.POSITIVE_INFINITY;
   const observedCapacity = input.capacity ?? {};
-  const capacityMeasured = asDate(observedCapacity.measured_at) !== null && number(observedCapacity.safe_capacity_ceiling) > 0;
-  const capacityExceeded = capacityMeasured
-    && number(observedCapacity.active_bench_accounts) > number(observedCapacity.safe_capacity_ceiling);
+  // A once-proven ceiling must not stay green after its measuring producer dies.
+  const safeCapacityCeiling = number(observedCapacity.safe_capacity_ceiling);
+  const capacityEvidenceFresh = ageIsFresh(observedCapacity.measured_at, now);
+  const capacityReason = safeCapacityCeiling <= 0 ? 'ceiling_unmeasured'
+    : !capacityEvidenceFresh ? 'ceiling_evidence_stale'
+      : number(observedCapacity.active_bench_accounts) > safeCapacityCeiling ? 'ceiling_exceeded' : 'ok';
+  const capacityMeasured = safeCapacityCeiling > 0 && capacityEvidenceFresh;
   const observeOnly = latestPlan?.mode === 'observe';
   const activation = activationProjection(input);
   const remediation = remediationProjection(input, now);
@@ -303,10 +307,13 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       ok: lowFrequencyShareDelta !== null && Math.abs(lowFrequencyShareDelta) <= LOW_FREQUENCY_SHARE_TOLERANCE,
       evidence: { exact_targets: typed.length, low_frequency_exact_targets: lowFrequency.length, share: lowFrequencyShare,
         target: LOW_FREQUENCY_SHARE_LIMIT, delta: lowFrequencyShareDelta, tolerance: LOW_FREQUENCY_SHARE_TOLERANCE } },
-    { id: 'simultaneous_safe_capacity_required', blocking: true, ok: capacityMeasured, evidence: { safe_capacity_ceiling: number(observedCapacity.safe_capacity_ceiling), measured_at: observedCapacity.measured_at ?? null } },
-    { id: 'safe_capacity_ceiling_exceeded', blocking: true, ok: !capacityExceeded,
+    { id: 'simultaneous_safe_capacity_required', blocking: true, ok: capacityMeasured,
+      evidence: { safe_capacity_ceiling: number(observedCapacity.safe_capacity_ceiling), measured_at: observedCapacity.measured_at ?? null,
+        reason: capacityReason, evidence_fresh: capacityEvidenceFresh, max_age_hours: MAX_FRESHNESS_HOURS } },
+    { id: 'safe_capacity_ceiling_exceeded', blocking: true, ok: capacityReason === 'ok',
       evidence: { active_bench_accounts: number(observedCapacity.active_bench_accounts),
-        safe_capacity_ceiling: observedCapacity.safe_capacity_ceiling ?? null, measured_at: observedCapacity.measured_at ?? null } },
+        safe_capacity_ceiling: observedCapacity.safe_capacity_ceiling ?? null, measured_at: observedCapacity.measured_at ?? null,
+        reason: capacityReason, evidence_fresh: capacityEvidenceFresh, max_age_hours: MAX_FRESHNESS_HOURS } },
     { id: 'issue_1097_remediation_or_canary_required', blocking: true, ok: remediation.available,
       evidence: { issue: 1097, reasons: remediation.reasons, actuator: remediation.actuator,
         latest_events_by_feature: remediation.latest_events_by_feature,

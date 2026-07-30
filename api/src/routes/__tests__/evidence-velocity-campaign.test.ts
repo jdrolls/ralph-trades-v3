@@ -292,6 +292,47 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(body.slo.stop_conditions).toContain('safe_capacity_ceiling_exceeded');
   });
 
+  test('fails closed when a proven capacity ceiling is older than 26 hours', async () => {
+    responses = healthyResponses({ capacity: [{ configured_numbered_accounts: 8, active_bench_accounts: 7,
+      occupied_active_bench_seats: 7, cold_spares: 1, safe_capacity_ceiling: 8,
+      measured_at: new Date(now.getTime() - 30 * 3_600_000).toISOString() }] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    const required = body.slo.checks.find((check: any) => check.id === 'simultaneous_safe_capacity_required');
+    const exceeded = body.slo.checks.find((check: any) => check.id === 'safe_capacity_ceiling_exceeded');
+    expect(required.ok).toBe(false);
+    expect(exceeded).toMatchObject({ ok: false, evidence: { reason: 'ceiling_evidence_stale' } });
+    expect(body.slo.stop_conditions).toEqual(expect.arrayContaining([
+      'simultaneous_safe_capacity_required', 'safe_capacity_ceiling_exceeded',
+    ]));
+  });
+
+  test('fails closed when no safe capacity ceiling has been measured', async () => {
+    responses = healthyResponses({ capacity: [{ configured_numbered_accounts: 8, active_bench_accounts: 0,
+      occupied_active_bench_seats: 0, cold_spares: 8, safe_capacity_ceiling: null, measured_at: null }] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    const exceeded = body.slo.checks.find((check: any) => check.id === 'safe_capacity_ceiling_exceeded');
+    expect(exceeded).toMatchObject({ ok: false, evidence: { reason: 'ceiling_unmeasured' } });
+    expect(body.slo.stop_conditions).toContain('safe_capacity_ceiling_exceeded');
+  });
+
+  test('passes the capacity ceiling check for fresh evidence under the ceiling', async () => {
+    responses = healthyResponses({ capacity: [{ configured_numbered_accounts: 8, active_bench_accounts: 7,
+      occupied_active_bench_seats: 7, cold_spares: 1, safe_capacity_ceiling: 8, measured_at: now.toISOString() }] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(body.slo.checks.find((check: any) => check.id === 'safe_capacity_ceiling_exceeded')).toMatchObject({
+      ok: true, evidence: { reason: 'ok' },
+    });
+  });
+
+  test('fails the capacity ceiling check for fresh evidence over the ceiling', async () => {
+    responses = healthyResponses({ capacity: [{ configured_numbered_accounts: 8, active_bench_accounts: 8,
+      occupied_active_bench_seats: 8, cold_spares: 0, safe_capacity_ceiling: 7, measured_at: now.toISOString() }] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(body.slo.checks.find((check: any) => check.id === 'safe_capacity_ceiling_exceeded')).toMatchObject({
+      ok: false, evidence: { reason: 'ceiling_exceeded' },
+    });
+  });
+
   test('counts planned and applied mutations from only mutation dispositions while exposing all actions', async () => {
     responses = healthyResponses({
       actions: [
