@@ -31,7 +31,7 @@ for arg in "$@"; do
     fi
     previous="$arg"
 done
-[[ -z "$text" ]] || echo "$text" >> "$STUB_TRANSCRIPT"
+[[ -z "$text" ]] || printf '%s\n' "$(printf '%s' "$text" | tr '\n' ' ')" >> "$STUB_TRANSCRIPT"
 echo "${STUB_CURL_HTTP:-200}"
 STUB
 chmod +x "$BIN/curl"

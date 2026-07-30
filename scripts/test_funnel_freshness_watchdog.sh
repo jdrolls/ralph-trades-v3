@@ -50,7 +50,7 @@ for a in "$@"; do
     esac
     prev="$a"
 done
-[ -n "$text" ] && echo "$text" >> "$STUB_TRANSCRIPT"
+[ -n "$text" ] && printf '%s\n' "$(printf '%s' "$text" | tr '\n' ' ')" >> "$STUB_TRANSCRIPT"
 echo "${STUB_CURL_HTTP:-200}"
 exit 0
 STUB

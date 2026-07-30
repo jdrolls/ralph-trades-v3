@@ -15,6 +15,11 @@ STATE_DIR="${WEEKEND_REFRESH_STATE_DIR:-$ENGINE_DIR/state}"
 WORK_LOG="${WEEKEND_REFRESH_LOG:-$ENGINE_DIR/weekend_refresh.log}"
 REFRESH_LOG="${WEEKEND_REFRESH_OUTPUT_LOG:-$ENGINE_DIR/weekend_refresh_output.log}"
 COMPLETION_MARKER="${WEEKEND_REFRESH_COMPLETION_MARKER:-$STATE_DIR/.weekend_winner_refresh_completed}"
+# Durable per-sweep coverage ledger (issue #1342 AC6). "Why is this winner's score
+# stale?" must be answerable after the fact, so every excluded instrument and its
+# reason is appended here keyed by run_id — log lines in the work log are not a
+# record, they are a transcript that rotates away.
+COVERAGE_LEDGER="${WEEKEND_REFRESH_COVERAGE_LEDGER:-$STATE_DIR/weekend_refresh_coverage.jsonl}"
 SKIP_IF_COMPLETED_WITHIN_HOURS="${WEEKEND_REFRESH_SKIP_IF_COMPLETED_WITHIN_HOURS:-0}"
 WEEKEND_LOCK="${WEEKEND_REFRESH_LOCK:-/tmp/ralph-weekend-refresh.lock}"
 NIGHTLY_LOCK="${NIGHTLY_BATCH_LOCK:-/tmp/ralph-nightly-batch.lock}"
@@ -93,7 +98,38 @@ send_telegram() {
 html_escape() {
     printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
 }
+json_escape() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n\r\t'
+}
 systemctl_user() { "$SYSTEMCTL" --user "$@"; }
+
+# One run_id per sweep, stamped before anything can exclude an instrument, so the
+# preflight record and the outcome record join.
+RUN_ID="$(date -u '+%Y%m%dT%H%M%SZ')-$$"
+COHORT_TOTAL=""
+COHORT_EXCLUDED=""
+COHORT_COVERED=""
+COHORT_WINNERS_TOTAL=""
+REFRESH_TOTAL=0
+SURVIVING_CSV=""
+EXCLUDED_SYMBOLS=()
+EXCLUDED_REASONS=()
+record_coverage() {
+    local phase="$1" outcome="$2" refreshed="$3"
+    local entries="" i
+    mkdir -p "$(dirname "$COVERAGE_LEDGER")" 2>/dev/null || true
+    for ((i = 0; i < ${#EXCLUDED_SYMBOLS[@]}; i++)); do
+        [[ -n "$entries" ]] && entries+=","
+        entries+="{\"symbol\":\"$(json_escape "${EXCLUDED_SYMBOLS[i]}")\",\"reason\":\"$(json_escape "${EXCLUDED_REASONS[i]}")\"}"
+    done
+    if ! printf '{"run_id":"%s","recorded_at":"%s","phase":"%s","outcome":"%s","instruments_total":%s,"instruments_covered":%s,"instruments_excluded":%s,"instruments_covered_list":"%s","excluded":[%s],"winners_targeted":%s,"winners_refreshed":%s,"cohort_winners_total":%s}\n' \
+        "$RUN_ID" "$(timestamp)" "$phase" "$outcome" \
+        "${COHORT_TOTAL:-0}" "${COHORT_COVERED:-0}" "${COHORT_EXCLUDED:-0}" \
+        "$(json_escape "$SURVIVING_CSV")" "$entries" \
+        "${REFRESH_TOTAL:-0}" "${refreshed:-0}" "${COHORT_WINNERS_TOTAL:-0}" >>"$COVERAGE_LEDGER" 2>>"$WORK_LOG"; then
+        log "WARNING: could not append the ${phase} coverage record to $COVERAGE_LEDGER"
+    fi
+}
 
 WATCHDOG_PID=""
 stop_watchdog() {
@@ -280,6 +316,8 @@ while IFS= read -r line; do
                 PREFLIGHT_VERDICT_INVALID=true
             else
                 EXCLUDED_DETAILS+=("$exclusion_symbol: $exclusion_reason")
+                EXCLUDED_SYMBOLS+=("$exclusion_symbol")
+                EXCLUDED_REASONS+=("$exclusion_reason")
             fi
             ;;
         SURVIVING\|*) SURVIVING_CSV="${line#SURVIVING|}" ;;
@@ -306,6 +344,7 @@ if [[ "$PREFLIGHT_VERDICT_INVALID" == "true" || ! "$COHORT_TOTAL" =~ ^[0-9]+$ ||
     exit 1
 fi
 EXCLUDED_PCT=$(( COHORT_EXCLUDED * 100 / COHORT_TOTAL ))
+COHORT_COVERED=$(( COHORT_TOTAL - COHORT_EXCLUDED ))
 EXCLUDED_SUMMARY="none"
 if [[ "${#EXCLUDED_DETAILS[@]}" -gt 0 ]]; then
     EXCLUDED_SUMMARY="$(IFS='; '; echo "${EXCLUDED_DETAILS[*]}")"
@@ -342,8 +381,20 @@ count_stale_winners() {
     [[ "$raw" =~ ^[0-9]+$ ]] || return 1
     printf '%s' "$raw"
 }
+# Winners this run actually re-scored, measured from the rows the scorer wrote rather
+# than inferred from "the process exited 0" (issue #1342 AC5). No EXTRACT() here — the
+# progress watchdog's two-column query is a different consumer.
+count_refreshed_winners() {
+    local raw
+    raw="$(PGPASSWORD="${PGPASSWORD:-ralph}" "$PSQL" -h localhost -U ralph -d ralph -tAc \
+        "SELECT count(*) FROM winner_score_history
+         WHERE trigger_type = 'weekly' AND computed_at >= '${REFRESH_START_TIMESTAMP}'" \
+        2>>"$WORK_LOG")" || return 1
+    raw="${raw//[[:space:]]/}"
+    [[ "$raw" =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "$raw"
+}
 COHORT_WINNERS_TOTAL=""
-REFRESH_TOTAL=0
 COHORT_WINNERS_TOTAL="$(count_stale_winners "")" || COHORT_WINNERS_TOTAL=""
 REFRESH_TOTAL="$(count_stale_winners " AND split_part(instrument_id, '.', 1) = ANY(string_to_array('${SURVIVING_CSV}', ','))")" || REFRESH_TOTAL=""
 if ! [[ "$COHORT_WINNERS_TOTAL" =~ ^[0-9]+$ && "$REFRESH_TOTAL" =~ ^[0-9]+$ && "$COHORT_WINNERS_TOTAL" -gt 0 && "$REFRESH_TOTAL" -le "$COHORT_WINNERS_TOTAL" ]]; then
@@ -360,6 +411,9 @@ fi
 EXCLUDED_WINNERS=$(( COHORT_WINNERS_TOTAL - REFRESH_TOTAL ))
 EXCLUDED_WINNER_PCT=$(( EXCLUDED_WINNERS * 100 / COHORT_WINNERS_TOTAL ))
 log "Refresh cohort size: ${REFRESH_TOTAL}/${COHORT_WINNERS_TOTAL} stale winners (${EXCLUDED_WINNER_PCT}% excluded by winner count) across ${SURVIVING_CSV}"
+# Record coverage BEFORE the exclusion ceiling can abort the run: an aborted sweep is
+# exactly the case where "which instruments were dropped, and why" has to survive.
+record_coverage preflight planned 0
 # Compare products rather than the rounded-down percentage: 26/101 excluded floors to 25 and
 # would slip under a 25% ceiling despite a true rate of 25.74%.
 if (( EXCLUDED_WINNERS * 100 > MAX_EXCLUDED_PCT * COHORT_WINNERS_TOTAL )); then
@@ -370,8 +424,8 @@ if (( EXCLUDED_WINNERS * 100 > MAX_EXCLUDED_PCT * COHORT_WINNERS_TOTAL )); then
     exit 1
 fi
 
-log "Weekend Winner Refresh — cache preflight passed; surviving cohort: $SURVIVING_CSV"
-send_telegram "🚀 <b>Weekend Winner Refresh STARTING</b>%0ASurviving cohort: $(html_escape "$SURVIVING_CSV")%0AExcluded: $(html_escape "$EXCLUDED_SUMMARY") (${COHORT_EXCLUDED}/${COHORT_TOTAL}, ${EXCLUDED_PCT}%). Sequence: stop engine → refresh → restart engine"
+log "Weekend Winner Refresh — cache preflight passed; instruments covered ${COHORT_COVERED} of ${COHORT_TOTAL}; surviving cohort: $SURVIVING_CSV"
+send_telegram "🚀 <b>Weekend Winner Refresh STARTING</b>%0AInstruments covered ${COHORT_COVERED} of ${COHORT_TOTAL} (${EXCLUDED_PCT}% excluded)%0ACohort: $(html_escape "$SURVIVING_CSV")%0AExcluded: $(html_escape "$EXCLUDED_SUMMARY")%0ATargeting ${REFRESH_TOTAL} of ${COHORT_WINNERS_TOTAL} stale winners. Sequence: stop engine → refresh → restart engine"
 
 ENGINE_STATE=""
 ENGINE_STATE_EXIT=0
@@ -526,7 +580,10 @@ trap 'log "Received SIGINT"; exit 130' INT
 stop_watchdog
 REFRESH_MIN=$(( ($(date +%s) - REFRESH_START) / 60 ))
 
+REFRESHED_WINNERS="$(count_refreshed_winners)" || REFRESHED_WINNERS="unknown"
+
 if [[ "$REFRESH_EXIT" -ne 0 ]]; then
+    record_coverage outcome failed "$([[ "$REFRESHED_WINNERS" =~ ^[0-9]+$ ]] && printf '%s' "$REFRESHED_WINNERS" || printf 0)"
     if [[ "$REFRESH_EXIT" -eq 124 ]]; then
         log "ERROR: full-population refresh timed out after ${REFRESH_MIN}m"
         if send_telegram "❌ <b>Weekend Refresh FAILED: timed out</b>%0ARefresh exceeded the explicit ${REFRESH_TIMEOUT}s timeout after ${REFRESH_MIN}m."; then PREFLIGHT_FAILURE_REPORTED=true; fi
@@ -541,7 +598,21 @@ if [[ "$REFRESH_EXIT" -ne 0 ]]; then
     exit "$REFRESH_EXIT"
 fi
 
-touch "$COMPLETION_MARKER"
-log "Weekend full-population refresh complete (${REFRESH_MIN}m); completion marker written for surviving cohort (${COHORT_EXCLUDED} excluded)"
-send_telegram "✅ <b>Weekend Winner Refresh Complete</b>%0ASurviving cohort refreshed in ${REFRESH_MIN}m. Excluded: $(html_escape "$EXCLUDED_SUMMARY") (${COHORT_EXCLUDED}/${COHORT_TOTAL}, ${EXCLUDED_PCT}%). Engine restart follows."
+# A sweep that skipped instruments is NOT a completed full-population refresh and must
+# not be reportable as one (issue #1342 AC5). The marker still gets written — the Sat/Sun
+# catch-up window is keyed on it — but it now carries the coverage verdict, and the
+# notification headline states partial coverage instead of a bare green check.
+if (( COHORT_EXCLUDED > 0 )); then
+    COVERAGE_OUTCOME="partial"
+    COMPLETION_HEADLINE="⚠️ <b>Weekend Winner Refresh PARTIAL — ${COHORT_EXCLUDED} instrument(s) skipped</b>"
+else
+    COVERAGE_OUTCOME="full"
+    COMPLETION_HEADLINE="✅ <b>Weekend Winner Refresh COMPLETE — full population</b>"
+fi
+record_coverage outcome "$COVERAGE_OUTCOME" "$([[ "$REFRESHED_WINNERS" =~ ^[0-9]+$ ]] && printf '%s' "$REFRESHED_WINNERS" || printf 0)"
+printf '{"run_id":"%s","completed_at":"%s","coverage":"%s","instruments_covered":%s,"instruments_total":%s,"winners_refreshed":"%s"}\n' \
+    "$RUN_ID" "$(timestamp)" "$COVERAGE_OUTCOME" "$COHORT_COVERED" "$COHORT_TOTAL" "$REFRESHED_WINNERS" \
+    >"$COMPLETION_MARKER" 2>>"$WORK_LOG" || touch "$COMPLETION_MARKER"
+log "Weekend winner refresh finished ${COVERAGE_OUTCOME} coverage in ${REFRESH_MIN}m: instruments covered ${COHORT_COVERED} of ${COHORT_TOTAL} (${COHORT_EXCLUDED} excluded), winners refreshed ${REFRESHED_WINNERS} of ${REFRESH_TOTAL} targeted (${COHORT_WINNERS_TOTAL} stale in full population); coverage recorded in ${COVERAGE_LEDGER} under run ${RUN_ID}"
+send_telegram "${COMPLETION_HEADLINE}%0AInstruments covered ${COHORT_COVERED} of ${COHORT_TOTAL} (${EXCLUDED_PCT}% excluded) in ${REFRESH_MIN}m%0AWinners refreshed: ${REFRESHED_WINNERS} of ${REFRESH_TOTAL} targeted (${COHORT_WINNERS_TOTAL} stale in full population)%0AExcluded: $(html_escape "$EXCLUDED_SUMMARY")%0ACoverage ledger: ${COVERAGE_LEDGER} run ${RUN_ID}. Engine restart follows."
 exit 0

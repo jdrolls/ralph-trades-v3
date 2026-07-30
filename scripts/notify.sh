@@ -62,6 +62,18 @@ if [[ -z "$TYPE" || -z "$SUBJECT" || -z "$SEVERITY" || -z "$SOURCE" || -z "$MESS
     exit 1
 fi
 
+# Restore the pre-#1310 line-separator semantics (found while shipping #1342).
+#
+# Every legacy shell caller separates lines with the literal `%0A`, which worked
+# because they passed it to `curl -d text=...` UNENCODED and Telegram decoded it.
+# #1310 switched delivery to `--data-urlencode`, which correctly encodes the `%`
+# itself — `%0A` goes out as `%250A` and Telegram renders the three characters
+# "%0A" instead of a newline. Expanding the sequence once here at the chokepoint
+# repairs all 8 shell callers (73 occurrences) without touching any of them, and
+# `%0A%0A` collapses to a blank line as before. New code should just embed a real
+# newline; this exists for the callers written against the old contract.
+MESSAGE="${MESSAGE//%0A/$'\n'}"
+
 # Resolve the interpreter used for the alert_fires audit row.
 #
 # The row writer imports psycopg2, which lives ONLY in the engine virtualenv on

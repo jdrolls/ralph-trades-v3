@@ -82,7 +82,7 @@ for arg in "$@"; do
             printf '%s\n' "$index" > "$TELEGRAM_INDEX_FILE"
             status=$(sed -n "${index}p" "$TELEGRAM_SEQUENCE")
             for text_arg in "$@"; do
-                case "$text_arg" in text=*) printf '%s|%s\n' "$status" "${text_arg#text=}" >> "$TELEGRAM_LOG" ;; esac
+                case "$text_arg" in text=*) printf '%s|%s\n' "$status" "$(printf '%s' "${text_arg#text=}" | tr '\n' ' ')" >> "$TELEGRAM_LOG" ;; esac
             done
             printf '%s' "$status"
             exit 0

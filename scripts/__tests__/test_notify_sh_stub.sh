@@ -61,6 +61,34 @@ EOF
 run_case failing
 run_case absent
 
+# Issue #1342: #1310 moved delivery onto `--data-urlencode`, which percent-encodes the
+# `%` in the literal `%0A` separator every legacy shell caller uses — Telegram then
+# renders the characters "%0A" instead of a newline. The chokepoint expands it, and
+# `%0A%0A` must collapse to a blank line, matching the pre-#1310 rendering.
+legacy_line_separator_case() {
+    local temp telegram bin captured
+    temp="$(mktemp -d)"
+    telegram="$temp/telegram"
+    bin="$temp/bin"
+    mkdir -p "$bin"
+    cat > "$bin/curl" <<'EOF'
+#!/bin/bash
+for arg in "$@"; do [[ "$arg" == text=* ]] && printf '%s' "${arg#text=}" > "$TELEGRAM_CAPTURE"; done
+EOF
+    chmod +x "$bin/curl"
+    TELEGRAM_CAPTURE="$telegram" PATH="$bin:$PATH" TELEGRAM_BOT_TOKEN=x TELEGRAM_CHAT_ID=y \
+        bash "$ROOT/scripts/notify.sh" --type stub --subject subject --severity WARNING --source test \
+        --message 'first%0Asecond%0A%0Afourth' >/dev/null 2>&1
+    captured="$(cat "$telegram" 2>/dev/null)"
+    if [[ "$captured" == "$(printf 'first\nsecond\n\nfourth')" ]]; then
+        ok "legacy %0A separator becomes a real newline (and %0A%0A a blank line)"
+    else
+        bad "legacy %0A separator not expanded (captured=$(printf '%q' "$captured"))"
+    fi
+    rm -rf "$temp"
+}
+legacy_line_separator_case
+
 if [[ "$FAILURES" == 0 ]]; then
     echo "ALL PASSED — notify.sh stub harness"
     exit 0
