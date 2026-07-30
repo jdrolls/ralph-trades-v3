@@ -31,9 +31,20 @@
 
 #1244 named [375, 417, 567] as seats that must stay failed. Confirmed: **[375, 417, 567]**. Violated: **none**.
 
+> **Realized outcome is 0 of 10, not 1 of 10.** The single "clears honestly" row above is
+> *conditional on the `BRACKET_FLIP` exclusion being applied*, and it never was — #1300
+> scored the flip-only counterfactual afterwards and left `--bracket-flip-exclusion` off.
+> See [Realized outcome under shipped defaults](#realized-outcome-under-shipped-defaults-2026-07-29)
+> below for the live re-score.
+
 ## Per-seat fix prediction
 
 What must be fixed for each seat to clear. These are the falsifiable claims that epic #1244's children 3–5 are measured against.
+
+**These are predictions under a counterfactual, not shipped behaviour.** The `requires`
+column names a mechanism exclusion; `clears?` answers "would it clear *if* that exclusion
+were applied". Neither exclusion named here ships enabled — see the realized-outcome
+section below for what the gate actually returns.
 
 | seat | verdict | matched | breaches | requires | clears? | residual p95 e/x |
 |---:|---|---:|---|---|---|---|
@@ -46,7 +57,108 @@ What must be fixed for each seat to clear. These are the falsifiable claims that
 | 426 | exec_failed | 25 | tail_entry, tail_exit | FRAME_OFFSET | ⚠️ only by deactivating tail | 50.1 / 254.4 |
 | 563 | exec_failed | 46 | tail_entry | — | ❌ no | 47.1 / 5.9 |
 | 567 | exec_failed | 12 | median_entry, median_exit | — | ❌ no | 126.8 / 475.2 |
-| 588 | exec_failed | 73 | tail_exit | BRACKET_FLIP | ✅ yes | 7.6 / 11.1 |
+| 588 | exec_failed | 73 | tail_exit | BRACKET_FLIP | ✅ yes¹ | 7.6 / 11.1 |
+
+¹ Counterfactual only. `BRACKET_FLIP` exclusion did not ship enabled (#1300), so seat 588
+still reads `exec_failed` in production — see the realized-outcome section.
+
+## Realized outcome under shipped defaults (2026-07-29)
+
+The table above is a counterfactual. This section records what the gate **actually returns**
+on the deployed tree, which is the claim epic #1244 closes against.
+
+- Box: `ralph-discovery`, deploy HEAD `fa01262` (== `origin/main` tip at time of run)
+- Command, per seat, read-only: `python3 -u ../scripts/execution_verify.py --strategy-id <N> --include-failed --cross-seat-fills --dry-run`
+- Scorer state on every one of the ten seats: `excl=False` — `--bracket-flip-exclusion`
+  defaults off and `DEFAULT_BRACKET_FLIP_ASYMMETRY_MAX` is `None`, per #1300's evidence
+  (flip-only FP 0.15 > the 0.05 SLO).
+
+**0 of 10 seats clear. All ten remain `exec_failed`.**
+
+| seat | verdict | matched | breach that still fires | flips | excluded? |
+|---:|---|---:|---|---|---|
+| 253 | exec_failed | 62 | entry p95 118.24 > 32.0 | 8/62 (TP→SL 8 / SL→TP 0) | no |
+| 255 | exec_failed | 118 | median entry −23.68 > ±8.00 | 1/118 | no |
+| 375 | exec_failed | 18 | median entry −84.08 > ±8.00 | 3/18 | no |
+| 404 | exec_failed | 29 | median entry −29.15 > ±8.00 | 3/29 | no |
+| 417 | exec_failed | 26 | median exit −9.45 > ±8.00 | 0/26 | no |
+| 419 | exec_failed | 42 | entry p95 103.60 > 32.0 | 4/42 | no |
+| 426 | exec_failed | 25 | entry p95 42.27 > 32.0 | 1/25 | no |
+| 563 | exec_failed | 46 | entry p95 45.06 > 32.0 | 1/46 | no |
+| 567 | exec_failed | 12 | median entry −12.51 > ±8.00 | 0/12 | no |
+| 588 | exec_failed | 78 | exit p95 63.16 > 32.0 | 6/78 (TP→SL 3 / SL→TP 3) | no |
+
+**This is the correct outcome, not a regression.** Epic #1244's guardrail is explicit:
+
+> Judge every gate change by false-positive / false-negative rate against the labeled set,
+> never by how many seats graduated.
+
+#1300 measured the flip-only exclusion at FP 0.15 against a 0.05 SLO. Shipping it enabled
+to graduate seats would have been precisely the "threshold weakening wearing a bug fix's
+clothes" the guardrail forbids. The epic's deliverable is the *measurement* — the classifier
+now identifies flips exactly (seat 588: 6 flips, TP→SL 3 / SL→TP 3, `unclass=0`) and the
+scorer reports them in every reason string — while the fill-delta arrays stay untouched
+until the corpus earns the exclusion.
+
+Two observations worth carrying forward rather than re-deriving:
+
+- **Seat 588 would still fail even if the tail cleared.** It now reads `regimes=1` against
+  `min_regimes=2`. The tail breach is not its only blocker, so "exclude the flips and 588
+  graduates" was never a complete claim.
+- **Window drift moves the numbers.** Matched counts have shifted since the corpus snapshot
+  (588: 73 → 78, 255: 88 → 118, 419: 38 → 42). Any future re-scoring of these seats should
+  re-run rather than reuse the counterfactual table above.
+
+### Re-verified at HEAD `42d32e2` (2026-07-30) — still 0 of 10, but 6 of 10 breaches moved
+
+Three scorer commits landed between `fa01262` and `42d32e2` (+284/−25 lines in
+`scripts/execution_verify.py`): #1332 (select the fidelity model from the backtest, not the
+executor label), #1339/PR #1356 (attribute the residual bimodal entry offset to late
+execution), and #1323 step 2/PR #1357 (score tier timing against the measured physical
+envelope). The ten seats were re-scored on `ralph-discovery` at deploy HEAD `42d32e2`
+(== `origin/main` tip) with the same read-only command.
+
+**0 of 10 still clear; all ten still `exec_failed`, all ten still `excl=False`.** The
+epic's terminal verdict is unchanged.
+
+| seat | matched | breach that fires at `42d32e2` | median e / x | p95 e / x | flips | regimes |
+|---:|---:|---|---|---|---|---:|
+| 253 | 69 | entry p95 68.19 > 32.0 | +0.00 / −1.20 | 68.19 / 140.37 | 6/69 (TP→SL 5 / SL→TP 1) | 3 |
+| 255 | 164 | entry p95 229.74 > 32.0 | −5.84 / +4.91 | 229.74 / 406.63 | 0/164 | 3 |
+| 375 | 25 | entry p95 223.05 > 32.0 | +0.00 / −3.46 | 223.05 / 310.19 | 1/25 | 2 |
+| 404 | 33 | entry p95 148.07 > 32.0 | −0.00 / −6.21 | 148.07 / 284.72 | 1/33 | 2 |
+| 417 | 26 | median entry −8.56 > ±8.00 | −8.56 / +2.50 | 156.68 / 430.34 | 0/26 | 2 |
+| 419 | 38 | entry p95 102.05 > 32.0 | −0.00 / −0.72 | 102.05 / 120.45 | 2/38 | 1 |
+| 426 | 27 | exit p95 33.58 > 32.0 | +0.00 / +0.11 | 10.52 / 33.58 | 0/27 | 1 |
+| 563 | 46 | entry p95 57.34 > 32.0 | −0.00 / −0.35 | 57.34 / 89.93 | 1/46 | 1 |
+| 567 | 14 | median exit −11.39 > ±8.00 | −0.00 / −11.39 | 95.49 / 240.31 | 0/14 | 2 |
+| 588 | 78 | exit p95 53.14 > 32.0 | −0.16 / −0.36 | 19.70 / 53.14 | 6/78 (TP→SL 3 / SL→TP 3) | 1 |
+
+**The verdict is stable; the attribution is not.** Six of the ten seats now fail on a
+*different* leg or metric than they did one HEAD earlier:
+
+| seat | breach at `fa01262` | breach at `42d32e2` |
+|---:|---|---|
+| 255 | median entry −23.68 | entry p95 229.74 (median entry now −5.84, inside band) |
+| 375 | median entry −84.08 | entry p95 223.05 (median entry now +0.00) |
+| 404 | median entry −29.15 | entry p95 148.07 (median entry now −0.00) |
+| 417 | median exit −9.45 | median entry −8.56 |
+| 426 | entry p95 42.27 | exit p95 33.58 (entry p95 now 10.52) |
+| 567 | median entry −12.51 | median exit −11.39 |
+
+This is the same instability #1244's body recorded when toggling `--no-lag-aware-fill-delta`
+— *"same fills, same window, different story; the persisted `fail_reason` is not a reliable
+triage input"* — now demonstrated across **scorer versions** rather than across model flags,
+on 6 of 10 seats both times. The median-entry breaches that #1332's backtest-sourced model
+selection dissolved on 255/375/404 were the epic's own M3 concern arriving from a different
+direction: those medians were an artifact of which model scored the pair, not a measured
+drift. Every one of the ten still breaches *something*, so no verdict moved — but any future
+work that quotes a specific `fail_reason` from this cohort must re-score first and cite its
+HEAD, exactly as this section does.
+
+Seat 426 is the one seat now sitting near the line rather than far past it (exit p95 33.58
+against a 32.0 threshold, entry p95 collapsed 42.27 → 10.52). It is the seat to watch if the
+cohort is revisited; it is not a graduation candidate today.
 
 ## Per-seat mechanism breakdown
 
