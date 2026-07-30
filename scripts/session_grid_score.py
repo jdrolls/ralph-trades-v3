@@ -145,6 +145,10 @@ ERROR_DEFER_ALARM_FRACTION = 0.25
 # copy-on-write and hold no DB lock / open fd. --workers 1 stays byte-identical (the serial path).
 _MP_START_METHOD = "fork"
 
+# Number of atomic persistence passes retried after a dead DB connection. Reset by main() so
+# embedded/repeated runs do not report reconnects from an earlier invocation.
+_PERSIST_RECONNECTS = 0
+
 
 # --------------------------------------------------------------------------- #
 # Pure core — no DB, no pandas, no engine. Dependency-injected. Unit-tested.
@@ -870,6 +874,78 @@ def _persist_defer_backoff(db, wid, dry_run: bool):
             f"(expected 1)")
 
 
+def _is_connection_error(exc) -> bool:
+    """True only when SQLAlchemy says the transaction/connection is unusable.
+
+    Per-row data errors must remain SAVEPOINT-isolated. Import lazily because the pure-core
+    tests intentionally import this module without the engine dependency installed.
+    """
+    try:
+        from sqlalchemy import exc as sa_exc  # type: ignore
+    except ImportError:
+        return False
+    if isinstance(exc, sa_exc.PendingRollbackError):
+        return True
+    if isinstance(exc, sa_exc.DBAPIError) and getattr(exc, "connection_invalidated", False):
+        return True
+    return isinstance(exc, sa_exc.InterfaceError)
+
+
+def _persist_atomic_pass(get_db_fn, items: list, persist_one, anomaly_kind: str,
+                         commit_failure: str) -> tuple:
+    """Run one all-or-nothing persistence pass on one session.
+
+    A SAVEPOINT can isolate a bad row, but cannot repair a lost outer connection. Connection
+    death therefore escapes immediately so the caller can retry this entire atomic pass on a
+    new session; ordinary row failures retain the established isolate-and-continue behavior.
+    """
+    persisted = failures = 0
+    with get_db_fn() as db:
+        for r in items:
+            try:
+                with db.begin_nested():
+                    persist_one(db, r)
+                persisted += 1
+            except Exception as e:
+                if _is_connection_error(e):
+                    raise
+                failures += 1
+                print(f"  🚨 session_grid_score: {anomaly_kind} anomaly winner "
+                      f"{str(r['winner_id'])[:8]}: {e}", flush=True)
+                continue
+        try:
+            db.commit()
+        except Exception as e:
+            if _is_connection_error(e):
+                raise
+            print(f"  🚨 CRITICAL: {commit_failure}: {e}", flush=True)
+            raise
+    return (persisted, failures)
+
+
+def _persist_with_one_reconnect(get_db_fn, items: list, persist_one, anomaly_kind: str,
+                                commit_failure: str, item_noun: str) -> tuple:
+    """Retry one atomic persistence pass once when its session has died."""
+    global _PERSIST_RECONNECTS
+    for attempt in range(2):
+        try:
+            return _persist_atomic_pass(get_db_fn, items, persist_one, anomaly_kind,
+                                        commit_failure)
+        except Exception as e:
+            if not _is_connection_error(e):
+                raise
+            if attempt == 0:
+                _PERSIST_RECONNECTS += 1
+                print(f"  🚨 ALARM: session_grid_score connection lost during {anomaly_kind} "
+                      f"pass: {e} — retrying the atomic pass on a fresh session", flush=True)
+                continue
+            print(f"  🚨 CRITICAL: session_grid_score connection lost twice during "
+                  f"{anomaly_kind} pass — {len(items)} {item_noun} in current chunk NOT "
+                  f"persisted: {e}", flush=True)
+            raise
+    raise AssertionError("unreachable persistence retry state")
+
+
 def persist_chunk(get_db_fn, computed: list, grid_version: int) -> tuple:
     """Persist the SCORED winners of one chunk, mirroring edge_validate's proven chunk
     persist: a SAVEPOINT (db.begin_nested) per winner so a single winner's DB error
@@ -880,35 +956,27 @@ def persist_chunk(get_db_fn, computed: list, grid_version: int) -> tuple:
 
     Extracted as a seam so it is unit-testable with a fake db (the rowcount==1 guard
     otherwise has zero coverage — dry-run skips persist entirely).
+
+    #1241: a lost CONNECTION is not a per-winner failure and a SAVEPOINT cannot isolate it, so
+    that class aborts the pass at the first error and retries the whole atomic pass once on a
+    fresh session — see _persist_with_one_reconnect.
     """
     scored_items = [r for r in computed if r.get("scored")]
     if not scored_items:
         return (0, 0)
-    persisted = failures = 0
-    with get_db_fn() as db:
-        for r in scored_items:
-            try:
-                with db.begin_nested():  # SAVEPOINT — isolate one winner's failure
-                    # selected_window = the PRE-FDR pick: only a 'discovered' verdict picked a
-                    # window (best_session==the window here); baseline/sentinel have none -> NULL.
-                    sw = (r["best_session"] if r.get("verdict_kind") == "discovered" else None)
-                    _persist_session(db, r["winner_id"], r["best_session"],
-                                     r["sessions_tried"], grid_version, dry_run=False,
-                                     verdict_kind=r.get("verdict_kind"),
-                                     oos_pvalue=r.get("oos_pvalue"), selected_window=sw)
-                persisted += 1
-            except Exception as e:
-                failures += 1
-                print(f"  🚨 session_grid_score: persist anomaly winner "
-                      f"{str(r['winner_id'])[:8]}: {e}", flush=True)
-                continue
-        try:
-            db.commit()
-        except Exception as e:
-            print(f"  🚨 CRITICAL: session_grid_score commit FAILED — {len(scored_items)} "
-                  f"verdicts in current chunk NOT persisted: {e}", flush=True)
-            raise
-    return (persisted, failures)
+
+    def persist_one(db, r):
+        # selected_window = the PRE-FDR pick: only a discovered verdict picked a window.
+        sw = r["best_session"] if r.get("verdict_kind") == "discovered" else None
+        _persist_session(db, r["winner_id"], r["best_session"], r["sessions_tried"],
+                         grid_version, dry_run=False, verdict_kind=r.get("verdict_kind"),
+                         oos_pvalue=r.get("oos_pvalue"), selected_window=sw)
+
+    return _persist_with_one_reconnect(
+        get_db_fn, scored_items, persist_one, "persist",
+        f"session_grid_score commit FAILED — {len(scored_items)} verdicts in current chunk NOT persisted",
+        "verdicts",
+    )
 
 
 def persist_defer_backoff(get_db_fn, computed: list) -> tuple:
@@ -921,31 +989,24 @@ def persist_defer_backoff(get_db_fn, computed: list) -> tuple:
     error never discards the chunk. Kept SEPARATE from persist_chunk (which counts SCORED verdicts)
     so the summary's `persisted` stays "verdicts durably committed". Returns (backoff_persisted,
     backoff_failures).
+
+    #1241: this is the function whose swallowed 'SSL connection has been closed unexpectedly'
+    reddened the whole nightly batch on 2026-07-29 — the connection-death class now aborts the
+    pass at the first error and retries the atomic pass once on a fresh session.
     """
     backoff_items = [r for r in computed
                      if not r.get("scored") and not r.get("is_error_defer")]
     if not backoff_items:
         return (0, 0)
-    persisted = failures = 0
-    with get_db_fn() as db:
-        for r in backoff_items:
-            try:
-                with db.begin_nested():  # SAVEPOINT — isolate one winner's failure
-                    _persist_defer_backoff(db, r["winner_id"], dry_run=False)
-                persisted += 1
-            except Exception as e:
-                failures += 1
-                print(f"  🚨 session_grid_score: defer-backoff anomaly winner "
-                      f"{str(r['winner_id'])[:8]}: {e}", flush=True)
-                continue
-        try:
-            db.commit()
-        except Exception as e:
-            print(f"  🚨 CRITICAL: session_grid_score defer-backoff commit FAILED — "
-                  f"{len(backoff_items)} backoff bumps in current chunk NOT persisted: {e}",
-                  flush=True)
-            raise
-    return (persisted, failures)
+
+    def persist_one(db, r):
+        _persist_defer_backoff(db, r["winner_id"], dry_run=False)
+
+    return _persist_with_one_reconnect(
+        get_db_fn, backoff_items, persist_one, "defer-backoff",
+        f"session_grid_score defer-backoff commit FAILED — {len(backoff_items)} backoff bumps in current chunk NOT persisted",
+        "backoff bumps",
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -1291,6 +1352,8 @@ def _compute_chunk(winners: list, args, slippage_eta: float, executor, *, broke_
 
 
 def main() -> int:
+    global _PERSIST_RECONNECTS
+    _PERSIST_RECONNECTS = 0
     ap = argparse.ArgumentParser(description="#598 session-grid scorer (re-rank research only).")
     ap.add_argument("--winner-id", type=str, default=None, help="Single winner UUID")
     ap.add_argument("--strategy-id", type=int, default=None, help="Single live_strategies.id → its winner")
@@ -1477,6 +1540,7 @@ def main() -> int:
         "scored": scored,                 # verdicts computed (a SCORED result)
         "persisted": persisted,           # durably committed (0 under --dry-run)
         "persist_failures": persist_failures,
+        "persist_reconnects": _PERSIST_RECONNECTS,
         "error_defers": error_defers,
         "benign_defers": benign_defers,
         "backoff_persisted": backoff_persisted,   # #612: benign defers cooled-down this run

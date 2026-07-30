@@ -9,11 +9,17 @@ depless Mac py3.9.
 
 Run:  python3 scripts/__tests__/test_session_grid_score.py   (also pytest-collectable)
 """
+import contextlib
+import inspect
+import io
 import math
 import os
 import sys
+import types
 from datetime import datetime, time, timezone
 from zoneinfo import ZoneInfo
+
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "engine"))
@@ -1436,14 +1442,222 @@ def test_main_aborts_exit3_on_schema_drift():
     assert "🚨" in out
 
 
+# --------------------------------------------------------------------------- #
+# #1241 — dead connections invalidate the outer transaction; retry the atomic
+# persistence pass once on a fresh session instead of burying the root cause in
+# one PendingRollbackError per remaining row.
+# --------------------------------------------------------------------------- #
+
+def _install_fake_sqlalchemy(monkeypatch):
+    """Install only the sqlalchemy surface these persistence fakes need."""
+    import types
+
+    class PendingRollbackError(Exception):
+        pass
+
+    class DBAPIError(Exception):
+        def __init__(self, message="dbapi error", *, connection_invalidated=False):
+            super().__init__(message)
+            self.connection_invalidated = connection_invalidated
+
+    class InterfaceError(Exception):
+        pass
+
+    class OperationalError(DBAPIError):
+        pass
+
+    module = types.ModuleType("sqlalchemy")
+    module.text = lambda sql: sql
+    module.exc = types.SimpleNamespace(
+        PendingRollbackError=PendingRollbackError,
+        DBAPIError=DBAPIError,
+        InterfaceError=InterfaceError,
+        OperationalError=OperationalError,
+    )
+    monkeypatch.setitem(sys.modules, "sqlalchemy", module)
+    return module.exc
+
+
+class _FailingExecuteDB(_FakeDB):
+    def __init__(self, rowcounts, error, fail_on_execute=1):
+        super().__init__(rowcounts)
+        self.error = error
+        self.fail_on_execute = fail_on_execute
+        self.execute_calls = 0
+
+    def execute(self, stmt, params):
+        self.execute_calls += 1
+        if self.execute_calls == self.fail_on_execute:
+            raise self.error
+        return super().execute(stmt, params)
+
+
+class _FailingCommitDB(_FakeDB):
+    def __init__(self, rowcounts, error):
+        super().__init__(rowcounts)
+        self.error = error
+
+    def commit(self):
+        raise self.error
+
+
+def _fake_get_db_sequence(*dbs):
+    remaining = list(dbs)
+
+    def get_db():
+        assert remaining, "persistence opened more sessions than expected"
+        return _FakeDBCtx(remaining.pop(0))
+
+    return get_db
+
+
+def _scored_items(n=3):
+    return [{"winner_id": f"scored-{i}", "scored": True, "best_session": "RTH",
+             "sessions_tried": 1} for i in range(n)]
+
+
+def _backoff_items(n=3):
+    return [{"winner_id": f"backoff-{i}", "scored": False, "is_error_defer": False}
+            for i in range(n)]
+
+
+def test_is_connection_error_discriminates_transaction_death(monkeypatch):
+    exc = _install_fake_sqlalchemy(monkeypatch)
+    assert sgs._is_connection_error(RuntimeError("rowcount guard")) is False
+    assert sgs._is_connection_error(exc.OperationalError("ordinary operational error")) is False
+    assert sgs._is_connection_error(exc.PendingRollbackError("pending rollback")) is True
+    assert sgs._is_connection_error(
+        exc.DBAPIError("SSL connection closed", connection_invalidated=True)) is True
+
+
+def test_is_connection_error_against_real_sqlalchemy_types():
+    """Fidelity guard for the classifier: the fake above cannot prove the discriminator holds for
+    the types production actually raises. It matters because the real 2026-07-29 failure was a
+    `(psycopg2.OperationalError) SSL connection has been closed unexpectedly`, and the real
+    OperationalError IS a DBAPIError subclass — so `connection_invalidated` is the ONLY thing
+    separating 'retry the pass' from 'abort a whole chunk on one ordinary row error'.
+    """
+    sa_exc = pytest.importorskip("sqlalchemy.exc")   # skipped on a depless interpreter
+
+    def op_error(msg, *, invalidated):
+        return sa_exc.OperationalError("UPDATE winners SET ...", {},
+                                       Exception(msg), connection_invalidated=invalidated)
+
+    # An ordinary OperationalError must NOT abort the chunk, even though it is a DBAPIError.
+    assert sgs._is_connection_error(op_error("deadlock detected", invalidated=False)) is False
+    # The exact production shape must abort-and-retry.
+    assert sgs._is_connection_error(
+        op_error("SSL connection has been closed unexpectedly", invalidated=True)) is True
+    assert sgs._is_connection_error(sa_exc.PendingRollbackError("pending rollback")) is True
+    assert sgs._is_connection_error(
+        sa_exc.InterfaceError("connection already closed", {}, Exception("gone"))) is True
+    # The existing rowcount!=1 guard raises RuntimeError — must stay SAVEPOINT-isolated.
+    assert sgs._is_connection_error(RuntimeError("touched 0 rows (expected 1)")) is False
+
+
+def test_persist_chunk_retries_dead_connection_without_anomaly_spam(monkeypatch, capsys):
+    exc = _install_fake_sqlalchemy(monkeypatch)
+    first = _FailingExecuteDB({}, exc.DBAPIError(
+        "SSL connection has been closed unexpectedly", connection_invalidated=True))
+    second = _FakeDB({})
+    sgs._PERSIST_RECONNECTS = 0
+    persisted, failures = sgs.persist_chunk(_fake_get_db_sequence(first, second), _scored_items(), 1)
+    out = capsys.readouterr().out
+    assert persisted == 3 and failures == 0 and second.committed is True
+    assert sgs._PERSIST_RECONNECTS == 1
+    assert "🚨 ALARM:" in out and "SSL connection has been closed unexpectedly" in out
+    assert out.count("persist anomaly winner") == 0, "dead session must abort, not emit derivatives"
+
+
+def test_persist_chunk_retries_connection_loss_at_commit(monkeypatch, capsys):
+    exc = _install_fake_sqlalchemy(monkeypatch)
+    first = _FailingCommitDB({}, exc.DBAPIError("SSL connection lost at commit",
+                                                connection_invalidated=True))
+    second = _FakeDB({})
+    sgs._PERSIST_RECONNECTS = 0
+    persisted, failures = sgs.persist_chunk(_fake_get_db_sequence(first, second), _scored_items(), 1)
+    out = capsys.readouterr().out
+    assert persisted == 3 and failures == 0 and second.committed is True
+    assert sgs._PERSIST_RECONNECTS == 1 and "SSL connection lost at commit" in out
+
+
+def test_persist_defer_backoff_retries_dead_connection_without_anomaly_spam(monkeypatch, capsys):
+    exc = _install_fake_sqlalchemy(monkeypatch)
+    first = _FailingExecuteDB({}, exc.DBAPIError(
+        "SSL connection has been closed unexpectedly", connection_invalidated=True))
+    second = _FakeDB({})
+    sgs._PERSIST_RECONNECTS = 0
+    persisted, failures = sgs.persist_defer_backoff(
+        _fake_get_db_sequence(first, second), _backoff_items())
+    out = capsys.readouterr().out
+    assert persisted == 3 and failures == 0 and second.committed is True
+    assert sgs._PERSIST_RECONNECTS == 1
+    assert "🚨 ALARM:" in out and "SSL connection has been closed unexpectedly" in out
+    assert out.count("defer-backoff anomaly winner") == 0, "dead session must abort, not spam"
+
+
+def test_persist_chunk_reraises_after_second_connection_loss(monkeypatch, capsys):
+    exc = _install_fake_sqlalchemy(monkeypatch)
+    first = _FailingExecuteDB({}, exc.DBAPIError("first loss", connection_invalidated=True))
+    second = _FailingExecuteDB({}, exc.DBAPIError("second loss", connection_invalidated=True))
+    with pytest.raises(exc.DBAPIError):
+        sgs.persist_chunk(_fake_get_db_sequence(first, second), _scored_items(), 1)
+    out = capsys.readouterr().out
+    assert "🚨 CRITICAL:" in out and "connection lost twice" in out and "3 verdicts" in out
+
+
+def test_persist_defer_backoff_reraises_after_second_connection_loss(monkeypatch, capsys):
+    exc = _install_fake_sqlalchemy(monkeypatch)
+    first = _FailingExecuteDB({}, exc.DBAPIError("first loss", connection_invalidated=True))
+    second = _FailingExecuteDB({}, exc.DBAPIError("second loss", connection_invalidated=True))
+    with pytest.raises(exc.DBAPIError):
+        sgs.persist_defer_backoff(_fake_get_db_sequence(first, second), _backoff_items())
+    out = capsys.readouterr().out
+    assert "🚨 CRITICAL:" in out and "connection lost twice" in out and "3 backoff bumps" in out
+
+
+def test_persist_chunk_nonconnection_row_error_keeps_old_savepoint_path(monkeypatch, capsys):
+    _install_fake_sqlalchemy(monkeypatch)
+    db = _FakeDB({"scored-1": 0})
+    persisted, failures = sgs.persist_chunk(_fake_get_db(db), _scored_items(), 1)
+    out = capsys.readouterr().out
+    assert persisted == 2 and failures == 1 and db.committed is True
+    assert out.count("persist anomaly winner") == 1
+
+
+def test_persist_defer_backoff_nonconnection_row_error_keeps_old_savepoint_path(monkeypatch, capsys):
+    _install_fake_sqlalchemy(monkeypatch)
+    db = _FakeDB({"backoff-1": 0})
+    persisted, failures = sgs.persist_defer_backoff(_fake_get_db(db), _backoff_items())
+    out = capsys.readouterr().out
+    assert persisted == 2 and failures == 1 and db.committed is True
+    assert out.count("defer-backoff anomaly winner") == 1
+
+
 def _run_all():
     fns = [g for n, g in sorted(globals().items()) if n.startswith("test_") and callable(g)]
     passed = failed = 0
     for fn in fns:
+        monkeypatch = pytest.MonkeyPatch()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        capsys = types.SimpleNamespace(
+            readouterr=lambda: types.SimpleNamespace(out=stdout.getvalue(), err=stderr.getvalue()))
+        kwargs = {}
+        for name in inspect.signature(fn).parameters:
+            if name == "monkeypatch":
+                kwargs[name] = monkeypatch
+            elif name == "capsys":
+                kwargs[name] = capsys
+            else:
+                raise AssertionError(f"_run_all cannot provide fixture {name!r}")
         try:
-            fn(); passed += 1; print(f"  ok   {fn.__name__}")
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                fn(**kwargs)
+            passed += 1; print(f"  ok   {fn.__name__}")
         except Exception as ex:  # noqa: BLE001
             failed += 1; print(f"  FAIL {fn.__name__}: {ex!r}")
+        finally:
+            monkeypatch.undo()
     print(f"--- PASS={passed} FAIL={failed}")
     return failed == 0
 
