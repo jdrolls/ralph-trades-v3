@@ -1408,6 +1408,24 @@ winner_performance|id|integer
 winner_performance|profit_delta|numeric
 winner_performance|sharpe_delta|numeric
 winner_performance|winner_id|uuid
+winner_recency_timeline|computed_at|timestamp without time zone
+winner_recency_timeline|recent_data_days|integer
+winner_recency_timeline|recent_net_profit|real
+winner_recency_timeline|recent_score|real
+winner_recency_timeline|recent_total_trades|integer
+winner_recency_timeline|regime_state|text
+winner_recency_timeline|trigger_type|character varying
+winner_recency_timeline|winner_id|uuid
+winner_regime_transitions|from_recent_net_profit|real
+winner_regime_transitions|from_state|text
+winner_regime_transitions|previous_observation_at|timestamp without time zone
+winner_regime_transitions|to_recent_net_profit|real
+winner_regime_transitions|to_recent_score|real
+winner_regime_transitions|to_recent_total_trades|integer
+winner_regime_transitions|to_state|text
+winner_regime_transitions|transition|text
+winner_regime_transitions|transition_at|timestamp without time zone
+winner_regime_transitions|winner_id|uuid
 winner_score_history|avg_trade|real
 winner_score_history|computed_at|timestamp without time zone
 winner_score_history|data_days|integer
@@ -1420,7 +1438,12 @@ winner_score_history|max_drawdown|real
 winner_score_history|net_profit|real
 winner_score_history|notes|text
 winner_score_history|profit_factor|real
+winner_score_history|recent_data_days|integer
+winner_score_history|recent_max_drawdown|real
+winner_score_history|recent_net_profit|real
 winner_score_history|recent_score|real
+winner_score_history|recent_total_trades|integer
+winner_score_history|recent_win_rate|real
 winner_score_history|total_trades|integer
 winner_score_history|trigger_type|character varying
 winner_score_history|win_rate|real

@@ -678,6 +678,10 @@ router.get('/api/categories/firm/:firm', async (c) => {
           fresh_score AS display_score,
           recent_score,
           recent_score_at,
+          -- #1343 AC8: explicit evidence age so a 7-week-old recency score can
+          -- never render identically to a current one (the Omega Widow-497c
+          -- regression: recommended off a score stamped 2026-06-06).
+          FLOOR(EXTRACT(EPOCH FROM (now() - recent_score_at)) / 86400)::int AS recent_score_age_days,
           forward_score,
           forward_score_at,
           uncapped_risk_adjusted AS ranking_score,
@@ -740,7 +744,8 @@ router.get('/api/categories/firm/:firm', async (c) => {
         semantics: {
           ranking_score: 'Uncapped current net profit divided by absolute current max drawdown',
           display_score: 'Capped current refresh score; display only',
-          recent_score: 'Last-30-day re-backtest proxy score (0-100); 0.0 can also mean fewer than 10 trades in the window',
+          recent_score: 'Last-30-day re-backtest proxy score (0-100); 0.0 can also mean fewer than 10 trades in the window. The band alone cannot arbitrate a regime -- see recent_score_age_days and the winner decision brief regime state (#1343).',
+          recent_score_age_days: 'Whole days since recent_score was computed. Null means never scored. A large value means the score is stale evidence, not a current reading (#1343 AC8).',
           forward_score: 'Out-of-sample proxy score from the winner discovery date forward (0-100); 0.0 can also mean fewer than 10 trades in the window',
           pass_rate: 'Representative winner stored Apex pass rate (percentage points)',
           duration: phase === 'pa'
@@ -839,6 +844,8 @@ router.get('/api/categories/firm/:firm', async (c) => {
         firm_score AS display_score,
         recent_score,
         recent_score_at,
+        -- #1343 AC8: explicit evidence age (see the sibling query above).
+        FLOOR(EXTRACT(EPOCH FROM (now() - recent_score_at)) / 86400)::int AS recent_score_age_days,
         forward_score,
         forward_score_at,
         firm_score AS ranking_score,
@@ -900,7 +907,8 @@ router.get('/api/categories/firm/:firm', async (c) => {
       semantics: {
         ranking_score: 'Current firm score for the representative winner',
         display_score: 'Current firm score for the representative winner',
-        recent_score: 'Last-30-day re-backtest proxy score (0-100); 0.0 can also mean fewer than 10 trades in the window',
+        recent_score: 'Last-30-day re-backtest proxy score (0-100); 0.0 can also mean fewer than 10 trades in the window. The band alone cannot arbitrate a regime -- see recent_score_age_days and the winner decision brief regime state (#1343).',
+        recent_score_age_days: 'Whole days since recent_score was computed. Null means never scored. A large value means the score is stale evidence, not a current reading (#1343 AC8).',
         forward_score: 'Out-of-sample proxy score from the winner discovery date forward (0-100); 0.0 can also mean fewer than 10 trades in the window',
         pass_rate: 'Representative winner pass/survival rate (percentage points)',
         duration: phase === 'pa' ? 'Representative winner average PA cycles' : 'Representative winner average eval days to pass',

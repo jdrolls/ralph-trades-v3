@@ -2,6 +2,9 @@ import { describe, expect, test } from 'bun:test';
 import {
   buildDecisionBrief,
   classifyScore,
+  evidenceAgeDays,
+  regimeState,
+  REGIME_TRADE_FLOOR,
   selectFirmCandidate,
   type DecisionSeatRow,
   type DecisionHistory,
@@ -272,5 +275,96 @@ describe('evidence and fail-closed deployment blockers', () => {
     ]);
     expect(result.evidence.models_comparable).toBe(false);
     expect(result.evidence).not.toHaveProperty('delta');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1343 AC7/AC8 -- dollar-arbitrated regime state and evidence age.
+// ---------------------------------------------------------------------------
+describe('#1343 regime state (AC7: net dollars over a trade floor, not score bands)', () => {
+  test('classifies on dollars, not the score band', () => {
+    expect(regimeState(2775, 349)).toBe('working');
+    expect(regimeState(-3321, 116)).toBe('not_working');
+  });
+
+  test('a thin sample is insufficient, never not_working', () => {
+    // A 0.0 score over 4 trades is an absence of evidence. Calling it
+    // not_working would kill winners for having had a quiet month.
+    expect(regimeState(-50, 4)).toBe('insufficient');
+    expect(regimeState(500, 9)).toBe('insufficient');
+  });
+
+  test('the 10-trade floor is inclusive, matching the SQL view', () => {
+    expect(REGIME_TRADE_FLOOR).toBe(10);
+    expect(regimeState(100, 10)).toBe('working');
+    expect(regimeState(100, 9)).toBe('insufficient');
+  });
+
+  test('breakeven is not working -- net must be strictly positive', () => {
+    expect(regimeState(0, 50)).toBe('not_working');
+  });
+
+  test('missing dollars are unmeasured, not zero', () => {
+    expect(regimeState(null, 50)).toBe('unmeasured');
+    expect(regimeState(500, null)).toBe('unmeasured');
+    expect(regimeState(undefined, undefined)).toBe('unmeasured');
+  });
+
+  test('Cosmic Defender: critical BAND + positive dollars does not hard-block the deploy', () => {
+    // recent_score 21.5 lands in the critical band, but the same 30-day window
+    // is +$2,775 over 349 trades. Prod kept this winner and was right to.
+    const result = brief({
+      winner: { recent_score: 21.5 },
+      history: { recent_net_pnl: 2775, recent_trade_count: 349 },
+    });
+    expect(result.evidence.regime.state).toBe('working');
+    const codes = result.blockers.map((b) => b.code);
+    expect(codes).not.toContain('critical_recent_evidence');
+    expect(codes).toContain('recent_band_conflicts_with_dollars');
+    expect(result.blockers.find((b) => b.code === 'recent_band_conflicts_with_dollars')?.severity)
+      .toBe('warning');
+  });
+
+  test('Phantom Hawk: critical band + negative dollars still hard-blocks', () => {
+    const result = brief({
+      winner: { recent_score: 0 },
+      history: { recent_net_pnl: -3321, recent_trade_count: 116 },
+    });
+    expect(result.evidence.regime.state).toBe('not_working');
+    const codes = result.blockers.map((b) => b.code);
+    expect(codes).toContain('critical_recent_evidence');
+    expect(codes).not.toContain('recent_band_conflicts_with_dollars');
+  });
+
+  test('a desynchronized payload cannot claim a regime', () => {
+    expect(brief({ history: { synchronization: 'missing' } }).evidence.regime.state)
+      .toBe('unmeasured');
+    expect(brief({ history: { synchronization: 'mismatched' } }).evidence.regime.state)
+      .toBe('unmeasured');
+  });
+});
+
+describe('#1343 evidence age (AC8: a stale score must not present as a current one)', () => {
+  test('reports whole days since the score was stamped', () => {
+    expect(evidenceAgeDays('2026-07-15T11:00:47Z', now)).toBe(0);
+    expect(evidenceAgeDays('2026-07-14T11:00:47Z', now)).toBe(1);
+  });
+
+  test('Omega Widow regression: a 2026-06-06 score reports its 39-day age', () => {
+    // The regression this AC exists for -- FindStrategy recommended a winner on
+    // a recent_score stamped 2026-06-06 that rendered identically to a same-day
+    // score. The age must be present and large.
+    const result = brief({ winner: { recent_score_at: '2026-06-06T01:44:02Z' } });
+    expect(result.evidence.recent.age_days).toBe(39);
+  });
+
+  test('a current score reports a near-zero age, so the two cannot look alike', () => {
+    expect(brief().evidence.recent.age_days).toBe(0);
+  });
+
+  test('an unusable or absent timestamp yields null, never a fabricated 0', () => {
+    expect(evidenceAgeDays(null, now)).toBeNull();
+    expect(evidenceAgeDays('not-a-date', now)).toBeNull();
+    expect(brief({ winner: { recent_score_at: null } }).evidence.recent.age_days).toBeNull();
   });
 });

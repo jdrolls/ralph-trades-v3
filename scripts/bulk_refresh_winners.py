@@ -64,6 +64,63 @@ def _telegram(message: str, disable_notification: bool = False):
     )
 
 
+def _recent_history_params(recent) -> dict:
+    """Map the trailing-30d compute onto the recent_* history columns (#1343 AC7).
+
+    A missing/failed recent window yields all-NULL rather than zeros: the regime
+    views treat NULL as `unmeasured` (no evidence) and 0 trades as `insufficient`.
+    Collapsing the two would let a failed backtest read as a real flat month.
+    """
+    if not recent:
+        return {
+            "recent_net_profit": None,
+            "recent_total_trades": None,
+            "recent_max_drawdown": None,
+            "recent_win_rate": None,
+            "recent_data_days": None,
+        }
+    return {
+        "recent_net_profit": recent.get("net_profit"),
+        "recent_total_trades": recent.get("total_trades"),
+        "recent_max_drawdown": recent.get("max_drawdown"),
+        "recent_win_rate": recent.get("win_rate"),
+        "recent_data_days": recent.get("data_days"),
+    }
+
+
+def _persist_recency_only(db, *, wid, now, recent_score, recent, trigger, text_fn) -> None:
+    """Recency record for a winner whose FRESH backtest failed (#1343 AC2).
+
+    Deliberately does NOT touch fresh_score / fresh_score_at / fresh_data_end: a
+    transient fresh failure must not erase a previously-good fresh score, and AC4
+    requires fresh staleness to stay visible rather than be papered over.
+    """
+    db.execute(text_fn("""
+        UPDATE winners SET
+            recent_score = :recent_score,
+            recent_score_at = :now
+        WHERE id = :wid
+    """), {"wid": wid, "now": now, "recent_score": recent_score})
+
+    db.execute(text_fn("""
+        INSERT INTO winner_score_history (
+            winner_id, computed_at, recent_score, trigger_type,
+            recent_net_profit, recent_total_trades, recent_max_drawdown,
+            recent_win_rate, recent_data_days, notes
+        ) VALUES (
+            :winner_id, :computed_at, :recent_score, :trigger_type,
+            :recent_net_profit, :recent_total_trades, :recent_max_drawdown,
+            :recent_win_rate, :recent_data_days, 'recency-only: fresh window failed'
+        )
+    """), {
+        "winner_id": wid,
+        "computed_at": now,
+        "recent_score": recent_score,
+        "trigger_type": trigger,
+        **_recent_history_params(recent),
+    })
+
+
 def persist_bulk_winner_refresh(
     db,
     *,
@@ -76,13 +133,31 @@ def persist_bulk_winner_refresh(
     trigger: str,
     fresh_trades_payload: dict,
     text_fn,
+    recent: dict = None,
 ) -> None:
     """Persist one bulk refresh, isolating the additive evidence payload write.
 
     The winners/history writes gate promotion and remain authoritative. The
     ``winner_fresh_trades`` write is Explorer evidence: its failure is observable as
     a timestamp mismatch, but must not poison or roll back the score transaction.
+
+    ``fresh`` may be None (#1343 AC2): a winner whose FRESH backtest failed still
+    gets its recency record written, rather than being skipped out of the coverage
+    population entirely. In that mode only the recent_* fields are touched -- the
+    previously-persisted fresh_* values are LEFT INTACT rather than overwritten with
+    NULL, so a transient fresh failure cannot erase a good fresh score.
+
+    ``recent`` carries the trailing-30d metrics. The pre-existing history columns
+    (net_profit, total_trades, ...) are FRESH-window figures despite their bare
+    names; the 30-day dollars live in recent_* only (#1343).
     """
+    if fresh is None:
+        _persist_recency_only(
+            db, wid=wid, now=now, recent_score=recent_score, recent=recent,
+            trigger=trigger, text_fn=text_fn,
+        )
+        return
+
     db.execute(text_fn("""
         UPDATE winners SET
             fresh_score = :fresh_score,
@@ -116,11 +191,15 @@ def persist_bulk_winner_refresh(
         INSERT INTO winner_score_history (
             winner_id, computed_at, fresh_score, forward_score, recent_score,
             net_profit, total_trades, win_rate, profit_factor, max_drawdown, avg_trade,
-            data_start, data_end, data_days, trigger_type
+            data_start, data_end, data_days, trigger_type,
+            recent_net_profit, recent_total_trades, recent_max_drawdown,
+            recent_win_rate, recent_data_days
         ) VALUES (
             :winner_id, :computed_at, :fresh_score, :forward_score, :recent_score,
             :net_profit, :total_trades, :win_rate, :profit_factor, :max_drawdown, :avg_trade,
-            :data_start, :data_end, :data_days, :trigger_type
+            :data_start, :data_end, :data_days, :trigger_type,
+            :recent_net_profit, :recent_total_trades, :recent_max_drawdown,
+            :recent_win_rate, :recent_data_days
         )
     """), {
         "winner_id": wid,
@@ -138,6 +217,7 @@ def persist_bulk_winner_refresh(
         "data_end": fresh["data_end"],
         "data_days": fresh["data_days"],
         "trigger_type": trigger,
+        **_recent_history_params(recent),
     })
 
     try:
@@ -431,6 +511,13 @@ def _worker_process_instruments(args):
                 # AFTER its two inner try/excepts, so a malformed trades_df would otherwise raise
                 # out of the worker and abort the whole pool.map run. (forward/recent below are
                 # already wrapped; this closes the fresh call site.)
+                # #1343 AC2: FRESH is NO LONGER A HARD GATE on the recency record.
+                # It used to `continue`, which skipped the winner out of its recency
+                # coverage entirely (~306 winners measured on the 2026-07-29 sweep) --
+                # exactly the population #1343 AC1 must cover. A fresh failure now
+                # degrades to a recency-only write further down instead of a skip.
+                fresh = None
+                fresh_score = None
                 try:
                     fresh = _run_window(return_trades=True)
                     fresh_score = (
@@ -440,23 +527,24 @@ def _worker_process_instruments(args):
                         )
                     )
                 except Exception as e:
-                    summary["errors"] += 1
+                    fresh = None
                     print(f"[worker {worker_id}] fresh compute error {wid[:8]}: {e}", flush=True)
-                    continue
                 if fresh is None:
                     summary["errors"] += 1
-                    continue
 
-                # 2. FORWARD — from discovery date
+                # 2. FORWARD — from discovery date. Skipped when FRESH failed: the
+                # forward window shares the fresh window's data path, so it is
+                # near-certain to fail too and only costs wall clock.
                 forward_score = None
-                try:
-                    forward = _run_window(start=created_at)
-                    if forward is not None:
-                        forward_score = _compute_score(
-                            forward["net_profit"], forward["max_drawdown"], forward["total_trades"]
-                        )
-                except Exception:
-                    pass
+                if fresh is not None:
+                    try:
+                        forward = _run_window(start=created_at)
+                        if forward is not None:
+                            forward_score = _compute_score(
+                                forward["net_profit"], forward["max_drawdown"], forward["total_trades"]
+                            )
+                    except Exception:
+                        pass
 
                 # One timestamp owns fresh/recent score rows and their evidence payload.
                 now = datetime.now().replace(tzinfo=None)
@@ -474,11 +562,13 @@ def _worker_process_instruments(args):
                 except Exception:
                     pass
 
-                fresh_trades_payload = build_fresh_trades_payload(
-                    recent.get("trades_df") if recent is not None else None,
-                    fresh["data_end"], window_end=now,
-                    window_days=30
-                )
+                fresh_trades_payload = None
+                if fresh is not None:
+                    fresh_trades_payload = build_fresh_trades_payload(
+                        recent.get("trades_df") if recent is not None else None,
+                        fresh["data_end"], window_end=now,
+                        window_days=30
+                    )
 
                 # Persist
                 if not dry_run:
@@ -494,6 +584,7 @@ def _worker_process_instruments(args):
                             trigger=trigger,
                             fresh_trades_payload=fresh_trades_payload,
                             text_fn=text,
+                            recent=recent,
                         )
                         # Commit per-winner so the connection returns to `idle`
                         # (NOT `idle in transaction`) during the next winner's

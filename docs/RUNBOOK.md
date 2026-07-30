@@ -1207,6 +1207,57 @@ ssh ralph-discovery "cd ~/live/ralph-trades-v3 && \
 
 Override the path with `WEEKEND_REFRESH_COVERAGE_LEDGER` if needed.
 
+### Regime transitions — which winners stopped working, and which started again (#1343)
+
+The sweep's *point* is not the current score, it is the transition. Two views over
+the append-only `winner_score_history` answer it:
+
+```bash
+# One winner's recency series, newest first.
+PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c "
+  SELECT computed_at::date, recent_score, recent_net_profit, recent_total_trades, regime_state
+  FROM winner_recency_timeline WHERE winner_id = '<uuid>'
+  ORDER BY computed_at DESC LIMIT 30;"
+
+# Everything that flipped in the last week, across the whole population.
+PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c "
+  SELECT w.name, t.transition, t.transition_at::date,
+         t.from_recent_net_profit, t.to_recent_net_profit, t.to_recent_total_trades
+  FROM winner_regime_transitions t JOIN winners w ON w.id = t.winner_id
+  WHERE t.transition_at > now() - interval '7 days'
+  ORDER BY t.transition_at DESC;"
+```
+
+**The verdict is net dollars over a 10-trade floor, never the score band.** Both
+directions of that trap are live on prod: `Cosmic Defender-daad` scored 21.5 (the
+"critical" band) at **+$2,775 over 349 trades** and was correctly kept, while
+`Phantom Hawk` scored 0.0 at **−$3,321 over 116 trades** and was correctly killed.
+A 0.0 over four trades is a thin sample — `insufficient`, not `not_working`.
+Observations that cannot arbitrate (`insufficient`, `unmeasured`) are **skipped**
+rather than treated as a state, so one quiet day cannot manufacture a
+`working → insufficient → working` pair of phantom transitions.
+
+**Read `recent_net_profit`, never `net_profit`.** The bare
+`net_profit` / `total_trades` / `win_rate` / `data_days` columns are FRESH-window
+figures despite their names, and the fresh window's span is not constant — the same
+winner carries `data_days` 481 on one row and 28 on another when the cache span
+degrades. Comparing those across rows produces garbage. The `recent_*` columns
+(added 2026-07-30) are the only trailing-30-day figures.
+
+**History starts 2026-07-30.** The 83k pre-existing rows retain `recent_score` but
+no 30-day dollars, so they read as `unmeasured`. No backfill is possible —
+synthesizing them from the fresh-window columns is exactly the bug above.
+
+**Retention policy (AC9): keep everything, revisit at 25 GB.** Measured
+2026-07-29: 83,555 rows occupy 20 MB total (11 MB heap + 8 MB index) = **245
+bytes/row**; the five new columns add ~20 bytes → ~265. At 28,014 winners × daily
+that is **10.2M rows and ~2.7 GB per year**, against 113 GB free on ralph-live
+(42% used). Full retention is affordable for well over a decade, and since
+transition detection needs the *whole* series, aggregation would defeat the
+feature. No pruning job is scheduled. Revisit only if the table passes 25 GB, and
+then downsample the *interior* of quiet runs (keep every row within 7 days of a
+transition) rather than truncating by age, which would silently erase old regimes.
+
 Under the daily cadence the Sat/Sun 14:00 catch-up timers are a deep-failure
 net, not a routine participant: every successful daily sweep refreshes the
 completion marker, so the catch-up's 96-hour skip guard keeps it inert until
