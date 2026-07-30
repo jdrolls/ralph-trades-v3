@@ -3,18 +3,36 @@
 V3.10: Maintains original pandas implementation (time-based, not compute-bound).
 """
 
+import numpy as np
 import pandas as pd
 from typing import Dict, Union
 from . import BaseStrategy, extract_df
+
+
+# asian_start, london_start, and the entry window are ET-based by design,
+# matching vectorized.py's SESSION_CLOSE_HOUR session-close mask.
+SESSION_TZ = "America/New_York"
+
+
+def _et_hours(index) -> np.ndarray:
+    """Return index hours as ET numpy integers; naive timestamps are UTC."""
+    times_idx = pd.DatetimeIndex(index)
+    if times_idx.tzinfo is None:
+        times_et = times_idx.tz_localize("UTC").tz_convert(SESSION_TZ)
+    else:
+        times_et = times_idx.tz_convert(SESSION_TZ)
+    return np.asarray(times_et.hour, dtype=np.int64)
 
 
 class SessionMomentumStrategy(BaseStrategy):
     """
     Session Momentum Strategy.
 
-    Exploits the Asian to London session transition.
-    Calculates Asian session range, then trades breakouts in the first hour of London.
-    Captures institutional flow at session open.
+    Exploits the Asian (22:00-03:00 ET) to London (03:00 ET) session transition.
+    Calculates the Asian session range, then trades breakouts in the first hour of London.
+    Captures institutional flow at session open. #1367: interpreting these ET parameters
+    as UTC made two of three legal london_start values structurally unreachable under
+    the ET session-close mask.
 
     Note: This strategy is time-based rather than indicator-based,
     so Numba optimization provides minimal benefit.
@@ -49,14 +67,10 @@ class SessionMomentumStrategy(BaseStrategy):
         london_start = int(params.get("london_start", 3))
         entry_window_min = int(params.get("entry_window_min", 60))
 
-        # Get hour from index
-        if hasattr(df.index, "hour"):
-            hour = df.index.hour
-        else:
-            hour = pd.to_datetime(df.index).hour
+        hour = _et_hours(df.index)
 
-        # Asian session: 22:00 - 03:00 (next day)
-        # London session starts: 03:00
+        # Asian session: 22:00 - 03:00 ET (next day)
+        # London session starts: 03:00 ET
         is_asian = (hour >= asian_start) | (hour < london_start)
         is_london_open = (hour >= london_start) & (
             hour < london_start + (entry_window_min // 60) + 1
