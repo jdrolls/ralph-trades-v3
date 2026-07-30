@@ -72,13 +72,15 @@ def _run(pairs, tick=ES_TICK, sl=ES_SL, tp=ES_TP, exclusion=False, min_matched=N
         "session_bars": [100.0, 101.0, 100.5, 102.0],
     }
     return ev.accumulate_window(
-        [session], BAND, tick, 120, False,
+        sessions=[session],
+        band_ticks=BAND,
+        tick_size=tick,
+        timing_tol_secs=120,
+        roll_intersected=False,
         min_matched=(len(pairs) if min_matched is None else min_matched),
-        expected_lag_secs=900.0,
-        # No lag series and next_bar_open => the adjusted model coincides with raw, so these
-        # tests isolate the FLIP behaviour from the #1166/#1168 two-model machinery.
-        lag_price_move_fn=None, entry_timing_mode="next_bar_open", lag_aware=False,
-        sl_ticks=sl, tp_ticks=tp, bracket_flip_exclusion=exclusion,
+        sl_ticks=sl,
+        tp_ticks=tp,
+        bracket_flip_exclusion=exclusion,
     )
 
 

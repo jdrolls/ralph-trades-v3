@@ -40,10 +40,10 @@ DEFAULT_MIS_PAIRING_DIVERGENCE_MULT = _classifier.DEFAULT_MIS_PAIRING_DIVERGENCE
 
 _REQUIRED_TOKENS = frozenset({
     "seat", "sess", "tier", "dir", "basis", "bt_e", "lv_e", "bt_x", "lv_x",
-    "d_e", "d_x", "d_e_adj", "d_x_adj", "bt_t", "lv_t", "dt_s",
+    "d_e", "d_x", "d_x_adj", "bt_t", "lv_t", "dt_s",
 })
 _FLOAT_TOKENS = frozenset({
-    "basis", "bt_e", "lv_e", "bt_x", "lv_x", "d_e", "d_x", "d_e_adj", "d_x_adj",
+    "basis", "bt_e", "lv_e", "bt_x", "lv_x", "d_e", "d_x", "d_x_adj",
 })
 _OPTIONAL_FLOAT_TOKENS = frozenset({"bt_t", "lv_t", "dt_s"})
 # #1265/#1271: the scorer emits the gate deltas it ACTUALLY scored. Retaining them verbatim is
@@ -140,7 +140,7 @@ def _malformed_row(
             "band_ticks": band_ticks, "leg_tolerance_ticks": leg_tolerance_ticks,
             "mis_pairing_divergence_mult": mis_pairing_divergence_mult,
         },
-        "deltas": {"d_e": None, "d_x": None, "d_e_adj": None, "d_x_adj": None},
+        "deltas": {"d_e": None, "d_x": None, "d_x_adj": None},
         "gate": {"d_e_gate": None, "d_x_gate": None, "present": False},
         "timing": {"bt_t": None, "lv_t": None, "dt_s": None},
         "classification": classification,
@@ -285,7 +285,7 @@ def _row_for_pair(
         "direction": pair["direction"],
         "bt_dir": pair["bt_dir"],
         "inputs": inputs,
-        "deltas": {key: pair[key] for key in ("d_e", "d_x", "d_e_adj", "d_x_adj")},
+        "deltas": {key: pair[key] for key in ("d_e", "d_x", "d_x_adj")},
         # #1265/#1271: the scorer's own gated values, verbatim. `present` distinguishes "the
         # scorer scored 0.0" from "this dump predates gate emission" — without it a null reads
         # as agreement and the corpus silently understates fill-model divergence.

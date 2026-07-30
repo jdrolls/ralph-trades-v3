@@ -140,42 +140,17 @@ not bar-proportional — which is the premise `_expected_entry_lag_secs` gets wr
 (it returns the entry bar period, 300s/900s). Its tail *is* bar-proportional, because a
 coarse bucket can complete late, but its centre is not.
 
-## Consequence for the `_lag` clamp — and one refuted issue-body claim
+## Consequence for the historical entry model
 
-`accumulate_window` clamps the lag-price-move credit to
-`expected_lag_secs + timing_tol_secs` — 480s for a 5m seat, 1080s for a 15m one. A Mode-2
-pair would therefore receive price-move credit for a whole extra bar of drift: the
-reference price advanced to where the market actually was when the late fill happened, so
-the gate would see ~0 slippage on a trade that was a full bar late.
+**Superseded by #1359 (live behavior).** This analysis predates removal of the
+lag-adjusted ENTRY surface. Live scoring now always uses the next-bar-open entry
+reference; only evidence-backed EXIT anchoring remains. The measurements and timing
+attribution above remain historical evidence, not a description of the current entry gate.
 
-**But that clamp is currently INERT, fleet-wide.** The issue body asserts "the `_lag`
-clamp then converts their offset into apparent price drift" as a live mechanism. It is
-not one today:
-
-* `_lag_adjust_active` requires `_backtest_entry_semantic(...) == BT_ENTRY_SIGNAL_CLOSE`
-  whenever #1323's `htf_entry_index_fix` path is on (`execution_verify.py:1012`);
-* `_backtest_entry_semantic` returns `BT_ENTRY_NEXT_BAR_OPEN` unconditionally
-  (`execution_verify.py:367`) — `vectorized.py` has no signal-close fill path;
-* so `_lag_adjust_active` is False for every seat, and the whole
-  `if _lag_adjust_active:` block — including the `_lag` clamp — never executes.
-
-Confirmed on the artifact: `entry_model_selected` is `"raw"` for **416 of 416** scored
-seats in `/tmp/ev_hist_1323_after.jsonl`; zero `"lag_adjusted"`. #1323 step 3 (PR #1332)
-disabled the entry lag-adjustment fleet-wide as a side effect.
-
-Two consequences:
-
-1. **A Mode-2 pair's drift already lands in the fill delta as raw slippage today.** The
-   "never clamped into a price delta" acceptance criterion is satisfied by the current
-   `raw` model; the clamp hardening below keeps it satisfied if the lag model is ever
-   re-enabled, and must land *before* `_expected_entry_lag_secs` is retuned.
-2. **The live masking mechanism is the tier classifier, not the clamp.**
-   `classify_trade_tier` scores `timing_ok` as
-   `_lag_interval_distance(dt, expected_lag=300) <= 180`, and `_lag_interval_distance` is
-   flat 0 across the whole `[0, expected_lag]` plateau — so a +270s one-bar-late entry
-   reads as perfectly on time and still classifies **T1**. Nothing counts it, nothing
-   names it. That is the real gap, and it is what the `late_entry_*` diagnostics added
-   here close.
+The live masking mechanism discussed here was the tier classifier, not an entry reference:
+`classify_trade_tier` scored `timing_ok` against the bar-wide interval, so a +270s
+one-bar-late entry could still classify **T1**. The separate physical timing envelope
+addresses that timing concern.
 
 Tightening the tier window is deliberately NOT done here: it would move ~6.4% of fleet
 pairs T1→T2 and is the `_expected_entry_lag_secs` correction the issue scopes to #1323

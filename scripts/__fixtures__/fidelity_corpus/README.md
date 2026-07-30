@@ -15,8 +15,9 @@ neither of which is in scope here.
 ## Gate provenance (#1265 / #1271) — read before using this corpus for calibration
 
 Since #1271 the scorer emits `d_e_gate` / `d_x_gate`: the fill deltas it **actually gated**,
-as opposed to the raw and lag-adjusted values it also prints. Every row carries them in a
-`gate` block, and the summary carries `gate_present_rows` plus a `gate_blind` flag.
+as opposed to raw diagnostics and the anchored EXIT diagnostic it also prints. Every row
+carries them in a `gate` block, and the summary carries `gate_present_rows` plus a
+`gate_blind` flag.
 
 This matters because re-deriving the gated value offline (as `min(raw, adj, key=abs)`) is
 what froze the #1246 calibration harness at one fill model — it produced a byte-identical
@@ -188,7 +189,7 @@ produced it, and the per-leg deltas — a label with no recorded inputs is not a
 - `seat_id`, `session_date`, `tier`, `direction`, `bt_dir`, `source_line_no`
 - `inputs` — `bt_e`, `bt_x`, `lv_e`, `lv_x`, `basis`, `tick_size`, `sl_ticks`, `tp_ticks`,
   plus the effective `band_ticks` / `leg_tolerance_ticks` thresholds
-- `deltas` — `d_e`, `d_x`, `d_e_adj`, `d_x_adj` (raw and #1166 lag-adjusted, both legs)
+- `deltas` — `d_e`, `d_x`, `d_x_adj` (raw ENTRY/EXIT values plus the anchored EXIT diagnostic)
 - `gate` — `d_e_gate`, `d_x_gate` (the values the scorer actually gated, #1271), plus
   `present`. `present` distinguishes "the scorer gated 0.0" from "this dump predates gate
   emission"; conflating the two reads as agreement and understates fill-model divergence

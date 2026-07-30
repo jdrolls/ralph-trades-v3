@@ -36,7 +36,7 @@ def scored_row(seat: int, label: str, d_e: float, d_x: float) -> dict:
         "seat_id": seat,
         "label": label,
         "gate": {"d_e_gate": d_e, "d_x_gate": d_x, "present": True},
-        "deltas": {"d_e": d_e, "d_x": d_x, "d_e_adj": d_e, "d_x_adj": d_x},
+        "deltas": {"d_e": d_e, "d_x": d_x, "d_x_adj": d_x},
     }
 
 
@@ -45,7 +45,7 @@ def flip_row(seat: int, bt_leg: str, live_leg: str) -> dict:
         "seat_id": seat,
         "label": BRACKET_FLIP,
         "gate": {"d_e_gate": 0.0, "d_x_gate": 63.0, "present": True},
-        "deltas": {"d_e": 0.0, "d_x": 63.0, "d_e_adj": 0.0, "d_x_adj": 63.0},
+        "deltas": {"d_e": 0.0, "d_x": 63.0, "d_x_adj": 63.0},
         "classification": {"label": BRACKET_FLIP, "bt_leg": bt_leg, "live_leg": live_leg},
     }
 
@@ -63,7 +63,7 @@ def corpus_row(seat: int, bt_e: float, bt_x: float, lv_e: float, lv_x: float, bt
                    "leg_tolerance_ticks": tol},
         "gate": {"d_e_gate": (lv_e - bt_e) / tick, "d_x_gate": (lv_x - bt_x) / tick, "present": True},
         "deltas": {"d_e": (lv_e - bt_e) / tick, "d_x": (lv_x - bt_x) / tick,
-                   "d_e_adj": (lv_e - bt_e) / tick, "d_x_adj": (lv_x - bt_x) / tick},
+                   "d_x_adj": (lv_x - bt_x) / tick},
     }
 
 

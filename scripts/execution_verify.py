@@ -360,45 +360,19 @@ def _lag_interval_distance(delta_secs, expected_lag_secs):
 
 
 BT_ENTRY_NEXT_BAR_OPEN = "next_bar_open"
-BT_ENTRY_SIGNAL_CLOSE = "signal_close"  # not produced by any current backtest path
 
 
 def _backtest_entry_semantic(strategy_type_id, params) -> str:
-    """What instant does the BACKTEST model the entry fill at?
+    """Return the vectorized backtest's sole entry-fill semantic.
 
-    This is NOT `live_strategies.entry_timing_mode` — that column controls how the LIVE
-    EXECUTOR dispatches (executor.py:3282) and says nothing about the backtest. Selecting a
-    fidelity model off it (issue #1323) branched the whole lag/anchor adjustment on a label
-    that misdescribes the backtest for 100% of seats.
-
-    `engine/src/backtest/vectorized.py` fills at `opens[i + entry_offset]` — the OPEN of the
-    bar following the signal bar — for every strategy shape. There is no signal-close fill path.
-    This return must be revisited if vectorized.py ever grows a genuine signal-close fill mode.
+    Issue #1359 deliberately removed the lag-adjusted entry model because
+    `engine/src/backtest/vectorized.py` has exactly one fill behavior:
+    `opens[i + entry_offset]`, the next bar's open. If vectorized.py gains a genuine
+    signal-close fill mode, re-derive an entry-lag model deliberately; do not resurrect
+    the removed implementation from git.
     """
-    # Keep this seam strategy-shaped even though every current vectorized path shares the
-    # same next-bar-open behavior. `strategy_type_id` and `params` become meaningful only when
-    # the backtester actually supports a distinct fill semantic.
+    # Kept strategy-shaped so a future real semantic split has an explicit tripwire seam.
     return BT_ENTRY_NEXT_BAR_OPEN
-
-
-def _use_backtest_entry_semantic(override="auto") -> bool:
-    """Whether this run should use the backtester semantic instead of the legacy label.
-
-    `auto` follows Step 2's htf_entry_index_fix rollout flag. The sibling branch may not yet
-    provide that setting, so an unavailable config import or attribute deliberately preserves
-    the legacy path. The explicit CLI modes are re-score controls and never consult config.
-    """
-    if override == "legacy":
-        return False
-    if override == "next_bar_open":
-        return True
-    if override != "auto":
-        return False
-    try:
-        from src.config import get_settings  # type: ignore
-        return bool(getattr(get_settings(), "htf_entry_index_fix"))
-    except (ImportError, AttributeError):
-        return False
 
 
 def _expected_entry_lag_secs(strategy_type_id, params) -> float:
@@ -475,75 +449,6 @@ def _physical_entry_lag_secs(entry_bar_secs) -> float:
     if not math.isfinite(entry_bar_secs) or entry_bar_secs <= 0.0:
         return MEASURED_PHYSICAL_ENTRY_LAG_SECS
     return min(MEASURED_PHYSICAL_ENTRY_LAG_SECS, 0.5 * entry_bar_secs)
-
-
-def _load_1m_close_points(instrument_id):
-    """#1166: sorted (epoch_s, close) points from the backtest's own 1m bar source, for the
-    lag-aware fill-delta reference. Each close is stamped at its bar's CLOSE instant
-    (index + 60s; the DataLoader index is the bar open). The exact label convention matters
-    little for the MOVE estimate (both endpoints shift together under a trend), but it is
-    fixed here so the model is deterministic. Fail-safe by contract: any import/load failure
-    returns None (callers fall back to the raw, un-adjusted delta — missing data must NEVER
-    loosen the gate). Mirrors _load_session_closes' loader usage (cache-hit on second load).
-    """
-    symbol = str(instrument_id).split(".")[0]
-    try:
-        from src.data.loader import DataLoader
-        df = DataLoader().get_data(symbol)
-        if df is None or getattr(df, "empty", True) or "Close" not in df.columns:
-            print(f"WARN: #1166 1m closes unavailable for {symbol} — "
-                  f"fill-delta lag adjustment degrades to raw")
-            return None
-        idx = df.index
-        try:
-            if getattr(idx, "tz", None) is not None:
-                idx = idx.tz_convert("UTC").tz_localize(None)
-        except (TypeError, AttributeError):
-            pass
-        points = []
-        closes = df["Close"].to_numpy()
-        for ts, close in zip(idx, closes):
-            epoch = _epoch_seconds(ts)
-            if epoch is None or not _is_finite_number(close):
-                continue
-            points.append((float(epoch) + 60.0, float(close)))
-        points.sort(key=lambda p: p[0])
-        return points or None
-    except Exception as exc:
-        print(f"WARN: #1166 1m close load failed for {symbol}: {exc} — "
-              f"fill-delta lag adjustment degrades to raw")
-        return None
-
-
-def _lag_price_move(points, t0_s, t1_s):
-    """#1166: estimated market move between two instants, linearly interpolated on the 1m
-    close series. Returns 0.0 (raw fallback) when points are absent, either instant falls
-    outside the series, or any input is non-finite — the adjustment only ever rests on real
-    observed bars. Interpolation between consecutive closes stays within [min, max] of the
-    bracketing closes by construction, so the estimate cannot overshoot the observed range.
-    """
-    import bisect
-    if not points or not _is_finite_number(t0_s) or not _is_finite_number(t1_s):
-        return 0.0
-    times = [p[0] for p in points]
-
-    def _at(t):
-        i = bisect.bisect_left(times, t)
-        if i < len(points) and times[i] == t:
-            return points[i][1]
-        if i <= 0 or i >= len(points):
-            return None
-        (ta, pa), (tb, pb) = points[i - 1], points[i]
-        if tb <= ta:
-            return pa
-        frac = (t - ta) / (tb - ta)
-        return pa + frac * (pb - pa)
-
-    p0 = _at(float(t0_s))
-    p1 = _at(float(t1_s))
-    if p0 is None or p1 is None:
-        return 0.0
-    return p1 - p0
 
 
 def classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs,
@@ -783,33 +688,8 @@ def _build_session_pairs(bt_entries_day, bt_trades_day, live_trades_day, mapped_
     return pairs
 
 
-# #1265: this is the ONE place that decides which fill-delta value the execution-fidelity gate
-# scores. It is a named seam so an A/B fill-model change (#1247) swaps one function instead of
-# being re-derived by every offline consumer, and so --dump-pairs d_e_gate/d_x_gate fields are
-# provably the gated value rather than a coincidentally-equal recomputation. Shipped model is min
-# |delta| (#1168 entry, #1166 leg 2 exit).
-def select_gated_entry_delta(raw_delta, adjusted_delta, *, evidence_based=False):
-    """Select the entry fill-delta value consumed by the execution-fidelity gate.
-
-    #1265 made this the single seam every gated value flows through, so d_e_gate reports
-    the model that actually scored rather than a recomputation. #1247 makes the SELECTION
-    evidence-based instead of magnitude-based:
-
-    * evidence_based — the lag model is applied with the MEASURED lag and left to stand.
-      At ~zero observed lag `_adj_move` is ~0 so it degrades to the raw delta by
-      construction, and `_lag_price_move` already returns 0.0 when bar data is missing.
-      No magnitude escape hatch.
-    * otherwise — the pre-#1247 min-abs mixture, byte-for-byte, as a one-cycle rollback.
-
-    min(|raw|,|adj|) per pair was never order-safe: the median of per-pair minima is
-    bounded by neither single-model median, so it produced medians WORSE than the better
-    model (false fail) and zeroed genuine divergence (false pass).
-    """
-    if evidence_based:
-        return adjusted_delta
-    return min((raw_delta, adjusted_delta), key=abs)
-
-
+# #1265: the exit seam remains the one place that selects a gated exit delta. The entry
+# leg has one model after #1359, so its raw delta is appended directly.
 def select_gated_exit_delta(raw_delta, adjusted_delta, *, evidence_based=False,
                             exit_model=None):
     """Select the exit fill-delta value consumed by the execution-fidelity gate.
@@ -927,24 +807,13 @@ def classify_bracket_flip(bt_entry, bt_exit, live_entry, live_exit, bt_dir, tick
 def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_intersected,
                       min_matched=DEFAULT_MIN_MATCHED, cross_seat=False,
                       expected_lag_secs=0.0,
-                      lag_price_move_fn=None, entry_timing_mode="signal_close",
-                      lag_aware=True,
                       # #1245: per-pair observability. `dump_pairs` prints one PAIR line per
-                      # scored pair (see the `--dump-pairs` flag); `seat_id` only labels those
-                      # lines. Both default off/None so every existing caller — including the
-                      # positional legacy ones — is byte-identical.
+                      # scored pair; `seat_id` only labels those lines.
                       dump_pairs=False, seat_id=None, evidence_based=True,
-                      # #1248 (M1): bracket geometry from the winner's `parameters`, plus the
-                      # exclusion flag. Kept LAST and defaulted so every existing caller —
-                      # including the positional ones in the tests — is byte-identical, and so a
-                      # seat with no configured bracket degrades to today's behaviour exactly.
                       sl_ticks=None, tp_ticks=None,
                       bracket_flip_exclusion=False,
                       bracket_flip_tol_ticks=DEFAULT_BRACKET_FLIP_TOL_TICKS,
-                      # #1323: auto follows htf_entry_index_fix; legacy / next_bar_open are
-                      # explicit re-score overrides. Kept last for positional compatibility.
-                      backtest_entry_semantic="auto", strategy_type_id=None, params=None,
-                      *, physical_lag_secs=None, late_entry_clamp=True,
+                      *, physical_lag_secs=None,
                       # #1323 step 2: judge tier TIMING against the measured physical envelope
                       # instead of the bar-wide pairing window. False is the one-flag rollback.
                       physical_timing_envelope=True) -> dict:
@@ -1009,27 +878,13 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     # _result; both None when no scored pairs (mirrors live_pnl/bt_pnl -> gate skipped).
     entry_fill_deltas = []
     exit_fill_deltas = []
-    # #1166: raw (un-adjusted) siblings of the two lists above, kept for observability. The
-    # GATE consumes the adjusted medians; the raw medians ride along in the result/reason so
-    # a lag-adjusted pass is always auditable against what the raw model would have said.
+    # The raw/gated pair is a stable output contract shared with the exit leg. On ENTRY the
+    # lists are equal by construction after #1359; exit keeps raw versus anchored diagnostics.
     entry_fill_deltas_raw = []
     exit_fill_deltas_raw = []
-    # #1339: entry lateness over the same non-flip-excluded pairs as the fill-delta series.
-    # Recording it under both clamp models makes the lag-credit change directly auditable.
     entry_lateness_secs = []
     late_entry_pairs = 0
-    # #1245: PURE-ADJUSTED siblings. Before #1247 the gate read the MIXTURE (entry/exit_fill_deltas
-    # = min(|raw|,|adjusted|) per pair); the raw lists above record what the un-adjusted model
-    # would have said. Neither answers "what would a CONSISTENTLY-applied adjusted model say?",
-    # so a breach could not be attributed to the adjusted model versus the per-pair mixing itself
-    # (the #1247/M3 order-safety question). These lists close that gap. Observability only —
-    # nothing gates on them. When the adjustment is inactive both models coincide, so the raw
-    # value is appended and median_adj == median_raw by construction.
-    entry_fill_deltas_adj = []
     exit_fill_deltas_adj = []
-    # #1245: how often the mixture actually preferred the adjusted value (abs(adj) < abs(raw)).
-    # A leg where this is 0 is scored purely raw regardless of the adjustment being ON.
-    n_entry_adj_selected = 0
     n_exit_adj_selected = 0
     # #1248 (M1): bracket-outcome flip accounting. Every pair that reaches the fill-delta block is
     # a flip CANDIDATE — that count is the stable denominator for the flip rate, so the rate reads
@@ -1045,32 +900,12 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     # which would make the whole exclusion a silent no-op (the #533 dead-gate class).
     bracket_flip_unclassifiable_pairs = 0
     _bracket_exclusion_active = bool(bracket_flip_exclusion)
-    # #1323: until htf_entry_index_fix is enabled, retain the legacy executor-dispatch-label
-    # branch byte-for-byte. Once enabled (or explicitly forced for a re-score), choose from the
-    # backtest fill semantic instead: current vectorized backtests are always next-bar-open.
-    if _use_backtest_entry_semantic(backtest_entry_semantic):
-        _lag_adjust_active = (
-            bool(lag_aware)
-            and _backtest_entry_semantic(strategy_type_id, params) == BT_ENTRY_SIGNAL_CLOSE
-        )
-    else:
-        _lag_adjust_active = bool(lag_aware) and (entry_timing_mode or "signal_close") == "signal_close"
-    # #1247: initialised before _result() closes over the evidence provenance below.
+    # #1247: initialized before _result() closes over the exit evidence provenance below.
     n_exit_bracket = 0
     n_exit_flatten = 0
     n_exit_unresolved = 0
-    entry_model_selected = "lag_adjusted" if _lag_adjust_active else "raw"
     seat_exit_model = "absolute"
-    # #1339: PAIRING keeps the bar-wide expected interval (upstream, in _map_bt_to_live); this
-    # market-drift credit is capped at the measured physical envelope. Missing physical input
-    # deliberately preserves the byte-identical legacy credit ceiling. (#1323 step 2 moved the
-    # TIER TIMING interval onto the same envelope — see tier_timing_lag_secs below.)
-    if late_entry_clamp and physical_lag_secs is not None:
-        lag_price_move_credit_ceiling = float(physical_lag_secs)
-    else:
-        lag_price_move_credit_ceiling = float(expected_lag_secs) + float(timing_tol_secs)
-    # #1339: reporting remains active under either clamp model; a missing physical input uses the
-    # measured fleet envelope as its diagnostic late-entry threshold.
+    # #1339: entry lateness remains diagnostic only; its threshold is the measured envelope.
     late_entry_threshold_secs = (
         MEASURED_PHYSICAL_ENTRY_LAG_SECS
         if physical_lag_secs is None else float(physical_lag_secs)
@@ -1118,18 +953,13 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             _percentile([abs(x) for x in entry_fill_deltas], 95) if entry_fill_deltas else None)
         exit_fill_delta_p95_ticks = (
             _percentile([abs(x) for x in exit_fill_deltas], 95) if exit_fill_deltas else None)
-        # #1245: pure-adjusted medians + raw/adjusted p95 siblings. Same None-on-empty discipline
-        # as every sibling above (never a fabricated 0.0). DISPLAY/AUDIT ONLY — no gate reads
-        # these; they exist so a breach can be attributed to the adjusted model versus the
-        # per-pair mixture the gate actually consumes.
-        median_entry_fill_delta_ticks_adj = _median(entry_fill_deltas_adj) if entry_fill_deltas_adj else None
+        # Entry's gated and raw series are equal by construction. The exit retains its
+        # pure-anchored sibling because bracket exits have a second physical reference.
         median_exit_fill_delta_ticks_adj = _median(exit_fill_deltas_adj) if exit_fill_deltas_adj else None
         entry_fill_delta_p95_ticks_raw = (
             _percentile([abs(x) for x in entry_fill_deltas_raw], 95) if entry_fill_deltas_raw else None)
         exit_fill_delta_p95_ticks_raw = (
             _percentile([abs(x) for x in exit_fill_deltas_raw], 95) if exit_fill_deltas_raw else None)
-        entry_fill_delta_p95_ticks_adj = (
-            _percentile([abs(x) for x in entry_fill_deltas_adj], 95) if entry_fill_deltas_adj else None)
         exit_fill_delta_p95_ticks_adj = (
             _percentile([abs(x) for x in exit_fill_deltas_adj], 95) if exit_fill_deltas_adj else None)
         # #1248 (M1): flip rate over the STABLE candidate denominator (see the counter comment),
@@ -1156,16 +986,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             "median_exit_fill_delta_ticks_raw": median_exit_fill_delta_ticks_raw,
             "entry_fill_delta_p95_ticks": entry_fill_delta_p95_ticks,
             "exit_fill_delta_p95_ticks": exit_fill_delta_p95_ticks,
-            # #1245 observability (never gated on): the pure-adjusted model's center and tail,
-            # the raw model's tail, how often the mixture preferred the adjusted value, and the
-            # scored-pair count the three models share as a denominator.
-            "median_entry_fill_delta_ticks_adj": median_entry_fill_delta_ticks_adj,
             "median_exit_fill_delta_ticks_adj": median_exit_fill_delta_ticks_adj,
             "entry_fill_delta_p95_ticks_raw": entry_fill_delta_p95_ticks_raw,
             "exit_fill_delta_p95_ticks_raw": exit_fill_delta_p95_ticks_raw,
-            "entry_fill_delta_p95_ticks_adj": entry_fill_delta_p95_ticks_adj,
             "exit_fill_delta_p95_ticks_adj": exit_fill_delta_p95_ticks_adj,
-            "n_entry_adj_selected": n_entry_adj_selected,
             "n_exit_adj_selected": n_exit_adj_selected,
             "n_scored_pairs": len(entry_fill_deltas_raw),
             # #1339: late-entry diagnostics are independent of the selected credit model.
@@ -1177,17 +1001,13 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                 _median(entry_lateness_secs) if entry_lateness_secs else None),
             "p95_entry_lateness_secs": (
                 _percentile(entry_lateness_secs, 95) if entry_lateness_secs else None),
-            "physical_lag_secs": lag_price_move_credit_ceiling,
-            "late_entry_clamp": bool(late_entry_clamp),
+            "physical_lag_secs": late_entry_threshold_secs,
             # #1323 step 2: the interval the T1/T2 timing judgment was scored against, and how
             # many scored pairs the bar-wide window would have passed but this one does not.
             "tier_timing_lag_secs": tier_timing_lag_secs,
             "physical_timing_envelope": bool(physical_timing_envelope),
             "timing_demoted_pairs": timing_demoted_pairs,
-            # #1247: which model each leg was scored against, and the physical evidence
-            # split that chose the exit model. Recorded so a verdict can be audited without
-            # re-running the scorer.
-            "entry_model_selected": entry_model_selected,
+            # #1247: the physical exit evidence split is recorded for auditability.
             "exit_model_selected": seat_exit_model,
             "n_exit_bracket": n_exit_bracket,
             "n_exit_flatten": n_exit_flatten,
@@ -1287,9 +1107,7 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     seat_exit_model = ("bracket"
                        if n_exit_bracket > (n_exit_flatten + n_exit_unresolved)
                        else "absolute")
-    entry_model_selected = "lag_adjusted" if _lag_adjust_active else "raw"
     if not evidence_based:
-        entry_model_selected = "mixture"
         seat_exit_model = "mixture"
 
     # Span start = earliest session_date among sessions holding a SELECTED pair, computed in the
@@ -1417,136 +1235,26 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             entry_lateness_secs.append(_entry_lateness)
                             if _late_entry:
                                 late_entry_pairs += 1
-                    if _lag_adjust_active:
-                        # #1166 leg 1 — LAG-AWARE ENTRY. The BT counterfactual fills at the
-                        # idealized next-bar-open price; a signal_close live entry physically
-                        # cannot fill before signal-compute + order round-trip (~seconds). On a
-                        # trending bar that timing gap IS the raw drift. Reference the market's
-                        # own move over the pair's ACTUAL lag (clamped to the expected window)
-                        # and score the live fill against the price that was attainable then.
-                        # lag_price_move_fn returns 0.0 on any missing/out-of-range data, so
-                        # absent bars degrade to the RAW delta.
-                        #
-                        # #1168 — TWO-MODEL ENTRY (mirrors the anchor-aware exit leg below).
-                        # Two references exist for the same entry pair and the data cannot
-                        # distinguish which the live fill actually tracked:
-                        #   * RAW: live filled at the BT idealized next-bar-open price (fast fill,
-                        #     no material lag) — reference = bt_entry unchanged (_raw_entry).
-                        #   * LAG-ADJUSTED: the fill lagged and the market moved during it —
-                        #     reference = bt_entry + lag_move (_lag_adjusted_entry).
-                        # Scoring a raw-clean entry (live == BT idealized, _raw_entry ~ 0) ONLY
-                        # against the lag model FABRICATES a divergence on a trending bar: the lag
-                        # move is subtracted even though the fill demonstrably landed at the
-                        # idealized price. Symmetric abs(median)>band then exec_fails favorable,
-                        # net-profitable breakout seats (#1168: seats 255/256/257 — raw entry
-                        # ~0.0t inflated to -14..-29t). #1247 supersedes per-pair selection with
-                        # one evidence-based lag model for the seat. This does
-                        # NOT waive genuine entry basis divergence: a seat whose RAW entry drifts
-                        # (e.g. #1168 seat 384, raw -10.68t with no lag credit) keeps that raw
-                        # magnitude and still breaches. When lag data is absent _adj_move==0.0, so
-                        # both models coincide and this degrades to the RAW delta.
-                        _adj_move = 0.0
-                        if lag_price_move_fn is not None and _is_finite_number(_bt_t) and _is_finite_number(_lv_t):
-                            # #1339: cap only the lag-price-move CREDIT at the measured physical
-                            # envelope; expected_lag_secs remains the bar-wide pairing/tier window.
-                            _lag = min(max(float(_lv_t) - float(_bt_t), 0.0),
-                                       lag_price_move_credit_ceiling)
-                            try:
-                                _adj_move = float(lag_price_move_fn(float(_bt_t), float(_bt_t) + _lag))
-                            except Exception:
-                                _adj_move = 0.0
-                            if not _is_finite_number(_adj_move):
-                                _adj_move = 0.0
-                        _adj_bt_entry = float(_be) + _adj_move
-                        _lag_adjusted_entry = _bt_dir * ((float(_le) - float(basis)) - _adj_bt_entry) / _ts
-                        # #1247 selection lives INSIDE the seam (#1265), so the gated value and
-                        # the d_e_gate the dump reports can never describe different models.
-                        # #1248 + #1265 INTERACTION: the gated value is computed into a LOCAL and
-                        # appended only if the pair survives the flip exclusion. The dump then
-                        # reports the local. Reading entry_fill_deltas[-1] instead — as main did
-                        # before this branch existed — would print the PREVIOUS pair's gate value
-                        # on any line whose own pair was excluded, silently mislabeling exactly
-                        # the rows a labeling pass most wants to see.
-                        _gated_entry = select_gated_entry_delta(
-                            _raw_entry, _lag_adjusted_entry, evidence_based=evidence_based)
-                        _d_e_adj = _lag_adjusted_entry
-                        if not _skip_deltas:
-                            entry_fill_deltas.append(_gated_entry)
-                            # #1245: record the pure-adjusted value and whether the selection
-                            # preferred it. Read-only bookkeeping.
-                            entry_fill_deltas_adj.append(_lag_adjusted_entry)
-                            # #1265: ask the SEAM's own answer ("did the selection reject the raw
-                            # value?") instead of re-deriving abs(adj) < abs(raw); a re-derivation
-                            # would describe the OLD model the moment the seam is swapped.
-                            if _gated_entry != _raw_entry:
-                                n_entry_adj_selected += 1
-                        # #1166 leg 2 — ANCHOR-AWARE EXIT. Two physical exit models exist and
-                        # the pair data cannot distinguish them:
-                        #   * BRACKET (TP/SL): NT ATM tick offsets anchor to the ACTUAL fill,
-                        #     so the live exit mechanically inherits the FULL entry drift
-                        #     (raw price units, direction-agnostic, lag move included) —
-                        #     reference = bt_exit + full_entry_drift.
-                        #   * ABSOLUTE (session-close flatten / signal exit): live and BT exit
-                        #     at the same market moment — reference = bt_exit unchanged.
-                        # abs(median)>band breaches on EITHER leg, so scoring a bracket exit
-                        # against the absolute reference breaches on inherited drift, and
-                        # scoring a flatten exit against the anchored reference FABRICATES a
-                        # divergence. #1247 resolves physical order identity and chooses one
-                        # seat-level model from dominant evidence. Bounded slack: the anchored model grants at
-                        # most the entry drift — which the ENTRY leg has already penalized
-                        # (beyond lag) — so no divergence escapes both legs; a seat with
-                        # clean entries and genuinely divergent exits (the seat-193 shape:
-                        # entry ~0 → both models coincide) still breaches. No bar data
-                        # needed, so this applies even when the lag series is unavailable.
-                        _full_entry_drift = (float(_le) - float(basis)) - float(_be)
-                        _anchored_exit_delta = -_bt_dir * (
-                            (float(_lx) - float(basis)) - (float(_bx) + _full_entry_drift)) / _ts
-                        # #1247: the seat's resolved exit model decides the reference;
-                        # #1265's seam remains the single point every gated value passes.
-                        _gated_exit = select_gated_exit_delta(
-                            _raw_exit, _anchored_exit_delta,
-                            evidence_based=evidence_based, exit_model=seat_exit_model)
-                        _d_x_adj = _anchored_exit_delta
-                        if not _skip_deltas:
-                            exit_fill_deltas.append(_gated_exit)
-                            # #1245: pure-anchored exit sibling + selection count.
-                            exit_fill_deltas_adj.append(_anchored_exit_delta)
-                            # #1265: same coupling as the entry leg — the counter reports the
-                            # seam's actual selection, not a re-derived min-abs comparison.
-                            if _gated_exit != _raw_exit:
-                                n_exit_adj_selected += 1
-                    else:
-                        # #1265: the two models coincide on this branch, so the seam is passed
-                        # the same value twice. Routing it through anyway keeps "every value the
-                        # gate scores came from the seam" true — which is what makes d_e_gate /
-                        # d_x_gate a faithful report of the model rather than a recomputation.
-                        _gated_entry = select_gated_entry_delta(
-                            _raw_entry, _raw_entry, evidence_based=evidence_based)
-                        _gated_exit = select_gated_exit_delta(
-                            _raw_exit, _raw_exit, evidence_based=evidence_based,
-                            exit_model=seat_exit_model)
-                        # #1245: adjustment inactive ('next_bar_open' seats and
-                        # --no-lag-aware-fill-delta) — the two models coincide, so the adjusted
-                        # series IS the raw series. Appending keeps all three lists the same
-                        # length (n_scored_pairs is a shared denominator) and makes
-                        # median_adj == median_raw explicit rather than None-by-omission.
-                        _d_e_adj = _raw_entry
-                        _d_x_adj = _raw_exit
-                        if not _skip_deltas:
-                            entry_fill_deltas.append(_gated_entry)
-                            exit_fill_deltas.append(_gated_exit)
-                            entry_fill_deltas_adj.append(_raw_entry)
-                            exit_fill_deltas_adj.append(_raw_exit)
-                    # #1245: per-pair dump behind --dump-pairs. Everything needed to classify a
-                    # pair by hand (or by #1246's labeling tool) without re-patching this file:
-                    # both sides' four prices, the session basis that was subtracted from both
-                    # legs, the raw and adjusted per-leg deltas, and the timing gap. Emitted
-                    # AFTER both model branches so d_*_adj is always populated. Guarded by the
-                    # flag — absent it, stdout is byte-identical to before.
-                    # #1265: gate fields are read from the appended entry_fill_deltas /
-                    # exit_fill_deltas series, never recomputed, so they follow whichever fill model
-                    # scored either branch. Offline replication must read them instead of re-deriving
-                    # a mixture, which froze the #1246 calibration harness at min-abs.
+                    # #1359 split verdict: #1247's min(|raw|,|adj|) escape question is moot
+                    # on ENTRY (the model was removed) and stands on EXIT (evidence-based
+                    # selection is the live model). Bracket exits retain their independent,
+                    # actual-fill anchor even though entries always score their raw delta.
+                    _gated_entry = _raw_entry
+                    _full_entry_drift = (float(_le) - float(basis)) - float(_be)
+                    _anchored_exit_delta = -_bt_dir * (
+                        (float(_lx) - float(basis)) - (float(_bx) + _full_entry_drift)) / _ts
+                    _gated_exit = select_gated_exit_delta(
+                        _raw_exit, _anchored_exit_delta,
+                        evidence_based=evidence_based, exit_model=seat_exit_model)
+                    _d_x_adj = _anchored_exit_delta
+                    if not _skip_deltas:
+                        entry_fill_deltas.append(_raw_entry)
+                        exit_fill_deltas.append(_gated_exit)
+                        exit_fill_deltas_adj.append(_anchored_exit_delta)
+                        if _gated_exit != _raw_exit:
+                            n_exit_adj_selected += 1
+                    # Per-pair dump: entry is raw by construction; exit includes its anchored
+                    # diagnostic and the gated values that the scorer actually consumed.
                     if dump_pairs:
                         # #1339: use the accounting locals for timing observability; do not
                         # recompute or read a prior accumulator element on an excluded pair.
@@ -1561,7 +1269,6 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             f"bt_e={float(_be):.6g} lv_e={float(_le):.6g} "
                             f"bt_x={float(_bx):.6g} lv_x={float(_lx):.6g} "
                             f"d_e={_raw_entry:+.4f} d_x={_raw_exit:+.4f} "
-                            f"d_e_adj={_d_e_adj:+.4f} "
                             f"d_x_adj={_d_x_adj:+.4f} "
                             # #1265 gate fields, read from the LOCALS the seam produced for THIS
                             # pair rather than from series[-1] — an excluded pair (#1248) never
@@ -1646,15 +1353,8 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                              # positional caller stays byte-compatible. Below this floor the tail
                              # check is skipped (p95 stays a recorded diagnostic).
                              fill_delta_tail_min_matched=DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED,
-                             # #1245: pure-adjusted (consistently-applied model) medians —
-                             # DISPLAY ONLY, same as the raw siblings above. No gate reads them;
-                             # they ride into the reason string so a breach is attributable to
-                             # the adjusted model versus the per-pair mixture the gate consumes.
-                             # Kept LAST so every positional caller stays byte-compatible.
-                             median_entry_fill_delta_ticks_adj=None,
+                             # #1247: pure-anchored exit diagnostic and exit evidence split.
                              median_exit_fill_delta_ticks_adj=None,
-                             # #1247: which model each leg was scored against + the exit evidence split.
-                             entry_model_selected=None,
                              exit_model_selected=None,
                              exit_model_evidence=None,
                              # #1248 (M1): bracket-outcome flip diagnostics + the separate
@@ -1765,10 +1465,7 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
             return f"{base}t"
 
         def _fmt_models():
-            # #1247: the chosen model per leg plus the physical evidence that chose it.
-            # A seat whose exits are 90% bracket / 10% flatten is scored as a bracket seat
-            # with the minority NOTED — never silently mixed.
-            if entry_model_selected is None and exit_model_selected is None:
+            if exit_model_selected is None:
                 return ""
             ev = ""
             if exit_model_evidence:
@@ -1777,8 +1474,7 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                     ev = f" [bracket {int(_b)}/flatten {int(_f)}/unresolved {int(_u)}]"
                 except Exception:
                     ev = ""
-            return (f"; models entry={entry_model_selected or 'n/a'} "
-                    f"exit={exit_model_selected or 'n/a'}{ev}")
+            return f"; exit_model={exit_model_selected}{ev}"
 
         def _fmt_flips():
             # #1248: bracket-outcome flip summary, appended to EVERY fill-delta verdict string
@@ -1819,7 +1515,7 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                         f"exceeds +/-{float(max_fill_delta_ticks):.2f} band over {matched} matched "
                         f"trade(s) — consistent {_direction_word(_median_delta)} fill drift "
                         f"(P&L-orthogonal fidelity; "
-                        f"entry {_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw, median_entry_fill_delta_ticks_adj)} "
+                        f"entry {_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw)} "
                         f"exit {_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw, median_exit_fill_delta_ticks_adj)}{_fmt_models()}; "
                         f"{_fmt_flips()})")
 
@@ -1853,7 +1549,7 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                         f"{matched} matched trade(s) — fat two-sided fill-delta tail"
                         f"{_tail_dir} (P&L-orthogonal "
                         f"fidelity; median entry "
-                        f"{_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw, median_entry_fill_delta_ticks_adj)} "
+                        f"{_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw)} "
                         f"exit {_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw, median_exit_fill_delta_ticks_adj)}{_fmt_models()}; "
                         f"{_fmt_flips()})")
 
@@ -1917,7 +1613,7 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                 # that PASSES while one model zeroes a large divergence (seat 461: exit Δ +0.00t
                 # with raw -25.06t) is exactly the masked-false-pass class #1247 has to surface,
                 # and the pure-adjusted median is what identifies which model did the masking.
-                f"{_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw, median_entry_fill_delta_ticks_adj)}, exit Δ "
+                f"{_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw)}, exit Δ "
                 f"{_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw, median_exit_fill_delta_ticks_adj)}; "
                 # #1248: the VERIFIED string carries the flip summary too — a seat that
                 # graduates BECAUSE flips were excluded must say so on the line that graduates
@@ -2628,29 +2324,14 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # #1248 (M1): the configured bracket offsets that define this seat's TP and SL legs.
         _bracket_sl_ticks, _bracket_tp_ticks = _bracket_ticks_from_params(params)
 
-        # `live_strategies.entry_timing_mode` describes EXECUTOR dispatch ONLY. Never infer a
-        # backtest fill instant from it; use _backtest_entry_semantic once #1323's gated path is on.
-        entry_timing_mode = _row_get(seat, "entry_timing_mode", "signal_close") or "signal_close"
-        lag_aware = not getattr(args, "no_lag_aware_fill_delta", False)
-        evidence_based = not getattr(args, "no_evidence_based_fill_model", False)
-        backtest_entry_semantic = getattr(args, "backtest_entry_semantic", "auto")
-        if _use_backtest_entry_semantic(backtest_entry_semantic):
-            _lag_adjust_active = (
-                lag_aware
-                and _backtest_entry_semantic(strategy_type_id, params) == BT_ENTRY_SIGNAL_CLOSE
+        # #1359 dead-gate guard: a future signal-close backtest must not be silently scored
+        # with this next-bar-open model. Re-derive the entry model before changing this seam.
+        if _backtest_entry_semantic(strategy_type_id, params) != BT_ENTRY_NEXT_BAR_OPEN:
+            raise RuntimeError(
+                "#1359: vectorized backtest entry semantic changed; scorer must not silently "
+                "score a signal-close backtest with a next-bar-open model. Re-derive entry scoring."
             )
-        else:
-            # #1323 rollout OFF: preserve the legacy selection exactly until Step 2 lands.
-            _lag_adjust_active = lag_aware and entry_timing_mode == "signal_close"
-        # The 1m close series comes from the backtest's own bar source (cache-hit after
-        # run_full_backtest); None degrades the entry leg to raw deltas.
-        _lag_points = None
-        if _lag_adjust_active:
-            _lag_points = _load_1m_close_points(instrument_id)
-        lag_price_move_fn = (
-            (lambda t0s, t1s: _lag_price_move(_lag_points, t0s, t1s))
-            if _lag_points else None
-        )
+        evidence_based = not getattr(args, "no_evidence_based_fill_model", False)
 
         cfg = ev._get_instrument_config(instrument_id, slippage_eta)
         if not cfg or not _is_finite_number(cfg.get("tick_size")):
@@ -2810,14 +2491,9 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             min_matched=args.min_matched,
             cross_seat=bool(getattr(args, "cross_seat_fills", False)),
             expected_lag_secs=expected_lag_secs,
-            # #1339: preserve the bar-wide pairing lag above, while capping only price credit.
             physical_lag_secs=physical_lag_secs,
-            late_entry_clamp=not bool(getattr(args, "legacy_lag_clamp", False)),
             # #1323 step 2: same physical envelope, applied to the tier TIMING judgment.
             physical_timing_envelope=not bool(getattr(args, "legacy_timing_envelope", False)),
-            lag_price_move_fn=lag_price_move_fn,
-            entry_timing_mode=entry_timing_mode,
-            lag_aware=lag_aware,
             evidence_based=evidence_based,
             # #1245: per-pair observability, off unless --dump-pairs is passed.
             dump_pairs=bool(getattr(args, "dump_pairs", False)),
@@ -2831,9 +2507,6 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             bracket_flip_exclusion=bool(getattr(args, "bracket_flip_exclusion", False)),
             bracket_flip_tol_ticks=float(getattr(
                 args, "bracket_flip_tol_ticks", DEFAULT_BRACKET_FLIP_TOL_TICKS)),
-            backtest_entry_semantic=backtest_entry_semantic,
-            strategy_type_id=strategy_type_id,
-            params=params,
         )
         if acc.get("error_defer"):
             return _defer_result_dict(seat, "defer: uncomputable matched trade tier", True)
@@ -2866,11 +2539,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             # #1178: min-matched floor on the #9b tail guard (small-N p95 outlier-sensitivity).
             fill_delta_tail_min_matched=getattr(
                 args, "fill_delta_tail_min_matched", DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED),
-            # #1245: pure-adjusted medians for the "(raw X / adj Y)" rendering in breach reasons.
-            median_entry_fill_delta_ticks_adj=acc.get("median_entry_fill_delta_ticks_adj"),
             median_exit_fill_delta_ticks_adj=acc.get("median_exit_fill_delta_ticks_adj"),
-            # #1247: evidence-based model selection provenance for the reason string.
-            entry_model_selected=acc.get("entry_model_selected"),
             exit_model_selected=acc.get("exit_model_selected"),
             exit_model_evidence=(acc.get("n_exit_bracket"), acc.get("n_exit_flatten"),
                                  acc.get("n_exit_unresolved")),
@@ -2926,17 +2595,10 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             # input, surfaced so a seat creeping toward the tail threshold is watchable in dry-runs.
             "entry_fill_delta_p95_ticks": acc.get("entry_fill_delta_p95_ticks"),
             "exit_fill_delta_p95_ticks": acc.get("exit_fill_delta_p95_ticks"),
-            # #1245 diagnostics (not persisted): the pure-adjusted model's center + tail, the raw
-            # model's tail, how often the mixture preferred the adjusted value, and the shared
-            # scored-pair denominator. Lets a breach be attributed to the adjusted model versus
-            # the per-pair mixing without re-patching the scorer (#1244's whole discovery cost).
-            "median_entry_fill_delta_ticks_adj": acc.get("median_entry_fill_delta_ticks_adj"),
             "median_exit_fill_delta_ticks_adj": acc.get("median_exit_fill_delta_ticks_adj"),
             "entry_fill_delta_p95_ticks_raw": acc.get("entry_fill_delta_p95_ticks_raw"),
             "exit_fill_delta_p95_ticks_raw": acc.get("exit_fill_delta_p95_ticks_raw"),
-            "entry_fill_delta_p95_ticks_adj": acc.get("entry_fill_delta_p95_ticks_adj"),
             "exit_fill_delta_p95_ticks_adj": acc.get("exit_fill_delta_p95_ticks_adj"),
-            "n_entry_adj_selected": acc.get("n_entry_adj_selected"),
             "n_exit_adj_selected": acc.get("n_exit_adj_selected"),
             "n_scored_pairs": acc.get("n_scored_pairs"),
             # #1339 diagnostics: kept in the per-seat result so historical re-scores can
@@ -2946,13 +2608,11 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             "median_entry_lateness_secs": acc.get("median_entry_lateness_secs"),
             "p95_entry_lateness_secs": acc.get("p95_entry_lateness_secs"),
             "physical_lag_secs": acc.get("physical_lag_secs"),
-            "late_entry_clamp": acc.get("late_entry_clamp"),
             # #1323 step 2: the tier-timing envelope actually used, and the demotion count it
             # produced — so a status change can be attributed to this split, not guessed at.
             "tier_timing_lag_secs": acc.get("tier_timing_lag_secs"),
             "physical_timing_envelope": acc.get("physical_timing_envelope"),
             "timing_demoted_pairs": acc.get("timing_demoted_pairs"),
-            "entry_model_selected": acc.get("entry_model_selected"),
             "exit_model_selected": acc.get("exit_model_selected"),
             "n_exit_bracket": acc.get("n_exit_bracket"),
             "n_exit_flatten": acc.get("n_exit_flatten"),
@@ -3331,13 +2991,10 @@ def _historical_row_record(seat, result):
         # full #1244 run. The p95 pair below was already missing; add it with the new keys.
         "entry_fill_delta_p95_ticks": result.get("entry_fill_delta_p95_ticks"),
         "exit_fill_delta_p95_ticks": result.get("exit_fill_delta_p95_ticks"),
-        "median_entry_fill_delta_ticks_adj": result.get("median_entry_fill_delta_ticks_adj"),
         "median_exit_fill_delta_ticks_adj": result.get("median_exit_fill_delta_ticks_adj"),
         "entry_fill_delta_p95_ticks_raw": result.get("entry_fill_delta_p95_ticks_raw"),
         "exit_fill_delta_p95_ticks_raw": result.get("exit_fill_delta_p95_ticks_raw"),
-        "entry_fill_delta_p95_ticks_adj": result.get("entry_fill_delta_p95_ticks_adj"),
         "exit_fill_delta_p95_ticks_adj": result.get("exit_fill_delta_p95_ticks_adj"),
-        "n_entry_adj_selected": result.get("n_entry_adj_selected"),
         "n_exit_adj_selected": result.get("n_exit_adj_selected"),
         "n_scored_pairs": result.get("n_scored_pairs"),
         # #1339: preserve late-entry diagnostics in historical-rescore JSONL (projection 2).
@@ -3346,12 +3003,10 @@ def _historical_row_record(seat, result):
         "median_entry_lateness_secs": result.get("median_entry_lateness_secs"),
         "p95_entry_lateness_secs": result.get("p95_entry_lateness_secs"),
         "physical_lag_secs": result.get("physical_lag_secs"),
-        "late_entry_clamp": result.get("late_entry_clamp"),
         # #1323 step 2 (projection 2 — see the #1245 note above: a key absent HERE prints None).
         "tier_timing_lag_secs": result.get("tier_timing_lag_secs"),
         "physical_timing_envelope": result.get("physical_timing_envelope"),
         "timing_demoted_pairs": result.get("timing_demoted_pairs"),
-        "entry_model_selected": result.get("entry_model_selected"),
         "exit_model_selected": result.get("exit_model_selected"),
         "n_exit_bracket": result.get("n_exit_bracket"),
         "n_exit_flatten": result.get("n_exit_flatten"),
@@ -3689,24 +3344,11 @@ def _parse_args(argv=None):
                              "worst fill at small N), so the tail check is a no-op (p95 recorded as a "
                              "diagnostic; median + coverage/unmatched-live gates still apply). "
                              "Default = 20.")
-    parser.add_argument("--no-lag-aware-fill-delta", action="store_true",
-                        help="#1166: disable the lag-aware entry + anchor-coupled exit "
-                             "fill-delta model and gate on raw deltas (pre-#1166 behavior)")
-    parser.add_argument("--legacy-lag-clamp", action="store_true",
-                        help="#1339: restore the pre-#1339 lag-price-move ceiling "
-                             "(expected_lag + timing_tol). One-command rollback; late-entry "
-                             "reporting stays on either way.")
     parser.add_argument("--legacy-timing-envelope", action="store_true",
                         help="#1323 step 2: judge tier TIMING against the bar-wide pairing "
                              "window again (pre-#1323-step-2 behaviour, under which a "
                              "full-bar-late entry scores on-time). Pairing is unaffected "
                              "either way. One-command rollback.")
-    parser.add_argument("--backtest-entry-semantic",
-                        choices=("auto", "legacy", "next_bar_open"), default="auto",
-                        help="#1323: choose the lag/anchor selection source: auto follows "
-                             "htf_entry_index_fix (falling back to legacy when unavailable); "
-                             "legacy forces live executor dispatch labels; next_bar_open forces "
-                             "the current vectorized backtest fill semantic for a re-score.")
     parser.add_argument("--no-evidence-based-fill-model", action="store_true",
                         help="#1247: restore the pre-#1247 per-pair min(|raw|,|adjusted|) "
                              "fill-delta mixture on BOTH legs. Rollback lever only — the "
@@ -4264,19 +3906,13 @@ def main(argv=None):
                         f"|raw={result.get('median_entry_fill_delta_ticks_raw')} "
                         f"fill_delta_exit={result.get('median_exit_fill_delta_ticks')}"
                         f"|raw={result.get('median_exit_fill_delta_ticks_raw')} "
-                        # #1245: the pure-adjusted medians, both models' p95 tails, and how
-                        # often the mixture preferred the adjusted value. Without these a fat
-                        # p95 is un-attributable from the fleet line alone.
-                        f"|adj={result.get('median_entry_fill_delta_ticks_adj')}"
-                        f"/{result.get('median_exit_fill_delta_ticks_adj')} "
+                        f"|anchored={result.get('median_exit_fill_delta_ticks_adj')} "
                         f"p95_entry={result.get('entry_fill_delta_p95_ticks')}"
-                        f"|raw={result.get('entry_fill_delta_p95_ticks_raw')}"
-                        f"|adj={result.get('entry_fill_delta_p95_ticks_adj')} "
+                        f"|raw={result.get('entry_fill_delta_p95_ticks_raw')} "
                         f"p95_exit={result.get('exit_fill_delta_p95_ticks')}"
                         f"|raw={result.get('exit_fill_delta_p95_ticks_raw')}"
-                        f"|adj={result.get('exit_fill_delta_p95_ticks_adj')} "
-                        f"adj_sel={result.get('n_entry_adj_selected')}"
-                        f"/{result.get('n_exit_adj_selected')} "
+                        f"|anchored={result.get('exit_fill_delta_p95_ticks_adj')} "
+                        f"exit_adj_sel={result.get('n_exit_adj_selected')} "
                         f"scored_pairs={result.get('n_scored_pairs')} "
                         f"exit_model={result.get('exit_model_selected')} "
                         f"(b{result.get('n_exit_bracket')}/f{result.get('n_exit_flatten')}"
