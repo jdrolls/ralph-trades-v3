@@ -85,11 +85,13 @@ without conflating that confound with a genuine defect signature.
 
 Because the exclusion stays off, **none of epic #1244's ten seats graduate**. The #1258
 calibration report predicted seat 588 would clear — that prediction was conditional on this
-exclusion being applied, and this document is the reason it was not. A 2026-07-29 read-only
-re-score on `ralph-discovery` at deploy HEAD `fa01262` confirms all ten still read
-`exec_failed` with `excl=False`; the per-seat table is recorded in
+exclusion being applied, and this document is the reason it was not. Read-only re-scores on
+`ralph-discovery` at deploy HEAD `fa01262` (2026-07-29) and again at `42d32e2` (2026-07-30,
+after three further scorer commits) both confirm all ten still read `exec_failed` with
+`excl=False`; the per-seat tables for both HEADs are recorded in
 [`1258-fidelity-calibration-report.md`](./1258-fidelity-calibration-report.md) under
-"Realized outcome under shipped defaults".
+"Realized outcome under shipped defaults". The 0-of-10 verdict is stable across scorer
+versions even though 6 of the 10 seats changed *which* breach fires.
 
 Read the two documents together: #1258 says what *would* clear under each mechanism
 exclusion, this one says which exclusions the labeled corpus actually justifies turning on.

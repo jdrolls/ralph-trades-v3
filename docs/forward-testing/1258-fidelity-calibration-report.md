@@ -109,6 +109,57 @@ Two observations worth carrying forward rather than re-deriving:
   (588: 73 → 78, 255: 88 → 118, 419: 38 → 42). Any future re-scoring of these seats should
   re-run rather than reuse the counterfactual table above.
 
+### Re-verified at HEAD `42d32e2` (2026-07-30) — still 0 of 10, but 6 of 10 breaches moved
+
+Three scorer commits landed between `fa01262` and `42d32e2` (+284/−25 lines in
+`scripts/execution_verify.py`): #1332 (select the fidelity model from the backtest, not the
+executor label), #1339/PR #1356 (attribute the residual bimodal entry offset to late
+execution), and #1323 step 2/PR #1357 (score tier timing against the measured physical
+envelope). The ten seats were re-scored on `ralph-discovery` at deploy HEAD `42d32e2`
+(== `origin/main` tip) with the same read-only command.
+
+**0 of 10 still clear; all ten still `exec_failed`, all ten still `excl=False`.** The
+epic's terminal verdict is unchanged.
+
+| seat | matched | breach that fires at `42d32e2` | median e / x | p95 e / x | flips | regimes |
+|---:|---:|---|---|---|---|---:|
+| 253 | 69 | entry p95 68.19 > 32.0 | +0.00 / −1.20 | 68.19 / 140.37 | 6/69 (TP→SL 5 / SL→TP 1) | 3 |
+| 255 | 164 | entry p95 229.74 > 32.0 | −5.84 / +4.91 | 229.74 / 406.63 | 0/164 | 3 |
+| 375 | 25 | entry p95 223.05 > 32.0 | +0.00 / −3.46 | 223.05 / 310.19 | 1/25 | 2 |
+| 404 | 33 | entry p95 148.07 > 32.0 | −0.00 / −6.21 | 148.07 / 284.72 | 1/33 | 2 |
+| 417 | 26 | median entry −8.56 > ±8.00 | −8.56 / +2.50 | 156.68 / 430.34 | 0/26 | 2 |
+| 419 | 38 | entry p95 102.05 > 32.0 | −0.00 / −0.72 | 102.05 / 120.45 | 2/38 | 1 |
+| 426 | 27 | exit p95 33.58 > 32.0 | +0.00 / +0.11 | 10.52 / 33.58 | 0/27 | 1 |
+| 563 | 46 | entry p95 57.34 > 32.0 | −0.00 / −0.35 | 57.34 / 89.93 | 1/46 | 1 |
+| 567 | 14 | median exit −11.39 > ±8.00 | −0.00 / −11.39 | 95.49 / 240.31 | 0/14 | 2 |
+| 588 | 78 | exit p95 53.14 > 32.0 | −0.16 / −0.36 | 19.70 / 53.14 | 6/78 (TP→SL 3 / SL→TP 3) | 1 |
+
+**The verdict is stable; the attribution is not.** Six of the ten seats now fail on a
+*different* leg or metric than they did one HEAD earlier:
+
+| seat | breach at `fa01262` | breach at `42d32e2` |
+|---:|---|---|
+| 255 | median entry −23.68 | entry p95 229.74 (median entry now −5.84, inside band) |
+| 375 | median entry −84.08 | entry p95 223.05 (median entry now +0.00) |
+| 404 | median entry −29.15 | entry p95 148.07 (median entry now −0.00) |
+| 417 | median exit −9.45 | median entry −8.56 |
+| 426 | entry p95 42.27 | exit p95 33.58 (entry p95 now 10.52) |
+| 567 | median entry −12.51 | median exit −11.39 |
+
+This is the same instability #1244's body recorded when toggling `--no-lag-aware-fill-delta`
+— *"same fills, same window, different story; the persisted `fail_reason` is not a reliable
+triage input"* — now demonstrated across **scorer versions** rather than across model flags,
+on 6 of 10 seats both times. The median-entry breaches that #1332's backtest-sourced model
+selection dissolved on 255/375/404 were the epic's own M3 concern arriving from a different
+direction: those medians were an artifact of which model scored the pair, not a measured
+drift. Every one of the ten still breaches *something*, so no verdict moved — but any future
+work that quotes a specific `fail_reason` from this cohort must re-score first and cite its
+HEAD, exactly as this section does.
+
+Seat 426 is the one seat now sitting near the line rather than far past it (exit p95 33.58
+against a 32.0 threshold, entry p95 collapsed 42.27 → 10.52). It is the seat to watch if the
+cohort is revisited; it is not a graduation candidate today.
+
 ## Per-seat mechanism breakdown
 
 Share of each seat's p95 tail carried by each mechanism. `p95 if removed` is the leave-one-out p95; `over threshold` counts pairs individually above the tail threshold.
