@@ -277,11 +277,19 @@ namespace NinjaTrader.NinjaScript.AddOns
             // 13:3x MNQ fills were re-emitted at 20:54:54 with an empty order_id.)
             //
             // Dedupe on the PHYSICAL fill identity — which does not depend on
-            // ex.Order — exactly as the OrderUpdate handler dedupes on
-            // (order_id, order_state) below. Session-scoped, so an NT restart's
-            // replay is caught by the server-side fill-identity guard instead
-            // (services/nt-webhook/server.py FILL_IDENTITY_INSERT_SQL); that guard
-            // is the durable layer, this one stops the POST at the source.
+            // ex.Order — in the spirit of the OrderUpdate handler's
+            // (order_id, order_state) dedupe below. Session-scoped, so an NT
+            // restart's replay is caught by the server-side fill-identity guard
+            // instead (services/nt-webhook/server.py FILL_IDENTITY_INSERT_SQL);
+            // that guard is the durable layer, this one stops the POST at the source.
+            //
+            // EVERY fill is RECORDED in the set, but only a fill with an
+            // UNRESOLVABLE OrderId is ever suppressed by it — the same scoping the
+            // server-side guard uses, and for the same reason: two genuine partial
+            // fills of a multi-lot order can share this identity (same price, same
+            // millisecond) while carrying the same real OrderId, and dropping one of
+            // those would lose a real fill. Those pass through untouched; only the
+            // detached-Order replay, which is never authoritative, is dropped.
             string identityKey = string.Join("|",
                 account,
                 instrument,
@@ -289,24 +297,26 @@ namespace NinjaTrader.NinjaScript.AddOns
                 quantity.ToString(CultureInfo.InvariantCulture),
                 price.ToString("R", CultureInfo.InvariantCulture),
                 ex.Time.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture));
+            bool identityAlreadySeen;
             lock (_fillSeenLock)
             {
-                if (!_fillIdentitySeen.Add(identityKey))
-                {
-                    Log($"FILL_REPLAY_SUPPRESSED account={account} instrument={instrument} " +
-                        $"side={side} qty={quantity} px={price} order_id='{orderId}' " +
-                        $"identity={identityKey} — already exported this session (issue #1354)");
-                    return;
-                }
+                identityAlreadySeen = !_fillIdentitySeen.Add(identityKey);
             }
             if (string.IsNullOrEmpty(orderId))
             {
                 // Never silent: an unresolvable OrderId means this fill's execution_id
-                // cannot collide with its own duplicate, so the server-side identity
-                // guard is the only thing standing between it and a phantom row.
+                // cannot collide with its own duplicate, so the identity guards are
+                // the only thing standing between it and a phantom row.
                 Log($"FILL_ORDER_UNRESOLVED account={account} instrument={instrument} " +
                     $"side={side} qty={quantity} px={price} exec_id={executionId} — " +
                     "ex.Order detached; execution_id is NOT collision-stable (issue #1354)");
+                if (identityAlreadySeen)
+                {
+                    Log($"FILL_REPLAY_SUPPRESSED account={account} instrument={instrument} " +
+                        $"side={side} qty={quantity} px={price} identity={identityKey} — " +
+                        "already exported this session (issue #1354)");
+                    return;
+                }
             }
 
             // Fills before 14:30 UTC (09:30 ET) are NT connectivity tests — not Ralph orders.
