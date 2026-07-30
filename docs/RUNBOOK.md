@@ -1177,6 +1177,27 @@ daily health check does not enforce the 90% population floor until that marker
 exists. The catch-up service skips quietly before taking locks or touching the
 engine when that marker is newer than 96 hours.
 
+**Coverage reporting (issue #1342).** Since #1282 the sweep *excludes* short-history
+instruments instead of aborting, so "completed" no longer implies "full population".
+Both the STARTING and the finishing notification now state `Instruments covered X of Y`,
+the excluded instruments with their reasons, and the winner count actually refreshed
+(counted from `winner_score_history`, reported as `unknown` if that count cannot be
+measured rather than inferred from a zero exit). A sweep that skipped anything is
+headlined **PARTIAL**, never "COMPLETE — full population", and the completion marker
+now carries that verdict as JSON instead of being an empty touch-file. Every run also
+appends two rows — one at preflight (written *before* the exclusion ceiling can abort,
+so an aborted sweep still records what it dropped) and one at the outcome — to
+`engine/state/weekend_refresh_coverage.jsonl`, keyed by a shared `run_id`. That ledger
+is the answer to "why is this winner's score stale":
+
+```bash
+ssh ralph-discovery "cd ~/live/ralph-trades-v3 && \
+  jq -r 'select(.phase==\"outcome\") | \"\\(.recorded_at) \\(.outcome) covered=\\(.instruments_covered)/\\(.instruments_total) refreshed=\\(.winners_refreshed) excluded=\\([.excluded[].symbol]|join(\",\"))\"' \
+  engine/state/weekend_refresh_coverage.jsonl | tail -5"
+```
+
+Override the path with `WEEKEND_REFRESH_COVERAGE_LEDGER` if needed.
+
 Because the Friday sweep now runs unbounded (roughly Fri 22:00 → Sun 06:00 UTC),
 the Saturday 14:00 catch-up normally fires *while the Friday run is still in
 flight*. That is expected and safe: the completion marker is still stale at that

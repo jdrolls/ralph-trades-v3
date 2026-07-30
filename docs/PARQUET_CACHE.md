@@ -123,8 +123,38 @@ Section 9b is the explicit `is-enabled` query that surfaces this case.
 
 ---
 
+## Active-instrument cache watchdog — severity bands (issue #1342)
+
+`ralph-backfill-silent-watchdog.timer` (ralph-live, 15:00 UTC daily) runs
+`scripts/backfill_silent_watchdog.sh`, which measures every `instruments.active = true`
+symbol's stitched parquet and hands the numbers to `scripts/cache_watchdog_decide.py`.
+The split exists so the suppression logic is testable without pandas or a parquet
+fixture (`scripts/test_backfill_silent_watchdog.sh`).
+
+| Band | Trigger | Telegram severity | Suppressible? |
+|---|---|---|---|
+| `target` | span < `RALPH_MIN_SPAN_DAYS` (300) | WARNING | yes |
+| `degraded` | span < `RALPH_DEGRADED_SPAN_DAYS` (120), or data end older than `RALPH_MAX_DATA_END_AGE_DAYS` (3) | WARNING | yes |
+| `critical` | span < `RALPH_HARD_FLOOR_SPAN_DAYS` (60) — the floor that drops the instrument out of the weekend sweep — or a missing/unreadable parquet | CRITICAL | **never while it persists** (re-fires at most every `RALPH_WATCHDOG_CRITICAL_REFIRE_HOURS`, default 20) |
+
+A symbol backing an enabled `live_strategies` seat (roles from
+`RALPH_WATCHDOG_SEAT_ROLES`, default `live`) **escalates one band** and the alert names
+the seat id + sim account. The ~75 enabled `bench` seats are excluded by default because
+escalating them would re-create the alert fatigue #1342 exists to remove.
+
+Re-alert triggers, checked against the JSON snapshot of the **last alerted** state at
+`~/.ralph-state/backfill-silent-alerted-at`: the unhealthy symbol set changing, any symbol
+crossing into a worse band, any symbol losing `RALPH_WATCHDOG_SPAN_DROP_DAYS` (30) of span,
+a `critical` band persisting, the seat lookup failing (it will not suppress blind), or a
+heartbeat after `RALPH_WATCHDOG_HEARTBEAT_RUNS` (7 ≈ weekly on a daily timer) consecutive
+suppressed runs. The alerted snapshot is deliberately **not** refreshed on suppressed runs —
+it is the baseline the span-drop comparison measures against, so a 1d/day decay still
+accumulates. A pre-#1342 bare-sha256 state file fails to parse and is treated as "no prior
+state", so the first run after deploy fires one re-baseline alert.
+
 ## Related
 
+- Issue #1342 — severity-blind suppression (gotcha #108) + sweep coverage reporting
 - Issue #349 — daily timer + Gate 7b tightening + Section 9b
 - Issue #181 — Sunday backfill silent-failure history (informs the loud-Telegram pattern)
 - Issue #223 — pre-market hard Gate 7

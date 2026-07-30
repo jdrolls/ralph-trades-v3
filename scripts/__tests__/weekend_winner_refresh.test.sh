@@ -18,8 +18,15 @@ make_fixture() {
 #!/usr/bin/env bash
 echo "$*" >> "$PSQL_LOG"
 if [[ "$*" == *winner_score_history* ]]; then
-    [[ "${WATCHDOG_QUERY_FAIL:-0}" == 1 ]] && exit 7
-    echo "${WATCHDOG_PROGRESS:-0|0}"
+    # The progress watchdog asks for two columns (count + EXTRACT); the AC5 coverage
+    # report asks for the bare refreshed count. Distinct consumers, distinct stubs.
+    if [[ "$*" == *EXTRACT* ]]; then
+        [[ "${WATCHDOG_QUERY_FAIL:-0}" == 1 ]] && exit 7
+        echo "${WATCHDOG_PROGRESS:-0|0}"
+        exit 0
+    fi
+    [[ "${REFRESHED_COUNT_FAIL:-0}" == 1 ]] && exit 7
+    echo "${REFRESHED_COUNT:-1100}"
     exit 0
 fi
 if [[ "$*" == *"count(*) FROM winners"* ]]; then
@@ -98,7 +105,7 @@ run_wrapper() {
     local mode="$1"; shift
     CASE_MODE="$mode" ENGINE_ACTIVE="${ENGINE_ACTIVE:-1}" NEVER_ACTIVE="${NEVER_ACTIVE:-0}" FLOCK_FAIL_FD="${FLOCK_FAIL_FD:-}" CURL_EXIT_CODE="${CURL_EXIT_CODE:-0}" CURL_HTTP_CODE="${CURL_HTTP_CODE:-200}" \
     TELEGRAM_BOT_TOKEN=stub-token TELEGRAM_CHAT_ID=stub-chat \
-    WATCHDOG_QUERY_FAIL="${WATCHDOG_QUERY_FAIL:-0}" WATCHDOG_PROGRESS="${WATCHDOG_PROGRESS:-0|0}" BULK_SLEEP="${BULK_SLEEP:-0}" COHORT_SIZE="${COHORT_SIZE:-1200}" COHORT_SIZE_TOTAL="${COHORT_SIZE_TOTAL:-1200}" COHORT_SIZE_FAIL="${COHORT_SIZE_FAIL:-0}" \
+    WATCHDOG_QUERY_FAIL="${WATCHDOG_QUERY_FAIL:-0}" WATCHDOG_PROGRESS="${WATCHDOG_PROGRESS:-0|0}" REFRESHED_COUNT="${REFRESHED_COUNT:-1100}" REFRESHED_COUNT_FAIL="${REFRESHED_COUNT_FAIL:-0}" BULK_SLEEP="${BULK_SLEEP:-0}" COHORT_SIZE="${COHORT_SIZE:-1200}" COHORT_SIZE_TOTAL="${COHORT_SIZE_TOTAL:-1200}" COHORT_SIZE_FAIL="${COHORT_SIZE_FAIL:-0}" \
     SYSTEMCTL_LOG="$FIXTURE/systemctl.log" SYSTEMCTL_STATE="$FIXTURE/systemctl-state" PSQL_LOG="$FIXTURE/psql.log" PYTHON_LOG="$FIXTURE/python.log" TIMEOUT_LOG="$FIXTURE/timeout.log" CURL_LOG="$FIXTURE/curl.log" CURL_TEXT_LOG="$FIXTURE/curl-text.log" \
     WEEKEND_REFRESH_SKIP_IF_COMPLETED_WITHIN_HOURS="${WEEKEND_REFRESH_SKIP_IF_COMPLETED_WITHIN_HOURS:-}" WEEKEND_REFRESH_MAX_EXCLUDED_PCT="${WEEKEND_REFRESH_MAX_EXCLUDED_PCT:-25}" WEEKEND_REFRESH_TIMEOUT="${WEEKEND_REFRESH_TIMEOUT:-0}" \
     WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS="${WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS:-0}" WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS="${WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS:-3600}" WEEKEND_REFRESH_STALL_MINUTES="${WEEKEND_REFRESH_STALL_MINUTES:-45}" WEEKEND_REFRESH_QUIESCE_ATTEMPTS="${WEEKEND_REFRESH_QUIESCE_ATTEMPTS:-2}" WEEKEND_REFRESH_QUIESCE_SLEEP="${WEEKEND_REFRESH_QUIESCE_SLEEP:-0}" \
@@ -119,7 +126,9 @@ zero_column_inspector_uses_index_rows() {
 }
 preflight_notification_failure_still_aborts() {
     local rc=0; make_fixture; CURL_EXIT_CODE=7 run_wrapper thin || rc=$?
-    if [[ "$rc" -ne 0 ]] && ! grep -q -- ' show ' "$FIXTURE/systemctl.log" 2>/dev/null && [[ "$(wc -l < "$FIXTURE/curl.log")" -eq 2 ]]; then ok 'preflight abort retries failed Telegram delivery'; else bad "preflight notification failure (rc=$rc)"; fi
+    # Count DELIVERY ATTEMPTS, not log lines: notify.sh now expands the legacy `%0A`
+    # separator into a real newline (issue #1342), so one attempt spans several lines.
+    if [[ "$rc" -ne 0 ]] && ! grep -q -- ' show ' "$FIXTURE/systemctl.log" 2>/dev/null && [[ "$(grep -c 'sendMessage' "$FIXTURE/curl.log")" -eq 2 ]]; then ok 'preflight abort retries failed Telegram delivery'; else bad "preflight notification failure (rc=$rc)"; fi
     rm -rf "$FIXTURE"
 }
 preflight_diagnostic_escaping() {
@@ -277,6 +286,96 @@ leading_zero_tunable_is_rejected() {
 }
 
 echo 'weekend_winner_refresh regression tests'
+# --- issue #1342 AC5/AC6: coverage is reported explicitly and recorded durably -----------
+LEDGER_REL="engine/state/weekend_refresh_coverage.jsonl"
+ledger_field() { "${RALPH_TEST_PYTHON:-python3}" -c "
+import json,sys
+rows=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+print(json.dumps([{k:r.get(k) for k in ('run_id','phase','outcome','instruments_total','instruments_covered','instruments_excluded','winners_refreshed','excluded')} for r in rows]))
+" "$FIXTURE/$LEDGER_REL" 2>/dev/null; }
+
+full_population_completion_says_full() {
+    local rc=0 text; make_fixture; run_wrapper healthy || rc=$?; text="$(cat "$FIXTURE/curl-text.log" 2>/dev/null)"
+    if [[ "$rc" -eq 0 && "$text" == *'COMPLETE — full population'* && "$text" == *'Instruments covered 1 of 1'* \
+          && "$text" == *'Winners refreshed: 1100 of 1200 targeted'* ]]; then
+        ok 'AC5 full-coverage sweep reports covered X of Y and the refreshed winner count'
+    else bad "AC5 full-coverage report (rc=$rc; text=$text)"; fi
+    rm -rf "$FIXTURE"
+}
+
+partial_completion_is_not_reportable_as_full() {
+    local rc=0 text; make_fixture; run_wrapper partial || rc=$?; text="$(cat "$FIXTURE/curl-text.log" 2>/dev/null)"
+    if [[ "$rc" -eq 0 && "$text" == *'PARTIAL — 1 instrument(s) skipped'* && "$text" == *'Instruments covered 3 of 4'* \
+          && "$text" == *'NQ: span 28.0d is below hard floor 60.0d'* && "$text" != *'COMPLETE — full population'* ]]; then
+        ok 'AC5 a sweep that skipped instruments reports PARTIAL with the excluded reason, never full'
+    else bad "AC5 partial report (rc=$rc; text=$text)"; fi
+    rm -rf "$FIXTURE"
+}
+
+completion_marker_carries_the_coverage_verdict() {
+    local rc=0 marker; make_fixture; run_wrapper partial || rc=$?; marker="$(cat "$FIXTURE/engine/state/complete" 2>/dev/null)"
+    if [[ "$rc" -eq 0 && "$marker" == *'"coverage":"partial"'* && "$marker" == *'"instruments_covered":3'* ]]; then
+        ok 'AC5 the completion marker records the coverage verdict, not just a timestamp'
+    else bad "AC5 marker verdict (rc=$rc; marker=$marker)"; fi
+    rm -rf "$FIXTURE"
+}
+
+coverage_ledger_records_every_exclusion() {
+    local rc=0 rows; make_fixture; run_wrapper partial || rc=$?; rows="$(ledger_field)"
+    if [[ "$rc" -eq 0 && "$rows" == *'"phase": "preflight"'* && "$rows" == *'"phase": "outcome"'* \
+          && "$rows" == *'"outcome": "partial"'* && "$rows" == *'"symbol": "NQ"'* \
+          && "$rows" == *'below hard floor'* && "$rows" == *'"winners_refreshed": 1100'* ]]; then
+        ok 'AC6 every excluded instrument and its reason is durably recorded per sweep run'
+    else bad "AC6 coverage ledger (rc=$rc; rows=$rows)"; fi
+    rm -rf "$FIXTURE"
+}
+
+coverage_ledger_run_id_joins_both_records() {
+    local rc=0 ids; make_fixture; run_wrapper partial || rc=$?
+    ids="$("${RALPH_TEST_PYTHON:-python3}" -c "
+import json,sys
+ids={json.loads(l)['run_id'] for l in open(sys.argv[1]) if l.strip()}
+print(len(ids))" "$FIXTURE/$LEDGER_REL" 2>/dev/null)"
+    [[ "$rc" -eq 0 && "$ids" == "1" ]] \
+      && ok 'AC6 preflight and outcome records share one run_id so they join' \
+      || bad "AC6 run_id join (rc=$rc; distinct ids=$ids)"
+    rm -rf "$FIXTURE"
+}
+
+coverage_ledger_survives_a_ceiling_abort() {
+    local rc=0 rows; make_fixture; COHORT_SIZE_TOTAL=1200 COHORT_SIZE=800 run_wrapper ceiling || rc=$?
+    rows="$(ledger_field)"
+    if [[ "$rc" -ne 0 && "$rows" == *'"phase": "preflight"'* && "$rows" == *'"symbol": "NQ"'* ]]; then
+        ok 'AC6 an aborted sweep still records which instruments were dropped and why'
+    else bad "AC6 ledger on abort (rc=$rc; rows=$rows)"; fi
+    rm -rf "$FIXTURE"
+}
+
+coverage_ledger_records_a_failed_refresh() {
+    local rc=0 rows; make_fixture; run_wrapper bulk-fail || rc=$?; rows="$(ledger_field)"
+    if [[ "$rc" -eq 6 && "$rows" == *'"outcome": "failed"'* ]]; then
+        ok 'AC6 a failed refresh is recorded as a failed-coverage outcome'
+    else bad "AC6 ledger on refresh failure (rc=$rc; rows=$rows)"; fi
+    rm -rf "$FIXTURE"
+}
+
+unmeasurable_refreshed_count_is_reported_as_unknown() {
+    local rc=0 text; make_fixture; REFRESHED_COUNT_FAIL=1 run_wrapper healthy || rc=$?; text="$(cat "$FIXTURE/curl-text.log" 2>/dev/null)"
+    if [[ "$rc" -eq 0 && "$text" == *'Winners refreshed: unknown of 1200 targeted'* ]]; then
+        ok 'AC5 an unmeasurable refreshed count reports unknown rather than a fabricated number'
+    else bad "AC5 unknown refreshed count (rc=$rc; text=$text)"; fi
+    rm -rf "$FIXTURE"
+}
+
+notify_expands_the_legacy_line_separator() {
+    local rc=0 text; make_fixture; run_wrapper healthy || rc=$?; text="$(cat "$FIXTURE/curl-text.log" 2>/dev/null)"
+    if [[ "$rc" -eq 0 && "$text" != *'%0A'* && "$(grep -c 'Instruments covered' "$FIXTURE/curl-text.log")" -ge 1 ]]; then
+        ok 'notify.sh expands the legacy %0A separator so the coverage report is readable'
+    else bad "notify %0A expansion (rc=$rc; text=$text)"; fi
+    rm -rf "$FIXTURE"
+}
+
+
 zero_column_inspector_uses_index_rows
 assert_preflight_failure 'query failure alerts before engine access' query-fail
 assert_preflight_failure 'thin cache alerts before engine access' thin
@@ -294,6 +393,15 @@ refresh_failure_restarts_without_marker
 lock_contention_skips 8 'weekend flock'
 lock_contention_skips 9 'nightly-batch flock'
 partial_exclusion_proceeds
+full_population_completion_says_full
+partial_completion_is_not_reportable_as_full
+completion_marker_carries_the_coverage_verdict
+coverage_ledger_records_every_exclusion
+coverage_ledger_run_id_joins_both_records
+coverage_ledger_survives_a_ceiling_abort
+coverage_ledger_records_a_failed_refresh
+unmeasurable_refreshed_count_is_reported_as_unknown
+notify_expands_the_legacy_line_separator
 all_excluded_aborts
 ceiling_breach_aborts
 ceiling_honoured_just_under_limit
