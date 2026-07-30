@@ -1229,3 +1229,123 @@ def test_2026_07_09_copy_trade_fixture_pins_one_f_and_four_b_records():
     }
     f_record = next(record for record in records if record["live_strategy_id"] == 228)
     assert round(f_record["mirror_pnl"], 2) == 1100.00
+
+
+# #1283 live 2026-07-29 replay; intentionally separate from the SI fixture helpers above.
+def _1283_live_rows():
+    source_account = "SimCT-Bulenox-2"
+    mirror_account = "BX-M103090050562"
+
+    def position(position_id, quantity, avg_entry_price, opened_at, closed_at, realized_pnl):
+        return {
+            "live_strategy_id": 596,
+            "source_account": source_account,
+            "mirror_account": mirror_account,
+            "instrument_id": "MNQ.v.0",
+            "position_id": position_id,
+            "contract_symbol": "MNQ",
+            "quantity": quantity,
+            "avg_entry_price": avg_entry_price,
+            "opened_at": opened_at,
+            "closed_at": closed_at,
+            "realized_pnl": realized_pnl,
+            "entry_suspect": False,
+        }
+
+    def fill(account, side, price, nt_time, classification, matched_position_id):
+        return {
+            "account": account,
+            "instrument": "MNQ SEP26",
+            "side": side,
+            "quantity": 1,
+            "price": price,
+            "nt_time": nt_time,
+            "classification": classification,
+            "matched_position_id": matched_position_id,
+        }
+
+    positions = [
+        position(11155, 1, 27968.0, datetime(2026, 7, 29, 13, 35, 23, 891916), datetime(2026, 7, 29, 13, 36, 38, 853238), -25.0),
+        position(11158, -1, 27863.25, datetime(2026, 7, 29, 13, 40, 15, 683038), datetime(2026, 7, 29, 13, 40, 35, 682779), -25.0),
+        position(11162, -1, 27882.5, datetime(2026, 7, 29, 13, 42, 23, 272222), datetime(2026, 7, 29, 13, 42, 42, 659213), -25.5),
+        position(11353, 1, 27559.75, datetime(2026, 7, 29, 16, 30, 21, 500090), datetime(2026, 7, 29, 16, 32, 33, 431320), -25.0),
+    ]
+    mirror_fills = [
+        fill(mirror_account, "Long", 27973.0, _utc(2026, 7, 29, 13, 35, 19, 76000), "mirror", None),
+        fill(mirror_account, "Short", 27955.25, _utc(2026, 7, 29, 13, 36, 9, 260000), "mirror", None),
+        fill(mirror_account, "Short", 27858.5, _utc(2026, 7, 29, 13, 40, 12, 399000), "mirror", None),
+        fill(mirror_account, "Long", 27876.0, _utc(2026, 7, 29, 13, 40, 16, 857000), "mirror", None),
+        fill(mirror_account, "Short", 27877.5, _utc(2026, 7, 29, 13, 42, 18, 470000), "mirror", None),
+        fill(mirror_account, "Long", 27895.5, _utc(2026, 7, 29, 13, 42, 34, 96000), "mirror", None),
+    ]
+    source_fills = [
+        fill(source_account, "Long", 27968.0, _utc(2026, 7, 29, 13, 35, 23, 276000), "matched_position_backfill", 11155),
+        fill(source_account, "Short", 27955.5, _utc(2026, 7, 29, 13, 36, 10, 522000), "matched_position", 11155),
+        fill(source_account, "Short", 27863.25, _utc(2026, 7, 29, 13, 40, 15, 370000), "matched_position_backfill", 11158),
+        fill(source_account, "Long", 27875.75, _utc(2026, 7, 29, 13, 40, 18, 264000), "matched_position", 11158),
+        fill(source_account, "Short", 27882.5, _utc(2026, 7, 29, 13, 42, 22, 475000), "matched_position_backfill", 11162),
+        fill(source_account, "Long", 27895.25, _utc(2026, 7, 29, 13, 42, 35, 672000), "matched_position", 11162),
+        fill(source_account, "Long", 27559.75, _utc(2026, 7, 29, 16, 30, 20, 811000), "matched_position_backfill", 11353),
+        fill(source_account, "Short", 27547.25, _utc(2026, 7, 29, 16, 32, 16, 470000), "matched_position", 11353),
+    ]
+    return positions, mirror_fills, source_fills
+
+
+def test_1283_gross_divergence_does_not_cancel_net_diff():
+    audit = load_post_market_audit_module()
+    positions, mirror_fills, source_fills = _1283_live_rows()
+
+    records = audit.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
+
+    assert len(records) == 1
+    record = records[0]
+    assert record["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+    assert round(record["source_pnl"], 2) == -100.50
+    assert round(record["mirror_pnl"], 2) == -106.50
+    assert round(record["diff"], 2) == 6.00
+    assert round(record["gross_diff"], 2) == 56.00
+    assert record["unmirrored_position_ids"] == [11353]
+    # $31.00 excess mirror loss and the $25.00 never-mirrored position have
+    # opposite signs, so gross_diff must exceed abs(diff) as they cancel in net.
+    assert round(record["gross_diff"], 2) > abs(round(record["diff"], 2))
+
+
+def test_1283_unmirrored_position_is_the_sole_actionable_trigger():
+    audit = load_post_market_audit_module()
+    positions, mirror_fills, source_fills = _1283_live_rows()
+
+    records = audit.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
+
+    assert len(records) == 1
+    by_position_id = {position["position_id"]: position for position in records[0]["positions"]}
+    for position_id in (11155, 11158, 11162):
+        position = by_position_id[position_id]
+        assert len(position["fills"]) == 2
+        assert position["actionable"] is False
+        assert position["variance"] is True
+    assert by_position_id[11353]["fills"] == []
+    assert by_position_id[11353]["actionable"] is True
+    assert round(by_position_id[11155]["mirror_pnl"], 2) == -35.50
+    assert round(by_position_id[11158]["mirror_pnl"], 2) == -35.00
+    assert round(by_position_id[11162]["mirror_pnl"], 2) == -36.00
+    assert round(by_position_id[11353]["mirror_pnl"], 2) == 0.00
+
+
+def test_1283_duplicate_mirror_rows_do_not_change_parity_math():
+    audit = load_post_market_audit_module()
+    positions, mirror_fills, source_fills = _1283_live_rows()
+
+    single_copy = audit.build_copy_trade_parity_records(positions, mirror_fills, source_fills)
+    duplicate_copy = audit.build_copy_trade_parity_records(
+        positions, mirror_fills + [dict(fill) for fill in mirror_fills], source_fills,
+    )
+
+    assert len(single_copy) == len(duplicate_copy) == 1
+    for key in (
+        "source_pnl",
+        "mirror_pnl",
+        "diff",
+        "gross_diff",
+        "unmirrored_position_ids",
+    ):
+        assert duplicate_copy[0][key] == single_copy[0][key]

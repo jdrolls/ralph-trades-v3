@@ -3641,6 +3641,18 @@ def build_copy_trade_parity_records(
     records = []
     for group in grouped.values():
         group["diff"] = group["source_pnl"] - group["mirror_pnl"]
+        # #1283: `diff` is a NET aggregate — opposite-signed per-position errors
+        # cancel inside it. On 2026-07-29 sid 596 booked $31.00 of excess mirror
+        # loss across three mirrored positions plus one $25.00 position that was
+        # never mirrored at all; those cancelled to a headline `diff=$6.00` that
+        # reads as rounding noise, and the finding was twice closed on a wrong
+        # root cause. Carry the NON-cancelling gross divergence and the
+        # un-mirrored position ids so the operator sees the real magnitude and
+        # the actual actionable trigger.
+        group["gross_diff"] = sum(abs(p["diff"]) for p in group["positions"])
+        group["unmirrored_position_ids"] = [
+            p["position_id"] for p in group["positions"] if not p["fills"]
+        ]
         total_sign_mismatch = (
             abs(group["source_pnl"]) > pnl_tolerance
             and abs(group["mirror_pnl"]) > pnl_tolerance
@@ -3865,12 +3877,21 @@ def print_copy_trade_parity(records: list[dict]) -> None:
             f" degraded_reason={f['degraded_reason']}"
             if f.get("degraded_reason") else ""
         )
+        gross_part = (
+            f" gross_diff=${f['gross_diff']:,.2f}"
+            if f.get("gross_diff") is not None else ""
+        )
+        unmirrored_ids = f.get("unmirrored_position_ids") or []
+        unmirrored_part = (
+            f" unmirrored_positions=[{', '.join(str(i) for i in unmirrored_ids)}]"
+            if unmirrored_ids else ""
+        )
         print(
             f"  {marker} [{f.get('kind')}] sid={f['live_strategy_id']} "
             f"source={f.get('source_account') or '?'} mirror={f.get('mirror_account') or '?'} "
             f"instr={f.get('instrument') or '?'} source_pnl=${f['source_pnl']:,.2f} "
             f"mirror_pnl=${f['mirror_pnl']:,.2f}{source_fill_part}{slippage_part} "
-            f"diff=${f['diff']:,.2f} "
+            f"diff=${f['diff']:,.2f}{gross_part}{unmirrored_part} "
             f"entry_suspect={f.get('entry_suspect_count', 0)}{degraded_reason}"
         )
         for p in f.get("positions", [])[:8]:
@@ -6041,10 +6062,26 @@ def main() -> int:
         else:
             label = "copy-trade parity unverifiable (mirror telemetry absent)"
         degraded_reason = f.get("degraded_reason")
+        # #1283: report the NON-cancelling gross divergence and any never-mirrored
+        # positions next to the net diff — a net-only headline let $31.00 of excess
+        # mirror loss and one entirely un-mirrored position cancel to "$6.00".
+        detail = f"net diff ${f['diff']:,.2f}"
+        gross_diff = f.get("gross_diff")
+        if gross_diff is not None:
+            detail += (
+                f", gross divergence ${gross_diff:,.2f} across "
+                f"{len(f.get('positions', []))} position(s)"
+            )
+        unmirrored_ids = f.get("unmirrored_position_ids") or []
+        if unmirrored_ids:
+            detail += (
+                f"; {len(unmirrored_ids)} position(s) never mirrored: "
+                f"{', '.join(str(i) for i in unmirrored_ids)}"
+            )
         explanation = (
             f"{label}: source {f.get('source_account') or '?'} "
             f"${f['source_pnl']:,.2f} vs mirror {f.get('mirror_account') or '?'} "
-            f"${f['mirror_pnl']:,.2f} (diff ${f['diff']:,.2f}, "
+            f"${f['mirror_pnl']:,.2f} ({detail}, "
             f"entry_suspect={f.get('entry_suspect_count', 0)})"
         )
         if degraded_reason:
