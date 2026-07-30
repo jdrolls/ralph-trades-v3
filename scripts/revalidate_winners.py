@@ -33,6 +33,7 @@ import sys
 import os
 import argparse
 import json
+import math
 from datetime import datetime, timedelta
 from collections import defaultdict
 
@@ -56,31 +57,61 @@ from src.core.apex import (
 )
 
 
+#: The only winner modes with a defined canonical score and threshold scale.
+#: Anything else (including a NULL winner_mode — prod carries a few) has no
+#: meaningful archive decision and is reported as an error instead of guessed at.
+KNOWN_WINNER_MODES = ("eval", "pa")
+
+
 def resolve_thresholds(
     modes: list[str], eval_threshold: float, pa_threshold: float | None,
 ) -> dict[str, float]:
-    """Validate mode-specific thresholds before any winner is scored."""
-    if any(mode != "eval" for mode in modes) and pa_threshold is None:
+    """Validate mode-specific thresholds before any winner is scored.
+
+    Eval scores are 0-100 and PA scores are dollar-EV, so one --threshold cannot
+    serve both; a PA-mode winner without --pa-threshold aborts the whole run
+    rather than silently scoring dollars against a 0-100 bar.
+    """
+    if "pa" in modes and pa_threshold is None:
         raise ValueError(
             "PA-mode winners require --pa-threshold; refusing to apply the "
             "0-100 eval threshold to dollar-EV PA scores."
         )
+    # argparse type=float happily accepts 'nan' and 'inf'. A NaN threshold makes
+    # every `score >= threshold` comparison False, so --archive --threshold nan
+    # would mark EVERY winner stale and archive the whole population. Reject it here,
+    # before anything is scored.
+    for name, value in (("--threshold", eval_threshold), ("--pa-threshold", pa_threshold)):
+        if value is not None and not math.isfinite(value):
+            raise ValueError(f"{name} must be a finite number, got {value!r}.")
     thresholds = {"eval": eval_threshold}
     if pa_threshold is not None:
         thresholds["pa"] = pa_threshold
     return thresholds
 
 
-def classify_winner(results: dict, mode: str, threshold: float) -> tuple[str, float | None]:
+def classify_winner(
+    results: dict, mode: str | None, threshold: float | None,
+) -> tuple[str, float | None]:
     """Classify only successfully-produced canonical scores.
 
-    A canonical-scoring failure is an error, never stale: stale winners may be
-    archived, while a failed score has no trustworthy archive decision.
+    Returns ERROR — never STALE — whenever the archive decision would be
+    untrustworthy, because STALE winners are archivable and ERROR ones are not:
+      * canonical scoring failed or produced None;
+      * the winner's mode is unknown/NULL, so neither score nor threshold scale
+        is defined for it (guessing PA would judge it on a dollar bar);
+      * no threshold exists for its mode.
     """
+    if mode not in KNOWN_WINNER_MODES:
+        return "ERROR", None
+    if threshold is None:
+        return "ERROR", None
     if results.get("winner_mode_score_source") != "canonical":
         return "ERROR", None
     new_score = results["eval_score"] if mode == "eval" else results["pa_score"]
-    if new_score is None:
+    # NaN fails EVERY comparison, so `NaN >= threshold` is False and a non-finite
+    # score would read as STALE — i.e. archivable. Treat it like a failed score.
+    if new_score is None or not math.isfinite(new_score):
         return "ERROR", None
     return ("OK" if new_score >= threshold else "STALE"), new_score
 
@@ -323,14 +354,22 @@ def main():
             data_end = results.get("data_end", "?")
             data_days = results.get("data_days", 0)
 
-            threshold = thresholds["eval"] if mode == "eval" else thresholds["pa"]
+            # .get() rather than [] — an unknown/NULL mode has no threshold, and
+            # classify_winner turns that into ERROR instead of a KeyError crash.
+            threshold = thresholds.get("eval" if mode == "eval" else "pa")
             status, new_score = classify_winner(results, mode, threshold)
             score_source = results.get("winner_mode_score_source", "unknown")
             if status == "ERROR":
                 canonical_scoring_failed = True
                 canonical_scoring_failure_count += 1
-                print(f"  ERROR: canonical scoring failed: "
-                      f"{results.get('canonical_error', 'missing canonical score')}")
+                if mode not in KNOWN_WINNER_MODES:
+                    reason = (f"unknown winner_mode {mode!r} — no canonical score or "
+                              f"threshold scale is defined for it")
+                elif threshold is None:
+                    reason = f"no threshold configured for mode {mode!r}"
+                else:
+                    reason = results.get("canonical_error", "missing canonical score")
+                print(f"  ERROR: not classifiable: {reason}")
                 errors += 1
                 continue
 
@@ -414,6 +453,12 @@ def main():
                 "timestamp": datetime.now().isoformat(),
             }, f, indent=2, default=str)
         print(f"\nResults saved to: {output_file}")
+
+    # Exit non-zero when --archive fail-closed, so automation can tell a refusal
+    # apart from a run that archived everything it was asked to. Deliberately after
+    # the JSON report is written — the artifact still lands for diagnosis.
+    if args.archive and canonical_scoring_failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

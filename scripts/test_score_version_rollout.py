@@ -304,6 +304,98 @@ class ScoreVersionRolloutTests(unittest.TestCase):
         }
         self.assertNotIn("get_db", referenced)
 
+    def test_non_finite_score_is_error_not_stale(self):
+        """NaN fails every comparison, so `NaN >= threshold` is False -> STALE -> archived."""
+        revalidate = import_revalidate()
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            status, score = revalidate.classify_winner(
+                {"winner_mode_score_source": "canonical", "eval_score": bad, "pa_score": bad},
+                "eval", 30.0,
+            )
+            self.assertEqual(status, "ERROR", f"score {bad!r} must not classify")
+            self.assertIsNone(score)
+
+    def test_non_finite_thresholds_are_rejected(self):
+        """`--archive --threshold nan` would otherwise mark the whole population stale."""
+        revalidate = import_revalidate()
+        for bad in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                revalidate.resolve_thresholds(["eval"], bad, None)
+            with self.assertRaises(ValueError):
+                revalidate.resolve_thresholds(["eval", "pa"], 30.0, bad)
+
+    def test_queue_scope_key_separates_incomparable_backlogs(self):
+        """Two runs' unscored_remaining are only comparable within one queue scope."""
+        worker = import_firm_worker()
+        full = worker.queue_scope_key(["apex", "bulenox"], [50000, 100000], None, None)
+        # Every flag that changes the queue universe must change the key.
+        self.assertNotEqual(full, worker.queue_scope_key(["apex"], [50000, 100000], None, None))
+        self.assertNotEqual(full, worker.queue_scope_key(["apex", "bulenox"], [50000], None, None))
+        self.assertNotEqual(
+            full, worker.queue_scope_key(["apex", "bulenox"], [50000, 100000], {1}, None))
+        self.assertNotEqual(
+            full, worker.queue_scope_key(["apex", "bulenox"], [50000, 100000], None, (0, 8)))
+        # Distinct shards of one backfill are distinct scopes, not siblings.
+        self.assertNotEqual(
+            worker.queue_scope_key(["apex"], [50000], {1}, (0, 8)),
+            worker.queue_scope_key(["apex"], [50000], {1}, (1, 8)))
+        # Stable under argument ordering so a reordered CLI does not orphan history.
+        self.assertEqual(full, worker.queue_scope_key(
+            ["bulenox", "apex"], [100000, 50000], None, None))
+
+    def test_predecessor_lookup_is_scope_filtered(self):
+        """The convergence read must not compare against an arbitrary previous row."""
+        source = (SCRIPTS_DIR / "firm_score_worker.py").read_text()
+        select = source[source.index("SELECT unscored_remaining FROM firm_score_runs"):]
+        select = select[:select.index("\"\"\"")]
+        self.assertIn("notes = :scope", select)
+        self.assertIn("id <> :id", select)
+        # ...and the scope must actually be stamped at INSERT time, or the filter
+        # would silently match nothing forever.
+        insert = source[source.index("INSERT INTO firm_score_runs"):]
+        insert = insert[:insert.index("RETURNING id")]
+        self.assertIn("notes", insert)
+        self.assertIn(":scope", insert)
+
+    def test_unknown_or_null_winner_mode_is_never_archivable(self):
+        """Prod carries winners with winner_mode IS NULL; they must not be guessed at.
+
+        `dict(zip(result.keys(), row)).get("winner_mode", "eval")` returns None (the
+        key exists with a NULL value), so a NULL-mode winner would otherwise fall
+        through to the PA branch and be judged on a dollar-EV threshold.
+        """
+        revalidate = import_revalidate()
+        canonical = {
+            "winner_mode_score_source": "canonical",
+            "eval_score": 55.0,
+            "pa_score": 12.0,
+        }
+        # A NULL mode judged as PA against a 500-dollar bar would read STALE (12 < 500)
+        # and become archivable. It must be an error instead.
+        for bad_mode in (None, "PA", "funded", ""):
+            status, score = revalidate.classify_winner(canonical, bad_mode, 500.0)
+            self.assertEqual(status, "ERROR", f"mode {bad_mode!r} must not classify")
+            self.assertIsNone(score)
+
+        # A missing threshold for a known mode is also an error, not a crash.
+        status, score = revalidate.classify_winner(canonical, "pa", None)
+        self.assertEqual(status, "ERROR")
+        self.assertIsNone(score)
+
+        # Known modes with a threshold still classify normally.
+        self.assertEqual(revalidate.classify_winner(canonical, "eval", 30.0), ("OK", 55.0))
+        self.assertEqual(revalidate.classify_winner(canonical, "pa", 500.0), ("STALE", 12.0))
+
+    def test_null_mode_alone_does_not_demand_a_pa_threshold(self):
+        """Only a real 'pa' mode requires --pa-threshold; NULL is handled per-winner."""
+        revalidate = import_revalidate()
+        # No PA winners present -> the eval-only run is allowed to proceed.
+        self.assertEqual(
+            revalidate.resolve_thresholds([None, "eval"], 30.0, None), {"eval": 30.0}
+        )
+        with self.assertRaises(ValueError):
+            revalidate.resolve_thresholds(["eval", "pa"], 30.0, None)
+
     def test_pa_modes_require_a_pa_threshold(self):
         revalidate = import_revalidate()
         with self.assertRaises(ValueError):

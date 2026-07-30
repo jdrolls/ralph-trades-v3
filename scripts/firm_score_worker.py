@@ -96,6 +96,27 @@ def valid_firm_size_pairs(firms: list[str], account_sizes: list[int]) -> list[tu
     return pairs
 
 
+def queue_scope_key(
+    firms: list[str], account_sizes: list[int],
+    only_priority: set[int] | None, shard: tuple[int, int] | None,
+) -> str:
+    """Canonical identity of the queue universe this run swept.
+
+    `unscored_remaining` counts slots within whatever universe the run's flags
+    selected, so two runs' backlogs are only comparable when that universe matches.
+    `--firm`, `--account-sizes`, `--only-priority` and `--shard` each change it.
+    Stamped into `firm_score_runs.notes` (an existing, otherwise-unused column — no
+    migration, and no consumer reads it) so the convergence check can compare
+    like-for-like instead of against an arbitrary predecessor row (#1232).
+    """
+    return (
+        f"scope=firms:{','.join(sorted(firms))}"
+        f";sizes:{','.join(str(s) for s in sorted(account_sizes))}"
+        f";priority:{','.join(str(p) for p in sorted(only_priority)) if only_priority else 'all'}"
+        f";shard:{f'{shard[0]}/{shard[1]}' if shard else 'none'}"
+    )
+
+
 def parse_only_priorities(value: str | None) -> set[int] | None:
     """Parse and validate the queue priority filter supplied by the CLI."""
     if value is None:
@@ -373,6 +394,17 @@ def maybe_alert_divergence(
     the same run_mode, so shard N would compare its shard-sized backlog against a
     sibling shard's — spurious in both directions, during exactly the
     ``--only-priority 1 --shard N/M`` backfill this alarm exists to motivate.
+    Cross-scope comparison is prevented upstream by the ``notes = :scope`` filter
+    on the predecessor query (see ``queue_scope_key``).
+
+    KNOWN LIMITATION (pre-existing, deliberately not changed here): ``remaining``
+    is ``total_needed - (committed_scored + committed_errors)``, so a slot that
+    committed an ERROR row counts as progress even though a stale
+    ``data_end_timestamp`` can make it eligible again next run. The delta is
+    computed from the same metric on both sides, so that bias cancels for
+    growth detection — but it does mean a permanently-stuck backlog can read flat
+    and stay silent. Detecting flat-but-capped stagnation is a follow-up; this
+    alarm covers the observed failure mode (monotonic growth, #1232).
     """
     try:
         if shard is not None:
@@ -482,6 +514,8 @@ def main():
     print(f"Max hours: {args.max_hours}")
     print(f"Score version: {CURRENT_SCORE_VERSION}")
     print(f"Priority filter: {sorted(only_priority) if only_priority is not None else 'all'}")
+    scope_key = queue_scope_key(firms, sizes, only_priority, shard)
+    print(f"Queue scope: {scope_key}")
     print()
 
     run_id = None
@@ -490,10 +524,12 @@ def main():
     with get_db() as db:
         if not args.dry_run:
             result = db.execute(text("""
-                INSERT INTO firm_score_runs (started_at, run_mode, data_end_timestamp)
-                VALUES (:s, :m, :d)
+                INSERT INTO firm_score_runs
+                    (started_at, run_mode, data_end_timestamp, notes)
+                VALUES (:s, :m, :d, :scope)
                 RETURNING id
-            """), {"s": started_at, "m": args.run_mode, "d": data_end_date})
+            """), {"s": started_at, "m": args.run_mode, "d": data_end_date,
+                   "scope": scope_key})
             run_id = result.scalar()
             db.commit()
 
@@ -665,11 +701,16 @@ def main():
         with get_db() as db:
             # Read the preceding matching run's durable backlog BEFORE stamping our own,
             # so the convergence check below needs no second DB session (#1232 / #541).
+            # `notes = :scope` keeps the comparison like-for-like: a run scoped to one
+            # firm, one account size, one priority class or one shard has a backlog
+            # that is not comparable to a full sweep's, and comparing across scopes
+            # would both fire falsely and mask real divergence.
             previous_remaining = db.execute(text("""
                 SELECT unscored_remaining FROM firm_score_runs
-                WHERE run_mode = :m AND id <> :id AND unscored_remaining IS NOT NULL
+                WHERE run_mode = :m AND notes = :scope
+                  AND id <> :id AND unscored_remaining IS NOT NULL
                 ORDER BY started_at DESC LIMIT 1
-            """), {"m": args.run_mode, "id": run_id}).scalar()
+            """), {"m": args.run_mode, "scope": scope_key, "id": run_id}).scalar()
             db.execute(text("""
                 UPDATE firm_score_runs
                 SET finished_at = :f, scored = :s, errors = :e,
