@@ -929,6 +929,31 @@ class ApexPhaseSimulator:
             "slippage_ticks": 2,
             "micro_equivalent": "SIL",
         },
+        # Agriculture (#1362 — ZC/ZS are active=true in `instruments` (migrate_v4-0_all.sql),
+        # allowed in engine/src/core/firm_instrument_matrix.py, and fully wired for data
+        # (IBKR/Databento backfill, roll calendar), but were never added here. Every winner
+        # on these two symbols was permanently ERROR-deferring (never benign, never resolves)
+        # in every consumer of this dict — session_grid_score, edge_validate,
+        # execution_verify, refresh_winner_scores, revalidate_winners, winner_reeval — which
+        # was the dominant cause (214/274 = 78% on a sampled night) of the chronic
+        # session_grid_score >25% error-defer alarm. Values from the `instruments` row
+        # (tick_size 0.25 = tick_value/point_value, fee 2.50); no micro contract exists for
+        # either symbol in this system, unlike ZW/ZM/ZL which stay omitted here because they
+        # are `instruments.active=false` (no winners reach this dict for them, matching the
+        # MBT precedent at #789 — a globally-inactive instrument is excluded upstream by the
+        # cohort query, not by a config gap).
+        "ZC": {
+            "tick_value": 12.5,
+            "point_value": 50.0,
+            "fee": 2.5,
+            "slippage_ticks": 2,
+        },
+        "ZS": {
+            "tick_value": 12.5,
+            "point_value": 50.0,
+            "fee": 2.5,
+            "slippage_ticks": 2,
+        },
     }
 
     def __init__(
