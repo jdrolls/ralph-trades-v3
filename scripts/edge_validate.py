@@ -358,6 +358,33 @@ def mask_signals_to_entry_session(signals, index, entry_session, boundary_grace_
     return pd.Series([bool(v) and m for v, m in zip(values, mask.to_numpy())], index=idx)
 
 
+def _zero_trade_diag(df_1m, signals) -> dict:
+    """Why did a clean backtest produce zero trades? (#1366)
+
+    Returns {"entry_signals": int, "session_blocked": int} — total entry-signal bars, and how
+    many of them sit on bars the Apex session-close mask blocks (the backtester can NEVER
+    enter on those, so a fully-blocked signal set is a PERMANENTLY dead parameter combo, not
+    a transient miss). Best-effort: any failure returns {} so a diagnostic problem can never
+    turn a benign zero-trade result into an error.
+    """
+    try:
+        import numpy as np  # type: ignore
+        from src.backtest.vectorized import session_close_mask  # type: ignore
+
+        # Cast BEFORE the OR: an object-dtype signal column makes `|` raise, and a raised
+        # diagnostic (caught below) would silently degrade the persisted reason to "no diagnostic".
+        ent = signals["entry_long"].values.astype(bool) | signals["entry_short"].values.astype(bool)
+        mask = session_close_mask(df_1m)
+        if len(ent) != len(mask):
+            return {}
+        return {
+            "entry_signals": int(np.count_nonzero(ent)),
+            "session_blocked": int(np.count_nonzero(ent & mask)),
+        }
+    except Exception:
+        return {}
+
+
 def run_full_backtest(
     strategy_type_id: str,
     instrument_id: str,
@@ -472,6 +499,8 @@ def run_full_backtest(
     except Exception as e:
         return {"error": f"Backtest: {e}"}
 
+    if trades_df is None or len(trades_df) == 0:
+        return {"trades_df": trades_df, "zero_trade_diag": _zero_trade_diag(df_1m, signals)}
     return {"trades_df": trades_df}
 
 

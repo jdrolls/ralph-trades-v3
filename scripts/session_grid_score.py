@@ -254,6 +254,19 @@ def _mean(xs: list) -> Optional[float]:
     return (sum(xs) / len(xs)) if xs else None
 
 
+def _zero_trade_detail(diag) -> str:
+    """Render edge_validate's best-effort zero-trade diagnostic for the terminal reason."""
+    if not isinstance(diag, dict) or not diag:
+        return "no diagnostic"
+    n = diag.get("entry_signals")
+    b = diag.get("session_blocked")
+    if n == 0:
+        return "0 entry signals"
+    if n is not None and n > 0 and b == n:
+        return f"all {n} entry signals blocked by the 16:59-ET session-close mask"
+    return f"{n} entry signals, {b} session-blocked, 0 completed trades"
+
+
 def select_best_window(
     insample_by_session: dict, baseline_name: str, min_insample_trades: int
 ) -> tuple:
@@ -678,8 +691,28 @@ def compute_session_score(winner: dict, args, slippage_eta: float) -> dict:
         return _err_defer(f"defer: {bt['error']}")
 
     trades_df = bt.get("trades_df")
-    if trades_df is None or len(trades_df) == 0 or "EntryTime" not in getattr(trades_df, "columns", []):
-        return _err_defer("defer: no trades / unexpected backtest shape")
+    if trades_df is None or "EntryTime" not in getattr(trades_df, "columns", []):
+        return _err_defer("defer: unexpected backtest shape — no EntryTime column")
+
+    # The backtest ran clean and returned zero trades, so there is no trade population from which
+    # to build a session grid. For a FIXED parameter set this cannot resolve by waiting: the
+    # dominant observed cause is every entry signal landing on a bar the 16:59-ET session-close
+    # mask blocks, so the simulator can NEVER enter (the diagnostic counts below explain it).
+    # Left a NULL error-defer it re-enters the oldest-first cohort and re-burns a full backtest
+    # forever (head-of-line starvation), AND pollutes the >25% ERROR_DEFER_ALARM_FRACTION
+    # systemic-break alarm with a non-break. Persist a TERMINAL sentinel instead:
+    # best_session=GLOBEX is the safe "no discovered session → trade 24/5" verdict (= current live
+    # behaviour; research-only column), sessions_tried=0 (no window was ever a candidate), and
+    # verdict_kind='sentinel' (#612 part 2) marks "could NOT evaluate the grid" as distinct from
+    # a real evaluated GLOBEX 'baseline'. scored=True routes it through persist_chunk →
+    # session_scored_at is set → the winner LEAVES the cohort and the backlog STRICTLY drains.
+    if len(trades_df) == 0:
+        detail = _zero_trade_detail(bt.get("zero_trade_diag"))
+        return {**base, "scored": True, "best_session": BASELINE_SESSION, "sessions_tried": 0,
+                "verdict_kind": "sentinel", "is_error_defer": False,
+                "reason": f"sentinel: zero-trade backtest ({detail}) — no trade population to "
+                          "build a session grid from; permanent for a fixed parameter set "
+                          "-> terminal GLOBEX"}
 
     validation_frac = getattr(args, "validation_frac", 0.0)
     try:
