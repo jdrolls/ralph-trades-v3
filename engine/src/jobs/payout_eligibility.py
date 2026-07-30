@@ -12,7 +12,6 @@ from decimal import Decimal, ROUND_DOWN
 from typing import Any, Iterable, Optional
 from zoneinfo import ZoneInfo
 
-import requests
 from sqlalchemy import text
 
 from src.core.firm_configs import FirmConfig, get_firm_config
@@ -27,6 +26,9 @@ ACTIVATION_SLA_DAYS = 2
 BALANCE_STALE_DAYS = 2
 RECENT_TRADING_DAYS = 7
 MONEY_QUANTUM = Decimal("0.01")
+ELIGIBILITY_ALERT_TYPE = "payout_eligibility_reached"
+ELIGIBILITY_STATUS_ALERT_TYPE = "payout_eligibility_status"
+ACTIVATION_ALERT_TYPE = "payout_activation_sla"
 
 
 @dataclass(frozen=True)
@@ -93,6 +95,30 @@ class EligibilityResult:
     next_eligible_date: Optional[dt.date]
     constraints: tuple[Constraint, ...]
     data_quality_flags: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PriorSnapshot:
+    snapshot_date: dt.date
+    verdict: str
+    binding_constraint: Optional[str]
+
+
+@dataclass(frozen=True)
+class Transition:
+    account_id: int
+    prior: Optional[PriorSnapshot]
+    current_verdict: str
+    current_blocker: Optional[str]
+    newly_eligible: bool
+    changed: bool
+
+
+@dataclass(frozen=True)
+class AlertRoute:
+    alert_type: str
+    severity: str
+    subject_id: str
 
 
 def money(value: Any) -> Optional[Decimal]:
@@ -318,6 +344,11 @@ EOD_BALANCES_QUERY = text("""WITH eod AS (
  FROM nt_account_snapshots WHERE account_name = :account_name AND cash_value IS NOT NULL
  ORDER BY 1, observed_at DESC
 ) SELECT d, cash_value FROM eod ORDER BY d""")
+# Strictly earlier means a same-day re-run re-fires an eligible alert instead of suppressing it.
+PRIOR_SNAPSHOT_QUERY = text("""SELECT snapshot_date, verdict, binding_constraint
+ FROM payout_eligibility_snapshots
+ WHERE account_id = :account_id AND snapshot_date < :today
+ ORDER BY snapshot_date DESC LIMIT 1""")
 UPSERT_QUERY = text("""INSERT INTO payout_eligibility_snapshots (account_id, snapshot_date, verdict, withdrawable_amount, payout_ordinal, total_profit, max_day_profit, max_day_date, consistency_ratio, consistency_threshold, qualifying_days, qualifying_days_required, buffer_above_floor, binding_constraint, binding_constraint_detail, next_eligible_date, data_quality_flags) VALUES (:account_id, :snapshot_date, :verdict, :withdrawable_amount, :payout_ordinal, :total_profit, :max_day_profit, :max_day_date, :consistency_ratio, :consistency_threshold, :qualifying_days, :qualifying_days_required, :buffer_above_floor, :binding_constraint, :binding_constraint_detail, :next_eligible_date, :data_quality_flags) ON CONFLICT (account_id, snapshot_date) DO UPDATE SET verdict=EXCLUDED.verdict, withdrawable_amount=EXCLUDED.withdrawable_amount, payout_ordinal=EXCLUDED.payout_ordinal, total_profit=EXCLUDED.total_profit, max_day_profit=EXCLUDED.max_day_profit, max_day_date=EXCLUDED.max_day_date, consistency_ratio=EXCLUDED.consistency_ratio, consistency_threshold=EXCLUDED.consistency_threshold, qualifying_days=EXCLUDED.qualifying_days, qualifying_days_required=EXCLUDED.qualifying_days_required, buffer_above_floor=EXCLUDED.buffer_above_floor, binding_constraint=EXCLUDED.binding_constraint, binding_constraint_detail=EXCLUDED.binding_constraint_detail, next_eligible_date=EXCLUDED.next_eligible_date, data_quality_flags=EXCLUDED.data_quality_flags, computed_at=NOW()""")
 
 
@@ -334,6 +365,12 @@ def result_params(result: EligibilityResult, today: dt.date) -> dict[str, Any]:
     values = asdict(result); values.pop("constraints"); values["snapshot_date"] = today; values["data_quality_flags"] = list(result.data_quality_flags); return values
 
 
+def classify_transition(prior: Optional[PriorSnapshot], result: EligibilityResult) -> Transition:
+    newly_eligible = result.verdict == "eligible" and (prior is None or prior.verdict != "eligible")
+    changed = prior is not None and (prior.verdict != result.verdict or prior.binding_constraint != result.binding_constraint)
+    return Transition(result.account_id, prior, result.verdict, result.binding_constraint, newly_eligible, changed)
+
+
 def json_default(value: Any) -> Any:
     if isinstance(value, Decimal): return str(value)
     if isinstance(value, (dt.date, dt.datetime)): return value.isoformat()
@@ -348,10 +385,64 @@ def should_notify(results: list[EligibilityResult], alerts: list[str]) -> bool:
     return bool(results or alerts)
 
 
-def build_telegram_message(results: list[EligibilityResult], alerts: list[str]) -> str:
+def route_eligibility(results: list[EligibilityResult], transitions: Optional[dict[int, Transition]]) -> Optional[AlertRoute]:
+    if not results:
+        return None
+    eligible = sorted(result.account_id for result in results if result.verdict == "eligible")
+    if eligible:
+        newly_eligible = [account_id for account_id in eligible if not transitions or (transition := transitions.get(account_id)) is None or transition.newly_eligible]
+        subject_ids = newly_eligible or eligible
+        return AlertRoute(ELIGIBILITY_ALERT_TYPE, "CRITICAL", ",".join(str(account_id) for account_id in subject_ids))
+    return AlertRoute(ELIGIBILITY_STATUS_ALERT_TYPE, "INFO", ",".join(str(result.account_id) for result in sorted(results, key=lambda result: result.account_id)))
+
+
+def route_activation(alerts: list[str], account_ids: Optional[list[int]] = None) -> Optional[AlertRoute]:
+    if not alerts:
+        return None
+    severity = "CRITICAL" if any("CRITICAL / stalled" in alert for alert in alerts) else "WARNING"
+    subject_id = ",".join(str(account_id) for account_id in sorted(set(account_ids or []))) or "-"
+    return AlertRoute(ACTIVATION_ALERT_TYPE, severity, subject_id)
+
+
+def build_notifications(
+    results: list[EligibilityResult], alerts: list[str], transitions: Optional[dict[int, Transition]] = None,
+    labels: Optional[dict[int, str]] = None, sla_account_ids: Optional[list[int]] = None,
+) -> list[tuple[AlertRoute, str]]:
+    notifications: list[tuple[AlertRoute, str]] = []
+    eligibility_route = route_eligibility(results, transitions)
+    eligibility_body = build_telegram_message(results, [], transitions, labels)
+    if eligibility_route is not None and eligibility_body:
+        notifications.append((eligibility_route, eligibility_body))
+    activation_route = route_activation(alerts, sla_account_ids or [])
+    activation_body = "\n".join(alerts)
+    if activation_route is not None and activation_body:
+        notifications.append((activation_route, activation_body))
+    return notifications
+
+
+def build_telegram_message(
+    results: list[EligibilityResult], alerts: list[str], transitions: Optional[dict[int, Transition]] = None,
+    labels: Optional[dict[int, str]] = None,
+) -> str:
     """Build the operator-facing payout and activation-SLA notification text."""
-    message = "\n".join(f"{r.verdict.upper()} #{r.account_id}: withdrawable {format_money(r.withdrawable_amount) if r.withdrawable_amount is not None else 'unknown'}" + (f" — {r.binding_constraint_detail}" if r.binding_constraint_detail else "") for r in results)
-    return message + ("\n" if message else "") + "\n".join(alerts) if alerts else message
+    if not transitions:
+        message = "\n".join(f"{r.verdict.upper()} #{r.account_id}: withdrawable {format_money(r.withdrawable_amount) if r.withdrawable_amount is not None else 'unknown'}" + (f" — {r.binding_constraint_detail}" if r.binding_constraint_detail else "") for r in results)
+        return message + ("\n" if message else "") + "\n".join(alerts) if alerts else message
+    message = "\n".join(
+        f"{r.verdict.upper()} #{r.account_id}: withdrawable {format_money(r.withdrawable_amount) if r.withdrawable_amount is not None else 'unknown'}" +
+        (f" — {r.binding_constraint_detail}" if r.binding_constraint_detail else "") +
+        (f" [changed since {transition.prior.snapshot_date.isoformat()}: verdict {transition.prior.verdict} -> {transition.current_verdict}; blocker {transition.prior.binding_constraint or 'none'} -> {transition.current_blocker or 'none'}]" if (transition := transitions.get(r.account_id)) and transition.changed and not transition.newly_eligible and transition.prior is not None else "")
+        for r in results)
+    newly_eligible = [(account_id, next(r for r in results if r.account_id == account_id)) for account_id, transition in sorted(transitions.items()) if transition.newly_eligible]
+    if not newly_eligible:
+        return message + ("\n" if message else "") + "\n".join(alerts) if alerts else message
+    headline = ["🟢 PAYOUT ELIGIBLE — request the withdrawal"]
+    for account_id, result in newly_eligible:
+        label = labels.get(account_id) if labels else None
+        name = f"{label} (#{account_id})" if label else f"#{account_id}"
+        headline.append(f"{name}: withdrawable {format_money(result.withdrawable_amount) if result.withdrawable_amount is not None else 'unknown'}")
+    headline.append("Action: open the firm dashboard and request this payout now.")
+    return "\n".join(headline) + "\n\n" + (message + ("\n" if message else "") + "\n".join(alerts) if alerts else message)
 
 
 def telegram_length(text: str) -> int:
@@ -385,7 +476,7 @@ def chunk_message(text: str, limit: int = TELEGRAM_MAX_CHARS) -> list[str]:
     return chunks
 
 
-def send_telegram(message: str, no_telegram: bool) -> bool:
+def send_telegram(message: str, no_telegram: bool, route: Optional[AlertRoute] = None) -> bool:
     if no_telegram:
         return True
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -399,16 +490,12 @@ def send_telegram(message: str, no_telegram: bool) -> bool:
         sys.path.insert(0, scripts_dir)
     from notify import notify
 
-    if "PA activation overdue" in message:
-        alert_type = "payout_activation_sla"
-        severity = "CRITICAL" if "CRITICAL / stalled" in message else "WARNING"
-    else:
-        alert_type, severity = "payout_eligibility_reached", "INFO"
+    route = route or AlertRoute(ELIGIBILITY_STATUS_ALERT_TYPE, "INFO", "-")
     for chunk in chunk_message(message):
         if not notify(
-            alert_type,
-            "-",
-            severity,
+            route.alert_type,
+            route.subject_id,
+            route.severity,
             chunk,
             source="engine/src/jobs/payout_eligibility.py",
             parse_mode=None,
@@ -430,6 +517,8 @@ def parse_args() -> argparse.Namespace:
 
 def run(args: argparse.Namespace) -> int:
     today, results, alerts, errors = dt.datetime.now(ET).date(), [], [], 0
+    sla_account_ids: list[int] = []
+    transitions: dict[int, Transition] = {}; labels: dict[int, str] = {}
     try:
         with get_db() as session:
             rows = [dict(row._mapping) for row in session.execute(ACCOUNTS_QUERY, {"account_id": args.account_id}).fetchall()]
@@ -450,9 +539,21 @@ def run(args: argparse.Namespace) -> int:
                         eod = tuple(EndOfDayBalance(_date(item._mapping["d"]), money(item._mapping["cash_value"]) or Decimal("0")) for item in session.execute(EOD_BALANCES_QUERY, {"account_name": account.account_name}).fetchall()) if account.account_name else ()
                         result = compute_eligibility(account, cfg, payouts, derive_daily_pnl(eod, account.account_size, payouts), today, balance_from_db_fallback=fallback)
                         results.append(result)
+                        # A failed history read must alert rather than suppress a withdrawal opportunity.
+                        prior = None
+                        try:
+                            prior_row = session.execute(PRIOR_SNAPSHOT_QUERY, {"account_id": account.id, "today": today}).fetchone()
+                            if prior_row is not None:
+                                prior_map = prior_row._mapping; prior_date = _date(prior_map["snapshot_date"])
+                                if prior_date is None: raise TypeError("prior snapshot_date must be date")
+                                prior = PriorSnapshot(prior_date, str(prior_map["verdict"]), prior_map["binding_constraint"])
+                        except Exception:
+                            errors += 1; log.exception("prior_snapshot_read_failed: account_id=%s", account.id)
+                        transitions[account.id] = classify_transition(prior, result)
+                        labels[account.id] = f"{account.firm} {account.account_name}" if account.account_name else account.firm
                         if not args.dry_run: session.execute(UPSERT_QUERY, result_params(result, today))
                     alert = activation_sla_alert(account, cfg, today, args.sla_days)
-                    if alert is not None: alerts.append(alert)
+                    if alert is not None: alerts.append(alert); sla_account_ids.append(account.id)
                 except Exception as exc:
                     errors += 1; log.exception("account_compute_failed: account_id=%s error=%s", account.id, exc)
             if not args.dry_run: session.commit()
@@ -463,8 +564,10 @@ def run(args: argparse.Namespace) -> int:
         for result in results: print(f"#{result.account_id}: {result.verdict}; withdrawable {format_money(result.withdrawable_amount) if result.withdrawable_amount is not None else 'unknown'}; blocker {result.binding_constraint or 'none'}")
         for alert in alerts: print(alert)
     if should_notify(results, alerts) and not args.dry_run:
-        if not send_telegram(build_telegram_message(results, alerts), args.no_telegram):
-            errors += 1; log.error("payout_eligibility_notification_failed: results=%d alerts=%d", len(results), len(alerts))
+        for route, body in build_notifications(results, alerts, transitions, labels, sla_account_ids):
+            if not send_telegram(body, args.no_telegram, route):
+                errors += 1
+                log.error("payout_eligibility_notification_failed: alert_type=%s results=%d alerts=%d", route.alert_type, len(results), len(alerts))
     log.info("payout_eligibility_complete: accounts=%d sla_alerts=%d errors=%d", len(results), len(alerts), errors)
     return 0 if errors == 0 else 1
 

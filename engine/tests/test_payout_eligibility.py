@@ -14,7 +14,9 @@ from src.jobs.payout_eligibility import (
     DailyPnl,
     EndOfDayBalance,
     PayoutRecord,
+    PriorSnapshot,
     activation_sla_alert,
+    classify_transition,
     compute_eligibility,
     derive_daily_pnl,
     build_telegram_message,
@@ -209,6 +211,12 @@ def notification_result(**overrides: object) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
+def transition_result(**overrides: object) -> SimpleNamespace:
+    values: dict[str, object] = {"verdict": "eligible", "account_id": 24, "withdrawable_amount": Decimal("1500"), "binding_constraint": None, "binding_constraint_detail": None}
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
 def test_alerts_are_sent_when_no_funded_accounts_exist() -> None:
     assert should_notify([], ["🚨 alert"])
     assert build_telegram_message([], ["🚨 alert"]) == "🚨 alert"
@@ -217,6 +225,88 @@ def test_alerts_are_sent_when_no_funded_accounts_exist() -> None:
 def test_message_matches_the_legacy_single_account_format() -> None:
     result = notification_result(binding_constraint_detail="needs $10.00 additional profit")
     assert build_telegram_message([result], ["⚠️ alert"]) == "ELIGIBLE #24: withdrawable $1,500.00 — needs $10.00 additional profit\n⚠️ alert"
+
+
+def test_transition_not_eligible_to_eligible_is_newly_eligible_and_changed() -> None:
+    transition = classify_transition(PriorSnapshot(dt.date(2026, 7, 22), "not_eligible", "consistency"), transition_result())
+    assert transition.newly_eligible and transition.changed
+
+
+def test_transition_eligible_to_eligible_is_not_newly_eligible_or_changed() -> None:
+    transition = classify_transition(PriorSnapshot(dt.date(2026, 7, 22), "eligible", None), transition_result())
+    assert not transition.newly_eligible and not transition.changed
+
+
+def test_transition_no_prior_eligible_is_newly_eligible_not_changed() -> None:
+    transition = classify_transition(None, transition_result())
+    assert transition.newly_eligible and not transition.changed
+
+
+def test_transition_no_prior_not_eligible_is_not_newly_eligible_or_changed() -> None:
+    transition = classify_transition(None, transition_result(verdict="not_eligible", binding_constraint="consistency"))
+    assert not transition.newly_eligible and not transition.changed
+
+
+def test_transition_same_verdict_with_changed_blocker_is_changed() -> None:
+    transition = classify_transition(PriorSnapshot(dt.date(2026, 7, 22), "not_eligible", "consistency"), transition_result(verdict="not_eligible", binding_constraint="drawdown_buffer"))
+    assert transition.changed and not transition.newly_eligible
+
+
+def test_empty_or_missing_transitions_preserve_legacy_message() -> None:
+    results = [notification_result(), notification_result(account_id=25, verdict="not_eligible", withdrawable_amount=None, binding_constraint_detail="blocked")]
+    alerts = ["⚠️ alert"]
+    legacy = build_telegram_message(results, alerts)
+    assert legacy == build_telegram_message(results, alerts, {}) == build_telegram_message(results, alerts, None)
+    assert legacy == "ELIGIBLE #24: withdrawable $1,500.00\nNOT_ELIGIBLE #25: withdrawable unknown — blocked\n⚠️ alert"
+
+
+def test_newly_eligible_transition_prepends_headline_and_preserves_body() -> None:
+    result = transition_result()
+    message = build_telegram_message([result], [], {24: classify_transition(PriorSnapshot(dt.date(2026, 7, 22), "not_eligible", "consistency"), result)}, {24: "bulenox BX-M103090050562"})
+    assert message.startswith("🟢 PAYOUT ELIGIBLE")
+    assert "bulenox BX-M103090050562 (#24): withdrawable $1,500.00" in message
+    assert message.count("Action: open the firm dashboard and request this payout now.") == 1
+    assert "ELIGIBLE #24: withdrawable $1,500.00" in message
+
+
+def test_newly_eligible_body_line_has_no_redundant_change_marker() -> None:
+    result = transition_result()
+    transition = classify_transition(PriorSnapshot(dt.date(2026, 7, 22), "not_eligible", "consistency"), result)
+    message = build_telegram_message([result], [], {result.account_id: transition})
+    headline = "\n".join((
+        "🟢 PAYOUT ELIGIBLE — request the withdrawal",
+        "#24: withdrawable $1,500.00",
+        "Action: open the firm dashboard and request this payout now.",
+    ))
+    assert message.startswith(headline + "\n\n")
+    assert "[changed since" not in message
+    assert message.removeprefix(headline + "\n\n") == build_telegram_message([result], [])
+
+
+def test_newly_eligible_headline_without_label_uses_account_id() -> None:
+    result = transition_result()
+    message = build_telegram_message([result], [], {24: classify_transition(None, result)}, {})
+    assert "#24: withdrawable $1,500.00" in message
+    assert "\n#24: withdrawable $1,500.00" in message
+
+
+def test_two_newly_eligible_headline_lines_are_sorted_with_one_action() -> None:
+    first, second = transition_result(account_id=25), transition_result(account_id=24)
+    message = build_telegram_message([first, second], [], {25: classify_transition(None, first), 24: classify_transition(None, second)}, {24: "firm B", 25: "firm A"})
+    assert message.index("firm B (#24): withdrawable $1,500.00") < message.index("firm A (#25): withdrawable $1,500.00")
+    assert message.count("Action: open the firm dashboard and request this payout now.") == 1
+
+
+def test_changed_not_eligible_transition_adds_marker() -> None:
+    result = transition_result(verdict="not_eligible", binding_constraint="drawdown_buffer")
+    message = build_telegram_message([result], [], {24: classify_transition(PriorSnapshot(dt.date(2026, 7, 22), "not_eligible", None), result)})
+    assert "[changed since 2026-07-22: verdict not_eligible -> not_eligible; blocker none -> drawdown_buffer]" in message
+
+
+def test_unchanged_transition_has_no_marker_and_preserves_line() -> None:
+    result = transition_result(verdict="not_eligible", binding_constraint="consistency")
+    transition = classify_transition(PriorSnapshot(dt.date(2026, 7, 22), "not_eligible", "consistency"), result)
+    assert build_telegram_message([result], [], {24: transition}) == build_telegram_message([result], [])
 
 
 def test_chunking_keeps_every_chunk_under_the_limit_and_preserves_lines() -> None:
@@ -244,12 +334,7 @@ def test_telegram_length_counts_utf16_code_units() -> None:
 def test_send_failure_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(payout_eligibility, "TELEGRAM_BOT_TOKEN", "token")
     monkeypatch.setattr(payout_eligibility, "TELEGRAM_CHAT_ID", "chat")
-    response = SimpleNamespace(status_code=400, text="bad request")
-    monkeypatch.setattr(payout_eligibility.requests, "post", lambda *args, **kwargs: response)
-    assert send_telegram("message", False) is False
-    def raise_post(*args: object, **kwargs: object) -> None: raise requests_error
-    requests_error = RuntimeError("network down")
-    monkeypatch.setattr(payout_eligibility.requests, "post", raise_post)
+    monkeypatch.setitem(payout_eligibility.sys.modules, "notify", SimpleNamespace(notify=lambda *args, **kwargs: False))
     assert send_telegram("message", False) is False
 
 
@@ -265,16 +350,93 @@ def test_all_chunks_are_posted_in_order(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(payout_eligibility, "TELEGRAM_CHAT_ID", "chat")
     message = "\n".join(("a" * 4096, "b" * 4096, "c" * 4096))
     posted: list[str] = []
-    def post(*args: object, **kwargs: object) -> SimpleNamespace:
-        payload = kwargs["json"]  # type: ignore[index]
-        posted.append(payload["text"])  # type: ignore[index]
-        return SimpleNamespace(status_code=200, text="ok")
-    monkeypatch.setattr(payout_eligibility.requests, "post", post)
+    monkeypatch.setitem(payout_eligibility.sys.modules, "notify",
+        SimpleNamespace(notify=lambda *args, **kwargs: posted.append(args[3]) or True))
     assert send_telegram(message, False) is True
     assert posted == ["a" * 4096, "b" * 4096, "c" * 4096]
-    assert all(telegram_length(payload) <= 4096 for payload in posted)
-    responses = iter((SimpleNamespace(status_code=200, text="ok"), SimpleNamespace(status_code=400, text="bad request")))
+    assert all(telegram_length(chunk) <= 4096 for chunk in posted)
+    # A refused chunk stops the send rather than pressing on with a partial message.
     posted.clear()
-    monkeypatch.setattr(payout_eligibility.requests, "post", lambda *args, **kwargs: (posted.append(kwargs["json"]["text"]) or next(responses)))
+    def failing(*args: object, **kwargs: object) -> bool:
+        posted.append(args[3])  # type: ignore[arg-type]
+        return len(posted) == 1
+    monkeypatch.setitem(payout_eligibility.sys.modules, "notify", SimpleNamespace(notify=failing))
     assert send_telegram(message, False) is False
     assert posted == ["a" * 4096, "b" * 4096]
+
+
+def test_route_eligibility_empty_results_is_none() -> None:
+    assert payout_eligibility.route_eligibility([], None) is None
+
+
+def test_route_eligibility_not_eligible_is_status_info() -> None:
+    route = payout_eligibility.route_eligibility([notification_result(verdict="not_eligible")], None)
+    assert route == payout_eligibility.AlertRoute(payout_eligibility.ELIGIBILITY_STATUS_ALERT_TYPE, "INFO", "24")
+    assert route.alert_type != payout_eligibility.ELIGIBILITY_ALERT_TYPE
+
+
+def test_route_eligibility_eligible_is_critical() -> None:
+    assert payout_eligibility.route_eligibility([notification_result()], None) == payout_eligibility.AlertRoute(
+        payout_eligibility.ELIGIBILITY_ALERT_TYPE, "CRITICAL", "24")
+
+
+def test_route_eligibility_prefers_newly_eligible_account() -> None:
+    result = transition_result()
+    transition = classify_transition(PriorSnapshot(TODAY - dt.timedelta(days=1), "not_eligible", "consistency"), result)
+    route = payout_eligibility.route_eligibility([notification_result()], {24: transition})
+    assert route is not None and route.subject_id == "24"
+
+
+def test_route_eligibility_only_newly_eligible_accounts_are_subjects() -> None:
+    first, second = transition_result(account_id=24), transition_result(account_id=25)
+    transitions = {
+        24: classify_transition(PriorSnapshot(TODAY - dt.timedelta(days=1), "eligible", None), first),
+        25: classify_transition(PriorSnapshot(TODAY - dt.timedelta(days=1), "not_eligible", "consistency"), second),
+    }
+    route = payout_eligibility.route_eligibility([notification_result(account_id=24), notification_result(account_id=25)], transitions)
+    assert route is not None and route.subject_id == "25"
+
+
+def test_route_eligibility_missing_history_escalates() -> None:
+    other = transition_result(account_id=25)
+    route = payout_eligibility.route_eligibility([notification_result()], {
+        25: classify_transition(PriorSnapshot(TODAY - dt.timedelta(days=1), "not_eligible", "consistency"), other),
+    })
+    assert route == payout_eligibility.AlertRoute(payout_eligibility.ELIGIBILITY_ALERT_TYPE, "CRITICAL", "24")
+
+
+def test_route_activation_uses_alert_tier_and_account_subjects() -> None:
+    assert payout_eligibility.route_activation([]) is None
+    assert payout_eligibility.route_activation(["🚨 CRITICAL / stalled"], [25, 24, 25]) == payout_eligibility.AlertRoute(
+        payout_eligibility.ACTIVATION_ALERT_TYPE, "CRITICAL", "24,25")
+    assert payout_eligibility.route_activation(["🔶 WARNING"], [24]) == payout_eligibility.AlertRoute(
+        payout_eligibility.ACTIVATION_ALERT_TYPE, "WARNING", "24")
+
+
+def test_build_notifications_separates_eligibility_and_activation() -> None:
+    result = notification_result(binding_constraint_detail="verdict detail")
+    notifications = payout_eligibility.build_notifications([result], ["PA activation overdue"])
+    assert len(notifications) == 2
+    assert notifications[0][0].alert_type == payout_eligibility.ELIGIBILITY_ALERT_TYPE
+    assert "PA activation overdue" not in notifications[0][1]
+    assert "ELIGIBLE #24" not in notifications[1][1]
+    assert "verdict detail" not in notifications[1][1]
+
+
+def test_build_notifications_without_alerts_preserves_eligibility_body() -> None:
+    results = [notification_result()]
+    notifications = payout_eligibility.build_notifications(results, [])
+    assert len(notifications) == 1
+    assert notifications[0][1] == build_telegram_message(results, [])
+
+
+def test_send_telegram_passes_route_to_notify(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(payout_eligibility, "TELEGRAM_BOT_TOKEN", "token")
+    monkeypatch.setattr(payout_eligibility, "TELEGRAM_CHAT_ID", "chat")
+    calls: list[tuple[object, ...]] = []
+    monkeypatch.setitem(payout_eligibility.sys.modules, "notify", SimpleNamespace(notify=lambda *args, **kwargs: calls.append(args) or True))
+    route = payout_eligibility.AlertRoute("custom", "WARNING", "24")
+    assert send_telegram("message", False, route)
+    assert calls[-1][:3] == ("custom", "24", "WARNING")
+    assert send_telegram("message", False)
+    assert calls[-1][:3] == (payout_eligibility.ELIGIBILITY_STATUS_ALERT_TYPE, "-", "INFO")
