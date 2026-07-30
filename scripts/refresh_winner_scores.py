@@ -596,6 +596,16 @@ def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
             "fresh_data_days": fresh["data_days"],
             "forward_score": forward_score,
             "recent_score": recent_score,
+            # #1343 AC7: the trailing-30d DOLLARS and trade count. The bare
+            # net_profit/total_trades history columns are FRESH-window figures
+            # despite their names -- regime arbitration must read these instead.
+            # A failed recent window stays NULL (unmeasured), never 0 (which the
+            # views read as a real thin-sample month).
+            "recent_net_profit": recent.get("net_profit") if "error" not in recent else None,
+            "recent_total_trades": recent.get("total_trades") if "error" not in recent else None,
+            "recent_max_drawdown": recent.get("max_drawdown") if "error" not in recent else None,
+            "recent_win_rate": recent.get("win_rate") if "error" not in recent else None,
+            "recent_data_days": recent.get("data_days") if "error" not in recent else None,
             "rth_realizable_net": rth_realizable_net,
             "rth_fresh_score": rth_fresh_score,
             "rth_forward_score": rth_forward_score,
@@ -664,11 +674,15 @@ def persist_winner_scores(db, winner: dict, computed: dict) -> dict:
         INSERT INTO winner_score_history (
             winner_id, computed_at, fresh_score, forward_score, recent_score,
             net_profit, total_trades, win_rate, profit_factor, max_drawdown, avg_trade,
-            data_start, data_end, data_days, trigger_type
+            data_start, data_end, data_days, trigger_type,
+            recent_net_profit, recent_total_trades, recent_max_drawdown,
+            recent_win_rate, recent_data_days
         ) VALUES (
             :winner_id, :computed_at, :fresh_score, :forward_score, :recent_score,
             :net_profit, :total_trades, :win_rate, :profit_factor, :max_drawdown, :avg_trade,
-            :data_start, :data_end, :data_days, :trigger_type
+            :data_start, :data_end, :data_days, :trigger_type,
+            :recent_net_profit, :recent_total_trades, :recent_max_drawdown,
+            :recent_win_rate, :recent_data_days
         )
     """), {
         "winner_id": wid,
@@ -676,6 +690,11 @@ def persist_winner_scores(db, winner: dict, computed: dict) -> dict:
         "fresh_score": computed["fresh_score"],
         "forward_score": computed["forward_score"],
         "recent_score": computed["recent_score"],
+        "recent_net_profit": computed.get("recent_net_profit"),
+        "recent_total_trades": computed.get("recent_total_trades"),
+        "recent_max_drawdown": computed.get("recent_max_drawdown"),
+        "recent_win_rate": computed.get("recent_win_rate"),
+        "recent_data_days": computed.get("recent_data_days"),
         "net_profit": computed["fresh_net_profit"],
         "total_trades": computed["fresh_total_trades"],
         "win_rate": computed["fresh_win_rate"],

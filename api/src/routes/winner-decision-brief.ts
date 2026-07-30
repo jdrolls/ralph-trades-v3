@@ -5,6 +5,46 @@ export type EvidenceHealth =
   | 'strong' | 'passing' | 'degraded' | 'critical'
   | 'insufficient' | 'unavailable' | 'stale';
 
+/**
+ * #1343 AC7 regime state. Deliberately NOT a score band.
+ *
+ * `classifyScore` below buckets the 0-100 proxy score, which cannot arbitrate a
+ * regime on its own -- both directions are documented on prod:
+ *   - `Cosmic Defender-daad` scored 21.5 ("critical" band) at +$2,775 over 349
+ *     trades and was correctly KEPT.
+ *   - `Phantom Hawk` scored 0.0 at -$3,321 over 116 trades and was correctly KILLED.
+ *   - a 0.0 over 4 trades is a thin sample, not a failure.
+ * So the regime verdict reads net dollars over a trade floor, and the band is
+ * carried alongside it as a separate, non-authoritative signal.
+ */
+export type RegimeState = 'working' | 'not_working' | 'insufficient' | 'unmeasured';
+
+/** Matches the SQL floor in scripts/migrate_2026-07-30_recent_window_metrics.sql. */
+export const REGIME_TRADE_FLOOR = 10;
+
+export function regimeState(
+  netProfit: number | null | undefined,
+  tradeCount: number | null | undefined,
+): RegimeState {
+  const net = num(netProfit);
+  const trades = num(tradeCount);
+  if (net == null || trades == null) return 'unmeasured';
+  if (trades < REGIME_TRADE_FLOOR) return 'insufficient';
+  return net > 0 ? 'working' : 'not_working';
+}
+
+/** Whole days between `scoredAt` and `now`; null when the timestamp is unusable. */
+export function evidenceAgeDays(
+  scoredAt: string | Date | null | undefined,
+  now: Date,
+): number | null {
+  if (scoredAt == null) return null;
+  const then = scoredAt instanceof Date ? scoredAt : new Date(scoredAt);
+  const ms = then.getTime();
+  if (!Number.isFinite(ms)) return null;
+  return Math.floor((now.getTime() - ms) / 86_400_000);
+}
+
 export type WinnerDecisionRow = {
   id: string;
   name?: string | null;
@@ -110,7 +150,7 @@ function scoreEvidence(
   kind: 'recent_proxy_30d' | 'fresh_proxy_all_history' | 'discovery_apex_simulation',
   rawValue: unknown,
   scoredAt: string | Date | null | undefined,
-  options: { tradeCount?: number | null; stale?: boolean } = {},
+  options: { tradeCount?: number | null; stale?: boolean; now?: Date } = {},
 ) {
   const value = num(rawValue);
   const valid = value != null && value >= 0 && value <= 100;
@@ -120,6 +160,11 @@ function scoreEvidence(
     valid,
     classification: classifyScore(rawValue, options),
     scored_at: toUtcIso(scoredAt),
+    // #1343 AC8: a 7-week-old score must never present identically to a current
+    // one. `Omega Widow-497c` was recommended off a recent_score stamped
+    // 2026-06-06 that rendered exactly like a same-day score; this is the field
+    // that makes that visible at the decision surface.
+    age_days: options.now ? evidenceAgeDays(scoredAt, options.now) : null,
     trade_count: options.tradeCount ?? null,
   };
 }
@@ -192,11 +237,26 @@ export function buildDecisionBrief(input: {
   const recent = scoreEvidence('recent_proxy_30d', winner.recent_score, winner.recent_score_at, {
     tradeCount: history.recent_trade_count,
     stale: freshness.stale,
+    now,
   });
   const fresh = scoreEvidence('fresh_proxy_all_history', winner.fresh_score, winner.fresh_score_at, {
     stale: freshness.stale,
+    now,
   });
-  const original = scoreEvidence('discovery_apex_simulation', winner.apex_potential_score, winner.created_at);
+  const original = scoreEvidence('discovery_apex_simulation', winner.apex_potential_score, winner.created_at, { now });
+
+  // #1343 AC7: the dollar-arbitrated regime verdict, computed independently of
+  // the score band above. `history` carries the synchronized 30-day payload, so
+  // this is the same window `recent_score` describes.
+  const regime = {
+    state: history.synchronization === 'missing' || history.synchronization === 'mismatched'
+      ? 'unmeasured' as const
+      : regimeState(history.recent_net_pnl, history.recent_trade_count),
+    recent_net_pnl: history.recent_net_pnl ?? null,
+    recent_trade_count: history.recent_trade_count ?? null,
+    trade_floor: REGIME_TRADE_FLOOR,
+    basis: 'net dollars over the trailing 30-day window, gated by a 10-trade floor',
+  };
   const health: EvidenceHealth = history.synchronization === 'mismatched' || history.synchronization === 'missing'
     ? 'unavailable'
     : recent.classification;
@@ -230,7 +290,20 @@ export function buildDecisionBrief(input: {
     blockers.push({ code: 'stale_current_data', severity: 'critical', message: 'Current evidence data is stale or its data-through date is unknown.' });
   }
   if (recent.classification === 'critical') {
-    blockers.push({ code: 'critical_recent_evidence', severity: 'critical', message: `Recent evidence is critical over ${history.recent_trade_count} trades.` });
+    // #1343 AC7: a critical BAND alone does not justify a critical blocker. When
+    // the same window is net-positive over the trade floor, the winner is still
+    // working (`Cosmic Defender-daad`: band critical at 21.5, +$2,775 / 349
+    // trades, correctly kept) -- so degrade to a warning that names the conflict
+    // instead of blocking the deploy on the band.
+    if (regime.state === 'working') {
+      blockers.push({
+        code: 'recent_band_conflicts_with_dollars',
+        severity: 'warning',
+        message: `Recent score sits in the critical band but the same 30-day window is net-positive (${history.recent_net_pnl.toLocaleString('en-US', { style: 'currency', currency: 'USD' })} over ${history.recent_trade_count} trades). Dollars arbitrate; review rather than reject.`,
+      });
+    } else {
+      blockers.push({ code: 'critical_recent_evidence', severity: 'critical', message: `Recent evidence is critical over ${history.recent_trade_count} trades.` });
+    }
   } else if (recent.classification === 'degraded') {
     blockers.push({ code: 'degraded_recent_evidence', severity: 'warning', message: `Recent evidence is degraded over ${history.recent_trade_count} trades.` });
   } else if (recent.classification === 'insufficient') {
@@ -316,6 +389,7 @@ export function buildDecisionBrief(input: {
     },
     evidence: {
       health,
+      regime,
       recent,
       fresh,
       original,

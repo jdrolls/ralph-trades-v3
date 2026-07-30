@@ -83,6 +83,11 @@ def install_import_shims() -> None:
     vectorized = types.ModuleType("src.backtest.vectorized")
     vectorized.VectorizedBacktester = type("VectorizedBacktester", (), {})
     sys.modules["src.backtest.vectorized"] = vectorized
+    # refresh_winner_scores.py:60 imports this; without the shim every test in
+    # this file dies at module import with ModuleNotFoundError.
+    signal_align = types.ModuleType("src.backtest.signal_align")
+    signal_align.align_signals_to_1m = lambda *args, **kwargs: None
+    sys.modules["src.backtest.signal_align"] = signal_align
 
     core = types.ModuleType("src.core")
     core.__path__ = []
@@ -497,3 +502,146 @@ if __name__ == "__main__":
     if failures:
         raise SystemExit(failures)
     print(f"PASS {len(tests)}/{len(tests)} tests")
+
+
+# ---------------------------------------------------------------------------
+# #1343 -- recent-window metrics (AC7 substrate) and the broken FRESH gate (AC2).
+# ---------------------------------------------------------------------------
+def _bulk_recent():
+    """A trailing-30d compute, deliberately distinct from _bulk_fresh()."""
+    return {
+        "total_trades": 349,
+        "net_profit": 2775.0,
+        "win_rate": 0.55,
+        "profit_factor": 1.4,
+        "max_drawdown": -900.0,
+        "avg_trade": 7.95,
+        "data_start": datetime(2026, 2, 2),
+        "data_end": datetime(2026, 3, 4),
+        "data_days": 30,
+    }
+
+
+def test_recent_history_params_map_the_recent_window_not_the_fresh_one():
+    bulk = import_bulk_module()
+    params = bulk._recent_history_params(_bulk_recent())
+    assert params["recent_net_profit"] == 2775.0
+    assert params["recent_total_trades"] == 349
+    assert params["recent_data_days"] == 30
+
+
+def test_missing_recent_window_is_null_not_zero():
+    # NULL reads as `unmeasured` in the regime views; 0 would read as a real
+    # flat month and could manufacture a stopped_working transition.
+    bulk = import_bulk_module()
+    for empty in (None, {}):
+        params = bulk._recent_history_params(empty)
+        assert params["recent_net_profit"] is None
+        assert params["recent_total_trades"] is None
+        assert params["recent_data_days"] is None
+
+
+def test_bulk_history_row_carries_recent_window_columns():
+    bulk = import_bulk_module()
+    run_ts = datetime(2026, 3, 4, 12, 0)
+    db = RecordingDb()
+
+    bulk.persist_bulk_winner_refresh(
+        db,
+        wid="winner-recent-cols",
+        now=run_ts,
+        fresh_score=75.0,
+        forward_score=70.0,
+        recent_score=21.5,
+        fresh=_bulk_fresh(),
+        trigger="weekly",
+        fresh_trades_payload=build_payload(pd.DataFrame(), datetime(2026, 3, 3)),
+        text_fn=lambda sql: sql,
+        recent=_bulk_recent(),
+    )
+
+    sql, binds = db.calls[1]
+    assert "INSERT INTO winner_score_history" in sql
+    assert "recent_net_profit" in sql
+    # The recent columns carry the 30d compute...
+    assert binds["recent_net_profit"] == 2775.0
+    assert binds["recent_total_trades"] == 349
+    # ...while the legacy bare columns still carry the FRESH window. Conflating
+    # them is exactly the #1343 premise error.
+    assert binds["net_profit"] == 0.0
+    assert binds["total_trades"] == 0
+
+
+def test_fresh_failure_still_writes_a_recency_record():
+    """AC2: FRESH must not gate the recency record out of existence."""
+    bulk = import_bulk_module()
+    run_ts = datetime(2026, 3, 4, 12, 0)
+    db = RecordingDb()
+
+    bulk.persist_bulk_winner_refresh(
+        db,
+        wid="winner-fresh-failed",
+        now=run_ts,
+        fresh_score=None,
+        forward_score=None,
+        recent_score=21.5,
+        fresh=None,
+        trigger="weekly",
+        fresh_trades_payload=None,
+        text_fn=lambda sql: sql,
+        recent=_bulk_recent(),
+    )
+
+    update_sql, update_binds = db.calls[0]
+    assert "UPDATE winners" in update_sql
+    assert "recent_score_at" in update_sql
+    # A transient fresh failure must NOT blank a previously-good fresh score.
+    assert "fresh_score" not in update_sql
+    assert "fresh_data_end" not in update_sql
+    assert "fresh_score" not in update_binds
+
+    history_sql, history_binds = db.calls[1]
+    assert "INSERT INTO winner_score_history" in history_sql
+    assert history_binds["recent_score"] == 21.5
+    assert history_binds["recent_net_profit"] == 2775.0
+    # No fresh-window payload is fabricated for a window that never ran.
+    assert "net_profit" not in history_binds
+
+    # And no winner_fresh_trades write, since there is no fresh payload.
+    assert len(db.calls) == 2
+
+
+def test_fresh_failure_no_longer_skips_the_winner():
+    """The `continue` that dropped ~306 winners per sweep must be gone."""
+    source = Path(__file__).with_name("bulk_refresh_winners.py").read_text()
+    assert "_persist_recency_only" in source
+    # The old shape was: `if fresh is None:` -> errors += 1 -> `continue`.
+    idx = source.index("if fresh is None:")
+    following = source[idx:idx + 200]
+    assert "continue" not in following, (
+        "FRESH is gating the recency record again; #1343 AC2 regression"
+    )
+
+
+def test_standard_refresh_history_row_carries_recent_window_columns():
+    module = import_refresh_module()
+    run_ts = datetime(2026, 3, 4, 12, 0)
+    payload = build_payload(pd.DataFrame(), datetime(2026, 3, 3))
+    db = RecordingDb()
+    computed = _computed(payload, run_ts)
+    computed.update({
+        "recent_net_profit": -3321.0,
+        "recent_total_trades": 116,
+        "recent_max_drawdown": -4000.0,
+        "recent_win_rate": 0.3,
+        "recent_data_days": 30,
+    })
+
+    module.persist_winner_scores(db, _winner(), computed)
+
+    history = next(
+        (sql, binds) for sql, binds in db.calls
+        if "INSERT INTO winner_score_history" in sql
+    )
+    assert history[1]["recent_net_profit"] == -3321.0
+    assert history[1]["recent_total_trades"] == 116
