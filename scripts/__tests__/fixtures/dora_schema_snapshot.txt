@@ -715,6 +715,7 @@ instruments|family|character varying
 instruments|family_order|integer
 instruments|fee|real
 instruments|id|text
+instruments|median_1m_range_ticks|integer
 instruments|metadata|jsonb
 instruments|next_roll_date|date
 instruments|point_value|real

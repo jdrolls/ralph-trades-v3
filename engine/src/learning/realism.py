@@ -112,6 +112,30 @@ def check_sl_floor(
     return sl_ticks < min_sl, min_sl
 
 
+def load_instrument_sl_floors() -> dict[str, int]:
+    """Bulk-load every per-instrument sl_ticks floor from `instrument_sl_floor`.
+
+    One query, at engine startup, for the Bayesian parameter-space floor (issue
+    #1336). Rows without a measured floor are excluded so discovery retains its
+    existing behavior; check_sl_floor remains the fail-closed winner authority.
+    """
+    try:
+        with get_db() as db:
+            rows = db.execute(
+                text("SELECT instrument_id, min_sl_ticks FROM instrument_sl_floor")
+            ).fetchall()
+    except (OperationalError, InterfaceError) as exc:
+        log.exception(
+            "sl_floor_bulk_load_failed",
+            error_code=f"error:{exc.__class__.__name__}",
+        )
+        return {}
+
+    floors = {str(row[0]): int(row[1]) for row in rows if row[1] is not None}
+    log.info("sl_floor_bulk_loaded", count=len(floors))
+    return floors
+
+
 def compute_bar_range_realism_score(
     instrument_id: str,
     base_timeframe: str,

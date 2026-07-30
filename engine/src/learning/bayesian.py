@@ -39,18 +39,30 @@ def effective_int_parameter_range(
     *,
     tick_value: Optional[float] = None,
     override: Optional[dict[str, int]] = None,
+    sl_floor_ticks: Optional[int] = None,
 ) -> tuple[int, int]:
-    """Return the exact integer range the production optimizer can emit."""
+    """Return the exact integer range the production optimizer can emit.
+
+    The optional sl_ticks safety floor is applied after override, tick-scaling,
+    or schema resolution, so it wins over every other range source.
+    """
     if override is not None:
-        return int(override["min"]), int(override["max"])
-    if tick_value and tick_value > 0:
-        if param_name == "tp_ticks":
-            minimum = max(2, int(TP_TARGET_MIN_USD / tick_value))
-            return minimum, max(minimum + 10, int(TP_TARGET_MAX_USD / tick_value))
-        if param_name == "sl_ticks":
-            minimum = max(2, int(SL_TARGET_MIN_USD / tick_value))
-            return minimum, max(minimum + 10, int(SL_TARGET_MAX_USD / tick_value))
-    return int(config["min"]), int(config["max"])
+        minimum, maximum = int(override["min"]), int(override["max"])
+    elif tick_value and tick_value > 0 and param_name == "tp_ticks":
+        minimum = max(2, int(TP_TARGET_MIN_USD / tick_value))
+        maximum = max(minimum + 10, int(TP_TARGET_MAX_USD / tick_value))
+    elif tick_value and tick_value > 0 and param_name == "sl_ticks":
+        minimum = max(2, int(SL_TARGET_MIN_USD / tick_value))
+        maximum = max(minimum + 10, int(SL_TARGET_MAX_USD / tick_value))
+    else:
+        minimum, maximum = int(config["min"]), int(config["max"])
+
+    if param_name == "sl_ticks" and sl_floor_ticks is not None and sl_floor_ticks > 0:
+        minimum = max(minimum, int(sl_floor_ticks))
+        # A floor above the old maximum collapses the valid range to that floor.
+        maximum = max(maximum, minimum)
+
+    return minimum, maximum
 
 
 @dataclass
@@ -108,6 +120,7 @@ class BayesianParamOptimizer:
         contract_sizes: List[float] = None,
         tick_value: Optional[float] = None,
         param_overrides: Optional[dict[str, dict[str, int]]] = None,
+        sl_floor_ticks: Optional[int] = None,
     ):
         self.strategy_type_id = strategy_type_id
         self.instrument_id = instrument_id
@@ -128,6 +141,8 @@ class BayesianParamOptimizer:
         # When set, wins over schema default AND V3.15.1 tick-scaling for the
         # named params. Only int params are currently supported.
         self.param_overrides = param_overrides or {}
+        # Issue #1336: Per-instrument stop-loss safety floor.
+        self.sl_floor_ticks = sl_floor_ticks
 
         self.space = self._build_space(parameter_schema)
         self.param_names = [d.name for d in self.space]
@@ -178,8 +193,30 @@ class BayesianParamOptimizer:
                     config,
                     tick_value=self.tick_value,
                     override=override,
+                    sl_floor_ticks=self.sl_floor_ticks,
                 )
                 dimensions.append(Integer(low=minimum, high=maximum, name=param_name))
+                if (
+                    param_name == "sl_ticks"
+                    and self.sl_floor_ticks is not None
+                    and self.sl_floor_ticks > 0
+                ):
+                    # Re-resolve without the floor purely to report whether it bit.
+                    # Only paid for sl_ticks when a floor exists, not per int param.
+                    base_minimum, _ = effective_int_parameter_range(
+                        param_name,
+                        config,
+                        tick_value=self.tick_value,
+                        override=override,
+                    )
+                    if minimum > base_minimum:
+                        log.debug(
+                            "sl_floor_applied",
+                            param=param_name,
+                            instrument=self.instrument_id,
+                            floor=self.sl_floor_ticks,
+                            range=f"{minimum}-{maximum}",
+                        )
                 if override is not None:
                     log.debug(
                         "param_override_applied",
@@ -513,6 +550,7 @@ class OptimizerCache:
         contract_sizes: List[float] = None,
         instrument_contract_sizes: Optional[dict[str, List[float]]] = None,
         instrument_param_overrides: Optional[dict[str, dict[str, dict[str, int]]]] = None,
+        instrument_sl_floors: Optional[dict[str, int]] = None,
     ):
         self.cache: dict[tuple[str, str, int], BayesianParamOptimizer] = {}
         self.enable_timeframe_exploration = enable_timeframe_exploration
@@ -528,6 +566,8 @@ class OptimizerCache:
         self.instrument_contract_sizes = instrument_contract_sizes or {}
         # Issue #169: Per-instrument parameter range overrides
         self.instrument_param_overrides = instrument_param_overrides or {}
+        # Issue #1336: Per-instrument stop-loss safety floors.
+        self.instrument_sl_floors = instrument_sl_floors or {}
 
     def _get_key(
         self, strategy_type_id: str, instrument_id: str, regime_id: int
@@ -563,6 +603,10 @@ class OptimizerCache:
         sizes = self.instrument_contract_sizes.get(instrument_id, self.contract_sizes)
         # Issue #169: Per-instrument parameter range overrides (e.g. FX tp/sl ticks)
         param_overrides = self.instrument_param_overrides.get(instrument_id)
+        # Issue #1336: Missing floor means no parameter-space clamp. The
+        # winner-emission check_sl_floor gate remains the fail-closed authority;
+        # failing closed here would halt discovery for an unmeasured instrument.
+        sl_floor_ticks = self.instrument_sl_floors.get(instrument_id)
 
         optimizer = BayesianParamOptimizer(
             strategy_type_id=strategy_type_id,
@@ -577,6 +621,7 @@ class OptimizerCache:
             contract_sizes=sizes,
             tick_value=tick_value,
             param_overrides=param_overrides,
+            sl_floor_ticks=sl_floor_ticks,
         )
 
         if saved_state:
