@@ -3379,3 +3379,99 @@ def test_1245_verified_seat_reason_also_renders_all_three_models():
         median_exit_fill_delta_ticks_adj=0.0)
     assert status == "execution_verified", reason
     assert "raw -25.06" in reason, reason
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #1339 — physical lag-price credit ceiling and late-entry diagnostics
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+@pytest.mark.parametrize(
+    ("entry_bar_secs", "expected"),
+    [(60.0, 30.0), (300.0, 60.0), (900.0, 60.0)],
+)
+def test_1339_physical_entry_lag_caps_credit_below_every_real_bar(entry_bar_secs, expected):
+    result = xv._physical_entry_lag_secs(entry_bar_secs)
+    assert result == expected
+    assert result > 0.0
+    assert result < entry_bar_secs
+
+
+def test_1339_physical_entry_lag_falls_back_for_invalid_bars():
+    for value in (None, 0, float("nan"), "abc"):
+        result = xv._physical_entry_lag_secs(value)
+        assert result == xv.MEASURED_PHYSICAL_ENTRY_LAG_SECS
+        assert result > 0.0
+
+
+def _1339_pair_fields(lines):
+    return {
+        float(fields["dt_s"]): fields
+        for fields in (
+            dict(token.split("=", 1) for token in line.split() if "=" in token)
+            for line in lines
+            if line.startswith("PAIR ")
+        )
+    }
+
+
+def test_1339_physical_clamp_preserves_one_bar_late_fill_delta_and_reports_it(capsys):
+    # Pair B's live entry is exactly the market's +270s drift. Pair A's opposite frame
+    # offset keeps the session basis at zero, so B's old-model credit can collapse to zero;
+    # A is an on-time control whose selected delta must not move between models.
+    on_time = _pair("Buy", "Buy", 100.0, 101.0, 97.3, 98.3, t_bt=0.0, t_live=10.0)
+    one_bar_late = _pair("Buy", "Buy", 200.0, 201.0, 202.7, 203.7,
+                         t_bt=1000.0, t_live=1270.0)
+    sessions = [_session(xv.date(2026, 1, 1), [on_time, one_bar_late], [100.0, 101.0])]
+    common = dict(
+        min_matched=2,
+        expected_lag_secs=300.0,
+        physical_lag_secs=60.0,
+        lag_price_move_fn=lambda t0, t1: (t1 - t0) * 0.01,
+        backtest_entry_semantic="legacy",
+        dump_pairs=True,
+    )
+
+    measured = xv.accumulate_window(
+        sessions, 8, 0.01, 180, True, late_entry_clamp=True, **common)
+    measured_fields = _1339_pair_fields(capsys.readouterr().out.splitlines())
+    legacy = xv.accumulate_window(
+        sessions, 8, 0.01, 180, True, late_entry_clamp=False, **common)
+    legacy_fields = _1339_pair_fields(capsys.readouterr().out.splitlines())
+
+    assert measured["late_entry_pairs"] == legacy["late_entry_pairs"] == 1
+    assert measured["late_entry_rate"] == legacy["late_entry_rate"] == 0.5
+    assert measured["physical_lag_secs"] == 60.0
+    assert measured["late_entry_clamp"] is True
+    assert legacy["physical_lag_secs"] == 480.0
+    assert legacy["late_entry_clamp"] is False
+    assert measured_fields[270.0]["late_entry"] == legacy_fields[270.0]["late_entry"] == "1"
+    assert measured_fields[270.0]["entry_lateness_s"] == "+270.0"
+    # The measured 60s credit leaves 210s of one-bar-late drift (60 ticks), which breaches
+    # the 8-tick band. The legacy 480s credit reaches the full 270s and masks it as zero.
+    assert abs(float(measured_fields[270.0]["d_e_gate"])) > 8.0
+    assert float(legacy_fields[270.0]["d_e_gate"]) == 0.0
+    # On-time pair A uses its actual 10s lag under both ceilings.
+    assert measured_fields[10.0]["d_e_gate"] == legacy_fields[10.0]["d_e_gate"]
+
+
+def test_1339_late_entry_rate_is_none_without_scored_pairs():
+    acc = xv.accumulate_window([], 8, 0.25, 180, True)
+    assert acc["late_entry_pairs"] == 0
+    assert acc["late_entry_rate"] is None
+    assert acc["median_entry_lateness_secs"] is None
+    assert acc["p95_entry_lateness_secs"] is None
+
+
+def test_1339_legacy_clamp_preserves_existing_accumulator_outputs():
+    pairs = [_pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, t_bt=0.0, t_live=10.0)]
+    sessions = [_session(xv.date(2026, 1, 1), pairs, [100.0, 101.0])]
+    common = dict(min_matched=1, expected_lag_secs=300.0,
+                  lag_price_move_fn=lambda t0, t1: (t1 - t0) * 0.01,
+                  backtest_entry_semantic="legacy")
+    omitted = xv.accumulate_window(sessions, 8, 0.25, 180, True, **common)
+    legacy = xv.accumulate_window(
+        sessions, 8, 0.25, 180, True,
+        physical_lag_secs=60.0, late_entry_clamp=False, **common)
+    for key in ("median_entry_fill_delta_ticks", "t0", "t1", "t2", "matched"):
+        assert legacy[key] == omitted[key]

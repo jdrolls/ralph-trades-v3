@@ -579,6 +579,10 @@ def _lag_interval_distance(delta_secs, expected_lag_secs):
     window is distance 0 to its OWN bt (and a small positive distance to the next bt), which
     keeps mutual-nearest correct. expected_lag_secs=0.0 (default) → abs(delta), byte-identical
     to the pre-#566 raw-gap behaviour for every post_market_audit caller.
+
+    #1339: execution_verify now caps only the lag-price-move CREDIT at its measured physical
+    envelope (`_physical_entry_lag_secs`), rather than at this interval's ceiling. This interval
+    distance itself remains the pairing/tier-timing semantic in both files.
     KEEP IN SYNC with execution_verify._lag_interval_distance.
     """
     if delta_secs < 0.0:

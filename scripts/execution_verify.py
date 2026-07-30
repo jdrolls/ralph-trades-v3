@@ -84,6 +84,14 @@ DEFAULT_MIN_SESSIONS = 3
 DEFAULT_BAND_TICKS = 8
 # PRD §13 tunable
 DEFAULT_TIMING_TOL_SECS = 180
+# #1339: MEASURED physical entry latency — order dispatch + broker round-trip — in
+# seconds. Derived from 2,694 provably on-time pairs (executor and backtest agreeing on
+# the signal bar, executor `bars_ago=0`): median 11.3s / 8.8s / 10.4s at 60s / 300s /
+# 900s entry bars, p90 60.8s fleet-wide. The MEDIAN is flat across a 15x range of bar
+# periods — physical latency is not bar-proportional, which is exactly what
+# `_expected_entry_lag_secs` (the entry BAR PERIOD) gets wrong. Receipts:
+# docs/analysis/1339-residual-entry-offset-attribution.md.
+MEASURED_PHYSICAL_ENTRY_LAG_SECS = 60.0
 # PRD §13 tunable
 ERROR_DEFER_ALARM_FRACTION = 0.25
 # PRD §13 tunable (issue #507) — minimum backtest-coverage fraction.
@@ -336,7 +344,9 @@ def _lag_interval_distance(delta_secs, expected_lag_secs):
     after the BT's idealized next-bar-open stamp, so the on-time window is ASYMMETRIC
     [bt − tol, bt + lag + tol] — recentering on +lag orphans fast fills (Forge CRITICAL,
     PR #717). Returns 0 inside the interval, the signed overshoot outside it. lag=0.0 →
-    abs(delta). KEEP IN SYNC with post_market_audit._lag_interval_distance.
+    abs(delta). #1339 caps only lag-price-move CREDIT at `_physical_entry_lag_secs`; this
+    interval distance remains the pairing/tier-timing semantic in both files. KEEP IN SYNC with
+    post_market_audit._lag_interval_distance.
     """
     if delta_secs < 0.0:
         return -delta_secs
@@ -423,6 +433,28 @@ def _expected_entry_lag_secs(strategy_type_id, params) -> float:
         print(f"WARN: #566 _expected_entry_lag_secs registry lookup failed for "
               f"strategy_type_id={strategy_type_id!r}: {exc} — falling back to base_timeframe={base_tf!r}")
     return _bar_period_secs(base_tf)
+
+
+def _physical_entry_lag_secs(entry_bar_secs) -> float:
+    """#1339: the ceiling on how much market drift a live fill may be CREDITED for.
+
+    `_expected_entry_lag_secs` returns the entry BAR PERIOD, which is the right width for
+    the PAIRING window (a genuinely one-bar-late execution must still pair, or it vanishes
+    into unmatched_live). It is the wrong ceiling for the lag-price-move credit: crediting a
+    whole extra bar of drift makes a bar-late fill score as ~0 slippage.
+
+    Capped at HALF the entry bar so the credit can never absorb a whole bar's drift at any
+    timeframe. At 1m the two populations genuinely overlap (on-time p95 51.8s vs one-bar
+    60s), so a 1m seat's cap is 30s and some on-time-but-slow dispatch is counted late; that
+    is honest — magnitude cannot separate them at 1m.
+    """
+    try:
+        entry_bar_secs = float(entry_bar_secs)
+    except (TypeError, ValueError):
+        return MEASURED_PHYSICAL_ENTRY_LAG_SECS
+    if not math.isfinite(entry_bar_secs) or entry_bar_secs <= 0.0:
+        return MEASURED_PHYSICAL_ENTRY_LAG_SECS
+    return min(MEASURED_PHYSICAL_ENTRY_LAG_SECS, 0.5 * entry_bar_secs)
 
 
 def _load_1m_close_points(instrument_id):
@@ -874,7 +906,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                       bracket_flip_tol_ticks=DEFAULT_BRACKET_FLIP_TOL_TICKS,
                       # #1323: auto follows htf_entry_index_fix; legacy / next_bar_open are
                       # explicit re-score overrides. Kept last for positional compatibility.
-                      backtest_entry_semantic="auto", strategy_type_id=None, params=None) -> dict:
+                      backtest_entry_semantic="auto", strategy_type_id=None, params=None,
+                      *, physical_lag_secs=None, late_entry_clamp=True) -> dict:
     """
     Accumulate per-session fidelity counts over the #589 rolling recent-N matched slice.
 
@@ -941,6 +974,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     # a lag-adjusted pass is always auditable against what the raw model would have said.
     entry_fill_deltas_raw = []
     exit_fill_deltas_raw = []
+    # #1339: entry lateness over the same non-flip-excluded pairs as the fill-delta series.
+    # Recording it under both clamp models makes the lag-credit change directly auditable.
+    entry_lateness_secs = []
+    late_entry_pairs = 0
     # #1245: PURE-ADJUSTED siblings. Before #1247 the gate read the MIXTURE (entry/exit_fill_deltas
     # = min(|raw|,|adjusted|) per pair); the raw lists above record what the un-adjusted model
     # would have said. Neither answers "what would a CONSISTENTLY-applied adjusted model say?",
@@ -984,6 +1021,19 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     n_exit_unresolved = 0
     entry_model_selected = "lag_adjusted" if _lag_adjust_active else "raw"
     seat_exit_model = "absolute"
+    # #1339: pairing/tier timing keeps the bar-wide expected interval, but only this market-drift
+    # credit is capped at the measured physical envelope. Missing physical input deliberately
+    # preserves the byte-identical legacy credit ceiling.
+    if late_entry_clamp and physical_lag_secs is not None:
+        lag_price_move_credit_ceiling = float(physical_lag_secs)
+    else:
+        lag_price_move_credit_ceiling = float(expected_lag_secs) + float(timing_tol_secs)
+    # #1339: reporting remains active under either clamp model; a missing physical input uses the
+    # measured fleet envelope as its diagnostic late-entry threshold.
+    late_entry_threshold_secs = (
+        MEASURED_PHYSICAL_ENTRY_LAG_SECS
+        if physical_lag_secs is None else float(physical_lag_secs)
+    )
 
     def _result(error_defer):
         # coverage = fraction of pairable backtest signals the live seat actually executed AND
@@ -1066,6 +1116,17 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             "n_entry_adj_selected": n_entry_adj_selected,
             "n_exit_adj_selected": n_exit_adj_selected,
             "n_scored_pairs": len(entry_fill_deltas_raw),
+            # #1339: late-entry diagnostics are independent of the selected credit model.
+            "late_entry_pairs": late_entry_pairs,
+            "late_entry_rate": (
+                late_entry_pairs / len(entry_fill_deltas_raw)
+                if entry_fill_deltas_raw else None),
+            "median_entry_lateness_secs": (
+                _median(entry_lateness_secs) if entry_lateness_secs else None),
+            "p95_entry_lateness_secs": (
+                _percentile(entry_lateness_secs, 95) if entry_lateness_secs else None),
+            "physical_lag_secs": lag_price_move_credit_ceiling,
+            "late_entry_clamp": bool(late_entry_clamp),
             # #1247: which model each leg was scored against, and the physical evidence
             # split that chose the exit model. Recorded so a verdict can be audited without
             # re-running the scorer.
@@ -1273,6 +1334,20 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                         _skip_deltas = False
                         entry_fill_deltas_raw.append(_raw_entry)
                         exit_fill_deltas_raw.append(_raw_exit)
+                    # #1339: measure late entries under BOTH credit models. Keep this series
+                    # aligned with the fill-delta accumulators: a bracket-flip-excluded pair is
+                    # excluded from every per-pair diagnostic, never just some of them.
+                    _bt_t = bt_trade.get("entry_time_s")
+                    _lv_t = live_trade.get("opened_at_s")
+                    _entry_lateness = None
+                    _late_entry = False
+                    if _is_finite_number(_bt_t) and _is_finite_number(_lv_t):
+                        _entry_lateness = float(_lv_t) - float(_bt_t)
+                        _late_entry = _entry_lateness > late_entry_threshold_secs
+                        if not _skip_deltas:
+                            entry_lateness_secs.append(_entry_lateness)
+                            if _late_entry:
+                                late_entry_pairs += 1
                     if _lag_adjust_active:
                         # #1166 leg 1 — LAG-AWARE ENTRY. The BT counterfactual fills at the
                         # idealized next-bar-open price; a signal_close live entry physically
@@ -1302,11 +1377,11 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                         # magnitude and still breaches. When lag data is absent _adj_move==0.0, so
                         # both models coincide and this degrades to the RAW delta.
                         _adj_move = 0.0
-                        _bt_t = bt_trade.get("entry_time_s")
-                        _lv_t = live_trade.get("opened_at_s")
                         if lag_price_move_fn is not None and _is_finite_number(_bt_t) and _is_finite_number(_lv_t):
+                            # #1339: cap only the lag-price-move CREDIT at the measured physical
+                            # envelope; expected_lag_secs remains the bar-wide pairing/tier window.
                             _lag = min(max(float(_lv_t) - float(_bt_t), 0.0),
-                                       float(expected_lag_secs) + float(timing_tol_secs))
+                                       lag_price_move_credit_ceiling)
                             try:
                                 _adj_move = float(lag_price_move_fn(float(_bt_t), float(_bt_t) + _lag))
                             except Exception:
@@ -1404,10 +1479,11 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                     # scored either branch. Offline replication must read them instead of re-deriving
                     # a mixture, which froze the #1246 calibration harness at min-abs.
                     if dump_pairs:
-                        _d_bt_t = bt_trade.get("entry_time_s")
-                        _d_lv_t = live_trade.get("opened_at_s")
-                        _d_dt = (float(_d_lv_t) - float(_d_bt_t)) if (
-                            _is_finite_number(_d_bt_t) and _is_finite_number(_d_lv_t)) else None
+                        # #1339: use the accounting locals for timing observability; do not
+                        # recompute or read a prior accumulator element on an excluded pair.
+                        _d_bt_t = _bt_t
+                        _d_lv_t = _lv_t
+                        _d_dt = _entry_lateness
                         print(
                             f"PAIR seat={seat_id} "
                             f"sess={_session_date_value(session.get('session_date'))} "
@@ -1432,7 +1508,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             f"flip_excluded={'1' if _flip_pair_excluded else '0'} "
 
                             f"bt_t={_d_bt_t} lv_t={_d_lv_t} "
-                            f"dt_s={'None' if _d_dt is None else format(_d_dt, '.1f')}"
+                            f"dt_s={'None' if _d_dt is None else format(_d_dt, '.1f')} "
+                            # #1339: appended so the established dump field order is unchanged.
+                            f"late_entry={'1' if _late_entry else '0'} "
+                            f"entry_lateness_s={'None' if _entry_lateness is None else format(_entry_lateness, '+.1f')}"
                         )
             if tier == "T0":
                 t0 += 1
@@ -2473,6 +2552,9 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # for 1m). Centering the match window + timing tier on this lag lets the SAME trade pair
         # (matched_trades>0) and stay T1 instead of stranding coarse-bar seats at 0 matched (#566).
         expected_lag_secs = _expected_entry_lag_secs(strategy_type_id, params)
+        # #1339: keep expected_lag_secs for pairing/tier timing; only the price-move credit uses
+        # this measured physical envelope.
+        physical_lag_secs = _physical_entry_lag_secs(expected_lag_secs)
 
         # #1248 (M1): the configured bracket offsets that define this seat's TP and SL legs.
         _bracket_sl_ticks, _bracket_tp_ticks = _bracket_ticks_from_params(params)
@@ -2659,6 +2741,9 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             min_matched=args.min_matched,
             cross_seat=bool(getattr(args, "cross_seat_fills", False)),
             expected_lag_secs=expected_lag_secs,
+            # #1339: preserve the bar-wide pairing lag above, while capping only price credit.
+            physical_lag_secs=physical_lag_secs,
+            late_entry_clamp=not bool(getattr(args, "legacy_lag_clamp", False)),
             lag_price_move_fn=lag_price_move_fn,
             entry_timing_mode=entry_timing_mode,
             lag_aware=lag_aware,
@@ -2783,6 +2868,14 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             "n_entry_adj_selected": acc.get("n_entry_adj_selected"),
             "n_exit_adj_selected": acc.get("n_exit_adj_selected"),
             "n_scored_pairs": acc.get("n_scored_pairs"),
+            # #1339 diagnostics: kept in the per-seat result so historical re-scores can
+            # compare the legacy and measured credit models without losing late executions.
+            "late_entry_pairs": acc.get("late_entry_pairs"),
+            "late_entry_rate": acc.get("late_entry_rate"),
+            "median_entry_lateness_secs": acc.get("median_entry_lateness_secs"),
+            "p95_entry_lateness_secs": acc.get("p95_entry_lateness_secs"),
+            "physical_lag_secs": acc.get("physical_lag_secs"),
+            "late_entry_clamp": acc.get("late_entry_clamp"),
             "entry_model_selected": acc.get("entry_model_selected"),
             "exit_model_selected": acc.get("exit_model_selected"),
             "n_exit_bracket": acc.get("n_exit_bracket"),
@@ -3171,6 +3264,13 @@ def _historical_row_record(seat, result):
         "n_entry_adj_selected": result.get("n_entry_adj_selected"),
         "n_exit_adj_selected": result.get("n_exit_adj_selected"),
         "n_scored_pairs": result.get("n_scored_pairs"),
+        # #1339: preserve late-entry diagnostics in historical-rescore JSONL (projection 2).
+        "late_entry_pairs": result.get("late_entry_pairs"),
+        "late_entry_rate": result.get("late_entry_rate"),
+        "median_entry_lateness_secs": result.get("median_entry_lateness_secs"),
+        "p95_entry_lateness_secs": result.get("p95_entry_lateness_secs"),
+        "physical_lag_secs": result.get("physical_lag_secs"),
+        "late_entry_clamp": result.get("late_entry_clamp"),
         "entry_model_selected": result.get("entry_model_selected"),
         "exit_model_selected": result.get("exit_model_selected"),
         "n_exit_bracket": result.get("n_exit_bracket"),
@@ -3512,6 +3612,10 @@ def _parse_args(argv=None):
     parser.add_argument("--no-lag-aware-fill-delta", action="store_true",
                         help="#1166: disable the lag-aware entry + anchor-coupled exit "
                              "fill-delta model and gate on raw deltas (pre-#1166 behavior)")
+    parser.add_argument("--legacy-lag-clamp", action="store_true",
+                        help="#1339: restore the pre-#1339 lag-price-move ceiling "
+                             "(expected_lag + timing_tol). One-command rollback; late-entry "
+                             "reporting stays on either way.")
     parser.add_argument("--backtest-entry-semantic",
                         choices=("auto", "legacy", "next_bar_open"), default="auto",
                         help="#1323: choose the lag/anchor selection source: auto follows "
