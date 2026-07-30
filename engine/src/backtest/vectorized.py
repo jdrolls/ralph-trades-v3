@@ -70,6 +70,55 @@ def get_session_close_time(bar_date: str) -> Tuple[int, int]:
     return (SESSION_CLOSE_HOUR, SESSION_CLOSE_MINUTE)
 
 
+def session_close_mask(data: "pd.DataFrame") -> np.ndarray:
+    """Bars at/after the Apex 16:59-ET daily session close (holiday early closes applied).
+
+    SINGLE SOURCE OF TRUTH: `VectorizedBacktester.run()` gates ENTRIES on this mask
+    (a signal on a masked bar can never open a position), and edge_validate's zero-trade
+    diagnostic reads it to EXPLAIN a zero-trade backtest (#1366). Extracted so the two
+    cannot drift — a duplicated re-derivation would silently mis-explain the defer.
+    """
+    # V3.9: Use pre-computed session close flags if available (from DataLoader)
+    # This avoids the expensive TZ conversion at backtest time
+    if "is_session_close" in data.columns:
+        is_session_close_arr = data["is_session_close"].values.astype(np.bool_)
+    else:
+        # Fallback: compute session close flags (legacy path)
+        # V3.8.2: Pre-compute session close flags VECTORIZED
+        times = data.index.values
+        times_idx = pd.DatetimeIndex(times)
+        if times_idx.tzinfo is None:
+            times_et = times_idx.tz_localize("UTC").tz_convert(EASTERN_TZ)
+        else:
+            times_et = times_idx.tz_convert(EASTERN_TZ)
+
+        hours = times_et.hour.values
+        minutes = times_et.minute.values
+        # #538: integer YYYYMMDD day-codes instead of per-row strftime. The
+        # strftime fallback costs ~260s on a 1.2M-row tz-aware index under
+        # pandas 3.0 (year/month/day are C-level accessors → ~2000x faster,
+        # byte-identical). Only used to match the HOLIDAY_EARLY_CLOSES keys.
+        date_codes = (
+            times_et.year.values * 10000
+            + times_et.month.values * 100
+            + times_et.day.values
+        )
+
+        is_session_close_arr = (hours > SESSION_CLOSE_HOUR) | (
+            (hours == SESSION_CLOSE_HOUR) & (minutes >= SESSION_CLOSE_MINUTE)
+        )
+
+        for date_str, (close_h, close_m) in HOLIDAY_EARLY_CLOSES.items():
+            mask = date_codes == int(date_str.replace("-", ""))
+            if mask.any():
+                is_session_close_arr[mask] = (hours[mask] > close_h) | (
+                    (hours[mask] == close_h) & (minutes[mask] >= close_m)
+                )
+
+        is_session_close_arr = is_session_close_arr.astype(np.bool_)
+    return is_session_close_arr
+
+
 # ==============================================================================
 # V3.9: Numba JIT-compiled backtest core
 # ==============================================================================
@@ -650,43 +699,7 @@ class VectorizedBacktester:
         tp_dist = float(tp_ticks * self.tick_size)
         sl_dist = float(sl_ticks * self.tick_size)
 
-        # V3.9: Use pre-computed session close flags if available (from DataLoader)
-        # This avoids the expensive TZ conversion at backtest time
-        if "is_session_close" in data.columns:
-            is_session_close_arr = data["is_session_close"].values.astype(np.bool_)
-        else:
-            # Fallback: compute session close flags (legacy path)
-            # V3.8.2: Pre-compute session close flags VECTORIZED
-            times_idx = pd.DatetimeIndex(times)
-            if times_idx.tzinfo is None:
-                times_et = times_idx.tz_localize("UTC").tz_convert(EASTERN_TZ)
-            else:
-                times_et = times_idx.tz_convert(EASTERN_TZ)
-
-            hours = times_et.hour.values
-            minutes = times_et.minute.values
-            # #538: integer YYYYMMDD day-codes instead of per-row strftime. The
-            # strftime fallback costs ~260s on a 1.2M-row tz-aware index under
-            # pandas 3.0 (year/month/day are C-level accessors → ~2000x faster,
-            # byte-identical). Only used to match the HOLIDAY_EARLY_CLOSES keys.
-            date_codes = (
-                times_et.year.values * 10000
-                + times_et.month.values * 100
-                + times_et.day.values
-            )
-
-            is_session_close_arr = (hours > SESSION_CLOSE_HOUR) | (
-                (hours == SESSION_CLOSE_HOUR) & (minutes >= SESSION_CLOSE_MINUTE)
-            )
-
-            for date_str, (close_h, close_m) in HOLIDAY_EARLY_CLOSES.items():
-                mask = date_codes == int(date_str.replace("-", ""))
-                if mask.any():
-                    is_session_close_arr[mask] = (hours[mask] > close_h) | (
-                        (hours[mask] == close_h) & (minutes[mask] >= close_m)
-                    )
-
-            is_session_close_arr = is_session_close_arr.astype(np.bool_)
+        is_session_close_arr = session_close_mask(data)
 
         t_prep = time.perf_counter()
 

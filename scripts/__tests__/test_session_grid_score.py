@@ -175,6 +175,74 @@ def test_compute_session_score_permanent_defer_sentinel():
     assert "sentinel" in r["reason"]
 
 
+def test_zero_trade_backtest_returns_terminal_sentinel():
+    try:
+        import edge_validate as ev
+    except Exception as exc:
+        print(f"    (skip: edge_validate import: {exc})")
+        return
+
+    class _DF:
+        columns = ["EntryTime", "Profit"]
+        def __len__(self): return 0
+
+    saved_bt = ev.run_full_backtest
+    ev.run_full_backtest = lambda *a, **k: {
+        "trades_df": _DF(),
+        "zero_trade_diag": {"entry_signals": 73, "session_blocked": 73},
+    }
+    try:
+        winner = {"id": "w-zero-trades", "strategy_type_id": "session_mom",
+                  "instrument_id": "GC.v.0", "parameters": {},
+                  "discovery_data_end": datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        r = sgs.compute_session_score(winner, object(), slippage_eta=0.0)
+    finally:
+        ev.run_full_backtest = saved_bt
+
+    # Must be terminal or head-of-line starvation re-burns a full backtest nightly forever.
+    assert r["scored"] is True, r["reason"]
+    assert r["best_session"] == "GLOBEX"
+    assert r["sessions_tried"] == 0
+    assert r["is_error_defer"] is False
+    assert r["verdict_kind"] == "sentinel"
+    assert "73" in r["reason"] and "session-close" in r["reason"]
+
+
+def test_malformed_backtest_shape_still_error_defers():
+    try:
+        import edge_validate as ev
+    except Exception as exc:
+        print(f"    (skip: edge_validate import: {exc})")
+        return
+
+    class _DF:
+        columns = ["Profit"]
+        def __len__(self): return 1
+
+    saved_bt = ev.run_full_backtest
+    ev.run_full_backtest = lambda *a, **k: {"trades_df": _DF()}
+    try:
+        winner = {"id": "w-malformed", "strategy_type_id": "session_mom",
+                  "instrument_id": "GC.v.0", "parameters": {},
+                  "discovery_data_end": datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        r = sgs.compute_session_score(winner, object(), slippage_eta=0.0)
+    finally:
+        ev.run_full_backtest = saved_bt
+
+    assert r["is_error_defer"] is True
+    assert r["scored"] is False
+
+
+def test_zero_trade_detail_wording():
+    assert sgs._zero_trade_detail(None) == "no diagnostic"
+    assert sgs._zero_trade_detail({}) == "no diagnostic"
+    assert sgs._zero_trade_detail({"entry_signals": 0, "session_blocked": 0}) == "0 entry signals"
+    assert "all 73 entry signals blocked by the 16:59-ET session-close mask" in sgs._zero_trade_detail(
+        {"entry_signals": 73, "session_blocked": 73})
+    assert "73 entry signals, 40 session-blocked, 0 completed trades" in sgs._zero_trade_detail(
+        {"entry_signals": 73, "session_blocked": 40})
+
+
 def test_convergence_permanent_defers_leave_cohort():
     """#610: convergence on a FIXED dataset. The default cohort = winners with session_scored_at
     IS NULL (mirrors _load_winners's WHERE), and a winner persists session_scored_at IFF its
