@@ -22,6 +22,12 @@
 # AC9  the migration is idempotent
 # AC10 without the guard, the same replay DOES insert — proves the guard is load-bearing
 #
+# Every timestamp below is the exporter's REAL wire format —
+# DateTime.ToString("o"), i.e. ISO-8601 with SEVEN fractional digits and a Z
+# suffix. PG's timestamptz is microsecond-precision and rounds the 7th digit, so
+# a payload-shaped fixture is the only way to prove the guard's ::timestamptz
+# comparison still matches the row the unguarded INSERT stored from that string.
+#
 # Auto-removes the container on exit.
 # Requirements: a host with `docker` and `python3`. Run as:
 #   bash scripts/__tests__/migrate_2026-07-30_1354_nt_execution_replay_phantoms.test.sh
@@ -132,15 +138,15 @@ INSERT INTO nt_executions
     (execution_id, order_id, account, instrument, side, price, quantity, nt_time, classification)
 VALUES
     ('BX-M103090050562_2596113207_20260729133519076', '2596113207', 'BX-M103090050562',
-     'MNQ SEP26', 'Long', 27973.0, 1, '2026-07-29 13:35:19.076+00', 'mirror'),
+     'MNQ SEP26', 'Long', 27973.0, 1, '2026-07-29T13:35:19.0760000Z', 'mirror'),
     ('BX-M103090050562_2575790099_20260703124501771', '2575790099', 'BX-M103090050562',
-     'SI SEP26', 'Long', 62.785000000000004, 1, '2026-07-03 12:45:01.771+00', 'mirror');
+     'SI SEP26', 'Long', 62.785000000000004, 1, '2026-07-03T12:45:01.7710000Z', 'mirror');
 SQL
 
 # ── AC1: the replay POST inserts zero rows ────────────────────────────────────
 BEFORE="$(scalar "SELECT count(*) FROM nt_executions")"
 GUARD="$(guard_sql 'BX-M103090050562__20260729133519076' '' 'BX-M103090050562' \
-                   'MNQ SEP26' 'Long' 27973.0 1 '2026-07-29 13:35:19.076+00')"
+                   'MNQ SEP26' 'Long' 27973.0 1 '2026-07-29T13:35:19.0760000Z')"
 RET="$(scalar "$GUARD")"
 [ -z "$RET" ] || die "AC1 expected the replay insert to RETURN no id, got id=$RET"
 AFTER="$(scalar "SELECT count(*) FROM nt_executions")"
@@ -149,14 +155,14 @@ ok "AC1 replay POST with empty order_id inserted zero rows (identity guard held)
 
 # ── AC5: SI-style numeric price matches exactly ───────────────────────────────
 GUARD="$(guard_sql 'BX-M103090050562__20260703124501771' '' 'BX-M103090050562' \
-                   'SI SEP26' 'Long' 62.785000000000004 1 '2026-07-03 12:45:01.771+00')"
+                   'SI SEP26' 'Long' 62.785000000000004 1 '2026-07-03T12:45:01.7710000Z')"
 RET="$(scalar "$GUARD")"
 [ -z "$RET" ] || die "AC5 expected the SI replay to be suppressed, got id=$RET (numeric compared through a float?)"
 ok "AC5 numeric price 62.785000000000004 matched exactly — replay suppressed"
 
 # ── AC2: a genuinely new empty-order_id fill IS stored ────────────────────────
 GUARD="$(guard_sql 'BX-M103090050562__20260729140000000' '' 'BX-M103090050562' \
-                   'MNQ SEP26' 'Short' 27900.25 1 '2026-07-29 14:00:00+00')"
+                   'MNQ SEP26' 'Short' 27900.25 1 '2026-07-29T14:00:00.0000000Z')"
 NEW_ID="$(scalar "$GUARD")"
 [ -n "$NEW_ID" ] || die "AC2 expected a NEW unresolvable-order_id fill to be stored, got suppressed (data loss)"
 ok "AC2 new fill with unresolvable order_id was stored (id=$NEW_ID) — no data loss"
@@ -180,7 +186,7 @@ if "WHERE NOT EXISTS" in sql:
     sys.exit("INSERT_SQL gained a guard — the money path must stay unguarded (#1354)")
 print(sql.replace("%s, %s, %s, %s, %s, %s, %s, %s, %s",
   "'BX-M103090050562_2596113482_20260729133609260','2596113482','BX-M103090050562',"
-  "'MNQ SEP26','Short',27955.25,1,'2026-07-29 13:36:09.260+00','{}'::jsonb"))
+  "'MNQ SEP26','Short',27955.25,1,'2026-07-29T13:36:09.2600000Z','{}'::jsonb"))
 PY
 )"
 RET="$(scalar "$UNGUARDED")"
@@ -195,7 +201,7 @@ psql_db >/dev/null <<'SQL' || die "AC10 expected the unguarded replay insert to 
 INSERT INTO nt_executions
     (execution_id, order_id, account, instrument, side, price, quantity, nt_time, classification)
 VALUES ('BX-M103090050562__20260729133519076', '', 'BX-M103090050562', 'MNQ SEP26',
-        'Long', 27973.0, 1, '2026-07-29 13:35:19.076+00', 'mirror')
+        'Long', 27973.0, 1, '2026-07-29T13:35:19.0760000Z', 'mirror')
 ON CONFLICT (execution_id) DO NOTHING;
 SQL
 PHANTOM="$(scalar "SELECT count(*) FROM nt_executions WHERE execution_id='BX-M103090050562__20260729133519076'")"
@@ -208,15 +214,15 @@ psql_db >/dev/null <<'SQL' || die "setup expected migration fixtures to apply, g
 INSERT INTO nt_executions
     (execution_id, order_id, account, instrument, side, price, quantity, nt_time, classification)
 VALUES ('BX-M103090050562__20260703124501771', '', 'BX-M103090050562', 'SI SEP26',
-        'Long', 62.785000000000004, 1, '2026-07-03 12:45:01.771+00', 'mirror');
+        'Long', 62.785000000000004, 1, '2026-07-03T12:45:01.7710000Z', 'mirror');
 -- a twinned phantom the reconciler already bound to a live position (fail-safe)
 INSERT INTO nt_executions
     (execution_id, order_id, account, instrument, side, price, quantity, nt_time,
      matched_position_id, classification)
 VALUES ('BX-MATCHED__20260728120000000', '', 'BX-M103090050562', 'MNQ SEP26',
-        'Long', 27000.0, 1, '2026-07-28 12:00:00+00', 4242, 'mirror'),
+        'Long', 27000.0, 1, '2026-07-28T12:00:00.0000000Z', 4242, 'mirror'),
        ('BX-MATCHED_999_20260728120000000', '999', 'BX-M103090050562', 'MNQ SEP26',
-        'Long', 27000.0, 1, '2026-07-28 12:00:00+00', NULL, 'mirror');
+        'Long', 27000.0, 1, '2026-07-28T12:00:00.0000000Z', NULL, 'mirror');
 SQL
 
 TWINLESS_ID="$NEW_ID"   # AC2's row has no populated-order_id twin
