@@ -29,7 +29,7 @@ def row(seat: int, label: str, d_e: float, d_x: float) -> dict:
         "seat_id": seat,
         "label": label,
         "gate": {"d_e_gate": d_e, "d_x_gate": d_x, "present": True},
-        "deltas": {"d_e": d_e, "d_x": d_x, "d_e_adj": d_e, "d_x_adj": d_x},
+        "deltas": {"d_e": d_e, "d_x": d_x, "d_x_adj": d_x},
     }
 
 
@@ -139,7 +139,7 @@ def test_gate_blind_corpus_is_rejected_loudly():
     """Re-deriving gate values offline is the #1265 defect. Refuse, do not fall back."""
     blind = [{"seat_id": 1, "label": GENUINE_SLIPPAGE,
               "gate": {"d_e_gate": None, "d_x_gate": None, "present": False},
-              "deltas": {"d_e": 1.0, "d_x": 1.0, "d_e_adj": 1.0, "d_x_adj": 1.0}}]
+              "deltas": {"d_e": 1.0, "d_x": 1.0, "d_x_adj": 1.0}}]
     with pytest.raises(RuntimeError, match="gate_blind"):
         cal.calibrate(blind, {1: "exec_failed"})
 

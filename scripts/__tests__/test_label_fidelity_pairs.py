@@ -27,7 +27,7 @@ def pair_line(
     return (
         f"PAIR seat={seat} sess=2026-07-14 tier=T1 dir={direction} basis={basis} "
         f"bt_e={bt_e} lv_e={lv_e} bt_x={bt_x} lv_x={lv_x} "
-        "d_e=+0.0000 d_x=+0.0000 d_e_adj=+0.0000 d_x_adj=+0.0000 "
+        "d_e=+0.0000 d_x=+0.0000 d_x_adj=+0.0000 "
         "bt_t=1000.0 lv_t=1060.0 dt_s=60.0"
     )
 
@@ -74,7 +74,7 @@ def test_mixed_stream_emits_one_row_per_pair_and_is_auditable(tmp_path: Path):
         assert row["label"] == row["classification"]["label"]
         assert required_inputs <= row["inputs"].keys()
         assert all(row["inputs"][key] is not None for key in required_inputs)
-        assert set(row["deltas"]) == {"d_e", "d_x", "d_e_adj", "d_x_adj"}
+        assert set(row["deltas"]) == {"d_e", "d_x", "d_x_adj"}
 
 
 def test_malformed_pair_is_retained_and_counted(tmp_path: Path):
@@ -221,7 +221,7 @@ def _corpus_row_for_relabel() -> dict:
         "inputs": {"bt_e": 100.0, "bt_x": 101.5, "lv_e": 100.0, "lv_x": 105.0,
                    "basis": 0.0, "tick_size": 0.25, "sl_ticks": 4.0, "tp_ticks": 6.0,
                    "band_ticks": 8.0, "leg_tolerance_ticks": 2.0},
-        "deltas": {"d_e": 1.25, "d_x": 17.5, "d_e_adj": 1.25, "d_x_adj": 17.5},
+        "deltas": {"d_e": 1.25, "d_x": 17.5, "d_x_adj": 17.5},
         "gate": {"d_e_gate": 1.25, "d_x_gate": 17.5, "present": True},
         "timing": {"bt_t": 1000.0, "lv_t": 1060.0, "dt_s": 60.0},
         "classification": {"label": lfp.GENUINE_SLIPPAGE},
