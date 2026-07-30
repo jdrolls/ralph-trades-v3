@@ -1569,16 +1569,35 @@ def test_persist_chunk_retries_dead_connection_without_anomaly_spam(monkeypatch,
     assert out.count("persist anomaly winner") == 0, "dead session must abort, not emit derivatives"
 
 
-def test_persist_chunk_retries_connection_loss_at_commit(monkeypatch, capsys):
+def test_connection_loss_at_commit_is_in_doubt_and_never_retried(monkeypatch, capsys):
+    """A commit-time loss must NOT be retried — the server may already have committed, so
+    re-running would double-apply _persist_defer_backoff's non-idempotent counter bump.
+    """
     exc = _install_fake_sqlalchemy(monkeypatch)
     first = _FailingCommitDB({}, exc.DBAPIError("SSL connection lost at commit",
                                                 connection_invalidated=True))
-    second = _FakeDB({})
+    unused = _FakeDB({})       # must never be opened
     sgs._PERSIST_RECONNECTS = 0
-    persisted, failures = sgs.persist_chunk(_fake_get_db_sequence(first, second), _scored_items(), 1)
+    with pytest.raises(exc.DBAPIError):
+        sgs.persist_chunk(_fake_get_db_sequence(first, unused), _scored_items(), 1)
     out = capsys.readouterr().out
-    assert persisted == 3 and failures == 0 and second.committed is True
-    assert sgs._PERSIST_RECONNECTS == 1 and "SSL connection lost at commit" in out
+    assert sgs._PERSIST_RECONNECTS == 0, "an in-doubt commit must not count as a reconnect"
+    assert unused.committed is False, "in-doubt commit must not reopen a session and retry"
+    assert "IN DOUBT" in out and "NOT retried" in out
+    assert "🚨 ALARM:" not in out, "an in-doubt commit is CRITICAL, never a retry ALARM"
+
+
+def test_defer_backoff_connection_loss_at_commit_is_in_doubt_and_never_retried(monkeypatch, capsys):
+    exc = _install_fake_sqlalchemy(monkeypatch)
+    first = _FailingCommitDB({}, exc.DBAPIError("SSL connection lost at commit",
+                                                connection_invalidated=True))
+    unused = _FakeDB({})
+    sgs._PERSIST_RECONNECTS = 0
+    with pytest.raises(exc.DBAPIError):
+        sgs.persist_defer_backoff(_fake_get_db_sequence(first, unused), _backoff_items())
+    out = capsys.readouterr().out
+    assert sgs._PERSIST_RECONNECTS == 0 and unused.committed is False
+    assert "IN DOUBT" in out and "backoff bumps" in out
 
 
 def test_persist_defer_backoff_retries_dead_connection_without_anomaly_spam(monkeypatch, capsys):
@@ -1634,9 +1653,19 @@ def test_persist_defer_backoff_nonconnection_row_error_keeps_old_savepoint_path(
     assert out.count("defer-backoff anomaly winner") == 1
 
 
+# pytest.skip/importorskip raise Skipped, which derives from BaseException (NOT Exception) — the
+# standalone runner must catch it explicitly or one skipped test aborts the whole run (#1241 review
+# LOW). `pytest.skip.Exception` is the public handle for that class and is the same object as
+# `_pytest.outcomes.Skipped`; note `pytest.outcomes` is NOT an attribute of `pytest`, so reaching
+# for it silently yields nothing and re-opens the bug.
+_SKIP_EXCEPTION = getattr(pytest.skip, "Exception", None)
+assert _SKIP_EXCEPTION is not None, "cannot resolve pytest's Skipped class — skips would abort"
+_SKIP_EXCEPTIONS = (_SKIP_EXCEPTION,)
+
+
 def _run_all():
     fns = [g for n, g in sorted(globals().items()) if n.startswith("test_") and callable(g)]
-    passed = failed = 0
+    passed = failed = skipped = 0
     for fn in fns:
         monkeypatch = pytest.MonkeyPatch()
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -1654,11 +1683,15 @@ def _run_all():
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                 fn(**kwargs)
             passed += 1; print(f"  ok   {fn.__name__}")
+        # pytest's Skipped derives from BaseException, so a plain `except Exception` would let an
+        # importorskip ESCAPE this runner instead of being reported as a skip (#1241 review LOW).
+        except _SKIP_EXCEPTIONS as ex:  # noqa: BLE001
+            skipped += 1; print(f"  skip {fn.__name__}: {ex}")
         except Exception as ex:  # noqa: BLE001
             failed += 1; print(f"  FAIL {fn.__name__}: {ex!r}")
         finally:
             monkeypatch.undo()
-    print(f"--- PASS={passed} FAIL={failed}")
+    print(f"--- PASS={passed} FAIL={failed} SKIP={skipped}")
     return failed == 0
 
 

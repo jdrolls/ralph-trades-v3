@@ -879,6 +879,16 @@ def _is_connection_error(exc) -> bool:
 
     Per-row data errors must remain SAVEPOINT-isolated. Import lazily because the pure-core
     tests intentionally import this module without the engine dependency installed.
+
+    The asymmetry between OperationalError and InterfaceError is DELIBERATE (cross-vendor review,
+    #1241). `OperationalError` requires `connection_invalidated` because it is the ordinary
+    server-side error class — a deadlock or serialization failure must stay SAVEPOINT-isolated
+    rather than abort a whole chunk. `InterfaceError` matches unconditionally because it means the
+    DBAPI *connection object itself* is unusable ('connection already closed'), which SQLAlchemy
+    does not always pair with `connection_invalidated` when the error surfaces outside statement
+    execution. The costs are asymmetric too: over-firing now costs one provably-safe pre-commit
+    retry, while under-firing reproduces the #1241 outage (42 derivative PendingRollbackErrors and
+    a red nightly batch).
     """
     try:
         from sqlalchemy import exc as sa_exc  # type: ignore
@@ -891,6 +901,18 @@ def _is_connection_error(exc) -> bool:
     return isinstance(exc, sa_exc.InterfaceError)
 
 
+class _RetryablePassLoss(Exception):
+    """Internal marker: the session died BEFORE the pass committed (#1241).
+
+    Carries the original driver exception. Only this class is retried — a connection lost DURING
+    commit leaves an in-doubt transaction and propagates untouched.
+    """
+
+    def __init__(self, original):
+        super().__init__(str(original))
+        self.original = original
+
+
 def _persist_atomic_pass(get_db_fn, items: list, persist_one, anomaly_kind: str,
                          commit_failure: str) -> tuple:
     """Run one all-or-nothing persistence pass on one session.
@@ -898,6 +920,17 @@ def _persist_atomic_pass(get_db_fn, items: list, persist_one, anomaly_kind: str,
     A SAVEPOINT can isolate a bad row, but cannot repair a lost outer connection. Connection
     death therefore escapes immediately so the caller can retry this entire atomic pass on a
     new session; ordinary row failures retain the established isolate-and-continue behavior.
+
+    WHERE the connection dies decides whether a retry is legal, so the two sites are NOT
+    symmetric (cross-vendor review, #1241):
+      * BEFORE commit → nothing can have been persisted (releasing a SAVEPOINT does not commit),
+        so the pass is provably re-runnable. Raised as _RetryablePassLoss. This is the class the
+        real 2026-07-29 outage fell into: the FIRST item's UPDATE raised
+        'SSL connection has been closed unexpectedly'.
+      * DURING commit → the outcome is IN DOUBT. The server may have committed before the
+        acknowledgement was lost, so re-running would apply _persist_defer_backoff's
+        non-idempotent `session_defer_count + 1` a second time. That is NEVER retried: it fails
+        loud and re-raises, which is the correct handling of an in-doubt transaction.
     """
     persisted = failures = 0
     with get_db_fn() as db:
@@ -908,7 +941,8 @@ def _persist_atomic_pass(get_db_fn, items: list, persist_one, anomaly_kind: str,
                 persisted += 1
             except Exception as e:
                 if _is_connection_error(e):
-                    raise
+                    # Pre-commit: provably nothing durable yet → safe to retry the whole pass.
+                    raise _RetryablePassLoss(e) from e
                 failures += 1
                 print(f"  🚨 session_grid_score: {anomaly_kind} anomaly winner "
                       f"{str(r['winner_id'])[:8]}: {e}", flush=True)
@@ -917,6 +951,10 @@ def _persist_atomic_pass(get_db_fn, items: list, persist_one, anomaly_kind: str,
             db.commit()
         except Exception as e:
             if _is_connection_error(e):
+                # In-doubt commit — deliberately NOT retried (see the docstring).
+                print(f"  🚨 CRITICAL: {commit_failure} — connection lost DURING commit, so the "
+                      f"outcome is IN DOUBT and the pass is deliberately NOT retried: {e}",
+                      flush=True)
                 raise
             print(f"  🚨 CRITICAL: {commit_failure}: {e}", flush=True)
             raise
@@ -925,24 +963,38 @@ def _persist_atomic_pass(get_db_fn, items: list, persist_one, anomaly_kind: str,
 
 def _persist_with_one_reconnect(get_db_fn, items: list, persist_one, anomaly_kind: str,
                                 commit_failure: str, item_noun: str) -> tuple:
-    """Retry one atomic persistence pass once when its session has died."""
+    """Retry one atomic persistence pass once when its session has died (#1241).
+
+    WHY RETRYING THE WHOLE PASS IS SAFE even though _persist_defer_backoff's
+    `session_defer_count + 1` is NOT idempotent: the pass is atomic. Every per-item SAVEPOINT
+    lives inside ONE outer transaction, and exiting `db.begin_nested()` only RELEASEs the
+    savepoint — it does not commit — so an aborted pass leaves nothing durable and the retry
+    applies each bump exactly once. Verified empirically against real Postgres + SQLAlchemy: after
+    three savepointed bumps and an outer rollback the counters read 0, and after the retry they
+    read 1.
+
+    An IN-DOUBT commit is NOT retried and never reaches this driver's retry branch: if the
+    connection dies *during* `db.commit()` the server may already have committed, so re-running
+    would double-apply the counter bump. `_persist_atomic_pass` prints a CRITICAL naming the
+    in-doubt outcome and re-raises. Only `_RetryablePassLoss` (pre-commit) is retryable — which is
+    the class the real outage fell into, so the fix still covers the production failure.
+    """
     global _PERSIST_RECONNECTS
     for attempt in range(2):
         try:
             return _persist_atomic_pass(get_db_fn, items, persist_one, anomaly_kind,
                                         commit_failure)
-        except Exception as e:
-            if not _is_connection_error(e):
-                raise
+        except _RetryablePassLoss as loss:
+            # Only a PRE-COMMIT loss reaches here; an in-doubt commit propagates untouched.
             if attempt == 0:
                 _PERSIST_RECONNECTS += 1
                 print(f"  🚨 ALARM: session_grid_score connection lost during {anomaly_kind} "
-                      f"pass: {e} — retrying the atomic pass on a fresh session", flush=True)
+                      f"pass: {loss} — retrying the atomic pass on a fresh session", flush=True)
                 continue
             print(f"  🚨 CRITICAL: session_grid_score connection lost twice during "
                   f"{anomaly_kind} pass — {len(items)} {item_noun} in current chunk NOT "
-                  f"persisted: {e}", flush=True)
-            raise
+                  f"persisted: {loss}", flush=True)
+            raise loss.original from loss
     raise AssertionError("unreachable persistence retry state")
 
 
