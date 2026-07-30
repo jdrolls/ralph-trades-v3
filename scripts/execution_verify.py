@@ -344,8 +344,12 @@ def _lag_interval_distance(delta_secs, expected_lag_secs):
     after the BT's idealized next-bar-open stamp, so the on-time window is ASYMMETRIC
     [bt − tol, bt + lag + tol] — recentering on +lag orphans fast fills (Forge CRITICAL,
     PR #717). Returns 0 inside the interval, the signed overshoot outside it. lag=0.0 →
-    abs(delta). #1339 caps only lag-price-move CREDIT at `_physical_entry_lag_secs`; this
-    interval distance remains the pairing/tier-timing semantic in both files. KEEP IN SYNC with
+    abs(delta). #1339 caps the lag-price-move CREDIT at `_physical_entry_lag_secs`; #1323 step 2
+    scores the TIER TIMING judgment against that same envelope. This arithmetic is unchanged —
+    the split lives in what each CALLER passes as `expected_lag_secs` (pairing: the bar period,
+    so a late execution still pairs; tier timing: the measured physical envelope, because this
+    distance is FLAT across the whole `[0, expected_lag]` plateau and a bar-wide width therefore
+    scores a full-bar-late entry as on-time). KEEP IN SYNC with
     post_market_audit._lag_interval_distance.
     """
     if delta_secs < 0.0:
@@ -398,11 +402,23 @@ def _use_backtest_entry_semantic(override="auto") -> bool:
 
 
 def _expected_entry_lag_secs(strategy_type_id, params) -> float:
-    """#566: expected directional live-vs-BT entry lag (seconds) = the strategy's ENTRY bar period.
+    """#566: the strategy's ENTRY bar period (seconds) — the PAIRING window width.
 
-    The live fill lands ~one ENTRY bar after the backtest's idealized next-bar-open stamp, so the
-    lag is the period of the bar the strategy actually ENTERS on — which is resolved differently
-    per strategy shape and is NOT always `base_timeframe`:
+    #1323 step 2 corrects this function's premise without changing its return. The original
+    docstring claimed "the live fill lands ~one ENTRY bar after the backtest's idealized
+    next-bar-open stamp". That is REFUTED: #1339 measured 2,694 provably on-time pairs at
+    11.3 / 8.8 / 10.4s median for 60 / 300 / 900s entry bars — flat, ~10s, not bar-proportional
+    (`MEASURED_PHYSICAL_ENTRY_LAG_SECS`; see docs/analysis/1339-residual-entry-offset-attribution.md).
+
+    The bar period is nevertheless the CORRECT width for what this value still feeds: the
+    mutual-nearest PAIRING window. A genuinely one-bar-late execution is real slippage and must
+    still pair, or it vanishes into `unmatched_live` — converting a visible divergence into a
+    silent one, the exact failure mode #1323 exists to prevent. What the bar period must NOT
+    size is the on-time TIMING judgment (`classify_trade_tier`) or the lag-price-move CREDIT
+    (`_physical_entry_lag_secs`, #1339); both now take the measured physical envelope instead.
+
+    The bar the strategy actually ENTERS on is resolved differently per strategy shape and is
+    NOT always `base_timeframe`:
 
       * Multi-timeframe strategies (required_timeframes has >1 entry, e.g. trend_mtf ["1m","15m"])
         enter on their FINEST declared timeframe (1m); their `base_timeframe` param names the
@@ -436,12 +452,16 @@ def _expected_entry_lag_secs(strategy_type_id, params) -> float:
 
 
 def _physical_entry_lag_secs(entry_bar_secs) -> float:
-    """#1339: the ceiling on how much market drift a live fill may be CREDITED for.
+    """#1339: the measured on-time entry envelope — how late a fill may be before it stops
+    being ordinary dispatch latency. Two consumers: the ceiling on how much market drift a
+    live fill may be CREDITED for (#1339), and the interval the T1/T2 timing judgment is
+    scored against (#1323 step 2).
 
     `_expected_entry_lag_secs` returns the entry BAR PERIOD, which is the right width for
     the PAIRING window (a genuinely one-bar-late execution must still pair, or it vanishes
-    into unmatched_live). It is the wrong ceiling for the lag-price-move credit: crediting a
-    whole extra bar of drift makes a bar-late fill score as ~0 slippage.
+    into unmatched_live). It is the wrong width for either consumer here: crediting a whole
+    extra bar of drift makes a bar-late fill score as ~0 slippage, and judging timing over a
+    whole bar makes that same fill score `timing_ok` and ride through as T1.
 
     Capped at HALF the entry bar so the credit can never absorb a whole bar's drift at any
     timeframe. At 1m the two populations genuinely overlap (on-time p95 51.8s vs one-bar
@@ -527,9 +547,18 @@ def _lag_price_move(points, t0_s, t1_s):
 
 
 def classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs,
-                        expected_lag_secs=0.0) -> str:
+                        expected_lag_secs=0.0, timing_lag_secs=None) -> str:
     """
     Classify a matched backtest/live trade pair as T0, T1, T2, or DEFER.
+
+    #1323 step 2: `expected_lag_secs` (the entry BAR PERIOD) is the PAIRING window width and
+    must stay bar-wide — a genuinely one-bar-late execution has to pair, or it disappears into
+    `unmatched_live` instead of being reported. It is the WRONG width for the on-time TIMING
+    judgment: it makes `_lag_interval_distance` flat across the entire `[0, one bar]` plateau,
+    so a full-bar-late entry scores `timing_ok` and rides through as T1 (#1339 named this as
+    the live masking mechanism and deliberately left it for this step). `timing_lag_secs`
+    supplies the separate, MEASURED physical envelope for that judgment. None → falls back to
+    `expected_lag_secs`, byte-identical to the pre-#1323-step-2 behaviour.
     """
     try:
         bt_entry = bt_trade.get("entry_price")
@@ -566,8 +595,16 @@ def classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timi
         # mis-timed entry (outside the interval ± tol) still fails to T2. The entry/exit
         # price band below independently scores real slippage, so timing leniency over the
         # bar window never masks a price divergence. lag=0.0 → abs(gap), pre-#566 behaviour.
+        #
+        # #1323 step 2: the interval scored here is the MEASURED physical envelope, not the
+        # bar-wide pairing window. #1339 measured the on-time population at ~10s median /
+        # 60.8s p90, FLAT across 60s/300s/900s entry bars — physical latency is not
+        # bar-proportional. Judging timing against one whole bar meant a +270s entry on a 5m
+        # seat (and a +870s entry on a 15m seat) scored on-time.
+        _timing_lag = (float(expected_lag_secs) if timing_lag_secs is None
+                       else float(timing_lag_secs))
         timing_ok = _lag_interval_distance(float(live_time) - float(bt_time),
-                                           float(expected_lag_secs)) <= float(timing_tol_secs)
+                                           _timing_lag) <= float(timing_tol_secs)
         band = float(band_ticks) * float(tick_size)
         entry_ok = abs((float(live_entry) - float(basis)) - float(bt_entry)) <= band
         exit_ok = abs((float(live_exit) - float(basis)) - float(bt_exit)) <= band
@@ -907,7 +944,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                       # #1323: auto follows htf_entry_index_fix; legacy / next_bar_open are
                       # explicit re-score overrides. Kept last for positional compatibility.
                       backtest_entry_semantic="auto", strategy_type_id=None, params=None,
-                      *, physical_lag_secs=None, late_entry_clamp=True) -> dict:
+                      *, physical_lag_secs=None, late_entry_clamp=True,
+                      # #1323 step 2: judge tier TIMING against the measured physical envelope
+                      # instead of the bar-wide pairing window. False is the one-flag rollback.
+                      physical_timing_envelope=True) -> dict:
     """
     Accumulate per-session fidelity counts over the #589 rolling recent-N matched slice.
 
@@ -1021,9 +1061,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     n_exit_unresolved = 0
     entry_model_selected = "lag_adjusted" if _lag_adjust_active else "raw"
     seat_exit_model = "absolute"
-    # #1339: pairing/tier timing keeps the bar-wide expected interval, but only this market-drift
-    # credit is capped at the measured physical envelope. Missing physical input deliberately
-    # preserves the byte-identical legacy credit ceiling.
+    # #1339: PAIRING keeps the bar-wide expected interval (upstream, in _map_bt_to_live); this
+    # market-drift credit is capped at the measured physical envelope. Missing physical input
+    # deliberately preserves the byte-identical legacy credit ceiling. (#1323 step 2 moved the
+    # TIER TIMING interval onto the same envelope — see tier_timing_lag_secs below.)
     if late_entry_clamp and physical_lag_secs is not None:
         lag_price_move_credit_ceiling = float(physical_lag_secs)
     else:
@@ -1034,6 +1075,17 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
         MEASURED_PHYSICAL_ENTRY_LAG_SECS
         if physical_lag_secs is None else float(physical_lag_secs)
     )
+    # #1323 step 2: the tier TIMING interval. `expected_lag_secs` stays the pairing window;
+    # this is the separate, measured on-time envelope the T1/T2 judgment is scored against.
+    # A missing physical input deliberately preserves the byte-identical bar-wide judgment.
+    if physical_timing_envelope and physical_lag_secs is not None:
+        tier_timing_lag_secs = float(physical_lag_secs)
+    else:
+        tier_timing_lag_secs = float(expected_lag_secs)
+    # Pairs the narrower envelope moved off `timing_ok` — i.e. entries the bar-wide window
+    # scored as on-time and the measured one does not. Counted so the blast radius of this
+    # change is auditable per seat without re-running the scorer under both models.
+    timing_demoted_pairs = 0
 
     def _result(error_defer):
         # coverage = fraction of pairable backtest signals the live seat actually executed AND
@@ -1127,6 +1179,11 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                 _percentile(entry_lateness_secs, 95) if entry_lateness_secs else None),
             "physical_lag_secs": lag_price_move_credit_ceiling,
             "late_entry_clamp": bool(late_entry_clamp),
+            # #1323 step 2: the interval the T1/T2 timing judgment was scored against, and how
+            # many scored pairs the bar-wide window would have passed but this one does not.
+            "tier_timing_lag_secs": tier_timing_lag_secs,
+            "physical_timing_envelope": bool(physical_timing_envelope),
+            "timing_demoted_pairs": timing_demoted_pairs,
             # #1247: which model each leg was scored against, and the physical evidence
             # split that chose the exit model. Recorded so a verdict can be audited without
             # re-running the scorer.
@@ -1263,9 +1320,21 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             pair = item["pair"]
             bt_trade, live_trade = _pair_parts(pair)
             tier = classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs,
-                                       expected_lag_secs=expected_lag_secs)
+                                       expected_lag_secs=expected_lag_secs,
+                                       timing_lag_secs=tier_timing_lag_secs)
             if tier == "DEFER":
                 return _result(error_defer=True)
+            # #1323 step 2: count the pairs the measured envelope moved off `timing_ok`. Read
+            # from the same timestamps the classifier used; a non-finite pair already DEFERred
+            # above, so this never silently skips a scored pair.
+            _tt_bt = bt_trade.get("entry_time_s")
+            _tt_lv = live_trade.get("opened_at_s")
+            if (tier_timing_lag_secs != float(expected_lag_secs)
+                    and _is_finite_number(_tt_bt) and _is_finite_number(_tt_lv)):
+                _tt_delta = float(_tt_lv) - float(_tt_bt)
+                if (_lag_interval_distance(_tt_delta, float(expected_lag_secs)) <= float(timing_tol_secs)
+                        and _lag_interval_distance(_tt_delta, tier_timing_lag_secs) > float(timing_tol_secs)):
+                    timing_demoted_pairs += 1
             matched += 1
             # #736: per-contract realized P&L (size-normalized) over the scored set.
             # classify_trade_tier already proved all four prices finite for a non-DEFER pair, so
@@ -2744,6 +2813,8 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             # #1339: preserve the bar-wide pairing lag above, while capping only price credit.
             physical_lag_secs=physical_lag_secs,
             late_entry_clamp=not bool(getattr(args, "legacy_lag_clamp", False)),
+            # #1323 step 2: same physical envelope, applied to the tier TIMING judgment.
+            physical_timing_envelope=not bool(getattr(args, "legacy_timing_envelope", False)),
             lag_price_move_fn=lag_price_move_fn,
             entry_timing_mode=entry_timing_mode,
             lag_aware=lag_aware,
@@ -2876,6 +2947,11 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             "p95_entry_lateness_secs": acc.get("p95_entry_lateness_secs"),
             "physical_lag_secs": acc.get("physical_lag_secs"),
             "late_entry_clamp": acc.get("late_entry_clamp"),
+            # #1323 step 2: the tier-timing envelope actually used, and the demotion count it
+            # produced — so a status change can be attributed to this split, not guessed at.
+            "tier_timing_lag_secs": acc.get("tier_timing_lag_secs"),
+            "physical_timing_envelope": acc.get("physical_timing_envelope"),
+            "timing_demoted_pairs": acc.get("timing_demoted_pairs"),
             "entry_model_selected": acc.get("entry_model_selected"),
             "exit_model_selected": acc.get("exit_model_selected"),
             "n_exit_bracket": acc.get("n_exit_bracket"),
@@ -3271,6 +3347,10 @@ def _historical_row_record(seat, result):
         "p95_entry_lateness_secs": result.get("p95_entry_lateness_secs"),
         "physical_lag_secs": result.get("physical_lag_secs"),
         "late_entry_clamp": result.get("late_entry_clamp"),
+        # #1323 step 2 (projection 2 — see the #1245 note above: a key absent HERE prints None).
+        "tier_timing_lag_secs": result.get("tier_timing_lag_secs"),
+        "physical_timing_envelope": result.get("physical_timing_envelope"),
+        "timing_demoted_pairs": result.get("timing_demoted_pairs"),
         "entry_model_selected": result.get("entry_model_selected"),
         "exit_model_selected": result.get("exit_model_selected"),
         "n_exit_bracket": result.get("n_exit_bracket"),
@@ -3616,6 +3696,11 @@ def _parse_args(argv=None):
                         help="#1339: restore the pre-#1339 lag-price-move ceiling "
                              "(expected_lag + timing_tol). One-command rollback; late-entry "
                              "reporting stays on either way.")
+    parser.add_argument("--legacy-timing-envelope", action="store_true",
+                        help="#1323 step 2: judge tier TIMING against the bar-wide pairing "
+                             "window again (pre-#1323-step-2 behaviour, under which a "
+                             "full-bar-late entry scores on-time). Pairing is unaffected "
+                             "either way. One-command rollback.")
     parser.add_argument("--backtest-entry-semantic",
                         choices=("auto", "legacy", "next_bar_open"), default="auto",
                         help="#1323: choose the lag/anchor selection source: auto follows "
