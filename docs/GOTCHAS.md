@@ -274,6 +274,8 @@ session in `session_grid_score.py` is invalidated, every later item raises a der
 `PendingRollbackError` that buries the real cause. Batch loops must discriminate connection death
 from per-item data errors, abort at the first one, and retry the atomic pass on a fresh session.
 
+**111. Never assume a local `ralph` database is the production target.** *(2026-07-30, issue #1370)* — The Mac's `127.0.0.1:5432` db `ralph` was a stale 13-table V1-era copy with no `alert_fires`; prod (`ralph-live`) has 110 tables. It was renamed to `ralph_v1_stale` on 2026-07-30, so `psql -d ralph` on the Mac now fails loudly instead of silently answering from ancient `winners`/`runs`/`optimizer_state`. This is the mirror image of #585: on `ralph-live`/`ralph-discovery`, `-h localhost` is PROD (destructive risk); on the Mac it was a STALE COPY (wrong-answer risk). Both are “the agent assumed its target and the assumption was wrong.” Always `ssh ralph-live` first for any prod DB read/write; a `200` from `notify.sh --print-http-code` proves delivery only, never the audit write — verify both with `SELECT ... FROM alert_fires WHERE fired_at > now() - interval '5 minutes'`. Since #1370, `notify.py --log-only` exits 3 and `notify.sh` prints `alert_fires audit row NOT written` on stderr when the audit write fails; delivery stays fail-open. Regression harness: `scripts/__tests__/test_notify_wrong_db.sh`.
+
 ---
 
 ## Gotcha lifecycle
