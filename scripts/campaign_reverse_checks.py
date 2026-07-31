@@ -132,22 +132,42 @@ def evaluate_checks(
 
     certificates = database.get("certificates")
     granting_event_count = certificates.get("granting_event_count") if isinstance(certificates, dict) else None
+    unbacked_event_count = certificates.get("unbacked_event_count") if isinstance(certificates, dict) else None
     unbacked_event_ids = certificates.get("unbacked_event_ids") if isinstance(certificates, dict) else []
+    orphan_fingerprint_event_count = (
+        certificates.get("orphan_fingerprint_event_count") if isinstance(certificates, dict) else None
+    )
     orphan_fingerprint_event_ids = certificates.get("orphan_fingerprint_event_ids") if isinstance(certificates, dict) else []
     certificate_payload_valid = (
         isinstance(certificates, dict)
         and isinstance(granting_event_count, int) and not isinstance(granting_event_count, bool)
+        and isinstance(unbacked_event_count, int) and not isinstance(unbacked_event_count, bool)
         and isinstance(unbacked_event_ids, list)
+        and isinstance(orphan_fingerprint_event_count, int) and not isinstance(orphan_fingerprint_event_count, bool)
         and isinstance(orphan_fingerprint_event_ids, list)
     )
     if not certificate_payload_valid:
         certificate_reason = "certificate_payload_missing"
-    elif unbacked_event_ids:
+    elif unbacked_event_count > 0:
         certificate_reason = "unbacked_certificate_grant"
-    elif orphan_fingerprint_event_ids:
+    elif orphan_fingerprint_event_count > 0:
         certificate_reason = "certificate_fingerprint_absent_from_current_catalog"
     else:
         certificate_reason = "ok"
+
+    certificate_evidence = {
+        "granting_event_count": granting_event_count if isinstance(granting_event_count, int)
+        and not isinstance(granting_event_count, bool) else None,
+        "unbacked_event_count": unbacked_event_count if isinstance(unbacked_event_count, int)
+        and not isinstance(unbacked_event_count, bool) else None,
+        "unbacked_event_ids": unbacked_event_ids if isinstance(unbacked_event_ids, list) else [],
+        "orphan_fingerprint_event_count": orphan_fingerprint_event_count
+        if isinstance(orphan_fingerprint_event_count, int)
+        and not isinstance(orphan_fingerprint_event_count, bool) else None,
+        "orphan_fingerprint_event_ids": orphan_fingerprint_event_ids
+        if isinstance(orphan_fingerprint_event_ids, list) else [],
+        "reason": certificate_reason,
+    }
 
     return [
         {"id": "daily_producers_and_controller_fresh", "blocking": True, "ok": freshness_ok,
@@ -168,9 +188,7 @@ def evaluate_checks(
          "evidence": {"active_bench_accounts": active_bench_accounts, "safe_capacity_ceiling": safe_capacity_ceiling,
                       "measured_at": measured_at, "max_age_hours": MAX_FRESHNESS_HOURS, "reason": capacity_reason}},
         {"id": "certificate_grants_backed_by_current_fingerprint_evidence", "blocking": True,
-         "ok": certificate_reason == "ok",
-         "evidence": {"granting_event_count": granting_event_count, "unbacked_event_ids": unbacked_event_ids,
-                      "orphan_fingerprint_event_ids": orphan_fingerprint_event_ids, "reason": certificate_reason}},
+         "ok": certificate_reason == "ok", "evidence": certificate_evidence},
     ]
 
 
@@ -245,7 +263,13 @@ WITH latest_plan AS (
         AND t.key_schema_version = e.key_schema_version
         AND t.execution_fingerprint = e.execution_fingerprint
         AND t.fingerprint_schema_version = e.fingerprint_schema_version
-    ) AS fingerprint_in_current_catalog
+    ) AS fingerprint_in_current_catalog,
+    EXISTS (
+      SELECT 1 FROM archetype_certificate_events sup
+      WHERE sup.archetype_key = e.archetype_key
+        AND sup.key_schema_version = e.key_schema_version
+        AND sup.supersedes_fingerprint = e.execution_fingerprint
+    ) AS superseded
   FROM archetype_certificate_events e
   WHERE e.event_type IN ('certified', 'recertified') AND e.resulting_lifecycle = 'certified'
 )
@@ -265,8 +289,16 @@ SELECT jsonb_build_object(
     FROM daily_digest_deliveries ORDER BY trading_date DESC LIMIT 1), '{}'::jsonb),
   'certificates', jsonb_build_object(
     'granting_event_count', (SELECT count(*)::int FROM granting_certificate_events),
-    'unbacked_event_ids', COALESCE((SELECT jsonb_agg(id ORDER BY id) FROM granting_certificate_events WHERE NOT evidence_qualified), '[]'::jsonb),
-    'orphan_fingerprint_event_ids', COALESCE((SELECT jsonb_agg(id ORDER BY id) FROM granting_certificate_events WHERE NOT fingerprint_in_current_catalog), '[]'::jsonb)
+    'unbacked_event_count', (SELECT count(*)::int FROM granting_certificate_events WHERE NOT evidence_qualified),
+    'unbacked_event_ids', COALESCE((SELECT jsonb_agg(id ORDER BY id) FROM (
+      SELECT id FROM granting_certificate_events WHERE NOT evidence_qualified ORDER BY id LIMIT 20
+    ) capped), '[]'::jsonb),
+    'orphan_fingerprint_event_count', (SELECT count(*)::int FROM granting_certificate_events
+      WHERE NOT superseded AND NOT fingerprint_in_current_catalog),
+    'orphan_fingerprint_event_ids', COALESCE((SELECT jsonb_agg(id ORDER BY id) FROM (
+      SELECT id FROM granting_certificate_events
+      WHERE NOT superseded AND NOT fingerprint_in_current_catalog ORDER BY id LIMIT 20
+    ) capped), '[]'::jsonb)
   )
 )::text;
 """
