@@ -103,10 +103,15 @@ def should_hard_kill(
 
 
 # Prop-account statuses that mean "this seat is on an account that costs real money
-# and is currently counting" — an eval burning its clock, or a funded account. A seat
-# on one of these is NEVER auto-removed (#1325 operator directive). 'blown'/'closed'
-# accounts are terminal: nothing is being burned, so the legacy cleanup still applies.
-MONEY_ACCOUNT_STATUSES = ("eval", "funded", "active", "passed", "pending_payout")
+# and is currently counting" — an eval burning its clock, an eval awaiting activation,
+# a pending or active PA, a funded account, or an account still trading after a payout.
+# A seat on one of these is NEVER auto-removed (#1325 operator directive). 'blown' and
+# 'closed' are terminal: nothing is being burned, so the legacy cleanup still applies.
+# Keep this tuple in sync with money_account_statuses() in
+# migrate_2026-07-31_money_seat_demote_guard.sql, the canonical SQL definition.
+MONEY_ACCOUNT_STATUSES = (
+    "eval", "eval_passed", "pa_pending", "pa_active", "funded", "payout_received",
+)
 
 
 def _money_seats_for_winner(db, winner_id: str) -> set:

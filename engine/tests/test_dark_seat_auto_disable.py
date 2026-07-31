@@ -41,8 +41,12 @@ class FakeResult:
 class ActionDb:
     """Records only the narrow query surface used by execute_actions."""
 
-    def __init__(self, *, open_seats: set[int] = set(), update_rowcounts: list[int] | None = None) -> None:
+    def __init__(
+        self, *, open_seats: set[int] = set(), money_seats: set[int] = set(),
+        update_rowcounts: list[int] | None = None,
+    ) -> None:
         self.open_seats = open_seats
+        self.money_seats = money_seats
         self.update_rowcounts = list(update_rowcounts or [])
         self.calls: list[tuple[str, dict[str, object]]] = []
 
@@ -51,6 +55,8 @@ class ActionDb:
         self.calls.append((sql, params))
         if "FROM live_positions" in sql:
             return FakeResult([FakeRow(has_open_position=params["id"] in self.open_seats)])
+        if "is_money_seat(" in sql:
+            return FakeResult([FakeRow(is_money_seat=params["id"] in self.money_seats)])
         if "UPDATE live_strategies" in sql:
             return FakeResult(rowcount=self.update_rowcounts.pop(0))
         raise AssertionError(f"unexpected SQL: {sql}")
@@ -81,6 +87,11 @@ class HistoryDb:
 class CanaryExclusionTests(unittest.TestCase):
     """#1268: a canary mirror must not reset a seat's dark streak."""
 
+    def setUp(self) -> None:
+        self.text_patcher = patch.object(actuator, "_text", lambda sql: sql)
+        self.text_patcher.start()
+        self.addCleanup(self.text_patcher.stop)
+
     def test_mirror_count_excludes_the_canary_instrument(self) -> None:
         db = HistoryDb()
         windows = actuator.trailing_session_windows(
@@ -104,6 +115,9 @@ class CanaryExclusionTests(unittest.TestCase):
 
 class DarkSeatAutoDisableTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.text_patcher = patch.object(actuator, "_text", lambda sql: sql)
+        self.text_patcher.start()
+        self.addCleanup(self.text_patcher.stop)
         start = datetime(2026, 7, 13, 13, 30, tzinfo=timezone.utc)
         self.window = actuator.SessionWindow(start, start + timedelta(days=1))
 
@@ -146,18 +160,44 @@ class DarkSeatAutoDisableTests(unittest.TestCase):
 
     def test_open_position_is_skipped_without_an_update(self) -> None:
         db = ActionDb(open_seats={11})
-        disabled, skipped, cap_exceeded = actuator.execute_actions(
+        disabled, skipped, skipped_money, cap_exceeded = actuator.execute_actions(
             db, [self.seat()], enabled=True, dry_run=False, max_disables=5)
         self.assertEqual([], disabled)
         self.assertEqual([self.seat()], skipped)
+        self.assertEqual([], skipped_money)
         self.assertFalse(cap_exceeded)
         self.assertEqual([], db.updates)
+
+    def test_money_seat_is_skipped_while_sim_seat_is_disabled(self) -> None:
+        """#1377: paid seats are spared; the sim-only dark-seat path still works."""
+        money_seat = self.seat(11)
+        sim_seat = self.seat(12)
+        db = ActionDb(money_seats={money_seat.seat_id}, update_rowcounts=[1])
+
+        disabled, skipped_open, skipped_money, cap_exceeded = actuator.execute_actions(
+            db, [money_seat, sim_seat], enabled=True, dry_run=False, max_disables=5,
+        )
+
+        self.assertEqual([sim_seat], disabled)
+        self.assertEqual([], skipped_open)
+        self.assertEqual([money_seat], skipped_money)
+        self.assertFalse(cap_exceeded)
+        self.assertEqual([12], [params["id"] for _, params in db.updates])
+        lines = actuator._output_lines({
+            "followers_checked": 1, "candidates": 2, "disabled": 1,
+            "skipped_open_position": 0, "skipped_money_seat": 1, "errors": 0,
+            "cap_exceeded": False, "max_disables": 5, "enabled": True,
+            "dry_run": False, "disabled_seats": disabled, "skipped_open_seats": [],
+            "skipped_money_seats": skipped_money,
+        }, False)
+        self.assertTrue(any("SKIPPED_MONEY_SEAT seat=11" in line for line in lines))
 
     def test_kill_switch_only_exact_one_enables_writes(self) -> None:
         payload = {
             "followers_checked": 0, "candidates": 0, "disabled": 0, "skipped_open_position": 0,
-            "errors": 0, "cap_exceeded": False, "max_disables": 5, "enabled": False,
-            "dry_run": False, "disabled_seats": [], "skipped_open_seats": [],
+            "skipped_money_seat": 0, "errors": 0, "cap_exceeded": False,
+            "max_disables": 5, "enabled": False, "dry_run": False,
+            "disabled_seats": [], "skipped_open_seats": [], "skipped_money_seats": [],
         }
         observed_enabled: list[bool] = []
 
@@ -174,29 +214,30 @@ class DarkSeatAutoDisableTests(unittest.TestCase):
 
         for enabled in (False,):
             db = ActionDb(update_rowcounts=[1])
-            disabled, _, _ = actuator.execute_actions(
+            disabled, _, _, _ = actuator.execute_actions(
                 db, [self.seat()], enabled=enabled, dry_run=False, max_disables=5)
             self.assertEqual([], disabled)
             self.assertEqual([], db.updates)
 
     def test_dry_run_never_writes_even_when_enabled(self) -> None:
         db = ActionDb(update_rowcounts=[1])
-        disabled, _, _ = actuator.execute_actions(
+        disabled, _, _, _ = actuator.execute_actions(
             db, [self.seat()], enabled=True, dry_run=True, max_disables=5)
         self.assertEqual([], disabled)
         self.assertEqual([], db.updates)
 
     def test_cap_exceeded_performs_no_disables_and_reports_alarm(self) -> None:
         db = ActionDb(update_rowcounts=[1, 1])
-        disabled, _, cap_exceeded = actuator.execute_actions(
+        disabled, _, _, cap_exceeded = actuator.execute_actions(
             db, [self.seat(11), self.seat(12)], enabled=True, dry_run=False, max_disables=1)
         self.assertEqual([], disabled)
         self.assertTrue(cap_exceeded)
         self.assertEqual([], db.updates)
         payload = {
             "followers_checked": 2, "candidates": 2, "disabled": 0, "skipped_open_position": 0,
-            "errors": 0, "cap_exceeded": True, "max_disables": 1, "enabled": True,
-            "dry_run": False, "disabled_seats": [], "skipped_open_seats": [],
+            "skipped_money_seat": 0, "errors": 0, "cap_exceeded": True,
+            "max_disables": 1, "enabled": True, "dry_run": False,
+            "disabled_seats": [], "skipped_open_seats": [], "skipped_money_seats": [],
         }
         lines = actuator._output_lines(payload, False)
         self.assertTrue(any("DISABLE_CAP_EXCEEDED" in line for line in lines))
@@ -228,8 +269,9 @@ class DarkSeatAutoDisableTests(unittest.TestCase):
     def test_main_emits_exactly_one_summary_on_all_paths(self) -> None:
         normal = {
             "followers_checked": 1, "candidates": 0, "disabled": 0, "skipped_open_position": 0,
-            "errors": 0, "cap_exceeded": False, "max_disables": 5, "enabled": False,
-            "dry_run": False, "disabled_seats": [], "skipped_open_seats": [],
+            "skipped_money_seat": 0, "errors": 0, "cap_exceeded": False,
+            "max_disables": 5, "enabled": False, "dry_run": False,
+            "disabled_seats": [], "skipped_open_seats": [], "skipped_money_seats": [],
         }
         capped = dict(normal, candidates=6, cap_exceeded=True)
         cases = ((0, normal), (0, normal), (1, capped))  # success, no candidates, cap exceeded
@@ -245,10 +287,11 @@ class DarkSeatAutoDisableTests(unittest.TestCase):
 
     def test_guarded_update_includes_id_and_enabled_predicate_and_rerun_is_noop(self) -> None:
         db = ActionDb(update_rowcounts=[0])
-        disabled, skipped, cap_exceeded = actuator.execute_actions(
+        disabled, skipped, skipped_money, cap_exceeded = actuator.execute_actions(
             db, [self.seat()], enabled=True, dry_run=False, max_disables=5)
         self.assertEqual([], disabled)
         self.assertEqual([], skipped)
+        self.assertEqual([], skipped_money)
         self.assertFalse(cap_exceeded)
         self.assertEqual(1, len(db.updates))
         statement = db.updates[0][0]
