@@ -235,6 +235,17 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     throw new Error(`snapshot denominator ${input.snapshot.current_denominator} != projected keys ${uniqueKeys.length}`);
   }
   const certifiedKeys = [...new Set(exact.filter((target) => target.lifecycle === 'certified').map((target) => target.key))];
+  const catalogCertifiedKeys = [...new Set((input.targets ?? [])
+    .filter((target) => String(target.lifecycle_status) === 'certified')
+    .map((target) => String(target.key)))].sort();
+  const projectedCertifiedKeys = [...certifiedKeys].sort();
+  const catalogCertifiedSet = new Set(catalogCertifiedKeys);
+  const projectedCertifiedSet = new Set(projectedCertifiedKeys);
+  const onlyInProjection = projectedCertifiedKeys.filter((key) => !catalogCertifiedSet.has(key));
+  const onlyInCatalog = catalogCertifiedKeys.filter((key) => !projectedCertifiedSet.has(key));
+  const certifiedNumeratorReason = onlyInProjection.length === 0 && onlyInCatalog.length === 0 ? 'ok'
+    : onlyInProjection.length > 0 && onlyInCatalog.length === 0 ? 'projection_ahead_of_catalog'
+      : onlyInProjection.length === 0 ? 'catalog_ahead_of_projection' : 'divergent';
   const plans = input.plans ?? [];
   const latestPlan = plans[0];
   const actionCounts = (input.action_counts ?? []).filter((row) => Number(row.plan_id) === Number(latestPlan?.id));
@@ -303,6 +314,11 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     { id: 'certification_current_fingerprint_validity', blocking: true, ok: certificationCurrentFingerprintValid, evidence: { certified_targets: rawCertified.length, current_certified_keys: certifiedKeys.length } },
     { id: 'certification_current_fingerprint_evidence_provenance', blocking: true, ok: certificationEvidenceProvenanceValid,
       evidence: { certified_targets: rawCertified.length, unbacked_target_ids: unbackedCertifiedTargetIds } },
+    { id: 'certified_numerator_reconciles_with_catalog', blocking: true, ok: certifiedNumeratorReason === 'ok',
+      evidence: { projected_certified_keys: projectedCertifiedKeys.length, catalog_certified_keys: catalogCertifiedKeys.length,
+        only_in_projection: onlyInProjection.slice(0, 20), only_in_catalog: onlyInCatalog.slice(0, 20),
+        ...(onlyInProjection.length > 20 ? { only_in_projection_truncated: true } : {}),
+        ...(onlyInCatalog.length > 20 ? { only_in_catalog_truncated: true } : {}), reason: certifiedNumeratorReason } },
     { id: 'low_frequency_target_share_25_percent', blocking: false,
       ok: lowFrequencyShareDelta !== null && Math.abs(lowFrequencyShareDelta) <= LOW_FREQUENCY_SHARE_TOLERANCE,
       evidence: { exact_targets: typed.length, low_frequency_exact_targets: lowFrequency.length, share: lowFrequencyShare,
@@ -333,6 +349,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     controller_exactly_one_plan_per_mountain_cycle: 'duplicate_controller_cycle',
     ledger_counters_zero: 'ledger_audit_divergence',
     certification_current_fingerprint_evidence_provenance: 'certificate_without_current_fingerprint_evidence',
+    certified_numerator_reconciles_with_catalog: 'certified_numerator_catalog_divergence',
     simultaneous_safe_capacity_required: 'safe_capacity_ceiling_unmeasured',
     safe_capacity_ceiling_exceeded: 'safe_capacity_ceiling_exceeded',
     issue_1097_remediation_or_canary_required: 'issue_1097_remediation_or_canary_unavailable',
@@ -347,6 +364,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     catalog: { snapshot_hash: input.snapshot.snapshot_hash, baseline: number(input.snapshot.baseline_denominator),
       current: number(input.snapshot.current_denominator), delta: number(input.snapshot.denominator_delta),
       unique_keys: uniqueKeys.length, exact_targets: exact.length, certified_unique_keys: certifiedKeys.length,
+      catalog_certified_count: catalogCertifiedKeys.length,
       completion_percentage: uniqueKeys.length ? (certifiedKeys.length / uniqueKeys.length) * 100 : 0 },
     lanes, states, blockers, targets: { total: exact.length, limit, offset, items: exact.slice(offset, offset + limit) },
     fingerprint_history: input.fingerprint_history ?? [],
@@ -373,6 +391,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       exact_runs_per_mountain_cycle: 1, ledger_counters: 0, controller_mutations_per_day: MAX_CONTROLLER_MUTATIONS_PER_DAY,
       planned_applied_agreement: true, certification_current_fingerprint_validity: true,
       certification_current_fingerprint_evidence_provenance: true,
+      certified_numerator_reconciles_with_catalog: true,
       low_frequency_target_share: LOW_FREQUENCY_SHARE_LIMIT, low_frequency_share_tolerance: LOW_FREQUENCY_SHARE_TOLERANCE,
       simultaneous_safe_capacity_required: true,
       safe_capacity_ceiling_exceeded: true,

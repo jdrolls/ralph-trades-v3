@@ -130,6 +130,25 @@ def evaluate_checks(
     else:
         capacity_reason = "ok"
 
+    certificates = database.get("certificates")
+    granting_event_count = certificates.get("granting_event_count") if isinstance(certificates, dict) else None
+    unbacked_event_ids = certificates.get("unbacked_event_ids") if isinstance(certificates, dict) else []
+    orphan_fingerprint_event_ids = certificates.get("orphan_fingerprint_event_ids") if isinstance(certificates, dict) else []
+    certificate_payload_valid = (
+        isinstance(certificates, dict)
+        and isinstance(granting_event_count, int) and not isinstance(granting_event_count, bool)
+        and isinstance(unbacked_event_ids, list)
+        and isinstance(orphan_fingerprint_event_ids, list)
+    )
+    if not certificate_payload_valid:
+        certificate_reason = "certificate_payload_missing"
+    elif unbacked_event_ids:
+        certificate_reason = "unbacked_certificate_grant"
+    elif orphan_fingerprint_event_ids:
+        certificate_reason = "certificate_fingerprint_absent_from_current_catalog"
+    else:
+        certificate_reason = "ok"
+
     return [
         {"id": "daily_producers_and_controller_fresh", "blocking": True, "ok": freshness_ok,
          "evidence": {"plan_id": plan.get("id"), "controller_input_as_of": plan.get("input_as_of"),
@@ -148,6 +167,10 @@ def evaluate_checks(
         {"id": "configured_capacity_within_measured_safe_ceiling", "blocking": True, "ok": capacity_reason == "ok",
          "evidence": {"active_bench_accounts": active_bench_accounts, "safe_capacity_ceiling": safe_capacity_ceiling,
                       "measured_at": measured_at, "max_age_hours": MAX_FRESHNESS_HOURS, "reason": capacity_reason}},
+        {"id": "certificate_grants_backed_by_current_fingerprint_evidence", "blocking": True,
+         "ok": certificate_reason == "ok",
+         "evidence": {"granting_event_count": granting_event_count, "unbacked_event_ids": unbacked_event_ids,
+                      "orphan_fingerprint_event_ids": orphan_fingerprint_event_ids, "reason": certificate_reason}},
     ]
 
 
@@ -202,6 +225,29 @@ WITH latest_plan AS (
   SELECT safe_capacity_ceiling, measured_at FROM campaign_safe_capacity_measurements
   WHERE verdict='proven' AND safe_capacity_ceiling IS NOT NULL
   ORDER BY measured_at DESC, id DESC LIMIT 1
+), granting_certificate_events AS (
+  -- pooled_matched/pooled_regimes/distinct_seats/verified_seats are NULLABLE, so the
+  -- predicate can evaluate to NULL. Without the COALESCE, `WHERE NOT evidence_qualified`
+  -- drops those rows and an event with missing evidence reads as backed — fail-OPEN, the
+  -- exact class this reverse check exists to catch. NULL evidence is unqualified evidence.
+  SELECT e.id,
+    COALESCE(e.status = 'archetype_verified'
+      AND e.source_verifier_run_id IS NOT NULL AND e.source_run_at IS NOT NULL
+      AND e.source_config_version IS NOT NULL AND e.source_threshold_version IS NOT NULL
+      AND e.pooled_matched >= 20 AND e.pooled_regimes >= 2
+      AND e.distinct_seats >= 3 AND e.verified_seats >= 3
+      AND jsonb_array_length(COALESCE(e.contributing_seat_ids, '[]'::jsonb)) > 0
+      AND jsonb_array_length(COALESCE(e.contributing_winner_ids, '[]'::jsonb)) > 0, FALSE) AS evidence_qualified,
+    EXISTS (
+      SELECT 1 FROM archetype_catalog_targets t
+      JOIN archetype_catalog_snapshots s ON s.id = t.snapshot_id AND s.is_current
+      WHERE t.archetype_key = e.archetype_key
+        AND t.key_schema_version = e.key_schema_version
+        AND t.execution_fingerprint = e.execution_fingerprint
+        AND t.fingerprint_schema_version = e.fingerprint_schema_version
+    ) AS fingerprint_in_current_catalog
+  FROM archetype_certificate_events e
+  WHERE e.event_type IN ('certified', 'recertified') AND e.resulting_lifecycle = 'certified'
 )
 SELECT jsonb_build_object(
   'plan', COALESCE((SELECT jsonb_build_object('id',id,'input_as_of',input_as_of,'generated_at',generated_at) FROM latest_plan), '{}'::jsonb),
@@ -216,7 +262,12 @@ SELECT jsonb_build_object(
     'safe_capacity_ceiling',(SELECT safe_capacity_ceiling FROM proven_ceiling),
     'measured_at',(SELECT measured_at FROM proven_ceiling)),
   'digest', COALESCE((SELECT jsonb_build_object('trading_date',trading_date,'delivered_at',delivered_at,'part_count',part_count)
-    FROM daily_digest_deliveries ORDER BY trading_date DESC LIMIT 1), '{}'::jsonb)
+    FROM daily_digest_deliveries ORDER BY trading_date DESC LIMIT 1), '{}'::jsonb),
+  'certificates', jsonb_build_object(
+    'granting_event_count', (SELECT count(*)::int FROM granting_certificate_events),
+    'unbacked_event_ids', COALESCE((SELECT jsonb_agg(id ORDER BY id) FROM granting_certificate_events WHERE NOT evidence_qualified), '[]'::jsonb),
+    'orphan_fingerprint_event_ids', COALESCE((SELECT jsonb_agg(id ORDER BY id) FROM granting_certificate_events WHERE NOT fingerprint_in_current_catalog), '[]'::jsonb)
+  )
 )::text;
 """
     env = os.environ.copy()

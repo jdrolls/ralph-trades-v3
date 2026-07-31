@@ -242,6 +242,54 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(backed.targets.items[0].lifecycle).toBe('certified');
   });
 
+  test('reconciles equal projected and catalog certified key sets', async () => {
+    responses = healthyResponses({ targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified',
+      latest_event_lifecycle: 'certified', certificate_evidence_current: true })] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(body.catalog).toMatchObject({ certified_unique_keys: 1, catalog_certified_count: 1 });
+    expect(body.slo.checks.find((check: any) => check.id === 'certified_numerator_reconciles_with_catalog')).toMatchObject({
+      blocking: true, ok: true, evidence: { reason: 'ok', projected_certified_keys: 1, catalog_certified_keys: 1 },
+    });
+  });
+
+  test('blocks when the projected certified numerator is ahead of the catalog', async () => {
+    responses = healthyResponses({ targets: [target('ahead', { lifecycle_status: 'candidate_backed', current_status: 'archetype_verified',
+      latest_event_lifecycle: 'certified', certificate_evidence_current: true })] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    const check = body.slo.checks.find((entry: any) => entry.id === 'certified_numerator_reconciles_with_catalog');
+    expect(check).toMatchObject({ ok: false, evidence: { reason: 'projection_ahead_of_catalog', only_in_projection: ['ahead'] } });
+    expect(body.slo.stop_conditions).toContain('certified_numerator_reconciles_with_catalog');
+  });
+
+  test('blocks when the catalog certified numerator is ahead of the projection', async () => {
+    responses = healthyResponses({ targets: [target('ahead', { lifecycle_status: 'certified', current_status: 'archetype_unverified',
+      latest_event_lifecycle: 'certifying' })] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(body.slo.checks.find((check: any) => check.id === 'certified_numerator_reconciles_with_catalog')).toMatchObject({
+      ok: false, evidence: { reason: 'catalog_ahead_of_projection', only_in_catalog: ['ahead'] },
+    });
+  });
+
+  test('honestly marks truncated certified numerator divergence evidence', async () => {
+    const projected = Array.from({ length: 21 }, (_, index) => target(`projected-${index}`, {
+      lifecycle_status: 'candidate_backed', current_status: 'archetype_verified', latest_event_lifecycle: 'certified',
+    }));
+    const catalog = Array.from({ length: 21 }, (_, index) => target(`catalog-${index}`, { lifecycle_status: 'certified' }));
+    responses = healthyResponses({ targets: [...projected, ...catalog] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    // NOTE: assert the arrays by length directly rather than via `expect.any(Array)` inside
+    // toMatchObject — Bun 1.3.x's toMatchObject overwrites the received property with the
+    // matcher, so a later `toHaveLength` on the same object would read `Any<Array>`.
+    const check = body.slo.checks.find((entry: any) => entry.id === 'certified_numerator_reconciles_with_catalog');
+    expect(check).toMatchObject({
+      ok: false, evidence: { reason: 'divergent', only_in_projection_truncated: true, only_in_catalog_truncated: true },
+    });
+    expect(check.evidence.only_in_projection).toHaveLength(20);
+    expect(check.evidence.only_in_catalog).toHaveLength(20);
+    expect(check.evidence.projected_certified_keys).toBe(21);
+    expect(check.evidence.catalog_certified_keys).toBe(21);
+  });
+
   test('evaluates the low-frequency share target with a non-blocking tolerance', async () => {
     responses = healthyResponses({
       targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified', latest_event_lifecycle: 'certified', velocity_per_day: 0.5 })],
@@ -253,10 +301,11 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(body.slo.thresholds).toMatchObject({ producer_max_age_hours: 26, exact_runs_per_mountain_cycle: 1,
       ledger_counters: 0, controller_mutations_per_day: 10, planned_applied_agreement: true,
       certification_current_fingerprint_validity: true, certification_current_fingerprint_evidence_provenance: true,
+      certified_numerator_reconciles_with_catalog: true,
       low_frequency_target_share: 0.25, low_frequency_share_tolerance: 0.05,
       simultaneous_safe_capacity_required: true, issue_1097_remediation_or_canary_required: true,
       observe_only_current_mode: true, identity_available: true, activation_stage_chain_contiguous: true });
-    expect(body.slo.checks).toHaveLength(14);
+    expect(body.slo.checks).toHaveLength(15);
     expect(body.slo.checks.every((check: any) => typeof check.id === 'string' && typeof check.blocking === 'boolean' && 'ok' in check && 'evidence' in check)).toBe(true);
     expect(body.slo.stop_conditions).toEqual(expect.arrayContaining([
       'controller_mutations_per_day_at_most_10',

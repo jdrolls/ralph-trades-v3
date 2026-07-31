@@ -21,6 +21,7 @@ def healthy_payload(now: str):
         "accounts": {"ralph_names": ["SimRalph-1", "SimRalph-2"], "nt_names": ["SimRalph-1", "SimRalph-2"]},
         "capacity": {"active_bench_accounts": 2, "safe_capacity_ceiling": 3, "measured_at": now},
         "digest": {"trading_date": "2026-07-18", "delivered_at": now, "part_count": 1},
+        "certificates": {"granting_event_count": 2, "unbacked_event_ids": [], "orphan_fingerprint_event_ids": []},
     }
 
 
@@ -38,6 +39,75 @@ def test_reverse_checks_accept_fresh_reconciled_evidence():
         no_promotion(),
     )
     assert all(check["ok"] for check in checks)
+
+
+def certificate_check(module, payload, now):
+    return next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "certificate_grants_backed_by_current_fingerprint_evidence")
+
+
+def test_healthy_certificates_payload_passes_reverse_check():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    check = certificate_check(module, healthy_payload(now.isoformat()), now)
+    assert check["ok"]
+    assert check["evidence"]["reason"] == "ok"
+
+
+def test_missing_certificates_payload_fails_closed():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    del payload["certificates"]
+    check = certificate_check(module, payload, now)
+    assert not check["ok"]
+    assert check["evidence"] == {
+        "granting_event_count": None,
+        "unbacked_event_ids": [],
+        "orphan_fingerprint_event_ids": [],
+        "reason": "certificate_payload_missing",
+    }
+
+
+def test_boolean_granting_event_count_fails_closed():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["certificates"]["granting_event_count"] = True
+    check = certificate_check(module, payload, now)
+    assert not check["ok"]
+    assert check["evidence"]["reason"] == "certificate_payload_missing"
+
+
+def test_unbacked_certificate_grant_fails_reverse_check():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["certificates"]["unbacked_event_ids"] = [17]
+    check = certificate_check(module, payload, now)
+    assert not check["ok"]
+    assert check["evidence"]["reason"] == "unbacked_certificate_grant"
+
+
+def test_orphan_certificate_fingerprint_fails_reverse_check():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["certificates"]["orphan_fingerprint_event_ids"] = [19]
+    check = certificate_check(module, payload, now)
+    assert not check["ok"]
+    assert check["evidence"]["reason"] == "certificate_fingerprint_absent_from_current_catalog"
+
+
+def test_zero_granting_events_with_well_formed_payload_passes():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["certificates"] = {"granting_event_count": 0, "unbacked_event_ids": [], "orphan_fingerprint_event_ids": []}
+    check = certificate_check(module, payload, now)
+    assert check["ok"]
+    assert check["evidence"]["reason"] == "ok"
 
 
 def test_reverse_checks_fail_loud_for_stale_ledger_and_account_disagreement():
