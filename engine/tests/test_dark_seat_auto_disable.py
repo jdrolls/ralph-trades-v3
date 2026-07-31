@@ -53,12 +53,21 @@ class ActionDb:
     def execute(self, statement: object, params: dict[str, object]) -> FakeResult:
         sql = str(statement)
         self.calls.append((sql, params))
+        # Order matters: the guarded UPDATE now carries `AND NOT is_money_seat(:id)` as
+        # #1377 defence-in-depth, so it ALSO contains the classifier substring. Dispatch on
+        # the most specific pattern first, or the UPDATE is misrouted to the classifier
+        # branch and silently reports no rows disabled.
+        if "UPDATE live_strategies" in sql:
+            # The real UPDATE re-checks the money guard itself; a money seat reaching here
+            # would match zero rows in Postgres. execute_actions() filters them out earlier,
+            # so this models the sim-seat path only.
+            if params["id"] in self.money_seats:
+                return FakeResult(rowcount=0)
+            return FakeResult(rowcount=self.update_rowcounts.pop(0))
         if "FROM live_positions" in sql:
             return FakeResult([FakeRow(has_open_position=params["id"] in self.open_seats)])
         if "is_money_seat(" in sql:
             return FakeResult([FakeRow(is_money_seat=params["id"] in self.money_seats)])
-        if "UPDATE live_strategies" in sql:
-            return FakeResult(rowcount=self.update_rowcounts.pop(0))
         raise AssertionError(f"unexpected SQL: {sql}")
 
     @property
@@ -167,6 +176,23 @@ class DarkSeatAutoDisableTests(unittest.TestCase):
         self.assertEqual([], skipped_money)
         self.assertFalse(cap_exceeded)
         self.assertEqual([], db.updates)
+
+    def test_guarded_update_carries_the_money_seat_predicate(self) -> None:
+        """#1377: the UPDATE must re-check the guard itself, not trust the pre-filter.
+
+        Cross-vendor audit found a TOCTOU: classification and disable are separate
+        statements, so an account activated in between could let a now-money seat be
+        disabled. The predicate below is what closes that window — pin it so a future
+        edit cannot quietly drop it back to a pre-filter-only guard.
+        """
+        sim_seat = self.seat(21)
+        db = ActionDb(update_rowcounts=[1])
+        actuator.execute_actions(
+            db, [sim_seat], enabled=True, dry_run=False, max_disables=5,
+        )
+        update_sql, _ = db.updates[0]
+        normalised = " ".join(update_sql.split())
+        self.assertIn("AND NOT is_money_seat(:id)", normalised)
 
     def test_money_seat_is_skipped_while_sim_seat_is_disabled(self) -> None:
         """#1377: paid seats are spared; the sim-only dark-seat path still works."""

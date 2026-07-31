@@ -242,14 +242,21 @@ $$ LANGUAGE plpgsql;
 --    A presence-only check would pass against the very implementation being fixed, so the
 --    probe below calls the real function on a real money seat and asserts it was NOT
 --    demoted. The probe runs inside a plpgsql BEGIN/EXCEPTION block, which opens an
---    implicit subtransaction — raising 'rollback_probe' at the end discards every write
---    the probe made, so nothing persists.
+--    implicit subtransaction — raising 'rollback_probe' at the end discards every ROW the
+--    probe wrote.
+--
+--    Precisely: table rows are rolled back; the l3_fidelity_events BIGSERIAL sequence is
+--    NOT, because nextval() is non-transactional in PostgreSQL by design. The probe
+--    therefore leaves a one-value gap in that sequence per migration apply and nothing
+--    else. That is cosmetic — the column is a surrogate key with no ordering contract
+--    beyond monotonicity, which a gap preserves.
 -- ─────────────────────────────────────────────────────────────────────────
 DO $$
 DECLARE
     has_check    BOOLEAN;
     fn_src       TEXT;
     check_def    TEXT;
+    v_all_statuses TEXT[];
     v_unclassified TEXT;
     v_seat       INTEGER;
     v_demoted    BOOLEAN;
@@ -294,11 +301,35 @@ BEGIN
         RAISE EXCEPTION '#1377 migration FAILED — prop_farm_accounts_status_check not found';
     END IF;
 
+    -- Extract EVERY quoted literal, not just ones matching a specific cast/charset. The
+    -- earlier form matched only '<lower_snake>'::character varying, which had two vacuous-pass
+    -- holes (cross-vendor audit, #1377): a CHECK rendered with a different cast (e.g. ::text)
+    -- or a status containing a digit or hyphen extracts NOTHING, and string_agg over zero rows
+    -- returns NULL — which the IS NOT NULL test below reads as "all classified". Matching any
+    -- quoted literal over-extracts if anything, and over-extraction fails CLOSED (more values
+    -- must be classified), which is the safe direction for a money gate.
+    SELECT array_agg(DISTINCT m[1]) INTO v_all_statuses
+      FROM regexp_matches(check_def, '''([^'']+)''', 'g') AS m;
+
+    -- Fail closed on a parse that produced nothing (or implausibly little): a silent
+    -- extraction failure must NOT be reported as a clean classification.
+    IF v_all_statuses IS NULL OR COALESCE(array_length(v_all_statuses, 1), 0) < 2 THEN
+        RAISE EXCEPTION
+            '#1377 migration FAILED — could not parse status values out of prop_farm_accounts_status_check (extracted %). The constraint rendering changed; fix this parser rather than letting the check pass vacuously. Definition was: %',
+            COALESCE(array_length(v_all_statuses, 1), 0), check_def;
+    END IF;
+
+    -- Anchor assertion: the two values this guard demonstrably depends on must be present.
+    -- If a future rendering change garbles extraction into plausible-but-wrong tokens, this
+    -- catches it where a pure count check would not.
+    IF NOT ('eval' = ANY(v_all_statuses) AND 'pa_active' = ANY(v_all_statuses)) THEN
+        RAISE EXCEPTION
+            '#1377 migration FAILED — parsed status set is missing expected anchors eval/pa_active (got %). Parser is out of sync with the constraint.',
+            v_all_statuses;
+    END IF;
+
     SELECT string_agg(s, ', ') INTO v_unclassified
-      FROM (
-        SELECT DISTINCT regexp_replace(m[1], '^\s+|\s+$', '', 'g') AS s
-          FROM regexp_matches(check_def, '''([a-z_]+)''::character varying', 'g') AS m
-      ) vals
+      FROM unnest(v_all_statuses) AS s
      WHERE s <> ALL (money_account_statuses())
        AND s <> ALL (ARRAY['blown','closed']::TEXT[]);
 

@@ -305,6 +305,12 @@ def execute_actions(
         return [], skipped_open, skipped_money, True
     if not enabled or dry_run:
         return [], skipped_open, skipped_money, False
+    # #1377 defence-in-depth: re-assert the money-seat check INSIDE the UPDATE predicate,
+    # matching demote_live_strategy(). The seat_is_money_seat() classification above and this
+    # write are separate statements, so a prop account activated in between would otherwise
+    # let a now-money seat be disabled (cross-vendor audit TOCTOU finding). Re-evaluating
+    # here closes that window to the statement itself: an account that becomes money before
+    # this UPDATE's snapshot makes the predicate false and the row is skipped (rowcount 0).
     update = _text("""
         UPDATE live_strategies
            SET is_enabled = FALSE,
@@ -312,6 +318,7 @@ def execute_actions(
                    'copier_dark: ' || :sessions || ' consecutive dark sessions (#1243)'),
                updated_at = NOW()
          WHERE id = :id AND is_enabled = TRUE
+           AND NOT is_money_seat(:id)
     """)
     disabled: list[SeatCandidate] = []
     for seat in actionable:
