@@ -57,6 +57,31 @@ def db_connect():
     )
 
 
+def describe_db_target() -> str:
+    """Identify the DB the audit writer targeted, for failure diagnostics (#1370).
+
+    Distinguishes "cannot log" (driver missing, server down, auth) from "wrong
+    database" (connected fine, but `alert_fires` is absent — the shape the stale
+    Mac-local `ralph` copy produces). Best-effort and never raises.
+    """
+    host = os.environ.get("POSTGRES_HOST", "localhost")
+    try:
+        with db_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT current_database(), inet_server_port(), "
+                    "to_regclass('public.alert_fires') IS NOT NULL"
+                )
+                database, port, alert_fires_present = cur.fetchone()
+        status = "alert_fires present"
+        if not alert_fires_present:
+            status = "alert_fires ABSENT: this is NOT the prod ralph DB"
+        return f"host={host} database={database} port={port} — {status}"
+    except Exception as exc:
+        port = os.environ.get("POSTGRES_PORT", "5432")
+        return f"host={host} port={port} — could not identify target: {exc}"
+
+
 def _severity_text(severity: Severity | str) -> str:
     return severity.value if isinstance(severity, Severity) else str(severity).strip().upper()
 
@@ -152,7 +177,7 @@ def write_alert_fire(
     source: str,
     message_hash: str,
     payload: dict | None,
-) -> None:
+) -> bool:
     """Append an audit row; this must never affect notification delivery.
 
     psycopg2 is deliberately imported here so delivery remains stdlib-only and
@@ -179,16 +204,19 @@ def write_alert_fire(
                         json.dumps(payload) if payload is not None else None,
                     ),
                 )
+        return True
     except Exception as exc:
-        log.warning("alert_fires_write_failed: %s", exc)
+        log.error("alert_fires_write_failed: %s | target: %s", exc, describe_db_target())
+        return False
 
 
-def _append_alert_fire(**row: Any) -> None:
+def _append_alert_fire(**row: Any) -> bool:
     """Defend delivery even if the best-effort writer is monkeypatched/broken."""
     try:
-        write_alert_fire(**row)
+        return write_alert_fire(**row)
     except Exception as exc:
-        log.warning("alert_fires_write_failed: %s", exc)
+        log.error("alert_fires_write_failed: %s | target: %s", exc, describe_db_target())
+        return False
 
 
 def notify(
@@ -330,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.log_only:
         if args.delivered is None or args.delivery_action is None:
             parser.error("--log-only requires --delivered and --delivery-action")
-        _append_alert_fire(
+        written = _append_alert_fire(
             alert_type=args.alert_type,
             subject_id=args.subject_id,
             severity=args.severity,
@@ -340,7 +368,8 @@ def main(argv: list[str] | None = None) -> int:
             message_hash=hashlib.sha256(message.encode()).hexdigest(),
             payload=args.payload,
         )
-        return 0
+        # #1370: exit 3 means the audit row was not written.
+        return 0 if written else 3
 
     delivered = notify(
         args.alert_type,

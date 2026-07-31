@@ -103,15 +103,22 @@ resolve_notify_python() {
     return 1
 }
 
+# #1370 invariant: an audit-write failure must never suppress a delivery, and
+# must never be invisible either. Preserve delivery fail-open while surfacing
+# the audit writer's stderr and its non-zero result.
 log_delivery() {
     local delivered="$1"
-    local py
+    local py rc=0
     if py="$(resolve_notify_python)"; then
         printf '%s' "$MESSAGE" | "$py" "$SCRIPT_DIR/notify.py" --log-only --message-stdin \
           --type "$TYPE" --subject "$SUBJECT" --severity "$SEVERITY" --source "$SOURCE" \
           --delivered "$delivered" --delivery-action immediate \
-          ${PAYLOAD:+--payload "$PAYLOAD"} >/dev/null 2>&1 || true
+          ${PAYLOAD:+--payload "$PAYLOAD"} >/dev/null || rc=$?
+        if [[ "$rc" -ne 0 ]]; then
+            echo "notify.sh: alert_fires audit row NOT written (notify.py --log-only exit $rc) — Telegram delivery unaffected" >&2
+        fi
     fi
+    return 0
 }
 
 if [[ ! -s "$SCRIPT_DIR/notify.endpoint" ]]; then
