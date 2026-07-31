@@ -17,7 +17,9 @@ checks `db.demote_calls` directly.
 Fake DB throughout — no backtest compute, no real database.
 """
 import os
+import re
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -199,17 +201,55 @@ def test_assignment_block_happens_before_any_demote():
 # The status vocabulary the carve-out depends on
 # --------------------------------------------------------------------------
 
-def test_money_account_statuses_cover_the_burning_states():
-    """A seat counts as 'money' when the account is actively costing something.
+TERMINAL_MONEY_ACCOUNT_STATUSES = {"blown", "closed"}
+EXPECTED_MONEY_ACCOUNT_STATUSES = {
+    "eval", "eval_passed", "pa_pending", "pa_active", "funded", "payout_received",
+}
 
-    'blown'/'closed' are terminal — nothing is burning, so the legacy cleanup applies.
-    If a new non-terminal prop_farm_accounts status is ever added, it must be added
-    here too, or a paid account can be stranded again.
-    """
-    assert "eval" in wr.MONEY_ACCOUNT_STATUSES
-    assert "funded" in wr.MONEY_ACCOUNT_STATUSES
+
+def test_money_account_statuses_are_pinned_to_the_canonical_nonterminal_set():
+    """Pin the Python list to money_account_statuses()'s canonical SQL membership."""
+    assert set(wr.MONEY_ACCOUNT_STATUSES) == EXPECTED_MONEY_ACCOUNT_STATUSES
     assert "blown" not in wr.MONEY_ACCOUNT_STATUSES
     assert "closed" not in wr.MONEY_ACCOUNT_STATUSES
+    assert {"eval_passed", "pa_pending", "pa_active", "payout_received"} <= set(
+        wr.MONEY_ACCOUNT_STATUSES
+    )
+
+
+def test_every_prop_farm_account_status_is_classified_as_money_or_terminal():
+    """A new CHECK value must be deliberately classified before this test can pass.
+
+    This database-free suite parses the checked-in schema snapshot instead of connecting
+    to a database, so it never needs (or risks) a production connection. The file read
+    here is the seed for the opt-in ephemeral docker-pg fixture (#1335/#1340).
+
+    NOT THE AUTHORITATIVE GATE — read this before trusting it. `fixtures/schema.sql` is
+    hand-refreshed and is NOT covered by the weekly schema drift detector (that timer
+    watches `scripts/__tests__/fixtures/dora_schema_snapshot.txt`, which records columns
+    and functions but carries no CHECK constraints at all). So if prod's CHECK gains a
+    status and this fixture is not refreshed, the assertion below passes VACUOUSLY —
+    the set it compares is the stale set, not the real one.
+
+    The authoritative check is verify block 4c in
+    `scripts/migrate_2026-07-31_money_seat_demote_guard.sql`, which reads the LIVE
+    constraint via pg_get_constraintdef() and hard-fails the migration on any
+    unclassified status. This test is fast local feedback that mirrors it; the migration
+    is what actually holds the line against the #1325 class recurring.
+    """
+    schema_path = Path(__file__).parent / "fixtures" / "schema.sql"
+    schema = schema_path.read_text(encoding="utf-8")
+    match = re.search(
+        r"CONSTRAINT prop_farm_accounts_status_check CHECK \(.*?\n\s*\);",
+        schema,
+        re.DOTALL,
+    )
+    assert match is not None, "prop_farm_accounts_status_check missing from schema snapshot"
+    allowed_statuses = set(re.findall(
+        r"'([a-z_]+)'::character varying", match.group(0)
+    ))
+    assert allowed_statuses, "could not extract prop_farm_accounts status values"
+    assert allowed_statuses <= set(wr.MONEY_ACCOUNT_STATUSES) | TERMINAL_MONEY_ACCOUNT_STATUSES
 
 
 if __name__ == "__main__":

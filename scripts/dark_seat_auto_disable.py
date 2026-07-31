@@ -268,23 +268,49 @@ def seat_has_open_position(db: object, seat_id: int) -> bool:
     return value
 
 
+def seat_is_money_seat(db: object, seat_id: int) -> bool:
+    """Return whether the canonical SQL guard classifies this as a money seat."""
+    query = _text("""
+        SELECT is_money_seat(:id) AS is_money_seat
+    """)
+    row = db.execute(query, {"id": seat_id}).fetchone()
+    if row is None:
+        raise RuntimeError("dark-seat money-seat query returned no row")
+    value = _row_value(row, "is_money_seat")
+    if not isinstance(value, bool):
+        raise RuntimeError("dark-seat query returned invalid is_money_seat")
+    return value
+
+
 def execute_actions(
     db: object, seats: list[SeatCandidate], *, enabled: bool, dry_run: bool, max_disables: int
-) -> tuple[list[SeatCandidate], list[SeatCandidate], bool]:
-    """Apply guarded, row-scoped disables; return disabled seats, skips, cap hit."""
+) -> tuple[list[SeatCandidate], list[SeatCandidate], list[SeatCandidate], bool]:
+    """Apply guarded disables; return disabled, open skips, money skips, and cap hit."""
     if max_disables <= 0:
         raise ValueError("max_disables must be > 0")
     skipped_open: list[SeatCandidate] = []
+    skipped_money: list[SeatCandidate] = []
     actionable: list[SeatCandidate] = []
     for seat in seats:
         if seat_has_open_position(db, seat.seat_id):
             skipped_open.append(seat)
+        # #1377: automation must never remove a strategy from a live-money prop
+        # account. is_money_seat() is the canonical SQL classifier; a missing or
+        # malformed result above fails closed rather than treating a paid seat as sim.
+        elif seat_is_money_seat(db, seat.seat_id):
+            skipped_money.append(seat)
         else:
             actionable.append(seat)
     if len(seats) > max_disables:
-        return [], skipped_open, True
+        return [], skipped_open, skipped_money, True
     if not enabled or dry_run:
-        return [], skipped_open, False
+        return [], skipped_open, skipped_money, False
+    # #1377 defence-in-depth: re-assert the money-seat check INSIDE the UPDATE predicate,
+    # matching demote_live_strategy(). The seat_is_money_seat() classification above and this
+    # write are separate statements, so a prop account activated in between would otherwise
+    # let a now-money seat be disabled (cross-vendor audit TOCTOU finding). Re-evaluating
+    # here closes that window to the statement itself: an account that becomes money before
+    # this UPDATE's snapshot makes the predicate false and the row is skipped (rowcount 0).
     update = _text("""
         UPDATE live_strategies
            SET is_enabled = FALSE,
@@ -292,6 +318,7 @@ def execute_actions(
                    'copier_dark: ' || :sessions || ' consecutive dark sessions (#1243)'),
                updated_at = NOW()
          WHERE id = :id AND is_enabled = TRUE
+           AND NOT is_money_seat(:id)
     """)
     disabled: list[SeatCandidate] = []
     for seat in actionable:
@@ -300,7 +327,7 @@ def execute_actions(
             raise RuntimeError(f"dark-seat guarded update returned unexpected rowcount={rowcount}")
         if rowcount == 1:
             disabled.append(seat)
-    return disabled, skipped_open, False
+    return disabled, skipped_open, skipped_money, False
 
 
 def run(
@@ -316,15 +343,16 @@ def run(
         followers = load_follower_histories(db, account_name, windows)
         follower_candidates = evaluate_auto_disable(followers, sessions, min_master_fills)
         seats = resolve_seat_candidates(db, follower_candidates)
-        disabled, skipped_open, cap_exceeded = execute_actions(
+        disabled, skipped_open, skipped_money, cap_exceeded = execute_actions(
             db, seats, enabled=enabled, dry_run=dry_run, max_disables=max_disables,
         )
     payload: dict[str, object] = {
         "followers_checked": len(followers), "candidates": len(seats), "disabled": len(disabled),
-        "skipped_open_position": len(skipped_open), "errors": 0,
-        "cap_exceeded": cap_exceeded, "max_disables": max_disables,
+        "skipped_open_position": len(skipped_open), "skipped_money_seat": len(skipped_money),
+        "errors": 0, "cap_exceeded": cap_exceeded, "max_disables": max_disables,
         "enabled": enabled, "dry_run": dry_run,
         "disabled_seats": disabled, "skipped_open_seats": skipped_open,
+        "skipped_money_seats": skipped_money,
     }
     return (1 if cap_exceeded else 0), payload
 
@@ -339,7 +367,8 @@ def _positive_int(value: str) -> Optional[int]:
 
 def _error(message: str) -> int:
     print(f"🚨 ALARM: dark-seat-auto-disable ERROR (fail-closed): {message}")
-    print("SUMMARY: followers_checked=0 candidates=0 disabled=0 skipped_open_position=0 errors=1")
+    print("SUMMARY: followers_checked=0 candidates=0 disabled=0 skipped_open_position=0 "
+          "skipped_money_seat=0 errors=1")
     return 1
 
 
@@ -353,6 +382,11 @@ def _output_lines(payload: dict[str, object], include_json: bool) -> list[str]:
             raise RuntimeError("internal payload has invalid open-position seat")
         lines.append("🚨 ALARM: dark-seat-auto-disable SKIPPED_OPEN_POSITION "
                      f"seat={seat.seat_id} account={seat.account_name}")
+    for seat in payload["skipped_money_seats"]:
+        if not isinstance(seat, SeatCandidate):
+            raise RuntimeError("internal payload has invalid money seat")
+        lines.append("🚨 ALARM: dark-seat-auto-disable SKIPPED_MONEY_SEAT "
+                     f"seat={seat.seat_id} account={seat.account_name}")
     for seat in payload["disabled_seats"]:
         if not isinstance(seat, SeatCandidate):
             raise RuntimeError("internal payload has invalid disabled seat")
@@ -361,13 +395,17 @@ def _output_lines(payload: dict[str, object], include_json: bool) -> list[str]:
                      f"master={seat.master_name} sessions={seat.sessions}")
     lines.append("SUMMARY: " + " ".join(
         f"{key}={payload[key]}" for key in (
-            "followers_checked", "candidates", "disabled", "skipped_open_position", "errors"
+            "followers_checked", "candidates", "disabled", "skipped_open_position",
+            "skipped_money_seat", "errors",
         )
     ))
     if include_json:
         serializable = dict(payload)
         serializable["disabled_seats"] = [asdict(item) for item in payload["disabled_seats"]]
         serializable["skipped_open_seats"] = [asdict(item) for item in payload["skipped_open_seats"]]
+        serializable["skipped_money_seats"] = [
+            asdict(item) for item in payload["skipped_money_seats"]
+        ]
         lines.append(json.dumps(serializable, default=str))
     return lines
 
