@@ -114,6 +114,7 @@ else # live
         ralph-winner-reeval ralph-live-eval ralph-canary-live-strategies
         ralph-post-market-audit # (#821) money-path post-market audit, co-located on ralph-live
         ralph-schema-snapshot-refresh # (#263, #1303) read-only psql aggregate + file diff + at most three Telegram POSTs; no orders, IBKR gateway, or engine pause
+        ralph-payout-eligibility # (#1224) read-only eligibility computation off the money-path DB + notify chokepoint; no orders, IBKR gateway, or engine pause
     )
     DENY_UNIT=(  ralph-eval-threshold-monitor   ralph-daily-ibkr-backfill        ralph-sunday-ibkr-backfill )
     DENY_REASON=("auto-flattens live accounts (#336)" "IBKR gateway contention w/ live executor (#813)" "IBKR gateway contention w/ live executor (#813)")
