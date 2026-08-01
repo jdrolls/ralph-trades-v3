@@ -77,7 +77,7 @@ def _run(entry_long, entry_short, highs, lows, closes, conservative_tp_fill, is_
     eta_mult = np.ones(len(highs), dtype=np.float64)
     return run_backtest_numba(
         opens, np.asarray(highs, dtype=np.float64), np.asarray(lows, dtype=np.float64),
-        np.asarray(closes, dtype=np.float64), el, es, default_sc, vol, sig_idx,
+        np.asarray(closes, dtype=np.float64), el, es, default_sc, default_sc, vol, sig_idx,
         TP_DIST, SL_DIST, POINT_VALUE, FEE, ETA, eta_mult, conservative_tp_fill,
     )
 

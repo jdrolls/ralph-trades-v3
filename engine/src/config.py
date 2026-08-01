@@ -153,6 +153,16 @@ class Settings(BaseSettings):
         default=True,
         validation_alias="RALPH_HTF_ENTRY_INDEX_FIX",
     )
+    ralph_trading_day_entries: bool = Field(
+        default=False,
+        description=(
+            "#1388: allow entries during the 18:00-23:59 ET Globex reopen (the next "
+            "CME trading day) instead of blocking them as 'after the calendar-day "
+            "close'. OFF until the parity panel is reviewed and the ~28k winner "
+            "population + 90 live-seat execution_verify baselines are re-scored."
+        ),
+        validation_alias="RALPH_TRADING_DAY_ENTRIES",
+    )
 
     # V3.8: Timeframe exploration
     ralph_timeframe_exploration: bool = Field(

@@ -80,7 +80,7 @@ def _run(opens, highs, lows, closes, entry_long, entry_short, realistic_fill):
     sig_idx = np.where(el | es)[0].astype(np.int64)
     eta_mult = np.ones(n, dtype=np.float64)
     return run_backtest_numba(
-        opens, highs, lows, closes, el, es, is_sc, vol, sig_idx,
+        opens, highs, lows, closes, el, es, is_sc, is_sc, vol, sig_idx,
         TP_DIST, SL_DIST, POINT_VALUE, FEE, ETA, eta_mult,
         False,            # conservative_tp_fill (isolate the SL path)
         realistic_fill,
@@ -235,7 +235,7 @@ def test_numba_default_arg_omitted_is_off():
     vol = np.full(4, VOL, dtype=np.float64)
     eta_mult = np.ones(4, dtype=np.float64)
     res = run_backtest_numba(
-        opens, highs, lows, closes, el, es, np.zeros(4, dtype=np.bool_), vol, sig_idx,
+        opens, highs, lows, closes, el, es, np.zeros(4, dtype=np.bool_), np.zeros(4, dtype=np.bool_), vol, sig_idx,
         TP_DIST, SL_DIST, POINT_VALUE, FEE, ETA, eta_mult, False,  # no realistic_fill
     )
     assert res[8] == 1 and res[5][0] == EXIT_SL
