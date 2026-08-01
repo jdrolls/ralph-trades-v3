@@ -1132,6 +1132,25 @@ On the target box, install a missing unit with:
 systemctl --user daemon-reload && systemctl --user enable --now <unit>
 ```
 
+### Payout-Eligibility Failure Visibility
+
+`ralph-payout-eligibility.service` runs on `ralph-live`. Since #1224, a normal
+unfiltered run that evaluates zero `pa_active`/`funded` accounts exits non-zero;
+an explicit `--account-id` diagnostic remains allowed to return an empty result.
+The unit's `ExecStopPost=` calls the shared `notify-unit-failure.sh` observer, so
+DB failures, per-account calculation failures, notification failures, and the
+empty-population condition produce a CRITICAL alert instead of stopping at a
+journal line.
+
+```bash
+ssh ralph-live "systemctl --user status ralph-payout-eligibility.timer ralph-payout-eligibility.service"
+ssh ralph-live "journalctl --user -u ralph-payout-eligibility.service --since '24 hours ago' --no-pager"
+```
+
+Do not replace `ExecStopPost=` with `OnFailure=` without also adding and deploying
+the companion failure unit; the current autodeploy smoke audit cannot register an
+undeclared companion unit.
+
 ### Daily Full-Population Winner Refresh
 
 `ralph-weekend-refresh.timer` belongs to the **ralph-discovery user-systemd
@@ -1887,6 +1906,29 @@ observed real divergence with correct alert + manual flatten outcome.
 echo 'RALPH_AUTO_FLATTEN_FOLLOWER_DIVERGENCE=true' >> engine/.env
 sudo systemctl restart ralph-live
 ```
+
+### CrossTrade timeout reconciliation and copy-aware flattening
+
+A webhook timeout is an **unknown broker outcome**, not a rejection. Ralph does
+not retry the order: it registers the send as pending from the pre-send timestamp
+and lets the NT/CrossTrade reconciliation ladder either adopt the fill or discard
+the never-executed order. A blind retry can double-fill a funded account.
+
+When Ralph itself flattens a sim master after a naked-bracket, stop-rejection, or
+orphan-reconcile event, copy-aware emergency flattening waits for the copier to
+settle, checks each follower, and flattens only followers that remain open. This
+is separate from the periodic divergence auto-flatten flag above and defaults on.
+
+| Environment variable | Default | Purpose |
+|---|---:|---|
+| `RALPH_CROSSTRADE_WEBHOOK_TIMEOUT_S` | `15` | HTTP timeout; expiration enters reconciliation and never means rejected |
+| `RALPH_CROSSTRADE_WEBHOOK_MAX_CONCURRENCY` | `8` | Maximum simultaneous entry webhook posts |
+| `RALPH_CROSSTRADE_WEBHOOK_JITTER_MS` | `150` | Small entry-burst jitter; risk-reducing commands bypass it |
+| `RALPH_COPY_AWARE_EMERGENCY_FLATTEN` | `true` | Reconcile followers after Ralph flattens their sim master |
+| `RALPH_COPY_AWARE_FLATTEN_SETTLE_S` | `15` | Copier settlement window before follower re-check |
+
+These settings are cached. After changing them, restart `ralph-live` and verify
+the new process is healthy before treating the override as active.
 
 ### Audit trail — `nt_rejection_events`
 

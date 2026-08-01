@@ -739,7 +739,7 @@ DROP TABLE IF EXISTS instruments_active_backup;
 | `quantity` | integer | Number of contracts |
 | `price` | decimal | Limit price (if applicable) |
 | `stop_price` | decimal | Stop price (if applicable) |
-| `status` | varchar(20) | 'Pending', 'Filled', 'Rejected', 'Cancelled' |
+| `status` | varchar(20) | `Pending`, `Filled`, `Unknown`, `Rejected`, or `Cancelled`; `Unknown` means reconciliation must establish the broker outcome and must not trigger a blind retry (#1379) |
 | `filled_quantity` | integer | Contracts filled |
 | `avg_fill_price` | decimal | Average fill price |
 | `signal_reason` | text | Why the signal was generated |

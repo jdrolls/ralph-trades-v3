@@ -489,6 +489,12 @@ systemctl --user restart ralph-api
 | [RUNBOOK.md](RUNBOOK.md) | **V4.0+ operations** - live trading safety, deployment |
 | [INFRASTRUCTURE.md](INFRASTRUCTURE.md) | CrossTrade integration architecture, VPS services |
 
+### Current Analysis Artifacts
+| Document | Purpose |
+|----------|---------|
+| [#1376 fleet match-rate denominator](analysis/1376-fleet-match-rate-denominator-contamination.md) | Production evidence for verdict-bearing-seat L3 aggregation and the all-deferred fail-closed case |
+| [#1388 session-entry parity panel](analysis/1388-session-entry-parity-panel.md) | 15-cell old/new session-mask comparison; explains why `RALPH_TRADING_DAY_ENTRIES` remains default-off |
+
 ### Planning & Roadmap
 | Document | Purpose |
 |----------|---------|
