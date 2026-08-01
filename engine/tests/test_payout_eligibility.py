@@ -440,3 +440,79 @@ def test_send_telegram_passes_route_to_notify(monkeypatch: pytest.MonkeyPatch) -
     assert calls[-1][:3] == ("custom", "24", "WARNING")
     assert send_telegram("message", False)
     assert calls[-1][:3] == (payout_eligibility.ELIGIBILITY_STATUS_ALERT_TYPE, "-", "INFO")
+
+
+class FakeQueryResult:
+    def __init__(self, rows: list[dict[str, object]] | None = None) -> None:
+        self.rows = [SimpleNamespace(_mapping=row) for row in rows or []]
+
+    def fetchall(self) -> list[SimpleNamespace]:
+        return self.rows
+
+    def fetchone(self) -> None:
+        return None
+
+
+class FakePayoutSession:
+    def __init__(self, rows: list[dict[str, object]]) -> None:
+        self.rows = rows
+
+    def __enter__(self) -> "FakePayoutSession":
+        return self
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        return None
+
+    def execute(self, statement: object, params: object) -> FakeQueryResult:
+        if statement is payout_eligibility.ACCOUNTS_QUERY:
+            return FakeQueryResult(self.rows)
+        return FakeQueryResult()
+
+    def commit(self) -> None:
+        return None
+
+
+def monitored_account_row(status: str) -> dict[str, object]:
+    return {
+        "id": 24, "firm": "bulenox", "account_name": "BX-24", "account_size": 50000,
+        "drawdown_type": "trailing", "status": status, "current_balance": Decimal("50000"),
+        "total_payouts": Decimal("0"), "pa_activation_date": None, "first_payout_date": None,
+        "eval_pass_date": None, "activation_cost": None, "balance_updated_at": None,
+        "high_water_mark": Decimal("50000"),
+    }
+
+
+def run_args(account_id: int | None = None) -> SimpleNamespace:
+    return SimpleNamespace(account_id=account_id, dry_run=True, json=False, no_telegram=True, sla_days=2)
+
+
+def test_run_empty_unfiltered_monitored_set_is_an_error(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(payout_eligibility, "get_db", lambda: FakePayoutSession([]))
+    with caplog.at_level("ERROR"):
+        assert payout_eligibility.run(run_args()) == 1
+    assert "the payout producer has no subject" in caplog.text
+    assert "rows=0" in caplog.text
+
+
+def test_run_eval_passed_only_unfiltered_set_is_an_error(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(payout_eligibility, "get_db", lambda: FakePayoutSession([monitored_account_row("eval_passed")]))
+    with caplog.at_level("ERROR"):
+        assert payout_eligibility.run(run_args()) == 1
+    assert "the payout producer has no subject" in caplog.text
+    assert "rows=1" in caplog.text
+
+
+def test_run_active_account_does_not_fire_empty_monitored_set_guard(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(payout_eligibility, "get_db", lambda: FakePayoutSession([monitored_account_row("pa_active")]))
+    monkeypatch.setattr(payout_eligibility, "compute_eligibility", lambda account, *args, **kwargs: SimpleNamespace(
+        account_id=account.id, verdict="not_eligible", withdrawable_amount=None, binding_constraint=None))
+    with caplog.at_level("ERROR"):
+        assert payout_eligibility.run(run_args()) == 0
+    assert "the payout producer has no subject" not in caplog.text
+
+
+def test_run_account_id_eval_passed_does_not_fire_empty_monitored_set_guard(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(payout_eligibility, "get_db", lambda: FakePayoutSession([monitored_account_row("eval_passed")]))
+    with caplog.at_level("ERROR"):
+        assert payout_eligibility.run(run_args(account_id=24)) == 0
+    assert "the payout producer has no subject" not in caplog.text

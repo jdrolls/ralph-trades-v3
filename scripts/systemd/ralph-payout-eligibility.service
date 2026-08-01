@@ -8,6 +8,12 @@ WorkingDirectory=%h/live/ralph-trades-v3/engine
 Environment=PYTHONPATH=%h/live/ralph-trades-v3/engine
 EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
 ExecStart=%h/live/ralph-trades-v3/engine/.venv/bin/python -m src.jobs.payout_eligibility
+# Issue #1224: this is the sole producer of the 🟢 PAYOUT ELIGIBLE CRITICAL flip.
+# #1298 made a failed Telegram send a job error, but nothing observed that error.
+# Use ExecStopPost=, not OnFailure=: OnFailure= needs a companion unit that
+# autodeploy cannot register without reporting units_failed=1; see sunday-backfill.
+# The observer always exits 0, so it cannot itself fail this unit.
+ExecStopPost=/bin/bash %h/live/ralph-trades-v3/scripts/notify-unit-failure.sh ralph-payout-eligibility.service
 TimeoutStartSec=300
 StandardOutput=journal
 StandardError=journal
