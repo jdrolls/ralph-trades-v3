@@ -132,6 +132,7 @@ def persist_bulk_winner_refresh(
     fresh: dict,
     trigger: str,
     fresh_trades_payload: dict,
+    entry_model: str,
     text_fn,
     recent: dict = None,
 ) -> None:
@@ -171,7 +172,8 @@ def persist_bulk_winner_refresh(
             forward_score = :forward_score,
             forward_score_at = :now,
             recent_score = :recent_score,
-            recent_score_at = :now
+            recent_score_at = :now,
+            metrics_entry_model = :entry_model
         WHERE id = :wid
     """), {
         "wid": wid,
@@ -185,6 +187,7 @@ def persist_bulk_winner_refresh(
         "fresh_max_drawdown": fresh["max_drawdown"],
         "forward_score": forward_score,
         "recent_score": recent_score,
+        "entry_model": entry_model,
     })
 
     db.execute(text_fn("""
@@ -260,7 +263,7 @@ def _worker_process_instruments(args):
     Runs in a child process. Creates its own DB session and backtest helpers.
     Returns a summary dict.
     """
-    worker_id, instruments, winners_by_instrument, trigger, dry_run = args
+    worker_id, instruments, winners_by_instrument, admissions, trigger, dry_run = args
 
     # Import inside worker to avoid fork issues with threading libs
     import pandas as pd
@@ -270,6 +273,12 @@ def _worker_process_instruments(args):
     from src.data.loader import DataLoader
     from src.strategies import get_strategy
     from src.backtest.vectorized import VectorizedBacktester
+    from src.backtest.session_entry_model import (
+        ENTRY_MODEL_CALENDAR_DAY,
+        ENTRY_MODEL_TRADING_DAY,
+        entry_model_to_trading_day_entries,
+        resolve_entry_model,
+    )
     from src.backtest.signal_align import align_signals_to_1m
     from src.core.apex import ApexPhaseSimulator
     from refresh_winner_scores import build_fresh_trades_payload
@@ -343,6 +352,10 @@ def _worker_process_instruments(args):
         "skipped": 0,
         "degraded": [],  # winners where fresh < 50% of original
         "critical": [],  # winners where fresh < 30
+        "entry_model_refreshed": {
+            ENTRY_MODEL_CALENDAR_DAY: 0,
+            ENTRY_MODEL_TRADING_DAY: 0,
+        },
         "total_time": 0.0,
     }
 
@@ -409,10 +422,19 @@ def _worker_process_instruments(args):
                     summary["errors"] += 1
                     continue
 
-                # #617 fix-2: VectorizedBacktester() can raise on a bad inst_config and
-                # int(...) raises on a non-numeric tp/sl param — error-defer, don't propagate.
+                # #617 fix-2: resolving the model, building the per-winner config,
+                # VectorizedBacktester(), and tp/sl coercion are error-deferred so one
+                # winner cannot abort the pool. Do not fall back after a resolve failure:
+                # a guessed model would create a mixed baseline.
                 try:
-                    bt = VectorizedBacktester(inst_config)
+                    entry_model = resolve_entry_model(
+                        instrument_id.split(".")[0].upper(), stype, admissions
+                    )
+                    winner_inst_config = dict(
+                        inst_config,
+                        trading_day_entries=entry_model_to_trading_day_entries(entry_model),
+                    )
+                    bt = VectorizedBacktester(winner_inst_config)
                     tp_ticks = int(params.get("tp_ticks", 40))
                     sl_ticks = int(params.get("sl_ticks", 20))
                 except Exception as e:
@@ -583,6 +605,7 @@ def _worker_process_instruments(args):
                             fresh=fresh,
                             trigger=trigger,
                             fresh_trades_payload=fresh_trades_payload,
+                            entry_model=entry_model,
                             text_fn=text,
                             recent=recent,
                         )
@@ -603,6 +626,8 @@ def _worker_process_instruments(args):
                         continue
 
                 summary["processed"] += 1
+                if fresh is not None:
+                    summary["entry_model_refreshed"][entry_model] += 1
 
                 # Track degradation
                 if old_score > 0 and fresh_score is not None:
@@ -714,8 +739,13 @@ def main():
 
     t_start = time.time()
 
-    # Load winners (lightweight query in main process)
+    # Load winners and pair admissions once in the parent before workers fork.
     from src.database.connection import get_db
+    from src.backtest.session_entry_model import (
+        ENTRY_MODEL_CALENDAR_DAY,
+        ENTRY_MODEL_TRADING_DAY,
+        load_admissions,
+    )
     from sqlalchemy import text
 
     # V4.1.10: Stale-only filter guarantees RECENCY coverage. Discovery stamps
@@ -740,6 +770,7 @@ def main():
     )
 
     with get_db() as db:
+        admissions = load_admissions(db)
         if args.live:
             query = text(f"""
                 SELECT DISTINCT w.id, w.strategy_type_id, w.instrument_id, w.parameters,
@@ -804,7 +835,9 @@ def main():
         if wkr["count"] == 0:
             continue
         task_winners = {inst: winners_by_instrument_dict[inst] for inst in wkr["instruments"]}
-        tasks.append((i, wkr["instruments"], task_winners, args.trigger, args.dry_run))
+        tasks.append((
+            i, wkr["instruments"], task_winners, admissions, args.trigger, args.dry_run
+        ))
 
     if not args.no_telegram:
         stale_note = (
@@ -855,6 +888,14 @@ def main():
     total_processed = sum(r["processed"] for r in results)
     total_errors = sum(r["errors"] for r in results)
     total_skipped = sum(r["skipped"] for r in results)
+    entry_model_refreshed = {
+        ENTRY_MODEL_CALENDAR_DAY: sum(
+            r["entry_model_refreshed"][ENTRY_MODEL_CALENDAR_DAY] for r in results
+        ),
+        ENTRY_MODEL_TRADING_DAY: sum(
+            r["entry_model_refreshed"][ENTRY_MODEL_TRADING_DAY] for r in results
+        ),
+    }
     all_degraded = []
     all_critical = []
     for r in results:
@@ -874,6 +915,11 @@ def main():
     print(f"  Critical (<30):   {len(all_critical)}")
     print(f"  Elapsed:          {elapsed/60:.1f} min")
     print(f"  Avg per winner:   {elapsed/max(total_processed,1):.1f}s")
+    print(
+        "ENTRY_MODEL_REFRESH "
+        f"{ENTRY_MODEL_CALENDAR_DAY}={entry_model_refreshed[ENTRY_MODEL_CALENDAR_DAY]} "
+        f"{ENTRY_MODEL_TRADING_DAY}={entry_model_refreshed[ENTRY_MODEL_TRADING_DAY]}"
+    )
 
     # Check which critical winners are LIVE
     live_critical = []

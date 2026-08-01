@@ -395,6 +395,7 @@ def run_full_backtest(
     *,
     entry_session=None,
     entry_session_grace_secs: int = 0,
+    trading_day_entries: bool = False,
 ) -> dict:
     """Run ONE full-history backtest with conservative fill.
 
@@ -490,6 +491,11 @@ def run_full_backtest(
     tp_ticks = int(params.get("tp_ticks", 40))
     sl_ticks = int(params.get("sl_ticks", 20))
 
+    # The caller owns entry-model provenance.  Pass the resolved per-run value directly
+    # into the instrument config rather than relying on the process environment, which
+    # cannot safely represent mixed calendar/trading-day seats in one worker pool.
+    inst_config = dict(inst_config)
+    inst_config["trading_day_entries"] = bool(trading_day_entries)
     bt = VectorizedBacktester(inst_config)
     try:
         trades_df = bt.run(
