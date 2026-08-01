@@ -72,6 +72,24 @@ const asDate = (value: unknown) => {
 };
 const array = (value: unknown): string[] => Array.isArray(value) ? value.map(String) : [];
 const nullableString = (value: unknown) => value === null || value === undefined ? null : String(value);
+const SUPERSESSION_EVENT_TYPES = ['superseded'] as const;
+function fingerprintHistoryProjection(rows: Array<Record<string, any>>) {
+  return rows.map((row) => {
+    const schema_version_current = row.schema_version_current === true;
+    const fingerprint_in_current_catalog = row.fingerprint_in_current_catalog === true;
+    return {
+      key: nullableString(row.key ?? row.archetype_key), event_type: nullableString(row.event_type),
+      resulting_lifecycle: nullableString(row.resulting_lifecycle), execution_fingerprint: nullableString(row.execution_fingerprint),
+      supersedes_fingerprint: nullableString(row.supersedes_fingerprint), key_schema_version: nullableString(row.key_schema_version),
+      fingerprint_schema_version: nullableString(row.fingerprint_schema_version), created_at: nullableString(row.created_at),
+      schema_version_current, fingerprint_in_current_catalog,
+      // A migrated event is historical, keeping it visible without presenting it as current state.
+      historical_schema: !schema_version_current,
+      is_supersession: SUPERSESSION_EVENT_TYPES.includes(nullableString(row.event_type) as typeof SUPERSESSION_EVENT_TYPES[number])
+        || nullableString(row.resulting_lifecycle) === 'superseded',
+    };
+  });
+}
 const nullableNumber = (value: unknown) => value === null || value === undefined || !Number.isFinite(Number(value)) ? null : Number(value);
 const record = (value: unknown): Record<string, any> | null =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : null;
@@ -109,7 +127,7 @@ function ageIsFresh(value: unknown, now: Date) {
   return age >= -MAX_CLOCK_SKEW_MS && age <= MAX_FRESHNESS_HOURS * 3_600_000;
 }
 
-function targetProjection(target: Record<string, any>, persisted: string[], now: Date) {
+function targetProjection(target: Record<string, any>, persisted: string[], now: Date, supersessionEvents: ReturnType<typeof fingerprintHistoryProjection>) {
   const allBlockers = [...new Set([
     ...array(target.blockers), ...persisted, ...(target.identity_unavailable === true ? ['identity_unavailable'] : []),
   ])].sort();
@@ -126,12 +144,33 @@ function targetProjection(target: Record<string, any>, persisted: string[], now:
   const velocityPerDay = Math.max(0, number(target.velocity_per_day));
   const unitsRemaining = Object.values(remaining_gaps).reduce((sum, value) => sum + value, 0);
   const projected_days = unitsRemaining === 0 ? 0 : velocityPerDay ? Math.ceil(unitsRemaining / velocityPerDay) : null;
+  const baseLifecycle = lifecycle({ ...target, blockers: allBlockers });
+  const grantedAt = asDate(target.certificate_granted_at);
+  const latestSupersededAt = supersessionEvents.map((event) => asDate(event.created_at)).find((date) => date !== null) ?? null;
+  // A superseded or undatable certificate is not current evidence, so it must leave every certified projection.
+  const supersession_reason = baseLifecycle !== 'certified' ? null
+    : !grantedAt ? 'certificate_grant_timestamp_missing'
+      : latestSupersededAt && latestSupersededAt.getTime() > grantedAt.getTime() ? 'superseded_after_certificate'
+        : null;
+  const demoted_from = supersession_reason ? baseLifecycle : null;
   return {
     key: target.key, target_id: target.target_id, identity: target.target_identity,
     strategy_type_id: target.strategy_type_id ?? null, strategy_category: target.strategy_category ?? null,
     instrument_id: target.instrument_id ?? null, identity_unavailable: target.identity_unavailable === true,
     fingerprint: target.execution_fingerprint, fingerprint_schema_version: target.fingerprint_schema_version,
-    lifecycle: lifecycle({ ...target, blockers: allBlockers }), lane: number(target.lane), pooled, remaining_gaps,
+    certificate_granted_at: nullableString(target.certificate_granted_at),
+    // Historical predecessor retirement is displayed alongside, but a later supersession invalidates current certification.
+    lifecycle: supersession_reason ? 'certifying' : baseLifecycle, lane: number(target.lane), pooled, remaining_gaps,
+    supersession: {
+      events: supersessionEvents.length,
+      predecessors: supersessionEvents.filter((event) => event.execution_fingerprint !== nullableString(target.execution_fingerprint)).length,
+      latest: supersessionEvents[0] ?? null,
+      latest_predecessor: supersessionEvents.find((event) => event.execution_fingerprint !== nullableString(target.execution_fingerprint)) ?? null,
+      certificate_superseded: supersession_reason !== null,
+      reason: supersession_reason,
+      demoted_from,
+      superseded_at: latestSupersededAt?.toISOString() ?? null,
+    },
     velocity: { per_day: velocityPerDay, source: 'max_edge_candidate_usable_velocity' },
     forecast: { projected_days, projected_date: projected_days === null ? null : new Date(now.getTime() + projected_days * 86_400_000).toISOString() },
     current_lanes: number(target.current_lanes), blockers: allBlockers,
@@ -228,7 +267,19 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
   const now = input.now ?? new Date();
   const persistedByTarget = new Map<string, string[]>();
   for (const row of input.persisted_blockers ?? []) persistedByTarget.set(String(row.target_id), array(row.blockers));
-  const exact = (input.targets ?? []).map((target) => targetProjection(target, persistedByTarget.get(String(target.target_id)) ?? [], now))
+  const projectedHistory = fingerprintHistoryProjection(input.fingerprint_history ?? []);
+  const supersessionEvents = projectedHistory.filter((event) => event.is_supersession);
+  const supersessionByKey = new Map<string, ReturnType<typeof fingerprintHistoryProjection>>();
+  for (const event of supersessionEvents) {
+    const key = event.key ?? '';
+    supersessionByKey.set(key, [...(supersessionByKey.get(key) ?? []), event]);
+  }
+  for (const events of supersessionByKey.values()) events.sort((a, b) => {
+    const aDate = asDate(a.created_at); const bDate = asDate(b.created_at);
+    return aDate && bDate && aDate.getTime() !== bDate.getTime() ? bDate.getTime() - aDate.getTime() : 0;
+  });
+  const exact = (input.targets ?? []).map((target) => targetProjection(target, persistedByTarget.get(String(target.target_id)) ?? [], now,
+    supersessionByKey.get(String(target.key)) ?? []))
     .sort((a, b) => a.key.localeCompare(b.key) || a.target_id.localeCompare(b.target_id));
   const uniqueKeys = [...new Set(exact.map((target) => target.key))];
   if (uniqueKeys.length !== number(input.snapshot.current_denominator)) {
@@ -292,6 +343,10 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     .filter((target) => target.certificate_evidence_current !== true)
     .map((target) => String(target.target_id)).sort();
   const certificationEvidenceProvenanceValid = unbackedCertifiedTargetIds.length === 0;
+  // Build from projected demotions, not the remaining certified set: filtering that set would fail open after demotion.
+  const certifiedSupersessionViolations = exact.filter((target) => target.supersession.demoted_from === 'certified')
+    .map((target) => ({ key: target.key, target_id: target.target_id, reason: target.supersession.reason,
+      certificate_granted_at: target.certificate_granted_at, superseded_at: target.supersession.superseded_at }));
   const identityAvailable = exact.every((target) => !target.identity_unavailable);
   const lanes: Record<string, number> = {}; const states: Record<string, number> = {}; const blockers: Record<string, number> = {};
   for (const target of exact) {
@@ -314,6 +369,10 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     { id: 'certification_current_fingerprint_validity', blocking: true, ok: certificationCurrentFingerprintValid, evidence: { certified_targets: rawCertified.length, current_certified_keys: certifiedKeys.length } },
     { id: 'certification_current_fingerprint_evidence_provenance', blocking: true, ok: certificationEvidenceProvenanceValid,
       evidence: { certified_targets: rawCertified.length, unbacked_target_ids: unbackedCertifiedTargetIds } },
+    { id: 'certified_key_not_superseded_after_certificate', blocking: true, ok: certifiedSupersessionViolations.length === 0,
+      evidence: { certified_keys: exact.filter((target) => target.lifecycle === 'certified').length + certifiedSupersessionViolations.length,
+        demoted_keys: certifiedSupersessionViolations.length, violations: certifiedSupersessionViolations.slice(0, 20),
+        ...(certifiedSupersessionViolations.length > 20 ? { violations_truncated: true } : {}) } },
     { id: 'certified_numerator_reconciles_with_catalog', blocking: true, ok: certifiedNumeratorReason === 'ok',
       evidence: { projected_certified_keys: projectedCertifiedKeys.length, catalog_certified_keys: catalogCertifiedKeys.length,
         only_in_projection: onlyInProjection.slice(0, 20), only_in_catalog: onlyInCatalog.slice(0, 20),
@@ -349,6 +408,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     controller_exactly_one_plan_per_mountain_cycle: 'duplicate_controller_cycle',
     ledger_counters_zero: 'ledger_audit_divergence',
     certification_current_fingerprint_evidence_provenance: 'certificate_without_current_fingerprint_evidence',
+    certified_key_not_superseded_after_certificate: 'certified_key_superseded_after_certificate',
     certified_numerator_reconciles_with_catalog: 'certified_numerator_catalog_divergence',
     simultaneous_safe_capacity_required: 'safe_capacity_ceiling_unmeasured',
     safe_capacity_ceiling_exceeded: 'safe_capacity_ceiling_exceeded',
@@ -367,7 +427,17 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       catalog_certified_count: catalogCertifiedKeys.length,
       completion_percentage: uniqueKeys.length ? (certifiedKeys.length / uniqueKeys.length) * 100 : 0 },
     lanes, states, blockers, targets: { total: exact.length, limit, offset, items: exact.slice(offset, offset + limit) },
-    fingerprint_history: input.fingerprint_history ?? [],
+    fingerprint_history: projectedHistory,
+    supersession: {
+      events_total: supersessionEvents.length,
+      certificates_demoted: certifiedSupersessionViolations.length,
+      historical_schema_events: supersessionEvents.filter((event) => event.historical_schema === true).length,
+      keys_with_supersession: new Set(supersessionEvents.map((event) => event.key).filter((key): key is string => key !== null)).size,
+      catalog_keys_with_superseded_predecessor: new Set(exact.filter((target) =>
+        (supersessionByKey.get(target.key) ?? []).some((event) => event.execution_fingerprint !== target.fingerprint)).map((target) => target.key)).size,
+      schema_versions: [...new Set(supersessionEvents.map((event) => event.fingerprint_schema_version)
+        .filter((version): version is string => version !== null))].sort(),
+    },
     controller: { latest: latestPlan ? { id: latestPlan.id, plan_hash: latestPlan.plan_hash, mode: latestPlan.mode,
       generated_at: latestPlan.generated_at, input_as_of: latestPlan.input_as_of, applied_at: latestPlan.applied_at,
       body_summary: latestPlan.body?.summary ?? latestPlan.body ?? null } : null,
@@ -391,6 +461,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       exact_runs_per_mountain_cycle: 1, ledger_counters: 0, controller_mutations_per_day: MAX_CONTROLLER_MUTATIONS_PER_DAY,
       planned_applied_agreement: true, certification_current_fingerprint_validity: true,
       certification_current_fingerprint_evidence_provenance: true,
+      certified_key_not_superseded_after_certificate: true,
       certified_numerator_reconciles_with_catalog: true,
       low_frequency_target_share: LOW_FREQUENCY_SHARE_LIMIT, low_frequency_share_tolerance: LOW_FREQUENCY_SHARE_TOLERANCE,
       simultaneous_safe_capacity_required: true,

@@ -16,6 +16,7 @@ type Campaign = {
   blockers: Record<string, number>;
   targets: { total: number; limit: number; offset: number; items: Target[] };
   fingerprint_history: RecordValue[];
+  supersession: RecordValue;
   controller: RecordValue;
   reverse_audit: RecordValue;
   reverse_check: RecordValue | null;
@@ -40,6 +41,7 @@ type Target = {
   forecast: { projected_days: number | null; projected_date: string | null };
   blockers: string[];
   fingerprint: string | null;
+  supersession?: RecordValue;
 };
 
 type SloCheck = { id: string; ok: boolean; blocking: boolean; evidence: RecordValue };
@@ -56,7 +58,7 @@ function isRecord(value: unknown): value is RecordValue {
 
 function isCampaign(value: unknown): value is Campaign {
   if (!isRecord(value) || value.schema_version !== 'evidence-velocity-campaign/v1') return false;
-  const requiredObjects = ['catalog', 'lanes', 'states', 'blockers', 'targets', 'controller', 'capacity', 'breadth', 'slo'];
+  const requiredObjects = ['catalog', 'lanes', 'states', 'blockers', 'targets', 'supersession', 'controller', 'capacity', 'breadth', 'slo'];
   return requiredObjects.every((key) => isRecord(value[key]))
     && Array.isArray(value.fingerprint_history)
     && Array.isArray(value.next_five_forecasts)
@@ -142,7 +144,7 @@ function TargetTable({ targets }: { targets: Target[] }) {
       </tr></thead>
       <tbody>{targets.map((target) => <tr key={target.target_id} className="border-b border-ralph-border/60 align-top">
         <td className="p-3"><div className="font-medium text-ralph-text break-all">{target.key}</div><div className="text-xs text-ralph-muted break-all">{fields(target.identity)} · {target.target_id}</div></td>
-        <td className="p-3">{target.lane} / {target.lifecycle}</td>
+        <td className="p-3">{target.lane} / {target.lifecycle}{number(target.supersession?.predecessors) > 0 ? <span className="text-xs text-ralph-muted"> · superseded predecessor ×{number(target.supersession?.predecessors)}</span> : null}{target.supersession?.certificate_superseded === true ? <span className="text-xs text-red-300"> · certificate superseded (was {text(target.supersession?.demoted_from)}) · {text(target.supersession?.reason)}</span> : null}</td>
         <td className="p-3">{number(target.current_lanes)} / 4</td>
         <td className="p-3 text-xs"><div>{Object.entries(target.pooled || {}).map(([k, v]) => `${k}: ${v}`).join(' · ')}</div><div className="text-amber-300 mt-1">gaps: {Object.entries(target.remaining_gaps || {}).map(([k, v]) => `${k}: ${v}`).join(' · ')}</div></td>
         <td className="p-3">{number(target.velocity?.per_day).toFixed(2)}/day<br /><span className="text-xs text-ralph-muted">{target.forecast?.projected_days === null ? 'No forecast' : `${target.forecast.projected_days}d · ${dateTime(target.forecast.projected_date)}`}</span></td>
@@ -168,6 +170,8 @@ export default async function CampaignPage({ searchParams }: { searchParams: Sea
   const controller = campaign.controller;
   const capacity = campaign.capacity;
   const breadth = campaign.breadth;
+  const supersession = campaign.supersession;
+  const supersessionSchemaVersions = Array.isArray(supersession.schema_versions) ? supersession.schema_versions : [];
   const totalPages = Math.max(1, Math.ceil(campaign.targets.total / campaign.targets.limit));
   const stop = campaign.slo.stop_conditions;
   const latest = isRecord(controller.latest) ? controller.latest : null;
@@ -194,7 +198,8 @@ export default async function CampaignPage({ searchParams }: { searchParams: Sea
 
     <section className="bg-ralph-card border border-ralph-border rounded-lg p-4"><h2 className="font-semibold text-ralph-text mb-3">SLO checks and activation readiness</h2><div className="space-y-2 text-sm">{campaign.slo.checks.map((check) => <div key={check.id} className={check.ok ? 'text-ralph-text' : 'text-red-300'}>{check.ok ? '✓' : '✕'} {check.id}{check.blocking ? ' (blocking)' : ''}</div>)}</div><p className="mt-3 text-sm text-ralph-muted">Alerts: {campaign.slo.alerts.length ? campaign.slo.alerts.join(', ') : 'none'} · #1097: {text(campaign.remediation.evidence)} · observe-only: {String(campaign.activation_readiness.observe_only)} · ready: {String(campaign.activation_readiness.ready)}</p></section>
 
-    <section className="bg-ralph-card border border-ralph-border rounded-lg p-4"><h2 className="font-semibold text-ralph-text mb-3">Fingerprint history</h2>{campaign.fingerprint_history.length ? <ul className="space-y-1 text-sm">{campaign.fingerprint_history.slice(0, 20).map((event, index) => <li key={index}>{text(event.event_type)} · {text(event.archetype_key ?? event.key)} · {dateTime(event.created_at)} · {text(event.execution_fingerprint)}</li>)}</ul> : <p className="text-ralph-muted">No fingerprint history returned.</p>}</section>
+    <div className="grid gap-4 md:grid-cols-2"><section className="bg-ralph-card border border-ralph-border rounded-lg p-4"><h2 className="font-semibold text-ralph-text mb-3">Fingerprint history</h2>{campaign.fingerprint_history.length ? <ul className="space-y-1 text-sm">{campaign.fingerprint_history.slice(0, 20).map((event, index) => <li key={index}>{text(event.event_type)} · {text(event.archetype_key ?? event.key)} · {dateTime(event.created_at)} · {text(event.execution_fingerprint)}{event.supersedes_fingerprint ? ` · supersedes ${text(event.supersedes_fingerprint)}` : ''}{event.historical_schema === true ? ` · [historical schema ${text(event.fingerprint_schema_version)}]` : ''}</li>)}</ul> : <p className="text-ralph-muted">No fingerprint history returned.</p>}</section>
+    <section className="bg-ralph-card border border-ralph-border rounded-lg p-4"><h2 className="font-semibold text-ralph-text mb-3">Supersession</h2>{number(supersession.events_total) === 0 ? <p className="text-sm text-ralph-muted">No supersession events recorded.</p> : <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm"><div><dt className="text-ralph-muted">Events</dt><dd>{number(supersession.events_total)}</dd></div><div><dt className="text-ralph-muted">Historical schema events</dt><dd>{number(supersession.historical_schema_events)}</dd></div><div><dt className="text-ralph-muted">Keys with supersession</dt><dd>{number(supersession.keys_with_supersession)}</dd></div><div><dt className="text-ralph-muted">Catalog keys with superseded predecessor</dt><dd>{number(supersession.catalog_keys_with_superseded_predecessor)}</dd></div><div className="col-span-2"><dt className="text-ralph-muted">Schema versions</dt><dd className="break-words">{supersessionSchemaVersions.length ? supersessionSchemaVersions.map(String).join(', ') : '—'}</dd></div></dl>}</section></div>
 
     <section className="space-y-3"><div className="flex justify-between items-center"><h2 className="text-lg font-semibold text-ralph-text">Exact targets</h2><span className="text-sm text-ralph-muted">Page {page} of {totalPages} · {campaign.targets.total} total</span></div><TargetTable targets={campaign.targets.items} /><div className="flex justify-between"><Link className={`text-sm ${page <= 1 ? 'pointer-events-none text-ralph-muted' : 'text-ralph-accent'}`} href={`/forward-test/campaign?page=${page - 1}`}>Previous</Link><Link className={`text-sm ${page >= totalPages ? 'pointer-events-none text-ralph-muted' : 'text-ralph-accent'}`} href={`/forward-test/campaign?page=${page + 1}`}>Next</Link></div></section>
   </div>;

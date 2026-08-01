@@ -42,6 +42,11 @@ router.get('/api/forward-test/campaign', async (c) => {
             AND ce.pooled_matched >= 20 AND ce.pooled_regimes >= 2 AND ce.distinct_seats >= 3 AND ce.verified_seats >= 3
             AND jsonb_array_length(ce.contributing_seat_ids) > 0 AND jsonb_array_length(ce.contributing_winner_ids) > 0
         ) AS certificate_evidence_current,
+        (SELECT max(ce.created_at) FROM archetype_certificate_events ce
+          WHERE ce.archetype_key=t.archetype_key AND ce.key_schema_version=t.key_schema_version
+            AND ce.execution_fingerprint=t.execution_fingerprint AND ce.fingerprint_schema_version=t.fingerprint_schema_version
+            AND ce.event_type IN ('certified','recertified') AND ce.resulting_lifecycle='certified'
+        ) AS certificate_granted_at,
         COALESCE((SELECT max(COALESCE(w.trades_per_tradeable_day,b.expected_weekly_trades / 7.0,0))
           FROM winners w LEFT JOIN forward_test_bench b ON b.winner_id=w.id
           WHERE w.id::text IN (SELECT jsonb_array_elements_text(t.edge_candidate_winner_ids))),0)::float AS velocity_per_day,
@@ -60,18 +65,28 @@ router.get('/api/forward-test/campaign', async (c) => {
           ORDER BY e.created_at DESC,e.id DESC LIMIT 1) ev ON true
         WHERE t.snapshot_id=${snapshot.id} ORDER BY t.archetype_key,t.target_id`,
       historyDate ? sql`SELECT e.archetype_key AS key,e.key_schema_version,e.execution_fingerprint,e.fingerprint_schema_version,
-        e.event_type,e.resulting_lifecycle,e.supersedes_fingerprint,e.created_at FROM archetype_certificate_events e
+        e.event_type,e.resulting_lifecycle,e.supersedes_fingerprint,e.created_at,
+        EXISTS (SELECT 1 FROM archetype_catalog_targets t WHERE t.snapshot_id=${snapshot.id}
+          AND t.archetype_key=e.archetype_key AND t.key_schema_version=e.key_schema_version
+          AND t.fingerprint_schema_version=e.fingerprint_schema_version) AS schema_version_current,
+        EXISTS (SELECT 1 FROM archetype_catalog_targets t WHERE t.snapshot_id=${snapshot.id}
+          AND t.archetype_key=e.archetype_key AND t.execution_fingerprint=e.execution_fingerprint
+          AND t.fingerprint_schema_version=e.fingerprint_schema_version) AS fingerprint_in_current_catalog
+        FROM archetype_certificate_events e
         WHERE e.event_type IN ('reopened','recertified','superseded') AND EXISTS (
-          SELECT 1 FROM archetype_catalog_targets t WHERE t.snapshot_id=${snapshot.id}
-            AND t.archetype_key=e.archetype_key AND t.key_schema_version=e.key_schema_version
-            AND t.fingerprint_schema_version=e.fingerprint_schema_version
+          SELECT 1 FROM archetype_catalog_targets t WHERE t.snapshot_id=${snapshot.id} AND t.archetype_key=e.archetype_key
         ) AND ((e.created_at AT TIME ZONE 'America/Denver')::date)::text=${historyDate}
         ORDER BY e.created_at DESC,e.id DESC` : sql`SELECT e.archetype_key AS key,e.key_schema_version,e.execution_fingerprint,e.fingerprint_schema_version,
-        e.event_type,e.resulting_lifecycle,e.supersedes_fingerprint,e.created_at FROM archetype_certificate_events e
+        e.event_type,e.resulting_lifecycle,e.supersedes_fingerprint,e.created_at,
+        EXISTS (SELECT 1 FROM archetype_catalog_targets t WHERE t.snapshot_id=${snapshot.id}
+          AND t.archetype_key=e.archetype_key AND t.key_schema_version=e.key_schema_version
+          AND t.fingerprint_schema_version=e.fingerprint_schema_version) AS schema_version_current,
+        EXISTS (SELECT 1 FROM archetype_catalog_targets t WHERE t.snapshot_id=${snapshot.id}
+          AND t.archetype_key=e.archetype_key AND t.execution_fingerprint=e.execution_fingerprint
+          AND t.fingerprint_schema_version=e.fingerprint_schema_version) AS fingerprint_in_current_catalog
+        FROM archetype_certificate_events e
         WHERE e.event_type IN ('reopened','recertified','superseded') AND EXISTS (
-          SELECT 1 FROM archetype_catalog_targets t WHERE t.snapshot_id=${snapshot.id}
-            AND t.archetype_key=e.archetype_key AND t.key_schema_version=e.key_schema_version
-            AND t.fingerprint_schema_version=e.fingerprint_schema_version
+          SELECT 1 FROM archetype_catalog_targets t WHERE t.snapshot_id=${snapshot.id} AND t.archetype_key=e.archetype_key
         ) ORDER BY e.created_at DESC,e.id DESC LIMIT 200`,
       sql`SELECT id,plan_hash,mode,generated_at,input_as_of,((input_as_of AT TIME ZONE 'America/Denver')::date)::text AS cycle_date,body,applied_at
         FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 20`,
