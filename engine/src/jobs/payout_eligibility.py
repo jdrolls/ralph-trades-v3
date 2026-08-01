@@ -522,6 +522,9 @@ def run(args: argparse.Namespace) -> int:
     try:
         with get_db() as session:
             rows = [dict(row._mapping) for row in session.execute(ACCOUNTS_QUERY, {"account_id": args.account_id}).fetchall()]
+            monitored = [row for row in rows if row["status"] in {"pa_active", "funded"}]
+            if args.account_id is None and not monitored:
+                errors += 1; log.error("payout_eligibility_no_monitored_accounts: rows=%d matched the account query but none are pa_active/funded — the payout producer has no subject; a zero-account run would otherwise notify nothing and exit 0", len(rows))
             for row in rows:
                 account = snapshot_from_row(row)
                 try:
