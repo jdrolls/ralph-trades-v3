@@ -50,6 +50,7 @@ class FakeDB:
         self.demote_raises = demote_raises
         self.demote_calls = []
         self.audit_actions = []
+        self.audit_reasons = []
         self.update_config_calls = []
         self.commits = 0
 
@@ -68,6 +69,7 @@ class FakeDB:
             return FakeResult((params["id"], True, f"demoted to {params['ts']}"))
         if "INSERT INTO l3_fidelity_events" in s:
             self.audit_actions.append(params["ac"])
+            self.audit_reasons.append(params["rs"])
             return FakeResult(None)
         if "UPDATE ft_pipeline_config" in s:
             self.update_config_calls.append(params)
@@ -219,3 +221,103 @@ def test_armed_run_prints_will_mutate_banner(monkeypatch, capsys):
     stdout = capsys.readouterr().out
     assert "WILL MUTATE: 2 candidate seat(s)" in stdout
     assert len(fake.demote_calls) == 2
+
+
+def _measured_fleet_results():
+    """#1376: compact real-live shape behind the 2026-08-01 fleet mismatch."""
+    verdicts = [
+        {"id": sid, "status": status, "t0": 0, "t1": 10, "t2": 0,
+         "matched": 10, "unmatched_bt": 2, "coverage": 10 / 12, "reason": "ok"}
+        for sid, status in zip(
+            range(1, 11),
+            ("execution_verified", "exec_failed") * 5,
+        )
+    ]
+    deferred = [
+        {"id": sid, "status": "verifying", "t0": 0, "t1": 0, "t2": 0,
+         "matched": 0, "unmatched_bt": unmatched_bt, "coverage": 0.0,
+         "reason": "defer: insufficient live evidence"}
+        for sid, unmatched_bt in ((462, 206), (757, 72), (784, 76))
+    ]
+    return verdicts + deferred
+
+
+def test_fleet_rate_excludes_deferred_seats(monkeypatch):
+    # The production 19-seat contaminated aggregate was 120 / (120 + 395) = 0.233.
+    # This pins the observed number next to the compact 10-verdict/3-deferred shape below.
+    old_contaminated_rate = 120 / (120 + 395)
+    assert old_contaminated_rate == pytest.approx(0.2330097087)
+
+    fake = FakeDB(autodemote=False, sla=0.50)
+    _patch_session(monkeypatch, fake)
+    rc = ev.run_l3_monitor(_measured_fleet_results(), Args())
+
+    assert rc == 0
+    assert "sla_breach" not in fake.audit_actions, "0.833 verdict-only rate must pass 0.50 SLA"
+
+
+def test_fleet_rate_breach_reason_names_excluded_deferred_seats(monkeypatch):
+    fake = FakeDB(autodemote=False, sla=0.90)
+    _patch_session(monkeypatch, fake)
+    rc = ev.run_l3_monitor(_measured_fleet_results(), Args())
+
+    assert rc == 0
+    reason = next(
+        reason for action, reason in zip(fake.audit_actions, fake.audit_reasons)
+        if action == "sla_breach"
+    )
+    assert "10 verdict-scored live seat(s)" in reason
+    assert "3 deferred seat(s) with 354 unpaired backtest signal(s) excluded" in reason
+
+
+def test_l3_unmonitorable_absent_rate_escalates_to_alarm():
+    line = ev.l3_unmonitorable_alarm_line(4, 4, None, 0.50)
+    assert line.startswith("ALARM: l3_monitor")
+    assert "UNMEASURABLE" in line
+
+
+def test_l3_unmonitorable_healthy_measured_rate_remains_note():
+    # #1160: 2026-07-20 false-alarm receipt.
+    line = ev.l3_unmonitorable_alarm_line(3, 5, 0.721, 0.50)
+    assert line.startswith("NOTE: l3_monitor")
+
+
+def test_l3_unmonitorable_measured_breach_remains_alarm():
+    line = ev.l3_unmonitorable_alarm_line(3, 5, 0.233, 0.50)
+    assert line.startswith("ALARM: l3_monitor")
+    assert "0.233" in line
+
+
+def test_l3_unmonitorable_below_threshold_returns_none_regardless_of_rate():
+    assert ev.l3_unmonitorable_alarm_line(1, 5, None, 0.50) is None
+
+
+def test_fleet_rate_all_deferred_is_a_breach_not_silence(monkeypatch, capsys):
+    results = [
+        {"id": 462, "status": "verifying", "matched": 0, "unmatched_bt": 206,
+         "t0": 0, "t1": 0, "t2": 0, "coverage": 0.0, "reason": "defer"},
+        {"id": 757, "status": "verifying", "matched": 0, "unmatched_bt": 72,
+         "t0": 0, "t1": 0, "t2": 0, "coverage": 0.0, "reason": "defer"},
+    ]
+    fake = FakeDB(autodemote=True)
+    _patch_session(monkeypatch, fake)
+    rc = ev.run_l3_monitor(results, Args())
+    stdout = capsys.readouterr().out
+
+    assert rc == 0
+    assert "ALARM: l3_monitor" in stdout
+    reason = next(
+        reason for action, reason in zip(fake.audit_actions, fake.audit_reasons)
+        if action == "sla_breach"
+    )
+    assert "UNMEASURABLE" in reason
+    assert fake.update_config_calls == []
+
+
+@pytest.mark.parametrize(
+    ("strategy_type_id", "params"),
+    ((1, {}), (42, {"base_timeframe": "5m"}), ("trend_mtf", {"sl_ticks": 31})),
+)
+def test_backtest_entry_semantic_is_next_bar_open_only(strategy_type_id, params):
+    assert ev._backtest_entry_semantic(strategy_type_id, params) == ev.BT_ENTRY_NEXT_BAR_OPEN
+    assert not any("lag_adjusted" in name for name in dir(ev))
