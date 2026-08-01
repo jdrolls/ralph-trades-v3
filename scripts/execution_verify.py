@@ -3504,22 +3504,28 @@ def _l3_audit(db, sid, verdict, action, t0, t1, t2, matched, coverage, reason):
 
 
 def l3_unmonitorable_alarm_line(unmonitorable, total, fleet_match_rate, fleet_sla):
-    """#1160: decide the unmonitorable-fleet message.
+    """#1160/#1376: decide the unmonitorable-fleet message.
 
     A high unmonitorable share is BENIGN evidence-starvation (thin live volume → seats defer to
     'verifying') UNLESS the actually-scored fleet ALSO breaches the SLA. Only a real fleet breach
     escalates to 'ALARM: l3_monitor' (which l3-monitor-wrapper.sh greps to fire the SYSTEMIC
-    telegram); a healthy or absent fleet match rate emits a non-alarming NOTE instead.
+    telegram); a healthy measured fleet match rate emits a non-alarming NOTE instead.
 
     On 2026-07-20 this fired the false SYSTEMIC alarm: 3/5 unmonitorable (>50%) while
-    fleet_match_rate=0.721 was ABOVE the 0.50 SLA — no real breach. Returns the line to print,
-    or None when the >50% threshold is not met.
+    fleet_match_rate=0.721 was ABOVE the 0.50 SLA — no real breach, and it must remain a NOTE.
+    #1376 changed the meaning of an absent rate: under the verdict-scored population it means no
+    seat produced a fidelity verdict, which is systemic; thin volume with a healthy measured rate
+    remains benign. Returns the line to print, or None when the >50% threshold is not met.
     """
     if not total or (unmonitorable / total) <= 0.5:
         return None
     rate_str = ("%.3f" % fleet_match_rate) if fleet_match_rate is not None else "n/a"
-    fleet_breaching = fleet_match_rate is not None and fleet_match_rate < fleet_sla
+    fleet_breaching = fleet_match_rate is None or fleet_match_rate < fleet_sla
     if fleet_breaching:
+        if fleet_match_rate is None:
+            return (f"ALARM: l3_monitor — {unmonitorable}/{total} live seats unmonitorable "
+                    f"(insufficient live evidence) AND fleet match rate UNMEASURABLE "
+                    f"(0 verdict-scored seats); post-promotion fidelity cannot be attested")
         return (f"ALARM: l3_monitor — {unmonitorable}/{total} live seats unmonitorable "
                 f"(insufficient live evidence) AND fleet match rate {rate_str} below SLA "
                 f"{fleet_sla:.3f}; post-promotion fidelity cannot be attested")
@@ -3587,9 +3593,33 @@ def run_l3_monitor(results, args):
             print(f"DRY-RUN: autodemote SUPPRESSED — {candidates} candidate seat(s) would have "
                   "been eligible")
 
-        # Fleet match rate over seats that actually ran a backtest counterfactual.
-        cov_seats = [r for r in results
-                     if (int(r.get("matched", 0)) + int(r.get("unmatched_bt", 0))) > 0]
+        # #1376: Fleet coverage is a FIDELITY metric, not a raw-load metric. The old
+        # population accepted every seat with a non-zero matched + unmatched_bt counter,
+        # including seats whose own scorer returned `verifying` because they did not reach
+        # min_matched. A deferred seat has no selected pair, so accumulate_window leaves
+        # span_start_date as None and its unmatched_bt is counted across the entire loaded
+        # 90-day span — unbounded by any actual evidence window. That made absence of live
+        # evidence look like a fidelity failure: the measured 2026-08-01 live fleet read
+        # 0.233 under the contaminated population but 0.833 over the seats that produced a
+        # real fidelity verdict. Only execution_verified, exec_failed, and quarantined have
+        # such a verdict; `verifying` is explicitly insufficient evidence and is excluded.
+        # Keep the non-zero counterfactual guard: a verdict-bearing zero-opportunity seat
+        # contributes neither numerator nor denominator.
+        verdict_statuses = ("execution_verified", "exec_failed", "quarantined")
+        cov_seats = [
+            r for r in results
+            if r.get("status") in verdict_statuses
+            and (int(r.get("matched", 0)) + int(r.get("unmatched_bt", 0))) > 0
+        ]
+        deferred_cov_seats = [
+            r for r in results
+            if r.get("status") == "verifying"
+            and (int(r.get("matched", 0)) + int(r.get("unmatched_bt", 0))) > 0
+        ]
+        deferred_excluded = len(deferred_cov_seats)
+        deferred_unpaired_bt = sum(
+            int(r.get("unmatched_bt", 0)) for r in deferred_cov_seats
+        )
         tot_matched = sum(int(r.get("matched", 0)) for r in cov_seats)
         tot_bt = sum(int(r.get("matched", 0)) + int(r.get("unmatched_bt", 0)) for r in cov_seats)
         fleet_match_rate = (tot_matched / tot_bt) if tot_bt > 0 else None
@@ -3644,7 +3674,13 @@ def run_l3_monitor(results, args):
         sla_action = "n/a"
         if fleet_match_rate is not None and fleet_match_rate < cfg["fleet_sla"]:
             reason = (f"L3 fleet match rate {fleet_match_rate:.3f} < SLA {cfg['fleet_sla']:.3f} "
-                      f"over {len(cov_seats)} scored live seat(s)")
+                      f"over {len(cov_seats)} verdict-scored live seat(s)")
+            if deferred_excluded > 0:
+                reason += (
+                    f" ({deferred_excluded} deferred seat(s) with "
+                    f"{deferred_unpaired_bt} unpaired backtest signal(s) excluded — "
+                    "insufficient live evidence, not a fidelity signal)"
+                )
             if not _audit(db, None, "fleet", "sla_breach", None, None, None,
                           tot_matched, fleet_match_rate, reason):
                 write_failures += 1
@@ -3671,6 +3707,21 @@ def run_l3_monitor(results, args):
                     sla_action = f"tighten FAILED: {exc}"
             else:
                 sla_action = "observe-only: would tighten L2 gate"
+            print(f"L3 FLEET SLA BREACH: {reason} — {sla_action}")
+        elif fleet_match_rate is None and deferred_excluded > 0:
+            # #1376: no verdict-scored seat means the fleet produced NO fidelity evidence.
+            # This is a breach audit, not a rate breach: do not tighten L2 because there is no
+            # measured rate to justify changing a fleet-wide promotion gate.
+            breaches += 1
+            reason = (
+                "L3 fleet match rate UNMEASURABLE — 0 verdict-scored live seat(s); "
+                f"{deferred_excluded} deferred seat(s) with {deferred_unpaired_bt} "
+                "unpaired backtest signal(s) produced no fidelity evidence"
+            )
+            if not _audit(db, None, "fleet", "sla_breach", None, None, None,
+                          tot_matched, fleet_match_rate, reason):
+                write_failures += 1
+            sla_action = "unmeasurable: 0 verdict-scored seats"
             print(f"L3 FLEET SLA BREACH: {reason} — {sla_action}")
 
         total = len(results)
