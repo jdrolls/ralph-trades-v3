@@ -1,0 +1,233 @@
+"""Pure regression coverage for the Apex Copier coverage gate (#1380)."""
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT_PATH = REPO_ROOT / "scripts" / "copier_coverage_reconcile.py"
+SPEC = importlib.util.spec_from_file_location("_copier_coverage_reconcile_under_test", SCRIPT_PATH)
+assert SPEC is not None and SPEC.loader is not None
+MODULE = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = MODULE
+SPEC.loader.exec_module(MODULE)
+
+CopierFollower = MODULE.CopierFollower
+CopierTab = MODULE.CopierTab
+FirmInstrumentPolicy = MODULE.FirmInstrumentPolicy
+Seat = MODULE.Seat
+evaluate = MODULE.evaluate
+parse_copier_tabs = MODULE.parse_copier_tabs
+gate_evaluation = MODULE._gate_evaluation
+
+
+def seat(
+    *,
+    master: str = "SimCT-Tradeify-2",
+    instrument_id: str = "GC.v.0",
+    follower: str = "TDFY-1",
+    firm: str = "tradeify",
+    status: str = "eval_passed",
+    eval_start_date: object | None = "2026-07-01",
+) -> object:
+    return Seat("1", master, instrument_id, "33", follower, firm, status, eval_start_date)
+
+
+def tab(
+    *,
+    master: str = "SimCT-Tradeify-2",
+    instrument: str = "GC AUG26",
+    followers: tuple[object, ...] = (CopierFollower("TDFY-1", True),),
+) -> object:
+    return CopierTab(master, instrument, followers)
+
+
+def codes(evaluation: object, severity: str) -> list[str]:
+    return [finding.code for finding in getattr(evaluation, severity)]
+
+
+def test_parse_copier_tabs_extracts_two_tabs_and_follower_states() -> None:
+    xml = """<Workspace>
+      <Tab-a><ApexCopierRootNode>
+        <Account0><account>F1</account><onoff>True</onoff></Account0>
+        <Account1><account>F2</account><onoff>false</onoff></Account1>
+        <Controls><account>SimCT-One</account><instrument>MNQ SEP26</instrument></Controls>
+      </ApexCopierRootNode></Tab-a>
+      <Tab-b><ApexCopierRootNode>
+        <Account0><account>F3</account><onoff>TRUE</onoff></Account0>
+        <Controls><account>SimCT-Two</account><instrument>GC AUG26</instrument></Controls>
+      </ApexCopierRootNode></Tab-b>
+    </Workspace>"""
+
+    tabs = parse_copier_tabs(xml)
+
+    assert [(item.master, item.instrument) for item in tabs] == [
+        ("SimCT-One", "MNQ SEP26"), ("SimCT-Two", "GC AUG26"),
+    ]
+    assert tabs[0].followers == (CopierFollower("F1", True), CopierFollower("F2", False))
+    assert tabs[1].followers == (CopierFollower("F3", True),)
+
+
+def test_apex_master_name_quirk_normalizes_before_matching() -> None:
+    result = evaluate(
+        [seat(master="SimCT-Apex-3", follower="APEX2573690000060", firm="apex")],
+        [tab(master="SimCT-Apex3", followers=(CopierFollower("APEX2573690000060", True),))],
+        [],
+        {},
+    )
+
+    assert result.critical == ()
+    assert result.warning == ()
+
+
+def test_c1_reports_one_missing_tab() -> None:
+    result = evaluate([seat(instrument_id="MNQ.v.0")], [tab()], [], {})
+
+    assert codes(result, "critical") == ["no_copier_tab"]
+
+
+@pytest.mark.parametrize("followers", [
+    (CopierFollower("TDFY-1", False),),
+    (CopierFollower("ANOTHER-FOLLOWER", True),),
+])
+def test_c2_reports_follower_off_or_absent(followers: tuple[object, ...]) -> None:
+    result = evaluate([seat()], [tab(followers=followers)], [], {})
+
+    assert codes(result, "critical") == ["follower_off"]
+
+
+def test_c3_is_independent_of_missing_tab() -> None:
+    result = evaluate(
+        [seat(instrument_id="ZN.v.0")],
+        [tab()],
+        [FirmInstrumentPolicy("tradeify", "ZN", "disallowed")],
+        {},
+    )
+
+    assert codes(result, "critical") == ["no_copier_tab", "firm_disallowed"]
+
+
+def test_warning_checks_cover_contract_drift_missing_eval_date_and_orphan_tab() -> None:
+    result = evaluate(
+        [seat(status="eval", eval_start_date=None)],
+        [
+            tab(instrument="GC AUG26"),
+            tab(
+                master="SimCT-Bulenox-1",
+                instrument="MYM SEP26",
+                followers=(CopierFollower("BX-M103090070163", True),),
+            ),
+        ],
+        [],
+        {"SimCT-Tradeify-2": "GC DEC26"},
+    )
+
+    assert result.critical == ()
+    assert codes(result, "warning") == [
+        "contract_month_drift", "missing_eval_start_date", "orphan_armed_tab",
+    ]
+
+
+def test_zero_roots_is_not_a_silent_clean_parse() -> None:
+    with pytest.raises(ValueError, match="zero ApexCopierRootNode"):
+        parse_copier_tabs("<Workspace><Controls /></Workspace>")
+
+
+def test_clean_fixture_matches_live_shape_with_only_w2_and_w3() -> None:
+    result = evaluate(
+        [seat(follower="TDFYSL50762429131", status="eval", eval_start_date=None)],
+        [
+            tab(followers=(
+                CopierFollower("TDFYSL50762429131", True),
+                CopierFollower("SimRalph-131", False),
+            )),
+            tab(
+                master="SimCT-Bulenox-1",
+                instrument="MYM SEP26",
+                followers=(CopierFollower("BX-M103090070163", True),),
+            ),
+        ],
+        [],
+        {},
+    )
+
+    assert result.critical == ()
+    assert codes(result, "warning") == ["missing_eval_start_date", "orphan_armed_tab"]
+
+
+# --- Pre-deploy gate mode (#1380) -------------------------------------------------
+# The gate runs BEFORE the money-path row is enabled, so it must not depend on an
+# enabled `live_strategies` row existing. These cases pass `seats=[]` deliberately.
+
+def test_gate_predeploy_blocks_when_no_tab_exists_for_the_target_instrument() -> None:
+    """Counterfactual for #1380 window 1 (2026-07-10..17): SimCT-Tradeify-2 traded
+    MNQ while the only MNQ tab was mastered by SimCT-Tradeify-1."""
+    result = gate_evaluation(
+        "SimCT-Tradeify-2", "MNQ", [], [tab()], [],
+        follower="TDFYSL50762429131", firm="tradeify",
+    )
+
+    assert codes(result, "critical") == ["no_copier_tab"]
+
+
+def test_gate_predeploy_blocks_when_follower_is_off_on_the_matching_tab() -> None:
+    """Counterfactual for #1380 window 1b: the tab exists but the follower is OFF
+    (1 of 36 fills copied)."""
+    result = gate_evaluation(
+        "SimCT-Tradeify-1", "MNQ", [],
+        [tab(master="SimCT-Tradeify-1", instrument="MNQ SEP26",
+             followers=(CopierFollower("TDFYSL50762429131", False),))],
+        [], follower="TDFYSL50762429131", firm="tradeify",
+    )
+
+    assert codes(result, "critical") == ["follower_off"]
+
+
+def test_gate_predeploy_blocks_on_firm_disallowed_symbol() -> None:
+    """Counterfactual for #1380 window 2 (2026-07-22..28): ZN is disallowed for
+    tradeify (#1324) AND had no tab — both must fire, independently."""
+    result = gate_evaluation(
+        "SimCT-Tradeify-2", "ZN", [], [tab()],
+        [FirmInstrumentPolicy("tradeify", "ZN", "disallowed")],
+        follower="TDFYSL50762429131", firm="tradeify",
+    )
+
+    assert codes(result, "critical") == ["no_copier_tab", "firm_disallowed"]
+
+
+def test_gate_fails_closed_when_it_could_only_evaluate_tab_existence() -> None:
+    """A gate that silently checks less than it claims is the defect class, not the
+    fix. With no enabled seat and no explicit follower/firm, only C1 is evaluable —
+    so the gate must BLOCK on `insufficient_input`, never pass."""
+    result = gate_evaluation("SimCT-Tradeify-2", "GC", [], [tab()], [])
+
+    assert "insufficient_input" in codes(result, "critical")
+    assert result.critical  # blocked, not mirrorable
+
+
+def test_gate_passes_a_healthy_binding_across_the_apex_name_quirk() -> None:
+    result = gate_evaluation(
+        "SimCT-Apex-3", "NQ", [],
+        [tab(master="SimCT-Apex3", instrument="NQ SEP26",
+             followers=(CopierFollower("APEX2573690000060", True),))],
+        [], follower="APEX2573690000060", firm="apex",
+    )
+
+    assert result.critical == ()
+
+
+def test_gate_derives_follower_and_firm_from_an_already_enabled_seat() -> None:
+    """Omitting --check-follower/--check-firm is only valid when re-checking a seat
+    that is already enabled — then the seat row supplies them."""
+    result = gate_evaluation(
+        "SimCT-Tradeify-2", "GC",
+        [seat(follower="TDFYSL50762429131")],
+        [tab(followers=(CopierFollower("TDFYSL50762429131", True),))],
+        [],
+    )
+
+    assert result.critical == ()
+    assert result.seats == 1

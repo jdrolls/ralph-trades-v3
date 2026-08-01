@@ -1,0 +1,17 @@
+[Unit]
+Description=Ralph zero-fill copy-trade follower watchdog (#327, scheduled by #1380)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
+Environment=RALPH_LOCAL_PSQL=1
+Environment=BUN_BIN=%h/.bun/bin/bun
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/copy_trade_silent_check.sh
+TimeoutStartSec=600
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
