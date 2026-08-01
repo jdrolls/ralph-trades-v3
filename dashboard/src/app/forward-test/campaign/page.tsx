@@ -144,7 +144,7 @@ function TargetTable({ targets }: { targets: Target[] }) {
       </tr></thead>
       <tbody>{targets.map((target) => <tr key={target.target_id} className="border-b border-ralph-border/60 align-top">
         <td className="p-3"><div className="font-medium text-ralph-text break-all">{target.key}</div><div className="text-xs text-ralph-muted break-all">{fields(target.identity)} · {target.target_id}</div></td>
-        <td className="p-3">{target.lane} / {target.lifecycle}{number(target.supersession?.predecessors) > 0 ? <span className="text-xs text-ralph-muted"> · superseded predecessor ×{number(target.supersession?.predecessors)}</span> : null}</td>
+        <td className="p-3">{target.lane} / {target.lifecycle}{number(target.supersession?.predecessors) > 0 ? <span className="text-xs text-ralph-muted"> · superseded predecessor ×{number(target.supersession?.predecessors)}</span> : null}{target.supersession?.certificate_superseded === true ? <span className="text-xs text-red-300"> · certificate superseded (was {text(target.supersession?.demoted_from)}) · {text(target.supersession?.reason)}</span> : null}</td>
         <td className="p-3">{number(target.current_lanes)} / 4</td>
         <td className="p-3 text-xs"><div>{Object.entries(target.pooled || {}).map(([k, v]) => `${k}: ${v}`).join(' · ')}</div><div className="text-amber-300 mt-1">gaps: {Object.entries(target.remaining_gaps || {}).map(([k, v]) => `${k}: ${v}`).join(' · ')}</div></td>
         <td className="p-3">{number(target.velocity?.per_day).toFixed(2)}/day<br /><span className="text-xs text-ralph-muted">{target.forecast?.projected_days === null ? 'No forecast' : `${target.forecast.projected_days}d · ${dateTime(target.forecast.projected_date)}`}</span></td>

@@ -474,7 +474,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
       { key: 'A', execution_fingerprint: 'fp-A', event_type: 'reopened', created_at: now.toISOString(), schema_version_current: true },
     ];
     const body = await campaign(healthyResponses({ history }));
-    expect(body.supersession).toMatchObject({ events_total: 2, historical_schema_events: 1, keys_with_supersession: 2 });
+    expect(body.supersession).toMatchObject({ events_total: 2, certificates_demoted: 1, historical_schema_events: 1, keys_with_supersession: 2 });
   });
 
   test('exposes a superseded predecessor on the target that still carries the key', async () => {
@@ -498,7 +498,12 @@ describe('authenticated evidence-velocity campaign projection', () => {
     const body = await campaign(healthyResponses({ targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified',
       latest_event_lifecycle: 'certified', certificate_granted_at: grantedAt })], history }));
     const check = body.slo.checks.find((entry: any) => entry.id === 'certified_key_not_superseded_after_certificate');
-    expect(check).toMatchObject({ ok: false, evidence: { violations: [{ key: 'A', reason: 'superseded_after_certificate' }] } });
+    expect(body.targets.items[0]).toMatchObject({ lifecycle: 'certifying', supersession: {
+      certificate_superseded: true, demoted_from: 'certified', reason: 'superseded_after_certificate',
+    } });
+    expect(body.catalog.certified_unique_keys).toBe(0);
+    expect(check).toMatchObject({ ok: false, evidence: { certified_keys: 1, demoted_keys: 1,
+      violations: [{ key: 'A', reason: 'superseded_after_certificate' }] } });
     expect(body.slo.stop_conditions).toContain('certified_key_not_superseded_after_certificate');
     expect(body.slo.alerts).toContain('certified_key_superseded_after_certificate');
   });
@@ -508,6 +513,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
     const history = [{ key: 'A', execution_fingerprint: 'fp-A-old', event_type: 'superseded', created_at: supersededAt, schema_version_current: false }];
     const body = await campaign(healthyResponses({ targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified',
       latest_event_lifecycle: 'certified', certificate_granted_at: now.toISOString() })], history }));
+    expect(body.targets.items[0]).toMatchObject({ lifecycle: 'certified', supersession: { certificate_superseded: false } });
     expect(body.slo.checks.find((entry: any) => entry.id === 'certified_key_not_superseded_after_certificate')).toMatchObject({ ok: true });
     expect(body.slo.stop_conditions).not.toContain('certified_key_not_superseded_after_certificate');
   });
@@ -516,7 +522,30 @@ describe('authenticated evidence-velocity campaign projection', () => {
     const body = await campaign(healthyResponses({ targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified',
       latest_event_lifecycle: 'certified', certificate_granted_at: null })] }));
     const check = body.slo.checks.find((entry: any) => entry.id === 'certified_key_not_superseded_after_certificate');
-    expect(check).toMatchObject({ ok: false, evidence: { violations: [{ key: 'A', reason: 'certificate_grant_timestamp_missing' }] } });
+    expect(body.targets.items[0]).toMatchObject({ lifecycle: 'certifying', supersession: {
+      certificate_superseded: true, demoted_from: 'certified', reason: 'certificate_grant_timestamp_missing',
+    } });
+    expect(body.catalog.certified_unique_keys).toBe(0);
+    expect(check).toMatchObject({ ok: false, evidence: { certified_keys: 1, demoted_keys: 1,
+      violations: [{ key: 'A', reason: 'certificate_grant_timestamp_missing' }] } });
+  });
+
+  test('keeps the supersession check non-vacuous after demotion', async () => {
+    const grantedAt = new Date(now.getTime() - 3_600_000).toISOString();
+    const history = [{ key: 'A', execution_fingerprint: 'fp-A-old', event_type: 'superseded', created_at: now.toISOString(), schema_version_current: false }];
+    const body = await campaign(healthyResponses({ targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified',
+      latest_event_lifecycle: 'certified', certificate_granted_at: grantedAt })], history }));
+    expect(body.targets.items.some((item: any) => item.lifecycle === 'certified')).toBe(false);
+    const check = body.slo.checks.find((entry: any) => entry.id === 'certified_key_not_superseded_after_certificate');
+    expect(check).toMatchObject({ ok: false, evidence: { certified_keys: 1, demoted_keys: 1 } });
+    expect(check.evidence.violations).toHaveLength(1);
+  });
+
+  test('does not demote a certified target that has no supersession at all', async () => {
+    const body = await campaign(healthyResponses({ targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified',
+      latest_event_lifecycle: 'certified', certificate_granted_at: now.toISOString() })], history: [] }));
+    expect(body.targets.items[0]).toMatchObject({ lifecycle: 'certified', supersession: { certificate_superseded: false } });
+    expect(body.slo.checks.find((entry: any) => entry.id === 'certified_key_not_superseded_after_certificate')).toMatchObject({ ok: true });
   });
 
   test('keeps the history relevance filter keyed on the archetype key only', async () => {

@@ -144,19 +144,32 @@ function targetProjection(target: Record<string, any>, persisted: string[], now:
   const velocityPerDay = Math.max(0, number(target.velocity_per_day));
   const unitsRemaining = Object.values(remaining_gaps).reduce((sum, value) => sum + value, 0);
   const projected_days = unitsRemaining === 0 ? 0 : velocityPerDay ? Math.ceil(unitsRemaining / velocityPerDay) : null;
+  const baseLifecycle = lifecycle({ ...target, blockers: allBlockers });
+  const grantedAt = asDate(target.certificate_granted_at);
+  const latestSupersededAt = supersessionEvents.map((event) => asDate(event.created_at)).find((date) => date !== null) ?? null;
+  // A superseded or undatable certificate is not current evidence, so it must leave every certified projection.
+  const supersession_reason = baseLifecycle !== 'certified' ? null
+    : !grantedAt ? 'certificate_grant_timestamp_missing'
+      : latestSupersededAt && latestSupersededAt.getTime() > grantedAt.getTime() ? 'superseded_after_certificate'
+        : null;
+  const demoted_from = supersession_reason ? baseLifecycle : null;
   return {
     key: target.key, target_id: target.target_id, identity: target.target_identity,
     strategy_type_id: target.strategy_type_id ?? null, strategy_category: target.strategy_category ?? null,
     instrument_id: target.instrument_id ?? null, identity_unavailable: target.identity_unavailable === true,
     fingerprint: target.execution_fingerprint, fingerprint_schema_version: target.fingerprint_schema_version,
     certificate_granted_at: nullableString(target.certificate_granted_at),
-    // Historical predecessor retirement is displayed alongside, never folded into this fingerprint's lifecycle.
-    lifecycle: lifecycle({ ...target, blockers: allBlockers }), lane: number(target.lane), pooled, remaining_gaps,
+    // Historical predecessor retirement is displayed alongside, but a later supersession invalidates current certification.
+    lifecycle: supersession_reason ? 'certifying' : baseLifecycle, lane: number(target.lane), pooled, remaining_gaps,
     supersession: {
       events: supersessionEvents.length,
       predecessors: supersessionEvents.filter((event) => event.execution_fingerprint !== nullableString(target.execution_fingerprint)).length,
       latest: supersessionEvents[0] ?? null,
       latest_predecessor: supersessionEvents.find((event) => event.execution_fingerprint !== nullableString(target.execution_fingerprint)) ?? null,
+      certificate_superseded: supersession_reason !== null,
+      reason: supersession_reason,
+      demoted_from,
+      superseded_at: latestSupersededAt?.toISOString() ?? null,
     },
     velocity: { per_day: velocityPerDay, source: 'max_edge_candidate_usable_velocity' },
     forecast: { projected_days, projected_date: projected_days === null ? null : new Date(now.getTime() + projected_days * 86_400_000).toISOString() },
@@ -330,15 +343,10 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     .filter((target) => target.certificate_evidence_current !== true)
     .map((target) => String(target.target_id)).sort();
   const certificationEvidenceProvenanceValid = unbackedCertifiedTargetIds.length === 0;
-  const certifiedSupersessionViolations = exact.filter((target) => target.lifecycle === 'certified').flatMap((target) => {
-    const grantedAt = asDate(target.certificate_granted_at);
-    const latestSupersededAt = (supersessionByKey.get(target.key) ?? []).map((event) => asDate(event.created_at)).find((date) => date !== null) ?? null;
-    if (!grantedAt) return [{ key: target.key, target_id: target.target_id, reason: 'certificate_grant_timestamp_missing',
-      certificate_granted_at: target.certificate_granted_at, superseded_at: latestSupersededAt?.toISOString() ?? null }];
-    return latestSupersededAt && latestSupersededAt.getTime() > grantedAt.getTime()
-      ? [{ key: target.key, target_id: target.target_id, reason: 'superseded_after_certificate',
-        certificate_granted_at: target.certificate_granted_at, superseded_at: latestSupersededAt.toISOString() }] : [];
-  });
+  // Build from projected demotions, not the remaining certified set: filtering that set would fail open after demotion.
+  const certifiedSupersessionViolations = exact.filter((target) => target.supersession.demoted_from === 'certified')
+    .map((target) => ({ key: target.key, target_id: target.target_id, reason: target.supersession.reason,
+      certificate_granted_at: target.certificate_granted_at, superseded_at: target.supersession.superseded_at }));
   const identityAvailable = exact.every((target) => !target.identity_unavailable);
   const lanes: Record<string, number> = {}; const states: Record<string, number> = {}; const blockers: Record<string, number> = {};
   for (const target of exact) {
@@ -362,8 +370,8 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     { id: 'certification_current_fingerprint_evidence_provenance', blocking: true, ok: certificationEvidenceProvenanceValid,
       evidence: { certified_targets: rawCertified.length, unbacked_target_ids: unbackedCertifiedTargetIds } },
     { id: 'certified_key_not_superseded_after_certificate', blocking: true, ok: certifiedSupersessionViolations.length === 0,
-      evidence: { certified_keys: exact.filter((target) => target.lifecycle === 'certified').length,
-        violations: certifiedSupersessionViolations.slice(0, 20),
+      evidence: { certified_keys: exact.filter((target) => target.lifecycle === 'certified').length + certifiedSupersessionViolations.length,
+        demoted_keys: certifiedSupersessionViolations.length, violations: certifiedSupersessionViolations.slice(0, 20),
         ...(certifiedSupersessionViolations.length > 20 ? { violations_truncated: true } : {}) } },
     { id: 'certified_numerator_reconciles_with_catalog', blocking: true, ok: certifiedNumeratorReason === 'ok',
       evidence: { projected_certified_keys: projectedCertifiedKeys.length, catalog_certified_keys: catalogCertifiedKeys.length,
@@ -422,6 +430,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     fingerprint_history: projectedHistory,
     supersession: {
       events_total: supersessionEvents.length,
+      certificates_demoted: certifiedSupersessionViolations.length,
       historical_schema_events: supersessionEvents.filter((event) => event.historical_schema === true).length,
       keys_with_supersession: new Set(supersessionEvents.map((event) => event.key).filter((key): key is string => key !== null)).size,
       catalog_keys_with_superseded_predecessor: new Set(exact.filter((target) =>
