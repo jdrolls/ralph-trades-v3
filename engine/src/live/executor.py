@@ -59,6 +59,7 @@ from src.live._flatten_recovery import (
     instrument_root,
     log_flatten_attempt,
     match_bracket_orders,
+    orders_for_instrument,
     reverify_siblings_after_global_cancel,
 )
 
@@ -1267,6 +1268,8 @@ class StrategyExecutor:
         # #575: strong references to in-flight naked-bracket alert/flatten tasks
         # (bracket filled but TP/SL never became Working orders). Same GC guard.
         self._naked_bracket_tasks: set["asyncio.Task[None]"] = set()
+        # #1379: retain copy-aware post-master-flatten reconciliation tasks.
+        self._copy_reconcile_tasks: set["asyncio.Task[None]"] = set()
         # #472: throttle (position id -> monotonic ts) + strong-ref task set for
         # the gold basis-drift boundary-survival alert fired from
         # _update_position_prices. Cooldown keeps a stuck position to ~1 alert/hr.
@@ -3844,6 +3847,33 @@ class StrategyExecutor:
                 log.error("record_order_failed: strategy_id=%d error=%s", strategy.id, str(e))
             return
 
+        # #1379: a webhook TIMEOUT is an UNKNOWN outcome, not a rejection. The order
+        # may have reached the broker and filled (2026-07-31: it did — 10s before the
+        # 15s timeout expired). Treating it as Rejected skipped pending-order
+        # registration entirely, so no fill poll ran, no live_positions row was
+        # created, and a funded Apex account held an unmanaged NQ short for 8 minutes.
+        # We do NOT retry (blind resend = double-fill risk). We fall through into the
+        # normal pending-order path so the existing fast-poll / 60s CT recheck /
+        # nt_executions recovery ladder reconciles the true outcome and either adopts
+        # the real fill (with the broker fill price + bracket capture) or discards the
+        # order as never-executed.
+        outcome_unknown = getattr(result, "status", "") == "Unknown"
+        if outcome_unknown:
+            log.critical(
+                "order_outcome_unknown: strategy_id=%d instrument=%s error=%s — "
+                "NOT a rejection; registering pending order for fill reconciliation "
+                "(no resend)",
+                strategy.id, strategy.live_instrument_id or strategy.instrument_id,
+                getattr(result, "error", "") or "webhook_timeout",
+            )
+            self._record_rejection_event(
+                event_type="entry_outcome_unknown",
+                strategy_id=strategy.id,
+                instrument=strategy.live_instrument_id or strategy.instrument_id,
+                reason=getattr(result, "error", "") or "webhook_timeout",
+                action_taken="pending_reconcile",
+            )
+
         # Update state
         if action == "Buy":
             strategy.current_position += quantity
@@ -3868,6 +3898,21 @@ class StrategyExecutor:
 
         # Track pending order for fill checking
         order_id = getattr(result, "order_id", 0) or getattr(result, "entry_order_id", 0)
+        # #1379: for an UNKNOWN (timed-out) send the fill may have landed up to
+        # `timeout` seconds BEFORE we got control back. `placed_at` seeds the
+        # forward-only nt_executions lookup, so stamping it "now" would put the real
+        # fill BEFORE the window and the reconciler would never see it. Use the actual
+        # pre-send timestamp instead.
+        _placed_at = datetime.utcnow()
+        if outcome_unknown and sent_time is not None:
+            try:
+                _st = sent_time
+                _placed_at = (
+                    _st.astimezone(timezone.utc).replace(tzinfo=None)
+                    if _st.tzinfo is not None else _st
+                )
+            except Exception:  # noqa: BLE001 — never let a tz edge break dispatch
+                _placed_at = datetime.utcnow()
         if order_db_id:
             self._pending_orders.append({
                 "order_db_id": order_db_id,
@@ -3875,7 +3920,7 @@ class StrategyExecutor:
                 "strategy": strategy,
                 "action": action,
                 "quantity": quantity,
-                "placed_at": datetime.utcnow(),
+                "placed_at": _placed_at,
                 "broker": self.broker,
                 "instrument": instrument,
                 # #750: order-format for the detect-lag A/B (atomic|limit for
@@ -4238,6 +4283,10 @@ class StrategyExecutor:
         finally:
             self._flatten_pending.discard(strategy.id)
 
+        self._schedule_follower_reconcile_after_master_flatten(
+            strategy, instrument, "sl_reject",
+        )
+
         # Telegram notify is outside the flatten try/except so a notify failure
         # cannot mask the flatten outcome in the journal.
         try:
@@ -4454,6 +4503,10 @@ class StrategyExecutor:
             )
         finally:
             self._flatten_pending.discard(strategy.id)
+
+        self._schedule_follower_reconcile_after_master_flatten(
+            strategy, instrument, "naked_bracket",
+        )
 
         # 3. Page again ONLY on flatten failure — a still-naked real position
         #    needs a second escalation. Success is captured by the log above and
@@ -5108,6 +5161,152 @@ class StrategyExecutor:
                     )
                 )
 
+    def _schedule_follower_reconcile_after_master_flatten(
+        self, strategy: LiveStrategy, instrument: str, reason: str,
+    ) -> None:
+        """Schedule #1379 copy-aware reconciliation without blocking a master flatten."""
+        try:
+            reconcile = self._reconcile_followers_after_master_flatten
+            # Lightweight test stubs may not provide this real async seam.
+            if not asyncio.iscoroutinefunction(reconcile):
+                return
+            tasks = getattr(self, "_copy_reconcile_tasks", None)
+            if not isinstance(tasks, set):
+                tasks = set()
+                self._copy_reconcile_tasks = tasks
+            _task = asyncio.create_task(reconcile(strategy, instrument, reason))
+            tasks.add(_task)
+            _task.add_done_callback(tasks.discard)
+        except RuntimeError as e:
+            # Sync unit-test contexts have no running loop; the master flatten remains
+            # complete and the durable master-side error log is not obscured.
+            log.warning(
+                "follower_reconcile_after_flatten_schedule_failed: strategy_id=%d instrument=%s error=%s",
+                strategy.id, instrument, str(e),
+            )
+
+    async def _reconcile_followers_after_master_flatten(
+        self, strategy: LiveStrategy, instrument: str, reason: str,
+    ) -> None:
+        """#1379: after Ralph EMERGENCY-flattens a sim master (orphan / naked bracket /
+        SL-reject), resolve the copy followers and flatten any that are still open on the
+        same instrument.
+
+        2026-07-31: orphan remediation flattened SimCT-Apex-1 and left the mapped funded
+        follower APEX2573690000058 short 1 NQ with no master to mirror and no system
+        oversight for 8 minutes. A follower still open after the master has been
+        emergency-flattened is by definition an unmanaged real-money position.
+
+        Settle window first: NinjaTrader copy-trade replicates the master's flatten with a
+        lag, so we wait `ralph_copy_aware_flatten_settle_s` (default 15s) and then use
+        `_check_follower_divergence`'s own 3s anti-flap re-read. Flattening inside the
+        copier's replication window would leave the mirrored close to open a REVERSE
+        position — the settle window is what makes this safe.
+
+        Never raises into the caller (the master position is already handled).
+        """
+        if self.broker != "crosstrade" or not strategy.follower_accounts:
+            return
+
+        try:
+            from src.config import get_settings
+            settings = get_settings()
+            try:
+                settle_s = float(settings.ralph_copy_aware_flatten_settle_s)
+            except Exception:
+                settle_s = 15.0
+            await asyncio.sleep(settle_s)
+            divergences = await self._check_follower_divergence(strategy)
+            base_symbol = instrument.replace(".v.0", "")
+
+            for follower, sim_pos, follower_pos in divergences:
+                if sim_pos != 0 or follower_pos == 0:
+                    continue
+                log.critical(
+                    "follower_orphan_after_master_flatten: strategy_id=%d master=%s "
+                    "follower=%s instrument=%s follower_pos=%d reason=%s",
+                    strategy.id, strategy.broker_account_name, follower, instrument,
+                    follower_pos, reason,
+                )
+                try:
+                    await self._notify_follower_divergence(
+                        strategy, follower, sim_pos, follower_pos,
+                    )
+                except Exception as e:
+                    log.error(
+                        "follower_orphan_after_master_flatten_notify_error: strategy_id=%d "
+                        "follower=%s error=%s",
+                        strategy.id, follower, str(e), exc_info=True,
+                    )
+
+                action_taken = "copy_aware_flatten_disabled"
+                if getattr(settings, "ralph_copy_aware_emergency_flatten", True):
+                    try:
+                        ok = await self.ct_trader.flatten_position(follower, instrument)
+                        if not ok:
+                            action_taken = "ct_closeposition_failed"
+                        else:
+                            positions = await self.ct_trader.get_positions(
+                                follower, raise_on_degraded=True,
+                            )
+                            still_open = any(
+                                p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
+                                for p in positions
+                            )
+                            action_taken = (
+                                "ct_closeposition_unverified" if still_open
+                                else "ct_closeposition_verified_flat"
+                            )
+                    except Exception as e:
+                        action_taken = f"ct_closeposition_exception:{type(e).__name__}"
+                        log.error(
+                            "follower_orphan_after_master_flatten_error: strategy_id=%d "
+                            "follower=%s error=%s",
+                            strategy.id, follower, str(e), exc_info=True,
+                        )
+                self._record_rejection_event(
+                    event_type="auto_flatten_attempt",
+                    strategy_id=strategy.id,
+                    sim_account=strategy.broker_account_name,
+                    follower_account=follower,
+                    instrument=instrument,
+                    sim_pos=sim_pos,
+                    follower_pos=follower_pos,
+                    reason=f"master_emergency_flatten:{reason}",
+                    action_taken=action_taken,
+                )
+        except Exception as e:
+            log.error(
+                "follower_reconcile_after_flatten_error: strategy_id=%d error=%s",
+                strategy.id, str(e), exc_info=True,
+            )
+
+    async def _describe_follower_working_orders(
+        self, follower_account: str, instrument: str,
+    ) -> str:
+        """#1379: return a short human description of the follower's ACTUAL working
+        protective orders from CT REST, or an explicit 'unavailable' string. The
+        divergence alert must report observed state instead of asserting a cause it
+        has not checked."""
+        try:
+            base_symbol = instrument.replace(".v.0", "")
+            orders = await self.ct_trader.get_orders(
+                follower_account, raise_on_degraded=True,
+            )
+            tp_id, sl_id = match_bracket_orders(orders, base_symbol)
+            if tp_id and sl_id:
+                return f"STOP working (id={sl_id}) + TP working (id={tp_id})"
+            if sl_id:
+                return f"STOP working (id={sl_id}); NO take-profit working"
+            if tp_id:
+                return f"TP working (id={tp_id}); NO protective STOP working — position is NAKED"
+            other_ids = orders_for_instrument(orders, base_symbol)
+            if other_ids:
+                return "no protective STOP or TP; other working order(s): " + ", ".join(other_ids)
+            return "NO working orders on this instrument — position is NAKED"
+        except Exception as e:
+            return f"unavailable (CT /orders read failed: {type(e).__name__}: {e})"
+
     async def _notify_follower_divergence(
         self,
         strategy: "LiveStrategy",
@@ -5164,17 +5363,24 @@ class StrategyExecutor:
             strategy.strategy_type_id, strategy.strategy_type_id
         )
         instrument = strategy.live_instrument_id or strategy.instrument_id
+        try:
+            observed = await self._describe_follower_working_orders(
+                follower_account, instrument,
+            )
+        except Exception as e:  # noqa: BLE001 — order-state detail must not block paging
+            observed = f"unavailable (working-order description failed: {type(e).__name__}: {e})"
         is_critical = sim_pos == 0 and follower_pos != 0
-        severity = "\U0001f6a8 <b>CRITICAL — Follower Has No Stop</b>" if is_critical else (
+        severity = "\U0001f6a8 <b>CRITICAL — Follower Open While Sim Flat</b>" if is_critical else (
             "⚠️ <b>Ralph Follower Divergence</b>"
         )
         recommend = (
-            "Sim is FLAT but follower is OPEN — most likely cause is a "
-            "broker-side PARTIAL fill of the SL bracket (the rest may still "
-            "execute) but it could also be a rejected stop. Check the broker "
-            "now: if order is still working you may see it complete in a few "
-            "minutes; if it is gone, flatten manually or set "
-            "RALPH_AUTO_FLATTEN_FOLLOWER_DIVERGENCE=true. See gotcha #88."
+            "Sim is FLAT but the follower is OPEN — this is unmanaged real-money "
+            f"exposure. Observed working orders on the follower: {observed}. "
+            "Do NOT assume the cause; act on the observed order set above — if a "
+            "protective STOP is working, downside is capped at that stop; if none is "
+            "working, the position is naked. Flatten manually now, or set "
+            "RALPH_AUTO_FLATTEN_FOLLOWER_DIVERGENCE=true / "
+            "RALPH_COPY_AWARE_EMERGENCY_FLATTEN=true. See gotcha #88, issue #1379."
             if is_critical
             else "Investigate broker: copy-trade may have missed a fill or rejected an order."
         )
@@ -5185,7 +5391,8 @@ class StrategyExecutor:
             f"Follower account: {follower_account}\n"
             f"Instrument: {instrument}\n"
             f"Sim position: {sim_pos:+d}\n"
-            f"Follower position: {follower_pos:+d}\n\n"
+            f"Follower position: {follower_pos:+d}\n"
+            f"Working orders: {observed}\n\n"
             f"{recommend}"
         )
         url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -11693,6 +11900,9 @@ class StrategyExecutor:
                     await self.ct_trader.flatten_position(strategy.broker_account_name, instrument)
                 except Exception as e:
                     log.error("reconcile_flatten_failed: %s", str(e))
+                self._schedule_follower_reconcile_after_master_flatten(
+                    strategy, instrument, "reconcile_orphan",
+                )
 
             elif db_pos != 0 and nt_pos != 0 and db_pos != nt_pos:
                 # Both have positions but they disagree — trust NinjaTrader
