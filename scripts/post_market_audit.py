@@ -114,6 +114,7 @@ NEEDS_REVIEW_CATS = frozenset({
     "H_PARAMETER_RACE",
     "UNKNOWN",
     "ERROR",
+    "J_SEAT_NO_LIVE_ACCOUNT",
 })
 CATEGORY_ROSTER = (
     "A_MATCH",
@@ -131,6 +132,7 @@ CATEGORY_ROSTER = (
     "G_DATA_QUALITY_DEGRADED",
     "H_PARAMETER_RACE",
     "I_SUPPRESSION_DIVERGENCE",
+    "J_SEAT_NO_LIVE_ACCOUNT",
     "LIVE_NO_BT",
     "UNKNOWN",
     "ERROR",
@@ -2124,6 +2126,7 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
             "blocked_count": 0,
             "degraded_signal_count": 0,
             "mirror_telemetry_absent_count": 0,
+            "mirror_account_terminal_count": 0,
             "enabled_strategy_count": enabled_strategy_count,
             "coverage_pct": 0.0,
             "severity": None,
@@ -2137,17 +2140,27 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
         1 for item in degraded_items
         if item.get("degraded_cause") == "mirror_telemetry_absent"
     )
-    degraded_signal_count = len(degraded_items) - mirror_telemetry_absent_count
+    mirror_account_terminal_count = sum(
+        1 for item in degraded_items
+        if item.get("degraded_cause") == "mirror_account_terminal"
+    )
+    degraded_signal_count = (
+        len(degraded_items)
+        - mirror_telemetry_absent_count
+        - mirror_account_terminal_count
+    )
     if (
         blocked_count <= 0
         and degraded_signal_count <= 0
         and mirror_telemetry_absent_count <= 0
+        and mirror_account_terminal_count <= 0
     ):
         return {
             "degraded": False,
             "blocked_count": 0,
             "degraded_signal_count": 0,
             "mirror_telemetry_absent_count": 0,
+            "mirror_account_terminal_count": 0,
             "enabled_strategy_count": enabled_strategy_count,
             "coverage_pct": 0.0,
             "severity": None,
@@ -2176,6 +2189,7 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
         "blocked_count": blocked_count,
         "degraded_signal_count": degraded_signal_count,
         "mirror_telemetry_absent_count": mirror_telemetry_absent_count,
+        "mirror_account_terminal_count": mirror_account_terminal_count,
         "enabled_strategy_count": enabled_strategy_count,
         "coverage_pct": round((blocked_count / enabled_strategy_count) * 100, 1) if enabled_strategy_count else 0.0,
         "severity": (
@@ -2190,38 +2204,49 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
 def audit_degradation_recommendation(degradation: dict) -> str | None:
     """Return the recommendation that prevents a degraded run from looking clean."""
     mirror_telemetry_absent_count = degradation.get("mirror_telemetry_absent_count", 0)
+    mirror_account_terminal_count = degradation.get("mirror_account_terminal_count", 0)
+
+    telemetry_sentence = (
+        f" Copy-trade parity also could not be attested for {mirror_telemetry_absent_count} "
+        "strategies because the follower execution stream is absent; this is a copier/telemetry problem, "
+        "not an executor-fidelity problem."
+        if mirror_telemetry_absent_count > 0 else ""
+    )
+    terminal_sentence = (
+        f" Copy-trade divergence for {mirror_account_terminal_count}/"
+        f"{degradation['enabled_strategy_count']} strategies is explained by a terminal "
+        "(blown/closed) mirror prop account, not an executor bug; disable the strategy or re-seat it."
+        if mirror_account_terminal_count > 0 else ""
+    )
+
     if degradation.get("degraded"):
-        recommendation = (
+        return (
             "AUDIT-DEGRADED: Backtest signal comparison was blocked by "
             f"G_DATA_QUALITY for {degradation['blocked_count']}/{degradation['enabled_strategy_count']} strategies — "
             "treat this run as PARTIAL, inspect the stale daily-bar table, and fix exporter/data freshness before claiming full fidelity."
+            + telemetry_sentence + terminal_sentence
         )
-        if mirror_telemetry_absent_count > 0:
-            recommendation += (
-                f" Copy-trade parity also could not be attested for {mirror_telemetry_absent_count} "
-                "strategies because the follower execution stream is absent; this is a copier/telemetry problem, "
-                "not an executor-fidelity problem."
-            )
-        return recommendation
     if degradation.get("degraded_signal_count", 0) > 0:
-        recommendation = (
+        return (
             "AUDIT-DEGRADED-SIGNAL: Signal comparison ran on prior-session bars for "
             f"{degradation['degraded_signal_count']}/{degradation['enabled_strategy_count']} strategies — "
             "today's IBKR bars stale; signal-comparison verdicts are lower-confidence but execution-fidelity verdicts (DB↔NT) remain authoritative."
+            + telemetry_sentence + terminal_sentence
         )
-        if mirror_telemetry_absent_count > 0:
-            recommendation += (
-                f" Copy-trade parity also could not be attested for {mirror_telemetry_absent_count} "
-                "strategies because the follower execution stream is absent; this is a copier/telemetry problem, "
-                "not an executor-fidelity problem."
-            )
-        return recommendation
     if mirror_telemetry_absent_count > 0:
         return (
             "AUDIT-DEGRADED-COPY-TRADE: Copy-trade parity could not be attested for "
             f"{mirror_telemetry_absent_count}/{degradation['enabled_strategy_count']} strategies because "
             "the follower execution stream is absent; this is a copier/telemetry problem, "
             "not an executor-fidelity problem."
+            + terminal_sentence
+        )
+    if mirror_account_terminal_count > 0:
+        return (
+            "AUDIT-DEGRADED-COPY-TRADE-TERMINAL: Copy-trade divergence for "
+            f"{mirror_account_terminal_count}/{degradation['enabled_strategy_count']} strategies is "
+            "explained by a terminal (blown/closed) mirror prop account, not an executor bug; "
+            "disable the strategy or re-seat it."
         )
     return None
 
@@ -2232,10 +2257,12 @@ def print_audit_degradation(degradation: dict) -> None:
     blocked = degradation.get("blocked_count", 0)
     degraded_signal_count = degradation.get("degraded_signal_count", 0)
     mirror_telemetry_absent_count = degradation.get("mirror_telemetry_absent_count", 0)
+    mirror_account_terminal_count = degradation.get("mirror_account_terminal_count", 0)
     if (
         not is_audit_degraded
         and degraded_signal_count <= 0
         and mirror_telemetry_absent_count <= 0
+        and mirror_account_terminal_count <= 0
     ):
         return
 
@@ -2262,6 +2289,12 @@ def print_audit_degradation(degradation: dict) -> None:
             "  ⚑ DEGRADED  G_DATA_QUALITY_DEGRADED  "
             f"{mirror_telemetry_absent_count} strategies — copy-trade parity unverifiable "
             "(mirror execution telemetry absent for the session)"
+        )
+    if mirror_account_terminal_count > 0:
+        print(
+            "  ⚑ DEGRADED  G_DATA_QUALITY_DEGRADED  "
+            f"{mirror_account_terminal_count} strategies — copy-trade divergence expected "
+            "(mirror prop account terminal)"
         )
 
     stale_items = degradation.get("stale_items", [])
@@ -3613,6 +3646,8 @@ def build_copy_trade_parity_records(
             "_mirror_telemetry_absent": (
                 mirror_account not in mirror_accounts_with_telemetry
             ),
+            "_mirror_account_status": pos.get("mirror_account_status"),
+            "_mirror_account_blown_date": pos.get("mirror_account_blown_date"),
             "_has_variance": False,
         })
         group["source_pnl"] += source_pnl
@@ -3680,6 +3715,9 @@ def build_copy_trade_parity_records(
         has_actionable = group.pop("_has_actionable")
         has_actionable_beyond_mirror = group.pop("_has_actionable_beyond_mirror")
         mirror_telemetry_absent = group.pop("_mirror_telemetry_absent")
+        mirror_account_status = group.pop("_mirror_account_status")
+        mirror_account_blown_date = group.pop("_mirror_account_blown_date")
+        mirror_account_terminal = mirror_account_status in {"blown", "closed"}
         group_fill_variance = (
             group["source_fill_pnl"] is not None
             and (
@@ -3694,8 +3732,23 @@ def build_copy_trade_parity_records(
             or group_fill_variance
         )
         if has_actionable:
-            if mirror_telemetry_absent and not has_actionable_beyond_mirror:
+            if mirror_account_terminal:
+                as_of_part = (
+                    f" as of {mirror_account_blown_date}"
+                    if mirror_account_blown_date is not None else ""
+                )
                 group["kind"] = "G_DATA_QUALITY_DEGRADED"
+                group["degraded_cause"] = "mirror_account_terminal"
+                group["degraded_reason"] = (
+                    "[MIRROR ACCOUNT TERMINAL] mirror account "
+                    f"{group['mirror_account']} is {mirror_account_status}"
+                    f"{as_of_part}; the follower could not execute after the account "
+                    "was revoked/closed, so source-vs-mirror divergence is expected by "
+                    "construction and is NOT an executor bug"
+                )
+            elif mirror_telemetry_absent and not has_actionable_beyond_mirror:
+                group["kind"] = "G_DATA_QUALITY_DEGRADED"
+                group["degraded_cause"] = "mirror_telemetry_absent"
                 group["degraded_reason"] = (
                     "[MIRROR TELEMETRY ABSENT] mirror account "
                     f"{group['mirror_account']} contributed no classified mirror fills "
@@ -3743,7 +3796,9 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
                lp.opened_at,
                lp.closed_at,
                lp.realized_pnl,
-               COALESCE(lp.entry_suspect, FALSE) AS entry_suspect
+               COALESCE(lp.entry_suspect, FALSE) AS entry_suspect,
+               pfa.status AS mirror_account_status,
+               pfa.blown_date AS mirror_account_blown_date
         FROM live_strategies ls
         JOIN winners w ON w.id = ls.winner_id
         JOIN sim_accounts sa ON sa.id = ls.sim_account_id
@@ -3754,12 +3809,24 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
           AND lp.opened_at < :end_dt
           AND lp.closed_at IS NOT NULL
           AND pfa.account_name IS NOT NULL
-          AND pfa.status IN (
-                'eval', 'eval_passed', 'pa_pending',
-                'pa_active', 'funded', 'payout_received'
-              )
+          -- #1399: terminal mirrors are admitted only when their terminal date
+          -- proves they survived into this audited session. Undated terminals,
+          -- or terminal generations dated before this session, remain excluded:
+          -- admitting them fabricates phantom parity groups on seats carrying
+          -- both stale terminal and live mirror generations.
+          AND (
+                pfa.status IN (
+                    'eval', 'eval_passed', 'pa_pending',
+                    'pa_active', 'funded', 'payout_received'
+                )
+             OR (
+                    pfa.status IN ('blown', 'closed')
+                    AND pfa.blown_date IS NOT NULL
+                    AND pfa.blown_date >= :target_date
+                )
+          )
         ORDER BY ls.id, pfa.account_name, lp.opened_at
-    """), {"start": start_dt, "end_dt": end_dt}).fetchall()
+    """), {"start": start_dt, "end_dt": end_dt, "target_date": target_date}).fetchall()
 
     source_positions = [
         {
@@ -3775,6 +3842,8 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
             "closed_at": r[9],
             "realized_pnl": r[10],
             "entry_suspect": bool(r[11]),
+            "mirror_account_status": r[12],
+            "mirror_account_blown_date": r[13],
         }
         for r in source_rows
     ]
@@ -3854,6 +3923,39 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
     return build_copy_trade_parity_records(source_positions, mirror_fills, source_fills)
 
 
+def load_terminal_seat_strategies(db) -> list[dict]:
+    """Enabled live_strategies whose sim seat maps ONLY to terminal prop_farm_accounts."""
+    rows = db.execute(text("""
+        SELECT ls.id AS live_strategy_id,
+               ls.sim_account_id,
+               COALESCE(sa.broker_account_name, sa.name) AS source_account,
+               w.instrument_id,
+               count(pfa.id) AS mapped_accounts,
+               string_agg(pfa.account_name || ':' || pfa.status, ', ' ORDER BY pfa.id) AS mirrors
+        FROM live_strategies ls
+        JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+        JOIN winners w ON w.id = ls.winner_id
+        JOIN prop_farm_accounts pfa ON pfa.sim_account_id = ls.sim_account_id
+        WHERE ls.is_enabled = TRUE
+        GROUP BY 1, 2, 3, 4
+        HAVING count(*) FILTER (
+                 WHERE pfa.status IN ('eval','eval_passed','pa_pending','pa_active','funded','payout_received')
+               ) = 0
+        ORDER BY ls.id
+    """)).fetchall()
+    return [
+        {
+            "live_strategy_id": int(row[0]),
+            "sim_account_id": row[1],
+            "source_account": row[2],
+            "instrument_id": row[3],
+            "mapped_accounts": int(row[4]),
+            "mirrors": row[5],
+        }
+        for row in rows
+    ]
+
+
 def load_copy_trade_parity_findings(db, target_date: date) -> list[dict]:
     """Compatibility wrapper returning only actionable copy-trade parity findings."""
     return [
@@ -3875,8 +3977,22 @@ def print_copy_trade_parity(records: list[dict]) -> None:
         print(f"  ⚠ {len(findings)} copy-trade parity failure(s)")
     if contexts:
         print(f"  · {len(contexts)} complete copy-trade variance context record(s)")
-    if degraded:
-        print(f"  ⚑ {len(degraded)} copy-trade parity unverifiable (mirror telemetry absent)")
+    degraded_telemetry_absent = [
+        r for r in degraded if r.get("degraded_cause") == "mirror_telemetry_absent"
+    ]
+    degraded_terminal = [
+        r for r in degraded if r.get("degraded_cause") == "mirror_account_terminal"
+    ]
+    if degraded_telemetry_absent:
+        print(
+            f"  ⚑ {len(degraded_telemetry_absent)} copy-trade parity unverifiable "
+            "(mirror telemetry absent)"
+        )
+    if degraded_terminal:
+        print(
+            f"  ⚑ {len(degraded_terminal)} copy-trade divergence expected — "
+            "mirror prop account terminal (blown/closed)"
+        )
     for f in records:
         source_fill_part = (
             f" source_fill_pnl=${f['source_fill_pnl']:,.2f}"
@@ -5833,6 +5949,18 @@ def main() -> int:
         copy_trade_records = load_copy_trade_parity_records(db_copy, target_date)
     finally:
         db_copy.close()
+
+    terminal_seat_strategies = []
+    try:
+        db_terminal_seats = SyncSessionLocal()
+        try:
+            terminal_seat_strategies = load_terminal_seat_strategies(db_terminal_seats)
+        finally:
+            db_terminal_seats.close()
+    except Exception as exc:  # noqa: BLE001 — optional seat-capacity check must not abort the audit
+        print(
+            f"⚠ terminal-seat capacity check unavailable: {exc} — continuing audit"
+        )
     copy_trade_findings = [
         r for r in copy_trade_records if r.get("kind") == "F_COPY_TRADE_PNL_DIVERGENCE"
     ]
@@ -6079,7 +6207,11 @@ def main() -> int:
         elif cat == "B_COPY_TRADE_VARIANCE":
             label = "copy-trade complete fill variance"
         else:
-            label = "copy-trade parity unverifiable (mirror telemetry absent)"
+            label = (
+                "copy-trade divergence expected (mirror prop account terminal)"
+                if f.get("degraded_cause") == "mirror_account_terminal"
+                else "copy-trade parity unverifiable (mirror telemetry absent)"
+            )
         degraded_reason = f.get("degraded_reason")
         # #1283: report the NON-cancelling gross divergence and any never-mirrored
         # positions next to the net diff — a net-only headline let $31.00 of excess
@@ -6119,8 +6251,33 @@ def main() -> int:
             "live_trades": pos_map.get(sid, []),
         }
         if cat == "G_DATA_QUALITY_DEGRADED":
-            category_item["degraded_cause"] = "mirror_telemetry_absent"
+            category_item["degraded_cause"] = (
+                f.get("degraded_cause") or "mirror_telemetry_absent"
+            )
         categories[cat].append(category_item)
+
+    for terminal_seat in terminal_seat_strategies:
+        sid = int(terminal_seat["live_strategy_id"])
+        s = sid_to_strat_for_copy.get(sid)
+        mirrors = terminal_seat.get("mirrors") or "unknown terminal account"
+        categories["J_SEAT_NO_LIVE_ACCOUNT"].append({
+            "id": sid,
+            "type": s[1] if s is not None else "unknown",
+            "instr": s[2] if s is not None else terminal_seat.get("instrument_id", "?"),
+            "account": terminal_seat.get("source_account") or "?",
+            "bt_count": None,
+            "live_count": len(pos_map.get(sid, [])),
+            "live_pnl": sum(t["pnl"] for t in pos_map.get(sid, [])),
+            "rejections": len(rej_map.get(sid, [])),
+            "explanation": (
+                "enabled strategy on a seat with no live prop account: "
+                f"sim_account_id={terminal_seat.get('sim_account_id')} maps only to terminal "
+                f"accounts ({mirrors}) — capacity is burning on accounts that cannot pay out; "
+                "disable or re-seat"
+            ),
+            "bt_entries": None,
+            "live_trades": pos_map.get(sid, []),
+        })
 
     # Issue #312 — Signal-Emission Parity. Compute BEFORE the summary
     # so Category I can appear alongside A-H in the all_cats roster, and
@@ -6251,7 +6408,12 @@ def main() -> int:
         if count > 0:
             marker = (
                 "⚠" if cat.startswith("F_")
-                or cat in {"G_DATA_QUALITY_DEGRADED", "UNKNOWN", "I_SUPPRESSION_DIVERGENCE"}
+                or cat in {
+                    "G_DATA_QUALITY_DEGRADED",
+                    "UNKNOWN",
+                    "I_SUPPRESSION_DIVERGENCE",
+                    "J_SEAT_NO_LIVE_ACCOUNT",
+                }
                 else " "
             )
             print(f"  {marker} {cat:30} {count} strategies")
