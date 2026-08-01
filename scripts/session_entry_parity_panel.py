@@ -233,7 +233,10 @@ def _write_markdown(path: Path, report: Dict[str, Any]) -> None:
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Issue #1388 session-entry parity panel")
     parser.add_argument("--instruments", default="GC,ES,NQ", help="Comma-separated instruments")
-    parser.add_argument("--strategies", default="stop_breakout,trend_mtf,session_mom", help="Comma-separated strategies")
+    # Names must exist in the strategy REGISTRY (engine/src/strategies/__init__.py),
+    # not the archetype vocabulary — an archetype label like "stop_breakout" is not a
+    # registered strategy and the panel will report the cell as an error.
+    parser.add_argument("--strategies", default="trend_mtf,donchian,orb,mr,session_mom", help="Comma-separated strategies")
     parser.add_argument("--days", type=int, default=365, help="Trailing calendar days")
     parser.add_argument("--timeframe", default="5m", help="Base strategy timeframe")
     parser.add_argument("--out", default="/tmp/1388-parity-panel.json", help="JSON report path")
