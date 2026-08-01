@@ -1,0 +1,15 @@
+[Unit]
+Description=Ralph Apex Copier tab coverage and firm-policy reconciler (#1380, read-only)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/copier-coverage-reconcile-wrapper.sh
+TimeoutStartSec=300
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

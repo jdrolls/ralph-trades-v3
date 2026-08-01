@@ -221,6 +221,14 @@ ssh ralph-discovery "systemctl --user restart ralph-engine"
 # ssh ralph-live then: sudo systemctl restart ralph-live
 ```
 
+**Copier coverage pre-deploy gate (#1380).** The Apex Copier binds ONE sim master + ONE instrument per tab; changing a seat's instrument silently unbinds the money-path follower while every Ralph-side signal stays green (gotcha #113). Before enabling a money-path `live_strategies` row, run the gate **on ralph-live** (it reads `CopyTrading.xml` from `nt-windows` over SSH and the money-path DB):
+```bash
+ssh ralph-live "cd ~/live/ralph-trades-v3/engine && .venv/bin/python3 ../scripts/copier_coverage_reconcile.py \
+  --check-seat <sim-master> --check-instrument <SYMBOL> \
+  --check-follower <broker-account> --check-firm <firm>"
+```
+Only enable when the gate exits 0. **`--check-follower`/`--check-firm` are required pre-deploy** — without them no enabled seat exists yet, so only the tab-existence check could run and the gate fails closed with `insufficient_input` rather than passing on a check it never performed. Omit them only when re-checking an already-enabled seat. The same reconcile runs hourly through the session via `ralph-copier-coverage-reconcile.timer`.
+
 **V4.0 Scheduled Jobs:**
 - ~~`ralph-data-refresh.timer`~~ — **RETIRED (issue #371)** — Tradovate REST fetch had no market-data entitlement (0 bars nightly). Bars come from IBKR via `ralph-daily-ibkr-backfill.timer`.
 - `ralph-winner-reeval.timer` — 23:30 UTC daily (winner degradation check)
