@@ -26,7 +26,7 @@ function target(key: string, extra: Record<string, unknown> = {}) {
     execution_fingerprint: `fp-${key}`, fingerprint_schema_version: 'execution-fingerprint/v1', lifecycle_status: 'certifying', lane: 3,
     blockers: [], pooled_matched: 8, pooled_regimes: 2, distinct_seats: 2, verified_seats: 1,
     current_status: 'archetype_unverified', latest_event_type: 'observed', latest_event_lifecycle: 'certifying',
-    velocity_per_day: 2, current_lanes: 3, certificate_evidence_current: true, ...extra };
+    velocity_per_day: 2, current_lanes: 3, certificate_evidence_current: true, certificate_granted_at: null, ...extra };
 }
 function catalogTarget(key: string, extra: Record<string, unknown> = {}) {
   const target_identity = { strategy_type_id: `s-${key}`, instrument_id: 'MNQ.v.0', contract_scale: 'micro', bracket_band: 'tight' };
@@ -39,7 +39,7 @@ function catalogTarget(key: string, extra: Record<string, unknown> = {}) {
     latest_event_type: 'observed', latest_event_lifecycle: 'certifying', ...extra };
 }
 function healthyResponses(overrides: Record<string, any> = {}) {
-  const targetRows = overrides.targets ?? [target('A'), target('B', { lane: 4, lifecycle_status: 'certified', current_status: 'archetype_verified', latest_event_lifecycle: 'certified', velocity_per_day: 1 })];
+  const targetRows = overrides.targets ?? [target('A'), target('B', { lane: 4, lifecycle_status: 'certified', current_status: 'archetype_verified', latest_event_lifecycle: 'certified', velocity_per_day: 1, certificate_granted_at: new Date(now.getTime() - 3_600_000).toISOString() })];
   return [
     [{ id: 7, snapshot_hash: 'sha256:current', baseline_denominator: 136, current_denominator: new Set(targetRows.map((row: any) => row.key)).size, denominator_delta: -134, ...overrides.snapshot }],
     targetRows, overrides.history ?? [],
@@ -226,7 +226,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
 
   test('flags a current certified certificate without exact immutable evidence provenance', async () => {
     responses = healthyResponses({ targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified',
-      latest_event_lifecycle: 'certified', certificate_evidence_current: false })] });
+      latest_event_lifecycle: 'certified', certificate_evidence_current: false, certificate_granted_at: new Date(now.getTime() - 3_600_000).toISOString() })] });
     const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
     expect(body.slo.alerts).toContain('certificate_without_current_fingerprint_evidence');
     expect(body.slo.stop_conditions).toContain('certification_current_fingerprint_evidence_provenance');
@@ -236,7 +236,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
     });
 
     responses = healthyResponses({ targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified',
-      latest_event_lifecycle: 'certified', certificate_evidence_current: true })] });
+      latest_event_lifecycle: 'certified', certificate_evidence_current: true, certificate_granted_at: new Date(now.getTime() - 3_600_000).toISOString() })] });
     const backed = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
     expect(backed.slo.alerts).not.toContain('certificate_without_current_fingerprint_evidence');
     expect(backed.targets.items[0].lifecycle).toBe('certified');
@@ -244,7 +244,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
 
   test('reconciles equal projected and catalog certified key sets', async () => {
     responses = healthyResponses({ targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified',
-      latest_event_lifecycle: 'certified', certificate_evidence_current: true })] });
+      latest_event_lifecycle: 'certified', certificate_evidence_current: true, certificate_granted_at: new Date(now.getTime() - 3_600_000).toISOString() })] });
     const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
     expect(body.catalog).toMatchObject({ certified_unique_keys: 1, catalog_certified_count: 1 });
     expect(body.slo.checks.find((check: any) => check.id === 'certified_numerator_reconciles_with_catalog')).toMatchObject({
@@ -254,7 +254,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
 
   test('blocks when the projected certified numerator is ahead of the catalog', async () => {
     responses = healthyResponses({ targets: [target('ahead', { lifecycle_status: 'candidate_backed', current_status: 'archetype_verified',
-      latest_event_lifecycle: 'certified', certificate_evidence_current: true })] });
+      latest_event_lifecycle: 'certified', certificate_evidence_current: true, certificate_granted_at: new Date(now.getTime() - 3_600_000).toISOString() })] });
     const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
     const check = body.slo.checks.find((entry: any) => entry.id === 'certified_numerator_reconciles_with_catalog');
     expect(check).toMatchObject({ ok: false, evidence: { reason: 'projection_ahead_of_catalog', only_in_projection: ['ahead'] } });
@@ -273,6 +273,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
   test('honestly marks truncated certified numerator divergence evidence', async () => {
     const projected = Array.from({ length: 21 }, (_, index) => target(`projected-${index}`, {
       lifecycle_status: 'candidate_backed', current_status: 'archetype_verified', latest_event_lifecycle: 'certified',
+      certificate_granted_at: new Date(now.getTime() - 3_600_000).toISOString(),
     }));
     const catalog = Array.from({ length: 21 }, (_, index) => target(`catalog-${index}`, { lifecycle_status: 'certified' }));
     responses = healthyResponses({ targets: [...projected, ...catalog] });
@@ -292,7 +293,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
 
   test('evaluates the low-frequency share target with a non-blocking tolerance', async () => {
     responses = healthyResponses({
-      targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified', latest_event_lifecycle: 'certified', velocity_per_day: 0.5 })],
+      targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified', latest_event_lifecycle: 'certified', velocity_per_day: 0.5, certificate_granted_at: new Date(now.getTime() - 3_600_000).toISOString() })],
       actions: [{ plan_id: 11, disposition: 'release_certified', count: 1, applied_count: 1 }],
       dailyMutations: [{ trading_date: '2026-07-17', mutations: 11 }],
       capacity: [{ configured_numbered_accounts: 8, active_bench_accounts: 8, occupied_active_bench_seats: 2, cold_spares: 6, safe_capacity_ceiling: 8, measured_at: now.toISOString() }],
@@ -301,11 +302,11 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(body.slo.thresholds).toMatchObject({ producer_max_age_hours: 26, exact_runs_per_mountain_cycle: 1,
       ledger_counters: 0, controller_mutations_per_day: 10, planned_applied_agreement: true,
       certification_current_fingerprint_validity: true, certification_current_fingerprint_evidence_provenance: true,
-      certified_numerator_reconciles_with_catalog: true,
+      certified_key_not_superseded_after_certificate: true, certified_numerator_reconciles_with_catalog: true,
       low_frequency_target_share: 0.25, low_frequency_share_tolerance: 0.05,
       simultaneous_safe_capacity_required: true, issue_1097_remediation_or_canary_required: true,
       observe_only_current_mode: true, identity_available: true, activation_stage_chain_contiguous: true });
-    expect(body.slo.checks).toHaveLength(15);
+    expect(body.slo.checks).toHaveLength(16);
     expect(body.slo.checks.every((check: any) => typeof check.id === 'string' && typeof check.blocking === 'boolean' && 'ok' in check && 'evidence' in check)).toBe(true);
     expect(body.slo.stop_conditions).toEqual(expect.arrayContaining([
       'controller_mutations_per_day_at_most_10',
@@ -437,8 +438,10 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(queries[9]).toContain('FROM sim_accounts');
     expect(queries[10]).toContain('FROM evidence_velocity_campaign_reverse_check_results');
     expect(queries[2]).toContain('EXISTS');
-    expect(queries[2]).not.toContain('t.execution_fingerprint=e.execution_fingerprint');
-    expect(queries[2]).toContain('t.fingerprint_schema_version=e.fingerprint_schema_version');
+    expect(queries[2]).toContain('AS schema_version_current');
+    expect(queries[2]).toContain('AS fingerprint_in_current_catalog');
+    expect(queries[2]).toContain('t.execution_fingerprint=e.execution_fingerprint');
+    expect(queries[2]).toContain('WHERE t.snapshot_id=? AND t.archetype_key=e.archetype_key\n        ) ORDER BY');
     expect(queries[3]).toContain("((input_as_of AT TIME ZONE 'America/Denver')::date)::text AS cycle_date");
     expect(queries[9]).toContain("COALESCE(broker_account_name,name) ~ '^SimRalph-[0-9]+$'");
     expect(queries[9]).toContain('FROM campaign_safe_capacity_measurements');
@@ -446,6 +449,81 @@ describe('authenticated evidence-velocity campaign projection', () => {
     for (const phantom of ['evidence_velocity_controller_runs', 'evidence_velocity_ledger_audits', 'evidence_velocity_capacity', 'evidence_velocity_remediation', 'pooled_matched_trades', 'required_matched_trades', 't.velocity_per_day', 't.current_lane']) {
       expect(sqlText).not.toContain(phantom);
     }
+  });
+
+  test('surfaces a supersession event recorded at a superseded schema version', async () => {
+    const history = [{ key: 'A', key_schema_version: 'archetype-key/legacy-v0', execution_fingerprint: 'fp-A-old',
+      fingerprint_schema_version: 'execution-fingerprint/legacy-v0', event_type: 'superseded', resulting_lifecycle: 'superseded',
+      supersedes_fingerprint: 'fp-A-older', created_at: now.toISOString(), schema_version_current: false, fingerprint_in_current_catalog: false }];
+    const body = await campaign(healthyResponses({ targets: [target('A')], history }));
+    expect(body.fingerprint_history).toHaveLength(1);
+    expect(body.fingerprint_history[0]).toMatchObject({ historical_schema: true, is_supersession: true, supersedes_fingerprint: 'fp-A-older' });
+  });
+
+  test('labels a current-schema history event as not historical', async () => {
+    const history = [{ key: 'A', execution_fingerprint: 'fp-A', event_type: 'recertified', resulting_lifecycle: 'certified',
+      created_at: now.toISOString(), schema_version_current: true, fingerprint_in_current_catalog: true }];
+    const body = await campaign(healthyResponses({ targets: [target('A')], history }));
+    expect(body.fingerprint_history[0]).toMatchObject({ historical_schema: false, schema_version_current: true });
+  });
+
+  test('counts supersession in the top-level summary', async () => {
+    const history = [
+      { key: 'A', execution_fingerprint: 'fp-A-old', fingerprint_schema_version: 'execution-fingerprint/legacy-v0', event_type: 'superseded', created_at: now.toISOString(), schema_version_current: false },
+      { key: 'B', execution_fingerprint: 'fp-B-old', fingerprint_schema_version: 'execution-fingerprint/v1', event_type: 'superseded', created_at: now.toISOString(), schema_version_current: true },
+      { key: 'A', execution_fingerprint: 'fp-A', event_type: 'reopened', created_at: now.toISOString(), schema_version_current: true },
+    ];
+    const body = await campaign(healthyResponses({ history }));
+    expect(body.supersession).toMatchObject({ events_total: 2, historical_schema_events: 1, keys_with_supersession: 2 });
+  });
+
+  test('exposes a superseded predecessor on the target that still carries the key', async () => {
+    const history = [{ key: 'A', execution_fingerprint: 'fp-A-old', event_type: 'superseded', resulting_lifecycle: 'superseded',
+      created_at: now.toISOString(), schema_version_current: false }];
+    const body = await campaign(healthyResponses({ targets: [target('A')], history }));
+    expect(body.targets.items[0].supersession).toMatchObject({ predecessors: 1,
+      latest_predecessor: { execution_fingerprint: 'fp-A-old' } });
+  });
+
+  test('does not let a legacy supersession change the current lifecycle', async () => {
+    const history = [{ key: 'A', execution_fingerprint: 'fp-A-old', event_type: 'superseded', resulting_lifecycle: 'superseded',
+      created_at: now.toISOString(), schema_version_current: false }];
+    const body = await campaign(healthyResponses({ targets: [target('A')], history }));
+    expect(body.targets.items[0].lifecycle).toBe('certifying');
+  });
+
+  test('blocks when a certified key was superseded after its certificate was granted', async () => {
+    const grantedAt = new Date(now.getTime() - 3_600_000).toISOString();
+    const history = [{ key: 'A', execution_fingerprint: 'fp-A-old', event_type: 'superseded', created_at: now.toISOString(), schema_version_current: false }];
+    const body = await campaign(healthyResponses({ targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified',
+      latest_event_lifecycle: 'certified', certificate_granted_at: grantedAt })], history }));
+    const check = body.slo.checks.find((entry: any) => entry.id === 'certified_key_not_superseded_after_certificate');
+    expect(check).toMatchObject({ ok: false, evidence: { violations: [{ key: 'A', reason: 'superseded_after_certificate' }] } });
+    expect(body.slo.stop_conditions).toContain('certified_key_not_superseded_after_certificate');
+    expect(body.slo.alerts).toContain('certified_key_superseded_after_certificate');
+  });
+
+  test('passes when the certificate post-dates the supersession', async () => {
+    const supersededAt = new Date(now.getTime() - 3_600_000).toISOString();
+    const history = [{ key: 'A', execution_fingerprint: 'fp-A-old', event_type: 'superseded', created_at: supersededAt, schema_version_current: false }];
+    const body = await campaign(healthyResponses({ targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified',
+      latest_event_lifecycle: 'certified', certificate_granted_at: now.toISOString() })], history }));
+    expect(body.slo.checks.find((entry: any) => entry.id === 'certified_key_not_superseded_after_certificate')).toMatchObject({ ok: true });
+    expect(body.slo.stop_conditions).not.toContain('certified_key_not_superseded_after_certificate');
+  });
+
+  test('fails closed when a certified target has no certificate grant timestamp', async () => {
+    const body = await campaign(healthyResponses({ targets: [target('A', { lifecycle_status: 'certified', current_status: 'archetype_verified',
+      latest_event_lifecycle: 'certified', certificate_granted_at: null })] }));
+    const check = body.slo.checks.find((entry: any) => entry.id === 'certified_key_not_superseded_after_certificate');
+    expect(check).toMatchObject({ ok: false, evidence: { violations: [{ key: 'A', reason: 'certificate_grant_timestamp_missing' }] } });
+  });
+
+  test('keeps the history relevance filter keyed on the archetype key only', async () => {
+    await campaign(healthyResponses());
+    expect(queries[2]).toContain('AS schema_version_current');
+    expect(queries[2]).toContain('AS fingerprint_in_current_catalog');
+    expect(queries[2]).toContain('WHERE t.snapshot_id=? AND t.archetype_key=e.archetype_key\n        ) ORDER BY');
   });
 });
 
