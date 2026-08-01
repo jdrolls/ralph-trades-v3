@@ -10,6 +10,7 @@ Wraps CrossTrade HTTP calls with:
 
 import asyncio
 import logging
+import random
 import time
 from typing import Any, Optional
 
@@ -33,6 +34,9 @@ class CrossTradeClient:
         self._request_count = 0
         self._minute_start = 0.0
         self._client: Optional[httpx.AsyncClient] = None
+        # #1379: create lazily inside a running loop; Python 3.9 binds an
+        # asyncio.Semaphore created here to the wrong loop.
+        self._webhook_semaphore: Optional[asyncio.Semaphore] = None
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -195,7 +199,7 @@ class CrossTradeClient:
 
     # -- Webhook-based signal sending --
 
-    async def send_webhook(self, signal_text: str) -> dict:
+    async def send_webhook(self, signal_text: str, *, throttle: bool = True) -> dict:
         """Send a semicolon-delimited signal via CrossTrade webhook.
 
         The signal_text should already include 'key={secret};' prefix
@@ -203,36 +207,82 @@ class CrossTradeClient:
 
         Args:
             signal_text: Semicolon-delimited signal (e.g., "key=xxx;command=place;account=SimRalph-1;...")
+            throttle: Queue entry sends to protect CrossTrade; emergency risk-reducing
+                commands pass False so they never wait behind an entry burst.
         """
         if not self.auth.webhook_url:
             raise CrossTradeAPIError("No webhook URL configured — set CROSSTRADE_WEBHOOK_URL")
 
-        client = await self._get_client()
         try:
-            resp = await client.post(
-                self.auth.webhook_url,
-                content=signal_text,
-                headers={"Content-Type": "text/plain"},
-                timeout=15,
-            )
-            # CrossTrade returns 200 even on errors — check response body
+            from src.config import get_settings
+            settings = get_settings()
+        except Exception:
+            settings = None
+        try:
+            _timeout_s = float(settings.ralph_crosstrade_webhook_timeout_s)
+        except Exception:
+            _timeout_s = 15.0
+        try:
+            _max_concurrency = max(1, int(settings.ralph_crosstrade_webhook_max_concurrency))
+        except Exception:
+            _max_concurrency = 8
+        try:
+            _jitter_ms = max(0, int(settings.ralph_crosstrade_webhook_jitter_ms))
+        except Exception:
+            _jitter_ms = 150
+
+        async def _do_send() -> dict:
+            client = await self._get_client()
             try:
-                result = resp.json()
-            except Exception:
-                result = {"status": "sent", "response": resp.text}
+                resp = await client.post(
+                    self.auth.webhook_url,
+                    content=signal_text,
+                    headers={"Content-Type": "text/plain"},
+                    timeout=_timeout_s,
+                )
+                # CrossTrade returns 200 even on errors — check response body
+                try:
+                    result = resp.json()
+                except Exception:
+                    result = {"status": "sent", "response": resp.text}
 
-            # Check for error in response
-            if isinstance(result, dict) and result.get("error"):
-                log.error("crosstrade_webhook_error_response: %s", result["error"])
-                # Don't raise — let caller handle the error field
+                # Check for error in response
+                if isinstance(result, dict) and result.get("error"):
+                    log.error("crosstrade_webhook_error_response: %s", result["error"])
+                    # Don't raise — let caller handle the error field
 
-            return result
-        except httpx.HTTPStatusError as e:
-            log.error("crosstrade_webhook_http_error: status=%d", e.response.status_code)
-            raise CrossTradeAPIError(f"Webhook HTTP error {e.response.status_code}")
-        except Exception as e:
-            log.error("crosstrade_webhook_error: %s", str(e))
-            raise CrossTradeAPIError(f"Webhook send failed: {str(e)}")
+                return result
+            except httpx.HTTPStatusError as e:
+                log.error("crosstrade_webhook_http_error: status=%d", e.response.status_code)
+                raise CrossTradeAPIError(f"Webhook HTTP error {e.response.status_code}")
+            except httpx.TimeoutException as e:
+                log.error(
+                    "crosstrade_webhook_timeout: timeout_s=%s exc=%s — OUTCOME UNKNOWN "
+                    "(order may have reached the broker); NOT a rejection",
+                    _timeout_s, type(e).__name__,
+                )
+                raise CrossTradeTimeoutError(
+                    f"Webhook timed out after {_timeout_s}s ({type(e).__name__}) — "
+                    "outcome UNKNOWN, order may have reached the broker"
+                )
+            except Exception as e:
+                log.error("crosstrade_webhook_error: %s", str(e))
+                raise CrossTradeAPIError(f"Webhook send failed: {type(e).__name__}: {e}")
+
+        if not throttle:
+            return await _do_send()
+
+        # #1379: ~25 bracket webhooks were dispatched inside ~50ms at the 13:45 bar
+        # close; 2 of them blew the 15s timeout. Cap concurrent in-flight webhook POSTs
+        # and de-synchronize the burst with a few-ms jitter so CrossTrade is not hit by
+        # the whole fleet at once. Emergency flattens pass throttle=False so they NEVER
+        # queue behind an entry burst.
+        if self._webhook_semaphore is None:
+            self._webhook_semaphore = asyncio.Semaphore(_max_concurrency)
+        async with self._webhook_semaphore:
+            if _jitter_ms > 0:
+                await asyncio.sleep(random.uniform(0, _jitter_ms / 1000.0))
+            return await _do_send()
 
     # -- Convenience methods (REST API) --
 
@@ -352,4 +402,11 @@ class CrossTradeClient:
 
 class CrossTradeAPIError(Exception):
     """Raised when a CrossTrade API request fails."""
+    pass
+
+
+class CrossTradeTimeoutError(CrossTradeAPIError):
+    """The webhook POST timed out. The order outcome is UNKNOWN — it may have
+    arrived, may have filled, may still be in flight. NEVER treat this as a
+    rejection and NEVER blindly resend (double-fill risk)."""
     pass

@@ -466,6 +466,16 @@ class Settings(BaseSettings):
     ralph_crosstrade_limit_format_seats: str = Field(default="")
     ralph_crosstrade_limit_buffer_ticks: int = Field(default=4)
 
+    # #1379: webhook timeout and burst-throttle controls. Gotcha #4: settings
+    # are cached at startup, so changing these values requires an engine restart.
+    ralph_crosstrade_webhook_timeout_s: float = Field(default=15.0)
+    ralph_crosstrade_webhook_max_concurrency: int = Field(default=8)
+    ralph_crosstrade_webhook_jitter_ms: int = Field(default=150)
+    # #1379: copy-aware emergency flatten controls. Gotcha #4: settings are
+    # cached at startup, so changing these values requires an engine restart.
+    ralph_copy_aware_emergency_flatten: bool = Field(default=True)
+    ralph_copy_aware_flatten_settle_s: float = Field(default=15.0)
+
     # V4.1.28 (issue #102): Auto-flatten copy-trade follower when sim is flat
     # but follower still holds a position (= no protective order). Default OFF
     # — first deploy ships alert-only; flip after one observed real divergence

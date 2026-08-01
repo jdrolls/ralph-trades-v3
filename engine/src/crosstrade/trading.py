@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Optional
 
-from src.crosstrade.client import CrossTradeClient
+from src.crosstrade.client import CrossTradeClient, CrossTradeTimeoutError
 
 log = logging.getLogger(__name__)
 
@@ -242,6 +242,15 @@ class CrossTradeTrader:
                 entry_order_id=0, tp_order_id=0, sl_order_id=0,
                 status="Sent",
             )
+        except CrossTradeTimeoutError as e:
+            log.critical(
+                "bracket_order_outcome_unknown: account=%s instrument=%s action=%s qty=%d error=%s",
+                account_name, instrument, action, quantity, str(e),
+            )
+            return BracketOrderResult(
+                entry_order_id=0, tp_order_id=0, sl_order_id=0,
+                status="Unknown", error=str(e),
+            )
         except Exception as e:
             log.error("bracket_order_failed: error=%s", str(e))
             return BracketOrderResult(
@@ -350,6 +359,12 @@ class CrossTradeTrader:
             if isinstance(result, dict) and result.get("error"):
                 return OrderResult(order_id=0, status="Rejected", error=result["error"])
             return OrderResult(order_id=0, status="Sent")
+        except CrossTradeTimeoutError as e:
+            log.critical(
+                "order_outcome_unknown: account=%s instrument=%s action=%s qty=%d error=%s",
+                account_name, instrument, action, quantity, str(e),
+            )
+            return OrderResult(order_id=0, status="Unknown", error=str(e))
         except Exception as e:
             log.error("order_placement_failed: error=%s", str(e))
             return OrderResult(order_id=0, status="Rejected", error=str(e))
@@ -366,7 +381,7 @@ class CrossTradeTrader:
         log.info("flattening_position: account=%s instrument=%s", account_name, instrument)
 
         try:
-            result = await self.client.send_webhook(signal)
+            result = await self.client.send_webhook(signal, throttle=False)
             if isinstance(result, dict) and result.get("error"):
                 log.error("flatten_error: %s", result["error"])
                 return False
@@ -443,7 +458,7 @@ class CrossTradeTrader:
                 instrument=instrument_str,
             )
             try:
-                result = await self.client.send_webhook(signal)
+                result = await self.client.send_webhook(signal, throttle=False)
                 if isinstance(result, dict) and result.get("error"):
                     log.error(
                         "flatten_account_closepos_error: account=%s instrument=%s error=%s",
@@ -486,7 +501,7 @@ class CrossTradeTrader:
         )
 
         try:
-            result = await self.client.send_webhook(signal)
+            result = await self.client.send_webhook(signal, throttle=False)
             if isinstance(result, dict) and result.get("error"):
                 log.error("cancel_error: %s", result["error"])
                 return False
