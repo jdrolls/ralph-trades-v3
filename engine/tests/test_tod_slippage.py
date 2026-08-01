@@ -91,6 +91,7 @@ def _run_long_tp(eta_mult):
         entry_long,
         entry_short,
         is_session_close,
+        is_session_close,
         volatility,
         signal_indices,
         TP_DIST,

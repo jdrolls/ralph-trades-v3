@@ -16,6 +16,8 @@ V3.9 UPDATE: Major performance optimizations:
 - Combined: ~50-100x speedup on backtest loop
 """
 
+import os
+
 import pandas as pd
 import numpy as np
 import structlog
@@ -33,6 +35,22 @@ EASTERN_TZ = pytz.timezone("America/New_York")
 # All trades must be closed by 4:59 PM ET
 SESSION_CLOSE_HOUR = 16  # 4 PM
 SESSION_CLOSE_MINUTE = 59  # :59
+# CME Globex reopen — the futures trading day runs 18:00 ET -> 17:00 ET the next day.
+# A bar at 18:00 ET is the START of the next trading day, not "after today's close".
+SESSION_REOPEN_HOUR = 18  # 6 PM ET
+
+
+def _env_trading_day_entries() -> bool:
+    """Process-wide default for the trading-day entry model (issue #1388).
+
+    OFF by default: the calendar-day entry block is what every stored winner metric,
+    every execution_verify counterfactual, and the whole FT bench were computed under.
+    Flipping it is a gated migration, not a code default.
+    """
+    return os.getenv("RALPH_TRADING_DAY_ENTRIES", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
 
 # Holiday early close times (hour, minute) - ET
 # These are CME early closes where markets close before 4:59 PM
@@ -119,6 +137,54 @@ def session_close_mask(data: "pd.DataFrame") -> np.ndarray:
     return is_session_close_arr
 
 
+def _eastern_hours(data: "pd.DataFrame") -> np.ndarray:
+    """ET hour-of-day per bar. Needed to locate the 18:00 ET Globex reopen.
+
+    NOTE: this cannot be derived from the cached `is_session_close` column — that column
+    is a boolean with the hour already collapsed out — so the trading-day model pays one
+    tz_convert per backtest. It is only paid when the model is ON.
+    """
+    times_idx = pd.DatetimeIndex(data.index.values)
+    if times_idx.tzinfo is None:
+        times_et = times_idx.tz_localize("UTC").tz_convert(EASTERN_TZ)
+    else:
+        times_et = times_idx.tz_convert(EASTERN_TZ)
+    return times_et.hour.values
+
+
+def session_masks(
+    data: "pd.DataFrame", trading_day_entries: bool = False
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return `(force_exit_arr, entry_block_arr)` for a bar frame (issue #1388).
+
+    `trading_day_entries=False` (default) reproduces the legacy calendar-day model
+    byte-for-byte: BOTH arrays are `session_close_mask(data)`, so the numba kernel and the
+    legacy loop behave exactly as they did before this split existed.
+
+    `trading_day_entries=True` narrows BOTH arms to the window
+    `[session_close_time, 18:00) ET`:
+
+      * entry-block — 16:59-17:59 ET rejected (close + CME maintenance halt);
+        18:00-23:59 ET admitted, because that is the Globex reopen and therefore the
+        start of the NEXT trading day, not the tail of this one.
+      * force-exit — must narrow with it. Leaving the exit arm on the wide
+        calendar-day mask would force-exit every newly-permitted 18:00+ entry on its own
+        next bar. Narrowed, a position open at 16:58 ET still exits at 16:59 ET, and a
+        position opened 19:00 ET Monday is force-exited at 16:59 ET Tuesday — which is
+        exactly the Apex "flat by 4:59 PM ET" rule, enforced by the exit arm alone.
+
+    The two arrays are equal by construction today; they are returned separately because
+    they encode two different rules that may diverge later.
+    """
+    close_arr = session_close_mask(data)
+    if not trading_day_entries:
+        return close_arr, close_arr
+    hours_et = _eastern_hours(data)
+    window = close_arr & (hours_et < SESSION_REOPEN_HOUR)
+    window = window.astype(np.bool_)
+    return window, window
+
+
 # ==============================================================================
 # V3.9: Numba JIT-compiled backtest core
 # ==============================================================================
@@ -140,6 +206,7 @@ def run_backtest_numba(
     entry_long: np.ndarray,
     entry_short: np.ndarray,
     is_session_close_arr: np.ndarray,
+    entry_block_arr: np.ndarray,
     volatility: np.ndarray,
     signal_indices: np.ndarray,
     tp_dist: float,
@@ -172,7 +239,8 @@ def run_backtest_numba(
     Args:
         opens, highs, lows, closes: OHLC price arrays
         entry_long, entry_short: Boolean signal arrays
-        is_session_close_arr: Boolean array for session close times
+        is_session_close_arr: Bars on which an open position is force-flattened
+        entry_block_arr: Bars on which no new position may open
         volatility: Pre-computed volatility for slippage
         signal_indices: Pre-filtered indices where signals exist (optimization!)
         tp_dist, sl_dist: Take profit / stop loss in price terms
@@ -232,6 +300,7 @@ def run_backtest_numba(
     i = 0
     while i < n - 1:
         is_session_close = is_session_close_arr[i]
+        is_entry_blocked = entry_block_arr[i]
 
         if position == 0:
             # FLAT: Use signal pre-filtering to skip bars without signals
@@ -250,8 +319,8 @@ def run_backtest_numba(
                 if i == next_signal_idx:
                     signal_ptr += 1  # Move to next signal for future
 
-            # Skip entry signals after session close time
-            if is_session_close:
+            # Skip entry signals during the entry-block window.
+            if is_entry_blocked:
                 i += 1
                 continue
 
@@ -613,6 +682,11 @@ class VectorizedBacktester:
         self.tod_slippage = bool(
             instrument_config.get("tod_slippage", self.realistic_fill)
         )
+        # #1388: trading-day entry model. OFF by default -> byte-identical to the
+        # calendar-day model every stored winner metric was computed under.
+        self.trading_day_entries = bool(
+            instrument_config.get("trading_day_entries", _env_trading_day_entries())
+        )
         # #834 (H8): fee correction. INSTRUMENT_CONFIG.fee (apex.py) is a
         # PER-SIDE commission (ES=1.55/side), but the P&L loop subtracts `fee`
         # ONCE per round-trip → ~⅓ of the true RT cost, flipping marginal
@@ -699,7 +773,9 @@ class VectorizedBacktester:
         tp_dist = float(tp_ticks * self.tick_size)
         sl_dist = float(sl_ticks * self.tick_size)
 
-        is_session_close_arr = session_close_mask(data)
+        is_session_close_arr, entry_block_arr = session_masks(
+            data, trading_day_entries=self.trading_day_entries
+        )
 
         t_prep = time.perf_counter()
 
@@ -734,6 +810,7 @@ class VectorizedBacktester:
             entry_long,
             entry_short,
             is_session_close_arr,
+            entry_block_arr,
             volatility,
             signal_indices,
             tp_dist,
@@ -839,6 +916,11 @@ class VectorizedBacktesterLegacy:
         self.conservative_tp_fill = bool(
             instrument_config.get("conservative_tp_fill", self.realistic_fill)
         )
+        # #1388: trading-day entry model. OFF by default -> byte-identical to the
+        # calendar-day model every stored winner metric was computed under.
+        self.trading_day_entries = bool(
+            instrument_config.get("trading_day_entries", _env_trading_day_entries())
+        )
         # #834 (H8): round-trip fee correction — mirror the primary engine.
         if self.realistic_fill:
             per_side_extra = float(
@@ -924,10 +1006,17 @@ class VectorizedBacktesterLegacy:
                     (hours[mask] == close_h) & (minutes[mask] >= close_m)
                 )
 
+        if self.trading_day_entries:
+            # #1388: narrow BOTH arms to [close, 18:00) ET — see session_masks().
+            is_session_close_arr = is_session_close_arr & (
+                hours < SESSION_REOPEN_HOUR
+            )
+        entry_block_arr = is_session_close_arr
+
         while i < n - 1:
             is_session_close = is_session_close_arr[i]
 
-            if is_session_close and position == 0:
+            if entry_block_arr[i] and position == 0:
                 i += 1
                 continue
 
