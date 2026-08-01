@@ -271,6 +271,16 @@ def _is_finite_number(value):
         return False
 
 
+def _entry_model_baseline_mismatch(session_entry_model, evidence_entry_model) -> bool:
+    """Return whether persisted execution evidence belongs to another entry model.
+
+    NULL evidence names no completed counterfactual and is therefore eligible for its
+    first verification.  Any non-NULL disagreement must DEFER before scoring: passing
+    or failing it against a mixed baseline would both be false claims.
+    """
+    return evidence_entry_model is not None and evidence_entry_model != session_entry_model
+
+
 def _norm_side(side) -> str:
     """Normalize a fill/action side onto the buy/sell axis (issue #505).
 
@@ -1691,7 +1701,7 @@ def _epoch_seconds(ts) -> Optional[float]:
 
 
 def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt, unmatched_live,
-             regimes, pnl_gap, fail_reason, dry_run):
+             regimes, pnl_gap, fail_reason, dry_run, evidence_entry_model=None):
     if dry_run or db is None:
         return
     if current_status == "grandfathered":
@@ -1736,7 +1746,9 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt
             "UPDATE live_strategies SET execution_status=:s, t0_count=:t0, "
             "t1_count=:t1, t2_count=:t2, matched_trades=:m, unmatched_bt=:ubt, unmatched_live=:ulive, "
             "regime_buckets_covered=:r, pnl_gap=:pg, fail_reason=:fr, "
-            "execution_verified_at=:va WHERE id=:sid"
+            "execution_verified_at=:va, "
+            "evidence_entry_model=CASE WHEN :eem IS NULL THEN evidence_entry_model ELSE :eem END "
+            "WHERE id=:sid"
         ),
         {
             "sid": sid,
@@ -1751,6 +1763,8 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt
             "pg": pnl_gap,
             "fr": fail_reason,
             "va": verified_at,
+            # Only a counterfactual that actually ran may name its evidence model.
+            "eem": evidence_entry_model,
         },
     )
     _guard(res)
@@ -2063,7 +2077,8 @@ def persist_seat_result(db, result, args) -> None:
                  result.get("matched", 0), result.get("unmatched_bt"), result.get("unmatched_live"),
                  result.get("regimes", 0),
                  result.get("pnl_gap", 0.0),
-                 result["reason"], args.dry_run)
+                 result["reason"], args.dry_run,
+                 result.get("evidence_entry_model"))
         return
 
     _persist(
@@ -2071,6 +2086,7 @@ def persist_seat_result(db, result, args) -> None:
         result["t2"], result["matched"], result.get("unmatched_bt"), result.get("unmatched_live"),
         result["regimes"], result["pnl_gap"],
         result["reason"], args.dry_run,
+        result.get("evidence_entry_model"),
     )
 
 
@@ -2247,6 +2263,29 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
     expected_qty = _expected_contract_qty(_row_get(seat, "contract_size"))
     window_start = _row_get(seat, "window_start")
     target_date = _row_get(seat, "target_date")
+    # The default only preserves direct legacy/unit callers that do not carry the
+    # post-#1390 column. A selected DB row always carries this field and NULL is unsafe.
+    session_entry_model = _row_get(seat, "session_entry_model", "calendar_day")
+    evidence_entry_model = _row_get(seat, "evidence_entry_model")
+    if _entry_model_baseline_mismatch(session_entry_model, evidence_entry_model):
+        print(
+            "ALARM: entry_model_baseline_mismatch seat=%s session_entry_model=%s "
+            "evidence_entry_model=%s — DEFERRING without scoring"
+            % (sid, session_entry_model, evidence_entry_model)
+        )
+        return _defer_result_dict(
+            seat,
+            "defer: entry_model_baseline_mismatch session_entry_model=%s evidence_entry_model=%s"
+            % (session_entry_model, evidence_entry_model),
+        )
+
+    try:
+        from src.backtest.session_entry_model import entry_model_to_trading_day_entries
+        trading_day_entries = entry_model_to_trading_day_entries(session_entry_model)
+    except Exception as exc:
+        return _defer_result_dict(
+            seat, "defer: invalid session_entry_model %r: %s" % (session_entry_model, exc), True
+        )
 
     try:
         # Ground truth FIRST (issue #503). A seat whose live_positions carry no matched
@@ -2295,9 +2334,12 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         ev = _import_edge_validate()
         # The grace keeps #590's open-boundary pairing: a signal forming just before the open
         # that the live seat executes just after it must still exist on the backtest side.
-        bt = ev.run_full_backtest(strategy_type_id, instrument_id, params, slippage_eta,
-                                  entry_session=session,
-                                  entry_session_grace_secs=int(getattr(args, "timing_tol_secs", 0) or 0))
+        bt = ev.run_full_backtest(
+            strategy_type_id, instrument_id, params, slippage_eta,
+            entry_session=session,
+            entry_session_grace_secs=int(getattr(args, "timing_tol_secs", 0) or 0),
+            trading_day_entries=trading_day_entries,
+        )
         if bt is None or bt.get("error"):
             return _defer_result_dict(seat, f"defer: backtest error: {bt.get('error') if bt else 'unknown'}", True)
 
@@ -2563,6 +2605,8 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             "current_status": current_status,
             "status": status,
             "reason": reason,
+            # Provenance is stamped only after this exact model ran successfully.
+            "evidence_entry_model": session_entry_model,
             "t0": acc["t0"],
             "t1": acc["t1"],
             "t2": acc["t2"],
@@ -2670,6 +2714,20 @@ def _load_roundtrips_for_seat(db, sid, winner_id, reset_at, window_start_base, a
 
 def verify_seat(db, seat, args, slippage_eta) -> dict:
     target_date = date.today()
+    session_entry_model = _row_get(seat, "session_entry_model", "calendar_day")
+    evidence_entry_model = _row_get(seat, "evidence_entry_model")
+    if _entry_model_baseline_mismatch(session_entry_model, evidence_entry_model):
+        sid = _row_get(seat, "id")
+        print(
+            "ALARM: entry_model_baseline_mismatch seat=%s session_entry_model=%s "
+            "evidence_entry_model=%s — DEFERRING without scoring"
+            % (sid, session_entry_model, evidence_entry_model)
+        )
+        return _defer_result(
+            db, seat, args,
+            "defer: entry_model_baseline_mismatch session_entry_model=%s evidence_entry_model=%s"
+            % (session_entry_model, evidence_entry_model),
+        )
     match_staleness_days = getattr(args, "match_staleness_days", args.window_days)
     window_start_base = target_date - timedelta(days=match_staleness_days)
     window_start, roundtrips = _load_roundtrips_for_seat(
@@ -2694,6 +2752,8 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
         "stored_pnl_gap": _row_get(seat, "stored_pnl_gap"),
         "has_forward_bench_row": _row_get(seat, "has_forward_bench_row"),
         "execution_evidence_reset_at": _row_get(seat, "execution_evidence_reset_at"),
+        "session_entry_model": _row_get(seat, "session_entry_model", "calendar_day"),
+        "evidence_entry_model": _row_get(seat, "evidence_entry_model"),
         "strategy_type_id": _row_get(seat, "strategy_type_id"),
         "instrument_id": _row_get(seat, "instrument_id"),
         "parameters": _row_get(seat, "parameters"),
@@ -2718,6 +2778,7 @@ def _load_seats(db, args):
             text(
                 "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
                 "ls.execution_evidence_reset_at, ls.entry_timing_mode, "
+                "ls.session_entry_model, ls.evidence_entry_model, "
                 "ls.session_start, ls.session_end, ls.trading_days, "
                 "w.strategy_type_id, w.instrument_id, w.parameters, "
                 "w.best_session "
@@ -2742,6 +2803,7 @@ def _load_seats(db, args):
             text(
                 "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
                 "ls.execution_evidence_reset_at, ls.entry_timing_mode, "
+                "ls.session_entry_model, ls.evidence_entry_model, "
                 "ls.session_start, ls.session_end, ls.trading_days, "
                 "w.strategy_type_id, w.instrument_id, w.parameters, "
                 "w.best_session "
@@ -2777,6 +2839,7 @@ def _load_seats(db, args):
         text(
             "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
                 "ls.execution_evidence_reset_at, ls.entry_timing_mode, "
+                "ls.session_entry_model, ls.evidence_entry_model, "
                 "ls.session_start, ls.session_end, ls.trading_days, "
             "w.strategy_type_id, w.instrument_id, w.parameters, "
             "w.best_session "
@@ -2814,6 +2877,7 @@ def _load_historical_seats(db, args):
         text(
             "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
             "ls.execution_evidence_reset_at, ls.entry_timing_mode, "
+            "ls.session_entry_model, ls.evidence_entry_model, "
             "ls.session_start, ls.session_end, ls.trading_days, "
             "ls.role, ls.is_enabled, "
             "ls.t0_count AS stored_t0, ls.t1_count AS stored_t1, "
@@ -3137,6 +3201,8 @@ def _seat_to_dict(seat, db, window_start_base, target_date, args=None):
         "stored_pnl_gap": _row_get(seat, "stored_pnl_gap"),
         "has_forward_bench_row": _row_get(seat, "has_forward_bench_row"),
         "execution_evidence_reset_at": _row_get(seat, "execution_evidence_reset_at"),
+        "session_entry_model": _row_get(seat, "session_entry_model", "calendar_day"),
+        "evidence_entry_model": _row_get(seat, "evidence_entry_model"),
         "strategy_type_id": _row_get(seat, "strategy_type_id"),
         "instrument_id": _row_get(seat, "instrument_id"),
         "parameters": _row_get(seat, "parameters"),
