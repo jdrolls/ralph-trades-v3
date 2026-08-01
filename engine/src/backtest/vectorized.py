@@ -137,19 +137,19 @@ def session_close_mask(data: "pd.DataFrame") -> np.ndarray:
     return is_session_close_arr
 
 
-def _eastern_hours(data: "pd.DataFrame") -> np.ndarray:
-    """ET hour-of-day per bar. Needed to locate the 18:00 ET Globex reopen.
+def _eastern_hour_and_weekday(data: "pd.DataFrame") -> Tuple[np.ndarray, np.ndarray]:
+    """ET hour-of-day and weekday per bar. Needed to locate the 18:00 ET Globex reopen.
 
-    NOTE: this cannot be derived from the cached `is_session_close` column — that column
-    is a boolean with the hour already collapsed out — so the trading-day model pays one
-    tz_convert per backtest. It is only paid when the model is ON.
+    NOTE: neither can be derived from the cached `is_session_close` column — that column
+    is a boolean with the clock fields already collapsed out — so the trading-day model
+    pays one tz_convert per backtest. It is only paid when the model is ON.
     """
     times_idx = pd.DatetimeIndex(data.index.values)
     if times_idx.tzinfo is None:
         times_et = times_idx.tz_localize("UTC").tz_convert(EASTERN_TZ)
     else:
         times_et = times_idx.tz_convert(EASTERN_TZ)
-    return times_et.hour.values
+    return times_et.hour.values, times_et.weekday.values
 
 
 def session_masks(
@@ -173,14 +173,26 @@ def session_masks(
         position opened 19:00 ET Monday is force-exited at 16:59 ET Tuesday — which is
         exactly the Apex "flat by 4:59 PM ET" rule, enforced by the exit arm alone.
 
+    WEEKEND GUARD: 18:00 ET is only a reopen Sunday through Thursday. CME closes Friday
+    17:00 ET and does not reopen until Sunday 18:00 ET, so a Friday-evening or Saturday
+    bar is NOT the start of a trading day — admitting one would open a position that
+    cannot be managed and would be held across the weekend, which the Apex rule forbids.
+    Real CME data carries no such bars, so this guard is inert today; it exists because
+    a resampled/forward-filled or synthetic frame can manufacture them, and the failure
+    mode is a weekend-held position rather than a visible error.
+
     The two arrays are equal by construction today; they are returned separately because
     they encode two different rules that may diverge later.
     """
     close_arr = session_close_mask(data)
     if not trading_day_entries:
         return close_arr, close_arr
-    hours_et = _eastern_hours(data)
-    window = close_arr & (hours_et < SESSION_REOPEN_HOUR)
+    hours_et, weekday_et = _eastern_hour_and_weekday(data)
+    # Monday=0 ... Friday=4, Saturday=5. Friday evening and Saturday are not reopens.
+    is_reopen = (
+        (hours_et >= SESSION_REOPEN_HOUR) & (weekday_et != 4) & (weekday_et != 5)
+    )
+    window = close_arr & ~is_reopen
     window = window.astype(np.bool_)
     return window, window
 

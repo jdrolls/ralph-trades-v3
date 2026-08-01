@@ -284,7 +284,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _write_markdown(Path(args.markdown), report)
     if failed:
         print("PANEL DEGRADED: %d/%d cells failed" % (failed, len(cells)))
-    return 1 if failed == len(cells) else 0
+    # Any failed cell is a non-zero exit. A partial panel is NOT a pass: a caller that
+    # checks only the exit code would otherwise read "0" and treat an incomplete delta
+    # distribution as complete evidence — the exact fail-open the loud banner exists to
+    # prevent. 2 = partial, 1 = every cell failed.
+    if failed == len(cells):
+        return 1
+    return 2 if failed else 0
 
 
 if __name__ == "__main__":
