@@ -354,6 +354,21 @@ curl -s 'http://localhost:4000/api/prop-farm/accounts?firm=bulenox' | jq '.[] | 
 journalctl -u ralph-live --since '5 minutes ago' --no-pager | grep -E 'strategy_change_detected|follower_accounts_loaded|strategies_loaded'
 ```
 
+### Strategy attribution source of truth
+
+For an active account, the current strategy is the enabled `live_strategies` row
+on its `sim_account_id`; the similarly named columns on `prop_farm_accounts` are
+denormalized lifecycle metadata and can drift after a seat rotation. Since #1381,
+`GET /api/prop-farm/accounts` derives `winner_id`, `winner_name`, `strategy_type`,
+and `instrument` from that enabled seat row. It falls back to the stored account
+columns when no enabled row exists, and always preserves stored history for
+`blown` and `closed` accounts because one sim seat can serve multiple account
+generations.
+
+When reconciling attribution, update active lifecycle rows only. Never bulk-copy
+the current seat strategy into old rows, and never use a closed account's API
+response as evidence for what the seat runs today.
+
 Use `USD 43` rather than `$43` inside remote shell-transmitted SQL strings unless the here-doc is safely single-quoted on the remote host; otherwise shell expansion can silently drop the dollar sign and corrupt notes.
 
 ## Anti-patterns (things that have bitten us before)

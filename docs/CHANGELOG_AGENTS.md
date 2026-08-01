@@ -2,6 +2,18 @@
 
 > Split out of [`AGENTS.md`](../AGENTS.md) (issue [#1043](https://github.com/jdrolls/ralph-trades-v3/issues/1043)) so the entry-point file stays under OpenAI Codex's 32 KiB read window. Nothing here is deleted — it is the full feature history that previously lived inline in AGENTS.md. Current operational content (Quick Start, Review guidelines, key files, VPS ops, gotchas) remains in AGENTS.md.
 
+## 2026-08-01 IssueChain reliability wrap-up
+
+Seven scoped issues shipped in this loop:
+
+- **#1379 / PR #1382:** CrossTrade webhook timeouts now remain `Unknown` until reconciliation establishes the broker outcome; entry bursts are bounded, and emergency master flattens reconcile copy followers.
+- **#1375 / PR #1385:** the autodeploy stub harness can no longer escape to `ralph-live`; a suite-wide SSH/SCP guard makes any future money-box contact fail loudly.
+- **#1224 / PR #1386:** the payout-eligibility producer now fails on an empty unfiltered account set, and systemd reports service failures through the shared unit-failure observer.
+- **#1367 / PR #1387:** an AST regression guard requires every strategy that reads timestamp clock fields to name `America/New_York`.
+- **#1388 / PR #1389:** backtests now separate forced-exit and entry-block masks behind default-off `RALPH_TRADING_DAY_ENTRIES`; the 15-cell parity panel rejected a fleet-wide flip.
+- **#1376 / PR #1392:** the L3 fleet match rate now excludes deferred seats from the fidelity denominator and reports an all-deferred fleet as unmeasurable instead of passing silently.
+- **#1381 / PR #1394:** funded Bulenox PA seat `SimCT-Bulenox-1` received an execution-verified MYM strategy, and active prop-farm attribution now derives from the seat's enabled `live_strategies` row while closed/blown rows retain history.
+
 ## Version History (summary table)
 
 | Version | Date | Focus |
