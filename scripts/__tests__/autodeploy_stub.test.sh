@@ -10,7 +10,8 @@
 # ralph-live restart safety gate (each flat-check independently blocks),
 # session-window awareness, the SHA-assert abort path, the exit-42 QUEUED line,
 # rollback against a real bare repo, idempotency, and the gotcha #81 grep.
-# Runs on any host.
+# #1375: a suite-wide PATH-level ssh/scp guard structurally enforces the
+# no-live-box property. Runs on any host.
 #   Run: bash scripts/__tests__/autodeploy_stub.test.sh
 #
 # NOTE: autodeploy.sh runs `set -euo pipefail` at top level, so `source`-ing it
@@ -30,6 +31,28 @@ die() { echo "✗ FAIL: $*" >&2; exit 1; }
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 export AUTODEPLOY_LOG="$WORK/autodeploy.log"   # keep tests off ~/Library/Logs
+
+# The suite must never contact a real box; enforce its no-live-box claim rather
+# than leaving it aspirational. Case 1 prepends its own ssh stub above this one.
+LIVE_SSH_GUARD_BIN="$WORK/guardbin"
+LIVE_SSH_LOG="$WORK/live-ssh.log"
+mkdir -p "$LIVE_SSH_GUARD_BIN"
+export LIVE_SSH_LOG
+cat > "$LIVE_SSH_GUARD_BIN/ssh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$LIVE_SSH_LOG"
+printf 'LIVE-SSH ESCAPE: ssh %s\n' "$*" >&2
+exit 97
+EOF
+cat > "$LIVE_SSH_GUARD_BIN/scp" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$LIVE_SSH_LOG"
+printf 'LIVE-SSH ESCAPE: scp %s\n' "$*" >&2
+exit 97
+EOF
+chmod +x "$LIVE_SSH_GUARD_BIN/ssh" "$LIVE_SSH_GUARD_BIN/scp"
+: > "$LIVE_SSH_LOG"
+export PATH="$LIVE_SSH_GUARD_BIN:$PATH"
 
 # shellcheck disable=SC1090
 resource() { source "$SCRIPT"; set +e; }
@@ -160,6 +183,7 @@ window_safe_at "$fri_wknd"  && ok "Case5e — Fri 17:00 CT = weekend safe" || di
 resource
 ALLOW_RESTART=1
 pull_and_assert() { PRIOR_SHA="priorsha"; return 0; }
+probe_remote_head() { echo "case6head"; }
 window_ok() { return 1; }
 DEPLOY_QUEUED=0
 # Redirect to a file (NOT $(...)) so the DEPLOY_QUEUED global is set in THIS shell,
@@ -211,11 +235,42 @@ probe_remote_head() { echo "newerhead"; }                # HEAD is ahead of merg
 run_service_deploy() { echo "DEPLOY $*" >> "$WORK/service.log"; }
 rollback_box() { echo "ROLLBACK $*" >> "$WORK/rollback.log"; }
 verify_web_service() { return 0; }
+probe_service_artifact_state() { printf 'artifact_sha=%s\nmain_pid=%s\n' "newerhead" "4242"; }
+box_ssh() { echo "4242"; }
 deploy_web_service "ralph-api"; DRC=$?
 [ "$DRC" -eq 0 ] || die "Case7b — advanced-origin deploy must succeed (got $DRC)"
 grep -q DEPLOY "$WORK/service.log" || die "Case7b — service must deploy when HEAD contains merge_sha"
 [ ! -s "$WORK/rollback.log" ] || die "Case7b — must NOT roll back to older code when origin advanced past merge_sha"
 ok "Case7b (Anvil HIGH-2) — origin advanced past merge_sha → containment passes, NO false rollback"
+
+# ── Case 7c (#1375): process-bound artifact state must fail closed. ──
+resource
+MERGE_SHA="target999"
+_mb=0
+box_git() { case "$*" in *merge-base*) _mb=$((_mb+1)); [ "$_mb" -ge 2 ] && return 0 || return 1;; esac; return 0; }
+probe_remote_head() { echo "newerhead"; }
+run_service_deploy() { return 0; }
+rollback_box() { return 0; }
+verify_web_service() { return 0; }
+probe_service_artifact_state() { printf 'artifact_sha=%s\nmain_pid=%s\n' "stalesha" "4242"; }
+box_ssh() { echo "4242"; }
+deploy_web_service "ralph-api"; DRC=$?
+[ "$DRC" -ne 0 ] || die "Case7c — stale marker artifact_sha must fail the process-bound check closed"
+ok "Case7c (#1375) — stale marker artifact_sha fails the process-bound check closed"
+
+resource
+MERGE_SHA="target999"
+_mb=0
+box_git() { case "$*" in *merge-base*) _mb=$((_mb+1)); [ "$_mb" -ge 2 ] && return 0 || return 1;; esac; return 0; }
+probe_remote_head() { echo "newerhead"; }
+run_service_deploy() { return 0; }
+rollback_box() { return 0; }
+verify_web_service() { return 0; }
+probe_service_artifact_state() { printf 'artifact_sha=%s\nmain_pid=%s\n' "newerhead" "4242"; }
+box_ssh() { echo "9999"; }
+deploy_web_service "ralph-api"; DRC=$?
+[ "$DRC" -ne 0 ] || die "Case7d — marker/current MainPID drift must fail the process-bound check closed"
+ok "Case7d (#1375) — marker/current MainPID drift fails the process-bound check closed"
 
 # ── Case 8 (ISC-10): idempotency — box already CONTAINS merge_sha → verify-only ──
 resource
@@ -731,6 +786,7 @@ resource
 MERGE_SHA="failed-sha"; TOUCHED_HOSTS=""; TOUCHED_SERVICES=""
 DEPLOY_CALLS=0
 pull_and_assert() { PRIOR_SHA="prior-sha"; record_touched_host "$1"; return 0; }
+probe_remote_head() { echo "failed-sha"; }
 run_service_deploy() { DEPLOY_CALLS=$((DEPLOY_CALLS+1)); return 1; }
 rollback_box() { return 9; }
 DRC=0; deploy_web_service "ralph-dashboard" > "$WORK/case19b.out" || DRC=$?
@@ -842,5 +898,11 @@ grep -Fq "service: 'ralph-dashboard'" "$REPO_ROOT/dashboard/src/app/deploy-healt
 grep -Fq 'cat $REPO_LIVE/dashboard/.next/ralph-artifact-sha' "$SCRIPT" \
   || die "Case20 — autodeploy does not read dashboard artifact identity directly over SSH"
 ok "Case20 (#1080) — dashboard-local /deploy-health has an exact bypass; operator /health stays protected"
+
+# ── Case 21 (#1375): the whole suite made ZERO real ssh/scp calls to a live box ──
+if [ -s "$LIVE_SSH_LOG" ]; then
+  die "Case21 — live ssh/scp escape(s): $(cat "$LIVE_SSH_LOG")"
+fi
+ok "Case21 (#1375) — suite made ZERO live-box ssh/scp calls (guard log empty)"
 
 echo "═══ stub-harness PASSED ($PASS checks) ═══"
