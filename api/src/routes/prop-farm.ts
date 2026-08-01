@@ -12,6 +12,9 @@ import { computeDrawdownRemaining, getProfitTargetAmount } from '../lib/firm-rul
 const router = new Hono();
 router.use('*', authMiddleware);
 
+// Issue #1381: live_strategies is the source of truth for what a seat is running.
+// prop_farm_accounts attribution is retained only as historical fallback for seats
+// with no enabled strategy (for example, blown or closed accounts).
 router.get('/api/prop-farm/accounts', async (c) => {
   const status = c.req.query('status');
   const firm = c.req.query('firm');
@@ -19,36 +22,120 @@ router.get('/api/prop-farm/accounts', async (c) => {
   let query;
   if (status && firm) {
     query = sql`
-      SELECT pfa.*, w.name as winner_name, sa.name as sim_account_name
+      -- Derived attribution is aliased to DISTINCT derived_* names and applied to the
+      -- row in JS below. Emitting a second winner_id/strategy_type/instrument
+      -- alongside pfa.* would make correctness depend on the driver's duplicate-column
+      -- mapping order — behavior a mocked-sql unit test cannot pin.
+      SELECT pfa.*, w.name AS winner_name, sa.name AS sim_account_name,
+             ls.winner_id AS derived_winner_id,
+             ls.strategy_type_id AS derived_strategy_type,
+             ls.instrument_id AS derived_instrument,
+             ls.winner_name AS derived_winner_name,
+             (ls.id IS NOT NULL) AS strategy_attribution_derived
       FROM prop_farm_accounts pfa
       LEFT JOIN winners w ON w.id = pfa.winner_id
+      LEFT JOIN LATERAL (
+        SELECT ls.id, ls.winner_id, w2.strategy_type_id, w2.instrument_id, w2.name AS winner_name
+        FROM live_strategies ls
+        LEFT JOIN winners w2 ON w2.id = ls.winner_id
+        WHERE ls.sim_account_id = pfa.sim_account_id AND ls.is_enabled = TRUE
+          -- Seats are reused across account generations (sim 32 has carried pfa
+          -- 16/32/39/41). Without this guard a dead account inherits whatever the
+          -- seat runs TODAY, erasing what it was actually running when it died.
+          AND pfa.status NOT IN ('blown', 'closed')
+        ORDER BY ls.id
+        LIMIT 1
+      ) ls ON TRUE
       LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
       WHERE pfa.id NOT IN (1, 2) AND pfa.status = ${status} AND pfa.firm = ${firm}
       ORDER BY pfa.created_at DESC
     `;
   } else if (status) {
     query = sql`
-      SELECT pfa.*, w.name as winner_name, sa.name as sim_account_name
+      -- Derived attribution is aliased to DISTINCT derived_* names and applied to the
+      -- row in JS below. Emitting a second winner_id/strategy_type/instrument
+      -- alongside pfa.* would make correctness depend on the driver's duplicate-column
+      -- mapping order — behavior a mocked-sql unit test cannot pin.
+      SELECT pfa.*, w.name AS winner_name, sa.name AS sim_account_name,
+             ls.winner_id AS derived_winner_id,
+             ls.strategy_type_id AS derived_strategy_type,
+             ls.instrument_id AS derived_instrument,
+             ls.winner_name AS derived_winner_name,
+             (ls.id IS NOT NULL) AS strategy_attribution_derived
       FROM prop_farm_accounts pfa
       LEFT JOIN winners w ON w.id = pfa.winner_id
+      LEFT JOIN LATERAL (
+        SELECT ls.id, ls.winner_id, w2.strategy_type_id, w2.instrument_id, w2.name AS winner_name
+        FROM live_strategies ls
+        LEFT JOIN winners w2 ON w2.id = ls.winner_id
+        WHERE ls.sim_account_id = pfa.sim_account_id AND ls.is_enabled = TRUE
+          -- Seats are reused across account generations (sim 32 has carried pfa
+          -- 16/32/39/41). Without this guard a dead account inherits whatever the
+          -- seat runs TODAY, erasing what it was actually running when it died.
+          AND pfa.status NOT IN ('blown', 'closed')
+        ORDER BY ls.id
+        LIMIT 1
+      ) ls ON TRUE
       LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
       WHERE pfa.id NOT IN (1, 2) AND pfa.status = ${status}
       ORDER BY pfa.created_at DESC
     `;
   } else if (firm) {
     query = sql`
-      SELECT pfa.*, w.name as winner_name, sa.name as sim_account_name
+      -- Derived attribution is aliased to DISTINCT derived_* names and applied to the
+      -- row in JS below. Emitting a second winner_id/strategy_type/instrument
+      -- alongside pfa.* would make correctness depend on the driver's duplicate-column
+      -- mapping order — behavior a mocked-sql unit test cannot pin.
+      SELECT pfa.*, w.name AS winner_name, sa.name AS sim_account_name,
+             ls.winner_id AS derived_winner_id,
+             ls.strategy_type_id AS derived_strategy_type,
+             ls.instrument_id AS derived_instrument,
+             ls.winner_name AS derived_winner_name,
+             (ls.id IS NOT NULL) AS strategy_attribution_derived
       FROM prop_farm_accounts pfa
       LEFT JOIN winners w ON w.id = pfa.winner_id
+      LEFT JOIN LATERAL (
+        SELECT ls.id, ls.winner_id, w2.strategy_type_id, w2.instrument_id, w2.name AS winner_name
+        FROM live_strategies ls
+        LEFT JOIN winners w2 ON w2.id = ls.winner_id
+        WHERE ls.sim_account_id = pfa.sim_account_id AND ls.is_enabled = TRUE
+          -- Seats are reused across account generations (sim 32 has carried pfa
+          -- 16/32/39/41). Without this guard a dead account inherits whatever the
+          -- seat runs TODAY, erasing what it was actually running when it died.
+          AND pfa.status NOT IN ('blown', 'closed')
+        ORDER BY ls.id
+        LIMIT 1
+      ) ls ON TRUE
       LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
       WHERE pfa.id NOT IN (1, 2) AND pfa.firm = ${firm}
       ORDER BY pfa.created_at DESC
     `;
   } else {
     query = sql`
-      SELECT pfa.*, w.name as winner_name, sa.name as sim_account_name
+      -- Derived attribution is aliased to DISTINCT derived_* names and applied to the
+      -- row in JS below. Emitting a second winner_id/strategy_type/instrument
+      -- alongside pfa.* would make correctness depend on the driver's duplicate-column
+      -- mapping order — behavior a mocked-sql unit test cannot pin.
+      SELECT pfa.*, w.name AS winner_name, sa.name AS sim_account_name,
+             ls.winner_id AS derived_winner_id,
+             ls.strategy_type_id AS derived_strategy_type,
+             ls.instrument_id AS derived_instrument,
+             ls.winner_name AS derived_winner_name,
+             (ls.id IS NOT NULL) AS strategy_attribution_derived
       FROM prop_farm_accounts pfa
       LEFT JOIN winners w ON w.id = pfa.winner_id
+      LEFT JOIN LATERAL (
+        SELECT ls.id, ls.winner_id, w2.strategy_type_id, w2.instrument_id, w2.name AS winner_name
+        FROM live_strategies ls
+        LEFT JOIN winners w2 ON w2.id = ls.winner_id
+        WHERE ls.sim_account_id = pfa.sim_account_id AND ls.is_enabled = TRUE
+          -- Seats are reused across account generations (sim 32 has carried pfa
+          -- 16/32/39/41). Without this guard a dead account inherits whatever the
+          -- seat runs TODAY, erasing what it was actually running when it died.
+          AND pfa.status NOT IN ('blown', 'closed')
+        ORDER BY ls.id
+        LIMIT 1
+      ) ls ON TRUE
       LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
       WHERE pfa.id NOT IN (1, 2)
       ORDER BY pfa.created_at DESC
@@ -56,10 +143,25 @@ router.get('/api/prop-farm/accounts', async (c) => {
   }
 
   const accounts = await query;
-  const mapped = accounts.map((a: any) => ({
-    ...a,
-    drawdown_remaining: computeDrawdownRemaining(a.firm, a.account_size, a.current_balance),
-  }));
+  const mapped = accounts.map((a: any) => {
+    const {
+      derived_winner_id, derived_strategy_type, derived_instrument, derived_winner_name,
+      ...rest
+    } = a;
+    // #1381: the enabled live_strategies row wins. The stored prop_farm_accounts
+    // columns survive only when the seat has no enabled strategy — on a blown or
+    // closed account they are the historical record of what it was running when it
+    // died, and overwriting them with NULL would erase that.
+    const derived = a.strategy_attribution_derived === true;
+    return {
+      ...rest,
+      winner_id: derived ? derived_winner_id : rest.winner_id,
+      strategy_type: derived ? derived_strategy_type : rest.strategy_type,
+      instrument: derived ? derived_instrument : rest.instrument,
+      winner_name: derived ? derived_winner_name : rest.winner_name,
+      drawdown_remaining: computeDrawdownRemaining(a.firm, a.account_size, a.current_balance),
+    };
+  });
   return c.json(mapped);
 });
 

@@ -1,0 +1,200 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { resolve } from 'node:path';
+
+process.env.RALPH_API_INTERNAL_SECRET = 'prop-farm-attribution-test-secret-32!';
+let responses: any[][] = [];
+const queries: string[] = [];
+const queryValues: unknown[][] = [];
+const sql = ((parts: TemplateStringsArray, ...values: unknown[]) => {
+  queries.push(parts.join('?'));
+  queryValues.push(values);
+  return Promise.resolve(responses.shift() ?? []);
+}) as any;
+mock.module('../db', () => ({ sql }));
+const db = resolve(import.meta.dir, '..', '..', 'db.ts');
+mock.module(db, () => ({ sql }));
+mock.module(db.replace(/\.ts$/, ''), () => ({ sql }));
+
+// This focused route test needs only Hono's GET registration and middleware chain.
+// Mocking that small surface keeps the existing SQL-mock pattern self-contained
+// when dependencies are not installed in the checkout.
+class TestHono {
+  private middleware: Array<(c: any, next: () => Promise<Response>) => Promise<Response>> = [];
+  private routes = new Map<string, (c: any) => Promise<Response>>();
+
+  use(_path: string, handler: (c: any, next: () => Promise<Response>) => Promise<Response>) {
+    this.middleware.push(handler);
+  }
+
+  get(path: string, handler: (c: any) => Promise<Response>) {
+    this.routes.set(path, handler);
+  }
+
+  post(_path: string, _handler: (c: any) => Promise<Response>) {}
+  put(_path: string, _handler: (c: any) => Promise<Response>) {}
+  patch(_path: string, _handler: (c: any) => Promise<Response>) {}
+
+  async request(path: string, options: { headers?: Record<string, string> } = {}) {
+    const url = new URL(path, 'http://test');
+    const handler = this.routes.get(url.pathname);
+    if (!handler) return new Response('not found', { status: 404 });
+    const headers = new Headers(options.headers);
+    const c = {
+      req: {
+        method: 'GET',
+        url: url.toString(),
+        query: (key: string) => url.searchParams.get(key) ?? undefined,
+        header: (key: string) => headers.get(key) ?? undefined,
+      },
+      json: (body: unknown, status = 200) => Response.json(body, { status }),
+    };
+    const dispatch = async (index: number): Promise<Response> => {
+      if (index === this.middleware.length) return handler(c);
+      return this.middleware[index](c, () => dispatch(index + 1));
+    };
+    return dispatch(0);
+  }
+}
+mock.module('hono', () => ({ Hono: TestHono }));
+
+let router: any;
+const auth = { authorization: `Bearer ${process.env.RALPH_API_INTERNAL_SECRET}` };
+
+const liveAttributedAccount = {
+  id: 33,
+  firm: 'tradeify',
+  status: 'pa_active',
+  sim_account_id: 25,
+  account_size: 50000,
+  current_balance: 49000,
+  // The STORED prop_farm_accounts columns, carrying the real 2026-07-31 pfa 33 drift:
+  // the row says orb / MNQ.v.0 while the seat actually runs trend_crossover / GC.
+  winner_id: 117,
+  strategy_type: 'orb',
+  instrument: 'MNQ.v.0',
+  winner_name: 'Stale ORB MNQ',
+  // The DERIVED columns from the enabled live_strategies row on sim_account_id 25.
+  derived_winner_id: 902,
+  derived_strategy_type: 'trend_crossover',
+  derived_instrument: 'GC.v.0',
+  derived_winner_name: 'Trend Crossover GC',
+  strategy_attribution_derived: true,
+  sim_account_name: 'SimCT-Tradeify-2',
+};
+
+const historicalAccount = {
+  id: 34,
+  firm: 'bulenox',
+  status: 'blown',
+  sim_account_id: 26,
+  account_size: 50000,
+  current_balance: 47000,
+  winner_id: 117,
+  strategy_type: 'orb',
+  instrument: 'MNQ.v.0',
+  winner_name: 'Historical ORB MNQ',
+  // No enabled live_strategies row: the lateral contributes NULLs.
+  derived_winner_id: null,
+  derived_strategy_type: null,
+  derived_instrument: null,
+  derived_winner_name: null,
+  strategy_attribution_derived: false,
+  sim_account_name: 'SimCT-Bulenox-1',
+};
+
+beforeAll(async () => {
+  router = (await import('../prop-farm')).default;
+});
+
+beforeEach(() => {
+  responses = [];
+  queries.length = 0;
+  queryValues.length = 0;
+});
+
+afterAll(() => mock.restore());
+
+describe('prop-farm account strategy attribution', () => {
+  test('uses enabled live-strategy values rather than pfa 33-style stale attribution', async () => {
+    responses = [[liveAttributedAccount]];
+
+    const response = await router.request('/api/prop-farm/accounts', { headers: auth });
+    expect(response.status).toBe(200);
+    const [account] = await response.json();
+
+    expect(account.winner_id).toBe(902);
+    expect(account.strategy_type).toBe('trend_crossover');
+    expect(account.instrument).toBe('GC.v.0');
+    expect(account.winner_name).toBe('Trend Crossover GC');
+    expect(account.strategy_attribution_derived).toBe(true);
+    expect(account.strategy_type).not.toBe('orb');
+    expect(account.instrument).not.toBe('MNQ.v.0');
+    expect(account.winner_name).not.toBe('Stale ORB MNQ');
+    expect(account.drawdown_remaining).toBe(1000);
+    // The derived_* scratch columns are an internal transport, not part of the
+    // response contract the dashboard consumes.
+    expect(account).not.toHaveProperty('derived_winner_id');
+    expect(account).not.toHaveProperty('derived_strategy_type');
+    expect(account).not.toHaveProperty('derived_instrument');
+    expect(account).not.toHaveProperty('derived_winner_name');
+  });
+
+  test('retains stored historical attribution when a blown seat has no enabled strategy', async () => {
+    responses = [[historicalAccount]];
+
+    const response = await router.request('/api/prop-farm/accounts?status=blown', { headers: auth });
+    expect(response.status).toBe(200);
+    const [account] = await response.json();
+
+    expect(account.winner_id).toBe(117);
+    expect(account.strategy_type).toBe('orb');
+    expect(account.instrument).toBe('MNQ.v.0');
+    expect(account.winner_name).toBe('Historical ORB MNQ');
+    expect(account.strategy_attribution_derived).toBe(false);
+    expect(account.drawdown_remaining).toBe(-500);
+  });
+
+  test('keeps the deterministic enabled-live-strategy lateral in every filter branch', async () => {
+    const paths = [
+      '/api/prop-farm/accounts?status=pa_active&firm=bulenox',
+      '/api/prop-farm/accounts?status=pa_active',
+      '/api/prop-farm/accounts?firm=bulenox',
+      '/api/prop-farm/accounts',
+    ];
+    responses = paths.map(() => [liveAttributedAccount]);
+
+    for (const path of paths) {
+      const response = await router.request(path, { headers: auth });
+      expect(response.status).toBe(200);
+    }
+
+    expect(queries).toHaveLength(4);
+    expect(queryValues[0]).toEqual(['pa_active', 'bulenox']);
+    expect(queryValues[1]).toEqual(['pa_active']);
+    expect(queryValues[2]).toEqual(['bulenox']);
+    expect(queryValues[3]).toEqual([]);
+    for (const query of queries) {
+      expect(query).toContain('ls.winner_id AS derived_winner_id');
+      expect(query).toContain('ls.strategy_type_id AS derived_strategy_type');
+      expect(query).toContain('ls.instrument_id AS derived_instrument');
+      expect(query).toContain('(ls.id IS NOT NULL) AS strategy_attribution_derived');
+      expect(query).toContain('LEFT JOIN LATERAL');
+      expect(query).toContain('FROM live_strategies ls');
+      expect(query).toContain('LEFT JOIN winners w2 ON w2.id = ls.winner_id');
+      expect(query).toContain('ls.sim_account_id = pfa.sim_account_id AND ls.is_enabled = TRUE');
+      // A dead account must not inherit the CURRENT occupant of a reused seat
+      // (sim 32 has carried pfa 16/32/39/41). Verified against prod rows: without
+      // this guard closed pfa 39 rendered as orb/MYM.v.0 instead of stoch_pop/SI.v.0.
+      expect(query).toContain("AND pfa.status NOT IN ('blown', 'closed')");
+      expect(query).toContain('ORDER BY ls.id');
+      expect(query).toContain('LIMIT 1');
+      expect(query).toContain('SELECT pfa.*');
+      // Regression guard: never re-introduce a second column literally named
+      // winner_id/strategy_type/instrument next to pfa.* — that would hand
+      // correctness back to the driver's duplicate-column mapping order.
+      expect(query).not.toContain('AS winner_id');
+      expect(query).not.toContain('AS strategy_type');
+      expect(query).not.toContain('AS instrument');
+    }
+  });
+});
