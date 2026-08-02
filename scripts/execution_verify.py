@@ -183,6 +183,13 @@ DEFAULT_FILL_DELTA_TAIL_MULT = 4.0
 # matched 11-13; a 20-pair floor needs ~2 fills in the top decile before the tail can gate.
 DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED = 20
 
+# #1393: min-matched EVIDENCE floor on the median fill-delta gate. Bootstrap measurement on the
+# 43-seat labeled corpus found point-median false-fire rates falling from 18.70% at N=10 to 12.40%
+# at N=20 while power rises slightly (69.81% -> 71.02%). This deliberately differs from #1178's
+# tail-floor no-op: a below-floor median BAND breach DEFERS rather than skips, because skipping the
+# median gate would let a 10..19-pair seat reach execution_verified with no fill-delta gate at all.
+DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED = 20
+
 # #1248 (M1): BRACKET_FLIP tolerance, in ticks, for matching a realized move against a configured
 # bracket leg. The geometry is EXACT on real data — seat 588's ES trend_mtf pair moves +32.00t
 # (== tp_ticks) on the backtest side and -31.00t (== -sl_ticks) live, to the tick — so this only
@@ -1380,7 +1387,12 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                              bracket_flip_excluded=False,
                              bracket_flip_asymmetry_max=DEFAULT_BRACKET_FLIP_ASYMMETRY_MAX,
                              bracket_flip_asymmetry_min_flips=(
-                                 DEFAULT_BRACKET_FLIP_ASYMMETRY_MIN_FLIPS)) -> (str, str):
+                                 DEFAULT_BRACKET_FLIP_ASYMMETRY_MIN_FLIPS),
+                             # #1393: unlike the #1178 tail floor, a below-floor median breach
+                             # DEFERS rather than skips so insufficient evidence never certifies.
+                             # Kept at the very end for positional-caller compatibility.
+                             fill_delta_median_min_matched=(
+                                 DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED)) -> (str, str):
     """
     Convert accumulated fidelity counts into a fail-safe execution_status verdict.
 
@@ -1520,6 +1532,22 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
         for _leg, _median_delta in (("entry", median_entry_fill_delta_ticks),
                                     ("exit", median_exit_fill_delta_ticks)):
             if _median_delta is not None and abs(float(_median_delta)) > float(max_fill_delta_ticks):
+                # #1393: do NOT copy #1178's tail-floor no-op here. The tail guard can safely
+                # wait because this median gate still runs; skipping THIS gate would certify a
+                # 10..19-pair breach with no fill-delta gate at all. The measured N=12 point-
+                # median false-fire rate is ~17%, so defer until the center has 20 pairs.
+                if matched < int(fill_delta_median_min_matched):
+                    return ("verifying",
+                            f"defer: median {_leg} fill delta {float(_median_delta):+.2f} ticks "
+                            f"exceeds +/-{float(max_fill_delta_ticks):.2f} band on only {matched} "
+                            f"matched trade(s), below the {int(fill_delta_median_min_matched)}-pair "
+                            f"median-gate evidence floor — a {matched}-sample median of this fleet's "
+                            f"fill-delta distribution false-fires ~17% of the time on a seat whose "
+                            f"true median is inside the band (#1393), so this is insufficient evidence "
+                            f"to demote; accruing more pairs (P&L-orthogonal fidelity; "
+                            f"entry {_fmt_leg(median_entry_fill_delta_ticks, median_entry_fill_delta_ticks_raw)} "
+                            f"exit {_fmt_leg(median_exit_fill_delta_ticks, median_exit_fill_delta_ticks_raw, median_exit_fill_delta_ticks_adj)}{_fmt_models()}; "
+                            f"{_fmt_flips()})")
                 return ("exec_failed",
                         f"exec_failed: median {_leg} fill delta {float(_median_delta):+.2f} ticks "
                         f"exceeds +/-{float(max_fill_delta_ticks):.2f} band over {matched} matched "
@@ -2581,6 +2609,8 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             # #1178: min-matched floor on the #9b tail guard (small-N p95 outlier-sensitivity).
             fill_delta_tail_min_matched=getattr(
                 args, "fill_delta_tail_min_matched", DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED),
+            fill_delta_median_min_matched=getattr(
+                args, "fill_delta_median_min_matched", DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED),
             median_exit_fill_delta_ticks_adj=acc.get("median_exit_fill_delta_ticks_adj"),
             exit_model_selected=acc.get("exit_model_selected"),
             exit_model_evidence=(acc.get("n_exit_bracket"), acc.get("n_exit_flatten"),
@@ -2639,6 +2669,13 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             # input, surfaced so a seat creeping toward the tail threshold is watchable in dry-runs.
             "entry_fill_delta_p95_ticks": acc.get("entry_fill_delta_p95_ticks"),
             "exit_fill_delta_p95_ticks": acc.get("exit_fill_delta_p95_ticks"),
+            # #1393: this floor is diagnostic-only like #1178's tail floor (no DB column).
+            # Its active state lets a deferred median breach be audited after the run.
+            "fill_delta_median_min_matched": getattr(
+                args, "fill_delta_median_min_matched", DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED),
+            "median_gate_active": bool(
+                acc["matched"] >= int(getattr(
+                    args, "fill_delta_median_min_matched", DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED))),
             "median_exit_fill_delta_ticks_adj": acc.get("median_exit_fill_delta_ticks_adj"),
             "entry_fill_delta_p95_ticks_raw": acc.get("entry_fill_delta_p95_ticks_raw"),
             "exit_fill_delta_p95_ticks_raw": acc.get("exit_fill_delta_p95_ticks_raw"),
@@ -3055,6 +3092,8 @@ def _historical_row_record(seat, result):
         # full #1244 run. The p95 pair below was already missing; add it with the new keys.
         "entry_fill_delta_p95_ticks": result.get("entry_fill_delta_p95_ticks"),
         "exit_fill_delta_p95_ticks": result.get("exit_fill_delta_p95_ticks"),
+        "fill_delta_median_min_matched": result.get("fill_delta_median_min_matched"),
+        "median_gate_active": result.get("median_gate_active"),
         "median_exit_fill_delta_ticks_adj": result.get("median_exit_fill_delta_ticks_adj"),
         "entry_fill_delta_p95_ticks_raw": result.get("entry_fill_delta_p95_ticks_raw"),
         "exit_fill_delta_p95_ticks_raw": result.get("exit_fill_delta_p95_ticks_raw"),
@@ -3410,6 +3449,13 @@ def _parse_args(argv=None):
                              "worst fill at small N), so the tail check is a no-op (p95 recorded as a "
                              "diagnostic; median + coverage/unmatched-live gates still apply). "
                              "Default = 20.")
+    parser.add_argument("--fill-delta-median-min-matched", type=int,
+                        default=DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED,
+                        dest="fill_delta_median_min_matched",
+                        help="#1393: min matched round-trips before a median fill-delta band "
+                             "breach can exec_fail. Below this floor a breach DEFERS (rather "
+                             "than skipping the median gate) so a 10..19-pair seat cannot "
+                             "reach execution_verified without fill-delta evidence. Default = 20.")
     parser.add_argument("--legacy-timing-envelope", action="store_true",
                         help="#1323 step 2: judge tier TIMING against the bar-wide pairing "
                              "window again (pre-#1323-step-2 behaviour, under which a "
@@ -3894,6 +3940,7 @@ def main(argv=None):
           f"fidelity_fraction={getattr(args, 'fidelity_fraction', DEFAULT_FIDELITY_FRACTION)} "
           f"min_live_pnl={getattr(args, 'min_live_pnl', DEFAULT_MIN_LIVE_PNL)} "
           f"max_fill_delta_ticks={getattr(args, 'max_fill_delta_ticks', DEFAULT_MAX_FILL_DELTA_TICKS)} "
+          f"fill_delta_median_min_matched={getattr(args, 'fill_delta_median_min_matched', DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED)} "
           f"cross_seat_fills={getattr(args, 'cross_seat_fills', False)} dry_run={args.dry_run}")
 
     if getattr(args, "historical_rescore", False):

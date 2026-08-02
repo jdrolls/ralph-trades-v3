@@ -70,7 +70,14 @@ def test_1_faithful_but_unprofitable_verifies():
 
 def test_2_fill_delta_drift_still_fails():
     # The median CENTER fidelity check (#8) is kept: entry median at band+1 exec_fails.
-    status, reason = _verdict(median_entry_fill_delta_ticks=BAND + 1)
+    # #1393: matched raised 12 -> 25 so the seat clears the median gate's new evidence floor
+    # (DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED = 20). At the old default matched=12 this same
+    # breach now DEFERS rather than exec_failing — a 12-sample median of the measured fleet
+    # fill-delta distribution false-fires ~17% of the time on a seat whose true median is
+    # inside the band. That below-floor defer is asserted in
+    # test_execution_verify_median_min_matched.py; this test pins that a breach on ADEQUATE
+    # evidence still fails, which is the property #8 exists for.
+    status, reason = _verdict(matched=25, t1=25, median_entry_fill_delta_ticks=BAND + 1)
     assert status == "exec_failed", reason
     assert "median entry fill delta" in reason
 

@@ -1,0 +1,325 @@
+{
+  "config": {
+    "band_ticks": 8.0,
+    "ci_counterfactual": true,
+    "matched_grid": [
+      6,
+      8,
+      10,
+      12,
+      15,
+      20,
+      25,
+      30,
+      40
+    ],
+    "min_seat_pairs": 10,
+    "seed": 1393,
+    "trials": 4000
+  },
+  "corpus": {
+    "rows": 1160
+  },
+  "dispersion_attribution": {
+    "all": {
+      "max": 1782.0,
+      "median": -0.45255,
+      "min": -2054.6332,
+      "n": 2320,
+      "p25": -7.4005,
+      "p75": 0.1493,
+      "p95_abs": 206.4846
+    },
+    "by_label": {
+      "BRACKET_FLIP": {
+        "max": 1782.0,
+        "median": 2.9698,
+        "min": -313.8293,
+        "n": 156,
+        "p25": -17.6359,
+        "p75": 138.0,
+        "p95_abs": 411.0
+      },
+      "FRAME_OFFSET": {
+        "max": 340.3601,
+        "median": -0.0,
+        "min": -621.1079,
+        "n": 552,
+        "p25": -16.8997,
+        "p75": 0.0,
+        "p95_abs": 181.475
+      },
+      "GENUINE_SLIPPAGE": {
+        "max": 1308.0,
+        "median": -0.5771,
+        "min": -1896.0397,
+        "n": 1490,
+        "p25": -4.2855,
+        "p75": 0.0107,
+        "p95_abs": 83.3317
+      },
+      "MIS_PAIRED": {
+        "max": 470.0,
+        "median": -59.313950000000006,
+        "min": -2054.6332,
+        "n": 122,
+        "p25": -216.753,
+        "p75": -6.5854,
+        "p95_abs": 567.5993
+      }
+    },
+    "skipped_leg_observations": 0,
+    "tail_attribution": [
+      {
+        "by_label": {
+          "BRACKET_FLIP": {
+            "n": 117,
+            "share": 0.13588850174216027
+          },
+          "FRAME_OFFSET": {
+            "n": 250,
+            "share": 0.29036004645760743
+          },
+          "GENUINE_SLIPPAGE": {
+            "n": 391,
+            "share": 0.454123112659698
+          },
+          "MIS_PAIRED": {
+            "n": 103,
+            "share": 0.11962833914053426
+          }
+        },
+        "n_tail": 861,
+        "threshold_ticks": 8
+      },
+      {
+        "by_label": {
+          "BRACKET_FLIP": {
+            "n": 105,
+            "share": 0.16030534351145037
+          },
+          "FRAME_OFFSET": {
+            "n": 199,
+            "share": 0.30381679389312977
+          },
+          "GENUINE_SLIPPAGE": {
+            "n": 254,
+            "share": 0.38778625954198476
+          },
+          "MIS_PAIRED": {
+            "n": 97,
+            "share": 0.1480916030534351
+          }
+        },
+        "n_tail": 655,
+        "threshold_ticks": 16
+      },
+      {
+        "by_label": {
+          "BRACKET_FLIP": {
+            "n": 96,
+            "share": 0.183206106870229
+          },
+          "FRAME_OFFSET": {
+            "n": 162,
+            "share": 0.30916030534351147
+          },
+          "GENUINE_SLIPPAGE": {
+            "n": 180,
+            "share": 0.3435114503816794
+          },
+          "MIS_PAIRED": {
+            "n": 86,
+            "share": 0.16412213740458015
+          }
+        },
+        "n_tail": 524,
+        "threshold_ticks": 32
+      },
+      {
+        "by_label": {
+          "BRACKET_FLIP": {
+            "n": 66,
+            "share": 0.16541353383458646
+          },
+          "FRAME_OFFSET": {
+            "n": 133,
+            "share": 0.3333333333333333
+          },
+          "GENUINE_SLIPPAGE": {
+            "n": 121,
+            "share": 0.3032581453634085
+          },
+          "MIS_PAIRED": {
+            "n": 79,
+            "share": 0.19799498746867167
+          }
+        },
+        "n_tail": 399,
+        "threshold_ticks": 50
+      },
+      {
+        "by_label": {
+          "BRACKET_FLIP": {
+            "n": 54,
+            "share": 0.21176470588235294
+          },
+          "FRAME_OFFSET": {
+            "n": 73,
+            "share": 0.28627450980392155
+          },
+          "GENUINE_SLIPPAGE": {
+            "n": 66,
+            "share": 0.25882352941176473
+          },
+          "MIS_PAIRED": {
+            "n": 62,
+            "share": 0.24313725490196078
+          }
+        },
+        "n_tail": 255,
+        "threshold_ticks": 100
+      }
+    ]
+  },
+  "median_gate_noise": {
+    "ci_rank_by_matched": {
+      "10": 2,
+      "12": 3,
+      "15": 4,
+      "20": 6,
+      "25": 8,
+      "30": 10,
+      "40": 14,
+      "6": 1,
+      "8": 1
+    },
+    "grid": [
+      {
+        "false_positive_ci": 0.003398148148148148,
+        "false_positive_point": 0.24960185185185185,
+        "matched": 6,
+        "power_ci": 0.03370833333333333,
+        "power_point": 0.7275208333333334,
+        "truth_fail_seats": 12,
+        "truth_pass_seats": 27
+      },
+      {
+        "false_positive_ci": 0.0006018518518518519,
+        "false_positive_point": 0.21072222222222223,
+        "matched": 8,
+        "power_ci": 0.010604166666666666,
+        "power_point": 0.7104166666666667,
+        "truth_fail_seats": 12,
+        "truth_pass_seats": 27
+      },
+      {
+        "false_positive_ci": 0.0014351851851851852,
+        "false_positive_point": 0.1869814814814815,
+        "matched": 10,
+        "power_ci": 0.029083333333333333,
+        "power_point": 0.6980625,
+        "truth_fail_seats": 12,
+        "truth_pass_seats": 27
+      },
+      {
+        "false_positive_ci": 0.0027314814814814814,
+        "false_positive_point": 0.16615740740740742,
+        "matched": 12,
+        "power_ci": 0.05364583333333333,
+        "power_point": 0.7000833333333333,
+        "truth_fail_seats": 12,
+        "truth_pass_seats": 27
+      },
+      {
+        "false_positive_ci": 0.002,
+        "false_positive_point": 0.13783333333333334,
+        "matched": 15,
+        "power_ci": 0.056999999999999995,
+        "power_point": 0.6859791666666667,
+        "truth_fail_seats": 12,
+        "truth_pass_seats": 27
+      },
+      {
+        "false_positive_ci": 0.002435185185185185,
+        "false_positive_point": 0.124,
+        "matched": 20,
+        "power_ci": 0.078625,
+        "power_point": 0.7101666666666666,
+        "truth_fail_seats": 12,
+        "truth_pass_seats": 27
+      },
+      {
+        "false_positive_ci": 0.0018333333333333333,
+        "false_positive_point": 0.10192592592592592,
+        "matched": 25,
+        "power_ci": 0.09191666666666666,
+        "power_point": 0.7201666666666666,
+        "truth_fail_seats": 12,
+        "truth_pass_seats": 27
+      },
+      {
+        "false_positive_ci": 0.0018055555555555557,
+        "false_positive_point": 0.09945370370370371,
+        "matched": 30,
+        "power_ci": 0.10214583333333332,
+        "power_point": 0.73075,
+        "truth_fail_seats": 12,
+        "truth_pass_seats": 27
+      },
+      {
+        "false_positive_ci": 0.0013703703703703703,
+        "false_positive_point": 0.0833425925925926,
+        "matched": 40,
+        "power_ci": 0.12166666666666666,
+        "power_point": 0.7518333333333334,
+        "truth_fail_seats": 12,
+        "truth_pass_seats": 27
+      }
+    ],
+    "truth_fail_seats": [
+      255,
+      256,
+      258,
+      375,
+      386,
+      401,
+      404,
+      441,
+      456,
+      502,
+      567,
+      596
+    ],
+    "truth_pass_seats": [
+      253,
+      287,
+      294,
+      311,
+      321,
+      323,
+      365,
+      379,
+      391,
+      400,
+      416,
+      417,
+      419,
+      426,
+      433,
+      434,
+      444,
+      446,
+      462,
+      484,
+      485,
+      489,
+      491,
+      505,
+      563,
+      588,
+      620
+    ]
+  },
+  "schema_version": "median-gate-min-matched/v1"
+}
