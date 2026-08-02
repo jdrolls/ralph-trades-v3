@@ -136,3 +136,32 @@ def test_j_seat_kind_is_needs_review_not_finding():
     )
     assert rollup["needs_review"] == 1
     assert rollup["findings"] == 0
+
+
+def test_closed_mirror_with_null_blown_date_is_degraded_not_category_f():
+    records = pma.build_copy_trade_parity_records(
+        [_source_position(status="closed", blown_date=None)], _negative_mirror_roundtrip()
+    )
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "G_DATA_QUALITY_DEGRADED"
+    assert records[0]["degraded_cause"] == "mirror_account_terminal"
+    assert "[MIRROR ACCOUNT TERMINAL]" in records[0]["degraded_reason"]
+    assert "as of None" not in records[0]["degraded_reason"]
+
+
+def test_closed_mirror_null_blown_date_excluded_from_findings():
+    findings = pma.build_copy_trade_parity_findings(
+        [_source_position(status="closed", blown_date=None)], _negative_mirror_roundtrip()
+    )
+
+    assert findings == []
+
+
+def test_undated_terminal_admitted_only_for_current_generation_sql():
+    source = inspect.getsource(pma.load_copy_trade_parity_records)
+
+    assert "pfa.blown_date IS NULL" in source
+    assert "NOT EXISTS" in source
+    assert "newer.sim_account_id = pfa.sim_account_id" in source
+    assert "pfa.created_at::date <= :target_date" in source
