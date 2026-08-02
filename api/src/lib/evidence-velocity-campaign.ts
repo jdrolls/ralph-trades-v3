@@ -65,6 +65,25 @@ const LOW_FREQUENCY_SHARE_TOLERANCE = 0.05;
 // Keep in sync with scripts/archetype_catalog.py::_state(): #1148 makes firm
 // availability a soft research attribute, not a lifecycle terminator.
 export const CATALOG_SOFT_BLOCKERS: ReadonlySet<string> = new Set(['no_supply', 'no_edge_validated', 'firm_unavailable']);
+/** #1100 AC-9: the ONLY blocker literals that excuse a candidate-backed key from
+ *  certification — a constraint the campaign cannot resolve by doing more work.
+ *  Closed allowlist: an unrecognised literal NEVER excuses a key (fail-closed). */
+export const EXTERNAL_COMPLETION_BLOCKERS: ReadonlySet<string> = new Set(['firm_unavailable']);
+/** A target's projected blockers union TWO independently-authored vocabularies —
+ *  the catalog producer's (scripts/archetype_catalog.py) and the allocator plan's
+ *  (evidence_velocity_target_blockers) — plus the derived `identity_unavailable`.
+ *  Both are enumerated here from the live catalog and the latest persisted plan; a
+ *  literal outside this set means one of those producers drifted past the gate, so
+ *  the gate no longer knows whether it names an external constraint or open work. */
+export const KNOWN_CATALOG_BLOCKERS: ReadonlySet<string> = new Set([
+  ...EXTERNAL_COMPLETION_BLOCKERS,
+  // archetype_catalog.py lifecycle blockers
+  'no_supply', 'no_edge_validated', 'roll', 'enrollment_guard',
+  // evidence_velocity_target_blockers (allocator plan) blockers
+  'candidate_supply', 'blocked_data', 'edge_legality', 'session_legality', 'stop_legality', 'lane_over_capacity',
+  // derived by targetProjection from archetype_catalog_targets.identity_unavailable
+  'identity_unavailable',
+]);
 const number = (value: unknown, fallback = 0) => Number.isFinite(Number(value)) ? Number(value) : fallback;
 const asDate = (value: unknown) => {
   const parsed = value ? new Date(String(value)) : null;
@@ -173,9 +192,38 @@ function targetProjection(target: Record<string, any>, persisted: string[], now:
     },
     velocity: { per_day: velocityPerDay, source: 'max_edge_candidate_usable_velocity' },
     forecast: { projected_days, projected_date: projected_days === null ? null : new Date(now.getTime() + projected_days * 86_400_000).toISOString() },
-    current_lanes: number(target.current_lanes), blockers: allBlockers,
-    persisted_blockers: persisted,
+    current_lanes: number(target.current_lanes), candidate_supply: number(target.candidate_supply),
+    edge_validated_supply: number(target.edge_validated_supply), candidate_backed: number(target.candidate_supply) > 0,
+    blockers: allBlockers, persisted_blockers: persisted,
   };
+}
+
+/** #1100 AC-9. `candidate_backed_keys` is the FULL pre-exclusion population: an
+ *  externally-blocked key stays counted and named, never subtracted, so the claim
+ *  can never be satisfied by emptying its own input set. */
+function completionProjection(exact: Array<{ key: string; candidate_backed: boolean; lifecycle: string; blockers: string[] }>, certifiedKeys: ReadonlySet<string>) {
+  const candidateBackedTargets = exact.filter((target) => target.candidate_backed === true);
+  const candidateBackedByKey = new Map<string, typeof candidateBackedTargets>();
+  for (const target of candidateBackedTargets) candidateBackedByKey.set(target.key, [...(candidateBackedByKey.get(target.key) ?? []), target]);
+  const candidateBackedKeys = [...candidateBackedByKey.keys()].sort();
+  const certifiedCandidateBackedKeys = candidateBackedKeys.filter((key) => certifiedKeys.has(key));
+  // EVERY candidate-backed target of the key must carry an external blocker — one
+  // uncovered target leaves the key as open campaign work.
+  const externallyBlockedKeys = candidateBackedKeys.filter((key) => !certifiedKeys.has(key)
+    && (candidateBackedByKey.get(key) ?? []).every((target) => target.blockers.some((blocker) => EXTERNAL_COMPLETION_BLOCKERS.has(blocker))));
+  const externallyBlockedSet = new Set(externallyBlockedKeys);
+  const unresolvedKeys = candidateBackedKeys.filter((key) => !certifiedKeys.has(key) && !externallyBlockedSet.has(key));
+  const unknownBlockers = [...new Set(exact.flatMap((target) => target.blockers)
+    .filter((blocker) => !KNOWN_CATALOG_BLOCKERS.has(blocker)))].sort();
+  const reason = candidateBackedKeys.length === 0 ? 'no_candidate_backed_keys'
+    : unresolvedKeys.length === 0 ? 'ok' : 'unresolved_candidate_backed_keys';
+  const claimable = candidateBackedKeys.length > 0 && unresolvedKeys.length === 0;
+  return { claimable, reason, candidate_backed_keys: candidateBackedKeys.length,
+    certified_candidate_backed_keys: certifiedCandidateBackedKeys.length,
+    externally_blocked_keys: externallyBlockedKeys.length, unresolved_keys: unresolvedKeys.length,
+    unresolved_sample: unresolvedKeys.slice(0, 20),
+    ...(unresolvedKeys.length > 20 ? { unresolved_truncated: true } : {}),
+    external_blocker_allowlist: [...EXTERNAL_COMPLETION_BLOCKERS].sort(), unknown_blockers: unknownBlockers };
 }
 
 /**
@@ -286,6 +334,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     throw new Error(`snapshot denominator ${input.snapshot.current_denominator} != projected keys ${uniqueKeys.length}`);
   }
   const certifiedKeys = [...new Set(exact.filter((target) => target.lifecycle === 'certified').map((target) => target.key))];
+  const completion = completionProjection(exact, new Set(certifiedKeys));
   const catalogCertifiedKeys = [...new Set((input.targets ?? [])
     .filter((target) => String(target.lifecycle_status) === 'certified')
     .map((target) => String(target.key)))].sort();
@@ -402,6 +451,17 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       evidence: { armed_stage: activation.armed_stage, armed_mode: activation.armed_mode,
         out_of_order: activation.out_of_order, registry_complete: activation.complete } },
     { id: 'identity_available', blocking: true, ok: identityAvailable, evidence: { unavailable_target_ids: exact.filter((target) => target.identity_unavailable).map((target) => target.target_id) } },
+    // Zero candidate-backed keys makes the completion claim vacuously satisfiable, and an
+    // unclassified blocker literal silently redefines what "externally blocked" means. Both
+    // are evidence-integrity stop conditions; both read ok against the live catalog today.
+    // `completion.claimable` itself is deliberately NOT a check — an incomplete campaign is
+    // the expected daily state, and a permanently-false check would pin `overall: blocked`
+    // and drown the real stop conditions in `alerts`.
+    { id: 'completion_claim_evidence_non_vacuous', blocking: true, ok: completion.candidate_backed_keys > 0,
+      evidence: { candidate_backed_keys: completion.candidate_backed_keys, exact_targets: exact.length, unique_keys: uniqueKeys.length } },
+    { id: 'completion_blocker_vocabulary_known', blocking: true, ok: completion.unknown_blockers.length === 0,
+      evidence: { unknown_blockers: completion.unknown_blockers, known_blockers: [...KNOWN_CATALOG_BLOCKERS].sort(),
+        external_blocker_allowlist: [...EXTERNAL_COMPLETION_BLOCKERS].sort() } },
   ];
   const alertId: Record<string, string> = {
     producer_freshness_max_age_26h: 'stale_or_missing_producer_evidence',
@@ -415,6 +475,8 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     issue_1097_remediation_or_canary_required: 'issue_1097_remediation_or_canary_unavailable',
     observe_only_current_mode: 'activation_not_observe_only',
     activation_stage_chain_contiguous: 'activation_stage_armed_above_prerequisite',
+    completion_claim_evidence_non_vacuous: 'completion_claim_evidence_vacuous',
+    completion_blocker_vocabulary_known: 'completion_blocker_vocabulary_drift',
   };
   const alerts = checks.filter((check) => !check.ok).map((check) => alertId[check.id] ?? check.id);
   const stop_conditions = checks.filter((check) => check.blocking && !check.ok).map((check) => check.id);
@@ -425,8 +487,12 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       current: number(input.snapshot.current_denominator), delta: number(input.snapshot.denominator_delta),
       unique_keys: uniqueKeys.length, exact_targets: exact.length, certified_unique_keys: certifiedKeys.length,
       catalog_certified_count: catalogCertifiedKeys.length,
-      completion_percentage: uniqueKeys.length ? (certifiedKeys.length / uniqueKeys.length) * 100 : 0 },
-    lanes, states, blockers, targets: { total: exact.length, limit, offset, items: exact.slice(offset, offset + limit) },
+      completion_percentage: uniqueKeys.length ? (certifiedKeys.length / uniqueKeys.length) * 100 : 0,
+      candidate_backed_keys: completion.candidate_backed_keys,
+      candidate_backed_certified_keys: completion.certified_candidate_backed_keys,
+      candidate_backed_completion_percentage: completion.candidate_backed_keys
+        ? (completion.certified_candidate_backed_keys / completion.candidate_backed_keys) * 100 : 0 },
+    completion, lanes, states, blockers, targets: { total: exact.length, limit, offset, items: exact.slice(offset, offset + limit) },
     fingerprint_history: projectedHistory,
     supersession: {
       events_total: supersessionEvents.length,
@@ -467,7 +533,8 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       simultaneous_safe_capacity_required: true,
       safe_capacity_ceiling_exceeded: true,
       issue_1097_remediation_or_canary_required: true, observe_only_current_mode: true, identity_available: true,
-      activation_stage_chain_contiguous: true },
+      activation_stage_chain_contiguous: true, completion_claim_evidence_non_vacuous: true,
+      completion_blocker_vocabulary_known: true },
       checks, alerts, stop_conditions },
     activation_readiness: { observe_only: observeOnly, ready: overall === 'healthy' && observeOnly, blockers: stop_conditions,
       registry_complete: activation.complete, unknown_modes: activation.unknown_modes,
