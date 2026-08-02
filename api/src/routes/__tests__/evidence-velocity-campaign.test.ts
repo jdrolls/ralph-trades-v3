@@ -24,7 +24,7 @@ function target(key: string, extra: Record<string, unknown> = {}) {
   return { key, target_id: `target-${key}`, target_identity: { strategy_type_id: `s-${key}`, instrument_id: 'MNQ.v.0' },
     strategy_type_id: `s-${key}`, instrument_id: 'MNQ.v.0', strategy_category: 'breakout', identity_unavailable: false,
     execution_fingerprint: `fp-${key}`, fingerprint_schema_version: 'execution-fingerprint/v1', lifecycle_status: 'certifying', lane: 3,
-    blockers: [], pooled_matched: 8, pooled_regimes: 2, distinct_seats: 2, verified_seats: 1,
+    blockers: [], candidate_supply: 0, edge_validated_supply: 0, pooled_matched: 8, pooled_regimes: 2, distinct_seats: 2, verified_seats: 1,
     current_status: 'archetype_unverified', latest_event_type: 'observed', latest_event_lifecycle: 'certifying',
     velocity_per_day: 2, current_lanes: 3, certificate_evidence_current: true, certificate_granted_at: null, ...extra };
 }
@@ -305,8 +305,9 @@ describe('authenticated evidence-velocity campaign projection', () => {
       certified_key_not_superseded_after_certificate: true, certified_numerator_reconciles_with_catalog: true,
       low_frequency_target_share: 0.25, low_frequency_share_tolerance: 0.05,
       simultaneous_safe_capacity_required: true, issue_1097_remediation_or_canary_required: true,
-      observe_only_current_mode: true, identity_available: true, activation_stage_chain_contiguous: true });
-    expect(body.slo.checks).toHaveLength(16);
+      observe_only_current_mode: true, identity_available: true, activation_stage_chain_contiguous: true,
+      completion_claim_evidence_non_vacuous: true, completion_blocker_vocabulary_known: true });
+    expect(body.slo.checks).toHaveLength(18);
     expect(body.slo.checks.every((check: any) => typeof check.id === 'string' && typeof check.blocking === 'boolean' && 'ok' in check && 'evidence' in check)).toBe(true);
     expect(body.slo.stop_conditions).toEqual(expect.arrayContaining([
       'controller_mutations_per_day_at_most_10',
@@ -428,6 +429,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(queries[14]).toContain('FROM campaign_activation_transitions');
     expect(queries[0]).toContain('FROM archetype_catalog_snapshots');
     expect(queries[1]).toContain('FROM archetype_catalog_targets');
+    expect(queries[1]).toContain('t.candidate_supply,t.edge_validated_supply');
     expect(queries[2]).toContain('FROM archetype_certificate_events');
     expect(queries[3]).toContain('FROM evidence_velocity_plans');
     expect(queries[4]).toContain('FROM evidence_velocity_actions');
@@ -553,6 +555,97 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(queries[2]).toContain('AS schema_version_current');
     expect(queries[2]).toContain('AS fingerprint_in_current_catalog');
     expect(queries[2]).toContain('WHERE t.snapshot_id=? AND t.archetype_key=e.archetype_key\n        ) ORDER BY');
+  });
+});
+
+describe('#1100 AC-9 completion claim gate', () => {
+  test('counts an uncertified candidate-backed key without an external blocker as unresolved', async () => {
+    const body = await campaign(healthyResponses({ targets: [target('unresolved', { candidate_supply: 1 })] }));
+    expect(body.completion).toMatchObject({ claimable: false, reason: 'unresolved_candidate_backed_keys',
+      candidate_backed_keys: 1, unresolved_keys: 1, unresolved_sample: ['unresolved'] });
+  });
+
+  test('retains a fully externally blocked candidate-backed key in the completion population', async () => {
+    const body = await campaign(healthyResponses({ targets: [target('external', { candidate_supply: 1, blockers: ['firm_unavailable'] })] }));
+    expect(body.completion).toMatchObject({ candidate_backed_keys: 1, externally_blocked_keys: 1,
+      unresolved_keys: 0, unresolved_sample: [] });
+  });
+
+  test('fails closed when only one candidate-backed target for a key carries an external blocker', async () => {
+    const body = await campaign(healthyResponses({ targets: [
+      target('partial', { target_id: 'target-partial-blocked', candidate_supply: 1, blockers: ['firm_unavailable'] }),
+      target('partial', { target_id: 'target-partial-unblocked', candidate_supply: 1 }),
+    ] }));
+    expect(body.completion).toMatchObject({ candidate_backed_keys: 1, externally_blocked_keys: 0,
+      unresolved_keys: 1, unresolved_sample: ['partial'] });
+  });
+
+  test('allows a completion claim when every candidate-backed key is certified', async () => {
+    const grantedAt = new Date(now.getTime() - 3_600_000).toISOString();
+    const body = await campaign(healthyResponses({ targets: [
+      target('certified-a', { candidate_supply: 1, lifecycle_status: 'certified', current_status: 'archetype_verified', latest_event_lifecycle: 'certified', certificate_granted_at: grantedAt }),
+      target('certified-b', { candidate_supply: 1, lifecycle_status: 'certified', current_status: 'archetype_verified', latest_event_lifecycle: 'certified', certificate_granted_at: grantedAt }),
+    ] }));
+    expect(body.completion).toMatchObject({ claimable: true, reason: 'ok', candidate_backed_keys: 2,
+      certified_candidate_backed_keys: 2, unresolved_keys: 0 });
+  });
+
+  test('rejects a vacuous completion claim when there are zero candidate-backed keys', async () => {
+    const body = await campaign(healthyResponses({ targets: [target('zero-supply', { candidate_supply: 0 })] }));
+    expect(body.completion).toMatchObject({ claimable: false, reason: 'no_candidate_backed_keys', candidate_backed_keys: 0 });
+    expect(body.slo.checks.find((check: any) => check.id === 'completion_claim_evidence_non_vacuous')).toMatchObject({ ok: false });
+  });
+
+  test('does not let a supersession-demoted certificate certify completion', async () => {
+    const grantedAt = new Date(now.getTime() - 3_600_000).toISOString();
+    const history = [{ key: 'demoted', execution_fingerprint: 'fp-demoted-old', event_type: 'superseded', created_at: now.toISOString(), schema_version_current: false }];
+    const body = await campaign(healthyResponses({ targets: [target('demoted', { candidate_supply: 1, lifecycle_status: 'certified',
+      current_status: 'archetype_verified', latest_event_lifecycle: 'certified', certificate_granted_at: grantedAt })], history }));
+    expect(body.completion).toMatchObject({ certified_candidate_backed_keys: 0, unresolved_keys: 1, unresolved_sample: ['demoted'] });
+  });
+
+  test('excludes zero-supply targets from candidate-backed completion entirely', async () => {
+    const body = await campaign(healthyResponses({ targets: [
+      target('zero-supply', { candidate_supply: 0, blockers: ['firm_unavailable'] }),
+      target('backed', { candidate_supply: 1, blockers: ['firm_unavailable'] }),
+    ] }));
+    expect(body.completion).toMatchObject({ candidate_backed_keys: 1, externally_blocked_keys: 1, unresolved_keys: 0 });
+  });
+
+  test('flags an unknown blocker literal and never lets it excuse a candidate-backed key', async () => {
+    const body = await campaign(healthyResponses({ targets: [target('unknown', { candidate_supply: 1, blockers: ['brand_new_blocker'] })] }));
+    expect(body.completion).toMatchObject({ unknown_blockers: ['brand_new_blocker'], unresolved_keys: 1, unresolved_sample: ['unknown'] });
+    expect(body.slo.checks.find((check: any) => check.id === 'completion_blocker_vocabulary_known')).toMatchObject({ ok: false });
+  });
+
+  // Pins BOTH live blocker vocabularies — the catalog producer's and the allocator plan's.
+  // Probed read-only against ralph-live 2026-08-02: the catalog emits 5 literals and
+  // evidence_velocity_target_blockers emits 6 entirely different ones. Classifying only the
+  // catalog set would have fired completion_blocker_vocabulary_known as a false stop condition
+  // on the very first production response.
+  test('classifies every blocker literal both live producers emit', async () => {
+    const catalogLiterals = ['firm_unavailable', 'roll', 'no_supply', 'no_edge_validated', 'enrollment_guard'];
+    const persistedLiterals = ['candidate_supply', 'blocked_data', 'edge_legality', 'session_legality', 'stop_legality', 'lane_over_capacity'];
+    const body = await campaign(healthyResponses({
+      targets: [target('vocab', { candidate_supply: 1, identity_unavailable: false, blockers: catalogLiterals })],
+      persistedBlockers: [{ target_id: 'target-vocab', blockers: persistedLiterals }],
+    }));
+    expect(body.targets.items[0].blockers).toEqual(expect.arrayContaining([...catalogLiterals, ...persistedLiterals]));
+    expect(body.completion.unknown_blockers).toEqual([]);
+    expect(body.slo.checks.find((check: any) => check.id === 'completion_blocker_vocabulary_known')).toMatchObject({ ok: true });
+    // Classified-as-known is not classified-as-external: only firm_unavailable excuses a key,
+    // and here it does so because every candidate-backed target of the key carries it.
+    expect(body.completion.external_blocker_allowlist).toEqual(['firm_unavailable']);
+  });
+
+  test('reconciles candidate-backed completion percentage to the certified candidate-backed numerator', async () => {
+    const grantedAt = new Date(now.getTime() - 3_600_000).toISOString();
+    const body = await campaign(healthyResponses({ targets: [
+      target('certified', { candidate_supply: 1, lifecycle_status: 'certified', current_status: 'archetype_verified', latest_event_lifecycle: 'certified', certificate_granted_at: grantedAt }),
+      target('unresolved', { candidate_supply: 1 }),
+    ] }));
+    expect(body.catalog).toMatchObject({ candidate_backed_keys: 2, candidate_backed_certified_keys: 1,
+      candidate_backed_completion_percentage: 50 });
   });
 });
 
