@@ -27,8 +27,26 @@ BALANCE_STALE_DAYS = 2
 RECENT_TRADING_DAYS = 7
 MONEY_QUANTUM = Decimal("0.01")
 ELIGIBILITY_ALERT_TYPE = "payout_eligibility_reached"
+ELIGIBILITY_UNDETERMINED_ALERT_TYPE = "payout_eligibility_undetermined"
 ELIGIBILITY_STATUS_ALERT_TYPE = "payout_eligibility_status"
 ACTIVATION_ALERT_TYPE = "payout_activation_sla"
+QUALIFYING_DAYS_PROXY_FLAG = "qualifying_days_proxy"
+DRAWDOWN_TYPE_MISMATCH_FLAG = "drawdown_type_mismatch"
+ACTIVATION_DATE_MISSING_FLAG = "activation_date_missing"
+UNKNOWN_FIRM_CONFIG_FLAG = "unknown_firm_config"
+MISSING_ACCOUNT_SIZE_FLAG = "missing_account_size"
+MISSING_CURRENT_BALANCE_FLAG = "missing_current_balance"
+STALE_BALANCE_FLAG = "stale_balance"
+NO_POSITIVE_PROFIT_DENOMINATOR_FLAG = "no_positive_profit_denominator"
+NO_FILL_DATA_FLAG = "no_fill_data"
+INSUFFICIENT_CONSISTENCY_DATA_FLAG = "insufficient_consistency_data"
+INSUFFICIENT_DRAWDOWN_DATA_FLAG = "insufficient_drawdown_data"
+BALANCE_FROM_DB_FALLBACK_FLAG = "balance_from_db_fallback"
+# Informational flags describe satisfied constraints (including activation-date and drawdown-type mismatches); blocking flags mean a required input was absent or untrustworthy.
+INFORMATIONAL_FLAGS = frozenset({QUALIFYING_DAYS_PROXY_FLAG, DRAWDOWN_TYPE_MISMATCH_FLAG, ACTIVATION_DATE_MISSING_FLAG})
+BLOCKING_FLAGS = frozenset({UNKNOWN_FIRM_CONFIG_FLAG, MISSING_ACCOUNT_SIZE_FLAG, MISSING_CURRENT_BALANCE_FLAG, STALE_BALANCE_FLAG,
+    NO_POSITIVE_PROFIT_DENOMINATOR_FLAG, NO_FILL_DATA_FLAG, INSUFFICIENT_CONSISTENCY_DATA_FLAG, INSUFFICIENT_DRAWDOWN_DATA_FLAG,
+    BALANCE_FROM_DB_FALLBACK_FLAG})
 
 
 @dataclass(frozen=True)
@@ -169,6 +187,19 @@ def _project_weekdays(today: dt.date, shortfall: int) -> Optional[dt.date]:
     return today
 
 
+def drawdown_types_conflict(db_value: Optional[str], config_value: Optional[str]) -> bool:
+    """Return whether known drawdown values contradict on the same axis.
+
+    ``trailing`` records whether the drawdown trails and is orthogonal to
+    config ``eod``/``intraday`` update timing. Only DB ``eod`` versus config
+    ``intraday`` conflicts; absent or unrecognized values cannot conflict.
+    """
+    if db_value is None or config_value is None:
+        return False
+    db_type, config_type = db_value.lower(), config_value.lower()
+    return db_type == "eod" and config_type == "intraday"
+
+
 def derive_daily_pnl(
     eod_balances: Iterable[EndOfDayBalance], account_size: Optional[int], payouts: Iterable[PayoutRecord],
 ) -> tuple[DailyPnl, ...]:
@@ -198,21 +229,23 @@ def compute_eligibility(
     daily_pnl: Iterable[DailyPnl], today: dt.date, *, balance_from_db_fallback: bool = False,
 ) -> EligibilityResult:
     """Compute one account's payout state without IO or an implicit clock."""
-    flags: list[str] = ["balance_from_db_fallback"] if balance_from_db_fallback else []
+    flags: list[str] = []
+    if balance_from_db_fallback:
+        flags.append(BALANCE_FROM_DB_FALLBACK_FLAG)
     constraints: list[Constraint] = []
     payout_rows, daily_rows = tuple(payouts), tuple(sorted(daily_pnl, key=lambda row: row.date))
     ordinal, balance, size = len(payout_rows) + 1, account.current_balance, money(account.account_size)
     if firm_cfg is None:
-        flags.append("unknown_firm_config")
+        flags.append(UNKNOWN_FIRM_CONFIG_FLAG)
         constraints.append(Constraint("firm_config", False, "cannot evaluate payout rules without a firm configuration", 0, False))
-    elif account.drawdown_type is not None and account.drawdown_type.lower() != firm_cfg.drawdown_type.lower():
-        flags.append("drawdown_type_mismatch")
+    elif drawdown_types_conflict(account.drawdown_type, firm_cfg.drawdown_type):
+        flags.append(DRAWDOWN_TYPE_MISMATCH_FLAG)
     if size is None:
-        flags.append("missing_account_size")
+        flags.append(MISSING_ACCOUNT_SIZE_FLAG)
     if balance is None:
-        flags.append("missing_current_balance")
+        flags.append(MISSING_CURRENT_BALANCE_FLAG)
     elif _balance_is_stale(account.balance_updated_at, today):
-        flags.append("stale_balance")
+        flags.append(STALE_BALANCE_FLAG)
 
     max_row = max(daily_rows, key=lambda row: row.pnl, default=None)
     max_day_profit = max_row.pnl if max_row else None
@@ -227,7 +260,7 @@ def compute_eligibility(
         if positives:
             total_profit = min(positives)
         else:
-            flags.append("no_positive_profit_denominator")
+            flags.append(NO_POSITIVE_PROFIT_DENOMINATOR_FLAG)
 
     ratio: Optional[float] = None
     threshold_float: Optional[float] = None
@@ -243,10 +276,10 @@ def compute_eligibility(
         if threshold <= 0:
             constraints.append(Constraint("consistency", True, "firm has no PA consistency rule", 3))
         elif not daily_rows:
-            flags.append("no_fill_data")
+            flags.append(NO_FILL_DATA_FLAG)
             constraints.append(Constraint("consistency", False, "cannot evaluate consistency without realized fills", 3, False))
         elif not consistency_evaluable:
-            flags.append("insufficient_consistency_data")
+            flags.append(INSUFFICIENT_CONSISTENCY_DATA_FLAG)
             constraints.append(Constraint("consistency", False, "cannot evaluate consistency from available profit data", 3, False))
         else:
             assert max_day_profit is not None and max_day_date is not None and total_profit is not None
@@ -256,13 +289,13 @@ def compute_eligibility(
             constraints.append(Constraint("consistency", actual_ratio <= threshold,
                 f"peak day {format_money(max_day_profit)} on {max_day_date.isoformat()} is {format_percent(actual_ratio)} of {format_money(total_profit)} total profit (limit {format_percent(threshold)}); needs {format_money(needed)} additional profit", 3))
             # EOD boundaries differ from the firm's Payout Trading Days boundary.
-            flags.append("qualifying_days_proxy")
+            flags.append(QUALIFYING_DAYS_PROXY_FLAG)
 
         qualifying_required = int(firm_cfg.payout_qualifying_days)
         minimum = money(firm_cfg.payout_min_day_profit) or Decimal("0")
         if not daily_rows:
-            if "no_fill_data" not in flags:
-                flags.append("no_fill_data")
+            if NO_FILL_DATA_FLAG not in flags:
+                flags.append(NO_FILL_DATA_FLAG)
             constraints.append(Constraint("qualifying_days", False, "cannot count qualifying days without realized fills", 1, False))
         else:
             cycle_start = max((row.payout_date for row in payout_rows), default=None) or account.pa_activation_date or daily_rows[0].date
@@ -279,7 +312,7 @@ def compute_eligibility(
 
         floor, safety = _floor(account, firm_cfg), money(firm_cfg.safety_net_buffer) or Decimal("0")
         if balance is None or floor is None:
-            flags.append("insufficient_drawdown_data")
+            flags.append(INSUFFICIENT_DRAWDOWN_DATA_FLAG)
             constraints.append(Constraint("drawdown_buffer", False, "cannot evaluate drawdown buffer without balance and account size", 2, False))
         else:
             buffer = balance - floor
@@ -294,14 +327,13 @@ def compute_eligibility(
         evidence = bool(payout_rows) or account.first_payout_date is not None
         missing = account.status in {"pa_active", "funded"} and account.pa_activation_date is None
         if missing and evidence:
-            flags.append("activation_date_missing")
+            flags.append(ACTIVATION_DATE_MISSING_FLAG)
         constraints.append(Constraint("activation", not (missing and not evidence),
             "PA activation date is required before a withdrawal" if missing and not evidence else "PA activation recorded or evidenced by payout history", 4))
 
     unsatisfied = sorted((c for c in constraints if not c.satisfied and c.evaluable), key=lambda c: (-c.clears_rank, c.key))
     binding = unsatisfied[0] if unsatisfied else None
-    # The proxy flag is informational and must not independently turn an eligible account into a block.
-    blocking_flags = set(flags) - {"qualifying_days_proxy"}
+    blocking_flags = set(flags) & BLOCKING_FLAGS
     verdict = "not_eligible" if binding else "cannot_determine" if blocking_flags else "eligible"
     next_date = None
     if binding is not None and binding.key == "qualifying_days" and qualifying_shortfall is not None:
@@ -393,6 +425,9 @@ def route_eligibility(results: list[EligibilityResult], transitions: Optional[di
         newly_eligible = [account_id for account_id in eligible if not transitions or (transition := transitions.get(account_id)) is None or transition.newly_eligible]
         subject_ids = newly_eligible or eligible
         return AlertRoute(ELIGIBILITY_ALERT_TYPE, "CRITICAL", ",".join(str(account_id) for account_id in subject_ids))
+    undetermined = sorted(result.account_id for result in results if result.verdict == "cannot_determine")
+    if undetermined:
+        return AlertRoute(ELIGIBILITY_UNDETERMINED_ALERT_TYPE, "WARNING", ",".join(str(account_id) for account_id in undetermined))
     return AlertRoute(ELIGIBILITY_STATUS_ALERT_TYPE, "INFO", ",".join(str(result.account_id) for result in sorted(results, key=lambda result: result.account_id)))
 
 
@@ -427,22 +462,34 @@ def build_telegram_message(
     """Build the operator-facing payout and activation-SLA notification text."""
     if not transitions:
         message = "\n".join(f"{r.verdict.upper()} #{r.account_id}: withdrawable {format_money(r.withdrawable_amount) if r.withdrawable_amount is not None else 'unknown'}" + (f" — {r.binding_constraint_detail}" if r.binding_constraint_detail else "") for r in results)
-        return message + ("\n" if message else "") + "\n".join(alerts) if alerts else message
-    message = "\n".join(
-        f"{r.verdict.upper()} #{r.account_id}: withdrawable {format_money(r.withdrawable_amount) if r.withdrawable_amount is not None else 'unknown'}" +
-        (f" — {r.binding_constraint_detail}" if r.binding_constraint_detail else "") +
-        (f" [changed since {transition.prior.snapshot_date.isoformat()}: verdict {transition.prior.verdict} -> {transition.current_verdict}; blocker {transition.prior.binding_constraint or 'none'} -> {transition.current_blocker or 'none'}]" if (transition := transitions.get(r.account_id)) and transition.changed and not transition.newly_eligible and transition.prior is not None else "")
-        for r in results)
-    newly_eligible = [(account_id, next(r for r in results if r.account_id == account_id)) for account_id, transition in sorted(transitions.items()) if transition.newly_eligible]
-    if not newly_eligible:
-        return message + ("\n" if message else "") + "\n".join(alerts) if alerts else message
-    headline = ["🟢 PAYOUT ELIGIBLE — request the withdrawal"]
-    for account_id, result in newly_eligible:
-        label = labels.get(account_id) if labels else None
-        name = f"{label} (#{account_id})" if label else f"#{account_id}"
-        headline.append(f"{name}: withdrawable {format_money(result.withdrawable_amount) if result.withdrawable_amount is not None else 'unknown'}")
-    headline.append("Action: open the firm dashboard and request this payout now.")
-    return "\n".join(headline) + "\n\n" + (message + ("\n" if message else "") + "\n".join(alerts) if alerts else message)
+        newly_eligible: list[tuple[int, EligibilityResult]] = []
+    else:
+        message = "\n".join(
+            f"{r.verdict.upper()} #{r.account_id}: withdrawable {format_money(r.withdrawable_amount) if r.withdrawable_amount is not None else 'unknown'}" +
+            (f" — {r.binding_constraint_detail}" if r.binding_constraint_detail else "") +
+            (f" [changed since {transition.prior.snapshot_date.isoformat()}: verdict {transition.prior.verdict} -> {transition.current_verdict}; blocker {transition.prior.binding_constraint or 'none'} -> {transition.current_blocker or 'none'}]" if (transition := transitions.get(r.account_id)) and transition.changed and not transition.newly_eligible and transition.prior is not None else "")
+            for r in results)
+        newly_eligible = [(account_id, next(r for r in results if r.account_id == account_id)) for account_id, transition in sorted(transitions.items()) if transition.newly_eligible]
+    body = message + ("\n" if message else "") + "\n".join(alerts) if alerts else message
+    if newly_eligible:
+        headline = ["🟢 PAYOUT ELIGIBLE — request the withdrawal"]
+        for account_id, result in newly_eligible:
+            label = labels.get(account_id) if labels else None
+            name = f"{label} (#{account_id})" if label else f"#{account_id}"
+            headline.append(f"{name}: withdrawable {format_money(result.withdrawable_amount) if result.withdrawable_amount is not None else 'unknown'}")
+        headline.append("Action: open the firm dashboard and request this payout now.")
+        return "\n".join(headline) + "\n\n" + body
+    undetermined = sorted((result for result in results if result.verdict == "cannot_determine"), key=lambda result: result.account_id)
+    if not undetermined:
+        return body
+    headline = ["🟡 CANNOT DETERMINE — payout eligibility is unknown"]
+    for result in undetermined:
+        label = labels.get(result.account_id) if labels else None
+        name = f"{label} (#{result.account_id})" if label else f"#{result.account_id}"
+        blockers = ",".join(sorted(set(result.data_quality_flags) & BLOCKING_FLAGS))
+        headline.append(f"{name}: blocked by {blockers}")
+    headline.append("Action: resolve the data gap above; eligibility cannot be answered until it clears.")
+    return "\n".join(headline) + "\n\n" + body
 
 
 def telegram_length(text: str) -> int:
