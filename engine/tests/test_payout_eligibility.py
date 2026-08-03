@@ -604,3 +604,132 @@ def test_run_account_id_eval_passed_does_not_fire_empty_monitored_set_guard(monk
     with caplog.at_level("ERROR"):
         assert payout_eligibility.run(run_args(account_id=24)) == 0
     assert "the payout producer has no subject" not in caplog.text
+
+
+def payout_progress_account(**overrides: object) -> AccountSnapshot:
+    return account(
+        current_balance=Decimal("60000"), total_payouts=Decimal("0"),
+        drawdown_type="eod", pa_activation_date=dt.date(2026, 7, 1),
+        first_payout_date=None, high_water_mark=Decimal("60000"), **overrides,
+    )
+
+
+def test_zero_qualifying_rate_yields_no_projected_date() -> None:
+    today = dt.date(2026, 7, 30)
+    daily = tuple(DailyPnl(today - dt.timedelta(days=offset), Decimal("0")) for offset in range(3))
+    result = compute_eligibility(payout_progress_account(), get_firm_config("bulenox", 50000), (), daily, today)
+    assert result.qualifying_days == 0
+    assert result.binding_constraint == "qualifying_days"
+    assert result.next_eligible_date is None
+
+
+def test_projection_no_longer_recedes_one_day_per_run() -> None:
+    """Account 41 persisted 2026-08-11, 08-12, 08-13, and 08-14 on 07-28 through 07-31."""
+    today_values = tuple(dt.date(2026, 7, day) for day in range(28, 32))
+    results = []
+    for today in today_values:
+        daily = tuple(DailyPnl(today - dt.timedelta(days=offset), Decimal("0")) for offset in range(3))
+        results.append(compute_eligibility(payout_progress_account(), get_firm_config("bulenox", 50000), (), daily, today))
+    assert all(result.next_eligible_date is None for result in results)
+    assert [result.next_eligible_date for result in results] != [
+        dt.date(2026, 8, 11), dt.date(2026, 8, 12), dt.date(2026, 8, 13), dt.date(2026, 8, 14),
+    ]
+
+
+def test_partial_qualifying_rate_stretches_the_projection() -> None:
+    today = dt.date(2026, 7, 31)
+    daily = tuple(
+        DailyPnl(today - dt.timedelta(days=7 - offset), Decimal("100") if offset % 2 == 0 else Decimal("0"))
+        for offset in range(8)
+    )
+    result = compute_eligibility(payout_progress_account(), get_firm_config("bulenox", 50000), (), daily, today)
+    shortfall = 10 - (result.qualifying_days or 0)
+    assert result.next_eligible_date is not None
+    assert result.next_eligible_date > payout_eligibility._project_weekdays(today, shortfall)
+
+
+def test_projection_beyond_horizon_is_none() -> None:
+    today = dt.date(2026, 7, 31)
+    daily = tuple(
+        DailyPnl(today - dt.timedelta(days=29 - offset), Decimal("100") if offset == 0 else Decimal("99"))
+        for offset in range(30)
+    )
+    result = compute_eligibility(payout_progress_account(), get_firm_config("bulenox", 50000), (), daily, today)
+    assert result.binding_constraint == "qualifying_days"
+    assert result.next_eligible_date is None
+
+
+def test_stall_fires_when_production_stops() -> None:
+    today = dt.date(2026, 7, 31)
+    daily = (DailyPnl(dt.date(2026, 7, 17), Decimal("100")),) + tuple(
+        DailyPnl(dt.date(2026, 7, day), Decimal("0"))
+        for day in (20, 21, 22, 23, 24, 27, 28, 29, 30, 31)
+    )
+    result = compute_eligibility(payout_progress_account(), get_firm_config("bulenox", 50000), (), daily, today)
+    stalled, days_since_qualifying_day, observed_recent_days = payout_eligibility.progress_stall(
+        payout_progress_account(), get_firm_config("bulenox", 50000), result, daily, today,
+    )
+    assert stalled is True
+    assert days_since_qualifying_day == 14
+    assert observed_recent_days == payout_eligibility.STALL_LOOKBACK_TRADING_DAYS
+
+
+def test_stall_does_not_fire_on_a_producing_account() -> None:
+    today = dt.date(2026, 7, 31)
+    daily = tuple(DailyPnl(today - dt.timedelta(days=offset), Decimal("100") if offset == 0 else Decimal("0")) for offset in range(3))
+    result = compute_eligibility(payout_progress_account(), get_firm_config("bulenox", 50000), (), daily, today)
+    stalled, _, _ = payout_eligibility.progress_stall(payout_progress_account(), get_firm_config("bulenox", 50000), result, daily, today)
+    assert stalled is False
+
+
+def test_stall_does_not_fire_below_min_observed_days() -> None:
+    today = dt.date(2026, 7, 31)
+    daily = tuple(DailyPnl(today - dt.timedelta(days=offset), Decimal("0")) for offset in range(2))
+    result = compute_eligibility(payout_progress_account(), get_firm_config("bulenox", 50000), (), daily, today)
+    stalled, _, observed_recent_days = payout_eligibility.progress_stall(payout_progress_account(), get_firm_config("bulenox", 50000), result, daily, today)
+    assert stalled is False
+    assert observed_recent_days == 2
+
+
+def test_stall_never_fires_on_an_eligible_account() -> None:
+    daily = (DailyPnl(dt.date(2026, 7, 31), Decimal("0")),) * 3
+    stalled, _, _ = payout_eligibility.progress_stall(
+        payout_progress_account(), get_firm_config("bulenox", 50000), SimpleNamespace(verdict="eligible"), daily, dt.date(2026, 7, 31),
+    )
+    assert stalled is False
+
+
+def test_never_qualified_account_reports_no_qualifying_day_on_record() -> None:
+    today = dt.date(2026, 7, 31)
+    daily = tuple(DailyPnl(today - dt.timedelta(days=offset), Decimal("0")) for offset in range(3))
+    result = compute_eligibility(payout_progress_account(), get_firm_config("bulenox", 50000), (), daily, today)
+    stalled, days_since_qualifying_day, observed_recent_days = payout_eligibility.progress_stall(
+        payout_progress_account(), get_firm_config("bulenox", 50000), result, daily, today,
+    )
+    message = payout_eligibility.progress_stall_alert(
+        payout_progress_account(), days_since_qualifying_day, observed_recent_days, get_firm_config("bulenox", 50000),
+    )
+    assert stalled is True
+    assert days_since_qualifying_day is None
+    assert "no qualifying day on record" in message
+    assert "None days" not in message
+
+
+def test_route_stall_is_warning_with_account_subjects() -> None:
+    assert payout_eligibility.route_stall([]) is None
+    assert payout_eligibility.route_stall(["stalled"], [25, 24, 25]) == payout_eligibility.AlertRoute(
+        payout_eligibility.STALL_ALERT_TYPE, "WARNING", "24,25",
+    )
+
+
+def test_build_notifications_appends_stall_as_a_third_notification() -> None:
+    result = notification_result()
+    notifications = payout_eligibility.build_notifications(
+        [result], ["activation"], stall_alerts=["stalled"], stall_account_ids=[24],
+    )
+    assert [route.alert_type for route, _ in notifications] == [
+        payout_eligibility.ELIGIBILITY_ALERT_TYPE,
+        payout_eligibility.ACTIVATION_ALERT_TYPE,
+        payout_eligibility.STALL_ALERT_TYPE,
+    ]
+    assert len(payout_eligibility.build_notifications([result], ["activation"])) == 2
