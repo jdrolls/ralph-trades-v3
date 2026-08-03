@@ -12,6 +12,7 @@ import types
 
 import pytest
 
+# Sibling contract tests live in scripts/__tests__/test_l3_unmonitorable_alarm.py — update both together.
 _HERE = os.path.dirname(__file__)
 _SCRIPT = os.path.abspath(os.path.join(_HERE, "..", "..", "scripts", "execution_verify.py"))
 
@@ -271,25 +272,31 @@ def test_fleet_rate_breach_reason_names_excluded_deferred_seats(monkeypatch):
 
 
 def test_l3_unmonitorable_absent_rate_escalates_to_alarm():
-    line = ev.l3_unmonitorable_alarm_line(4, 4, None, 0.50)
+    line = ev.l3_unmonitorable_alarm_line(4, 4, None, 0.50, 4)
     assert line.startswith("ALARM: l3_monitor")
     assert "UNMEASURABLE" in line
 
 
+def test_l3_unmonitorable_absent_rate_without_signal_is_note():
+    line = ev.l3_unmonitorable_alarm_line(4, 4, None, 0.50, 0)
+    assert line.startswith("NOTE: l3_monitor")
+    assert "ALARM: l3_monitor" not in line
+
+
 def test_l3_unmonitorable_healthy_measured_rate_remains_note():
     # #1160: 2026-07-20 false-alarm receipt.
-    line = ev.l3_unmonitorable_alarm_line(3, 5, 0.721, 0.50)
+    line = ev.l3_unmonitorable_alarm_line(3, 5, 0.721, 0.50, 0)
     assert line.startswith("NOTE: l3_monitor")
 
 
 def test_l3_unmonitorable_measured_breach_remains_alarm():
-    line = ev.l3_unmonitorable_alarm_line(3, 5, 0.233, 0.50)
+    line = ev.l3_unmonitorable_alarm_line(3, 5, 0.233, 0.50, 0)
     assert line.startswith("ALARM: l3_monitor")
     assert "0.233" in line
 
 
 def test_l3_unmonitorable_below_threshold_returns_none_regardless_of_rate():
-    assert ev.l3_unmonitorable_alarm_line(1, 5, None, 0.50) is None
+    assert ev.l3_unmonitorable_alarm_line(1, 5, None, 0.50, 0) is None
 
 
 def test_fleet_rate_all_deferred_is_a_breach_not_silence(monkeypatch, capsys):
@@ -312,6 +319,23 @@ def test_fleet_rate_all_deferred_is_a_breach_not_silence(monkeypatch, capsys):
     )
     assert "UNMEASURABLE" in reason
     assert fake.update_config_calls == []
+
+
+def test_fleet_rate_all_deferred_zero_signal_is_silent(monkeypatch, capsys):
+    results = [
+        {"id": 462, "status": "verifying", "matched": 0, "unmatched_bt": 0,
+         "t0": 0, "t1": 0, "t2": 0, "coverage": 0.0, "reason": "defer"},
+        {"id": 757, "status": "verifying", "matched": 0, "unmatched_bt": 0,
+         "t0": 0, "t1": 0, "t2": 0, "coverage": 0.0, "reason": "defer"},
+    ]
+    fake = FakeDB(autodemote=True)
+    _patch_session(monkeypatch, fake)
+    rc = ev.run_l3_monitor(results, Args())
+    stdout = capsys.readouterr().out
+
+    assert rc == 0
+    assert "ALARM: l3_monitor" not in stdout
+    assert "sla_breach" not in fake.audit_actions
 
 
 @pytest.mark.parametrize(
