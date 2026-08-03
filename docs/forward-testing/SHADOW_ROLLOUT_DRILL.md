@@ -27,27 +27,45 @@ Before enabling `bounded_write` or `campaign` modes, the system must demonstrate
 **Mode:** `observe`
 **Status:** ⬜ Not Run | ⬜ Failed | ⬜ Passed
 
-**Evidence location:**
+**Evidence artifacts:** Save all command outputs to `evidence/session-1/YYYY-MM-DD/`
+
+**Producer chain verification:**
 ```bash
-# Query the persisted plan
+# 1. Verify forward-test-bench-refresh completed
+journalctl --user -u forward-test-bench-refresh --since 'today 00:00 UTC' --no-pager \
+  > evidence/session-1/YYYY-MM-DD/bench-refresh.log
+
+# 2. Check ralph-edge-validate (23:45 UTC)
+journalctl --user -u ralph-edge-validate --since 'yesterday 23:45 UTC' --until 'today 00:00 UTC' --no-pager \
+  > evidence/session-1/YYYY-MM-DD/edge-validate.log
+
+# 3. Check ralph-execution-verify (22:45 UTC)
+journalctl --user -u ralph-execution-verify --since 'yesterday 22:45 UTC' --until 'yesterday 23:45 UTC' --no-pager \
+  > evidence/session-1/YYYY-MM-DD/execution-verify.log
+
+# 4. Query the persisted allocator plan
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
   "SELECT id, mode, input_as_of, generated_at, plan_hash
    FROM evidence_velocity_plans
-   WHERE id = <plan_id>;"
+   WHERE id = <plan_id>;" \
+  > evidence/session-1/YYYY-MM-DD/plan.txt
 
-# Verify freshness
+# 5. Verify producer freshness
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
   "SELECT producer, is_fresh, blockers
    FROM evidence_velocity_producer_freshness
    WHERE plan_id = <plan_id>
-   ORDER BY producer;"
+   ORDER BY producer;" \
+  > evidence/session-1/YYYY-MM-DD/freshness.txt
 
-# Check actions
+# 6. Check allocator actions and classifier state
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
   "SELECT action_key, disposition, blocker_count
    FROM evidence_velocity_actions
    WHERE plan_id = <plan_id>
-   LIMIT 20;"
+   ORDER BY action_key
+   LIMIT 50;" \
+  > evidence/session-1/YYYY-MM-DD/actions.txt
 ```
 
 **Reviewer:** `<operator_name>`
@@ -55,9 +73,11 @@ psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
 **Review notes:**
 ```
 <Summary of review findings>
-- All producers fresh? (yes/no)
+- All producer services completed? (bench-refresh / edge-validate / execution-verify)
+- All producers fresh? (yes/no — from freshness.txt)
 - Blocker count: <N>
-- Any classifier failures? (yes/no/details)
+- Any classifier failures? (yes/no/details — from actions.txt)
+- Artifacts saved to: evidence/session-1/YYYY-MM-DD/
 ```
 
 ---
@@ -69,18 +89,45 @@ psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
 **Mode:** `observe`
 **Status:** ⬜ Not Run | ⬜ Failed | ⬜ Passed
 
-**Evidence location:**
+**Evidence artifacts:** Save all command outputs to `evidence/session-2/YYYY-MM-DD/`
+
+**Producer chain verification:**
 ```bash
+# 1. Verify forward-test-bench-refresh completed
+journalctl --user -u forward-test-bench-refresh --since 'today 00:00 UTC' --no-pager \
+  > evidence/session-2/YYYY-MM-DD/bench-refresh.log
+
+# 2. Check ralph-edge-validate (23:45 UTC)
+journalctl --user -u ralph-edge-validate --since 'yesterday 23:45 UTC' --until 'today 00:00 UTC' --no-pager \
+  > evidence/session-2/YYYY-MM-DD/edge-validate.log
+
+# 3. Check ralph-execution-verify (22:45 UTC)
+journalctl --user -u ralph-execution-verify --since 'yesterday 22:45 UTC' --until 'yesterday 23:45 UTC' --no-pager \
+  > evidence/session-2/YYYY-MM-DD/execution-verify.log
+
+# 4. Query the persisted allocator plan
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
   "SELECT id, mode, input_as_of, generated_at, plan_hash
    FROM evidence_velocity_plans
-   WHERE id = <plan_id>;"
+   WHERE id = <plan_id>;" \
+  > evidence/session-2/YYYY-MM-DD/plan.txt
 
+# 5. Verify producer freshness
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
   "SELECT producer, is_fresh, blockers
    FROM evidence_velocity_producer_freshness
    WHERE plan_id = <plan_id>
-   ORDER BY producer;"
+   ORDER BY producer;" \
+  > evidence/session-2/YYYY-MM-DD/freshness.txt
+
+# 6. Check allocator actions and classifier state
+psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
+  "SELECT action_key, disposition, blocker_count
+   FROM evidence_velocity_actions
+   WHERE plan_id = <plan_id>
+   ORDER BY action_key
+   LIMIT 50;" \
+  > evidence/session-2/YYYY-MM-DD/actions.txt
 ```
 
 **Reviewer:** `<operator_name>`
@@ -88,6 +135,11 @@ psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
 **Review notes:**
 ```
 <Summary of review findings>
+- All producer services completed? (bench-refresh / edge-validate / execution-verify)
+- All producers fresh? (yes/no — from freshness.txt)
+- Blocker count: <N>
+- Any classifier failures? (yes/no/details — from actions.txt)
+- Artifacts saved to: evidence/session-2/YYYY-MM-DD/
 ```
 
 ---
@@ -99,18 +151,45 @@ psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
 **Mode:** `observe`
 **Status:** ⬜ Not Run | ⬜ Failed | ⬜ Passed
 
-**Evidence location:**
+**Evidence artifacts:** Save all command outputs to `evidence/session-3/YYYY-MM-DD/`
+
+**Producer chain verification:**
 ```bash
+# 1. Verify forward-test-bench-refresh completed
+journalctl --user -u forward-test-bench-refresh --since 'today 00:00 UTC' --no-pager \
+  > evidence/session-3/YYYY-MM-DD/bench-refresh.log
+
+# 2. Check ralph-edge-validate (23:45 UTC)
+journalctl --user -u ralph-edge-validate --since 'yesterday 23:45 UTC' --until 'today 00:00 UTC' --no-pager \
+  > evidence/session-3/YYYY-MM-DD/edge-validate.log
+
+# 3. Check ralph-execution-verify (22:45 UTC)
+journalctl --user -u ralph-execution-verify --since 'yesterday 22:45 UTC' --until 'yesterday 23:45 UTC' --no-pager \
+  > evidence/session-3/YYYY-MM-DD/execution-verify.log
+
+# 4. Query the persisted allocator plan
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
   "SELECT id, mode, input_as_of, generated_at, plan_hash
    FROM evidence_velocity_plans
-   WHERE id = <plan_id>;"
+   WHERE id = <plan_id>;" \
+  > evidence/session-3/YYYY-MM-DD/plan.txt
 
+# 5. Verify producer freshness
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
   "SELECT producer, is_fresh, blockers
    FROM evidence_velocity_producer_freshness
    WHERE plan_id = <plan_id>
-   ORDER BY producer;"
+   ORDER BY producer;" \
+  > evidence/session-3/YYYY-MM-DD/freshness.txt
+
+# 6. Check allocator actions and classifier state
+psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
+  "SELECT action_key, disposition, blocker_count
+   FROM evidence_velocity_actions
+   WHERE plan_id = <plan_id>
+   ORDER BY action_key
+   LIMIT 50;" \
+  > evidence/session-3/YYYY-MM-DD/actions.txt
 ```
 
 **Reviewer:** `<operator_name>`
@@ -118,6 +197,11 @@ psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
 **Review notes:**
 ```
 <Summary of review findings>
+- All producer services completed? (bench-refresh / edge-validate / execution-verify)
+- All producers fresh? (yes/no — from freshness.txt)
+- Blocker count: <N>
+- Any classifier failures? (yes/no/details — from actions.txt)
+- Artifacts saved to: evidence/session-3/YYYY-MM-DD/
 ```
 
 ---
@@ -267,7 +351,8 @@ psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
 
 ```bash
 # Run SLO checks against applied changes
-bun scripts/canary_slo_verify.py \
+PYTHON_BIN="${PWD}/engine/.venv/bin/python"
+"$PYTHON_BIN" scripts/canary_slo_verify.py \
   --database-url "$STAGING_DATABASE_URL" \
   --plan-id <plan_id>
 ```
@@ -369,8 +454,8 @@ If the drill has not yet been run, follow these steps:
 
 1. Choose **three consecutive non-holiday weekdays** when NY markets are open
 2. Coordinate with all operators and reviewers
-3. Ensure staging/test database is available
-4. Verify the production database has `campaign_activation_modes` table installed
+3. Ensure staging/test database is available and has the `campaign_activation_modes` table (from `migrate_2026-07-27_campaign_activation_controls.sql`)
+4. **Shadow sessions (B) run against production** to observe real allocator behavior; **staged drill (D) runs against staging** to safely test bounded-write/canary/rollback
 
 ### B. Execute Shadow Sessions (Days 1–3)
 
