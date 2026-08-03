@@ -11,10 +11,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime, time, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
+
+_SCRIPT_DIR = os.path.dirname(__file__)
+sys.path.insert(0, _SCRIPT_DIR)
+
+from copier_fill_classes import master_fill_predicate
 
 _DEFAULT_SESSIONS = 2
 _DEFAULT_MIN_MASTER_FILLS = 1
@@ -194,11 +200,14 @@ def load_follower_histories(
     params = {"account_name": account_name} if account_name else {}
     rows = db.execute(followers_query, params).fetchall()
     observations: list[FollowerObservation] = []
-    window_query = _text("""
+    window_query = _text(f"""
         SELECT
           (SELECT COUNT(*)::integer FROM nt_executions ne
             WHERE ne.account = :master_name
-              AND ne.classification IN ('matched_order', 'matched_position')
+              -- #1371: count every strategy class except known non-master flow.
+              -- A subtractive predicate prevents reclassified master legs from
+              -- reading as no work and skipping this protective dark-seat gate.
+              AND {master_fill_predicate()}
               AND ne.nt_time >= :window_start AND ne.nt_time < :window_end) AS master_fills,
           (SELECT COUNT(*)::integer FROM nt_executions ne
             WHERE ne.account = :account_name AND ne.classification = 'mirror'
