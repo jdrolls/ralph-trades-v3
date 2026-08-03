@@ -241,6 +241,8 @@ This drill demonstrates the bounded-write → canary → rollback sequence in a 
 
 ### Drill Execution Log
 
+**Evidence artifacts:** Save all drill outputs to `evidence/staged-drill/YYYY-MM-DD/`
+
 #### Step 1: Pre-drill Audit
 
 **Date:** `YYYY-MM-DD HH:MM:SS`
@@ -248,15 +250,18 @@ This drill demonstrates the bounded-write → canary → rollback sequence in a 
 
 ```bash
 # Capture baseline state
-psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT * FROM audit_evidence_velocity_allocator();'
-psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT assert_evidence_velocity_audit();'
+psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT * FROM audit_evidence_velocity_allocator();' \
+  > evidence/staged-drill/YYYY-MM-DD/pre-audit.txt
+psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT assert_evidence_velocity_audit();' \
+  >> evidence/staged-drill/YYYY-MM-DD/pre-audit.txt
 
 # Record campaign activation status
-bun scripts/campaign_activation_controls.ts status
+DATABASE_URL="$STAGING_DATABASE_URL" bun scripts/campaign_activation_controls.ts status \
+  > evidence/staged-drill/YYYY-MM-DD/campaign-status-pre.txt
 ```
 
 **Baseline captured:** ⬜ Yes | ⬜ No
-**Audit output location:** `<path_or_attachment>`
+**Audit artifacts:** `evidence/staged-drill/YYYY-MM-DD/pre-audit.txt`, `campaign-status-pre.txt`
 
 ---
 
@@ -267,16 +272,17 @@ bun scripts/campaign_activation_controls.ts status
 
 ```bash
 # Activate controller_bounded_write
-bun scripts/campaign_activation_controls.ts enable \
+DATABASE_URL="$STAGING_DATABASE_URL" bun scripts/campaign_activation_controls.ts enable \
   --mode controller_bounded_write \
   --actor '<operator_name>' \
   --reason 'Staged drill — GAP-4 activation evidence' \
-  --rollback-procedure 'bun scripts/campaign_activation_controls.ts rollback --transition <ID> --actor <operator> --reason <reason>'
+  --rollback-procedure 'DATABASE_URL="$STAGING_DATABASE_URL" bun scripts/campaign_activation_controls.ts rollback --transition <ID> --actor <operator> --reason <reason>' \
+  | tee evidence/staged-drill/YYYY-MM-DD/enable-bounded-write.txt
 ```
 
 **Transition ID:** `<transition_id>`
 **Activation successful:** ⬜ Yes | ⬜ No
-**Evidence:** `<output_or_error>`
+**Evidence artifact:** `evidence/staged-drill/YYYY-MM-DD/enable-bounded-write.txt`
 
 ---
 
@@ -288,8 +294,8 @@ bun scripts/campaign_activation_controls.ts enable \
 ```bash
 # Generate plan
 AS_OF="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-PLAN_JSON="$(mktemp)"
-bun scripts/evidence_velocity_allocator.ts \
+PLAN_JSON="evidence/staged-drill/YYYY-MM-DD/bounded-plan.json"
+DATABASE_URL="$STAGING_DATABASE_URL" bun scripts/evidence_velocity_allocator.ts \
   --mode bounded_write \
   --record \
   --catalog-content-hash "$CATALOG_CONTENT_HASH" \
@@ -303,6 +309,7 @@ echo "Plan hash: $PLAN_HASH"
 **Plan ID:** `<plan_id>`
 **Plan hash:** `<plan_hash>`
 **Plan recorded:** ⬜ Yes | ⬜ No
+**Plan artifact:** `evidence/staged-drill/YYYY-MM-DD/bounded-plan.json`
 
 **Review findings:**
 ```
@@ -321,7 +328,7 @@ echo "Plan hash: $PLAN_HASH"
 
 ```bash
 # Apply the plan with confirmation
-bun scripts/evidence_velocity_allocator.ts \
+DATABASE_URL="$STAGING_DATABASE_URL" bun scripts/evidence_velocity_allocator.ts \
   --mode bounded_write \
   --record \
   --apply \
@@ -329,17 +336,19 @@ bun scripts/evidence_velocity_allocator.ts \
   --plan-hash "$PLAN_HASH" \
   --catalog-content-hash "$CATALOG_CONTENT_HASH" \
   --input-as-of "$AS_OF" \
-  --max-age-hours 26
+  --max-age-hours 26 \
+  | tee evidence/staged-drill/YYYY-MM-DD/apply-result.txt
 ```
 
 **Apply successful:** ⬜ Yes | ⬜ No
 **Applied actions count:** `<N>`
-**Evidence location:**
+**Applied actions evidence:**
 ```bash
 psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
   "SELECT plan_id, action_key, applied_at, before_state, after_state
    FROM evidence_velocity_applied_actions
-   WHERE plan_id = <plan_id>;"
+   WHERE plan_id = <plan_id>;" \
+  > evidence/staged-drill/YYYY-MM-DD/applied-actions.txt
 ```
 
 ---
@@ -354,14 +363,12 @@ psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
 PYTHON_BIN="${PWD}/engine/.venv/bin/python"
 "$PYTHON_BIN" scripts/canary_slo_verify.py \
   --database-url "$STAGING_DATABASE_URL" \
-  --plan-id <plan_id>
+  --plan-id <plan_id> \
+  | tee evidence/staged-drill/YYYY-MM-DD/slo-verify.txt
 ```
 
 **SLO verdict:** ⬜ PASS | ⬜ FAIL
-**Output:**
-```
-<Paste SLO verification output>
-```
+**SLO artifact:** `evidence/staged-drill/YYYY-MM-DD/slo-verify.txt`
 
 ---
 
@@ -372,23 +379,23 @@ PYTHON_BIN="${PWD}/engine/.venv/bin/python"
 
 ```bash
 # Capture pre-rollback state
-psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT * FROM audit_evidence_velocity_allocator();'
+psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT * FROM audit_evidence_velocity_allocator();' \
+  > evidence/staged-drill/YYYY-MM-DD/pre-rollback-audit.txt
 
 # Execute rollback for one applied action
 psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 \
   -v plan_id=<plan_id> \
   -v action_key='<reviewed-action-key>' \
-  -c "SELECT * FROM rollback_evidence_velocity_action(:'plan_id'::bigint, :'action_key');"
+  -c "SELECT * FROM rollback_evidence_velocity_action(:'plan_id'::bigint, :'action_key');" \
+  > evidence/staged-drill/YYYY-MM-DD/rollback-result.txt
 
 # Verify post-rollback state
-psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT assert_evidence_velocity_audit();'
+psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT assert_evidence_velocity_audit();' \
+  > evidence/staged-drill/YYYY-MM-DD/post-rollback-audit.txt
 ```
 
 **Rollback successful:** ⬜ Yes | ⬜ No
-**Rollback output:**
-```
-<Paste rollback output — should show before/after state restoration>
-```
+**Rollback artifacts:** `evidence/staged-drill/YYYY-MM-DD/rollback-result.txt`, `pre/post-rollback-audit.txt`
 
 ---
 
@@ -399,18 +406,22 @@ psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT assert_evidence_ve
 
 ```bash
 # Final audit
-psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT * FROM audit_evidence_velocity_allocator();'
-psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT assert_evidence_velocity_audit();'
+psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT * FROM audit_evidence_velocity_allocator();' \
+  > evidence/staged-drill/YYYY-MM-DD/post-drill-audit.txt
+psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT assert_evidence_velocity_audit();' \
+  >> evidence/staged-drill/YYYY-MM-DD/post-drill-audit.txt
 
 # Disable bounded-write mode to return to observe-only
-bun scripts/campaign_activation_controls.ts rollback \
+DATABASE_URL="$STAGING_DATABASE_URL" bun scripts/campaign_activation_controls.ts rollback \
   --transition <bounded_write_transition_id> \
   --actor '<operator_name>' \
-  --reason 'Drill complete — returning to observe-only posture'
+  --reason 'Drill complete — returning to observe-only posture' \
+  | tee evidence/staged-drill/YYYY-MM-DD/rollback-campaign-mode.txt
 ```
 
 **Post-drill audit passed:** ⬜ Yes | ⬜ No
 **Campaign mode rolled back:** ⬜ Yes | ⬜ No
+**Final audit artifacts:** `evidence/staged-drill/YYYY-MM-DD/post-drill-audit.txt`, `rollback-campaign-mode.txt`
 
 ---
 
