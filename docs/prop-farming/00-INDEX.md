@@ -26,6 +26,8 @@ bun scripts/evidence_velocity_shadow_gate.ts --as-of "$(date -u +%Y-%m-%dT%H:%M:
 
 A green verdict is a precondition for bounded-write activation, not activation itself; the evaluator cannot write or arm anything.
 
+**Operational drill documentation:** See [../forward-testing/SHADOW_ROLLOUT_DRILL.md](../forward-testing/SHADOW_ROLLOUT_DRILL.md) for the complete three-session shadow rollout evidence template and staged activation drill runbook (#1098 GAP-4).
+
 **Created:** 2026-04-12
 **Last updated:** 2026-04-23 (added docs 08–10, flywheel policy + verification gate + firm expansion research)
 **Status:** v1.1 — flywheel policy in force, 4 firms active (Apex/Tradeify/MFFU/Lucid)
