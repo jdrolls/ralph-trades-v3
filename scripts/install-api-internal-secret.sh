@@ -8,6 +8,14 @@
 #
 # Idempotent: if the same Environment= line already exists, the sed swap leaves
 # the unit unchanged. Safe to re-run for rotations.
+#
+# AFTER ANY ROTATION, also run scripts/sync-internal-secret-to-env.sh (#1100).
+# This script provisions the secret into the api + dashboard UNITS only. FILE-env
+# consumers — notably scripts/daily_digest.py, which runs from
+# ralph-daily-digest.service whose only EnvironmentFile is engine/.env — read it
+# from engine/.env instead, and a rotation that skips them silently degrades the
+# digest's campaign block to "unavailable" while every liveness check stays green.
+# `scripts/sync-internal-secret-to-env.sh --check` reports that drift.
 
 set -euo pipefail
 
