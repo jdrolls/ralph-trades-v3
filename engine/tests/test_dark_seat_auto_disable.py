@@ -113,6 +113,18 @@ class CanaryExclusionTests(unittest.TestCase):
         self.assertIn("SPLIT_PART(ne.instrument", sql)
         self.assertEqual(params["canary_symbol"], "MES")
 
+    def test_master_window_query_uses_shared_subtractive_predicate(self) -> None:
+        db = HistoryDb()
+        windows = actuator.trailing_session_windows(
+            datetime(2026, 7, 27, 20, 0, tzinfo=timezone.utc), 1
+        )
+        actuator.load_follower_histories(db, None, windows)
+        window_calls = [call for call in db.calls if "master_fills" in call[0]]
+        self.assertTrue(window_calls, "expected a master window query")
+        sql = window_calls[0][0]
+        self.assertIn(actuator.master_fill_predicate(), sql)
+        self.assertNotIn("IN ('matched_order', 'matched_position')", sql)
+
     def test_canary_symbol_honours_env_override(self) -> None:
         with patch.dict(os.environ, {"COPY_PATH_CANARY_INSTRUMENT": "m2k "}):
             self.assertEqual(actuator.canary_symbol(), "M2K")

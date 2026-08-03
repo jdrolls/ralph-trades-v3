@@ -7,8 +7,8 @@ intentionally skipped: that is the #1055 disconnected-NinjaTrader condition,
 not evidence of a broken copier pipeline.
 
 Two deliberate refinements to the raw issue wording are safety-critical:
-* master activity means ``matched_order`` plus ``matched_position`` executions,
-  rather than an unspecified generic "master traded" marker;
+* master activity uses the shared, subtractive copier-fill vocabulary rather than an
+  allowlist that can silently lose newly classified strategy fills;
 * the peer gate uses observed copy health (mirror fills), not snapshot freshness,
   because snapshots continue arriving during a pure copier outage.
 """
@@ -20,17 +20,25 @@ import json
 import os
 import sys
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
+_SCRIPT_DIR = os.path.dirname(__file__)
+sys.path.insert(0, _SCRIPT_DIR)
+sys.path.insert(0, os.path.join(_SCRIPT_DIR, "..", "engine"))
+
+from copier_fill_classes import MIRROR_CLASSIFICATION, master_fill_predicate
 
 _ALERT_TYPE = "dark-follower-liveness"
 _WHOLE_HOST_SUBJECT = "__whole_copier_dark__"
 _DEFAULT_STALE_MINUTES = 90
 _DEFAULT_MIN_MASTER_FILLS = 1
 _DEFAULT_REMINDER_MINUTES = 240
+_DEFAULT_COVERAGE_FLOOR = 0.95
+_DEFAULT_MIN_COVERAGE_SAMPLE = 4
+_DEFAULT_SETTLE_SECONDS = 300
+_DEFAULT_COVERAGE_HISTORY_DAYS = 14
 _NEW_YORK = ZoneInfo("America/New_York")
 
 
@@ -66,16 +74,42 @@ class WholeHostFinding:
 
 
 @dataclass(frozen=True)
+class PartialCoverageFinding:
+    """A fresh follower whose copier filled too little of proven master work."""
+
+    subject_id: str
+    account_name: str
+    firm: str
+    master_name: str
+    master_matched_fills: int
+    own_mirror_fills: int
+    coverage: float
+
+
+@dataclass(frozen=True)
+class CoverageHistoryRow:
+    """One settled ET-date coverage aggregate for the read-only history report."""
+
+    account_name: str
+    master_name: str
+    session_date: date
+    master_fills: int
+    mirror_fills: int
+
+
+@dataclass(frozen=True)
 class DarkFollowerEvaluation:
     """Pure result carrying findings plus all required SUMMARY counts."""
 
     isolated_findings: tuple[DarkFollowerFinding, ...]
     whole_host_finding: Optional[WholeHostFinding]
+    partial_findings: tuple[PartialCoverageFinding, ...]
     followers_checked: int
     findings: int
     ok: int
     skipped_stale: int
     whole_host: bool
+    partial_coverage: int
 
 
 def _to_aware_utc(value: datetime) -> datetime:
@@ -97,6 +131,9 @@ def evaluate_dark_followers(
     min_master_fills: int,
     now_utc: datetime,
     session_start: datetime,
+    *,
+    coverage_floor: float = _DEFAULT_COVERAGE_FLOOR,
+    min_coverage_sample: int = _DEFAULT_MIN_COVERAGE_SAMPLE,
 ) -> DarkFollowerEvaluation:
     """Evaluate fresh followers without touching the database or wall clock.
 
@@ -108,6 +145,10 @@ def evaluate_dark_followers(
     """
     if min_master_fills <= 0:
         raise ValueError("min_master_fills must be > 0")
+    if not (0.0 < coverage_floor <= 1.0):
+        raise ValueError("coverage_floor must be in (0.0, 1.0]")
+    if min_coverage_sample <= 0:
+        raise ValueError("min_coverage_sample must be > 0")
     if _to_aware_utc(now_utc) < _to_aware_utc(session_start):
         raise ValueError("now_utc must not precede session_start")
 
@@ -123,6 +164,29 @@ def evaluate_dark_followers(
             continue
 
     dark = [follower for follower in qualifying if follower.own_mirror_fills == 0]
+    partial = tuple(
+        PartialCoverageFinding(
+            subject_id=f"coverage:{follower.account_name}",
+            account_name=follower.account_name,
+            firm=follower.firm,
+            master_name=follower.master_name,
+            master_matched_fills=follower.master_matched_fills,
+            own_mirror_fills=follower.own_mirror_fills,
+            coverage=follower.own_mirror_fills / follower.master_matched_fills,
+        )
+        for follower in qualifying
+        if follower.own_mirror_fills > 0
+        and follower.master_matched_fills >= min_coverage_sample
+        and follower.own_mirror_fills / follower.master_matched_fills < coverage_floor
+    )
+    # A partially-covered seat still COUNTS AS PEER HEALTH here, deliberately (#1371).
+    # The whole-host consolidation answers one narrow question — "is the copier host
+    # producing any fills at all?" — and a seat with mirror fills answers it yes. Demoting
+    # partial seats out of this set would make a single dark peer render as
+    # WHOLE_COPIER_DARK while another seat is demonstrably mirroring: a false claim in the
+    # page a human reads mid-incident, and a silent swap of the dedup subject from the
+    # account name to __whole_copier_dark__. Partial coverage is reported as its own
+    # additive finding instead; it never rewrites the dark-seat consolidation.
     healthy = [follower for follower in qualifying if follower.own_mirror_fills >= 1]
     if dark and healthy:
         isolated = tuple(
@@ -146,17 +210,19 @@ def evaluate_dark_followers(
         isolated = ()
         whole_host_finding = None
 
-    finding_count = len(isolated) + (1 if whole_host_finding is not None else 0)
-    # A qualifying dark follower is not OK even when consolidated into one alarm.
-    ok = len(followers) - skipped_stale - len(dark)
+    finding_count = len(isolated) + (1 if whole_host_finding is not None else 0) + len(partial)
+    # Qualifying dark and partial followers are not OK; stale rows remain skipped.
+    ok = len(followers) - skipped_stale - len(dark) - len(partial)
     return DarkFollowerEvaluation(
         isolated_findings=isolated,
         whole_host_finding=whole_host_finding,
+        partial_findings=partial,
         followers_checked=len(followers),
         findings=finding_count,
         ok=ok,
         skipped_stale=skipped_stale,
         whole_host=whole_host_finding is not None,
+        partial_coverage=len(partial),
     )
 
 
@@ -173,6 +239,8 @@ def load_active_followers(
     stale_minutes: int,
     now_utc: datetime,
     session_start: datetime,
+    *,
+    settle_seconds: int = _DEFAULT_SETTLE_SECONDS,
 ) -> list[FollowerObservation]:
     """Read active follower copy-health facts using bounded LATERAL subqueries.
 
@@ -183,6 +251,8 @@ def load_active_followers(
     from sqlalchemy import text
     from src.database.connection import get_db
 
+    if settle_seconds <= 0:
+        raise ValueError("settle_seconds must be > 0")
     account_clause = "AND pfa.account_name = :account_name" if account_name else ""
     query = text(f"""
         SELECT pfa.account_name,
@@ -212,14 +282,17 @@ def load_active_followers(
               SELECT COUNT(*)::integer AS fill_count
                 FROM nt_executions ne
                WHERE ne.account = COALESCE(sa.broker_account_name, sa.name)
-                 AND ne.classification IN ('matched_order', 'matched_position')
+                 AND {master_fill_predicate()}
                  AND ne.nt_time >= :session_start
+                 -- A master can arrive before its follower mirror; wait for the
+                 -- measured ingestion/copy lag before scoring coverage (#1371).
+                 AND ne.nt_time <= :settle_cutoff
           ) master_fills ON TRUE
           LEFT JOIN LATERAL (
               SELECT COUNT(*)::integer AS fill_count
                 FROM nt_executions ne
                WHERE ne.account = pfa.account_name
-                 AND ne.classification = 'mirror'
+                 AND ne.classification = '{MIRROR_CLASSIFICATION}'
                  AND ne.nt_time >= :session_start
           ) mirror_fills ON TRUE
          WHERE pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'payout_received')
@@ -227,7 +300,10 @@ def load_active_followers(
            {account_clause}
          ORDER BY pfa.account_name
     """)
-    params: dict[str, object] = {"session_start": _to_aware_utc(session_start)}
+    params: dict[str, object] = {
+        "session_start": _to_aware_utc(session_start),
+        "settle_cutoff": _to_aware_utc(now_utc) - timedelta(seconds=settle_seconds),
+    }
     if account_name:
         params["account_name"] = account_name
     with get_db() as db:
@@ -264,6 +340,98 @@ def load_active_followers(
     return observations
 
 
+def load_coverage_history(
+    account_name: Optional[str], days: int, now_utc: datetime,
+) -> list[CoverageHistoryRow]:
+    """Read settled ET-date master/mirror totals without alert bookkeeping."""
+    from sqlalchemy import text
+    from src.database.connection import get_db
+
+    if days <= 0:
+        raise ValueError("days must be > 0")
+    account_clause = "AND pfa.account_name = :account_name" if account_name else ""
+    local_today = _to_aware_utc(now_utc).astimezone(_NEW_YORK).date()
+    first_date = local_today - timedelta(days=days - 1)
+    query = text(f"""
+        WITH active_followers AS (
+            SELECT pfa.account_name,
+                   COALESCE(sa.broker_account_name, sa.name) AS master_name
+              FROM prop_farm_accounts pfa
+              JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
+             WHERE pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'payout_received')
+               AND pfa.account_name IS NOT NULL
+               {account_clause}
+        )
+        SELECT af.account_name,
+               af.master_name,
+               (ne.nt_time AT TIME ZONE 'America/New_York')::date AS session_date,
+               COUNT(*) FILTER (
+                   WHERE ne.account = af.master_name AND {master_fill_predicate()}
+               )::integer AS master_fills,
+               COUNT(*) FILTER (
+                   WHERE ne.account = af.account_name
+                     AND ne.classification = '{MIRROR_CLASSIFICATION}'
+               )::integer AS mirror_fills
+          FROM active_followers af
+          JOIN nt_executions ne ON (
+                (ne.account = af.master_name AND {master_fill_predicate()})
+             OR (ne.account = af.account_name AND ne.classification = '{MIRROR_CLASSIFICATION}')
+          )
+         WHERE (ne.nt_time AT TIME ZONE 'America/New_York')::date >= :first_date
+           AND (ne.nt_time AT TIME ZONE 'America/New_York')::date <= :last_date
+         GROUP BY af.account_name, af.master_name,
+                  (ne.nt_time AT TIME ZONE 'America/New_York')::date
+         HAVING COUNT(*) FILTER (
+             WHERE ne.account = af.master_name AND {master_fill_predicate()}
+         ) > 0
+             OR COUNT(*) FILTER (
+                 WHERE ne.account = af.account_name
+                   AND ne.classification = '{MIRROR_CLASSIFICATION}'
+             ) > 0
+         ORDER BY af.account_name, session_date
+    """)
+    params: dict[str, object] = {"first_date": first_date, "last_date": local_today}
+    if account_name:
+        params["account_name"] = account_name
+    with get_db() as db:
+        rows = db.execute(query, params).fetchall()
+
+    history: list[CoverageHistoryRow] = []
+    for row in rows:
+        name = _row_value(row, "account_name")
+        master = _row_value(row, "master_name")
+        session_date = _row_value(row, "session_date")
+        master_fills = _row_value(row, "master_fills")
+        mirror_fills = _row_value(row, "mirror_fills")
+        if not all(isinstance(value, str) and value for value in (name, master)):
+            raise RuntimeError("coverage-history query returned blank account or master")
+        if not isinstance(session_date, date) or isinstance(session_date, datetime):
+            raise RuntimeError("coverage-history query returned invalid session_date")
+        if (not isinstance(master_fills, int) or isinstance(master_fills, bool)
+                or not isinstance(mirror_fills, int) or isinstance(mirror_fills, bool)
+                or master_fills < 0 or mirror_fills < 0):
+            raise RuntimeError("coverage-history query returned invalid fill count")
+        if master_fills == 0 and mirror_fills == 0:
+            continue
+        history.append(CoverageHistoryRow(name, master, session_date, master_fills, mirror_fills))
+    return history
+
+
+def _coverage_history_lines(history: list[CoverageHistoryRow], days: int) -> list[str]:
+    """Render the separate history contract without normal finding output."""
+    lines = []
+    for row in history:
+        coverage = "n/a" if row.master_fills == 0 else f"{row.mirror_fills / row.master_fills:.2f}"
+        lines.append(
+            "COVERAGE_HISTORY "
+            f"account={row.account_name} master={row.master_name} date={row.session_date.isoformat()} "
+            f"master_fills={row.master_fills} mirror_fills={row.mirror_fills} coverage={coverage}"
+        )
+    accounts = len({row.account_name for row in history})
+    lines.append(f"SUMMARY: coverage_history rows={len(history)} accounts={accounts} days={days} errors=0")
+    return lines
+
+
 def _dedup_helpers() -> tuple[object, object, object, object]:
     """Lazily import the existing canonical dedup bookkeeping helpers."""
     from src.live._alert_dedup import (
@@ -282,15 +450,25 @@ def run(
     dry_run: bool,
     account_name: Optional[str],
     now_utc: Optional[datetime] = None,
+    *,
+    coverage_floor: float = _DEFAULT_COVERAGE_FLOOR,
+    min_coverage_sample: int = _DEFAULT_MIN_COVERAGE_SAMPLE,
+    settle_seconds: int = _DEFAULT_SETTLE_SECONDS,
 ) -> tuple[int, dict[str, object]]:
     """Load, evaluate, deduplicate, and return a JSON-ready monitor result."""
     now = _to_aware_utc(now_utc if now_utc is not None else datetime.now(timezone.utc))
     session_start = session_start_for(now)
-    followers = load_active_followers(account_name, stale_minutes, now, session_start)
-    evaluation = evaluate_dark_followers(followers, min_master_fills, now, session_start)
+    followers = load_active_followers(
+        account_name, stale_minutes, now, session_start, settle_seconds=settle_seconds,
+    )
+    evaluation = evaluate_dark_followers(
+        followers, min_master_fills, now, session_start,
+        coverage_floor=coverage_floor, min_coverage_sample=min_coverage_sample,
+    )
     current = list(evaluation.isolated_findings)
     if evaluation.whole_host_finding is not None:
         current.append(evaluation.whole_host_finding)
+    current.extend(evaluation.partial_findings)
 
     surfaced: list[object] = []
     resolved: list[str] = []
@@ -323,6 +501,8 @@ def run(
         "errors": 0,
         "skipped_stale": evaluation.skipped_stale,
         "whole_host": evaluation.whole_host,
+        "partial_coverage": evaluation.partial_coverage,
+        "coverage_floor": coverage_floor,
         "suppressed_dedup": suppressed_dedup,
         "session_start": session_start.isoformat(),
         "surfaced": surfaced,
@@ -338,6 +518,15 @@ def _positive_int(value: str) -> Optional[int]:
     except (TypeError, ValueError):
         return None
     return parsed if parsed > 0 else None
+
+
+def _unit_float(value: str) -> Optional[float]:
+    """Parse a (0, 1] CLI ratio without an argparse pre-contract exit."""
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if 0.0 < parsed <= 1.0 else None
 
 
 def _error(message: str) -> int:
@@ -368,6 +557,14 @@ def _output_lines(payload: dict[str, object], include_json: bool) -> list[str]:
                 f"dark_count={len(finding.account_names)} "
                 f"accounts={','.join(finding.account_names)} session_start={session_start}"
             )
+        elif isinstance(finding, PartialCoverageFinding):
+            lines.append(
+                "🚨 ALARM: dark-follower-liveness PARTIAL_MIRROR_COVERAGE "
+                f"account={finding.account_name} firm={finding.firm} "
+                f"master={finding.master_name} master_fills={finding.master_matched_fills} "
+                f"mirror_fills={finding.own_mirror_fills} coverage={finding.coverage:.2f} "
+                f"floor={payload['coverage_floor']:.2f} session_start={session_start}"
+            )
         else:
             raise RuntimeError("internal payload contained an unknown finding")
     resolved = payload["resolved"]
@@ -380,6 +577,8 @@ def _output_lines(payload: dict[str, object], include_json: bool) -> list[str]:
         summary += f" skipped_stale={payload['skipped_stale']}"
     if payload["whole_host"]:
         summary += " whole_host=1"
+    if payload["partial_coverage"]:
+        summary += f" partial_coverage={payload['partial_coverage']}"
     if payload["suppressed_dedup"]:
         summary += f" suppressed_dedup={payload['suppressed_dedup']}"
     lines.append(summary)
@@ -395,11 +594,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Detect connected dark copier followers (#1057).")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--coverage-history", action="store_true")
+    parser.add_argument("--days", default=str(_DEFAULT_COVERAGE_HISTORY_DAYS))
     parser.add_argument("--min-master-fills", default=os.getenv(
         "DARK_FOLLOWER_MIN_MASTER_FILLS", str(_DEFAULT_MIN_MASTER_FILLS)))
     parser.add_argument("--stale-minutes", default=os.getenv(
         "DARK_FOLLOWER_STALE_MINUTES", str(_DEFAULT_STALE_MINUTES)))
     parser.add_argument("--reminder-minutes", default=str(_DEFAULT_REMINDER_MINUTES))
+    parser.add_argument("--coverage-floor", default=os.getenv(
+        "DARK_FOLLOWER_COVERAGE_FLOOR", str(_DEFAULT_COVERAGE_FLOOR)))
+    parser.add_argument("--min-coverage-sample", default=os.getenv(
+        "DARK_FOLLOWER_MIN_COVERAGE_SAMPLE", str(_DEFAULT_MIN_COVERAGE_SAMPLE)))
+    parser.add_argument("--settle-seconds", default=os.getenv(
+        "DARK_FOLLOWER_SETTLE_SECONDS", str(_DEFAULT_SETTLE_SECONDS)))
     parser.add_argument("--account-name", default=None)
     args = parser.parse_args()
 
@@ -410,13 +617,29 @@ def main() -> int:
     stale_minutes = _positive_int(args.stale_minutes)
     min_master_fills = _positive_int(args.min_master_fills)
     reminder_minutes = _positive_int(args.reminder_minutes)
-    if stale_minutes is None or min_master_fills is None or reminder_minutes is None:
-        return _error("invalid config (stale/min-master/reminder minutes must be > 0)")
+    coverage_floor = _unit_float(args.coverage_floor)
+    min_coverage_sample = _positive_int(args.min_coverage_sample)
+    settle_seconds = _positive_int(args.settle_seconds)
+    days = _positive_int(args.days)
+    if (stale_minutes is None or min_master_fills is None or reminder_minutes is None
+            or coverage_floor is None or min_coverage_sample is None
+            or settle_seconds is None or days is None):
+        return _error("invalid config (positive integers and coverage floor in (0, 1] required)")
 
     try:
-        _, payload = run(stale_minutes, min_master_fills, reminder_minutes,
-                         args.dry_run, args.account_name)
-        lines = _output_lines(payload, args.json)
+        if args.coverage_history:
+            # This report is deliberately before run(): it never consults or mutates
+            # alert_dedup, even if --dry-run was supplied alongside it.
+            lines = _coverage_history_lines(
+                load_coverage_history(args.account_name, days, datetime.now(timezone.utc)), days,
+            )
+        else:
+            _, payload = run(
+                stale_minutes, min_master_fills, reminder_minutes, args.dry_run, args.account_name,
+                coverage_floor=coverage_floor, min_coverage_sample=min_coverage_sample,
+                settle_seconds=settle_seconds,
+            )
+            lines = _output_lines(payload, args.json)
     except Exception as exc:  # Monitoring cannot prove safety after any read failure.
         return _error(str(exc))
 
