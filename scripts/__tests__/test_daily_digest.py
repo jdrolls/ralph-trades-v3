@@ -274,11 +274,117 @@ class DailyDigestTests(unittest.TestCase):
 
         target = __import__("datetime").date(2026, 7, 18)
         conn = RecordingConnection()
-        daily_digest.record_delivery_receipt(conn, target, "fingerprint", 2)
+        signals = [{"kind": "slo_alert", "key": "capacity"}]
+        daily_digest.record_delivery_receipt(conn, target, "fingerprint", 2, signals, 1, 3)
         sql, params = conn.cursor_instance.execute_args
         self.assertIn("ON CONFLICT (trading_date)", sql)
         self.assertIn("DO UPDATE SET", sql)
-        self.assertEqual((target, "fingerprint", 2), params)
+        self.assertIn("%s::jsonb", sql)
+        self.assertEqual((target, "fingerprint", 2, json.dumps(signals, sort_keys=True), 1, 3), params)
+
+    def test_clean_campaign_has_no_actionable_signals(self):
+        clean = {**FIXTURE, "campaign": {**ACTIONABLE_CAMPAIGN,
+            "fingerprint_history": [],
+            "controller": {"latest": {"mode": "observe"}, "planned_count": 0, "applied_count": 0},
+            "slo": {"checks": [], "alerts": [], "stop_conditions": []},
+        }}
+        self.assertEqual([], daily_digest.campaign_actionable_signals(clean, __import__("datetime").date(2026, 7, 10)))
+
+    def test_campaign_actionable_signals_emit_each_supported_kind_only(self):
+        target = __import__("datetime").date(2026, 7, 10)
+        data = {**FIXTURE, "overnight_health": {"failed": ["failed.service"], "stale": ["stale.service", "failed.service"]},
+                "campaign": {**ACTIONABLE_CAMPAIGN, "fingerprint_history": [
+                    {"event_type": "certified", "archetype_key": "trend:ES", "created_at": "2026-07-10T15:00:00Z"}
+                ]}}
+        kinds = {signal["kind"] for signal in daily_digest.campaign_actionable_signals(data, target)}
+        self.assertEqual(set(daily_digest.ACTIONABLE_SIGNAL_KINDS) - {"campaign_unavailable", "controller_absent"}, kinds)
+        self.assertTrue(kinds <= set(daily_digest.ACTIONABLE_SIGNAL_KINDS))
+        unavailable = daily_digest.campaign_actionable_signals({**FIXTURE, "campaign": None}, target)
+        absent = daily_digest.campaign_actionable_signals(
+            {**FIXTURE, "campaign": {**ACTIONABLE_CAMPAIGN, "controller": {"latest": None}}}, target)
+        self.assertEqual([{"kind": "campaign_unavailable", "key": "campaign_unavailable"}], unavailable)
+        self.assertIn({"kind": "controller_absent", "key": "controller_absent"}, absent)
+
+    def test_campaign_error_and_malformed_campaign_are_safe(self):
+        target = __import__("datetime").date(2026, 7, 10)
+        self.assertIn(
+            {"kind": "campaign_unavailable", "key": "campaign_unavailable"},
+            daily_digest.campaign_actionable_signals({**FIXTURE, "campaign": ACTIONABLE_CAMPAIGN, "campaign_error": "down"}, target),
+        )
+        malformed = {**FIXTURE, "campaign": {**ACTIONABLE_CAMPAIGN,
+            "slo": "wrong", "controller": [], "fingerprint_history": {}}}
+        self.assertEqual([], daily_digest.campaign_actionable_signals(malformed, target))
+
+    def test_partition_signals_carries_repeats_but_reports_changes_and_missing_history(self):
+        signals = [{"kind": "slo_alert", "key": "old"}, {"kind": "slo_alert", "key": "new"}]
+        new, carried = daily_digest.partition_signals(signals, [{"kind": "slo_alert", "key": "old"}])
+        self.assertEqual([{"kind": "slo_alert", "key": "new"}], new)
+        self.assertEqual([{"kind": "slo_alert", "key": "old"}], carried)
+        new, carried = daily_digest.partition_signals(signals, None)
+        self.assertEqual([{"kind": "slo_alert", "key": "new"}, {"kind": "slo_alert", "key": "old"}], new)
+        self.assertEqual([], carried)
+
+    def test_never_deduplicated_signals_remain_new(self):
+        signals = [
+            {"kind": "campaign_unavailable", "key": "campaign_unavailable"},
+            {"kind": "controller_absent", "key": "controller_absent"},
+        ]
+        new, carried = daily_digest.partition_signals(signals, signals)
+        self.assertEqual(signals, new)
+        self.assertEqual([], carried)
+
+    def test_quiet_partition_renders_only_status_and_summary(self):
+        lines = daily_digest.render_campaign(
+            ACTIONABLE_CAMPAIGN, __import__("datetime").date(2026, 7, 10),
+            new_signals=[], carried_signals=[{"kind": "slo_alert", "key": "capacity"}],
+        )
+        self.assertEqual(2, len(lines))
+        self.assertNotIn("next five", "\n".join(lines))
+        self.assertNotIn("controller", "\n".join(lines))
+        self.assertIn("1 carried over: slo_alert", lines[1])
+
+    def test_no_partition_campaign_rendering_is_pinned(self):
+        expected = [
+            "\n<b>Evidence campaign</b>: blocked · certified 4/12 · 1 recertified · 1 reopened",
+            " • controller observe · seat changes 2 planned / 1 applied",
+            " • next five: trend:ES: 3d",
+            " • WARNING: simultaneous_safe_capacity_required",
+        ]
+        self.assertEqual(expected, daily_digest.render_campaign(ACTIONABLE_CAMPAIGN, __import__("datetime").date(2026, 7, 10)))
+        self.assertEqual(expected, daily_digest.render_campaign(ACTIONABLE_CAMPAIGN, __import__("datetime").date(2026, 7, 10), new_signals=None))
+
+    def test_read_previous_signals_uses_prior_day_and_fails_open(self):
+        class Cursor:
+            def __init__(self, row):
+                self.row = row
+                self.executed = None
+            def __enter__(self): return self
+            def __exit__(self, *_args): return False
+            def execute(self, *args): self.executed = args
+            def fetchone(self): return self.row
+        class Connection:
+            def __init__(self, row): self.cursor_instance = Cursor(row)
+            def cursor(self): return self.cursor_instance
+        target = __import__("datetime").date(2026, 7, 18)
+        conn = Connection(([{"kind": "slo_alert", "key": "capacity"}],))
+        self.assertEqual([{"kind": "slo_alert", "key": "capacity"}], daily_digest.read_previous_signals(conn, target))
+        self.assertIn("trading_date < %s", conn.cursor_instance.executed[0])
+        self.assertIsNone(daily_digest.read_previous_signals(Connection(None), target))
+        self.assertIsNone(daily_digest.read_previous_signals(Connection(({"bad": "shape"},)), target))
+        errors = []
+        self.assertIsNone(daily_digest.read_previous_signals(mock.Mock(cursor=mock.Mock(side_effect=RuntimeError("read failed"))), target, errors))
+        self.assertEqual(["previous actionability unavailable: read failed"], errors)
+
+    def test_fixture_cli_prints_actionability_without_db_or_network(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp) / "fixture.json"
+            fixture.write_text(json.dumps({**FIXTURE, "campaign": ACTIONABLE_CAMPAIGN}))
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "daily_digest.py"), "--fixture", str(fixture), "--dry-run"],
+                text=True, capture_output=True, env={}, check=False,
+            )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertIn("actionable:", proc.stdout)
 
 
 class TelegramDigestTests(unittest.TestCase):

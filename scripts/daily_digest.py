@@ -42,6 +42,17 @@ TELEGRAM_MAX_UNITS = 4096
 TELEGRAM_PART_BUDGET = 3900
 TELEGRAM_MAX_PARTS = 4
 
+ACTIONABLE_SIGNAL_KINDS = (
+    "campaign_unavailable",
+    "certification",
+    "controller_absent",
+    "seat_change",
+    "slo_stop",
+    "slo_alert",
+    "producer_degraded",
+)
+NEVER_DEDUPLICATED_KINDS = frozenset({"campaign_unavailable", "controller_absent"})
+
 
 def load_dotenv(path: Path) -> None:
     if not path.exists():
@@ -298,42 +309,149 @@ def _mountain_event_date(value: Any) -> Optional[date]:
     return parsed.astimezone(MOUNTAIN).date()
 
 
-def render_campaign(campaign: Any, target: Optional[date], error: Any = None) -> list[str]:
+def _campaign_count(value: Any) -> int:
+    """Coerce campaign count fields without letting malformed API data render-fail."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def campaign_actionable_signals(data: dict[str, Any], target: Optional[date]) -> list[dict[str, str]]:
+    """Derive deterministic actionability evidence without trusting campaign payload shapes."""
+    signals: set[tuple[str, str]] = set()
+    campaign = data.get("campaign")
+    if not isinstance(campaign, dict) or data.get("campaign_error"):
+        signals.add(("campaign_unavailable", "campaign_unavailable"))
     if not isinstance(campaign, dict):
-        return [f"\n<b>Evidence campaign</b>: unavailable — {html.escape(str(error or 'no API response'))}"]
+        return [{"kind": kind, "key": key} for kind, key in sorted(signals)]
+
+    history = campaign.get("fingerprint_history")
+    if isinstance(history, list):
+        for event in history:
+            if not isinstance(event, dict):
+                continue
+            event_type = event.get("event_type")
+            if (isinstance(event_type, str)
+                    and event_type in {"certified", "recertified", "reopened", "superseded"}
+                    and _mountain_event_date(event.get("created_at")) == target):
+                identifier = event.get("archetype_key") or event.get("target_id") or "unknown"
+                signals.add(("certification", f"{event_type}:{identifier}:{event.get('created_at')}"))
+
+    controller = campaign.get("controller")
+    if isinstance(controller, dict):
+        if not isinstance(controller.get("latest"), dict):
+            signals.add(("controller_absent", "controller_absent"))
+        planned = _campaign_count(controller.get("planned_count"))
+        applied = _campaign_count(controller.get("applied_count"))
+        if planned > 0 or applied > 0:
+            signals.add(("seat_change", f"planned:{planned}|applied:{applied}"))
+
+    slo = campaign.get("slo")
+    if isinstance(slo, dict):
+        for field, kind in (("stop_conditions", "slo_stop"), ("alerts", "slo_alert")):
+            values = slo.get(field)
+            if isinstance(values, list):
+                for value in values:
+                    if isinstance(value, str):
+                        signals.add((kind, value))
+
+    overnight = data.get("overnight_health")
+    if isinstance(overnight, dict):
+        degraded_units: set[str] = set()
+        for field in ("failed", "stale"):
+            units = overnight.get(field)
+            if isinstance(units, list):
+                degraded_units.update(unit for unit in units if isinstance(unit, str))
+        signals.update(("producer_degraded", unit) for unit in degraded_units)
+
+    return [{"kind": kind, "key": key} for kind, key in sorted(signals)]
+
+
+def partition_signals(
+    signals: Any, previously_reported: Any,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Return sorted new and carried signals; unreadable history reports everything."""
+    normalized = {
+        (signal.get("kind"), signal.get("key"))
+        for signal in signals if isinstance(signal, dict)
+        and isinstance(signal.get("kind"), str) and isinstance(signal.get("key"), str)
+        and signal.get("kind") in ACTIONABLE_SIGNAL_KINDS
+    } if isinstance(signals, (list, tuple, set)) else set()
+    prior = {
+        (signal.get("kind"), signal.get("key"))
+        for signal in previously_reported if isinstance(signal, dict)
+        and isinstance(signal.get("kind"), str) and isinstance(signal.get("key"), str)
+    } if previously_reported is not None else set()
+    new: list[dict[str, str]] = []
+    carried: list[dict[str, str]] = []
+    for kind, key in sorted(normalized):
+        signal = {"kind": kind, "key": key}
+        if previously_reported is not None and (kind, key) in prior and kind not in NEVER_DEDUPLICATED_KINDS:
+            carried.append(signal)
+        else:
+            new.append(signal)
+    return new, carried
+
+
+def render_campaign(
+    campaign: Any,
+    target: Optional[date],
+    error: Any = None,
+    new_signals: Optional[list[dict[str, str]]] = None,
+    carried_signals: Optional[list[dict[str, str]]] = None,
+) -> list[str]:
+    if not isinstance(campaign, dict):
+        lines = [f"\n<b>Evidence campaign</b>: unavailable — {html.escape(str(error or 'no API response'))}"]
+        carried_signals = carried_signals or []
+        if new_signals is None:
+            return lines
+        if not new_signals:
+            carried_kinds = ", ".join(sorted({signal["kind"] for signal in carried_signals if isinstance(signal, dict) and isinstance(signal.get("kind"), str)})) or "none"
+            return [lines[0], f" • no new campaign signals · {len(carried_signals)} carried over: {carried_kinds}"]
+        new_kinds = ", ".join(sorted({signal["kind"] for signal in new_signals if isinstance(signal, dict) and isinstance(signal.get("kind"), str)}))
+        lines.append(f" • actionable: {len(new_signals)} new ({new_kinds}) · {len(carried_signals)} carried over")
+        return lines
     catalog = campaign.get("catalog") if isinstance(campaign.get("catalog"), dict) else {}
     controller = campaign.get("controller") if isinstance(campaign.get("controller"), dict) else {}
     slo = campaign.get("slo") if isinstance(campaign.get("slo"), dict) else {}
     status = html.escape(str(campaign.get("overall") or "invalid"))
-    certified = int(catalog.get("certified_unique_keys") or 0)
-    current = int(catalog.get("current") or 0)
+    certified = _campaign_count(catalog.get("certified_unique_keys"))
+    current = _campaign_count(catalog.get("current"))
     history = campaign.get("fingerprint_history") if isinstance(campaign.get("fingerprint_history"), list) else []
     today = [event for event in history if isinstance(event, dict) and _mountain_event_date(event.get("created_at")) == target]
     recertified = sum(1 for event in today if event.get("event_type") == "recertified")
     reopened = sum(1 for event in today if event.get("event_type") == "reopened")
     lines = [f"\n<b>Evidence campaign</b>: {status} · certified {certified}/{current} · {recertified} recertified · {reopened} reopened"]
+    carried_signals = carried_signals or []
+    if new_signals is not None and not new_signals:
+        carried_kinds = ", ".join(sorted({signal["kind"] for signal in carried_signals if isinstance(signal, dict) and isinstance(signal.get("kind"), str)})) or "none"
+        return [lines[0], f" • no new campaign signals · {len(carried_signals)} carried over: {carried_kinds}"]
     latest = controller.get("latest") if isinstance(controller.get("latest"), dict) else None
     if latest is None:
         lines.append(" • WARNING: no controller plan available")
     else:
         lines.append(
             f" • controller {html.escape(str(latest.get('mode') or 'unknown'))} · "
-            f"seat changes {int(controller.get('planned_count') or 0)} planned / {int(controller.get('applied_count') or 0)} applied"
+            f"seat changes {_campaign_count(controller.get('planned_count'))} planned / {_campaign_count(controller.get('applied_count'))} applied"
         )
     forecasts = campaign.get("next_five_forecasts") if isinstance(campaign.get("next_five_forecasts"), list) else []
     if forecasts:
         rendered = []
-        for target in forecasts[:5]:
-            if not isinstance(target, dict):
+        for forecast_target in forecasts[:5]:
+            if not isinstance(forecast_target, dict):
                 continue
-            forecast = target.get("forecast") if isinstance(target.get("forecast"), dict) else {}
+            forecast = forecast_target.get("forecast") if isinstance(forecast_target.get("forecast"), dict) else {}
             days = forecast.get("projected_days")
-            rendered.append(f"{html.escape(str(target.get('key') or target.get('target_id') or 'unknown'))}: {days if days is not None else 'no forecast'}d")
+            rendered.append(f"{html.escape(str(forecast_target.get('key') or forecast_target.get('target_id') or 'unknown'))}: {days if days is not None else 'no forecast'}d")
         lines.append(" • next five: " + ("; ".join(rendered) if rendered else "unavailable"))
-    alerts = [str(alert) for alert in slo.get("alerts", [])]
-    stops = [str(stop) for stop in slo.get("stop_conditions", [])]
+    alerts = [str(alert) for alert in slo.get("alerts", [])] if isinstance(slo.get("alerts"), list) else []
+    stops = [str(stop) for stop in slo.get("stop_conditions", [])] if isinstance(slo.get("stop_conditions"), list) else []
     if alerts or stops:
         lines.append(" • WARNING: " + html.escape(", ".join(stops or alerts)))
+    if new_signals is not None:
+        new_kinds = ", ".join(sorted({signal["kind"] for signal in new_signals if isinstance(signal, dict) and isinstance(signal.get("kind"), str)}))
+        lines.append(f" • actionable: {len(new_signals)} new ({new_kinds}) · {len(carried_signals)} carried over")
     return lines
 
 
@@ -417,8 +535,41 @@ def render_digest(data: dict[str, Any]) -> str:
         lines.append(f"\n<b>Open divergences</b>: {len(divergences)}")
         for row in divergences:
             lines.append(f" • {html.escape(str(row.get('subject_id')))}")
-    lines.extend(render_campaign(data.get("campaign"), target_date, data.get("campaign_error")))
+    actionability = data.get("_actionability")
+    # Keep the full daily baseline and delivery-liveness evidence; only campaign detail is deduplicated.
+    if isinstance(actionability, dict):
+        lines.extend(render_campaign(
+            data.get("campaign"), target_date, data.get("campaign_error"),
+            actionability.get("new") if isinstance(actionability.get("new"), list) else [],
+            actionability.get("carried") if isinstance(actionability.get("carried"), list) else [],
+        ))
+    else:
+        lines.extend(render_campaign(data.get("campaign"), target_date, data.get("campaign_error")))
     return "\n".join(lines)
+
+
+def read_previous_signals(
+    conn: Any, target: date, errors: Optional[list[str]] = None,
+) -> Optional[list[dict[str, str]]]:
+    """Read only the prior trading day's actionability record; unreadable means report all."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT actionable_signals FROM daily_digest_deliveries
+                 WHERE trading_date < %s AND actionable_signals IS NOT NULL
+                 ORDER BY trading_date DESC LIMIT 1
+                """,
+                (target,),
+            )
+            row = cur.fetchone()
+    except Exception as exc:
+        if errors is not None:
+            errors.append(f"previous actionability unavailable: {exc}")
+        return None
+    if not row or not isinstance(row[0], list):
+        return None
+    return row[0]
 
 
 def db_connect():
@@ -594,18 +745,31 @@ def acknowledge_delivery(state_path: Path, target: date, fingerprint: str) -> No
             os.unlink(temp_name)
 
 
-def record_delivery_receipt(conn, target: date, fingerprint: str, part_count: int) -> None:
+def record_delivery_receipt(
+    conn: Any,
+    target: date,
+    fingerprint: str,
+    part_count: int,
+    signals: list[dict[str, str]],
+    new_count: int,
+    carried_count: int,
+) -> None:
     with conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO daily_digest_deliveries (trading_date, fingerprint, part_count)
-            VALUES (%s, %s, %s)
+            INSERT INTO daily_digest_deliveries
+                (trading_date, fingerprint, part_count, actionable_signals,
+                 actionable_new_count, actionable_carried_count)
+            VALUES (%s, %s, %s, %s::jsonb, %s, %s)
             ON CONFLICT (trading_date)
             DO UPDATE SET fingerprint = EXCLUDED.fingerprint,
                           part_count = EXCLUDED.part_count,
+                          actionable_signals = EXCLUDED.actionable_signals,
+                          actionable_new_count = EXCLUDED.actionable_new_count,
+                          actionable_carried_count = EXCLUDED.actionable_carried_count,
                           delivered_at = clock_timestamp()
             """,
-            (target, fingerprint, part_count),
+            (target, fingerprint, part_count, json.dumps(signals, sort_keys=True), new_count, carried_count),
         )
 
 
@@ -626,15 +790,23 @@ def main(argv=None) -> int:
         if args.fixture:
             data = json.loads(args.fixture.read_text())
             data.setdefault("date", target.isoformat())
+            signals = campaign_actionable_signals(data, target)
+            new_signals, carried_signals = partition_signals(signals, None)
         elif args.dry_run:
             # A dry run is deliberately offline. Use --fixture for a meaningful
             # payload without contacting DB, SSH health checks, campaign API, or Telegram.
             data = {"date": target.isoformat(), "campaign_error": "dry-run without fixture is offline"}
+            signals = campaign_actionable_signals(data, target)
+            new_signals, carried_signals = partition_signals(signals, None)
         else:
             with db_connect() as conn:
                 conn.set_session(readonly=True, autocommit=True)
                 data = collect_from_db(conn, target)
-            attach_campaign(data, target)
+                attach_campaign(data, target)
+                previous = read_previous_signals(conn, target, data.setdefault("errors", []))
+            signals = campaign_actionable_signals(data, target)
+            new_signals, carried_signals = partition_signals(signals, previous)
+        data["_actionability"] = {"new": new_signals, "carried": carried_signals}
         message = render_digest(data)
         if args.dry_run or args.fixture:
             print(message)
@@ -648,7 +820,10 @@ def main(argv=None) -> int:
             acknowledge_delivery(state_path, target, fingerprint)
             try:
                 with db_connect() as receipt_conn:
-                    record_delivery_receipt(receipt_conn, target, fingerprint, part_count)
+                    record_delivery_receipt(
+                        receipt_conn, target, fingerprint, part_count, signals,
+                        len(new_signals), len(carried_signals),
+                    )
                     receipt_conn.commit()
             except Exception as exc:
                 # The message IS delivered and the ledger IS acknowledged — a receipt
