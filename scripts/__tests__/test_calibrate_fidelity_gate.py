@@ -343,3 +343,55 @@ def test_1285_false_positive_move_is_definitional_and_reversible():
     assert control["false_positives"]["seats"] == evidence["before_4_label"]["false_positives"]["seats"] == [456, 588]
     # FN is label-driven, so it does NOT revert — that is what makes it a data result.
     assert control["false_negatives"]["seats"] == [416, 505]
+
+
+# --------------------------------------------------- #1393 median evidence floor
+
+def test_1393_harness_default_is_floor_free_so_recorded_rows_still_reproduce():
+    """The harness default MUST NOT adopt the scorer's 20-pair floor.
+
+    #1257's and #1285's calibration rows — and every fixture and doc pinned against them —
+    were measured on the pre-#1393 floor-free gate. If this harness silently re-scored under
+    a later gate, a recorded row would stop describing the run that produced it. The scorer's
+    own constant is a separate question and is still pinned by --assert-constants.
+    """
+    assert cal.CALIBRATION_MEDIAN_MIN_MATCHED_DEFAULT == 0
+    assert cal.DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED == 20
+
+    verdicts = {int(k): v for k, v in json.loads(_VERDICTS_43.read_text()).items()}
+    report = cal.calibrate(_relabelled_43seat_corpus(), verdicts)["report"]
+    assert report["false_positives"]["seats"] == [287, 311, 391, 401, 456, 588]
+    assert report["false_negatives"]["seats"] == [416, 505]
+    assert report["replication_disagreements"] == []
+
+
+def test_1393_floor_removes_two_labeled_false_positives_and_records_its_blast_radius():
+    """Scored evidence for the 20-pair floor, per docs/analysis/1393-median-fill-delta-sample-noise.md.
+
+    Seats 401 and 456 carry matched 18 and 13 — below-floor breaches that now defer instead
+    of exec_failing, and both were labeled false positives. The FN move to 0 is an ARTIFACT
+    of the genuine-only counterfactual being a smaller sample than the floor, NOT improved
+    detection; the companion test below pins that reading so it cannot be quoted as a win.
+    """
+    verdicts = {int(k): v for k, v in json.loads(_VERDICTS_43.read_text()).items()}
+    report = cal.calibrate(_relabelled_43seat_corpus(), verdicts, median_min_matched=20)["report"]
+
+    assert report["false_positives"]["seats"] == [287, 311, 391, 588]
+    assert report["false_positives"]["rate"] < 0.3157894736842105  # floor-free baseline
+    # 8 of 42 seats change verdict; the recorded verdicts predate #1393. Expected, not a defect.
+    assert len(report["replication_disagreements"]) == 8
+
+
+def test_1393_false_negative_drop_to_zero_is_a_small_sample_artifact():
+    """505 and 416 leave the FN numerator only because their genuine-only samples are
+    below the floor and therefore defer. Real divergence detection did not improve."""
+    verdicts = {int(k): v for k, v in json.loads(_VERDICTS_43.read_text()).items()}
+    report = cal.calibrate(_relabelled_43seat_corpus(), verdicts, median_min_matched=20)["report"]
+
+    assert report["false_negatives"]["seats"] == []
+    for seat_id in ("505", "416"):
+        genuine = report["per_seat"][seat_id]["gate_genuine_only"]
+        assert genuine["matched"] < 20, seat_id
+        assert genuine["median_gate_active"] is False, seat_id
+        # It defers on insufficient evidence — it did not become a pass.
+        assert genuine["verdict"] == "verifying", seat_id

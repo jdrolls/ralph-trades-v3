@@ -47,6 +47,19 @@ SCHEMA_VERSION = "fidelity-gate-calibration/v1"
 DEFAULT_MAX_FILL_DELTA_TICKS = 8.0
 DEFAULT_FILL_DELTA_TAIL_MULT = 4.0
 DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED = 20
+DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED = 20
+
+# #1393: the harness's OWN default for the median evidence floor is 0 (floor disabled), which is
+# deliberately NOT the scorer's 20. This harness exists to reproduce recorded calibration rows —
+# #1257's and #1285's evidence, and the fixtures/docs pinned against them, were all measured
+# against the pre-#1393 floor-free gate. Defaulting to 20 here would silently rewrite another
+# issue's audit trail (seats 401 and 456 carry matched 18 and 13, so they move out of the FP set
+# the moment the floor engages) — the recorded row would stop describing the run that produced it.
+# Score the floor by passing `--median-min-matched 20` explicitly; the #1393 doc records that run
+# as a NEW calibration alongside the old, never on top of it. `DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED`
+# above stays 20 because `assert_constants` uses it to pin the SCORER's constant, which is a
+# different question from what this harness replicates by default.
+CALIBRATION_MEDIAN_MIN_MATCHED_DEFAULT = 0
 
 # The non-fill-quality mechanisms whose removal defines a false positive (#1285).
 EXPLANATORY_LABELS = (BRACKET_FLIP, FRAME_OFFSET, MIS_PAIRED)
@@ -99,6 +112,7 @@ def evaluate_gate(
     max_fill_delta_ticks: float = DEFAULT_MAX_FILL_DELTA_TICKS,
     tail_mult: float = DEFAULT_FILL_DELTA_TAIL_MULT,
     tail_min_matched: int = DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED,
+    median_min_matched: int = CALIBRATION_MEDIAN_MIN_MATCHED_DEFAULT,
 ) -> dict[str, Any]:
     """Replicate the fill-delta portion of decide_execution_verdict.
 
@@ -116,17 +130,24 @@ def evaluate_gate(
     tail_active = matched >= int(tail_min_matched)
 
     breaches: list[str] = []
-    # Median gate first, both legs -- matching the scorer's loop order.
+    median_gate_active = matched >= int(median_min_matched)
+    # Median gate first, both legs -- matching the scorer's loop order. #1393 does not
+    # deactivate a below-floor breach: it defers, so calibration must preserve that third state.
+    median_deferred = False
     for leg, med in (("entry", med_entry), ("exit", med_exit)):
         if med is not None and abs(float(med)) > float(max_fill_delta_ticks):
-            breaches.append(f"median_{leg}")
+            if median_gate_active:
+                breaches.append(f"median_{leg}")
+            else:
+                median_deferred = True
     # Tail guard second, and only once matched clears the #1178 floor.
     for leg, p95 in (("entry", p95_entry), ("exit", p95_exit)):
         if tail_active and p95 is not None and float(p95) > tail_threshold:
             breaches.append(f"tail_{leg}")
 
     return {
-        "verdict": "exec_failed" if breaches else "execution_verified",
+        "verdict": ("exec_failed" if breaches else
+                    "verifying" if median_deferred else "execution_verified"),
         "breaches": breaches,
         "matched": matched,
         "median_entry": med_entry,
@@ -134,6 +155,7 @@ def evaluate_gate(
         "p95_entry": p95_entry,
         "p95_exit": p95_exit,
         "tail_active": tail_active,
+        "median_gate_active": median_gate_active,
         "tail_threshold": tail_threshold,
     }
 
@@ -210,6 +232,7 @@ def score_seat(
     max_fill_delta_ticks: float,
     tail_mult: float,
     tail_min_matched: int,
+    median_min_matched: int = CALIBRATION_MEDIAN_MIN_MATCHED_DEFAULT,
     explanatory_labels: tuple[str, ...] = EXPLANATORY_LABELS,
 ) -> dict[str, Any]:
     """Replicate the gate for one seat, plus the FP and FN counterfactuals.
@@ -240,7 +263,8 @@ def score_seat(
     def run(rows: list[dict[str, Any]]) -> dict[str, Any]:
         e, x, n = series(rows)
         return evaluate_gate(e, x, n, max_fill_delta_ticks=max_fill_delta_ticks,
-                             tail_mult=tail_mult, tail_min_matched=tail_min_matched)
+                             tail_mult=tail_mult, tail_min_matched=tail_min_matched,
+                             median_min_matched=median_min_matched)
 
     labels = Counter(r["label"] for r in seat_rows)
     full = run(seat_rows)
@@ -311,6 +335,7 @@ def calibrate(
     max_fill_delta_ticks: float = DEFAULT_MAX_FILL_DELTA_TICKS,
     tail_mult: float = DEFAULT_FILL_DELTA_TAIL_MULT,
     tail_min_matched: int = DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED,
+    median_min_matched: int = CALIBRATION_MEDIAN_MIN_MATCHED_DEFAULT,
     max_fp: float = DEFAULT_MAX_FP,
     max_fn: float = DEFAULT_MAX_FN,
     min_cohort_seats: int = DEFAULT_MIN_COHORT_SEATS,
@@ -345,6 +370,7 @@ def calibrate(
         seat_rows = by_seat[seat_id]
         scored = score_seat(seat_rows, max_fill_delta_ticks=max_fill_delta_ticks,
                             tail_mult=tail_mult, tail_min_matched=tail_min_matched,
+                            median_min_matched=median_min_matched,
                             explanatory_labels=explanatory_labels)
         replicated = scored["gate_full"]["verdict"]
         actual = actual_verdicts.get(seat_id)
@@ -435,6 +461,7 @@ def calibrate(
             "max_fill_delta_ticks": max_fill_delta_ticks,
             "fill_delta_tail_mult": tail_mult,
             "fill_delta_tail_min_matched": tail_min_matched,
+            "fill_delta_median_min_matched": median_min_matched,
             "tail_threshold_ticks": tail_mult * max_fill_delta_ticks,
         },
         "explanatory_labels": list(explanatory_labels),
@@ -570,6 +597,7 @@ def assert_constants(scorer_path: str) -> list[str]:
         "DEFAULT_BAND_TICKS": DEFAULT_MAX_FILL_DELTA_TICKS,
         "DEFAULT_FILL_DELTA_TAIL_MULT": DEFAULT_FILL_DELTA_TAIL_MULT,
         "DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED": DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED,
+        "DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED": DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED,
     }
     problems: list[str] = []
     for name, want in expected.items():
@@ -608,6 +636,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-fill-delta-ticks", type=float, default=DEFAULT_MAX_FILL_DELTA_TICKS)
     parser.add_argument("--tail-mult", type=float, default=DEFAULT_FILL_DELTA_TAIL_MULT)
     parser.add_argument("--tail-min-matched", type=int, default=DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED)
+    parser.add_argument("--median-min-matched", type=int,
+                        default=CALIBRATION_MEDIAN_MIN_MATCHED_DEFAULT,
+                        help="#1393: matched-pair evidence floor for median breaches; below it "
+                             "a median breach defers rather than exec_failing.")
     parser.add_argument("--absent-seat-json",
                         help="evidence for seats named by the issue but absent from the corpus")
     parser.add_argument("--explanatory-labels",
@@ -670,6 +702,7 @@ def main(argv: list[str] | None = None) -> int:
             max_fill_delta_ticks=args.max_fill_delta_ticks,
             tail_mult=args.tail_mult,
             tail_min_matched=args.tail_min_matched,
+            median_min_matched=args.median_min_matched,
             max_fp=args.max_fp, max_fn=args.max_fn,
             min_cohort_seats=args.min_cohort_seats,
             agreement_rate=args.agreement_rate,
