@@ -3809,11 +3809,11 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
           AND lp.opened_at < :end_dt
           AND lp.closed_at IS NOT NULL
           AND pfa.account_name IS NOT NULL
-          -- #1399: terminal mirrors are admitted only when their terminal date
-          -- proves they survived into this audited session. Undated terminals,
-          -- or terminal generations dated before this session, remain excluded:
-          -- admitting them fabricates phantom parity groups on seats carrying
-          -- both stale terminal and live mirror generations.
+          -- #1399: terminal mirrors are admitted only when they can be shown
+          -- to have survived into this audited session. Terminal generations
+          -- dated before this session remain excluded: admitting a stale
+          -- generation fabricates phantom parity groups on seats carrying both
+          -- stale terminal and live mirror generations.
           AND (
                 pfa.status IN (
                     'eval', 'eval_passed', 'pa_pending',
@@ -3824,6 +3824,27 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
                     AND pfa.blown_date IS NOT NULL
                     AND pfa.blown_date >= :target_date
                 )
+             OR (
+                    -- #1403: `blown_date` is only ever populated for 'blown'; every
+                    -- 'closed' row carries NULL, so the dated leg above drops closed
+                    -- mirrors entirely instead of reporting them informationally.
+                    -- With no terminal date, generation recency is the survival proof:
+                    -- admit an undated terminal only when it is still the current
+                    -- generation for its seat as of the audited session. A generation
+                    -- already superseded by a newer pfa row is not the binding the
+                    -- copier used, so admitting it would fabricate the phantom parity
+                    -- groups #1399 removed (measured: naive NULL-admission re-creates
+                    -- one on 2026-07-28, seat 731 / pfa 30).
+                    pfa.status IN ('blown', 'closed')
+                    AND pfa.blown_date IS NULL
+                    AND pfa.created_at::date <= :target_date
+                    AND NOT EXISTS (
+                        SELECT 1 FROM prop_farm_accounts newer
+                        WHERE newer.sim_account_id = pfa.sim_account_id
+                          AND newer.created_at::date <= :target_date
+                          AND (newer.created_at, newer.id) > (pfa.created_at, pfa.id)
+                    )
+             )
           )
         ORDER BY ls.id, pfa.account_name, lp.opened_at
     """), {"start": start_dt, "end_dt": end_dt, "target_date": target_date}).fetchall()
