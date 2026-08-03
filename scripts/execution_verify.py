@@ -3616,29 +3616,36 @@ def _l3_audit(db, sid, verdict, action, t0, t1, t2, matched, coverage, reason):
         return False
 
 
-def l3_unmonitorable_alarm_line(unmonitorable, total, fleet_match_rate, fleet_sla):
-    """#1160/#1376: decide the unmonitorable-fleet message.
+def l3_unmonitorable_alarm_line(unmonitorable, total, fleet_match_rate, fleet_sla,
+                                deferred_with_signal):
+    """#1160/#1376/#1410: decide the unmonitorable-fleet message.
 
     A high unmonitorable share is BENIGN evidence-starvation (thin live volume → seats defer to
     'verifying') UNLESS the actually-scored fleet ALSO breaches the SLA. Only a real fleet breach
     escalates to 'ALARM: l3_monitor' (which l3-monitor-wrapper.sh greps to fire the SYSTEMIC
     telegram); a healthy measured fleet match rate emits a non-alarming NOTE instead.
 
-    On 2026-07-20 this fired the false SYSTEMIC alarm: 3/5 unmonitorable (>50%) while
-    fleet_match_rate=0.721 was ABOVE the 0.50 SLA — no real breach, and it must remain a NOTE.
-    #1376 changed the meaning of an absent rate: under the verdict-scored population it means no
-    seat produced a fidelity verdict, which is systemic; thin volume with a healthy measured rate
-    remains benign. Returns the line to print, or None when the >50% threshold is not met.
+    #1410: an absent rate alone is not uniformly systemic. `fleet_match_rate is None` with
+    `deferred_with_signal > 0` means deferred seats carried real signal volume but none was
+    verifiable: a monitoring blackout that ALARMs, matching the `sla_breach` audit row the
+    callsite writes. With no deferred signal anywhere, it is a zero-opportunity night that NOTES,
+    matching the callsite writing no audit row. `deferred_with_signal` is required without a
+    default on purpose, so an un-updated consumer fails loud rather than silently choosing an
+    alarm branch. Returns the line to print, or None when the >50% threshold is not met.
     """
     if not total or (unmonitorable / total) <= 0.5:
         return None
     rate_str = ("%.3f" % fleet_match_rate) if fleet_match_rate is not None else "n/a"
-    fleet_breaching = fleet_match_rate is None or fleet_match_rate < fleet_sla
-    if fleet_breaching:
-        if fleet_match_rate is None:
+    if fleet_match_rate is None:
+        if deferred_with_signal > 0:
             return (f"ALARM: l3_monitor — {unmonitorable}/{total} live seats unmonitorable "
                     f"(insufficient live evidence) AND fleet match rate UNMEASURABLE "
                     f"(0 verdict-scored seats); post-promotion fidelity cannot be attested")
+        return (f"NOTE: l3_monitor — {unmonitorable}/{total} live seats unmonitorable "
+                f"(insufficient live evidence); benign zero-opportunity night — fleet match rate "
+                f"{rate_str} (0 verdict-scored seats) and no deferred seat carried any signal, "
+                f"so there is nothing to attest and no breach was audited")
+    if fleet_match_rate < fleet_sla:
         return (f"ALARM: l3_monitor — {unmonitorable}/{total} live seats unmonitorable "
                 f"(insufficient live evidence) AND fleet match rate {rate_str} below SLA "
                 f"{fleet_sla:.3f}; post-promotion fidelity cannot be attested")
@@ -3853,7 +3860,7 @@ def run_l3_monitor(results, args):
         # #1160: only a REAL fleet breach escalates the unmonitorable share to a SYSTEMIC alarm;
         # thin-volume evidence-starvation with a healthy fleet match rate is a NOTE, not an alarm.
         _unmon_line = l3_unmonitorable_alarm_line(
-            unmonitorable, total, fleet_match_rate, cfg["fleet_sla"]
+            unmonitorable, total, fleet_match_rate, cfg["fleet_sla"], deferred_excluded
         )
         if _unmon_line:
             print(_unmon_line)
