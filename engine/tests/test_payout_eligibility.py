@@ -516,3 +516,89 @@ def test_run_account_id_eval_passed_does_not_fire_empty_monitored_set_guard(monk
     with caplog.at_level("ERROR"):
         assert payout_eligibility.run(run_args(account_id=24)) == 0
     assert "the payout producer has no subject" not in caplog.text
+
+
+def dropped_account(account_id: int = 24, status: str | None = "pa_pending", label: str | None = "bulenox BX-24") -> payout_eligibility.DroppedAccount:
+    return payout_eligibility.DroppedAccount(account_id, dt.date(2026, 8, 3), status, label)
+
+
+def test_payout_received_is_a_monitored_query_status() -> None:
+    assert "payout_received" in payout_eligibility.MONITORED_STATUSES
+    assert payout_eligibility.QUERY_STATUSES == payout_eligibility.MONITORED_STATUSES + ("eval_passed",)
+    assert "ANY(:statuses)" in payout_eligibility.ACCOUNTS_QUERY.text
+
+
+def test_detect_dropped_accounts_flags_nonterminal_exit_from_plain_dict() -> None:
+    dropped = payout_eligibility.detect_dropped_accounts([{
+        "account_id": 24, "snapshot_date": dt.date(2026, 8, 3), "status": "pa_pending", "firm": "bulenox", "account_name": "BX-24",
+    }], set())
+    assert dropped == (dropped_account(),)
+
+
+@pytest.mark.parametrize("status", ["blown", "closed"])
+def test_detect_dropped_accounts_allows_declared_terminal_exits(status: str) -> None:
+    dropped = payout_eligibility.detect_dropped_accounts([{
+        "account_id": 24, "snapshot_date": dt.date(2026, 8, 3), "status": status, "firm": "bulenox", "account_name": "BX-24",
+    }], set())
+    assert dropped == ()
+
+
+def test_detect_dropped_accounts_fails_closed_for_unknown_status() -> None:
+    dropped = payout_eligibility.detect_dropped_accounts([{
+        "account_id": 24, "snapshot_date": dt.date(2026, 8, 3), "status": "some_future_status", "firm": "bulenox", "account_name": "BX-24",
+    }], set())
+    assert dropped == (dropped_account(status="some_future_status"),)
+
+
+def test_detect_dropped_accounts_flags_deleted_account_row() -> None:
+    dropped = payout_eligibility.detect_dropped_accounts([{
+        "account_id": 24, "snapshot_date": dt.date(2026, 8, 3), "status": None, "firm": None, "account_name": None,
+    }], set())
+    assert dropped == (dropped_account(status=None, label=None),)
+
+
+def test_detect_dropped_accounts_ignores_evaluated_account_regardless_of_status() -> None:
+    dropped = payout_eligibility.detect_dropped_accounts([SimpleNamespace(
+        account_id=24, snapshot_date=dt.date(2026, 8, 3), status="some_future_status", firm="bulenox", account_name="BX-24",
+    )], {24})
+    assert dropped == ()
+
+
+def test_route_monitoring_dropped_is_warning_with_sorted_subjects() -> None:
+    dropped = (dropped_account(25), dropped_account(24))
+    assert payout_eligibility.route_monitoring_dropped(dropped) == payout_eligibility.AlertRoute(
+        payout_eligibility.MONITORING_DROPPED_ALERT_TYPE, "WARNING", "24,25")
+    assert payout_eligibility.route_monitoring_dropped(()) is None
+
+
+def test_monitoring_dropped_alert_names_account_date_and_status() -> None:
+    assert payout_eligibility.monitoring_dropped_alert(()) is None
+    message = payout_eligibility.monitoring_dropped_alert((dropped_account(),))
+    assert message is not None
+    assert "bulenox BX-24 (#24)" in message
+    assert "last evaluated 2026-08-03" in message
+    assert "status now 'pa_pending'" in message
+    assert "#25: last evaluated 2026-08-03, account removed from prop_farm_accounts" in (
+        payout_eligibility.monitoring_dropped_alert((dropped_account(25, None, None),)) or "")
+
+
+def test_should_notify_with_only_monitoring_drop() -> None:
+    assert should_notify((), [], (dropped_account(),))
+    assert not should_notify((), [])
+
+
+def test_build_notifications_separates_monitoring_drops_and_removes_empty_classes() -> None:
+    results, alerts, dropped = [notification_result()], ["PA activation overdue"], (dropped_account(),)
+    notifications = payout_eligibility.build_notifications(results, alerts, dropped=dropped)
+    assert [route.alert_type for route, _ in notifications] == [
+        payout_eligibility.ELIGIBILITY_ALERT_TYPE, payout_eligibility.ACTIVATION_ALERT_TYPE, payout_eligibility.MONITORING_DROPPED_ALERT_TYPE,
+    ]
+    assert len(payout_eligibility.build_notifications(results, alerts)) == 2
+    assert len(payout_eligibility.build_notifications([], alerts)) == 1
+    assert payout_eligibility.build_notifications([], []) == []
+
+
+def test_build_notifications_with_empty_drops_preserves_steady_state_output() -> None:
+    results, alerts = [notification_result()], ["PA activation overdue"]
+    legacy = payout_eligibility.build_notifications(results, alerts)
+    assert payout_eligibility.build_notifications(results, alerts, dropped=()) == legacy
