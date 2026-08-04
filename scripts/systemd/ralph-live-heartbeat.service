@@ -10,8 +10,8 @@ Type=oneshot
 # Service runs as root via system-level timer; the script itself only
 # escalates when triggering systemctl restart.
 User=root
-WorkingDirectory=/home/administrator/live/ralph-trades-v3
-ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/ralph-live-heartbeat.sh
+WorkingDirectory=%h/live/ralph-trades-v3
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/ralph-live-heartbeat.sh
 TimeoutStartSec=60
 
 # Logging

@@ -12,7 +12,7 @@ This runbook documents operational procedures for Ralph Trades V3. Use this as t
 | SSH to VPS | `ssh ralph-live` (money path) · `ssh ralph-discovery` (engine) |
 | Check if running | `ps aux \| grep coordinator \| grep -v grep` |
 | **Health Check** | See "Health Check" below |
-| **Timer smoke-audit** | `bash scripts/smoke-audit-timers.sh {live\|discovery}` — verify every migrated timer is wired + exits 0 (run after any cutover/deploy). See [TIMER_SMOKE_AUDIT.md](TIMER_SMOKE_AUDIT.md) |
+| **Timer smoke-audit** | **Scheduled** — `ralph-timer-smoke-audit.timer`, daily 12:20 UTC on BOTH boxes, `--telegram`, FAIL pages at WARNING (#1421). Manual re-run: `bash scripts/smoke-audit-timers.sh {live\|discovery}`. See [TIMER_SMOKE_AUDIT.md](TIMER_SMOKE_AUDIT.md) |
 | Start engine | `systemctl --user start ralph-engine` |
 | Stop engine | `systemctl --user stop ralph-engine` |
 | **Atomic Restart** | See "Atomic Restart" below |

@@ -79,12 +79,57 @@ if [ -z "$BOX" ]; then
         echo "ERROR: --list-expected requires 'live' or 'discovery'" >&2
         exit 2
     fi
-    h="$(hostname -s 2>/dev/null || hostname)"
-    case "$h" in
-        *discovery*) BOX="discovery" ;;
-        *live*|*dora*) BOX="live" ;;
-        *) echo "ERROR: cannot infer box from hostname '$h' — pass 'discovery' or 'live'" >&2; exit 2 ;;
-    esac
+    # Box-resolution ladder (issue #1421). The scheduled unit
+    # (scripts/systemd/ralph-timer-smoke-audit.service) is ONE file installed on
+    # BOTH boxes, so it cannot bake a box argument — and hostname inference alone
+    # does NOT work: the real hostnames are `v2202606374065475836` (discovery) and
+    # `vps-20eea485` (live), neither of which matches the substrings below. Left
+    # unfixed, the scheduled audit would have exited 2 on every single fire —
+    # scheduled and still blind, which is the #1421 failure mode wearing a timer.
+    #
+    #   1. explicit CLI arg (handled above)
+    #   2. RALPH_BOX env — explicit operator/test override
+    #   3. installed service topology — a structural on-box fact, not a name.
+    #      ORDER MATTERS, and it is not symmetric. The money-path web units
+    #      (ralph-api / ralph-dashboard / ralph-nt-webhook) exist ONLY on
+    #      ralph-live, so they are a clean positive for live. `ralph-engine`
+    #      is NOT a clean positive for discovery: ralph-live still carries a
+    #      STALE ralph-engine.service in its user manager from before the
+    #      dora-split (verified on the box, 2026-08-04), so an engine-vs-web
+    #      symmetric test reads live as AMBIGUOUS and falls through to a
+    #      hostname that carries no role — exit 2 on every scheduled fire.
+    #      Check the live-only signal first, then treat engine as discovery.
+    #   4. hostname substring — kept for boxes whose names DO carry the role
+    #   5. fail loud
+    if [ -n "${RALPH_BOX:-}" ]; then
+        case "$RALPH_BOX" in
+            discovery|ralph-discovery) BOX="discovery" ;;
+            live|ralph-live)           BOX="live" ;;
+            *) echo "ERROR: RALPH_BOX='$RALPH_BOX' is not 'discovery' or 'live'" >&2; exit 2 ;;
+        esac
+    fi
+    if [ -z "$BOX" ]; then
+        installed_units="$(systemctl --user list-unit-files --type=service --no-legend 2>/dev/null | awk '{print $1}' || true)"
+        has_engine=0; has_web=0
+        case $'\n'"$installed_units"$'\n' in *$'\n'ralph-engine.service$'\n'*) has_engine=1 ;; esac
+        case $'\n'"$installed_units"$'\n' in
+            *$'\n'ralph-api.service$'\n'*|*$'\n'ralph-dashboard.service$'\n'*|*$'\n'ralph-nt-webhook.service$'\n'*) has_web=1 ;;
+        esac
+        if [ "$has_web" -eq 1 ]; then BOX="live"
+        elif [ "$has_engine" -eq 1 ]; then BOX="discovery"
+        fi
+    fi
+    if [ -z "$BOX" ]; then
+        h="$(hostname -s 2>/dev/null || hostname)"
+        case "$h" in
+            *discovery*) BOX="discovery" ;;
+            *live*|*dora*) BOX="live" ;;
+        esac
+    fi
+    if [ -z "$BOX" ]; then
+        echo "ERROR: cannot resolve box (RALPH_BOX unset, service topology ambiguous, hostname '$(hostname -s 2>/dev/null || hostname)' carries no role) — pass 'discovery' or 'live', or set RALPH_BOX" >&2
+        exit 2
+    fi
 fi
 
 # ---- per-box classification -------------------------------------------------
@@ -103,8 +148,15 @@ if [ "$BOX" = "discovery" ]; then
         forward-test-bench-refresh forward-test-weekly-digest
         ralph-edge-validate ralph-firm-score ralph-ft-funnel
         ralph-health-check ralph-winner-refresh
+        ralph-funnel-freshness-watchdog # (#883) read-only per-stage funnel freshness pager
+        ralph-timer-smoke-audit # (#1421) THIS audit. Bounded recursion, not eliminated: a run
+                                # cannot observe its OWN disablement, so it is registered on BOTH
+                                # boxes and each box's run names the other's dark audit.
     )
-    HEAVY=( ralph-nightly-batch ralph-weekend-refresh ) # pause + restart discovery engine (#535, #1199)
+    HEAVY=(
+        ralph-nightly-batch ralph-weekend-refresh # pause + restart discovery engine (#535, #1199)
+        ralph-weekend-refresh-catchup # (#1275, #1343) same engine-pausing wrapper as weekend-refresh
+    )
 else # live
     SAFE=(
         ralph-backfill-silent-watchdog ralph-db-backup ralph-stats-refresh
@@ -117,9 +169,11 @@ else # live
         ralph-post-market-audit # (#821) money-path post-market audit, co-located on ralph-live
         ralph-schema-snapshot-refresh # (#263, #1303) read-only psql aggregate + file diff + at most three Telegram POSTs; no orders, IBKR gateway, or engine pause
         ralph-payout-eligibility # (#1224) read-only eligibility computation off the money-path DB + notify chokepoint; no orders, IBKR gateway, or engine pause
+        ralph-account-snapshot-liveness # (#1055) read-only NT account-snapshot liveness pager
+        ralph-timer-smoke-audit # (#1421) THIS audit — see the discovery block for the bounded-recursion note
     )
-    DENY_UNIT=(  ralph-eval-threshold-monitor   ralph-daily-ibkr-backfill        ralph-sunday-ibkr-backfill )
-    DENY_REASON=("auto-flattens live accounts (#336)" "IBKR gateway contention w/ live executor (#813)" "IBKR gateway contention w/ live executor (#813)")
+    DENY_UNIT=(  ralph-eval-threshold-monitor   ralph-daily-ibkr-backfill        ralph-sunday-ibkr-backfill      ralph-link-roundtrip ralph-archetype-verify )
+    DENY_REASON=("auto-flattens live accounts (#336)" "IBKR gateway contention w/ live executor (#813)" "IBKR gateway contention w/ live executor (#813)" "runs --apply --live: scoped UPDATEs against funded-seat rows (#508, #546)" "publishes live archetype verdicts and may change guarded bench execution states (#524, #1099)")
 fi
 
 # Pure ownership query for autodeploy's systemd-units rail: no systemctl, ssh,
@@ -150,15 +204,28 @@ deny_reason_for() {
 # ---- telegram (opt-in) ------------------------------------------------------
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
+# send_tg <message> [severity]
+#
+# SEVERITY IS LOAD-BEARING, NOT COSMETIC (issue #1421, gotchas #104-105).
+# scripts/notification_policy.py maps INFO and DIGEST to DeliveryAction.BATCH,
+# and there is NO batch drain — a batched alert is written to the audit log and
+# NEVER reaches a phone. Until #1421 this function hardcoded `--severity INFO`
+# for EVERY message including the `🚨 ... FAIL` line, so the one message the
+# audit exists to deliver was structurally undeliverable: the detector could
+# have run daily and still paged nobody.
+#
+# Contract now: STARTING / PASS stay INFO (log-only is correct for routine
+# success). The FAIL path passes WARNING, which the policy routes IMMEDIATE.
 send_tg() {
     [ "$DO_TELEGRAM" -eq 1 ] || return 0
     [ -z "$TELEGRAM_BOT_TOKEN" ] && return 0
     [ -z "$TELEGRAM_CHAT_ID" ]  && return 0
+    local severity="${2:-INFO}"
     local telegram_rc=0
     # --timeout bounds a hung call (feedback_curl_silent_telegram_failure).
     TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
         "$SCRIPT_DIR/notify.sh" \
-        --type smoke_audit_timers_status --subject "$BOX" --severity INFO \
+        --type smoke_audit_timers_status --subject "$BOX" --severity "$severity" \
         --source scripts/smoke-audit-timers.sh --message "$1" \
         --parse-mode none --timeout 15 --silent-on-missing-creds || telegram_rc=$?
     if [ "$telegram_rc" -ne 0 ]; then
@@ -375,6 +442,7 @@ if [ "$FAILURES" -eq 0 ]; then
     exit 0
 else
     echo "  RESULT: FAIL ($FAILURES) — ${FAIL_NAMES[*]}"
-    send_tg "🚨 smoke-audit-timers box=$BOX FAIL ($FAILURES): ${FAIL_NAMES[*]}"
+    # WARNING (not INFO) — see send_tg: INFO is batched and never delivered.
+    send_tg "🚨 smoke-audit-timers box=$BOX FAIL ($FAILURES): ${FAIL_NAMES[*]}" WARNING
     exit 1
 fi

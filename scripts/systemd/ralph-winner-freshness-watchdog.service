@@ -7,9 +7,9 @@ Type=oneshot
 # Installed in ralph-discovery's --user manager. Per issue #427, a --user unit
 # must not declare User= (it fails with status=216/GROUP). ralph-discovery's
 # checkout lives under /root (user root), unlike ralph-live's /home/ubuntu.
-WorkingDirectory=/root/live/ralph-trades-v3
-EnvironmentFile=-/root/live/ralph-trades-v3/engine/.env
-ExecStart=/bin/bash /root/live/ralph-trades-v3/scripts/winner_freshness_watchdog.sh
+WorkingDirectory=%h/live/ralph-trades-v3
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/winner_freshness_watchdog.sh
 TimeoutStartSec=120
 
 [Install]

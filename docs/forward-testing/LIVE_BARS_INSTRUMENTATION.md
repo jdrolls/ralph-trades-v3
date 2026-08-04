@@ -21,7 +21,7 @@ across every live strategy at a daily cadence.
 | Writer | `engine/src/tradovate/ibkr_feed.py::IBKRFeed._record_live_bars` | Non-blocking write-through audit ledger; wired into all three bar-arrival code paths. |
 | Diff script | `scripts/diff_live_vs_bt_bars.py` | Compares `live_bars` against `*_stitched.parquet` per instrument-day; emits Markdown report + Telegram on drift. |
 | Wrapper | `scripts/diff-live-vs-bt-bars-wrapper.sh` | Cron wrapper with STARTING/FAILED Telegram lines (gotcha #81 + curl HTTP-status capture). |
-| Timer + Service | `scripts/diff-live-vs-bt-bars.timer` + `.service` | Daily systemd timer fired at 23:35 UTC. |
+| Timer + Service | `scripts/systemd/diff-live-vs-bt-bars.timer` + `.service` | Daily systemd timer fired at 23:35 UTC. |
 | Tests | `engine/tests/test_live_bars_writer.py`, `engine/tests/test_diff_live_vs_bt_bars.py` | Idempotency + diff math. |
 | Doc | `docs/forward-testing/LIVE_BARS_INSTRUMENTATION.md` | This file. |
 
@@ -139,7 +139,7 @@ PASS/DRIFT flag is a coarse triage signal.
 ## Cron
 
 ```ini
-# scripts/diff-live-vs-bt-bars.timer
+# scripts/systemd/diff-live-vs-bt-bars.timer
 OnCalendar=*-*-* 23:35:00
 Persistent=true
 ```

@@ -4,7 +4,7 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+WorkingDirectory=%h/live/ralph-trades-v3/engine
 # Explicit Environment= per CLAUDE.md gotcha #41 — EnvironmentFile alone
 # can silently fail to expose POSTGRES_* to child Python processes,
 # which is what was causing this unit to fail every night with
@@ -14,9 +14,9 @@ Environment=POSTGRES_PORT=5432
 Environment=POSTGRES_USER=ralph
 Environment=POSTGRES_PASSWORD=ralph
 Environment=POSTGRES_DB=ralph
-Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
-EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
-ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python /home/administrator/live/ralph-trades-v3/scripts/daily_live_vs_backtest.py --days 1
+Environment=PYTHONPATH=%h/live/ralph-trades-v3/engine
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=%h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/daily_live_vs_backtest.py --days 1
 # Timeout history:
 #   120s  — too tight; SIGTERM'd mid-run after the auth fix (issue #183).
 #   1800s — still SIGTERM'd after the v6.0.0 Databento history-depth increase

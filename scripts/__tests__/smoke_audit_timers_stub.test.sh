@@ -42,7 +42,15 @@ args=("\$@"); [ "\${args[0]:-}" = "--user" ] && args=("\${args[@]:1}")
 sub="\${args[0]:-}"
 case "\$sub" in
   list-unit-files)
-    while read -r t; do [ -n "\$t" ] && echo "\${t}.timer enabled enabled"; done < "${STATE}/timers" 2>/dev/null ;;
+    # --type=service feeds the #1421 box-resolution topology probe; the default
+    # (timer) listing feeds the audit loop. Keep them separate state files so a
+    # topology fixture cannot accidentally enable a timer.
+    want_service=0; for a in "\${args[@]}"; do [ "\$a" = "--type=service" ] && want_service=1; done
+    if [ "\$want_service" -eq 1 ]; then
+      while read -r s; do [ -n "\$s" ] && echo "\${s} enabled enabled"; done < "${STATE}/services" 2>/dev/null
+    else
+      while read -r t; do [ -n "\$t" ] && echo "\${t}.timer enabled enabled"; done < "${STATE}/timers" 2>/dev/null
+    fi ;;
   show)
     unit="\${args[1]}"; svc="\${unit%.service}"; svc="\${svc%.timer}"
     prop=""; for a in "\${args[@]}"; do case "\$a" in ExecStart|NextElapseUSecRealtime|NextElapseUSecMonotonic) prop="\$a";; esac; done
@@ -202,6 +210,127 @@ out="$(run discovery 2>&1)"; rc=$?
 { [ $rc -eq 1 ] && grep -q "EXPECTED-BUT-DISABLED" <<<"$out" && grep -q "ralph-nightly-batch" <<<"$out"; } \
   && ok "S10 expected-but-disabled -> exit 1 + named (#813/#821 class)" \
   || bad "S10 expected 1+EXPECTED-BUT-DISABLED got $rc: $out"
+cleanup
+
+# =============================================================================
+# S11-S15 (issue #1421): the ALERT-DELIVERY leg and the box-resolution ladder.
+#
+# S1-S10 prove the audit reaches the right VERDICT. They never proved it can
+# TELL anyone — and until #1421 it could not: send_tg hardcoded `--severity INFO`
+# for every message, and scripts/notification_policy.py maps INFO/DIGEST to
+# DeliveryAction.BATCH with no batch drain, so the `🚨 ... FAIL` line was written
+# to the audit log and delivered to nobody. A detector wired to a timer that
+# pages no one is the #1421 failure mode wearing a schedule.
+#
+# notify.sh is invoked as "$SCRIPT_DIR/notify.sh" (an absolute sibling path), so
+# a PATH shim cannot intercept it. run_isolated() copies the target into the
+# state dir next to a spy notify.sh, which moves SCRIPT_DIR onto the spy.
+# =============================================================================
+run_isolated() {
+    cp "$TARGET" "${STATE}/smoke-audit-timers.sh"
+    cat > "${STATE}/notify.sh" <<'SPY'
+#!/usr/bin/env bash
+# Spy: record every argv verbatim, one invocation per line.
+printf '%s\n' "$*" >> "${NOTIFY_SPY_LOG}"
+exit 0
+SPY
+    chmod +x "${STATE}/notify.sh"
+    NOTIFY_SPY_LOG="${STATE}/notify_calls" \
+    TELEGRAM_BOT_TOKEN=stub-token TELEGRAM_CHAT_ID=stub-chat \
+    PATH="${STUBDIR}:${PATH}" bash "${STATE}/smoke-audit-timers.sh" "$@"
+}
+
+# S11 (AC1+AC2 end-to-end): a REGISTERED timer that is DISABLED must produce a
+#   loud alert that NAMES it AND is sent at a severity the policy delivers.
+make_env
+printf 'ralph-edge-validate\n' > "${STATE}/timers"
+echo "disabled" > "${STATE}/enabled.ralph-nightly-batch"
+out="$(run_isolated discovery --telegram 2>&1)"; rc=$?
+calls="$(cat "${STATE}/notify_calls" 2>/dev/null || true)"
+fail_call="$(grep -F '🚨' <<<"$calls" || true)"
+{ [ $rc -eq 1 ] \
+  && [ -n "$fail_call" ] \
+  && grep -q -- '--severity WARNING' <<<"$fail_call" \
+  && grep -q 'ralph-nightly-batch' <<<"$fail_call" \
+  && grep -q 'EXPECTED-BUT-DISABLED' <<<"$fail_call"; } \
+  && ok "S11 (#1421) disabled registered timer -> FAIL alert FIRES, names the unit, severity WARNING" \
+  || bad "S11 expected rc1 + WARNING alert naming ralph-nightly-batch; rc=$rc calls=[$calls]"
+cleanup
+
+# S12 (#1421 regression guard): the FAIL alert must NEVER go out as INFO/DIGEST.
+#   Those map to DeliveryAction.BATCH and there is no batch drain — an INFO alert
+#   is logged and never delivered. This is the exact bug S11 was written against;
+#   assert its absence directly so a future "tidy up the severities" edit trips.
+make_env
+printf 'ralph-health-check\n' > "${STATE}/timers"
+echo 127 > "${STATE}/status.ralph-health-check"
+out="$(run_isolated discovery --telegram 2>&1)"; rc=$?
+calls="$(cat "${STATE}/notify_calls" 2>/dev/null || true)"
+fail_call="$(grep -F '🚨' <<<"$calls" || true)"
+{ [ $rc -eq 1 ] \
+  && [ -n "$fail_call" ] \
+  && ! grep -qE -- '--severity (INFO|DIGEST)' <<<"$fail_call"; } \
+  && ok "S12 (#1421) FAIL alert is not INFO/DIGEST (would be batched, never delivered)" \
+  || bad "S12 FAIL alert used a batched severity; rc=$rc fail_call=[$fail_call]"
+cleanup
+
+# S13: routine success stays log-only — a PASS run must NOT page at WARNING+.
+make_env
+printf 'ralph-edge-validate\nralph-firm-score\nralph-health-check\n' > "${STATE}/timers"
+out="$(run_isolated discovery --telegram 2>&1)"; rc=$?
+calls="$(cat "${STATE}/notify_calls" 2>/dev/null || true)"
+{ [ $rc -eq 0 ] \
+  && grep -q -- '--severity INFO' <<<"$calls" \
+  && ! grep -qE -- '--severity (WARNING|CRITICAL)' <<<"$calls"; } \
+  && ok "S13 (#1421) PASS/STARTING stay INFO — routine success does not page" \
+  || bad "S13 expected rc0 + INFO-only; rc=$rc calls=[$calls]"
+cleanup
+
+# S14 (#1421): RALPH_BOX resolves the box when the hostname carries no role.
+#   The scheduled unit is ONE file on BOTH boxes, so it passes no box argument —
+#   and the real hostnames (v2202606374065475836 / vps-20eea485) match neither
+#   substring, so hostname inference alone would have exited 2 on every fire.
+make_env
+printf 'ralph-edge-validate\n' > "${STATE}/timers"
+out="$(RALPH_BOX=discovery run_isolated 2>&1)"; rc=$?
+{ [ $rc -eq 0 ] && grep -q 'box=discovery' <<<"$out"; } \
+  && ok "S14 (#1421) RALPH_BOX resolves the box with no CLI arg" \
+  || bad "S14 expected rc0 + box=discovery; rc=$rc out=$out"
+cleanup
+
+# S15 (#1421): an UNRESOLVABLE box fails loud (exit 2) — it never guesses.
+make_env
+printf 'ralph-edge-validate\n' > "${STATE}/timers"
+out="$(RALPH_BOX= run_isolated 2>&1)"; rc=$?
+{ [ $rc -eq 2 ] && grep -qi 'cannot resolve box' <<<"$out"; } \
+  && ok "S15 (#1421) unresolvable box -> exit 2, loud, never guessed" \
+  || bad "S15 expected rc2 + 'cannot resolve box'; rc=$rc out=$out"
+cleanup
+
+# S16 (#1421): topology resolution is ASYMMETRIC on purpose.
+#   ralph-live still carries a STALE ralph-engine.service in its user manager
+#   from before the dora-split (verified on the box, 2026-08-04). A symmetric
+#   engine-vs-web test therefore read live as AMBIGUOUS and fell through to a
+#   hostname with no role — exit 2 on every scheduled fire. The live-only web
+#   units win; engine is only consulted when they are absent. The stub harness
+#   passed the symmetric version; only the real box refuted it, so pin it here.
+make_env
+printf 'ralph-db-backup\n' > "${STATE}/timers"
+printf 'ralph-engine.service\nralph-api.service\nralph-dashboard.service\n' > "${STATE}/services"
+out="$(run_isolated 2>&1)"; rc=$?
+grep -q 'box=live' <<<"$out" \
+  && ok "S16 (#1421) stale ralph-engine on live does not shadow the web units -> box=live" \
+  || bad "S16 expected box=live with engine+web both present; rc=$rc out=$(head -3 <<<"$out")"
+cleanup
+
+# S17 (#1421): engine alone (no web units) still resolves discovery.
+make_env
+printf 'ralph-edge-validate\n' > "${STATE}/timers"
+printf 'ralph-engine.service\nralph-engine-onfailure.service\n' > "${STATE}/services"
+out="$(run_isolated 2>&1)"; rc=$?
+grep -q 'box=discovery' <<<"$out" \
+  && ok "S17 (#1421) engine-only topology -> box=discovery" \
+  || bad "S17 expected box=discovery; rc=$rc out=$(head -3 <<<"$out")"
 cleanup
 
 echo "=================================================================="

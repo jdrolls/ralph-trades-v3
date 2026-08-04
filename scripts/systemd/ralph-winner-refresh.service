@@ -1,0 +1,27 @@
+[Unit]
+Description=Ralph Daily Seated-Winner Score Refresh (all seated winners, issue #1186)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+Environment=PYTHONPATH=%h/live/ralph-trades-v3/engine
+# These five mirror the copy hand-installed on ralph-discovery. The git-tracked
+# unit had drifted without them, relying entirely on the OPTIONAL (`-`) .env
+# below. Bringing this file under the deploy plane (#1421) would otherwise have
+# silently dropped them on the next install — a DB-config change this PR never
+# intended to make, on a box where :5432 is a TUNNEL to the money-path database.
+# Preserve the installed behaviour; retiring them is a separate, deliberate call.
+Environment=POSTGRES_HOST=127.0.0.1
+Environment=POSTGRES_PORT=5432
+Environment=POSTGRES_USER=ralph
+Environment=POSTGRES_PASSWORD=ralph
+Environment=POSTGRES_DB=ralph
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+# issue #1186: --seated (superset of --live) so disabled bench/live seats keep a
+# current backtest-history payload instead of freezing at their last-enabled score.
+ExecStart=%h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/refresh_winner_scores.py --seated --trigger weekly
+TimeoutStartSec=7200
+
+[Install]
+WantedBy=default.target

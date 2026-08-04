@@ -138,8 +138,8 @@ If zero graduated rows for the firm: flag loudly with "⚠️ NO FORWARD-TESTED 
 
 **Files to create:**
 - `scripts/forward_test_weekly_digest.ts` — reads `~/.pai/MEMORY/LEARNING/forward_test/forward_test_learnings.jsonl` for the last 7 days, aggregates per PRD §7.8, POSTs Telegram digest + writes Markdown summary to `~/.pai/MEMORY/LEARNING/forward_test/weekly/YYYY-MM-DD.md`.
-- `scripts/forward-test-weekly-digest.timer` — `OnCalendar=Mon *-*-* 12:00:00`
-- `scripts/forward-test-weekly-digest.service` — invokes a wrapper.sh
+- `scripts/systemd/forward-test-weekly-digest.timer` — `OnCalendar=Mon *-*-* 12:00:00`
+- `scripts/systemd/forward-test-weekly-digest.service` — invokes a wrapper.sh
 - `scripts/forward-test-weekly-digest-wrapper.sh` — gotcha #81 EXIT_CODE pattern + STARTING/FAILED Telegram lines
 
 **Schedule chosen** to clear the daily refresh (00:00 UTC) and ralph-winner-refresh (Mon 11:00 UTC, see existing `systemctl --user list-timers`).

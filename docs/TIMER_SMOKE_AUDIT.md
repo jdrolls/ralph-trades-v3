@@ -27,7 +27,41 @@ For every **enabled** `ralph-*` / `forward-test*` `--user` timer on a box, the t
 **Exit 0** = every enabled timer wired + last-run exit 0. **Exit 1** = any failure
 (unwired wrapper, non-zero exit, or a dead/unarmed timer), naming each unit.
 
-## Usage
+## Schedule (issue #1421) — this is no longer an operator-invoked command
+
+`ralph-timer-smoke-audit.timer` fires **daily at 12:20 UTC on BOTH boxes**, in the
+default non-invasive preflight mode with `--telegram`. It is installed by the
+autodeploy user-unit rail from `scripts/systemd/` and carries the manifest row
+`ralph-timer-smoke-audit.timer  both  …`.
+
+Until #1421 this audit had **no timer, no cron, and no manifest row** — it ran only
+when someone remembered to run it, which is why `ralph-ft-funnel` and
+`forward-test-weekly-digest` sat registered-but-disabled on ralph-discovery for
+12 days (2026-07-23 → 2026-08-04) with the detector that would have named them
+sitting right there in the tree. A detector that only runs on request does not
+detect anything.
+
+**The recursion is bounded, not eliminated.** A run cannot observe its own
+disablement. That is why the unit is registered on *both* boxes and appears in
+*both* `EXPECTED` sets: if the discovery audit goes dark, the live audit names it,
+and vice versa. Neither box's silence is self-certifying.
+
+**Alert severity is load-bearing.** The FAIL line is sent at `WARNING`; STARTING
+and PASS stay `INFO`. `scripts/notification_policy.py` maps INFO/DIGEST to
+`DeliveryAction.BATCH` and there is no batch drain — an INFO alert is written to
+`alert_fires` and delivered to nobody. Before #1421 every message including the
+`🚨 … FAIL` line was hardcoded INFO, so the one message this tool exists to send
+was structurally undeliverable. Regression-guarded by `S11`/`S12` in
+`scripts/__tests__/smoke_audit_timers_stub.test.sh`.
+
+**Box resolution.** One unit file serves both boxes, so it passes no box argument.
+The script resolves the box from `RALPH_BOX`, then from the installed service
+topology (`ralph-engine.service` ⇒ discovery; `ralph-api`/`ralph-dashboard`/
+`ralph-nt-webhook` ⇒ live), then from the hostname, and **exits 2 loudly** if it
+cannot. Hostname inference alone was not enough: the real hostnames are
+`v2202606374065475836` and `vps-20eea485`, matching neither role substring.
+
+## Usage (manual runs still work)
 
 ```bash
 # non-invasive (default): preflight + attest from history; starts nothing

@@ -4,13 +4,13 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+WorkingDirectory=%h/live/ralph-trades-v3/engine
 # Match the pattern in ralph-eval-threshold-monitor.service: PYTHONPATH
 # explicit (not in .env), EnvironmentFile sources POSTGRES_*/TELEGRAM_*
 # with no leading `-` so the unit fails loudly if .env is missing.
-Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
-EnvironmentFile=/home/administrator/live/ralph-trades-v3/engine/.env
-ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.jobs.fill_parity_check
+Environment=PYTHONPATH=%h/live/ralph-trades-v3/engine
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
+ExecStart=%h/live/ralph-trades-v3/engine/.venv/bin/python -m src.jobs.fill_parity_check
 TimeoutStartSec=120
 StandardOutput=journal
 StandardError=journal
