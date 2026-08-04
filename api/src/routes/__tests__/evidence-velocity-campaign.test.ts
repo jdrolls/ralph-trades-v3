@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { beforeAll, beforeEach, describe, expect, mock, setSystemTime, test } from 'bun:test';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -909,5 +909,68 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
     const body = await campaign(healthyResponses({ activationModes: activationModes(3), activationTransitions: [transition] }));
     expect(body.activation_readiness.armed_stage).toBe(3);
     expect(body.activation_readiness.recent_transitions).toEqual([transition]);
+  });
+});
+
+// #1100: the reverse-check producer is an independent watchdog, so an absent receipt
+// must be a named blocking condition rather than being misattributed to #1097 evidence.
+describe('#1100 campaign reverse-check producer liveness', () => {
+  const livenessCheck = (body: any) => body.slo.checks.find((check: any) => check.id === 'campaign_reverse_check_producer_fresh');
+
+  test('passes for a fresh receipt with a non-empty checks array', async () => {
+    const body = await campaign(remediationGreen());
+    expect(livenessCheck(body)).toMatchObject({ blocking: true, ok: true, evidence: { reason: 'ok', check_count: 1 } });
+    expect(body.slo.stop_conditions).not.toContain('campaign_reverse_check_producer_fresh');
+    expect(body.slo.alerts).not.toContain('campaign_reverse_check_producer_silent');
+  });
+
+  // Fifth #1100 empty-input-set trap: a missing row is never proof the suite ran.
+  test('blocks and alerts when no reverse-check receipt exists', async () => {
+    const body = await campaign(remediationGreen({ reverseCheck: [] }));
+    expect(livenessCheck(body)).toMatchObject({ blocking: true, ok: false, evidence: { reason: 'receipt_missing' } });
+    expect(body.slo.stop_conditions).toContain('campaign_reverse_check_producer_fresh');
+    expect(body.slo.alerts).toContain('campaign_reverse_check_producer_silent');
+  });
+
+  test('blocks the live-prod regression shape after 12 days of reverse-check producer silence', async () => {
+    setSystemTime(new Date('2026-08-04T06:46:00Z'));
+    try {
+      const body = await campaign(remediationGreen({ reverseCheck: [{ id: 8, receipt_hash: 'sha256:receipt',
+        run_at: '2026-07-23T15:01:06.112Z', status: 'ok', plan_id: 11, checks: [canaryCheck(true)], payload: {} }] }));
+      expect(livenessCheck(body)).toMatchObject({ blocking: true, ok: false, evidence: { reason: 'receipt_stale' } });
+      expect(livenessCheck(body).evidence.age_hours).toBeCloseTo(279.8, 0);
+      expect(body.slo.stop_conditions).toContain('campaign_reverse_check_producer_fresh');
+      expect(body.slo.alerts).toContain('campaign_reverse_check_producer_silent');
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test('blocks an unparseable receipt run_at', async () => {
+    const body = await campaign(remediationGreen({ reverseCheck: [{ id: 3, run_at: 'not-a-date', status: 'ok', checks: [canaryCheck(true)] }] }));
+    expect(livenessCheck(body)).toMatchObject({ blocking: true, ok: false, evidence: { reason: 'receipt_run_at_unparseable', age_hours: null } });
+  });
+
+  test('blocks a fresh receipt with an empty checks array', async () => {
+    const body = await campaign(remediationGreen({ reverseCheck: [{ id: 3, run_at: now.toISOString(), status: 'ok', checks: [] }] }));
+    expect(livenessCheck(body)).toMatchObject({ blocking: true, ok: false, evidence: { reason: 'receipt_checks_unreadable', check_count: 0 } });
+  });
+
+  test('blocks a fresh receipt with an unparseable string checks payload', async () => {
+    const body = await campaign(remediationGreen({ reverseCheck: [{ id: 3, run_at: now.toISOString(), status: 'ok', checks: '{not-json' }] }));
+    expect(livenessCheck(body)).toMatchObject({ blocking: true, ok: false, evidence: { reason: 'receipt_checks_unreadable', check_count: null } });
+  });
+
+  test('keeps a degraded reverse-check receipt live while preserving the run', async () => {
+    const receipt = { id: 3, run_at: now.toISOString(), status: 'degraded', checks: [canaryCheck(false)] };
+    const body = await campaign(remediationGreen({ reverseCheck: [receipt] }));
+    expect(livenessCheck(body)).toMatchObject({ blocking: true, ok: true, evidence: { producer_status: 'degraded', reason: 'ok' } });
+    expect(body.reverse_check).toMatchObject({ id: 3, status: 'degraded' });
+  });
+
+  test('exposes reverse_check_liveness with the same verdict as its SLO check', async () => {
+    const body = await campaign(remediationGreen());
+    const check = livenessCheck(body);
+    expect(body.reverse_check_liveness).toMatchObject({ ok: check.ok, reason: check.evidence.reason });
   });
 });
