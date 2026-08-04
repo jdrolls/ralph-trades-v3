@@ -1,0 +1,32 @@
+[Unit]
+Description=Ralph timer smoke-audit (fleet dark-timer detector, issues #813, #821, #1421)
+After=network.target
+
+[Service]
+Type=oneshot
+# Runs in the `--user` systemd manager on BOTH boxes (manifest box=both). Per
+# issue #427: NO `User=` directive in a --user unit (it fails the supplementary
+# -groups syscall, status=216/GROUP). `%h` is mandatory here — one unit file has
+# to be correct on ralph-discovery (HOME=/root) AND ralph-live (HOME=/home/ubuntu);
+# a baked absolute home is the #1421 class that left 13 units undeployable.
+WorkingDirectory=%h/live/ralph-trades-v3
+# No leading `-` — a missing engine/.env must fail loud. It holds the TELEGRAM
+# credentials, and a dark-timer detector with no alert channel is worthless
+# (same doctrine as ralph-funnel-freshness-watchdog.service, issue #883).
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
+# Default (non-invasive preflight) mode: starts NOTHING. It preflights every
+# enabled timer's wrapper, attests exit-0 from each one's last real scheduled
+# invocation, and asserts every EXPECTED timer is still enabled. `--run` is
+# deliberately absent — force-running the fleet daily on a real-money box is not
+# a monitoring strategy.
+#
+# The box argument is omitted on purpose: smoke-audit-timers.sh resolves it from
+# RALPH_BOX, then from the installed service topology, then from the hostname,
+# and exits 2 if it cannot. One unit file, both boxes, no per-box baking.
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/smoke-audit-timers.sh --telegram
+# The audit ssh's nowhere and force-runs nothing; 10 min is generous for a
+# journal-read pass over ~20 units.
+TimeoutStartSec=600
+
+[Install]
+WantedBy=timers.target

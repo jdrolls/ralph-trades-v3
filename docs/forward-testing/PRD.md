@@ -1423,8 +1423,8 @@ F1 (schema migration)
 | Artifact | Path | Status |
 |---|---|---|
 | F2 scaffold | `scripts/refresh_bench.ts` | 1496 lines, 14 `TODO(F2-impl)` markers, Engineer-authored 2026-05-15T01:36Z. Type-checks except expected `Cannot find module 'postgres'` until `bun add postgres @types/bun` runs. |
-| F3 timer | `scripts/forward-test-bench-refresh.timer` | Written; **NOT enabled on dora** (gated on F2 ship) |
-| F3 service | `scripts/forward-test-bench-refresh.service` | Written; **NOT enabled on dora** |
+| F3 timer | `scripts/systemd/forward-test-bench-refresh.timer` | Written; **NOT enabled on dora** (gated on F2 ship) |
+| F3 service | `scripts/systemd/forward-test-bench-refresh.service` | Written; **NOT enabled on dora** |
 | F3 wrapper | `scripts/forward-test-bench-refresh-wrapper.sh` | Written; gotcha #81 pattern + STARTING/FAILED Telegram lines + precondition banner |
 | F8 runbook | `docs/forward-testing/F8-RUNBOOK.md` | Jonathan steps + agent steps + Cato-hardened triple-source heartbeat probe |
 | F8 INSERT template | `scripts/seed_bench_accounts.sql.template` | 10-row placeholder + DO-block EXCEPT-check verify |

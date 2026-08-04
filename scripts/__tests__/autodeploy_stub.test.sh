@@ -455,7 +455,27 @@ verify_web_service discovery ralph-engine - \
   || die "Case14d — healthless retry got active=$WEB_ACTIVE_CALLS sleep=$WEB_SLEEP_CALLS"
 ok "Case14d (Finding 1) — health '-' omits curl but still requires is-active within the retry window"
 
-# ── Case 15 (#1017): systemd classification/ownership and the unit rail. ──
+# ── Case 15 (#1421): manifest lookup prefers a timer row and supports a
+# timer-less service row, with no access to the checked-out manifest required. ──
+resource
+MANIFEST_FIXTURE="$WORK/units-manifest.tsv"
+printf '%s\n' \
+  '# comment' \
+  $'timer-wins.timer\tboth\ttimer row wins over service row' \
+  $'timer-wins.service\tlive\tignored because timer row exists' \
+  $'service-only.service\tnone\ttimer-less handler ships inert' \
+  > "$MANIFEST_FIXTURE"
+AUTODEPLOY_UNITS_MANIFEST_FILE="$MANIFEST_FIXTURE"
+[ "$(manifest_box_for timer-wins)" = both ] \
+  || die "Case15 — manifest lookup must prefer timer row"
+[ "$(manifest_box_for service-only)" = none ] \
+  || die "Case15 — manifest lookup must fall back to timer-less service row"
+[ -z "$(manifest_box_for absent-unit)" ] \
+  || die "Case15 — absent manifest row must return empty"
+unset AUTODEPLOY_UNITS_MANIFEST_FILE
+ok "Case15 (#1421) — manifest lookup prefers timer ownership and falls back to timer-less service"
+
+# ── Case 15a (#1017): systemd classification/ownership and the unit rail. ──
 resource
 UNITS_CLASS="$(printf 'scripts/systemd/ralph-post-market-audit.timer\n' | classify_paths)"
 [ "$UNITS_CLASS" = "code-sync systemd-units" ] \
@@ -493,6 +513,7 @@ resource
 MERGE_SHA="units-sha"
 UNIT_CALLS=""
 changed_unit_files() { printf '%s\n' scripts/systemd/unknown.timer; }
+manifest_box_for() { echo ""; }
 list_expected_timers() {
   case "$1" in
     live) : ;;
@@ -510,7 +531,7 @@ printf '%b' "$UNIT_CALLS" | grep -Fq "$DISCOVERY_HOST|repo=~/live/ralph-trades-v
 UNKNOWN_CALLS="$(printf '%b' "$UNIT_CALLS" | grep -F 'unit=unknown' || true)"
 printf '%s\n' "$UNKNOWN_CALLS" | grep -Fq 'systemctl --user enable' \
   && die "Case15b — unknown unit must remain install-only (no enable command)"
-grep -Fq '✗ [systemd-units] unknown not registered in smoke-audit-timers.sh (no owning box) — installed but NOT enabled; register its box + redeploy' "$WORK/case15b.out" \
+grep -Fq '✗ [systemd-units] unknown not registered in scripts/systemd/UNITS_MANIFEST.tsv (no owning box) — installed but NOT enabled; add a manifest row + redeploy' "$WORK/case15b.out" \
   || die "Case15b — loud unregistered failure message missing: $(cat "$WORK/case15b.out")"
 ok "Case15b (#1017/Finding 3) — unregistered timer installs on both boxes but fails loudly"
 
@@ -518,6 +539,13 @@ resource
 MERGE_SHA="units-sha"
 UNIT_CALLS=""
 changed_unit_files() { printf '%s\n' scripts/systemd/unknown.timer scripts/systemd/ralph-post-market-audit.timer; }
+manifest_box_for() {
+  case "$1" in
+    unknown) echo "" ;;
+    ralph-post-market-audit) echo live ;;
+    *) die "Case15c — unexpected manifest lookup: $1" ;;
+  esac
+}
 list_expected_timers() {
   case "$1" in
     live) printf '%s\n' $'ralph-post-market-audit\tSAFE' ;;
@@ -535,10 +563,145 @@ printf '%s\n' "$REGISTERED_CALLS" | grep -Fq 'systemctl --user enable --now "$un
   || die "Case15c — registered timer after unknown sibling was not enabled --now"
 ok "Case15c (Finding 3) — unregistered timer does not abort the loop; registered sibling still installs+enables, overall rc=1"
 
+# ── Case 15d (#1421): manifest both installs/enables on both hosts. ──
+resource
+MERGE_SHA="units-sha"; UNIT_CALLS=""
+changed_unit_files() { printf '%s\n' scripts/systemd/dual-owner.timer; }
+manifest_box_for() { [ "$1" = dual-owner ] || die "Case15d — unexpected manifest lookup: $1"; echo both; }
+list_expected_timers() {
+  case "$1" in
+    live) printf '%s\n' $'dual-owner\tSAFE' ;;
+    discovery) printf '%s\n' $'dual-owner\tSAFE' ;;
+    *) die "Case15d — unexpected class box: $1" ;;
+  esac
+}
+box_ssh() { UNIT_CALLS+="$1|$2\n"; return 0; }
+DRC=0; deploy_systemd_units > "$WORK/case15d.out" || DRC=$?
+[ "$DRC" -eq 0 ] || die "Case15d — manifest both must deploy (got $DRC): $(cat "$WORK/case15d.out")"
+printf '%b' "$UNIT_CALLS" | grep -Fq "$LIVE_HOST|repo=~/live/ralph-trades-v3; unit=dual-owner" \
+  || die "Case15d — both unit not installed on live"
+printf '%b' "$UNIT_CALLS" | grep -Fq "$DISCOVERY_HOST|repo=~/live/ralph-trades-v3; unit=dual-owner" \
+  || die "Case15d — both unit not installed on discovery"
+DUAL_CALLS="$(printf '%b' "$UNIT_CALLS" | grep -F 'unit=dual-owner' || true)"
+[ "$(printf '%s\n' "$DUAL_CALLS" | grep -Fc 'systemctl --user enable --now "$unit.timer"' || true)" -eq 2 ] \
+  || die "Case15d — both unit must enable --now twice: $DUAL_CALLS"
+ok "Case15d (#1421) — manifest both installs + enables on live and discovery without ownership conflict"
+
+# ── Case 15e (#1421): manifest none ships inert without a false failure. ──
+resource
+MERGE_SHA="units-sha"; UNIT_CALLS=""
+changed_unit_files() { printf '%s\n' scripts/systemd/deliberately-inert.timer; }
+manifest_box_for() { [ "$1" = deliberately-inert ] || die "Case15e — unexpected manifest lookup: $1"; echo none; }
+list_expected_timers() { :; }
+box_ssh() { UNIT_CALLS+="$1|$2\n"; return 0; }
+DRC=0; deploy_systemd_units > "$WORK/case15e.out" || DRC=$?
+[ "$DRC" -eq 0 ] || die "Case15e — manifest none must succeed (got $DRC): $(cat "$WORK/case15e.out")"
+printf '%b' "$UNIT_CALLS" | grep -Fq "$LIVE_HOST|repo=~/live/ralph-trades-v3; unit=deliberately-inert" \
+  || die "Case15e — inert unit not installed on live"
+printf '%b' "$UNIT_CALLS" | grep -Fq "$DISCOVERY_HOST|repo=~/live/ralph-trades-v3; unit=deliberately-inert" \
+  || die "Case15e — inert unit not installed on discovery"
+INERT_CALLS="$(printf '%b' "$UNIT_CALLS" | grep -F 'unit=deliberately-inert' || true)"
+printf '%s\n' "$INERT_CALLS" | grep -Fq 'systemctl --user enable' \
+  && die "Case15e — manifest none must never enable a timer"
+grep -Fq 'not registered' "$WORK/case15e.out" \
+  && die "Case15e — manifest none must not claim unregistered: $(cat "$WORK/case15e.out")"
+ok "Case15e (#1421) — manifest none installs on both boxes without enable or false unregistered failure"
+
+# ── Case 15f (#1421): an inert manifest unit may not have a smoke class. ──
+resource
+MERGE_SHA="units-sha"
+changed_unit_files() { printf '%s\n' scripts/systemd/inert-contradiction.timer; }
+manifest_box_for() { [ "$1" = inert-contradiction ] || die "Case15f — unexpected manifest lookup: $1"; echo none; }
+list_expected_timers() {
+  case "$1" in
+    live) printf '%s\n' $'inert-contradiction\tSAFE' ;;
+    discovery) : ;;
+    *) die "Case15f — unexpected class box: $1" ;;
+  esac
+}
+box_ssh() { die "Case15f — contradiction must fail before install"; }
+DRC=0; deploy_systemd_units > "$WORK/case15f.out" || DRC=$?
+[ "$DRC" -ne 0 ] || die "Case15f — classified manifest none must fail"
+grep -Fq 'timer ownership contradiction: inert-contradiction' "$WORK/case15f.out" \
+  || die "Case15f — contradiction message missing: $(cat "$WORK/case15f.out")"
+ok "Case15f (#1421) — classified manifest none fails loudly with named contradiction"
+
+# ── Case 15g (#1421): manifest live routes only to the live host. ──
+resource
+MERGE_SHA="units-sha"; UNIT_CALLS=""
+changed_unit_files() { printf '%s\n' scripts/systemd/live-only.timer; }
+manifest_box_for() { [ "$1" = live-only ] || die "Case15g — unexpected manifest lookup: $1"; echo live; }
+list_expected_timers() {
+  case "$1" in
+    live) printf '%s\n' $'live-only\tSAFE' ;;
+    discovery) : ;;
+    *) die "Case15g — unexpected class box: $1" ;;
+  esac
+}
+box_ssh() { UNIT_CALLS+="$1|$2\n"; return 0; }
+deploy_systemd_units || die "Case15g — manifest live must deploy"
+printf '%b' "$UNIT_CALLS" | grep -Fq "$LIVE_HOST|repo=~/live/ralph-trades-v3; unit=live-only" \
+  || die "Case15g — live unit not installed on live"
+printf '%b' "$UNIT_CALLS" | grep -Fq "$DISCOVERY_HOST|repo=~/live/ralph-trades-v3; unit=live-only" \
+  && die "Case15g — live unit must not install on discovery"
+ok "Case15g (#1421) — manifest live installs only on live"
+
+# A dual-box unit obtains its class independently on each host; safe live work
+# can start now while disruptive discovery work is only scheduled.
+resource
+MERGE_SHA="units-sha"; DEPLOY_QUEUED=0
+changed_unit_files() { printf '%s\n' scripts/systemd/per-host-class.timer; }
+manifest_box_for() { [ "$1" = per-host-class ] || die "Case15h — unexpected manifest lookup: $1"; echo both; }
+list_expected_timers() {
+  case "$1" in
+    live) printf '%s\n' $'per-host-class\tSAFE' ;;
+    discovery) printf '%s\n' $'per-host-class\tHEAVY' ;;
+    *) die "Case15h — unexpected class box: $1" ;;
+  esac
+}
+window_ok() { return 1; }
+box_ssh() {
+  case "$1" in
+    "$LIVE_HOST") printf '%s' "$2" > "$WORK/case15h.live.remote" ;;
+    "$DISCOVERY_HOST") printf '%s' "$2" > "$WORK/case15h.discovery.remote" ;;
+    *) die "Case15h — unexpected install host: $1" ;;
+  esac
+  return 0
+}
+deploy_systemd_units > "$WORK/case15h.out" || die "Case15h — per-host classes must deploy"
+grep -Fq 'systemctl --user enable --now "$unit.timer"' "$WORK/case15h.live.remote" \
+  || die "Case15h — live SAFE class must enable now"
+grep -Fq 'systemctl --user enable "$unit.timer"' "$WORK/case15h.discovery.remote" \
+  || die "Case15h — discovery HEAVY class must schedule"
+grep -Fq 'systemctl --user enable --now' "$WORK/case15h.discovery.remote" \
+  && die "Case15h — discovery HEAVY class must not enable now outside the safe window"
+[ "$DEPLOY_QUEUED" -eq 1 ] || die "Case15h — deferred per-host HEAVY class must queue"
+ok "Case15h (#1421) — manifest both uses independent per-host smoke classes and preserves HEAVY deferral"
+
+# Invalid smoke classes remain hard failures for manifest-owned units.
+resource
+MERGE_SHA="units-sha"
+changed_unit_files() { printf '%s\n' scripts/systemd/invalid-class.timer; }
+manifest_box_for() { [ "$1" = invalid-class ] || die "Case15i — unexpected manifest lookup: $1"; echo live; }
+list_expected_timers() {
+  case "$1" in
+    live) printf '%s\n' $'invalid-class\tMYSTERY' ;;
+    discovery) : ;;
+    *) die "Case15i — unexpected class box: $1" ;;
+  esac
+}
+box_ssh() { die "Case15i — invalid class must fail before install"; }
+DRC=0; deploy_systemd_units > "$WORK/case15i.out" || DRC=$?
+[ "$DRC" -ne 0 ] || die "Case15i — invalid class must fail"
+grep -Fq 'timer invalid-class has invalid ownership class: MYSTERY' "$WORK/case15i.out" \
+  || die "Case15i — invalid class message missing: $(cat "$WORK/case15i.out")"
+ok "Case15i (#1421) — invalid smoke class remains a hard failure before install"
+
 # ── Case 16: HEAVY/DENY timer --now is gated by the market-safe window. ──
 resource
 MERGE_SHA="units-sha"; DEPLOY_QUEUED=0
 changed_unit_files() { printf '%s\n' scripts/systemd/ralph-daily-ibkr-backfill.timer; }
+manifest_box_for() { [ "$1" = ralph-daily-ibkr-backfill ] || die "Case16a — unexpected manifest lookup: $1"; echo live; }
 list_expected_timers() {
   case "$1" in
     live) printf '%s\n' $'ralph-daily-ibkr-backfill\tDENY' ;;
@@ -565,6 +728,7 @@ ok "Case16a — unsafe DENY timer schedules without --now, queues successfully, 
 resource
 MERGE_SHA="units-sha"; DEPLOY_QUEUED=0
 changed_unit_files() { printf '%s\n' scripts/systemd/ralph-nightly-batch.timer; }
+manifest_box_for() { [ "$1" = ralph-nightly-batch ] || die "Case16b — unexpected manifest lookup: $1"; echo discovery; }
 list_expected_timers() {
   case "$1" in
     live) : ;;
@@ -585,6 +749,7 @@ ok "Case16b — safe-window HEAVY timer enables --now and asserts active without
 resource
 MERGE_SHA="units-sha"; DEPLOY_QUEUED=0
 changed_unit_files() { printf '%s\n' scripts/systemd/ralph-post-market-audit.timer; }
+manifest_box_for() { [ "$1" = ralph-post-market-audit ] || die "Case16c — unexpected manifest lookup: $1"; echo live; }
 list_expected_timers() {
   case "$1" in
     live) printf '%s\n' $'ralph-post-market-audit\tSAFE' ;;

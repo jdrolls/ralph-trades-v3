@@ -6,18 +6,18 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3
+WorkingDirectory=%h/live/ralph-trades-v3
 # fail-loud on missing .env (mirrors forward-test-*.service convention).
 # A missing .env -> no DATABASE_URL -> diff script exits 2 -> wrapper
 # emits FAILED Telegram. Adding a leading `-` here would let the wrapper
 # start without env and run silently.
-EnvironmentFile=/home/administrator/live/ralph-trades-v3/.env
+EnvironmentFile=%h/live/ralph-trades-v3/.env
 # Wrapper applies gotcha #81 pattern (EXIT_CODE=0; cmd || EXIT_CODE=$?)
 # so a non-zero exit from diff_live_vs_bt_bars.py produces a FAILED
 # Telegram alert. Exit 3 ("live_bars empty for today") is normalized to
 # exit 0 in the wrapper so weekends and IBKR outages do not noise the
 # Telegram channel.
-ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/diff-live-vs-bt-bars-wrapper.sh
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/diff-live-vs-bt-bars-wrapper.sh
 # Diff is read-only PG (one SELECT per instrument-day) + one parquet read
 # per instrument + one Markdown write. 600s ceiling is generous; expected
 # runtime is <10s steady-state.

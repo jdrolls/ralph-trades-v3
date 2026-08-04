@@ -4,14 +4,14 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+WorkingDirectory=%h/live/ralph-trades-v3/engine
 # Per issue #201: leave empty `Environment=POSTGRES_PORT=` etc. OFF —
 # EnvironmentFile is the sole source for POSTGRES_*/TELEGRAM_*/CROSSTRADE_*.
 # PYTHONPATH stays explicit since it isn't in .env. EnvironmentFile uses
 # no leading `-` so the unit fails loudly if .env is missing.
-Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
-EnvironmentFile=/home/administrator/live/ralph-trades-v3/engine/.env
-ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.jobs.eval_threshold_monitor
+Environment=PYTHONPATH=%h/live/ralph-trades-v3/engine
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
+ExecStart=%h/live/ralph-trades-v3/engine/.venv/bin/python -m src.jobs.eval_threshold_monitor
 TimeoutStartSec=300
 StandardOutput=journal
 StandardError=journal

@@ -9,9 +9,9 @@ Type=oneshot
 # in a --user unit (it fails the supplementary-groups syscall, status=216/GROUP).
 # Paths target ralph-live's checkout (/home/ubuntu/live/ralph-trades-v3) — the box
 # that runs this watchdog. Reads DB + Telegram creds from engine/.env.
-WorkingDirectory=/home/ubuntu/live/ralph-trades-v3
-EnvironmentFile=-/home/ubuntu/live/ralph-trades-v3/engine/.env
-ExecStart=/bin/bash /home/ubuntu/live/ralph-trades-v3/scripts/firm_score_staleness_watchdog.sh
+WorkingDirectory=%h/live/ralph-trades-v3
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/firm_score_staleness_watchdog.sh
 TimeoutStartSec=120
 
 [Install]

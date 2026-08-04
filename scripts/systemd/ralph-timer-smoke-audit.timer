@@ -1,0 +1,23 @@
+[Unit]
+Description=Ralph timer smoke-audit timer (fleet dark-timer detector, issues #813, #821, #1421)
+
+[Timer]
+# 12:20 UTC daily, on BOTH boxes.
+#
+# Slot choice: 70 minutes before the 13:30 UTC futures open, and AFTER every
+# overnight producer has finished (discovery: bench-refresh 00:00, live-eval /
+# exec-verify 00:30, firm-score 01:34, winner-refresh 11:00, health-check +
+# weekly-digest 12:00; live: db-backup, stats-refresh, reconcile-realized-pnl,
+# winner-reeval 23:15-23:30). A timer that went dark overnight is therefore named
+# BEFORE the trading day it would have covered, not after it.
+#
+# 12:20 is unoccupied on both boxes (discovery's 12:00 pair is the nearest
+# neighbour, and this audit reads journals rather than running jobs, so the
+# 20-minute gap is ample).
+OnCalendar=*-*-* 12:20:00 UTC
+# Catch up after a host-off window: the audit is idempotent and read-only, and a
+# skipped run is exactly the blind spot #1421 was filed about.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

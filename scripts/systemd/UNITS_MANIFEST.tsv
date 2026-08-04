@@ -1,7 +1,9 @@
 # Systemd unit-install manifest for scripts/systemd/.
 # Format: unit<TAB>box<TAB>reason. box is discovery, live, both, or none.
 # discovery and live target that box; both targets both boxes; none ships deliberately inert and never alerts.
-# Every *.timer in scripts/systemd/ must have exactly one row. scripts/check-units-manifest.sh enforces this bidirectionally and fails loudly on a missing row; a deliberately-inert unit uses none with a stated reason, never omission.
+# Every *.timer in scripts/systemd/ must have exactly one row, AND every *.service with no sibling *.timer must have one too (a timer-less service, e.g. an OnFailure= handler target, is otherwise invisible to the deploy plane's ownership join). scripts/check-units-manifest.sh enforces this bidirectionally and fails loudly on a missing row; a deliberately-inert unit uses none with a stated reason, never omission.
+# THIS FILE IS THE SINGLE OWNERSHIP SOURCE for the autodeploy user-unit rail (issue #1421): box decides which host(s) get the unit installed and whether it is enabled. smoke-audit-timers.sh's SAFE/HEAVY/DENY classification decides only the enable WINDOW (now vs deferred) and force-run safety. A discovery/live/both row must be classified on that box; a none row must be classified on neither box.
+# Unit files address the checkout with %h, never a baked /home/<user> or /root (issue #1421): one file has to be correct on ralph-discovery (HOME=/root) and on ralph-live (HOME=/home/ubuntu).
 ralph-weekend-refresh.timer	discovery	canonical full-population daily sweep incl. archived, 23:30 UTC (#1199, #1343)
 ralph-weekend-refresh-catchup.timer	discovery	Sat/Sun 14:00 UTC deep-failure net; inert unless 4+ consecutive daily sweeps fail (#1275, #1343)
 ralph-nightly-batch.timer	discovery	nightly engine batch jobs
@@ -27,5 +29,26 @@ ralph-overnight-follower-heartbeat.timer	live	P3-E overnight follower-propagatio
 ralph-ft-funnel.timer	discovery	daily FT funnel surface; ran on ralph-discovery through 2026-07-23 then went dark with the timer disabled (#489)
 ralph-execution-verify.timer	none	superseded by the nightly-batch exec-verify job on discovery (#535); standalone timer enabled on no box
 ralph-coordinator-schedule.timer	none	discovery market-hours pause retired default-off (#1046); disabled on both boxes by design
-ralph-edge-validate-all.timer	none	never armed; hardcoded pre-split /home/administrator paths must be repaired before enabling (#729)
+ralph-edge-validate-all.timer	none	never armed; pre-split /home/administrator paths repaired to %h by #1421, but the full-universe re-score stays an explicit manual arm (#729)
 ralph-dark-seat-auto-disable.timer	none	money-path actuator; kill switch DARK_SEAT_AUTO_DISABLE_ENABLED defaults off, arm manually (#1243)
+ralph-timer-smoke-audit.timer	both	the fleet dark-timer detector itself; runs on BOTH boxes so each box's run can name the other's disablement (#813, #821, #1421)
+forward-test-bench-refresh.timer	discovery	nightly FT bench refresh, 00:00 UTC, enabled on ralph-discovery (#867, #882)
+forward-test-weekly-digest.timer	discovery	weekly FT digest on ralph-discovery; registered SAFE but found DISABLED 2026-07-23..08-04 by the #1421 audit
+ralph-funnel-freshness-watchdog.timer	discovery	positive-liveness funnel-stage staleness pager, 14:30 UTC (#883); found DISABLED 2026-08-04 by the #1421 audit
+ralph-firm-score.timer	discovery	nightly firm-scoring sweep, enabled on ralph-discovery (#822)
+ralph-health-check.timer	discovery	daily box health check, enabled on ralph-discovery
+ralph-winner-refresh.timer	discovery	daily seated-winner score refresh, enabled on ralph-discovery (#1186)
+ralph-backfill-silent-watchdog.timer	live	IBKR backfill silent-failure watchdog, enabled on ralph-live (#229, #427)
+ralph-eval-threshold-monitor.timer	live	eval-threshold auto-flatten monitor, enabled on ralph-live; DENY class - never force-run (#336, #340)
+ralph-fill-parity-check.timer	live	fill-parity check against the money-path DB, enabled on ralph-live
+ralph-live-eval.timer	live	daily live-vs-backtest strategy evaluation, enabled on ralph-live (#183)
+ralph-prop-farm-balance.timer	live	prop-farm account balance refresh, enabled on ralph-live
+ralph-stats-refresh.timer	live	dashboard stats materialisation refresh, enabled on ralph-live
+ralph-winner-reeval.timer	live	winner degradation re-evaluation, enabled on ralph-live
+ralph-engine-onfailure.service	discovery	OnFailure= handler target for ralph-engine; install-only, never enabled (timer-less service)
+diff-live-vs-bt-bars.timer	none	ad-hoc live-vs-backtest bar differ; installed on no box, run by hand
+ralph-campaign-capacity-measure.timer	none	installed on ralph-live but deliberately disabled; arm manually after a reviewed dry-run
+ralph-firm-score-staleness-watchdog.timer	none	installed on no box; superseded in practice by the firm-score sweep's own alerting (#929)
+ralph-live-heartbeat.timer	none	installed on no box; the executor's in-process heartbeat covers this (#800)
+ralph-winner-freshness-watchdog.timer	none	installed on no box; Telegram path REFUTED as a liveness proof (#1278)
+cloudflared.service	none	SYSTEM-level tunnel unit (User=ubuntu, WantedBy=multi-user.target) installed to /etc/systemd/system on ralph-live BY HAND with sudo (#804, #809, #810); the user-unit rail must never enable it. Row exists so the unit has a declared owner, not because the rail owns it.
