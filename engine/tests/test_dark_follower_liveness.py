@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import types
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -23,8 +24,8 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         self.session_start = monitor.session_start_for(self.now)
 
     def follower(self, name: str, *, fresh: bool = True, master: int = 2,
-                 mirror: int = 0) -> object:
-        return monitor.FollowerObservation(name, "Apex", "SIM-1", fresh, master, mirror)
+                 mirror: int = 0, unmatched: int = 0) -> object:
+        return monitor.FollowerObservation(name, "Apex", "SIM-1", fresh, master, mirror, unmatched)
 
     def test_isolated_dark_follower_has_one_per_follower_finding(self) -> None:
         result = monitor.evaluate_dark_followers(
@@ -87,7 +88,8 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         base: dict[str, object] = {
             "followers_checked": 1, "findings": len(surfaced), "ok": 0, "errors": 0,
             "skipped_stale": 0, "whole_host": False, "partial_coverage": 0,
-            "coverage_floor": 0.95, "suppressed_dedup": 0,
+            "unmatched_mirror": 0, "coverage_floor": 0.95, "pair_window_seconds": 120,
+            "suppressed_dedup": 0,
             "session_start": self.session_start.isoformat(), "surfaced": surfaced, "resolved": [],
         }
         base.update(overrides)
@@ -106,9 +108,51 @@ class DarkFollowerLivenessTests(unittest.TestCase):
     def test_full_and_over_coverage_do_not_alarm(self) -> None:
         for mirror in (8, 9):
             with self.subTest(mirror=mirror):
-                result = self.evaluate([self.follower("PA-healthy", master=8, mirror=mirror)])
+                # A real partial-fill split can create an extra mirror fill, but every
+                # fill is still paired to master work and must remain silent.
+                result = self.evaluate([
+                    self.follower("PA-healthy", master=8, mirror=mirror, unmatched=0),
+                ])
                 self.assertEqual(0, result.findings)
                 self.assertEqual(1, result.ok)
+
+    def test_0731_over_coverage_has_unmatched_alarm_but_no_partial(self) -> None:
+        result = self.evaluate([self.follower("PA-0731", master=8, mirror=9, unmatched=1)])
+        self.assertEqual(1, result.findings)
+        self.assertEqual(0, result.partial_coverage)
+        self.assertEqual((), result.partial_findings)
+        self.assertEqual(1, result.unmatched_mirror)
+        self.assertEqual(8, 9 - result.unmatched_findings[0].unmatched_mirror_fills)
+        self.assertEqual("unmatched:PA-0731", result.unmatched_findings[0].subject_id)
+        history_lines = monitor._coverage_history_lines([
+            monitor.CoverageHistoryRow("PA-0731", "SIM-1", self.now.date(), 8, 9, 1),
+        ], 14)
+        self.assertIn("matched_fills=8 unmatched=1 coverage=1.00", history_lines[0])
+
+    def test_0727_unmatched_mirrors_make_the_seat_dark(self) -> None:
+        result = self.evaluate([self.follower("PA-0727", master=8, mirror=2, unmatched=2)])
+        self.assertTrue(result.whole_host)
+        self.assertEqual(0, result.partial_coverage)
+        self.assertEqual(1, result.unmatched_mirror)
+        self.assertEqual(2, result.findings)
+
+    def test_0722_unmatched_mirrors_alarm_without_master_work(self) -> None:
+        result = monitor.evaluate_dark_followers(
+            [self.follower("PA-0722", master=0, mirror=15, unmatched=15)],
+            1, self.now, self.session_start,
+        )
+        self.assertEqual(1, result.findings)
+        self.assertEqual(1, result.unmatched_mirror)
+        self.assertFalse(result.whole_host)
+        self.assertEqual(0, result.ok)
+
+    def test_unmatched_and_coverage_findings_have_distinct_subjects(self) -> None:
+        result = self.evaluate([self.follower("PA-both", master=10, mirror=5, unmatched=1)])
+        self.assertEqual(1, result.partial_coverage)
+        self.assertEqual(1, result.unmatched_mirror)
+        self.assertEqual("coverage:PA-both", result.partial_findings[0].subject_id)
+        self.assertEqual("unmatched:PA-both", result.unmatched_findings[0].subject_id)
+        self.assertEqual(2, result.findings)
 
     def test_partial_coverage_respects_sample_and_master_work_floors(self) -> None:
         sample_result = self.evaluate(
@@ -160,13 +204,13 @@ class DarkFollowerLivenessTests(unittest.TestCase):
 
     def test_partial_rendering_and_summary_contract(self) -> None:
         finding = monitor.PartialCoverageFinding(
-            "coverage:PA-partial", "PA-partial", "Apex", "SIM-1", 8, 4, 0.5,
+            "coverage:PA-partial", "PA-partial", "Apex", "SIM-1", 8, 4, 4, 0, 0.5,
         )
         lines = monitor._output_lines(self.payload([finding], partial_coverage=1), False)
         self.assertEqual(
             "🚨 ALARM: dark-follower-liveness PARTIAL_MIRROR_COVERAGE "
             f"account=PA-partial firm=Apex master=SIM-1 master_fills=8 mirror_fills=4 "
-            f"coverage=0.50 floor=0.95 session_start={self.session_start.isoformat()}",
+            f"matched_fills=4 unmatched=0 coverage=0.50 floor=0.95 session_start={self.session_start.isoformat()}",
             lines[0],
         )
         self.assertIn("partial_coverage=1", lines[-1])
@@ -175,12 +219,27 @@ class DarkFollowerLivenessTests(unittest.TestCase):
     def test_output_has_one_summary_and_omits_zero_partial_coverage(self) -> None:
         dark = monitor.DarkFollowerFinding("PA-dark", "PA-dark", "Apex", "SIM-1", 8)
         partial = monitor.PartialCoverageFinding(
-            "coverage:PA-partial", "PA-partial", "Apex", "SIM-1", 8, 4, 0.5,
+            "coverage:PA-partial", "PA-partial", "Apex", "SIM-1", 8, 4, 4, 0, 0.5,
         )
         mixed = monitor._output_lines(self.payload([dark, partial], partial_coverage=1), False)
         self.assertEqual(1, sum(line.startswith("SUMMARY:") for line in mixed))
         zero = monitor._output_lines(self.payload([], findings=0, ok=1), False)
         self.assertNotIn("partial_coverage=", zero[-1])
+
+    def test_unmatched_rendering_and_summary_contract(self) -> None:
+        finding = monitor.UnmatchedMirrorFinding(
+            "unmatched:PA-unmatched", "PA-unmatched", "Apex", "SIM-1", 9, 1,
+        )
+        lines = monitor._output_lines(
+            self.payload([finding], unmatched_mirror=1), False,
+        )
+        self.assertEqual(
+            "🚨 ALARM: dark-follower-liveness UNMATCHED_MIRROR_FILLS "
+            f"account=PA-unmatched firm=Apex master=SIM-1 mirror_fills=9 unmatched=1 "
+            f"pair_window_s=120 session_start={self.session_start.isoformat()}",
+            lines[0],
+        )
+        self.assertIn("unmatched_mirror=1", lines[-1])
 
     def test_invalid_new_cli_knobs_fail_closed_without_traceback(self) -> None:
         from io import StringIO
@@ -189,6 +248,7 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         for arguments in (
             ["--coverage-floor", "0"], ["--coverage-floor", "abc"],
             ["--min-coverage-sample", "0"], ["--settle-seconds", "-1"],
+            ["--pair-window-seconds", "0"], ["--pair-window-seconds", "abc"],
         ):
             with self.subTest(arguments=arguments), \
                     patch.object(sys, "argv", [str(_MONITOR), *arguments]), \
@@ -204,13 +264,17 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         from unittest.mock import patch
 
         rows = [
-            monitor.CoverageHistoryRow("PA-1", "SIM-1", self.now.date(), 8, 4),
-            monitor.CoverageHistoryRow("PA-2", "SIM-2", self.now.date(), 0, 1),
+            monitor.CoverageHistoryRow("PA-1", "SIM-1", self.now.date(), 8, 4, 0),
+            monitor.CoverageHistoryRow("PA-2", "SIM-2", self.now.date(), 0, 1, 1),
         ]
         lines = monitor._coverage_history_lines(rows, 14)
         self.assertIn("coverage=0.50", lines[0])
         self.assertIn("coverage=n/a", lines[1])
-        self.assertEqual("SUMMARY: coverage_history rows=2 accounts=2 days=14 errors=0", lines[-1])
+        self.assertIn("matched_fills=4 unmatched=0", lines[0])
+        self.assertIn("CLOSURE_VERDICT account=PA-1", lines[2])
+        self.assertEqual(
+            "SUMMARY: coverage_history rows=2 accounts=2 days=14 closure_met=0 errors=0", lines[-1],
+        )
         with patch.object(sys, "argv", [str(_MONITOR), "--coverage-history", "--dry-run"]), \
                 patch.object(monitor, "load_coverage_history", return_value=rows), \
                 patch.object(monitor, "run") as run, \
@@ -220,6 +284,69 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         output = out.getvalue().splitlines()
         self.assertTrue(all(not line.startswith("🚨 ALARM:") for line in output))
         self.assertEqual(1, sum(line.startswith("SUMMARY:") for line in output))
+
+    def test_coverage_history_closure_verdict_requires_matched_work(self) -> None:
+        dates = [self.now.date() - timedelta(days=offset) for offset in range(4, -1, -1)]
+        passing = [
+            monitor.CoverageHistoryRow("PA-closure", "SIM-1", day, 8, 8, 0)
+            for day in dates
+        ]
+        met_lines = monitor._coverage_history_lines(passing, 5)
+        self.assertIn(
+            "required=5 streak=5 floor=0.95 verdict=met first_failing_date=none", met_lines[-2],
+        )
+
+        no_work = list(passing)
+        no_work[2] = monitor.CoverageHistoryRow("PA-closure", "SIM-1", dates[2], 0, 0, 0)
+        no_work_lines = monitor._coverage_history_lines(no_work, 5)
+        self.assertIn(
+            f"streak=2 floor=0.95 verdict=not-met first_failing_date={dates[2].isoformat()}",
+            no_work_lines[-2],
+        )
+
+        unmatched = list(passing)
+        unmatched[2] = monitor.CoverageHistoryRow("PA-closure", "SIM-1", dates[2], 8, 8, 1)
+        unmatched_lines = monitor._coverage_history_lines(unmatched, 5)
+        self.assertIn(
+            f"streak=2 floor=0.95 verdict=not-met first_failing_date={dates[2].isoformat()}",
+            unmatched_lines[-2],
+        )
+
+    def test_load_active_followers_rejects_impossible_unmatched_count(self) -> None:
+        from unittest.mock import patch
+
+        row = types.SimpleNamespace(_mapping={
+            "account_name": "PA-1", "firm": "Apex", "master_name": "SIM-1",
+            "received_at": self.now, "master_matched_fills": 8,
+            "own_mirror_fills": 1, "unmatched_mirror_fills": 2,
+        })
+
+        class FakeDb:
+            def __enter__(self) -> object:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def execute(self, query: object, params: object) -> object:
+                return types.SimpleNamespace(fetchall=lambda: [row])
+
+        sqlalchemy = types.ModuleType("sqlalchemy")
+        sqlalchemy.text = lambda query: query
+        connection = types.ModuleType("src.database.connection")
+        connection.get_db = lambda: FakeDb()
+        with patch.dict(sys.modules, {
+            "sqlalchemy": sqlalchemy,
+            "src.database.connection": connection,
+        }):
+            with self.assertRaisesRegex(RuntimeError, "unmatched fills above mirror fills"):
+                monitor.load_active_followers(
+                    None, 90, self.now, self.session_start, pair_window_seconds=120,
+                )
+
+    def test_load_active_followers_rejects_nonpositive_pair_window(self) -> None:
+        with self.assertRaisesRegex(ValueError, "pair_window_seconds must be > 0"):
+            monitor.load_active_followers(None, 90, self.now, self.session_start, pair_window_seconds=0)
 
 
 if __name__ == "__main__":
