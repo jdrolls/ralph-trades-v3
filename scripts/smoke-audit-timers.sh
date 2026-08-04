@@ -103,6 +103,7 @@ if [ "$BOX" = "discovery" ]; then
         forward-test-bench-refresh forward-test-weekly-digest
         ralph-edge-validate ralph-firm-score ralph-ft-funnel
         ralph-health-check ralph-winner-refresh
+        ralph-campaign-reverse-checks # (#1100) read-only campaign/account evidence read + own receipt insert + CrossTrade GET; no orders, IBKR gateway, or engine pause
     )
     HEAVY=( ralph-nightly-batch ralph-weekend-refresh ) # pause + restart discovery engine (#535, #1199)
 else # live

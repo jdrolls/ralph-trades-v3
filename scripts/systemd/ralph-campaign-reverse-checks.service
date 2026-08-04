@@ -4,15 +4,17 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
+# Moved from top-level scripts/ into the deploy plane so autodeploy can install
+# and enable it; the prior copy was never deployable (#1100).
 # ralph-discovery owns the daily controller/allocator sequence. This producer
 # reads all campaign and account evidence, then appends only its own receipt.
-WorkingDirectory=/root/live/ralph-trades-v3
-EnvironmentFile=/root/live/ralph-trades-v3/engine/.env
+WorkingDirectory=%h/live/ralph-trades-v3
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
 # Must run under the engine venv: campaign_reverse_checks.py imports
 # canary_deploy_verify, which imports `from sqlalchemy import text`. Bare
 # `python3` lacks sqlalchemy on ralph-discovery, so the run crashes with
 # "No module named 'sqlalchemy'" (fires a FAILED telegram, does zero work — #1158).
-ExecStart=/root/live/ralph-trades-v3/engine/.venv/bin/python /root/live/ralph-trades-v3/scripts/campaign_reverse_checks.py
+ExecStart=%h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/campaign_reverse_checks.py
 # Exit 2 = the check RAN and found degradation (reported via receipt + Telegram);
 # that is a successful watchdog run, not a unit failure. Exit 1 (a real producer
 # error) stays a systemd failure.
