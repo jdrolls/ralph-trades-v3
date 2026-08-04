@@ -1,6 +1,7 @@
 """#1399 — terminal prop mirrors must remain visible but never masquerade as Category F.
 
-Pure-function coverage only; this module must not connect to a database.
+#1413 refuted #1399's worked example: terminal downgrade is now gated on a real
+mirror fill gap, rather than terminal account status alone. Pure-function coverage only.
 """
 from datetime import date, datetime
 import importlib.util
@@ -64,9 +65,9 @@ def _negative_mirror_roundtrip():
     ]
 
 
-def test_terminal_mirror_downgrades_to_degraded_not_category_f():
+def test_terminal_mirror_with_missing_fills_downgrades_to_degraded():
     records = pma.build_copy_trade_parity_records(
-        [_source_position()], _negative_mirror_roundtrip()
+        [_source_position()], _negative_mirror_roundtrip()[:1]
     )
 
     assert len(records) == 1
@@ -95,7 +96,7 @@ def test_terminal_precedence_over_telemetry_absent():
 
 def test_build_copy_trade_parity_findings_excludes_terminal():
     findings = pma.build_copy_trade_parity_findings(
-        [_source_position()], _negative_mirror_roundtrip()
+        [_source_position()], _negative_mirror_roundtrip()[:1]
     )
 
     assert findings == []
@@ -140,7 +141,7 @@ def test_j_seat_kind_is_needs_review_not_finding():
 
 def test_closed_mirror_with_null_blown_date_is_degraded_not_category_f():
     records = pma.build_copy_trade_parity_records(
-        [_source_position(status="closed", blown_date=None)], _negative_mirror_roundtrip()
+        [_source_position(status="closed", blown_date=None)], _negative_mirror_roundtrip()[:1]
     )
 
     assert len(records) == 1
@@ -152,7 +153,7 @@ def test_closed_mirror_with_null_blown_date_is_degraded_not_category_f():
 
 def test_closed_mirror_null_blown_date_excluded_from_findings():
     findings = pma.build_copy_trade_parity_findings(
-        [_source_position(status="closed", blown_date=None)], _negative_mirror_roundtrip()
+        [_source_position(status="closed", blown_date=None)], _negative_mirror_roundtrip()[:1]
     )
 
     assert findings == []
