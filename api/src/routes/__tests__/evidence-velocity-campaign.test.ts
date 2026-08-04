@@ -858,6 +858,23 @@ describe('#1100 campaign reverse-check producer liveness', () => {
     expect(livenessCheck(body)).toMatchObject({ blocking: true, ok: false, evidence: { reason: 'receipt_run_at_unparseable', age_hours: null } });
   });
 
+  // A future-dated receipt must not be reported as merely "stale": ageIsFresh bounds both
+  // directions, so the negative-age case gets its own reason instead of a misleading label.
+  test('blocks a future-dated receipt run_at as corrupt rather than stale', async () => {
+    const body = await campaign(remediationGreen({ reverseCheck: [{ id: 3, run_at: '2036-08-04T00:00:00Z', status: 'ok', checks: [canaryCheck(true)] }] }));
+    const check = livenessCheck(body);
+    expect(check).toMatchObject({ blocking: true, ok: false, evidence: { reason: 'receipt_run_at_in_future' } });
+    expect(check.evidence.age_hours).toBeLessThan(0);
+    expect(body.slo.stop_conditions).toContain('campaign_reverse_check_producer_fresh');
+    expect(body.slo.alerts).toContain('campaign_reverse_check_producer_silent');
+  });
+
+  // Within DB/API clock skew a slightly future-dated receipt is a live run, not corruption.
+  test('accepts a receipt dated inside the allowed clock skew', async () => {
+    const body = await campaign(remediationGreen({ reverseCheck: [{ id: 3, run_at: new Date(now.getTime() + 120_000).toISOString(), status: 'ok', checks: [canaryCheck(true)] }] }));
+    expect(livenessCheck(body)).toMatchObject({ ok: true, evidence: { reason: 'ok' } });
+  });
+
   test('blocks a fresh receipt with an empty checks array', async () => {
     const body = await campaign(remediationGreen({ reverseCheck: [{ id: 3, run_at: now.toISOString(), status: 'ok', checks: [] }] }));
     expect(livenessCheck(body)).toMatchObject({ blocking: true, ok: false, evidence: { reason: 'receipt_checks_unreadable', check_count: 0 } });

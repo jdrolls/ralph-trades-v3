@@ -199,10 +199,16 @@ function reverseCheckLiveness(receipt: Record<string, any> | undefined, now: Dat
   const runAt = asDate(receipt?.run_at);
   const age_hours = runAt ? Math.round(((now.getTime() - runAt.getTime()) / 3_600_000) * 10) / 10 : null;
   const check_count = Array.isArray(receiptChecks) ? receiptChecks.length : null;
+  // A future-dated receipt beyond clock skew is corrupt evidence, not a late run. It reads
+  // as its own reason because `receipt_stale` alongside a NEGATIVE age_hours is the same
+  // misattribution this check exists to remove — `ageIsFresh` bounds both directions, so
+  // without the explicit branch a 2036 row would be reported as "stale".
+  const runAtInFuture = !!runAt && now.getTime() - runAt.getTime() < -MAX_CLOCK_SKEW_MS;
   const reason = !receipt ? 'receipt_missing'
     : !runAt ? 'receipt_run_at_unparseable'
       : !Array.isArray(receiptChecks) || receiptChecks.length === 0 ? 'receipt_checks_unreadable'
-        : !ageIsFresh(receipt.run_at, now) ? 'receipt_stale' : 'ok';
+        : runAtInFuture ? 'receipt_run_at_in_future'
+          : !ageIsFresh(receipt.run_at, now) ? 'receipt_stale' : 'ok';
   // Receipt status is intentionally not a liveness input: individual reverse checks
   // already report degradation; this check prevents the producer itself going silent.
   return { ok: reason === 'ok', evidence: { receipt_id: receipt?.id ?? null,
