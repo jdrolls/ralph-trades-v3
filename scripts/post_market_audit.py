@@ -3949,7 +3949,7 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
     return build_copy_trade_parity_records(source_positions, mirror_fills, source_fills)
 
 
-def load_single_frame_price_sanity(db, target_date: date, sessions=6) -> dict:
+def load_single_frame_price_sanity(db, target_date: date, sessions=8) -> dict:
     """Load source executions and assess their basis-relative price frame.
 
     This is intentionally a read-only, best-effort audit supplement: missing bar
@@ -3998,13 +3998,28 @@ def load_single_frame_price_sanity(db, target_date: date, sessions=6) -> dict:
                 if frame is None or frame.empty:
                     bar_cache[key] = None
                     return None
-                bars = {}
-                for timestamp, row in frame.iterrows():
-                    ts = pd.Timestamp(timestamp)
-                    if ts.tzinfo is not None:
-                        ts = ts.tz_convert("UTC").tz_localize(None)
-                    ts = ts.floor("min").to_pydatetime()
-                    bars[ts] = (row.get("High"), row.get("Low"))
+                # Window to the cohort's own UTC session BEFORE materialising, and build
+                # the mapping vectorised. The stitched cache is the full history (measured:
+                # 388,247 rows for GC on 2026-08-03); an unwindowed `iterrows()` over it
+                # once per (root, day) cohort would add minutes to the daily money-path
+                # audit for data that is discarded on lookup anyway.
+                index = pd.DatetimeIndex(frame.index)
+                if index.tz is not None:
+                    index = index.tz_convert("UTC").tz_localize(None)
+                index = index.floor("min")
+                day_start = pd.Timestamp(session_date)
+                day_end = day_start + pd.Timedelta(days=1)
+                mask = (index >= day_start) & (index < day_end)
+                if not mask.any():
+                    bar_cache[key] = None
+                    return None
+                bars = dict(zip(
+                    index[mask].to_pydatetime(),
+                    zip(
+                        frame["High"].to_numpy()[mask].tolist(),
+                        frame["Low"].to_numpy()[mask].tolist(),
+                    ),
+                ))
                 bar_cache[key] = bars or None
             except Exception:  # missing/corrupt parquet is a no-reference cohort
                 bar_cache[key] = None
@@ -4023,7 +4038,12 @@ def load_single_frame_price_sanity(db, target_date: date, sessions=6) -> dict:
         )
         trailing_basis = defaultdict(list)
         for cohort in prior_assessment["cohorts"]:
-            if cohort.get("basis_points") is not None:
+            # ONLY fully-assessed cohorts may seed the trailing basis. An
+            # `insufficient_cohort` still reports `basis_points` (so the history is not
+            # starved), but a median over 1-7 fills is noise — measured cohorts that
+            # small exist in production (CL 2026-07-31 n=2, SI 2026-07-28 n=6), and
+            # admitting them would manufacture false H_SINGLE_FRAME_BASIS_SHIFT alarms.
+            if cohort.get("status") == "assessed" and cohort.get("basis_points") is not None:
                 trailing_basis[cohort["root"]].append(cohort["basis_points"])
         return assess_single_frame_prices(
             target_fills,

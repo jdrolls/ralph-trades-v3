@@ -340,6 +340,12 @@ def print_single_frame_sanity(assessment: dict) -> None:
                 f"  {verdict} {root} {date_label} fills={cohort.get('assessed_count', 0)}/"
                 f"{cohort.get('fill_count', 0)} minimum detectable per-leg frame error=${sensitivity:,.2f}"
             )
+            for outlier in cohort.get("outliers") or []:
+                print(
+                    f"    ⚠ {outlier.get('account') or '?'} {outlier.get('nt_time')} "
+                    f"price={outlier.get('price')} bar_mid={outlier.get('bar_mid'):,.4f} "
+                    f"residual=${outlier.get('residual_usd', 0.0):,.2f}"
+                )
             shift = cohort.get("basis_shift")
             if shift is None:
                 notes = [note for note in cohort.get("notes", []) if "basis shift unavailable" in note]
