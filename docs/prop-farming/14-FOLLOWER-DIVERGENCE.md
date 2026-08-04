@@ -72,6 +72,18 @@ Key observations:
    SL filled $1 worse than the first (the entire slippage cost of the partial
    fill on a 1-contract micro).
 
+## `action_taken` vocabulary on `nt_rejection_events`
+
+Effective 2026-08-04 (ralph #1414):
+
+- `telegram_sent`: the naked-follower branch paged the operator.
+- `recorded_no_remediation`: a non-naked divergence was observed; no auto-flatten
+  applies because the sim is not flat, and no page is sent beyond the warning log.
+- `ct_closeposition_sent`, `ct_closeposition_failed`, and
+  `ct_closeposition_exception:*`: `auto_flatten_attempt` rows only.
+- Empty/NULL is a defect signal, not a benign default. Pre-2026-08-04 non-naked
+  rows legitimately may be empty, so historical queries must date-scope.
+
 ## Why we keep `RALPH_AUTO_FLATTEN_FOLLOWER_DIVERGENCE=false`
 
 Documented decision per issue #326 acceptance criteria:

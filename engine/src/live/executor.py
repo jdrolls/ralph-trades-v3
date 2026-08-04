@@ -5079,6 +5079,11 @@ class StrategyExecutor:
         but no longer sends the duplicate routine divergence page. The T1
         sim-flat/follower-open case is a naked real-money position and retains
         its immediate CRITICAL page.
+
+        `action_taken`: `telegram_sent` is the naked-follower page; `recorded_no_remediation`
+        is non-naked observation (no auto-flatten or page beyond the warning); `ct_closeposition_sent`,
+        `ct_closeposition_failed`, and `ct_closeposition_exception:*` are auto-flatten attempts.
+        Empty/NULL signals an incomplete handler, not no action (ralph #1414).
         """
         if not divergences:
             return
@@ -5118,6 +5123,7 @@ class StrategyExecutor:
                     sim_pos=sim_pos,
                     follower_pos=follower_pos,
                     reason="sim_vs_follower_disagreement",
+                    action_taken="recorded_no_remediation",
                 )
 
             # Auto-flatten only when sim is flat (= no protective bracket
