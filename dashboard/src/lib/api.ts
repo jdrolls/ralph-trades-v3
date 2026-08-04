@@ -1333,6 +1333,12 @@ export interface PayoutEligibility {
   status: string;
   snapshot_date: string;
   verdict: 'eligible' | 'not_eligible' | 'cannot_determine';
+  /** Whole days since snapshot_date; null when the API could not determine it (#1424). */
+  snapshot_age_days: number | null;
+  /** True when the snapshot is older than the producer's expected cadence, or its age is unknown. */
+  stale: boolean;
+  /** Verdict safe to act on: the raw verdict when fresh, 'unknown' when stale. */
+  effective_verdict: 'eligible' | 'not_eligible' | 'cannot_determine' | 'unknown';
   withdrawable_amount: string | null;
   payout_ordinal: number | null;
   total_profit: string | null;
