@@ -8,6 +8,7 @@ import { Hono } from 'hono';
 import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
 import { computeDrawdownRemaining, getProfitTargetAmount } from '../lib/firm-rules';
+import { decoratePayoutSnapshots } from '../lib/payout-snapshot-freshness';
 
 const router = new Hono();
 router.use('*', authMiddleware);
@@ -568,10 +569,19 @@ router.get('/api/prop-farm/candidates', async (c) => {
   return c.json({ candidates, pagination: { total: candidates.length, limit, offset, hasMore: false } });
 });
 
-// Read-only: Python owns all payout rule calculations; this only exposes the
-// newest persisted result for each account. authMiddleware permits GET routes.
+type PayoutEligibilitySnapshotRow = {
+  snapshot_date: Date | string | null;
+  verdict: string | null;
+  [key: string]: unknown;
+};
+
+// Read-only: Python owns all payout rule calculations; this exposes the newest persisted
+// result for each account. The MAX(snapshot_date) join is unbounded by design, so every
+// row is decorated with snapshot_age_days, stale, and effective_verdict; stale rows retain
+// their binding-constraint context but neutralize effective_verdict to 'unknown' (#1424).
+// authMiddleware permits GET routes.
 router.get('/api/prop-farm/payout-eligibility', async (c) => {
-  const snapshots = await sql`
+  const snapshots = await sql<PayoutEligibilitySnapshotRow[]>`
     SELECT pes.*, pfa.account_name, pfa.firm, pfa.status
       FROM payout_eligibility_snapshots pes
       JOIN prop_farm_accounts pfa ON pfa.id = pes.account_id
@@ -584,7 +594,7 @@ router.get('/api/prop-farm/payout-eligibility', async (c) => {
        AND latest.snapshot_date = pes.snapshot_date
      ORDER BY pfa.firm, pfa.account_name NULLS LAST, pes.account_id
   `;
-  return c.json(snapshots);
+  return c.json(decoratePayoutSnapshots(snapshots));
 });
 
 export default router;

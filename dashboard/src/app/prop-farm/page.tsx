@@ -39,10 +39,11 @@ const STATUS_COLORS: Record<string, string> = {
 };
 
 
-const PAYOUT_VERDICT_COLORS: Record<PayoutEligibility['verdict'], string> = {
+const PAYOUT_VERDICT_COLORS: Record<PayoutEligibility['effective_verdict'], string> = {
   eligible: 'bg-green-500/20 text-green-400 border-green-500/30',
   not_eligible: 'bg-amber-500/20 text-amber-400 border-amber-500/30',
   cannot_determine: 'bg-gray-500/20 text-gray-400 border-gray-500/30',
+  unknown: 'bg-red-500/20 text-red-400 border-red-500/30',
 };
 
 function formatStatus(status: string): string {
@@ -388,7 +389,17 @@ export default function PropFarmPage() {
                       <tr key={row.account_id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50 align-top">
                         <td className="px-4 py-2 text-ralph-text font-mono text-xs">{row.account_name || `#${row.account_id}`}</td>
                         <td className="px-4 py-2"><Badge text={row.firm.toUpperCase()} colorClass={FIRM_COLORS[row.firm] || ''} /></td>
-                        <td className="px-4 py-2"><Badge text={formatStatus(row.verdict)} colorClass={PAYOUT_VERDICT_COLORS[row.verdict]} /></td>
+                        <td className="px-4 py-2">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <Badge text={formatStatus(row.effective_verdict)} colorClass={PAYOUT_VERDICT_COLORS[row.effective_verdict]} />
+                            {row.stale && (
+                              <>
+                                <span className="text-xs font-medium text-amber-400">STALE {row.snapshot_age_days ?? '?'}d</span>
+                                <span className="text-xs text-ralph-muted">was: {row.verdict}</span>
+                              </>
+                            )}
+                          </div>
+                        </td>
                         <td className="px-4 py-2 text-ralph-success font-medium">
                           {row.withdrawable_amount != null ? `$${Number(row.withdrawable_amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '—'}
                         </td>
@@ -417,7 +428,15 @@ export default function PropFarmPage() {
                   <div key={row.account_id} className="p-4">
                     <div className="flex items-start justify-between gap-3 mb-2">
                       <div className="text-ralph-text font-mono text-sm font-medium">{row.account_name || `#${row.account_id}`}</div>
-                      <Badge text={formatStatus(row.verdict)} colorClass={PAYOUT_VERDICT_COLORS[row.verdict]} />
+                      <div className="flex flex-wrap items-center justify-end gap-1">
+                        <Badge text={formatStatus(row.effective_verdict)} colorClass={PAYOUT_VERDICT_COLORS[row.effective_verdict]} />
+                        {row.stale && (
+                          <>
+                            <span className="text-xs font-medium text-amber-400">STALE {row.snapshot_age_days ?? '?'}d</span>
+                            <span className="text-xs text-ralph-muted">was: {row.verdict}</span>
+                          </>
+                        )}
+                      </div>
                     </div>
                     <div className="flex items-center gap-2 mb-3">
                       <Badge text={row.firm.toUpperCase()} colorClass={FIRM_COLORS[row.firm] || ''} />
