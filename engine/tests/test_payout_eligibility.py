@@ -602,3 +602,61 @@ def test_build_notifications_with_empty_drops_preserves_steady_state_output() ->
     results, alerts = [notification_result()], ["PA activation overdue"]
     legacy = payout_eligibility.build_notifications(results, alerts)
     assert payout_eligibility.build_notifications(results, alerts, dropped=()) == legacy
+
+
+class FakeCoverageSession(FakePayoutSession):
+    """FakePayoutSession that also answers (or fails) the coverage-read query."""
+
+    def __init__(self, rows: list[dict[str, object]], coverage: list[dict[str, object]] | None = None, coverage_raises: bool = False) -> None:
+        super().__init__(rows)
+        self.coverage, self.coverage_raises = coverage or [], coverage_raises
+
+    def execute(self, statement: object, params: object) -> FakeQueryResult:
+        if statement is payout_eligibility.PRIOR_MONITORED_QUERY:
+            if self.coverage_raises:
+                raise RuntimeError("coverage read blew up")
+            return FakeQueryResult(self.coverage)
+        return super().execute(statement, params)
+
+
+def coverage_row(account_id: int = 41, status: str | None = "pa_pending") -> dict[str, object]:
+    return {"account_id": account_id, "snapshot_date": dt.date(2026, 8, 3), "status": status,
+            "firm": "bulenox", "account_name": f"BX-{account_id}"}
+
+
+def test_run_failed_coverage_read_is_a_job_error(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """A coverage read that fails must not let the run claim full coverage silently."""
+    monkeypatch.setattr(payout_eligibility, "get_db", lambda: FakeCoverageSession([monitored_account_row("pa_active")], coverage_raises=True))
+    monkeypatch.setattr(payout_eligibility, "compute_eligibility", lambda account, *args, **kwargs: SimpleNamespace(
+        account_id=account.id, verdict="not_eligible", withdrawable_amount=None, binding_constraint=None))
+    with caplog.at_level("ERROR"):
+        assert payout_eligibility.run(run_args()) == 1
+    assert "monitoring_coverage_read_failed" in caplog.text
+
+
+def test_run_reports_an_account_that_left_the_monitor(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Account 41 had a snapshot yesterday and is absent today — that must be loud, not silent."""
+    monkeypatch.setattr(payout_eligibility, "get_db", lambda: FakeCoverageSession([monitored_account_row("pa_active")], coverage=[coverage_row(41)]))
+    monkeypatch.setattr(payout_eligibility, "compute_eligibility", lambda account, *args, **kwargs: SimpleNamespace(
+        account_id=account.id, verdict="not_eligible", withdrawable_amount=None, binding_constraint=None))
+    assert payout_eligibility.run(run_args()) == 0
+    assert "PAYOUT MONITORING DROPPED" in capsys.readouterr().out
+
+
+def test_run_does_not_report_a_still_evaluated_account(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(payout_eligibility, "get_db", lambda: FakeCoverageSession([monitored_account_row("pa_active")], coverage=[coverage_row(24)]))
+    monkeypatch.setattr(payout_eligibility, "compute_eligibility", lambda account, *args, **kwargs: SimpleNamespace(
+        account_id=account.id, verdict="not_eligible", withdrawable_amount=None, binding_constraint=None))
+    assert payout_eligibility.run(run_args()) == 0
+    assert "PAYOUT MONITORING DROPPED" not in capsys.readouterr().out
+
+
+def test_run_targeted_account_id_skips_the_coverage_read(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """A deliberately narrow --account-id run must not look like a coverage loss."""
+    session = FakeCoverageSession([monitored_account_row("pa_active")], coverage_raises=True)
+    monkeypatch.setattr(payout_eligibility, "get_db", lambda: session)
+    monkeypatch.setattr(payout_eligibility, "compute_eligibility", lambda account, *args, **kwargs: SimpleNamespace(
+        account_id=account.id, verdict="not_eligible", withdrawable_amount=None, binding_constraint=None))
+    with caplog.at_level("ERROR"):
+        assert payout_eligibility.run(run_args(account_id=24)) == 0
+    assert "monitoring_coverage_read_failed" not in caplog.text
