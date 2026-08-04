@@ -602,15 +602,27 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     fi
     # ========== End Gate 7 ==========
 
-    # ========== Gate 8: Silent-strategy detection (issue #222) ==========
+    # ========== Gate 8: Silent-strategy detection (issue #222, #1429) ==========
     # PROBLEM: A live_strategy can be is_enabled=true but never produce a
-    # signal — last_signal_time stays NULL forever. Root cause for issue #222:
-    # the IBKR market-data subscription for the strategy's instrument silently
-    # failed (or was never attempted) and the executor's signal generator
+    # signal — last_signal_generated_at stays NULL forever. Root cause for
+    # issue #222: the IBKR market-data subscription for the strategy's instrument
+    # silently failed (or was never attempted) and the executor's signal generator
     # short-circuits every tick on `md_feed.is_ready() == False`. The
     # strategy looks "live" in the dashboard but has been paying its
     # account-rent in silence for 12-15 days (strategy 93 on SimCT-Tradeify-1
     # was the canary; the Tradeify eval paid for 12 days of zero activity).
+    #
+    # Issue #1429: Before this fix, Gate 8 checked last_signal_time (only set
+    # AFTER order send succeeds). A strategy that generates signals but has all
+    # orders rejected (webhook failures) looked "silent" and triggered the wrong
+    # recovery path. Now checks last_signal_generated_at (set when signal is
+    # produced, before order send) to distinguish:
+    #   (A) strategy never signaled → subscription problem → existing recovery tree
+    #   (B) strategy signaled but order send failed → broker/webhook problem
+    #
+    # Migration safety: Uses COALESCE(last_signal_generated_at, last_signal_time)
+    # so existing strategies with NULL last_signal_generated_at (pre-migration)
+    # fall back to last_signal_time. New tracking takes precedence once populated.
     #
     # GATE: every is_enabled=true strategy that's been enabled for >3 days
     # must have signaled within the last 5 days. Anything older is
@@ -629,7 +641,7 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
                 sa.name,
                 w.instrument_id,
                 w.strategy_type_id,
-                COALESCE((EXTRACT(EPOCH FROM (NOW() - ls.last_signal_time))::int / 86400)::text, 'NEVER') AS days_silent,
+                COALESCE((EXTRACT(EPOCH FROM (NOW() - COALESCE(ls.last_signal_generated_at, ls.last_signal_time)))::int / 86400)::text, 'NEVER') AS days_silent,
                 (EXTRACT(EPOCH FROM (NOW() - ls.created_at))::int / 86400) AS days_since_create,
                 ls.role
          FROM live_strategies ls
@@ -637,8 +649,8 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
          JOIN winners w ON w.id = ls.winner_id
          WHERE ls.is_enabled = TRUE
            AND sa.is_active = TRUE
-           AND (ls.last_signal_time IS NULL
-                OR ls.last_signal_time < NOW() - INTERVAL '5 days')
+           AND (COALESCE(ls.last_signal_generated_at, ls.last_signal_time) IS NULL
+                OR COALESCE(ls.last_signal_generated_at, ls.last_signal_time) < NOW() - INTERVAL '5 days')
            AND ls.created_at < NOW() - INTERVAL '3 days'
          ORDER BY ls.id" 2>&1) || GATE8_PSQL_RC=$?
 
@@ -666,7 +678,7 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
                     printf "id=%s sim=%s %s/%s role=%s silent=%s; ", $1, $2, $3, $4, $7, days
                 }' | sed 's/; $//')
                 log_critical "GATE_8" \
-                    "${SILENT_LIVE_COUNT} enabled live/non-bench live_strategies have last_signal_time NULL or >5 days old (created >3 days ago) — silent-since-deployment regression: ${SILENT_LIVE_DETAIL}. Recovery: check executor logs for ensure_subscriptions_gap_detected; restart ralph-live; if persistent, disable the rows or replace with a known-firing winner."
+                    "${SILENT_LIVE_COUNT} enabled live/non-bench live_strategies have no recent signal (last_signal_generated_at or last_signal_time NULL or >5 days old, created >3 days ago) — silent-since-deployment regression: ${SILENT_LIVE_DETAIL}. Recovery: check executor logs for ensure_subscriptions_gap_detected; restart ralph-live; if persistent, disable the rows or replace with a known-firing winner."
             fi
 
             if [[ -n "$SILENT_BENCH" ]]; then

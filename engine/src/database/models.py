@@ -501,6 +501,7 @@ class LiveStrategyModel(Base):
     daily_pnl: Mapped[Optional[float]] = mapped_column(Numeric, default=0)
     total_pnl: Mapped[Optional[float]] = mapped_column(Numeric, default=0)
     last_signal_time: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    last_signal_generated_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     last_trade_date: Mapped[Optional[DateObj]] = mapped_column(Date)
 
     # V4.1.44 (issue #313): Per-strategy entry-timing A/B flag.

@@ -1021,6 +1021,7 @@ class LiveStrategy:
     total_pnl: float = 0.0
     unrealized_pnl: float = 0.0  # V4.1.14: refreshed each tick by _update_position_prices; used for daily_loss_limit check
     last_signal_time: Optional[datetime] = None
+    last_signal_generated_at: Optional[datetime] = None  # Issue #1429: signal generation timestamp (before order send)
     last_trade_date: Optional[date] = None
 
     # Tradovate contract ID and symbol (resolved at startup)
@@ -1506,7 +1507,8 @@ class StrategyExecutor:
                            ls.contract_size, ls.max_positions, ls.daily_loss_limit,
                            ls.max_drawdown, ls.session_start, ls.session_end,
                            ls.trading_days, ls.current_position, ls.daily_pnl,
-                           ls.total_pnl, ls.last_signal_time, ls.last_trade_date, i.point_value,
+                           ls.total_pnl, ls.last_signal_time, ls.last_signal_generated_at,
+                           ls.last_trade_date, i.point_value,
                            i.tick_value, st.name as strategy_name,
                            ls.orphan_quarantined_at,
                            -- V4.1.44 (issue #313): per-strategy entry-timing A/B flag.
@@ -1720,6 +1722,7 @@ class StrategyExecutor:
                 # Result: Gate 8 silent-since-deployment detector false-positive
                 # fired daily on every actively-trading strategy.
                 last_signal_time=row.last_signal_time,
+                last_signal_generated_at=row.last_signal_generated_at,
                 # V3.0+: last_trade_date is also persisted across restart so daily
                 # PnL reset logic above can compare against the right date.
                 last_trade_date=row.last_trade_date,
@@ -8255,6 +8258,7 @@ class StrategyExecutor:
                     UPDATE live_strategies
                     SET current_position = :pos, daily_pnl = :dpnl,
                         total_pnl = :tpnl, last_signal_time = :lst,
+                        last_signal_generated_at = :lsga,
                         last_trade_date = :ltd, updated_at = NOW()
                     WHERE id = :id
                 """),
@@ -8264,6 +8268,7 @@ class StrategyExecutor:
                     "dpnl": strategy.daily_pnl,
                     "tpnl": strategy.total_pnl,
                     "lst": strategy.last_signal_time,
+                    "lsga": strategy.last_signal_generated_at,
                     "ltd": strategy.last_trade_date,
                 },
             )
@@ -12740,6 +12745,13 @@ class StrategyExecutor:
                     trade_signal = await self.generate_signal(strategy)
                     _dbg_signal_checked += 1
                     if trade_signal:
+                        # Issue #1429: Track signal generation separately from order send.
+                        # Gate 8 needs to distinguish "strategy never signaled" (subscription
+                        # problem) from "strategy signaled but order send failed" (webhook/
+                        # broker problem). Set this BEFORE dispatch so rejected orders don't
+                        # leave the strategy looking silent.
+                        strategy.last_signal_generated_at = datetime.utcnow()
+
                         _stale_tick_block = self._stale_tick_entry_block(strategy)
                         if _stale_tick_block == "stale_tick_suspect":
                             _dbg_risk_blocked += 1
