@@ -34,6 +34,11 @@ from sqlalchemy import bindparam, text
 
 from src.database.connection import SyncSessionLocal
 import execution_fidelity_evidence as fidelity_evidence
+from single_frame_price_sanity import (
+    assess_single_frame_prices,
+    build_single_frame_findings,
+    print_single_frame_sanity,
+)
 from notify import notify  # noqa: E402
 # NOTE: src.strategies and src.core.apex are lazy-imported inside
 # generate_signals_for_strategy() — only loaded when --run-backtests is passed.
@@ -3944,6 +3949,93 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
     return build_copy_trade_parity_records(source_positions, mirror_fills, source_fills)
 
 
+def load_single_frame_price_sanity(db, target_date: date, sessions=6) -> dict:
+    """Load source executions and assess their basis-relative price frame.
+
+    This is intentionally a read-only, best-effort audit supplement: missing bar
+    parquet becomes a visible no-reference cohort rather than aborting the
+    money-path audit.
+    """
+    empty = {
+        "cohorts": [], "outlier_count": 0, "outlier_cohort_count": 0,
+        "basis_shift_count": 0, "unassessed_cohort_count": 0,
+        "unmatched_fill_count": 0, "assessed_cohort_count": 0,
+        "sensitivity_usd_by_root": {},
+    }
+    try:
+        sessions = int(sessions)
+        if sessions < 1:
+            raise ValueError("sessions must be positive")
+        start_date = target_date - timedelta(days=sessions - 1)
+        start_dt = datetime.combine(start_date, dtime.min)
+        end_dt = datetime.combine(target_date + timedelta(days=1), dtime.min)
+        rows = db.execute(text("""
+            SELECT account, instrument, price, nt_time
+            FROM nt_executions
+            WHERE classification IN (
+                'matched_position', 'matched_position_backfill', 'matched_order'
+            )
+              AND nt_time >= :start
+              AND nt_time < :end_dt
+            ORDER BY nt_time, account
+        """), {"start": start_dt, "end_dt": end_dt}).fetchall()
+        fills = [
+            {
+                "account": row[0], "instrument": row[1], "price": row[2],
+                "nt_time": row[3],
+            }
+            for row in rows
+        ]
+
+        bar_cache = {}
+
+        def _bar_lookup(root, session_date):
+            key = (root, session_date)
+            if key in bar_cache:
+                return bar_cache[key]
+            try:
+                frame = load_combined_data(root, session_date)
+                if frame is None or frame.empty:
+                    bar_cache[key] = None
+                    return None
+                bars = {}
+                for timestamp, row in frame.iterrows():
+                    ts = pd.Timestamp(timestamp)
+                    if ts.tzinfo is not None:
+                        ts = ts.tz_convert("UTC").tz_localize(None)
+                    ts = ts.floor("min").to_pydatetime()
+                    bars[ts] = (row.get("High"), row.get("Low"))
+                bar_cache[key] = bars or None
+            except Exception:  # missing/corrupt parquet is a no-reference cohort
+                bar_cache[key] = None
+            return bar_cache[key]
+
+        def _utc_date(value):
+            timestamp = pd.Timestamp(value)
+            if timestamp.tzinfo is not None:
+                timestamp = timestamp.tz_convert("UTC").tz_localize(None)
+            return timestamp.date()
+
+        prior_fills = [fill for fill in fills if _utc_date(fill["nt_time"]) < target_date]
+        target_fills = [fill for fill in fills if _utc_date(fill["nt_time"]) == target_date]
+        prior_assessment = assess_single_frame_prices(
+            prior_fills, _bar_lookup, COPY_TRADE_POINT_VALUE_BY_ROOT
+        )
+        trailing_basis = defaultdict(list)
+        for cohort in prior_assessment["cohorts"]:
+            if cohort.get("basis_points") is not None:
+                trailing_basis[cohort["root"]].append(cohort["basis_points"])
+        return assess_single_frame_prices(
+            target_fills,
+            _bar_lookup,
+            COPY_TRADE_POINT_VALUE_BY_ROOT,
+            trailing_basis=dict(trailing_basis),
+        )
+    except Exception as exc:  # noqa: BLE001 — sanity supplement must never abort the audit
+        print(f"⚠ single-frame price sanity unavailable: {exc} — continuing audit")
+        return empty
+
+
 def load_terminal_seat_strategies(db) -> list[dict]:
     """Enabled live_strategies whose sim seat maps ONLY to terminal prop_farm_accounts."""
     rows = db.execute(text("""
@@ -5971,6 +6063,25 @@ def main() -> int:
     finally:
         db_copy.close()
 
+    single_frame_assessment = {
+        "cohorts": [], "outlier_count": 0, "outlier_cohort_count": 0,
+        "basis_shift_count": 0, "unassessed_cohort_count": 0,
+        "unmatched_fill_count": 0, "assessed_cohort_count": 0,
+        "sensitivity_usd_by_root": {},
+    }
+    try:
+        db_single_frame = SyncSessionLocal()
+        try:
+            single_frame_assessment = load_single_frame_price_sanity(
+                db_single_frame, target_date
+            )
+        finally:
+            db_single_frame.close()
+    except Exception as exc:  # noqa: BLE001 — optional sanity check must not abort the audit
+        print(f"⚠ single-frame price sanity unavailable: {exc} — continuing audit")
+
+    single_frame_findings = build_single_frame_findings(single_frame_assessment)
+
     terminal_seat_strategies = []
     try:
         db_terminal_seats = SyncSessionLocal()
@@ -6045,6 +6156,7 @@ def main() -> int:
     print(f"  Orphan quarantines:                    {oq}")
     print(f"  Orphan auto-cleared (sweep recovered): {oac}")
     print_copy_trade_parity(copy_trade_records)
+    print_single_frame_sanity(single_frame_assessment)
 
     if log_info.get("emergency_disabled_strategy_ids"):
         ids = sorted(log_info["emergency_disabled_strategy_ids"])
@@ -6631,6 +6743,24 @@ def main() -> int:
             f"EXECUTION-FIDELITY: {len(copy_trade_findings)} source-vs-mirror copy-trade "
             f"P&L parity failure(s) — reconstruct mirror P&L from nt_executions.classification='mirror' "
             f"and investigate CrossTrade copy/fill divergence before trusting prop-seat P&L."
+        )
+    single_frame_alerts = [
+        finding for finding in single_frame_findings
+        if finding.get("kind") in {
+            "H_SINGLE_FRAME_PRICE_OUTLIER", "H_SINGLE_FRAME_BASIS_SHIFT"
+        }
+    ]
+    if single_frame_alerts:
+        sensitivity_by_root = single_frame_assessment.get("sensitivity_usd_by_root", {})
+        cohorts = sorted({
+            f"{finding.get('root', '?')} (minimum detectable per-leg frame error "
+            f"${finding.get('sensitivity_usd', sensitivity_by_root.get(finding.get('root'), 0.0)):,.2f})"
+            for finding in single_frame_alerts
+        })
+        recs.append(
+            f"FRAME: {len(single_frame_alerts)} single-frame sanity signal(s) on seats with no mirror — "
+            f"{'; '.join(cohorts)}. The frame — not the strategy — is what is in question; "
+            "inspect source market-data/contract basis at the stated cohort sensitivity."
         )
     for item in categories.get("F_BUG_EXTRA_TRADES", []):
         recs.append(f"SYSTEM: Strategy {item['id']} signal-bar dedup may have failed — check logs for signal_bar_dedup_skip events")
