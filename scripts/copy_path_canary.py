@@ -25,10 +25,17 @@ from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional, Sequence
 
-_SCRIPT_DIR = os.path.dirname(__file__)
+# abspath, not dirname: the wrapper invokes this by absolute path but a manual
+# `python3 scripts/copy_path_canary.py --dry-run` from the repo root would put a
+# RELATIVE entry on sys.path, which stops resolving the moment anything chdirs.
+_SCRIPT_DIR = os.path.abspath(os.path.dirname(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+# The copier tab vocabulary is imported, never re-implemented: a second parser
+# that disagreed with copier_coverage_reconcile (#1380) about which route is
+# armed would let the hourly reconciler and the canary reach opposite verdicts
+# about the same tab.
 from copier_coverage_reconcile import (
     CopierTab,
     normalize_account,
@@ -82,6 +89,13 @@ _ACTIVE_FOLLOWER_STATUSES = ("eval", "eval_passed", "pa_pending", "pa_active", "
 # UTC are always pre_session_test, so an allowlist can never detect them.
 # Keep this subtractive: an allowlist silently drops classes added later.
 LEADER_EXCLUDED_CLASSIFICATIONS: tuple[str, ...] = ("mirror",)
+# Still empty, but the argument that makes it safe CHANGED with #1428. It used to
+# rest on assert_instrument_disjoint() — no live seat traded the probe symbol, so
+# any follower fill on it was necessarily ours. That gate is gone (it forbade
+# exactly the routed instruments). What holds now: the follower is a prop account
+# whose ONLY inbound flow is the copier mirroring this leader; the leader is a Sim
+# master the executor does not trade before the 13:30 UTC open; has_open_canary_
+# position() requires a clean start; and the window opens at THIS run's start.
 MIRROR_EXCLUDED_CLASSIFICATIONS: tuple[str, ...] = ()
 
 
@@ -346,9 +360,27 @@ def count_fills(
 def tag_canary_mirror_fills(
     db: object, follower: str, symbol: str, since: datetime, until: datetime, max_rows: int,
 ) -> tuple[int, str]:
-    """Re-stamp this bounded run's follower fills outside the audit's mirror predicate."""
+    """Re-stamp this bounded run's follower fills outside the audit's mirror predicate.
+
+    This is what replaced assert_instrument_disjoint(). The old gate bought audit
+    isolation by refusing every routed instrument — i.e. by never running. Now the
+    canary trades the seat's real instrument and hides its OWN follower rows from
+    `build_copy_trade_parity_records`, whose loader is an exact-match
+    `classification = 'mirror'` (post_market_audit.py). A distinct literal is
+    therefore excluded with zero change to money-path audit code.
+
+    The exposure this closes is narrow but real: the canary must be flat by 13:30
+    UTC, which is the RTH open, so a live position entering at 13:30:00 sits inside
+    the audit's 120s/300s pairing window around a canary fill at 13:29:00.
+
+    Bounded and fail-loud by design. Over the row cap it stamps NOTHING: silently
+    re-classifying a genuine live mirror fill would hide it from the audit, which is
+    strictly worse than the spurious F_COPY_TRADE_PNL_DIVERGENCE this prevents.
+    """
     if max_rows < 0:
         raise ValueError("copy-path-canary max_rows must be non-negative")
+    # Deliberately narrow. `matched_*` and `pre_session_test` are excluded so a row
+    # the reconciler has attributed to real strategy flow can never be swept up.
     predicate = """
         account = :follower
         AND UPPER(SPLIT_PART(instrument, ' ', 1)) = :symbol
@@ -365,7 +397,11 @@ def tag_canary_mirror_fills(
     if count == 0:
         return 0, ""
     if count > max_rows:
-        return 0, f"refused to tag {count} rows, expected <= {max_rows}"
+        return 0, (
+            f"refused to tag {count} follower rows on {follower}/{symbol}, expected <= {max_rows} "
+            "— left untagged rather than risk re-classifying a real mirror fill; today's "
+            "copy-trade parity records for this account may carry a spurious divergence"
+        )
     result = db.execute(_text(f"""
         UPDATE nt_executions
            SET classification = '{CANARY_MIRROR_CLASSIFICATION}',

@@ -597,6 +597,49 @@ class TaggingTests(unittest.TestCase):
         self.assertTrue(note)
         self.assertEqual(sum("UPDATE" in query for query in excess.sql), 0)
 
+    def test_tagging_only_claims_rows_this_canary_could_own(self) -> None:
+        """The predicate must be narrow enough that a real fill cannot be re-stamped.
+
+        Mis-stamping a live mirror fill would hide it from the money-path audit —
+        strictly worse than the contamination tagging exists to prevent.
+        """
+        class Db:
+            def __init__(self) -> None: self.sql, self.params = [], []
+            def execute(self, statement: object, params: dict[str, object]) -> FakeResult:
+                self.sql.append(str(statement))
+                self.params.append(params)
+                return FakeResult([FakeRow(fills=0)])
+        db = Db()
+        started = datetime(2026, 8, 4, 12, 45, tzinfo=timezone.utc)
+        ended = datetime(2026, 8, 4, 12, 48, tzinfo=timezone.utc)
+        canary.tag_canary_mirror_fills(db, "BX-M103090070163", "MYM", started, ended, 4)
+        sql = db.sql[0]
+        for clause in ("account = :follower", "nt_time >= :since", "nt_time <= :until"):
+            self.assertIn(clause, sql)
+        # Anything the reconciler owns other than a plain mirror is off limits.
+        self.assertIn("classification IS NULL OR classification IN", sql)
+        for foreign in ("matched_order", "matched_position", "pre_session_test"):
+            self.assertNotIn(f"'{foreign}'", sql)
+        # Account and symbol are bound, never interpolated.
+        self.assertEqual(db.params[0]["follower"], "BX-M103090070163")
+        self.assertNotIn("BX-M103090070163", sql)
+
+    def test_tagging_failure_never_changes_the_copier_verdict(self) -> None:
+        class Db:
+            def execute(self, *_: object, **__: object) -> FakeResult:
+                raise RuntimeError("connection reset")
+        outcome = canary.CanaryOutcome(
+            canary.VERDICT_PASS, "mirror observed", _pair("l", "f"), "MYM",
+            leader_fills=1, mirror_fills=1, flat_verified=True, orders_placed=2,
+        )
+        tagged = canary._tag_outcome(
+            Db(), _pair("l", "f"), "MYM", datetime.now(timezone.utc), outcome,
+        )
+        self.assertEqual(tagged.verdict, canary.VERDICT_PASS)
+        self.assertTrue(tagged.flat_verified)
+        self.assertEqual(tagged.mirror_fills_tagged, 0)
+        self.assertIn("connection reset", tagged.tagging_note)
+
 
 class OutputTests(unittest.TestCase):
     def test_summary_always_emitted(self) -> None:

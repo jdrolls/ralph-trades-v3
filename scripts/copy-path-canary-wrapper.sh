@@ -88,7 +88,13 @@ SUMMARY="$(grep -E '^SUMMARY:' "$RUN_OUT" || true)"
 CRITICAL="$(grep -E '^🚨 SYSTEM-CRITICAL: copy-path-canary' "$RUN_OUT" || true)"
 ALARMS="$(grep -E '^🚨 ALARM: copy-path-canary' "$RUN_OUT" || true)"
 WARNINGS="$(grep -E '^⚠️ WARNING: copy-path-canary' "$RUN_OUT" || true)"
+# #1428: an unroutable / unverifiable copier route exits 0 and prints no 🚨 line,
+# so without this it would be perfectly silent — and this wrapper's whole premise
+# is that a canary which silently skips is worse than no canary. The copy path is
+# UNMONITORED on these runs, which is the condition worth a page.
 ROUTE_SKIPS="$(grep -E '^SUMMARY:.*verdict=SKIP_(NO_COPIER_ROUTE|ROUTE_UNVERIFIABLE)' "$RUN_OUT" || true)"
+# The body must never be an empty <pre>: WARNINGS is blank on a pure route skip.
+WARN_BODY="$(printf '%s\n%s' "$WARNINGS" "$ROUTE_SKIPS" | grep -v '^$' || true)"
 
 if [[ -n "$CRITICAL" ]]; then
     send_telegram "🆘 <b>Copy-Path-Canary (#1268): SYSTEM-CRITICAL</b>
@@ -101,10 +107,10 @@ elif [[ -n "$ALARMS" ]]; then
 <b>${SUMMARY}</b>
 <pre>$(html_escape "$ALARMS")</pre>
 Time: ${END_TS} · Host: $(hostname)"
-elif [[ -n "$WARNINGS" || -n "$ROUTE_SKIPS" ]]; then
+elif [[ -n "$WARN_BODY" ]]; then
     send_telegram "⚠️ <b>Copy-Path-Canary (#1268): WARNING</b>
 <b>${SUMMARY}</b>
-<pre>$(html_escape "$WARNINGS")</pre>
+<pre>$(html_escape "$WARN_BODY")</pre>
 Time: ${END_TS} · Host: $(hostname)" copy_path_canary WARNING
 fi
 
