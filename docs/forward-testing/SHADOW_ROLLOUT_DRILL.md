@@ -230,200 +230,37 @@ bun scripts/evidence_velocity_shadow_gate.ts --as-of "$AS_OF" --assert
 
 ## Staged Activation Drill
 
-This drill demonstrates the bounded-write → canary → rollback sequence in a controlled, reversible manner.
-
-### Prerequisites
-
-- [ ] Shadow gate passed (three sessions verified above)
-- [ ] Staging/test database available (NOT production)
-- [ ] Campaign activation modes table initialized via `migrate_2026-07-27_campaign_activation_controls.sql`
-- [ ] All reviewers briefed on drill plan
-
-### Drill Execution Log
-
-**Evidence artifacts:** Save all drill outputs to `evidence/staged-drill/YYYY-MM-DD/`
-
-#### Step 1: Pre-drill Audit
-
-**Date:** `YYYY-MM-DD HH:MM:SS`
-**Operator:** `<operator_name>`
+A checklist is not proof. The executable drill writes one append-only receipt row to
+`campaign_activation_drill_runs`; that row is the durable proof of a reversible control-plane change.
 
 ```bash
-# Capture baseline state
-psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT * FROM audit_evidence_velocity_allocator();' \
-  > evidence/staged-drill/YYYY-MM-DD/pre-audit.txt
-psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT assert_evidence_velocity_audit();' \
-  >> evidence/staged-drill/YYYY-MM-DD/pre-audit.txt
-
-# Record campaign activation status
-DATABASE_URL="$STAGING_DATABASE_URL" bun scripts/campaign_activation_controls.ts status \
-  > evidence/staged-drill/YYYY-MM-DD/campaign-status-pre.txt
-```
-
-**Baseline captured:** ⬜ Yes | ⬜ No
-**Audit artifacts:** `evidence/staged-drill/YYYY-MM-DD/pre-audit.txt`, `campaign-status-pre.txt`
-
----
-
-#### Step 2: Enable Bounded-Write Mode
-
-**Date:** `YYYY-MM-DD HH:MM:SS`
-**Operator:** `<operator_name>`
-
-```bash
-# Activate controller_bounded_write
-DATABASE_URL="$STAGING_DATABASE_URL" bun scripts/campaign_activation_controls.ts enable \
-  --mode controller_bounded_write \
+DATABASE_URL="$DATABASE_URL" bun scripts/campaign_activation_drill.ts run \
   --actor '<operator_name>' \
-  --reason 'Staged drill — GAP-4 activation evidence' \
-  --rollback-procedure 'DATABASE_URL="$STAGING_DATABASE_URL" bun scripts/campaign_activation_controls.ts rollback --transition <ID> --actor <operator> --reason <reason>' \
-  | tee evidence/staged-drill/YYYY-MM-DD/enable-bounded-write.txt
+  --reason 'scheduled staged activation drill'
 ```
 
-**Transition ID:** `<transition_id>`
-**Activation successful:** ⬜ Yes | ⬜ No
-**Evidence artifact:** `evidence/staged-drill/YYYY-MM-DD/enable-bounded-write.txt`
+Use `--mode controller_bounded_write` to state the target explicitly (it is the default), or
+`--dry-run` to evaluate and print only the observe-only baseline; dry-run makes no change and writes no receipt.
+The runner performs four recorded steps:
 
----
+1. `observe_only_baseline`: the registry is complete, the mode is disabled, and it is exactly the next stage.
+2. `bounded_write_armed`: the enable transition is recorded and advances the contiguous armed stage.
+3. `canary_blast_radius_verified`: exactly the planned mode changes and exactly one transition is appended.
+4. `rolled_back_to_baseline`: the linked rollback transition restores every mode, not merely the drilled one.
 
-#### Step 3: Generate and Record Bounded-Write Plan
+Step reasons are `ok`, `registry_incomplete`, `drilled_mode_already_enabled`,
+`armed_stage_not_immediately_below_drilled_stage`, `transition_not_recorded`,
+`transition_receipt_malformed`, `armed_stage_did_not_advance`, `unexpected_modes_changed`,
+`drilled_mode_unchanged`, `unexpected_transition_count`, `rollback_not_linked_to_enable`,
+`rollback_transition_malformed`, and `state_not_restored`.
 
-**Date:** `YYYY-MM-DD HH:MM:SS`
-**Operator:** `<operator_name>`
+The receipt records the actor, git head, drilled mode/stage, baseline and final state arrays, full step ledger,
+enable and rollback transition IDs, latest reverse-check context, outcome, and failure reason. It is append-only.
+The campaign SLO's blocking `activation_reversibility_drill_proven` check requires the latest receipt to pass,
+be no more than 90 days old, and prove at least the currently armed stage.
 
-```bash
-# Generate plan
-AS_OF="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-PLAN_JSON="evidence/staged-drill/YYYY-MM-DD/bounded-plan.json"
-DATABASE_URL="$STAGING_DATABASE_URL" bun scripts/evidence_velocity_allocator.ts \
-  --mode bounded_write \
-  --record \
-  --catalog-content-hash "$CATALOG_CONTENT_HASH" \
-  --input-as-of "$AS_OF" \
-  --max-age-hours 26 | tee "$PLAN_JSON"
-
-PLAN_HASH="$(jq -er '.plan_hash' "$PLAN_JSON")"
-echo "Plan hash: $PLAN_HASH"
-```
-
-**Plan ID:** `<plan_id>`
-**Plan hash:** `<plan_hash>`
-**Plan recorded:** ⬜ Yes | ⬜ No
-**Plan artifact:** `evidence/staged-drill/YYYY-MM-DD/bounded-plan.json`
-
-**Review findings:**
-```
-<Operator review of the bounded plan before apply>
-- Seat change count: <N>
-- Action types: keep=<N>, repair=<N>, replace_candidate=<N>, release_certified=<N>
-- Any blockers? (yes/no/details)
-```
-
----
-
-#### Step 4: Apply Bounded-Write Plan (Canary)
-
-**Date:** `YYYY-MM-DD HH:MM:SS`
-**Operator:** `<operator_name>`
-
-```bash
-# Apply the plan with confirmation
-DATABASE_URL="$STAGING_DATABASE_URL" bun scripts/evidence_velocity_allocator.ts \
-  --mode bounded_write \
-  --record \
-  --apply \
-  --confirm \
-  --plan-hash "$PLAN_HASH" \
-  --catalog-content-hash "$CATALOG_CONTENT_HASH" \
-  --input-as-of "$AS_OF" \
-  --max-age-hours 26 \
-  | tee evidence/staged-drill/YYYY-MM-DD/apply-result.txt
-```
-
-**Apply successful:** ⬜ Yes | ⬜ No
-**Applied actions count:** `<N>`
-**Applied actions evidence:**
-```bash
-psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
-  "SELECT plan_id, action_key, applied_at, before_state, after_state
-   FROM evidence_velocity_applied_actions
-   WHERE plan_id = <plan_id>;" \
-  > evidence/staged-drill/YYYY-MM-DD/applied-actions.txt
-```
-
----
-
-#### Step 5: Canary SLO Verification
-
-**Date:** `YYYY-MM-DD HH:MM:SS`
-**Operator:** `<operator_name>`
-
-```bash
-# Run SLO checks against applied changes
-PYTHON_BIN="${PWD}/engine/.venv/bin/python"
-"$PYTHON_BIN" scripts/canary_slo_verify.py \
-  --database-url "$STAGING_DATABASE_URL" \
-  --plan-id <plan_id> \
-  | tee evidence/staged-drill/YYYY-MM-DD/slo-verify.txt
-```
-
-**SLO verdict:** ⬜ PASS | ⬜ FAIL
-**SLO artifact:** `evidence/staged-drill/YYYY-MM-DD/slo-verify.txt`
-
----
-
-#### Step 6: Rollback Drill
-
-**Date:** `YYYY-MM-DD HH:MM:SS`
-**Operator:** `<operator_name>`
-
-```bash
-# Capture pre-rollback state
-psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT * FROM audit_evidence_velocity_allocator();' \
-  > evidence/staged-drill/YYYY-MM-DD/pre-rollback-audit.txt
-
-# Execute rollback for one applied action
-psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 \
-  -v plan_id=<plan_id> \
-  -v action_key='<reviewed-action-key>' \
-  -c "SELECT * FROM rollback_evidence_velocity_action(:'plan_id'::bigint, :'action_key');" \
-  > evidence/staged-drill/YYYY-MM-DD/rollback-result.txt
-
-# Verify post-rollback state
-psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT assert_evidence_velocity_audit();' \
-  > evidence/staged-drill/YYYY-MM-DD/post-rollback-audit.txt
-```
-
-**Rollback successful:** ⬜ Yes | ⬜ No
-**Rollback artifacts:** `evidence/staged-drill/YYYY-MM-DD/rollback-result.txt`, `pre/post-rollback-audit.txt`
-
----
-
-#### Step 7: Post-drill Audit & Campaign Mode Rollback
-
-**Date:** `YYYY-MM-DD HH:MM:SS`
-**Operator:** `<operator_name>`
-
-```bash
-# Final audit
-psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT * FROM audit_evidence_velocity_allocator();' \
-  > evidence/staged-drill/YYYY-MM-DD/post-drill-audit.txt
-psql "$STAGING_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT assert_evidence_velocity_audit();' \
-  >> evidence/staged-drill/YYYY-MM-DD/post-drill-audit.txt
-
-# Disable bounded-write mode to return to observe-only
-DATABASE_URL="$STAGING_DATABASE_URL" bun scripts/campaign_activation_controls.ts rollback \
-  --transition <bounded_write_transition_id> \
-  --actor '<operator_name>' \
-  --reason 'Drill complete — returning to observe-only posture' \
-  | tee evidence/staged-drill/YYYY-MM-DD/rollback-campaign-mode.txt
-```
-
-**Post-drill audit passed:** ⬜ Yes | ⬜ No
-**Campaign mode rolled back:** ⬜ Yes | ⬜ No
-**Final audit artifacts:** `evidence/staged-drill/YYYY-MM-DD/post-drill-audit.txt`, `rollback-campaign-mode.txt`
-
----
+The drill is self-reverting: rollback runs in a `finally` block and state is freshly reloaded before declaring it
+restored. If it cannot restore the registry, it records `failed_unreverted` and pages at WARNING severity.
 
 ## Drill Completion Checklist
 
@@ -431,13 +268,10 @@ Mark each item when complete:
 
 - [ ] Three shadow sessions executed and reviewed (all PASS)
 - [ ] Shadow gate automated verifier ran successfully
-- [ ] Bounded-write plan generated and reviewed
-- [ ] Bounded-write plan applied with `--confirm`
-- [ ] Canary SLO verification executed (PASS)
-- [ ] Rollback procedure executed successfully
-- [ ] Pre-drill and post-drill audits match expected state
-- [ ] Campaign activation mode returned to observe-only
-- [ ] All drill evidence attached or referenced in this document
+- [ ] Executable activation drill completed with `outcome='passed'`
+- [ ] Receipt links both enable and rollback transitions and restores the full registry baseline
+- [ ] `activation_reversibility_drill_proven` is green on the campaign surface
+- [ ] Receipt is attached or referenced in this document
 
 ## Sign-off
 
@@ -500,7 +334,7 @@ Record output above. Gate must PASS before proceeding.
 
 ### D. Execute Staged Activation Drill
 
-Follow Steps 1–7 in the "Staged Activation Drill" section above, using a **staging/test database**, not production.
+Run the executable drill from the "Staged Activation Drill" section above against the approved database. Its append-only receipt, not a hand-maintained checklist, is the proof of the enable/canary/rollback sequence.
 
 ### E. Complete Sign-off
 

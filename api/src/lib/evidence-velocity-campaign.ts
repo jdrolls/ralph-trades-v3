@@ -18,6 +18,7 @@ export interface CampaignInput {
   /** #1240: the ten #1100 activation stages and their append-only transition receipts. */
   activation_modes?: Array<Record<string, any>>;
   activation_transitions?: Array<Record<string, any>>;
+  activation_drill?: Record<string, any>;
   now?: Date;
 }
 
@@ -56,6 +57,7 @@ function activationProjection(input: CampaignInput) {
 const THRESHOLDS = { matched_trades: 20, regimes: 2, distinct_seats: 3, verified_seats: 3 } as const;
 const MAX_FRESHNESS_HOURS = 26;
 const MAX_CLOCK_SKEW_MS = 5 * 60_000;
+export const DRILL_MAX_AGE_DAYS = 90;
 const UNRESOLVED_CANARY_ACTIONS = ['slo_fail', 'rollback'];
 // Mirrors the canary_rollout_events_action_check closed set.
 const KNOWN_CANARY_ACTIONS = ['slo_pass', 'slo_fail', 'promote_stable', 'rollback', 'closure_blocked', 'closure_ready'];
@@ -110,6 +112,27 @@ function fingerprintHistoryProjection(rows: Array<Record<string, any>>) {
   });
 }
 const nullableNumber = (value: unknown) => value === null || value === undefined || !Number.isFinite(Number(value)) ? null : Number(value);
+
+export function activationDrillProjection(input: CampaignInput, now: Date, armedStage: number) {
+  const receipt = input.activation_drill;
+  if (!receipt) return { present: false, outcome: null, finished_at: null, age_days: null, fresh: false, proven_stage: 0, ok: false, reason: 'drill_never_run' };
+  const outcome = nullableString(receipt.outcome);
+  const finished_at = nullableString(receipt.finished_at);
+  if (outcome === 'failed_unreverted') return { present: true, outcome, finished_at, age_days: null, fresh: false, proven_stage: 0, ok: false, reason: 'drill_unreverted' };
+  if (outcome !== 'passed') return { present: true, outcome, finished_at, age_days: null, fresh: false, proven_stage: 0, ok: false, reason: 'drill_last_run_failed' };
+  const finished = asDate(finished_at);
+  const proven_stage = Number.isInteger(Number(receipt.drilled_stage)) && Number(receipt.drilled_stage) >= 1 && Number(receipt.drilled_stage) <= 10
+    ? Number(receipt.drilled_stage) : 0;
+  if (!finished || proven_stage === 0) return { present: true, outcome, finished_at, age_days: null, fresh: false, proven_stage, ok: false, reason: 'drill_receipt_unparseable' };
+  const age_days = (now.getTime() - finished.getTime()) / 86_400_000;
+  if (finished.getTime() - now.getTime() > MAX_CLOCK_SKEW_MS) {
+    return { present: true, outcome, finished_at, age_days, fresh: false, proven_stage, ok: false, reason: 'drill_finished_at_in_future' };
+  }
+  if (age_days > DRILL_MAX_AGE_DAYS) return { present: true, outcome, finished_at, age_days, fresh: false, proven_stage, ok: false, reason: 'drill_receipt_stale' };
+  if (proven_stage < armedStage) return { present: true, outcome, finished_at, age_days, fresh: true, proven_stage, ok: false, reason: 'drill_proof_below_armed_stage' };
+  return { present: true, outcome, finished_at, age_days, fresh: true, proven_stage, ok: true, reason: 'ok' };
+}
+
 const record = (value: unknown): Record<string, any> | null =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : null;
 
@@ -412,6 +435,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
   const capacityMeasured = safeCapacityCeiling > 0 && capacityEvidenceFresh;
   const observeOnly = latestPlan?.mode === 'observe';
   const activation = activationProjection(input);
+  const drill = activationDrillProjection(input, now, activation.armed_stage);
   const remediation = remediationProjection(input, now);
   const reverseCheckProducerLiveness = reverseCheckLiveness(input.reverse_check, now);
   const mutationRows = input.daily_mutations ?? [];
@@ -491,6 +515,10 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     { id: 'activation_stage_chain_contiguous', blocking: true, ok: activation.out_of_order.length === 0,
       evidence: { armed_stage: activation.armed_stage, armed_mode: activation.armed_mode,
         out_of_order: activation.out_of_order, registry_complete: activation.complete } },
+    /** Stage ordering proves a prerequisite is armed, never that the chain can be walked back. */
+    { id: 'activation_reversibility_drill_proven', blocking: true, ok: drill.ok,
+      evidence: { reason: drill.reason, present: drill.present, outcome: drill.outcome, finished_at: drill.finished_at,
+        age_days: drill.age_days, proven_stage: drill.proven_stage, armed_stage: activation.armed_stage, max_age_days: DRILL_MAX_AGE_DAYS } },
     { id: 'identity_available', blocking: true, ok: identityAvailable, evidence: { unavailable_target_ids: exact.filter((target) => target.identity_unavailable).map((target) => target.target_id) } },
     // Zero candidate-backed keys makes the completion claim vacuously satisfiable, and an
     // unclassified blocker literal silently redefines what "externally blocked" means. Both
@@ -521,6 +549,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     activation_stage_chain_contiguous: 'activation_stage_armed_above_prerequisite',
     completion_claim_evidence_non_vacuous: 'completion_claim_evidence_vacuous',
     completion_blocker_vocabulary_known: 'completion_blocker_vocabulary_drift',
+    activation_reversibility_drill_proven: 'activation_reversibility_unproven',
   };
   const alerts = checks.filter((check) => !check.ok).map((check) => alertId[check.id] ?? check.id);
   const stop_conditions = checks.filter((check) => check.blocking && !check.ok).map((check) => check.id);
@@ -579,9 +608,11 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       safe_capacity_ceiling_exceeded: true,
       issue_1097_remediation_or_canary_required: true, observe_only_current_mode: true, identity_available: true,
       activation_stage_chain_contiguous: true, completion_claim_evidence_non_vacuous: true,
-      completion_blocker_vocabulary_known: true },
+      completion_blocker_vocabulary_known: true, activation_reversibility_drill_proven: true,
+      activation_drill_max_age_days: DRILL_MAX_AGE_DAYS },
       checks, alerts, stop_conditions },
-    activation_readiness: { observe_only: observeOnly, ready: overall === 'healthy' && observeOnly, blockers: stop_conditions,
+    activation_readiness: { observe_only: observeOnly, ready: overall === 'healthy' && observeOnly && drill.ok, blockers: stop_conditions,
+      reversibility_proven: drill.ok, drill,
       registry_complete: activation.complete, unknown_modes: activation.unknown_modes,
       armed_stage: activation.armed_stage, armed_mode: activation.armed_mode, out_of_order: activation.out_of_order,
       modes: activation.modes, recent_transitions: activation.recent_transitions },
