@@ -165,4 +165,28 @@ if grep -q 'UNIT_LOCATION_ALLOWLIST' "$TARGET"; then
 fi
 ok "C13 no unit-location allowlist remains"
 
+# C14: the HOME pin matches the WHOLE path, not just its prefix. Comparing the
+# matched prefix alone let /home/ubuntu/../../tmp read as correctly pinned while
+# resolving outside HOME entirely (Forge cross-vendor review, HIGH).
+make_fixture
+printf '%s\n' '[Service]' 'WorkingDirectory=/home/ubuntu/../../tmp' 'ExecStart=/home/ubuntu/x' \
+    > "$FIXTURE/scripts/systemd/sys-traversal.service"
+add_manifest_row "sys-traversal.service" "system:live" "fixture traversal probe"
+run_check
+[[ "$CHECK_RC" -ne 0 ]] || die "C14 '..' escape expected non-zero"
+grep -Fq 'sys-traversal.service' <<< "$CHECK_OUT" || die "C14 violation omitted unit name: $CHECK_OUT"
+grep -Fq '..' <<< "$CHECK_OUT" || die "C14 violation omitted the escaping component: $CHECK_OUT"
+ok "C14 system:live path escaping HOME via '..' -> non-zero + unit"
+
+# C15: the tightened matcher must not reject a legitimate deep path — the real
+# ralph-live ExecStart is six levels below HOME.
+make_fixture
+printf '%s\n' '[Service]' \
+    'ExecStart=/home/ubuntu/live/ralph-trades-v3/engine/.venv/bin/python -m src.live' \
+    > "$FIXTURE/scripts/systemd/sys-deep.service"
+add_manifest_row "sys-deep.service" "system:live" "fixture legitimate deep path"
+run_check
+[[ "$CHECK_RC" -eq 0 ]] || die "C15 legitimate deep path expected 0 got $CHECK_RC: $CHECK_OUT"
+ok "C15 system:live deep path under HOME -> exit 0"
+
 echo "check_units_manifest_hermetic: PASS=$PASS FAIL=0"

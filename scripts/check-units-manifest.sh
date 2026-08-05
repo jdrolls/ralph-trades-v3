@@ -75,11 +75,21 @@ if [[ -d "$UNITS_SYSTEMD_DIR" ]]; then
                 if [[ "$line" == *%h* ]]; then
                     fail "%h IN SYSTEM-SCOPE UNIT: $unit_basename line $line_number — the system manager expands %h to /root regardless of User=; use the absolute $expected_home path"
                 fi
+                # Match the WHOLE absolute path, not just its home prefix. Matching
+                # the prefix alone let `/home/ubuntu/../../tmp` read as correctly
+                # pinned (Forge review, HIGH): the prefix compares equal while the
+                # path resolves outside HOME entirely. Any `..` component is a
+                # rejection on its own — a unit has no legitimate reason to climb
+                # out of the account it is pinned to.
                 while IFS= read -r offending_path; do
                     [[ -n "$offending_path" ]] || continue
-                    [[ "$offending_path" == "$expected_home" ]] && continue
+                    if [[ "$offending_path" == *"/../"* || "$offending_path" == */.. ]]; then
+                        fail "SYSTEM UNIT PATH ESCAPES $expected_home VIA '..': $unit_basename line $line_number: $offending_path — write the resolved absolute path under $expected_home"
+                        continue
+                    fi
+                    [[ "$offending_path" == "$expected_home" || "$offending_path" == "$expected_home"/* ]] && continue
                     fail "SYSTEM UNIT PATH NOT ROOTED AT $expected_home: $unit_basename line $line_number: $offending_path — manifest box $unit_box installs on $system_box_name, whose HOME is $expected_home"
-                done < <(printf '%s\n' "$line" | grep -oE '(/home/[a-z][a-z0-9_-]*|/root)' || true)
+                done < <(printf '%s\n' "$line" | grep -oE '(/home/[a-z][a-z0-9_-]*|/root)([^[:space:]"'"'"']*)' || true)
             else
                 offending_path="$(printf '%s\n' "$line" | grep -oE '(/home/[a-z][a-z0-9_-]*|/root)/live/ralph-trades-v3' | head -1 || true)"
                 [[ -n "$offending_path" ]] || continue

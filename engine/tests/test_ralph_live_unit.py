@@ -1,4 +1,4 @@
-"""Static-content tests for engine/ralph-live.service (V4.1.35 / issue #203).
+"""Static-content tests for scripts/systemd/ralph-live.service (V4.1.35 / issue #203).
 
 systemd unit content is a configuration file — the runtime-behaviour test
 in test_watchdog_exit_code.py verifies the executor exits non-zero on
@@ -15,14 +15,55 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-UNIT_FILE = (
-    Path(__file__).resolve().parent.parent / "ralph-live.service"
-)
+# Issue #1421 moved this unit out of engine/ and into the deploy plane, where
+# every unit file now lives and where UNITS_MANIFEST.tsv gives it an owner
+# (box `system:live` — installed to /etc/systemd/system by hand, never by the
+# user-unit rail). The path below is the single reference to that location from
+# the Python suite; if it drifts again, `_read_unit` fails loudly rather than
+# silently skipping every assertion below.
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+UNIT_FILE = REPO_ROOT / "scripts" / "systemd" / "ralph-live.service"
 
 
 def _read_unit() -> str:
     assert UNIT_FILE.exists(), f"unit file missing: {UNIT_FILE}"
     return UNIT_FILE.read_text()
+
+
+def test_unit_lives_in_the_deploy_plane() -> None:
+    """#1421 AC-4: no unit file outside scripts/systemd/, including this one.
+
+    The relocation is the point of #1421, so assert it directly: the old
+    engine/ copy must be gone AND the new one present. Without this, moving the
+    file back would leave the suite green (it would just read the old path).
+    """
+    assert UNIT_FILE.exists(), f"unit file missing from the deploy plane: {UNIT_FILE}"
+    legacy = REPO_ROOT / "engine" / "ralph-live.service"
+    assert not legacy.exists(), (
+        f"{legacy} is back — #1421 requires every systemd unit to live in "
+        "scripts/systemd/ with a UNITS_MANIFEST.tsv row"
+    )
+
+
+def test_system_scope_paths_pinned_to_the_live_deploy_account() -> None:
+    """Manifest box `system:live` means absolute paths, pinned to /home/ubuntu.
+
+    A system unit cannot use %h (the system manager expands it to /root
+    regardless of User=), so the paths are deliberately absolute. They must
+    match ralph-live's deploy account: the repo copy carried pre-split
+    /home/administrator paths until #1421, which would have installed a unit
+    pointing at a directory that does not exist on the box.
+    """
+    text = _read_unit()
+    body = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "%h" not in body, "%h in a system-scope unit expands to /root, not User='s home"
+    stale = re.findall(r"(?:/home/(?!ubuntu\b)[a-z][a-z0-9_-]*|/root)(?=/|\s|$)", body)
+    assert not stale, f"paths not rooted at /home/ubuntu (ralph-live's HOME): {stale}"
+    assert re.search(r"^\s*User\s*=\s*ubuntu\s*$", text, re.MULTILINE), (
+        "User= must be ubuntu — the pre-split `administrator` account no longer exists"
+    )
 
 
 def test_restart_on_failure_present() -> None:
