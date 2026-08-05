@@ -139,7 +139,7 @@ exec bash "$HOME/$rel" "$2"' | "$SSH" "$DEST_HOST" bash -s -- "$remote_recheck_r
     initial_absent_verdict="$RECHECK_VERDICT"
     print_recheck_diagnostics "$recheck_output"
 
-    if ! hop_json="$("$HOP_STATUS_BIN" "$AUDIT_DATE")"; then
+    if ! hop_json="$(bash "$HOP_STATUS_BIN" "$AUDIT_DATE")"; then
         echo "ERROR: NT CSV hop probe failed" >&2
         exit 1
     fi

@@ -26,8 +26,14 @@
         <string>-lc</string>
         <string>bash /Users/jdrolls/live/ralph-trades-v3/scripts/ship_nt_csv_to_ralph_live.sh</string>
     </array>
-    <!-- Daily 14:30 MT: after Syncthing delivers the 14:05 CSV to the Mac, before the
-         ~16:00 MT (22:00 UTC) orchestrator recheck (run_nt_csv_recheck.sh). -->
+    <!-- Watch the Syncthing destination so a late CSV arrival ships immediately.
+         The calendar run remains a daily 14:30 MT backstop if a watch event is missed. -->
+    <key>WatchPaths</key>
+    <array>
+        <string>/Users/jdrolls/live/ninjatrader/backtests</string>
+    </array>
+    <!-- Daily 14:30 MT: after Syncthing normally delivers the 14:05 CSV to the Mac,
+         before the ~16:00 MT (22:00 UTC) orchestrator recheck (run_nt_csv_recheck.sh). -->
     <key>StartCalendarInterval</key>
     <dict>
         <key>Hour</key>

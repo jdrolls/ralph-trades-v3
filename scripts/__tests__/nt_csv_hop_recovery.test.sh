@@ -11,7 +11,8 @@ ok() { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 bad() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
 expect() { if "$@"; then ok "$1"; else bad "$1"; fi; }
 
-WORK="$(mktemp -d)"
+# The CI container mounts /tmp noexec; keep executable stubs beneath the repo.
+WORK="$(mktemp -d "$ROOT/.nt-csv-recovery-test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 BIN="$WORK/bin"; mkdir -p "$BIN"
 
@@ -164,6 +165,7 @@ fi
 STUB
 cat > "$BIN/hop-status" <<'STUB'
 #!/usr/bin/env bash
+printf 'bash-script\n' >> "$CALLS/hop-status"
 printf '%s\n' "$HOP_JSON"
 STUB
 cat > "$BIN/scp" <<'STUB'
@@ -213,7 +215,10 @@ else
   echo https://example.test/issues/981
 fi
 STUB
-chmod +x "$BIN/recheck" "$BIN/hop-status" "$BIN/scp" "$BIN/ship" "$BIN/notify" "$BIN/gh"
+chmod +x "$BIN/recheck" "$BIN/scp" "$BIN/ship" "$BIN/notify" "$BIN/gh"
+# Leave the bash-script hop probe at 0644: recovery must invoke its seam via bash,
+# rather than require an executable mode bit.
+chmod 644 "$BIN/hop-status"
 
 json_upstream='{"date":"2026-07-10","hop1":"2026-07-10","hop2":"2026-07-10","hop3":null,"hop4":null,"hop1_target_present":true,"hop2_target_present":true,"hop3_target_present":false,"hop4_target_present":false,"hop1_matching_basenames":["NinjaTrader Grid 2026-07-10 04-05 PM.csv"],"hop2_matching_basenames":["NinjaTrader Grid 2026-07-10 04-05 PM.csv"],"hop3_matching_basenames":[],"hop4_matching_basenames":[],"first_missing":"hop3:syncthing-mac"}'
 json_hop1_only='{"date":"2026-07-10","hop1":"2026-07-10","hop2":null,"hop3":null,"hop4":null,"hop1_target_present":true,"hop2_target_present":false,"hop3_target_present":false,"hop4_target_present":false,"hop1_matching_basenames":["NinjaTrader Grid 2026-07-10 04-05 PM.csv"],"hop2_matching_basenames":[],"hop3_matching_basenames":[],"hop4_matching_basenames":[],"first_missing":"hop2:windows-copy-task"}'
@@ -258,6 +263,12 @@ out="$(run_recover_production_remote "$localdir" "$remote_log" 2>&1)"; rc=$?
 [[ "$(tr '\n' ' ' < "$remote_log/argv")" == 'bash -s -- live/ralph-trades-v3/scripts/run_nt_csv_recheck.sh 2026-07-10 ' ]] && ok production-remote-recheck-argv-and-date || bad production-remote-recheck-argv-and-date
 grep -Fq 'case "$rel" in' "$remote_log/stdin" && grep -Fq 'exec bash "$HOME/$rel" "$2"' "$remote_log/stdin" && ok production-remote-recheck-validates-relative-path || bad production-remote-recheck-validates-relative-path
 assert_one_verdict "$out" present && ok production-remote-recheck-one-verdict || bad production-remote-recheck-one-verdict
+
+echo "RECOVERY: mode-644 bash-script hop probe is invoked through bash"
+chmod 644 "$BIN/hop-status"
+localdir="$WORK/mode-644-hop-status"; mkdir -p "$localdir"
+out="$(run_recover "$localdir" "$json_upstream" 2>&1)"; rc=$?
+[[ $rc -eq 0 && "$(cat "$WORK/calls/hop-status")" == bash-script ]] && ok mode-644-hop-probe-via-bash || bad mode-644-hop-probe-via-bash
 
 echo "RECOVERY: upstream present, Mac absent → fetch, ship, heal, notify; no GH"
 localdir="$WORK/recovery-local"; mkdir -p "$localdir"
