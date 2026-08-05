@@ -192,6 +192,7 @@ run_test() {
     # ES. Lets a pre_market test reach a genuinely clean exit 0 where the only
     # gate that can fire is the one under test (issue #446 role-tier tests).
     local stage_parquet_cache="${8:-0}"
+    local expected_not_grep="${9:-}" # regex that MUST NOT appear in stderr+stdout
 
     local tmp_dir
     tmp_dir=$(mktemp -d)
@@ -202,7 +203,12 @@ run_test() {
         [[ -z "$line" ]] && continue
         local key="${line%%=*}"
         local val="${line#*=}"
-        printf '%s\n' "$val" > "$fixture_dir/$key"
+        # Gate 8 mixed-cause fixtures use a literal \\n to represent two psql rows.
+        if [[ "$key" == "silent_strategies" ]]; then
+            printf '%b\n' "$val" > "$fixture_dir/$key"
+        else
+            printf '%s\n' "$val" > "$fixture_dir/$key"
+        fi
     done <<< "$fixture_kv"
 
     make_stubs "$tmp_dir/stubs" "$fixture_dir"
@@ -318,6 +324,14 @@ EOF
             printf '%s\n' "$merged" | sed 's/^/    /'
             echo "  --- end ---"
         fi
+    fi
+
+    if [[ -n "$expected_not_grep" ]] && echo "$out" | grep -qE "$expected_not_grep"; then
+        pass=false
+        echo "  FAIL [$name]: output must not match /$expected_not_grep/"
+        echo "  --- output ---"
+        printf '%s\n' "$out" | sed 's/^/    /'
+        echo "  --- end output ---"
     fi
 
     if $pass; then
@@ -637,7 +651,7 @@ open_positions=0
 prior_orders=10
 runs_1h=50
 runs_24h=300
-silent_strategies=206|SimRalph-17|CL.v.0|orb|NEVER|10|bench" \
+silent_strategies=206|SimRalph-17|CL.v.0|orb|NEVER|10|bench|NONE|-|" \
     0 \
     "Gate 8 WARN: 1 enabled bench .*forward-test.* strategies silent-since-deployment" \
     "" \
@@ -656,9 +670,113 @@ open_positions=0
 prior_orders=10
 runs_1h=50
 runs_24h=300
-silent_strategies=235|SimCT-Bulenox-1|MCL.v.0|bb_fade|NEVER|8|live" \
+silent_strategies=235|SimCT-Bulenox-1|MCL.v.0|bb_fade|NEVER|8|live|NONE|-|" \
     2 \
     "GATE_8.*silent-since-deployment regression.*role=live" \
+    "" \
+    "1" \
+    "prev" \
+    "1"
+
+# ---- Gate 8 issue #1429: classify stale rows by newest order outcome ----
+# Each test stages a clean environment, so Gate 8 is the only hard gate.
+run_test \
+    "Gate 8 rejected newest order routes to broker/webhook recovery (#1429)" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+silent_strategies=756|SimCT-Apex-1|NQ.v.0|micro_scalp|6|10|live|Rejected|2026-07-31|Webhook send failed:" \
+    2 \
+    "cause=order_send_failed.*last_order=Rejected@2026-07-31.*broker/webhook fault" \
+    "" \
+    "1" \
+    "prev" \
+    "1" \
+    "ensure_subscriptions_gap_detected"
+
+run_test \
+    "Gate 8 no-order row routes to subscription recovery (#1429)" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+silent_strategies=235|SimCT-Bulenox-1|MCL.v.0|bb_fade|NEVER|8|live|NONE|-|" \
+    2 \
+    "cause=no_signal.*ensure_subscriptions_gap_detected" \
+    "" \
+    "1" \
+    "prev" \
+    "1"
+
+run_test \
+    "Gate 8 Filled newest order remains no-signal (#1429)" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+silent_strategies=300|SimCT-Apex-2|ES.v.0|orb|9|20|live|Filled|2026-07-26|" \
+    2 \
+    "cause=no_signal" \
+    "" \
+    "1" \
+    "prev" \
+    "1"
+
+run_test \
+    "Gate 8 bench rejected newest order remains WARN-only (#1429)" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+silent_strategies=660|SimRalph-89|GC.v.0|micro_scalp|7|10|bench|Rejected|2026-07-29|Webhook send failed:" \
+    0 \
+    "Gate 8 WARN:.*cause=order_send_failed" \
+    "" \
+    "1" \
+    "prev" \
+    "1"
+
+# Mixed causes emit BOTH branches as SEPARATE alert lines. The assertion is split
+# across two run_test calls over the same fixture because the matcher is grep
+# (line-based) — a single `A.*B` regex can never span two lines, and writing one
+# would silently assert far less than it appears to.
+MIXED_CAUSE_FIXTURE="enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+silent_strategies=235|SimCT-Bulenox-1|MCL.v.0|bb_fade|NEVER|8|live|NONE|-|\\n756|SimCT-Apex-1|NQ.v.0|micro_scalp|6|10|live|Rejected|2026-07-31|Webhook send failed:"
+
+run_test \
+    "Gate 8 mixed causes: no_signal row keeps the subscription branch (#1429)" \
+    "$MIXED_CAUSE_FIXTURE" \
+    2 \
+    "id=235 .*cause=no_signal.*ensure_subscriptions_gap_detected" \
+    "" \
+    "1" \
+    "prev" \
+    "1"
+
+run_test \
+    "Gate 8 mixed causes: order_send_failed row gets its own broker branch (#1429)" \
+    "$MIXED_CAUSE_FIXTURE" \
+    2 \
+    "id=756 .*cause=order_send_failed.*broker/webhook fault" \
     "" \
     "1" \
     "prev" \
@@ -713,7 +831,7 @@ open_positions=0
 prior_orders=10
 runs_1h=50
 runs_24h=300
-silent_strategies=998|SimRalph-99|NQ.v.0|bb_squeeze|NEVER|10|test" \
+silent_strategies=998|SimRalph-99|NQ.v.0|bb_squeeze|NEVER|10|test|NONE|-|" \
     2 \
     "GATE_8.*silent-since-deployment regression.*role=test" \
     "" \
@@ -734,7 +852,7 @@ open_positions=0
 prior_orders=10
 runs_1h=50
 runs_24h=300
-silent_strategies=997|SimRalph-98|ES.v.0|orb|NEVER|10|" \
+silent_strategies=997|SimRalph-98|ES.v.0|orb|NEVER|10||NONE|-|" \
     2 \
     "GATE_8.*silent-since-deployment regression" \
     "" \

@@ -602,7 +602,7 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     fi
     # ========== End Gate 7 ==========
 
-    # ========== Gate 8: Silent-strategy detection (issue #222) ==========
+    # ========== Gate 8: Silent-strategy detection (issues #222, #1429) ==========
     # PROBLEM: A live_strategy can be is_enabled=true but never produce a
     # signal — last_signal_time stays NULL forever. Root cause for issue #222:
     # the IBKR market-data subscription for the strategy's instrument silently
@@ -611,6 +611,12 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     # strategy looks "live" in the dashboard but has been paying its
     # account-rent in silence for 12-15 days (strategy 93 on SimCT-Tradeify-1
     # was the canary; the Tradeify eval paid for 12 days of zero activity).
+    #
+    # Issue #1429: last_signal_time advances only after a SUCCESSFUL order send
+    # (executor.py ~3883), so it misses rejected sends (strategy 756 receipt).
+    # Measure GREATEST(last_signal_time, newest live_orders.created_at) instead.
+    # cause=no_signal routes to the subscription recovery tree; any non-Filled
+    # newest order is cause=order_send_failed and routes to broker/webhook recovery.
     #
     # GATE: every is_enabled=true strategy that's been enabled for >3 days
     # must have signaled within the last 5 days. Anything older is
@@ -624,21 +630,41 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     # monitoring gate that returns "all clear" on DB outage is exactly the
     # silent-failure class we're trying to surface.
     GATE8_PSQL_RC=0
+    # GREATEST in Postgres ignores NULL arguments, so a strategy with orders but a NULL
+    # last_signal_time still resolves to its newest order time; only a row with neither
+    # yields NULL → 'NEVER'.
+    # The days_since_create alias MUST stay — the stub harness's psql router keys Gate 8
+    # on that substring (scripts/test_live_trading_check.sh, *"days_since_create"*).
+    # The regexp_replace collapses | and whitespace/newlines in error_message so the
+    # -F'|' field split cannot be corrupted by an error string.
     SILENT_STRATEGIES_RAW=$(psql $DB_ARGS -F'|' -c \
         "SELECT ls.id,
                 sa.name,
                 w.instrument_id,
                 w.strategy_type_id,
-                COALESCE((EXTRACT(EPOCH FROM (NOW() - ls.last_signal_time))::int / 86400)::text, 'NEVER') AS days_silent,
+                COALESCE((EXTRACT(EPOCH FROM (NOW() - eff.last_signal_attempt))::int / 86400)::text, 'NEVER') AS days_silent,
                 (EXTRACT(EPOCH FROM (NOW() - ls.created_at))::int / 86400) AS days_since_create,
-                ls.role
+                ls.role,
+                COALESCE(lo.status, 'NONE') AS last_order_status,
+                COALESCE(to_char(lo.created_at, 'YYYY-MM-DD'), '-') AS last_order_date,
+                COALESCE(regexp_replace(left(lo.error_message, 120), '[|[:space:]]+', ' ', 'g'), '') AS last_order_error
          FROM live_strategies ls
          JOIN sim_accounts sa ON sa.id = ls.sim_account_id
          JOIN winners w ON w.id = ls.winner_id
+         LEFT JOIN LATERAL (
+             SELECT o.status, o.created_at, o.error_message
+             FROM live_orders o
+             WHERE o.live_strategy_id = ls.id
+             ORDER BY o.created_at DESC
+             LIMIT 1
+         ) lo ON TRUE
+         CROSS JOIN LATERAL (
+             SELECT GREATEST(ls.last_signal_time, lo.created_at) AS last_signal_attempt
+         ) eff
          WHERE ls.is_enabled = TRUE
            AND sa.is_active = TRUE
-           AND (ls.last_signal_time IS NULL
-                OR ls.last_signal_time < NOW() - INTERVAL '5 days')
+           AND (eff.last_signal_attempt IS NULL
+                OR eff.last_signal_attempt < NOW() - INTERVAL '5 days')
            AND ls.created_at < NOW() - INTERVAL '3 days'
          ORDER BY ls.id" 2>&1) || GATE8_PSQL_RC=$?
 
@@ -655,27 +681,70 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
             # the funded PA. Fail-safe: ONLY an explicit 'bench' role downgrades;
             # 'live', 'test', and any unknown role route to CRITICAL — a
             # money-path gate must err loud (column 7 = ls.role).
-            SILENT_LIVE=$(echo "$SILENT_STRATEGIES" | awk -F'|' '$7 != "bench"')
-            SILENT_BENCH=$(echo "$SILENT_STRATEGIES" | awk -F'|' '$7 == "bench"')
+            # Cause classification (issue #1429) — the SINGLE point where the
+            # branch is decided. Field 11 is appended here and every downstream
+            # filter and formatter reads it, so the predicate cannot drift
+            # between the partition and the operator-facing line.
+            #   cause=no_signal        — no live_orders row at all (NONE/empty),
+            #                            or the newest one Filled. The send path
+            #                            demonstrably worked, so the silence is
+            #                            signal-side → subscription recovery.
+            #   cause=order_send_failed — the newest live_orders row is any other
+            #                            status (Rejected, Discarded, Failed,
+            #                            Sent, Expired, Cancelled, or a future
+            #                            literal). The strategy DID signal — the
+            #                            dispatch never filled → broker/webhook
+            #                            recovery. The raw status is always
+            #                            printed so an unrecognized literal is
+            #                            visible rather than silently bucketed.
+            SILENT_CLASSIFIED=$(echo "$SILENT_STRATEGIES" | awk -F'|' -v OFS='|' '{
+                print $0, (($8 == "NONE" || $8 == "" || $8 == "Filled") ? "no_signal" : "order_send_failed")
+            }')
 
-            if [[ -n "$SILENT_LIVE" ]]; then
-                SILENT_LIVE_COUNT=$(echo "$SILENT_LIVE" | wc -l | tr -d ' ')
-                # Format: "id=235 sim=SimCT-Bulenox-1 MCL.v.0/bb_fade role=live silent=15d; ..."
-                SILENT_LIVE_DETAIL=$(echo "$SILENT_LIVE" | awk -F'|' '{
+            SILENT_LIVE_NOSIG=$(echo "$SILENT_CLASSIFIED" | awk -F'|' '$7 != "bench" && $11 == "no_signal"')
+            SILENT_LIVE_SENDFAIL=$(echo "$SILENT_CLASSIFIED" | awk -F'|' '$7 != "bench" && $11 == "order_send_failed"')
+            SILENT_BENCH_NOSIG=$(echo "$SILENT_CLASSIFIED" | awk -F'|' '$7 == "bench" && $11 == "no_signal"')
+            SILENT_BENCH_SENDFAIL=$(echo "$SILENT_CLASSIFIED" | awk -F'|' '$7 == "bench" && $11 == "order_send_failed"')
+
+            # Render classified rows into the operator detail string.
+            #   $1 = classified rows (field 11 = cause)
+            #   $2 = "1" to include the role= token (live/non-bench lines only —
+            #        the bench WARN line has never carried it)
+            gate8_detail() {
+                echo "$1" | awk -F'|' -v with_role="$2" '{
                     days = ($5 == "NEVER") ? "NEVER" : $5"d"
-                    printf "id=%s sim=%s %s/%s role=%s silent=%s; ", $1, $2, $3, $4, $7, days
-                }' | sed 's/; $//')
+                    role_tok = (with_role == "1") ? " role=" $7 : ""
+                    suffix = ($8 != "NONE" && $8 != "") ? " last_order=" $8 "@" $9 : ""
+                    if ($11 == "order_send_failed" && $10 != "") suffix = suffix " err=\"" $10 "\""
+                    printf "id=%s sim=%s %s/%s%s silent=%s cause=%s%s; ", $1, $2, $3, $4, role_tok, days, $11, suffix
+                }' | sed 's/; $//'
+            }
+
+            if [[ -n "$SILENT_LIVE_NOSIG" ]]; then
+                SILENT_LIVE_NOSIG_COUNT=$(echo "$SILENT_LIVE_NOSIG" | wc -l | tr -d ' ')
+                SILENT_LIVE_DETAIL=$(gate8_detail "$SILENT_LIVE_NOSIG" 1)
                 log_critical "GATE_8" \
-                    "${SILENT_LIVE_COUNT} enabled live/non-bench live_strategies have last_signal_time NULL or >5 days old (created >3 days ago) — silent-since-deployment regression: ${SILENT_LIVE_DETAIL}. Recovery: check executor logs for ensure_subscriptions_gap_detected; restart ralph-live; if persistent, disable the rows or replace with a known-firing winner."
+                    "${SILENT_LIVE_NOSIG_COUNT} enabled live/non-bench live_strategies have last_signal_time NULL or >5 days old (created >3 days ago) — silent-since-deployment regression: ${SILENT_LIVE_DETAIL}. Recovery: check executor logs for ensure_subscriptions_gap_detected; restart ralph-live; if persistent, disable the rows or replace with a known-firing winner."
             fi
 
-            if [[ -n "$SILENT_BENCH" ]]; then
-                SILENT_BENCH_COUNT=$(echo "$SILENT_BENCH" | wc -l | tr -d ' ')
-                SILENT_BENCH_DETAIL=$(echo "$SILENT_BENCH" | awk -F'|' '{
-                    days = ($5 == "NEVER") ? "NEVER" : $5"d"
-                    printf "id=%s sim=%s %s/%s silent=%s; ", $1, $2, $3, $4, days
-                }' | sed 's/; $//')
-                ALERTS="${ALERTS}Gate 8 WARN: ${SILENT_BENCH_COUNT} enabled bench (forward-test) strategies silent-since-deployment (no real money, churn-by-design): ${SILENT_BENCH_DETAIL}\n"
+            if [[ -n "$SILENT_LIVE_SENDFAIL" ]]; then
+                SILENT_LIVE_SENDFAIL_COUNT=$(echo "$SILENT_LIVE_SENDFAIL" | wc -l | tr -d ' ')
+                SILENT_LIVE_DETAIL=$(gate8_detail "$SILENT_LIVE_SENDFAIL" 1)
+                log_critical "GATE_8" \
+                    "${SILENT_LIVE_SENDFAIL_COUNT} enabled live/non-bench live_strategies have no signal in >5 days (created >3 days ago) — silent-since-deployment regression: ${SILENT_LIVE_DETAIL}. The signal was GENERATED but the order send FAILED (cause=order_send_failed / err=) — this is a broker/webhook fault, NOT a dead market-data subscription. Recovery: check CrossTrade/NT webhook reachability and the executor's order_rejected log lines for this strategy; do NOT disable or replace the strategy on this branch — the live_orders row proves the signal path is alive."
+            fi
+
+            if [[ -n "$SILENT_BENCH_NOSIG" ]]; then
+                SILENT_BENCH_NOSIG_COUNT=$(echo "$SILENT_BENCH_NOSIG" | wc -l | tr -d ' ')
+                SILENT_BENCH_DETAIL=$(gate8_detail "$SILENT_BENCH_NOSIG" 0)
+                ALERTS="${ALERTS}Gate 8 WARN: ${SILENT_BENCH_NOSIG_COUNT} enabled bench (forward-test) strategies silent-since-deployment (no real money, churn-by-design): ${SILENT_BENCH_DETAIL}. Recovery: check executor logs for ensure_subscriptions_gap_detected; restart ralph-live; if persistent, disable the rows or replace with a known-firing winner.\n"
+                ALL_OK=false
+            fi
+
+            if [[ -n "$SILENT_BENCH_SENDFAIL" ]]; then
+                SILENT_BENCH_SENDFAIL_COUNT=$(echo "$SILENT_BENCH_SENDFAIL" | wc -l | tr -d ' ')
+                SILENT_BENCH_DETAIL=$(gate8_detail "$SILENT_BENCH_SENDFAIL" 0)
+                ALERTS="${ALERTS}Gate 8 WARN: ${SILENT_BENCH_SENDFAIL_COUNT} enabled bench (forward-test) strategies silent-since-deployment (no real money, churn-by-design): ${SILENT_BENCH_DETAIL}. The signal was GENERATED but the order send FAILED (cause=order_send_failed / err=) — broker/webhook fault, not a dead subscription; check CrossTrade/NT webhook reachability before touching the strategy.\n"
                 ALL_OK=false
             fi
         else
