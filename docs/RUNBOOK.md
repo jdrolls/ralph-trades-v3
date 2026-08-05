@@ -1761,7 +1761,7 @@ curl -s -X POST "$CROSSTRADE_WEBHOOK_URL" \
 
 #### Pre-market hard gates (12:30 UTC, issue #202)
 
-The 12:30 UTC weekday invocation runs five additional gates that, on FAIL, write a CRITICAL line to `/tmp/ralph-health.log`, send a Telegram alert, append a `result=fail` row to `logs/audit-runs.jsonl`, and exit non-zero so a paired wrapper can refuse to enable trading.
+The 12:30 UTC weekday invocation runs additional gates that, on FAIL, write a CRITICAL line to `/tmp/ralph-health.log`, send a Telegram alert, append a `result=fail` row to `logs/audit-runs.jsonl`, and exit non-zero so a paired wrapper can refuse to enable trading.
 
 | Gate | Verdict | Trigger |
 |---|---|---|
@@ -1773,6 +1773,8 @@ The 12:30 UTC weekday invocation runs five additional gates that, on FAIL, write
 | **Gate 4** | FAIL | No prior-day parquet **AND** prior session had zero `live_orders` **AND** a date-bounded prior-business-day `ralph-live` journal restart appears **AND** no newer daily-bars exist (silent-zombie signature) |
 | **Gate 4** | NOTE | No prior-day parquet, but newer daily-bars exist; historical silent day is already recorded and should not block today. |
 | **Gate 5** | always | At 22:00 UTC, ALWAYS invokes `post_market_audit.py --skip-nt-csv --date <today>` regardless of trade count — see "Post-market audit-trigger contract" below |
+| **Gate 8** | CRITICAL / WARN | An enabled strategy older than three days has no signal attempt in five days. Non-bench rows are CRITICAL; explicit `role='bench'` rows are WARN. See the cause-specific recovery contract below. |
+| **Gate 8** | FAIL | The database query fails; inability to measure signal liveness is not a clean result. |
 
 Override knobs (operator-initiated only):
 - `RALPH_INVOCATION_PHASE_OVERRIDE=pre_market|post_market|other` — force a specific phase regardless of clock (for tests; do not set in cron)
@@ -1781,6 +1783,48 @@ Override knobs (operator-initiated only):
 - `RALPH_SKIP_POST_MARKET_AUDIT=1` — skip Gate 5 audit invocation (maintenance windows only)
 
 Simulation tests for the pre-market gates live at `scripts/test_live_trading_check.sh` and use a stub-harness PATH (psql, curl, docker, etc. are mocked) so the gate logic can be exercised without a database. Run with `bash scripts/test_live_trading_check.sh` — tests cover the FAIL paths for Gates 1 and 4, Gate 2's note-only behavior, the healthy-state path, and the `phase=other` no-fire path.
+
+Gate 8 measures the latest signal attempt as
+`GREATEST(live_strategies.last_signal_time, newest live_orders.created_at)`.
+`last_signal_time` advances only after a successful send, while `live_orders`
+records rejected attempts too. Read the emitted `cause` before acting:
+
+- `cause=no_signal` means there is no order row, or the newest order filled and
+  the strategy has since gone silent. Follow the subscription path: inspect
+  `ensure_subscriptions_gap_detected`, restart `ralph-live`, and only replace the
+  strategy if the signal path remains dead.
+- `cause=order_send_failed` means a signal was generated but its newest order did
+  not fill. Inspect CrossTrade/NT reachability and `order_rejected` logs. Do not
+  disable or replace the strategy on this branch; the persisted order proves the
+  signal generator is alive.
+
+#### Rotating copy-path canary (#1268, #1427, #1428)
+
+The weekday 12:45 UTC `ralph-copy-path-canary.timer` is operator-armed and the
+wrapper additionally requires `COPY_PATH_CANARY_ENABLED=1`; otherwise it places
+no orders. When armed, it selects a leader/follower route and the seat's live
+instrument, then verifies an enabled copier tab for the exact master, follower,
+and current contract before ordering. `SKIP_NO_COPIER_ROUTE` and
+`SKIP_ROUTE_UNVERIFIABLE` place zero orders and page at WARNING because the route
+was not tested.
+
+Fill detection reads webhook-written `nt_executions` rows and does not wait for
+the later reconciler classification. A late leader row becomes
+`LAYER1_NO_LEADER_FILL_OBSERVED` (WARNING); a second read still finding no row is
+a real Layer-1 alarm. After every entry attempt, flatten verification settle-polls
+CrossTrade positions and independently accepts `nt_executions` netting only when
+the window is non-empty and all sides are recognized. Failure of both surfaces is
+SYSTEM-CRITICAL. `orders_placed` includes both entry and flatten orders.
+
+Follower rows from the canary are reclassified as `copy_path_canary_mirror` so
+the post-market copy-parity audit excludes them. Tagging refuses ambiguous routes,
+zero-order runs, or row counts above the leader fill count; a refusal stays visible
+as a WARNING rather than hiding a possibly genuine live mirror.
+
+```bash
+ssh ralph-live "systemctl --user status ralph-copy-path-canary.timer"
+ssh ralph-live "tail -50 ~/live/ralph-trades-v3/engine/copy_path_canary.log"
+```
 
 #### Post-market audit-trigger contract (issues #202, #204)
 
@@ -1814,6 +1858,34 @@ If the Mac-side reverse-check fires, the runbook is:
 3. Check `/tmp/ralph-health.log` for any CRITICAL line at the 22:00 UTC mark.
 4. If none, the cron itself failed — restart cron / re-deploy `live-trading-check.sh`.
 5. Once recovered, manually re-run: `ssh ralph-live 'cd ~/live/ralph-trades-v3 && bash scripts/live-trading-check.sh'` with `INVOCATION_HOUR` close to 22 (or set `RALPH_INVOCATION_PHASE_OVERRIDE=post_market` for an out-of-window manual invocation).
+
+### Forward-test bench coverage alarms (#1431, #1441)
+
+The nightly `forward-test-bench-refresh` treats missing firm coverage as a
+configuration alarm with exit code **7**, separate from systemic refresh errors.
+The wrapper pages immediately, still runs catalog verification and the
+evidence-velocity allocator, then exits 7. Other non-zero refresh exits abort the
+downstream steps as before.
+
+`bun scripts/refresh_bench.ts status` reports every held firm, including disabled
+or missing `forward_test_config` rows. Its coverage verdicts are:
+
+- `uncovered_held` — the firm holds a non-terminal account but has no config row,
+  is disabled, or has zero target capacity; pages immediately.
+- `bench_decayed` — the firm was seeded before but now has zero active bench rows;
+  pages immediately and requires an explicit `enroll --first-run --confirm` repair.
+- `never_seeded` — zero bench history; stays warning-only for 48 hours from the
+  oldest held account, then pages. Unknown age fails loud.
+- `ok` / `idle` — coverage exists, or the firm holds no non-terminal accounts.
+
+The classifier is the sole writer of the coverage-gap paging channel. The
+first-run enrollment guard may explain a skip in the journal, but it must not
+bypass the `never_seeded` grace window or page a broader population.
+
+```bash
+ssh ralph-discovery "cd ~/live/ralph-trades-v3 && bun scripts/refresh_bench.ts status"
+ssh ralph-discovery "journalctl --user -u forward-test-bench-refresh --since today --no-pager"
+```
 
 ### Enabled Live Strategies (Current)
 

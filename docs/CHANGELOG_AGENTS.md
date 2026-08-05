@@ -2,6 +2,16 @@
 
 > Split out of [`AGENTS.md`](../AGENTS.md) (issue [#1043](https://github.com/jdrolls/ralph-trades-v3/issues/1043)) so the entry-point file stays under OpenAI Codex's 32 KiB read window. Nothing here is deleted — it is the full feature history that previously lived inline in AGENTS.md. Current operational content (Quick Start, Review guidelines, key files, VPS ops, gotchas) remains in AGENTS.md.
 
+## 2026-08-05 IssueChain reliability wrap-up
+
+Five scoped issues shipped in this loop:
+
+- **#1427 / PR #1435:** the copy-path canary now detects webhook-written execution rows without waiting for reconciler classification, settle-polls after flattening, cross-checks flatness from non-empty netting evidence, distinguishes delayed observation from a real Layer-1 failure, and counts both entry and flatten orders.
+- **#1428 / PR #1436:** the canary now probes each seat's actual live instrument only after verifying an armed copier route for the exact contract; unroutable or unverifiable routes skip loudly without placing orders, and follower canary fills receive an audit-excluded classification under bounded fail-loud guards.
+- **#1429 / PR #1439:** pre-market Gate 8 measures the newest signal attempt from `GREATEST(live_strategies.last_signal_time, live_orders.created_at)` and separates true signal silence from broker/webhook send failures so each condition gets the correct recovery path.
+- **#1431 / PR #1440:** forward-test refresh now fails loudly when a firm holds non-terminal accounts without enabled bench capacity, using a dedicated exit-7 coverage channel that still lets the nightly catalog and allocator steps finish.
+- **#1441 / PR #1442:** zero active bench rows now split into immediate `bench_decayed` alarms and `never_seeded` with a 48-hour grace window; the shared coverage classifier is the sole paging-channel writer across status and nightly paths.
+
 ## 2026-08-01 IssueChain reliability wrap-up
 
 Seven scoped issues shipped in this loop:
