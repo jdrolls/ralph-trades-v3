@@ -88,6 +88,7 @@ SUMMARY="$(grep -E '^SUMMARY:' "$RUN_OUT" || true)"
 CRITICAL="$(grep -E '^🚨 SYSTEM-CRITICAL: copy-path-canary' "$RUN_OUT" || true)"
 ALARMS="$(grep -E '^🚨 ALARM: copy-path-canary' "$RUN_OUT" || true)"
 WARNINGS="$(grep -E '^⚠️ WARNING: copy-path-canary' "$RUN_OUT" || true)"
+ROUTE_SKIPS="$(grep -E '^SUMMARY:.*verdict=SKIP_(NO_COPIER_ROUTE|ROUTE_UNVERIFIABLE)' "$RUN_OUT" || true)"
 
 if [[ -n "$CRITICAL" ]]; then
     send_telegram "🆘 <b>Copy-Path-Canary (#1268): SYSTEM-CRITICAL</b>
@@ -100,7 +101,7 @@ elif [[ -n "$ALARMS" ]]; then
 <b>${SUMMARY}</b>
 <pre>$(html_escape "$ALARMS")</pre>
 Time: ${END_TS} · Host: $(hostname)"
-elif [[ -n "$WARNINGS" ]]; then
+elif [[ -n "$WARNINGS" || -n "$ROUTE_SKIPS" ]]; then
     send_telegram "⚠️ <b>Copy-Path-Canary (#1268): WARNING</b>
 <b>${SUMMARY}</b>
 <pre>$(html_escape "$WARNINGS")</pre>

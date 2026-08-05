@@ -110,6 +110,10 @@ def test_insufficient_window_is_inconclusive_and_never_a_pass():
     assert "insufficient_distinct_green_sessions" in verdict["reasons"]
 
 
+def test_copy_path_canary_mirror_is_synthetic():
+    assert "copy_path_canary_mirror" in slo.SYNTHETIC_CLASSIFICATIONS
+
+
 def test_synthetic_and_pre_session_plumbing_fills_do_not_count():
     events = [observation(1, 11, "2026-07-16"), observation(2, 12, "2026-07-16")]
     events.extend(

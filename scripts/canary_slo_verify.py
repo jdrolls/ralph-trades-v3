@@ -48,7 +48,7 @@ ENV_THRESHOLD_NAMES = {
     "required_detector_layer": "CANARY_SLO_REQUIRED_DETECTOR_LAYER",
 }
 SYNTHETIC_CLASSIFICATIONS = frozenset(
-    {"pre_session_test", "pre_market_plumbing", "plumbing", "synthetic", "test_fill"}
+    {"pre_session_test", "pre_market_plumbing", "plumbing", "synthetic", "test_fill", "copy_path_canary_mirror"}
 )
 KNOWN_FIDELITY_CATEGORIES = frozenset(
     {

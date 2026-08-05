@@ -19,9 +19,22 @@ import argparse
 import asyncio
 import json
 import os
-from dataclasses import asdict, dataclass
+import subprocess
+import sys
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional, Sequence
+
+_SCRIPT_DIR = os.path.dirname(__file__)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from copier_coverage_reconcile import (
+    CopierTab,
+    normalize_account,
+    parse_copier_tabs,
+    symbol_root_from_copier_instrument,
+)
 
 # --- Verdicts -------------------------------------------------------------
 # PASS / FAIL_NO_MIRROR are copier verdicts. LAYER1_NO_LEADER_FILL is a
@@ -33,7 +46,13 @@ VERDICT_FAIL_NO_MIRROR = "FAIL_NO_MIRROR"
 VERDICT_LAYER1 = "LAYER1_NO_LEADER_FILL"
 VERDICT_LAYER1_UNOBSERVED = "LAYER1_NO_LEADER_FILL_OBSERVED"
 VERDICT_SKIP = "SKIP"
+VERDICT_SKIP_NO_ROUTE = "SKIP_NO_COPIER_ROUTE"
+VERDICT_SKIP_ROUTE_UNKNOWN = "SKIP_ROUTE_UNVERIFIABLE"
 VERDICT_ERROR = "ERROR"
+
+ROUTE_ARMED = "armed"
+ROUTE_NO_TAB = "no_tab"
+ROUTE_FOLLOWER_OFF = "follower_off"
 
 # Goat deducts profit on holds under 2 minutes, and Lucid prohibits
 # HFT/microscalping. On an otherwise-idle account the canary could be ~100% of
@@ -41,7 +60,8 @@ VERDICT_ERROR = "ERROR"
 HOLD_FLOOR_SECONDS = 120
 _DEFAULT_HOLD_SECONDS = 150
 
-_DEFAULT_INSTRUMENT = "MES"
+CANARY_MIRROR_CLASSIFICATION = "copy_path_canary_mirror"
+_MAX_TAGGABLE_MIRROR_FILLS = 4
 # The incident's lag was reconciler lag, not fill lag: its webhook rows arrived
 # 60ms and 43ms after execution. Once detection does not wait on classification,
 # these 30s/60s windows are ample.
@@ -62,9 +82,6 @@ _ACTIVE_FOLLOWER_STATUSES = ("eval", "eval_passed", "pa_pending", "pa_active", "
 # UTC are always pre_session_test, so an allowlist can never detect them.
 # Keep this subtractive: an allowlist silently drops classes added later.
 LEADER_EXCLUDED_CLASSIFICATIONS: tuple[str, ...] = ("mirror",)
-# assert_instrument_disjoint() excludes enabled live-seat traffic on this symbol,
-# and has_open_canary_position() requires a clean start. Every follower fill in
-# the run window is therefore necessarily this canary's mirror.
 MIRROR_EXCLUDED_CLASSIFICATIONS: tuple[str, ...] = ()
 
 
@@ -75,6 +92,7 @@ class Pair:
     follower: str
     firm: str
     sim_account_id: int
+    instrument_root: str
 
 
 @dataclass(frozen=True)
@@ -88,6 +106,8 @@ class CanaryOutcome:
     held_seconds: int = 0
     flat_verified: bool = False
     orders_placed: int = 0
+    mirror_fills_tagged: int = 0
+    tagging_note: str = ""
 
 
 def _to_aware_utc(value: datetime) -> datetime:
@@ -110,12 +130,12 @@ def base_symbol(nt_instrument: str) -> str:
 def select_pair_for_date(pairs: Sequence[Pair], day: date) -> Pair:
     """Deterministic round-robin: the same date always selects the same pair.
 
-    Sorting by leader makes the rotation independent of database row order, so
-    the selection is reproducible across hosts and testable with a fixed clock.
+    Sorting by the complete route makes the rotation independent of database row
+    order, including a leader that trades more than one instrument.
     """
     if not pairs:
         raise ValueError("no mapped leader/follower pairs available")
-    ordered = sorted(pairs, key=lambda p: p.leader)
+    ordered = sorted(pairs, key=lambda p: (p.leader, p.follower, p.instrument_root))
     return ordered[day.toordinal() % len(ordered)]
 
 
@@ -130,22 +150,34 @@ def resolve_hold_seconds(requested: Optional[int]) -> int:
     return hold
 
 
-def assert_instrument_disjoint(symbol: str, live_symbols: Sequence[str]) -> None:
-    """Refuse to run when the canary would collide with a live-traded instrument.
+def copier_route_status(
+    tabs: Sequence[CopierTab], master: str, follower: str, symbol: str,
+) -> tuple[str, str]:
+    """Return the armed state for one exact copier route without performing I/O."""
+    matches = [
+        tab for tab in tabs
+        if normalize_account(tab.master) == normalize_account(master)
+        and symbol_root_from_copier_instrument(tab.instrument) == symbol.upper()
+    ]
+    detail = f"master={master} symbol={symbol.upper()} follower={follower}"
+    if not matches:
+        return ROUTE_NO_TAB, f"{detail}: no matching copier tab"
+    if any(item.account == follower and item.on for tab in matches for item in tab.followers):
+        return ROUTE_ARMED, f"{detail}: copier route armed"
+    return ROUTE_FOLLOWER_OFF, f"{detail}: matching copier tab has follower off or absent"
 
-    Computed at runtime, never hardcoded: the live set changes as seats rotate,
-    and a stale list is how this becomes a daily false alarm. A canary `mirror`
-    fill on an instrument a live seat trades can be folded into that strategy's
-    group by `build_copy_trade_parity_records` and manufacture a spurious
-    F_COPY_TRADE_PNL_DIVERGENCE.
-    """
-    wanted = symbol.strip().upper()
-    collisions = sorted({s.strip().upper() for s in live_symbols} & {wanted})
-    if collisions:
-        raise ValueError(
-            f"canary instrument {wanted} intersects the live-traded set {collisions} "
-            "— pick an instrument no enabled live seat trades"
-        )
+
+def read_copier_tabs(nt_host: str = "nt-windows") -> list[CopierTab]:
+    """Read and parse the live workspace; an unreadable route is never assumed armed."""
+    command = [
+        "ssh", nt_host,
+        "Get-Content -Raw 'C:\\Users\\Administrator\\Documents\\NinjaTrader 8\\workspaces\\CopyTrading.xml'",
+    ]
+    try:
+        result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"SSH fetch from {nt_host} failed: {exc}") from exc
+    return parse_copier_tabs(result.stdout)
 
 
 def completion_deadline_for(now_utc: datetime) -> datetime:
@@ -191,24 +223,6 @@ def _row_value(row: object, field: str) -> object:
     return mapping[field]
 
 
-def load_live_instruments(db: object) -> list[str]:
-    """Base symbols traded by every enabled live seat, computed at runtime."""
-    rows = db.execute(_text("""
-        SELECT DISTINCT i.symbol AS symbol
-          FROM live_strategies ls
-          JOIN winners w ON w.id = ls.winner_id
-          JOIN instruments i ON i.id = w.instrument_id
-         WHERE ls.is_enabled = TRUE AND ls.role = 'live'
-    """)).fetchall()
-    symbols = []
-    for row in rows:
-        value = _row_value(row, "symbol")
-        if not isinstance(value, str) or not value:
-            raise RuntimeError("copy-path-canary read a blank live instrument symbol")
-        symbols.append(base_symbol(value))
-    return sorted(set(symbols))
-
-
 def load_pairs(db: object) -> list[Pair]:
     """Mapped leader/follower pairs that carry at least one enabled live seat.
 
@@ -222,10 +236,13 @@ def load_pairs(db: object) -> list[Pair]:
                COALESCE(sa.broker_account_name, sa.name) AS leader,
                pfa.account_name AS follower,
                COALESCE(pfa.firm, 'unknown') AS firm,
-               pfa.sim_account_id AS sim_account_id
+               pfa.sim_account_id AS sim_account_id,
+               i.symbol AS instrument
           FROM live_strategies ls
           JOIN sim_accounts sa ON sa.id = ls.sim_account_id
           JOIN prop_farm_accounts pfa ON pfa.sim_account_id = sa.id
+          JOIN winners w ON w.id = ls.winner_id
+          JOIN instruments i ON i.id = w.instrument_id
          WHERE ls.is_enabled = TRUE
            AND ls.role = 'live'
            AND pfa.status IN ({statuses})
@@ -239,13 +256,19 @@ def load_pairs(db: object) -> list[Pair]:
         follower = _row_value(row, "follower")
         firm = _row_value(row, "firm")
         sim_account_id = _row_value(row, "sim_account_id")
+        instrument = _row_value(row, "instrument")
         if not isinstance(leader, str) or not leader:
             raise RuntimeError("copy-path-canary read a blank leader name")
         if not isinstance(follower, str) or not follower:
             raise RuntimeError("copy-path-canary read a blank follower name")
         if not isinstance(sim_account_id, int) or isinstance(sim_account_id, bool):
             raise RuntimeError("copy-path-canary read an invalid sim_account_id")
-        pairs.append(Pair(leader, follower, str(firm), sim_account_id))
+        if not isinstance(instrument, str) or not instrument.strip():
+            raise RuntimeError("copy-path-canary read a blank instrument symbol")
+        pairs.append(Pair(
+            leader, follower, str(firm), sim_account_id,
+            base_symbol(instrument).split(".", 1)[0].upper(),
+        ))
     return pairs
 
 
@@ -320,6 +343,41 @@ def count_fills(
     return value
 
 
+def tag_canary_mirror_fills(
+    db: object, follower: str, symbol: str, since: datetime, until: datetime, max_rows: int,
+) -> tuple[int, str]:
+    """Re-stamp this bounded run's follower fills outside the audit's mirror predicate."""
+    if max_rows < 0:
+        raise ValueError("copy-path-canary max_rows must be non-negative")
+    predicate = """
+        account = :follower
+        AND UPPER(SPLIT_PART(instrument, ' ', 1)) = :symbol
+        AND nt_time >= :since AND nt_time <= :until
+        AND (classification IS NULL OR classification IN ('mirror', 'copy_path_canary_mirror'))
+    """
+    params = {"follower": follower, "symbol": symbol.upper(), "since": since, "until": until}
+    row = db.execute(_text(f"SELECT COUNT(*)::integer AS fills FROM nt_executions WHERE {predicate}"), params).fetchone()
+    if row is None:
+        raise RuntimeError("copy-path-canary tagging count returned no row")
+    count = _row_value(row, "fills")
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        raise RuntimeError("copy-path-canary tagging count was invalid")
+    if count == 0:
+        return 0, ""
+    if count > max_rows:
+        return 0, f"refused to tag {count} rows, expected <= {max_rows}"
+    result = db.execute(_text(f"""
+        UPDATE nt_executions
+           SET classification = '{CANARY_MIRROR_CLASSIFICATION}',
+               reconciled_at = COALESCE(reconciled_at, NOW())
+         WHERE {predicate}
+    """), params)
+    affected = getattr(result, "rowcount", count)
+    if not isinstance(affected, int) or affected < 0:
+        affected = count
+    return affected, ""
+
+
 def net_fill_position(
     db: object, account: str, symbol: str, since: datetime
 ) -> Optional[int]:
@@ -368,6 +426,20 @@ def net_fill_position(
 
 
 # --- Execution ------------------------------------------------------------
+
+def _tag_outcome(
+    db: object, pair: Pair, symbol: str, started: datetime, outcome: CanaryOutcome,
+) -> CanaryOutcome:
+    """Preserve the trading verdict when audit isolation itself cannot be proven."""
+    try:
+        tagged, note = tag_canary_mirror_fills(
+            db, pair.follower, symbol, started, datetime.now(timezone.utc),
+            _MAX_TAGGABLE_MIRROR_FILLS,
+        )
+    except Exception as exc:
+        tagged, note = 0, f"tagging failed: {exc}"
+    return replace(outcome, mirror_fills_tagged=tagged, tagging_note=note)
+
 
 async def _poll_for_fills(
     db: object, account: str, excluded: Sequence[str], symbol: str,
@@ -498,18 +570,18 @@ async def execute_canary(
                 db, pair.leader, LEADER_EXCLUDED_CLASSIFICATIONS, symbol, started,
             )
             if rechecked_fills > 0:
-                return CanaryOutcome(
+                return _tag_outcome(db, pair, symbol, started, CanaryOutcome(
                     VERDICT_LAYER1_UNOBSERVED,
                     f"leader {pair.leader} fill was not observed within {leader_wait_seconds}s but "
                     f"{rechecked_fills} fill(s) are now present — detection lag, copier leg unproven this run"
                     + (f"; {note}" if note else ""),
                     pair, symbol, rechecked_fills, 0, 0, flat, orders_placed,
-                )
-            return CanaryOutcome(
+                ))
+            return _tag_outcome(db, pair, symbol, started, CanaryOutcome(
                 VERDICT_LAYER1,
                 f"leader {pair.leader} never filled within {leader_wait_seconds}s; {note}".strip("; "),
                 pair, symbol, 0, 0, 0, flat, orders_placed,
-            )
+            ))
 
         mirror_fills = await _poll_for_fills(
             db, pair.follower, MIRROR_EXCLUDED_CLASSIFICATIONS, symbol, started, mirror_wait_seconds,
@@ -535,9 +607,9 @@ async def execute_canary(
         }.get(verdict, verdict)
         if note:
             reason = f"{reason}; {note}"
-        return CanaryOutcome(
+        return _tag_outcome(db, pair, symbol, started, CanaryOutcome(
             verdict, reason, pair, symbol, leader_fills, mirror_fills, held, flat, orders_placed,
-        )
+        ))
     except Exception as exc:
         # Fail closed, but never leave a real position open behind an exception.
         flat, note, flatten_orders = await _flatten_and_verify(
@@ -547,7 +619,9 @@ async def execute_canary(
         reason = f"{exc}"
         if note:
             reason = f"{reason}; {note}"
-        return CanaryOutcome(VERDICT_ERROR, reason, pair, symbol, 0, 0, 0, flat, orders_placed)
+        return _tag_outcome(db, pair, symbol, started, CanaryOutcome(
+            VERDICT_ERROR, reason, pair, symbol, 0, 0, 0, flat, orders_placed,
+        ))
 
 
 def _build_trader() -> object:
@@ -578,15 +652,14 @@ async def _build_and_execute(
 
 
 def run(
-    *, instrument: str, hold_seconds: Optional[int], leader_wait_seconds: int,
+    *, instrument: Optional[str], hold_seconds: Optional[int], leader_wait_seconds: int,
     mirror_wait_seconds: int, margin_seconds: int, dry_run: bool, enabled: bool,
     leader_override: Optional[str] = None, now_utc: Optional[datetime] = None,
+    nt_host: str = "nt-windows", skip_route_check: bool = False,
 ) -> tuple[int, CanaryOutcome]:
-    """Select, gate, and (only when opted in) fire one canary round-trip."""
+    """Select, verify its copier route, and only then fire one round-trip."""
     now = _to_aware_utc(now_utc if now_utc is not None else datetime.now(timezone.utc))
-    symbol = base_symbol(instrument)
-    instrument_id = f"{symbol}.v.0"
-
+    symbol: Optional[str] = base_symbol(instrument) if instrument else None
     try:
         hold = resolve_hold_seconds(hold_seconds)
     except ValueError as exc:
@@ -594,15 +667,32 @@ def run(
 
     try:
         with _get_db() as db:
-            assert_instrument_disjoint(symbol, load_live_instruments(db))
-
             pairs = load_pairs(db)
             if leader_override:
                 pairs = [p for p in pairs if p.leader == leader_override]
                 if not pairs:
                     raise ValueError(f"no mapped pair for leader {leader_override}")
             pair = select_pair_for_date(pairs, now.date())
-
+            # The old live-instrument gate prohibited precisely the routes Apex
+            # Copier owns. Route arming now protects execution; post-fill tagging
+            # keeps those routed follower rows out of the money-path audit.
+            symbol = base_symbol(instrument) if instrument else pair.instrument_root
+            instrument_id = f"{symbol}.v.0"
+            if not skip_route_check:
+                try:
+                    status, detail = copier_route_status(
+                        read_copier_tabs(nt_host), pair.leader, pair.follower, symbol,
+                    )
+                except Exception as exc:
+                    return 0, CanaryOutcome(
+                        VERDICT_SKIP_ROUTE_UNKNOWN,
+                        f"cannot verify copier route master={pair.leader} symbol={symbol} "
+                        f"follower={pair.follower}: {exc}", pair, symbol,
+                    )
+                if status != ROUTE_ARMED:
+                    return 0, CanaryOutcome(
+                        VERDICT_SKIP_NO_ROUTE, detail, pair, symbol,
+                    )
             if not follower_is_active(db, pair.follower):
                 return 0, CanaryOutcome(
                     VERDICT_SKIP, f"follower {pair.follower} is not in an active status",
@@ -630,7 +720,6 @@ def run(
                     "kill switch off (set COPY_PATH_CANARY_ENABLED=1 to place real orders)",
                     pair, symbol,
                 )
-
             outcome = asyncio.run(_build_and_execute(
                 db, pair, instrument_id, symbol, hold,
                 leader_wait_seconds, mirror_wait_seconds, now,
@@ -640,7 +729,10 @@ def run(
 
     # A lag-unobserved leader is warning-tier: both legs are flat and nothing
     # was proven broken, so non-zero would double-page the wrapper's FAILED path.
-    if outcome.verdict in (VERDICT_PASS, VERDICT_SKIP, VERDICT_LAYER1_UNOBSERVED) and outcome.flat_verified:
+    if outcome.verdict in (
+        VERDICT_PASS, VERDICT_SKIP, VERDICT_SKIP_NO_ROUTE,
+        VERDICT_SKIP_ROUTE_UNKNOWN, VERDICT_LAYER1_UNOBSERVED,
+    ) and outcome.flat_verified:
         return 0, outcome
     return 1, outcome
 
@@ -663,6 +755,11 @@ def _output_lines(outcome: CanaryOutcome, include_json: bool) -> list[str]:
         )
     elif outcome.verdict == VERDICT_ERROR:
         lines.append(f"🚨 ALARM: copy-path-canary ERROR (fail-closed) — {outcome.reason}")
+    if outcome.tagging_note:
+        lines.append(
+            "⚠️ WARNING: copy-path-canary COULD NOT TAG MIRROR FILLS — "
+            f"{outcome.tagging_note}"
+        )
 
     pair = outcome.pair
     lines.append("SUMMARY: " + " ".join([
@@ -676,6 +773,8 @@ def _output_lines(outcome: CanaryOutcome, include_json: bool) -> list[str]:
         f"held_seconds={outcome.held_seconds}",
         f"flat_verified={outcome.flat_verified}",
         f"orders_placed={outcome.orders_placed}",
+        f"mirror_fills_tagged={outcome.mirror_fills_tagged}",
+        f"tagging_note={outcome.tagging_note}",
         f"reason={outcome.reason}",
     ]))
     if include_json:
@@ -699,7 +798,13 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true",
                         help="full selection and gating, zero orders placed")
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("--instrument", default=os.getenv("COPY_PATH_CANARY_INSTRUMENT", _DEFAULT_INSTRUMENT))
+    parser.add_argument(
+        "--instrument", default=os.getenv("COPY_PATH_CANARY_INSTRUMENT"),
+        help="testing override for the auto-resolved seat instrument",
+    )
+    parser.add_argument("--nt-host", default="nt-windows")
+    parser.add_argument("--skip-route-check", action="store_true",
+                        help="testing-only: do not fetch and verify the copier route")
     parser.add_argument("--hold-seconds", default=os.getenv(
         "COPY_PATH_CANARY_HOLD_SECONDS", str(_DEFAULT_HOLD_SECONDS)))
     parser.add_argument("--leader-wait-seconds", default=os.getenv(
@@ -726,6 +831,7 @@ def main() -> int:
         instrument=args.instrument, hold_seconds=hold, leader_wait_seconds=leader_wait,
         mirror_wait_seconds=mirror_wait, margin_seconds=margin, dry_run=args.dry_run,
         enabled=os.getenv("COPY_PATH_CANARY_ENABLED") == "1", leader_override=args.leader,
+        nt_host=args.nt_host, skip_route_check=args.skip_route_check,
     )
     for line in _output_lines(outcome, args.json):
         print(line)

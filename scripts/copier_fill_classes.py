@@ -9,6 +9,7 @@ vanished from the #1057 monitor's denominator, halving it mid-session.
 MIRROR_CLASSIFICATION = "mirror"
 NON_MASTER_FILL_CLASSIFICATIONS: tuple[str, ...] = (
     "mirror",
+    "copy_path_canary_mirror",
     "pre_session_test",
     "possibly_external",
 )
