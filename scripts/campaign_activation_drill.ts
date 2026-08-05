@@ -1,0 +1,231 @@
+/** #1100 executable, self-reverting proof that one activation stage can be walked back. */
+import postgres from 'postgres';
+import {
+  CAMPAIGN_ACTIVATION_MODES, activationStateMap, armedStage, assertKnownActivationMode, loadActivationStates,
+  type ActivationState,
+} from './campaign_activation_controls.ts';
+
+export const DRILL_MAX_AGE_DAYS = 90;
+export type DrillStepId = 'observe_only_baseline' | 'bounded_write_armed' | 'canary_blast_radius_verified' | 'rolled_back_to_baseline';
+export type DrillStep = { id: DrillStepId; ok: boolean; reason: string; evidence: Record<string, unknown> };
+type TransitionReceipt = Record<string, unknown>;
+
+const STEP_IDS: readonly DrillStepId[] = ['observe_only_baseline', 'bounded_write_armed', 'canary_blast_radius_verified', 'rolled_back_to_baseline'];
+const positiveInteger = (value: unknown): number | null => {
+  const parsed = typeof value === 'number' ? value : typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+};
+const stageFor = (mode: string) => CAMPAIGN_ACTIVATION_MODES.find((entry) => entry.mode === mode)?.stage;
+const modeMap = (states: readonly ActivationState[]) => [...activationStateMap(states).entries()].sort(([left], [right]) => left.localeCompare(right));
+const stateEvidence = (states: readonly ActivationState[]) => {
+  try { return Object.fromEntries(modeMap(states)); } catch { return { registry_incomplete: true }; }
+};
+const step = (id: DrillStepId, ok: boolean, reason: string, evidence: Record<string, unknown>): DrillStep => ({ id, ok, reason, evidence });
+
+export function evaluateBaseline(states: readonly ActivationState[], drilledMode: string): DrillStep {
+  const drilledStage = stageFor(drilledMode);
+  try {
+    const map = activationStateMap(states);
+    if (!drilledStage) return step('observe_only_baseline', false, 'registry_incomplete', { drilled_mode: drilledMode });
+    if (map.get(assertKnownActivationMode(drilledMode)) === true) {
+      return step('observe_only_baseline', false, 'drilled_mode_already_enabled', { drilled_mode: drilledMode, drilled_stage: drilledStage, armed_stage: armedStage(map) });
+    }
+    const currentStage = armedStage(map);
+    return step('observe_only_baseline', currentStage === drilledStage - 1,
+      currentStage === drilledStage - 1 ? 'ok' : 'armed_stage_not_immediately_below_drilled_stage',
+      { drilled_mode: drilledMode, drilled_stage: drilledStage, armed_stage: currentStage, states: stateEvidence(states) });
+  } catch {
+    return step('observe_only_baseline', false, 'registry_incomplete', { drilled_mode: drilledMode });
+  }
+}
+
+export function evaluateArmed(
+  baselineStates: readonly ActivationState[], armedStates: readonly ActivationState[], drilledMode: string, transition: TransitionReceipt,
+): DrillStep {
+  const drilledStage = stageFor(drilledMode);
+  const evidence = { drilled_mode: drilledMode, drilled_stage: drilledStage ?? null, baseline_states: stateEvidence(baselineStates), armed_states: stateEvidence(armedStates), transition };
+  if (transition.changed === false) return step('bounded_write_armed', false, 'transition_not_recorded', evidence);
+  if (transition.changed !== true || transition.previous_enabled !== false || transition.new_enabled !== true || positiveInteger(transition.transition_id) === null) {
+    return step('bounded_write_armed', false, 'transition_receipt_malformed', evidence);
+  }
+  try {
+    const currentStage = armedStage(activationStateMap(armedStates));
+    return step('bounded_write_armed', currentStage === drilledStage,
+      currentStage === drilledStage ? 'ok' : 'armed_stage_did_not_advance', { ...evidence, armed_stage: currentStage });
+  } catch {
+    return step('bounded_write_armed', false, 'armed_stage_did_not_advance', evidence);
+  }
+}
+
+export function evaluateCanaryBlastRadius(
+  baselineStates: readonly ActivationState[], armedStates: readonly ActivationState[], drilledMode: string, newTransitionCount: number,
+): DrillStep {
+  let changedModes: string[] = [];
+  try {
+    const baseline = new Map(modeMap(baselineStates)); const armed = new Map(modeMap(armedStates));
+    changedModes = [...new Set([...baseline.keys(), ...armed.keys()])].filter((mode) => baseline.get(mode) !== armed.get(mode)).sort();
+  } catch { changedModes = ['registry_incomplete']; }
+  const evidence = { changed_modes: changedModes, transition_delta: newTransitionCount };
+  if (changedModes.length !== 1) return step('canary_blast_radius_verified', false, 'unexpected_modes_changed', evidence);
+  if (changedModes[0] !== drilledMode) return step('canary_blast_radius_verified', false, 'drilled_mode_unchanged', evidence);
+  return step('canary_blast_radius_verified', newTransitionCount === 1,
+    newTransitionCount === 1 ? 'ok' : 'unexpected_transition_count', evidence);
+}
+
+export function evaluateRollback(
+  baselineStates: readonly ActivationState[], restoredStates: readonly ActivationState[], rollbackTransition: TransitionReceipt, enableTransitionId: number | null,
+): DrillStep {
+  const baseEvidence = { enable_transition_id: enableTransitionId, rollback_transition: rollbackTransition };
+  if (positiveInteger(rollbackTransition.rolled_back_from) !== enableTransitionId) return step('rolled_back_to_baseline', false, 'rollback_not_linked_to_enable', { ...baseEvidence, unrestored_modes: [] });
+  if (rollbackTransition.changed !== true || rollbackTransition.new_enabled !== false) {
+    return step('rolled_back_to_baseline', false, 'rollback_transition_malformed', { ...baseEvidence, unrestored_modes: [] });
+  }
+  let unrestoredModes: string[];
+  try {
+    const baseline = new Map(modeMap(baselineStates)); const restored = new Map(modeMap(restoredStates));
+    unrestoredModes = [...new Set([...baseline.keys(), ...restored.keys()])].filter((mode) => baseline.get(mode) !== restored.get(mode)).sort();
+  } catch { unrestoredModes = ['registry_incomplete']; }
+  return step('rolled_back_to_baseline', unrestoredModes.length === 0,
+    unrestoredModes.length === 0 ? 'ok' : 'state_not_restored', { ...baseEvidence, unrestored_modes: unrestoredModes });
+}
+
+export function drillOutcome(steps: readonly DrillStep[], reverted: boolean): { outcome: 'passed' | 'failed' | 'failed_unreverted'; failure_reason: string | null } {
+  if (!reverted) {
+    const failed = steps.find((entry) => !entry.ok);
+    return { outcome: 'failed_unreverted', failure_reason: `unreverted:${failed ? `${failed.id}:${failed.reason}` : 'registry_not_restored'}` };
+  }
+  // Do not let an empty ledger pass through Array.every's vacuous truth.
+  const completeLedger = steps.length === STEP_IDS.length && STEP_IDS.every((id) => steps.filter((entry) => entry.id === id).length === 1);
+  if (!completeLedger) return { outcome: 'failed', failure_reason: 'incomplete_step_ledger' };
+  const failed = steps.find((entry) => !entry.ok);
+  return failed ? { outcome: 'failed', failure_reason: `${failed.id}:${failed.reason}` } : { outcome: 'passed', failure_reason: null };
+}
+
+function option(name: string): string | undefined {
+  const inline = process.argv.find((argument) => argument.startsWith(`${name}=`));
+  if (inline) return inline.slice(name.length + 1);
+  const index = process.argv.indexOf(name);
+  if (index < 0) return undefined;
+  const value = process.argv[index + 1];
+  if (!value || value.startsWith('--')) throw new Error(`${name} requires a value`);
+  return value;
+}
+function requiredOption(name: string): string {
+  const value = option(name);
+  if (!value || !value.trim()) throw new Error(`${name} is required and must be non-empty`);
+  return value;
+}
+function gitHead(): string | null {
+  const result = Bun.spawnSync(['git', 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
+  return result.exitCode === 0 ? new TextDecoder().decode(result.stdout).trim() || null : null;
+}
+async function transitionCount(sql: postgres.Sql): Promise<number> {
+  const rows = await sql<{ count: unknown }[]>`SELECT count(*)::bigint AS count FROM campaign_activation_transitions`;
+  const count = rows.length === 1 ? positiveInteger(rows[0].count) ?? (Number(rows[0].count) === 0 ? 0 : null) : null;
+  if (count === null) throw new Error('invalid campaign activation transition count');
+  return count;
+}
+async function setActivationMode(
+  sql: postgres.Sql, mode: string, enabled: boolean, actor: string, reason: string, rollbackProcedure: string,
+  evidence: Record<string, unknown>, rolledBackFrom: number | null,
+): Promise<TransitionReceipt> {
+  const rows = await sql<Record<string, unknown>[]>`SELECT * FROM set_campaign_activation_mode(${mode},${enabled},${actor},${reason},${rollbackProcedure},${sql.json(evidence)},${rolledBackFrom})`;
+  if (rows.length !== 1 || !rows[0] || typeof rows[0] !== 'object') throw new Error('invalid activation transition receipt');
+  return rows[0];
+}
+async function latestCanaryEvidence(sql: postgres.Sql): Promise<Record<string, unknown>> {
+  const rows = await sql<Record<string, unknown>[]>`SELECT id,run_at::text,status FROM evidence_velocity_campaign_reverse_check_results ORDER BY run_at DESC,id DESC LIMIT 1`;
+  if (rows.length > 1 || (rows[0] !== undefined && (!rows[0] || typeof rows[0] !== 'object'))) throw new Error('invalid reverse-check receipt');
+  return { reverse_check: rows[0] ?? null };
+}
+/** Pages on WARNING (INFO/DIGEST map to a batch that is never drained — gotcha #104/#105),
+ *  through the notify chokepoint resolved from THIS file's directory: a drill invoked from
+ *  any cwd must still be able to page. */
+async function pageUnreverted(outcome: ReturnType<typeof drillOutcome>, mode: string): Promise<void> {
+  if (outcome.outcome !== 'failed_unreverted') return;
+  const notifier = Bun.spawn(['bash', `${import.meta.dir}/notify.sh`, '--type', 'campaign_activation_drill', '--subject', 'Activation drill unreverted',
+    '--severity', 'WARNING', '--source', 'campaign_activation_drill', '--message', `Activation drill for ${mode} failed unreverted: ${outcome.failure_reason}`], { stdout: 'inherit', stderr: 'inherit' });
+  if (await notifier.exited !== 0) console.error('campaign_activation_drill: failed to page unreverted drill');
+}
+
+async function run(sql: postgres.Sql): Promise<number> {
+  const actor = requiredOption('--actor'); const reason = requiredOption('--reason');
+  const mode = assertKnownActivationMode(option('--mode') ?? 'controller_bounded_write');
+  const baseline = await loadActivationStates(sql); const baselineStep = evaluateBaseline(baseline, mode);
+  if (process.argv.includes('--dry-run')) {
+    process.stdout.write(JSON.stringify({ mode, dry_run: true, step: baselineStep, plan: STEP_IDS }, null, 2) + '\n');
+    return baselineStep.ok ? 0 : 1;
+  }
+  if (!baselineStep.ok) {
+    process.stdout.write(JSON.stringify({ step: baselineStep }, null, 2) + '\n');
+    console.error(`campaign_activation_drill: ${baselineStep.reason}`);
+    return 1;
+  }
+  const drilledStage = stageFor(mode)!; const steps: DrillStep[] = [baselineStep];
+  const startedAt = new Date(); let enableTransition: TransitionReceipt | null = null; let rollbackTransition: TransitionReceipt | null = null;
+  let canaryEvidence: Record<string, unknown> | null = null; let finalStates: ActivationState[] | null = null; let error: Error | null = null;
+  let rollbackStepCompleted = false;
+  try {
+    const countBefore = await transitionCount(sql);
+    enableTransition = await setActivationMode(sql, mode, true, actor, `activation drill: ${reason}`,
+      `DATABASE_URL="$DATABASE_URL" bun scripts/campaign_activation_drill.ts run --mode ${mode} --actor ${actor} --reason ${reason}`,
+      { drill: true, captured_at: startedAt.toISOString(), git_head: gitHead(), states_before: baseline }, null);
+    const armedStates = await loadActivationStates(sql); const countAfter = await transitionCount(sql);
+    steps.push(evaluateArmed(baseline, armedStates, mode, enableTransition));
+    steps.push(evaluateCanaryBlastRadius(baseline, armedStates, mode, countAfter - countBefore));
+    canaryEvidence = await latestCanaryEvidence(sql);
+    const enableId = positiveInteger(enableTransition.transition_id);
+    rollbackTransition = await setActivationMode(sql, mode, false, actor, `activation drill rollback: ${reason}`,
+      `restore activation transition ${enableId ?? 'unknown'} for ${mode}`, { drill: true, captured_at: new Date().toISOString(), git_head: gitHead() }, enableId);
+    finalStates = await loadActivationStates(sql);
+    steps.push(evaluateRollback(baseline, finalStates, rollbackTransition, enableId));
+    rollbackStepCompleted = steps[steps.length - 1].ok;
+  } catch (caught) {
+    error = caught instanceof Error ? caught : new Error(String(caught));
+  } finally {
+    if (enableTransition !== null && !rollbackStepCompleted) {
+      try {
+        const enableId = positiveInteger(enableTransition.transition_id);
+        rollbackTransition = await setActivationMode(sql, mode, false, actor, `activation drill finally rollback: ${reason}`,
+          `restore activation transition ${enableId ?? 'unknown'} for ${mode}`, { drill: true, captured_at: new Date().toISOString(), git_head: gitHead() }, enableId);
+      } catch (caught) { error ??= caught instanceof Error ? caught : new Error(String(caught)); }
+    }
+    try { finalStates = await loadActivationStates(sql); } catch (caught) { error ??= caught instanceof Error ? caught : new Error(String(caught)); }
+  }
+  if (steps.length === 1 && error) steps.push(step('bounded_write_armed', false, 'transition_receipt_malformed', { error: error.message }));
+  if (steps.length === 2 && error) steps.push(step('canary_blast_radius_verified', false, 'unexpected_transition_count', { error: error.message }));
+  if (steps.length === 3 && error) steps.push(step('rolled_back_to_baseline', false, 'state_not_restored', { error: error.message, unrestored_modes: [] }));
+  let reverted = false;
+  if (finalStates) {
+    try { reverted = JSON.stringify(modeMap(finalStates)) === JSON.stringify(modeMap(baseline)) && activationStateMap(finalStates).get(mode) === false; } catch { reverted = false; }
+  }
+  const outcome = drillOutcome(steps, reverted);
+  const rows = await sql<Record<string, unknown>[]>`INSERT INTO campaign_activation_drill_runs(
+    started_at,finished_at,actor,git_head,drilled_mode,drilled_stage,outcome,baseline_states,final_states,steps,
+    enable_transition_id,rollback_transition_id,canary_evidence,failure_reason
+  ) VALUES (${startedAt.toISOString()},now(),${actor},${gitHead()},${mode},${drilledStage},${outcome.outcome},${sql.json(baseline)},
+    ${finalStates === null ? null : sql.json(finalStates)},${sql.json(steps)},${positiveInteger(enableTransition?.transition_id)},
+    ${positiveInteger(rollbackTransition?.transition_id)},${canaryEvidence === null ? null : sql.json(canaryEvidence)},${outcome.failure_reason})
+  RETURNING *`;
+  if (rows.length !== 1) throw new Error('invalid activation drill receipt');
+  process.stdout.write(JSON.stringify({ receipt: rows[0] }, null, 2) + '\n');
+  await pageUnreverted(outcome, mode);
+  return outcome.outcome === 'passed' ? 0 : 1;
+}
+
+async function main(): Promise<void> {
+  const verb = process.argv[2] ?? 'status'; const url = process.env.DATABASE_URL;
+  if (!url) throw new Error('DATABASE_URL is required');
+  const sql = postgres(url, { max: 1 });
+  try {
+    if (verb === 'status') {
+      const rows = await sql<Record<string, unknown>[]>`SELECT * FROM campaign_activation_drill_runs ORDER BY finished_at DESC NULLS LAST,id DESC LIMIT 1`;
+      if (rows.length > 1) throw new Error('invalid activation drill status');
+      process.stdout.write(JSON.stringify(rows[0] ?? null, null, 2) + '\n');
+      return;
+    }
+    if (verb === 'run') { process.exitCode = await run(sql); return; }
+    throw new Error('verb must be run|status');
+  } finally { await sql.end({ timeout: 5 }); }
+}
+if (import.meta.main) main().catch((error: Error) => { console.error(`campaign_activation_drill: ${error.message}`); process.exit(1); });
