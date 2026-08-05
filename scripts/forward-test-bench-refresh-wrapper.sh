@@ -19,6 +19,7 @@
 set -euo pipefail
 
 EXIT_CODE=0
+COVERAGE_GAP_EXIT=0
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
 # Resolve bun: an explicit BUN_BIN (unit EnvironmentFile / .env) wins; otherwise
@@ -85,7 +86,15 @@ fi
 "${BUN_BIN}" "${PROJECT_ROOT}/scripts/refresh_bench.ts" full --emit-telegram \
     || EXIT_CODE=$?
 
-if [ "${EXIT_CODE}" -ne 0 ]; then
+if [ "${EXIT_CODE}" -eq 7 ]; then
+    # #1431: a firm holds non-terminal prop_farm_accounts rows with no forward-test
+    # bench capacity. Page loudly, but DO NOT abort — the bench steps all succeeded,
+    # and skipping the #1198 catalog verification + #1099 allocator every night until
+    # the config is fixed would starve unrelated evidence pipelines.
+    send_tg "🚨 forward-test-bench: UNCOVERED HELD FIRM (exit=${EXIT_CODE}) — a firm holds non-terminal prop_farm_accounts rows with no forward_test_config bench capacity; enroll is a no-op for it. Run: bun scripts/refresh_bench.ts status. Downstream catalog/allocator steps still ran."
+    COVERAGE_GAP_EXIT="${EXIT_CODE}"
+    EXIT_CODE=0
+elif [ "${EXIT_CODE}" -ne 0 ]; then
     send_tg "🚨 forward-test-bench-refresh FAILED (exit=${EXIT_CODE}) — investigate journalctl --user -u forward-test-bench-refresh"
     exit "${EXIT_CODE}"
 fi
@@ -186,5 +195,5 @@ if [ "${ALLOCATOR_EXIT}" -ne 0 ]; then
     exit "${ALLOCATOR_EXIT}"
 fi
 
-# Successful runs are silent unless refresh_bench.ts itself emits a digest.
-exit 0
+# A coverage gap is reported only after downstream catalog and allocator steps have run.
+exit "${COVERAGE_GAP_EXIT}"

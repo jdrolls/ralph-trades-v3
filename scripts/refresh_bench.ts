@@ -24,6 +24,14 @@ import {
   type WaitingCandidate,
 } from './auto_bump.ts';
 
+/**
+ * Issue #1431 — a firm-coverage gap is a CONFIGURATION alarm, not a pipeline failure:
+ * every bench step still ran correctly. It gets its own exit code so the nightly
+ * wrapper can page loudly WITHOUT skipping the downstream catalog/allocator steps the
+ * way a generic exit-5 abort does. Systemic errors (exit 5) still outrank it.
+ */
+export const COVERAGE_GAP_EXIT_CODE = 7;
+
 // ============================================================================
 // TYPES — explicit, no implicit any
 // ============================================================================
@@ -453,6 +461,12 @@ interface RefreshSummary {
    */
   errors: string[];
   /**
+   * Issue #1431 — firms holding non-terminal prop_farm_accounts rows with no
+   * forward-test bench capacity. Drives COVERAGE_GAP_EXIT_CODE, never exit 5:
+   * the pipeline itself succeeded, the fleet configuration did not.
+   */
+  coverageGaps: string[];
+  /**
    * NON-FATAL, per-row / per-firm skips — one bad bench row or firm logged and
    * skipped so the rest of the refresh still runs. A non-empty `rowErrors[]`
    * MUST NOT fail the cron (issue: 2026-05-31 exit 5 where one overflowing row
@@ -678,7 +692,9 @@ Commands:
                     run --dry-run first, then apply with --wipe-bench if the plan says so.
   promote           Promote execution-verified + edge-validated bench rows; auto-fill free verification seats
   full              All of the above in sequence (update -> retire -> enroll -> rotate -> graduate -> promote)
-  status            Print per-firm bench inventory
+  status            Print per-firm bench inventory; exits 7 when held non-terminal prop-firm accounts
+                    lack configured forward-test bench capacity (issue #1431). enroll/full also exit 7
+                    for this configuration gap; exit 5 remains reserved for systemic pipeline errors.
 
 Options:
   --firm <firm>                Limit to one firm (default: all enabled firms in forward_test_config)
@@ -1578,7 +1594,10 @@ export function configureTelegramEmission(enabled: boolean): void {
   telegramEmissionEnabled = enabled;
 }
 
-export async function postTelegram(html: string): Promise<void> {
+export async function postTelegram(
+  html: string,
+  severity: 'INFO' | 'WARNING' | 'CRITICAL' = 'INFO',
+): Promise<void> {
   if (!telegramEmissionEnabled) {
     return;
   }
@@ -1598,7 +1617,7 @@ export async function postTelegram(html: string): Promise<void> {
       `${import.meta.dir}/notify.sh`,
       '--type', 'refresh_bench',
       '--subject', '-',
-      '--severity', 'INFO',
+      '--severity', severity,
       '--source', 'scripts/refresh_bench.ts',
       '--message-stdin',
       '--parse-mode', 'HTML',
@@ -1621,8 +1640,14 @@ export async function postTelegram(html: string): Promise<void> {
 }
 
 async function emitTelegramAlert(html: string): Promise<void> {
-  // ALERT path — labeled distinctly so digest path can dedupe.
+  // ALERT path still ships INFO (pre-existing, out of scope for #1431).
   await postTelegram(`<b>[refresh_bench ALERT]</b>\n${html}`);
+}
+
+async function emitTelegramWarning(html: string): Promise<void> {
+  // WARNING classifies this configuration alarm in the alert audit row and is what a
+  // future --enforce-policy path will key on; notify.sh currently delivers immediately.
+  await postTelegram(`<b>[refresh_bench WARNING]</b>\n${html}`, 'WARNING');
 }
 
 async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
@@ -1756,6 +1781,119 @@ async function loadActiveBenchRows(sql: Sql, firmFilter: string | null): Promise
     WHERE status IN ('testing','graduated')
     ORDER BY firm, enrolled_at
   `;
+}
+
+/**
+ * Issue #1431 — a prop-firm account is "held" (we own capacity at that firm right now)
+ * unless it has reached a terminal state. Expressed as the TERMINAL set, and the SQL
+ * uses `NOT IN (terminal)` rather than an allowlist of held statuses: prop_farm_accounts
+ * carries an 8-value closed-set CHECK, and a status literal added later must default to
+ * HELD (loud) rather than silently vanishing from the guard.
+ */
+export const TERMINAL_ACCOUNT_STATUSES = ['blown', 'closed'] as const;
+
+export interface FirmCoverageRow {
+  firm: string;
+  configured: boolean;
+  enabled: boolean;
+  target_bench_size: number;
+  held_accounts: number;
+  active_bench_rows: number;
+}
+
+export type FirmCoverageVerdict =
+  | 'ok'
+  | 'uncovered_held'
+  | 'no_bench_rows'
+  | 'idle';
+
+export function classifyFirmCoverage(row: FirmCoverageRow): FirmCoverageVerdict {
+  if (row.held_accounts <= 0) return 'idle';
+  if (!row.configured || !row.enabled || row.target_bench_size <= 0) return 'uncovered_held';
+  if (row.active_bench_rows <= 0) return 'no_bench_rows';
+  return 'ok';
+}
+
+export function formatUncoveredHeldReason(row: FirmCoverageRow): string {
+  if (!row.configured) return 'no forward_test_config row';
+  if (!row.enabled) return 'forward_test_config.enabled = false';
+  return 'target_bench_size = 0';
+}
+
+export function uncoveredHeldFirms(rows: readonly FirmCoverageRow[]): FirmCoverageRow[] {
+  return rows
+    .filter((row) => classifyFirmCoverage(row) === 'uncovered_held')
+    .sort((a, b) => a.firm.localeCompare(b.firm));
+}
+
+/**
+ * Issue #1431 — read the complete firm coverage fleet. A full join retains firms
+ * that have purchased/held capacity but no forward_test_config row, which is the
+ * most dangerous configuration gap.
+ */
+export async function loadFirmCoverage(sql: Sql, firmFilter: string | null): Promise<FirmCoverageRow[]> {
+  return sql<FirmCoverageRow[]>`
+    WITH held AS (
+      SELECT pfa.firm, COUNT(*)::int AS held_accounts
+      FROM prop_farm_accounts pfa
+      -- postgres.js serializes a PLAIN JS array into a real text[] parameter. sql.array()
+      -- here binds the literal string "blown,closed" instead, and postgres rejects it at
+      -- RUNTIME with "malformed array literal" (issue #1431 — DB-free unit tests are blind
+      -- to it; the integration harness is what caught it).
+      WHERE COALESCE(pfa.status, '') <> ALL(${[...TERMINAL_ACCOUNT_STATUSES]}::text[])
+      GROUP BY pfa.firm
+    ),
+    active_bench AS (
+      SELECT firm, COUNT(*)::int AS active_bench_rows
+      FROM forward_test_bench
+      WHERE status IN ('testing', 'graduated')
+      GROUP BY firm
+    )
+    SELECT COALESCE(cfg.firm, held.firm) AS firm,
+           (cfg.firm IS NOT NULL) AS configured,
+           COALESCE(cfg.enabled, false) AS enabled,
+           COALESCE(cfg.target_bench_size, 0)::int AS target_bench_size,
+           COALESCE(held.held_accounts, 0)::int AS held_accounts,
+           COALESCE(active_bench.active_bench_rows, 0)::int AS active_bench_rows
+    FROM forward_test_config cfg
+    FULL OUTER JOIN held ON held.firm = cfg.firm
+    LEFT JOIN active_bench ON active_bench.firm = COALESCE(cfg.firm, held.firm)
+    WHERE ${firmFilter === null ? sql`true` : sql`COALESCE(cfg.firm, held.firm) = ${firmFilter}`}
+    ORDER BY 1
+  `;
+}
+
+/**
+ * Issue #1431 — refuse to be silent when a firm holds live prop-firm capacity but has
+ * no forward-test bench capacity configured. Returns the offending rows (empty = clean),
+ * writes one loud stderr line per offender, and (when there is at least one) emits a
+ * WARNING-severity Telegram alert.
+ */
+export async function assertHeldFirmsHaveBenchCoverage(
+  sql: Sql,
+  opts: CliOptions,
+  summary: RefreshSummary | null,
+): Promise<FirmCoverageRow[]> {
+  const offenders = uncoveredHeldFirms(await loadFirmCoverage(sql, opts.firm));
+  const messages = offenders.map((row) => {
+    // Stored WITHOUT the `refresh_bench: ` prefix — the summary consumers re-prefix it as
+    // `refresh_bench: coverage-gap: …`, and carrying the prefix here double-stamped the line.
+    const message = `🚨 UNCOVERED HELD FIRM — ${row.firm}: ${row.held_accounts} non-terminal prop_farm_accounts row(s) but ${formatUncoveredHeldReason(row)}; forward-test bench coverage is ZERO for this firm (enroll is a silent no-op). Fix: set forward_test_config.enabled = TRUE with non-zero target_bench_size/target_pa_slots/target_eval_slots for '${row.firm}'.`;
+    process.stderr.write(`refresh_bench: ${message}\n`);
+    return message;
+  });
+  if (summary !== null) summary.coverageGaps.push(...messages);
+  if (offenders.length > 0) {
+    const html = offenders
+      .map((row) => `• <b>${row.firm}</b>: ${row.held_accounts} held account(s); ${formatUncoveredHeldReason(row)}`)
+      .join('\n');
+    try {
+      await emitTelegramWarning(html);
+    } catch (error) {
+      process.stderr.write(`refresh_bench: coverage Telegram warning failed: ${(error as Error).message}\n`);
+    }
+  }
+  return offenders;
 }
 
 async function countBypassesLast7Days(sql: Sql): Promise<number> {
@@ -2445,6 +2583,9 @@ async function retireOverCapacity(sql: Sql, opts: CliOptions, summary: RefreshSu
 // ============================================================================
 
 async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  // Issue #1431 — loud-fail before enrolling: a firm holding non-terminal prop_farm_accounts
+  // rows with no bench capacity configured would otherwise enroll nothing, silently.
+  await assertHeldFirmsHaveBenchCoverage(sql, opts, summary);
   const cfgs = await loadConfig(sql, opts.firm);
   // Issue #406 — cross-firm dedup accumulator. Seed ONCE from every firm's active
   // bench rows so a winner already enrolled anywhere is not re-cloned for another
@@ -2474,7 +2615,17 @@ async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
   // reserved seat back into the established diversified flow.
   const nearVerifiedArchetypes = await loadNearVerifiedArchetypes(sql, summary);
   for (const cfg of cfgs) {
-    if (!cfg.enabled) continue;
+    if (!cfg.enabled || cfg.target_bench_size <= 0) {
+      if (opts.firm !== null) {
+        // Issue #1431 — an operator-directed `enroll --firm X` against a disabled or
+        // zero-target firm previously returned exit 0 having done nothing at all.
+        const why = !cfg.enabled ? 'forward_test_config.enabled = false' : 'target_bench_size = 0';
+        const msg = `enroll --firm ${cfg.firm} enrolled NOTHING: ${why}. Enable the firm and set a non-zero target_bench_size before enrolling.`;
+        process.stderr.write(`refresh_bench: 🚨 ${msg}\n`);
+        summary.coverageGaps.push(msg);
+      }
+      continue;
+    }
     await enrollFirm(sql, opts, summary, cfg, crossFirmEnrolledWinnerIds, sessionGate, nearVerifiedArchetypes);
   }
 }
@@ -5864,10 +6015,10 @@ async function runReconcile(sql: Sql, opts: CliOptions, summary: RefreshSummary)
 // STATUS — per-firm bench inventory
 // ============================================================================
 
-async function runStatus(sql: Sql, opts: CliOptions): Promise<void> {
-  const rows = await sql<{
+async function runStatus(sql: Sql, opts: CliOptions): Promise<number> {
+  const coverageRows = await loadFirmCoverage(sql, opts.firm);
+  const statsRows = await sql<{
     firm: string;
-    target_bench_size: number;
     target_pa_slots: number;
     target_eval_slots: number;
     testing_n: number;
@@ -5875,38 +6026,71 @@ async function runStatus(sql: Sql, opts: CliOptions): Promise<void> {
     avg_fwd_pa: number | null;
     avg_fwd_eval: number | null;
   }[]>`
-    SELECT
-      cfg.firm,
-      cfg.target_bench_size,
-      cfg.target_pa_slots,
-      cfg.target_eval_slots,
-      COUNT(*) FILTER (WHERE b.status = 'testing')::int   AS testing_n,
-      COUNT(*) FILTER (WHERE b.status = 'graduated')::int AS graduated_n,
-      AVG(b.forward_score_pa)   AS avg_fwd_pa,
-      AVG(b.forward_score_eval) AS avg_fwd_eval
+    SELECT COALESCE(cfg.firm, b.firm) AS firm,
+           COALESCE(MAX(cfg.target_pa_slots), 0)::int AS target_pa_slots,
+           COALESCE(MAX(cfg.target_eval_slots), 0)::int AS target_eval_slots,
+           COUNT(b.id) FILTER (WHERE b.status = 'testing')::int AS testing_n,
+           COUNT(b.id) FILTER (WHERE b.status = 'graduated')::int AS graduated_n,
+           AVG(b.forward_score_pa) AS avg_fwd_pa,
+           AVG(b.forward_score_eval) AS avg_fwd_eval
     FROM forward_test_config cfg
-    LEFT JOIN forward_test_bench b
-      ON b.firm = cfg.firm AND b.status IN ('testing','graduated')
-    WHERE cfg.enabled = true
-      ${opts.firm ? sql`AND cfg.firm = ${opts.firm}` : sql``}
-    GROUP BY cfg.firm, cfg.target_bench_size, cfg.target_pa_slots, cfg.target_eval_slots
-    ORDER BY cfg.firm
+    FULL OUTER JOIN forward_test_bench b
+      ON b.firm = cfg.firm AND b.status IN ('testing', 'graduated')
+    WHERE ${opts.firm === null ? sql`true` : sql`COALESCE(cfg.firm, b.firm) = ${opts.firm}`}
+    GROUP BY COALESCE(cfg.firm, b.firm)
+    ORDER BY 1
   `;
+  const statsByFirm = new Map(statsRows.map((row) => [row.firm, row]));
+  const coverageByFirm = new Map(coverageRows.map((row) => [row.firm, row]));
+  const firms = new Set([...coverageByFirm.keys(), ...statsByFirm.keys()]);
+  const rows = [...firms].sort().map((firm) => {
+    const coverage = coverageByFirm.get(firm) ?? {
+      firm,
+      configured: false,
+      enabled: false,
+      target_bench_size: 0,
+      held_accounts: 0,
+      active_bench_rows: 0,
+    } satisfies FirmCoverageRow;
+    const stats = statsByFirm.get(firm);
+    return {
+      firm,
+      target_bench_size: coverage.target_bench_size,
+      target_pa_slots: stats?.target_pa_slots ?? 0,
+      target_eval_slots: stats?.target_eval_slots ?? 0,
+      testing_n: stats?.testing_n ?? 0,
+      graduated_n: stats?.graduated_n ?? 0,
+      avg_fwd_pa: stats?.avg_fwd_pa ?? null,
+      avg_fwd_eval: stats?.avg_fwd_eval ?? null,
+      configured: coverage.configured,
+      enabled: coverage.enabled,
+      held_accounts: coverage.held_accounts,
+      active_bench_rows: coverage.active_bench_rows,
+      verdict: classifyFirmCoverage(coverage),
+    };
+  });
 
   if (opts.json) {
     process.stdout.write(JSON.stringify(rows, null, 2) + '\n');
-    return;
+  } else {
+    process.stdout.write('firm        target  pa_target  eval_target  testing  graduated  avg_fwd_pa  avg_fwd_eval  held  enabled  verdict\n');
+    process.stdout.write('---------- ------- ---------- ------------ -------- ---------- ----------- ------------- ----- -------- ----------------\n');
+    for (const r of rows) {
+      const pa = r.avg_fwd_pa === null ? '   n/a' : Number(r.avg_fwd_pa).toFixed(3);
+      const ev = r.avg_fwd_eval === null ? '   n/a' : Number(r.avg_fwd_eval).toFixed(3);
+      process.stdout.write(
+        `${r.firm.padEnd(10)}  ${String(r.target_bench_size).padStart(5)}  ${String(r.target_pa_slots).padStart(8)}  ${String(r.target_eval_slots).padStart(10)}  ${String(r.testing_n).padStart(7)}  ${String(r.graduated_n).padStart(9)}  ${pa.padStart(10)}  ${ev.padStart(12)}  ${String(r.held_accounts).padStart(4)}  ${r.enabled ? 't' : 'f'}       ${r.verdict}\n`,
+      );
+    }
   }
 
-  process.stdout.write('firm        target  pa_target  eval_target  testing  graduated  avg_fwd_pa  avg_fwd_eval\n');
-  process.stdout.write('---------- ------- ---------- ------------ -------- ---------- ----------- -------------\n');
-  for (const r of rows) {
-    const pa = r.avg_fwd_pa === null ? '   n/a' : Number(r.avg_fwd_pa).toFixed(3);
-    const ev = r.avg_fwd_eval === null ? '   n/a' : Number(r.avg_fwd_eval).toFixed(3);
-    process.stdout.write(
-      `${r.firm.padEnd(10)}  ${String(r.target_bench_size).padStart(5)}  ${String(r.target_pa_slots).padStart(8)}  ${String(r.target_eval_slots).padStart(10)}  ${String(r.testing_n).padStart(7)}  ${String(r.graduated_n).padStart(9)}  ${pa.padStart(10)}  ${ev.padStart(12)}\n`
-    );
+  const offenders = await assertHeldFirmsHaveBenchCoverage(sql, opts, null);
+  for (const row of coverageRows) {
+    if (classifyFirmCoverage(row) === 'no_bench_rows') {
+      process.stderr.write(`refresh_bench: ⚠ ${row.firm} has held accounts but ZERO active bench rows\n`);
+    }
   }
+  return offenders.length > 0 ? COVERAGE_GAP_EXIT_CODE : 0;
 }
 
 // ============================================================================
@@ -5998,6 +6182,9 @@ async function runSingleStep(sql: Sql, opts: CliOptions): Promise<number> {
       for (const errMsg of s.errors) {
         process.stderr.write(`refresh_bench: error: ${errMsg}\n`);
       }
+      for (const coverageGap of s.coverageGaps) {
+        process.stderr.write(`refresh_bench: coverage-gap: ${coverageGap}\n`);
+      }
       return exitCode;
     }
     default:
@@ -6013,8 +6200,12 @@ async function runSingleStep(sql: Sql, opts: CliOptions): Promise<number> {
   for (const errMsg of s.errors) {
     process.stderr.write(`refresh_bench: error: ${errMsg}\n`);
   }
-  // Exit code driven by SYSTEMIC errors only; per-row skips are non-fatal.
-  return s.errors.length > 0 ? 5 : 0;
+  for (const coverageGap of s.coverageGaps) {
+    process.stderr.write(`refresh_bench: coverage-gap: ${coverageGap}\n`);
+  }
+  // Systemic errors outrank coverage configuration alarms; per-row skips are non-fatal.
+  if (s.errors.length > 0) return 5;
+  return s.coverageGaps.length > 0 ? COVERAGE_GAP_EXIT_CODE : 0;
 }
 
 export function freshSummary(opts: CliOptions): RefreshSummary {
@@ -6032,6 +6223,7 @@ export function freshSummary(opts: CliOptions): RefreshSummary {
     promotions: [],
     reservedSlices: [],
     errors: [],
+    coverageGaps: [],
     rowErrors: [],
     bypassCount: 0,
   };
@@ -6216,7 +6408,7 @@ async function main(): Promise<number> {
   let exitCode = 0;
   try {
     if (opts.command === 'status') {
-      await runStatus(sql, opts);
+      exitCode = await runStatus(sql, opts);
     } else if (opts.command === 'full') {
       const s = await runFull(sql, opts);
       if (opts.json) process.stdout.write(JSON.stringify(s, null, 2) + '\n');
@@ -6225,6 +6417,9 @@ async function main(): Promise<number> {
       // the 2026-05-31 exit-5 regression this split fixes.
       for (const rowErr of s.rowErrors) {
         process.stderr.write(`refresh_bench: row-skip (non-fatal): ${rowErr}\n`);
+      }
+      for (const coverageGap of s.coverageGaps) {
+        process.stderr.write(`refresh_bench: coverage-gap: ${coverageGap}\n`);
       }
       if (s.errors.length > 0) {
         // SYSTEMIC failures only — emit to stderr so the cron wrapper's FAILED
@@ -6235,6 +6430,8 @@ async function main(): Promise<number> {
           process.stderr.write(`refresh_bench: error: ${errMsg}\n`);
         }
         exitCode = 5;
+      } else if (s.coverageGaps.length > 0) {
+        exitCode = COVERAGE_GAP_EXIT_CODE;
       }
     } else {
       exitCode = await runSingleStep(sql, opts);

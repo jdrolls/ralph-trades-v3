@@ -127,6 +127,19 @@ set -e
 grep -Fq 'forward-test-bench-refresh FAILED' "$WORK/curl.log" || die "Case2 — refresh failure Telegram missing"
 ok "Case2 — refresh failure skips catalog verification and allocator"
 
+# #1431 configuration alarms remain loud but must not starve catalog verification or allocation.
+set +e
+run_case 7 0 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 7 ] || die "Case2b — coverage gap should propagate exit 7 after downstream work (got $RC)"
+grep -Fq 'archetype_catalog_export.py' "$WORK/bun.log" || die "Case2b — catalog export was not invoked after coverage gap"
+grep -Fq 'archetype_catalog_snapshot.py' "$WORK/bun.log" || die "Case2b — catalog snapshot was not invoked after coverage gap"
+grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case2b — allocator was not invoked after coverage gap"
+grep -Fq 'UNCOVERED HELD FIRM' "$WORK/curl.log" || die "Case2b — coverage-gap Telegram missing"
+! grep -Fq 'forward-test-bench-refresh FAILED' "$WORK/curl.log" || die "Case2b — generic failure Telegram sent for coverage gap"
+ok "Case2b — coverage gap completes downstream catalog and allocator work before reporting exit 7"
+
 # The allocator remains mandatory after successful content verification.
 set +e
 run_case 0 42 0 0 0 0 >/dev/null 2>&1
