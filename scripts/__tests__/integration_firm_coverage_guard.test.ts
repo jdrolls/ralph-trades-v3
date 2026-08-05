@@ -46,6 +46,9 @@ beforeAll(async () => {
 });
 
 afterEach(async () => {
+  await sql`DELETE FROM forward_test_bench`;
+  await sql`DELETE FROM sim_accounts`;
+  await sql`DELETE FROM winners`;
   await sql`DELETE FROM prop_farm_accounts`;
   await sql`DELETE FROM forward_test_config`;
 });
@@ -70,10 +73,31 @@ async function seedLiveConfigShape(): Promise<void> {
   }
 }
 
-async function seedAccount(firm: string, status: string, name: string): Promise<void> {
+async function seedAccount(firm: string, status: string, name: string, ageHours?: number): Promise<void> {
   await sql`
     INSERT INTO prop_farm_accounts (firm, account_name, account_size, status, drawdown_type)
     VALUES (${firm}, ${name}, 50000, ${status}, 'trailing')
+  `;
+  if (ageHours !== undefined) {
+    await sql`
+      UPDATE prop_farm_accounts
+         SET created_at = (now() AT TIME ZONE 'UTC') - make_interval(hours => ${ageHours})
+       WHERE firm = ${firm} AND account_name = ${name}
+    `;
+  }
+}
+
+async function seedBenchRow(firm: string, status: 'testing' | 'graduated' | 'retired', tag: string): Promise<void> {
+  const [winner] = await sql<{ id: string }[]>`INSERT INTO winners DEFAULT VALUES RETURNING id`;
+  const [account] = await sql<{ id: number }[]>`
+    INSERT INTO sim_accounts (name, tradovate_account_id) VALUES (${tag}, ${tag}) RETURNING id
+  `;
+  await sql`
+    INSERT INTO forward_test_bench (winner_id, firm, sim_account_id, status, retire_reason,
+                                    backtest_expectancy_per_trade, backtest_training_end_date, retired_at)
+    VALUES (${winner.id}, ${firm}, ${account.id}, ${status},
+            ${status === 'retired' ? 'decay' : null}, 10.0, '2026-01-01',
+            ${status === 'retired' ? new Date() : null})
   `;
 }
 
@@ -179,5 +203,58 @@ describe('#1431 — held firms without bench capacity fail loudly', () => {
     expect(after.code).toBe(0);
     // Capacity configured but zero bench rows yet: visible warning, NOT a failure.
     expect(after.stderr).toContain('lucid has held accounts but ZERO active bench rows');
+  });
+});
+
+describe('#1441 — zero active bench coverage is loud after history/grace evaluation', () => {
+  test('decayed bench → status exits 7', async () => {
+    await seedLiveConfigShape();
+    await seedAccount('apex', 'eval', 'APEX-1');
+    await seedBenchRow('apex', 'retired', 'APEX-RETIRED');
+
+    const r = runRefreshBench(['status']);
+    expect(r.code).toBe(COVERAGE_GAP_EXIT_CODE);
+    expect(r.stderr).toContain('BENCH DECAYED TO ZERO — apex');
+  });
+
+  test('decayed bench → nightly enroll path is loud too', async () => {
+    await seedLiveConfigShape();
+    await seedAccount('apex', 'eval', 'APEX-1');
+    await seedBenchRow('apex', 'retired', 'APEX-RETIRED');
+
+    const r = runRefreshBench(['enroll', '--firm', 'apex', '--dry-run', '--no-coverage']);
+    expect(r.code).toBe(COVERAGE_GAP_EXIT_CODE);
+    expect(r.stderr).toContain('BENCH DECAYED TO ZERO — apex');
+    expect(r.stderr).toContain('enroll SKIPPED for apex');
+  });
+
+  test('never seeded within grace stays exit 0', async () => {
+    await seedLiveConfigShape();
+    await seedAccount('apex', 'eval', 'APEX-1');
+
+    const r = runRefreshBench(['status']);
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain('apex has held accounts but ZERO active bench rows (never seeded; within the 48h grace window)');
+  });
+
+  test('never seeded past grace exits 7', async () => {
+    await seedLiveConfigShape();
+    await seedAccount('apex', 'eval', 'APEX-1', 72);
+
+    const r = runRefreshBench(['status']);
+    expect(r.code).toBe(COVERAGE_GAP_EXIT_CODE);
+    expect(r.stderr).toContain('FIRM NEVER SEEDED — apex');
+  });
+
+  test('an active bench row clears the coverage gap', async () => {
+    await seedLiveConfigShape();
+    await seedAccount('apex', 'eval', 'APEX-1', 72);
+    await seedBenchRow('apex', 'testing', 'APEX-TESTING');
+
+    const r = runRefreshBench(['status']);
+    expect(r.code).toBe(0);
+    expect(r.stderr).not.toContain('COVERAGE GAP');
+    expect(r.stderr).not.toContain('DECAYED');
+    expect(r.stderr).not.toContain('NEVER SEEDED');
   });
 });

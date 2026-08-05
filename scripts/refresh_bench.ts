@@ -25,7 +25,7 @@ import {
 } from './auto_bump.ts';
 
 /**
- * Issue #1431 — a firm-coverage gap is a CONFIGURATION alarm, not a pipeline failure:
+ * Issue #1431/#1441 — a firm-coverage gap is an operational coverage alarm, not a pipeline failure:
  * every bench step still ran correctly. It gets its own exit code so the nightly
  * wrapper can page loudly WITHOUT skipping the downstream catalog/allocator steps the
  * way a generic exit-5 abort does. Systemic errors (exit 5) still outrank it.
@@ -461,9 +461,9 @@ interface RefreshSummary {
    */
   errors: string[];
   /**
-   * Issue #1431 — firms holding non-terminal prop_farm_accounts rows with no
-   * forward-test bench capacity. Drives COVERAGE_GAP_EXIT_CODE, never exit 5:
-   * the pipeline itself succeeded, the fleet configuration did not.
+   * Issue #1431/#1441 — firms holding non-terminal prop_farm_accounts rows with no
+   * forward-test bench coverage. Drives COVERAGE_GAP_EXIT_CODE, never exit 5:
+   * the pipeline itself succeeded, the fleet coverage did not.
    */
   coverageGaps: string[];
   /**
@@ -693,8 +693,8 @@ Commands:
   promote           Promote execution-verified + edge-validated bench rows; auto-fill free verification seats
   full              All of the above in sequence (update -> retire -> enroll -> rotate -> graduate -> promote)
   status            Print per-firm bench inventory; exits 7 when held non-terminal prop-firm accounts
-                    lack configured forward-test bench capacity (issue #1431). enroll/full also exit 7
-                    for this configuration gap; exit 5 remains reserved for systemic pipeline errors.
+                    lack forward-test bench coverage (issue #1431/#1441). enroll/full also exit 7
+                    for this coverage gap; exit 5 remains reserved for systemic pipeline errors.
 
 Options:
   --firm <firm>                Limit to one firm (default: all enabled firms in forward_test_config)
@@ -1792,6 +1792,16 @@ async function loadActiveBenchRows(sql: Sql, firmFilter: string | null): Promise
  */
 export const TERMINAL_ACCOUNT_STATUSES = ['blown', 'closed'] as const;
 
+/**
+ * Issue #1441 — a firm whose bench has NEVER been seeded legitimately sits at zero active
+ * bench rows for a short while after its config is enabled, so it gets a grace window keyed
+ * off how long we have actually held capacity there. A DECAYED firm (it had bench rows and
+ * they all retired) gets NO grace: nothing will refill it unattended, because enrollFirm's
+ * first-run guard returns unless --first-run --confirm is passed and the nightly wrapper
+ * never passes it.
+ */
+export const NEVER_SEEDED_GRACE_HOURS = 48;
+
 export interface FirmCoverageRow {
   firm: string;
   configured: boolean;
@@ -1799,19 +1809,27 @@ export interface FirmCoverageRow {
   target_bench_size: number;
   held_accounts: number;
   active_bench_rows: number;
+  /** Every forward_test_bench row for the firm, ANY status — proof the firm was ever seeded. */
+  ever_bench_rows: number;
+  /** Age in hours of the OLDEST non-terminal prop_farm_accounts row; null when no held rows
+   *  (or the row carries no created_at). Computed IN SQL against `now() AT TIME ZONE 'UTC'`
+   *  because created_at is a naive-UTC `timestamp without time zone` and postgres.js would
+   *  otherwise parse it into a Date using the CLIENT's local timezone. */
+  held_account_age_hours: number | null;
 }
 
 export type FirmCoverageVerdict =
   | 'ok'
   | 'uncovered_held'
-  | 'no_bench_rows'
+  | 'bench_decayed'
+  | 'never_seeded'
   | 'idle';
 
 export function classifyFirmCoverage(row: FirmCoverageRow): FirmCoverageVerdict {
   if (row.held_accounts <= 0) return 'idle';
   if (!row.configured || !row.enabled || row.target_bench_size <= 0) return 'uncovered_held';
-  if (row.active_bench_rows <= 0) return 'no_bench_rows';
-  return 'ok';
+  if (row.active_bench_rows > 0) return 'ok';
+  return row.ever_bench_rows > 0 ? 'bench_decayed' : 'never_seeded';
 }
 
 export function formatUncoveredHeldReason(row: FirmCoverageRow): string {
@@ -1827,6 +1845,54 @@ export function uncoveredHeldFirms(rows: readonly FirmCoverageRow[]): FirmCovera
 }
 
 /**
+ * A never-seeded firm is an offender only once we have held capacity there longer than the
+ * grace window. A NULL age cannot be aged, so it counts as OLD (loud) — same "unknown defaults
+ * to loud" rule #1431 used for the held-status set.
+ */
+export function isNeverSeededOffender(
+  row: FirmCoverageRow,
+  graceHours: number = NEVER_SEEDED_GRACE_HOURS,
+): boolean {
+  return row.held_account_age_hours === null || row.held_account_age_hours >= graceHours;
+}
+
+/** Every firm whose coverage gap must page: uncovered_held, bench_decayed, and grace-expired
+ *  never_seeded. Sorted by firm. */
+export function benchCoverageOffenders(
+  rows: readonly FirmCoverageRow[],
+  graceHours: number = NEVER_SEEDED_GRACE_HOURS,
+): FirmCoverageRow[] {
+  return rows
+    .filter((row) => {
+      const verdict = classifyFirmCoverage(row);
+      return verdict === 'uncovered_held'
+        || verdict === 'bench_decayed'
+        || (verdict === 'never_seeded' && isNeverSeededOffender(row, graceHours));
+    })
+    .sort((a, b) => a.firm.localeCompare(b.firm));
+}
+
+/** One loud line per offender, keyed off its verdict. Throws on a non-offending verdict —
+ *  it is a programming error to format a clean firm as a gap. */
+export function formatCoverageGapMessage(
+  row: FirmCoverageRow,
+  graceHours: number = NEVER_SEEDED_GRACE_HOURS,
+): string {
+  const verdict = classifyFirmCoverage(row);
+  if (verdict === 'uncovered_held') {
+    return `🚨 UNCOVERED HELD FIRM — ${row.firm}: ${row.held_accounts} non-terminal prop_farm_accounts row(s) but ${formatUncoveredHeldReason(row)}; forward-test bench coverage is ZERO for this firm (enroll is a silent no-op). Fix: set forward_test_config.enabled = TRUE with non-zero target_bench_size/target_pa_slots/target_eval_slots for '${row.firm}'.`;
+  }
+  if (verdict === 'bench_decayed') {
+    return `🚨 BENCH DECAYED TO ZERO — ${row.firm}: ${row.held_accounts} non-terminal prop_farm_accounts row(s) and forward_test_config enabled (target_bench_size=${row.target_bench_size}), but ZERO active forward_test_bench rows (${row.ever_bench_rows} retired/failed row(s) on record). The nightly path will NOT refill it: enrollFirm's first-run guard returns unless --first-run --confirm is passed. Fix: bun scripts/refresh_bench.ts enroll --firm ${row.firm} --first-run --confirm.`;
+  }
+  if (verdict === 'never_seeded' && isNeverSeededOffender(row, graceHours)) {
+    const age = row.held_account_age_hours === null ? 'an unknown duration' : `${Math.floor(row.held_account_age_hours)}h`;
+    return `🚨 FIRM NEVER SEEDED — ${row.firm}: held capacity for ${age} with ZERO forward_test_bench rows EVER (grace ${graceHours}h elapsed). Fix: bun scripts/refresh_bench.ts enroll --firm ${row.firm} --first-run --confirm.`;
+  }
+  throw new Error(`Cannot format coverage gap for non-offending firm ${row.firm} (${verdict})`);
+}
+
+/**
  * Issue #1431 — read the complete firm coverage fleet. A full join retains firms
  * that have purchased/held capacity but no forward_test_config row, which is the
  * most dangerous configuration gap.
@@ -1834,7 +1900,12 @@ export function uncoveredHeldFirms(rows: readonly FirmCoverageRow[]): FirmCovera
 export async function loadFirmCoverage(sql: Sql, firmFilter: string | null): Promise<FirmCoverageRow[]> {
   return sql<FirmCoverageRow[]>`
     WITH held AS (
-      SELECT pfa.firm, COUNT(*)::int AS held_accounts
+      SELECT pfa.firm,
+             COUNT(*)::int AS held_accounts,
+             -- created_at is naive UTC; compare against a naive-UTC now() so the answer does
+             -- not depend on the server's or the client's timezone (#1441).
+             EXTRACT(EPOCH FROM ((now() AT TIME ZONE 'UTC') - MIN(pfa.created_at)))::float8 / 3600.0
+               AS held_account_age_hours
       FROM prop_farm_accounts pfa
       -- postgres.js serializes a PLAIN JS array into a real text[] parameter. sql.array()
       -- here binds the literal string "blown,closed" instead, and postgres rejects it at
@@ -1843,10 +1914,11 @@ export async function loadFirmCoverage(sql: Sql, firmFilter: string | null): Pro
       WHERE COALESCE(pfa.status, '') <> ALL(${[...TERMINAL_ACCOUNT_STATUSES]}::text[])
       GROUP BY pfa.firm
     ),
-    active_bench AS (
-      SELECT firm, COUNT(*)::int AS active_bench_rows
+    bench AS (
+      SELECT firm,
+             (COUNT(*) FILTER (WHERE status IN ('testing','graduated')))::int AS active_bench_rows,
+             COUNT(*)::int AS ever_bench_rows
       FROM forward_test_bench
-      WHERE status IN ('testing', 'graduated')
       GROUP BY firm
     )
     SELECT COALESCE(cfg.firm, held.firm) AS firm,
@@ -1854,18 +1926,20 @@ export async function loadFirmCoverage(sql: Sql, firmFilter: string | null): Pro
            COALESCE(cfg.enabled, false) AS enabled,
            COALESCE(cfg.target_bench_size, 0)::int AS target_bench_size,
            COALESCE(held.held_accounts, 0)::int AS held_accounts,
-           COALESCE(active_bench.active_bench_rows, 0)::int AS active_bench_rows
+           COALESCE(bench.active_bench_rows, 0)::int AS active_bench_rows,
+           COALESCE(bench.ever_bench_rows, 0)::int AS ever_bench_rows,
+           held.held_account_age_hours AS held_account_age_hours
     FROM forward_test_config cfg
     FULL OUTER JOIN held ON held.firm = cfg.firm
-    LEFT JOIN active_bench ON active_bench.firm = COALESCE(cfg.firm, held.firm)
+    LEFT JOIN bench ON bench.firm = COALESCE(cfg.firm, held.firm)
     WHERE ${firmFilter === null ? sql`true` : sql`COALESCE(cfg.firm, held.firm) = ${firmFilter}`}
     ORDER BY 1
   `;
 }
 
 /**
- * Issue #1431 — refuse to be silent when a firm holds live prop-firm capacity but has
- * no forward-test bench capacity configured. Returns the offending rows (empty = clean),
+ * Issue #1431/#1441 — refuse to be silent when a firm holds live prop-firm capacity but has
+ * no forward-test bench coverage. Returns the offending rows (empty = clean),
  * writes one loud stderr line per offender, and (when there is at least one) emits a
  * WARNING-severity Telegram alert.
  */
@@ -1873,19 +1947,28 @@ export async function assertHeldFirmsHaveBenchCoverage(
   sql: Sql,
   opts: CliOptions,
   summary: RefreshSummary | null,
+  rows?: readonly FirmCoverageRow[],
 ): Promise<FirmCoverageRow[]> {
-  const offenders = uncoveredHeldFirms(await loadFirmCoverage(sql, opts.firm));
+  const offenders = benchCoverageOffenders(rows ?? await loadFirmCoverage(sql, opts.firm));
   const messages = offenders.map((row) => {
     // Stored WITHOUT the `refresh_bench: ` prefix — the summary consumers re-prefix it as
     // `refresh_bench: coverage-gap: …`, and carrying the prefix here double-stamped the line.
-    const message = `🚨 UNCOVERED HELD FIRM — ${row.firm}: ${row.held_accounts} non-terminal prop_farm_accounts row(s) but ${formatUncoveredHeldReason(row)}; forward-test bench coverage is ZERO for this firm (enroll is a silent no-op). Fix: set forward_test_config.enabled = TRUE with non-zero target_bench_size/target_pa_slots/target_eval_slots for '${row.firm}'.`;
+    const message = formatCoverageGapMessage(row);
     process.stderr.write(`refresh_bench: ${message}\n`);
     return message;
   });
   if (summary !== null) summary.coverageGaps.push(...messages);
   if (offenders.length > 0) {
     const html = offenders
-      .map((row) => `• <b>${row.firm}</b>: ${row.held_accounts} held account(s); ${formatUncoveredHeldReason(row)}`)
+      .map((row) => {
+        const verdict = classifyFirmCoverage(row);
+        const reason = verdict === 'uncovered_held'
+          ? formatUncoveredHeldReason(row)
+          : verdict === 'bench_decayed'
+            ? `bench decayed to zero (${row.ever_bench_rows} retired row(s))`
+            : 'never seeded';
+        return `• <b>${row.firm}</b> [${verdict}]: ${row.held_accounts} held account(s); ${reason}`;
+      })
       .join('\n');
     try {
       await emitTelegramWarning(html);
@@ -2583,9 +2666,11 @@ async function retireOverCapacity(sql: Sql, opts: CliOptions, summary: RefreshSu
 // ============================================================================
 
 async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
-  // Issue #1431 — loud-fail before enrolling: a firm holding non-terminal prop_farm_accounts
-  // rows with no bench capacity configured would otherwise enroll nothing, silently.
-  await assertHeldFirmsHaveBenchCoverage(sql, opts, summary);
+  // Issue #1431/#1441 — loud-fail before enrolling: a firm holding non-terminal
+  // prop_farm_accounts rows with no coverage would otherwise enroll nothing, silently.
+  const coverageRows = await loadFirmCoverage(sql, opts.firm);
+  await assertHeldFirmsHaveBenchCoverage(sql, opts, summary, coverageRows);
+  const coverageByFirm = new Map(coverageRows.map((row) => [row.firm, row]));
   const cfgs = await loadConfig(sql, opts.firm);
   // Issue #406 — cross-firm dedup accumulator. Seed ONCE from every firm's active
   // bench rows so a winner already enrolled anywhere is not re-cloned for another
@@ -2626,7 +2711,7 @@ async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
       }
       continue;
     }
-    await enrollFirm(sql, opts, summary, cfg, crossFirmEnrolledWinnerIds, sessionGate, nearVerifiedArchetypes);
+    await enrollFirm(sql, opts, summary, cfg, crossFirmEnrolledWinnerIds, sessionGate, nearVerifiedArchetypes, coverageByFirm.get(cfg.firm) ?? null);
   }
 }
 
@@ -3098,6 +3183,7 @@ async function enrollFirm(
   crossFirmEnrolledWinnerIds?: Set<string>,
   sessionGate?: SessionGate | null,
   nearVerifiedArchetypes: ReadonlyMap<string, NearVerifiedArchetype> = new Map(),
+  coverageRow: FirmCoverageRow | null = null,
 ): Promise<void> {
   const targetTotal = opts.maxBenchPerFirm ?? cfg.target_bench_size;
   if (opts.maxBenchPerFirm && opts.maxBenchPerFirm > cfg.target_bench_size && !opts.force) {
@@ -3132,7 +3218,17 @@ async function enrollFirm(
 
   // First-run guard.
   if (totalActive === 0 && !opts.confirm) {
-    process.stderr.write(`refresh_bench: firm=${cfg.firm} has zero active bench rows; pass --first-run --confirm to seed.\n`);
+    const held = coverageRow?.held_accounts ?? 0;
+    if (held > 0) {
+      // #1441 — this silent return is WHY a decayed firm never refills unattended. When the
+      // firm actually holds non-terminal capacity, the no-op has to reach the coverage-gap
+      // channel (exit 7 + nightly page), not just stderr.
+      const msg = `enroll SKIPPED for ${cfg.firm}: ${held} non-terminal prop_farm_accounts row(s) held but zero enrollable bench rows — the first-run guard returns unless --first-run --confirm is passed, so the nightly path will NOT refill this firm. Run: bun scripts/refresh_bench.ts enroll --firm ${cfg.firm} --first-run --confirm.`;
+      process.stderr.write(`refresh_bench: 🚨 ${msg}\n`);
+      summary.coverageGaps.push(msg);
+    } else {
+      process.stderr.write(`refresh_bench: firm=${cfg.firm} has zero active bench rows; pass --first-run --confirm to seed.\n`);
+    }
     return;
   }
 
@@ -6051,6 +6147,8 @@ async function runStatus(sql: Sql, opts: CliOptions): Promise<number> {
       target_bench_size: 0,
       held_accounts: 0,
       active_bench_rows: 0,
+      ever_bench_rows: 0,
+      held_account_age_hours: null,
     } satisfies FirmCoverageRow;
     const stats = statsByFirm.get(firm);
     return {
@@ -6066,6 +6164,8 @@ async function runStatus(sql: Sql, opts: CliOptions): Promise<number> {
       enabled: coverage.enabled,
       held_accounts: coverage.held_accounts,
       active_bench_rows: coverage.active_bench_rows,
+      ever_bench_rows: coverage.ever_bench_rows,
+      held_account_age_hours: coverage.held_account_age_hours,
       verdict: classifyFirmCoverage(coverage),
     };
   });
@@ -6084,10 +6184,12 @@ async function runStatus(sql: Sql, opts: CliOptions): Promise<number> {
     }
   }
 
-  const offenders = await assertHeldFirmsHaveBenchCoverage(sql, opts, null);
+  const offenders = await assertHeldFirmsHaveBenchCoverage(sql, opts, null, coverageRows);
   for (const row of coverageRows) {
-    if (classifyFirmCoverage(row) === 'no_bench_rows') {
-      process.stderr.write(`refresh_bench: ⚠ ${row.firm} has held accounts but ZERO active bench rows\n`);
+    if (classifyFirmCoverage(row) === 'never_seeded' && !isNeverSeededOffender(row)) {
+      process.stderr.write(
+        `refresh_bench: ⚠ ${row.firm} has held accounts but ZERO active bench rows (never seeded; within the ${NEVER_SEEDED_GRACE_HOURS}h grace window)\n`,
+      );
     }
   }
   return offenders.length > 0 ? COVERAGE_GAP_EXIT_CODE : 0;
