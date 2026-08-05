@@ -116,6 +116,24 @@ broker-side joins from returning.
 This review answers #1414 item 5 and needs no code, but living only in a GitHub
 comment made it invisible to the repo.
 
+**Counts are an as-of-2026-08-04 snapshot; the population is still growing.**
+Re-probed 2026-08-05 the total was **833** (`telegram_sent` 527 across 30
+strategies, through 2026-08-05). The load-bearing figure — the 306 empty-`action_taken`
+rows spanning 2026-07-13→2026-08-03 — was unchanged, as was the zero-bench result.
+Reproduce with:
+
+```sql
+SELECT CASE WHEN sa.role='bench' THEN 'bench' ELSE 'live' END AS cohort,
+       COALESCE(NULLIF(r.action_taken,''),'(empty)') AS act,
+       count(*) AS n, count(DISTINCT r.strategy_id) AS strategies,
+       min(r.detected_at)::date AS lo, max(r.detected_at)::date AS hi
+  FROM nt_rejection_events r
+  LEFT JOIN sim_accounts sa
+         ON r.sim_account = COALESCE(sa.broker_account_name, sa.name)
+ WHERE r.event_type='follower_divergence'
+ GROUP BY 1,2 ORDER BY 1,2;
+```
+
 - All 817 `follower_divergence` rows since 2026-05-04 are the **LIVE** cohort;
   zero are bench rows.
 - 511 rows have `action_taken='telegram_sent'`: the naked
