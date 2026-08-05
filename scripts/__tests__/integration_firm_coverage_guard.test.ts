@@ -24,6 +24,7 @@
 import { describe, expect, test, beforeAll, afterAll, afterEach } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import postgres from 'postgres';
+import { COVERAGE_GAP_EXIT_CODE } from '../refresh_bench.ts';
 
 const TEST_DB_URL = 'postgres://ralph:ralph@127.0.0.1:55432/ralph';
 const REFRESH_BENCH = 'scripts/refresh_bench.ts';
@@ -89,7 +90,6 @@ function runRefreshBench(args: string[], scriptPath: string = REFRESH_BENCH): { 
       POSTGRES_DB: 'ralph',
       POSTGRES_USER: 'ralph',
       POSTGRES_PASSWORD: 'ralph',
-      REFRESH_BENCH_EMIT_TELEGRAM: '0',
     },
     encoding: 'utf8',
     timeout: 90_000,
@@ -113,22 +113,22 @@ describe('#1431 — held firms without bench capacity fail loudly', () => {
     expect(r.stdout).toContain('held');
   });
 
-  test('purchased lucid eval account → status exits 5 with a loud uncovered-held line', async () => {
+  test('purchased lucid eval account → status exits 7 with a loud uncovered-held line', async () => {
     await seedLiveConfigShape();
     await seedAccount('lucid', 'eval', 'LUCID-1');
 
     const r = runRefreshBench(['status']);
-    expect(r.code).toBe(5);
+    expect(r.code).toBe(COVERAGE_GAP_EXIT_CODE);
     expect(r.stderr).toContain('UNCOVERED HELD FIRM — lucid');
     expect(r.stderr).toContain('forward_test_config.enabled = false');
   });
 
-  test('enroll --firm lucid → exits 5 instead of silently enrolling nothing', async () => {
+  test('enroll --firm lucid → exits 7 instead of silently enrolling nothing', async () => {
     await seedLiveConfigShape();
     await seedAccount('lucid', 'eval', 'LUCID-1');
 
     const r = runRefreshBench(['enroll', '--firm', 'lucid', '--dry-run', '--no-coverage']);
-    expect(r.code).toBe(5);
+    expect(r.code).toBe(COVERAGE_GAP_EXIT_CODE);
     expect(r.stderr).toContain('UNCOVERED HELD FIRM — lucid');
     expect(r.stderr).toContain('enroll --firm lucid enrolled NOTHING');
   });
@@ -138,7 +138,7 @@ describe('#1431 — held firms without bench capacity fail loudly', () => {
     await seedAccount('blusky', 'pa_active', 'BLU-1');
 
     const r = runRefreshBench(['status']);
-    expect(r.code).toBe(5);
+    expect(r.code).toBe(COVERAGE_GAP_EXIT_CODE);
     expect(r.stderr).toContain('UNCOVERED HELD FIRM — blusky');
     expect(r.stderr).toContain('no forward_test_config row');
   });
@@ -159,7 +159,7 @@ describe('#1431 — held firms without bench capacity fail loudly', () => {
       await seedLiveConfigShape();
       await seedAccount('lucid', status, `LUCID-${status}`);
       const r = runRefreshBench(['status']);
-      expect({ status, code: r.code }).toEqual({ status, code: 5 });
+      expect({ status, code: r.code }).toEqual({ status, code: COVERAGE_GAP_EXIT_CODE });
       await sql`DELETE FROM prop_farm_accounts`;
       await sql`DELETE FROM forward_test_config`;
     }
@@ -168,7 +168,7 @@ describe('#1431 — held firms without bench capacity fail loudly', () => {
   test('flipping the firm on clears the failure (the guard is self-resolving)', async () => {
     await seedLiveConfigShape();
     await seedAccount('lucid', 'eval', 'LUCID-1');
-    expect(runRefreshBench(['status']).code).toBe(5);
+    expect(runRefreshBench(['status']).code).toBe(COVERAGE_GAP_EXIT_CODE);
 
     await sql`
       UPDATE forward_test_config

@@ -24,6 +24,14 @@ import {
   type WaitingCandidate,
 } from './auto_bump.ts';
 
+/**
+ * Issue #1431 — a firm-coverage gap is a CONFIGURATION alarm, not a pipeline failure:
+ * every bench step still ran correctly. It gets its own exit code so the nightly
+ * wrapper can page loudly WITHOUT skipping the downstream catalog/allocator steps the
+ * way a generic exit-5 abort does. Systemic errors (exit 5) still outrank it.
+ */
+export const COVERAGE_GAP_EXIT_CODE = 7;
+
 // ============================================================================
 // TYPES — explicit, no implicit any
 // ============================================================================
@@ -453,6 +461,12 @@ interface RefreshSummary {
    */
   errors: string[];
   /**
+   * Issue #1431 — firms holding non-terminal prop_farm_accounts rows with no
+   * forward-test bench capacity. Drives COVERAGE_GAP_EXIT_CODE, never exit 5:
+   * the pipeline itself succeeded, the fleet configuration did not.
+   */
+  coverageGaps: string[];
+  /**
    * NON-FATAL, per-row / per-firm skips — one bad bench row or firm logged and
    * skipped so the rest of the refresh still runs. A non-empty `rowErrors[]`
    * MUST NOT fail the cron (issue: 2026-05-31 exit 5 where one overflowing row
@@ -678,8 +692,9 @@ Commands:
                     run --dry-run first, then apply with --wipe-bench if the plan says so.
   promote           Promote execution-verified + edge-validated bench rows; auto-fill free verification seats
   full              All of the above in sequence (update -> retire -> enroll -> rotate -> graduate -> promote)
-  status            Print per-firm bench inventory; exits 5 when held non-terminal prop-firm accounts
-                    lack configured forward-test bench capacity (issue #1431)
+  status            Print per-firm bench inventory; exits 7 when held non-terminal prop-firm accounts
+                    lack configured forward-test bench capacity (issue #1431). enroll/full also exit 7
+                    for this configuration gap; exit 5 remains reserved for systemic pipeline errors.
 
 Options:
   --firm <firm>                Limit to one firm (default: all enabled firms in forward_test_config)
@@ -1630,6 +1645,8 @@ async function emitTelegramAlert(html: string): Promise<void> {
 }
 
 async function emitTelegramWarning(html: string): Promise<void> {
+  // WARNING classifies this configuration alarm in the alert audit row and is what a
+  // future --enforce-policy path will key on; notify.sh currently delivers immediately.
   await postTelegram(`<b>[refresh_bench WARNING]</b>\n${html}`, 'WARNING');
 }
 
@@ -1859,11 +1876,13 @@ export async function assertHeldFirmsHaveBenchCoverage(
 ): Promise<FirmCoverageRow[]> {
   const offenders = uncoveredHeldFirms(await loadFirmCoverage(sql, opts.firm));
   const messages = offenders.map((row) => {
-    const message = `refresh_bench: 🚨 UNCOVERED HELD FIRM — ${row.firm}: ${row.held_accounts} non-terminal prop_farm_accounts row(s) but ${formatUncoveredHeldReason(row)}; forward-test bench coverage is ZERO for this firm (enroll is a silent no-op). Fix: set forward_test_config.enabled = TRUE with non-zero target_bench_size/target_pa_slots/target_eval_slots for '${row.firm}'.`;
-    process.stderr.write(`${message}\n`);
+    // Stored WITHOUT the `refresh_bench: ` prefix — the summary consumers re-prefix it as
+    // `refresh_bench: coverage-gap: …`, and carrying the prefix here double-stamped the line.
+    const message = `🚨 UNCOVERED HELD FIRM — ${row.firm}: ${row.held_accounts} non-terminal prop_farm_accounts row(s) but ${formatUncoveredHeldReason(row)}; forward-test bench coverage is ZERO for this firm (enroll is a silent no-op). Fix: set forward_test_config.enabled = TRUE with non-zero target_bench_size/target_pa_slots/target_eval_slots for '${row.firm}'.`;
+    process.stderr.write(`refresh_bench: ${message}\n`);
     return message;
   });
-  if (summary !== null) summary.errors.push(...messages);
+  if (summary !== null) summary.coverageGaps.push(...messages);
   if (offenders.length > 0) {
     const html = offenders
       .map((row) => `• <b>${row.firm}</b>: ${row.held_accounts} held account(s); ${formatUncoveredHeldReason(row)}`)
@@ -2603,7 +2622,7 @@ async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
         const why = !cfg.enabled ? 'forward_test_config.enabled = false' : 'target_bench_size = 0';
         const msg = `enroll --firm ${cfg.firm} enrolled NOTHING: ${why}. Enable the firm and set a non-zero target_bench_size before enrolling.`;
         process.stderr.write(`refresh_bench: 🚨 ${msg}\n`);
-        summary.errors.push(msg);
+        summary.coverageGaps.push(msg);
       }
       continue;
     }
@@ -6071,7 +6090,7 @@ async function runStatus(sql: Sql, opts: CliOptions): Promise<number> {
       process.stderr.write(`refresh_bench: ⚠ ${row.firm} has held accounts but ZERO active bench rows\n`);
     }
   }
-  return offenders.length > 0 ? 5 : 0;
+  return offenders.length > 0 ? COVERAGE_GAP_EXIT_CODE : 0;
 }
 
 // ============================================================================
@@ -6163,6 +6182,9 @@ async function runSingleStep(sql: Sql, opts: CliOptions): Promise<number> {
       for (const errMsg of s.errors) {
         process.stderr.write(`refresh_bench: error: ${errMsg}\n`);
       }
+      for (const coverageGap of s.coverageGaps) {
+        process.stderr.write(`refresh_bench: coverage-gap: ${coverageGap}\n`);
+      }
       return exitCode;
     }
     default:
@@ -6178,8 +6200,12 @@ async function runSingleStep(sql: Sql, opts: CliOptions): Promise<number> {
   for (const errMsg of s.errors) {
     process.stderr.write(`refresh_bench: error: ${errMsg}\n`);
   }
-  // Exit code driven by SYSTEMIC errors only; per-row skips are non-fatal.
-  return s.errors.length > 0 ? 5 : 0;
+  for (const coverageGap of s.coverageGaps) {
+    process.stderr.write(`refresh_bench: coverage-gap: ${coverageGap}\n`);
+  }
+  // Systemic errors outrank coverage configuration alarms; per-row skips are non-fatal.
+  if (s.errors.length > 0) return 5;
+  return s.coverageGaps.length > 0 ? COVERAGE_GAP_EXIT_CODE : 0;
 }
 
 export function freshSummary(opts: CliOptions): RefreshSummary {
@@ -6197,6 +6223,7 @@ export function freshSummary(opts: CliOptions): RefreshSummary {
     promotions: [],
     reservedSlices: [],
     errors: [],
+    coverageGaps: [],
     rowErrors: [],
     bypassCount: 0,
   };
@@ -6391,6 +6418,9 @@ async function main(): Promise<number> {
       for (const rowErr of s.rowErrors) {
         process.stderr.write(`refresh_bench: row-skip (non-fatal): ${rowErr}\n`);
       }
+      for (const coverageGap of s.coverageGaps) {
+        process.stderr.write(`refresh_bench: coverage-gap: ${coverageGap}\n`);
+      }
       if (s.errors.length > 0) {
         // SYSTEMIC failures only — emit to stderr so the cron wrapper's FAILED
         // Telegram carries real context (not a contextless exit 5). Found
@@ -6400,6 +6430,8 @@ async function main(): Promise<number> {
           process.stderr.write(`refresh_bench: error: ${errMsg}\n`);
         }
         exitCode = 5;
+      } else if (s.coverageGaps.length > 0) {
+        exitCode = COVERAGE_GAP_EXIT_CODE;
       }
     } else {
       exitCode = await runSingleStep(sql, opts);
