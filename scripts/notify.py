@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -219,6 +220,35 @@ def _append_alert_fire(**row: Any) -> bool:
         return False
 
 
+def _send_buzz_alert(message: str, *, source: str, severity: str, subject: str) -> None:
+    """Best-effort secondary delivery; no sink failure may affect Telegram."""
+    try:
+        result = subprocess.run(
+            [
+                "/bin/sh",
+                str(SCRIPTS_DIR / "buzz_alert.sh"),
+                "--source",
+                source,
+                "--severity",
+                severity,
+                "--subject",
+                subject,
+            ],
+            input=message,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+            check=False,
+        )
+        if result.returncode != 0:
+            log.warning("Buzz alert sink failed: exit=%s", result.returncode)
+    except Exception as exc:
+        # OSError (missing script), TimeoutExpired, and a monkeypatched runner
+        # all remain isolated from this notification's existing return contract.
+        log.warning("Buzz alert sink failed: %s", exc)
+
+
 def notify(
     alert_type: str,
     subject_id: str,
@@ -258,8 +288,12 @@ def notify(
         }
 
     delivered = False
+    # Preserve Telegram's existing dedup scope (immediate alerts only), while
+    # retaining the result for Buzz so a suppressed alert cannot reach either
+    # delivery surface. Non-immediate policy actions still publish to Buzz: it is
+    # a durable, non-push log rather than a phone-notification transport.
+    fire_now = True
     if effective_action is DeliveryAction.IMMEDIATE:
-        fire_now = True
         if dedup_minutes is not None:
             fire_now = should_fire(alert_type, subject_id, dedup_minutes)
         if fire_now and not dry_run:
@@ -275,6 +309,19 @@ def notify(
                     disable_web_page_preview=disable_web_page_preview,
                     timeout=timeout,
                 )
+
+    if fire_now and not dry_run:
+        try:
+            _send_buzz_alert(
+                message,
+                source=source,
+                severity=_severity_text(severity),
+                subject=subject_id,
+            )
+        except Exception as exc:
+            # Keep notify() fail-open even if this helper is replaced by a caller
+            # or test double that does not preserve its own best-effort contract.
+            log.warning("Buzz alert sink invocation failed: %s", exc)
 
     _append_alert_fire(
         alert_type=alert_type,

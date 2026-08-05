@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import importlib
+import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -75,3 +77,53 @@ def test_message_text_is_unmodified(monkeypatch):
 
     assert notify_module.notify("message", "subject", "CRITICAL", message, source="test") is True
     assert messages == [message]
+
+
+def test_buzz_sink_respects_delivery_and_dry_run_boundaries(monkeypatch):
+    buzz_calls = []
+    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: None)
+    monkeypatch.setattr(notify_module, "send_telegram", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        notify_module,
+        "_send_buzz_alert",
+        lambda message, **kwargs: buzz_calls.append((message, kwargs)),
+    )
+
+    assert notify_module.notify("normal", "subject", "CRITICAL", "body", source="test") is True
+    assert buzz_calls == [("body", {"source": "test", "severity": "CRITICAL", "subject": "subject"})]
+
+    buzz_calls.clear()
+    assert notify_module.notify("dry", "subject", "CRITICAL", "body", source="test", dry_run=True) is False
+    assert buzz_calls == []
+
+    monkeypatch.setattr(notify_module, "should_fire", lambda *args: False)
+    assert notify_module.notify("dedup", "subject", "CRITICAL", "body", source="test", dedup_minutes=5) is False
+    assert buzz_calls == []
+
+    batch = SimpleNamespace(action=notify_module.DeliveryAction.BATCH, reason="durable log")
+    assert notify_module.notify(
+        "batch", "subject", "INFO", "body", source="test", enforce_policy=True, decision=batch
+    ) is False
+    assert buzz_calls == [("body", {"source": "test", "severity": "INFO", "subject": "subject"})]
+
+
+def test_buzz_sink_failures_do_not_change_notify_return(monkeypatch):
+    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: None)
+    monkeypatch.setattr(notify_module, "send_telegram", lambda *args, **kwargs: True)
+
+    # A real non-zero subprocess result is swallowed by the helper.
+    monkeypatch.setattr(
+        notify_module.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], returncode=7),
+    )
+    assert notify_module.notify("nonzero", "subject", "CRITICAL", "body", source="test") is True
+
+    # notify() also protects its historical return contract if the helper itself
+    # is replaced by a runner that raises unexpectedly.
+    monkeypatch.setattr(
+        notify_module,
+        "_send_buzz_alert",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("missing sink")),
+    )
+    assert notify_module.notify("raises", "subject", "CRITICAL", "body", source="test") is True
