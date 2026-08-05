@@ -19,6 +19,10 @@ MESSAGE_SOURCE=""
 # Overridable so a caller that already parameterises its curl binary (e.g. a stub
 # harness seam) keeps that seam after migrating onto the chokepoint.
 CURL_BIN="${RALPH_NOTIFY_CURL:-curl}"
+# The secondary Buzz sink has the same seam so legacy Telegram harnesses can
+# remain hermetic. It is deliberately invoked through sh: the sink is POSIX-sh
+# and a fresh checkout must not depend on its executable bit being preserved.
+BUZZ_ALERT_BIN="${RALPH_BUZZ_ALERT_BIN:-$SCRIPT_DIR/buzz_alert.sh}"
 
 usage() {
     echo "Usage: $0 --type T --subject S --severity SEV --source SRC (--message TEXT | --message-file FILE | --message-stdin) [--parse-mode HTML|Markdown|MarkdownV2|none] [--disable-preview] [--timeout N] [--payload JSON] [--silent-on-missing-creds] [--print-http-code]" >&2
@@ -158,6 +162,16 @@ else
     DELIVERED=false
 fi
 log_delivery "$DELIVERED"
+
+# Telegram remains the primary transport. Buzz is an independently best-effort
+# durable sink, so neither an absent local config nor a sink failure may alter
+# Telegram's stdout, control flow, or exit status.
+if [[ -f "$BUZZ_ALERT_BIN" ]]; then
+    printf '%s' "$MESSAGE" | /bin/sh "$BUZZ_ALERT_BIN" \
+        --source "$SOURCE" --severity "$SEVERITY" --subject "$SUBJECT" \
+        >/dev/null 2>&1 || true
+fi
+
 # Callers with status-aware logging (e.g. distinct lines for 401/429/000) opt in
 # here so migrating onto the chokepoint does not flatten their diagnostics.
 [[ "$PRINT_HTTP_CODE" == 1 ]] && printf '%s' "$http_code"

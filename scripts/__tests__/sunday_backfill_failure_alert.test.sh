@@ -21,6 +21,10 @@
 
 set -uo pipefail
 
+# Hermetic: keep the Buzz alert sink inert so running tests never publishes
+# to the live #ralph-alerts channel. /dev/null is not a regular file, so the
+# sink's config check fails and it exits 0 without touching the relay.
+export RALPH_BUZZ_ALERT_ENV=/dev/null
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SYSTEMD_DIR="$REPO_ROOT/scripts/systemd"
 SERVICE="$SYSTEMD_DIR/ralph-sunday-ibkr-backfill.service"

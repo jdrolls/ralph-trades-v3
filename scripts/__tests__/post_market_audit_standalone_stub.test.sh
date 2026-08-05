@@ -5,6 +5,10 @@
 
 set -uo pipefail
 
+# Hermetic: keep the Buzz alert sink inert so running tests never publishes
+# to the live #ralph-alerts channel. /dev/null is not a regular file, so the
+# sink's config check fails and it exits 0 without touching the relay.
+export RALPH_BUZZ_ALERT_ENV=/dev/null
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$TEST_DIR/../.." && pwd)"
 TARGET="$REPO_DIR/scripts/post-market-audit-standalone.sh"

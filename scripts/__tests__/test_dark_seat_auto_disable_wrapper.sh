@@ -3,6 +3,10 @@
 # It invokes no database or network service: python3, timeout, flock, and curl are PATH stubs.
 set -uo pipefail
 
+# Hermetic: keep the Buzz alert sink inert so running tests never publishes
+# to the live #ralph-alerts channel. /dev/null is not a regular file, so the
+# sink's config check fails and it exits 0 without touching the relay.
+export RALPH_BUZZ_ALERT_ENV=/dev/null
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WRAPPER="$REPO_ROOT/scripts/dark-seat-auto-disable-wrapper.sh"
 PASS=0
