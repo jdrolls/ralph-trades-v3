@@ -10,6 +10,7 @@
 #   4. exit 124 (timeout) warns that a position may still be open
 #   5. a missing venv aborts loudly with a Telegram and non-zero exit
 #   6. gotcha #81 — a non-zero python3 exit is CAPTURED, not swallowed by set -e
+#   7. a detection-lag warning is one WARNING Telegram, never a FAILED page
 set -uo pipefail
 
 WRAPPER="$(cd "$(dirname "$0")" && pwd)/copy-path-canary-wrapper.sh"
@@ -32,7 +33,7 @@ make_tree() {
     printf 'TELEGRAM_BOT_TOKEN=stub-token\nTELEGRAM_CHAT_ID=stub-chat\n' > "$root/engine/.env"
     if [[ "$with_venv" == "yes" ]]; then
         mkdir -p "$root/engine/.venv/bin"
-        printf '#!/bin/bash\ntrue\n' > "$root/engine/.venv/bin/activate"
+        printf '#!/bin/bash\nexport PATH="%s/engine/.venv/bin:%s/stubs:$PATH"\n' "$root" "$root" > "$root/engine/.venv/bin/activate"
     fi
     cat > "$root/stubs/python3" <<STUB
 #!/bin/bash
@@ -47,16 +48,21 @@ STUB
 echo "CURL_CALLED \$*" >> "$root/telegram.log"
 exit 0
 STUB
-    # Pass-through timeout: run the command, preserve its exit code.
+    # Pass-through timeout: run the python stub, preserve its exit code.
     cat > "$root/stubs/timeout" <<'STUB'
 #!/bin/bash
+stub_dir="$(cd "$(dirname "$0")" && pwd)"
 shift            # drop the duration argument
-"$@"
+"$stub_dir/python3" "${@:2}"  # drop the python3 command name too
 STUB
     # macOS has no flock; the real Linux host does. Stub it so the harness runs
     # anywhere. Case 0 below covers the genuinely-missing-flock branch.
     printf '#!/bin/bash\nexit 0\n' > "$root/stubs/flock"
     chmod +x "$root/stubs/python3" "$root/stubs/curl" "$root/stubs/timeout" "$root/stubs/flock"
+    if [[ "$with_venv" == "yes" ]]; then
+        cp "$root/stubs/python3" "$root/engine/.venv/bin/python3"
+        chmod +x "$root/engine/.venv/bin/python3"
+    fi
 }
 
 run_wrapper() {
@@ -167,6 +173,42 @@ fi
 grep -q "FAILED with exit code 3" "$ROOT/engine/copy_path_canary.log" \
     && pass "failure recorded in the run log" || fail "failure not logged"
 rm -rf "$ROOT"
+
+echo "── 7. detection lag pages one WARNING, never FAILED ─────────"
+ROOT="$(mktemp -d)"
+make_tree "$ROOT" yes 0 "⚠️ WARNING: copy-path-canary LAYER-1 FILL NOT OBSERVED IN WINDOW (detection lag, not a copier verdict) — leader fill arrived late
+SUMMARY: verdict=LAYER1_NO_LEADER_FILL_OBSERVED flat_verified=True"
+RC="$(run_wrapper "$ROOT")"
+[[ "$RC" == "0" ]] && pass "warning run exits 0" || fail "expected exit 0, got $RC"
+if [[ "$(grep -c CURL_CALLED "$ROOT/telegram.log" 2>/dev/null || echo 0)" == "1" ]]; then
+    pass "exactly one WARNING Telegram fired"
+else
+    fail "expected exactly one warning page, got $(grep -c CURL_CALLED "$ROOT/telegram.log" 2>/dev/null || echo 0)"
+fi
+if grep -q "Copy-Path-Canary (#1268): WARNING" "$ROOT/telegram.log" 2>/dev/null; then
+    pass "the delivered body is the WARNING page"
+else
+    fail "delivered body was not the WARNING page"
+fi
+if grep -qE "SYSTEM-CRITICAL|: FAILED" "$ROOT/telegram.log" 2>/dev/null; then
+    fail "warning run escalated to CRITICAL or FAILED"
+else
+    pass "warning run did not double-page as CRITICAL or FAILED"
+fi
+rm -rf "$ROOT"
+
+# Severity is NOT observable at runtime here: notify.sh calls curl for every
+# severity (the INFO->BATCH routing lives downstream in notify.py), and notify.sh
+# is invoked by absolute path so PATH cannot stub it. Assert it on the source
+# instead, and say so — a runtime claim we cannot actually make would be worse.
+# Gotchas #104-105: INFO/DIGEST map to BATCH and there is NO batch drain, so an
+# INFO here would be logged and never reach a phone.
+if [[ "$(grep -c 'copy_path_canary WARNING$' "$WRAPPER")" == "1" ]] \
+   && ! grep -qE 'copy_path_canary (INFO|DIGEST)$' "$WRAPPER"; then
+    pass "wrapper source sends the warning branch at WARNING, never INFO/DIGEST (static)"
+else
+    fail "warning branch severity is not WARNING in the wrapper source"
+fi
 
 echo
 echo "═══ stub harness: ${PASS} passed, ${FAIL} failed ═══"

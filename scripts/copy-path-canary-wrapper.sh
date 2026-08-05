@@ -87,6 +87,7 @@ SUMMARY="$(grep -E '^SUMMARY:' "$RUN_OUT" || true)"
 # An un-flattenable real position outranks every other signal here.
 CRITICAL="$(grep -E '^🚨 SYSTEM-CRITICAL: copy-path-canary' "$RUN_OUT" || true)"
 ALARMS="$(grep -E '^🚨 ALARM: copy-path-canary' "$RUN_OUT" || true)"
+WARNINGS="$(grep -E '^⚠️ WARNING: copy-path-canary' "$RUN_OUT" || true)"
 
 if [[ -n "$CRITICAL" ]]; then
     send_telegram "🆘 <b>Copy-Path-Canary (#1268): SYSTEM-CRITICAL</b>
@@ -99,6 +100,11 @@ elif [[ -n "$ALARMS" ]]; then
 <b>${SUMMARY}</b>
 <pre>$(html_escape "$ALARMS")</pre>
 Time: ${END_TS} · Host: $(hostname)"
+elif [[ -n "$WARNINGS" ]]; then
+    send_telegram "⚠️ <b>Copy-Path-Canary (#1268): WARNING</b>
+<b>${SUMMARY}</b>
+<pre>$(html_escape "$WARNINGS")</pre>
+Time: ${END_TS} · Host: $(hostname)" copy_path_canary WARNING
 fi
 
 if [ "$EXIT_CODE" -eq 0 ]; then
@@ -113,7 +119,7 @@ else
 Exit 124 after the ${RUN_TIMEOUT}s budget (started ${START_TS}).
 A canary position may still be OPEN — verify both legs are flat.
 <pre>${LOG_TAIL}</pre>"
-    elif [[ -z "$ALARMS" && -z "$CRITICAL" ]]; then
+    elif [[ -z "$ALARMS" && -z "$CRITICAL" && -z "$WARNINGS" ]]; then
         send_telegram "❌ <b>Copy-Path-Canary (#1268): FAILED</b>
 Started: ${START_TS}
 Finished: ${END_TS}

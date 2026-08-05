@@ -31,6 +31,7 @@ from typing import Optional, Sequence
 VERDICT_PASS = "PASS"
 VERDICT_FAIL_NO_MIRROR = "FAIL_NO_MIRROR"
 VERDICT_LAYER1 = "LAYER1_NO_LEADER_FILL"
+VERDICT_LAYER1_UNOBSERVED = "LAYER1_NO_LEADER_FILL_OBSERVED"
 VERDICT_SKIP = "SKIP"
 VERDICT_ERROR = "ERROR"
 
@@ -41,8 +42,12 @@ HOLD_FLOOR_SECONDS = 120
 _DEFAULT_HOLD_SECONDS = 150
 
 _DEFAULT_INSTRUMENT = "MES"
+# The incident's lag was reconciler lag, not fill lag: its webhook rows arrived
+# 60ms and 43ms after execution. Once detection does not wait on classification,
+# these 30s/60s windows are ample.
 _DEFAULT_MIRROR_WAIT_SECONDS = 60
 _DEFAULT_LEADER_WAIT_SECONDS = 30
+_DEFAULT_FLAT_SETTLE_SECONDS = 30
 _DEFAULT_MARGIN_SECONDS = 120
 _POLL_INTERVAL_SECONDS = 3
 
@@ -50,7 +55,17 @@ _POLL_INTERVAL_SECONDS = 3
 COMPLETION_DEADLINE_UTC = time(13, 30)
 
 _ACTIVE_FOLLOWER_STATUSES = ("eval", "eval_passed", "pa_pending", "pa_active", "funded")
-_LEADER_FILL_CLASSIFICATIONS = ("matched_order", "matched_position")
+# Measured reconciler lag, 2026-07-28..08-04: matched_position 0.08s–5m11s
+# (median 32.4s), matched_order 0.46s–1m05s (37.7s), mirror 0.65s–1m04s
+# (35.2s), and pre_session_test 5m01s–6m03s (5m23s). Classification is NULL
+# at webhook insert and later reconciled. Canary Sim-master fills before 13:30
+# UTC are always pre_session_test, so an allowlist can never detect them.
+# Keep this subtractive: an allowlist silently drops classes added later.
+LEADER_EXCLUDED_CLASSIFICATIONS: tuple[str, ...] = ("mirror",)
+# assert_instrument_disjoint() excludes enabled live-seat traffic on this symbol,
+# and has_open_canary_position() requires a clean start. Every follower fill in
+# the run window is therefore necessarily this canary's mirror.
+MIRROR_EXCLUDED_CLASSIFICATIONS: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -273,16 +288,27 @@ def has_open_canary_position(db: object, sim_account_id: int, symbol: str) -> bo
     return value
 
 
+def _quoted_literals(values: Sequence[str]) -> str:
+    """Quote internal SQL literals, refusing values that could escape them."""
+    if any("'" in value for value in values):
+        raise ValueError("copy-path-canary classification literal contains a single quote")
+    return ", ".join(f"'{value}'" for value in values)
+
+
 def count_fills(
-    db: object, account: str, classifications: Sequence[str], symbol: str, since: datetime
+    db: object, account: str, excluded: Sequence[str], symbol: str, since: datetime
 ) -> int:
-    """Count reconciled fills on one account/instrument since a cutoff."""
-    literals = ", ".join(f"'{c}'" for c in classifications)
+    """Count webhook-written fills, excluding only the other leg's rows."""
+    classification_predicate = ""
+    if excluded:
+        classification_predicate = (
+            "\n           AND (classification IS NULL OR classification NOT IN "
+            f"({_quoted_literals(excluded)}))"
+        )
     row = db.execute(_text(f"""
         SELECT COUNT(*)::integer AS fills
           FROM nt_executions
-         WHERE account = :account
-           AND classification IN ({literals})
+         WHERE account = :account{classification_predicate}
            AND UPPER(SPLIT_PART(instrument, ' ', 1)) = :symbol
            AND nt_time >= :since
     """), {"account": account, "symbol": symbol.upper(), "since": since}).fetchone()
@@ -294,42 +320,99 @@ def count_fills(
     return value
 
 
+def net_fill_position(
+    db: object, account: str, symbol: str, since: datetime
+) -> Optional[int]:
+    """Return the signed webhook net, or None when the netting cannot prove flat.
+
+    None means "unusable evidence", NEVER "flat". Two cases return it, and both
+    are fail-closed on the only path that can strand a real position:
+
+      * an unrecognised `side` — the SQL's `ELSE 0` would silently fabricate a
+        zero net, i.e. manufacture "flat" out of a row it could not read;
+      * ZERO fill rows in the window — absence of fills is absence of evidence,
+        not evidence of absence. A follower whose position poll says OPEN while
+        its webhook rows have not landed yet would otherwise net 0 and be
+        rescued as "flat", turning this cross-check into a fail-open bypass of
+        the SYSTEM-CRITICAL page it exists to double-check.
+
+    Only a window that actually contains fills AND nets to zero is proof.
+    """
+    row = db.execute(_text("""
+        SELECT COALESCE(SUM(CASE WHEN LOWER(side) IN ('long','buy') THEN quantity
+                                 WHEN LOWER(side) IN ('short','sell') THEN -quantity
+                                 ELSE 0 END), 0)::integer AS net,
+               COUNT(*)::integer AS fills,
+               COUNT(*) FILTER (
+                 WHERE LOWER(side) NOT IN ('long','buy','short','sell')
+               )::integer AS unknown_sides
+          FROM nt_executions
+         WHERE account = :account
+           AND UPPER(SPLIT_PART(instrument, ' ', 1)) = :symbol
+           AND nt_time >= :since
+    """), {"account": account, "symbol": symbol.upper(), "since": since}).fetchone()
+    if row is None:
+        raise RuntimeError("copy-path-canary netting query returned no row")
+    net = _row_value(row, "net")
+    fills = _row_value(row, "fills")
+    unknown_sides = _row_value(row, "unknown_sides")
+    if not isinstance(net, int) or isinstance(net, bool):
+        raise RuntimeError("copy-path-canary returned an invalid fill net")
+    if not isinstance(fills, int) or isinstance(fills, bool) or fills < 0:
+        raise RuntimeError("copy-path-canary returned an invalid netting fill count")
+    if not isinstance(unknown_sides, int) or isinstance(unknown_sides, bool) or unknown_sides < 0:
+        raise RuntimeError("copy-path-canary returned an invalid unknown-side count")
+    if unknown_sides > 0 or fills == 0:
+        return None
+    return net
+
+
 # --- Execution ------------------------------------------------------------
 
 async def _poll_for_fills(
-    db: object, account: str, classifications: Sequence[str], symbol: str,
+    db: object, account: str, excluded: Sequence[str], symbol: str,
     since: datetime, timeout_seconds: int,
 ) -> int:
     """Poll until a fill lands or the window closes; return the observed count."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_seconds
     while True:
-        fills = count_fills(db, account, classifications, symbol, since)
+        fills = count_fills(db, account, excluded, symbol, since)
         if fills > 0 or loop.time() >= deadline:
             return fills
         await asyncio.sleep(_POLL_INTERVAL_SECONDS)
 
 
-async def _verify_flat(trader: object, accounts: Sequence[str], symbol: str) -> list[str]:
-    """Return the accounts still showing a canary position.
+async def _verify_flat(
+    trader: object, accounts: Sequence[str], symbol: str,
+    settle_seconds: int = _DEFAULT_FLAT_SETTLE_SECONDS,
+) -> list[str]:
+    """Return accounts still open after the CrossTrade position-settle budget.
 
     `raise_on_degraded=True` is load-bearing: a malformed/204 read must raise
     rather than normalise to [], or a degraded API would read as "confirmed
     flat" on the single most dangerous path in this script.
     """
-    still_open = []
-    for account in accounts:
-        positions = await trader.get_positions(account_name=account, raise_on_degraded=True)
-        for position in positions:
-            if base_symbol(position.instrument) == symbol.upper() and position.net_pos != 0:
-                still_open.append(account)
-                break
-    return still_open
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + settle_seconds
+    while True:
+        still_open = []
+        for account in accounts:
+            positions = await trader.get_positions(account_name=account, raise_on_degraded=True)
+            for position in positions:
+                if base_symbol(position.instrument) == symbol.upper() and position.net_pos != 0:
+                    still_open.append(account)
+                    break
+        if not still_open or loop.time() >= deadline:
+            return still_open
+        await asyncio.sleep(min(_POLL_INTERVAL_SECONDS, deadline - loop.time()))
 
 
 async def _flatten_and_verify(
-    trader: object, pair: Pair, instrument_id: str, symbol: str
-) -> tuple[bool, str]:
+    trader: object, pair: Pair, instrument_id: str, symbol: str,
+    db: object = None, since: Optional[datetime] = None,
+    settle_seconds: int = _DEFAULT_FLAT_SETTLE_SECONDS,
+) -> tuple[bool, str, int]:
     """Flatten the leader (the copier mirrors it), then prove BOTH legs flat.
 
     Runs on every exit path including exceptions and timeouts. An
@@ -337,24 +420,51 @@ async def _flatten_and_verify(
     rather than be swallowed.
     """
     notes = []
+    # Counted BEFORE the await: a flatten that raises may still have reached the
+    # broker, and under-counting orders is how `orders_placed=1` was reported for
+    # a run that had placed two (#1427).
+    orders_placed = 1
     try:
         await trader.flatten_position(pair.leader, instrument_id)
     except Exception as exc:
         notes.append(f"leader flatten raised: {exc}")
 
-    still_open = await _verify_flat(trader, [pair.leader, pair.follower], symbol)
+    still_open = await _verify_flat(
+        trader, [pair.leader, pair.follower], symbol, settle_seconds,
+    )
     if pair.follower in still_open:
         # The copier normally mirrors the flatten; if it did not, try the
         # follower directly. It may not be in CrossTrade's place allowlist.
+        orders_placed += 1
         try:
             await trader.flatten_position(pair.follower, instrument_id)
         except Exception as exc:
             notes.append(f"direct follower flatten raised: {exc}")
-        still_open = await _verify_flat(trader, [pair.leader, pair.follower], symbol)
+        still_open = await _verify_flat(
+            trader, [pair.leader, pair.follower], symbol, settle_seconds,
+        )
+
+    # Second, independent surface. The 2026-08-04 incident's position poll raced
+    # its own flatten fill and reported NOT FLAT while nt_executions already held
+    # a Long+Short pair netting zero. Only a net that is BOTH usable and exactly
+    # zero rescues an account — net_fill_position() returns None for "cannot
+    # prove", so SYSTEM-CRITICAL still fires whenever either surface is unsure.
+    if still_open and db is not None and since is not None:
+        for account in list(still_open):
+            net = net_fill_position(db, account, symbol, since)
+            if net == 0:
+                still_open.remove(account)
+                notes.append(
+                    f"{account} flat by nt_executions netting (net=0) despite position poll"
+                )
 
     if still_open:
-        return False, f"POSITION NOT FLAT on {sorted(still_open)}; " + "; ".join(notes)
-    return True, "; ".join(notes)
+        return (
+            False,
+            f"POSITION NOT FLAT on {sorted(still_open)}; " + "; ".join(notes),
+            orders_placed,
+        )
+    return True, "; ".join(notes), orders_placed
 
 
 async def execute_canary(
@@ -366,21 +476,35 @@ async def execute_canary(
     started = _to_aware_utc(now_utc)
     orders_placed = 0
     try:
+        orders_placed = 1
         result = await trader.place_order(
             account_name=pair.leader, instrument_id=instrument_id,
             action="Buy", order_type="MARKET", quantity=1,
         )
-        orders_placed = 1
         if getattr(result, "error", None):
             raise RuntimeError(f"entry rejected: {result.error}")
 
         leader_fills = await _poll_for_fills(
-            db, pair.leader, _LEADER_FILL_CLASSIFICATIONS, symbol, started, leader_wait_seconds,
+            db, pair.leader, LEADER_EXCLUDED_CLASSIFICATIONS, symbol, started, leader_wait_seconds,
         )
         if leader_fills <= 0:
             # Layer 1 never completed — the copier was never exercised, so no
             # copier verdict may be claimed here.
-            flat, note = await _flatten_and_verify(trader, pair, instrument_id, symbol)
+            flat, note, flatten_orders = await _flatten_and_verify(
+                trader, pair, instrument_id, symbol, db, started,
+            )
+            orders_placed += flatten_orders
+            rechecked_fills = count_fills(
+                db, pair.leader, LEADER_EXCLUDED_CLASSIFICATIONS, symbol, started,
+            )
+            if rechecked_fills > 0:
+                return CanaryOutcome(
+                    VERDICT_LAYER1_UNOBSERVED,
+                    f"leader {pair.leader} fill was not observed within {leader_wait_seconds}s but "
+                    f"{rechecked_fills} fill(s) are now present — detection lag, copier leg unproven this run"
+                    + (f"; {note}" if note else ""),
+                    pair, symbol, rechecked_fills, 0, 0, flat, orders_placed,
+                )
             return CanaryOutcome(
                 VERDICT_LAYER1,
                 f"leader {pair.leader} never filled within {leader_wait_seconds}s; {note}".strip("; "),
@@ -388,7 +512,7 @@ async def execute_canary(
             )
 
         mirror_fills = await _poll_for_fills(
-            db, pair.follower, ("mirror",), symbol, started, mirror_wait_seconds,
+            db, pair.follower, MIRROR_EXCLUDED_CLASSIFICATIONS, symbol, started, mirror_wait_seconds,
         )
 
         elapsed = (datetime.now(timezone.utc) - started).total_seconds()
@@ -397,7 +521,10 @@ async def execute_canary(
             await asyncio.sleep(remaining)
         held = int((datetime.now(timezone.utc) - started).total_seconds())
 
-        flat, note = await _flatten_and_verify(trader, pair, instrument_id, symbol)
+        flat, note, flatten_orders = await _flatten_and_verify(
+            trader, pair, instrument_id, symbol, db, started,
+        )
+        orders_placed += flatten_orders
         verdict = classify_verdict(leader_fills, mirror_fills)
         reason = {
             VERDICT_PASS: f"mirror observed on {pair.follower}",
@@ -413,7 +540,10 @@ async def execute_canary(
         )
     except Exception as exc:
         # Fail closed, but never leave a real position open behind an exception.
-        flat, note = await _flatten_and_verify(trader, pair, instrument_id, symbol)
+        flat, note, flatten_orders = await _flatten_and_verify(
+            trader, pair, instrument_id, symbol, db, started,
+        )
+        orders_placed += flatten_orders
         reason = f"{exc}"
         if note:
             reason = f"{reason}; {note}"
@@ -508,7 +638,9 @@ def run(
     except Exception as exc:
         return 1, CanaryOutcome(VERDICT_ERROR, str(exc), None, symbol)
 
-    if outcome.verdict in (VERDICT_PASS, VERDICT_SKIP) and outcome.flat_verified:
+    # A lag-unobserved leader is warning-tier: both legs are flat and nothing
+    # was proven broken, so non-zero would double-page the wrapper's FAILED path.
+    if outcome.verdict in (VERDICT_PASS, VERDICT_SKIP, VERDICT_LAYER1_UNOBSERVED) and outcome.flat_verified:
         return 0, outcome
     return 1, outcome
 
@@ -524,6 +656,11 @@ def _output_lines(outcome: CanaryOutcome, include_json: bool) -> list[str]:
         lines.append(f"🚨 ALARM: copy-path-canary FAIL_NO_MIRROR — {outcome.reason}")
     elif outcome.verdict == VERDICT_LAYER1:
         lines.append(f"🚨 ALARM: copy-path-canary LAYER-1 FAILURE (not a copier verdict) — {outcome.reason}")
+    elif outcome.verdict == VERDICT_LAYER1_UNOBSERVED:
+        lines.append(
+            "⚠️ WARNING: copy-path-canary LAYER-1 FILL NOT OBSERVED IN WINDOW "
+            f"(detection lag, not a copier verdict) — {outcome.reason}"
+        )
     elif outcome.verdict == VERDICT_ERROR:
         lines.append(f"🚨 ALARM: copy-path-canary ERROR (fail-closed) — {outcome.reason}")
 
