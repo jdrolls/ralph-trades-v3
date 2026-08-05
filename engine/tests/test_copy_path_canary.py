@@ -496,6 +496,9 @@ class ExecutionTests(unittest.TestCase):
         )
         with patch.object(canary, "_get_db", return_value=DbContext()), \
              patch.object(canary, "load_pairs", return_value=[_PAIRS[1]]), \
+             patch.object(canary, "read_copier_tabs", return_value=[]), \
+             patch.object(canary, "latest_contract_for", return_value=None), \
+             patch.object(canary, "copier_route_status", return_value=(canary.ROUTE_ARMED, "armed")), \
              patch.object(canary, "follower_is_active", return_value=True), \
              patch.object(canary, "has_open_canary_position", return_value=False), \
              patch.object(canary, "fits_completion_deadline", return_value=True), \
@@ -503,7 +506,7 @@ class ExecutionTests(unittest.TestCase):
             code, _ = canary.run(
                 instrument="MES", hold_seconds=canary.HOLD_FLOOR_SECONDS,
                 leader_wait_seconds=1, mirror_wait_seconds=1, margin_seconds=1,
-                dry_run=False, enabled=True, skip_route_check=True,
+                dry_run=False, enabled=True,
             )
         self.assertEqual(code, 0)
 
@@ -538,6 +541,7 @@ class PairAndRunTests(unittest.TestCase):
         with patch.object(canary, "_get_db", return_value=DbContext()), \
              patch.object(canary, "load_pairs", return_value=[pair]), \
              patch.object(canary, "read_copier_tabs", return_value=[]), \
+             patch.object(canary, "latest_contract_for", return_value=None), \
              patch.object(canary, "copier_route_status", return_value=(canary.ROUTE_ARMED, "armed")), \
              patch.object(canary, "follower_is_active", return_value=True), \
              patch.object(canary, "has_open_canary_position", return_value=False), \
@@ -555,6 +559,7 @@ class PairAndRunTests(unittest.TestCase):
         common = dict(return_value=DbContext())
         with patch.object(canary, "_get_db", **common), patch.object(canary, "load_pairs", return_value=[pair]), \
              patch.object(canary, "read_copier_tabs", return_value=[]), \
+             patch.object(canary, "latest_contract_for", return_value=None), \
              patch.object(canary, "copier_route_status", return_value=(canary.ROUTE_NO_TAB, "no tab")):
             _, outcome = canary.run(instrument=None, hold_seconds=120, leader_wait_seconds=1, mirror_wait_seconds=1, margin_seconds=1, dry_run=False, enabled=True)
         self.assertEqual(outcome.verdict, canary.VERDICT_SKIP_NO_ROUTE)
@@ -639,6 +644,116 @@ class TaggingTests(unittest.TestCase):
         self.assertTrue(tagged.flat_verified)
         self.assertEqual(tagged.mirror_fills_tagged, 0)
         self.assertIn("connection reset", tagged.tagging_note)
+
+
+class ReviewHardeningTests(unittest.TestCase):
+    """Guards added from the PR #1436 adversarial review."""
+
+    class _DbContext:
+        def __enter__(self) -> object: return self
+        def __exit__(self, *_: object) -> None: return None
+
+    def _run(self, **kwargs: object) -> tuple[int, object]:
+        defaults = dict(
+            instrument=None, hold_seconds=120, leader_wait_seconds=1,
+            mirror_wait_seconds=1, margin_seconds=1, dry_run=False, enabled=True,
+        )
+        defaults.update(kwargs)
+        return canary.run(**defaults)
+
+    def test_skip_route_check_cannot_place_real_orders(self) -> None:
+        """A testing flag must not become a production bypass of the last guard.
+
+        With assert_instrument_disjoint deleted, the copier route check is the ONLY
+        thing standing between rotation and a live order. --skip-route-check reaching
+        execution would hand that away to anyone who types it.
+        """
+        trader = FakeTrader()
+        with patch.object(canary, "_get_db", return_value=self._DbContext()), \
+             patch.object(canary, "load_pairs", return_value=[_PAIRS[1]]), \
+             patch.object(canary, "_build_trader", return_value=trader):
+            code, outcome = self._run(skip_route_check=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(outcome.verdict, canary.VERDICT_ERROR)
+        self.assertIn("--skip-route-check", outcome.reason)
+        self.assertEqual(trader.orders, [], "refusal must precede any order")
+
+    def test_skip_route_check_still_works_for_dry_runs(self) -> None:
+        with patch.object(canary, "_get_db", return_value=self._DbContext()), \
+             patch.object(canary, "load_pairs", return_value=[_PAIRS[1]]), \
+             patch.object(canary, "follower_is_active", return_value=True), \
+             patch.object(canary, "has_open_canary_position", return_value=False), \
+             patch.object(canary, "fits_completion_deadline", return_value=True):
+            code, outcome = self._run(skip_route_check=True, dry_run=True, enabled=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(outcome.verdict, canary.VERDICT_SKIP)
+
+    def test_contract_month_drift_is_not_a_copier_failure(self) -> None:
+        """A tab pinned to a rolled-off month routes nothing.
+
+        Without this the canary places a real order and pages FAIL_NO_MIRROR —
+        blaming the copy path for contract drift, the exact misattribution #1428
+        exists to remove.
+        """
+        tabs = canary.parse_copier_tabs(CopierRouteTests.XML)
+        status, detail = canary.copier_route_status(
+            tabs, "SimCT-Bulenox-1", "BX-M103090070163", "MYM", "MYM JUN26",
+        )
+        self.assertEqual(status, canary.ROUTE_NO_TAB)
+        self.assertIn("drift", detail)
+        # The month the master actually trades still arms, whitespace-insensitively.
+        for observed in ("MYM SEP26", "  MYM   SEP26 "):
+            self.assertEqual(
+                canary.copier_route_status(
+                    tabs, "SimCT-Bulenox-1", "BX-M103090070163", "MYM", observed,
+                )[0],
+                canary.ROUTE_ARMED,
+            )
+        # No observed contract is not a drift claim — a first-ever probe must run.
+        self.assertEqual(
+            canary.copier_route_status(
+                tabs, "SimCT-Bulenox-1", "BX-M103090070163", "MYM", None,
+            )[0],
+            canary.ROUTE_ARMED,
+        )
+
+    def test_tagging_refuses_when_the_follower_has_a_second_armed_master(self) -> None:
+        outcome = canary.CanaryOutcome(
+            canary.VERDICT_PASS, "ok", _PAIRS[1], "MNQ", leader_fills=2, orders_placed=2,
+        )
+        guarded = canary._tag_outcome(
+            object(), _PAIRS[1], "MNQ", datetime.now(timezone.utc), outcome,
+            tag_guard="not tagged: 2 armed masters",
+        )
+        self.assertEqual(guarded.mirror_fills_tagged, 0)
+        self.assertIn("2 armed masters", guarded.tagging_note)
+
+    def test_tagging_is_skipped_when_no_order_was_placed(self) -> None:
+        """Nothing of ours is in the window, so anything there belongs to someone else."""
+        class ExplodingDb:
+            def execute(self, *_: object, **__: object) -> object:
+                raise AssertionError("must not query when no order was placed")
+        outcome = canary.CanaryOutcome(canary.VERDICT_SKIP, "gated", _PAIRS[1], "MNQ")
+        same = canary._tag_outcome(
+            ExplodingDb(), _PAIRS[1], "MNQ", datetime.now(timezone.utc), outcome,
+        )
+        self.assertEqual(same, outcome)
+
+    def test_tagging_cap_never_exceeds_the_leader_fill_count(self) -> None:
+        """A mirror cannot exceed its master; a surplus means foreign traffic."""
+        seen: list[int] = []
+
+        def spy(_db, _follower, _symbol, _since, _until, max_rows):
+            seen.append(max_rows)
+            return 0, ""
+
+        outcome = canary.CanaryOutcome(
+            canary.VERDICT_PASS, "ok", _PAIRS[1], "MNQ", leader_fills=1, orders_placed=2,
+        )
+        with patch.object(canary, "tag_canary_mirror_fills", spy):
+            canary._tag_outcome(object(), _PAIRS[1], "MNQ", datetime.now(timezone.utc), outcome)
+        self.assertEqual(seen, [1])
+        self.assertLessEqual(seen[0], canary._MAX_TAGGABLE_MIRROR_FILLS)
 
 
 class OutputTests(unittest.TestCase):

@@ -166,8 +166,20 @@ def resolve_hold_seconds(requested: Optional[int]) -> int:
 
 def copier_route_status(
     tabs: Sequence[CopierTab], master: str, follower: str, symbol: str,
+    recent_contract: Optional[str] = None,
 ) -> tuple[str, str]:
-    """Return the armed state for one exact copier route without performing I/O."""
+    """Return the armed state for one exact copier route without performing I/O.
+
+    `recent_contract` is the master's most recently traded contract for this root
+    (e.g. 'MYM SEP26'). Matching on the ROOT alone is not sufficient: the order
+    goes out as `<root>.v.0`, which CrossTrade resolves to the front month, while
+    a copier tab is pinned to a literal contract. A tab left on a rolled-off month
+    routes nothing, and without this check the canary would place a real order and
+    then page FAIL_NO_MIRROR — blaming the copy path for what is contract drift.
+    That is exactly the attribution error #1428 exists to remove, so drift is its
+    own detail on ROUTE_NO_TAB, never a copier verdict. Passing None skips the
+    comparison (no observed contract to compare against).
+    """
     matches = [
         tab for tab in tabs
         if normalize_account(tab.master) == normalize_account(master)
@@ -176,9 +188,40 @@ def copier_route_status(
     detail = f"master={master} symbol={symbol.upper()} follower={follower}"
     if not matches:
         return ROUTE_NO_TAB, f"{detail}: no matching copier tab"
+    if recent_contract and recent_contract.strip():
+        wanted = " ".join(recent_contract.split()).upper()
+        if not any(" ".join(tab.instrument.split()).upper() == wanted for tab in matches):
+            return ROUTE_NO_TAB, (
+                f"{detail}: copier tab is on {matches[0].instrument!r} but the master last "
+                f"traded {recent_contract!r} — contract-month drift, not a copier failure"
+            )
     if any(item.account == follower and item.on for tab in matches for item in tab.followers):
         return ROUTE_ARMED, f"{detail}: copier route armed"
     return ROUTE_FOLLOWER_OFF, f"{detail}: matching copier tab has follower off or absent"
+
+
+def latest_contract_for(db: object, account: str, symbol: str) -> Optional[str]:
+    """The account's most recent nt_executions contract for this root, or None.
+
+    None on a first-ever probe is correct: with nothing observed there is no drift
+    claim to make, and refusing on absence would gate the canary on trade history
+    it may legitimately not have yet.
+    """
+    row = db.execute(_text("""
+        SELECT instrument
+          FROM nt_executions
+         WHERE account = :account
+           AND UPPER(SPLIT_PART(instrument, ' ', 1)) = :symbol
+           AND nt_time >= NOW() - INTERVAL '30 days'
+         ORDER BY nt_time DESC
+         LIMIT 1
+    """), {"account": account, "symbol": symbol.upper()}).fetchone()
+    if row is None:
+        return None
+    value = _row_value(row, "instrument")
+    if not isinstance(value, str) or not value.strip():
+        raise RuntimeError("copy-path-canary read a blank recent contract")
+    return value.strip()
 
 
 def read_copier_tabs(nt_host: str = "nt-windows") -> list[CopierTab]:
@@ -465,12 +508,35 @@ def net_fill_position(
 
 def _tag_outcome(
     db: object, pair: Pair, symbol: str, started: datetime, outcome: CanaryOutcome,
+    tag_guard: Optional[str] = None,
 ) -> CanaryOutcome:
-    """Preserve the trading verdict when audit isolation itself cannot be proven."""
+    """Preserve the trading verdict when audit isolation itself cannot be proven.
+
+    Three refusals guard the UPDATE, because the predicate has no per-row key back
+    to this run — nt_executions carries no canary marker, so attribution rests on
+    (follower, symbol root, window) plus these bounds:
+
+      * `tag_guard` — the caller knows this follower's inbound flow on this symbol
+        is not exclusively our leader (e.g. a second armed copier tab routes it),
+        so no row in the window can be attributed to us.
+      * no orders placed — nothing of ours can be in the window, so anything there
+        belongs to someone else.
+      * more follower rows than the leader produced — a mirror cannot exceed its
+        master, so the surplus is foreign traffic and the whole set is unsafe.
+
+    Every refusal leaves rows UNTAGGED and says so. That direction is deliberate:
+    an untagged canary fill costs one spurious F_COPY_TRADE_PNL_DIVERGENCE, while a
+    wrongly-tagged real fill vanishes from the money-path audit and from #1371's
+    unmatched-mirror alarm.
+    """
+    if tag_guard:
+        return replace(outcome, mirror_fills_tagged=0, tagging_note=tag_guard)
+    if outcome.orders_placed <= 0:
+        return outcome
     try:
         tagged, note = tag_canary_mirror_fills(
             db, pair.follower, symbol, started, datetime.now(timezone.utc),
-            _MAX_TAGGABLE_MIRROR_FILLS,
+            min(_MAX_TAGGABLE_MIRROR_FILLS, max(outcome.leader_fills, 1)),
         )
     except Exception as exc:
         tagged, note = 0, f"tagging failed: {exc}"
@@ -578,7 +644,7 @@ async def _flatten_and_verify(
 async def execute_canary(
     db: object, trader: object, pair: Pair, instrument_id: str, symbol: str,
     hold_seconds: int, leader_wait_seconds: int, mirror_wait_seconds: int,
-    now_utc: datetime,
+    now_utc: datetime, tag_guard: Optional[str] = None,
 ) -> CanaryOutcome:
     """Place one round-trip and classify it. Always leaves both legs flat."""
     started = _to_aware_utc(now_utc)
@@ -606,14 +672,14 @@ async def execute_canary(
                 db, pair.leader, LEADER_EXCLUDED_CLASSIFICATIONS, symbol, started,
             )
             if rechecked_fills > 0:
-                return _tag_outcome(db, pair, symbol, started, CanaryOutcome(
+                return _tag_outcome(db, pair, symbol, started, tag_guard=tag_guard, outcome=CanaryOutcome(
                     VERDICT_LAYER1_UNOBSERVED,
                     f"leader {pair.leader} fill was not observed within {leader_wait_seconds}s but "
                     f"{rechecked_fills} fill(s) are now present — detection lag, copier leg unproven this run"
                     + (f"; {note}" if note else ""),
                     pair, symbol, rechecked_fills, 0, 0, flat, orders_placed,
                 ))
-            return _tag_outcome(db, pair, symbol, started, CanaryOutcome(
+            return _tag_outcome(db, pair, symbol, started, tag_guard=tag_guard, outcome=CanaryOutcome(
                 VERDICT_LAYER1,
                 f"leader {pair.leader} never filled within {leader_wait_seconds}s; {note}".strip("; "),
                 pair, symbol, 0, 0, 0, flat, orders_placed,
@@ -643,7 +709,7 @@ async def execute_canary(
         }.get(verdict, verdict)
         if note:
             reason = f"{reason}; {note}"
-        return _tag_outcome(db, pair, symbol, started, CanaryOutcome(
+        return _tag_outcome(db, pair, symbol, started, tag_guard=tag_guard, outcome=CanaryOutcome(
             verdict, reason, pair, symbol, leader_fills, mirror_fills, held, flat, orders_placed,
         ))
     except Exception as exc:
@@ -655,7 +721,7 @@ async def execute_canary(
         reason = f"{exc}"
         if note:
             reason = f"{reason}; {note}"
-        return _tag_outcome(db, pair, symbol, started, CanaryOutcome(
+        return _tag_outcome(db, pair, symbol, started, tag_guard=tag_guard, outcome=CanaryOutcome(
             VERDICT_ERROR, reason, pair, symbol, 0, 0, 0, flat, orders_placed,
         ))
 
@@ -671,6 +737,7 @@ def _build_trader() -> object:
 async def _build_and_execute(
     db: object, pair: Pair, instrument_id: str, symbol: str, hold_seconds: int,
     leader_wait_seconds: int, mirror_wait_seconds: int, now_utc: datetime,
+    tag_guard: Optional[str] = None,
 ) -> CanaryOutcome:
     """One event loop owns the HTTP client for the whole round-trip.
 
@@ -681,7 +748,7 @@ async def _build_and_execute(
     try:
         return await execute_canary(
             db, trader, pair, instrument_id, symbol, hold_seconds,
-            leader_wait_seconds, mirror_wait_seconds, now_utc,
+            leader_wait_seconds, mirror_wait_seconds, now_utc, tag_guard,
         )
     finally:
         await trader.client.close()
@@ -714,10 +781,26 @@ def run(
             # keeps those routed follower rows out of the money-path audit.
             symbol = base_symbol(instrument) if instrument else pair.instrument_root
             instrument_id = f"{symbol}.v.0"
+            tag_guard: Optional[str] = None
+            if skip_route_check and enabled and not dry_run:
+                # --skip-route-check exists for offline unit tests and local dry
+                # runs. Letting it reach real order placement would make it an
+                # unguarded money-path bypass of the ONLY remaining route guard,
+                # now that assert_instrument_disjoint is gone. Refuse rather than
+                # trade blind: a testing flag must not be a production escape hatch.
+                return 1, CanaryOutcome(
+                    VERDICT_ERROR,
+                    "--skip-route-check cannot be combined with real order placement "
+                    "(COPY_PATH_CANARY_ENABLED=1 without --dry-run); it is a testing flag, "
+                    "and the copier route is the only guard left before a live order",
+                    pair, symbol,
+                )
             if not skip_route_check:
                 try:
+                    tabs = read_copier_tabs(nt_host)
                     status, detail = copier_route_status(
-                        read_copier_tabs(nt_host), pair.leader, pair.follower, symbol,
+                        tabs, pair.leader, pair.follower, symbol,
+                        latest_contract_for(db, pair.leader, symbol),
                     )
                 except Exception as exc:
                     return 0, CanaryOutcome(
@@ -728,6 +811,24 @@ def run(
                 if status != ROUTE_ARMED:
                     return 0, CanaryOutcome(
                         VERDICT_SKIP_NO_ROUTE, detail, pair, symbol,
+                    )
+                # A follower fed this symbol by more than one armed master cannot
+                # have its mirror rows attributed to us — nt_executions carries no
+                # canary key. Still probe (the route IS armed), but refuse to tag.
+                # Shared followers are a legitimate copier config; declining to
+                # canary them at all would be a worse trade than one visible
+                # spurious divergence.
+                feeders = sorted({
+                    tab.master for tab in tabs
+                    if symbol_root_from_copier_instrument(tab.instrument) == symbol
+                    and any(f.account == pair.follower and f.on for f in tab.followers)
+                })
+                if len(feeders) > 1:
+                    tag_guard = (
+                        f"not tagged: {pair.follower} is fed {symbol} by {len(feeders)} armed "
+                        f"masters {feeders} — mirror rows cannot be attributed to this canary, "
+                        "so today's copy-trade parity records for this account may carry a "
+                        "spurious divergence"
                     )
             if not follower_is_active(db, pair.follower):
                 return 0, CanaryOutcome(
@@ -758,7 +859,7 @@ def run(
                 )
             outcome = asyncio.run(_build_and_execute(
                 db, pair, instrument_id, symbol, hold,
-                leader_wait_seconds, mirror_wait_seconds, now,
+                leader_wait_seconds, mirror_wait_seconds, now, tag_guard,
             ))
     except Exception as exc:
         return 1, CanaryOutcome(VERDICT_ERROR, str(exc), None, symbol)
