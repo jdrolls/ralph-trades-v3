@@ -36,8 +36,11 @@ from sqlalchemy import bindparam, text
 from src.database.connection import SyncSessionLocal
 import execution_fidelity_evidence as fidelity_evidence
 from single_frame_price_sanity import (
+    assess_frozen_tick_frames,
     assess_single_frame_prices,
+    build_frozen_tick_findings,
     build_single_frame_findings,
+    print_frozen_tick_frames,
     print_single_frame_sanity,
 )
 from notify import notify  # noqa: E402
@@ -4222,6 +4225,57 @@ def load_single_frame_price_sanity(db, target_date: date, sessions=8) -> dict:
         return empty
 
 
+def load_frozen_tick_frames(db, target_date: date) -> dict:
+    """Load target-day source fills and NT heartbeats for frozen-tick assessment.
+
+    This read-only supplement is best-effort: missing heartbeat telemetry remains
+    visibly unassessed and any loader failure must not abort the money-path audit.
+    """
+    empty = {
+        "cohorts": [], "frozen_fill_count": 0, "frozen_cohort_count": 0,
+        "unassessed_cohort_count": 0, "uncovered_fill_count": 0,
+        "assessed_cohort_count": 0, "max_frozen_age_s": None,
+    }
+    try:
+        start_dt = datetime.combine(target_date, dtime.min)
+        end_dt = datetime.combine(target_date + timedelta(days=1), dtime.min)
+        hb_start = start_dt - timedelta(hours=1)
+        fill_rows = db.execute(text("""
+            SELECT account, instrument, price, nt_time
+            FROM nt_executions
+            WHERE classification IN (
+                'matched_position', 'matched_position_backfill', 'matched_order'
+            )
+              AND nt_time >= :start
+              AND nt_time < :end_dt
+            ORDER BY nt_time, account
+        """), {"start": start_dt, "end_dt": end_dt}).fetchall()
+        heartbeat_rows = db.execute(text("""
+            SELECT instrument, last_tick_utc, received_at
+            FROM nt_tick_heartbeats
+            WHERE received_at >= :hb_start
+              AND received_at < :end_dt
+            ORDER BY instrument, received_at
+        """), {"hb_start": hb_start, "end_dt": end_dt}).fetchall()
+        fills = [
+            {
+                "account": row[0], "instrument": row[1], "price": row[2],
+                "nt_time": row[3],
+            }
+            for row in fill_rows
+        ]
+        heartbeats = [
+            {
+                "instrument": row[0], "last_tick_utc": row[1], "received_at": row[2],
+            }
+            for row in heartbeat_rows
+        ]
+        return assess_frozen_tick_frames(fills, heartbeats)
+    except Exception as exc:  # noqa: BLE001 — sanity supplement must never abort the audit
+        print(f"⚠ frozen-tick frame check unavailable: {exc} — continuing audit")
+        return empty
+
+
 def load_terminal_seat_strategies(db) -> list[dict]:
     """Enabled live_strategies whose sim seat maps ONLY to terminal prop_farm_accounts."""
     rows = db.execute(text("""
@@ -6284,6 +6338,22 @@ def main() -> int:
 
     single_frame_findings = build_single_frame_findings(single_frame_assessment)
 
+    frozen_tick_assessment = {
+        "cohorts": [], "frozen_fill_count": 0, "frozen_cohort_count": 0,
+        "unassessed_cohort_count": 0, "uncovered_fill_count": 0,
+        "assessed_cohort_count": 0, "max_frozen_age_s": None,
+    }
+    try:
+        db_frozen_tick = SyncSessionLocal()
+        try:
+            frozen_tick_assessment = load_frozen_tick_frames(db_frozen_tick, target_date)
+        finally:
+            db_frozen_tick.close()
+    except Exception as exc:  # noqa: BLE001 — optional liveness check must not abort the audit
+        print(f"⚠ frozen-tick frame check unavailable: {exc} — continuing audit")
+
+    frozen_tick_findings = build_frozen_tick_findings(frozen_tick_assessment)
+
     terminal_seat_strategies = []
     try:
         db_terminal_seats = SyncSessionLocal()
@@ -6359,6 +6429,7 @@ def main() -> int:
     print(f"  Orphan auto-cleared (sweep recovered): {oac}")
     print_copy_trade_parity(copy_trade_records)
     print_single_frame_sanity(single_frame_assessment)
+    print_frozen_tick_frames(frozen_tick_assessment)
 
     if log_info.get("emergency_disabled_strategy_ids"):
         ids = sorted(log_info["emergency_disabled_strategy_ids"])
@@ -6963,6 +7034,21 @@ def main() -> int:
             f"FRAME: {len(single_frame_alerts)} single-frame sanity signal(s) on seats with no mirror — "
             f"{'; '.join(cohorts)}. The frame — not the strategy — is what is in question; "
             "inspect source market-data/contract basis at the stated cohort sensitivity."
+        )
+    frozen_tick_alerts = [
+        finding for finding in frozen_tick_findings
+        if finding.get("kind") == "H_FROZEN_TICK_FRAME"
+    ]
+    if frozen_tick_alerts:
+        cohorts = sorted({
+            f"{finding.get('root', '?')} ({finding.get('frozen_count', 0)} frozen leg(s), "
+            f"max {float(finding.get('max_frozen_age_s') or 0.0) / 60.0:.1f}m)"
+            for finding in frozen_tick_alerts
+        })
+        recs.append(
+            f"FROZEN-TICK: {len(frozen_tick_alerts)} sim-master tick-clock liveness signal(s) — "
+            f"{'; '.join(cohorts)}. The source tick clock — not the strategy — is frozen; "
+            "investigate NinjaTrader market-data/tick-clock health before trusting source fills."
         )
     for item in categories.get("F_BUG_EXTRA_TRADES", []):
         recs.append(f"SYSTEM: Strategy {item['id']} signal-bar dedup may have failed — check logs for signal_bar_dedup_skip events")

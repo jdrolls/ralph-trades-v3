@@ -5,6 +5,7 @@ third-party dependencies.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from datetime import date, datetime, timezone
 from math import isfinite
 from statistics import median
@@ -16,6 +17,8 @@ SINGLE_FRAME_MAD_K = 6.0                # robust-sigma multiplier (1.4826 * MAD)
 SINGLE_FRAME_ABS_FLOOR_USD = 750.0      # dollar floor; never alarm tighter than this
 SINGLE_FRAME_BASIS_SHIFT_USD = 400.0    # day-over-day basis move that is itself suspicious
 SINGLE_FRAME_BASIS_MIN_SESSIONS = 3     # trailing sessions needed before a shift verdict
+FROZEN_TICK_STALE_THRESHOLD_S = 300.0    # NT tick clock older than this at fill time => frozen frame
+FROZEN_TICK_COVERAGE_MAX_GAP_S = 300.0   # heartbeat must have been RECEIVED within this of the fill
 
 _ROOT_RE = re.compile(r"^[A-Za-z0-9]+$")
 
@@ -29,6 +32,14 @@ def instrument_root(instrument: str | None) -> str | None:
     if not token or not _ROOT_RE.fullmatch(token):
         return None
     return token.upper()
+
+
+def contract_key(instrument: str | None) -> str | None:
+    """Return an exact, whitespace-normalized NinjaTrader contract key."""
+    if not isinstance(instrument, str):
+        return None
+    normalized = " ".join(instrument.split())
+    return normalized.upper() if normalized else None
 
 
 def _naive_utc(value) -> datetime | None:
@@ -358,4 +369,249 @@ def print_single_frame_sanity(assessment: dict) -> None:
             print(
                 f"  ⚑ UNASSESSED {root} {date_label} status={cohort.get('status')} "
                 f"fills={cohort.get('fill_count', 0)} — {notes}"
+            )
+
+
+def _empty_frozen_tick_assessment() -> dict:
+    return {
+        "cohorts": [],
+        "frozen_fill_count": 0,
+        "frozen_cohort_count": 0,
+        "unassessed_cohort_count": 0,
+        "uncovered_fill_count": 0,
+        "assessed_cohort_count": 0,
+        "max_frozen_age_s": None,
+    }
+
+
+def assess_frozen_tick_frames(
+    fills: list[dict],
+    heartbeats: list[dict],
+    stale_threshold_s: float = FROZEN_TICK_STALE_THRESHOLD_S,
+    coverage_max_gap_s: float = FROZEN_TICK_COVERAGE_MAX_GAP_S,
+) -> dict:
+    """Assess whether source fills used an NT tick clock frozen at fill time.
+
+    Heartbeats are matched by their exact contract, not their root: a fresh
+    back-month heartbeat must never hide a frozen traded/front-month contract.
+    Invalid or uncovered fills remain visible as unassessed rather than clean.
+    """
+    stale_threshold = _finite_float(stale_threshold_s)
+    coverage_max_gap = _finite_float(coverage_max_gap_s)
+    if (
+        stale_threshold is None
+        or coverage_max_gap is None
+        or stale_threshold < 0
+        or coverage_max_gap < 0
+    ):
+        raise ValueError("frozen-tick thresholds must be finite and non-negative")
+
+    grouped: dict[tuple[str, date], list[dict]] = {}
+    for fill in fills or []:
+        if not isinstance(fill, dict):
+            continue
+        root = instrument_root(fill.get("instrument"))
+        fill_time = _naive_utc(fill.get("nt_time"))
+        if root is None or fill_time is None:
+            continue
+        grouped.setdefault((root, fill_time.date()), []).append(fill)
+
+    # Keep a known-contract entry even when its timestamp is malformed, so it
+    # reports as coverage unavailable rather than as a misleading absent series.
+    heartbeat_rows: dict[str, list[tuple[datetime | None, datetime | None, dict]]] = {}
+    for heartbeat in heartbeats or []:
+        if not isinstance(heartbeat, dict):
+            continue
+        key = contract_key(heartbeat.get("instrument"))
+        if key is None:
+            continue
+        heartbeat_rows.setdefault(key, []).append((
+            _naive_utc(heartbeat.get("received_at")),
+            _naive_utc(heartbeat.get("last_tick_utc")),
+            heartbeat,
+        ))
+
+    heartbeat_index: dict[str, tuple[list[datetime], list[tuple[datetime, datetime | None, dict]]]] = {}
+    for key, rows in heartbeat_rows.items():
+        valid_received = [row for row in rows if row[0] is not None]
+        valid_received.sort(key=lambda row: row[0])
+        heartbeat_index[key] = (
+            [row[0] for row in valid_received],
+            [(row[0], row[1], row[2]) for row in valid_received],
+        )
+
+    assessment = _empty_frozen_tick_assessment()
+    for (root, session_date), cohort_fills in sorted(grouped.items(), key=lambda item: item[0]):
+        record = {
+            "root": root,
+            "session_date": session_date,
+            "status": "unassessed",
+            "fill_count": len(cohort_fills),
+            "assessed_count": 0,
+            "frozen_count": 0,
+            "uncovered_count": 0,
+            "max_frozen_age_s": None,
+            "contracts": sorted({
+                key for key in (contract_key(fill.get("instrument")) for fill in cohort_fills)
+                if key is not None
+            }),
+            "frozen_fills": [],
+            "notes": [],
+        }
+        for fill in cohort_fills:
+            key = contract_key(fill.get("instrument"))
+            fill_time = _naive_utc(fill.get("nt_time"))
+            if key is None or fill_time is None:
+                # ``fill_time`` is known valid from cohort formation, but retain this
+                # branch so malformed injected input never becomes a clean verdict.
+                record["uncovered_count"] += 1
+                if "fill has no usable contract key" not in record["notes"]:
+                    record["notes"].append("fill has no usable contract key")
+                continue
+            if key not in heartbeat_rows:
+                record["uncovered_count"] += 1
+                if "no heartbeat series for one or more contracts" not in record["notes"]:
+                    record["notes"].append("no heartbeat series for one or more contracts")
+                continue
+
+            received_times, series = heartbeat_index[key]
+            index = bisect_right(received_times, fill_time) - 1
+            if index < 0:
+                record["uncovered_count"] += 1
+                if "no heartbeat at or before one or more fills" not in record["notes"]:
+                    record["notes"].append("no heartbeat at or before one or more fills")
+                continue
+            received_at, last_tick_utc, heartbeat = series[index]
+            coverage_age_s = (fill_time - received_at).total_seconds()
+            if coverage_age_s > coverage_max_gap or last_tick_utc is None:
+                record["uncovered_count"] += 1
+                note = (
+                    "heartbeat coverage gap for one or more fills"
+                    if coverage_age_s > coverage_max_gap
+                    else "heartbeat missing usable last_tick_utc"
+                )
+                if note not in record["notes"]:
+                    record["notes"].append(note)
+                continue
+
+            frozen_age_s = (fill_time - last_tick_utc).total_seconds()
+            record["assessed_count"] += 1
+            if frozen_age_s > stale_threshold:
+                record["frozen_count"] += 1
+                record["max_frozen_age_s"] = max(
+                    frozen_age_s,
+                    record["max_frozen_age_s"] if record["max_frozen_age_s"] is not None else frozen_age_s,
+                )
+                record["frozen_fills"].append({
+                    "account": fill.get("account"),
+                    "contract": key,
+                    "nt_time": fill.get("nt_time"),
+                    "price": _finite_float(fill.get("price")),
+                    "frozen_age_s": frozen_age_s,
+                    "last_tick_utc": heartbeat.get("last_tick_utc"),
+                    "_sort_time": fill_time,
+                })
+
+        record["status"] = "assessed" if record["assessed_count"] else "unassessed"
+        record["frozen_fills"].sort(
+            key=lambda item: (item["_sort_time"], str(item.get("account") or ""))
+        )
+        for frozen_fill in record["frozen_fills"]:
+            frozen_fill.pop("_sort_time", None)
+        assessment["cohorts"].append(record)
+
+    cohorts = assessment["cohorts"]
+    assessment["frozen_fill_count"] = sum(cohort["frozen_count"] for cohort in cohorts)
+    assessment["frozen_cohort_count"] = sum(1 for cohort in cohorts if cohort["frozen_count"])
+    assessment["unassessed_cohort_count"] = sum(
+        1 for cohort in cohorts if cohort["status"] != "assessed"
+    )
+    assessment["uncovered_fill_count"] = sum(cohort["uncovered_count"] for cohort in cohorts)
+    assessment["assessed_cohort_count"] = sum(
+        1 for cohort in cohorts if cohort["status"] == "assessed"
+    )
+    ages = [cohort["max_frozen_age_s"] for cohort in cohorts if cohort["max_frozen_age_s"] is not None]
+    assessment["max_frozen_age_s"] = max(ages) if ages else None
+    return assessment
+
+
+def build_frozen_tick_findings(assessment: dict) -> list[dict]:
+    """Build H/G frozen-tick findings without Category-F leakage."""
+    findings = []
+    cohorts = assessment.get("cohorts", []) if isinstance(assessment, dict) else []
+    for cohort in cohorts:
+        root = cohort.get("root")
+        session_date = cohort.get("session_date")
+        date_label = session_date.isoformat() if hasattr(session_date, "isoformat") else str(session_date)
+        frozen_fills = cohort.get("frozen_fills") or []
+        if cohort.get("frozen_count", 0) > 0:
+            max_age_s = cohort.get("max_frozen_age_s")
+            max_age_minutes = (float(max_age_s) / 60.0) if max_age_s is not None else 0.0
+            findings.append({
+                "kind": "H_FROZEN_TICK_FRAME",
+                "root": root,
+                "session_date": session_date,
+                "frozen_count": cohort.get("frozen_count", 0),
+                "max_frozen_age_s": max_age_s,
+                "accounts": sorted({
+                    str(fill.get("account")) for fill in frozen_fills
+                    if fill.get("account") is not None
+                }),
+                "contracts": cohort.get("contracts") or [],
+                "detail": (
+                    f"{root} {date_label}: {cohort.get('frozen_count', 0)} fill(s) used an NT tick "
+                    f"frame frozen up to {max_age_minutes:.1f} minutes."
+                ),
+            })
+        # PARTIAL coverage must publish itself too. A cohort that assessed SOME
+        # fills is "assessed", but its uncovered legs are exactly the ones a
+        # frozen clock could be hiding behind — folding them into a clean verdict
+        # is the fail-open this layer exists to prevent (#1413).
+        if cohort.get("status") != "assessed" or cohort.get("uncovered_count", 0) > 0:
+            findings.append({
+                "kind": "G_FROZEN_TICK_UNASSESSED",
+                "root": root,
+                "session_date": session_date,
+                "status": cohort.get("status"),
+                "uncovered_count": cohort.get("uncovered_count", 0),
+                "fill_count": cohort.get("fill_count", 0),
+                "detail": (
+                    f"{root} {date_label}: frozen-tick frame "
+                    f"{'partially ' if cohort.get('status') == 'assessed' else ''}unassessed; "
+                    f"{cohort.get('uncovered_count', 0)}/{cohort.get('fill_count', 0)} fill(s) uncovered."
+                ),
+            })
+    return findings
+
+
+def print_frozen_tick_frames(assessment: dict) -> None:
+    """Print the compact operator-facing frozen NT tick-frame section."""
+    cohorts = assessment.get("cohorts", []) if isinstance(assessment, dict) else []
+    print("\nFROZEN NT TICK FRAME — sim-master tick-clock liveness at fill time (no mirror required)")
+    if not cohorts:
+        print("  · No source-fill cohorts available")
+        return
+    for cohort in cohorts:
+        root = cohort.get("root", "?")
+        session_date = cohort.get("session_date")
+        date_label = session_date.isoformat() if hasattr(session_date, "isoformat") else str(session_date)
+        if cohort.get("status") == "assessed":
+            verdict = "⚠ FROZEN" if cohort.get("frozen_count") else "✓ clean"
+            uncovered = cohort.get("uncovered_count", 0)
+            partial = f" ⚑ {uncovered} uncovered leg(s)" if uncovered else ""
+            print(
+                f"  {verdict} {root} {date_label} fills={cohort.get('assessed_count', 0)}/"
+                f"{cohort.get('fill_count', 0)}{partial}"
+            )
+            for frozen_fill in cohort.get("frozen_fills") or []:
+                print(
+                    f"    ⚠ {frozen_fill.get('account') or '?'} {frozen_fill.get('contract') or '?'} "
+                    f"{frozen_fill.get('nt_time')} price={frozen_fill.get('price')} "
+                    f"frozen_age={frozen_fill.get('frozen_age_s', 0.0) / 60.0:.1f}m"
+                )
+        else:
+            notes = "; ".join(cohort.get("notes") or []) or "no heartbeat coverage"
+            print(
+                f"  ⚑ UNASSESSED {root} {date_label} fills={cohort.get('fill_count', 0)} "
+                f"uncovered={cohort.get('uncovered_count', 0)} — {notes}"
             )
