@@ -148,6 +148,7 @@ if [ "$BOX" = "discovery" ]; then
         forward-test-bench-refresh forward-test-weekly-digest
         ralph-edge-validate ralph-firm-score ralph-ft-funnel
         ralph-health-check ralph-winner-refresh
+        ralph-campaign-reverse-checks # (#1100, scheduled by #1421) read-only campaign + account evidence reader; appends only its own receipt
         ralph-funnel-freshness-watchdog # (#883) read-only per-stage funnel freshness pager
         ralph-timer-smoke-audit # (#1421) THIS audit. Bounded recursion, not eliminated: a run
                                 # cannot observe its OWN disablement, so it is registered on BOTH

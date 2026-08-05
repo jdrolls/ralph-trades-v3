@@ -1119,12 +1119,28 @@ on the box. A unit merged into the repository but never installed is otherwise
 silently inert: `ralph-weekend-refresh-catchup.timer` was the worked example in
 #1275 / #1199.
 
-Manifest rows declare one target: `discovery`, `live`, `both`, or `none`.
+Manifest rows declare one target: `discovery`, `live`, `both`, `none`,
+`system:live`, or `system:discovery`.
 Every `*.timer` in `scripts/systemd/` must have exactly one manifest row;
 `scripts/check-units-manifest.sh` enforces that contract bidirectionally.
 `none` is the deliberate-inert classification and must include a stated reason,
 never omission. Run `bash scripts/__tests__/health_check_unit_drift.test.sh` to
 cover the contract, including mutation cases.
+
+**`system:*` — SYSTEM-scope units (#1421).** `ralph-live.service` and
+`cloudflared.service` install to `/etc/systemd/system` by hand with `sudo`, so the
+autodeploy user-unit rail **skips them entirely** — it must not even install them
+inert, because a user-scope copy of a system unit is a second, independently
+startable instance of the same job (for the executor, a second money-path
+executor). They are also the sole exception to the `%h` rule: under the system
+manager `%h` expands to `/root` regardless of `User=`, so they carry absolute
+paths, and the checker pins those paths to the named box's HOME
+(`system:live` → `/home/ubuntu`, `system:discovery` → `/root`). That pin is what
+caught `ralph-live.service` still shipping pre-split `/home/administrator` paths.
+
+**No unit file may live outside `scripts/systemd/`.** There is no location
+allowlist — a unit the rail must not touch says so with a `none` or `system:*`
+box, not by sitting in another directory where nothing owns it.
 
 On the target box, install a missing unit with:
 
@@ -1395,9 +1411,10 @@ The live executor runs enabled strategies against CrossTrade/NinjaTrader in real
 |----------|-------|
 | Service | `ralph-live.service` |
 | Type | **System-level** (requires `sudo`) |
-| Location | `/etc/systemd/system/ralph-live.service` |
+| Installed at | `/etc/systemd/system/ralph-live.service` (copied by hand with `sudo`) |
+| Repo source | `scripts/systemd/ralph-live.service`, manifest box `system:live` (moved from `engine/` by #1421) |
 | Entry point | `python -m src.live` |
-| User | `administrator` |
+| User | `ubuntu` (was `administrator` pre-split; the repo copy still said `administrator` until #1421) |
 | Restart | `on-failure`, RestartSec=30 |
 | Logs | **journalctl** (not a log file — migrated from live-executor.log on 2026-04-24) |
 

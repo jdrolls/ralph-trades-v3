@@ -626,6 +626,39 @@ grep -Fq 'timer ownership contradiction: inert-contradiction' "$WORK/case15f.out
   || die "Case15f — contradiction message missing: $(cat "$WORK/case15f.out")"
 ok "Case15f (#1421) — classified manifest none fails loudly with named contradiction"
 
+# ── Case 15j (#1421): system-scope units never enter the user-unit rail. ──
+resource
+MERGE_SHA="units-sha"
+changed_unit_files() { printf '%s\n' scripts/systemd/system-live-only.service; }
+manifest_box_for() { [ "$1" = system-live-only ] || die "Case15j — unexpected manifest lookup: $1"; echo system:live; }
+list_expected_timers() { :; }
+box_ssh() { die "Case15j — system-scope unit must never be installed by the rail"; }
+DRC=0; deploy_systemd_units > "$WORK/case15j.out" || DRC=$?
+[ "$DRC" -eq 0 ] || die "Case15j — system:live must succeed (got $DRC): $(cat "$WORK/case15j.out")"
+grep -Fq 'SYSTEM-scope unit' "$WORK/case15j.out" || die "Case15j — system-scope skip message missing: $(cat "$WORK/case15j.out")"
+grep -Fq 'system-live-only' "$WORK/case15j.out" || die "Case15j — skip message omitted unit: $(cat "$WORK/case15j.out")"
+grep -Fq 'not registered' "$WORK/case15j.out" && die "Case15j — system:live must not claim unregistered"
+ok "Case15j (#1421) — system:live skips the user-unit rail without install"
+
+# ── Case 15k (#1421): classified system units fail before any user install. ──
+resource
+MERGE_SHA="units-sha"
+changed_unit_files() { printf '%s\n' scripts/systemd/system-discovery-contradiction.timer; }
+manifest_box_for() { [ "$1" = system-discovery-contradiction ] || die "Case15k — unexpected manifest lookup: $1"; echo system:discovery; }
+list_expected_timers() {
+  case "$1" in
+    live) : ;;
+    discovery) printf '%s\n' $'system-discovery-contradiction\tSAFE' ;;
+    *) die "Case15k — unexpected class box: $1" ;;
+  esac
+}
+box_ssh() { die "Case15k — system-scope contradiction must fail before install"; }
+DRC=0; deploy_systemd_units > "$WORK/case15k.out" || DRC=$?
+[ "$DRC" -ne 0 ] || die "Case15k — classified system:discovery must fail"
+grep -Fq 'timer ownership contradiction' "$WORK/case15k.out" || die "Case15k — contradiction message missing: $(cat "$WORK/case15k.out")"
+grep -Fq 'system-discovery-contradiction' "$WORK/case15k.out" || die "Case15k — contradiction omitted unit: $(cat "$WORK/case15k.out")"
+ok "Case15k (#1421) — classified system:discovery fails before user-unit install"
+
 # ── Case 15g (#1421): manifest live routes only to the live host. ──
 resource
 MERGE_SHA="units-sha"; UNIT_CALLS=""

@@ -748,8 +748,9 @@ install_and_verify_systemd_unit() {
 
 # deploy_systemd_units — install changed user units after code-sync. Manifest
 # boxes own placement and enablement; smoke-audit supplies only the per-box
-# SAFE/HEAVY/DENY class. Unknown units install on both boxes but are intentionally
-# not enabled, so an omitted manifest row remains a fail-closed deploy error.
+# SAFE/HEAVY/DENY class. system:* rows are skipped entirely because their units
+# are installed by hand with sudo at system scope. Unknown units install on both
+# boxes but are intentionally not enabled, so an omitted manifest row remains a fail-closed deploy error.
 deploy_systemd_units() {
   local units live_timers discovery_timers ec=0 unit file name processed="" class enable_mode nw units_failed=0 manifest_box live_listed discovery_listed
   units="$(changed_unit_files "$MERGE_SHA")" || ec=$?
@@ -783,9 +784,9 @@ deploy_systemd_units() {
     fi
 
     # A dual smoke-audit registration is valid only for an explicitly dual-box
-    # manifest row. `none` takes its more specific classified-unit contradiction
-    # below; every other disagreement remains fail-closed.
-    if [ "$live_listed" -eq 1 ] && [ "$discovery_listed" -eq 1 ] && [ "$manifest_box" != both ] && [ "$manifest_box" != none ]; then
+    # manifest row. `none` and system:* take their more specific classified-unit
+    # contradiction below; every other disagreement remains fail-closed.
+    if [ "$live_listed" -eq 1 ] && [ "$discovery_listed" -eq 1 ] && [ "$manifest_box" != both ] && [ "$manifest_box" != none ] && [ "$manifest_box" != system:live ] && [ "$manifest_box" != system:discovery ]; then
       log "✗ [systemd-units] timer ownership conflict: $name is listed on live and discovery (manifest box=$manifest_box)"
       return 1
     fi
@@ -858,6 +859,14 @@ deploy_systemd_units() {
         fi
         install_and_verify_systemd_unit "$LIVE_HOST" "$name" none || return 1
         install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" none || return 1
+        continue
+        ;;
+      system:live|system:discovery)
+        if [ "$live_listed" -eq 1 ] || [ "$discovery_listed" -eq 1 ]; then
+          log "✗ [systemd-units] timer ownership contradiction: $name is manifest $manifest_box (SYSTEM-scope, installed by hand with sudo) but classified by smoke-audit"
+          return 1
+        fi
+        log "= [systemd-units] $name is manifest $manifest_box — SYSTEM-scope unit lives in /etc/systemd/system and is installed by hand with sudo; the user-unit rail skips it (#1421)"
         continue
         ;;
       *)
@@ -1091,7 +1100,7 @@ print_plan() {
       code-sync)
         log "  [code-sync] would: box_git $LIVE_HOST + $DISCOVERY_HOST fetch+pull --ff-only; assert containment; NO restart (timers load on next fire)" ;;
       systemd-units)
-        log "  [systemd-units] would: install changed unit files; daemon-reload if changed; route ownership from UNITS_MANIFEST.tsv and SAFE/HEAVY/DENY class from smoke-audit; enable --now owned .timer only (never a .service, no --allow-restart gate)" ;;
+        log "  [systemd-units] would: install changed user-unit files; daemon-reload if changed; route ownership from UNITS_MANIFEST.tsv and SAFE/HEAVY/DENY class from smoke-audit; skip system:* rows entirely; enable --now owned .timer only (never a .service, no --allow-restart gate)" ;;
       ralph-live)
         log "  [ralph-live] would: box_git $LIVE_HOST fetch+pull --ff-only; assert HEAD==$MERGE_SHA;"
         if [ "$ALLOW_RESTART" -eq 1 ]; then

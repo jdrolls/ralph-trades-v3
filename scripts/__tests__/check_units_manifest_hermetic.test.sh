@@ -82,13 +82,15 @@ run_check
 grep -Fq 'other/stray.service' <<< "$CHECK_OUT" || die "C4 violation omitted stray unit: $CHECK_OUT"
 ok "C4 unit outside scripts/systemd -> non-zero + unit"
 
-# C5: the sole documented system-level exception remains allowed.
+# C5: the location allowlist is gone (#1421 AC-4). A system unit declares
+# system:* inside scripts/systemd/ instead; it never lives outside the rail.
 make_fixture
 mkdir -p "$FIXTURE/engine"
 printf '%s\n' '[Service]' 'ExecStart=/bin/true' > "$FIXTURE/engine/ralph-live.service"
 run_check
-[[ "$CHECK_RC" -eq 0 ]] || die "C5 allowlisted engine service expected 0 got $CHECK_RC: $CHECK_OUT"
-ok "C5 allowlisted engine/ralph-live.service -> exit 0"
+[[ "$CHECK_RC" -ne 0 ]] || die "C5 outside engine service expected non-zero"
+grep -Fq 'engine/ralph-live.service' <<< "$CHECK_OUT" || die "C5 violation omitted engine unit: $CHECK_OUT"
+ok "C5 engine/ralph-live.service outside scripts/systemd -> non-zero + unit"
 
 # C6: a timer-less service ships through autodeploy and therefore needs a row.
 make_fixture
@@ -106,5 +108,61 @@ add_manifest_row "paired.timer" "discovery" "fixture paired timer"
 run_check
 [[ "$CHECK_RC" -eq 0 ]] || die "C7 paired service expected 0 got $CHECK_RC: $CHECK_OUT"
 ok "C7 paired service with timer-only manifest row -> exit 0"
+
+# C8: a system:live unit may legitimately use ralph-live's absolute HOME.
+make_fixture
+printf '%s\n' '[Service]' 'ExecStart=/home/ubuntu/live/ralph-trades-v3/x' > "$FIXTURE/scripts/systemd/sys-live.service"
+add_manifest_row "sys-live.service" "system:live" "fixture system unit"
+run_check
+[[ "$CHECK_RC" -eq 0 ]] || die "C8 correctly rooted system:live unit expected 0 got $CHECK_RC: $CHECK_OUT"
+ok "C8 system:live /home/ubuntu path -> exit 0"
+
+# C9: system:live must reject the pre-split deploy account HOME.
+make_fixture
+printf '%s\n' '[Service]' 'ExecStart=/home/administrator/live/ralph-trades-v3/x' > "$FIXTURE/scripts/systemd/sys-live.service"
+add_manifest_row "sys-live.service" "system:live" "fixture system unit"
+run_check
+[[ "$CHECK_RC" -ne 0 ]] || die "C9 wrong system:live HOME expected non-zero"
+grep -Fq 'sys-live.service' <<< "$CHECK_OUT" || die "C9 violation omitted unit name: $CHECK_OUT"
+grep -Fq '/home/ubuntu' <<< "$CHECK_OUT" || die "C9 violation omitted expected HOME: $CHECK_OUT"
+ok "C9 system:live /home/administrator path -> non-zero + /home/ubuntu"
+
+# C10: system:discovery is rooted at /root and rejects the live HOME.
+make_fixture
+printf '%s\n' '[Service]' 'ExecStart=/root/live/ralph-trades-v3/x' > "$FIXTURE/scripts/systemd/sys-discovery.service"
+add_manifest_row "sys-discovery.service" "system:discovery" "fixture system unit"
+run_check
+[[ "$CHECK_RC" -eq 0 ]] || die "C10 system:discovery /root path expected 0 got $CHECK_RC: $CHECK_OUT"
+printf '%s\n' '[Service]' 'ExecStart=/home/ubuntu/live/ralph-trades-v3/x' > "$FIXTURE/scripts/systemd/sys-discovery.service"
+run_check
+[[ "$CHECK_RC" -ne 0 ]] || die "C10 system:discovery live HOME expected non-zero"
+grep -Fq 'sys-discovery.service' <<< "$CHECK_OUT" || die "C10 violation omitted unit name: $CHECK_OUT"
+grep -Fq '/root' <<< "$CHECK_OUT" || die "C10 violation omitted expected HOME: $CHECK_OUT"
+ok "C10 system:discovery /root path passes; /home/ubuntu path fails"
+
+# C11: %h is unsafe under the system manager even with User= configured.
+make_fixture
+printf '%s\n' '[Service]' 'ExecStart=%h/live/ralph-trades-v3/x' > "$FIXTURE/scripts/systemd/sys-percent.service"
+add_manifest_row "sys-percent.service" "system:live" "fixture system unit"
+run_check
+[[ "$CHECK_RC" -ne 0 ]] || die "C11 system-scope %h expected non-zero"
+grep -Fq '%h' <<< "$CHECK_OUT" || die "C11 violation omitted %h: $CHECK_OUT"
+grep -Fq 'sys-percent.service' <<< "$CHECK_OUT" || die "C11 violation omitted unit name: $CHECK_OUT"
+ok "C11 system-scope %h -> non-zero + unit"
+
+# C12: only the documented system:* vocabulary is valid.
+make_fixture
+printf '%s\n' '[Service]' 'ExecStart=/bin/true' > "$FIXTURE/scripts/systemd/sys-invalid.service"
+add_manifest_row "sys-invalid.service" "system:mars" "fixture invalid system box"
+run_check
+[[ "$CHECK_RC" -ne 0 ]] || die "C12 invalid system box expected non-zero"
+grep -Fq 'INVALID BOX' <<< "$CHECK_OUT" || die "C12 invalid box failure missing: $CHECK_OUT"
+ok "C12 system:mars -> non-zero + INVALID BOX"
+
+# C13: the unconditional location rule must not quietly regain an allowlist.
+if grep -q 'UNIT_LOCATION_ALLOWLIST' "$TARGET"; then
+    die "C13 UNIT_LOCATION_ALLOWLIST must not be reintroduced"
+fi
+ok "C13 no unit-location allowlist remains"
 
 echo "check_units_manifest_hermetic: PASS=$PASS FAIL=0"
