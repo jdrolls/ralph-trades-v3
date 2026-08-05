@@ -3220,12 +3220,23 @@ async function enrollFirm(
   if (totalActive === 0 && !opts.confirm) {
     const held = coverageRow?.held_accounts ?? 0;
     if (held > 0) {
-      // #1441 — this silent return is WHY a decayed firm never refills unattended. When the
-      // firm actually holds non-terminal capacity, the no-op has to reach the coverage-gap
-      // channel (exit 7 + nightly page), not just stderr.
-      const msg = `enroll SKIPPED for ${cfg.firm}: ${held} non-terminal prop_farm_accounts row(s) held but zero enrollable bench rows — the first-run guard returns unless --first-run --confirm is passed, so the nightly path will NOT refill this firm. Run: bun scripts/refresh_bench.ts enroll --firm ${cfg.firm} --first-run --confirm.`;
-      process.stderr.write(`refresh_bench: 🚨 ${msg}\n`);
-      summary.coverageGaps.push(msg);
+      // #1441 — this return is WHY a decayed firm never refills unattended, so it no longer
+      // returns silently: it names itself and the exact remediation in the journal.
+      //
+      // It deliberately does NOT push onto summary.coverageGaps. assertHeldFirmsHaveBenchCoverage
+      // is the SINGLE writer of the paging channel, because this guard's condition is a strictly
+      // WIDER set than "this firm has no forward-test coverage", and pushing from here paged for
+      // firms the classifier had deliberately cleared:
+      //   - a never_seeded firm INSIDE its 48h grace window (`status` reported exit 0 while the
+      //     nightly `full` path paged at hour 1 of 48 — the exact false alarm the grace exists to
+      //     prevent, and the reason #1431 deferred this fix);
+      //   - a firm whose active bench is entirely coverage-scope/verification-pinned rows, which
+      //     `totalActive` excludes but `active_bench_rows` counts: it HAS coverage (verdict `ok`),
+      //     so paging it would have made the nightly page disagree with the `status` command its
+      //     own alert text tells the operator to run.
+      // Every firm that genuinely has zero coverage is already paged by the classifier, and that
+      // page carries this same remediation command.
+      process.stderr.write(`refresh_bench: 🚨 enroll SKIPPED for ${cfg.firm}: ${held} non-terminal prop_farm_accounts row(s) held but zero enrollable bench rows — the first-run guard returns unless --first-run --confirm is passed, so the nightly path will NOT refill this firm. Run: bun scripts/refresh_bench.ts enroll --firm ${cfg.firm} --first-run --confirm.\n`);
     } else {
       process.stderr.write(`refresh_bench: firm=${cfg.firm} has zero active bench rows; pass --first-run --confirm to seed.\n`);
     }
