@@ -27,7 +27,7 @@ router.get('/api/forward-test/campaign', async (c) => {
     if (snapshots.length !== 1) throw new Error(`expected exactly one current catalog snapshot, found ${snapshots.length}`);
     const snapshot = snapshots[0];
     const [targets, history, plans, actionCounts, dailyMutations, freshness, persistedBlockers, auditRows, capacityRows, reverseCheckRows,
-      canaryConfigRows, canaryLatestEventRows, activationModeRows, activationTransitionRows] = await Promise.all([
+      canaryConfigRows, canaryLatestEventRows, activationModeRows, activationTransitionRows, activationDrillRows] = await Promise.all([
       sql`SELECT t.archetype_key AS key,t.target_id,t.target_identity,t.strategy_type_id,t.instrument_id,t.identity_unavailable,
         st.category AS strategy_category,t.execution_fingerprint,t.fingerprint_schema_version,t.lifecycle_status,t.lane,t.blockers,
         COALESCE(av.pooled_matched,0)::int AS pooled_matched,COALESCE(av.pooled_regimes,0)::int AS pooled_regimes,
@@ -131,12 +131,18 @@ router.get('/api/forward-test/campaign', async (c) => {
         FROM campaign_activation_modes ORDER BY stage`,
       sql`SELECT id,mode,previous_enabled,new_enabled,actor,reason,rollback_procedure,transitioned_at,rolled_back_from
         FROM campaign_activation_transitions ORDER BY transitioned_at DESC,id DESC LIMIT 50`,
+      // finished_at is cast to text so the projection reads an ISO-8601 UTC string, not
+      // the driver's locale-formatted Date — an evidence field must not depend on server locale.
+      sql`SELECT id,actor,git_head,drilled_mode,drilled_stage,outcome,finished_at::text,
+        enable_transition_id,rollback_transition_id,failure_reason
+        FROM campaign_activation_drill_runs ORDER BY finished_at DESC NULLS LAST,id DESC LIMIT 1`,
     ]) as any[];
     return c.json(buildEvidenceVelocityCampaign({ snapshot, targets, fingerprint_history: history, plans, action_counts: actionCounts,
       daily_mutations: dailyMutations, producer_freshness: freshness, persisted_blockers: persistedBlockers,
       audit: auditRows[0], capacity: capacityRows[0], reverse_check: reverseCheckRows[0],
       canary_config: canaryConfigRows[0], canary_latest_events: canaryLatestEventRows,
-      activation_modes: activationModeRows, activation_transitions: activationTransitionRows }, { limit, offset }));
+      activation_modes: activationModeRows, activation_transitions: activationTransitionRows,
+      activation_drill: activationDrillRows[0] }, { limit, offset }));
   } catch (error) {
     console.error('Evidence velocity campaign projection error:', error);
     return c.json({ error: 'evidence velocity campaign data-contract failure' }, 500);
