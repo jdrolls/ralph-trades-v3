@@ -26,8 +26,8 @@ _SPEC.loader.exec_module(canary)
 canary._text = lambda sql: sql
 
 
-def _pair(leader: str, follower: str, sim_account_id: int = 1) -> object:
-    return canary.Pair(leader, follower, "goat", sim_account_id)
+def _pair(leader: str, follower: str, sim_account_id: int = 1, instrument: str = "MES") -> object:
+    return canary.Pair(leader, follower, "goat", sim_account_id, instrument)
 
 
 _PAIRS = [
@@ -223,25 +223,30 @@ class HoldFloorTests(unittest.TestCase):
         self.assertEqual(outcome.orders_placed, 0)
 
 
-class InstrumentDisjointTests(unittest.TestCase):
-    def test_refuses_when_instrument_is_live_traded(self) -> None:
-        with self.assertRaises(ValueError) as ctx:
-            canary.assert_instrument_disjoint("MNQ", ["MNQ", "NQ", "YM", "ZF", "ZN", "ZT"])
-        self.assertIn("MNQ", str(ctx.exception))
+class CopierRouteTests(unittest.TestCase):
+    XML = """<Workspace>
+<ApexCopierRootNode><Controls><account>SimCT-Tradeify-3</account><instrument>M2K SEP26</instrument></Controls><Account0><account>TDFYSL50948981871</account><onoff>true</onoff></Account0></ApexCopierRootNode>
+<ApexCopierRootNode><Controls><account>SimCT-Tradeify-1</account><instrument>MNQ SEP26</instrument></Controls><Account0><account>TDFYSL50762429131</account><onoff>false</onoff></Account0><Account1><account>TDFYSL50820595056</account><onoff>true</onoff></Account1><Account2><account>TDFYSL50948981871</account><onoff>false</onoff></Account2></ApexCopierRootNode>
+<ApexCopierRootNode><Controls><account>SimCT-Tradeify-2</account><instrument>GC AUG26</instrument></Controls><Account0><account>TDFYSL50762429131</account><onoff>true</onoff></Account0><Account1><account>SimRalph-131</account><onoff>false</onoff></Account1></ApexCopierRootNode>
+<ApexCopierRootNode><Controls><account>SimCT-Bulenox-2</account><instrument>MNQ SEP26</instrument></Controls><Account0><account>SimCT-Bulenox-1</account><onoff>false</onoff></Account0><Account1><account>SimCT-Bulenox-2</account><onoff>false</onoff></Account1><Account2><account>SimCT-Bulenox-3</account><onoff>false</onoff></Account2><Account3><account>BX-M103090050562</account><onoff>true</onoff></Account3><Account4><account>BX103090-06</account><onoff>false</onoff></Account4></ApexCopierRootNode>
+<ApexCopierRootNode><Controls><account>SimCT-Bulenox-1</account><instrument>MYM SEP26</instrument></Controls><Account0><account>BX-M103090050562</account><onoff>false</onoff></Account0><Account1><account>BX103090-06</account><onoff>false</onoff></Account1><Account2><account>BX-M103090070163</account><onoff>true</onoff></Account2></ApexCopierRootNode>
+<ApexCopierRootNode><Controls><account>SimCT-Apex-1</account><instrument>NQ SEP26</instrument></Controls><Account0><account>APEX2573690000058</account><onoff>true</onoff></Account0></ApexCopierRootNode>
+<ApexCopierRootNode><Controls><account>SimCT-Apex-2</account><instrument>PL OCT26</instrument></Controls><Account0><account>SimCT-Apex-1</account><onoff>false</onoff></Account0><Account1><account>SimCT-Apex-2</account><onoff>false</onoff></Account1><Account2><account>SimCT-Apex3</account><onoff>false</onoff></Account2><Account3><account>APEX2573690000058</account><onoff>false</onoff></Account3><Account4><account>APEX2573690000059</account><onoff>true</onoff></Account4></ApexCopierRootNode>
+<ApexCopierRootNode><Controls><account>SimCT-Apex3</account><instrument>NQ SEP26</instrument></Controls><Account0><account>SimCT-Apex-1</account><onoff>false</onoff></Account0><Account1><account>SimCT-Apex-2</account><onoff>false</onoff></Account1><Account2><account>SimCT-Apex3</account><onoff>false</onoff></Account2><Account3><account>APEX2573690000058</account><onoff>false</onoff></Account3><Account4><account>APEX2573690000059</account><onoff>false</onoff></Account4><Account5><account>APEX2573690000060</account><onoff>true</onoff></Account5></ApexCopierRootNode>
+</Workspace>"""
 
-    def test_allows_disjoint_instrument(self) -> None:
-        canary.assert_instrument_disjoint("MES", ["MNQ", "NQ", "YM", "ZF", "ZN", "ZT"])
-
-    def test_newly_added_colliding_seat_causes_refusal(self) -> None:
-        """A seat rotating onto MES must break the canary, not be ignored."""
-        live = ["MNQ", "NQ", "YM", "ZF", "ZN", "ZT"]
-        canary.assert_instrument_disjoint("MES", live)
-        with self.assertRaises(ValueError):
-            canary.assert_instrument_disjoint("MES", live + ["MES"])
-
-    def test_match_is_case_and_whitespace_insensitive(self) -> None:
-        with self.assertRaises(ValueError):
-            canary.assert_instrument_disjoint("mes", [" MES "])
+    def test_real_fleet_routes_and_has_no_mes_tab(self) -> None:
+        tabs = canary.parse_copier_tabs(self.XML)
+        cases = [
+            ("SimCT-Bulenox-1", "BX-M103090070163", "MYM", canary.ROUTE_ARMED),
+            ("SimCT-Bulenox-1", "BX-M103090070163", "MES", canary.ROUTE_NO_TAB),
+            ("SimCT-Bulenox-1", "BX-M103090050562", "MYM", canary.ROUTE_FOLLOWER_OFF),
+            ("SimCT-Apex3", "APEX2573690000060", "NQ", canary.ROUTE_ARMED),
+            ("SimCT-Apex-3", "APEX2573690000060", "NQ", canary.ROUTE_ARMED),
+        ]
+        for master, follower, symbol, expected in cases:
+            self.assertEqual(canary.copier_route_status(tabs, master, follower, symbol)[0], expected)
+        self.assertFalse(any(canary.symbol_root_from_copier_instrument(tab.instrument) == "MES" for tab in tabs))
 
 
 class DeadlineTests(unittest.TestCase):
@@ -490,8 +495,10 @@ class ExecutionTests(unittest.TestCase):
             leader_fills=1, flat_verified=True, orders_placed=2,
         )
         with patch.object(canary, "_get_db", return_value=DbContext()), \
-             patch.object(canary, "load_live_instruments", return_value=[]), \
              patch.object(canary, "load_pairs", return_value=[_PAIRS[1]]), \
+             patch.object(canary, "read_copier_tabs", return_value=[]), \
+             patch.object(canary, "latest_contract_for", return_value=None), \
+             patch.object(canary, "copier_route_status", return_value=(canary.ROUTE_ARMED, "armed")), \
              patch.object(canary, "follower_is_active", return_value=True), \
              patch.object(canary, "has_open_canary_position", return_value=False), \
              patch.object(canary, "fits_completion_deadline", return_value=True), \
@@ -504,6 +511,66 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(code, 0)
 
 
+class PairAndRunTests(unittest.TestCase):
+    def test_load_pairs_normalizes_one_pair_per_instrument(self) -> None:
+        class Db:
+            def execute(self, statement: object) -> FakeResult:
+                self.sql = str(statement)
+                return FakeResult([
+                    FakeRow(leader="SimCT-Bulenox-1", follower="BX-M103090070163", firm="Bulenox", sim_account_id=1, instrument="MYM"),
+                    FakeRow(leader="SimCT-Bulenox-1", follower="BX-M103090070163", firm="Bulenox", sim_account_id=1, instrument="MYM.v.0"),
+                ])
+        db = Db()
+        pairs = canary.load_pairs(db)
+        self.assertEqual([pair.instrument_root for pair in pairs], ["MYM", "MYM"])
+        self.assertIn("JOIN winners", db.sql)
+        self.assertIn("JOIN instruments", db.sql)
+
+    def test_same_leader_instrument_routes_sort_deterministically(self) -> None:
+        pairs = [_pair("leader", "follower", instrument="MYM"), _pair("leader", "follower", instrument="NQ")]
+        self.assertEqual(
+            canary.select_pair_for_date(pairs, date(2026, 8, 4)),
+            canary.select_pair_for_date(list(reversed(pairs)), date(2026, 8, 4)),
+        )
+
+    def test_run_resolves_mym_seat_not_old_mes_default(self) -> None:
+        class DbContext:
+            def __enter__(self) -> object: return self
+            def __exit__(self, *_: object) -> None: return None
+        pair = _pair("SimCT-Bulenox-1", "BX-M103090070163", instrument="MYM")
+        with patch.object(canary, "_get_db", return_value=DbContext()), \
+             patch.object(canary, "load_pairs", return_value=[pair]), \
+             patch.object(canary, "read_copier_tabs", return_value=[]), \
+             patch.object(canary, "latest_contract_for", return_value=None), \
+             patch.object(canary, "copier_route_status", return_value=(canary.ROUTE_ARMED, "armed")), \
+             patch.object(canary, "follower_is_active", return_value=True), \
+             patch.object(canary, "has_open_canary_position", return_value=False), \
+             patch.object(canary, "fits_completion_deadline", return_value=True):
+            _, outcome = canary.run(instrument=None, hold_seconds=120, leader_wait_seconds=1,
+                mirror_wait_seconds=1, margin_seconds=1, dry_run=True, enabled=False)
+        self.assertEqual(outcome.instrument, "MYM")
+        self.assertNotEqual(outcome.instrument, "MES")
+
+    def test_unarmed_and_unverifiable_routes_skip_without_orders(self) -> None:
+        class DbContext:
+            def __enter__(self) -> object: return self
+            def __exit__(self, *_: object) -> None: return None
+        pair = _pair("leader", "follower")
+        common = dict(return_value=DbContext())
+        with patch.object(canary, "_get_db", **common), patch.object(canary, "load_pairs", return_value=[pair]), \
+             patch.object(canary, "read_copier_tabs", return_value=[]), \
+             patch.object(canary, "latest_contract_for", return_value=None), \
+             patch.object(canary, "copier_route_status", return_value=(canary.ROUTE_NO_TAB, "no tab")):
+            _, outcome = canary.run(instrument=None, hold_seconds=120, leader_wait_seconds=1, mirror_wait_seconds=1, margin_seconds=1, dry_run=False, enabled=True)
+        self.assertEqual(outcome.verdict, canary.VERDICT_SKIP_NO_ROUTE)
+        self.assertEqual(outcome.orders_placed, 0)
+        with patch.object(canary, "_get_db", **common), patch.object(canary, "load_pairs", return_value=[pair]), \
+             patch.object(canary, "read_copier_tabs", side_effect=RuntimeError("ssh down")):
+            _, outcome = canary.run(instrument=None, hold_seconds=120, leader_wait_seconds=1, mirror_wait_seconds=1, margin_seconds=1, dry_run=False, enabled=True)
+        self.assertEqual(outcome.verdict, canary.VERDICT_SKIP_ROUTE_UNKNOWN)
+        self.assertEqual(outcome.orders_placed, 0)
+
+
 class BaseSymbolTests(unittest.TestCase):
     def test_strips_nt_contract_month(self) -> None:
         self.assertEqual(canary.base_symbol("MES SEP26"), "MES")
@@ -512,11 +579,194 @@ class BaseSymbolTests(unittest.TestCase):
         self.assertEqual(canary.base_symbol("mes"), "MES")
 
 
+class TaggingTests(unittest.TestCase):
+    def test_tags_bounded_rows_and_refuses_excess(self) -> None:
+        class Result(FakeResult):
+            rowcount = 2
+        class Db:
+            def __init__(self, count: int) -> None: self.count, self.sql = count, []
+            def execute(self, statement: object, params: dict[str, object]) -> FakeResult:
+                self.sql.append(str(statement))
+                if "SELECT COUNT" in str(statement): return FakeResult([FakeRow(fills=self.count)])
+                return Result()
+        now = datetime.now(timezone.utc)
+        db = Db(2)
+        self.assertEqual(canary.tag_canary_mirror_fills(db, "follower", "MES", now, now, 4), (2, ""))
+        self.assertEqual(sum("UPDATE" in query for query in db.sql), 1)
+        zero = Db(0)
+        self.assertEqual(canary.tag_canary_mirror_fills(zero, "follower", "MES", now, now, 4), (0, ""))
+        self.assertEqual(sum("UPDATE" in query for query in zero.sql), 0)
+        excess = Db(5)
+        tagged, note = canary.tag_canary_mirror_fills(excess, "follower", "MES", now, now, 4)
+        self.assertEqual(tagged, 0)
+        self.assertTrue(note)
+        self.assertEqual(sum("UPDATE" in query for query in excess.sql), 0)
+
+    def test_tagging_only_claims_rows_this_canary_could_own(self) -> None:
+        """The predicate must be narrow enough that a real fill cannot be re-stamped.
+
+        Mis-stamping a live mirror fill would hide it from the money-path audit —
+        strictly worse than the contamination tagging exists to prevent.
+        """
+        class Db:
+            def __init__(self) -> None: self.sql, self.params = [], []
+            def execute(self, statement: object, params: dict[str, object]) -> FakeResult:
+                self.sql.append(str(statement))
+                self.params.append(params)
+                return FakeResult([FakeRow(fills=0)])
+        db = Db()
+        started = datetime(2026, 8, 4, 12, 45, tzinfo=timezone.utc)
+        ended = datetime(2026, 8, 4, 12, 48, tzinfo=timezone.utc)
+        canary.tag_canary_mirror_fills(db, "BX-M103090070163", "MYM", started, ended, 4)
+        sql = db.sql[0]
+        for clause in ("account = :follower", "nt_time >= :since", "nt_time <= :until"):
+            self.assertIn(clause, sql)
+        # Anything the reconciler owns other than a plain mirror is off limits.
+        self.assertIn("classification IS NULL OR classification IN", sql)
+        for foreign in ("matched_order", "matched_position", "pre_session_test"):
+            self.assertNotIn(f"'{foreign}'", sql)
+        # Account and symbol are bound, never interpolated.
+        self.assertEqual(db.params[0]["follower"], "BX-M103090070163")
+        self.assertNotIn("BX-M103090070163", sql)
+
+    def test_tagging_failure_never_changes_the_copier_verdict(self) -> None:
+        class Db:
+            def execute(self, *_: object, **__: object) -> FakeResult:
+                raise RuntimeError("connection reset")
+        outcome = canary.CanaryOutcome(
+            canary.VERDICT_PASS, "mirror observed", _pair("l", "f"), "MYM",
+            leader_fills=1, mirror_fills=1, flat_verified=True, orders_placed=2,
+        )
+        tagged = canary._tag_outcome(
+            Db(), _pair("l", "f"), "MYM", datetime.now(timezone.utc), outcome,
+        )
+        self.assertEqual(tagged.verdict, canary.VERDICT_PASS)
+        self.assertTrue(tagged.flat_verified)
+        self.assertEqual(tagged.mirror_fills_tagged, 0)
+        self.assertIn("connection reset", tagged.tagging_note)
+
+
+class ReviewHardeningTests(unittest.TestCase):
+    """Guards added from the PR #1436 adversarial review."""
+
+    class _DbContext:
+        def __enter__(self) -> object: return self
+        def __exit__(self, *_: object) -> None: return None
+
+    def _run(self, **kwargs: object) -> tuple[int, object]:
+        defaults = dict(
+            instrument=None, hold_seconds=120, leader_wait_seconds=1,
+            mirror_wait_seconds=1, margin_seconds=1, dry_run=False, enabled=True,
+        )
+        defaults.update(kwargs)
+        return canary.run(**defaults)
+
+    def test_skip_route_check_cannot_place_real_orders(self) -> None:
+        """A testing flag must not become a production bypass of the last guard.
+
+        With assert_instrument_disjoint deleted, the copier route check is the ONLY
+        thing standing between rotation and a live order. --skip-route-check reaching
+        execution would hand that away to anyone who types it.
+        """
+        trader = FakeTrader()
+        with patch.object(canary, "_get_db", return_value=self._DbContext()), \
+             patch.object(canary, "load_pairs", return_value=[_PAIRS[1]]), \
+             patch.object(canary, "_build_trader", return_value=trader):
+            code, outcome = self._run(skip_route_check=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(outcome.verdict, canary.VERDICT_ERROR)
+        self.assertIn("--skip-route-check", outcome.reason)
+        self.assertEqual(trader.orders, [], "refusal must precede any order")
+
+    def test_skip_route_check_still_works_for_dry_runs(self) -> None:
+        with patch.object(canary, "_get_db", return_value=self._DbContext()), \
+             patch.object(canary, "load_pairs", return_value=[_PAIRS[1]]), \
+             patch.object(canary, "follower_is_active", return_value=True), \
+             patch.object(canary, "has_open_canary_position", return_value=False), \
+             patch.object(canary, "fits_completion_deadline", return_value=True):
+            code, outcome = self._run(skip_route_check=True, dry_run=True, enabled=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(outcome.verdict, canary.VERDICT_SKIP)
+
+    def test_contract_month_drift_is_not_a_copier_failure(self) -> None:
+        """A tab pinned to a rolled-off month routes nothing.
+
+        Without this the canary places a real order and pages FAIL_NO_MIRROR —
+        blaming the copy path for contract drift, the exact misattribution #1428
+        exists to remove.
+        """
+        tabs = canary.parse_copier_tabs(CopierRouteTests.XML)
+        status, detail = canary.copier_route_status(
+            tabs, "SimCT-Bulenox-1", "BX-M103090070163", "MYM", "MYM JUN26",
+        )
+        self.assertEqual(status, canary.ROUTE_NO_TAB)
+        self.assertIn("drift", detail)
+        # The month the master actually trades still arms, whitespace-insensitively.
+        for observed in ("MYM SEP26", "  MYM   SEP26 "):
+            self.assertEqual(
+                canary.copier_route_status(
+                    tabs, "SimCT-Bulenox-1", "BX-M103090070163", "MYM", observed,
+                )[0],
+                canary.ROUTE_ARMED,
+            )
+        # No observed contract is not a drift claim — a first-ever probe must run.
+        self.assertEqual(
+            canary.copier_route_status(
+                tabs, "SimCT-Bulenox-1", "BX-M103090070163", "MYM", None,
+            )[0],
+            canary.ROUTE_ARMED,
+        )
+
+    def test_tagging_refuses_when_the_follower_has_a_second_armed_master(self) -> None:
+        outcome = canary.CanaryOutcome(
+            canary.VERDICT_PASS, "ok", _PAIRS[1], "MNQ", leader_fills=2, orders_placed=2,
+        )
+        guarded = canary._tag_outcome(
+            object(), _PAIRS[1], "MNQ", datetime.now(timezone.utc), outcome,
+            tag_guard="not tagged: 2 armed masters",
+        )
+        self.assertEqual(guarded.mirror_fills_tagged, 0)
+        self.assertIn("2 armed masters", guarded.tagging_note)
+
+    def test_tagging_is_skipped_when_no_order_was_placed(self) -> None:
+        """Nothing of ours is in the window, so anything there belongs to someone else."""
+        class ExplodingDb:
+            def execute(self, *_: object, **__: object) -> object:
+                raise AssertionError("must not query when no order was placed")
+        outcome = canary.CanaryOutcome(canary.VERDICT_SKIP, "gated", _PAIRS[1], "MNQ")
+        same = canary._tag_outcome(
+            ExplodingDb(), _PAIRS[1], "MNQ", datetime.now(timezone.utc), outcome,
+        )
+        self.assertEqual(same, outcome)
+
+    def test_tagging_cap_never_exceeds_the_leader_fill_count(self) -> None:
+        """A mirror cannot exceed its master; a surplus means foreign traffic."""
+        seen: list[int] = []
+
+        def spy(_db, _follower, _symbol, _since, _until, max_rows):
+            seen.append(max_rows)
+            return 0, ""
+
+        outcome = canary.CanaryOutcome(
+            canary.VERDICT_PASS, "ok", _PAIRS[1], "MNQ", leader_fills=1, orders_placed=2,
+        )
+        with patch.object(canary, "tag_canary_mirror_fills", spy):
+            canary._tag_outcome(object(), _PAIRS[1], "MNQ", datetime.now(timezone.utc), outcome)
+        self.assertEqual(seen, [1])
+        self.assertLessEqual(seen[0], canary._MAX_TAGGABLE_MIRROR_FILLS)
+
+
 class OutputTests(unittest.TestCase):
     def test_summary_always_emitted(self) -> None:
         outcome = canary.CanaryOutcome(canary.VERDICT_SKIP, "kill switch off")
         lines = canary._output_lines(outcome, include_json=False)
         self.assertTrue(any(line.startswith("SUMMARY: ") for line in lines))
+
+    def test_tagging_note_is_warning_and_summary_reports_count(self) -> None:
+        outcome = canary.CanaryOutcome(canary.VERDICT_PASS, "ok", mirror_fills_tagged=2, tagging_note="db unavailable")
+        text = "\n".join(canary._output_lines(outcome, include_json=False))
+        self.assertIn("COULD NOT TAG MIRROR FILLS", text)
+        self.assertIn("mirror_fills_tagged=2", text)
 
     def test_no_mirror_emits_alarm(self) -> None:
         outcome = canary.CanaryOutcome(

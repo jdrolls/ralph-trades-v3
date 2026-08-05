@@ -19,7 +19,7 @@ class CopierFillClassesTests(unittest.TestCase):
     def test_master_predicate_is_null_safe_and_subtractive(self) -> None:
         predicate = classes.master_fill_predicate()
         self.assertIn("ne.classification IS NULL OR ne.classification NOT IN", predicate)
-        for excluded in ("mirror", "pre_session_test", "possibly_external"):
+        for excluded in ("mirror", "copy_path_canary_mirror", "pre_session_test", "possibly_external"):
             self.assertIn(f"'{excluded}'", predicate)
         for master_class in (
             "matched_position_backfill", "matched_order", "matched_position", "partial_fill",

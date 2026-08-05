@@ -11,6 +11,10 @@
 #   5. a missing venv aborts loudly with a Telegram and non-zero exit
 #   6. gotcha #81 — a non-zero python3 exit is CAPTURED, not swallowed by set -e
 #   7. a detection-lag warning is one WARNING Telegram, never a FAILED page
+#   8. an unroutable copier route pages instead of skipping silently (#1428)
+#   9. an unverifiable route pages too — fail-closed, never assumed armed
+#  10. a refused mirror-fill tag warns without claiming an open position
+#  11. SYSTEM-CRITICAL still outranks the new route-skip branch
 set -uo pipefail
 
 WRAPPER="$(cd "$(dirname "$0")" && pwd)/copy-path-canary-wrapper.sh"
@@ -209,6 +213,80 @@ if [[ "$(grep -c 'copy_path_canary WARNING$' "$WRAPPER")" == "1" ]] \
 else
     fail "warning branch severity is not WARNING in the wrapper source"
 fi
+
+echo "── 8. an unroutable copier route pages, never silently skips ─"
+# #1428: SKIP_NO_COPIER_ROUTE exits 0 and emits no 🚨 line. Before this branch the
+# run was indistinguishable from a healthy PASS — the copy path is UNMONITORED and
+# nothing said so. Case 1 asserts silence on PASS, so this asserts the opposite.
+ROOT="$(mktemp -d)"
+make_tree "$ROOT" yes 0 \
+  "SUMMARY: verdict=SKIP_NO_COPIER_ROUTE leader=SimCT-Bulenox-1 follower=BX-M103090070163 instrument=MES reason=no matching copier tab"
+CODE="$(run_wrapper "$ROOT")"
+[[ "$CODE" == "0" ]] && pass "route skip exits 0 (no orders were placed)" \
+                     || fail "route skip should exit 0, got $CODE"
+if [[ "$(grep -c CURL_CALLED "$ROOT/telegram.log" 2>/dev/null || echo 0)" == "1" ]]; then
+    pass "exactly one Telegram fired for the unroutable route"
+else
+    fail "unroutable route did not page exactly once"
+fi
+# The empty-<pre> regression: WARNINGS is blank on a pure route skip, so the body
+# must be sourced from ROUTE_SKIPS or the operator gets a page with no content.
+if grep -q "SKIP_NO_COPIER_ROUTE" "$ROOT/telegram.log" 2>/dev/null; then
+    pass "the page names the verdict (body is not an empty <pre>)"
+else
+    fail "route-skip page carried no route detail"
+fi
+grep -qE "SYSTEM-CRITICAL|: ALARM" "$ROOT/telegram.log" 2>/dev/null \
+    && fail "route skip escalated past WARNING" \
+    || pass "route skip pages WARNING tier, not ALARM/CRITICAL"
+rm -rf "$ROOT"
+
+echo "── 9. an unverifiable route also pages (fail-closed) ─────────"
+# An unreadable CopyTrading.xml means we cannot claim the route is armed OR
+# broken. Silence would read as health; this must be as loud as case 8.
+ROOT="$(mktemp -d)"
+make_tree "$ROOT" yes 0 \
+  "SUMMARY: verdict=SKIP_ROUTE_UNVERIFIABLE leader=SimCT-Apex-1 follower=APEX2573690000058 instrument=NQ reason=SSH fetch from nt-windows failed"
+CODE="$(run_wrapper "$ROOT")"
+[[ "$CODE" == "0" ]] && pass "unverifiable route exits 0" \
+                     || fail "unverifiable route should exit 0, got $CODE"
+grep -q "SKIP_ROUTE_UNVERIFIABLE" "$ROOT/telegram.log" 2>/dev/null \
+    && pass "unverifiable route pages with its reason" \
+    || fail "unverifiable route did not page"
+rm -rf "$ROOT"
+
+echo "── 10. a failed mirror tag warns (audit isolation is exposed) ─"
+# Tagging keeps canary mirror fills out of build_copy_trade_parity_records. If it
+# could not run, the audit may raise a spurious F_COPY_TRADE_PNL_DIVERGENCE — worth
+# a WARNING, but NOT worded as an open-position emergency.
+ROOT="$(mktemp -d)"
+make_tree "$ROOT" yes 0 "⚠️ WARNING: copy-path-canary COULD NOT TAG MIRROR FILLS — refused to tag 9 rows, expected <= 4
+SUMMARY: verdict=PASS mirror_fills_tagged=0 tagging_note=refused to tag 9 rows, expected <= 4"
+CODE="$(run_wrapper "$ROOT")"
+[[ "$CODE" == "0" ]] && pass "tagging warning does not fail the run" \
+                     || fail "tagging warning should exit 0, got $CODE"
+grep -q "COULD NOT TAG MIRROR FILLS" "$ROOT/telegram.log" 2>/dev/null \
+    && pass "tagging failure reaches the operator" \
+    || fail "tagging failure was silent"
+grep -q "SYSTEM-CRITICAL" "$ROOT/telegram.log" 2>/dev/null \
+    && fail "tagging warning wrongly escalated to SYSTEM-CRITICAL" \
+    || pass "tagging warning is not worded as an open-position emergency"
+rm -rf "$ROOT"
+
+echo "── 11. SYSTEM-CRITICAL still outranks a route skip ───────────"
+# Precedence regression guard: adding a WARNING branch must not let a stranded
+# real position be reported as a mere route skip.
+ROOT="$(mktemp -d)"
+make_tree "$ROOT" yes 1 "🚨 SYSTEM-CRITICAL: copy-path-canary COULD NOT VERIFY FLAT — POSITION NOT FLAT on ['BX-M103090070163']
+SUMMARY: verdict=SKIP_NO_COPIER_ROUTE flat_verified=False orders_placed=2"
+run_wrapper "$ROOT" > /dev/null
+if [[ "$(grep -c CURL_CALLED "$ROOT/telegram.log" 2>/dev/null || echo 0)" == "1" ]] \
+   && grep -q "SYSTEM-CRITICAL" "$ROOT/telegram.log" 2>/dev/null; then
+    pass "SYSTEM-CRITICAL wins the precedence chain (single page)"
+else
+    fail "route skip masked or duplicated the SYSTEM-CRITICAL page"
+fi
+rm -rf "$ROOT"
 
 echo
 echo "═══ stub harness: ${PASS} passed, ${FAIL} failed ═══"
