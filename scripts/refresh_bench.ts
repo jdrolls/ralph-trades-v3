@@ -1819,7 +1819,11 @@ export async function loadFirmCoverage(sql: Sql, firmFilter: string | null): Pro
     WITH held AS (
       SELECT pfa.firm, COUNT(*)::int AS held_accounts
       FROM prop_farm_accounts pfa
-      WHERE COALESCE(pfa.status, '') <> ALL(${sql.array([...TERMINAL_ACCOUNT_STATUSES])}::text[])
+      -- postgres.js serializes a PLAIN JS array into a real text[] parameter. sql.array()
+      -- here binds the literal string "blown,closed" instead, and postgres rejects it at
+      -- RUNTIME with "malformed array literal" (issue #1431 — DB-free unit tests are blind
+      -- to it; the integration harness is what caught it).
+      WHERE COALESCE(pfa.status, '') <> ALL(${[...TERMINAL_ACCOUNT_STATUSES]}::text[])
       GROUP BY pfa.firm
     ),
     active_bench AS (
