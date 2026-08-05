@@ -11,7 +11,11 @@ function states(enabled: readonly string[] = ['catalog_report_only', 'controller
   }));
 }
 const enableReceipt = { transition_id: 10, previous_enabled: false, new_enabled: true, changed: true };
-const rollbackReceipt = { transition_id: 11, rolled_back_from: 10, new_enabled: false, changed: true };
+// The PERSISTED campaign_activation_transitions row. set_campaign_activation_mode's
+// receipt is deliberately NOT this shape — see the receipt-vs-row test below.
+const rollbackRow = { id: 11, mode: 'controller_bounded_write', previous_enabled: true, new_enabled: false, rolled_back_from: 10 };
+// Exactly what set_campaign_activation_mode RETURNS TABLE(...) emits for the rollback call.
+const rollbackReceiptShape = { transition_id: 11, mode: 'controller_bounded_write', previous_enabled: true, new_enabled: false, changed: true };
 const allOk: DrillStep[] = [
   { id: 'observe_only_baseline', ok: true, reason: 'ok', evidence: {} },
   { id: 'bounded_write_armed', ok: true, reason: 'ok', evidence: {} },
@@ -51,16 +55,28 @@ describe('#1100 campaign activation drill proof', () => {
     expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', 1)).toMatchObject({ ok: true, reason: 'ok' });
   });
 
-  test('requires linked rollback receipt and restores every registry mode', () => {
+  test('requires a linked persisted rollback row and restores every registry mode', () => {
     const baseline = states(); const restored = states();
-    expect(evaluateRollback(baseline, restored, { ...rollbackReceipt, rolled_back_from: 9 }, 10))
+    expect(evaluateRollback(baseline, restored, null, 10)).toMatchObject({ ok: false, reason: 'rollback_transition_missing' });
+    expect(evaluateRollback(baseline, restored, rollbackRow, null)).toMatchObject({ ok: false, reason: 'rollback_not_linked_to_enable' });
+    expect(evaluateRollback(baseline, restored, { ...rollbackRow, rolled_back_from: 9 }, 10))
       .toMatchObject({ ok: false, reason: 'rollback_not_linked_to_enable' });
-    expect(evaluateRollback(baseline, restored, { ...rollbackReceipt, changed: false }, 10))
+    expect(evaluateRollback(baseline, restored, { ...rollbackRow, previous_enabled: false }, 10))
       .toMatchObject({ ok: false, reason: 'rollback_transition_malformed' });
     const changedOther = restored.map((row) => row.mode === 'full_automatic_rollout' ? { ...row, enabled: true } : row);
-    expect(evaluateRollback(baseline, changedOther, rollbackReceipt, 10))
+    expect(evaluateRollback(baseline, changedOther, rollbackRow, 10))
       .toMatchObject({ ok: false, reason: 'state_not_restored', evidence: { unrestored_modes: ['full_automatic_rollout'] } });
-    expect(evaluateRollback(baseline, restored, rollbackReceipt, 10)).toMatchObject({ ok: true, reason: 'ok', evidence: { unrestored_modes: [] } });
+    expect(evaluateRollback(baseline, restored, rollbackRow, 10)).toMatchObject({ ok: true, reason: 'ok', evidence: { unrestored_modes: [] } });
+  });
+
+  // The 2026-08-05 production drill failed here: the step asserted `rolled_back_from`
+  // against set_campaign_activation_mode's receipt, which never carries that column, so
+  // the drill could not pass for any input. Pin the receipt shape as REJECTED so a future
+  // refactor cannot quietly point the proof back at the wrong object.
+  test('rejects the set_campaign_activation_mode receipt shape as rollback evidence', () => {
+    expect(rollbackReceiptShape).not.toHaveProperty('rolled_back_from');
+    expect(evaluateRollback(states(), states(), rollbackReceiptShape, 10))
+      .toMatchObject({ ok: false, reason: 'rollback_not_linked_to_enable' });
   });
 
   test('only passes a complete successful, reverted ledger', () => {

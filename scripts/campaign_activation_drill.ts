@@ -72,12 +72,18 @@ export function evaluateCanaryBlastRadius(
     newTransitionCount === 1 ? 'ok' : 'unexpected_transition_count', evidence);
 }
 
+/** `rollbackRow` is the PERSISTED campaign_activation_transitions row, not the
+ *  set_campaign_activation_mode receipt: the function returns
+ *  (transition_id, mode, previous_enabled, new_enabled, changed) and never echoes
+ *  `rolled_back_from`, so asserting the link against the receipt asserts a field
+ *  that can never be present. The link is proof only where it is stored. */
 export function evaluateRollback(
-  baselineStates: readonly ActivationState[], restoredStates: readonly ActivationState[], rollbackTransition: TransitionReceipt, enableTransitionId: number | null,
+  baselineStates: readonly ActivationState[], restoredStates: readonly ActivationState[], rollbackRow: TransitionReceipt | null, enableTransitionId: number | null,
 ): DrillStep {
-  const baseEvidence = { enable_transition_id: enableTransitionId, rollback_transition: rollbackTransition };
-  if (positiveInteger(rollbackTransition.rolled_back_from) !== enableTransitionId) return step('rolled_back_to_baseline', false, 'rollback_not_linked_to_enable', { ...baseEvidence, unrestored_modes: [] });
-  if (rollbackTransition.changed !== true || rollbackTransition.new_enabled !== false) {
+  const baseEvidence = { enable_transition_id: enableTransitionId, rollback_transition: rollbackRow };
+  if (rollbackRow === null) return step('rolled_back_to_baseline', false, 'rollback_transition_missing', { ...baseEvidence, unrestored_modes: [] });
+  if (enableTransitionId === null || positiveInteger(rollbackRow.rolled_back_from) !== enableTransitionId) return step('rolled_back_to_baseline', false, 'rollback_not_linked_to_enable', { ...baseEvidence, unrestored_modes: [] });
+  if (rollbackRow.previous_enabled !== true || rollbackRow.new_enabled !== false) {
     return step('rolled_back_to_baseline', false, 'rollback_transition_malformed', { ...baseEvidence, unrestored_modes: [] });
   }
   let unrestoredModes: string[];
@@ -133,6 +139,14 @@ async function setActivationMode(
   if (rows.length !== 1 || !rows[0] || typeof rows[0] !== 'object') throw new Error('invalid activation transition receipt');
   return rows[0];
 }
+/** The persisted transition row is the only place `rolled_back_from` lives. */
+async function transitionRow(sql: postgres.Sql, id: number | null): Promise<TransitionReceipt | null> {
+  if (id === null) return null;
+  const rows = await sql<Record<string, unknown>[]>`SELECT id,mode,previous_enabled,new_enabled,rolled_back_from,transitioned_at::text
+    FROM campaign_activation_transitions WHERE id=${id}`;
+  if (rows.length > 1) throw new Error('invalid activation transition lookup');
+  return rows[0] ?? null;
+}
 async function latestCanaryEvidence(sql: postgres.Sql): Promise<Record<string, unknown>> {
   const rows = await sql<Record<string, unknown>[]>`SELECT id,run_at::text,status FROM evidence_velocity_campaign_reverse_check_results ORDER BY run_at DESC,id DESC LIMIT 1`;
   if (rows.length > 1 || (rows[0] !== undefined && (!rows[0] || typeof rows[0] !== 'object'))) throw new Error('invalid reverse-check receipt');
@@ -178,16 +192,22 @@ async function run(sql: postgres.Sql): Promise<number> {
     rollbackTransition = await setActivationMode(sql, mode, false, actor, `activation drill rollback: ${reason}`,
       `restore activation transition ${enableId ?? 'unknown'} for ${mode}`, { drill: true, captured_at: new Date().toISOString(), git_head: gitHead() }, enableId);
     finalStates = await loadActivationStates(sql);
-    steps.push(evaluateRollback(baseline, finalStates, rollbackTransition, enableId));
+    steps.push(evaluateRollback(baseline, finalStates, await transitionRow(sql, positiveInteger(rollbackTransition.transition_id)), enableId));
     rollbackStepCompleted = steps[steps.length - 1].ok;
   } catch (caught) {
     error = caught instanceof Error ? caught : new Error(String(caught));
   } finally {
+    // Retry ONLY while the drilled mode is genuinely still armed. A blind retry
+    // re-enters set_campaign_activation_mode's no-op branch, which returns a NULL
+    // transition_id — clobbering the real rollback receipt with proof of nothing.
     if (enableTransition !== null && !rollbackStepCompleted) {
       try {
-        const enableId = positiveInteger(enableTransition.transition_id);
-        rollbackTransition = await setActivationMode(sql, mode, false, actor, `activation drill finally rollback: ${reason}`,
-          `restore activation transition ${enableId ?? 'unknown'} for ${mode}`, { drill: true, captured_at: new Date().toISOString(), git_head: gitHead() }, enableId);
+        const stillArmed = activationStateMap(await loadActivationStates(sql)).get(assertKnownActivationMode(mode)) === true;
+        if (stillArmed) {
+          const enableId = positiveInteger(enableTransition.transition_id);
+          rollbackTransition = await setActivationMode(sql, mode, false, actor, `activation drill finally rollback: ${reason}`,
+            `restore activation transition ${enableId ?? 'unknown'} for ${mode}`, { drill: true, captured_at: new Date().toISOString(), git_head: gitHead() }, enableId);
+        }
       } catch (caught) { error ??= caught instanceof Error ? caught : new Error(String(caught)); }
     }
     try { finalStates = await loadActivationStates(sql); } catch (caught) { error ??= caught instanceof Error ? caught : new Error(String(caught)); }
