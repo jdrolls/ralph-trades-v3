@@ -252,7 +252,7 @@ Step reasons are `ok`, `registry_incomplete`, `drilled_mode_already_enabled`,
 `armed_stage_not_immediately_below_drilled_stage`, `transition_not_recorded`,
 `transition_receipt_malformed`, `armed_stage_did_not_advance`, `unexpected_modes_changed`,
 `drilled_mode_unchanged`, `unexpected_transition_count`, `rollback_not_linked_to_enable`,
-`rollback_transition_malformed`, and `state_not_restored`.
+`rollback_transition_missing`, `rollback_transition_malformed`, and `state_not_restored`.
 
 The receipt records the actor, git head, drilled mode/stage, baseline and final state arrays, full step ledger,
 enable and rollback transition IDs, latest reverse-check context, outcome, and failure reason. It is append-only.
@@ -261,6 +261,26 @@ be no more than 90 days old, and prove at least the currently armed stage.
 
 The drill is self-reverting: rollback runs in a `finally` block and state is freshly reloaded before declaring it
 restored. If it cannot restore the registry, it records `failed_unreverted` and pages at WARNING severity.
+
+### Recorded production drill — 2026-08-05 (ralph-live `ralph`)
+
+First execution against the production registry, which until this run had **zero** rows in
+`campaign_activation_transitions`: the control plane had never been reversed.
+
+| Receipt | Outcome | Stage | Transitions | Note |
+|---|---|---|---|---|
+| `id=1` | `failed` | 3 | enable `1`, rollback `2` | `rolled_back_to_baseline:rollback_not_linked_to_enable` — the step asserted `rolled_back_from` against `set_campaign_activation_mode`'s receipt, which never returns that column. The registry was still restored exactly. |
+| `id=2` | `passed` | 3 | enable `3` → rollback `4` | After reading the link from the persisted `campaign_activation_transitions` row. |
+| `id=3` | `passed` | 3 | enable `5` → rollback `6` | Re-run at the fix commit so `git_head` names the code that produced the pass. |
+
+Every run finished with `controller_bounded_write` disabled and the registry map byte-identical to
+its baseline; `armed_stage` returned to 2. The append-only guarantee is enforced twice — `ralph`
+holds only `SELECT, INSERT`, and an owner `UPDATE`/`DELETE` raises
+`campaign activation drill runs are append-only`.
+
+The first receipt is the point of the artifact: a manual checklist would have been ticked "passed"
+on a drill whose proof step could not succeed for any input. The failing run is preserved because
+the ledger cannot be rewritten.
 
 ## Drill Completion Checklist
 
