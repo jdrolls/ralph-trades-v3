@@ -189,7 +189,9 @@ function fetchSilentFollowers(opts: CliOpts): { ok: boolean; rows: SilentRow[] }
           'YYYY-MM-DD'
         ) AS last_fill_date,
         (SELECT COUNT(*)::int FROM nt_executions
-         WHERE account = sa.name
+         -- Broker-side tables use COALESCE(broker_account_name, name); bare sa.name is structurally dead
+         -- when broker names differ (SimCT-Apex-3 vs SimCT-Apex3). Ref #1414 item 3.
+         WHERE account = COALESCE(sa.broker_account_name, sa.name)
            AND nt_time >= NOW() - INTERVAL '${opts.staleDays} days') AS sim_master_fills_7d
       FROM prop_farm_accounts pfa
       JOIN sim_accounts sa ON sa.id = pfa.sim_account_id

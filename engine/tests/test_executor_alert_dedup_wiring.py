@@ -333,6 +333,9 @@ async def test_handle_follower_divergences_suppresses_per_pair_on_false():
         sim_pos=2,
         follower_pos=0,
         reason="sim_vs_follower_disagreement",
+        # #1414 item 4: the non-naked branch now stamps what it did, so an empty
+        # action_taken is a real defect signal rather than the silent default.
+        action_taken="recorded_no_remediation",
     )
 
 
