@@ -38,7 +38,9 @@ _DEFAULT_REMINDER_MINUTES = 240
 _DEFAULT_COVERAGE_FLOOR = 0.95
 _DEFAULT_MIN_COVERAGE_SAMPLE = 4
 _DEFAULT_SETTLE_SECONDS = 300
+_DEFAULT_PAIR_WINDOW_SECONDS = 120
 _DEFAULT_COVERAGE_HISTORY_DAYS = 14
+_DEFAULT_CLOSURE_SESSIONS = 5
 _NEW_YORK = ZoneInfo("America/New_York")
 
 
@@ -52,6 +54,7 @@ class FollowerObservation:
     snapshot_fresh: bool
     master_matched_fills: int
     own_mirror_fills: int
+    unmatched_mirror_fills: int
 
 
 @dataclass(frozen=True)
@@ -83,7 +86,21 @@ class PartialCoverageFinding:
     master_name: str
     master_matched_fills: int
     own_mirror_fills: int
+    matched_mirror_fills: int
+    unmatched_mirror_fills: int
     coverage: float
+
+
+@dataclass(frozen=True)
+class UnmatchedMirrorFinding:
+    """A mirror fill without nearby same-instrument master work."""
+
+    subject_id: str
+    account_name: str
+    firm: str
+    master_name: str
+    own_mirror_fills: int
+    unmatched_mirror_fills: int
 
 
 @dataclass(frozen=True)
@@ -95,6 +112,7 @@ class CoverageHistoryRow:
     session_date: date
     master_fills: int
     mirror_fills: int
+    unmatched_mirror_fills: int
 
 
 @dataclass(frozen=True)
@@ -104,12 +122,14 @@ class DarkFollowerEvaluation:
     isolated_findings: tuple[DarkFollowerFinding, ...]
     whole_host_finding: Optional[WholeHostFinding]
     partial_findings: tuple[PartialCoverageFinding, ...]
+    unmatched_findings: tuple[UnmatchedMirrorFinding, ...]
     followers_checked: int
     findings: int
     ok: int
     skipped_stale: int
     whole_host: bool
     partial_coverage: int
+    unmatched_mirror: int
 
 
 def _to_aware_utc(value: datetime) -> datetime:
@@ -153,17 +173,20 @@ def evaluate_dark_followers(
         raise ValueError("now_utc must not precede session_start")
 
     skipped_stale = 0
+    fresh_followers: list[FollowerObservation] = []
     qualifying: list[FollowerObservation] = []
     for follower in followers:
         if not follower.snapshot_fresh:
             skipped_stale += 1
-        elif follower.master_matched_fills >= min_master_fills:
-            qualifying.append(follower)
         else:
-            # The master did not trade enough to prove the copier had work.
-            continue
+            fresh_followers.append(follower)
+            if follower.master_matched_fills >= min_master_fills:
+                qualifying.append(follower)
 
-    dark = [follower for follower in qualifying if follower.own_mirror_fills == 0]
+    def matched(follower: FollowerObservation) -> int:
+        return follower.own_mirror_fills - follower.unmatched_mirror_fills
+
+    dark = [follower for follower in qualifying if matched(follower) == 0]
     partial = tuple(
         PartialCoverageFinding(
             subject_id=f"coverage:{follower.account_name}",
@@ -172,22 +195,37 @@ def evaluate_dark_followers(
             master_name=follower.master_name,
             master_matched_fills=follower.master_matched_fills,
             own_mirror_fills=follower.own_mirror_fills,
-            coverage=follower.own_mirror_fills / follower.master_matched_fills,
+            matched_mirror_fills=matched(follower),
+            unmatched_mirror_fills=follower.unmatched_mirror_fills,
+            coverage=matched(follower) / follower.master_matched_fills,
         )
         for follower in qualifying
-        if follower.own_mirror_fills > 0
+        if matched(follower) > 0
         and follower.master_matched_fills >= min_coverage_sample
-        and follower.own_mirror_fills / follower.master_matched_fills < coverage_floor
+        and matched(follower) / follower.master_matched_fills < coverage_floor
     )
-    # A partially-covered seat still COUNTS AS PEER HEALTH here, deliberately (#1371).
+    unmatched = tuple(
+        UnmatchedMirrorFinding(
+            subject_id=f"unmatched:{follower.account_name}",
+            account_name=follower.account_name,
+            firm=follower.firm,
+            master_name=follower.master_name,
+            own_mirror_fills=follower.own_mirror_fills,
+            unmatched_mirror_fills=follower.unmatched_mirror_fills,
+        )
+        for follower in fresh_followers
+        if follower.unmatched_mirror_fills > 0
+    )
+    # A partially-covered seat with a paired mirror fill still COUNTS AS PEER HEALTH here,
+    # deliberately (#1371).
     # The whole-host consolidation answers one narrow question — "is the copier host
-    # producing any fills at all?" — and a seat with mirror fills answers it yes. Demoting
+    # producing any fills at all?" — and a seat with matched fills answers it yes. Demoting
     # partial seats out of this set would make a single dark peer render as
     # WHOLE_COPIER_DARK while another seat is demonstrably mirroring: a false claim in the
     # page a human reads mid-incident, and a silent swap of the dedup subject from the
     # account name to __whole_copier_dark__. Partial coverage is reported as its own
     # additive finding instead; it never rewrites the dark-seat consolidation.
-    healthy = [follower for follower in qualifying if follower.own_mirror_fills >= 1]
+    healthy = [follower for follower in qualifying if matched(follower) >= 1]
     if dark and healthy:
         isolated = tuple(
             DarkFollowerFinding(
@@ -210,19 +248,25 @@ def evaluate_dark_followers(
         isolated = ()
         whole_host_finding = None
 
-    finding_count = len(isolated) + (1 if whole_host_finding is not None else 0) + len(partial)
+    finding_count = (len(isolated) + (1 if whole_host_finding is not None else 0)
+                     + len(partial) + len(unmatched))
     # Qualifying dark and partial followers are not OK; stale rows remain skipped.
-    ok = len(followers) - skipped_stale - len(dark) - len(partial)
+    unhealthy_accounts = {follower.account_name for follower in dark}
+    unhealthy_accounts.update(finding.account_name for finding in partial)
+    unhealthy_accounts.update(finding.account_name for finding in unmatched)
+    ok = len(followers) - skipped_stale - len(unhealthy_accounts)
     return DarkFollowerEvaluation(
         isolated_findings=isolated,
         whole_host_finding=whole_host_finding,
         partial_findings=partial,
+        unmatched_findings=unmatched,
         followers_checked=len(followers),
         findings=finding_count,
         ok=ok,
         skipped_stale=skipped_stale,
         whole_host=whole_host_finding is not None,
         partial_coverage=len(partial),
+        unmatched_mirror=len(unmatched),
     )
 
 
@@ -241,6 +285,7 @@ def load_active_followers(
     session_start: datetime,
     *,
     settle_seconds: int = _DEFAULT_SETTLE_SECONDS,
+    pair_window_seconds: int = _DEFAULT_PAIR_WINDOW_SECONDS,
 ) -> list[FollowerObservation]:
     """Read active follower copy-health facts using bounded LATERAL subqueries.
 
@@ -253,6 +298,8 @@ def load_active_followers(
 
     if settle_seconds <= 0:
         raise ValueError("settle_seconds must be > 0")
+    if pair_window_seconds <= 0:
+        raise ValueError("pair_window_seconds must be > 0")
     account_clause = "AND pfa.account_name = :account_name" if account_name else ""
     query = text(f"""
         SELECT pfa.account_name,
@@ -268,7 +315,8 @@ def load_active_followers(
                COALESCE(sa.broker_account_name, sa.name) AS master_name,
                latest_snapshot.received_at,
                master_fills.fill_count AS master_matched_fills,
-               mirror_fills.fill_count AS own_mirror_fills
+               mirror_fills.fill_count AS own_mirror_fills,
+               unmatched_mirror_fills.fill_count AS unmatched_mirror_fills
           FROM prop_farm_accounts pfa
           JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
           LEFT JOIN LATERAL (
@@ -295,6 +343,21 @@ def load_active_followers(
                  AND ne.classification = '{MIRROR_CLASSIFICATION}'
                  AND ne.nt_time >= :session_start
           ) mirror_fills ON TRUE
+          LEFT JOIN LATERAL (
+              SELECT COUNT(*)::integer AS fill_count
+                FROM nt_executions ne
+               WHERE ne.account = pfa.account_name
+                 AND ne.classification = '{MIRROR_CLASSIFICATION}'
+                 AND ne.nt_time >= :session_start
+                 AND NOT EXISTS (
+                     SELECT 1 FROM nt_executions m
+                      WHERE m.account = COALESCE(sa.broker_account_name, sa.name)
+                        AND {master_fill_predicate("m.classification")}
+                        AND m.instrument = ne.instrument
+                        AND m.nt_time BETWEEN ne.nt_time - :pair_window
+                                          AND ne.nt_time + :pair_window
+                 )
+          ) unmatched_mirror_fills ON TRUE
          WHERE pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'payout_received')
            AND pfa.account_name IS NOT NULL
            {account_clause}
@@ -303,6 +366,7 @@ def load_active_followers(
     params: dict[str, object] = {
         "session_start": _to_aware_utc(session_start),
         "settle_cutoff": _to_aware_utc(now_utc) - timedelta(seconds=settle_seconds),
+        "pair_window": timedelta(seconds=pair_window_seconds),
     }
     if account_name:
         params["account_name"] = account_name
@@ -317,14 +381,18 @@ def load_active_followers(
         received_at = _row_value(row, "received_at")
         master_count = _row_value(row, "master_matched_fills")
         mirror_count = _row_value(row, "own_mirror_fills")
+        unmatched_count = _row_value(row, "unmatched_mirror_fills")
         if not all(isinstance(value, str) and value for value in (name, firm, master)):
             raise RuntimeError("dark-follower query returned blank account, firm, or master")
         if received_at is not None and not isinstance(received_at, datetime):
             raise RuntimeError("dark-follower query returned non-datetime received_at")
         if (not isinstance(master_count, int) or isinstance(master_count, bool)
                 or not isinstance(mirror_count, int) or isinstance(mirror_count, bool)
-                or master_count < 0 or mirror_count < 0):
+                or not isinstance(unmatched_count, int) or isinstance(unmatched_count, bool)
+                or master_count < 0 or mirror_count < 0 or unmatched_count < 0):
             raise RuntimeError("dark-follower query returned invalid fill count")
+        if unmatched_count > mirror_count:
+            raise RuntimeError("dark-follower query returned unmatched fills above mirror fills")
         snapshot_fresh = (
             received_at is not None
             and (now_utc - _to_aware_utc(received_at)).total_seconds() <= stale_minutes * 60
@@ -336,12 +404,14 @@ def load_active_followers(
             snapshot_fresh=snapshot_fresh,
             master_matched_fills=master_count,
             own_mirror_fills=mirror_count,
+            unmatched_mirror_fills=unmatched_count,
         ))
     return observations
 
 
 def load_coverage_history(
     account_name: Optional[str], days: int, now_utc: datetime,
+    *, pair_window_seconds: int = _DEFAULT_PAIR_WINDOW_SECONDS,
 ) -> list[CoverageHistoryRow]:
     """Read settled ET-date master/mirror totals without alert bookkeeping."""
     from sqlalchemy import text
@@ -349,6 +419,8 @@ def load_coverage_history(
 
     if days <= 0:
         raise ValueError("days must be > 0")
+    if pair_window_seconds <= 0:
+        raise ValueError("pair_window_seconds must be > 0")
     account_clause = "AND pfa.account_name = :account_name" if account_name else ""
     local_today = _to_aware_utc(now_utc).astimezone(_NEW_YORK).date()
     first_date = local_today - timedelta(days=days - 1)
@@ -371,7 +443,19 @@ def load_coverage_history(
                COUNT(*) FILTER (
                    WHERE ne.account = af.account_name
                      AND ne.classification = '{MIRROR_CLASSIFICATION}'
-               )::integer AS mirror_fills
+               )::integer AS mirror_fills,
+               COUNT(*) FILTER (
+                   WHERE ne.account = af.account_name
+                     AND ne.classification = '{MIRROR_CLASSIFICATION}'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM nt_executions m
+                          WHERE m.account = af.master_name
+                            AND {master_fill_predicate("m.classification")}
+                            AND m.instrument = ne.instrument
+                            AND m.nt_time BETWEEN ne.nt_time - :pair_window
+                                              AND ne.nt_time + :pair_window
+                     )
+               )::integer AS unmatched_mirror_fills
           FROM active_followers af
           JOIN nt_executions ne ON (
                 (ne.account = af.master_name AND {master_fill_predicate()})
@@ -390,7 +474,11 @@ def load_coverage_history(
              ) > 0
          ORDER BY af.account_name, session_date
     """)
-    params: dict[str, object] = {"first_date": first_date, "last_date": local_today}
+    params: dict[str, object] = {
+        "first_date": first_date,
+        "last_date": local_today,
+        "pair_window": timedelta(seconds=pair_window_seconds),
+    }
     if account_name:
         params["account_name"] = account_name
     with get_db() as db:
@@ -403,32 +491,87 @@ def load_coverage_history(
         session_date = _row_value(row, "session_date")
         master_fills = _row_value(row, "master_fills")
         mirror_fills = _row_value(row, "mirror_fills")
+        unmatched_mirror_fills = _row_value(row, "unmatched_mirror_fills")
         if not all(isinstance(value, str) and value for value in (name, master)):
             raise RuntimeError("coverage-history query returned blank account or master")
         if not isinstance(session_date, date) or isinstance(session_date, datetime):
             raise RuntimeError("coverage-history query returned invalid session_date")
         if (not isinstance(master_fills, int) or isinstance(master_fills, bool)
                 or not isinstance(mirror_fills, int) or isinstance(mirror_fills, bool)
-                or master_fills < 0 or mirror_fills < 0):
+                or not isinstance(unmatched_mirror_fills, int) or isinstance(unmatched_mirror_fills, bool)
+                or master_fills < 0 or mirror_fills < 0 or unmatched_mirror_fills < 0):
             raise RuntimeError("coverage-history query returned invalid fill count")
+        if unmatched_mirror_fills > mirror_fills:
+            raise RuntimeError("coverage-history query returned unmatched fills above mirror fills")
         if master_fills == 0 and mirror_fills == 0:
+            # The HAVING clause already excludes this shape; keep the guard anyway so a
+            # future query edit cannot silently feed an all-zero row into the closure
+            # streak, where it would read as a session that failed rather than one that
+            # never existed.
             continue
-        history.append(CoverageHistoryRow(name, master, session_date, master_fills, mirror_fills))
+        history.append(CoverageHistoryRow(
+            name, master, session_date, master_fills, mirror_fills, unmatched_mirror_fills,
+        ))
     return history
 
 
-def _coverage_history_lines(history: list[CoverageHistoryRow], days: int) -> list[str]:
+def _coverage_history_lines(
+    history: list[CoverageHistoryRow], days: int,
+    closure_sessions: int = _DEFAULT_CLOSURE_SESSIONS,
+    coverage_floor: float = _DEFAULT_COVERAGE_FLOOR,
+) -> list[str]:
     """Render the separate history contract without normal finding output."""
+    if closure_sessions <= 0:
+        raise ValueError("closure_sessions must be > 0")
+    if not (0.0 < coverage_floor <= 1.0):
+        raise ValueError("coverage_floor must be in (0.0, 1.0]")
     lines = []
     for row in history:
-        coverage = "n/a" if row.master_fills == 0 else f"{row.mirror_fills / row.master_fills:.2f}"
+        matched_fills = row.mirror_fills - row.unmatched_mirror_fills
+        coverage = "n/a" if row.master_fills == 0 else f"{matched_fills / row.master_fills:.2f}"
         lines.append(
             "COVERAGE_HISTORY "
             f"account={row.account_name} master={row.master_name} date={row.session_date.isoformat()} "
-            f"master_fills={row.master_fills} mirror_fills={row.mirror_fills} coverage={coverage}"
+            f"master_fills={row.master_fills} mirror_fills={row.mirror_fills} "
+            f"matched_fills={matched_fills} unmatched={row.unmatched_mirror_fills} coverage={coverage}"
         )
-    accounts = len({row.account_name for row in history})
-    lines.append(f"SUMMARY: coverage_history rows={len(history)} accounts={accounts} days={days} errors=0")
+    closure_met = 0
+    accounts = sorted({row.account_name for row in history})
+    for account_name in accounts:
+        rows = sorted(
+            (row for row in history if row.account_name == account_name),
+            key=lambda row: row.session_date,
+            reverse=True,
+        )
+        streak = 0
+        first_failing_date: Optional[date] = None
+        for row in rows:
+            matched_fills = row.mirror_fills - row.unmatched_mirror_fills
+            coverage = 0.0 if row.master_fills == 0 else matched_fills / row.master_fills
+            if (row.master_fills > 0 and coverage >= coverage_floor
+                    and row.unmatched_mirror_fills == 0):
+                streak += 1
+                if streak >= closure_sessions:
+                    break
+            else:
+                first_failing_date = row.session_date
+                break
+        met = streak >= closure_sessions
+        if met:
+            closure_met += 1
+        failing_date = "none" if met else (
+            first_failing_date.isoformat() if first_failing_date is not None else "none"
+        )
+        lines.append(
+            "CLOSURE_VERDICT "
+            f"account={account_name} required={closure_sessions} streak={streak} "
+            f"floor={coverage_floor:.2f} verdict={'met' if met else 'not-met'} "
+            f"first_failing_date={failing_date}"
+        )
+    lines.append(
+        f"SUMMARY: coverage_history rows={len(history)} accounts={len(accounts)} days={days} "
+        f"closure_met={closure_met} errors=0"
+    )
     return lines
 
 
@@ -454,12 +597,14 @@ def run(
     coverage_floor: float = _DEFAULT_COVERAGE_FLOOR,
     min_coverage_sample: int = _DEFAULT_MIN_COVERAGE_SAMPLE,
     settle_seconds: int = _DEFAULT_SETTLE_SECONDS,
+    pair_window_seconds: int = _DEFAULT_PAIR_WINDOW_SECONDS,
 ) -> tuple[int, dict[str, object]]:
     """Load, evaluate, deduplicate, and return a JSON-ready monitor result."""
     now = _to_aware_utc(now_utc if now_utc is not None else datetime.now(timezone.utc))
     session_start = session_start_for(now)
     followers = load_active_followers(
         account_name, stale_minutes, now, session_start, settle_seconds=settle_seconds,
+        pair_window_seconds=pair_window_seconds,
     )
     evaluation = evaluate_dark_followers(
         followers, min_master_fills, now, session_start,
@@ -469,6 +614,7 @@ def run(
     if evaluation.whole_host_finding is not None:
         current.append(evaluation.whole_host_finding)
     current.extend(evaluation.partial_findings)
+    current.extend(evaluation.unmatched_findings)
 
     surfaced: list[object] = []
     resolved: list[str] = []
@@ -502,7 +648,9 @@ def run(
         "skipped_stale": evaluation.skipped_stale,
         "whole_host": evaluation.whole_host,
         "partial_coverage": evaluation.partial_coverage,
+        "unmatched_mirror": evaluation.unmatched_mirror,
         "coverage_floor": coverage_floor,
+        "pair_window_seconds": pair_window_seconds,
         "suppressed_dedup": suppressed_dedup,
         "session_start": session_start.isoformat(),
         "surfaced": surfaced,
@@ -562,8 +710,16 @@ def _output_lines(payload: dict[str, object], include_json: bool) -> list[str]:
                 "🚨 ALARM: dark-follower-liveness PARTIAL_MIRROR_COVERAGE "
                 f"account={finding.account_name} firm={finding.firm} "
                 f"master={finding.master_name} master_fills={finding.master_matched_fills} "
-                f"mirror_fills={finding.own_mirror_fills} coverage={finding.coverage:.2f} "
+                f"mirror_fills={finding.own_mirror_fills} matched_fills={finding.matched_mirror_fills} "
+                f"unmatched={finding.unmatched_mirror_fills} coverage={finding.coverage:.2f} "
                 f"floor={payload['coverage_floor']:.2f} session_start={session_start}"
+            )
+        elif isinstance(finding, UnmatchedMirrorFinding):
+            lines.append(
+                "🚨 ALARM: dark-follower-liveness UNMATCHED_MIRROR_FILLS "
+                f"account={finding.account_name} firm={finding.firm} master={finding.master_name} "
+                f"mirror_fills={finding.own_mirror_fills} unmatched={finding.unmatched_mirror_fills} "
+                f"pair_window_s={payload['pair_window_seconds']} session_start={session_start}"
             )
         else:
             raise RuntimeError("internal payload contained an unknown finding")
@@ -579,6 +735,8 @@ def _output_lines(payload: dict[str, object], include_json: bool) -> list[str]:
         summary += " whole_host=1"
     if payload["partial_coverage"]:
         summary += f" partial_coverage={payload['partial_coverage']}"
+    if payload["unmatched_mirror"]:
+        summary += f" unmatched_mirror={payload['unmatched_mirror']}"
     if payload["suppressed_dedup"]:
         summary += f" suppressed_dedup={payload['suppressed_dedup']}"
     lines.append(summary)
@@ -607,6 +765,10 @@ def main() -> int:
         "DARK_FOLLOWER_MIN_COVERAGE_SAMPLE", str(_DEFAULT_MIN_COVERAGE_SAMPLE)))
     parser.add_argument("--settle-seconds", default=os.getenv(
         "DARK_FOLLOWER_SETTLE_SECONDS", str(_DEFAULT_SETTLE_SECONDS)))
+    parser.add_argument("--pair-window-seconds", default=os.getenv(
+        "DARK_FOLLOWER_PAIR_WINDOW_SECONDS", str(_DEFAULT_PAIR_WINDOW_SECONDS)))
+    parser.add_argument("--closure-sessions", default=os.getenv(
+        "DARK_FOLLOWER_CLOSURE_SESSIONS", str(_DEFAULT_CLOSURE_SESSIONS)))
     parser.add_argument("--account-name", default=None)
     args = parser.parse_args()
 
@@ -620,10 +782,13 @@ def main() -> int:
     coverage_floor = _unit_float(args.coverage_floor)
     min_coverage_sample = _positive_int(args.min_coverage_sample)
     settle_seconds = _positive_int(args.settle_seconds)
+    pair_window_seconds = _positive_int(args.pair_window_seconds)
+    closure_sessions = _positive_int(args.closure_sessions)
     days = _positive_int(args.days)
     if (stale_minutes is None or min_master_fills is None or reminder_minutes is None
             or coverage_floor is None or min_coverage_sample is None
-            or settle_seconds is None or days is None):
+            or settle_seconds is None or pair_window_seconds is None
+            or closure_sessions is None or days is None):
         return _error("invalid config (positive integers and coverage floor in (0, 1] required)")
 
     try:
@@ -631,13 +796,17 @@ def main() -> int:
             # This report is deliberately before run(): it never consults or mutates
             # alert_dedup, even if --dry-run was supplied alongside it.
             lines = _coverage_history_lines(
-                load_coverage_history(args.account_name, days, datetime.now(timezone.utc)), days,
+                load_coverage_history(
+                    args.account_name, days, datetime.now(timezone.utc),
+                    pair_window_seconds=pair_window_seconds,
+                ),
+                days, closure_sessions, coverage_floor,
             )
         else:
             _, payload = run(
                 stale_minutes, min_master_fills, reminder_minutes, args.dry_run, args.account_name,
                 coverage_floor=coverage_floor, min_coverage_sample=min_coverage_sample,
-                settle_seconds=settle_seconds,
+                settle_seconds=settle_seconds, pair_window_seconds=pair_window_seconds,
             )
             lines = _output_lines(payload, args.json)
     except Exception as exc:  # Monitoring cannot prove safety after any read failure.
