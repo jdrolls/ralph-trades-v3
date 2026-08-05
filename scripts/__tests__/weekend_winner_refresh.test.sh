@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Hermetic regression coverage for weekend winner refresh issues #1199, #1276, #1277.
 set -uo pipefail
+
+# Hermetic: keep the Buzz alert sink inert so running tests never publishes
+# to the live #ralph-alerts channel. /dev/null is not a regular file, so the
+# sink's config check fails and it exits 0 without touching the relay.
+export RALPH_BUZZ_ALERT_ENV=/dev/null
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SCRIPT="$ROOT/scripts/weekend_winner_refresh.sh"
 BASH_RUNNER=(bash)

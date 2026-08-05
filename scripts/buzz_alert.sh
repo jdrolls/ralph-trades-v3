@@ -25,6 +25,29 @@ fail() {
     exit 1
 }
 
+# Strip anything credential-shaped before it reaches a chat surface. Alert bodies
+# are assembled from raw command output, so config/env dumps land here routinely.
+#
+# The `I` flag is load-bearing, not cosmetic: environment variables are
+# conventionally UPPERCASE, so a case-SENSITIVE alternation silently passed
+# `TELEGRAM_BOT_TOKEN=…` and `PGPASSWORD=…` straight through — the two most
+# likely secrets in this repo's own output. Verified supported by both BSD sed
+# (macOS) and GNU sed (the VPS boxes).
+#
+# The value side stays `.*` (to end of line) deliberately. Narrowing it to a
+# single non-space token leaks `Authorization: Bearer <token>`, because `Bearer`
+# would absorb the match and the credential after it would survive. Losing a
+# diagnostic tail is the correct trade against leaking the secret.
+#
+# Reads stdin, writes stdout.
+scrub() {
+    sed -E \
+        -e 's/(authorization|cookie|passwd|password|token|api[_-]?key|apikey|secret|bearer)[[:space:]]*[:=].*/\1=[redacted]/gI' \
+        -e 's#://[^[:space:]@/:]+:[^[:space:]@/]+@#://[redacted]@#g' \
+        -e 's/[[:xdigit:]]{64}/[redacted-hex]/g' \
+        -e 's/bot[0-9]+:[A-Za-z0-9_-]+/[redacted-bot-token]/gI'
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --source)
@@ -89,14 +112,7 @@ trap cleanup 0 HUP INT TERM
 # meaningful trailing newlines from command output alerts.
 cat > "$raw_file" 2>/dev/null || fail "could not read stdin"
 
-# Alert output frequently includes command/config dumps. Redact before adding it
-# to chat; this deliberately handles both named credentials and token-shaped data.
-sed -E \
-    -e 's/([Aa]uthorization|[Cc]ookie|[Pp]assword|[Tt]oken|[Aa][Pp][Ii]_[Kk]ey|[Ss]ecret)[[:space:]]*[:=].*/\1=[redacted]/g' \
-    -e 's#://[^[:space:]@/:]+:[^[:space:]@/]+@#://[redacted]@#g' \
-    -e 's/[[:xdigit:]]{64}/[redacted-hex]/g' \
-    -e 's/[Bb][Oo][Tt][0-9]+:[A-Za-z0-9_-]+/[redacted-bot-token]/g' \
-    "$raw_file" > "$clean_file" 2>/dev/null || fail "could not scrub alert body"
+scrub < "$raw_file" > "$clean_file" 2>/dev/null || fail "could not scrub alert body"
 
 {
     printf '**%s** · %s\n\n' "$LABEL" "$(hostname 2>/dev/null || printf unknown-host)"
@@ -112,12 +128,7 @@ sed -E \
 
 # Metadata is caller-provided too, so scrub the complete rendered message rather
 # than trusting a subject or an unknown-source fallback to be credential-free.
-sed -E \
-    -e 's/([Aa]uthorization|[Cc]ookie|[Pp]assword|[Tt]oken|[Aa][Pp][Ii]_[Kk]ey|[Ss]ecret)[[:space:]]*[:=].*/\1=[redacted]/g' \
-    -e 's#://[^[:space:]@/:]+:[^[:space:]@/]+@#://[redacted]@#g' \
-    -e 's/[[:xdigit:]]{64}/[redacted-hex]/g' \
-    -e 's/[Bb][Oo][Tt][0-9]+:[A-Za-z0-9_-]+/[redacted-bot-token]/g' \
-    "$message_file" > "$message_file.scrubbed" 2>/dev/null || fail "could not scrub message"
+scrub < "$message_file" > "$message_file.scrubbed" 2>/dev/null || fail "could not scrub message"
 mv "$message_file.scrubbed" "$message_file" 2>/dev/null || fail "could not finalize scrubbed message"
 
 # Keep the marker inside Buzz's 3500-character budget. awk's character-aware

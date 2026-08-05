@@ -2,6 +2,10 @@
 # Hermetic regression harness for #1370's wrong-database audit diagnostics.
 set -u
 
+# Hermetic: keep the Buzz alert sink inert so running tests never publishes
+# to the live #ralph-alerts channel. /dev/null is not a regular file, so the
+# sink's config check fails and it exits 0 without touching the relay.
+export RALPH_BUZZ_ALERT_ENV=/dev/null
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 FAILURES=0
 ok() { echo "  PASS: $1"; }

@@ -35,6 +35,10 @@ token = another-secret
 url=https://user:pass@example.invalid/path
 telegram bot12345:AbCdEf_123-xyz
 hex aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+TELEGRAM_BOT_TOKEN=uppercasebotsecret
+PGPASSWORD=uppercasedbsecret
+API_KEY=uppercaseapisecret
+Authorization: Bearer MixedCaseSecret
 EOF
 )"
 rc=0
@@ -65,6 +69,15 @@ if grep -Eq 'secret-value|another-secret|bot12345:|aaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     bad "unscrubbed credential reached stdin"
 else
     ok "scrubbed body reaches buzz stdin"
+fi
+
+# Environment variables are conventionally UPPERCASE, so a case-sensitive
+# alternation passed TELEGRAM_BOT_TOKEN= and PGPASSWORD= straight through to
+# chat. These are the likeliest secrets in this repo's own command output.
+if grep -Eq 'uppercasebotsecret|uppercasedbsecret|uppercaseapisecret|MixedCaseSecret' "$stdin_capture"; then
+    bad "uppercase credential env var reached stdin unredacted"
+else
+    ok "uppercase and mixed-case credentials are scrubbed"
 fi
 
 long_body="$(printf '%3600s' '' | tr ' ' x)"
