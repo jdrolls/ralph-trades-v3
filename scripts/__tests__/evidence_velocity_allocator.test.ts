@@ -126,11 +126,24 @@ describe('#1099 evidence velocity planner', () => {
     expect(allocation.lanes.every((lane) => lane.reason === 'current_exact')).toBe(true);
     expect(allocation.lanes.some((lane) => lane.reason === 'selected')).toBe(false);
   });
-  test('still throws on a target current-lane count mismatch', () => {
-    expect(() => allocateTargets(input({
-      targets: [target('t1', { current_lanes: 4 })],
-      seats: currentSeats(5),
-    }))).toThrow('current exact lane count mismatch for t1: expected 4, found 5');
+  test('freezes a divergent target without poisoning normal allocation', () => {
+    const divergent = target('divergent', { current_lanes: 1, candidate_supply: 4, edge_validated_supply: 4 });
+    const healthy = target('healthy', { candidate_supply: 1, edge_validated_supply: 1 });
+    const allocations = allocateTargets(input({
+      targets: [divergent, healthy],
+      candidates: [1, 2, 3, 4].map((n) => candidate('divergent', n)).concat(candidate('healthy', 1)),
+      available_account_ids: accounts(8),
+    }));
+    const frozen = allocations.find((row) => row.target_id === 'divergent')!;
+    const normal = allocations.find((row) => row.target_id === 'healthy')!;
+    expect(frozen.blockers).toEqual(['lane_ledger_divergence']);
+    expect(frozen.lanes).toHaveLength(4);
+    expect(frozen.lanes).toEqual(Array.from({ length: 4 }, (_, index) => ({
+      lane: index + 1, winner_id: null, sim_account_id: null,
+      blocker: 'lane_ledger_divergence', reason: 'lane_ledger_divergence',
+    })));
+    expect(normal.lanes[0]).toMatchObject({ winner_id: 'winner-healthy-1', reason: 'selected' });
+    expect(normal.lanes.some((lane) => lane.reason === 'selected')).toBe(true);
   });
   test('makes capacity and target-specific machine-readable legality blockers explicit', () => {
     expect(allocateTargets(input({ candidates: [], targets: [target('t1', { candidate_supply: 0, edge_validated_supply: 0 })] }))[0].blockers).toContain('candidate_supply');
@@ -452,5 +465,15 @@ describe('#1214 lane-over-capacity migration allowlists', () => {
       expect(allowlist).toContain("'lane_over_capacity'");
       expect(allowlist).toContain("'research_cap'");
     }
+  });
+});
+
+describe('#1099 lane-ledger-divergence migration allowlists', () => {
+  test('widens both table checks and both plan-body function allowlists', async () => {
+    const migration = await Bun.file(
+      new URL('../migrate_2026-08-05_evidence_velocity_lane_ledger_divergence.sql', import.meta.url),
+    ).text();
+    expect((migration.match(/'lane_ledger_divergence'/g) ?? [])).toHaveLength(4);
+    expect(migration).toContain('SELECT current_database(), inet_server_port();');
   });
 });
