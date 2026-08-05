@@ -136,7 +136,7 @@ set -e
 grep -Fq 'archetype_catalog_export.py' "$WORK/bun.log" || die "Case2b — catalog export was not invoked after coverage gap"
 grep -Fq 'archetype_catalog_snapshot.py' "$WORK/bun.log" || die "Case2b — catalog snapshot was not invoked after coverage gap"
 grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case2b — allocator was not invoked after coverage gap"
-grep -Fq 'UNCOVERED HELD FIRM' "$WORK/curl.log" || die "Case2b — coverage-gap Telegram missing"
+grep -Fq 'FORWARD-TEST COVERAGE GAP' "$WORK/curl.log" || die "Case2b — coverage-gap Telegram missing"
 ! grep -Fq 'forward-test-bench-refresh FAILED' "$WORK/curl.log" || die "Case2b — generic failure Telegram sent for coverage gap"
 ok "Case2b — coverage gap completes downstream catalog and allocator work before reporting exit 7"
 

@@ -87,11 +87,11 @@ fi
     || EXIT_CODE=$?
 
 if [ "${EXIT_CODE}" -eq 7 ]; then
-    # #1431: a firm holds non-terminal prop_farm_accounts rows with no forward-test
-    # bench capacity. Page loudly, but DO NOT abort — the bench steps all succeeded,
+    # #1431/#1441: a firm holds non-terminal prop_farm_accounts rows without forward-test
+    # bench coverage. Page loudly, but DO NOT abort — the bench steps all succeeded,
     # and skipping the #1198 catalog verification + #1099 allocator every night until
     # the config is fixed would starve unrelated evidence pipelines.
-    send_tg "🚨 forward-test-bench: UNCOVERED HELD FIRM (exit=${EXIT_CODE}) — a firm holds non-terminal prop_farm_accounts rows with no forward_test_config bench capacity; enroll is a no-op for it. Run: bun scripts/refresh_bench.ts status. Downstream catalog/allocator steps still ran."
+    send_tg "🚨 forward-test-bench: FORWARD-TEST COVERAGE GAP (exit=${EXIT_CODE}) — a firm holds non-terminal prop_farm_accounts rows without forward-test bench coverage (no/disabled config capacity, or its bench decayed to zero and the first-run guard will not refill it). Run: bun scripts/refresh_bench.ts status. Downstream catalog/allocator steps still ran."
     COVERAGE_GAP_EXIT="${EXIT_CODE}"
     EXIT_CODE=0
 elif [ "${EXIT_CODE}" -ne 0 ]; then
