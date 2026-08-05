@@ -95,9 +95,31 @@ csv_count="$(find "$SRC" -maxdepth 1 -name 'NinjaTrader Grid *.csv' 2>/dev/null 
 rc=$?
 [ "$rc" -eq 0 ] || fail "rsync exit $rc → ${DEST_HOST}:${DEST_PATH}"
 
-# 3. Verify the EFFECT on the remote — not just rsync's exit code.
-remote_count="$("$SSH" "$DEST_HOST" "find ~/${DEST_PATH} -maxdepth 1 -name 'NinjaTrader Grid *.csv' 2>/dev/null | wc -l | tr -d ' '" || echo 0)"
-[ "${remote_count:-0}" -gt 0 ] || fail "post-rsync: no Grid CSVs present at ${DEST_HOST}:~/${DEST_PATH}"
+# 3. Verify the EFFECT on the remote — not just rsync's exit code.  Historical
+#    remote CSVs make a count-only check meaningless; every local basename must
+#    now be present remotely.  The bridge's filenames contain spaces, so retain
+#    each name as one quoted record throughout the comparison.
+if ! remote_basenames="$("$SSH" "$DEST_HOST" "find ~/${DEST_PATH} -maxdepth 1 -type f -name 'NinjaTrader Grid *.csv' -exec basename {} \\;" 2>/dev/null)"; then
+  fail "post-rsync: cannot list Grid CSVs at ${DEST_HOST}:~/${DEST_PATH}"
+fi
+remote_count="$(printf '%s\n' "$remote_basenames" | awk 'NF { count++ } END { print count + 0 }')"
+missing_count=0
+missing_examples=""
+while IFS= read -r -d '' local_path; do
+  local_basename="${local_path##*/}"
+  if ! printf '%s\n' "$remote_basenames" | grep -F -x -- "$local_basename" >/dev/null; then
+    missing_count=$((missing_count + 1))
+    if [ "$missing_count" -le 5 ]; then
+      if [ -n "$missing_examples" ]; then
+        missing_examples="${missing_examples}, ${local_basename}"
+      else
+        missing_examples="$local_basename"
+      fi
+    fi
+  fi
+done < <(find "$SRC" -maxdepth 1 -type f -name 'NinjaTrader Grid *.csv' -print0)
+
+[ "$missing_count" -eq 0 ] || fail "post-rsync: ${missing_count} local Grid CSV basename(s) missing from ${DEST_HOST}:~/${DEST_PATH}; examples: ${missing_examples}"
 
 log "OK: bridged NT Grid CSVs → ${DEST_HOST}:~/${DEST_PATH} (local=${csv_count} remote=${remote_count})"
 exit 0

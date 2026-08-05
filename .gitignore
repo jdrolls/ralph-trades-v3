@@ -169,3 +169,6 @@ engine/.venv-local/
 
 # Hermetic weekend-refresh test fixtures (created under the repo root by the stub harness)
 .weekend-winner-refresh.*
+
+# Stub-harness temp dirs (kept in-repo because some CI mounts /tmp noexec)
+scripts/.nt-csv-ship-test.*

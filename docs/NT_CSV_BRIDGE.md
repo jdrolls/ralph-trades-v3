@@ -61,13 +61,25 @@ A launchd job `com.ralph.nt-grid-rsync-to-dora` already existed, but:
 - **`scripts/ship_nt_csv_to_ralph_live.sh`** — runs on the Mac. Ensures the remote dir
   (openrsync on macOS has no `--mkpath`), rsyncs to the **corrected** relative
   destination (`dora:live/ninjatrader/backtests/` → `/home/ubuntu/...`, robust to a
-  future remote-user change), then **verifies the effect** (Grid CSVs actually present
-  on the remote). **Fails loud** — non-zero exit **and** a Telegram alert — so it can
-  never rot silently again.
+  future remote-user change), then **verifies the effect** by confirming every local
+  `NinjaTrader Grid *.csv` basename is present on the remote (not merely that the
+  remote has some historical CSV). **Fails loud** — non-zero exit **and** a Telegram
+  alert — so it can never rot silently again. It deliberately does not require a
+  current-day CSV, avoiding weekend and holiday false alarms.
 - **`scripts/launchd/com.ralph.nt-grid-rsync-to-dora.plist`** — version-controlled
-  launchd source of truth; delegates to the script instead of an inline rsync. Runs
-  daily 14:30 MT (after Syncthing delivers the 14:05 CSV, before the ~16:00 MT / 22:00
-  UTC orchestrator recheck `run_nt_csv_recheck.sh`).
+  launchd source of truth; delegates to the script instead of an inline rsync. It has
+  a dual trigger: `WatchPaths` watches `/Users/jdrolls/live/ninjatrader/backtests` so
+  a Syncthing arrival ships immediately, while the daily 14:30 MT calendar run remains
+  a backstop if a watch event is missed. The job writes only to ralph-live, not the
+  watched directory, so this does not create a feedback loop.
+
+### 2026-08-04 late-arrival incident
+
+The Mac slept through the normal schedule. launchd ran the deferred bridge at
+23:14:32 UTC, but Syncthing created the CSV at 23:15:26 UTC—54 seconds later. The
+single calendar run correctly shipped what existed, then never ran again that day;
+the audit remained degraded until manual recovery roughly 13 hours later. `WatchPaths`
+removes this late-arrival race while the calendar trigger remains the safety floor.
 
 ## Deploy (Mac)
 
