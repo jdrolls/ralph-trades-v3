@@ -1,20 +1,7 @@
 #!/usr/bin/env bash
 # Verify that scripts/systemd timer units and their manifest stay in sync.
-# ALLOWLIST — unit files that legitimately live outside scripts/systemd/.
-# Each entry needs a stated reason; silence is not an allowlist entry.
-#   engine/ralph-live.service — SYSTEM-level unit (`sudo systemctl`, gotcha #8/#25),
-#     installed to /etc/systemd/system, NOT to ~/.config/systemd/user. The autodeploy
-#     user-unit rail would mis-install it; it is deliberately out of that plane.
-#   scripts/ralph-campaign-reverse-checks.{service,timer} — TEMPORARY. In-flight PR
-#     #1420 relocates this pair into scripts/systemd/ (with %h paths and a manifest
-#     row). #1421 deliberately does not touch it, to keep the two PRs conflict-free.
-#     DELETE these two entries once #1420 lands; a stale entry naming a file that no
-#     longer exists is inert, but it is still debt.
-UNIT_LOCATION_ALLOWLIST=(
-    "engine/ralph-live.service"
-    "scripts/ralph-campaign-reverse-checks.service"
-    "scripts/ralph-campaign-reverse-checks.timer"
-)
+# There is deliberately no location allowlist: a unit the deploy rail must not
+# touch declares none or system:* in the manifest, not a location outside this directory (#1421 AC-4).
 
 set -euo pipefail
 
@@ -28,14 +15,6 @@ fail() {
     violations+="$*"$'\n'
 }
 
-is_unit_location_allowlisted() {
-    local candidate="$1" allowed
-    for allowed in "${UNIT_LOCATION_ALLOWLIST[@]}"; do
-        [[ "$candidate" == "$allowed" ]] && return 0
-    done
-    return 1
-}
-
 if [[ ! -d "$UNITS_SYSTEMD_DIR" ]]; then
     fail "SYSTEMD DIRECTORY MISSING: $UNITS_SYSTEMD_DIR"
 fi
@@ -46,25 +25,70 @@ if [[ ! -d "$UNIT_SCAN_ROOT" ]]; then
     fail "UNIT SCAN ROOT MISSING: $UNIT_SCAN_ROOT"
 fi
 
-# `%h` follows the systemd user account on both boxes. Comments are deliberately
-# exempt so unit-history notes may accurately describe paths that no longer run.
+# Read the manifest before scanning paths so system-scope units can be checked
+# against the HOME of their named box. Row validation below remains authoritative.
+manifest_unit_boxes=""
+if [[ -f "$UNITS_MANIFEST_FILE" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        IFS=$'\t' read -r unit _ <<< "$line"
+        [[ -z "${unit//[[:space:]]/}" || "$unit" == \#* ]] && continue
+        remainder="${line#*$'\t'}"
+        box="${remainder%%$'\t'*}"
+        manifest_unit_boxes+="$unit"$'\t'"$box"$'\n'
+    done < "$UNITS_MANIFEST_FILE"
+fi
+
+box_for_unit() {
+    local candidate="$1" lookup_unit lookup_box
+    while IFS=$'\t' read -r lookup_unit lookup_box; do
+        [[ "$lookup_unit" == "$candidate" ]] && { printf '%s\n' "$lookup_box"; return 0; }
+    done <<< "$manifest_unit_boxes"
+
+    case "$candidate" in
+        *.service)
+            candidate="${candidate%.service}.timer"
+            while IFS=$'\t' read -r lookup_unit lookup_box; do
+                [[ "$lookup_unit" == "$candidate" ]] && { printf '%s\n' "$lookup_box"; return 0; }
+            done <<< "$manifest_unit_boxes"
+            ;;
+    esac
+    return 0
+}
+
+# User units must use %h; system-scope rows must use their named box's absolute
+# HOME. Comments are deliberately exempt so unit-history notes remain accurate.
 if [[ -d "$UNITS_SYSTEMD_DIR" ]]; then
     while IFS= read -r unit_path; do
         [[ -n "$unit_path" ]] || continue
+        unit_basename="$(basename "$unit_path")"
+        unit_box="$(box_for_unit "$unit_basename")"
         line_number=0
         while IFS= read -r line || [[ -n "$line" ]]; do
             line_number=$((line_number + 1))
             [[ "$line" =~ ^[[:space:]]*# ]] && continue
-            offending_path="$(printf '%s\n' "$line" | grep -oE '(/home/[a-z][a-z0-9_-]*|/root)/live/ralph-trades-v3' | head -1 || true)"
-            [[ -n "$offending_path" ]] || continue
-            fail "ABSOLUTE HOME-ROOTED REPO PATH: $(basename "$unit_path") line $line_number: $offending_path — use %h"
+            case "$unit_box" in
+                system:live) expected_home="/home/ubuntu"; system_box_name="live" ;;
+                system:discovery) expected_home="/root"; system_box_name="discovery" ;;
+                *) expected_home=""; system_box_name="" ;;
+            esac
+            if [[ -n "$expected_home" ]]; then
+                if [[ "$line" == *%h* ]]; then
+                    fail "%h IN SYSTEM-SCOPE UNIT: $unit_basename line $line_number — the system manager expands %h to /root regardless of User=; use the absolute $expected_home path"
+                fi
+                while IFS= read -r offending_path; do
+                    [[ -n "$offending_path" ]] || continue
+                    [[ "$offending_path" == "$expected_home" ]] && continue
+                    fail "SYSTEM UNIT PATH NOT ROOTED AT $expected_home: $unit_basename line $line_number: $offending_path — manifest box $unit_box installs on $system_box_name, whose HOME is $expected_home"
+                done < <(printf '%s\n' "$line" | grep -oE '(/home/[a-z][a-z0-9_-]*|/root)' || true)
+            else
+                offending_path="$(printf '%s\n' "$line" | grep -oE '(/home/[a-z][a-z0-9_-]*|/root)/live/ralph-trades-v3' | head -1 || true)"
+                [[ -n "$offending_path" ]] || continue
+                fail "ABSOLUTE HOME-ROOTED REPO PATH: $unit_basename line $line_number: $offending_path — use %h"
+            fi
         done < "$unit_path"
     done < <(find "$UNITS_SYSTEMD_DIR" -type f \( -name '*.service' -o -name '*.timer' \) -print)
 fi
 
-# A unit outside this rail can be edited without being installed by autodeploy.
-# Keep the allowlist short and reasoned above rather than silently accepting it.
-#
 # IN-PLANE is the UNION of two dirs on purpose. `UNITS_SYSTEMD_DIR` is a fixture
 # seam that sibling suites (e.g. health_check_unit_drift.test.sh) point at a temp
 # tree while leaving `UNIT_SCAN_ROOT` on the real repo. Keying the location check
@@ -78,9 +102,6 @@ if [[ -d "$UNIT_SCAN_ROOT" ]]; then
         relative_path="${unit_path#"$UNIT_SCAN_ROOT"/}"
         [[ "$unit_path" == "$UNITS_SYSTEMD_DIR"/* ]] && continue
         [[ "$unit_path" == "$UNITS_SYSTEMD_DIR_CANONICAL"/* ]] && continue
-        if is_unit_location_allowlisted "$relative_path"; then
-            continue
-        fi
         fail "UNIT FILE OUTSIDE scripts/systemd/: $relative_path — move it into scripts/systemd/ and add a manifest row"
     done < <(find "$UNIT_SCAN_ROOT" \
         \( -type d \( -name node_modules -o -name .git -o -name .next -o -name dist \) -prune \) -o \
@@ -107,7 +128,7 @@ if [[ -d "$UNITS_SYSTEMD_DIR" && -f "$UNITS_MANIFEST_FILE" ]]; then
         reason="${remainder#*$'\t'}"
 
         case "$box" in
-            discovery|live|both|none) ;;
+            discovery|live|both|none|system:live|system:discovery) ;;
             *) fail "INVALID BOX '$box' FOR UNIT: $unit" ;;
         esac
 
@@ -143,7 +164,7 @@ if [[ -d "$UNITS_SYSTEMD_DIR" && -f "$UNITS_MANIFEST_FILE" ]]; then
         unit="$(basename "$timer_path")"
         case $'\n'"$seen_units"$'\n' in
             *$'\n'"$unit"$'\n'*) ;;
-            *) fail "MISSING MANIFEST ROW: $unit — add a row to UNITS_MANIFEST.tsv (box = discovery|live|both|none); a deliberately-inert unit uses 'none' with a reason, never omission." ;;
+            *) fail "MISSING MANIFEST ROW: $unit — add a row to UNITS_MANIFEST.tsv (box = discovery|live|both|none|system:live|system:discovery); a deliberately-inert unit uses 'none' with a reason, never omission." ;;
         esac
     done
 
