@@ -166,17 +166,26 @@ APPEAL_OVERTURN_MIN_SAMPLE = 50
 # to the market regime; leaving it stale on a semantics change silently re-creates the #1469
 # confound in a new column. A pure refactor, a log-string edit, or a perf change does NOT bump.
 #
-# "2.0" = the first gate that stamps its own provenance. Every verdict written before this
+# "2.0" = the first gate that stamps its own provenance. Every verdict written before that
 # commit is backfilled as 'edge_validate/pre-2.0?' by
 # scripts/migrate_2026-08-06_winners_edge_verdict_provenance.sql — the trailing '?' marks a
-# value as INFERRED, and this constant must never carry one.
-EDGE_GATE_VERSION = "edge_validate/2.0"
+# value as INFERRED, and these constants must never carry one.
+#
+# "2.1" = #1471. The CI METHOD moved: the default interval is no longer the i.i.d. per-trade
+# bootstrap but min(day-clustered block bootstrap, i.i.d.), and a sample spanning fewer than
+# MIN_CI_DAY_CLUSTERS days now DEFERs instead of producing an interval. That is squarely the
+# "CI method" trigger named in the rule above — a 2.1 verdict and a 2.0 verdict on the same
+# winner are not comparable, and pooling them would let the rejection-rate shift this change
+# is EXPECTED to produce read as a regime shift, recreating the #1469 confound in the very
+# column #1470 added to break it.
+EDGE_GATE_VERSION = "edge_validate/2.1"
 # An APPEAL verdict (#1473) is decided at a different bar (CI 0.975, not 0.95), so by the rule
-# directly above it is not the same gate and must not be stamped as though it were. Pooling the
-# two under one version would let a cohort query mix strict-bar and lax-bar verdicts and read
-# the difference as a regime shift — the exact confound EDGE_GATE_VERSION exists to break.
-# Normal-path verdicts keep "2.0": their semantics did not move, only the appeal path is new.
-EDGE_GATE_VERSION_APPEAL = "edge_validate/2.0-appeal"
+# above it is not the same gate and must not be stamped as though it were. Pooling the two
+# under one version would let a cohort query mix strict-bar and lax-bar verdicts and read the
+# difference as a regime shift. The suffix relationship is asserted by the test suite: bumping
+# one constant without the other would split provenance across two gate generations, which is
+# harder to detect than never having bumped at all.
+EDGE_GATE_VERSION_APPEAL = f"{EDGE_GATE_VERSION}-appeal"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -875,9 +884,18 @@ def split_oos_insample_with_days(trades_df, boundary, date_granular_boundary: bo
 
 
 def _split_oos_insample_full(trades_df, boundary, date_granular_boundary: bool = True):
-    """`split_oos_insample` plus the OOS window the split actually covered (#1470).
+    """`split_oos_insample` plus the OOS day keys (#1471) and the window it covered (#1470).
 
-    Returns (oos_profits, insample_profits, bad_mark, oos_start_date, oos_end_date).
+    THE single masking implementation. Returns
+    (oos_profits, oos_days, insample_profits, bad_mark, oos_start_date, oos_end_date);
+    `split_oos_insample` (3-tuple) and `split_oos_insample_with_days` (4-tuple) are frozen-arity
+    facades over it. Every return path — including the empty-frame and missing-column early
+    returns — emits all six members: an early return at the old arity type-checks fine and
+    breaks only the real consumer's unpack.
+
+    `oos_days` is index-aligned with `oos_profits`, one `YYYY-MM-DD` EntryTime key per kept OOS
+    trade; see `split_oos_insample_with_days` for the day-key contract and its UTC-midnight
+    limitation.
 
     `oos_start_date` / `oos_end_date` are the min/max **entry dates of the OOS trades that
     were kept** — i.e. the window the verdict was literally computed over, not a nominal

@@ -363,6 +363,20 @@ def test_fill_model_tags_and_measured_gate_version_are_literal_contracts():
     assert ev.edge_fill_model_tag(True) == "pessimistic+conservative_tp"
     assert ev.edge_fill_model_tag(False) == "pessimistic+optimistic_tp"
     assert not ev.EDGE_GATE_VERSION.endswith("?")
+    assert not ev.EDGE_GATE_VERSION_APPEAL.endswith("?")
+
+
+def test_appeal_gate_version_tracks_the_normal_one(monkeypatch):
+    """A HALF-bump is worse than no bump — pin the two constants to one generation (#1471).
+
+    EDGE_GATE_VERSION must be bumped whenever the verdict semantics move. If only the normal
+    constant moved, appeal verdicts would keep stamping the OLD generation while being decided
+    by the NEW gate — provenance split across two versions, which reads as a real cohort
+    difference instead of a missed bump. Deriving the appeal tag from the normal one makes
+    that unrepresentable; this test is what keeps it derived.
+    """
+    assert ev.EDGE_GATE_VERSION_APPEAL == f"{ev.EDGE_GATE_VERSION}-appeal"
+    assert ev.EDGE_GATE_VERSION_APPEAL != ev.EDGE_GATE_VERSION
 
 
 def test_validate_winner_defers_on_null_boundary_no_write_when_dry():
