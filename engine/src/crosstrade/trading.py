@@ -31,14 +31,20 @@ _MONTH_CODES = {
 
 # Futures expiry cycles per instrument family
 _QUARTERLY = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K", "NKD", "ZN", "ZB", "ZF", "ZT", "UB", "SR3", "PA", "HE", "LE", "GF", "6A", "6B", "6C", "6E", "6J", "6S", "6N", "6M", "M6A", "M6B", "M6E"}
-_BIMONTHLY = {"GC", "MGC"}          # Gold: Feb/Apr/Jun/Aug/Oct/Dec (even months)
+_BIMONTHLY = {"GC", "MGC"}          # Gold: Feb/Apr/Jun/Aug/Dec (see _BIMONTHLY_MONTHS)
 _SILVER = {"SI", "SIL"}             # Silver: Mar/May/Jul/Sep/Dec (H/K/N/U/Z)
 _COPPER = {"HG", "MHG"}             # Copper: Mar/May/Jul/Sep/Dec (H/K/N/U/Z) — same metals cycle as silver
 _PLATINUM_CYCLE = {"PL"}            # Platinum (NYMEX): Jan/Apr/Jul/Oct (F/J/N/V); monthly-style roll
 # All others are monthly (CL, MCL, NG, etc.)
 
 _QUARTERLY_MONTHS = {3, 6, 9, 12}
-_BIMONTHLY_MONTHS = {2, 4, 6, 8, 10, 12}
+# Gold: CME lists Feb/Apr/Jun/Aug/Oct/Dec, but October is NOT carried by our
+# NinjaTrader/data setup — a probe on 2026-08-05 had NT reject both
+# "GC 10-26" and "MGC 10-26" with "Instrument not found" while 08-26, 12-26 and
+# 02-27 all placed successfully (issue #1451). October gold is the thinnest of
+# the six listed months and liquidity rolls Aug -> Dec, so excluding it here
+# matches both the broker and where the volume actually is.
+_BIMONTHLY_MONTHS = {2, 4, 6, 8, 12}
 _SILVER_MONTHS = {3, 5, 7, 9, 12}
 _COPPER_MONTHS = {3, 5, 7, 9, 12}
 _PLATINUM_MONTHS = {1, 4, 7, 10}
