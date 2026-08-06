@@ -58,11 +58,11 @@ def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None)
 
     NinjaTrader instrument format: 'ES 06-26' (base + space + MM-YY).
 
-    Roll conventions differ by expiry cycle:
-    - Quarterly/bimonthly: contract expires ~14th-21st of delivery month.
-      Roll after the 14th of the delivery month.
-    - Monthly-style (NG, CL, SI, PL, etc.): contract expires ~25th-28th of the
-      month BEFORE the delivery month. Roll after the 25th of the prior month.
+    Roll conventions differ by settlement type:
+    - Physically-delivered commodities (metals, energy) roll before the delivery
+      month because first notice day is the last business day of the prior month.
+    - Financially-settled index futures roll after the 14th of the delivery month,
+      approximating their third-Friday expiry.
     """
     if ref_date is None:
         ref_date = datetime.utcnow()
@@ -89,17 +89,13 @@ def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None)
     else:
         valid_months = list(range(1, 13))
 
-    is_monthly = (
-        base_symbol not in _QUARTERLY
-        and base_symbol not in _BIMONTHLY
-        and base_symbol not in _COPPER
-    )
+    is_monthly = base_symbol not in _QUARTERLY
 
     # Find the first contract that hasn't expired yet
     roll_day = 25 - _MONTHLY_EARLY_ROLL_DAYS.get(base_symbol, 0)
     for vm in valid_months:
         if is_monthly:
-            # Monthly: contract for delivery month vm expires ~roll_day of month vm-1.
+            # Physical delivery requires rolling before first notice day in the prior month.
             # E.g., NG April delivery expires ~March 25-28 (or earlier per early-roll).
             if vm == 1:
                 # January delivery expires ~Dec 25 of prior year
@@ -108,7 +104,7 @@ def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None)
                 exp_month = vm - 1
                 expired = month > exp_month or (month == exp_month and day > roll_day)
         else:
-            # Quarterly/bimonthly: expires ~14th of delivery month
+            # Financially-settled index futures expire near the third Friday of delivery month.
             expired = month > vm or (month == vm and day > 14)
 
         if not expired:
