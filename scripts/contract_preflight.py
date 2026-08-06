@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Validate production-resolved futures contracts against NinjaTrader (#1455).
+
+The resolver is imported from ``src.crosstrade.trading`` rather than copied here:
+the value checked is exactly the one the executor will send.  Broker probing is
+restricted to the isolated SimRalph-Test account and never uses cancel-all.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional, Sequence
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+ENGINE_DIR = REPO_ROOT / "engine"
+TEST_ACCOUNT = "SimRalph-Test"
+VALIDATION_MAX_AGE = timedelta(days=7)
+PROBE_DELAY_SECONDS = 2
+BROKER_TIMEOUT_SECONDS = 30
+FLAT_TIMEOUT_SECONDS = 30
+POLL_SECONDS = 1
+
+EXIT_OK = 0
+EXIT_ASSERTION_FAILED = 1
+EXIT_OPERATIONAL_ERROR = 2
+EXIT_FLAT_UNVERIFIED = 3
+
+# These products can enter a delivery period, unlike cash-settled index/rate/FX
+# futures. Keep this explicit: an unknown product is not silently classified as
+# physical merely because its monthly listing cycle resembles one.
+PHYSICALLY_DELIVERED = frozenset({
+    "GC", "MGC", "SI", "SIL", "HG", "MHG", "PL", "PA",
+    "CL", "MCL", "NG", "HE", "LE", "GF",
+})
+
+
+@dataclass(frozen=True)
+class ValidationRecord:
+    instrument: str
+    resolved_contract: str
+    validated_at: datetime
+
+
+@dataclass
+class PreflightResult:
+    instrument: str
+    resolved_contract: str
+    status: str
+    assertion: Optional[str] = None
+    detail: str = ""
+    probed: bool = False
+    flat_verified: Optional[bool] = None
+
+
+def _utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def base_symbol(instrument: str) -> str:
+    """Normalize DB/Ralph IDs (``GC.v.0``) to a broker root (``GC``)."""
+    value = instrument.strip().upper().removesuffix(".V.0")
+    if not value or any(char.isspace() for char in value):
+        raise ValueError(f"invalid instrument symbol: {instrument!r}")
+    return value
+
+
+def delivery_month_is_safe(symbol: str, resolved_contract: str, now: datetime) -> bool:
+    """Physical products must resolve strictly after the current UTC month."""
+    if base_symbol(symbol) not in PHYSICALLY_DELIVERED:
+        return True
+    parts = resolved_contract.split()
+    if len(parts) != 2:
+        raise ValueError(f"malformed resolved contract: {resolved_contract!r}")
+    try:
+        month_text, year_text = parts[1].split("-", 1)
+        delivery = (2000 + int(year_text), int(month_text))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"malformed resolved contract: {resolved_contract!r}") from exc
+    if not 1 <= delivery[1] <= 12:
+        raise ValueError(f"malformed resolved contract: {resolved_contract!r}")
+    current = _utc(now)
+    return delivery > (current.year, current.month)
+
+
+def should_probe(
+    record: Optional[ValidationRecord], resolved_contract: str, now: datetime,
+    *, force: bool = False,
+) -> bool:
+    """Probe changed contracts and validations older than seven days."""
+    if force or record is None or record.resolved_contract != resolved_contract:
+        return True
+    return _utc(now) - _utc(record.validated_at) >= VALIDATION_MAX_AGE
+
+
+def exit_code_for(results: Sequence[PreflightResult]) -> int:
+    """Map results to stable, documented CLI exit codes."""
+    if any(result.assertion == "flat_verification" for result in results):
+        return EXIT_FLAT_UNVERIFIED
+    if any(result.status == "failed" and result.assertion in {
+        "delivery_month", "broker_acceptance",
+    } for result in results):
+        return EXIT_ASSERTION_FAILED
+    if any(result.status == "failed" for result in results):
+        return EXIT_OPERATIONAL_ERROR
+    return EXIT_OK
+
+
+# Database layer is lazy so pure tests and --help never load config/credentials.
+def _text(sql: str) -> object:
+    from sqlalchemy import text
+    return text(sql)
+
+
+def _get_db() -> object:
+    engine_path = str(ENGINE_DIR)
+    if engine_path not in sys.path:
+        sys.path.insert(0, engine_path)
+    from src.database.connection import get_db
+    return get_db()
+
+
+def _row_value(row: object, field: str) -> object:
+    mapping = getattr(row, "_mapping", None)
+    if mapping is None or field not in mapping:
+        raise RuntimeError(f"contract preflight query returned malformed row: missing {field}")
+    return mapping[field]
+
+
+def load_enabled_instruments(db: object) -> list[str]:
+    rows = db.execute(_text("""
+        SELECT DISTINCT i.symbol AS instrument
+          FROM live_strategies ls
+          JOIN winners w ON w.id = ls.winner_id
+          JOIN instruments i ON i.id = w.instrument_id
+         WHERE ls.is_enabled = TRUE
+         ORDER BY i.symbol
+    """)).fetchall()
+    instruments: list[str] = []
+    for row in rows:
+        value = _row_value(row, "instrument")
+        if not isinstance(value, str) or not value.strip():
+            raise RuntimeError("contract preflight read a blank enabled instrument")
+        instruments.append(base_symbol(value))
+    return sorted(set(instruments))
+
+
+def load_validation(db: object, instrument: str) -> Optional[ValidationRecord]:
+    row = db.execute(_text("""
+        SELECT instrument, resolved_contract, validated_at
+          FROM contract_preflight_validations
+         WHERE instrument = :instrument
+    """), {"instrument": instrument}).fetchone()
+    if row is None:
+        return None
+    stored_instrument = _row_value(row, "instrument")
+    resolved = _row_value(row, "resolved_contract")
+    validated_at = _row_value(row, "validated_at")
+    if (not isinstance(stored_instrument, str) or not isinstance(resolved, str)
+            or not isinstance(validated_at, datetime)):
+        raise RuntimeError("contract preflight validation row is malformed")
+    return ValidationRecord(stored_instrument, resolved, _utc(validated_at))
+
+
+def record_validation(db: object, instrument: str, resolved_contract: str) -> None:
+    db.execute(_text("""
+        INSERT INTO contract_preflight_validations
+            (instrument, resolved_contract, validated_at)
+        VALUES (:instrument, :resolved_contract, NOW())
+        ON CONFLICT (instrument) DO UPDATE
+          SET resolved_contract = EXCLUDED.resolved_contract,
+              validated_at = EXCLUDED.validated_at
+    """), {"instrument": instrument, "resolved_contract": resolved_contract})
+    # Persist each successful probe before moving to the next contract, so a
+    # later broker failure cannot erase durable success from an earlier probe.
+    db.commit()
+
+
+def _position_root(position: object) -> str:
+    instrument = getattr(position, "instrument", None)
+    if not isinstance(instrument, str) or not instrument.strip():
+        raise RuntimeError("broker returned a position with no instrument")
+    return instrument.split(None, 1)[0].upper()
+
+
+async def _bounded(awaitable: object, timeout: int) -> object:
+    return await asyncio.wait_for(awaitable, timeout=timeout)  # type: ignore[arg-type]
+
+
+async def _open_positions(trader: object) -> list[object]:
+    positions = await _bounded(
+        trader.get_positions(account_name=TEST_ACCOUNT, raise_on_degraded=True),
+        BROKER_TIMEOUT_SECONDS,
+    )
+    if not isinstance(positions, list):
+        raise RuntimeError("broker returned malformed positions response")
+    return [position for position in positions if getattr(position, "net_pos", 0) != 0]
+
+
+async def _flatten_and_verify(trader: object) -> tuple[bool, str]:
+    """Flatten only SimRalph-Test, then prove the entire account is flat."""
+    notes: list[str] = []
+    try:
+        flattened = await _bounded(trader.flatten_account(TEST_ACCOUNT), BROKER_TIMEOUT_SECONDS)
+        if not isinstance(flattened, dict) or not flattened.get("ok"):
+            notes.append(f"flatten returned {flattened!r}")
+    except Exception as exc:
+        notes.append(f"flatten raised: {exc}")
+
+    deadline = asyncio.get_running_loop().time() + FLAT_TIMEOUT_SECONDS
+    while True:
+        try:
+            positions = await _open_positions(trader)
+        except Exception as exc:
+            return False, "; ".join(notes + [f"flat verification read failed: {exc}"])
+        if not positions:
+            return True, "; ".join(notes)
+        if asyncio.get_running_loop().time() >= deadline:
+            names = sorted({_position_root(position) for position in positions})
+            return False, "; ".join(notes + [f"positions remain open: {names}"])
+        await asyncio.sleep(POLL_SECONDS)
+
+
+async def probe_contract(trader: object, instrument: str, resolved_contract: str) -> PreflightResult:
+    """Round-trip one contract and prove SimRalph-Test is flat on every exit."""
+    entry_attempted = False
+    failure: Optional[str] = None
+    try:
+        initial = await _open_positions(trader)
+        if initial:
+            names = sorted({_position_root(position) for position in initial})
+            failure = f"{TEST_ACCOUNT} was not flat before probe: {names}"
+        else:
+            entry_attempted = True
+            placed = await _bounded(trader.place_order(
+                account_name=TEST_ACCOUNT,
+                instrument_id=f"{instrument}.v.0",
+                action="Buy",
+                order_type="MARKET",
+                quantity=1,
+            ), BROKER_TIMEOUT_SECONDS)
+            error = getattr(placed, "error", None)
+            status = getattr(placed, "status", None)
+            if error or status not in {"Sent", "Working", "Filled"}:
+                failure = f"order rejected or outcome unknown: status={status!r} error={error!r}"
+            else:
+                deadline = asyncio.get_running_loop().time() + BROKER_TIMEOUT_SECONDS
+                confirmed = False
+                while asyncio.get_running_loop().time() < deadline:
+                    positions = await _open_positions(trader)
+                    if any(_position_root(position) == instrument for position in positions):
+                        confirmed = True
+                        break
+                    await asyncio.sleep(POLL_SECONDS)
+                if not confirmed:
+                    failure = "market order was sent but no broker position was confirmed"
+    except Exception as exc:
+        failure = f"broker probe error: {exc}"
+    finally:
+        # This deliberately uses CrossTradeTrader.flatten_account(), which emits
+        # per-position closeposition commands. It never calls cancel_all_orders.
+        flat, cleanup_note = await _flatten_and_verify(trader)
+
+    if not flat:
+        detail = "; ".join(part for part in (failure, cleanup_note) if part)
+        return PreflightResult(instrument, resolved_contract, "failed", "flat_verification", detail, True, False)
+    if failure:
+        return PreflightResult(instrument, resolved_contract, "failed", "broker_acceptance", failure, True, True)
+    return PreflightResult(instrument, resolved_contract, "passed", probed=True, flat_verified=True)
+
+
+def _resolve_contract(symbol: str) -> str:
+    engine_path = str(ENGINE_DIR)
+    if engine_path not in sys.path:
+        sys.path.insert(0, engine_path)
+    # Import the execution functions, never a local roll-rule copy.
+    from src.crosstrade.trading import _get_front_month_mmyy, _instrument_for_nt
+
+    instrument_id = f"{symbol}.v.0"
+    resolved = _instrument_for_nt(instrument_id)
+    # Exercise both production helpers and fail closed if their contract changes.
+    if not resolved.endswith(f" {_get_front_month_mmyy(symbol)}"):
+        raise RuntimeError(f"production contract resolver disagreed for {symbol}: {resolved}")
+    return resolved
+
+
+async def _probe_all(
+    db: object, pending: Sequence[PreflightResult], *, delay_seconds: int = PROBE_DELAY_SECONDS,
+) -> list[PreflightResult]:
+    from src.crosstrade.client import CrossTradeClient
+    from src.crosstrade.trading import CrossTradeTrader
+
+    trader = CrossTradeTrader(CrossTradeClient())
+    results: list[PreflightResult] = []
+    try:
+        for index, result in enumerate(pending):
+            outcome = await probe_contract(trader, result.instrument, result.resolved_contract)
+            results.append(outcome)
+            if outcome.status == "passed" and outcome.flat_verified:
+                record_validation(db, outcome.instrument, outcome.resolved_contract)
+            if index < len(pending) - 1:
+                await asyncio.sleep(delay_seconds)
+    finally:
+        await _bounded(trader.client.close(), BROKER_TIMEOUT_SECONDS)
+    return results
+
+
+def run_preflight(
+    *, instrument: Optional[str], dry_run: bool, force_probe: bool,
+    now: Optional[datetime] = None,
+) -> list[PreflightResult]:
+    """Resolve every enabled contract, assert delivery safety, then probe as needed."""
+    current = _utc(now or datetime.now(timezone.utc))
+    with _get_db() as db:
+        enabled = load_enabled_instruments(db)
+        if instrument:
+            wanted = base_symbol(instrument)
+            enabled = [value for value in enabled if value == wanted]
+            if not enabled:
+                raise ValueError(f"no enabled live_strategies row for instrument {wanted}")
+
+        results: list[PreflightResult] = []
+        pending: list[PreflightResult] = []
+        for symbol in enabled:
+            resolved = _resolve_contract(symbol)
+            if not delivery_month_is_safe(symbol, resolved, current):
+                results.append(PreflightResult(
+                    symbol, resolved, "failed", "delivery_month",
+                    "physically-delivered symbol resolved to its current delivery month",
+                ))
+                continue
+            record = load_validation(db, symbol)
+            if should_probe(record, resolved, current, force=force_probe):
+                planned = PreflightResult(symbol, resolved, "would_probe" if dry_run else "pending")
+                if dry_run:
+                    results.append(planned)
+                else:
+                    pending.append(planned)
+            else:
+                results.append(PreflightResult(
+                    symbol, resolved, "skipped", detail="unchanged successful validation is under 7 days old",
+                ))
+        if pending:
+            results.extend(asyncio.run(_probe_all(db, pending)))
+    return sorted(results, key=lambda result: result.instrument)
+
+
+def _alert(result: PreflightResult) -> None:
+    severity = "CRITICAL" if result.assertion == "flat_verification" else "WARNING"
+    message = (
+        f"{severity}: contract preflight {result.assertion or 'failure'} — "
+        f"instrument={result.instrument} resolved_contract={result.resolved_contract}; {result.detail}"
+    )
+    try:
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        from notify import notify
+        notify(
+            "contract_preflight_failure", result.instrument, severity, message,
+            source="contract_preflight", dedup_minutes=30,
+            payload={"instrument": result.instrument, "resolved_contract": result.resolved_contract,
+                     "assertion": result.assertion, "detail": result.detail},
+            first_detection=True,
+        )
+    except Exception as exc:
+        print(f"alert delivery failed: {exc}", file=sys.stderr)
+
+
+def _print_results(results: Sequence[PreflightResult], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps([asdict(result) for result in results], default=str, sort_keys=True))
+        return
+    for result in results:
+        print(
+            f"instrument={result.instrument} resolved_contract={result.resolved_contract} "
+            f"status={result.status} assertion={result.assertion or '-'} "
+            f"probed={result.probed} flat_verified={result.flat_verified} detail={result.detail}"
+        )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Validate production-resolved contracts against NinjaTrader (#1455).",
+        epilog=("Exit codes: 0=success; 1=delivery-month or broker-acceptance assertion failed; "
+                "2=operational/configuration failure; 3=SimRalph-Test could not be verified flat."),
+    )
+    parser.add_argument("--instrument", metavar="SYMBOL", help="check one enabled instrument")
+    parser.add_argument("--dry-run", action="store_true", help="resolve/assert and print probes without placing orders")
+    parser.add_argument("--force-probe", action="store_true", help="probe every enabled instrument")
+    parser.add_argument("--json", action="store_true", help="emit machine-readable result JSON")
+    args = parser.parse_args(argv)
+
+    try:
+        # Systemd runs from engine/, and ad-hoc invocations use that exact
+        # directory too before production imports construct settings.
+        os.chdir(ENGINE_DIR)
+        from dotenv import load_dotenv
+        load_dotenv(".env")
+        results = run_preflight(
+            instrument=args.instrument, dry_run=args.dry_run, force_probe=args.force_probe,
+        )
+    except KeyboardInterrupt:
+        print("contract preflight interrupted; cleanup was attempted before exit", file=sys.stderr)
+        return 130
+    except ValueError as exc:
+        parser.error(str(exc))
+    except Exception as exc:
+        failed = PreflightResult("unknown", "unknown", "failed", "operational", str(exc))
+        _alert(failed)
+        _print_results([failed], args.json)
+        return EXIT_OPERATIONAL_ERROR
+
+    for result in results:
+        if result.status == "failed":
+            _alert(result)
+    _print_results(results, args.json)
+    return exit_code_for(results)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
