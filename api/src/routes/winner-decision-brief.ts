@@ -65,6 +65,9 @@ export type WinnerDecisionRow = {
   fresh_data_end?: string | Date | null;
   apex_potential_score?: number | string | null;
   created_at?: string | Date | null;
+  sl_floor_status?: 'pass' | 'fail' | 'unknown' | null;
+  sl_ticks?: number | string | null;
+  min_sl_ticks?: number | string | null;
 };
 
 export type DecisionSeatRow = {
@@ -274,8 +277,22 @@ export function buildDecisionBrief(input: {
   const currentLevel = liveSeats.length > 0 ? 'L3' as const
     : verifiedSeats.length > 0 ? 'L2' as const
       : edgeStatus === 'edge_validated' ? 'L1' as const : 'L0' as const;
+  const slFloorStatus = winner.sl_floor_status === 'pass' ? 'pass' as const
+    : winner.sl_floor_status === 'fail' ? 'fail' as const : 'unknown' as const;
+  const slTicks = num(winner.sl_ticks);
+  const minSlTicks = num(winner.min_sl_ticks);
+  const blockedBySlFloor = slFloorStatus !== 'pass';
 
   const blockers: Blocker[] = [];
+  if (blockedBySlFloor) {
+    blockers.push({
+      code: 'sub_floor',
+      severity: 'critical',
+      message: slFloorStatus === 'fail'
+        ? `sl_ticks=${slTicks ?? 'unknown'} is below the ${minSlTicks ?? 'unknown'}-tick floor for ${winner.instrument_id} — not deployable at any capacity.`
+        : `Stop-loss floor unknown for ${winner.instrument_id} — not deployable at any capacity (fail-closed).`,
+    });
+  }
   if (!recent.valid || !fresh.valid || !original.valid) {
     blockers.push({ code: 'invalid_score', severity: 'critical', message: 'One or more scores are missing or outside the declared 0–100 range.' });
   }
@@ -333,7 +350,12 @@ export function buildDecisionBrief(input: {
     if (!firm.compatible) blockers.push({ code: 'firm_incompatible', severity: 'critical', message: `${firm.firm} is incompatible with this strategy or contract.` });
     if (firm.available_account_count < 1) blockers.push({ code: 'no_available_account', severity: 'warning', message: `${firm.firm} has no available account for deployment.` });
   }
-  blockers.sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity]);
+  blockers.sort((a, b) => {
+    // Floor status is a hard deploy invariant and must lead capacity guidance.
+    if (a.code === 'sub_floor') return -1;
+    if (b.code === 'sub_floor') return 1;
+    return severityOrder[a.severity] - severityOrder[b.severity];
+  });
 
   const acceptableHealth = recent.classification === 'strong' || recent.classification === 'passing';
   const eligible = liveSeats.length === 0
@@ -343,6 +365,7 @@ export function buildDecisionBrief(input: {
     && !freshness.stale
     && recent.valid && fresh.valid && original.valid
     && acceptableHealth
+    && !blockedBySlFloor
     && input.invariantEnforced
     && firm != null && firm.compatible && firm.available_account_count > 0;
 
@@ -352,6 +375,7 @@ export function buildDecisionBrief(input: {
 
   const nextAction = (() => {
     if (liveSeats.length > 0) return { kind: 'view_live' as const, label: 'View live strategy' };
+    if (blockedBySlFloor) return { kind: 'none' as const, label: 'No deployment action available' };
     if (edgeStatus === 'edge_rejected' || (seats.length > 0 && seats.every((s) => s.execution_status === 'quarantined' || s.execution_status === 'exec_failed'))) return { kind: 'none' as const, label: 'No deployment action available' };
     if (verifiedSeats.length > 0) return { kind: 'review_deployment' as const, label: 'Review deployment' };
     if (recent.classification === 'critical' || history.synchronization === 'mismatched' || freshness.stale) return { kind: 'investigate_evidence' as const, label: 'Investigate current evidence' };

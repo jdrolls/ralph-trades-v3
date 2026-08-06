@@ -317,6 +317,7 @@ candidate_leaderboard|scored_at|timestamp without time zone
 candidate_leaderboard|session_grid_version|integer
 candidate_leaderboard|session_oos_pvalue|double precision
 candidate_leaderboard|session_verdict_kind|character varying
+candidate_leaderboard|sl_floor_status|character varying
 candidate_leaderboard|stale_session|boolean
 candidate_leaderboard|strategy_type_id|text
 candidate_leaderboard|trades_per_tradeable_day|double precision
@@ -1528,6 +1529,8 @@ winners|session_verdict_kind|character varying
 winners|sessions_tried|integer
 winners|sharpe_ratio|real
 winners|sheets_row_id|text
+winners|sl_floor_checked_at|timestamp with time zone
+winners|sl_floor_status|character varying
 winners|status|text
 winners|strategy_type_id|text
 winners|trades_per_tradeable_day|double precision
@@ -1730,3 +1733,4 @@ FUNCTION|run_exists|p_parameter_hash text, p_regime_id integer
 FUNCTION|seed_prop_farm_account_balance|
 FUNCTION|set_campaign_activation_mode|p_mode text, p_enabled boolean, p_actor text, p_reason text, p_rollback_procedure text, p_evidence jsonb, p_rolled_back_from bigint
 FUNCTION|update_bandit_weight|p_strategy_type_id text, p_instrument_id text, p_regime_id integer, p_success boolean
+FUNCTION|winners_sl_floor_verdict|
