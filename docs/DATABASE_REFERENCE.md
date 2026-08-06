@@ -815,7 +815,8 @@ Pipeline (PRD `docs/prd/forward-test-verification-pipeline.md` §7). Edge-robust
 | Table | Column(s) | Purpose |
 |-------|-----------|---------|
 | `winners` | `edge_status` (varchar, CHECK `discovered`/`edge_validated`/`edge_rejected`/`edge_rejected_final`, default `discovered`) | per-WINNER OOS edge gate. `edge_rejected` is appealable ONCE (#1473); `edge_rejected_final` is TERMINAL |
-| `winners` | `edge_validated_at`, `oos_trade_count`, `oos_expectancy`, `oos_ci_low` | edge-validation metrics (overwritten by an appeal — the pre-appeal values live in `edge_first_*`) |
+| `winners` | `edge_validated_at`, `oos_trade_count`, `oos_expectancy`, `oos_ci_low` | edge-validation metrics. `edge_validated_at` is set **only on a pass** — use `edge_scored_at` for anything cohort-shaped. All four are overwritten by an appeal; the pre-appeal values live in `edge_first_*` |
+| `winners` | `edge_scored_at` (timestamptz), `edge_gate_version`, `edge_fill_model`, `edge_oos_start`, `edge_oos_end` | **verdict provenance (#1470)** — stamped by `scripts/edge_validate.py` on EVERY decided verdict incl. rejections and defers. A trailing `?` on `edge_gate_version`/`edge_fill_model` marks a **backfilled, INFERRED** value, never a measured one. `edge_oos_*` are the entry-date bounds of the OOS trades the verdict was actually computed over (NULL when the run produced none, and on every pre-#1470 row) |
 | `winners` | `edge_appeal_count` (CHECK 0..1), `edge_appeal_at`, `edge_appeal_ci_confidence`, `edge_appeal_outcome` (CHECK `overturned`/`upheld`) | #1473 one-shot appeal: exactly one re-test at a stricter bar (CI 0.975). `edge_rejected_final` is CHECK-constrained to require the full appeal *receipt* (count=1 AND `edge_appeal_at` AND `edge_appeal_ci_confidence`), so a final rejection cannot be minted by bumping a counter. `edge_appeal_outcome` and the counter are CHECK-paired — neither can exist alone |
 | `winners` | `edge_first_verdict`, `edge_first_verdict_at`, `edge_first_oos_n`, `edge_first_oos_expectancy`, `edge_first_oos_ci_low` | #1473 pre-appeal verdict snapshot (both verdicts retained). `edge_first_oos_n` is the basis for the "OOS n ≥ 2× first test" ripeness leg — a non-consuming appeal deliberately writes nothing so this cannot recede |
 | `edge_appeal_overturn_rate` (view) | `appeals_decided`, `appeals_overturned`, `overturn_rate`, `kill_switch_tripped` | #1473 kill-switch measurement: sustained overturn > 40% over ≥ 50 decisions ⇒ re-derive L1 thresholds. Keyed off the recorded `edge_appeal_outcome`, never the mutable `edge_status`, so a later all-statuses re-score cannot drift the rate. Un-decided appeals are excluded from the denominator |
@@ -824,6 +825,13 @@ Pipeline (PRD `docs/prd/forward-test-verification-pipeline.md` §7). Edge-robust
 | `live_strategies` | `execution_verified_at`, `t0_count`, `t1_count`, `t2_count`, `matched_trades`, `regime_buckets_covered`, `pnl_gap`, `fail_reason` | execution-verify (T0/T1/T2) metrics |
 | `ft_pipeline_config` | `invariant_enforced` (bool, default TRUE) | single-row fail-closed invariant gate (armed by #830/#1073 cutover) |
 | `ft_pipeline_config` | `l3_monitor_autodemote_enabled` (bool, default TRUE after #1074) | L3 canary-breach demotion gate; explicit `FALSE` is the emergency observe-only opt-out |
+
+**Migration (verdict provenance, #1470):** `scripts/migrate_2026-08-06_winners_edge_verdict_provenance.sql`
+— additive; backfills `edge_scored_at` from `edge_validated_at` (measured) and the gate/fill tags by
+date rule (inferred, `?`-suffixed). **Rejections predating it stay permanently undatable** — the
+backfill cannot invent a timestamp that was never written, which is exactly the #1469 confound
+(regime vs. #494 fill-model skew) this column set closes going forward. Harness:
+`scripts/__tests__/test_migrate_winners_edge_provenance.sh` (ephemeral container, no live DB).
 
 **There is deliberately NO `'live'` value in either verification vocab** — liveness derives from
 `is_enabled AND sim_accounts.is_active` (one source of truth). Verification tops out at

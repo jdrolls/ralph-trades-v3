@@ -15,9 +15,18 @@ Properties (PRD §8.1):
   * Fail-SAFE: a missing / uncomputable / non-finite / NaT mark, a backtest error, a
     NULL discovery boundary, or a split/CI exception DEFERS (stays 'discovered') — it
     never passes on bad data.
-  * Writes per-winner `winners.edge_status` + OOS metrics through a scoped, single-row
-    UPDATE (WHERE id=:wid). There is NO trigger on `winners`; the guarded
+  * Writes per-winner `winners.edge_status` + OOS metrics + verdict provenance through a
+    scoped, single-row UPDATE (WHERE id=:wid). There is NO trigger on `winners`; the guarded
     promote_live_strategy() function gates per-SEAT live promotion, not per-winner edge.
+
+VERDICT PROVENANCE (#1470, child of #1469): every verdict this script writes — validated,
+rejected, AND defer — stamps `winners.edge_scored_at`, `edge_gate_version`, `edge_fill_model`,
+and (when a clean OOS split produced trades) `edge_oos_start` / `edge_oos_end`. Before this,
+the only L1 timestamp was `edge_validated_at`, set on a PASS only, so REJECTIONS WERE
+UNDATABLE — which is precisely why #1469's two candidate causes for the 35% → 98.3%
+rejection-rate cliff (calendar regime vs. the #494 fill-model change) could not be told apart.
+`edge_validated_at` keeps its pass-only semantics unchanged; `edge_scored_at` is the column
+cohort analysis should use.
 
 Verdict polarity:
   * edge_validated  — ≥N OOS trades, CI lower bound > 0, AND OOS expectancy within a bound
@@ -79,7 +88,7 @@ import random
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import partial
 from typing import Optional
 
@@ -138,6 +147,28 @@ APPEAL_OVERTURN_KILL_SWITCH = 0.40
 # Below this many DECIDED appeals the ratio is noise: report it, never trip on it.
 # (A gate that fires under its own sample floor is as wrong as one that fail-opens.)
 APPEAL_OVERTURN_MIN_SAMPLE = 50
+
+# Verdict provenance (#1470, child of #1469). Stamped onto EVERY verdict this script writes,
+# so a verdict is a self-describing measurement instead of an undated calendar artifact.
+#
+# BUMP EDGE_GATE_VERSION whenever the verdict SEMANTICS move — a threshold/default change
+# (DEFAULT_MIN_OOS_TRADES, DEFAULT_EXPECTANCY_BOUND_FRAC, DEFAULT_CI_CONFIDENCE), the CI
+# method, the OOS split rule, or the decide_edge_verdict branch structure. It is the join key
+# that lets a cohort comparison attribute a rejection-rate shift to a GATE change rather than
+# to the market regime; leaving it stale on a semantics change silently re-creates the #1469
+# confound in a new column. A pure refactor, a log-string edit, or a perf change does NOT bump.
+#
+# "2.0" = the first gate that stamps its own provenance. Every verdict written before this
+# commit is backfilled as 'edge_validate/pre-2.0?' by
+# scripts/migrate_2026-08-06_winners_edge_verdict_provenance.sql — the trailing '?' marks a
+# value as INFERRED, and this constant must never carry one.
+EDGE_GATE_VERSION = "edge_validate/2.0"
+# An APPEAL verdict (#1473) is decided at a different bar (CI 0.975, not 0.95), so by the rule
+# directly above it is not the same gate and must not be stamped as though it were. Pooling the
+# two under one version would let a cohort query mix strict-bar and lax-bar verdicts and read
+# the difference as a regime shift — the exact confound EDGE_GATE_VERSION exists to break.
+# Normal-path verdicts keep "2.0": their semantics did not move, only the appeal path is new.
+EDGE_GATE_VERSION_APPEAL = "edge_validate/2.0-appeal"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -359,6 +390,18 @@ def _conservative_slippage_eta() -> float:
     except ImportError:
         return CONSERVATIVE_SLIPPAGE_ETA_FALLBACK
     return float(SLIPPAGE_TIERS["pessimistic"])
+
+
+def edge_fill_model_tag(conservative_tp_fill: bool) -> str:
+    """Provenance tag for the fill model a verdict was scored under (#1470).
+
+    Shape is ``<slippage_tier>+<tp_leg>``. The slippage tier is always the worst-case
+    'pessimistic' tier (`_conservative_slippage_eta` reads SLIPPAGE_TIERS["pessimistic"], and
+    the ImportError fallback is that same tier's eta) — only the take-profit leg is switchable,
+    via `--tp-optimistic-fill` (#494 S8). Kept a pure function of the flag, with no config or
+    engine import, so the tag is derivable in a unit test without the engine venv.
+    """
+    return "pessimistic+conservative_tp" if conservative_tp_fill else "pessimistic+optimistic_tp"
 
 
 def _get_instrument_config(
@@ -646,6 +689,32 @@ def split_oos_insample(trades_df, boundary, date_granular_boundary: bool = True)
 
     Returns (oos_profits: list[float], insample_profits: list[float], bad_mark: bool).
 
+    Thin 3-tuple facade over `_split_oos_insample_full`. The arity is deliberately FROZEN:
+    scripts/session_grid_score.py and two test modules unpack exactly three values, so the
+    #1470 OOS-window bounds are additive on the `_full` variant instead of widening this one.
+    """
+    oos_profits, insample_profits, bad_mark, _start, _end = _split_oos_insample_full(
+        trades_df, boundary, date_granular_boundary=date_granular_boundary
+    )
+    return (oos_profits, insample_profits, bad_mark)
+
+
+def _split_oos_insample_full(trades_df, boundary, date_granular_boundary: bool = True):
+    """`split_oos_insample` plus the OOS window the split actually covered (#1470).
+
+    Returns (oos_profits, insample_profits, bad_mark, oos_start_date, oos_end_date).
+
+    `oos_start_date` / `oos_end_date` are the min/max **entry dates of the OOS trades that
+    were kept** — i.e. the window the verdict was literally computed over, not a nominal
+    window. They are None whenever the OOS set is empty. Deriving them from the kept trades
+    (rather than from `discovery_data_end` + "today") is what makes them new information:
+    `discovery_data_end` is already a `winners` column, so a nominal start would be a
+    duplicate, and a nominal end would assert a data-availability bound this function never
+    observed.
+
+    Only entries surviving `oos_mask` are considered, so a NaT entry can never reach the
+    bounds — and `bad_mark` already forces the caller to DEFER in that case.
+
     OOS purity (ISC-2): when the boundary is date-granular (midnight, the shape a
     DATE::timestamp backfill produces), the ENTIRE training-end calendar day is in-sample and
     OOS starts the next day — otherwise same-training-day intraday trades leak into OOS and can
@@ -664,10 +733,10 @@ def split_oos_insample(trades_df, boundary, date_granular_boundary: bool = True)
     import pandas as pd  # type: ignore
 
     if trades_df is None or len(trades_df) == 0:
-        return ([], [], False)
+        return ([], [], False, None, None)
     if "EntryTime" not in trades_df.columns or "Profit" not in trades_df.columns:
         # Unexpected shape → uncomputable (fail-safe DEFER).
-        return ([], [], True)
+        return ([], [], True, None, None)
 
     df = trades_df
     # Normalize EntryTime to naive (via UTC) so a column mixing tz-aware/naive never raises.
@@ -700,7 +769,18 @@ def split_oos_insample(trades_df, boundary, date_granular_boundary: bool = True)
 
     oos_profits = [float(x) for x in profit.loc[oos_mask].tolist() if x is not None and math.isfinite(x)]
     insample_profits = [float(x) for x in profit.loc[insample_mask].tolist() if x is not None and math.isfinite(x)]
-    return (oos_profits, insample_profits, bad_mark)
+
+    # #1470 OOS window — bounds of the entries the OOS mask actually kept. `oos_mask` already
+    # excludes NaT, so `.min()/.max()` cannot be NaT on a non-empty selection; the belt-and-
+    # braces NaT check covers a pandas version that would still propagate one.
+    oos_entries = entry.loc[oos_mask]
+    oos_start = oos_end = None
+    if len(oos_entries) > 0:
+        lo, hi = oos_entries.min(), oos_entries.max()
+        if not (pd.isna(lo) or pd.isna(hi)):
+            oos_start, oos_end = lo.date(), hi.date()
+
+    return (oos_profits, insample_profits, bad_mark, oos_start, oos_end)
 
 
 def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
@@ -721,6 +801,17 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
     # every entry path (nightly drain, --include-all-statuses, --winner-id) obeys
     # the same rule and no path can re-score a rejection at the lax bar.
     is_appeal = winner.get("edge_status") == "edge_rejected"
+
+    # #494 (S8): edge_validate opts into the worst-case adverse-TP fill by default.
+    # --tp-optimistic-fill reverts to the legacy TP-optimistic fill — used ONLY to
+    # measure the validated-set delta, never as the edge-gate default.
+    #
+    # Resolved BEFORE the boundary check (#1470) so the fill-model tag is populated on the
+    # NULL-boundary DEFER too: which fill model a scoring attempt ran under is a property of
+    # the run, knowable even when the winner is unscoreable.
+    tp_optimistic = bool(getattr(args, "tp_optimistic_fill", False))
+    conservative_tp_fill = not tp_optimistic
+
     result = {
         "winner_id": wid, "strategy_type": stype, "instrument": instrument,
         "edge_status": None, "reason": None, "oos_expectancy": None,
@@ -728,6 +819,13 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
         "is_error_defer": False,
         "is_appeal": is_appeal, "appeal_consumed": False,
         "appeal_ci_confidence": None,
+        # #1470 provenance. gate version + fill model are run properties → set on EVERY exit
+        # path, including every DEFER. The OOS window is only knowable after a clean split,
+        # so it stays None until one happens (NULL reads as "no window", never as day zero).
+        "edge_gate_version": EDGE_GATE_VERSION_APPEAL if is_appeal else EDGE_GATE_VERSION,
+        "edge_fill_model": edge_fill_model_tag(conservative_tp_fill),
+        "edge_oos_start": None,
+        "edge_oos_end": None,
     }
 
     def _defer(reason, n=0, error=None, is_error=True):
@@ -743,27 +841,30 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
     if boundary is None:
         return _defer("defer: NULL discovery_data_end — cannot define OOS boundary")
 
-    # #494 (S8): edge_validate opts into the worst-case adverse-TP fill by default.
-    # --tp-optimistic-fill reverts to the legacy TP-optimistic fill — used ONLY to
-    # measure the validated-set delta, never as the edge-gate default.
-    tp_optimistic = bool(getattr(args, "tp_optimistic_fill", False))
-    conservative_tp_fill = not tp_optimistic
     bt = run_full_backtest(stype, instrument, params, slippage_eta, conservative_tp_fill)
     if "error" in bt:
         return _defer(f"defer: {bt['error']}", error=bt["error"])
 
     try:
-        oos_profits, insample_profits, bad_mark = split_oos_insample(bt["trades_df"], boundary)
+        oos_profits, insample_profits, bad_mark, oos_start, oos_end = _split_oos_insample_full(
+            bt["trades_df"], boundary
+        )
     except Exception as e:
         return _defer(f"defer: split error: {e}", error=str(e))
 
     if bad_mark:
+        # Window deliberately left None: a NaT entry or non-finite mark means the trade set
+        # could not be trusted or placed relative to the boundary, so its span is not a window
+        # this verdict can claim to have been computed over.
         return _defer("defer: non-finite Profit / NaT EntryTime (in-sample or OOS) — fail-safe, never pass",
                       n=len(oos_profits))
+
+    result.update(edge_oos_start=oos_start, edge_oos_end=oos_end)
 
     # #1473: the appeal is the SECOND look, so it is paid for with a stricter bar.
     ci_confidence = (getattr(args, "appeal_ci_confidence", DEFAULT_APPEAL_CI_CONFIDENCE)
                      if is_appeal else args.ci_confidence)
+
     try:
         oos_exp, oos_ci_low, oos_n = compute_expectancy_ci(
             oos_profits, confidence=ci_confidence, n_boot=args.ci_bootstrap, seed=args.ci_seed
@@ -808,7 +909,7 @@ def validate_winner(db, winner: dict, args, slippage_eta: float) -> dict:
     return r
 
 
-def persist_result(db, r: dict, dry_run: bool) -> bool:
+def persist_result(db, r: dict, dry_run: bool) -> bool:  # noqa: C901
     """Persist one computed verdict. Returns True iff a row was written.
 
     #1473 — a NON-CONSUMING appeal outcome (not ripe, or the re-score DEFERred)
@@ -841,29 +942,70 @@ def persist_result(db, r: dict, dry_run: bool) -> bool:
         )
     if r["is_appeal"] and not r.get("appeal_consumed"):
         return False
-    _persist(
-        db, r["winner_id"], r["edge_status"], r["oos_expectancy"],
-        r["oos_ci_low"], r["oos_trade_count"], dry_run=dry_run,
-        appeal_consumed=bool(r.get("appeal_consumed")),
-        appeal_ci_confidence=r.get("appeal_ci_confidence"),
-    )
+    _persist_result(db, r, dry_run=dry_run)
     return not dry_run
 
 
-def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, dry_run: bool,
-             appeal_consumed: bool = False, appeal_ci_confidence: Optional[float] = None):
-    """Scoped single-row write of the verdict + OOS metrics. No-op under dry_run.
+def _persist_result(db, r: dict, dry_run: bool):
+    """Persist one verdict dict from `compute_winner_verdict`.
 
-    edge_validated_at is set ONLY on a pass. A PK-scoped UPDATE must touch exactly one row:
-    rc != 1 raises (the mass-write / vanished-winner guard); an unknown rowcount (None — some
-    drivers) cannot be verified, so it warns loudly rather than silently trusting the write.
+    The ONLY result→column mapping in the script (#1470). Both persist sites go through it, so
+    a newly stamped field cannot be wired at one call site and silently dropped at the other —
+    which is exactly how `edge_validated_at`-only provenance survived this long.
+
+    Layering (#1470 × #1473): this is the MAPPING half. The POLICY half — may this verdict be
+    written at all, and does it spend an appeal — lives in `persist_result`, which is what
+    production calls. Splitting them keeps "every field reaches a column" testable without a
+    fixture having to satisfy the appeal state machine, and vice versa.
+    """
+    _persist(
+        db, r["winner_id"], r["edge_status"], r["oos_expectancy"],
+        r["oos_ci_low"], r["oos_trade_count"],
+        gate_version=r["edge_gate_version"],
+        fill_model=r["edge_fill_model"],
+        oos_start=r["edge_oos_start"],
+        oos_end=r["edge_oos_end"],
+        dry_run=dry_run,
+        appeal_consumed=bool(r.get("appeal_consumed")),
+        appeal_ci_confidence=r.get("appeal_ci_confidence"),
+    )
+
+
+def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, *,
+             gate_version, fill_model, oos_start, oos_end, dry_run: bool,
+             appeal_consumed: bool = False, appeal_ci_confidence: Optional[float] = None):
+    """Scoped single-row write of the verdict + OOS metrics + provenance. No-op under dry_run.
+
+    edge_validated_at is set ONLY on a pass (unchanged). `edge_scored_at` is set on EVERY
+    write — validated, rejected, AND defer — which is the #1470 fix: rejections were previously
+    undatable, so the #1469 regime-vs-fill-model confound could not be separated at all.
+    Both timestamps come from the SAME instant, so a validated row's two columns can never
+    disagree; `edge_scored_at` is tz-aware UTC for its `timestamptz` column, while
+    `edge_validated_at` keeps its naive shape for its `timestamp` column.
+
+    The four provenance parameters are keyword-only WITHOUT defaults on purpose: a caller that
+    forgets one gets a loud TypeError instead of quietly writing NULL provenance that reads,
+    downstream, as "this verdict was never scored". The two appeal parameters DO default,
+    because their safe direction is the opposite one: a caller that omits them writes a normal
+    verdict and spends no appeal, whereas omitted provenance would write a lie.
+
+    A PK-scoped UPDATE must touch exactly one row: rc != 1 raises (the mass-write /
+    vanished-winner guard); an unknown rowcount (None — some drivers) cannot be verified, so it
+    warns loudly rather than silently trusting the write.
 
     #1473 appeal write (``appeal_consumed=True``): additionally stamps the appeal
     counter/timestamp and snapshots the FIRST verdict's metrics before this re-score
-    overwrites them, so both verdicts survive. Two properties matter:
+    overwrites them, so both verdicts survive. Three properties matter:
       * the snapshot uses COALESCE(<first_col>, <current_col>) — the right-hand side
         of an UPDATE reads OLD values, so this captures the pre-appeal numbers and is
         idempotent if a snapshot already exists.
+      * `edge_first_verdict_at` snapshots `edge_scored_at`, NOT `edge_validated_at`.
+        This is the one place the two #1469 children genuinely interlock: an appealed
+        winner is by definition `edge_rejected`, and `edge_validated_at` is set only on a
+        PASS — so sourcing the first-verdict timestamp from it would have snapshotted NULL
+        for every appeal that will ever run, quietly failing the "both verdicts retained"
+        criterion while every row-count assertion still passed. `edge_scored_at` (#1470) is
+        stamped on rejections too, which is exactly why that column had to land first.
       * the WHERE clause re-asserts ``edge_status='edge_rejected' AND
         edge_appeal_count=0``, so "exactly one appeal" is enforced by the UPDATE
         predicate itself. A second attempt matches zero rows and raises rather than
@@ -873,14 +1015,16 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, dry_run: bool,
         return
     from sqlalchemy import text  # type: ignore
 
-    validated_at = datetime.now().replace(tzinfo=None) if status == "edge_validated" else None
+    scored_at = datetime.now(timezone.utc)
+    validated_at = scored_at.replace(tzinfo=None) if status == "edge_validated" else None
     params = {
-        "s": status, "va": validated_at, "e": oos_exp,
-        "c": oos_ci_low, "n": oos_n, "wid": wid,
+        "s": status, "va": validated_at, "sa": scored_at,
+        "gv": gate_version, "fm": fill_model, "os": oos_start, "oe": oos_end,
+        "e": oos_exp, "c": oos_ci_low, "n": oos_n, "wid": wid,
     }
     if appeal_consumed:
         params["aci"] = appeal_ci_confidence
-        params["aat"] = datetime.now().replace(tzinfo=None)
+        params["aat"] = scored_at.replace(tzinfo=None)
         # Record the DECISION, not the current status. edge_status keeps moving (a
         # later all-statuses re-score can re-reject an overturned winner), so an
         # overturn rate inferred from it would silently drift. This column is written
@@ -891,6 +1035,11 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, dry_run: bool,
                 edge_status               = :s,
                 edge_appeal_outcome       = :aout,
                 edge_validated_at         = :va,
+                edge_scored_at            = :sa,
+                edge_gate_version         = :gv,
+                edge_fill_model           = :fm,
+                edge_oos_start            = :os,
+                edge_oos_end              = :oe,
                 oos_expectancy            = :e,
                 oos_ci_low                = :c,
                 oos_trade_count           = :n,
@@ -898,7 +1047,7 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, dry_run: bool,
                 edge_appeal_at            = :aat,
                 edge_appeal_ci_confidence = :aci,
                 edge_first_verdict        = COALESCE(edge_first_verdict, edge_status),
-                edge_first_verdict_at     = COALESCE(edge_first_verdict_at, edge_validated_at),
+                edge_first_verdict_at     = COALESCE(edge_first_verdict_at, edge_scored_at),
                 edge_first_oos_n          = COALESCE(edge_first_oos_n, oos_trade_count),
                 edge_first_oos_expectancy = COALESCE(edge_first_oos_expectancy, oos_expectancy),
                 edge_first_oos_ci_low     = COALESCE(edge_first_oos_ci_low, oos_ci_low)
@@ -911,6 +1060,11 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, dry_run: bool,
             UPDATE winners SET
                 edge_status       = :s,
                 edge_validated_at = :va,
+                edge_scored_at    = :sa,
+                edge_gate_version = :gv,
+                edge_fill_model   = :fm,
+                edge_oos_start    = :os,
+                edge_oos_end      = :oe,
                 oos_expectancy    = :e,
                 oos_ci_low        = :c,
                 oos_trade_count   = :n
@@ -1050,13 +1204,29 @@ def appeal_schema_present(db) -> bool:
     running. Appeals switch off and the run prints the '🚨 WARNING' marker the
     wrapper already pages on, so a wrong deploy order is visible within one night
     instead of taking the producer down with it.
+
+    The probe ITSELF degrades the same way. An unguarded probe contradicts the
+    paragraph above: any failure reaching it — a driver that cannot answer the
+    catalog query, a permission error, a session that is not a live connection —
+    would propagate out of main() and take down the very drain this function
+    exists to protect, and it would do so on the deploy-order path where the
+    schema is most likely to be mid-migration. Answering "no" is always safe:
+    appeals off means rejected winners are simply not re-scored, so the failure
+    direction adds no write and cannot launder a rejection.
     """
     from sqlalchemy import text  # type: ignore
 
-    found = db.execute(text(
-        "SELECT column_name FROM information_schema.columns "
-        "WHERE table_name = 'winners' AND column_name = ANY(:cols)"
-    ), {"cols": list(APPEAL_COLUMNS)}).fetchall()
+    try:
+        found = db.execute(text(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = 'winners' AND column_name = ANY(:cols)"
+        ), {"cols": list(APPEAL_COLUMNS)}).fetchall()
+    except Exception as e:
+        print(f"🚨 WARNING: edge_validate could not probe the #1473 appeal schema "
+              f"({type(e).__name__}: {e}) — treating appeals as UNAVAILABLE and "
+              f"continuing the 'discovered' drain. Appeals stay off until this probe "
+              f"succeeds; investigate before assuming rejected winners are being re-scored.")
+        return False
     return {row[0] for row in found} == set(APPEAL_COLUMNS)
 
 
@@ -1151,7 +1321,7 @@ def _load_winners(db, args, appeals_enabled: bool = True):
     return winners
 
 
-def _compute_error_defer(winner: dict, error) -> dict:
+def _compute_error_defer(winner: dict, error, args) -> dict:
     wid = str(winner["id"])
     # #1473 — this is the WORKER-POOL exception path (a crashed child, a broken pool).
     # It builds its own result dict, so it must carry the appeal fields independently:
@@ -1175,6 +1345,13 @@ def _compute_error_defer(winner: dict, error) -> dict:
         "appeal_consumed": False,
         "appeal_ci_confidence": None,
         "is_error_defer": True,
+        # #1470: a pool/worker crash is still a scoring ATTEMPT under a known gate + fill
+        # model, so those stamp. No split ran, so the OOS window is genuinely unknown.
+        "edge_gate_version": EDGE_GATE_VERSION,
+        "edge_fill_model": edge_fill_model_tag(
+            not bool(getattr(args, "tp_optimistic_fill", False))),
+        "edge_oos_start": None,
+        "edge_oos_end": None,
     }
 
 
@@ -1239,7 +1416,7 @@ def _compute_all_winner_verdicts_with_executor(
                 pool_broke = True
                 break
             except Exception as e:
-                results[i] = _compute_error_defer(w, f"worker: {e}")
+                results[i] = _compute_error_defer(w, f"worker: {e}", args)
         for fut in as_completed(fut_to_idx):
             i = fut_to_idx[fut]
             try:
@@ -1248,7 +1425,7 @@ def _compute_all_winner_verdicts_with_executor(
                 pool_broke = True
                 break
             except Exception as e:
-                results[i] = _compute_error_defer(winners[i], f"worker: {e}")
+                results[i] = _compute_error_defer(winners[i], f"worker: {e}", args)
     except BrokenProcessPool:
         pool_broke = True
 
@@ -1263,7 +1440,7 @@ def _compute_all_winner_verdicts_with_executor(
         for i, w in enumerate(winners):
             if results[i] is None:
                 results[i] = _compute_error_defer(
-                    w, "pool_broke: gap item error-deferred (fail-closed, #618)")
+                    w, "pool_broke: gap item error-deferred (fail-closed, #618)", args)
 
     assert all(r is not None for r in results), "compute_all_winner_verdicts: result gap"
     return results
@@ -1279,7 +1456,7 @@ def compute_all_winner_verdicts(
             try:
                 results.append(compute_winner_verdict(w, args, slippage_eta))
             except Exception as e:
-                results.append(_compute_error_defer(w, e))
+                results.append(_compute_error_defer(w, e, args))
         return results
 
     eff = max(1, min(workers, os.cpu_count() or 1))
@@ -1295,7 +1472,7 @@ def compute_all_winner_verdicts(
     except BrokenProcessPool:
         print("🚨 WARNING: worker pool broke (BrokenProcessPool) before any verdict — "
               "error-deferring all winners (fail-closed, #618)")
-        results = [_compute_error_defer(w, "pool_broke: error-deferred (fail-closed, #618)")
+        results = [_compute_error_defer(w, "pool_broke: error-deferred (fail-closed, #618)", args)
                    for w in winners]
         assert all(r is not None for r in results), "compute_all_winner_verdicts: result gap"
         return results

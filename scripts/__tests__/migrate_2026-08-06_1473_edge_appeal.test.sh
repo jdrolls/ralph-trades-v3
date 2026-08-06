@@ -83,7 +83,16 @@ CREATE TABLE winners (
     oos_expectancy      DOUBLE PRECISION,
     oos_ci_low          DOUBLE PRECISION,
     oos_trade_count     INTEGER,
-    apex_potential_score DOUBLE PRECISION
+    apex_potential_score DOUBLE PRECISION,
+    -- #1470 verdict-provenance columns. They are part of the PRE-migration shape here
+    -- because migrate_2026-08-06_winners_edge_verdict_provenance.sql is the sibling child
+    -- of epic #1469 and is already on main, so it lands first in production. The appeal
+    -- UPDATE writes them, and edge_first_verdict_at snapshots edge_scored_at (see AC7b).
+    edge_scored_at      TIMESTAMPTZ,
+    edge_gate_version   TEXT,
+    edge_fill_model     TEXT,
+    edge_oos_start      DATE,
+    edge_oos_end        DATE
 );
 ALTER TABLE winners ADD CONSTRAINT winners_edge_status_chk
     CHECK (edge_status IN ('discovered', 'edge_validated', 'edge_rejected'));
@@ -157,6 +166,11 @@ binds = {
     ":s": "'edge_rejected_final'", ":va": "NULL", ":e": "-2.5", ":c": "-1.25",
     ":n": "41", ":wid": ":'wid'", ":aat": "'2026-08-06 12:00:00'", ":aci": "0.975",
     ":aout": "'upheld'",
+    # #1470 provenance params, written by the same appeal UPDATE. Bound with values
+    # DISTINCT from the fixture's pre-appeal row so AC7b can tell the snapshot
+    # (which must keep the OLD edge_scored_at) from the appeal's own new stamp.
+    ":sa": "'2026-08-06 12:00:00+00'", ":gv": "'edge_validate/2.0-appeal'",
+    ":fm": "'pessimistic+conservative_tp'", ":os": "'2026-04-01'", ":oe": "'2026-08-01'",
 }
 for k in sorted(binds, key=len, reverse=True):
     found = found.replace(k, binds[k])
@@ -167,8 +181,13 @@ grep -q "edge_appeal_count = 0" "$APPEAL_SQL_FILE" \
     || fail "extracted UPDATE is missing the one-shot predicate — extraction or source drifted"
 
 # ── Fixture: a rejected winner with the FIRST test's metrics on the row ───────
-W2=$(psql_q -c "INSERT INTO winners (edge_status, created_at, oos_trade_count, oos_expectancy, oos_ci_low)
-                VALUES ('edge_rejected', now() - interval '200 days', 20, 0.75, -0.10) RETURNING id;")
+# edge_validated_at stays NULL — it is set ONLY on a pass (#1470), and this row is a
+# REJECTION. edge_scored_at carries the first verdict's date, which is the whole reason
+# the snapshot must read from it (AC7b).
+W2=$(psql_q -c "INSERT INTO winners (edge_status, created_at, oos_trade_count, oos_expectancy, oos_ci_low,
+                                     edge_scored_at, edge_gate_version)
+                VALUES ('edge_rejected', now() - interval '200 days', 20, 0.75, -0.10,
+                        '2026-01-15 09:00:00+00', 'edge_validate/2.0') RETURNING id;")
 
 run_appeal() {   # $1 = winner id → prints the psql UPDATE tag (e.g. "UPDATE 1")
     # No -q: psql's "UPDATE <n>" command tag IS the rowcount assertion.
@@ -193,6 +212,24 @@ SNAP=$(psql_q -c "SELECT edge_status || '|' || edge_first_verdict || '|' || edge
 [[ "$SNAP" == "edge_rejected_final|edge_rejected|20|0.75|-0.1|41|-2.5|1|0.975" ]] \
     && pass "first verdict snapshotted from OLD values; current metrics overwritten (AC7)" \
     || fail "snapshot wrong: got '$SNAP'"
+
+# AC7b — the first verdict's DATE must survive too, and it can only come from
+# edge_scored_at (#1470). Sourcing it from edge_validated_at (the pre-merge shape) would
+# snapshot NULL for EVERY appeal that will ever run, because an appealed winner is by
+# definition 'edge_rejected' and edge_validated_at is set only on a PASS — the criterion
+# "both verdicts retained" would fail silently while every rowcount assertion still passed.
+FVA=$(psql_q -c "SELECT COALESCE(edge_first_verdict_at::text, 'NULL') || '|'
+                      || COALESCE(edge_scored_at::text, 'NULL')
+                 FROM winners WHERE id = '$W2';")
+FIRST_AT="${FVA%%|*}"
+NOW_AT="${FVA##*|}"
+if [[ "$FIRST_AT" == "NULL" ]]; then
+    fail "edge_first_verdict_at is NULL — the first verdict's date was NOT retained (AC7b)"
+elif [[ "$FIRST_AT" == "$NOW_AT" ]]; then
+    fail "edge_first_verdict_at equals the APPEAL's stamp ($NOW_AT) — it snapshotted the new verdict, not the first (AC7b)"
+else
+    pass "edge_first_verdict_at retained the FIRST verdict's date $FIRST_AT, distinct from the appeal's $NOW_AT (AC7b)"
+fi
 
 echo "── AC8: an overturning appeal also consumes the counter ──"
 W3=$(psql_q -c "INSERT INTO winners (edge_status, created_at, oos_trade_count, oos_expectancy, oos_ci_low)

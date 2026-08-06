@@ -20,6 +20,7 @@ import sys
 import types
 import math
 import importlib.util
+from datetime import date, timezone
 
 import pytest
 
@@ -287,6 +288,33 @@ def test_split_tz_aware_entry_times(real_pandas):
     assert ins == [2.0]
 
 
+def test_split_full_reports_kept_oos_date_bounds_and_empty_bounds(real_pandas):
+    pd = real_pandas
+    df = _make_trades(real_pandas, {
+        "EntryTime": pd.to_datetime(["2026-04-30 10:00", "2026-05-02 09:00", "2026-05-10 16:00"]),
+        "Profit": [1.0, 2.0, 3.0],
+    })
+    full = ev._split_oos_insample_full(df, "2026-05-01 00:00:00")
+    assert full == ([2.0, 3.0], [1.0], False, date(2026, 5, 2), date(2026, 5, 10))
+
+    no_oos = _make_trades(real_pandas, {
+        "EntryTime": pd.to_datetime(["2026-04-30 10:00", "2026-05-01 23:59"]),
+        "Profit": [1.0, 2.0],
+    })
+    assert ev._split_oos_insample_full(no_oos, "2026-05-01 00:00:00")[3:] == (None, None)
+
+
+def test_split_three_value_facade_matches_full_prefix(real_pandas):
+    df = _make_trades(real_pandas, {
+        "EntryTime": real_pandas.to_datetime(["2026-04-30 10:00", "2026-05-02 09:00"]),
+        "Profit": [1.0, 2.0],
+    })
+    full = ev._split_oos_insample_full(df, "2026-05-01 00:00:00")
+    facade = ev.split_oos_insample(df, "2026-05-01 00:00:00")
+    assert len(facade) == 3
+    assert facade == full[:3]
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # End-to-end verdict path with a fake db (no real DB)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -314,6 +342,20 @@ class _Args:
         self.expectancy_bound_frac = kw.get("expectancy_bound_frac", 0.5)
         self.dry_run = kw.get("dry_run", False)
         self.tp_optimistic_fill = kw.get("tp_optimistic_fill", False)
+
+
+_PERSIST_PROVENANCE = {
+    "gate_version": ev.EDGE_GATE_VERSION,
+    "fill_model": "pessimistic+conservative_tp",
+    "oos_start": date(2026, 5, 2),
+    "oos_end": date(2026, 5, 10),
+}
+
+
+def test_fill_model_tags_and_measured_gate_version_are_literal_contracts():
+    assert ev.edge_fill_model_tag(True) == "pessimistic+conservative_tp"
+    assert ev.edge_fill_model_tag(False) == "pessimistic+optimistic_tp"
+    assert not ev.EDGE_GATE_VERSION.endswith("?")
 
 
 def test_validate_winner_defers_on_null_boundary_no_write_when_dry():
@@ -392,6 +434,57 @@ def test_compute_winner_verdict_tp_optimistic_flag_reverts_to_legacy(monkeypatch
     assert captured["conservative_tp_fill"] is False
 
 
+def test_compute_winner_verdict_stamps_provenance_on_every_exit(monkeypatch):
+    winner = {"id": "wp", "strategy_type_id": "orb", "instrument_id": "ES.v.0",
+              "parameters": {}, "discovery_data_end": "2026-05-01"}
+
+    def assert_provenance(result, fill_model):
+        assert result["edge_gate_version"] == ev.EDGE_GATE_VERSION
+        assert result["edge_fill_model"] == fill_model
+
+    # NULL discovery_data_end returns before a backtest, but is still a known scoring attempt.
+    assert_provenance(ev.compute_winner_verdict(
+        {**winner, "discovery_data_end": None}, _Args(), 0.10),
+        "pessimistic+conservative_tp")
+
+    monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"error": "backtest boom"})
+    assert_provenance(ev.compute_winner_verdict(
+        winner, _Args(tp_optimistic_fill=True), 0.10),
+        "pessimistic+optimistic_tp")
+
+    monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"trades_df": object()})
+    monkeypatch.setattr(ev, "_split_oos_insample_full",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("split boom")))
+    assert_provenance(ev.compute_winner_verdict(winner, _Args(), 0.10),
+                      "pessimistic+conservative_tp")
+
+    monkeypatch.setattr(ev, "_split_oos_insample_full",
+                        lambda *a, **k: ([], [], True, None, None))
+    assert_provenance(ev.compute_winner_verdict(winner, _Args(), 0.10),
+                      "pessimistic+conservative_tp")
+
+    monkeypatch.setattr(ev, "_split_oos_insample_full",
+                        lambda *a, **k: ([1.0, 1.0], [1.0, 1.0], False,
+                                          date(2026, 5, 2), date(2026, 5, 3)))
+    monkeypatch.setattr(ev, "compute_expectancy_ci",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("CI boom")))
+    assert_provenance(ev.compute_winner_verdict(winner, _Args(), 0.10),
+                      "pessimistic+conservative_tp")
+
+    monkeypatch.setattr(ev, "compute_expectancy_ci", lambda *a, **k: (1.0, 0.5, 2))
+    assert_provenance(ev.compute_winner_verdict(winner, _Args(min_oos_trades=2), 0.10),
+                      "pessimistic+conservative_tp")
+
+
+def test_compute_error_defer_stamps_gate_and_fill_provenance():
+    winner = {"id": "we", "strategy_type_id": "orb", "instrument_id": "ES.v.0"}
+    result = ev._compute_error_defer(winner, RuntimeError("worker boom"),
+                                     _Args(tp_optimistic_fill=True))
+    assert result["edge_gate_version"] == ev.EDGE_GATE_VERSION
+    assert result["edge_fill_model"] == "pessimistic+optimistic_tp"
+    assert result["edge_oos_start"] is None and result["edge_oos_end"] is None
+
+
 def test_get_instrument_config_threads_conservative_tp_fill(monkeypatch):
     """#494: the flag lands in the backtester instrument config; defaults OFF."""
     import types
@@ -429,35 +522,104 @@ def test_get_instrument_config_resolves_agriculture_symbols():
 def test_persist_raises_on_multi_row_update():
     db = _FakeDB(rowcount=7)
     with pytest.raises(RuntimeError):
-        ev._persist(db, "w3", "edge_validated", 5.0, 2.0, 50, dry_run=False)
+        ev._persist(db, "w3", "edge_validated", 5.0, 2.0, 50,
+                    **_PERSIST_PROVENANCE, dry_run=False)
 
 
 def test_persist_raises_on_zero_row_update():
     # Forge H4: a 0-row UPDATE (winner vanished) means the verdict was NOT written → raise.
     db = _FakeDB(rowcount=0)
     with pytest.raises(RuntimeError):
-        ev._persist(db, "w3b", "edge_validated", 5.0, 2.0, 50, dry_run=False)
+        ev._persist(db, "w3b", "edge_validated", 5.0, 2.0, 50,
+                    **_PERSIST_PROVENANCE, dry_run=False)
 
 
 def test_persist_warns_on_unknown_rowcount(capsys):
     # hunter F4: a driver returning None rowcount can't be verified → warn, do not silently trust.
     db = _FakeDB(rowcount=None)
-    ev._persist(db, "w3c", "edge_rejected", -1.0, -2.0, 50, dry_run=False)
+    ev._persist(db, "w3c", "edge_rejected", -1.0, -2.0, 50,
+                **_PERSIST_PROVENANCE, dry_run=False)
     out = capsys.readouterr().out
     assert "unknown rowcount" in out
     assert len(db.calls) == 1
 
 
+def test_persist_writes_provenance_on_rejection():
+    db = _FakeDB()
+    ev._persist(db, "rejected", "edge_rejected", -1.0, -2.0, 50,
+                **_PERSIST_PROVENANCE, dry_run=False)
+    stmt, params = db.calls[0]
+    assert "edge_scored_at" in stmt
+    assert "edge_validated_at" in stmt
+    assert params["s"] == "edge_rejected"
+    assert params["sa"] is not None
+    assert params["va"] is None
+    assert params["gv"] == _PERSIST_PROVENANCE["gate_version"]
+    assert params["fm"] == _PERSIST_PROVENANCE["fill_model"]
+    assert params["os"] == _PERSIST_PROVENANCE["oos_start"]
+    assert params["oe"] == _PERSIST_PROVENANCE["oos_end"]
+
+
+def test_persist_sets_scored_at_on_defer():
+    db = _FakeDB()
+    ev._persist(db, "deferred", "discovered", None, None, 0,
+                **_PERSIST_PROVENANCE, dry_run=False)
+    _, params = db.calls[0]
+    assert params["s"] == "discovered"
+    assert params["sa"] is not None
+    assert params["va"] is None
+
+
 def test_persist_sets_validated_at_only_on_pass():
     db = _FakeDB()
-    ev._persist(db, "w4", "edge_validated", 5.0, 2.0, 50, dry_run=False)
+    ev._persist(db, "w4", "edge_validated", 5.0, 2.0, 50,
+                **_PERSIST_PROVENANCE, dry_run=False)
     _, params = db.calls[0]
     assert params["s"] == "edge_validated"
     assert params["va"] is not None
+    assert params["sa"].tzinfo is timezone.utc
+    assert params["va"].tzinfo is None
+    assert params["va"] == params["sa"].replace(tzinfo=None)
     db2 = _FakeDB()
-    ev._persist(db2, "w5", "edge_rejected", -1.0, -2.0, 50, dry_run=False)
+    ev._persist(db2, "w5", "edge_rejected", -1.0, -2.0, 50,
+                **_PERSIST_PROVENANCE, dry_run=False)
     _, params2 = db2.calls[0]
     assert params2["va"] is None
+
+
+def test_persist_requires_all_provenance_keywords():
+    with pytest.raises(TypeError):
+        ev._persist(_FakeDB(), "missing", "edge_rejected", -1.0, -2.0, 50, dry_run=False)
+
+
+def test_persist_result_forwards_all_provenance_fields(monkeypatch):
+    captured = {}
+
+    def capture(db, wid, status, oos_exp, oos_ci_low, oos_n, *, gate_version,
+                fill_model, oos_start, oos_end, dry_run,
+                appeal_consumed=False, appeal_ci_confidence=None):
+        captured.update(db=db, wid=wid, status=status, oos_exp=oos_exp,
+                        oos_ci_low=oos_ci_low, oos_n=oos_n, gate_version=gate_version,
+                        fill_model=fill_model, oos_start=oos_start, oos_end=oos_end,
+                        dry_run=dry_run, appeal_consumed=appeal_consumed,
+                        appeal_ci_confidence=appeal_ci_confidence)
+
+    monkeypatch.setattr(ev, "_persist", capture)
+    result = {
+        "winner_id": "mapped", "edge_status": "edge_rejected", "oos_expectancy": -1.0,
+        "oos_ci_low": -2.0, "oos_trade_count": 50,
+        "edge_gate_version": "edge_validate/test", "edge_fill_model": "test-fill",
+        "edge_oos_start": date(2026, 5, 2), "edge_oos_end": date(2026, 5, 10),
+    }
+    db = _FakeDB()
+    ev._persist_result(db, result, dry_run=True)
+    assert captured == {
+        "db": db, "wid": "mapped", "status": "edge_rejected", "oos_exp": -1.0,
+        "oos_ci_low": -2.0, "oos_n": 50, "gate_version": "edge_validate/test",
+        "fill_model": "test-fill", "oos_start": date(2026, 5, 2),
+        "oos_end": date(2026, 5, 10), "dry_run": True,
+        "appeal_consumed": False, "appeal_ci_confidence": None,
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -784,7 +946,8 @@ def test_appeal_re_scores_at_the_stricter_ci(monkeypatch):
         return (1.0, 0.5, 40)
 
     monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"trades_df": object()})
-    monkeypatch.setattr(ev, "split_oos_insample", lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False))
+    monkeypatch.setattr(ev, "_split_oos_insample_full",
+                        lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False, None, None))
     monkeypatch.setattr(ev, "compute_expectancy_ci", _fake_ci)
 
     r = ev.compute_winner_verdict(_rejected(), _AppealArgs(), 0.10)
@@ -803,7 +966,8 @@ def test_discovered_winner_still_uses_the_normal_bar(monkeypatch):
         return (1.0, 0.5, 40)
 
     monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"trades_df": object()})
-    monkeypatch.setattr(ev, "split_oos_insample", lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False))
+    monkeypatch.setattr(ev, "_split_oos_insample_full",
+                        lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False, None, None))
     monkeypatch.setattr(ev, "compute_expectancy_ci", _fake_ci)
 
     w = _rejected(edge_status="discovered")
@@ -821,6 +985,18 @@ def test_appeal_error_defer_stays_rejected_never_discovered(monkeypatch):
 
 
 # ── the write path ───────────────────────────────────────────────────────────
+# #1470 made the four provenance fields mandatory on every verdict dict (the mapper reads
+# them with [] so a producer that drops one fails loudly). Appeal-path fixtures therefore
+# have to carry them too — a fixture that invents a smaller result shape than production
+# emits is exactly how a mapper gap hides from a green suite.
+_PROV = {
+    "edge_gate_version": "edge_validate/test",
+    "edge_fill_model": "test-fill",
+    "edge_oos_start": None,
+    "edge_oos_end": None,
+}
+
+
 def test_non_consuming_appeal_writes_NOTHING(monkeypatch):
     # Load-bearing: the ripeness test reads the first test's n from the very
     # columns a write would overwrite. Rewriting them each night would raise the
@@ -828,7 +1004,7 @@ def test_non_consuming_appeal_writes_NOTHING(monkeypatch):
     db = _FakeDB()
     r = {"winner_id": "w", "edge_status": "edge_rejected", "oos_expectancy": 1.0,
          "oos_ci_low": 0.1, "oos_trade_count": 30, "is_appeal": True,
-         "appeal_consumed": False, "appeal_ci_confidence": 0.975}
+         "appeal_consumed": False, "appeal_ci_confidence": 0.975, **_PROV}
     assert ev.persist_result(db, r, dry_run=False) is False
     assert db.calls == []
 
@@ -837,7 +1013,7 @@ def test_consumed_appeal_write_is_one_shot_guarded_and_snapshots_both_verdicts()
     db = _FakeDB()
     r = {"winner_id": "w", "edge_status": ev.EDGE_REJECTED_FINAL, "oos_expectancy": -1.0,
          "oos_ci_low": -0.5, "oos_trade_count": 41, "is_appeal": True,
-         "appeal_consumed": True, "appeal_ci_confidence": 0.975}
+         "appeal_consumed": True, "appeal_ci_confidence": 0.975, **_PROV}
     assert ev.persist_result(db, r, dry_run=False) is True
     sql, params = db.calls[0]
     # The UPDATE predicate itself enforces "exactly one appeal".
@@ -854,6 +1030,8 @@ def test_second_appeal_write_matching_zero_rows_refuses_loudly():
     db = _FakeDB(rowcount=0)
     with pytest.raises(RuntimeError) as exc:
         ev._persist(db, "w", ev.EDGE_REJECTED_FINAL, -1.0, -0.5, 41, dry_run=False,
+                    gate_version="edge_validate/test", fill_model="test-fill",
+                    oos_start=None, oos_end=None,
                     appeal_consumed=True, appeal_ci_confidence=0.975)
     assert "Refusing to grant a second appeal" in str(exc.value)
 
@@ -862,7 +1040,7 @@ def test_normal_write_path_is_unchanged_by_the_appeal_feature():
     db = _FakeDB()
     r = {"winner_id": "w", "edge_status": "edge_validated", "oos_expectancy": 1.0,
          "oos_ci_low": 0.2, "oos_trade_count": 30, "is_appeal": False,
-         "appeal_consumed": False, "appeal_ci_confidence": None}
+         "appeal_consumed": False, "appeal_ci_confidence": None, **_PROV}
     ev.persist_result(db, r, dry_run=False)
     sql, _ = db.calls[0]
     assert "edge_appeal_count" not in sql       # discovered drain writes exactly as before
@@ -922,7 +1100,7 @@ def test_worker_crash_on_an_appeal_never_launders_it_to_discovered():
     null the oos_trade_count the ripeness test falls back on.
     """
     db = _FakeDB()
-    r = ev._compute_error_defer(_rejected(), RuntimeError("worker died"))
+    r = ev._compute_error_defer(_rejected(), RuntimeError("worker died"), _AppealArgs())
     assert r["edge_status"] == "edge_rejected"      # NOT 'discovered'
     assert r["is_appeal"] is True
     assert r["appeal_consumed"] is False
@@ -932,7 +1110,8 @@ def test_worker_crash_on_an_appeal_never_launders_it_to_discovered():
 
 def test_worker_crash_on_a_discovered_winner_is_unchanged():
     db = _FakeDB()
-    r = ev._compute_error_defer(_rejected(edge_status="discovered"), RuntimeError("boom"))
+    r = ev._compute_error_defer(_rejected(edge_status="discovered"), RuntimeError("boom"),
+                            _AppealArgs())
     assert r["edge_status"] == "discovered"
     assert r["is_appeal"] is False
     assert ev.persist_result(db, r, dry_run=False) is True
@@ -955,8 +1134,9 @@ def test_every_result_dict_producer_declares_is_appeal(monkeypatch):
     produced = [
         ev.compute_winner_verdict(_rejected(), _AppealArgs(), 0.10),
         ev.compute_winner_verdict(_rejected(edge_status="discovered"), _AppealArgs(), 0.10),
-        ev._compute_error_defer(_rejected(), RuntimeError("x")),
-        ev._compute_error_defer(_rejected(edge_status="discovered"), RuntimeError("x")),
+        ev._compute_error_defer(_rejected(), RuntimeError("x"), _AppealArgs()),
+        ev._compute_error_defer(_rejected(edge_status="discovered"), RuntimeError("x"),
+                                _AppealArgs()),
     ]
     for r in produced:
         assert "is_appeal" in r, f"producer omitted is_appeal: {r.get('reason')}"
@@ -971,7 +1151,8 @@ def test_spent_appeal_rejecting_again_lands_terminal_not_appealable(monkeypatch)
     silently deflating the rate the kill-switch reads.
     """
     monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"trades_df": object()})
-    monkeypatch.setattr(ev, "split_oos_insample", lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False))
+    monkeypatch.setattr(ev, "_split_oos_insample_full",
+                        lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False, None, None))
     monkeypatch.setattr(ev, "compute_expectancy_ci", lambda p, **k: (1.0, -0.5, 40))  # ci<=0 -> reject
     w = _rejected(edge_status="edge_validated", edge_appeal_count=1)
     r = ev.compute_winner_verdict(w, _AppealArgs(), 0.10)
@@ -983,7 +1164,8 @@ def test_spent_appeal_rejecting_again_lands_terminal_not_appealable(monkeypatch)
 
 def test_unspent_winner_rejecting_normally_stays_appealable(monkeypatch):
     monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"trades_df": object()})
-    monkeypatch.setattr(ev, "split_oos_insample", lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False))
+    monkeypatch.setattr(ev, "_split_oos_insample_full",
+                        lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False, None, None))
     monkeypatch.setattr(ev, "compute_expectancy_ci", lambda p, **k: (1.0, -0.5, 40))
     w = _rejected(edge_status="discovered", edge_appeal_count=0)
     r = ev.compute_winner_verdict(w, _AppealArgs(), 0.10)
@@ -997,7 +1179,7 @@ def test_consuming_an_appeal_without_being_one_is_refused():
     db = _FakeDB()
     r = {"winner_id": "w", "edge_status": ev.EDGE_REJECTED_FINAL, "oos_expectancy": -1.0,
          "oos_ci_low": -0.5, "oos_trade_count": 41, "is_appeal": False,
-         "appeal_consumed": True, "appeal_ci_confidence": 0.975}
+         "appeal_consumed": True, "appeal_ci_confidence": 0.975, **_PROV}
     with pytest.raises(RuntimeError) as exc:
         ev.persist_result(db, r, dry_run=False)
     assert "without is_appeal" in str(exc.value)
@@ -1009,7 +1191,7 @@ def test_appeal_write_records_the_decision_not_just_the_status():
         db = _FakeDB()
         r = {"winner_id": "w", "edge_status": status, "oos_expectancy": 1.0,
              "oos_ci_low": 0.2, "oos_trade_count": 41, "is_appeal": True,
-             "appeal_consumed": True, "appeal_ci_confidence": 0.975}
+             "appeal_consumed": True, "appeal_ci_confidence": 0.975, **_PROV}
         ev.persist_result(db, r, dry_run=False)
         sql, params = db.calls[0]
         assert "edge_appeal_outcome       = :aout" in sql
