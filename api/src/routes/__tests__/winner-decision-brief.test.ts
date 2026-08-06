@@ -142,6 +142,27 @@ describe('canonical L0-L3 decision matrix', () => {
     expect(result.next_action.kind).toBe('none');
   });
 
+  test('#1473 terminal edge_rejected_final locks L2/L3 exactly like edge_rejected', () => {
+    // The regression this pins: comparing against the single 'edge_rejected' literal
+    // showed the MOST definitively rejected winners as L1 'pending' with L2/L3 UNLOCKED
+    // and a deployment action still offered — on an operator-facing money-path brief.
+    const result = brief({ winner: { edge_status: 'edge_rejected_final' }, seats: [] });
+    expect(result.verification.current_level).toBe('L0');
+    expect(result.verification.stages.map((s) => s.status)).toEqual(['passed', 'failed', 'locked', 'locked']);
+    expect(result.next_action.kind).toBe('none');
+    expect(result.deployment.eligible).toBe(false);
+    const blocker = result.blockers.find((b) => b.code === 'edge_rejected');
+    expect(blocker?.severity).toBe('critical');
+    expect(blocker?.message).toContain('terminal');
+    expect(result.blockers.some((b) => b.code === 'edge_not_validated')).toBe(false);
+  });
+
+  test('#1473 appealable edge_rejected says one appeal remains', () => {
+    const result = brief({ winner: { edge_status: 'edge_rejected' }, seats: [] });
+    const blocker = result.blockers.find((b) => b.code === 'edge_rejected');
+    expect(blocker?.message).toContain('One appeal remains');
+  });
+
   test('L1 validated with no seat asks for bench eligibility', () => {
     const result = brief({ seats: [] });
     expect(result.verification.current_level).toBe('L1');

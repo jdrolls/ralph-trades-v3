@@ -43,11 +43,20 @@ LOCK_FILE="${EDGE_VALIDATE_LOCK_FILE:-/tmp/ralph-edge-validate.lock}"
 # winners — validated/rejected rows are skipped by the default status filter).
 RUN_TIMEOUT="${EDGE_VALIDATE_TIMEOUT:-7200}"
 
+# #1473 (epic #1469): the FREEZE LIST is now {edge_validated, edge_rejected_final}.
+# 'edge_rejected' is NO LONGER frozen — the nightly drain also admits rejected
+# winners whose one-shot appeal window has arrived (>=90d post-discovery, oldest
+# first, bounded by --appeal-batch-size) and re-scores them at a STRICTER bar
+# (CI 0.975). Pass => edge_validated; fail => edge_rejected_final, which IS
+# terminal and re-scored by no mode, including the all-statuses sweep below.
+# Overturn rate (appeals passed/decided) is surfaced in the SUMMARY grep and pages
+# via the KILL-SWITCH branch when a sustained rate exceeds 40%.
+#
 # #729: optional ALL-STATUSES weekly re-score mode. The nightly P1 drain
-# (ralph-edge-validate.timer, Mon-Fri) re-scores only edge_status='discovered';
-# terminal verdicts (edge_validated/edge_rejected) are frozen and never re-checked
-# as OOS data evolves — a recovered edge stays rejected (never feeds promotion); a
-# decayed edge stays a stale 'edge_validated' pass on the promotion-feed side.
+# (ralph-edge-validate.timer, Mon-Fri) re-scores 'discovered' plus due appeals;
+# frozen verdicts (edge_validated/edge_rejected_final) are never re-checked as OOS
+# data evolves — a decayed edge stays a stale 'edge_validated' pass on the
+# promotion-feed side.
 # EDGE_VALIDATE_INCLUDE_ALL=1 appends --include-all-statuses so a SEPARATE weekly
 # timer (ralph-edge-validate-all.timer, Sunday — own lock/log/sentinel) re-scores
 # ALL non-archived winners. _load_winners orders by apex_potential_score DESC
@@ -147,7 +156,9 @@ cat "$RUN_OUT" >> "$LOG_FILE" 2>/dev/null || true
 END_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
 # Minimal §9.6 funnel surface — the SUMMARY counts the scorer prints.
-SUMMARY="$(grep -E 'edge_validated :|edge_rejected  :|discovered/defer:|errors ' "$RUN_OUT" || true)"
+# #1473 adds the appeal funnel + overturn rate to this surface, so selectivity
+# (how many rejections the stricter-bar re-test overturned) rides the same block.
+SUMMARY="$(grep -E 'edge_validated :|edge_rejected  :|edge_rejected_final:|discovered/defer:|errors |appeals decided:|overturn rate' "$RUN_OUT" || true)"
 [[ -z "$SUMMARY" ]] && SUMMARY="(no summary line — see log)"
 
 # Systemic-break alarm (edge_validate prints "🚨 WARNING ..." but exits 0).
@@ -162,6 +173,13 @@ ALARM="$(grep -F '🚨 WARNING' "$RUN_OUT" || true)"
 # deliberately distinct from '🚨 WARNING' so this WARNING-severity page never collides
 # with the CRITICAL systemic-break alert above (a run can legitimately trip both).
 MASS_REJECT="$(grep -F '🚨 MASS-REJECTION' "$RUN_OUT" || true)"
+
+# #1473 kill-switch: a SUSTAINED appeal overturn rate above 40% means L1 is
+# rejecting real edges at scale — its thresholds must be re-derived and the
+# remove-the-gate question reopens with data. The scorer prints this and exits 0
+# (it is a policy signal, not a run failure), so — exactly like the systemic-break
+# alarm above — this wrapper is what makes it reach a phone.
+KILL_SWITCH="$(grep -F '🚨 KILL-SWITCH' "$RUN_OUT" || true)"
 
 if [ "$EXIT_CODE" -eq 0 ]; then
     echo "$END_TS Edge-validate completed (exit 0)" >> "$LOG_FILE"
@@ -184,6 +202,9 @@ $(html_escape "$SUMMARY")" edge_validate_systemic_break CRITICAL
     else
         : # Clean completion is log-only; systemic-break remains loud above.
     fi
+    # NOTE: the kill-switch page is NOT in this else-branch — it is an independent
+    # condition, emitted below regardless of exit code, so a run that trips BOTH
+    # sends both alerts and a late-failing run still reports a tripped switch.
 else
     echo "$END_TS Edge-validate FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"
     {
@@ -219,6 +240,19 @@ Log: ${LOG_FILE}
 <b>Last 20 log lines:</b>
 <pre>${LOG_TAIL}</pre>"
     fi
+fi
+
+# #1473 kill-switch page — independent of exit code and of the systemic-break
+# alarm. WARNING-and-above is required to reach a phone at all (INFO/DIGEST map to
+# BATCH and there is no batch drain), and this is a threshold breach on the gate
+# that decides which edges may ever go live, so it pages CRITICAL.
+if [[ -n "$KILL_SWITCH" ]]; then
+    send_telegram "🚨 <b>${LABEL}: APPEAL OVERTURN KILL-SWITCH</b>
+Sustained L1 appeal overturn rate exceeded the 40% criterion — L1 is rejecting real edges at scale.
+Re-derive the L1 thresholds and reopen the remove-the-gate question WITH this data (issue #1473).
+<pre>$(html_escape "$KILL_SWITCH")</pre>
+$(html_escape "$SUMMARY")
+Query: <code>SELECT * FROM edge_appeal_overturn_rate;</code>" edge_validate_overturn_kill_switch CRITICAL
 fi
 
 exit "$EXIT_CODE"

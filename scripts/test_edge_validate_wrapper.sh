@@ -61,15 +61,41 @@ exit 42
 EOF
             ;;
         alarm)
+            # Also emits the #1473 appeal funnel so the widened SUMMARY grep is
+            # exercised on a path that actually SENDS the summary to Telegram.
             cat > "$stub_bin/python3" <<EOF
 #!/bin/bash
 echo "python3 \$@" >> "$TRANSCRIPT"
 echo "  edge_validated : 0"
 echo "  edge_rejected  : 0"
+echo "  edge_rejected_final: 2"
 echo "  discovered/defer: 20  (of which error/uncomputable defers: 18)"
 echo "  errors         : 0"
+echo "  appeals decided: 3  (overturned 1 / upheld 2; deferred-not-consumed 5)"
+echo "  overturn rate (cumulative): 33.3% (1/3); kill-switch at 40% over >=50 decisions — below sample floor, not actionable yet"
 echo "🚨 WARNING: 18/20 (90%) winners DEFERRED due to ERROR/uncomputable marks"
 exit 0
+EOF
+            ;;
+        killswitch|killswitch_fail)
+            # #1473: the scorer prints the kill-switch and exits 0 (a policy signal,
+            # not a run failure), so the WRAPPER is the only thing that can make it
+            # reach a phone. killswitch_fail additionally exits non-zero to prove the
+            # page is independent of exit code, not nested in the success branch.
+            local ks_rc=0
+            [[ "$mode" == "killswitch_fail" ]] && ks_rc=7
+            cat > "$stub_bin/python3" <<EOF
+#!/bin/bash
+echo "python3 \$@" >> "$TRANSCRIPT"
+echo "  edge_validated : 40"
+echo "  edge_rejected  : 0"
+echo "  edge_rejected_final: 60"
+echo "  discovered/defer: 0  (of which error/uncomputable defers: 0)"
+echo "  errors         : 0"
+echo "  appeals decided: 100  (overturned 45 / upheld 55; deferred-not-consumed 12)"
+echo "  overturn rate (cumulative): 45.0% (45/100); kill-switch at 40% over >=50 decisions — THRESHOLD EXCEEDED"
+echo "🚨 KILL-SWITCH: L1 appeal overturn rate 45/100 (45.0%) exceeds the 40% criterion (#1473)."
+exit $ks_rc
 EOF
             ;;
         clean|includeall)
@@ -98,6 +124,28 @@ echo "  discovered/defer: 12  (of which error/uncomputable defers: 0)"
 echo "  errors         : 0"
 echo "🚨 MASS-REJECTION TRIPWIRE: 6400/6416 (99.8%) of this run's DECIDED verdicts are rejections"
 echo "🚨 MASS-REJECTION | cohort 2026-07: decided=6416 validated=16 rejected=6400 (99.8%) deferred=12"
+exit 0
+EOF
+            ;;
+        massreject_killswitch)
+            # #1472 × #1473 coexistence. Both siblings landed an independent exit-0 page
+            # into this wrapper, and each is captured by its OWN grep. A merge that kept
+            # only one grep — or reused one variable for both markers — silently drops one
+            # alert while every single-signal case above stays green. A run CAN legitimately
+            # trip both: an appeal sweep whose window is hostile rejects at scale (tripwire)
+            # while its overturn rate breaches the kill-switch criterion.
+            cat > "$stub_bin/python3" <<EOF
+#!/bin/bash
+echo "python3 \$@" >> "$TRANSCRIPT"
+echo "  edge_validated : 16"
+echo "  edge_rejected  : 6400"
+echo "  edge_rejected_final: 900"
+echo "  discovered/defer: 12  (of which error/uncomputable defers: 0)"
+echo "  errors         : 0"
+echo "  appeals decided: 120  (overturned 60 / upheld 60; deferred-not-consumed 3)"
+echo "🚨 MASS-REJECTION TRIPWIRE: 6400/6416 (99.8%) of this run's DECIDED verdicts are rejections"
+echo "🚨 MASS-REJECTION | cohort 2026-07: decided=6416 validated=16 rejected=6400 (99.8%) deferred=12"
+echo "🚨 KILL-SWITCH: appeal overturn rate 50.0% (60/120) exceeds the 40% criterion"
 exit 0
 EOF
             ;;
@@ -217,6 +265,46 @@ grep -q "SYSTEMIC-BREAK ALARM" "$TRANSCRIPT" \
 grep -q "COMPLETED" "$TRANSCRIPT" \
     && fail "COMPLETED fired alongside ALARM — should be one or the other" \
     || pass "no benign COMPLETED masking the alarm"
+# #1473: the appeal funnel must ride the SUMMARY surface, not just the log. A grep
+# that silently stopped matching would drop selectivity from every operator alert.
+grep -q "appeals decided: 3" "$TRANSCRIPT" \
+    && pass "appeal funnel counts reached the Telegram SUMMARY (#1473)" \
+    || fail "appeal counts missing from SUMMARY — widened grep is not matching"
+grep -q "overturn rate" "$TRANSCRIPT" \
+    && pass "overturn rate reached the Telegram SUMMARY (#1473 AC3)" \
+    || fail "overturn rate missing from SUMMARY — kill-switch measurement invisible"
+grep -q "edge_rejected_final: 2" "$TRANSCRIPT" \
+    && pass "edge_rejected_final count reached the SUMMARY (#1473)" \
+    || fail "edge_rejected_final missing from SUMMARY"
+grep -q "APPEAL OVERTURN KILL-SWITCH" "$TRANSCRIPT" \
+    && fail "kill-switch paged on a run that never tripped it (false alarm)" \
+    || pass "no false kill-switch page when the threshold is not exceeded"
+rm -rf "$TEST_TMP"
+
+echo "── CASE killswitch (#1473 exit 0 + overturn threshold exceeded) ──"
+run_case killswitch
+[ "$RC" -eq 0 ] && pass "exit 0 on kill-switch (policy signal, not a run failure)" \
+                || fail "exit was $RC, expected 0"
+grep -q "APPEAL OVERTURN KILL-SWITCH" "$TRANSCRIPT" \
+    && pass "KILL-SWITCH Telegram fired on exit-0 threshold breach (#1473 AC3)" \
+    || fail "KILL-SWITCH Telegram NOT fired — the scorer exits 0, so this page is the only signal"
+grep -q "CRITICAL" "$TRANSCRIPT" \
+    && pass "kill-switch pages at CRITICAL (INFO/DIGEST would batch and never reach a phone)" \
+    || fail "kill-switch severity too low to reach a phone"
+grep -q "SYSTEMIC-BREAK ALARM" "$TRANSCRIPT" \
+    && fail "systemic-break alarm fired on a kill-switch run (conditions conflated)" \
+    || pass "kill-switch and systemic-break are independent conditions"
+rm -rf "$TEST_TMP"
+
+echo "── CASE killswitch_fail (#1473 page is independent of exit code) ──"
+run_case killswitch_fail
+[ "$RC" -eq 7 ] && pass "propagated exit 7" || fail "exit was $RC, expected 7"
+grep -q "APPEAL OVERTURN KILL-SWITCH" "$TRANSCRIPT" \
+    && pass "kill-switch still paged on a FAILING run (not nested in the success branch)" \
+    || fail "kill-switch swallowed when the run also failed — a tripped switch must never be lost"
+grep -q "Exit code: 7" "$TRANSCRIPT" \
+    && pass "FAILED Telegram also fired — both signals delivered" \
+    || fail "FAILED Telegram missing alongside the kill-switch"
 rm -rf "$TEST_TMP"
 
 echo "── CASE massreject (#1472: exit 0 + cohort mass-rejection tripwire) ──"
@@ -237,6 +325,26 @@ grep -q "cohort 2026-07: decided=6416" "$TRANSCRIPT" \
 grep -q "SYSTEMIC-BREAK ALARM" "$TRANSCRIPT" \
     && fail "mass-rejection wrongly triggered the CRITICAL systemic-break alert (marker collision)" \
     || pass "no marker collision with the '🚨 WARNING' systemic-break alert"
+rm -rf "$TEST_TMP"
+
+echo "── CASE massreject_killswitch (#1472 × #1473 both signals in one run) ──"
+run_case massreject_killswitch
+[ "$RC" -eq 0 ] && pass "exit 0 when both exit-0 signals trip" || fail "exit was $RC, expected 0"
+grep -q "COHORT MASS-REJECTION" "$TRANSCRIPT" \
+    && pass "#1472 tripwire still paged alongside the kill-switch" \
+    || fail "#1472 page LOST when #1473 also tripped — a merge dropped one of the two greps"
+grep -q "APPEAL OVERTURN KILL-SWITCH" "$TRANSCRIPT" \
+    && pass "#1473 kill-switch still paged alongside the tripwire" \
+    || fail "#1473 page LOST when #1472 also tripped — a merge dropped one of the two greps"
+grep -q "cohort 2026-07: decided=6416" "$TRANSCRIPT" \
+    && pass "cohort breakdown survived the two-signal run" \
+    || fail "cohort breakdown lost in the two-signal run"
+grep -q "overturn rate 50.0%" "$TRANSCRIPT" \
+    && pass "overturn detail survived the two-signal run" \
+    || fail "overturn detail lost in the two-signal run"
+grep -q "SYSTEMIC-BREAK ALARM" "$TRANSCRIPT" \
+    && fail "either marker wrongly matched the '🚨 WARNING' systemic-break grep" \
+    || pass "neither marker collides with the systemic-break alert"
 rm -rf "$TEST_TMP"
 
 echo "── CASE clean ──"
