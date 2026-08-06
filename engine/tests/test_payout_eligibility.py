@@ -1,7 +1,9 @@
 """Pure payout-eligibility tests, including real-account regression #1236."""
 from __future__ import annotations
 
+import ast
 import datetime as dt
+import inspect
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -73,6 +75,62 @@ def golden_result(**account_overrides: object):
         (PayoutRecord(dt.date(2026, 6, 23), Decimal("1500")),), golden_daily_pnl(), TODAY)
 
 
+def eligible_account_24_result() -> tuple[payout_eligibility.EligibilityResult, dt.date]:
+    today = dt.date(2026, 8, 1)
+    snapshot = account(current_balance=Decimal("67203.98"), high_water_mark=Decimal("67213.22"),
+        balance_updated_at=dt.datetime(2026, 8, 1, tzinfo=dt.timezone.utc))
+    payouts = (PayoutRecord(dt.date(2026, 6, 23), Decimal("1500")),)
+    daily = tuple(DailyPnl(dt.date(2026, 6, 23) + dt.timedelta(days=index), Decimal("1500")) for index in range(10))
+    return compute_eligibility(snapshot, get_firm_config("bulenox", 50000), payouts, daily, today), today
+
+
+def test_account_24_real_shape_reaches_eligible_and_critical_alert() -> None:
+    result, today = eligible_account_24_result()
+    assert result.verdict == "eligible"
+    assert result.binding_constraint is None
+    assert all(constraint.satisfied for constraint in result.constraints)
+    transition = classify_transition(PriorSnapshot(today - dt.timedelta(days=1), "not_eligible", "consistency"), result)
+    assert transition.newly_eligible is True
+    assert payout_eligibility.route_eligibility([result], {24: transition}) == payout_eligibility.AlertRoute(
+        payout_eligibility.ELIGIBILITY_ALERT_TYPE, "CRITICAL", "24")
+    assert "🟢 PAYOUT ELIGIBLE" in build_telegram_message([result], [], {24: transition})
+
+
+def test_compute_eligibility_flag_vocabulary_is_closed() -> None:
+    tree = ast.parse(inspect.getsource(payout_eligibility.compute_eligibility))
+    raised: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute) or node.func.attr != "append":
+            continue
+        if not isinstance(node.func.value, ast.Name) or node.func.value.id != "flags" or len(node.args) != 1:
+            continue
+        argument = node.args[0]
+        if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+            raised.add(argument.value)
+        elif isinstance(argument, ast.Name):
+            value = payout_eligibility.__dict__.get(argument.id)
+            assert isinstance(value, str), f"{argument.id} must resolve to a module-level flag constant"
+            raised.add(value)
+        else:
+            pytest.fail(f"flags.append argument must be a literal or named flag constant: {ast.dump(argument)}")
+    assert raised == payout_eligibility.BLOCKING_FLAGS | payout_eligibility.INFORMATIONAL_FLAGS
+    assert payout_eligibility.BLOCKING_FLAGS.isdisjoint(payout_eligibility.INFORMATIONAL_FLAGS)
+
+
+@pytest.mark.parametrize(("db_value", "config_value", "expected"), [
+    ("trailing", "eod", False), ("trailing", "intraday", False), ("eod", "eod", False),
+    ("eod", "intraday", True), (None, "eod", False), ("eod", None, False),
+    ("EOD", "INTRADAY", True), ("nonsense", "eod", False), ("eod", "nonsense", False),
+])
+def test_drawdown_types_conflict(db_value: str | None, config_value: str | None, expected: bool) -> None:
+    assert payout_eligibility.drawdown_types_conflict(db_value, config_value) is expected
+
+
+def test_account_24_real_shape_has_no_blocking_flags() -> None:
+    result, _ = eligible_account_24_result()
+    assert set(result.data_quality_flags) & payout_eligibility.BLOCKING_FLAGS == set()
+
+
 def test_account_24_golden_screenshot_regression() -> None:
     result = golden_result()
     assert result.verdict == "not_eligible"
@@ -86,7 +144,9 @@ def test_account_24_golden_screenshot_regression() -> None:
     qualifying = next(item for item in result.constraints if item.key == "qualifying_days")
     assert result.qualifying_days == 12
     assert qualifying.satisfied is True
-    assert {"activation_date_missing", "drawdown_type_mismatch", "qualifying_days_proxy"} <= set(result.data_quality_flags)
+    assert {"activation_date_missing", "qualifying_days_proxy"} <= set(result.data_quality_flags)
+    assert "drawdown_type_mismatch" not in result.data_quality_flags
+    assert set(result.data_quality_flags) & payout_eligibility.BLOCKING_FLAGS == set()
 
 
 def test_seeded_first_day_and_payout_add_back() -> None:
@@ -378,6 +438,34 @@ def test_route_eligibility_not_eligible_is_status_info() -> None:
 def test_route_eligibility_eligible_is_critical() -> None:
     assert payout_eligibility.route_eligibility([notification_result()], None) == payout_eligibility.AlertRoute(
         payout_eligibility.ELIGIBILITY_ALERT_TYPE, "CRITICAL", "24")
+
+
+def test_cannot_determine_routes_warning_with_scoped_subject_and_headline() -> None:
+    ordinary = notification_result(account_id=24, verdict="not_eligible")
+    undetermined = notification_result(account_id=25, verdict="cannot_determine", data_quality_flags=(
+        payout_eligibility.NO_FILL_DATA_FLAG, payout_eligibility.ACTIVATION_DATE_MISSING_FLAG))
+    another_undetermined = notification_result(account_id=26, verdict="cannot_determine", data_quality_flags=(payout_eligibility.STALE_BALANCE_FLAG,))
+    route = payout_eligibility.route_eligibility([ordinary, another_undetermined, undetermined], None)
+    assert route == payout_eligibility.AlertRoute(payout_eligibility.ELIGIBILITY_UNDETERMINED_ALERT_TYPE, "WARNING", "25,26")
+    message = build_telegram_message([ordinary, undetermined], [], None, {25: "bulenox BX-25"})
+    assert "🟡 CANNOT DETERMINE — payout eligibility is unknown" in message
+    assert "bulenox BX-25 (#25): blocked by no_fill_data" in message
+    assert "Action: resolve the data gap above; eligibility cannot be answered until it clears." in message
+    eligible = transition_result(account_id=27)
+    assert payout_eligibility.route_eligibility([undetermined, eligible], None) == payout_eligibility.AlertRoute(
+        payout_eligibility.ELIGIBILITY_ALERT_TYPE, "CRITICAL", "27")
+    mixed_message = build_telegram_message([undetermined, eligible], [], {27: classify_transition(None, eligible)})
+    assert "🟢 PAYOUT ELIGIBLE" in mixed_message
+    assert "🟡 CANNOT DETERMINE" not in mixed_message
+
+
+def test_not_eligible_steady_state_message_is_byte_identical() -> None:
+    results = [notification_result(account_id=25, verdict="not_eligible", withdrawable_amount=None,
+        binding_constraint_detail="blocked by consistency"), notification_result(account_id=24, verdict="not_eligible",
+        withdrawable_amount=Decimal("10"), binding_constraint_detail=None)]
+    assert build_telegram_message(results, ["⚠️ alert"]) == (
+        "NOT_ELIGIBLE #25: withdrawable unknown — blocked by consistency\n"
+        "NOT_ELIGIBLE #24: withdrawable $10.00\n⚠️ alert")
 
 
 def test_route_eligibility_prefers_newly_eligible_account() -> None:
