@@ -97,6 +97,22 @@ ALTER TABLE winners ADD CONSTRAINT winners_edge_appeal_outcome_chk
 ALTER TABLE winners DROP CONSTRAINT IF EXISTS winners_edge_appeal_outcome_pairs_chk;
 ALTER TABLE winners ADD CONSTRAINT winners_edge_appeal_outcome_pairs_chk
     CHECK ((edge_appeal_outcome IS NULL) = (edge_appeal_count = 0));
+-- A recorded bar must at least be a probability. The DB deliberately does NOT assert
+-- that it EXCEEDS the first test's bar: the base bar is a CLI tunable the row never
+-- stores, so that relation is enforced where both values exist (edge_validate.py
+-- refuses --appeal-ci-confidence <= --ci-confidence).
+ALTER TABLE winners DROP CONSTRAINT IF EXISTS winners_edge_appeal_ci_range_chk;
+ALTER TABLE winners ADD CONSTRAINT winners_edge_appeal_ci_range_chk
+    CHECK (edge_appeal_ci_confidence IS NULL
+           OR (edge_appeal_ci_confidence > 0 AND edge_appeal_ci_confidence < 1));
+
+-- DELIBERATELY NOT CONSTRAINED: `edge_rejected_final` + `edge_appeal_outcome='overturned'`.
+-- That pairing looks contradictory but is legitimate HISTORY: the appeal overturned the
+-- winner, and a later all-statuses decay re-score terminally re-rejected it. The outcome
+-- column answers "what did the APPEAL decide?", which is what the kill-switch measures
+-- (were L1's rejections wrong at appeal time?) — so such a row SHOULD count as an
+-- overturn. Constraining the pair would force the outcome to track current status, which
+-- is exactly the drift the column was added to eliminate.
 
 ALTER TABLE winners DROP CONSTRAINT IF EXISTS winners_edge_appeal_count_chk;
 ALTER TABLE winners ADD CONSTRAINT winners_edge_appeal_count_chk

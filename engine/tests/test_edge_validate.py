@@ -1014,3 +1014,14 @@ def test_appeal_write_records_the_decision_not_just_the_status():
         sql, params = db.calls[0]
         assert "edge_appeal_outcome       = :aout" in sql
         assert params["aout"] == outcome
+
+
+def test_appeal_window_cannot_be_lowered_below_the_pre_registered_90d():
+    """The schedule is pre-registered, not a per-run knob to shop for an early appeal."""
+    import subprocess
+    script = os.path.join(_HERE, "..", "..", "scripts", "edge_validate.py")
+    for bad in ("0", "-5", "89"):
+        proc = subprocess.run([sys.executable, script, "--appeal-window-days", bad],
+                              capture_output=True, text=True)
+        assert proc.returncode != 0, f"--appeal-window-days {bad} was accepted"
+        assert "may not be lower than the pre-registered" in proc.stderr

@@ -1333,7 +1333,8 @@ def main():
     parser.add_argument("--appeal-batch-size", type=int, default=DEFAULT_APPEAL_BATCH_SIZE,
                         help="Max appeals admitted per run, oldest-first (0 disables).")
     parser.add_argument("--appeal-window-days", type=int, default=APPEAL_WINDOW_DAYS,
-                        help="Days post-DISCOVERY before a rejected winner may appeal.")
+                        help=f"Days post-DISCOVERY before a rejected winner may appeal. May only be "
+                             f"RAISED above the pre-registered {APPEAL_WINDOW_DAYS}, never lowered.")
     parser.add_argument("--appeal-ci-confidence", type=float, default=DEFAULT_APPEAL_CI_CONFIDENCE,
                         help="Stricter CI confidence the appeal is decided at (default 0.975 vs "
                              "0.95 for the first test) — the price of the second look.")
@@ -1346,6 +1347,16 @@ def main():
         parser.error("--appeal-batch-size must be >= 0")
     if not (0 < args.appeal_ci_confidence < 1):
         parser.error("--appeal-ci-confidence must be in (0, 1)")
+    if args.appeal_window_days < APPEAL_WINDOW_DAYS:
+        # The window is PRE-REGISTERED. Allowing it to be lowered per-run turns the
+        # schedule into a knob an operator can shop for an early appeal with — which
+        # is the multiple-comparisons problem the one-shot design exists to prevent.
+        # Raising it is strictly more conservative and stays allowed.
+        parser.error(
+            f"--appeal-window-days ({args.appeal_window_days}) may not be lower than the "
+            f"pre-registered {APPEAL_WINDOW_DAYS} days (#1473): the appeal schedule is fixed in "
+            f"advance, not tunable per run. Raising it is allowed."
+        )
     if args.appeal_ci_confidence <= args.ci_confidence:
         # STRICTLY greater, not merely "not laxer". A second look at the SAME bar is
         # exactly the resurrect-until-lucky multiple-comparisons problem the one-shot
