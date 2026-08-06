@@ -1733,3 +1733,4 @@ FUNCTION|run_exists|p_parameter_hash text, p_regime_id integer
 FUNCTION|seed_prop_farm_account_balance|
 FUNCTION|set_campaign_activation_mode|p_mode text, p_enabled boolean, p_actor text, p_reason text, p_rollback_procedure text, p_evidence jsonb, p_rolled_back_from bigint
 FUNCTION|update_bandit_weight|p_strategy_type_id text, p_instrument_id text, p_regime_id integer, p_success boolean
+FUNCTION|winners_sl_floor_verdict|

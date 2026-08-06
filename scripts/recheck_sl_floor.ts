@@ -2,7 +2,8 @@
  * Recompute persisted winner stop-loss floor verdicts after instrument_sl_floor changes.
  *
  * Run: bun scripts/recheck_sl_floor.ts [--dry-run]
- * --dry-run reports transition counts and writes nothing. Intended for a systemd timer.
+ * --dry-run reports transition counts and writes nothing. In apply mode unchanged is 0 because
+ * only transitioned rows are returned. Intended for a systemd timer.
  */
 import postgres from 'postgres';
 
@@ -53,6 +54,7 @@ async function main(): Promise<void> {
       ), changed AS (
         ${dryRun ? sql`
           SELECT old_status, new_status FROM verdicts
+           WHERE old_status IS DISTINCT FROM new_status
         ` : sql`
           UPDATE winners w
              SET sl_floor_status = v.new_status,
@@ -68,7 +70,7 @@ async function main(): Promise<void> {
         COUNT(*) FILTER (WHERE old_status = 'fail' AND new_status = 'pass')::int AS fail_to_pass,
         COUNT(*) FILTER (WHERE old_status <> 'unknown' AND new_status = 'unknown')::int AS to_unknown,
         COUNT(*) FILTER (WHERE old_status = 'unknown' AND new_status <> 'unknown')::int AS from_unknown,
-        ${dryRun ? sql`(SELECT COUNT(*)::int FROM verdicts WHERE old_status = new_status)` : sql`0::int`} AS unchanged,
+        ${dryRun ? sql`((SELECT COUNT(*) FROM verdicts) - COUNT(*))::int` : sql`0::int`} AS unchanged,
         COUNT(*)::int AS changed
       FROM changed
     `;

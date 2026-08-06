@@ -209,6 +209,18 @@ describe('#1460 stop-loss floor deployment gate', () => {
     expect(result.next_action.kind).toBe('none');
   });
 
+  test('a sub-floor live winner retains its live-strategy navigation', () => {
+    const live = { ...benchVerified, id: 278, role: 'live' as const, account_name: 'Live-1' };
+    const result = brief({
+      winner: { sl_floor_status: 'fail', sl_ticks: 2, min_sl_ticks: 14 },
+      seats: [live, benchVerified],
+    });
+
+    expect(result.blockers[0]).toMatchObject({ code: 'sub_floor', severity: 'critical' });
+    expect(result.deployment).toMatchObject({ eligible: false, already_live: true });
+    expect(result.next_action.kind).toBe('view_live');
+  });
+
   test('unknown floor fails closed with an explicit unknown-floor blocker', () => {
     const result = brief({ winner: { sl_floor_status: 'unknown' } });
 

@@ -374,8 +374,8 @@ export function buildDecisionBrief(input: {
     : null;
 
   const nextAction = (() => {
-    if (blockedBySlFloor) return { kind: 'none' as const, label: 'No deployment action available' };
     if (liveSeats.length > 0) return { kind: 'view_live' as const, label: 'View live strategy' };
+    if (blockedBySlFloor) return { kind: 'none' as const, label: 'No deployment action available' };
     if (edgeStatus === 'edge_rejected' || (seats.length > 0 && seats.every((s) => s.execution_status === 'quarantined' || s.execution_status === 'exec_failed'))) return { kind: 'none' as const, label: 'No deployment action available' };
     if (verifiedSeats.length > 0) return { kind: 'review_deployment' as const, label: 'Review deployment' };
     if (recent.classification === 'critical' || history.synchronization === 'mismatched' || freshness.stale) return { kind: 'investigate_evidence' as const, label: 'Investigate current evidence' };

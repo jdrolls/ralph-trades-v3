@@ -1,6 +1,7 @@
 -- Issue #1460 — candidate_leaderboard is a deployable-candidates surface.
 -- Supersedes migrate_2026-07-07_apex_native_candidate_leaderboard.sql; retain its
 -- non-Apex + Apex-native branches and every output/gate, adding the persisted floor verdict.
+-- Migration order: apply migrate_2026-08-06_winners_sl_floor_status.sql FIRST, then migrate_2026-08-06_candidate_leaderboard_sl_floor.sql.
 \set ON_ERROR_STOP on
 BEGIN;
 
@@ -94,12 +95,42 @@ SELECT winner_id, firm, winner_name, strategy_type_id, instrument_id, winner_mod
 
 COMMENT ON VIEW candidate_leaderboard IS
   'Issue #1460: deployable candidate surface; only winners with persisted sl_floor_status=pass are included.';
+COMMENT ON COLUMN candidate_leaderboard.data_end_timestamp IS
+  'Issue #941: freshness data_end source. Non-Apex = winner_firm_scores.data_end_timestamp; Apex = winners.fresh_data_end.';
+COMMENT ON COLUMN candidate_leaderboard.scored_at IS
+  'Score freshness timestamp. Non-Apex = winner_firm_scores.scored_at; Apex = winners.fresh_score_at.';
 
 DO $$
+DECLARE
+  has_view boolean;
+  missing text;
 BEGIN
+  SELECT EXISTS (
+    SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.relkind = 'v' AND c.relname = 'candidate_leaderboard'
+       AND n.nspname = current_schema()
+  ) INTO has_view;
+  IF NOT has_view THEN
+    RAISE EXCEPTION 'candidate_leaderboard view missing after CREATE OR REPLACE';
+  END IF;
+
   IF NOT EXISTS (SELECT 1 FROM information_schema.columns
                   WHERE table_name = 'candidate_leaderboard' AND column_name = 'sl_floor_status') THEN
     RAISE EXCEPTION 'candidate_leaderboard missing sl_floor_status';
   END IF;
+
+  SELECT string_agg(col, ', ') INTO missing
+  FROM unnest(ARRAY[
+    'eval_pass_rate','pa_survival_rate','eval_avg_days','pa_avg_cycles','scored_at','data_end_timestamp'
+  ]) AS col
+  WHERE NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+     WHERE table_name = 'candidate_leaderboard' AND column_name = col
+  );
+  IF missing IS NOT NULL THEN
+    RAISE EXCEPTION 'candidate_leaderboard missing #941 columns: %', missing;
+  END IF;
+
+  RAISE NOTICE 'candidate_leaderboard #1460 stop-loss floor self-verify OK';
 END $$;
 COMMIT;
