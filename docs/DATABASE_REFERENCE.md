@@ -814,8 +814,11 @@ Pipeline (PRD `docs/prd/forward-test-verification-pipeline.md` §7). Edge-robust
 
 | Table | Column(s) | Purpose |
 |-------|-----------|---------|
-| `winners` | `edge_status` (varchar, CHECK `discovered`/`edge_validated`/`edge_rejected`, default `discovered`) | per-WINNER OOS edge gate (non-terminal) |
-| `winners` | `edge_validated_at`, `oos_trade_count`, `oos_expectancy`, `oos_ci_low` | edge-validation metrics |
+| `winners` | `edge_status` (varchar, CHECK `discovered`/`edge_validated`/`edge_rejected`/`edge_rejected_final`, default `discovered`) | per-WINNER OOS edge gate. `edge_rejected` is appealable ONCE (#1473); `edge_rejected_final` is TERMINAL |
+| `winners` | `edge_validated_at`, `oos_trade_count`, `oos_expectancy`, `oos_ci_low` | edge-validation metrics (overwritten by an appeal — the pre-appeal values live in `edge_first_*`) |
+| `winners` | `edge_appeal_count` (CHECK 0..1), `edge_appeal_at`, `edge_appeal_ci_confidence` | #1473 one-shot appeal: exactly one re-test at a stricter bar (CI 0.975). `edge_rejected_final` is CHECK-constrained to require `edge_appeal_count=1`, so a final rejection cannot exist without a re-test |
+| `winners` | `edge_first_verdict`, `edge_first_verdict_at`, `edge_first_oos_n`, `edge_first_oos_expectancy`, `edge_first_oos_ci_low` | #1473 pre-appeal verdict snapshot (both verdicts retained). `edge_first_oos_n` is the basis for the "OOS n ≥ 2× first test" ripeness leg — a non-consuming appeal deliberately writes nothing so this cannot recede |
+| `edge_appeal_overturn_rate` (view) | `appeals_decided`, `appeals_overturned`, `overturn_rate`, `kill_switch_tripped` | #1473 kill-switch measurement: sustained overturn > 40% over ≥ 50 decisions ⇒ re-derive L1 thresholds. Un-decided appeals are excluded from the denominator |
 | `winners` | `discovery_data_end` | OOS split boundary (backfilled from `forward_test_bench.backtest_training_end_date` else `created_at`) |
 | `live_strategies` | `execution_status` (varchar, CHECK `pending`/`verifying`/`execution_verified`/`exec_failed`/`quarantined`/`grandfathered`, default `pending`) | per-SEAT exec gate |
 | `live_strategies` | `execution_verified_at`, `t0_count`, `t1_count`, `t2_count`, `matched_trades`, `regime_buckets_covered`, `pnl_gap`, `fail_reason` | execution-verify (T0/T1/T2) metrics |
