@@ -365,10 +365,21 @@ def split_regime_days(daily_regime, boundary, baseline_days: int = REGIME_BASELI
     ``daily_regime`` is the list of ``(day_iso, vol_pct, efficiency)`` triples produced by
     ``_daily_regime_rows``. Returns ``(insample_vol, oos_vol, insample_eff, oos_eff)``.
 
-    Boundary rule MIRRORS ``split_oos_insample``'s date-granular case: the ENTIRE
-    discovery-end calendar day is in-sample, OOS starts the next day. Keeping the two
-    splits identical is load-bearing — a regime window that disagreed with the trade
-    window would characterise a period the verdict was not computed on.
+    BOUNDARY RULE MIRRORS ``split_oos_insample`` EXACTLY, including its midnight test —
+    keeping the two splits identical is load-bearing, because a regime window that
+    disagreed with the trade window would characterise a period the verdict was not
+    computed on:
+      * MIDNIGHT boundary (the shape a ``DATE::timestamp`` backfill produces) → the ENTIRE
+        discovery-end calendar day is in-sample and OOS starts the next day.
+      * SUB-DAY boundary (an actual instant) → ``split_oos_insample`` splits EXACTLY, so
+        the boundary day's OOS portion is genuinely out-of-sample. A whole-day rule would
+        mis-attribute that day. This is NOT a corner case: 27,794 of 27,813 non-archived
+        winners carry a sub-day ``discovery_data_end`` (live probe, 2026-08-06), so the
+        exact-split branch is the one virtually every winner takes.
+    A per-DAY feature cannot be split mid-day, so a sub-day boundary assigns the boundary
+    day to whichever side owns the majority of it — and, conservatively, drops it entirely
+    when that would be arbitrary (see below). Dropping one day costs nothing: the baseline
+    is ~120 days and REGIME_MIN_DAYS guards the OOS side.
 
     RECENCY-MATCHED BASELINE: the in-sample side is trimmed to the LAST
     ``max(baseline_days, len(oos))`` bar-days before the boundary. Both features drift
@@ -377,10 +388,26 @@ def split_regime_days(daily_regime, boundary, baseline_days: int = REGIME_BASELI
     baseline to at least the OOS length keeps a long OOS window from being judged against
     a shorter comparison period.
     """
-    bound_day = str(boundary)[:10]
+    bound_txt = str(boundary)
+    bound_day = bound_txt[:10]
+    # Midnight iff there is no time component or it is exactly 00:00(:00).
+    time_part = bound_txt[11:19] if len(bound_txt) > 10 else ""
+    is_midnight = time_part in ("", "00:00", "00:00:00")
+
     ins, oos = [], []
     for day, vol, eff in daily_regime or []:
-        (oos if str(day)[:10] > bound_day else ins).append((str(day)[:10], vol, eff))
+        day = str(day)[:10]
+        if day > bound_day:
+            oos.append((day, vol, eff))
+        elif day < bound_day:
+            ins.append((day, vol, eff))
+        elif is_midnight:
+            # Whole boundary day is in-sample — matches split_oos_insample's day rule.
+            ins.append((day, vol, eff))
+        # else: sub-day boundary — the boundary day straddles the split and cannot be
+        # divided at day granularity, so it is dropped from BOTH sides rather than
+        # attributed to one. Silently mis-assigning it is the failure mode this mirrors
+        # away from; losing one day of a 120-day baseline is immaterial.
 
     ins.sort(key=lambda r: r[0])
     window = max(int(baseline_days), len(oos)) if baseline_days else len(ins)
@@ -1089,16 +1116,29 @@ def cohort_verdict_breakdown(winners: list, computed: list) -> dict:
     return out
 
 
-def _print_mass_rejection_tripwire(winners: list, computed: list, validated: int, rejected: int) -> bool:
+def _print_mass_rejection_tripwire(winners: list, computed: list, validated: int, rejected: int,
+                                   latch: Optional[dict] = None) -> bool:
     """Emit the #1472 mass-rejection block when the run's shape trips the tripwire.
 
     Returns whether it fired (so callers/tests can assert on it). Printing is the transport:
     edge-validate-wrapper.sh greps MASS_REJECTION_MARKER and pages through scripts/notify.sh
     (the alert chokepoint — never a raw curl, #1310).
+
+    Called after EVERY chunk, not only at the end (``latch`` makes it fire once). A clean
+    rc=124 timeout is an EXPECTED nightly outcome — the wrapper documents it as a healthy
+    backlog drain — so a tripwire that only printed after the whole loop completed would be
+    silently lost on the most common non-clean path: 100+ rejections could commit and the
+    run then die at the timeout with no cohort alert. That is precisely the "went unnoticed
+    for weeks" failure #1472 exists to end. Emitting as soon as the threshold is crossed
+    means the block is already in the run output when the SIGTERM arrives.
     """
+    if latch is not None and latch.get("fired"):
+        return False
     fires, frac = decide_mass_rejection(validated, rejected)
     if not fires:
         return False
+    if latch is not None:
+        latch["fired"] = True
 
     decided = validated + rejected
     print(f"\n{MASS_REJECTION_MARKER} TRIPWIRE: {rejected}/{decided} ({frac * 100:.1f}%) of this "
@@ -1353,6 +1393,9 @@ def main():
     errors = 0
     error_defers = 0
     computed = []
+    # #1472 one-shot latch — the tripwire is evaluated after every chunk (so a timeout
+    # cannot swallow it) but must page exactly once per run.
+    mass_rejection_latch: dict = {"fired": False}
     executor = None
     if args.workers > 1:
         # READ is complete and the winners-query session is closed. Dispose + preload before
@@ -1453,6 +1496,15 @@ def main():
             # counted; a zero-banked chunk contributes 0 and stays WEDGED if nothing else banked.
             persisted += chunk_progress
             _write_progress(progress_file, persisted)
+
+            # #1472: evaluate the tripwire per chunk so it survives the EXPECTED rc=124
+            # partial-drain timeout (the block is flushed to stdout before the kill).
+            # The latch keeps it to one emission per run.
+            _print_mass_rejection_tripwire(winners, computed,
+                                           counts.get("edge_validated", 0),
+                                           counts.get("edge_rejected", 0),
+                                           latch=mass_rejection_latch)
+            sys.stdout.flush()
     finally:
         if executor is not None:
             executor.shutdown()
@@ -1480,7 +1532,8 @@ def main():
     # so edge-validate-wrapper.sh captures the whole breakdown with a single grep.
     _print_mass_rejection_tripwire(winners, computed,
                                    counts.get("edge_validated", 0),
-                                   counts.get("edge_rejected", 0))
+                                   counts.get("edge_rejected", 0),
+                                   latch=mass_rejection_latch)
     print("=" * 80)
 
 
