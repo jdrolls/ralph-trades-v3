@@ -26,7 +26,7 @@ from src.crosstrade.trading import _get_front_month_mmyy
         ("ES",  datetime(2026, 5, 19), "06-26"),
         ("NQ",  datetime(2026, 5, 19), "06-26"),
         ("ES",  datetime(2026, 6, 15), "09-26"),  # June expired Jun 14
-        # _BIMONTHLY = Gold {2,4,6,8,10,12}; first notice day is before delivery.
+        # _BIMONTHLY = Gold {2,4,6,8,12}; first notice day is before delivery.
         ("GC",  datetime(2026, 5, 19), "06-26"),
         # _SILVER {3,5,7,9,12}; rolls before delivery month.
         ("SI",  datetime(2026, 5, 19), "07-26"),  # May expired before delivery month
@@ -55,12 +55,15 @@ def test_cycle_membership_representative_cases(base, ref, expected):
     [
         ("GC", datetime(2026, 6, 5), "08-26"),
         ("GC", datetime(2026, 7, 10), "08-26"),
-        ("GC", datetime(2026, 7, 29), "10-26"),
-        ("GC", datetime(2026, 8, 5), "10-26"),
-        ("GC", datetime(2026, 8, 20), "10-26"),
+        # October gold is listed by CME but not carried by our NT/data setup
+        # (issue #1451), so Aug rolls straight to Dec — which is also where the
+        # liquidity goes.
+        ("GC", datetime(2026, 7, 29), "12-26"),
+        ("GC", datetime(2026, 8, 5), "12-26"),
+        ("GC", datetime(2026, 8, 20), "12-26"),
         ("GC", datetime(2026, 10, 5), "12-26"),
         ("GC", datetime(2026, 12, 5), "02-27"),
-        ("MGC", datetime(2026, 8, 5), "10-26"),
+        ("MGC", datetime(2026, 8, 5), "12-26"),
         ("HG", datetime(2026, 9, 5), "12-26"),
         ("HG", datetime(2026, 8, 5), "09-26"),
         ("MHG", datetime(2026, 9, 5), "12-26"),
@@ -266,3 +269,29 @@ def test_active_instruments_resolve_to_valid_mmyy(base):
     mm, yy = out.split("-")
     assert 1 <= int(mm) <= 12
     assert 0 <= int(yy) <= 99
+
+
+# ---------------------------------------------------------------------------
+# Issue #1451 — gold must never resolve to an October contract
+# ---------------------------------------------------------------------------
+
+_GOLD_TRADEABLE_MONTHS = {2, 4, 6, 8, 12}
+
+
+@pytest.mark.parametrize("base", ["GC", "MGC"])
+def test_issue_1451_gold_never_resolves_to_october(base):
+    """NT rejected 'GC 10-26'/'MGC 10-26' as not found on 2026-08-05.
+
+    October is the thinnest of the six CME-listed gold months and our data
+    setup does not carry it, so a resolver that selects it takes gold offline
+    with 'Instrument not found' on every order.
+    """
+    ref = datetime(2026, 1, 1)
+    end = datetime(2028, 1, 1)
+    while ref < end:
+        month = int(_get_front_month_mmyy(base, ref_date=ref).split("-")[0])
+        assert month in _GOLD_TRADEABLE_MONTHS, (
+            f"{base} on {ref:%Y-%m-%d} resolved to month {month}"
+        )
+        ref += timedelta(days=1)
+
