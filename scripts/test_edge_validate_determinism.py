@@ -654,3 +654,71 @@ def test_pool_break_never_inline_recomputes(monkeypatch):
     assert by_id["winner-004"]["edge_status"] == "discovered"
     # ZERO inline compute calls — the poison winner-004 was deferred, never re-run.
     assert calls.get("winner-004", 0) == 0
+
+
+# --------------------------------------------------------------------------- #
+# Day-clustered block bootstrap CI (#1471) — determinism across worker processes.
+# --------------------------------------------------------------------------- #
+# The CI is computed INSIDE each fork-pool worker (compute_winner_verdict), so any
+# hash-order dependence in the day-cluster grouping would make the same winner score
+# differently in different workers — a verdict that depends on which process drew it.
+# Python randomizes str hashing per interpreter (PYTHONHASHSEED), so dict/set iteration
+# order over day keys is NOT stable across processes; first-seen ordering is.
+
+_CI_CLUSTER_PROFITS = [30.0] * 13 + [30.0] * 13 + [-20.0] * 13
+_CI_CLUSTER_DAYS = ["2026-06-01"] * 13 + ["2026-06-02"] * 13 + ["2026-06-03"] * 13
+
+
+def test_day_cluster_grouping_is_first_seen_order_not_hash_order():
+    """_day_clusters must emit clusters in FIRST-SEEN order.
+
+    Emitting them in dict/set iteration order would be stable within one interpreter and
+    unstable across forked workers under hash randomization — the bootstrap draws integer
+    indices into this list, so a reordered list silently maps draws onto different days.
+    """
+    edge_validate = import_edge_validate_module()
+    profits = [1.0, 2.0, 3.0, 4.0]
+    days = ["2026-06-03", "2026-06-01", "2026-06-03", "2026-06-02"]
+    sums, counts = edge_validate._day_clusters(profits, days)
+    # first-seen order is 06-03, 06-01, 06-02 — NOT sorted, NOT hash order.
+    assert sums == [4.0, 2.0, 4.0], f"clusters not in first-seen order: {sums}"
+    assert counts == [2, 1, 1], f"cluster counts wrong: {counts}"
+    assert sum(counts) == len(profits), "every trade must land in exactly one day cluster"
+
+
+def test_day_clustered_ci_identical_under_different_hash_seeds():
+    """Same inputs → same clustered CI in a fresh interpreter with a different PYTHONHASHSEED.
+
+    This is the cross-process leg of the determinism contract: the fork-pool workers that
+    call compute_expectancy_ci must not disagree with the serial parent about a verdict.
+    """
+    import json
+    import os
+    import subprocess
+
+    edge_validate = import_edge_validate_module()
+    in_process = edge_validate.compute_expectancy_ci(
+        _CI_CLUSTER_PROFITS, days=_CI_CLUSTER_DAYS
+    )
+    assert in_process[1] is not None, "3 day-clusters must still yield a bounded CI"
+
+    scripts_dir = Path(__file__).resolve().parent
+    snippet = (
+        "import json,sys;sys.path.insert(0,%r);import edge_validate as ev;"
+        "print(json.dumps(ev.compute_expectancy_ci(%r, days=%r)))"
+        % (str(scripts_dir), _CI_CLUSTER_PROFITS, _CI_CLUSTER_DAYS)
+    )
+    seen = []
+    for hash_seed in ("0", "12345"):
+        env = dict(os.environ, PYTHONHASHSEED=hash_seed)
+        out = subprocess.run(
+            [sys.executable, "-c", snippet], capture_output=True, text=True, env=env, timeout=120
+        )
+        assert out.returncode == 0, f"subprocess failed (PYTHONHASHSEED={hash_seed}): {out.stderr}"
+        seen.append(tuple(json.loads(out.stdout.strip())))
+
+    assert seen[0] == seen[1], f"clustered CI differs across hash seeds: {seen}"
+    assert seen[0] == tuple(in_process), (
+        f"forked-worker CI {seen[0]} != in-process CI {tuple(in_process)} — a winner's verdict "
+        "must not depend on which process scored it"
+    )
