@@ -131,6 +131,14 @@ describe('GET /api/categories/firm/:firm normalized contract', () => {
     expect(allSql()).toContain("THEN 'Unscored'");
   });
 
+  test('only persisted floor passes can contribute variants, representatives, or Eligible status', async () => {
+    await router.request('/api/categories/firm/apex');
+    expect(allSql()).toContain("w.sl_floor_status = 'pass'");
+    queries.length = 0;
+    await router.request('/api/categories/firm/tradeify');
+    expect(allSql()).toContain("w.sl_floor_status = 'pass'");
+  });
+
   test('unknown firm and phase fail visibly', async () => {
     expect((await router.request('/api/categories/firm/not-a-firm')).status).toBe(400);
     expect((await router.request('/api/categories/firm/apex?phase=bogus')).status).toBe(400);

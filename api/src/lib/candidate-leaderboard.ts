@@ -26,6 +26,8 @@ export interface CandidateLeaderboardRow {
   strategy_type_id: string;
   instrument_id: string;
   winner_mode: string | null;
+  /** Persisted stop-loss floor verdict; candidate view only emits 'pass' rows. */
+  sl_floor_status: 'pass';
   profit_factor: number | string | null;
   max_drawdown: number | string | null;
   best_session: string | null;
@@ -102,6 +104,7 @@ export interface CandidateEntry {
   strategy_type_id: string;
   instrument_id: string;
   winner_mode: string | null;
+  sl_floor_status: 'pass';
   profit_factor: number | null;
   max_drawdown: number | null;
   eval_score: number | null;
@@ -160,6 +163,7 @@ export function toCandidateEntry(row: CandidateLeaderboardRow): CandidateEntry {
     strategy_type_id: row.strategy_type_id,
     instrument_id: row.instrument_id,
     winner_mode: row.winner_mode,
+    sl_floor_status: row.sl_floor_status,
     profit_factor: num(row.profit_factor),
     max_drawdown: num(row.max_drawdown),
     eval_score: num(row.eval_score),

@@ -643,6 +643,8 @@ router.get('/api/categories/firm/:firm', async (c) => {
         JOIN runs r ON r.id = w.run_id
         WHERE w.winner_mode = ${winnerMode}
           AND w.status IN ('discovered', 'validated')
+          -- Fail closed: only current, persisted floor passes may define a deployable category.
+          AND w.sl_floor_status = 'pass'
           AND r.optimization_mode = ${winnerMode}
           ${strategyFilter}
           ${instrumentFilter}
@@ -807,6 +809,8 @@ router.get('/api/categories/firm/:firm', async (c) => {
        AND wfs.account_size = 50000
       WHERE w.status IN ('discovered', 'validated')
         AND w.winner_mode = ${winnerMode}
+        -- Floor failures and unknowns cannot affect counts, representatives, or Eligible status.
+        AND w.sl_floor_status = 'pass'
         AND r.optimization_mode = ${winnerMode}
         ${strategyFilter}
         ${instrumentFilter}

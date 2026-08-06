@@ -689,8 +689,10 @@ const WINNERS_CACHE_TTL = 60_000;
 router.get('/api/winners', async (c) => {
   const status = c.req.query('status');
   const mode = c.req.query('mode');  // V5.1: Filter by winner_mode ('eval' or 'pa')
+  // Fail closed by default: no persisted pass means a winner is not deployable.
+  const includeSubfloor = c.req.query('include_subfloor') === 'true';
 
-  const cacheKey = `${status ?? '*'}|${mode ?? '*'}`;
+  const cacheKey = `${status ?? '*'}|${mode ?? '*'}|${includeSubfloor}`;
   const now = Date.now();
   const cached = _winnersCache.get(cacheKey);
   if (cached && now - cached.ts < WINNERS_CACHE_TTL) {
@@ -723,6 +725,10 @@ router.get('/api/winners', async (c) => {
   // V5.1: Filter by winner mode
   if (mode) {
     query = sql`${query} AND w.winner_mode = ${mode}`;
+  }
+
+  if (!includeSubfloor) {
+    query = sql`${query} AND w.sl_floor_status = 'pass'`;
   }
 
   query = sql`${query} ORDER BY w.created_at DESC LIMIT 100`;
@@ -768,12 +774,18 @@ router.get('/api/winners/:id', async (c) => {
       i.symbol as instrument_symbol,
       i.tick_size,
       i.tick_value,
-      i.family
+      i.family,
+      COALESCE(w.sl_floor_status, 'unknown') AS sl_floor_status,
+      CASE WHEN jsonb_typeof(r.parameters->'sl_ticks') = 'number'
+           THEN (r.parameters->>'sl_ticks')::numeric
+           ELSE NULL END AS sl_ticks,
+      slf.min_sl_ticks
     FROM winners w
     JOIN runs r ON r.id = w.run_id
     LEFT JOIN regimes reg ON reg.id = r.regime_id
     LEFT JOIN strategy_types st ON st.id = w.strategy_type_id
     LEFT JOIN instruments i ON i.id = w.instrument_id
+    LEFT JOIN instrument_sl_floor slf ON slf.instrument_id = w.instrument_id
     WHERE w.id = ${id}
       AND r.optimization_mode = w.winner_mode
   `;
@@ -809,6 +821,14 @@ router.get('/api/winners/:id', async (c) => {
     // Instrument context  
     instrument_symbol: row.instrument_symbol,
     instrument_family: row.family,
+    // Persisted current floor verdict plus the values that produced it. Both numbers
+    // are nullable so consumers can render unknown floors without inventing a pass.
+    sl_floor: {
+      status: row.sl_floor_status,
+      sl_ticks: row.sl_ticks == null ? null : Number(row.sl_ticks),
+      min_sl_ticks: row.min_sl_ticks == null ? null : Number(row.min_sl_ticks),
+    },
+
     tick_size: row.tick_size,
     tick_value: row.tick_value,
     // Regime context
@@ -1403,7 +1423,11 @@ router.get('/api/winners/:id/decision-brief', async (c) => {
                recent_score, recent_score_at::text AS recent_score_at,
                fresh_score, fresh_score_at::text AS fresh_score_at,
                fresh_data_end::text AS fresh_data_end,
-               apex_potential_score, created_at::text AS created_at
+               apex_potential_score, created_at::text AS created_at,
+               COALESCE(sl_floor_status, 'unknown') AS sl_floor_status,
+               CASE WHEN jsonb_typeof(parameters->'sl_ticks') = 'number'
+                    THEN (parameters->>'sl_ticks')::numeric ELSE NULL END AS sl_ticks,
+               (SELECT min_sl_ticks FROM instrument_sl_floor f WHERE f.instrument_id = winners.instrument_id) AS min_sl_ticks
         FROM winners
         WHERE id = ${id}
       `;

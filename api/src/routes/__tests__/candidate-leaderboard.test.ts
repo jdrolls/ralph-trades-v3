@@ -23,6 +23,7 @@ const fixtureRow = {
   strategy_type_id: 'donchian_long',
   instrument_id: 'CL.v.0',
   winner_mode: 'pa',
+  sl_floor_status: 'pass',
   profit_factor: '1.85',
   max_drawdown: '-1200.5',
   best_session: 'RTH',

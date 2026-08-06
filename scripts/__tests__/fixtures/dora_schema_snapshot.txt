@@ -317,6 +317,7 @@ candidate_leaderboard|scored_at|timestamp without time zone
 candidate_leaderboard|session_grid_version|integer
 candidate_leaderboard|session_oos_pvalue|double precision
 candidate_leaderboard|session_verdict_kind|character varying
+candidate_leaderboard|sl_floor_status|character varying
 candidate_leaderboard|stale_session|boolean
 candidate_leaderboard|strategy_type_id|text
 candidate_leaderboard|trades_per_tradeable_day|double precision
@@ -1528,6 +1529,8 @@ winners|session_verdict_kind|character varying
 winners|sessions_tried|integer
 winners|sharpe_ratio|real
 winners|sheets_row_id|text
+winners|sl_floor_checked_at|timestamp with time zone
+winners|sl_floor_status|character varying
 winners|status|text
 winners|strategy_type_id|text
 winners|trades_per_tradeable_day|double precision

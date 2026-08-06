@@ -24,6 +24,7 @@ const winner: WinnerDecisionRow = {
   fresh_score: 88.2, fresh_score_at: '2026-07-15T11:00:47Z',
   fresh_data_end: '2026-07-15T00:00:00Z', apex_potential_score: 97.9,
   created_at: '2026-04-01T00:00:00Z',
+  sl_floor_status: 'pass',
 };
 const benchVerified: DecisionSeatRow = {
   id: 321, sim_account_id: 51, account_name: 'Bench-1', role: 'bench',
@@ -185,6 +186,52 @@ describe('canonical L0-L3 decision matrix', () => {
     expect(result.verification.stages[2].status).toBe('passed');
     expect(result.verification.seats.map((s) => s.execution_status)).toEqual(['execution_verified', 'exec_failed']);
     expect(result.verification.seats[1].fail_reason).toBe('P&L gap');
+  });
+});
+
+describe('#1460 stop-loss floor deployment gate', () => {
+  test('failed floor leads all blockers and suppresses deployment despite capacity and critical blockers', () => {
+    const result = brief({
+      winner: {
+        instrument_id: 'GC.v.0', sl_floor_status: 'fail', sl_ticks: 2, min_sl_ticks: 14,
+        recent_score: 0,
+      },
+      firm: { ...firm!, available_account_count: 0, recommended_account: null },
+      invariantEnforced: false,
+    });
+
+    expect(result.blockers[0]).toMatchObject({ code: 'sub_floor', severity: 'critical' });
+    expect(result.blockers[0].message).toContain('sl_ticks=2 is below the 14-tick floor for GC.v.0');
+    expect(result.blockers.map((blocker) => blocker.code)).toEqual(expect.arrayContaining([
+      'sub_floor', 'no_available_account', 'promotion_guard_unavailable', 'promotion_cap_blocked',
+    ]));
+    expect(result.deployment.eligible).toBe(false);
+    expect(result.next_action.kind).toBe('none');
+  });
+
+  test('unknown floor fails closed with an explicit unknown-floor blocker', () => {
+    const result = brief({ winner: { sl_floor_status: 'unknown' } });
+
+    expect(result.blockers[0]).toMatchObject({ code: 'sub_floor', severity: 'critical' });
+    expect(result.blockers[0].message).toContain('Stop-loss floor unknown');
+    expect(result.blockers[0].message).toContain('fail-closed');
+    expect(result.deployment.eligible).toBe(false);
+  });
+
+  test('passed floor does not add a blocker or alter otherwise eligible deployment', () => {
+    const result = brief({ winner: { sl_floor_status: 'pass' } });
+
+    expect(result.blockers.some((blocker) => blocker.code === 'sub_floor')).toBe(false);
+    expect(result.deployment.eligible).toBe(true);
+    expect(result.next_action.kind).toBe('review_deployment');
+  });
+
+  test.each([undefined, null])('missing floor status %p is treated as unknown and fails closed', (sl_floor_status) => {
+    const result = brief({ winner: { sl_floor_status } });
+
+    expect(result.blockers[0]).toMatchObject({ code: 'sub_floor', severity: 'critical' });
+    expect(result.blockers[0].message).toContain('fail-closed');
+    expect(result.deployment.eligible).toBe(false);
   });
 });
 

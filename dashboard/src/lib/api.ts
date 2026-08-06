@@ -151,6 +151,11 @@ export interface Winner {
   instrument_family?: string;
   tick_size?: number;
   tick_value?: number;
+  sl_floor?: {
+    status: 'pass' | 'fail' | 'unknown';
+    sl_ticks: number | null;
+    min_sl_ticks: number | null;
+  };
   apex_phase1_avg_days?: number;
   apex_phase2_avg_days?: number;
   apex_phase3_avg_days?: number;
