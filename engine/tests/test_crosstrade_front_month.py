@@ -26,15 +26,14 @@ from src.crosstrade.trading import _get_front_month_mmyy
         ("ES",  datetime(2026, 5, 19), "06-26"),
         ("NQ",  datetime(2026, 5, 19), "06-26"),
         ("ES",  datetime(2026, 6, 15), "09-26"),  # June expired Jun 14
-        # _BIMONTHLY = Gold {2,4,6,8,10,12}
+        # _BIMONTHLY = Gold {2,4,6,8,10,12}; first notice day is before delivery.
         ("GC",  datetime(2026, 5, 19), "06-26"),
-        ("GC",  datetime(2026, 6, 15), "08-26"),
         # _SILVER {3,5,7,9,12}; rolls before delivery month.
         ("SI",  datetime(2026, 5, 19), "07-26"),  # May expired before delivery month
         ("SI",  datetime(2026, 7, 7),  "09-26"),  # July expired before delivery month
         # _COPPER {3,5,7,9,12} — same metals cycle as silver (issue #411)
-        ("HG",  datetime(2026, 5, 19), "07-26"),  # May expired May 14
-        ("HG",  datetime(2026, 5, 10), "05-26"),
+        ("HG",  datetime(2026, 5, 19), "07-26"),  # May delivery has begun
+        ("HG",  datetime(2026, 5, 10), "07-26"),
         # Monthly fallback: every month valid, expire ~25th of prior month
         ("MCL", datetime(2026, 5, 19), "07-26"),  # CL/MCL has _MONTHLY_EARLY_ROLL_DAYS=7 → rolls May 18 (25-7=18)
         ("NG",  datetime(2026, 5, 19), "06-26"),  # NG: no early-roll, May 19 < May 25
@@ -44,6 +43,50 @@ from src.crosstrade.trading import _get_front_month_mmyy
 )
 def test_cycle_membership_representative_cases(base, ref, expected):
     assert _get_front_month_mmyy(base, ref_date=ref) == expected
+
+
+# ---------------------------------------------------------------------------
+# Issue #1449 — physically-delivered gold and copper roll before delivery
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "base, ref, expected",
+    [
+        ("GC", datetime(2026, 6, 5), "08-26"),
+        ("GC", datetime(2026, 7, 10), "08-26"),
+        ("GC", datetime(2026, 7, 29), "10-26"),
+        ("GC", datetime(2026, 8, 5), "10-26"),
+        ("GC", datetime(2026, 8, 20), "10-26"),
+        ("GC", datetime(2026, 10, 5), "12-26"),
+        ("GC", datetime(2026, 12, 5), "02-27"),
+        ("MGC", datetime(2026, 8, 5), "10-26"),
+        ("HG", datetime(2026, 9, 5), "12-26"),
+        ("HG", datetime(2026, 8, 5), "09-26"),
+        ("MHG", datetime(2026, 9, 5), "12-26"),
+    ],
+)
+def test_physically_delivered_gold_and_copper_roll_before_delivery(base, ref, expected):
+    assert _get_front_month_mmyy(base, ref_date=ref) == expected
+
+
+_PHYSICALLY_DELIVERED_SYMBOLS = (
+    "GC", "MGC", "SI", "SIL", "HG", "MHG", "PL", "CL", "MCL", "NG",
+)
+
+
+@pytest.mark.parametrize("base", _PHYSICALLY_DELIVERED_SYMBOLS)
+def test_issue_1449_physical_delivery_never_resolves_current_delivery_month(base):
+    """First notice day precedes delivery, so a delivery-month contract is unsafe."""
+    ref = datetime(2026, 1, 1)
+    end = datetime(2027, 1, 1)
+    while ref < end:
+        resolved = _get_front_month_mmyy(base, ref_date=ref)
+        delivery_month, delivery_year = map(int, resolved.split("-"))
+        assert (2000 + delivery_year, delivery_month) > (ref.year, ref.month), (
+            f"{base} on {ref:%Y-%m-%d} -> {resolved} has already entered delivery"
+        )
+        ref += timedelta(days=1)
 
 
 # ---------------------------------------------------------------------------
@@ -124,28 +167,26 @@ def test_si_listed_months_roll_before_delivery_month(ref, expected):
 @pytest.mark.parametrize(
     "ref, expected",
     [
-        # Early January: Jan/Feb are not listed → front is March (quarterly-style
-        # roll, March front until ~Mar 14). Naive monthly fallback would have
-        # returned "02-26" (a non-existent Feb metals contract) — the #411 bug.
+        # Jan/Feb are not listed, and first notice day is before March delivery.
         (datetime(2026, 1, 5),   "03-26"),
         (datetime(2026, 1, 31),  "03-26"),
-        # March front until Mar 14, then rolls to May (April/June not listed).
-        (datetime(2026, 3, 14),  "03-26"),
+        # March delivery has begun, so April must resolve to the listed May contract.
+        (datetime(2026, 3, 14),  "05-26"),
         (datetime(2026, 3, 15),  "05-26"),
-        # April is not a listed month — must show May, never "04-26"/"06-26".
+        # April is not a listed month — May remains front until its notice period.
         (datetime(2026, 4, 10),  "05-26"),
-        # May front until May 14, then July (June not listed).
-        (datetime(2026, 5, 14),  "05-26"),
+        # May delivery has begun, so the listed July contract is front.
+        (datetime(2026, 5, 14),  "07-26"),
         (datetime(2026, 5, 15),  "07-26"),
-        (datetime(2026, 6, 30),  "07-26"),  # June not listed → still July
-        # August not listed → September.
+        (datetime(2026, 6, 30),  "09-26"),  # July notice period has begun
+        # August is not listed — September remains front until its notice period.
         (datetime(2026, 8, 1),   "09-26"),
-        # September front until Sep 14, then December (Oct/Nov not listed).
-        (datetime(2026, 9, 14),  "09-26"),
+        # September delivery has begun, so December is front.
+        (datetime(2026, 9, 14),  "12-26"),
         (datetime(2026, 9, 15),  "12-26"),
-        (datetime(2026, 11, 1),  "12-26"),  # Oct/Nov not listed → still December
-        # December front until Dec 14, then wrap to next year's March.
-        (datetime(2026, 12, 14), "12-26"),
+        (datetime(2026, 11, 1),  "12-26"),  # October/November are not listed
+        # December delivery has begun, so the resolver wraps to March.
+        (datetime(2026, 12, 14), "03-27"),
         (datetime(2026, 12, 15), "03-27"),
     ],
 )
@@ -166,6 +207,45 @@ def test_metals_never_resolve_to_unlisted_month(base, listed):
         mm = int(out.split("-")[0])
         assert mm in listed, f"{base} on {d:%Y-%m-%d} -> {out} (month {mm} not listed)"
         d = d + timedelta(days=1)
+
+
+# ---------------------------------------------------------------------------
+# Regression guard — settlement conventions unchanged by issue #1449.
+# Expected resolutions were captured from the pre-fix resolver.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "base, ref, expected",
+    [
+        ("SI", datetime(2026, 1, 5), "03-26"),
+        ("SI", datetime(2026, 6, 15), "07-26"),
+        ("SI", datetime(2026, 9, 5), "12-26"),
+        ("SI", datetime(2026, 12, 5), "03-27"),
+        ("PL", datetime(2026, 1, 5), "04-26"),
+        ("PL", datetime(2026, 6, 15), "07-26"),
+        ("PL", datetime(2026, 9, 5), "10-26"),
+        ("PL", datetime(2026, 12, 5), "01-27"),
+        ("ES", datetime(2026, 1, 5), "03-26"),
+        ("ES", datetime(2026, 6, 15), "09-26"),
+        ("ES", datetime(2026, 9, 5), "09-26"),
+        ("ES", datetime(2026, 12, 5), "12-26"),
+        ("NQ", datetime(2026, 1, 5), "03-26"),
+        ("NQ", datetime(2026, 6, 15), "09-26"),
+        ("NQ", datetime(2026, 9, 5), "09-26"),
+        ("NQ", datetime(2026, 12, 5), "12-26"),
+        ("MCL", datetime(2026, 1, 5), "02-26"),
+        ("MCL", datetime(2026, 6, 15), "07-26"),
+        ("MCL", datetime(2026, 9, 5), "10-26"),
+        ("MCL", datetime(2026, 12, 5), "01-27"),
+        ("ZF", datetime(2026, 1, 5), "03-26"),
+        ("ZF", datetime(2026, 6, 15), "09-26"),
+        ("ZF", datetime(2026, 9, 5), "09-26"),
+        ("ZF", datetime(2026, 12, 5), "12-26"),
+    ],
+)
+def test_issue_1449_preserves_other_instruments(base, ref, expected):
+    assert _get_front_month_mmyy(base, ref_date=ref) == expected
 
 
 # ---------------------------------------------------------------------------
