@@ -2,6 +2,15 @@
 
 > Split out of [`AGENTS.md`](../AGENTS.md) (issue [#1043](https://github.com/jdrolls/ralph-trades-v3/issues/1043)) so the entry-point file stays under OpenAI Codex's 32 KiB read window. Nothing here is deleted — it is the full feature history that previously lived inline in AGENTS.md. Current operational content (Quick Start, Review guidelines, key files, VPS ops, gotchas) remains in AGENTS.md.
 
+## 2026-08-05 IssueChain Treasury-roll wrap-up
+
+One scoped issue shipped in this loop:
+
+- **#1453 / PR #1457:** ZN, ZB, ZF, ZT, and UB now use their own
+  `{3,6,9,12}` delivery cycle and roll after the 25th of the preceding month,
+  keeping the live executor out of a Treasury contract's delivery window while
+  preserving the equity-index roll schedule.
+
 ## 2026-08-05 IssueChain reliability wrap-up
 
 Five scoped issues shipped in this loop:
