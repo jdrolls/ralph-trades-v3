@@ -198,6 +198,15 @@ def _bootstrap_cluster_means(day_sums, day_counts, n_boot, seed):
         return sorted(out)
 
 
+def _percentile_low(boot_list, confidence, n_boot):
+    """Lower percentile bound of a SORTED bootstrap distribution (shared by both units)."""
+    alpha = (1.0 - confidence) / 2.0
+    lo_idx = int(alpha * n_boot)
+    if lo_idx >= n_boot:
+        lo_idx = n_boot - 1
+    return float(boot_list[lo_idx])
+
+
 def compute_expectancy_ci(
     profits,
     confidence: float = DEFAULT_CI_CONFIDENCE,
@@ -222,6 +231,14 @@ def compute_expectancy_ci(
     regime's echo and leaves genuinely day-diverse samples alone (a sample with one trade
     per day resamples identically either way), so borderline cases fall to DEFER through the
     existing CI>0 gate rather than through a blunt higher n floor.
+
+    ONE-SIDED: `ci_low` under `days` is the LOWER of the clustered and i.i.d. bounds. A
+    cluster bootstrap resolves only BETWEEN-day variance, so it is NARROWER than i.i.d.
+    whenever day means are homogeneous relative to within-day noise — which would turn this
+    into a gate loosening (validating what the current gate rejects). Taking the minimum
+    keeps the change strictly one-directional: it can DEFER/REJECT more, never validate
+    more. Both AC shapes are unaffected — an autocorrelated sample's clustered bound IS the
+    lower one, and a day-diverse sample's two bounds are equal.
 
     Fail-safe inputs: an empty list, or any non-finite (NaN/inf/None) value, yields
     (None, None, 0) — a missing/uncomputable mark must DEFER, never pass. A single trade
@@ -268,14 +285,31 @@ def compute_expectancy_ci(
             # One trading day = one regime observation. Between-day variance is unestimable →
             # fail-safe (strictly more conservative than the tight i.i.d. interval it replaces).
             return (mean, None, n)
-        boot_list = _bootstrap_cluster_means(day_sums, day_counts, n_boot, seed)
+        # ONE-SIDED CONSERVATISM (#1471): take the LOWER of the two lower bounds.
+        #
+        # A cluster bootstrap resolves only BETWEEN-day variance, so it is not uniformly wider
+        # than the i.i.d. one — when day means are homogeneous relative to within-day noise it
+        # is NARROWER. Measured: 10 days x 10 trades of [+105, -95] (every day's mean exactly
+        # +5, per-trade swing +-100) gives i.i.d. ci_low=-15.0 (REJECT) and pure-clustered
+        # ci_low=+5.0 (PASS). That inversion would make this change a gate LOOSENING —
+        # validating strategies the current gate rejects — which #1471 never asked for and
+        # which nothing downstream is expecting.
+        #
+        # So the gate enforces the more conservative envelope of the two resampling units. It
+        # can only ever DEFER/REJECT more than today, never validate more, which keeps the
+        # asymmetry the rest of this file already runs on (pessimistic slippage tier,
+        # worst-case TP fill, fail-safe DEFER on every uncomputable mark). The ACs still hold
+        # exactly: an autocorrelated sample widens (the clustered bound is the lower one), and
+        # a day-diverse sample is untouched (with one trade per day the two bounds are equal).
+        ci_low_clustered = _percentile_low(
+            _bootstrap_cluster_means(day_sums, day_counts, n_boot, seed), confidence, n_boot
+        )
+        ci_low_iid = _percentile_low(
+            _bootstrap_iid_means(vals, n_boot, seed), confidence, n_boot
+        )
+        return (mean, min(ci_low_clustered, ci_low_iid), n)
 
-    alpha = (1.0 - confidence) / 2.0
-    lo_idx = int(alpha * n_boot)
-    if lo_idx >= n_boot:
-        lo_idx = n_boot - 1
-    ci_low = float(boot_list[lo_idx])
-    return (mean, ci_low, n)
+    return (mean, _percentile_low(boot_list, confidence, n_boot), n)
 
 
 def decide_edge_verdict(

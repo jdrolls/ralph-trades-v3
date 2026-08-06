@@ -118,3 +118,54 @@ def test_split_with_days_keeps_oos_keys_aligned_and_wrapper_keeps_arity():
     assert edge_validate.split_oos_insample(trades, boundary) == (
         oos_profits, insample_profits, bad_mark
     ), "the legacy wrapper must retain its exact three-member caller contract"
+
+
+# --------------------------------------------------------------------------- #
+# One-sided conservatism (#1471): clustering may only ever TIGHTEN the gate.
+# --------------------------------------------------------------------------- #
+# A cluster bootstrap resolves only BETWEEN-day variance, so it is NOT uniformly wider than
+# the i.i.d. one. Without the min() envelope these tests fail — the clustered bound alone
+# reads +5.0 on the homogeneous-day sample below and would VALIDATE a strategy the current
+# gate rejects, turning #1471 into a gate loosening nobody asked for.
+
+def test_homogeneous_day_means_cannot_loosen_the_gate():
+    """The measured inversion case: every day's mean is +5, per-trade swing is +-100.
+
+    Pure day-clustering sees zero between-day variance -> ci_low=+5.0 -> PASS, while the
+    i.i.d. bound is -15.0 -> REJECT. The gate must keep rejecting.
+    """
+    profits = ([105.0, -95.0] * 5) * 10
+    days = ["2026-06-%02d" % (i // 10 + 1) for i in range(100)]
+    iid = edge_validate.compute_expectancy_ci(profits)
+    clustered = edge_validate.compute_expectancy_ci(profits, days=days)
+    assert iid[1] < 0, "control: the i.i.d. bound must reject this sample"
+    assert clustered[1] <= iid[1], (
+        "clustering must never produce a LOOSER bound than i.i.d. — that would validate "
+        "strategies the current gate rejects"
+    )
+    assert clustered[1] <= 0, "the sample must still fail the CI>0 gate after clustering"
+
+
+def test_clustered_bound_never_exceeds_iid_bound_across_random_samples():
+    """Property sweep: over many day/size/noise shapes, clustered ci_low <= i.i.d. ci_low.
+
+    One-directional by construction is the whole safety argument for shipping this without a
+    fleet-wide re-score first: the change can DEFER or REJECT more, never validate more.
+    """
+    import random
+
+    rng = random.Random(42)
+    violations = []
+    for _ in range(200):
+        profits = []
+        days = []
+        for day_idx in range(rng.randint(2, 12)):
+            day_mean = rng.gauss(rng.choice([-20.0, 0.0, 5.0, 40.0]), 15.0)
+            for _ in range(rng.randint(1, 8)):
+                profits.append(day_mean + rng.gauss(0.0, rng.choice([1.0, 30.0, 120.0])))
+                days.append("d%02d" % day_idx)
+        iid = edge_validate.compute_expectancy_ci(profits)
+        clustered = edge_validate.compute_expectancy_ci(profits, days=days)
+        if iid[1] is not None and clustered[1] is not None and clustered[1] > iid[1] + 1e-12:
+            violations.append((clustered[1], iid[1], len(profits), len(set(days))))
+    assert not violations, f"clustered bound exceeded the i.i.d. bound on {len(violations)} samples: {violations[:3]}"
