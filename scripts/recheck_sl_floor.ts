@@ -19,11 +19,11 @@ type TransitionCounts = {
 
 function connectionString(): string {
   const { POSTGRES_HOST: host, POSTGRES_PORT: port, POSTGRES_DB: database, POSTGRES_USER: user, POSTGRES_PASSWORD: password } = process.env;
-  if (host && port && database && user && password) {
-    return `postgres://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${host}:${port}/${database}`;
+  if (host && database && user && password) {
+    return `postgres://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${host}:${port || '5432'}/${database}`;
   }
   if (process.env.DATABASE_URL) return process.env.DATABASE_URL;
-  throw new Error('DATABASE_URL or POSTGRES_HOST/PORT/DB/USER/PASSWORD is required');
+  throw new Error('DATABASE_URL or POSTGRES_HOST/DB/USER/PASSWORD is required (POSTGRES_PORT defaults to 5432)');
 }
 
 function count(value: unknown): number {

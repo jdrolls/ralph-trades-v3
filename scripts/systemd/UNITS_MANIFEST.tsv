@@ -48,6 +48,8 @@ ralph-live-eval.timer	live	daily live-vs-backtest strategy evaluation, enabled o
 ralph-prop-farm-balance.timer	live	prop-farm account balance refresh, enabled on ralph-live
 ralph-stats-refresh.timer	live	dashboard stats materialisation refresh, enabled on ralph-live
 ralph-winner-reeval.timer	live	winner degradation re-evaluation, enabled on ralph-live
+ralph-sl-floor-recheck.timer	live	daily winner stop-loss floor recheck after re-evaluation, 23:45 UTC (#1460)
+ralph-contract-preflight.timer	live	operator-activated contract-resolution broker preflight, 12:45 UTC weekdays (#1455)
 ralph-engine-onfailure.service	discovery	OnFailure= handler target for ralph-engine; install-only, never enabled (timer-less service)
 diff-live-vs-bt-bars.timer	none	ad-hoc live-vs-backtest bar differ; installed on no box, run by hand
 ralph-campaign-capacity-measure.timer	none	installed on ralph-live but deliberately disabled; arm manually after a reviewed dry-run

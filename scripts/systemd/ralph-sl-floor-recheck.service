@@ -1,0 +1,32 @@
+[Unit]
+Description=Ralph Stop-Loss Floor Recheck (issues #1460, #1465) — persist winner floor verdicts after daily re-evaluation
+Documentation=https://github.com/jdrolls/ralph-trades-v3/issues/1460
+After=network.target postgresql.service
+# Source specs: GitHub issues #1460 and #1465.
+#
+# Recomputes persisted winners.sl_floor_status against instrument_sl_floor after
+# ralph-winner-reeval. The wrapper alerts only when the recheck fails or a winner
+# newly fails the configured stop-loss floor; ordinary no-change runs are silent.
+#
+# BOX: ralph-live — the money-path DB this queries is local there, so this must
+# not run on ralph-discovery.
+#
+# Environment and checkout paths use %h, never a baked absolute home path. A
+# test enforces this so the unit remains valid for the live-box account.
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3
+# Fail loud on a missing env file (no leading `-`): DB and notification credentials
+# live in engine/.env on ralph-live, and proceeding without them would hide a failed
+# money-path floor recheck.
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
+# Wrapper applies gotcha #81 exit capture, validates JSON counts, and sends any
+# exception alert exclusively through scripts/notify.sh.
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/sl-floor-recheck.sh
+# One bounded PostgreSQL recheck plus an optional notification. Steady-state is
+# short; 600s provides generous slack without allowing an unbounded stuck run.
+TimeoutStartSec=600
+# NO [Install] section — driven exclusively by the timer (enable the TIMER, not
+# the service), matching ralph-schema-snapshot-refresh.service.
+# Manual one-off: systemctl --user start ralph-sl-floor-recheck.service
