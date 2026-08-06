@@ -910,3 +910,54 @@ def test_appeal_ci_must_be_STRICTLY_stricter_than_the_first_bar():
         capture_output=True, text=True)
     assert proc.returncode != 0
     assert "STRICTLY GREATER" in proc.stderr
+
+
+def test_worker_crash_on_an_appeal_never_launders_it_to_discovered():
+    """A compute crash must not be a promotion path.
+
+    _compute_error_defer is the WORKER-POOL exception path and builds its own
+    result dict. Emitting a bare 'discovered' there would drop a rejected winner
+    into the un-gated pool, where the next nightly drain re-scores it at the LAX
+    0.95 bar — bypassing both the one-shot bound and the stricter bar — and would
+    null the oos_trade_count the ripeness test falls back on.
+    """
+    db = _FakeDB()
+    r = ev._compute_error_defer(_rejected(), RuntimeError("worker died"))
+    assert r["edge_status"] == "edge_rejected"      # NOT 'discovered'
+    assert r["is_appeal"] is True
+    assert r["appeal_consumed"] is False
+    assert ev.persist_result(db, r, dry_run=False) is False
+    assert db.calls == []                            # and nothing was written
+
+
+def test_worker_crash_on_a_discovered_winner_is_unchanged():
+    db = _FakeDB()
+    r = ev._compute_error_defer(_rejected(edge_status="discovered"), RuntimeError("boom"))
+    assert r["edge_status"] == "discovered"
+    assert r["is_appeal"] is False
+    assert ev.persist_result(db, r, dry_run=False) is True
+    assert len(db.calls) == 1
+
+
+def test_a_producer_that_omits_is_appeal_is_refused_not_silently_written():
+    db = _FakeDB()
+    r = {"winner_id": "w", "edge_status": "discovered", "oos_expectancy": None,
+         "oos_ci_low": None, "oos_trade_count": None}          # no 'is_appeal'
+    with pytest.raises(RuntimeError) as exc:
+        ev.persist_result(db, r, dry_run=False)
+    assert "no 'is_appeal' key" in str(exc.value)
+    assert db.calls == []
+
+
+def test_every_result_dict_producer_declares_is_appeal(monkeypatch):
+    """Enumerates the producers so a future one cannot forget the field."""
+    monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"error": "no data"})
+    produced = [
+        ev.compute_winner_verdict(_rejected(), _AppealArgs(), 0.10),
+        ev.compute_winner_verdict(_rejected(edge_status="discovered"), _AppealArgs(), 0.10),
+        ev._compute_error_defer(_rejected(), RuntimeError("x")),
+        ev._compute_error_defer(_rejected(edge_status="discovered"), RuntimeError("x")),
+    ]
+    for r in produced:
+        assert "is_appeal" in r, f"producer omitted is_appeal: {r.get('reason')}"
+        assert "appeal_consumed" in r

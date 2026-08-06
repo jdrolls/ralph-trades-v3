@@ -811,7 +811,19 @@ def persist_result(db, r: dict, dry_run: bool) -> bool:
     could never become ripe — a receding horizon that no test of the verdict logic
     alone would catch.
     """
-    if r.get("is_appeal") and not r.get("appeal_consumed"):
+    # Defense in depth: every result-dict producer MUST declare whether it is an
+    # appeal. A producer that forgets the key would otherwise inherit the falsy
+    # default and quietly write a rejected winner back to 'discovered' — the
+    # laundering this guard exists to stop. Raising here is contained by the
+    # per-winner SAVEPOINT (counted as one error, run continues) and is loud;
+    # silently trusting the default is neither.
+    if "is_appeal" not in r:
+        raise RuntimeError(
+            f"edge_validate: verdict for winner {r.get('winner_id')} carries no 'is_appeal' key — "
+            f"a result-dict producer skipped the #1473 appeal fields. Refusing to persist a "
+            f"verdict whose appeal status is unknown."
+        )
+    if r["is_appeal"] and not r.get("appeal_consumed"):
         return False
     _persist(
         db, r["winner_id"], r["edge_status"], r["oos_expectancy"],
@@ -1119,16 +1131,27 @@ def _load_winners(db, args, appeals_enabled: bool = True):
 
 def _compute_error_defer(winner: dict, error) -> dict:
     wid = str(winner["id"])
+    # #1473 — this is the WORKER-POOL exception path (a crashed child, a broken pool).
+    # It builds its own result dict, so it must carry the appeal fields independently:
+    # emitting a bare 'discovered' here would DOWNGRADE a rejected winner into the
+    # un-gated pool, where the next nightly drain re-scores it at the LAX 0.95 bar —
+    # bypassing both the one-shot bound and the stricter-bar rule — and would null the
+    # oos_trade_count that the ripeness test falls back on. A compute crash must never
+    # be a promotion path.
+    is_appeal = winner.get("edge_status") == "edge_rejected"
     return {
         "winner_id": wid,
         "strategy_type": winner.get("strategy_type_id"),
         "instrument": winner.get("instrument_id"),
-        "edge_status": "discovered",
+        "edge_status": "edge_rejected" if is_appeal else "discovered",
         "reason": f"defer: compute exception: {error}",
         "oos_expectancy": None,
         "oos_ci_low": None,
         "oos_trade_count": None,
         "error": str(error),
+        "is_appeal": is_appeal,
+        "appeal_consumed": False,
+        "appeal_ci_confidence": None,
         "is_error_defer": True,
     }
 
