@@ -227,6 +227,44 @@ function completionProjection(exact: Array<{ key: string; candidate_backed: bool
 }
 
 /**
+ * Liveness of the independent reverse-check producer itself
+ * (`scripts/campaign_reverse_checks.py`), evaluated fail-closed.
+ *
+ * The producer is the campaign's answer to "did each daily job actually run?" — and it was
+ * exempt from its own question. It last wrote a receipt 2026-07-23 and went silent for 12
+ * days with its timer disabled; the surface named no stop condition and no alert for it, so
+ * the only trace was `remediation.reasons: ['reverse_check_receipt_stale']`, surfaced as
+ * `issue_1097_remediation_or_canary_unavailable` — a dead watchdog misattributed to missing
+ * canary evidence. Absence of a receipt is never a pass.
+ */
+function reverseCheckLiveness(receipt: Record<string, any> | undefined, now: Date) {
+  // The receipt's `checks` column can arrive as jsonb (array) or as text; an
+  // empty or unreadable payload is not proof that the independent suite ran.
+  let receiptChecks: unknown = receipt?.checks;
+  if (typeof receiptChecks === 'string') {
+    try { receiptChecks = JSON.parse(receiptChecks); } catch { receiptChecks = null; }
+  }
+  const runAt = asDate(receipt?.run_at);
+  const age_hours = runAt ? Math.round(((now.getTime() - runAt.getTime()) / 3_600_000) * 10) / 10 : null;
+  const check_count = Array.isArray(receiptChecks) ? receiptChecks.length : null;
+  // A future-dated receipt beyond clock skew is corrupt evidence, not a late run. It reads
+  // as its own reason because `receipt_stale` alongside a NEGATIVE age_hours is the same
+  // misattribution this check exists to remove — `ageIsFresh` bounds both directions, so
+  // without the explicit branch a 2036 row would be reported as "stale".
+  const runAtInFuture = !!runAt && now.getTime() - runAt.getTime() < -MAX_CLOCK_SKEW_MS;
+  const reason = !receipt ? 'receipt_missing'
+    : !runAt ? 'receipt_run_at_unparseable'
+      : !Array.isArray(receiptChecks) || receiptChecks.length === 0 ? 'receipt_checks_unreadable'
+        : runAtInFuture ? 'receipt_run_at_in_future'
+          : !ageIsFresh(receipt.run_at, now) ? 'receipt_stale' : 'ok';
+  // Receipt status is intentionally not a liveness input: individual reverse checks
+  // already report degradation; this check prevents the producer itself going silent.
+  return { ok: reason === 'ok', evidence: { receipt_id: receipt?.id ?? null,
+    run_at: nullableString(receipt?.run_at), producer_status: nullableString(receipt?.status), check_count,
+    age_hours, max_age_hours: MAX_FRESHNESS_HOURS, reason } };
+}
+
+/**
  * #1097 remediation/canary evidence, evaluated fail-closed.
  *
  * This was a hardcoded `unavailable_by_dependency` placeholder while #1097 was an open
@@ -375,6 +413,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
   const observeOnly = latestPlan?.mode === 'observe';
   const activation = activationProjection(input);
   const remediation = remediationProjection(input, now);
+  const reverseCheckProducerLiveness = reverseCheckLiveness(input.reverse_check, now);
   const mutationRows = input.daily_mutations ?? [];
   const mutationDays = mutationRows.map((row) => ({
     trading_date: String(row.trading_date ?? ''), mutations: number(row.mutations),
@@ -411,6 +450,8 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
   const lowFrequencyShareDelta = lowFrequencyShare === null ? null : lowFrequencyShare - LOW_FREQUENCY_SHARE_LIMIT;
   const checks = [
     { id: 'producer_freshness_max_age_26h', blocking: true, ok: producerFresh, evidence: { producers: freshness, max_age_hours: MAX_FRESHNESS_HOURS } },
+    { id: 'campaign_reverse_check_producer_fresh', blocking: true, ok: reverseCheckProducerLiveness.ok,
+      evidence: reverseCheckProducerLiveness.evidence },
     { id: 'controller_exactly_one_plan_per_mountain_cycle', blocking: true, ok: exactControllerCycles, evidence: { cycle_runs: Object.fromEntries(cycleCounts), duplicate_cycle: duplicateCycle } },
     { id: 'ledger_counters_zero', blocking: true, ok: auditTotal === 0, evidence: { counters: audit ?? null, total: auditTotal } },
     { id: 'controller_mutations_per_day_at_most_10', blocking: true, ok: controllerMutationsWithinCap, evidence: { daily_mutations: mutationDays, max: MAX_CONTROLLER_MUTATIONS_PER_DAY } },
@@ -465,6 +506,9 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
   ];
   const alertId: Record<string, string> = {
     producer_freshness_max_age_26h: 'stale_or_missing_producer_evidence',
+    // Before this, a dead producer surfaced only as issue_1097_remediation_or_canary_unavailable,
+    // misattributing a silent watchdog to missing canary evidence.
+    campaign_reverse_check_producer_fresh: 'campaign_reverse_check_producer_silent',
     controller_exactly_one_plan_per_mountain_cycle: 'duplicate_controller_cycle',
     ledger_counters_zero: 'ledger_audit_divergence',
     certification_current_fingerprint_evidence_provenance: 'certificate_without_current_fingerprint_evidence',
@@ -511,6 +555,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       cycle_runs: Object.fromEntries(cycleCounts) },
     reverse_audit: { counters: audit ?? null, fresh_at_response_time: true },
     reverse_check: input.reverse_check ?? null,
+    reverse_check_liveness: { ...reverseCheckProducerLiveness.evidence, ok: reverseCheckProducerLiveness.ok },
     capacity: { configured_numbered_accounts: number(observedCapacity.configured_numbered_accounts),
       active_bench_accounts: number(observedCapacity.active_bench_accounts), occupied_active_bench_seats: number(observedCapacity.occupied_active_bench_seats),
       cold_spares: number(observedCapacity.cold_spares), safe_capacity_ceiling: observedCapacity.safe_capacity_ceiling ?? null,
