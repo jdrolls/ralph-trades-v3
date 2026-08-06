@@ -128,6 +128,25 @@ def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None)
     return f"{valid_months[0]:02d}-{(year + 1) % 100:02d}"
 
 
+def _instrument_for_nt(instrument_id: str, ref_date: Optional[datetime] = None) -> str:
+    """Resolve a Ralph instrument ID to the NinjaTrader contract string.
+
+    Ralph: 'ES.v.0' -> NinjaTrader: 'ES 09-26'
+
+    This module-level production helper is intentionally shared by execution
+    callers and operational preflights, so a monitor cannot independently
+    reimplement (and accidentally disagree with) front-month selection.
+
+    Deliberately does NOT validate its input. `flatten_position()` resolves
+    through this helper, and that is an emergency path — a malformed ID must
+    degrade to a broker rejection the caller can handle, never to an exception
+    raised out of a flatten. Callers that want strictness validate up front;
+    `contract_preflight.py` does exactly that.
+    """
+    base = instrument_id.removesuffix(".v.0")
+    return f"{base} {_get_front_month_mmyy(base, ref_date=ref_date)}"
+
+
 @dataclass
 class OrderResult:
     """Result of an order placement (webhook-based)."""
@@ -167,14 +186,8 @@ class CrossTradeTrader:
         self.client = client
 
     def _instrument_for_nt(self, instrument_id: str) -> str:
-        """Convert Ralph instrument ID to NinjaTrader symbol with front-month.
-
-        Ralph: 'ES.v.0' → NinjaTrader: 'ES 06-26'
-        Ralph: 'MES.v.0' → NinjaTrader: 'MES 06-26'
-        """
-        base = instrument_id.replace(".v.0", "")
-        mmyy = _get_front_month_mmyy(base)
-        return f"{base} {mmyy}"
+        """Convert a Ralph instrument ID to a NinjaTrader contract string."""
+        return _instrument_for_nt(instrument_id)
 
     def _base_symbol(self, instrument_id: str) -> str:
         """Extract base symbol from Ralph instrument ID."""

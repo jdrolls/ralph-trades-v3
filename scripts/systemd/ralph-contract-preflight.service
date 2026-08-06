@@ -1,0 +1,16 @@
+# Operator-activated deploy step (ralph-live): copy unit, then enable its timer.
+[Unit]
+Description=Ralph contract-resolution broker preflight (#1455)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/contract-preflight-wrapper.sh
+# 20 sequential probes have bounded broker/flat-read windows; leave enough time
+# for a degraded broker to execute cleanup rather than have systemd kill it first.
+TimeoutStartSec=3600
+
+[Install]
+WantedBy=default.target

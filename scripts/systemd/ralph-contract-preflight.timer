@@ -1,0 +1,11 @@
+# Operator-activated deploy step (ralph-live): copy unit, then enable this timer.
+# 12:45 UTC on weekdays is approximately 45 minutes before the 13:30 RTH open.
+[Unit]
+Description=Ralph contract-resolution broker preflight (#1455)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 12:45:00 UTC
+Persistent=false
+
+[Install]
+WantedBy=timers.target
