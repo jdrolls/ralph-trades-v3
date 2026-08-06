@@ -164,6 +164,16 @@ SUMMARY="$(grep -E 'edge_validated :|edge_rejected  :|edge_rejected_final:|disco
 # Systemic-break alarm (edge_validate prints "🚨 WARNING ..." but exits 0).
 ALARM="$(grep -F '🚨 WARNING' "$RUN_OUT" || true)"
 
+# #1472: cohort mass-rejection tripwire. edge_validate prints a "🚨 MASS-REJECTION" block
+# (marker line + one prefixed line per discovery cohort) and still exits 0 — a run where
+# >80% of DECIDED verdicts are rejections over >=100 decided winners is a cohort/window
+# event, not N independent strategy verdicts (epic #1469: 98-99.8% rejection across three
+# consecutive cohorts went unnoticed for weeks). Every line of the block carries the
+# marker, so one grep captures the whole breakdown regardless of ordering. The token is
+# deliberately distinct from '🚨 WARNING' so this WARNING-severity page never collides
+# with the CRITICAL systemic-break alert above (a run can legitimately trip both).
+MASS_REJECT="$(grep -F '🚨 MASS-REJECTION' "$RUN_OUT" || true)"
+
 # #1473 kill-switch: a SUSTAINED appeal overturn rate above 40% means L1 is
 # rejecting real edges at scale — its thresholds must be re-derived and the
 # remove-the-gate question reopens with data. The scorer prints this and exits 0
@@ -173,6 +183,16 @@ KILL_SWITCH="$(grep -F '🚨 KILL-SWITCH' "$RUN_OUT" || true)"
 
 if [ "$EXIT_CODE" -eq 0 ]; then
     echo "$END_TS Edge-validate completed (exit 0)" >> "$LOG_FILE"
+    if [[ -n "$MASS_REJECT" ]]; then
+        # Routed through notify.sh via send_telegram (the alert chokepoint + alert_fires
+        # audit row, #1310 — never a raw api.telegram.org curl). WARNING, not INFO:
+        # INFO/DIGEST map to DeliveryAction.BATCH and there is no batch drain, so an INFO
+        # tripwire would be logged and never reach a phone (gotchas #104-105).
+        send_telegram "🚨 <b>${LABEL}: COHORT MASS-REJECTION</b>
+This run's decided verdicts are overwhelmingly rejections — suspect a hostile OOS window or a fill-model version change, NOT that many independent strategies each went bad (epic #1469).
+<pre>$(html_escape "$MASS_REJECT")</pre>
+$(html_escape "$SUMMARY")" edge_validate_mass_rejection WARNING
+    fi
     if [[ -n "$ALARM" ]]; then
         # Producer/consumer signal-emission: surface the alarm even on success.
         send_telegram "🚨 <b>${LABEL}: SYSTEMIC-BREAK ALARM</b>

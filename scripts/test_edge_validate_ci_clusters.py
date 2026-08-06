@@ -233,7 +233,10 @@ def test_compute_winner_verdict_actually_threads_day_keys_into_the_ci():
         "Profit": [1.0, 2.0, 3.0],
     })
 
-    def fake_backtest(stype, instrument, params, eta, conservative_tp_fill):
+    # `**kw` so the stub tolerates keyword-only options the production caller adds
+    # (#1472 passes with_regime_features=True); this test pins the CI day-key wiring,
+    # not run_full_backtest's exact kwarg set. The sibling stub below already does this.
+    def fake_backtest(stype, instrument, params, eta, conservative_tp_fill, **kw):
         return {"trades_df": trades}
 
     real_ci = edge_validate.compute_expectancy_ci

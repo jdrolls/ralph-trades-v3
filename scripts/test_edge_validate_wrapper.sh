@@ -109,6 +109,46 @@ echo "  errors         : 0"
 exit 0
 EOF
             ;;
+        massreject)
+            # #1472 Change B: reproduces the epic #1469 July run shape (16 validated /
+            # 6400 rejected = 99.8% of decided). edge_validate exits 0 and prints the
+            # marker block; the wrapper must page WARNING through notify.sh anyway —
+            # exactly the producer/consumer signal-emission the ALARM case proves for
+            # the systemic-break line. Every block line carries the marker.
+            cat > "$stub_bin/python3" <<EOF
+#!/bin/bash
+echo "python3 \$@" >> "$TRANSCRIPT"
+echo "  edge_validated : 16"
+echo "  edge_rejected  : 6400"
+echo "  discovered/defer: 12  (of which error/uncomputable defers: 0)"
+echo "  errors         : 0"
+echo "🚨 MASS-REJECTION TRIPWIRE: 6400/6416 (99.8%) of this run's DECIDED verdicts are rejections"
+echo "🚨 MASS-REJECTION | cohort 2026-07: decided=6416 validated=16 rejected=6400 (99.8%) deferred=12"
+exit 0
+EOF
+            ;;
+        massreject_killswitch)
+            # #1472 × #1473 coexistence. Both siblings landed an independent exit-0 page
+            # into this wrapper, and each is captured by its OWN grep. A merge that kept
+            # only one grep — or reused one variable for both markers — silently drops one
+            # alert while every single-signal case above stays green. A run CAN legitimately
+            # trip both: an appeal sweep whose window is hostile rejects at scale (tripwire)
+            # while its overturn rate breaches the kill-switch criterion.
+            cat > "$stub_bin/python3" <<EOF
+#!/bin/bash
+echo "python3 \$@" >> "$TRANSCRIPT"
+echo "  edge_validated : 16"
+echo "  edge_rejected  : 6400"
+echo "  edge_rejected_final: 900"
+echo "  discovered/defer: 12  (of which error/uncomputable defers: 0)"
+echo "  errors         : 0"
+echo "  appeals decided: 120  (overturned 60 / upheld 60; deferred-not-consumed 3)"
+echo "🚨 MASS-REJECTION TRIPWIRE: 6400/6416 (99.8%) of this run's DECIDED verdicts are rejections"
+echo "🚨 MASS-REJECTION | cohort 2026-07: decided=6416 validated=16 rejected=6400 (99.8%) deferred=12"
+echo "🚨 KILL-SWITCH: appeal overturn rate 50.0% (60/120) exceeds the 40% criterion"
+exit 0
+EOF
+            ;;
         *)
             # used by the timeout124/novenv/lockheld modes (python3 may not run)
             cat > "$stub_bin/python3" <<EOF
@@ -267,6 +307,46 @@ grep -q "Exit code: 7" "$TRANSCRIPT" \
     || fail "FAILED Telegram missing alongside the kill-switch"
 rm -rf "$TEST_TMP"
 
+echo "── CASE massreject (#1472: exit 0 + cohort mass-rejection tripwire) ──"
+run_case massreject
+[ "$RC" -eq 0 ] && pass "exit 0 on tripwire-but-success" || fail "exit was $RC, expected 0"
+grep -q "COHORT MASS-REJECTION" "$TRANSCRIPT" \
+    && pass "MASS-REJECTION Telegram fired on exit-0 tripwire (#1472 AC2)" \
+    || fail "MASS-REJECTION Telegram NOT fired — the #1469 signature stays unnoticed (AC2 broken)"
+grep -q -- "--severity WARNING" "$TRANSCRIPT" \
+    && pass "paged at WARNING (INFO/DIGEST would BATCH with no drain — gotchas #104-105)" \
+    || fail "not sent at WARNING severity — an INFO tripwire never reaches a phone"
+grep -q "notify.sh\|api.telegram.org" "$TRANSCRIPT" \
+    && pass "routed through the notify chokepoint, not a hand-rolled curl (#1310)" \
+    || fail "no notify transport observed"
+grep -q "cohort 2026-07: decided=6416" "$TRANSCRIPT" \
+    && pass "per-cohort breakdown reached the alert body (one grep captured the block)" \
+    || fail "cohort breakdown lost — marker-prefix capture is broken"
+grep -q "SYSTEMIC-BREAK ALARM" "$TRANSCRIPT" \
+    && fail "mass-rejection wrongly triggered the CRITICAL systemic-break alert (marker collision)" \
+    || pass "no marker collision with the '🚨 WARNING' systemic-break alert"
+rm -rf "$TEST_TMP"
+
+echo "── CASE massreject_killswitch (#1472 × #1473 both signals in one run) ──"
+run_case massreject_killswitch
+[ "$RC" -eq 0 ] && pass "exit 0 when both exit-0 signals trip" || fail "exit was $RC, expected 0"
+grep -q "COHORT MASS-REJECTION" "$TRANSCRIPT" \
+    && pass "#1472 tripwire still paged alongside the kill-switch" \
+    || fail "#1472 page LOST when #1473 also tripped — a merge dropped one of the two greps"
+grep -q "APPEAL OVERTURN KILL-SWITCH" "$TRANSCRIPT" \
+    && pass "#1473 kill-switch still paged alongside the tripwire" \
+    || fail "#1473 page LOST when #1472 also tripped — a merge dropped one of the two greps"
+grep -q "cohort 2026-07: decided=6416" "$TRANSCRIPT" \
+    && pass "cohort breakdown survived the two-signal run" \
+    || fail "cohort breakdown lost in the two-signal run"
+grep -q "overturn rate 50.0%" "$TRANSCRIPT" \
+    && pass "overturn detail survived the two-signal run" \
+    || fail "overturn detail lost in the two-signal run"
+grep -q "SYSTEMIC-BREAK ALARM" "$TRANSCRIPT" \
+    && fail "either marker wrongly matched the '🚨 WARNING' systemic-break grep" \
+    || pass "neither marker collides with the systemic-break alert"
+rm -rf "$TEST_TMP"
+
 echo "── CASE clean ──"
 run_case clean
 [ "$RC" -eq 0 ] && pass "exit 0 on clean run" || fail "exit was $RC, expected 0"
@@ -275,6 +355,9 @@ grep -q '^curl ' "$TRANSCRIPT" && fail "clean completion called Telegram" \
 grep -q "SYSTEMIC-BREAK ALARM" "$TRANSCRIPT" \
     && fail "ALARM fired on a clean run (false alarm)" \
     || pass "no false alarm on clean run"
+grep -q "COHORT MASS-REJECTION" "$TRANSCRIPT" \
+    && fail "#1472 tripwire fired on a 3-validated/1-rejected run (false positive)" \
+    || pass "no false mass-rejection page on a healthy run (#1472)"
 # #729: default (no EDGE_VALIDATE_INCLUDE_ALL) must NOT pass --include-all-statuses,
 # so the nightly P1 drain stays 'discovered'-only and byte-identical.
 grep -q -- "--include-all-statuses" "$TRANSCRIPT" \
