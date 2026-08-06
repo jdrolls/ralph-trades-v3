@@ -221,6 +221,11 @@ APPEAL_OVERTURN_KILL_SWITCH = 0.40
 # (A gate that fires under its own sample floor is as wrong as one that fail-opens.)
 APPEAL_OVERTURN_MIN_SAMPLE = 50
 
+# ── Flag-gated re-score of an already-decided cohort (#1474, epic #1469) ─────
+DEFAULT_RESCORE_BATCH_TAG = "l1v2-1474"
+DEFAULT_RESCORE_BATCH_SIZE = 500
+RESCORE_REPORT_MARKER = "📊 RESCORE-DISTRIBUTION"
+
 # Verdict provenance (#1470, child of #1469). Stamped onto EVERY verdict this script writes,
 # so a verdict is a self-describing measurement instead of an undated calendar artifact.
 #
@@ -1345,6 +1350,10 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
         "oos_ci_low": None, "oos_trade_count": None, "error": None,
         "is_error_defer": False,
         "is_appeal": is_appeal, "appeal_consumed": False,
+        # #1474 mirrors the appeal marker: this producer must explicitly declare the
+        # selection mode so the run-boundary provenance chokepoint can reject a bare write.
+        "is_rescore": bool(winner.get("_rescore")),
+        "prior_verdict": winner.get("edge_status"),
         "appeal_ci_confidence": None,
         # #1470 provenance. gate version + fill model are run properties → set on EVERY exit
         # path, including every DEFER. The OOS window is only knowable after a clean split,
@@ -1515,6 +1524,21 @@ def persist_result(db, r: dict, dry_run: bool) -> bool:  # noqa: C901
             f"edge_validate: verdict for winner {r.get('winner_id')} claims appeal_consumed "
             f"without is_appeal — refusing to consume an appeal for a non-appeal verdict."
         )
+    if r.get("is_rescore") and r["is_appeal"]:
+        raise RuntimeError(
+            f"edge_validate: verdict for winner {r.get('winner_id')} is both a cohort re-score "
+            "and an appeal — conflating them would spend an appeal the winner never earned."
+        )
+    if r.get("is_rescore") and not r.get("rescore_batch"):
+        raise RuntimeError(
+            f"edge_validate: cohort re-score for winner {r.get('winner_id')} has no batch tag — "
+            "refusing an unattributable verdict with no #1474 provenance."
+        )
+    if r.get("rescore_batch") and not r.get("is_rescore"):
+        raise RuntimeError(
+            f"edge_validate: verdict for winner {r.get('winner_id')} carries a re-score batch "
+            "tag without is_rescore — refusing to route a normal verdict through #1474 provenance."
+        )
     if r["is_appeal"] and not r.get("appeal_consumed"):
         return False
     _persist_result(db, r, dry_run=dry_run)
@@ -1543,12 +1567,14 @@ def _persist_result(db, r: dict, dry_run: bool):
         dry_run=dry_run,
         appeal_consumed=bool(r.get("appeal_consumed")),
         appeal_ci_confidence=r.get("appeal_ci_confidence"),
+        rescore_batch=r.get("rescore_batch"),
     )
 
 
 def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, *,
              gate_version, fill_model, oos_start, oos_end, dry_run: bool,
-             appeal_consumed: bool = False, appeal_ci_confidence: Optional[float] = None):
+             appeal_consumed: bool = False, appeal_ci_confidence: Optional[float] = None,
+             rescore_batch: Optional[str] = None):
     """Scoped single-row write of the verdict + OOS metrics + provenance. No-op under dry_run.
 
     edge_validated_at is set ONLY on a pass (unchanged). `edge_scored_at` is set on EVERY
@@ -1585,6 +1611,15 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, *,
         edge_appeal_count=0``, so "exactly one appeal" is enforced by the UPDATE
         predicate itself. A second attempt matches zero rows and raises rather than
         silently buying a third look.
+
+    # #1474 cohort re-score (``rescore_batch``): snapshots the ORIGINAL verdict before
+    # replacing it. Three properties are load-bearing:
+    #   * UPDATE right-hand sides read OLD values; COALESCE makes every edge_prior_* snapshot
+    #     idempotent, so a re-applied write cannot replace the original with a re-score.
+    #   * edge_prior_verdict_at uses edge_scored_at (#1470), NOT edge_validated_at: a flip to
+    #     rejected nulls the latter and would lose precisely the changed row's original instant.
+    #   * edge_rescore_batch IS DISTINCT FROM :rtag makes at-most-once-per-tag an UPDATE-level
+    #     invariant. A concurrent second attempt matches zero rows and rc != 1 raises.
     """
     if dry_run or db is None:
         return
@@ -1597,6 +1632,8 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, *,
         "gv": gate_version, "fm": fill_model, "os": oos_start, "oe": oos_end,
         "e": oos_exp, "c": oos_ci_low, "n": oos_n, "wid": wid,
     }
+    if appeal_consumed and rescore_batch:
+        raise AssertionError("appeal and #1474 cohort re-score writes are mutually exclusive")
     if appeal_consumed:
         params["aci"] = appeal_ci_confidence
         params["aat"] = scored_at.replace(tzinfo=None)
@@ -1630,6 +1667,32 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, *,
               AND edge_status = 'edge_rejected'
               AND edge_appeal_count = 0
         """
+    elif rescore_batch:
+        params["rtag"] = rescore_batch
+        sql = """
+            UPDATE winners SET
+                edge_status       = :s,
+                edge_validated_at = :va,
+                edge_scored_at    = :sa,
+                edge_gate_version = :gv,
+                edge_fill_model   = :fm,
+                edge_oos_start    = :os,
+                edge_oos_end      = :oe,
+                oos_expectancy    = :e,
+                oos_ci_low        = :c,
+                oos_trade_count   = :n,
+                edge_rescore_batch        = :rtag,
+                edge_rescore_at           = :sa,
+                edge_prior_verdict        = COALESCE(edge_prior_verdict, edge_status),
+                edge_prior_verdict_at     = COALESCE(edge_prior_verdict_at, edge_scored_at),
+                edge_prior_gate_version   = COALESCE(edge_prior_gate_version, edge_gate_version),
+                edge_prior_fill_model     = COALESCE(edge_prior_fill_model, edge_fill_model),
+                edge_prior_oos_n          = COALESCE(edge_prior_oos_n, oos_trade_count),
+                edge_prior_oos_expectancy = COALESCE(edge_prior_oos_expectancy, oos_expectancy),
+                edge_prior_oos_ci_low     = COALESCE(edge_prior_oos_ci_low, oos_ci_low)
+            WHERE id = :wid
+              AND edge_rescore_batch IS DISTINCT FROM :rtag
+        """
     else:
         sql = """
             UPDATE winners SET
@@ -1651,6 +1714,11 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, *,
         print(f"⚠ edge_validate: UPDATE on winner {wid} returned unknown rowcount — "
               f"cannot verify single-row write")
     elif rc != 1:
+        if rescore_batch and rc == 0:
+            raise RuntimeError(
+                f"edge_validate: re-score write on winner {wid} matched 0 rows — it was already "
+                f"re-scored by batch {rescore_batch!r} (concurrent attempt or resumed batch)."
+            )
         if appeal_consumed and rc == 0:
             raise RuntimeError(
                 f"edge_validate: appeal write on winner {wid} matched 0 rows — the winner is no "
@@ -1767,6 +1835,190 @@ def _report_overturn_rate(appeal_counts: dict, dry_run: bool) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 # CLI / orchestration
 # ─────────────────────────────────────────────────────────────────────────────
+def assert_rescore_provenance(results: list[dict], batch_tag: str) -> list[dict]:
+    """Stamp and validate the run-boundary provenance for a #1474 batch.
+
+    A selected winner's old verdict lives only in its database row until the write.  The
+    worker result must therefore retain both the explicit selection-mode marker and that
+    old verdict before it can receive a batch tag.  Fail before opening a persistence
+    transaction rather than allowing a malformed result to take the normal UPDATE path.
+    """
+    if not batch_tag or not str(batch_tag).strip():
+        raise RuntimeError("edge_validate: cohort re-score has no non-empty batch tag")
+    for r in results:
+        if "is_rescore" not in r or not r["is_rescore"]:
+            raise RuntimeError(
+                f"edge_validate: verdict for winner {r.get('winner_id')} has no is_rescore "
+                "selection marker; refusing to write cohort re-score provenance."
+            )
+        if "prior_verdict" not in r or r["prior_verdict"] is None:
+            raise RuntimeError(
+                f"edge_validate: cohort re-score for winner {r.get('winner_id')} has no "
+                "prior_verdict snapshot provenance."
+            )
+        if r["prior_verdict"] != "edge_validated":
+            raise RuntimeError(
+                f"edge_validate: cohort re-score for winner {r.get('winner_id')} has prior_verdict "
+                f"{r['prior_verdict']!r}, not 'edge_validated'; refusing to overwrite another cohort."
+            )
+        r["rescore_batch"] = str(batch_tag)
+    return results
+
+
+def seat_downgrade_warnings(results: list[dict], seats_by_winner: dict) -> list[dict]:
+    """Return one warning per associated seat for a validated-to-rejected re-score.
+
+    A DEFER is deliberately excluded: it is not a downgrade, and warning on it would
+    imply a seat action that this scorer neither takes nor is allowed to take.
+    """
+    warnings = []
+    warned_winners = set()
+    for r in results:
+        wid = r.get("winner_id")
+        if (wid in warned_winners or r.get("prior_verdict") != "edge_validated"
+                or r.get("edge_status") not in ("edge_rejected", EDGE_REJECTED_FINAL)):
+            continue
+        warned_winners.add(wid)
+        for seat in seats_by_winner.get(wid, []):
+            warnings.append({
+                "winner_id": wid,
+                "seat_kind": seat.get("kind", "unknown"),
+                "seat_id": seat.get("id", "unknown"),
+                "seat_label": seat.get("label", "unnamed seat"),
+                "new_status": r["edge_status"],
+                "reason": r.get("reason", "re-score rejected"),
+            })
+    return warnings
+
+
+def emit_seat_downgrade_warnings(warnings: list[dict], dry_run: bool, notifier=None) -> None:
+    """Print every affected seat; notify only after an apply-mode re-score.
+
+    This function intentionally never mutates a seat.  The warning is an operator cue;
+    promotion/demotion remains owned by its guarded downstream workflow.
+    """
+    for warning in warnings:
+        print("RESCORE-SEAT-DOWNGRADE "
+              f"winner={warning['winner_id']} {warning['seat_kind']}={warning['seat_id']} "
+              f"({warning['seat_label']}) -> {warning['new_status']}: {warning['reason']}")
+        if dry_run or notifier is None:
+            continue
+        try:
+            notifier(warning)
+        except Exception as e:
+            print("RESCORE-SEAT-DOWNGRADE could not deliver warning for "
+                  f"{warning['seat_kind']}={warning['seat_id']}: {e}")
+
+
+def _load_rescore_associated_seats(db, winner_ids) -> dict:
+    """Read (never mutate) seats linked to a re-scored winner, keyed by winner id."""
+    if not winner_ids:
+        return {}
+    try:
+        from sqlalchemy import text  # type: ignore
+        rows = db.execute(text("""
+            SELECT winner_id::text, 'live' AS kind, id::text, COALESCE(role, 'live strategy')
+            FROM live_strategies WHERE winner_id = ANY(:wids)
+            UNION ALL
+            SELECT winner_id::text, 'bench' AS kind, id::text, COALESCE(status, 'bench seat')
+            FROM forward_test_bench WHERE winner_id = ANY(:wids)
+            ORDER BY 1, 2, 3
+        """), {"wids": list(winner_ids)}).fetchall()
+    except Exception as e:
+        print(f"RESCORE-SEAT-DOWNGRADE WARNING: could not load associated seats: {e}")
+        return {}
+    seats = {}
+    for row in rows:
+        if len(row) != 4:
+            print("RESCORE-SEAT-DOWNGRADE WARNING: ignoring malformed associated-seat row")
+            continue
+        wid, kind, seat_id, label = row
+        seats.setdefault(str(wid), []).append(
+            {"kind": str(kind), "id": str(seat_id), "label": str(label)})
+    return seats
+
+
+def rescore_distribution_report(
+    winners: list[dict], results: list[dict], warnings: list[dict], *, batch_tag: str,
+    date_from, date_to, gate_version: str, fill_model: str, dry_run: bool,
+    selected_total: Optional[int] = None,
+) -> str:
+    """Render a marker-prefixed, deterministic evidence report for a #1474 batch."""
+    total = len(winners) if selected_total is None else int(selected_total)
+    validated = sum(r.get("edge_status") == "edge_validated" for r in results)
+    rejected = sum(r.get("edge_status") in ("edge_rejected", EDGE_REJECTED_FINAL) for r in results)
+    deferred = len(results) - validated - rejected
+    decided = validated + rejected
+    attrition = (f"attrition: {rejected}/{decided} ({rejected / decided:.1%})"
+                 if decided else "attrition: undefined (0 decided verdicts)")
+    lines = [
+        (f"batch={batch_tag} range=[{date_from}, {date_to}) selected={total} "
+         f"computed={len(results)} gate={gate_version} fill={fill_model}"),
+        (f"verdicts: edge_validated={validated} edge_rejected={rejected} "
+         f"deferred={deferred}; {attrition}"),
+        f"edge_validated -> edge_rejected: {rejected}",
+        (f"seat downgrade warnings: {len(warnings)}; ZERO SEAT MUTATIONS"
+         f"{' (DRY-RUN)' if dry_run else ''}"),
+    ]
+    by_shape = {}
+    for winner, result in zip(winners, results):
+        key = (str(winner.get("strategy_type_id", "?")), str(winner.get("instrument_id", "?")))
+        bucket = by_shape.setdefault(key, {"validated": 0, "rejected": 0, "deferred": 0})
+        status = result.get("edge_status")
+        bucket["validated" if status == "edge_validated" else
+               "rejected" if status in ("edge_rejected", EDGE_REJECTED_FINAL) else "deferred"] += 1
+    for (strategy, instrument), bucket in sorted(by_shape.items()):
+        lines.append(f"{strategy}/{instrument}: validated={bucket['validated']} "
+                     f"rejected={bucket['rejected']} deferred={bucket['deferred']}")
+    return "\n".join(f"{RESCORE_REPORT_MARKER} {line}" for line in lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI parser separately so #1474's pure gates stay DB-free testable."""
+    parser = argparse.ArgumentParser(description="Edge-validated engine — OOS backtest re-score (#486)")
+    parser.add_argument("--winner-id", type=str, default=None, help="Single winner UUID")
+    parser.add_argument("--strategy-id", type=int, default=None, help="Single live_strategies.id → its winner")
+    parser.add_argument("--limit", type=int, default=None, help="Max winners to process")
+    parser.add_argument("--include-all-statuses", action="store_true",
+                        help="Re-score winners regardless of current edge_status (default: only 'discovered')")
+    parser.add_argument("--min-oos-trades", type=int, default=DEFAULT_MIN_OOS_TRADES)
+    parser.add_argument("--ci-confidence", type=float, default=DEFAULT_CI_CONFIDENCE)
+    parser.add_argument("--ci-bootstrap", type=int, default=DEFAULT_CI_BOOTSTRAP)
+    parser.add_argument("--ci-seed", type=int, default=DEFAULT_CI_SEED)
+    parser.add_argument("--expectancy-bound-frac", type=float, default=DEFAULT_EXPECTANCY_BOUND_FRAC)
+    parser.add_argument("--dry-run", action="store_true", help="Compute verdicts but do NOT write to the DB")
+    parser.add_argument("--workers", type=int, default=1, help="Backtest compute worker processes")
+    parser.add_argument("--chunk-size", type=int, default=50,
+                        help="Winners per compute/persist chunk")
+    parser.add_argument("--tp-optimistic-fill", action="store_true",
+                        help="Revert to the LEGACY TP-optimistic fill (no slippage on take-profit "
+                             "exits). For measuring the #494 validated-set delta ONLY — pair with "
+                             "--dry-run. Default is the worst-case adverse-TP fill.")
+    parser.add_argument("--ci-iid-bootstrap", action="store_true",
+                        help="Revert to the LEGACY i.i.d. per-trade bootstrap CI instead of the "
+                             "day-clustered block bootstrap (#1471). For measuring the verdict "
+                             "delta ONLY — pair with --dry-run. Default is day-clustered.")
+    # ── #1473 one-shot appeal ────────────────────────────────────────────────
+    parser.add_argument("--no-appeals", action="store_true",
+                        help="Do not re-score any 'edge_rejected' winner this run (#1473). The "
+                             "'discovered' drain is unaffected.")
+    parser.add_argument("--appeal-batch-size", type=int, default=DEFAULT_APPEAL_BATCH_SIZE,
+                        help="Max appeals admitted per run, oldest-first (0 disables).")
+    parser.add_argument("--appeal-window-days", type=int, default=APPEAL_WINDOW_DAYS,
+                        help=f"Days post-DISCOVERY before a rejected winner may appeal. May only be "
+                             f"RAISED above the pre-registered {APPEAL_WINDOW_DAYS}, never lowered.")
+    parser.add_argument("--appeal-ci-confidence", type=float, default=DEFAULT_APPEAL_CI_CONFIDENCE,
+                        help="Stricter CI confidence the appeal is decided at (default 0.975 vs "
+                             "0.95 for the first test) — the price of the second look.")
+    parser.add_argument("--rescore-validated", action="store_true",
+                        help="Re-score a bounded, date-scoped cohort of edge_validated winners (#1474).")
+    parser.add_argument("--rescore-from", default=None, metavar="YYYY-MM-DD")
+    parser.add_argument("--rescore-to", default=None, metavar="YYYY-MM-DD")
+    parser.add_argument("--rescore-batch-size", type=int, default=DEFAULT_RESCORE_BATCH_SIZE)
+    parser.add_argument("--rescore-batch-tag", default=DEFAULT_RESCORE_BATCH_TAG)
+    return parser
+
+
 def run_rejection_count(counts: dict) -> int:
     """Rejections in a run's status histogram, for the #1472 tripwire (#1473 × #1472).
 
@@ -1875,9 +2127,8 @@ def appeal_schema_present(db) -> bool:
     appeals off means rejected winners are simply not re-scored, so the failure
     direction adds no write and cannot launder a rejection.
     """
-    from sqlalchemy import text  # type: ignore
-
     try:
+        from sqlalchemy import text  # type: ignore
         found = db.execute(text(
             "SELECT column_name FROM information_schema.columns "
             "WHERE table_name = 'winners' AND column_name = ANY(:cols)"
@@ -1934,7 +2185,24 @@ def _load_winners(db, args, appeals_enabled: bool = True):
         cols += ["oos_trade_count", "edge_appeal_count", "edge_first_oos_n"]
         sel += ", oos_trade_count, edge_appeal_count, edge_first_oos_n"
 
-    if args.winner_id:
+    if args.rescore_validated:
+        # Resumable: rows stamped by this tag are excluded, so APPLY invocations resume
+        # exactly where the last committed batch stopped. --dry-run writes nothing and thus
+        # deliberately re-selects the same head; it proves the batch, not its cursor advance.
+        # Bounded + deterministic: LIMIT plus (edge_validated_at, id) total order makes an
+        # unchanged cohort select the same rows on every invocation.
+        rows = db.execute(text(f"""
+            SELECT {sel} FROM winners
+            WHERE status != 'archived'
+              AND edge_status = 'edge_validated'
+              AND edge_validated_at >= :rfrom
+              AND edge_validated_at < :rto
+              AND (edge_rescore_batch IS DISTINCT FROM :rtag)
+            ORDER BY edge_validated_at ASC, id ASC
+            LIMIT :rlim
+        """), {"rfrom": args.rescore_from, "rto": args.rescore_to,
+                "rtag": args.rescore_batch_tag, "rlim": args.rescore_batch_size}).fetchall()
+    elif args.winner_id:
         rows = db.execute(text(f"SELECT {sel} FROM winners WHERE id = :wid"),
                           {"wid": args.winner_id}).fetchall()
     elif args.strategy_id:
@@ -1961,11 +2229,19 @@ def _load_winners(db, args, appeals_enabled: bool = True):
         """)).fetchall()
 
     winners = [dict(zip(cols, row)) for row in rows]
+    if args.rescore_validated:
+        # Preserve the selected row's original verdict before any worker can replace it.
+        for w in winners:
+            w["_rescore"] = True
+            w["prior_verdict"] = w["edge_status"]
 
     # #1473 appeal batch — appended AFTER the discovered drain and bounded, so a
     # 4k-row backlog can never starve the primary producer inside the shared
     # timeout. Oldest-first: the longest-serving rejections get their look first.
-    if appeals_enabled and not args.winner_id and not args.strategy_id and args.appeal_batch_size > 0:
+    if (appeals_enabled and not args.winner_id and not args.strategy_id
+            and not args.rescore_validated and args.appeal_batch_size > 0):
+        # A re-score cohort is edge_validated by construction; appending the rejected appeal
+        # queue would mix two independently bounded populations in one batch budget.
         appeal_rows = db.execute(text(f"""
             SELECT {sel} FROM winners
             WHERE status != 'archived'
@@ -2003,6 +2279,10 @@ def _compute_error_defer(winner: dict, error, args) -> dict:
         "oos_trade_count": None,
         "error": str(error),
         "is_appeal": is_appeal,
+        # Mirror compute_winner_verdict: worker-pool failures build their own dict and a
+        # missing #1474 marker would otherwise take the normal write path.
+        "is_rescore": bool(winner.get("_rescore")),
+        "prior_verdict": winner.get("edge_status"),
         "appeal_consumed": False,
         "appeal_ci_confidence": None,
         "is_error_defer": True,
@@ -2145,46 +2425,37 @@ def compute_all_winner_verdicts(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Edge-validated engine — OOS backtest re-score (#486)")
-    parser.add_argument("--winner-id", type=str, default=None, help="Single winner UUID")
-    parser.add_argument("--strategy-id", type=int, default=None, help="Single live_strategies.id → its winner")
-    parser.add_argument("--limit", type=int, default=None, help="Max winners to process")
-    parser.add_argument("--include-all-statuses", action="store_true",
-                        help="Re-score winners regardless of current edge_status (default: only 'discovered')")
-    parser.add_argument("--min-oos-trades", type=int, default=DEFAULT_MIN_OOS_TRADES)
-    parser.add_argument("--ci-confidence", type=float, default=DEFAULT_CI_CONFIDENCE)
-    parser.add_argument("--ci-bootstrap", type=int, default=DEFAULT_CI_BOOTSTRAP)
-    parser.add_argument("--ci-seed", type=int, default=DEFAULT_CI_SEED)
-    parser.add_argument("--expectancy-bound-frac", type=float, default=DEFAULT_EXPECTANCY_BOUND_FRAC)
-    parser.add_argument("--dry-run", action="store_true", help="Compute verdicts but do NOT write to the DB")
-    parser.add_argument("--workers", type=int, default=1, help="Backtest compute worker processes")
-    parser.add_argument("--chunk-size", type=int, default=50,
-                        help="Winners per compute/persist chunk")
-    parser.add_argument("--tp-optimistic-fill", action="store_true",
-                        help="Revert to the LEGACY TP-optimistic fill (no slippage on take-profit "
-                             "exits). For measuring the #494 validated-set delta ONLY — pair with "
-                             "--dry-run. Default is the worst-case adverse-TP fill.")
-    parser.add_argument("--ci-iid-bootstrap", action="store_true",
-                        help="Revert to the LEGACY i.i.d. per-trade bootstrap CI instead of the "
-                             "day-clustered block bootstrap (#1471). For measuring the verdict "
-                             "delta ONLY — pair with --dry-run. Default is day-clustered.")
-    # ── #1473 one-shot appeal ────────────────────────────────────────────────
-    parser.add_argument("--no-appeals", action="store_true",
-                        help="Do not re-score any 'edge_rejected' winner this run (#1473). The "
-                             "'discovered' drain is unaffected.")
-    parser.add_argument("--appeal-batch-size", type=int, default=DEFAULT_APPEAL_BATCH_SIZE,
-                        help="Max appeals admitted per run, oldest-first (0 disables).")
-    parser.add_argument("--appeal-window-days", type=int, default=APPEAL_WINDOW_DAYS,
-                        help=f"Days post-DISCOVERY before a rejected winner may appeal. May only be "
-                             f"RAISED above the pre-registered {APPEAL_WINDOW_DAYS}, never lowered.")
-    parser.add_argument("--appeal-ci-confidence", type=float, default=DEFAULT_APPEAL_CI_CONFIDENCE,
-                        help="Stricter CI confidence the appeal is decided at (default 0.975 vs "
-                             "0.95 for the first test) — the price of the second look.")
+    parser = build_parser()
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be >= 1")
     if args.chunk_size < 1:
         parser.error("--chunk-size must be >= 1")
+    rescore_options_used = any((args.rescore_from, args.rescore_to,
+                                args.rescore_batch_size != DEFAULT_RESCORE_BATCH_SIZE,
+                                args.rescore_batch_tag != DEFAULT_RESCORE_BATCH_TAG))
+    if rescore_options_used and not args.rescore_validated:
+        parser.error("--rescore-from/--rescore-to and batch options cannot be used without --rescore-validated")
+    if args.rescore_validated:
+        if not args.rescore_from or not args.rescore_to:
+            parser.error("--rescore-validated requires both --rescore-from and --rescore-to")
+        try:
+            date_from = datetime.strptime(args.rescore_from, "%Y-%m-%d").date()
+            date_to = datetime.strptime(args.rescore_to, "%Y-%m-%d").date()
+        except ValueError:
+            parser.error("--rescore-from and --rescore-to must be ISO dates (YYYY-MM-DD)")
+        if date_from >= date_to:
+            parser.error("--rescore-from must be before --rescore-to")
+        if args.rescore_batch_size < 1:
+            parser.error("--rescore-batch-size must be >= 1")
+        if args.include_all_statuses:
+            parser.error("--include-all-statuses cannot be combined with --rescore-validated")
+        if args.tp_optimistic_fill:
+            parser.error("--tp-optimistic-fill cannot be combined with --rescore-validated")
+        if args.winner_id:
+            parser.error("--winner-id cannot be combined with --rescore-validated")
+        if args.strategy_id:
+            parser.error("--strategy-id cannot be combined with --rescore-validated")
     # The legacy-CI flag is a MEASUREMENT lever, and its help text has always said so — but
     # help text is not enforcement. Without this gate an operator could PERSIST verdicts
     # computed on the less-conservative i.i.d. interval (including validating a single-day
@@ -2269,6 +2540,7 @@ def main():
     errors = 0
     error_defers = 0
     computed = []
+    persisted_winner_ids = set()
     # #1472 one-shot latch — the tripwire is evaluated after every chunk (so a timeout
     # cannot swallow it) but must page exactly once per run.
     mass_rejection_latch: dict = {"fired": False}
@@ -2304,6 +2576,9 @@ def main():
                     except Exception:
                         pass
                     executor = None
+
+            if args.rescore_validated:
+                assert_rescore_provenance(chunk_results, args.rescore_batch_tag)
 
             # Chunk boundaries depend only on input order + chunk size. Compute completes
             # before this chunk's persist session opens (#533), so a timeout preserves all
@@ -2356,6 +2631,7 @@ def main():
                                 # wedged-run sentinel that classifies a timeout as a healthy drain.
                                 continue
                             chunk_committed += 1
+                            persisted_winner_ids.add(r["winner_id"])
                         except Exception as e:
                             print(f"  ERROR: persist {str(r['winner_id'])[:8]} failed: {e}")
                             errors += 1
@@ -2407,6 +2683,21 @@ def main():
           f"(overturned {appeal_counts['overturned']} / upheld {appeal_counts['upheld']}; "
           f"deferred-not-consumed {appeal_counts['deferred']})")
     _report_overturn_rate(appeal_counts, dry_run=args.dry_run)
+
+    if args.rescore_validated:
+        warning_results = (computed if args.dry_run else
+                           [r for r in computed if r["winner_id"] in persisted_winner_ids])
+        with get_db() as db:
+            seats = _load_rescore_associated_seats(db, (r["winner_id"] for r in warning_results))
+        warnings = seat_downgrade_warnings(warning_results, seats)
+        emit_seat_downgrade_warnings(warnings, dry_run=args.dry_run)
+        print(rescore_distribution_report(
+            winners, computed, warnings, batch_tag=args.rescore_batch_tag,
+            date_from=args.rescore_from, date_to=args.rescore_to,
+            gate_version=EDGE_GATE_VERSION,
+            fill_model=edge_fill_model_tag(not args.tp_optimistic_fill),
+            dry_run=args.dry_run, selected_total=len(winners),
+        ))
 
     # Systemic-break alarm: a config/loader/data bug breaking many winners looks identical
     # to a benign "no OOS data yet" run unless we surface the error-defer rate loudly.

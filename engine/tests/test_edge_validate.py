@@ -625,12 +625,14 @@ def test_persist_result_forwards_all_provenance_fields(monkeypatch):
 
     def capture(db, wid, status, oos_exp, oos_ci_low, oos_n, *, gate_version,
                 fill_model, oos_start, oos_end, dry_run,
-                appeal_consumed=False, appeal_ci_confidence=None):
+                appeal_consumed=False, appeal_ci_confidence=None,
+                rescore_batch=None, **kw):
         captured.update(db=db, wid=wid, status=status, oos_exp=oos_exp,
                         oos_ci_low=oos_ci_low, oos_n=oos_n, gate_version=gate_version,
                         fill_model=fill_model, oos_start=oos_start, oos_end=oos_end,
                         dry_run=dry_run, appeal_consumed=appeal_consumed,
-                        appeal_ci_confidence=appeal_ci_confidence)
+                        appeal_ci_confidence=appeal_ci_confidence,
+                        rescore_batch=rescore_batch, **kw)
 
     monkeypatch.setattr(ev, "_persist", capture)
     result = {
@@ -647,6 +649,7 @@ def test_persist_result_forwards_all_provenance_fields(monkeypatch):
         "fill_model": "test-fill", "oos_start": date(2026, 5, 2),
         "oos_end": date(2026, 5, 10), "dry_run": True,
         "appeal_consumed": False, "appeal_ci_confidence": None,
+        "rescore_batch": None,
     }
 
 
