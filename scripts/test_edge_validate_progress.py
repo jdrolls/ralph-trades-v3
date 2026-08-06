@@ -92,7 +92,7 @@ def _drive_main(n_winners, chunk_size, persist_fails, commit_ok):
     # that forgot to forward them.
     def _fake_persist(db, wid, status, oos_exp, oos_ci_low, oos_n, *,
                       gate_version, fill_model, oos_start, oos_end, dry_run,
-                      appeal_consumed=False, appeal_ci_confidence=None):
+                      appeal_consumed=False, appeal_ci_confidence=None, **kw):
         if persist_fails:
             raise RuntimeError("simulated per-winner persist failure")
 
