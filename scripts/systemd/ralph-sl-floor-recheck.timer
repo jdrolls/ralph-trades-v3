@@ -1,0 +1,17 @@
+[Unit]
+Description=Ralph Stop-Loss Floor Recheck Timer (issues #1460, #1465) — daily winner floor verdict persistence
+# Source specs: GitHub issues #1460 and #1465.
+# Runs after ralph-winner-reeval's daily 23:30 UTC re-evaluation so persisted
+# winner stop-loss-floor verdicts reflect its completed winner set.
+#
+# BOX: ralph-live — the associated service queries the local money-path DB.
+
+[Timer]
+# Daily 23:45 UTC, fifteen minutes after ralph-winner-reeval at 23:30 UTC.
+OnCalendar=*-*-* 23:45:00 UTC
+# If ralph-live is down at the scheduled instant, run at next user-manager boot
+# rather than silently skipping that day's money-path floor recheck.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
