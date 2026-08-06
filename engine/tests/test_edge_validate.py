@@ -1632,8 +1632,13 @@ def test_regime_hold_never_spends_the_one_shot_appeal(monkeypatch):
                + _regime_days(2, 20, 0.30, 0.5, month="2026-01"))
     monkeypatch.setattr(ev, "run_full_backtest",
                         lambda *a, **k: {"trades_df": object(), "daily_regime": hostile})
+    # 6-tuple per #1471 (PR #1476): (oos_profits, oos_days, insample_profits, bad_mark,
+    # oos_start, oos_end). The day keys are index-aligned with oos_profits and span >=
+    # MIN_CI_DAY_CLUSTERS distinct days, so the clustered-bootstrap path this test does
+    # not exercise would still be well-formed if compute_expectancy_ci were unstubbed.
     monkeypatch.setattr(ev, "_split_oos_insample_full",
-                        lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False, None, None))
+                        lambda df, b, **k: ([1.0] * 40, ["2026-05-%02d" % (i % 28 + 1) for i in range(40)],
+                                            [1.0] * 40, False, None, None))
     # Would REJECT at the stricter bar → would mint edge_rejected_final if it got through.
     monkeypatch.setattr(ev, "compute_expectancy_ci", lambda p, **k: (1.0, -0.5, 40))
 
