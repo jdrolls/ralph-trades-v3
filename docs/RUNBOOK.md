@@ -1917,7 +1917,10 @@ ssh ralph-discovery "journalctl --user -u forward-test-bench-refresh --since tod
 
 Executor uses NinjaTrader instrument format: `{BASE} {MM-YY}`.
 
-- **Quarterly** (ES, NQ, YM, RTY): Roll after 14th of delivery month (Mar/Jun/Sep/Dec)
+- **Quarterly index futures** (ES, NQ, YM, RTY): Roll after 14th of delivery month (Mar/Jun/Sep/Dec)
+- **Treasury futures** (ZN, ZB, ZF, ZT, UB): Use the Mar/Jun/Sep/Dec cycle,
+  but roll after the 25th of the preceding month so the executor leaves the
+  contract before its delivery window
 - **Monthly** (NG, CL, HG, PL): Roll after 25th of the month BEFORE delivery
   - Example: NG April delivery expires ~March 27, so after March 25 use NG May (`NG 05-26`)
 
