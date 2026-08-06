@@ -87,15 +87,26 @@ def _drive_main(n_winners, chunk_size, persist_fails, commit_ok):
     def _fake_get_db():
         yield _FakeDB()
 
-    def _fake_persist(db, wid, status, oos_exp, oos_ci_low, oos_n, dry_run):
+    # Signature mirrors the real _persist, whose #1470 provenance params are
+    # keyword-only WITHOUT defaults — a stub that omits them would mask a caller
+    # that forgot to forward them.
+    def _fake_persist(db, wid, status, oos_exp, oos_ci_low, oos_n, *,
+                      gate_version, fill_model, oos_start, oos_end, dry_run,
+                      appeal_consumed=False, appeal_ci_confidence=None):
         if persist_fails:
             raise RuntimeError("simulated per-winner persist failure")
 
-    def _fake_result(idx):
-        return {"winner_id": f"{idx:032d}", "edge_status": "edge_validated",
+    def _fake_result(wid):
+        return {"winner_id": wid, "edge_status": "edge_validated",
                 "oos_expectancy": 1.0, "oos_ci_low": 0.5, "oos_trade_count": 30,
                 "strategy_type": "x", "instrument": "ES", "reason": "ok",
-                "is_error_defer": False}
+                "is_error_defer": False,
+                # #1473 — persist_result REFUSES a verdict whose appeal status is unknown,
+                # so a fixture must carry what every production producer now stamps.
+                "is_appeal": False, "appeal_consumed": False, "appeal_ci_confidence": None,
+                "edge_gate_version": "edge_validate/2.0",   # #1470
+                "edge_fill_model": "pessimistic+conservative_tp",
+                "edge_oos_start": None, "edge_oos_end": None}
 
     conn_mod = types.ModuleType("src.database.connection")
     conn_mod.get_db = _fake_get_db
@@ -117,9 +128,14 @@ def _drive_main(n_winners, chunk_size, persist_fails, commit_ok):
         sys.modules["src.database"] = db_mod
         sys.modules["src.database.connection"] = conn_mod
         edge_validate._write_progress = lambda path, n: calls.append(n)
-        edge_validate._load_winners = lambda db, args: list(range(n_winners))
+        # Winners are DICTS in production; filter_appeal_eligible (#1473) reads
+        # .get("edge_status") off each one, so ints would only ever have passed by
+        # never reaching the appeal chokepoint.
+        edge_validate._load_winners = lambda db, args, **kw: [
+            {"id": f"{i:032d}", "edge_status": "discovered"} for i in range(n_winners)
+        ]
         edge_validate.compute_all_winner_verdicts = \
-            lambda chunk, args, eta, workers: [_fake_result(i) for i in chunk]
+            lambda chunk, args, eta, workers: [_fake_result(w["id"]) for w in chunk]
         edge_validate._persist = _fake_persist
         sys.argv = ["edge_validate.py", "--workers", "1", "--chunk-size", str(chunk_size)]
         edge_validate.main()

@@ -125,6 +125,7 @@ A strategy loses money live for one of five irreducible reasons. Each maps to ex
 |---|---|---|---|
 | `edge_status` | `winners` | per-winner | `discovered` (L0) → `edge_validated` (L1) → `edge_rejected` |
 | `discovery_data_end`, `oos_trade_count`, `oos_expectancy`, `oos_ci_low` | `winners` | per-winner | L1 metrics |
+| `edge_scored_at`, `edge_gate_version`, `edge_fill_model`, `edge_oos_start`, `edge_oos_end` | `winners` | per-winner | L1 verdict provenance (#1470) — every verdict is dated, incl. rejections; trailing `?` = inferred backfill |
 | `execution_status` | `live_strategies` | per-seat | `pending` → `verifying` → `execution_verified` (L2) / `exec_failed` / `quarantined` |
 | `t0_count`, `t1_count`, `t2_count`, `matched_trades`, `regime_buckets_covered`, `pnl_gap`, `fail_reason` | `live_strategies` | per-seat | L2 metrics |
 | `archetype_key`, `archetype_status`, `inherited_status` | `live_strategies` (+ `archetype_shadow_verdicts` → promote to live) | per-seat / per-archetype | L2 pooling (§7) |

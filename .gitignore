@@ -172,3 +172,6 @@ engine/.venv-local/
 
 # Stub-harness temp dirs (kept in-repo because some CI mounts /tmp noexec)
 scripts/.nt-csv-ship-test.*
+
+# Scratch review bundles composed by PAI ReviewBundle.ts (never committed)
+.review-bundle-*.md

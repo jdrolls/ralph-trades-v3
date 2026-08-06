@@ -95,7 +95,12 @@ def test_main_persist_block_runs_no_compute_and_savepoints_each_winner():
     persist_block = next(
         (n for n in ast.walk(main_fn)
          if isinstance(n, ast.With) and _is_get_db_with(n)
-         and "_persist" in _call_names(n)),
+         # #1470 routed both persist sites through the _persist_result mapper; #1473 put the
+         # appeal-policy wrapper `persist_result` in front of it at the drain site. Accept the
+         # names explicitly: a prefix/substring match would also swallow a future helper that
+         # merely mentions persist, and this predicate is what SELECTS the block every
+         # assertion below runs against — silently matching nothing would pass vacuously.
+         and {"_persist", "_persist_result", "persist_result"} & _call_names(n)),
         None,
     )
     assert persist_block is not None, "no persist `with get_db()` block found in main()"

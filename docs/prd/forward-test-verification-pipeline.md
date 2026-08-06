@@ -153,7 +153,8 @@ Conflation costs:
 | Column | Table | Grain | Values |
 |---|---|---|---|
 | `edge_status` | `winners` | per-winner | `discovered` → `edge_validated` → `edge_rejected` (non-terminal: re-enters on re-score) |
-| `edge_validated_at`, `oos_trade_count`, `oos_expectancy`, `oos_ci_low` | `winners` | per-winner | metrics |
+| `edge_validated_at`, `oos_trade_count`, `oos_expectancy`, `oos_ci_low` | `winners` | per-winner | metrics (`edge_validated_at` on a PASS only) |
+| `edge_scored_at`, `edge_gate_version`, `edge_fill_model`, `edge_oos_start`, `edge_oos_end` | `winners` | per-winner | verdict provenance (#1470) — stamped on EVERY verdict incl. rejections/defers; trailing `?` = inferred backfill |
 | `discovery_data_end` | `winners` | per-winner | the OOS boundary (NEW; backfill from `forward_test_bench.backtest_training_end_date` or `created_at`) |
 | `execution_status` | `live_strategies` | per-seat | `pending` → `verifying` → `execution_verified` / `exec_failed` / `quarantined` |
 | `execution_verified_at`, `t0_count`, `t1_count`, `t2_count`, `matched_trades`, `regime_buckets_covered`, `pnl_gap`, `fail_reason` | `live_strategies` | per-seat | metrics |

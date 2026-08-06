@@ -233,6 +233,12 @@ def fake_winner_verdict(winner, args, slippage_eta):
             "oos_trade_count": None,
             "error": "synthetic",
             "is_error_defer": True,
+            # #1470 provenance — compute_winner_verdict stamps these on every exit path,
+            # so a synthetic verdict must carry them or _persist_result raises KeyError.
+            "edge_gate_version": "edge_validate/2.0",
+            "edge_fill_model": "pessimistic+conservative_tp",
+            "edge_oos_start": None,
+            "edge_oos_end": None,
         }
     idx = int(wid.rsplit("-", 1)[1])
     return {
@@ -246,6 +252,10 @@ def fake_winner_verdict(winner, args, slippage_eta):
         "oos_trade_count": 20 + idx,
         "error": None,
         "is_error_defer": False,
+        "edge_gate_version": "edge_validate/2.0",   # #1470
+        "edge_fill_model": "pessimistic+conservative_tp",
+        "edge_oos_start": None,
+        "edge_oos_end": None,
     }
 
 
@@ -254,15 +264,10 @@ def run_persist(edge_validate, winners, computed_results, chunk_size, fake_db):
         chunk_results = computed_results[offset: offset + chunk_size]
         for result in chunk_results:
             with fake_db.begin_nested():
-                edge_validate._persist(
-                    fake_db,
-                    result["winner_id"],
-                    result["edge_status"],
-                    result["oos_expectancy"],
-                    result["oos_ci_low"],
-                    result["oos_trade_count"],
-                    dry_run=False,
-                )
+                # Route through the production result->column mapper (#1470) rather than
+                # re-deriving the argument list here: a mapper that drops a field must fail
+                # THIS determinism test too, not just the unit test that owns the mapper.
+                edge_validate._persist_result(fake_db, result, dry_run=False)
         fake_db.commit()
     return fake_db.calls
 
@@ -284,6 +289,26 @@ def test_worker_count_does_not_change_verdicts(monkeypatch):
     assert four[2]["is_error_defer"] is True
 
 
+# #1470 made `edge_scored_at` (:sa) unconditional, so two runs over identical input differ by
+# microseconds. A clock is not a verdict — but deleting the field would let a regression that
+# STOPPED writing provenance slip through this test. Replace each wall-clock value with a token
+# encoding presence + tz-awareness, so determinism still compares everything that is supposed
+# to be deterministic and provenance-absence still shows up as a diff.
+_WALL_CLOCK_PARAMS = ("sa", "va")
+
+
+def normalize_wall_clock(calls):
+    normalized = []
+    for stmt, params in calls:
+        p = dict(params)
+        for key in _WALL_CLOCK_PARAMS:
+            if key in p:
+                v = p[key]
+                p[key] = None if v is None else f"<{type(v).__name__} tz={v.tzinfo}>"
+        normalized.append((stmt, p))
+    return normalized
+
+
 def test_persisted_writes_identical_across_workers_and_chunk_sizes(monkeypatch):
     edge_validate = import_edge_validate_module()
     monkeypatch.setattr(edge_validate, "compute_winner_verdict", fake_winner_verdict)
@@ -297,8 +322,21 @@ def test_persisted_writes_identical_across_workers_and_chunk_sizes(monkeypatch):
     calls_four = run_persist(edge_validate, winners, four, 2, FakeDb())
     calls_large_chunk = run_persist(edge_validate, winners, four, 50, FakeDb())
 
-    assert calls_one == calls_four == calls_large_chunk
+    assert (normalize_wall_clock(calls_one)
+            == normalize_wall_clock(calls_four)
+            == normalize_wall_clock(calls_large_chunk))
     assert [params["wid"] for _sql, params in calls_one] == [w["id"] for w in winners]
+
+    # #1470: every persisted verdict — including the rejections and defers this fixture
+    # produces, which is the whole point of the issue — carries a tz-aware scored-at stamp.
+    # Without this the normalization above would happily pass on all-None provenance.
+    for _sql, params in calls_one:
+        assert params["sa"] is not None, "edge_scored_at must be stamped on EVERY verdict"
+        assert params["sa"].tzinfo is not None, "edge_scored_at must be tz-aware (timestamptz)"
+        assert params["gv"] == "edge_validate/2.0"
+        assert params["fm"] == "pessimistic+conservative_tp"
+    assert {params["s"] for _sql, params in calls_one} == {"edge_rejected", "discovered"}, \
+        "fixture must exercise the non-pass verdicts that had no timestamp before #1470"
 
 
 def test_chunk_kill_preserves_prior_chunks(monkeypatch):
@@ -381,12 +419,17 @@ def fake_main_winner_verdict(winner, args, slippage_eta):
         "oos_trade_count": 0,
         "error": None,
         "is_error_defer": False,
+        "edge_gate_version": "edge_validate/2.0",   # #1470
+        "edge_fill_model": "pessimistic+conservative_tp",
+        "edge_oos_start": None,
+        "edge_oos_end": None,
     }
 
 
 def test_main_commits_per_chunk_and_workers_arm(monkeypatch):
     edge_validate = import_edge_validate_module()
-    monkeypatch.setattr(edge_validate, "_load_winners", lambda db, args: main_winners())
+    monkeypatch.setattr(edge_validate, "_load_winners",
+                        lambda db, args, **kw: main_winners())
     monkeypatch.setattr(edge_validate, "compute_winner_verdict", fake_main_winner_verdict)
     monkeypatch.setattr(edge_validate, "_prepare_for_fork", lambda winners: None)
     monkeypatch.setattr(edge_validate, "_conservative_slippage_eta", lambda: 0.10)
@@ -556,7 +599,8 @@ def test_main_nulls_executor_after_break_then_serial(monkeypatch, capsys):
     EVERY later chunk runs serial — the executor is touched once (submit_chunks==1), shut down
     once, and the break WARNING appears exactly once (no per-chunk re-warn)."""
     edge_validate = import_edge_validate_module()
-    monkeypatch.setattr(edge_validate, "_load_winners", lambda db, args: main_winners())
+    monkeypatch.setattr(edge_validate, "_load_winners",
+                        lambda db, args, **kw: main_winners())
     monkeypatch.setattr(edge_validate, "compute_winner_verdict", fake_main_winner_verdict)
     monkeypatch.setattr(edge_validate, "_prepare_for_fork", lambda winners: None)
     monkeypatch.setattr(edge_validate, "_conservative_slippage_eta", lambda: 0.10)
