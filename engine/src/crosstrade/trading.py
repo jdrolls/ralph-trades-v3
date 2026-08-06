@@ -30,11 +30,14 @@ _MONTH_CODES = {
 }
 
 # Futures expiry cycles per instrument family
-_QUARTERLY = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K", "NKD", "ZN", "ZB", "ZF", "ZT", "UB", "SR3", "PA", "HE", "LE", "GF", "6A", "6B", "6C", "6E", "6J", "6S", "6N", "6M", "M6A", "M6B", "M6E"}
+_QUARTERLY = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K", "NKD", "SR3", "PA", "HE", "LE", "GF", "6A", "6B", "6C", "6E", "6J", "6S", "6N", "6M", "M6A", "M6B", "M6E"}
 _BIMONTHLY = {"GC", "MGC"}          # Gold: Feb/Apr/Jun/Aug/Dec (see _BIMONTHLY_MONTHS)
 _SILVER = {"SI", "SIL"}             # Silver: Mar/May/Jul/Sep/Dec (H/K/N/U/Z)
 _COPPER = {"HG", "MHG"}             # Copper: Mar/May/Jul/Sep/Dec (H/K/N/U/Z) — same metals cycle as silver
 _PLATINUM_CYCLE = {"PL"}            # Platinum (NYMEX): Jan/Apr/Jul/Oct (F/J/N/V); monthly-style roll
+# Treasury futures are physically delivered; roll before First Position Day rather
+# than retaining the delivery-month contract through index-futures expiry.
+_TREASURY_CYCLE = {"ZN", "ZB", "ZF", "ZT", "UB"}
 # All others are monthly (CL, MCL, NG, etc.)
 
 _QUARTERLY_MONTHS = {3, 6, 9, 12}
@@ -48,6 +51,7 @@ _BIMONTHLY_MONTHS = {2, 4, 6, 8, 12}
 _SILVER_MONTHS = {3, 5, 7, 9, 12}
 _COPPER_MONTHS = {3, 5, 7, 9, 12}
 _PLATINUM_MONTHS = {1, 4, 7, 10}
+_TREASURY_MONTHS = {3, 6, 9, 12}
 
 # Per-instrument early-roll offsets (days before standard expiry).
 # Prop firms may flag near-expiry contracts as "Liquidation only" before
@@ -92,6 +96,10 @@ def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None)
         # contracts. Keep is_monthly=True below so the 25th-of-prior-month
         # roll math applies; only the valid-months grid changes.
         valid_months = sorted(_PLATINUM_MONTHS)
+    elif base_symbol in _TREASURY_CYCLE:
+        # CME Treasury contracts are physically delivered. First Position Day
+        # precedes the delivery month, so retain the prior-month roll rule.
+        valid_months = sorted(_TREASURY_MONTHS)
     else:
         valid_months = list(range(1, 13))
 
