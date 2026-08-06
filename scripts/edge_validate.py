@@ -280,6 +280,12 @@ def compute_expectancy_ci(
                 f"days length {len(day_keys)} != profits length {n} — refusing to cluster "
                 "trades under misaligned day keys"
             )
+        # A missing/unplaceable day key is an uncomputable MARK, exactly like a non-finite
+        # profit — not a cluster of its own. Grouping the unplaceable trades together would
+        # invent a phantom trading day and could hand back a bounded CI built on it.
+        for k in day_keys:
+            if k is None or k != k or (isinstance(k, str) and (not k.strip() or k.strip() == "NaT")):
+                return (None, None, 0)
         day_sums, day_counts = _day_clusters(vals, day_keys)
         if len(day_sums) < MIN_CI_DAY_CLUSTERS:
             # One trading day = one regime observation. Between-day variance is unestimable →
@@ -685,9 +691,19 @@ def split_oos_insample_with_days(trades_df, boundary, date_granular_boundary: bo
     bad_mark: bool). `oos_days` is index-aligned with `oos_profits` — one `YYYY-MM-DD`
     entry-date key per OOS trade — and feeds `compute_expectancy_ci(days=...)`'s
     day-clustered block bootstrap (#1471). The key is the EntryTime CALENDAR date on the
-    same naive-UTC frame the boundary comparison uses; a Globex session that straddles
-    midnight therefore contributes two clusters, which is conservative (more clusters can
-    only narrow toward the i.i.d. interval, never fabricate certainty).
+    same naive-UTC frame the boundary comparison in this function already uses — keeping the
+    two day notions consistent rather than introducing a second, differently-shaped one.
+
+    KNOWN LIMITATION: a Globex session straddling UTC midnight splits into TWO clusters even
+    though it is one trading session, so such a sample gets a weaker widening than a true
+    session-day key would give — and it slips past the single-cluster DEFER floor. That is
+    bounded, not dangerous: compute_expectancy_ci takes the more conservative of the
+    clustered and i.i.d. bounds, so extra clusters can never make the gate looser than it is
+    today. (An earlier revision of this comment claimed extra clusters were inherently
+    conservative. They are not — a cluster bootstrap resolves only BETWEEN-cluster variance,
+    so more clusters can narrow the interval; the min() envelope is what makes the claim
+    true, not the clustering.) A session-aware day key needs per-instrument session config
+    that this pure, engine-venv-free function deliberately does not import.
 
     OOS purity (ISC-2): when the boundary is date-granular (midnight, the shape a
     DATE::timestamp backfill produces), the ENTIRE training-end calendar day is in-sample and
@@ -1121,6 +1137,13 @@ def main():
         parser.error("--workers must be >= 1")
     if args.chunk_size < 1:
         parser.error("--chunk-size must be >= 1")
+    # The legacy-CI flag is a MEASUREMENT lever, and its help text has always said so — but
+    # help text is not enforcement. Without this gate an operator could PERSIST verdicts
+    # computed on the less-conservative i.i.d. interval (including validating a single-day
+    # sample the default path must DEFER), silently re-introducing the bias #1471 removed.
+    if args.ci_iid_bootstrap and not args.dry_run:
+        parser.error("--ci-iid-bootstrap is for delta MEASUREMENT only — pair it with --dry-run "
+                     "(it computes the legacy, less-conservative CI and must never write verdicts)")
 
     slippage_eta = _conservative_slippage_eta()
     tp_fill_mode = "TP-optimistic (legacy)" if args.tp_optimistic_fill else "adverse-TP (conservative)"

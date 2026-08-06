@@ -9,6 +9,8 @@ import sys
 
 import pytest
 
+from types import SimpleNamespace
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import edge_validate  # noqa: E402
 
@@ -169,3 +171,127 @@ def test_clustered_bound_never_exceeds_iid_bound_across_random_samples():
         if iid[1] is not None and clustered[1] is not None and clustered[1] > iid[1] + 1e-12:
             violations.append((clustered[1], iid[1], len(profits), len(set(days))))
     assert not violations, f"clustered bound exceeded the i.i.d. bound on {len(violations)} samples: {violations[:3]}"
+
+
+def test_cato_two_day_inversion_case_cannot_validate():
+    """The independent cross-vendor review's counterexample (2 days x [+19, -1 x9]).
+
+    Both days have identical sum=10/count=10, so a pure cluster bootstrap sees zero
+    between-day variance and returns ci_low=+1.0 -> edge_validated, while i.i.d. rejects.
+    Pinned separately from the homogeneous-day case because it was found by a different
+    route and is the shape most likely to recur: equal day totals, lumpy within-day P&L.
+    """
+    profits = ([19.0] + [-1.0] * 9) * 2
+    days = ["2026-06-01"] * 10 + ["2026-06-02"] * 10
+    iid = edge_validate.compute_expectancy_ci(profits)
+    clustered = edge_validate.compute_expectancy_ci(profits, days=days)
+    assert clustered[1] <= iid[1], "clustering must not out-run the i.i.d. bound"
+    iid_status, _ = edge_validate.decide_edge_verdict(iid[0], iid[1], iid[2], 1.0, 20, 0.5)
+    clu_status, _ = edge_validate.decide_edge_verdict(
+        clustered[0], clustered[1], clustered[2], 1.0, 20, 0.5
+    )
+    assert iid_status != "edge_validated", "control: the legacy path does not validate this"
+    assert clu_status != "edge_validated", (
+        "the clustered path must not validate a strategy the legacy gate rejects — that "
+        "would make #1471 a gate loosening"
+    )
+
+
+def test_unplaceable_day_keys_are_uncomputable_not_a_phantom_cluster():
+    """None/NaN/NaT/blank day keys must poison the sample, not group into a fake day.
+
+    Grouping unplaceable trades together invents a trading day that never happened and can
+    hand back a bounded CI built on it — a fail-OPEN in a function whose whole contract is
+    fail-safe.
+    """
+    profits = [1.0] * 20
+    for bad in (None, float("nan"), "", "   ", "NaT"):
+        days = [bad] * 10 + ["2026-06-02"] * 10
+        assert edge_validate.compute_expectancy_ci(profits, days=days) == (None, None, 0), (
+            f"day key {bad!r} must make the metric uncomputable so the caller DEFERs"
+        )
+    # Sanity: the same profits WITH valid keys are computable, so the guard above is the
+    # thing doing the work (not an unrelated fail-safe swallowing the input).
+    ok = edge_validate.compute_expectancy_ci(profits, days=["2026-06-0%d" % (i // 10 + 1) for i in range(20)])
+    assert ok[0] == 1.0 and ok[1] is not None, "valid keys must still produce a bounded CI"
+
+
+def test_compute_winner_verdict_actually_threads_day_keys_into_the_ci():
+    """Pin the PRODUCTION WIRING, not just the helpers.
+
+    Every other test here calls compute_expectancy_ci directly, so a mutation that leaves the
+    helpers perfect but passes days=None from compute_winner_verdict would ship the old
+    behavior with a green suite. This asserts the real caller hands the split's day keys in.
+    """
+    pd = pytest.importorskip("pandas")
+    captured = {}
+
+    trades = pd.DataFrame({
+        "EntryTime": pd.to_datetime([
+            "2026-06-02 10:00:00", "2026-06-02 14:00:00", "2026-06-03 10:00:00",
+        ]),
+        "Profit": [1.0, 2.0, 3.0],
+    })
+
+    def fake_backtest(stype, instrument, params, eta, conservative_tp_fill):
+        return {"trades_df": trades}
+
+    real_ci = edge_validate.compute_expectancy_ci
+
+    def spy_ci(profits, **kwargs):
+        captured["days"] = kwargs.get("days")
+        return real_ci(profits, **kwargs)
+
+    orig_bt, orig_ci = edge_validate.run_full_backtest, edge_validate.compute_expectancy_ci
+    edge_validate.run_full_backtest, edge_validate.compute_expectancy_ci = fake_backtest, spy_ci
+    try:
+        args = SimpleNamespace(ci_confidence=0.95, ci_bootstrap=200, ci_seed=486,
+                               min_oos_trades=2, expectancy_bound_frac=0.5,
+                               tp_optimistic_fill=False)
+        edge_validate.compute_winner_verdict(
+            {"id": "w-1", "strategy_type_id": "s", "instrument_id": "MNQ",
+             "parameters": {}, "discovery_data_end": pd.Timestamp("2026-06-01")},
+            args, 0.10,
+        )
+    finally:
+        edge_validate.run_full_backtest, edge_validate.compute_expectancy_ci = orig_bt, orig_ci
+
+    assert captured["days"] == ["2026-06-02", "2026-06-02", "2026-06-03"], (
+        "compute_winner_verdict must pass the split's OOS day keys into the CI — got "
+        f"{captured['days']!r}"
+    )
+
+
+def test_legacy_iid_flag_still_reaches_the_ci_as_days_none():
+    """The measurement flag's OTHER half: --ci-iid-bootstrap must actually disable clustering.
+
+    Paired with the argparse guard that forbids it without --dry-run, this pins both ends of
+    the escape hatch: it works, and it cannot write verdicts.
+    """
+    pd = pytest.importorskip("pandas")
+    captured = {}
+    trades = pd.DataFrame({
+        "EntryTime": pd.to_datetime(["2026-06-02 10:00:00", "2026-06-03 10:00:00"]),
+        "Profit": [1.0, 2.0],
+    })
+    real_ci = edge_validate.compute_expectancy_ci
+    orig_bt, orig_ci = edge_validate.run_full_backtest, edge_validate.compute_expectancy_ci
+    edge_validate.run_full_backtest = lambda *a, **k: {"trades_df": trades}
+
+    def spy_ci(profits, **kwargs):
+        captured["days"] = kwargs.get("days")
+        return real_ci(profits, **kwargs)
+
+    edge_validate.compute_expectancy_ci = spy_ci
+    try:
+        args = SimpleNamespace(ci_confidence=0.95, ci_bootstrap=200, ci_seed=486,
+                               min_oos_trades=2, expectancy_bound_frac=0.5,
+                               tp_optimistic_fill=False, ci_iid_bootstrap=True)
+        edge_validate.compute_winner_verdict(
+            {"id": "w-2", "strategy_type_id": "s", "instrument_id": "MNQ",
+             "parameters": {}, "discovery_data_end": pd.Timestamp("2026-06-01")},
+            args, 0.10,
+        )
+    finally:
+        edge_validate.run_full_backtest, edge_validate.compute_expectancy_ci = orig_bt, orig_ci
+    assert captured["days"] is None, "--ci-iid-bootstrap must fall back to the i.i.d. resample"
