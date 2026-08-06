@@ -108,12 +108,35 @@ def evaluate_checks(
     elif parse_timestamp(delivered_at) is None:
         digest_ok = False
         digest_reason = "unparseable_delivered_at"
-    elif is_fresh(delivered_at, now):
-        digest_ok = True
-        digest_reason = "ok"
-    else:
+    elif not is_fresh(delivered_at, now):
         digest_ok = False
         digest_reason = "delivery_stale"
+    # A receipt that proves delivery but not actionability is not proof the classifier ran.
+    # Pre-migration NULLs therefore stay red until a real digest writes the evidence.
+    elif (not isinstance(digest.get("actionable_signals"), list)
+          or not isinstance(digest.get("actionable_new_count"), int)
+          or isinstance(digest.get("actionable_new_count"), bool)
+          or digest.get("actionable_new_count") < 0
+          or not isinstance(digest.get("actionable_carried_count"), int)
+          or isinstance(digest.get("actionable_carried_count"), bool)
+          or digest.get("actionable_carried_count") < 0):
+        digest_ok = False
+        digest_reason = "digest_actionability_unrecorded"
+    # Liveness is not content. Until 2026-08-03 the digest delivered every day with its
+    # campaign block reduced to one "unavailable" line — install-api-internal-secret.sh
+    # provisions RALPH_API_INTERNAL_SECRET into the api/dashboard UNITS, while the digest
+    # oneshot reads engine/.env — and this check stayed green the whole time because it
+    # only proved a message arrived. A digest that cannot read the campaign it exists to
+    # report is a degraded campaign digest, so say so.
+    elif any(
+        isinstance(signal, dict) and signal.get("kind") == "campaign_unavailable"
+        for signal in digest.get("actionable_signals") or []
+    ):
+        digest_ok = False
+        digest_reason = "digest_campaign_unavailable"
+    else:
+        digest_ok = True
+        digest_reason = "ok"
 
     capacity = database.get("capacity") if isinstance(database.get("capacity"), dict) else {}
     ceiling_value = capacity.get("safe_capacity_ceiling")
@@ -182,8 +205,11 @@ def evaluate_checks(
          else {"result": "fail", "reasons": ["malformed_deploy_verification"]}},
         {"id": "daily_digest_delivered_within_26h", "blocking": True, "ok": digest_ok,
          "evidence": {"last_trading_date": digest.get("trading_date"), "delivered_at": delivered_at,
-                      "part_count": digest.get("part_count"), "max_age_hours": MAX_FRESHNESS_HOURS,
-                      "reason": digest_reason}},
+                      "part_count": digest.get("part_count"),
+                      "actionable_new_count": digest.get("actionable_new_count"),
+                      "actionable_carried_count": digest.get("actionable_carried_count"),
+                      "campaign_unavailable": digest_reason == "digest_campaign_unavailable",
+                      "max_age_hours": MAX_FRESHNESS_HOURS, "reason": digest_reason}},
         {"id": "configured_capacity_within_measured_safe_ceiling", "blocking": True, "ok": capacity_reason == "ok",
          "evidence": {"active_bench_accounts": active_bench_accounts, "safe_capacity_ceiling": safe_capacity_ceiling,
                       "measured_at": measured_at, "max_age_hours": MAX_FRESHNESS_HOURS, "reason": capacity_reason}},
@@ -285,7 +311,10 @@ SELECT jsonb_build_object(
     'active_bench_accounts',(SELECT active_bench_accounts FROM capacity_counts),
     'safe_capacity_ceiling',(SELECT safe_capacity_ceiling FROM proven_ceiling),
     'measured_at',(SELECT measured_at FROM proven_ceiling)),
-  'digest', COALESCE((SELECT jsonb_build_object('trading_date',trading_date,'delivered_at',delivered_at,'part_count',part_count)
+  'digest', COALESCE((SELECT jsonb_build_object(
+    'trading_date',trading_date,'delivered_at',delivered_at,'part_count',part_count,
+    'actionable_signals',actionable_signals,'actionable_new_count',actionable_new_count,
+    'actionable_carried_count',actionable_carried_count)
     FROM daily_digest_deliveries ORDER BY trading_date DESC LIMIT 1), '{}'::jsonb),
   'certificates', jsonb_build_object(
     'granting_event_count', (SELECT count(*)::int FROM granting_certificate_events),

@@ -20,7 +20,9 @@ def healthy_payload(now: str):
         "ledger": {"planned_count": 2, "applied_count": 2},
         "accounts": {"ralph_names": ["SimRalph-1", "SimRalph-2"], "nt_names": ["SimRalph-1", "SimRalph-2"]},
         "capacity": {"active_bench_accounts": 2, "safe_capacity_ceiling": 3, "measured_at": now},
-        "digest": {"trading_date": "2026-07-18", "delivered_at": now, "part_count": 1},
+        "digest": {"trading_date": "2026-07-18", "delivered_at": now, "part_count": 1,
+                   "actionable_signals": [], "actionable_new_count": 0,
+                   "actionable_carried_count": 0},
         "certificates": {
             "granting_event_count": 2,
             "unbacked_event_count": 0,
@@ -236,6 +238,111 @@ def test_fresh_digest_receipt_passes_reverse_check():
     ) if check["id"] == "daily_digest_delivered_within_26h")
     assert check["ok"]
     assert check["evidence"]["reason"] == "ok"
+
+
+def test_fresh_digest_without_actionability_fails_closed():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    del payload["digest"]["actionable_signals"]
+    del payload["digest"]["actionable_new_count"]
+    del payload["digest"]["actionable_carried_count"]
+    check = next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "daily_digest_delivered_within_26h")
+    assert not check["ok"]
+    assert check["evidence"]["reason"] == "digest_actionability_unrecorded"
+
+
+def test_fresh_digest_actionability_evidence_passes_and_carries_counts():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["digest"].update({
+        "actionable_signals": [{"kind": "slo_alert", "key": "capacity"}],
+        "actionable_new_count": 1,
+        "actionable_carried_count": 2,
+    })
+    check = next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "daily_digest_delivered_within_26h")
+    assert check["ok"]
+    assert check["evidence"]["actionable_new_count"] == 1
+    assert check["evidence"]["actionable_carried_count"] == 2
+
+
+def test_boolean_or_negative_digest_actionability_counts_fail_closed():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    for count in (True, -1):
+        payload = healthy_payload(now.isoformat())
+        payload["digest"]["actionable_new_count"] = count
+        check = next(check for check in module.evaluate_checks(
+            payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+        ) if check["id"] == "daily_digest_delivered_within_26h")
+        assert not check["ok"]
+        assert check["evidence"]["reason"] == "digest_actionability_unrecorded"
+
+
+def test_delivered_digest_with_unavailable_campaign_is_blocking():
+    """The 2026-08-03 production shape: a digest delivered daily whose campaign block
+    was one 'unavailable' line for want of RALPH_API_INTERNAL_SECRET in engine/.env.
+    Delivery freshness cannot see it; the actionability record can."""
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["digest"].update({
+        "actionable_signals": [{"kind": "campaign_unavailable", "key": "campaign_unavailable"}],
+        "actionable_new_count": 1,
+        "actionable_carried_count": 0,
+    })
+    check = next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "daily_digest_delivered_within_26h")
+    assert not check["ok"]
+    assert check["evidence"]["reason"] == "digest_campaign_unavailable"
+    assert check["evidence"]["campaign_unavailable"] is True
+
+
+def test_readable_campaign_digest_reports_no_unavailability():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["digest"].update({
+        "actionable_signals": [{"kind": "slo_stop", "key": "ledger_counters_zero"}],
+        "actionable_new_count": 1,
+        "actionable_carried_count": 0,
+    })
+    check = next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "daily_digest_delivered_within_26h")
+    assert check["ok"]
+    assert check["evidence"]["campaign_unavailable"] is False
+
+
+def test_unrecorded_actionability_precedes_campaign_unavailability():
+    """An absent record must never be graded as a readable campaign."""
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["digest"]["actionable_signals"] = None
+    check = next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "daily_digest_delivered_within_26h")
+    assert not check["ok"]
+    assert check["evidence"]["reason"] == "digest_actionability_unrecorded"
+
+
+def test_stale_digest_precedes_missing_actionability_reason():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["digest"].update({"delivered_at": "2026-07-17T12:59:59+00:00", "actionable_signals": None})
+    check = next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "daily_digest_delivered_within_26h")
+    assert not check["ok"]
+    assert check["evidence"]["reason"] == "delivery_stale"
 
 
 def test_missing_capacity_fails_closed_as_unmeasured():
