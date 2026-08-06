@@ -73,8 +73,47 @@ def test_physically_delivered_gold_and_copper_roll_before_delivery(base, ref, ex
     assert _get_front_month_mmyy(base, ref_date=ref) == expected
 
 
+# ---------------------------------------------------------------------------
+# Issue #1453 — physically-delivered Treasuries roll before First Position Day
+# ---------------------------------------------------------------------------
+
+
+_TREASURY_SYMBOLS = ("ZN", "ZB", "ZF", "ZT", "UB")
+
+
+@pytest.mark.parametrize("base", _TREASURY_SYMBOLS)
+@pytest.mark.parametrize(
+    "ref, expected",
+    [
+        (datetime(2026, 8, 5), "09-26"),   # Before the September roll: no-op.
+        (datetime(2026, 8, 26), "12-26"),  # September delivery notice period.
+        (datetime(2026, 9, 5), "12-26"),
+        (datetime(2026, 12, 5), "03-27"),  # December -> next-March year wrap.
+    ],
+)
+def test_issue_1453_treasuries_roll_before_delivery_month(base, ref, expected):
+    assert _get_front_month_mmyy(base, ref_date=ref) == expected
+
+
+@pytest.mark.parametrize("base", ("ES", "NQ", "YM", "RTY"))
+@pytest.mark.parametrize(
+    "ref, expected",
+    [
+        (datetime(2026, 8, 5), "09-26"),
+        (datetime(2026, 8, 26), "09-26"),
+        (datetime(2026, 9, 5), "09-26"),
+        (datetime(2026, 9, 20), "12-26"),
+        (datetime(2026, 12, 5), "12-26"),
+    ],
+)
+def test_issue_1453_preserves_equity_index_futures(base, ref, expected):
+    """Expected values captured from the resolver before the Treasury change."""
+    assert _get_front_month_mmyy(base, ref_date=ref) == expected
+
+
 _PHYSICALLY_DELIVERED_SYMBOLS = (
     "GC", "MGC", "SI", "SIL", "HG", "MHG", "PL", "CL", "MCL", "NG",
+    "ZN", "ZB", "ZF", "ZT", "UB",
 )
 
 
@@ -241,10 +280,6 @@ def test_metals_never_resolve_to_unlisted_month(base, listed):
         ("MCL", datetime(2026, 6, 15), "07-26"),
         ("MCL", datetime(2026, 9, 5), "10-26"),
         ("MCL", datetime(2026, 12, 5), "01-27"),
-        ("ZF", datetime(2026, 1, 5), "03-26"),
-        ("ZF", datetime(2026, 6, 15), "09-26"),
-        ("ZF", datetime(2026, 9, 5), "09-26"),
-        ("ZF", datetime(2026, 12, 5), "12-26"),
     ],
 )
 def test_issue_1449_preserves_other_instruments(base, ref, expected):
