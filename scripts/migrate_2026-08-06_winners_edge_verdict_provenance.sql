@@ -113,6 +113,7 @@ DECLARE
   n_rejected_total  int;
   n_inferred_cons   int;
   n_inferred_opt    int;
+  n_winners_total   int;
 BEGIN
   -- 1. Structural: all five columns exist with the declared types.
   SELECT count(*) INTO n_cols
@@ -140,6 +141,24 @@ BEGIN
   IF n_unstamped <> 0 THEN
     RAISE EXCEPTION 'winners edge-provenance backfill incomplete: % of % dated rows unstamped',
       n_unstamped, n_dated;
+  END IF;
+
+  --    EMPTY-INPUT-SET GUARD. `n_unstamped = 0` is ALSO trivially true when `n_dated = 0`, so
+  --    the assertion above is green on a dataset it never examined — the fail-open this repo
+  --    keeps re-discovering (#1100 AC-1, #1373). A populated `winners` with zero dated
+  --    validations means the backfill inspected nothing, so "complete" is not a verdict about
+  --    provenance. It is NOT an exception: a fresh/empty database must still be migratable,
+  --    and the honest failure here is silence, not refusal. Production (4,778 dated rows on
+  --    2026-08-06) takes neither branch.
+  SELECT count(*) INTO n_winners_total FROM winners;
+  IF n_dated = 0 AND n_winners_total > 0 THEN
+    RAISE WARNING 'winners edge-provenance: VACUOUS backfill — % winner row(s) exist but NONE '
+                  'carry edge_validated_at, so the completeness check above passed on an EMPTY '
+                  'input set. Nothing was backfilled. If this is production, STOP and confirm '
+                  'you are on the right database before trusting this run.', n_winners_total;
+  ELSIF n_dated = 0 THEN
+    RAISE NOTICE 'winners edge-provenance: winners table is empty — structural DDL applied, '
+                 'nothing to backfill (expected on a fresh/test database).';
   END IF;
 
   -- 3. Inferred values must be MARKED inferred. A backfilled tag that lost its '?' would be

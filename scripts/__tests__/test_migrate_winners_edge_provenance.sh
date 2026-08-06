@@ -102,11 +102,76 @@ echo "Assertions — measured backfill:"
 check "edge_scored_at reproduces edge_validated_at as a UTC instant" "2026-06-13 04:20:00+00" \
   "$(psql_t -c "SET TimeZone='Etc/UTC'; SELECT edge_scored_at FROM winners WHERE id='00000000-0000-0000-0000-000000000002';" | tail -1)"
 
-# The AT TIME ZONE 'UTC' in the migration is what makes this hold. A bare cast would have
-# reinterpreted the naive value in the SESSION zone and shifted the instant.
-check "backfill is session-TimeZone independent" "2026-06-13 04:20:00+00" \
-  "$(docker exec -i "$CONTAINER" psql -U postgres -d testdb -A -t -q \
-       -c "SET TimeZone='America/Denver'; SET TimeZone='Etc/UTC'; SELECT edge_scored_at FROM winners WHERE id='00000000-0000-0000-0000-000000000002';" | tail -1)"
+# The AT TIME ZONE 'UTC' in the migration is what makes this hold, and the only way to test it
+# is to run the MIGRATION ITSELF under a non-UTC session — reading it back under a different
+# zone proves nothing, because the instant is already stored by then. A bare
+# `edge_scored_at = edge_validated_at` cast would reinterpret the naive value in the session
+# zone: under America/Denver the naive 04:20 would land as 10:20 UTC, silently shifting every
+# backfilled cohort timestamp by six hours.
+#
+# PGTZ sets the client's session TimeZone, so the whole migration executes under Denver.
+psql_t -c "CREATE DATABASE tzdb;" >/dev/null
+docker exec -i "$CONTAINER" psql -U postgres -d tzdb -q <<'SQL' >/dev/null
+CREATE TABLE winners (
+  id                uuid PRIMARY KEY,
+  edge_status       varchar(32),
+  edge_validated_at timestamp without time zone
+);
+INSERT INTO winners (id, edge_status, edge_validated_at) VALUES
+  ('00000000-0000-0000-0000-000000000002', 'edge_validated', TIMESTAMP '2026-06-13 04:20:00');
+SQL
+TZ_APPLY="$(docker exec -i -e PGTZ=America/Denver "$CONTAINER" \
+              psql -U postgres -d tzdb -v ON_ERROR_STOP=1 < "$MIGRATION" 2>&1)"
+TZ_RC=$?
+if [[ $TZ_RC -ne 0 ]]; then
+    echo "  ✗ migration failed under a non-UTC session (exit=$TZ_RC)"
+    echo "$TZ_APPLY" | tail -5 | sed 's/^/      /'
+    FAILURES=$((FAILURES + 1))
+else
+    check "migration APPLIED under TimeZone=America/Denver still stores the UTC instant" \
+      "2026-06-13 04:20:00+00" \
+      "$(docker exec -i "$CONTAINER" psql -U postgres -d tzdb -A -t -q \
+           -c "SET TimeZone='Etc/UTC'; SELECT edge_scored_at FROM winners WHERE id='00000000-0000-0000-0000-000000000002';" | tail -1)"
+fi
+
+echo "Assertions — empty-input-set guard (the vacuous-green fail-open class):"
+# A populated winners table with ZERO dated validations makes the completeness assertion
+# trivially true. The migration must still apply, but must SAY SO rather than reporting a
+# clean backfill it never performed.
+psql_t -c "CREATE DATABASE vacuousdb;" >/dev/null
+docker exec -i "$CONTAINER" psql -U postgres -d vacuousdb -q <<'SQL' >/dev/null
+CREATE TABLE winners (
+  id                uuid PRIMARY KEY,
+  edge_status       varchar(32),
+  edge_validated_at timestamp without time zone
+);
+INSERT INTO winners (id, edge_status, edge_validated_at) VALUES
+  ('00000000-0000-0000-0000-000000000009', 'edge_rejected', NULL);
+SQL
+VAC="$(docker exec -i "$CONTAINER" psql -U postgres -d vacuousdb -v ON_ERROR_STOP=1 < "$MIGRATION" 2>&1)"
+VAC_RC=$?
+if [[ $VAC_RC -eq 0 ]] && echo "$VAC" | grep -q 'VACUOUS backfill'; then
+    echo "  ✓ populated-but-undated dataset applies AND warns that the check was vacuous"
+else
+    echo "  ✗ vacuous-input warning missing or migration refused (exit=$VAC_RC)"
+    echo "$VAC" | tail -5 | sed 's/^/      /'
+    FAILURES=$((FAILURES + 1))
+fi
+
+# A genuinely empty table is a fresh DB, not a red flag — it must apply quietly, with a
+# NOTICE and NO warning. This is what keeps the guard above from becoming noise.
+psql_t -c "CREATE DATABASE freshdb;" >/dev/null
+docker exec -i "$CONTAINER" psql -U postgres -d freshdb -q \
+  -c "CREATE TABLE winners (id uuid PRIMARY KEY, edge_status varchar(32), edge_validated_at timestamp without time zone);" >/dev/null
+FRESH="$(docker exec -i "$CONTAINER" psql -U postgres -d freshdb -v ON_ERROR_STOP=1 < "$MIGRATION" 2>&1)"
+FRESH_RC=$?
+if [[ $FRESH_RC -eq 0 ]] && ! echo "$FRESH" | grep -q 'VACUOUS backfill'; then
+    echo "  ✓ empty table applies quietly (no false vacuous warning)"
+else
+    echo "  ✗ empty table mis-handled (exit=$FRESH_RC)"
+    echo "$FRESH" | tail -5 | sed 's/^/      /'
+    FAILURES=$((FAILURES + 1))
+fi
 
 echo "Assertions — inferred backfill is MARKED inferred (AC-3):"
 check "pre-cutover row inferred optimistic_tp, suffixed '?'" "pessimistic+optimistic_tp?" \
