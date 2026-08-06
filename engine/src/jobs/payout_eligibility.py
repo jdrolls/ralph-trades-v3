@@ -5,6 +5,7 @@ import argparse
 import datetime as dt
 import json
 import logging
+import math
 import os
 import sys
 from dataclasses import asdict, dataclass, replace
@@ -25,11 +26,15 @@ ET = ZoneInfo("America/New_York")
 ACTIVATION_SLA_DAYS = 2
 BALANCE_STALE_DAYS = 2
 RECENT_TRADING_DAYS = 7
+PROJECTION_HORIZON_DAYS = 260
+STALL_LOOKBACK_TRADING_DAYS = 10
+STALL_MIN_OBSERVED_DAYS = 3
 MONEY_QUANTUM = Decimal("0.01")
 ELIGIBILITY_ALERT_TYPE = "payout_eligibility_reached"
 ELIGIBILITY_UNDETERMINED_ALERT_TYPE = "payout_eligibility_undetermined"
 ELIGIBILITY_STATUS_ALERT_TYPE = "payout_eligibility_status"
 ACTIVATION_ALERT_TYPE = "payout_activation_sla"
+STALL_ALERT_TYPE = "payout_progress_stalled"
 QUALIFYING_DAYS_PROXY_FLAG = "qualifying_days_proxy"
 DRAWDOWN_TYPE_MISMATCH_FLAG = "drawdown_type_mismatch"
 ACTIVATION_DATE_MISSING_FLAG = "activation_date_missing"
@@ -267,6 +272,7 @@ def compute_eligibility(
     qualifying_days: Optional[int] = None
     qualifying_required: Optional[int] = None
     qualifying_shortfall: Optional[int] = None
+    qualifying_day_rate: Optional[float] = None
     buffer: Optional[Decimal] = None
     withdrawable: Optional[Decimal] = None
     if firm_cfg is not None:
@@ -299,7 +305,10 @@ def compute_eligibility(
             constraints.append(Constraint("qualifying_days", False, "cannot count qualifying days without realized fills", 1, False))
         else:
             cycle_start = max((row.payout_date for row in payout_rows), default=None) or account.pa_activation_date or daily_rows[0].date
-            qualifying_days = sum(1 for row in daily_rows if cycle_start <= row.date <= today and row.pnl >= minimum)
+            cycle_rows = tuple(row for row in daily_rows if cycle_start <= row.date <= today)
+            qualifying_days = sum(1 for row in cycle_rows if row.pnl >= minimum)
+            observed_trading_days = len(cycle_rows)
+            qualifying_day_rate = qualifying_days / observed_trading_days if observed_trading_days > 0 else None
             qualifying_shortfall = max(0, qualifying_required - qualifying_days)
             # Our EOD boundary is not the firm's. On 2026-07-23 Bulenox reported 19
             # "Payout Trading Days" for account 24 while this count gave 6, so an
@@ -338,11 +347,31 @@ def compute_eligibility(
     next_date = None
     if binding is not None and binding.key == "qualifying_days" and qualifying_shortfall is not None:
         last = max((row.date for row in daily_rows if row.date <= today), default=None)
-        if last is not None and (today - last).days <= RECENT_TRADING_DAYS:
-            next_date = _project_weekdays(today, qualifying_shortfall)
+        if last is not None and (today - last).days <= RECENT_TRADING_DAYS and qualifying_day_rate is not None and qualifying_day_rate > 0:
+            needed = math.ceil(qualifying_shortfall / qualifying_day_rate)
+            if needed <= PROJECTION_HORIZON_DAYS:
+                next_date = _project_weekdays(today, needed)
     return EligibilityResult(account.id, verdict, withdrawable, ordinal, total_profit, max_day_profit, max_day_date, ratio,
         threshold_float, qualifying_days, qualifying_required, buffer, binding.key if binding else None,
         binding.detail if binding else None, next_date, tuple(constraints), tuple(sorted(set(flags))))
+
+
+def progress_stall(
+    account: AccountSnapshot, firm_cfg: Optional[FirmConfig], result: EligibilityResult,
+    daily_pnl: Iterable[DailyPnl], today: dt.date,
+) -> tuple[bool, Optional[int], int]:
+    """Return (stalled, days_since_qualifying_day, observed_recent_days) for a funded account
+    whose qualifying-day production has stopped."""
+    if account.status not in {"pa_active", "funded"} or result.verdict == "eligible" or firm_cfg is None:
+        return False, None, 0
+    minimum = money(firm_cfg.payout_min_day_profit) or Decimal("0")
+    rows = tuple(sorted((row for row in daily_pnl if row.date <= today), key=lambda row: row.date))
+    recent = rows[-STALL_LOOKBACK_TRADING_DAYS:]
+    qualifying_dates = [row.date for row in rows if row.pnl >= minimum]
+    days_since_qualifying_day = (today - qualifying_dates[-1]).days if qualifying_dates else None
+    if len(recent) < STALL_MIN_OBSERVED_DAYS:
+        return False, days_since_qualifying_day, len(recent)
+    return not any(row.pnl >= minimum for row in recent), days_since_qualifying_day, len(recent)
 
 
 def activation_sla_alert(account: AccountSnapshot, firm_cfg: Optional[FirmConfig], today: dt.date, sla_days: int) -> Optional[str]:
@@ -361,6 +390,25 @@ def activation_sla_alert(account: AccountSnapshot, firm_cfg: Optional[FirmConfig
         cost_text, verb = f"activation cost {format_money(cost)}", "pay activation for"
     name = account.account_name or f"account #{account.id}"
     return f"{tier} — PA activation overdue ({age} days)\n{account.firm} {name}: {cost_text}.\nAction: open the {account.firm} dashboard on your phone, {verb} {name}, then record the PA activation date."
+
+
+def progress_stall_alert(
+    account: AccountSnapshot, days_since_qualifying_day: Optional[int], observed_recent_days: int,
+    firm_cfg: FirmConfig,
+) -> str:
+    minimum = money(firm_cfg.payout_min_day_profit) or Decimal("0")
+    name = account.account_name or f"account #{account.id}"
+    last_qualifying = (
+        f"last qualifying day {days_since_qualifying_day} days ago"
+        if days_since_qualifying_day is not None else "no qualifying day on record"
+    )
+    return (
+        f"🔶 WARNING — payout progress stalled\n"
+        f"{account.firm} {name}: no qualifying day (>= {format_money(minimum)}) in the last "
+        f"{observed_recent_days} observed trading days; {last_qualifying}.\n"
+        "Action: this seat is not producing qualifying days; assign or enable a verified strategy on it, "
+        "because the account cannot rebuild consistency while idle."
+    )
 
 
 ACCOUNTS_QUERY = text("""SELECT id, firm, account_name, account_size, drawdown_type, status, current_balance, total_payouts,
@@ -412,9 +460,11 @@ def json_default(value: Any) -> Any:
 TELEGRAM_MAX_CHARS = 4096  # Telegram sendMessage limit, in UTF-16 code units
 
 
-def should_notify(results: list[EligibilityResult], alerts: list[str]) -> bool:
-    """Notify when there is any funded-account result or activation-SLA alert."""
-    return bool(results or alerts)
+def should_notify(
+    results: list[EligibilityResult], alerts: list[str], stall_alerts: Optional[list[str]] = None,
+) -> bool:
+    """Notify when there is any funded-account result, SLA alert, or stall alert."""
+    return bool(results or alerts or stall_alerts)
 
 
 def route_eligibility(results: list[EligibilityResult], transitions: Optional[dict[int, Transition]]) -> Optional[AlertRoute]:
@@ -439,9 +489,17 @@ def route_activation(alerts: list[str], account_ids: Optional[list[int]] = None)
     return AlertRoute(ACTIVATION_ALERT_TYPE, severity, subject_id)
 
 
+def route_stall(alerts: list[str], account_ids: Optional[list[int]] = None) -> Optional[AlertRoute]:
+    if not alerts:
+        return None
+    subject_id = ",".join(str(account_id) for account_id in sorted(set(account_ids or []))) or "-"
+    return AlertRoute(STALL_ALERT_TYPE, "WARNING", subject_id)
+
+
 def build_notifications(
     results: list[EligibilityResult], alerts: list[str], transitions: Optional[dict[int, Transition]] = None,
     labels: Optional[dict[int, str]] = None, sla_account_ids: Optional[list[int]] = None,
+    stall_alerts: Optional[list[str]] = None, stall_account_ids: Optional[list[int]] = None,
 ) -> list[tuple[AlertRoute, str]]:
     notifications: list[tuple[AlertRoute, str]] = []
     eligibility_route = route_eligibility(results, transitions)
@@ -452,6 +510,11 @@ def build_notifications(
     activation_body = "\n".join(alerts)
     if activation_route is not None and activation_body:
         notifications.append((activation_route, activation_body))
+    stalled = stall_alerts or []
+    stall_route = route_stall(stalled, stall_account_ids or [])
+    stall_body = "\n".join(stalled)
+    if stall_route is not None and stall_body:
+        notifications.append((stall_route, stall_body))
     return notifications
 
 
@@ -565,6 +628,8 @@ def parse_args() -> argparse.Namespace:
 def run(args: argparse.Namespace) -> int:
     today, results, alerts, errors = dt.datetime.now(ET).date(), [], [], 0
     sla_account_ids: list[int] = []
+    stall_alerts: list[str] = []
+    stall_account_ids: list[int] = []
     transitions: dict[int, Transition] = {}; labels: dict[int, str] = {}
     try:
         with get_db() as session:
@@ -587,8 +652,18 @@ def run(args: argparse.Namespace) -> int:
                             if observed is not None and not isinstance(observed, dt.datetime): raise TypeError("snapshot observed_at must be datetime")
                             account = replace(account, current_balance=money(latest_map["cash_value"]), balance_updated_at=observed)
                         eod = tuple(EndOfDayBalance(_date(item._mapping["d"]), money(item._mapping["cash_value"]) or Decimal("0")) for item in session.execute(EOD_BALANCES_QUERY, {"account_name": account.account_name}).fetchall()) if account.account_name else ()
-                        result = compute_eligibility(account, cfg, payouts, derive_daily_pnl(eod, account.account_size, payouts), today, balance_from_db_fallback=fallback)
+                        daily_pnl = derive_daily_pnl(eod, account.account_size, payouts)
+                        result = compute_eligibility(account, cfg, payouts, daily_pnl, today, balance_from_db_fallback=fallback)
                         results.append(result)
+                        stalled, days_since_qualifying_day, observed_recent_days = progress_stall(
+                            account, cfg, result, daily_pnl, today,
+                        )
+                        if stalled:
+                            assert cfg is not None
+                            stall_alerts.append(progress_stall_alert(
+                                account, days_since_qualifying_day, observed_recent_days, cfg,
+                            ))
+                            stall_account_ids.append(account.id)
                         # A failed history read must alert rather than suppress a withdrawal opportunity.
                         prior = None
                         try:
@@ -609,15 +684,16 @@ def run(args: argparse.Namespace) -> int:
             if not args.dry_run: session.commit()
     except Exception as exc:
         log.exception("payout_eligibility_fatal_error: %s", exc); return 1
-    if args.json: print(json.dumps({"snapshot_date": today, "results": [asdict(item) for item in results], "activation_sla_alerts": alerts}, default=json_default))
+    if args.json: print(json.dumps({"snapshot_date": today, "results": [asdict(item) for item in results], "activation_sla_alerts": alerts, "progress_stall_alerts": stall_alerts}, default=json_default))
     else:
         for result in results: print(f"#{result.account_id}: {result.verdict}; withdrawable {format_money(result.withdrawable_amount) if result.withdrawable_amount is not None else 'unknown'}; blocker {result.binding_constraint or 'none'}")
         for alert in alerts: print(alert)
-    if should_notify(results, alerts) and not args.dry_run:
-        for route, body in build_notifications(results, alerts, transitions, labels, sla_account_ids):
+        for alert in stall_alerts: print(alert)
+    if should_notify(results, alerts, stall_alerts) and not args.dry_run:
+        for route, body in build_notifications(results, alerts, transitions, labels, sla_account_ids, stall_alerts, stall_account_ids):
             if not send_telegram(body, args.no_telegram, route):
                 errors += 1
-                log.error("payout_eligibility_notification_failed: alert_type=%s results=%d alerts=%d", route.alert_type, len(results), len(alerts))
+                log.error("payout_eligibility_notification_failed: alert_type=%s results=%d alerts=%d stalls=%d", route.alert_type, len(results), len(alerts), len(stall_alerts))
     log.info("payout_eligibility_complete: accounts=%d sla_alerts=%d errors=%d", len(results), len(alerts), errors)
     return 0 if errors == 0 else 1
 
