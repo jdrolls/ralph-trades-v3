@@ -428,7 +428,8 @@ def fake_main_winner_verdict(winner, args, slippage_eta):
 
 def test_main_commits_per_chunk_and_workers_arm(monkeypatch):
     edge_validate = import_edge_validate_module()
-    monkeypatch.setattr(edge_validate, "_load_winners", lambda db, args: main_winners())
+    monkeypatch.setattr(edge_validate, "_load_winners",
+                        lambda db, args, **kw: main_winners())
     monkeypatch.setattr(edge_validate, "compute_winner_verdict", fake_main_winner_verdict)
     monkeypatch.setattr(edge_validate, "_prepare_for_fork", lambda winners: None)
     monkeypatch.setattr(edge_validate, "_conservative_slippage_eta", lambda: 0.10)
@@ -598,7 +599,8 @@ def test_main_nulls_executor_after_break_then_serial(monkeypatch, capsys):
     EVERY later chunk runs serial — the executor is touched once (submit_chunks==1), shut down
     once, and the break WARNING appears exactly once (no per-chunk re-warn)."""
     edge_validate = import_edge_validate_module()
-    monkeypatch.setattr(edge_validate, "_load_winners", lambda db, args: main_winners())
+    monkeypatch.setattr(edge_validate, "_load_winners",
+                        lambda db, args, **kw: main_winners())
     monkeypatch.setattr(edge_validate, "compute_winner_verdict", fake_main_winner_verdict)
     monkeypatch.setattr(edge_validate, "_prepare_for_fork", lambda winners: None)
     monkeypatch.setattr(edge_validate, "_conservative_slippage_eta", lambda: 0.10)

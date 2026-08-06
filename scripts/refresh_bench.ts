@@ -2345,6 +2345,11 @@ export async function predicateRetireEdgeRejectedPostVerify(sql: Sql, opts: CliO
   // bench seat into a zombie. Release only active, verified bench seats whose CURRENT winner is
   // edge_rejected; leave live_strategies.execution_* evidence latched and let retirePredicate's
   // paired-disable flow stand the bench row down.
+  //
+  // #1473 — the rejected vocabulary is now TWO literals: 'edge_rejected' (appealable once) and
+  // 'edge_rejected_final' (terminal, appeal spent and upheld at the stricter bar). Matching only
+  // the first would have silently exempted the MOST definitively rejected winners from the very
+  // cleanup #870 exists for — a zombie seat created by a fix, not by decay. Both belong here.
   return sql<RetirePredicateRow[]>`
     UPDATE forward_test_bench
        SET status = 'retired',
@@ -2354,7 +2359,7 @@ export async function predicateRetireEdgeRejectedPostVerify(sql: Sql, opts: CliO
      WHERE forward_test_bench.status IN ('testing', 'graduated')
        AND forward_test_bench.verification_pin = false
        AND w.id = forward_test_bench.winner_id
-       AND w.edge_status = 'edge_rejected'
+       AND w.edge_status IN ('edge_rejected', 'edge_rejected_final')
        AND ${benchSeatVerified(sql)}
        AND NOT EXISTS (
              SELECT 1 FROM live_positions lp
