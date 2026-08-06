@@ -1910,23 +1910,51 @@ def emit_seat_downgrade_warnings(warnings: list[dict], dry_run: bool, notifier=N
                   f"{warning['seat_kind']}={warning['seat_id']}: {e}")
 
 
-def _load_rescore_associated_seats(db, winner_ids) -> dict:
-    """Read (never mutate) seats linked to a re-scored winner, keyed by winner id."""
-    if not winner_ids:
+def _load_rescore_associated_seats(db, winner_ids) -> Optional[dict]:
+    """Read (never mutate) seats linked to a re-scored winner, keyed by winner id.
+
+    Returns ``None`` — never ``{}`` — when the lookup FAILED (#1483). The two outcomes
+    look identical downstream ("0 seat warnings") but mean opposite things: an empty dict
+    is the evidence that no seat is affected, while a failed probe is the guardrail going
+    BLIND. Collapsing them is what let the #1474 dry-run report `seat downgrade warnings: 0`
+    while the query had errored on every chunk.
+
+    Two input-shape traps this function is deliberately hardened against, both proven
+    against a real uuid-typed postgres rather than a stub (#1483):
+
+      * ``winner_id`` is ``uuid`` in BOTH tables, and psycopg2 adapts a Python list to a
+        concretely-typed array. A list of ``str`` therefore binds as ``text[]`` and
+        ``uuid = ANY(text[])`` raises `operator does not exist: uuid = text` — while the
+        scalar ``id = :wid`` binds elsewhere in this module keep working, because an
+        unknown-typed scalar literal is implicitly resolved to uuid and an array is not.
+        Hence the ``winner_id::text`` cast on the WHERE side: text = text, always.
+      * The mirror trap: with the cast in place, a list of ``uuid.UUID`` OBJECTS binds as
+        ``uuid[]`` and fails the other way (`text = uuid`). So the ids are normalized to
+        ``str`` here rather than trusting every caller's element type.
+
+    ``ANY(CAST(:wids AS uuid[]))`` was measured as the alternative and rejected: it raises
+    `invalid input syntax for type uuid` on any non-uuid element, which converts an input
+    surprise back into the silent-zero failure this function exists to prevent. Matching
+    nothing is the safe direction; raising is not.
+    """
+    # Materialize FIRST: a generator (what the caller passes) is always truthy, so the
+    # emptiness guard below only works on a concrete list. `str()` normalizes UUID objects.
+    wids = [str(w) for w in winner_ids]
+    if not wids:
         return {}
     try:
         from sqlalchemy import text  # type: ignore
         rows = db.execute(text("""
             SELECT winner_id::text, 'live' AS kind, id::text, COALESCE(role, 'live strategy')
-            FROM live_strategies WHERE winner_id = ANY(:wids)
+            FROM live_strategies WHERE winner_id::text = ANY(:wids)
             UNION ALL
             SELECT winner_id::text, 'bench' AS kind, id::text, COALESCE(status, 'bench seat')
-            FROM forward_test_bench WHERE winner_id = ANY(:wids)
+            FROM forward_test_bench WHERE winner_id::text = ANY(:wids)
             ORDER BY 1, 2, 3
-        """), {"wids": list(winner_ids)}).fetchall()
+        """), {"wids": wids}).fetchall()
     except Exception as e:
         print(f"RESCORE-SEAT-DOWNGRADE WARNING: could not load associated seats: {e}")
-        return {}
+        return None
     seats = {}
     for row in rows:
         if len(row) != 4:
@@ -1941,9 +1969,15 @@ def _load_rescore_associated_seats(db, winner_ids) -> dict:
 def rescore_distribution_report(
     winners: list[dict], results: list[dict], warnings: list[dict], *, batch_tag: str,
     date_from, date_to, gate_version: str, fill_model: str, dry_run: bool,
-    selected_total: Optional[int] = None,
+    selected_total: Optional[int] = None, seat_lookup_failed: bool = False,
 ) -> str:
-    """Render a marker-prefixed, deterministic evidence report for a #1474 batch."""
+    """Render a marker-prefixed, deterministic evidence report for a #1474 batch.
+
+    ``seat_lookup_failed`` (#1483) exists because this report is the ARTIFACT the operator
+    reads to decide whether the batch may be applied. A blind seat probe must therefore read
+    as UNKNOWN here, not as a reassuring `0` — a zero the operator cannot distinguish from
+    "no seats affected" is worse than no line at all.
+    """
     total = len(winners) if selected_total is None else int(selected_total)
     validated = sum(r.get("edge_status") == "edge_validated" for r in results)
     rejected = sum(r.get("edge_status") in ("edge_rejected", EDGE_REJECTED_FINAL) for r in results)
@@ -1957,8 +1991,10 @@ def rescore_distribution_report(
         (f"verdicts: edge_validated={validated} edge_rejected={rejected} "
          f"deferred={deferred}; {attrition}"),
         f"edge_validated -> edge_rejected: {rejected}",
-        (f"seat downgrade warnings: {len(warnings)}; ZERO SEAT MUTATIONS"
-         f"{' (DRY-RUN)' if dry_run else ''}"),
+        (("seat downgrade warnings: UNKNOWN — seat lookup FAILED, guardrail BLIND "
+          "(see the RESCORE-SEAT-DOWNGRADE WARNING above); DO NOT APPLY on this report"
+          if seat_lookup_failed else f"seat downgrade warnings: {len(warnings)}")
+         + f"; ZERO SEAT MUTATIONS{' (DRY-RUN)' if dry_run else ''}"),
     ]
     by_shape = {}
     for winner, result in zip(winners, results):
@@ -2688,15 +2724,24 @@ def main():
         warning_results = (computed if args.dry_run else
                            [r for r in computed if r["winner_id"] in persisted_winner_ids])
         with get_db() as db:
-            seats = _load_rescore_associated_seats(db, (r["winner_id"] for r in warning_results))
-        warnings = seat_downgrade_warnings(warning_results, seats)
+            seats = _load_rescore_associated_seats(db, [r["winner_id"] for r in warning_results])
+        # #1483: None means the probe FAILED, not "no seats". Carry that distinction into the
+        # report instead of letting it decay into an indistinguishable `0`.
+        seat_lookup_failed = seats is None
+        warnings = seat_downgrade_warnings(warning_results, seats or {})
         emit_seat_downgrade_warnings(warnings, dry_run=args.dry_run)
+        if seat_lookup_failed:
+            print("\n🚨 RESCORE-SEAT-DOWNGRADE: associated-seat lookup FAILED — the per-seat "
+                  "downgrade guardrail is BLIND for this batch. Zero warnings below is NOT "
+                  "evidence that no seated winner was downgraded. Fix the lookup and re-run "
+                  "the dry-run before any apply pass.")
         print(rescore_distribution_report(
             winners, computed, warnings, batch_tag=args.rescore_batch_tag,
             date_from=args.rescore_from, date_to=args.rescore_to,
             gate_version=EDGE_GATE_VERSION,
             fill_model=edge_fill_model_tag(not args.tp_optimistic_fill),
             dry_run=args.dry_run, selected_total=len(winners),
+            seat_lookup_failed=seat_lookup_failed,
         ))
 
     # Systemic-break alarm: a config/loader/data bug breaking many winners looks identical
