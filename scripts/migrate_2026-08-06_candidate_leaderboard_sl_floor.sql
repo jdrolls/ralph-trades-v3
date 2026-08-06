@@ -5,7 +5,11 @@
 \set ON_ERROR_STOP on
 BEGIN;
 
-CREATE OR REPLACE VIEW candidate_leaderboard AS
+-- DROP + CREATE (not CREATE OR REPLACE): the deployed view pins firm as
+-- varchar(50); OR REPLACE cannot change a column's data type and aborts.
+-- DROP without CASCADE fails loud if any dependent object exists.
+DROP VIEW IF EXISTS candidate_leaderboard;
+CREATE VIEW candidate_leaderboard AS
 WITH live_agg AS (
   SELECT ls.winner_id, COUNT(*)::integer AS live_seat_count,
          BOOL_OR(ls.execution_status = 'execution_verified') AS any_execution_verified,
