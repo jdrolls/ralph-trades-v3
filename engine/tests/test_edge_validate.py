@@ -19,6 +19,7 @@ import os
 import sys
 import types
 import math
+import random
 import importlib.util
 
 import pytest
@@ -366,8 +367,11 @@ def test_compute_winner_verdict_passes_adverse_tp_fill_by_default(monkeypatch):
     """#494: edge_validate's verdict path opts into the worst-case adverse-TP fill."""
     captured = {}
 
-    def _capture(stype, instrument, params, eta, conservative_tp_fill=False):
+    def _capture(stype, instrument, params, eta, conservative_tp_fill=False, **kw):
+        # **kw absorbs #1472's with_regime_features so this #494 stub stays a
+        # conservative_tp_fill assertion, not an exact-kwarg pin on the callee.
         captured["conservative_tp_fill"] = conservative_tp_fill
+        captured.update(kw)
         return {"error": "stop here"}  # short-circuit to DEFER
 
     monkeypatch.setattr(ev, "run_full_backtest", _capture)
@@ -381,8 +385,11 @@ def test_compute_winner_verdict_tp_optimistic_flag_reverts_to_legacy(monkeypatch
     """#494: --tp-optimistic-fill threads through as conservative_tp_fill=False."""
     captured = {}
 
-    def _capture(stype, instrument, params, eta, conservative_tp_fill=False):
+    def _capture(stype, instrument, params, eta, conservative_tp_fill=False, **kw):
+        # **kw absorbs #1472's with_regime_features so this #494 stub stays a
+        # conservative_tp_fill assertion, not an exact-kwarg pin on the callee.
         captured["conservative_tp_fill"] = conservative_tp_fill
+        captured.update(kw)
         return {"error": "stop here"}
 
     monkeypatch.setattr(ev, "run_full_backtest", _capture)
@@ -656,6 +663,366 @@ def test_1089_run_full_backtest_defers_on_mask_failure(real_pandas, monkeypatch,
     assert "entry-session mask failed" in out.get("error", "")
     assert "signals" not in seen                    # the backtest never ran
     assert "#1089 entry-session mask failed" in capsys.readouterr().out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# #1472 Change A — regime-anomaly DEFER (epic #1469)
+# ─────────────────────────────────────────────────────────────────────────────
+def _regime_days(start_day: int, n: int, vol: float, eff: float, month: str = "2026-05"):
+    """n synthetic regime rows (day, vol, efficiency) — all identical by default."""
+    return [(f"{month}-{start_day + i:02d}", vol, eff) for i in range(n)]
+
+
+def test_percentile_rank_flat_sample_is_midrank_not_extreme():
+    # A flat in-sample distribution must read as p50 (midrank), NOT p0/p100 — otherwise
+    # every low-variance instrument would false-fire the anomaly gate.
+    assert ev._percentile_rank([1.0, 1.0, 1.0, 1.0], 1.0) == 50.0
+    assert ev._percentile_rank([1.0, 2.0, 3.0, 4.0], 0.5) == 0.0
+    assert ev._percentile_rank([1.0, 2.0, 3.0, 4.0], 9.0) == 100.0
+    assert ev._percentile_rank([], 1.0) is None
+    assert ev._percentile_rank([1.0], float("nan")) is None
+
+
+def test_regime_anomaly_quiet_on_a_comparable_window():
+    # AC3: a normal window changes nothing. Same vol distribution, same trend mix.
+    ins_vol = [0.010, 0.011, 0.012, 0.013, 0.014, 0.015, 0.016, 0.017, 0.018, 0.019]
+    oos_vol = [0.012, 0.013, 0.014, 0.015, 0.016]
+    ins_eff = [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00]
+    oos_eff = [0.20, 0.40, 0.55, 0.70, 0.90]
+    anomalous, why = ev.decide_regime_anomaly(ins_vol, oos_vol, ins_eff, oos_eff)
+    assert anomalous is False and why is None
+
+
+def test_regime_anomaly_fires_on_hostile_vol_window():
+    # The #1469 executioner shape: the OOS month's TYPICAL day is more volatile than
+    # every discovery-period day → the verdict is a property of the calendar.
+    ins_vol = [0.010 + 0.001 * i for i in range(20)]
+    oos_vol = [0.20, 0.22, 0.25, 0.21, 0.24]
+    ins_eff = [0.5] * 20
+    oos_eff = [0.5] * 5
+    anomalous, why = ev.decide_regime_anomaly(ins_vol, oos_vol, ins_eff, oos_eff)
+    assert anomalous is True
+    assert "median daily range" in why
+
+
+def test_regime_anomaly_fires_on_trend_chop_composition_flip():
+    # Vol identical, but the typical OOS day is far more one-way than any baseline day.
+    ins_vol = [0.012] * 20
+    oos_vol = [0.012] * 10
+    ins_eff = [0.1 * i for i in range(1, 21)]
+    oos_eff = [8.0] * 10
+    anomalous, why = ev.decide_regime_anomaly(ins_vol, oos_vol, ins_eff, oos_eff)
+    assert anomalous is True
+    assert "directional efficiency" in why
+
+
+def test_regime_anomaly_trend_axis_is_skew_robust():
+    """The first cut counted days-above-the-baseline-median against a 0.5 null and fired on
+    35-38 of 60 live winners. Efficiency is right-skewed, so a mild median shift moves most
+    of the mass across it — that must NOT read as a regime event."""
+    ins_eff = [0.5, 0.8, 1.0, 1.2, 1.3, 1.5, 1.8, 2.2, 3.0, 4.5, 6.0, 9.0]
+    oos_eff = [0.55, 0.7, 0.9, 1.0, 1.1, 1.25]   # every day below the baseline median
+    assert sum(1 for e in oos_eff if e >= ev._median(ins_eff)) == 0   # the old statistic: 0%
+    anomalous, why = ev.decide_regime_anomaly([0.012] * 12, [0.012] * 6, ins_eff, oos_eff)
+    assert anomalous is False, why
+
+
+def test_regime_anomaly_empty_input_is_failsafe_anomalous():
+    # Never certify a window as normal on evidence we do not have.
+    assert ev.decide_regime_anomaly([], [1.0], [1.0], [1.0])[0] is True
+    assert ev.decide_regime_anomaly([1.0], [], [1.0], [1.0])[0] is True
+
+
+def test_split_regime_days_mirrors_the_trade_split_boundary_rule():
+    # Date-granular rule: the ENTIRE discovery-end calendar day is in-sample.
+    rows = [("2026-04-30", 1.0, 0.1), ("2026-05-01", 2.0, 0.2), ("2026-05-02", 3.0, 0.3)]
+    ins_v, oos_v, ins_e, oos_e = ev.split_regime_days(rows, "2026-05-01", baseline_days=0)
+    assert ins_v == [1.0, 2.0] and oos_v == [3.0]
+    assert ins_e == [0.1, 0.2] and oos_e == [0.3]
+
+
+def test_split_regime_days_trims_baseline_to_recency_matched_window():
+    """The in-sample side must be the days IMMEDIATELY preceding the boundary.
+
+    Measured live (ralph-discovery 2026-08-06), both features drift monotonically over a
+    multi-year frame — MGC median efficiency ran 6.24 → 2.27 → 0.97 across three half-years.
+    An all-history baseline therefore reads secular drift as a permanent regime shift.
+    """
+    old = [(f"2026-01-{d:02d}", 9.0, 9.0) for d in range(1, 29)]     # ancient, extreme
+    recent = [(f"2026-05-{d:02d}", 1.0, 1.0) for d in range(1, 21)]  # the real baseline
+    oos = [(f"2026-06-{d:02d}", 1.0, 1.0) for d in range(1, 11)]
+    ins_v, oos_v, _, _ = ev.split_regime_days(old + recent + oos, "2026-05-31", baseline_days=20)
+    assert len(ins_v) == 20 and set(ins_v) == {1.0}, ins_v   # the 9.0 era is out of frame
+    assert len(oos_v) == 10
+
+    # A longer OOS window extends the baseline rather than being judged against a shorter one.
+    long_oos = [(f"2026-06-{d:02d}", 1.0, 1.0) for d in range(1, 26)]
+    ins_v2, oos_v2, _, _ = ev.split_regime_days(old + recent + long_oos, "2026-05-31",
+                                                baseline_days=20)
+    assert len(oos_v2) == 25
+    assert len(ins_v2) == 25, ins_v2   # max(baseline_days, len(oos))
+
+
+def test_all_history_baseline_would_have_false_fired():
+    """Differential against the pre-fix comparison window, on the live drift shape.
+
+    This is the regression the live run caught: with an all-history baseline the drifted
+    OOS window is an 'anomaly'; with the recency-matched baseline it is normal. Nothing in
+    the unit suite would have seen it — only the differential does.
+    """
+    # The old era DOMINATES an all-history baseline (years of bars vs weeks) — that
+    # asymmetry is the whole mechanism, so the fixture reproduces it.
+    old = [(f"2025-{(d // 28) + 1:02d}-{(d % 28) + 1:02d}", 0.003, 6.2) for d in range(200)]
+    recent = [(f"2026-05-{d:02d}", 0.021, 1.0) for d in range(1, 21)]
+    oos = [(f"2026-06-{d:02d}", 0.021, 1.0) for d in range(1, 11)]
+    rows = old + recent + oos
+
+    all_hist = ev.split_regime_days(rows, "2026-05-31", baseline_days=0)
+    assert ev.decide_regime_anomaly(*all_hist)[0] is True     # pre-fix: false fire
+
+    matched = ev.split_regime_days(rows, "2026-05-31", baseline_days=20)
+    assert ev.decide_regime_anomaly(*matched)[0] is False     # post-fix: correctly quiet
+
+
+def test_evaluate_regime_anomaly_missing_features_is_error_defer():
+    defer, reason, is_error = ev.evaluate_regime_anomaly(None, "2026-05-01")
+    assert defer is True and is_error is True
+    assert ev.REGIME_ANOMALY_REASON in reason
+
+
+def test_evaluate_regime_anomaly_thin_window_defers_without_inflating_error_rate():
+    # A window too short to compare is BENIGN and self-healing (it grows nightly) —
+    # it must not count toward the systemic-break error-defer rate or a fleet of
+    # short-window winners would page every night for a non-break.
+    rows = _regime_days(1, 20, 0.012, 0.5) + _regime_days(21, 2, 0.012, 0.5)
+    defer, reason, is_error = ev.evaluate_regime_anomaly(rows, "2026-05-20")
+    assert defer is True and is_error is False
+    assert "insufficient regime history" in reason
+
+
+def test_evaluate_regime_anomaly_quiet_on_comparable_windows():
+    rows = [(f"2026-05-{d:02d}", 0.010 + 0.0005 * (d % 7), 0.3 + 0.05 * (d % 5))
+            for d in range(1, 29)]
+    defer, reason, is_error = ev.evaluate_regime_anomaly(rows, "2026-05-18")
+    assert defer is False and reason is None and is_error is False
+
+
+def test_regime_anomaly_holds_a_would_be_rejection(real_pandas, monkeypatch):
+    """AC1 e2e: a hostile OOS window turns a terminal REJECT into a distinct DEFER."""
+    pd = real_pandas
+    # 30 OOS trades, all losers → decide_edge_verdict would reject on CI<=0.
+    entry = list(pd.to_datetime([f"2026-06-{(i % 28) + 1:02d} 10:00" for i in range(30)]))
+    entry += list(pd.to_datetime([f"2026-05-{(i % 20) + 1:02d} 10:00" for i in range(30)]))
+    df = pd.DataFrame({"EntryTime": entry, "Profit": [-5.0] * 30 + [8.0] * 30})
+    hostile = (_regime_days(1, 20, 0.012, 0.5, month="2026-05")
+               + _regime_days(1, 20, 0.30, 0.5, month="2026-06"))
+    monkeypatch.setattr(ev, "run_full_backtest",
+                        lambda *a, **k: {"trades_df": df, "daily_regime": hostile})
+    db = _FakeDB()
+    w = {"id": "wreg", "strategy_type_id": "orb", "instrument_id": "ES.v.0",
+         "parameters": {}, "discovery_data_end": "2026-05-31"}
+    r = ev.validate_winner(db, w, _Args(dry_run=False), 0.10)
+
+    assert r["edge_status"] == "discovered"           # held, not rejected
+    assert ev.REGIME_ANOMALY_REASON in r["reason"]    # distinct, greppable reason
+    assert r["is_error_defer"] is False               # a regime hold is not a systemic break
+    assert r["oos_trade_count"] == 30                 # metrics still persisted for telemetry
+    _, params = db.calls[0]
+    assert params["s"] == "discovered" and params["va"] is None   # visible in the DB, non-terminal
+
+
+def test_normal_regime_leaves_the_rejection_terminal(real_pandas, monkeypatch):
+    """AC3: identical verdict path when the OOS window is NOT anomalous."""
+    pd = real_pandas
+    entry = list(pd.to_datetime([f"2026-06-{(i % 28) + 1:02d} 10:00" for i in range(30)]))
+    entry += list(pd.to_datetime([f"2026-05-{(i % 20) + 1:02d} 10:00" for i in range(30)]))
+    df = pd.DataFrame({"EntryTime": entry, "Profit": [-5.0] * 30 + [8.0] * 30})
+    calm = [(f"2026-05-{d:02d}", 0.010 + 0.0004 * (d % 6), 0.3 + 0.04 * (d % 5))
+            for d in range(1, 29)]
+    calm += [(f"2026-06-{d:02d}", 0.011 + 0.0004 * (d % 6), 0.32 + 0.04 * (d % 5))
+             for d in range(1, 29)]
+    monkeypatch.setattr(ev, "run_full_backtest",
+                        lambda *a, **k: {"trades_df": df, "daily_regime": calm})
+    db = _FakeDB()
+    w = {"id": "wnorm", "strategy_type_id": "orb", "instrument_id": "ES.v.0",
+         "parameters": {}, "discovery_data_end": "2026-05-31"}
+    r = ev.validate_winner(db, w, _Args(dry_run=False), 0.10)
+    assert r["edge_status"] == "edge_rejected"
+    assert ev.REGIME_ANOMALY_REASON not in r["reason"]
+
+
+def test_regime_check_never_relabels_a_sub_n_defer(real_pandas, monkeypatch):
+    """Ordering: decide_edge_verdict's own DEFER reasons survive (no info destroyed)."""
+    pd = real_pandas
+    df = pd.DataFrame({
+        "EntryTime": pd.to_datetime(["2026-06-02 10:00", "2026-06-03 10:00"]),
+        "Profit": [1.0, 2.0],
+    })
+    hostile = (_regime_days(1, 20, 0.012, 0.5, month="2026-05")
+               + _regime_days(1, 20, 0.30, 0.5, month="2026-06"))
+    monkeypatch.setattr(ev, "run_full_backtest",
+                        lambda *a, **k: {"trades_df": df, "daily_regime": hostile})
+    r = ev.compute_winner_verdict(
+        {"id": "wsub", "strategy_type_id": "orb", "instrument_id": "ES.v.0",
+         "parameters": {}, "discovery_data_end": "2026-05-31"},
+        _Args(), 0.10)
+    assert r["edge_status"] == "discovered"
+    assert "OOS trades < min" in r["reason"]
+    assert ev.REGIME_ANOMALY_REASON not in r["reason"]
+
+
+def test_compute_winner_verdict_requests_regime_features(monkeypatch):
+    """The verdict path must ASK for the features; the default stays off for siblings."""
+    captured = {}
+
+    def _capture(stype, instrument, params, eta, conservative_tp_fill=False, **kw):
+        captured.update(kw)
+        return {"error": "stop here"}
+
+    monkeypatch.setattr(ev, "run_full_backtest", _capture)
+    ev.compute_winner_verdict(
+        {"id": "wrf", "strategy_type_id": "orb", "instrument_id": "ES.v.0",
+         "parameters": {}, "discovery_data_end": "2026-05-01"}, _Args(), 0.10)
+    assert captured.get("with_regime_features") is True
+
+
+def test_daily_regime_rows_shape_and_failsafe(real_pandas):
+    pd = real_pandas
+    idx = pd.date_range("2026-05-01 09:00", periods=120, freq="1min")
+    df = pd.DataFrame({
+        "Open": [100.0 + i * 0.1 for i in range(120)],
+        "High": [100.5 + i * 0.1 for i in range(120)],
+        "Low": [99.5 + i * 0.1 for i in range(120)],
+        "Close": [100.0 + i * 0.1 for i in range(120)],
+        "Volume": [1] * 120,
+    }, index=idx)
+    rows = ev._daily_regime_rows(df)
+    assert rows and len(rows) == 1
+    day, vol, eff = rows[0]
+    assert day == "2026-05-01"
+    assert vol > 0
+    # A pure one-way trend day has raw ER == 1, so the normalized value is √n_bars.
+    assert eff == pytest.approx(math.sqrt(120), rel=1e-6)
+    # Fail-safe: anything unusable yields None (→ the caller's fail-safe DEFER), never a
+    # fabricated feature that could certify a window as normal.
+    assert ev._daily_regime_rows(None) is None
+    assert ev._daily_regime_rows(pd.DataFrame()) is None
+    assert ev._daily_regime_rows(pd.DataFrame({"Close": [1.0]})) is None
+
+
+def _walk_day(pd, day: str, n: int, seed: int):
+    """A synthetic mean-reverting/chop day of n 1m bars (deterministic)."""
+    rng = random.Random(seed)
+    idx = pd.date_range(f"{day} 09:00", periods=n, freq="1min")
+    close, series = 100.0, []
+    for _ in range(n):
+        close += rng.choice((-0.25, 0.25))
+        series.append(close)
+    return pd.DataFrame({
+        "Open": series, "High": [c + 0.25 for c in series],
+        "Low": [c - 0.25 for c in series], "Close": series, "Volume": [1] * n,
+    }, index=idx)
+
+
+def test_daily_regime_efficiency_is_invariant_to_bar_count(real_pandas):
+    """The #1472 regression this fix exists for.
+
+    Raw |net|/Σ|move| falls as ~1/√n, so a history whose bar density drifts reads as a
+    regime shift. Measured live on 60 winners (ralph-discovery, 2026-08-06) the raw ratio
+    fired the trend axis on 37 of them, all in the same direction — a 62% false-fire rate.
+    The √n normalization makes a chop day score the SAME whether it has 120 or 1080 bars.
+    """
+    pd = real_pandas
+    short_day = ev._daily_regime_rows(_walk_day(pd, "2026-05-01", 120, seed=7))
+    long_day = ev._daily_regime_rows(_walk_day(pd, "2026-05-02", 1080, seed=7))
+    assert short_day and long_day
+    eff_short, eff_long = short_day[0][2], long_day[0][2]
+    # Same random-walk process, 9x the bars: normalized efficiency stays the same order
+    # (random-walk expectation ≈ 1.25). The RAW ratio would differ by ~3x (√9).
+    assert 0.2 < eff_short < 4.0, eff_short
+    assert 0.2 < eff_long < 4.0, eff_long
+    assert abs(eff_short - eff_long) < 1.5, (eff_short, eff_long)
+
+
+def test_daily_regime_rows_drops_stub_days(real_pandas):
+    """A holiday/half-session day is noise at tiny n — it must not inject a composition shift."""
+    pd = real_pandas
+    full = _walk_day(pd, "2026-05-01", 400, seed=3)
+    stub = _walk_day(pd, "2026-05-02", ev.REGIME_MIN_BARS_PER_DAY - 1, seed=4)
+    rows = ev._daily_regime_rows(pd.concat([full, stub]))
+    assert [r[0] for r in rows] == ["2026-05-01"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# #1472 Change B — cohort mass-rejection tripwire (epic #1469)
+# ─────────────────────────────────────────────────────────────────────────────
+def test_tripwire_fires_on_the_1469_july_run_shape():
+    """AC2: backtested against the epic's live July cohort shape (16 validated / 6400 rejected)."""
+    fires, frac = ev.decide_mass_rejection(16, 6400)
+    assert fires is True
+    assert round(frac * 100, 1) == 99.8
+
+
+def test_tripwire_fires_on_every_1469_collapsed_cohort():
+    # The three cohorts the epic flagged as the collapse; and the three that preceded it.
+    for validated, rejected in [(57, 3380), (16, 6400), (17, 1061)]:
+        assert ev.decide_mass_rejection(validated, rejected)[0] is True, (validated, rejected)
+    for validated, rejected in [(246, 644), (3363, 3381), (1068, 576)]:
+        assert ev.decide_mass_rejection(validated, rejected)[0] is False, (validated, rejected)
+
+
+def test_tripwire_ignores_small_runs_and_boundary():
+    assert ev.decide_mass_rejection(0, 99)[0] is False        # below the decided floor
+    assert ev.decide_mass_rejection(0, 100)[0] is True        # at the floor, 100% rejects
+    assert ev.decide_mass_rejection(20, 80)[0] is False       # exactly 80% — NOT >80%
+    assert ev.decide_mass_rejection(19, 81)[0] is True
+    assert ev.decide_mass_rejection(0, 0) == (False, 0.0)     # empty run never divides by zero
+
+
+def test_tripwire_denominator_excludes_defers():
+    # 90 rejections out of 100 DECIDED fires even when 900 winners deferred — defers are
+    # the non-terminal population and would dilute the exact signal being watched.
+    assert ev.decide_mass_rejection(10, 90)[0] is True
+
+
+def test_cohort_breakdown_keys_on_created_at_month():
+    winners = [
+        {"id": "a", "created_at": "2026-07-02 10:00:00"},
+        {"id": "b", "created_at": "2026-07-09 10:00:00"},
+        {"id": "c", "created_at": "2026-06-11 10:00:00"},
+        {"id": "d", "created_at": None},
+    ]
+    computed = [
+        {"edge_status": "edge_rejected"},
+        {"edge_status": "edge_validated"},
+        {"edge_status": "edge_rejected"},
+        {"edge_status": "discovered"},
+    ]
+    out = ev.cohort_verdict_breakdown(winners, computed)
+    assert out["2026-07"] == {"validated": 1, "rejected": 1, "deferred": 0}
+    assert out["2026-06"] == {"validated": 0, "rejected": 1, "deferred": 0}
+    assert out["unknown"] == {"validated": 0, "rejected": 0, "deferred": 1}
+
+
+def test_tripwire_block_is_marker_prefixed_on_every_line(capsys):
+    """The wrapper captures the block with ONE grep — so every line must carry the marker."""
+    winners = [{"id": str(i), "created_at": "2026-07-02 10:00:00"} for i in range(150)]
+    computed = ([{"edge_status": "edge_rejected"}] * 145) + ([{"edge_status": "edge_validated"}] * 5)
+    fired = ev._print_mass_rejection_tripwire(winners, computed, 5, 145)
+    assert fired is True
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    assert lines, "tripwire printed nothing"
+    assert all(ev.MASS_REJECTION_MARKER in ln for ln in lines), lines
+    assert any("cohort 2026-07" in ln for ln in lines)
+    # Must NOT collide with the systemic-break grep the wrapper already runs.
+    assert not any("🚨 WARNING" in ln for ln in lines)
+
+
+def test_tripwire_silent_on_a_healthy_run(capsys):
+    winners = [{"id": str(i), "created_at": "2026-05-02 10:00:00"} for i in range(150)]
+    computed = ([{"edge_status": "edge_validated"}] * 100) + ([{"edge_status": "edge_rejected"}] * 50)
+    assert ev._print_mass_rejection_tripwire(winners, computed, 100, 50) is False
+    assert capsys.readouterr().out == ""
 
 
 if __name__ == "__main__":

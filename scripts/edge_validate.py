@@ -99,6 +99,71 @@ HARD_MIN_OOS_TRADES = 2              # never validate on fewer than this, regard
 # benign "no OOS data yet") signals a systemic break (config/loader/data) → loud alarm.
 ERROR_DEFER_ALARM_FRACTION = 0.25
 
+# ── #1472 Change A: regime-anomaly DEFER (epic #1469) ────────────────────────
+# L1 verdicts are calendar-stamped: every winner scored in a window shares that window's
+# regime, so a hostile month rejects entire discovery cohorts regardless of strategy
+# quality (#1469: 35.0% → 98.3% rejection cliff between adjacent cohorts). When the OOS
+# window's regime is anomalous relative to the winner's own discovery period, the verdict
+# is a property of the calendar, not of the strategy — so it WAITS (non-terminal DEFER,
+# re-scored as the window grows) rather than minting a terminal verdict.
+#
+# DATA SOURCE — the issue body named `regimes`/`regime_history`; that is REFUTED against
+# the live DB (2026-08-06: `regime_history` has 0 rows, `regimes` holds 4 static
+# classification definitions with no per-date series). The regime features are therefore
+# derived from the SAME 1m bar frame the verdict itself is computed on — strictly
+# in-house, no new producer dependency, and guaranteed to cover exactly the windows being
+# compared. See engine/src/data/loader.py (Open/High/Low/Close/Volume, DatetimeIndex).
+#
+# THRESHOLDS ARE DELIBERATELY CONSERVATIVE — this gate must fire on genuinely hostile
+# windows only. Widening it starves the funnel further (the #1469 complaint); narrowing
+# it re-admits calendar-stamped verdicts.
+#
+# CALIBRATION (measured, not assumed — 377 live winners with usable windows, sampled from
+# the top-apex 400, ralph-discovery 2026-08-06):
+#     vol percentile of the OOS median:  min 30.0  p50 51.7  max 80.8   → 0 outside [p5,p95]
+#     eff percentile of the OOS median:  min  6.7  p50 23.2  max 51.7   → 0 outside [p5,p95]
+# So the gate is QUIET on the current population (0 false fires) while remaining REACHABLE
+# — the most extreme live window sits 1.7 points from the p5 bound, so a genuinely hostile
+# month trips it. A gate that can never fire would be worse than no gate; a gate that fires
+# on the normal population would starve the funnel. Re-measure with the probe in the PR
+# body if these bounds are ever retuned.
+REGIME_MIN_DAYS = 5                    # distinct bar-days required on EACH side to compare
+REGIME_MIN_BARS_PER_DAY = 30           # a day thinner than this is a holiday/stub, not a session
+# The in-sample side is the bar-days IMMEDIATELY PRECEDING the discovery boundary, not all
+# of history. Both features drift monotonically over a multi-year frame — measured on the
+# live parquet cache (ralph-discovery, 2026-08-06), MGC's median normalized efficiency ran
+# 6.24 (2025-H2) → 2.27 (2026-H1) → 0.97 (2026-H2) and MNQ's median daily range ran
+# 0.00296 → 0.01493 → 0.02106 over the same spans. Scoring a ~47-day OOS window against a
+# multi-year distribution therefore reads SECULAR DRIFT as a regime shift: it fired on
+# 38 of 60 live winners, every one in the same direction. A recency-matched baseline is
+# also the faithful reading of the issue ("the winner's DISCOVERY PERIOD"), which is the
+# optimizer's training tail — not the entire history the parquet happens to hold.
+REGIME_BASELINE_DAYS = 120             # ≈6 months of sessions; extended to match a longer OOS
+REGIME_VOL_PCTL_LOW = 5.0              # OOS median daily range below baseline p5  → anomalous
+REGIME_VOL_PCTL_HIGH = 95.0            # OOS median daily range above baseline p95 → anomalous
+# Trend/chop uses the SAME statistic shape as vol — the percentile of the OOS MEDIAN inside
+# the baseline distribution — deliberately. The first cut instead used "fraction of OOS days
+# above the baseline median, vs a 0.5 null", which reads as conservative (|shift| > 0.35 ⇒
+# <15% or >85% of days on one side) but is not: efficiency is strongly right-skewed, so a
+# modest median shift flips most of the mass across it. Measured live on the same 60 winners
+# (ralph-discovery, 2026-08-06) that statistic fired 35–38 times regardless of which feature
+# fix was applied, always in one direction; the median-percentile statistic is robust to the
+# skew and leaves normal windows alone.
+REGIME_EFF_PCTL_LOW = 5.0              # OOS median efficiency below baseline p5  → anomalous
+REGIME_EFF_PCTL_HIGH = 95.0            # OOS median efficiency above baseline p95 → anomalous
+REGIME_ANOMALY_REASON = "oos_regime_anomalous"   # distinct, greppable defer reason
+
+# ── #1472 Change B: cohort mass-rejection tripwire (epic #1469) ──────────────
+# The #1469 evidence (98–99.8% rejection for three consecutive discovery cohorts) went
+# unnoticed for weeks because no single run's shape was ever alarmed on. A run whose
+# DECIDED verdicts are overwhelmingly rejections is a cohort-level event, not N independent
+# strategy verdicts — page on it. Marker lines are prefixed so the wrapper captures the
+# whole block with one grep; the token is distinct from the '🚨 WARNING' systemic-break
+# marker so the two alerts never collide.
+MASS_REJECTION_MIN_DECIDED = 100       # ignore small runs (a 3-winner run proves nothing)
+MASS_REJECTION_FRACTION = 0.80         # >this share of DECIDED verdicts being rejections pages
+MASS_REJECTION_MARKER = "🚨 MASS-REJECTION"
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Pure logic — no heavy deps, fully unit-testable in isolation.
@@ -227,6 +292,152 @@ def decide_edge_verdict(
     # 6. Edge generalizes.
     return ("edge_validated",
             f"validated: ci_low={oos_ci_low:.4f}>0, n={oos_n}, oos_exp={oos_expectancy:.4f}")
+
+
+def _percentile_rank(sample, x: float) -> Optional[float]:
+    """Percentile rank (0–100) of ``x`` within ``sample``. None if uncomputable.
+
+    Midrank convention: ties contribute half-weight, so an x equal to every sample value
+    scores 50.0 rather than 0 or 100 — a flat in-sample distribution must NOT read as an
+    extreme.
+    """
+    vals = [float(v) for v in sample if v is not None and math.isfinite(float(v))]
+    if not vals or x is None or not math.isfinite(float(x)):
+        return None
+    below = sum(1 for v in vals if v < x)
+    equal = sum(1 for v in vals if v == x)
+    return 100.0 * (below + 0.5 * equal) / len(vals)
+
+
+def _median(vals):
+    ordered = sorted(float(v) for v in vals)
+    n = len(ordered)
+    if n == 0:
+        return None
+    mid = n // 2
+    return ordered[mid] if n % 2 else 0.5 * (ordered[mid - 1] + ordered[mid])
+
+
+def decide_regime_anomaly(insample_vol, oos_vol, insample_eff, oos_eff):
+    """Pure regime-anomaly verdict (#1472). Returns (is_anomalous, reason_or_None).
+
+    Never raises; stdlib only (unit-testable without the engine venv).
+
+    Two independent axes, either of which is sufficient — they catch different hostilities.
+    Both use the SAME robust statistic: where the OOS window's MEDIAN day sits inside the
+    recency-matched baseline distribution. Using the OOS *median* (not its max, and not a
+    fraction-of-days count) keeps a single shock day from tripping the gate and is stable
+    under the heavy right skew of both features.
+
+      1. REALIZED-VOL DISTANCE. The typical OOS day being more violent than 95% (or calmer
+         than 95%) of baseline days means the strategy is being scored on a market it never
+         saw.
+      2. TREND-VS-CHOP COMPOSITION. Same test on directional efficiency
+         (|net move| / Σ|move| × √n_bars): an OOS window whose typical day is far more
+         one-way — or far choppier — than the baseline is the regime shift a
+         trend/mean-reversion strategy is most sensitive to.
+
+    Callers must have already enforced REGIME_MIN_DAYS on both sides; an empty/uncomputable
+    input here returns anomalous=True (fail-safe — never certify a window as normal on
+    evidence we don't have).
+    """
+    if not insample_vol or not oos_vol or not insample_eff or not oos_eff:
+        return (True, "regime features uncomputable (empty window) — fail-safe, never pass")
+
+    for label, baseline, oos, lo, hi in (
+        ("daily range", insample_vol, oos_vol, REGIME_VOL_PCTL_LOW, REGIME_VOL_PCTL_HIGH),
+        ("directional efficiency", insample_eff, oos_eff, REGIME_EFF_PCTL_LOW, REGIME_EFF_PCTL_HIGH),
+    ):
+        pctl = _percentile_rank(baseline, _median(oos))
+        if pctl is None:
+            return (True, f"regime {label} percentile uncomputable — fail-safe, never pass")
+        if pctl < lo or pctl > hi:
+            return (True,
+                    f"OOS median {label} sits at p{pctl:.1f} of the discovery-period "
+                    f"distribution (outside [p{lo:.0f}, p{hi:.0f}])")
+
+    return (False, None)
+
+
+def split_regime_days(daily_regime, boundary, baseline_days: int = REGIME_BASELINE_DAYS):
+    """Split per-day regime rows at the discovery boundary. Pure; stdlib only.
+
+    ``daily_regime`` is the list of ``(day_iso, vol_pct, efficiency)`` triples produced by
+    ``_daily_regime_rows``. Returns ``(insample_vol, oos_vol, insample_eff, oos_eff)``.
+
+    Boundary rule MIRRORS ``split_oos_insample``'s date-granular case: the ENTIRE
+    discovery-end calendar day is in-sample, OOS starts the next day. Keeping the two
+    splits identical is load-bearing — a regime window that disagreed with the trade
+    window would characterise a period the verdict was not computed on.
+
+    RECENCY-MATCHED BASELINE: the in-sample side is trimmed to the LAST
+    ``max(baseline_days, len(oos))`` bar-days before the boundary. Both features drift
+    monotonically over a multi-year frame (see REGIME_BASELINE_DAYS), so an all-history
+    baseline turns secular drift into a permanent false "regime shift". Extending the
+    baseline to at least the OOS length keeps a long OOS window from being judged against
+    a shorter comparison period.
+    """
+    bound_day = str(boundary)[:10]
+    ins, oos = [], []
+    for day, vol, eff in daily_regime or []:
+        (oos if str(day)[:10] > bound_day else ins).append((str(day)[:10], vol, eff))
+
+    ins.sort(key=lambda r: r[0])
+    window = max(int(baseline_days), len(oos)) if baseline_days else len(ins)
+    if window > 0:
+        ins = ins[-window:]
+
+    return ([r[1] for r in ins], [r[1] for r in oos],
+            [r[2] for r in ins], [r[2] for r in oos])
+
+
+def evaluate_regime_anomaly(daily_regime, boundary):
+    """Should this winner's terminal verdict be held as a regime-anomaly DEFER? (#1472)
+
+    Returns ``(defer: bool, reason: Optional[str], is_error: bool)``.
+
+    ``is_error`` marks the ERROR/uncomputable class the existing systemic-break alarm
+    counts (``ERROR_DEFER_ALARM_FRACTION``) — reserved for "we could not produce regime
+    features at all" (missing bars, loader/compute failure). A window that is simply too
+    SHORT to compare is a benign, self-healing data condition (the OOS window grows every
+    night), so it defers WITHOUT inflating the systemic-break rate — otherwise a fleet of
+    short-window winners would page nightly for a non-break.
+    """
+    if not daily_regime:
+        return (True,
+                f"defer: {REGIME_ANOMALY_REASON}: regime features unavailable for this "
+                f"instrument — fail-safe, never pass",
+                True)
+
+    ins_v, oos_v, ins_e, oos_e = split_regime_days(daily_regime, boundary)
+    if len(ins_v) < REGIME_MIN_DAYS or len(oos_v) < REGIME_MIN_DAYS:
+        return (True,
+                f"defer: {REGIME_ANOMALY_REASON}: insufficient regime history to compare "
+                f"(in-sample {len(ins_v)}d, OOS {len(oos_v)}d, need {REGIME_MIN_DAYS}d each) "
+                f"— re-scored as the OOS window grows",
+                False)
+
+    anomalous, why = decide_regime_anomaly(ins_v, oos_v, ins_e, oos_e)
+    if anomalous:
+        return (True,
+                f"defer: {REGIME_ANOMALY_REASON}: {why} "
+                f"(in-sample {len(ins_v)}d vs OOS {len(oos_v)}d) — verdict would be a property "
+                f"of the calendar, not the strategy; re-scored as the window grows",
+                False)
+    return (False, None, False)
+
+
+def decide_mass_rejection(validated: int, rejected: int):
+    """Pure cohort mass-rejection tripwire (#1472 Change B). Returns (fires, frac).
+
+    Denominator is DECIDED verdicts only (validated + rejected) — defers are the
+    non-terminal population and would dilute the exact signal we are watching for.
+    """
+    decided = int(validated) + int(rejected)
+    if decided < MASS_REJECTION_MIN_DECIDED:
+        return (False, (rejected / decided) if decided else 0.0)
+    frac = rejected / decided
+    return (frac > MASS_REJECTION_FRACTION, frac)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -385,6 +596,81 @@ def _zero_trade_diag(df_1m, signals) -> dict:
         return {}
 
 
+def _daily_regime_rows(df_1m):
+    """Per-calendar-day regime features from the 1m bar frame (#1472). Best-effort.
+
+    Returns a list of ``(day_iso, vol_pct, efficiency)`` triples, or ``None`` on ANY
+    failure — a `None` propagates to ``evaluate_regime_anomaly`` as the fail-safe
+    "features unavailable" DEFER, so a diagnostic problem can never silently certify a
+    window as normal (contrast ``_zero_trade_diag``, whose failure is genuinely benign).
+
+      vol_pct    — (day high − day low) / |day close|. An ATR-like realized-range measure
+                   that is unit-free, so it is comparable across price levels within an
+                   instrument's history.
+      efficiency — the RANDOM-WALK-NORMALIZED efficiency ratio:
+                       (|day close − day open| / Σ|1m close-to-close move|) × √n_bars
+                   ≈1.25 for a pure random walk, higher for a one-way trend day, lower for
+                   chop. **The √n_bars factor is load-bearing, not cosmetic.** The raw
+                   ratio |net| / Σ|move| falls as ~1/√n, so it is a function of how many
+                   minutes the day traded — and bar density is not stationary across a
+                   multi-year history. Measured on 60 live winners (ralph-discovery,
+                   2026-08-06): the raw ratio put 37 of 60 OOS windows at 3–14% of days
+                   above the in-sample median — a 62% fire rate, ALL in the same
+                   direction. That is secular drift in bar density being read as a regime
+                   shift, which would have converted most terminal verdicts into DEFERs
+                   and starved the funnel the epic is trying to unstarve. Normalizing
+                   makes the axis scale-free in n and drops the rate to the tail it is
+                   supposed to measure.
+
+    Days with fewer than REGIME_MIN_BARS_PER_DAY bars (holidays, half-sessions, a stub
+    roll day) are dropped: the normalized ratio is dominated by noise at tiny n and would
+    inject false composition shifts.
+
+    Days whose features are non-finite (zero traded range, a single bar, a zero close)
+    are dropped rather than coerced — a fabricated feature is worse than a shorter window,
+    and REGIME_MIN_DAYS already guards a window that shrinks too far.
+    """
+    try:
+        import pandas as pd  # type: ignore
+        import numpy as np  # type: ignore
+
+        if df_1m is None or len(df_1m) == 0:
+            return None
+        needed = ("Open", "High", "Low", "Close")
+        if not all(c in df_1m.columns for c in needed):
+            return None
+
+        idx = pd.to_datetime(df_1m.index)
+        day = pd.Series(idx, index=df_1m.index).dt.normalize()
+
+        grouped = df_1m.groupby(day.values)
+        high = grouped["High"].max()
+        low = grouped["Low"].min()
+        first = grouped["Open"].first()
+        last = grouped["Close"].last()
+        abs_move = df_1m["Close"].diff().abs().groupby(day.values).sum()
+        n_bars = grouped["Close"].size()
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            vol = (high - low) / last.abs()
+            # √n normalization — see the docstring; without it this axis measures bar
+            # density, not trend-vs-chop.
+            eff = ((last - first).abs() / abs_move) * np.sqrt(n_bars.astype(float))
+
+        rows = []
+        for d, v, e, nb in zip(vol.index, vol.values, eff.values, n_bars.values):
+            fv, fe = float(v), float(e)
+            # vol <= 0 means the day never moved — a stitched-parquet warmup artifact, not
+            # a session (live: MGC's 2025-H1 rows carry vol_med 0.00000 / eff_med 0.000).
+            # Leaving them in drags the baseline's low tail down and manufactures shifts.
+            if (int(nb) >= REGIME_MIN_BARS_PER_DAY and fv > 0.0
+                    and math.isfinite(fv) and math.isfinite(fe)):
+                rows.append((str(pd.Timestamp(d).date()), fv, fe))
+        return rows or None
+    except Exception:
+        return None
+
+
 def run_full_backtest(
     strategy_type_id: str,
     instrument_id: str,
@@ -396,11 +682,19 @@ def run_full_backtest(
     entry_session=None,
     entry_session_grace_secs: int = 0,
     trading_day_entries: bool = False,
+    with_regime_features: bool = False,
 ) -> dict:
     """Run ONE full-history backtest with conservative fill.
 
     Returns {"trades_df": DataFrame} (cols incl. EntryTime, Profit) or {"error": str}.
     Any failure path returns {"error": ...} so the caller fail-safes (DEFER), never passes.
+
+    with_regime_features (#1472, keyword-only, default False → byte-identical for every
+    existing caller incl. execution_verify.py): also return "daily_regime", the per-day
+    (day, realized-range, directional-efficiency) series derived from the SAME 1m frame
+    this backtest ran on. Computed here because df_1m is already in hand — recomputing it
+    in the caller would mean a second full load, and deriving it from a DIFFERENT frame
+    would characterise a period the verdict was not computed on.
 
     entry_session (#1089, keyword-only, default None → byte-identical to the pre-#1089
     behaviour for every existing caller): a `SessionConfig` restricting which bars the
@@ -505,9 +799,13 @@ def run_full_backtest(
     except Exception as e:
         return {"error": f"Backtest: {e}"}
 
+    # #1472: derived from the frame this backtest just ran on, so the regime window and
+    # the trade window are the same period by construction.
+    regime = {"daily_regime": _daily_regime_rows(df_1m)} if with_regime_features else {}
+
     if trades_df is None or len(trades_df) == 0:
-        return {"trades_df": trades_df, "zero_trade_diag": _zero_trade_diag(df_1m, signals)}
-    return {"trades_df": trades_df}
+        return {"trades_df": trades_df, "zero_trade_diag": _zero_trade_diag(df_1m, signals), **regime}
+    return {"trades_df": trades_df, **regime}
 
 
 def _coerce_boundary_for_index(boundary, entry_series):
@@ -622,7 +920,8 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
     # measure the validated-set delta, never as the edge-gate default.
     tp_optimistic = bool(getattr(args, "tp_optimistic_fill", False))
     conservative_tp_fill = not tp_optimistic
-    bt = run_full_backtest(stype, instrument, params, slippage_eta, conservative_tp_fill)
+    bt = run_full_backtest(stype, instrument, params, slippage_eta, conservative_tp_fill,
+                           with_regime_features=True)
     if "error" in bt:
         return _defer(f"defer: {bt['error']}", error=bt["error"])
 
@@ -647,6 +946,31 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
     status, reason = decide_edge_verdict(
         oos_exp, oos_ci_low, oos_n, insample_exp, args.min_oos_trades, args.expectancy_bound_frac
     )
+
+    # #1472 Change A — regime-anomaly hold, applied ONLY to a TERMINAL verdict.
+    #
+    # Ordering rationale (the issue says "before deciding a verdict"; this runs after
+    # decide_edge_verdict but before the verdict is returned, which is the same gate with
+    # strictly better diagnostics): decide_edge_verdict's own DEFERs carry specific,
+    # actionable reasons ("sub-N", "uncomputable baseline"). Overwriting those with a
+    # regime reason would destroy information and mislabel a data-thin winner as a regime
+    # event. So the regime check only intercepts verdicts that would otherwise be minted
+    # as terminal — which is exactly the population #1469 is about.
+    #
+    # It intercepts a would-be PASS as well as a would-be REJECT. That is deliberate and
+    # is the module's standing fail-safe contract ("never pass on data we cannot trust"):
+    # an anomalous window makes the verdict uninformative in BOTH directions, and holding
+    # a pass costs a promotion delay while minting one on a hostile window puts a
+    # calendar artifact in front of real money.
+    if status in ("edge_validated", "edge_rejected"):
+        regime_defer, regime_reason, regime_is_error = evaluate_regime_anomaly(
+            bt.get("daily_regime"), boundary
+        )
+        if regime_defer:
+            result.update(edge_status="discovered", reason=regime_reason,
+                          oos_expectancy=oos_exp, oos_ci_low=oos_ci_low,
+                          oos_trade_count=oos_n, is_error_defer=regime_is_error)
+            return result
 
     # A DEFER that came out of the verdict logic (sub-N / empty-OOS / uncomputable baseline)
     # is a benign data condition, NOT a systemic error.
@@ -738,6 +1062,60 @@ def _write_progress(path: Optional[str], n: int) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 # CLI / orchestration
 # ─────────────────────────────────────────────────────────────────────────────
+def cohort_verdict_breakdown(winners: list, computed: list) -> dict:
+    """Per-discovery-cohort verdict counts for the #1472 tripwire. Pure; never raises.
+
+    Cohort key = ``winners.created_at`` month (YYYY-MM). That column — not
+    ``discovery_data_end`` — is the one that reproduces the #1469 evidence table exactly
+    against the live DB (verified 2026-08-06: 2026-03 246/644 … 2026-07 16/6400);
+    ``discovery_data_end`` matches it but carries NULLs, which would silently drop rows
+    into an unlabelled bucket.
+
+    ``computed[i]`` corresponds to ``winners[i]`` (results are placed at their INPUT index
+    and appended in chunk order); zip truncates if a run aborted mid-way.
+    """
+    out: dict = {}
+    for w, r in zip(winners or [], computed or []):
+        created = w.get("created_at")
+        cohort = str(created)[:7] if created else "unknown"
+        bucket = out.setdefault(cohort, {"validated": 0, "rejected": 0, "deferred": 0})
+        status = r.get("edge_status")
+        if status == "edge_validated":
+            bucket["validated"] += 1
+        elif status == "edge_rejected":
+            bucket["rejected"] += 1
+        else:
+            bucket["deferred"] += 1
+    return out
+
+
+def _print_mass_rejection_tripwire(winners: list, computed: list, validated: int, rejected: int) -> bool:
+    """Emit the #1472 mass-rejection block when the run's shape trips the tripwire.
+
+    Returns whether it fired (so callers/tests can assert on it). Printing is the transport:
+    edge-validate-wrapper.sh greps MASS_REJECTION_MARKER and pages through scripts/notify.sh
+    (the alert chokepoint — never a raw curl, #1310).
+    """
+    fires, frac = decide_mass_rejection(validated, rejected)
+    if not fires:
+        return False
+
+    decided = validated + rejected
+    print(f"\n{MASS_REJECTION_MARKER} TRIPWIRE: {rejected}/{decided} ({frac * 100:.1f}%) of this "
+          f"run's DECIDED verdicts are rejections — exceeds the "
+          f"{MASS_REJECTION_FRACTION * 100:.0f}% threshold over ≥{MASS_REJECTION_MIN_DECIDED} "
+          f"decided winners. A cohort/window-wide rejection is a property of the scoring "
+          f"window, NOT of {decided} independent strategies (epic #1469). Investigate the OOS "
+          f"window's regime and the fill-model version before trusting these verdicts.")
+    for cohort, b in sorted(cohort_verdict_breakdown(winners, computed).items()):
+        c_decided = b["validated"] + b["rejected"]
+        pct = f"{b['rejected'] / c_decided * 100:.1f}%" if c_decided else "n/a"
+        print(f"{MASS_REJECTION_MARKER} | cohort {cohort}: decided={c_decided} "
+              f"validated={b['validated']} rejected={b['rejected']} ({pct}) "
+              f"deferred={b['deferred']}")
+    return True
+
+
 def _load_winners(db, args):
     from sqlalchemy import text  # type: ignore
 
@@ -1094,6 +1472,15 @@ def main():
               f"DEFERRED due to ERROR/uncomputable marks — exceeds "
               f"{ERROR_DEFER_ALARM_FRACTION * 100:.0f}% threshold. Suspect a systemic break "
               f"(config/loader/data), NOT benign 'no OOS data yet'. Investigate before trusting this run.")
+
+    # #1472 Change B — cohort mass-rejection tripwire. A run whose DECIDED verdicts are
+    # overwhelmingly rejections is a cohort/window event (the #1469 signature: 98–99.8%
+    # rejection for three consecutive discovery cohorts, unnoticed for weeks), not N
+    # independent strategy verdicts. Every line of the block carries MASS_REJECTION_MARKER
+    # so edge-validate-wrapper.sh captures the whole breakdown with a single grep.
+    _print_mass_rejection_tripwire(winners, computed,
+                                   counts.get("edge_validated", 0),
+                                   counts.get("edge_rejected", 0))
     print("=" * 80)
 
 
