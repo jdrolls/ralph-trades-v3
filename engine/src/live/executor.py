@@ -1321,6 +1321,16 @@ class StrategyExecutor:
         # divergence on the same (strategy, follower) inside that window.
         self._follower_divergence_active: set[tuple[int, str]] = set()
 
+        # Issue #1432: consecutive FIRED divergence alerts per (strategy_id, follower).
+        self._follower_divergence_streak: dict[tuple[int, str], int] = {}
+        # Issue #1432: strategy_id -> human-readable halt reason. Presence == new entries
+        # are halted for that seat. Cleared on the divergence resolve transition.
+        self._copy_leg_halted: dict[int, str] = {}
+        # Issue #1432: did the last _check_follower_divergence complete a real read?
+        # `[]` from that detector means "no divergence" OR "CT read failed"; only a
+        # successful read may disarm the copy-leg halt.
+        self._last_follower_check_ok: bool = False
+
         # V4.1.41 (issue #252 H3): Per-export-tick buffer for the
         # bar-export-short rollup. Filled by `_export_daily_bars_per_instrument`
         # as each instrument's completeness check fails, then flushed once via
@@ -2502,6 +2512,8 @@ class StrategyExecutor:
         saved_pending = list(self._pending_orders)
         saved_failures = dict(self._consecutive_failures)
         saved_pauses = dict(self._failure_pause_until)
+        saved_follower_divergence_streak = dict(self._follower_divergence_streak)
+        saved_copy_leg_halted = dict(self._copy_leg_halted)
         old_instruments = {s.instrument_id for s in self.strategies}
 
         # Rebuild strategy list from DB
@@ -2533,6 +2545,12 @@ class StrategyExecutor:
         for sid, until in saved_pauses.items():
             if sid in new_strategy_map:
                 self._failure_pause_until[sid] = until
+        for key, streak in saved_follower_divergence_streak.items():
+            if key[0] in new_strategy_map:
+                self._follower_divergence_streak[key] = streak
+        for sid, reason in saved_copy_leg_halted.items():
+            if sid in new_strategy_map:
+                self._copy_leg_halted[sid] = reason
 
         # Update IBKR instrument subscriptions
         new_instruments = {s.instrument_id for s in self.strategies}
@@ -5028,6 +5046,7 @@ class StrategyExecutor:
 
         first_read = await _read_nets()
         if first_read is None:
+            self._last_follower_check_ok = False  # CT read failed; never disarm a halt.
             return []
         sim_pos, first_followers = first_read
 
@@ -5035,6 +5054,7 @@ class StrategyExecutor:
             (acct, pos) for acct, pos in first_followers.items() if pos != sim_pos
         ]
         if not candidates:
+            self._last_follower_check_ok = True  # Clean CT read confirmed no divergence.
             return []
 
         # Anti-flap: reconfirm divergent followers after a short sleep. Re-read
@@ -5045,6 +5065,7 @@ class StrategyExecutor:
         if second_read is None:
             # Couldn't reconfirm — be conservative, do not report. Next
             # poll cycle will try again.
+            self._last_follower_check_ok = False  # Reconfirm CT read failed; keep any halt armed.
             return []
         sim_pos, second_followers = second_read
 
@@ -5053,7 +5074,17 @@ class StrategyExecutor:
             second_pos = second_followers.get(acct, 0)
             if second_pos != sim_pos:
                 divergences.append((acct, sim_pos, second_pos))
+        self._last_follower_check_ok = True  # Both CT reads completed successfully.
         return divergences
+
+    def _ensure_copy_leg_halt_state(self) -> None:
+        """Provide #1432 state to legacy lightweight executor test doubles."""
+        # Required by TestFollowerDivergenceAckOnResolve and
+        # test_executor_alert_dedup_wiring's __new__-constructed executors.
+        if not hasattr(self, "_follower_divergence_streak"):
+            self._follower_divergence_streak = {}
+        if not hasattr(self, "_copy_leg_halted"):
+            self._copy_leg_halted = {}
 
     async def _handle_follower_divergences(
         self,
@@ -5085,6 +5116,7 @@ class StrategyExecutor:
 
         from src.config import get_settings
         from src.live._alert_dedup import should_fire
+        self._ensure_copy_leg_halt_state()
         settings = get_settings()
         instrument = strategy.live_instrument_id or strategy.instrument_id
 
@@ -5101,6 +5133,40 @@ class StrategyExecutor:
                 strategy.id, strategy.broker_account_name, follower,
                 instrument, sim_pos, follower_pos,
             )
+            # Issue #1432: count only FIRED alerts, never the 5-min poll ticks
+            # suppressed by the 30-min Postgres dedup window. A persistent dead
+            # copy leg then halts fresh source entries without touching exits.
+            key = (strategy.id, follower)
+            streak = self._follower_divergence_streak.get(key, 0) + 1
+            self._follower_divergence_streak[key] = streak
+            halt_streak = getattr(settings, "ralph_follower_divergence_halt_streak", 3)
+            if (
+                halt_streak > 0
+                and streak >= halt_streak
+                and strategy.id not in self._copy_leg_halted
+            ):
+                self._copy_leg_halted[strategy.id] = (
+                    f"follower={follower} streak={streak} instrument={instrument}"
+                )
+                log.error(
+                    "copy_leg_halt_activated: strategy_id=%d sim=%s follower=%s "
+                    "instrument=%s streak=%d — NEW ENTRIES HALTED until divergence resolves",
+                    strategy.id, strategy.broker_account_name, follower, instrument, streak,
+                )
+                self._record_rejection_event(
+                    event_type="follower_divergence_halt",
+                    strategy_id=strategy.id,
+                    sim_account=strategy.broker_account_name,
+                    follower_account=follower,
+                    instrument=instrument,
+                    sim_pos=sim_pos,
+                    follower_pos=follower_pos,
+                    reason="consecutive_unresolved_divergence",
+                    action_taken=f"new_entries_halted_streak_{streak}",
+                )
+                asyncio.ensure_future(
+                    self._notify_copy_leg_halt(strategy, follower, streak, halted=True)
+                )
             is_naked_follower = sim_pos == 0 and follower_pos != 0
             if is_naked_follower:
                 asyncio.ensure_future(
@@ -5463,6 +5529,95 @@ class StrategyExecutor:
                 )
         except Exception as e:
             log.warning("telegram_auto_flatten_alert_failed: %s", str(e))
+
+    async def _notify_copy_leg_halt(
+        self,
+        strategy: "LiveStrategy",
+        follower_account: str,
+        streak: int,
+        halted: bool,
+    ) -> None:
+        """Issue #1432: page copy-leg halt state changes without blocking trading."""
+        instrument = strategy.live_instrument_id or strategy.instrument_id
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=follower_divergence_halt "
+                "strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
+            )
+            self._record_rejection_event(
+                event_type="follower_divergence_halt",
+                strategy_id=strategy.id,
+                sim_account=strategy.broker_account_name,
+                follower_account=follower_account,
+                instrument=instrument,
+                reason="consecutive_unresolved_divergence" if halted else "divergence_resolved",
+                action_taken="alert_skipped_forward_test",
+            )
+            return
+
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            self._record_rejection_event(
+                event_type="follower_divergence_halt",
+                strategy_id=strategy.id,
+                sim_account=strategy.broker_account_name,
+                follower_account=follower_account,
+                instrument=instrument,
+                reason="consecutive_unresolved_divergence" if halted else "divergence_resolved",
+                action_taken="alert_skipped_no_telegram",
+            )
+            return
+
+        strategy_name = self._strategy_names.get(
+            strategy.strategy_type_id, strategy.strategy_type_id
+        )
+        if halted:
+            msg = (
+                "\U0001f6a8 <b>CRITICAL — Copy-Leg Halted</b>\n\n"
+                f"Strategy: {strategy_name} (id={strategy.id})\n"
+                f"Sim account: {strategy.broker_account_name}\n"
+                f"Follower account: {follower_account}\n"
+                f"Instrument: {instrument}\n"
+                f"Unresolved fired-alert streak: {streak}\n\n"
+                "NEW source entries are halted. The follower is probably disconnected "
+                "or missing from the NT Copier's per-instrument list — check its "
+                "connection on <code>nt-windows</code>, then the copier instrument "
+                "selection (gotcha #103 / issue #1243). New entries resume "
+                "automatically once the divergence resolves. Set "
+                "RALPH_FOLLOWER_DIVERGENCE_HALT_STREAK=0 to disable this halt."
+            )
+        else:
+            msg = (
+                "✅ <b>Ralph Copy-Leg Halt Cleared</b>\n\n"
+                f"Strategy: {strategy_name} (id={strategy.id})\n"
+                f"Sim account: {strategy.broker_account_name}\n"
+                f"Resolved follower account(s): {follower_account}\n"
+                f"Instrument: {instrument}\n\n"
+                "The follower divergence resolved; new source entries are re-enabled."
+            )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(
+                    url,
+                    json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                )
+        except Exception as e:
+            log.warning("telegram_copy_leg_halt_alert_failed: %s", str(e))
+        self._record_rejection_event(
+            event_type="follower_divergence_halt",
+            strategy_id=strategy.id,
+            sim_account=strategy.broker_account_name,
+            follower_account=follower_account,
+            instrument=instrument,
+            reason="consecutive_unresolved_divergence" if halted else "divergence_resolved",
+            action_taken="telegram_sent_halt" if halted else "telegram_sent_halt_cleared",
+        )
 
     async def _notify_ibkr_stuck(self, age_seconds: float, failures: int) -> None:
         """V4.1.10: Telegram alert when the IBKR feed has been disconnected
@@ -10048,6 +10203,7 @@ class StrategyExecutor:
         (existing behavior). Errors during acknowledge are swallowed by the
         dedup helper's fail-OPEN posture.
         """
+        self._ensure_copy_leg_halt_state()
         if not strategy.follower_accounts or self.broker != "crosstrade":
             # No-op + cheap guard. Important: also clean up any stale active
             # tracker entries (e.g. the strategy lost its follower_accounts
@@ -10057,6 +10213,12 @@ class StrategyExecutor:
                 for key in self._follower_divergence_active
                 if key[0] != strategy.id
             }
+            self._follower_divergence_streak = {
+                key: streak
+                for key, streak in self._follower_divergence_streak.items()
+                if key[0] != strategy.id
+            }
+            self._copy_leg_halted.pop(strategy.id, None)
             return
 
         divergences = await self._check_follower_divergence(strategy)
@@ -10088,6 +10250,41 @@ class StrategyExecutor:
                 )
                 await acknowledge("follower_divergence", subject_id)
                 self._follower_divergence_active.discard((strategy.id, follower))
+                self._follower_divergence_streak.pop((strategy.id, follower), None)
+
+        # Issue #1432: an unread/failed CT poll must not disarm the halt; the
+        # next successful poll will clear it if the divergence is genuinely gone.
+        # The pre-existing acknowledge(...) dedup-reset path above has the same
+        # blind spot, but changing it alters #783/#252 dedup behavior and is
+        # deliberately out of scope here. A multi-follower seat remains halted
+        # until ALL followers are clear.
+        if (
+            not now_divergent_followers
+            and getattr(self, "_last_follower_check_ok", False)
+            and strategy.id in self._copy_leg_halted
+        ):
+            reason = self._copy_leg_halted.pop(strategy.id)
+            resolved_follower_accounts = ",".join(sorted(resolved_followers)) or reason
+            instrument = strategy.live_instrument_id or strategy.instrument_id
+            log.warning(
+                "copy_leg_halt_cleared: strategy_id=%d instrument=%s prior=%s "
+                "— new entries re-enabled",
+                strategy.id, instrument, reason,
+            )
+            self._record_rejection_event(
+                event_type="follower_divergence_halt",
+                strategy_id=strategy.id,
+                sim_account=strategy.broker_account_name,
+                follower_account=resolved_follower_accounts,
+                instrument=instrument,
+                reason="divergence_resolved",
+                action_taken="halt_cleared",
+            )
+            asyncio.ensure_future(
+                self._notify_copy_leg_halt(
+                    strategy, resolved_follower_accounts, 0, halted=False
+                )
+            )
 
         # Add now-divergent pairs to the tracker (set semantics — re-add is
         # idempotent). Existing dedup logic inside _handle_follower_divergences
@@ -12262,6 +12459,7 @@ class StrategyExecutor:
                 _dbg_risk_blocked = 0
                 _dbg_pause_blocked = 0
                 _dbg_cooldown_blocked = 0
+                _dbg_copy_leg_halt_blocked = 0
                 _dbg_has_position = 0
                 _dbg_signal_checked = 0
                 # V4.1.7: Track which risk gate blocked each strategy
@@ -12708,6 +12906,15 @@ class StrategyExecutor:
                         _dbg_pause_blocked += 1
                         continue
 
+                    # Issue #1432: copy-leg halt — this seat's real-money mirror leg has been
+                    # divergent across N consecutive dedup-surviving alerts with no resolve, so
+                    # stop opening NEW positions. Exits, reconcile and flatten are unaffected;
+                    # the halt clears itself the moment the divergence resolves.
+                    _halt_reason = self._copy_leg_halted.get(strategy.id)
+                    if _halt_reason:
+                        _dbg_copy_leg_halt_blocked += 1
+                        continue
+
                     # #511: LIVE-ONLY pre-entry gates — trade cooldown, max-entries-per-day,
                     # and the 30-min-to-close no-entry window. None of the three has a
                     # backtest equivalent, so they are folded behind backtest-faithful mode
@@ -12770,10 +12977,11 @@ class StrategyExecutor:
                     self._last_pipeline_log = _now_pl
                     log.info(
                         "signal_pipeline: total=%d session_blocked=%d risk_blocked=%d "
-                        "pause_blocked=%d cooldown_blocked=%d checked=%d "
+                        "pause_blocked=%d cooldown_blocked=%d copy_leg_halt_blocked=%d checked=%d "
                         "has_position=%d no_signal=%d signal_found=%d",
                         len(self.strategies), _dbg_session_blocked, _dbg_risk_blocked,
-                        _dbg_pause_blocked, _dbg_cooldown_blocked, _dbg_signal_checked,
+                        _dbg_pause_blocked, _dbg_cooldown_blocked, _dbg_copy_leg_halt_blocked,
+                        _dbg_signal_checked,
                         _dbg_has_position, _dbg_signal_none, _dbg_signal_found,
                     )
                     # V4.1.7: Log risk gate breakdown when strategies are blocked

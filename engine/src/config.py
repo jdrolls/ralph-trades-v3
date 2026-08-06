@@ -492,6 +492,14 @@ class Settings(BaseSettings):
     # with correct alert + manual flatten outcome.
     ralph_auto_flatten_follower_divergence: bool = Field(default=False)
 
+    # Issue #1432: N consecutive FIRED follower-divergence alerts (each behind
+    # the 30-min dedup window) on one (strategy, follower) pair with no resolve
+    # halt NEW entries on the source seat. The halt clears automatically when the
+    # divergence resolves. Set 0 or negative to restore pre-#1432 alert-only
+    # behavior. Default ON at 3 because a dead real-money mirror can persist for
+    # hours without this safety gate.
+    ralph_follower_divergence_halt_streak: int = Field(default=3)
+
     # #575: Auto-flatten a naked position when a bracket entry FILLS but the
     # protective TP/SL never become trackable Working orders (CrossTrade
     # returned success but a 3x500ms CT REST poll found no matching orders).
