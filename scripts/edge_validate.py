@@ -1301,11 +1301,15 @@ def main():
         parser.error("--appeal-batch-size must be >= 0")
     if not (0 < args.appeal_ci_confidence < 1):
         parser.error("--appeal-ci-confidence must be in (0, 1)")
-    if args.appeal_ci_confidence < args.ci_confidence:
+    if args.appeal_ci_confidence <= args.ci_confidence:
+        # STRICTLY greater, not merely "not laxer". A second look at the SAME bar is
+        # exactly the resurrect-until-lucky multiple-comparisons problem the one-shot
+        # design exists to avoid — the stricter threshold IS the price of the re-test,
+        # so re-testing at par must be unreachable, not just discouraged.
         parser.error(
-            f"--appeal-ci-confidence ({args.appeal_ci_confidence}) must be >= --ci-confidence "
-            f"({args.ci_confidence}): the appeal is a SECOND look and may never be decided at a "
-            f"laxer bar than the first (#1473)."
+            f"--appeal-ci-confidence ({args.appeal_ci_confidence}) must be STRICTLY GREATER than "
+            f"--ci-confidence ({args.ci_confidence}): the appeal is a second look and is only "
+            f"legitimate at a stricter bar (#1473)."
         )
 
     slippage_eta = _conservative_slippage_eta()

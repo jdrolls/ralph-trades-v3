@@ -888,3 +888,25 @@ def test_overturn_rate_at_threshold_does_not_trip():
 def test_overturn_rate_with_no_decisions_is_not_a_divide_by_zero():
     line, tripped = ev.overturn_report_line(0, 0, "this run")
     assert tripped is False and "n/a" in line
+
+
+def test_appeal_ci_must_be_STRICTLY_stricter_than_the_first_bar():
+    """A second look at the SAME bar is resurrect-until-lucky, not an appeal.
+
+    Argparse-level, so this drives the real CLI in a subprocess: the parse error
+    fires before any DB import, which is exactly the guarantee under test.
+    """
+    import subprocess
+    script = os.path.join(_HERE, "..", "..", "scripts", "edge_validate.py")
+    proc = subprocess.run(
+        [sys.executable, script, "--ci-confidence", "0.95", "--appeal-ci-confidence", "0.95"],
+        capture_output=True, text=True)
+    assert proc.returncode != 0
+    assert "STRICTLY GREATER" in proc.stderr
+
+    # ...and a laxer appeal bar is likewise refused.
+    proc = subprocess.run(
+        [sys.executable, script, "--ci-confidence", "0.95", "--appeal-ci-confidence", "0.90"],
+        capture_output=True, text=True)
+    assert proc.returncode != 0
+    assert "STRICTLY GREATER" in proc.stderr

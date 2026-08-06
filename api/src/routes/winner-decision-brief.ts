@@ -226,6 +226,11 @@ export function buildDecisionBrief(input: {
   const now = input.now ?? new Date();
   const seats = input.seats.map(normalizeSeat);
   const edgeStatus = winner.edge_status ?? 'discovered';
+  // #1473 — L1 rejection is now TWO literals: 'edge_rejected' (one appeal outstanding) and
+  // 'edge_rejected_final' (appeal spent and upheld at the stricter bar). Comparing against the
+  // single literal would show the MOST definitively rejected winners as merely 'pending' with
+  // L2/L3 unlocked — the exact opposite of the truth, on an operator-facing money-path brief.
+  const edgeRejected = edgeStatus === 'edge_rejected' || edgeStatus === 'edge_rejected_final';
   const freshness = assessFreshness(toUtcIso(winner.fresh_data_end), now);
   const liveSeats = seats.filter((s) => s.role === 'live' && s.is_enabled && s.account_active);
   const verifiedSeats = seats.filter((s) => s.execution_status === 'execution_verified');
@@ -265,14 +270,14 @@ export function buildDecisionBrief(input: {
     : recent.classification;
 
   const l1Status = edgeStatus === 'edge_validated' ? 'passed' as const
-    : edgeStatus === 'edge_rejected' ? 'failed' as const
+    : edgeRejected ? 'failed' as const
       : 'pending' as const;
-  const l2Status = edgeStatus === 'edge_rejected' ? 'locked' as const
+  const l2Status = edgeRejected ? 'locked' as const
     : verifiedSeats.length > 0 ? 'passed' as const
       : activeVerification.length > 0 ? 'in_progress' as const
         : failedSeats.length > 0 && failedSeats.length === seats.length ? 'failed' as const
           : 'pending' as const;
-  const l3Status = edgeStatus === 'edge_rejected' ? 'locked' as const
+  const l3Status = edgeRejected ? 'locked' as const
     : liveSeats.length > 0 ? 'passed' as const : 'pending' as const;
   const currentLevel = liveSeats.length > 0 ? 'L3' as const
     : verifiedSeats.length > 0 ? 'L2' as const
@@ -326,8 +331,11 @@ export function buildDecisionBrief(input: {
   } else if (recent.classification === 'insufficient') {
     blockers.push({ code: 'insufficient_recent_sample', severity: 'warning', message: `Recent evidence has only ${history.recent_trade_count} trades; at least 10 are required.` });
   }
-  if (edgeStatus === 'edge_rejected') {
-    blockers.push({ code: 'edge_rejected', severity: 'critical', message: 'L1 edge validation rejected this winner; later levels are locked.' });
+  if (edgeRejected) {
+    blockers.push({ code: 'edge_rejected', severity: 'critical',
+      message: edgeStatus === 'edge_rejected_final'
+        ? 'L1 edge validation rejected this winner and its one appeal was upheld (terminal); later levels are locked.'
+        : 'L1 edge validation rejected this winner; later levels are locked. One appeal remains available.' });
   } else if (edgeStatus !== 'edge_validated') {
     blockers.push({ code: 'edge_not_validated', severity: 'warning', message: 'L1 edge validation has not passed.' });
   }
@@ -376,11 +384,11 @@ export function buildDecisionBrief(input: {
   const nextAction = (() => {
     if (liveSeats.length > 0) return { kind: 'view_live' as const, label: 'View live strategy' };
     if (blockedBySlFloor) return { kind: 'none' as const, label: 'No deployment action available' };
-    if (edgeStatus === 'edge_rejected' || (seats.length > 0 && seats.every((s) => s.execution_status === 'quarantined' || s.execution_status === 'exec_failed'))) return { kind: 'none' as const, label: 'No deployment action available' };
+    if (edgeRejected || (seats.length > 0 && seats.every((s) => s.execution_status === 'quarantined' || s.execution_status === 'exec_failed'))) return { kind: 'none' as const, label: 'No deployment action available' };
     if (verifiedSeats.length > 0) return { kind: 'review_deployment' as const, label: 'Review deployment' };
     if (recent.classification === 'critical' || history.synchronization === 'mismatched' || freshness.stale) return { kind: 'investigate_evidence' as const, label: 'Investigate current evidence' };
     if (edgeStatus === 'edge_validated') return { kind: 'view_bench_eligibility' as const, label: 'View bench eligibility' };
-    if (edgeStatus !== 'edge_rejected') return { kind: 'view_validation' as const, label: 'View validation details' };
+    if (!edgeRejected) return { kind: 'view_validation' as const, label: 'View validation details' };
     return { kind: 'none' as const, label: 'No deployment action available' };
   })();
 
@@ -397,7 +405,7 @@ export function buildDecisionBrief(input: {
       current_level: currentLevel,
       stages: [
         { level: 'L0' as const, label: 'Discovered', grain: 'winner' as const, status: 'passed' as const, detail: 'Backtested edge candidate exists.' },
-        { level: 'L1' as const, label: 'Edge-Validated', grain: 'winner' as const, status: l1Status, detail: edgeStatus === 'edge_validated' ? 'Out-of-sample edge passed.' : edgeStatus === 'edge_rejected' ? 'Out-of-sample edge rejected.' : 'Awaiting out-of-sample validation.' },
+        { level: 'L1' as const, label: 'Edge-Validated', grain: 'winner' as const, status: l1Status, detail: edgeStatus === 'edge_validated' ? 'Out-of-sample edge passed.' : edgeRejected ? 'Out-of-sample edge rejected.' : 'Awaiting out-of-sample validation.' },
         { level: 'L2' as const, label: 'Exec-Verified', grain: 'seat' as const, status: l2Status, detail: verifiedSeats.length > 0 ? `${verifiedSeats.length} execution-verified ${verifiedSeats.length === 1 ? 'seat' : 'seats'}.` : activeVerification.length > 0 ? `${activeVerification.length} seat verification in progress.` : 'Awaiting bench seat evidence.' },
         { level: 'L3' as const, label: 'Live', grain: 'seat' as const, status: l3Status, detail: liveSeats.length > 0 ? `${liveSeats.length} active live ${liveSeats.length === 1 ? 'seat' : 'seats'}.` : 'No active live seat.' },
       ],
