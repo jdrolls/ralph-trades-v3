@@ -28,6 +28,16 @@ Verdict polarity:
                           OR an uncomputable discovery baseline (re-scores later; edge_status
                           is non-terminal).
 
+ONE-SHOT APPEAL (issue #1473, epic #1469 L1 v2): `edge_rejected` is appealable exactly once.
+A rejected winner is re-scored at the LATER of 90 days post-discovery and OOS n reaching 2x
+the first test's n, decided at a STRICTER bar (CI 95% -> 97.5%) — pass flips it back to
+`edge_validated`, fail lands `edge_rejected_final`, which is TERMINAL and re-scored by no
+mode. A not-ripe or deferred appeal writes NOTHING and keeps its single look. The frozen set
+is therefore {edge_validated, edge_rejected_final}, not {edge_validated, edge_rejected}.
+Overturn rate (passed/decided) is the kill-switch measurement: sustained >40% means L1's
+thresholds must be re-derived. Requires migrate_2026-08-06_1473_edge_appeal.sql — APPLY THE
+MIGRATION BEFORE DEPLOYING THIS FILE (without it, appeals degrade off with a loud warning).
+
 CONSERVATIVE-TP FILL (PRD §10 risk S8 — issue #494, FIXED behind a flag): the shared
 `VectorizedBacktester` historically applied adverse slippage to entries / stop exits /
 session exits but filled take-profit exits at the exact target (no slippage), making the
@@ -98,6 +108,36 @@ HARD_MIN_OOS_TRADES = 2              # never validate on fewer than this, regard
 # A mass run where >this fraction of winners DEFER due to ERROR/uncomputable marks (not
 # benign "no OOS data yet") signals a systemic break (config/loader/data) → loud alarm.
 ERROR_DEFER_ALARM_FRACTION = 0.25
+
+# ── One-shot appeal (#1473, epic #1469) ──────────────────────────────────────
+# `edge_rejected` is no longer a life sentence. Each rejected winner gets EXACTLY
+# ONE pre-registered re-test at a STRICTER bar; pass → 'edge_validated', fail →
+# 'edge_rejected_final' (terminal, never re-scored again by any mode).
+#
+# Why one look at a stricter bar: unbounded re-testing is resurrect-until-lucky
+# (multiple comparisons). One pre-registered look with a corrected threshold is
+# standard sequential-testing hygiene — it fixes unlucky-cohort permanence without
+# institutionalizing cherry-picking.
+EDGE_REJECTED_FINAL = "edge_rejected_final"
+# The appeal is ripe at the LATER of: 90 days post-DISCOVERY, and OOS trades having
+# reached 2x the first test's n. Keying the calendar leg off DISCOVERY (not the
+# rejection) is deliberate: nothing timestamps a rejection today (epic sibling
+# #1470 owns that), and discovery date is populated for every winner.
+APPEAL_WINDOW_DAYS = 90
+APPEAL_OOS_MULTIPLE = 2.0
+# Paying for the second look: 95% → 97.5% CI confidence.
+DEFAULT_APPEAL_CI_CONFIDENCE = 0.975
+# Appeals are drained oldest-first in bounded batches so a 4k+ backlog never
+# starves the nightly 'discovered' drain it shares a timeout with.
+DEFAULT_APPEAL_BATCH_SIZE = 200
+# Kill-switch criterion: a SUSTAINED overturn rate above this means L1's thresholds
+# are rejecting real edges and must be re-derived (and "remove the gate entirely"
+# reopens WITH data). This ratio is the direct measurement of the
+# calendar-executioner false-negative hypothesis.
+APPEAL_OVERTURN_KILL_SWITCH = 0.40
+# Below this many DECIDED appeals the ratio is noise: report it, never trip on it.
+# (A gate that fires under its own sample floor is as wrong as one that fail-opens.)
+APPEAL_OVERTURN_MIN_SAMPLE = 50
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -227,6 +267,81 @@ def decide_edge_verdict(
     # 6. Edge generalizes.
     return ("edge_validated",
             f"validated: ci_low={oos_ci_low:.4f}>0, n={oos_n}, oos_exp={oos_expectancy:.4f}")
+
+
+def appeal_is_due(created_at, now=None, window_days: int = APPEAL_WINDOW_DAYS) -> bool:
+    """Has the CALENDAR leg of the appeal schedule arrived (90 days post-discovery)?
+
+    Fail-safe: an unknown/unparseable discovery date is NOT due — an appeal is a
+    one-shot resource, and spending it on a winner whose schedule we cannot
+    establish is strictly worse than waiting.
+    """
+    if created_at is None:
+        return False
+    ref = now if now is not None else datetime.now()
+    try:
+        # Both sides naive-UTC by construction (winners.created_at is `timestamp
+        # without time zone`); tolerate an aware value rather than raising.
+        if getattr(created_at, "tzinfo", None) is not None:
+            created_at = created_at.replace(tzinfo=None)
+        if getattr(ref, "tzinfo", None) is not None:
+            ref = ref.replace(tzinfo=None)
+        return (ref - created_at).days >= window_days
+    except Exception:
+        return False
+
+
+def decide_appeal_outcome(
+    base_status: Optional[str],
+    base_reason: str,
+    oos_n: Optional[int],
+    first_oos_n: Optional[int],
+    oos_multiple: float = APPEAL_OOS_MULTIPLE,
+):
+    """Map a stricter-bar re-score onto the ONE-SHOT appeal state machine.
+
+    ``base_status`` is ``decide_edge_verdict``'s verdict computed at the STRICTER
+    appeal CI. Returns ``(edge_status, reason, appeal_consumed)``.
+
+    Three outcomes, and only one of them spends the appeal:
+
+      * NOT RIPE / DEFER → stays 'edge_rejected', ``appeal_consumed=False``.
+        The winner keeps its single look for a later run. Nothing is written (see
+        _persist's caller), so the first test's n stays authoritative — otherwise
+        the 2x target would recede by exactly the amount it just grew, and the
+        appeal could never become ripe.
+      * PASS  → 'edge_validated',      consumed. The rejection is overturned.
+      * FAIL  → 'edge_rejected_final', consumed. Terminal; no third look exists.
+
+    Never raises: an unusable input resolves to the non-consuming branch.
+    """
+    # Ripeness (the OOS leg of "whichever is later"). Checked BEFORE the verdict is
+    # honoured so a lucky early re-score cannot spend the appeal ahead of schedule.
+    if first_oos_n is None:
+        return ("edge_rejected",
+                "appeal not ripe: first-test OOS n unknown — cannot establish the "
+                f"{oos_multiple:g}x threshold; appeal preserved", False)
+    try:
+        required = int(math.ceil(oos_multiple * int(first_oos_n)))
+    except Exception:
+        return ("edge_rejected",
+                "appeal not ripe: first-test OOS n unusable; appeal preserved", False)
+    if oos_n is None or oos_n < required:
+        return ("edge_rejected",
+                f"appeal not ripe: OOS n={oos_n} < {oos_multiple:g}x first-test n="
+                f"{first_oos_n} (need {required}); appeal preserved", False)
+
+    if base_status == "edge_validated":
+        return ("edge_validated", f"appeal PASSED at the stricter bar — {base_reason}", True)
+    if base_status == "edge_rejected":
+        return (EDGE_REJECTED_FINAL,
+                f"appeal FAILED at the stricter bar — {base_reason}; TERMINAL, no third look", True)
+
+    # decide_edge_verdict DEFERred (uncomputable/non-finite mark, sub-N, uncomputable
+    # baseline). A defer is not a decision — it must never spend the appeal, and it
+    # must never launder a rejection back into 'discovered'.
+    return ("edge_rejected",
+            f"appeal deferred (not decided, appeal preserved) — {base_reason}", False)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -601,15 +716,26 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
     params = winner["parameters"]
     boundary = winner.get("discovery_data_end")
 
+    # #1473: any 'edge_rejected' row reaching the scorer IS this winner's one-shot
+    # appeal — derived from the row itself, never from a caller-supplied flag, so
+    # every entry path (nightly drain, --include-all-statuses, --winner-id) obeys
+    # the same rule and no path can re-score a rejection at the lax bar.
+    is_appeal = winner.get("edge_status") == "edge_rejected"
     result = {
         "winner_id": wid, "strategy_type": stype, "instrument": instrument,
         "edge_status": None, "reason": None, "oos_expectancy": None,
         "oos_ci_low": None, "oos_trade_count": None, "error": None,
         "is_error_defer": False,
+        "is_appeal": is_appeal, "appeal_consumed": False,
+        "appeal_ci_confidence": None,
     }
 
     def _defer(reason, n=0, error=None, is_error=True):
-        result.update(edge_status="discovered", oos_trade_count=n, reason=reason,
+        # An appeal that cannot be computed must NOT fall back to 'discovered' —
+        # that would launder a rejection into the un-gated pool. It stays rejected
+        # with its appeal unspent.
+        result.update(edge_status="edge_rejected" if is_appeal else "discovered",
+                      oos_trade_count=n, reason=reason,
                       error=error, is_error_defer=is_error)
         return result
 
@@ -635,9 +761,12 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
         return _defer("defer: non-finite Profit / NaT EntryTime (in-sample or OOS) — fail-safe, never pass",
                       n=len(oos_profits))
 
+    # #1473: the appeal is the SECOND look, so it is paid for with a stricter bar.
+    ci_confidence = (getattr(args, "appeal_ci_confidence", DEFAULT_APPEAL_CI_CONFIDENCE)
+                     if is_appeal else args.ci_confidence)
     try:
         oos_exp, oos_ci_low, oos_n = compute_expectancy_ci(
-            oos_profits, confidence=args.ci_confidence, n_boot=args.ci_bootstrap, seed=args.ci_seed
+            oos_profits, confidence=ci_confidence, n_boot=args.ci_bootstrap, seed=args.ci_seed
         )
     except Exception as e:
         return _defer(f"defer: CI error: {e}", n=len(oos_profits), error=str(e))
@@ -647,6 +776,14 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
     status, reason = decide_edge_verdict(
         oos_exp, oos_ci_low, oos_n, insample_exp, args.min_oos_trades, args.expectancy_bound_frac
     )
+
+    if is_appeal:
+        first_n = winner.get("edge_first_oos_n")
+        if first_n is None:
+            first_n = winner.get("oos_trade_count")
+        status, reason, consumed = decide_appeal_outcome(status, reason, oos_n, first_n)
+        result.update(appeal_consumed=consumed, appeal_ci_confidence=ci_confidence)
+        reason = f"[appeal ci={ci_confidence:g}] {reason}"
 
     # A DEFER that came out of the verdict logic (sub-N / empty-OOS / uncomputable baseline)
     # is a benign data condition, NOT a systemic error.
@@ -659,42 +796,104 @@ def validate_winner(db, winner: dict, args, slippage_eta: float) -> dict:
     """Compute the edge verdict for one winner and (unless dry-run) persist it."""
     r = compute_winner_verdict(winner, args, slippage_eta)
     if not args.dry_run:
-        _persist(
-            db, r["winner_id"], r["edge_status"], r["oos_expectancy"],
-            r["oos_ci_low"], r["oos_trade_count"], dry_run=False,
-        )
+        persist_result(db, r, dry_run=False)
     return r
 
 
-def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, dry_run: bool):
+def persist_result(db, r: dict, dry_run: bool) -> bool:
+    """Persist one computed verdict. Returns True iff a row was written.
+
+    #1473 — a NON-CONSUMING appeal outcome (not ripe, or the re-score DEFERred)
+    writes NOTHING. That is load-bearing, not an optimization: the ripeness test is
+    ``current OOS n >= 2x the FIRST test's n``, and the first test's n lives in the
+    very columns an unconditional write would overwrite. Rewriting them each night
+    would raise the target by exactly the amount the evidence grew, so the appeal
+    could never become ripe — a receding horizon that no test of the verdict logic
+    alone would catch.
+    """
+    if r.get("is_appeal") and not r.get("appeal_consumed"):
+        return False
+    _persist(
+        db, r["winner_id"], r["edge_status"], r["oos_expectancy"],
+        r["oos_ci_low"], r["oos_trade_count"], dry_run=dry_run,
+        appeal_consumed=bool(r.get("appeal_consumed")),
+        appeal_ci_confidence=r.get("appeal_ci_confidence"),
+    )
+    return not dry_run
+
+
+def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, dry_run: bool,
+             appeal_consumed: bool = False, appeal_ci_confidence: Optional[float] = None):
     """Scoped single-row write of the verdict + OOS metrics. No-op under dry_run.
 
     edge_validated_at is set ONLY on a pass. A PK-scoped UPDATE must touch exactly one row:
     rc != 1 raises (the mass-write / vanished-winner guard); an unknown rowcount (None — some
     drivers) cannot be verified, so it warns loudly rather than silently trusting the write.
+
+    #1473 appeal write (``appeal_consumed=True``): additionally stamps the appeal
+    counter/timestamp and snapshots the FIRST verdict's metrics before this re-score
+    overwrites them, so both verdicts survive. Two properties matter:
+      * the snapshot uses COALESCE(<first_col>, <current_col>) — the right-hand side
+        of an UPDATE reads OLD values, so this captures the pre-appeal numbers and is
+        idempotent if a snapshot already exists.
+      * the WHERE clause re-asserts ``edge_status='edge_rejected' AND
+        edge_appeal_count=0``, so "exactly one appeal" is enforced by the UPDATE
+        predicate itself. A second attempt matches zero rows and raises rather than
+        silently buying a third look.
     """
     if dry_run or db is None:
         return
     from sqlalchemy import text  # type: ignore
 
     validated_at = datetime.now().replace(tzinfo=None) if status == "edge_validated" else None
-    res = db.execute(text("""
-        UPDATE winners SET
-            edge_status       = :s,
-            edge_validated_at = :va,
-            oos_expectancy    = :e,
-            oos_ci_low        = :c,
-            oos_trade_count   = :n
-        WHERE id = :wid
-    """), {
+    params = {
         "s": status, "va": validated_at, "e": oos_exp,
         "c": oos_ci_low, "n": oos_n, "wid": wid,
-    })
+    }
+    if appeal_consumed:
+        params["aci"] = appeal_ci_confidence
+        params["aat"] = datetime.now().replace(tzinfo=None)
+        sql = """
+            UPDATE winners SET
+                edge_status               = :s,
+                edge_validated_at         = :va,
+                oos_expectancy            = :e,
+                oos_ci_low                = :c,
+                oos_trade_count           = :n,
+                edge_appeal_count         = 1,
+                edge_appeal_at            = :aat,
+                edge_appeal_ci_confidence = :aci,
+                edge_first_verdict        = COALESCE(edge_first_verdict, edge_status),
+                edge_first_verdict_at     = COALESCE(edge_first_verdict_at, edge_validated_at),
+                edge_first_oos_n          = COALESCE(edge_first_oos_n, oos_trade_count),
+                edge_first_oos_expectancy = COALESCE(edge_first_oos_expectancy, oos_expectancy),
+                edge_first_oos_ci_low     = COALESCE(edge_first_oos_ci_low, oos_ci_low)
+            WHERE id = :wid
+              AND edge_status = 'edge_rejected'
+              AND edge_appeal_count = 0
+        """
+    else:
+        sql = """
+            UPDATE winners SET
+                edge_status       = :s,
+                edge_validated_at = :va,
+                oos_expectancy    = :e,
+                oos_ci_low        = :c,
+                oos_trade_count   = :n
+            WHERE id = :wid
+        """
+    res = db.execute(text(sql), params)
     rc = getattr(res, "rowcount", None)
     if rc is None:
         print(f"⚠ edge_validate: UPDATE on winner {wid} returned unknown rowcount — "
               f"cannot verify single-row write")
     elif rc != 1:
+        if appeal_consumed and rc == 0:
+            raise RuntimeError(
+                f"edge_validate: appeal write on winner {wid} matched 0 rows — the winner is no "
+                f"longer 'edge_rejected' with an unspent appeal (concurrent run, or the appeal "
+                f"was already consumed). Refusing to grant a second appeal."
+            )
         raise RuntimeError(
             f"edge_validate: scoped UPDATE on winner {wid} touched {rc} rows (expected exactly 1)"
         )
@@ -736,9 +935,129 @@ def _write_progress(path: Optional[str], n: int) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Overturn rate — the #1473 kill-switch measurement
+# ─────────────────────────────────────────────────────────────────────────────
+def overturn_report_line(decided: int, overturned: int, scope: str,
+                         threshold: float = APPEAL_OVERTURN_KILL_SWITCH,
+                         min_sample: int = APPEAL_OVERTURN_MIN_SAMPLE):
+    """Render one overturn-rate line. Returns ``(line, tripped)``.
+
+    overturn rate = appeals PASSED / appeals DECIDED. Deferred (non-consuming)
+    appeals are excluded from BOTH sides — the denominator is decisions, not
+    attempts, so an un-ripe backlog cannot dilute the signal toward zero.
+
+    Below ``min_sample`` decisions the ratio is noise: it is still PRINTED (a
+    below-floor cohort is never hidden) but never trips the switch. A gate that
+    fires under its own sample floor is as wrong as one that fail-opens.
+    """
+    if decided <= 0:
+        return (f"  overturn rate ({scope}): n/a — 0 appeals decided", False)
+    rate = overturned / decided
+    line = (f"  overturn rate ({scope}): {rate:.1%} ({overturned}/{decided}); "
+            f"kill-switch at {threshold:.0%} over >={min_sample} decisions")
+    if decided < min_sample:
+        return (line + " — below sample floor, not actionable yet", False)
+    if rate > threshold:
+        return (line + " — THRESHOLD EXCEEDED", True)
+    return (line, False)
+
+
+def _report_overturn_rate(appeal_counts: dict, dry_run: bool) -> None:
+    """Print the run-scoped and CUMULATIVE overturn rate + the kill-switch verdict.
+
+    The criterion is a SUSTAINED rate, so the actionable number is the cumulative
+    one (read from the edge_appeal_overturn_rate view). Fail-safe: if the view is
+    unreadable the run still prints its own numbers rather than dying at the very
+    end of an otherwise-good drain.
+    """
+    run_line, _ = overturn_report_line(
+        appeal_counts["decided"], appeal_counts["overturned"], "this run")
+    print(run_line)
+
+    if dry_run:
+        print("  overturn rate (cumulative): skipped under --dry-run (nothing persisted)")
+        return
+
+    try:
+        from sqlalchemy import text  # type: ignore
+        from src.database.connection import get_db  # type: ignore
+        with get_db() as db:
+            row = db.execute(text(
+                "SELECT appeals_decided, appeals_overturned FROM edge_appeal_overturn_rate"
+            )).fetchone()
+        decided, overturned = (int(row[0] or 0), int(row[1] or 0)) if row else (0, 0)
+    except Exception as e:
+        print(f"  ⚠ overturn rate (cumulative): unavailable ({e}) — run-scoped numbers above "
+              f"are still valid; query `SELECT * FROM edge_appeal_overturn_rate;` by hand")
+        return
+
+    cum_line, tripped = overturn_report_line(decided, overturned, "cumulative")
+    print(cum_line)
+    if tripped:
+        print(f"\n🚨 KILL-SWITCH: L1 appeal overturn rate {overturned}/{decided} "
+              f"({overturned / decided:.1%}) exceeds the {APPEAL_OVERTURN_KILL_SWITCH:.0%} "
+              f"criterion (#1473). L1's thresholds are rejecting real edges at scale — "
+              f"re-derive them, and reopen the remove-the-gate question WITH this data. "
+              f"Details: SELECT * FROM edge_appeal_overturn_rate;")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # CLI / orchestration
 # ─────────────────────────────────────────────────────────────────────────────
-def _load_winners(db, args):
+APPEAL_COLUMNS = ("edge_appeal_count", "edge_first_oos_n")
+
+
+def appeal_schema_present(db) -> bool:
+    """Are the #1473 appeal columns installed?
+
+    Deliberately DEGRADE-LOUDLY rather than hard-fail: if the code is deployed
+    ahead of migrate_2026-08-06_1473_edge_appeal.sql, the nightly 'discovered'
+    drain — the load-bearing producer for the whole FT pipeline — must keep
+    running. Appeals switch off and the run prints the '🚨 WARNING' marker the
+    wrapper already pages on, so a wrong deploy order is visible within one night
+    instead of taking the producer down with it.
+    """
+    from sqlalchemy import text  # type: ignore
+
+    found = db.execute(text(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = 'winners' AND column_name = ANY(:cols)"
+    ), {"cols": list(APPEAL_COLUMNS)}).fetchall()
+    return {row[0] for row in found} == set(APPEAL_COLUMNS)
+
+
+def filter_appeal_eligible(winners, appeals_enabled: bool = True, now=None,
+                           window_days: int = APPEAL_WINDOW_DAYS):
+    """Single chokepoint deciding which rejected winners may be re-scored.
+
+    EVERY entry path funnels through here — the nightly drain, the weekly
+    --include-all-statuses re-score, and the operator's --winner-id/--strategy-id
+    runs — so there is exactly one place where "is a second look allowed?" is
+    answered. Enforcing it per-query instead would leave the single-winner paths
+    as an unguarded back door into a lax-bar re-score.
+
+    Returns ``(eligible, skipped)`` where skipped is a list of ``(winner, reason)``.
+    """
+    eligible, skipped = [], []
+    for w in winners:
+        status = w.get("edge_status")
+        if status == EDGE_REJECTED_FINAL:
+            skipped.append((w, "terminal 'edge_rejected_final' — appeal already spent, no third look"))
+        elif status == "edge_rejected":
+            if not appeals_enabled:
+                skipped.append((w, "appeals disabled for this run (--no-appeals or missing appeal schema)"))
+            elif (w.get("edge_appeal_count") or 0) >= 1:
+                skipped.append((w, "appeal already consumed (counter=1) — no third look"))
+            elif not appeal_is_due(w.get("created_at"), now, window_days):
+                skipped.append((w, f"appeal window not reached (<{window_days}d post-discovery)"))
+            else:
+                eligible.append(w)
+        else:
+            eligible.append(w)
+    return eligible, skipped
+
+
+def _load_winners(db, args, appeals_enabled: bool = True):
     from sqlalchemy import text  # type: ignore
 
     cols = ["id", "strategy_type_id", "instrument_id", "parameters",
@@ -746,6 +1065,9 @@ def _load_winners(db, args):
             "apex_potential_score"]
     sel = ("id, strategy_type_id, instrument_id, parameters, created_at, "
            "discovery_data_end, edge_status, status, apex_potential_score")
+    if appeals_enabled:
+        cols += ["oos_trade_count", "edge_appeal_count", "edge_first_oos_n"]
+        sel += ", oos_trade_count, edge_appeal_count, edge_first_oos_n"
 
     if args.winner_id:
         rows = db.execute(text(f"SELECT {sel} FROM winners WHERE id = :wid"),
@@ -758,9 +1080,15 @@ def _load_winners(db, args):
             WHERE ls.id = :sid
         """), {"sid": args.strategy_id}).fetchall()
     else:
+        # The 'discovered' drain is unchanged: same predicate, same apex ordering.
         where = "WHERE status != 'archived'"
         if not args.include_all_statuses:
             where += " AND edge_status = 'discovered'"
+        else:
+            # #1473: a rejected winner is re-scored ONLY through the appeal query
+            # below (stricter bar, one shot). Letting the all-statuses sweep pick
+            # them up would be a lax-bar back door — resurrect-until-lucky, weekly.
+            where += " AND edge_status NOT IN ('edge_rejected', 'edge_rejected_final')"
         rows = db.execute(text(f"""
             SELECT {sel} FROM winners
             {where}
@@ -768,6 +1096,22 @@ def _load_winners(db, args):
         """)).fetchall()
 
     winners = [dict(zip(cols, row)) for row in rows]
+
+    # #1473 appeal batch — appended AFTER the discovered drain and bounded, so a
+    # 4k-row backlog can never starve the primary producer inside the shared
+    # timeout. Oldest-first: the longest-serving rejections get their look first.
+    if appeals_enabled and not args.winner_id and not args.strategy_id and args.appeal_batch_size > 0:
+        appeal_rows = db.execute(text(f"""
+            SELECT {sel} FROM winners
+            WHERE status != 'archived'
+              AND edge_status = 'edge_rejected'
+              AND edge_appeal_count = 0
+              AND created_at <= (now() - make_interval(days => :win))
+            ORDER BY created_at ASC
+            LIMIT :lim
+        """), {"win": args.appeal_window_days, "lim": args.appeal_batch_size}).fetchall()
+        winners += [dict(zip(cols, row)) for row in appeal_rows]
+
     if args.limit:
         winners = winners[: args.limit]
     return winners
@@ -937,11 +1281,32 @@ def main():
                         help="Revert to the LEGACY TP-optimistic fill (no slippage on take-profit "
                              "exits). For measuring the #494 validated-set delta ONLY — pair with "
                              "--dry-run. Default is the worst-case adverse-TP fill.")
+    # ── #1473 one-shot appeal ────────────────────────────────────────────────
+    parser.add_argument("--no-appeals", action="store_true",
+                        help="Do not re-score any 'edge_rejected' winner this run (#1473). The "
+                             "'discovered' drain is unaffected.")
+    parser.add_argument("--appeal-batch-size", type=int, default=DEFAULT_APPEAL_BATCH_SIZE,
+                        help="Max appeals admitted per run, oldest-first (0 disables).")
+    parser.add_argument("--appeal-window-days", type=int, default=APPEAL_WINDOW_DAYS,
+                        help="Days post-DISCOVERY before a rejected winner may appeal.")
+    parser.add_argument("--appeal-ci-confidence", type=float, default=DEFAULT_APPEAL_CI_CONFIDENCE,
+                        help="Stricter CI confidence the appeal is decided at (default 0.975 vs "
+                             "0.95 for the first test) — the price of the second look.")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be >= 1")
     if args.chunk_size < 1:
         parser.error("--chunk-size must be >= 1")
+    if args.appeal_batch_size < 0:
+        parser.error("--appeal-batch-size must be >= 0")
+    if not (0 < args.appeal_ci_confidence < 1):
+        parser.error("--appeal-ci-confidence must be in (0, 1)")
+    if args.appeal_ci_confidence < args.ci_confidence:
+        parser.error(
+            f"--appeal-ci-confidence ({args.appeal_ci_confidence}) must be >= --ci-confidence "
+            f"({args.ci_confidence}): the appeal is a SECOND look and may never be decided at a "
+            f"laxer bar than the first (#1473)."
+        )
 
     slippage_eta = _conservative_slippage_eta()
     tp_fill_mode = "TP-optimistic (legacy)" if args.tp_optimistic_fill else "adverse-TP (conservative)"
@@ -962,16 +1327,36 @@ def main():
 
     from src.database.connection import get_db  # type: ignore
 
+    appeals_enabled = not args.no_appeals
     with get_db() as db:
-        winners = _load_winners(db, args)
+        if appeals_enabled and not appeal_schema_present(db):
+            # Degrade loudly (see appeal_schema_present): the wrapper pages on this
+            # marker, so a code-before-migration deploy surfaces in one night.
+            print("\n🚨 WARNING: #1473 appeal columns are MISSING from `winners` — appeals are "
+                  "DISABLED this run and every 'edge_rejected' winner stays frozen. Apply "
+                  "scripts/migrate_2026-08-06_1473_edge_appeal.sql, then re-run.\n")
+            appeals_enabled = False
+        winners = _load_winners(db, args, appeals_enabled=appeals_enabled)
 
     # ---- winners-query DB session is now CLOSED ----
+    # One chokepoint decides every second look, for every entry path (#1473).
+    winners, skipped = filter_appeal_eligible(winners, appeals_enabled=appeals_enabled,
+                                              window_days=args.appeal_window_days)
+    for w, why in skipped:
+        print(f"  SKIP {str(w.get('id'))[:8]} [{w.get('edge_status')}]: {why}")
+
     if not winners:
         print("No winners to process.")
         return
 
+    appeals_admitted = sum(1 for w in winners if w.get("edge_status") == "edge_rejected")
+    if appeals_admitted:
+        print(f"#1473: {appeals_admitted} appeal(s) admitted (>={args.appeal_window_days}d "
+              f"post-discovery, oldest-first, decided at CI {args.appeal_ci_confidence:g}).")
+
     print(f"Processing {len(winners)} winner(s)...\n")
     counts = {"edge_validated": 0, "edge_rejected": 0, "discovered": 0}
+    appeal_counts = {"decided": 0, "overturned": 0, "upheld": 0, "deferred": 0}
     errors = 0
     error_defers = 0
     computed = []
@@ -1019,6 +1404,15 @@ def main():
                     print(f"[{i}/{len(winners)}] {wid_short} ERROR: {r.get('error')}")
                 computed.append(r)
                 counts[r["edge_status"]] = counts.get(r["edge_status"], 0) + 1
+                if r.get("is_appeal"):
+                    if not r.get("appeal_consumed"):
+                        appeal_counts["deferred"] += 1
+                    else:
+                        appeal_counts["decided"] += 1
+                        if r["edge_status"] == "edge_validated":
+                            appeal_counts["overturned"] += 1
+                        else:
+                            appeal_counts["upheld"] += 1
                 if r.get("is_error_defer"):
                     error_defers += 1
                 exp = r["oos_expectancy"]
@@ -1043,10 +1437,12 @@ def main():
                             # commit silently discards the good rows — a partial-loss footgun on data
                             # that gates live promotion.
                             with db.begin_nested():
-                                _persist(
-                                    db, r["winner_id"], r["edge_status"], r["oos_expectancy"],
-                                    r["oos_ci_low"], r["oos_trade_count"], dry_run=False,
-                                )
+                                wrote = persist_result(db, r, dry_run=False)
+                            if not wrote:
+                                # A non-consuming appeal writes nothing by design (#1473) — it is
+                                # neither progress nor an error, so it must not inflate the
+                                # wedged-run sentinel that classifies a timeout as a healthy drain.
+                                continue
                             chunk_committed += 1
                         except Exception as e:
                             print(f"  ERROR: persist {str(r['winner_id'])[:8]} failed: {e}")
@@ -1083,8 +1479,13 @@ def main():
     print(f"SUMMARY{'  [DRY-RUN — no writes]' if args.dry_run else ''}")
     print(f"  edge_validated : {counts.get('edge_validated', 0)}")
     print(f"  edge_rejected  : {counts.get('edge_rejected', 0)}")
+    print(f"  edge_rejected_final: {counts.get(EDGE_REJECTED_FINAL, 0)}")
     print(f"  discovered/defer: {counts.get('discovered', 0)}  (of which error/uncomputable defers: {error_defers})")
     print(f"  errors         : {errors}")
+    print(f"  appeals decided: {appeal_counts['decided']}  "
+          f"(overturned {appeal_counts['overturned']} / upheld {appeal_counts['upheld']}; "
+          f"deferred-not-consumed {appeal_counts['deferred']})")
+    _report_overturn_rate(appeal_counts, dry_run=args.dry_run)
 
     # Systemic-break alarm: a config/loader/data bug breaking many winners looks identical
     # to a benign "no OOS data yet" run unless we surface the error-defer rate loudly.
