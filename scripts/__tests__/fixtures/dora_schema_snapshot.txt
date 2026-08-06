@@ -1471,6 +1471,11 @@ winners|deployed_at|timestamp without time zone
 winners|discovery_data_end|timestamp without time zone
 winners|discovery_realism_penalty|text
 winners|discovery_source|character varying
+winners|edge_fill_model|text
+winners|edge_gate_version|text
+winners|edge_oos_end|date
+winners|edge_oos_start|date
+winners|edge_scored_at|timestamp with time zone
 winners|edge_status|character varying
 winners|edge_validated_at|timestamp without time zone
 winners|forward_score|real

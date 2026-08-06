@@ -87,7 +87,11 @@ def _drive_main(n_winners, chunk_size, persist_fails, commit_ok):
     def _fake_get_db():
         yield _FakeDB()
 
-    def _fake_persist(db, wid, status, oos_exp, oos_ci_low, oos_n, dry_run):
+    # Signature mirrors the real _persist, whose #1470 provenance params are
+    # keyword-only WITHOUT defaults — a stub that omits them would mask a caller
+    # that forgot to forward them.
+    def _fake_persist(db, wid, status, oos_exp, oos_ci_low, oos_n, *,
+                      gate_version, fill_model, oos_start, oos_end, dry_run):
         if persist_fails:
             raise RuntimeError("simulated per-winner persist failure")
 
@@ -95,7 +99,10 @@ def _drive_main(n_winners, chunk_size, persist_fails, commit_ok):
         return {"winner_id": f"{idx:032d}", "edge_status": "edge_validated",
                 "oos_expectancy": 1.0, "oos_ci_low": 0.5, "oos_trade_count": 30,
                 "strategy_type": "x", "instrument": "ES", "reason": "ok",
-                "is_error_defer": False}
+                "is_error_defer": False,
+                "edge_gate_version": "edge_validate/2.0",   # #1470
+                "edge_fill_model": "pessimistic+conservative_tp",
+                "edge_oos_start": None, "edge_oos_end": None}
 
     conn_mod = types.ModuleType("src.database.connection")
     conn_mod.get_db = _fake_get_db
