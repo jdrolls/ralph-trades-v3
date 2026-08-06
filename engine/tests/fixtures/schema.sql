@@ -2978,6 +2978,7 @@ CREATE TABLE public.winners (
     edge_fill_model text,
     edge_oos_start date,
     edge_oos_end date,
+    edge_rescore_original_verdict jsonb,
     edge_appeal_count integer DEFAULT 0 NOT NULL,
     edge_appeal_at timestamp without time zone,
     edge_appeal_ci_confidence double precision,

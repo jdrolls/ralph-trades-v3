@@ -722,3 +722,48 @@ def test_day_clustered_ci_identical_under_different_hash_seeds():
         f"forked-worker CI {seen[0]} != in-process CI {tuple(in_process)} — a winner's verdict "
         "must not depend on which process scored it"
     )
+
+
+def test_rescore_gate_version_and_original_snapshot_reach_persist():
+    """#1474's re-score provenance is carried by the sole result→SQL mapper."""
+    edge_validate = import_edge_validate_module()
+    original = {"edge_status": "edge_validated", "edge_gate_version": "edge_validate/2.1"}
+    result = {
+        "winner_id": "rescore-winner", "edge_status": "edge_rejected",
+        "oos_expectancy": -1.0, "oos_ci_low": -0.5, "oos_trade_count": 40,
+        "edge_gate_version": edge_validate.EDGE_GATE_VERSION_RESCORE,
+        "edge_fill_model": "pessimistic+conservative_tp",
+        "edge_oos_start": None, "edge_oos_end": None,
+        "rescore_original": original,
+    }
+    db = FakeDb()
+    edge_validate._persist_result(db, result, dry_run=False)
+    sql, params = db.calls[0]
+    assert params["gv"] == edge_validate.EDGE_GATE_VERSION_RESCORE
+    assert params["ro"] == original
+    assert "edge_rescore_original_verdict" in sql
+
+
+def test_snapshot_original_verdict_serialises_datetimes():
+    """#1474 snapshots must be JSON-safe before they reach the jsonb column."""
+    from datetime import date as _date, datetime as _datetime, timezone as _tz
+    edge_validate = import_edge_validate_module()
+    winner = {
+        "edge_status": "edge_validated",
+        "edge_validated_at": _datetime(2026, 6, 15, 10, 0, 0),
+        "edge_scored_at": _datetime(2026, 6, 15, 10, 0, 0, tzinfo=_tz.utc),
+        "edge_gate_version": "edge_validate/pre-2.0?",
+        "edge_fill_model": "pessimistic+conservative_tp?",
+        "edge_oos_start": _date(2026, 6, 1),
+        "edge_oos_end": _date(2026, 6, 10),
+        "oos_expectancy": 1.2,
+        "oos_ci_low": 0.3,
+        "oos_trade_count": 40,
+    }
+    snapshot = edge_validate._snapshot_original_verdict(winner)
+    # json.dumps must not raise — proves the snapshot is JSONB-ready.
+    import json
+    dumped = json.dumps(snapshot)
+    assert "2026-06-15T10:00:00+00:00" in dumped
+    assert "2026-06-01" in dumped
+    assert snapshot["oos_trade_count"] == 40

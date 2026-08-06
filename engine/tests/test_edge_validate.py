@@ -625,12 +625,13 @@ def test_persist_result_forwards_all_provenance_fields(monkeypatch):
 
     def capture(db, wid, status, oos_exp, oos_ci_low, oos_n, *, gate_version,
                 fill_model, oos_start, oos_end, dry_run,
-                appeal_consumed=False, appeal_ci_confidence=None):
+                appeal_consumed=False, appeal_ci_confidence=None, rescore_original=None):
         captured.update(db=db, wid=wid, status=status, oos_exp=oos_exp,
                         oos_ci_low=oos_ci_low, oos_n=oos_n, gate_version=gate_version,
                         fill_model=fill_model, oos_start=oos_start, oos_end=oos_end,
                         dry_run=dry_run, appeal_consumed=appeal_consumed,
-                        appeal_ci_confidence=appeal_ci_confidence)
+                        appeal_ci_confidence=appeal_ci_confidence,
+                        rescore_original=rescore_original)
 
     monkeypatch.setattr(ev, "_persist", capture)
     result = {
@@ -647,6 +648,7 @@ def test_persist_result_forwards_all_provenance_fields(monkeypatch):
         "fill_model": "test-fill", "oos_start": date(2026, 5, 2),
         "oos_end": date(2026, 5, 10), "dry_run": True,
         "appeal_consumed": False, "appeal_ci_confidence": None,
+        "rescore_original": None,
     }
 
 
@@ -1682,3 +1684,105 @@ def test_tripwire_counts_edge_rejected_final_as_a_rejection():
     # And the per-cohort breakdown must bucket it as REJECTED, not as a defer.
     out = ev.cohort_verdict_breakdown(winners, computed)
     assert out["2026-07"] == {"validated": 5, "rejected": 145, "deferred": 0}
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# #1474 — validated-winner re-score provenance and seated-winner warning
+# ═════════════════════════════════════════════════════════════════════════════
+def test_compute_winner_verdict_rescore_gate_version(monkeypatch):
+    monkeypatch.setattr(ev, "run_full_backtest", _bt_normal_regime)
+    monkeypatch.setattr(ev, "_split_oos_insample_full",
+                        lambda *a, **k: ([1.0] * 40, ["2026-05-%02d" % (i % 28 + 1)
+                                          for i in range(40)], [1.0] * 40, False, None, None))
+    monkeypatch.setattr(ev, "compute_expectancy_ci", lambda *a, **k: (1.0, 0.5, 40))
+    args = _Args(min_oos_trades=2)
+    args.rescore_validated = True
+    result = ev.compute_winner_verdict(
+        _rejected(id="rescore", edge_status="edge_validated", edge_appeal_count=0), args, 0.10)
+    assert result["edge_gate_version"] == ev.EDGE_GATE_VERSION_RESCORE
+    assert result["is_appeal"] is False
+
+
+def test_snapshot_original_verdict():
+    winner = {
+        "edge_status": "edge_validated", "edge_validated_at": "validated", "edge_scored_at": "scored",
+        "edge_gate_version": "old", "edge_fill_model": "old-fill", "edge_oos_start": "start",
+        "edge_oos_end": "end", "oos_expectancy": 1.2, "oos_ci_low": 0.3, "oos_trade_count": 40,
+        "ignored": "not-snapshotted",
+    }
+    assert ev._snapshot_original_verdict(winner) == {
+        "edge_status": "edge_validated", "edge_validated_at": "validated", "edge_scored_at": "scored",
+        "edge_gate_version": "old", "edge_fill_model": "old-fill", "edge_oos_start": "start",
+        "edge_oos_end": "end", "oos_expectancy": 1.2, "oos_ci_low": 0.3, "oos_trade_count": 40,
+    }
+
+
+def test_persist_writes_rescore_original_verdict():
+    db = _FakeDB()
+    original = {"edge_status": "edge_validated", "oos_trade_count": 40}
+    ev._persist(db, "rescore", "edge_rejected", -1.0, -0.5, 50,
+                **_PERSIST_PROVENANCE, dry_run=False, rescore_original=original)
+    sql, params = db.calls[0]
+    assert "edge_rescore_original_verdict" in sql
+    assert params["ro"] == original
+
+
+class _RowsResult:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def fetchall(self):
+        return self.rows
+
+
+class _RescoreLoadDB:
+    def __init__(self):
+        self.calls = []
+
+    def execute(self, statement, params=None):
+        self.calls.append((str(statement), params))
+        return _RowsResult([])
+
+
+def test_load_winners_rescore_predicate():
+    args = types.SimpleNamespace(
+        rescore_validated_from=date(2026, 6, 1), rescore_validated_to=date(2026, 6, 30),
+        winner_id=None, strategy_id=None, include_all_statuses=False, appeal_batch_size=200, limit=None,
+    )
+    db = _RescoreLoadDB()
+    assert ev._load_winners(db, args) == []
+    sql, params = db.calls[0]
+    assert "edge_status = 'edge_validated'" in sql
+    assert "edge_scored_at >= :from" in sql
+    assert "edge_scored_at <  :to_exclusive" in sql
+    assert "edge_gate_version IS NULL OR edge_gate_version != :rgv" in sql
+    assert params == {"from": date(2026, 6, 1), "to_exclusive": date(2026, 7, 1),
+                      "rgv": ev.EDGE_GATE_VERSION_RESCORE}
+    assert len(db.calls) == 1  # no appeal query in re-score mode
+
+
+class _SeatDB:
+    def __init__(self):
+        self.call_count = 0
+
+    def execute(self, statement, params=None):
+        self.call_count += 1
+        if self.call_count == 1:
+            return _RowsResult([("winner-live", 17)])
+        return _RowsResult([("winner-bench", 23, "apex")])
+
+
+def test_seat_warning_helper_aggregates_live_and_bench(monkeypatch, capsys):
+    seats = ev._load_seated_winners(_SeatDB(), ["winner-live", "winner-bench"])
+    calls = []
+    monkeypatch.setattr(ev, "_load_telegram_credentials_from_engine_env", lambda: None)
+    monkeypatch.setattr(ev.subprocess, "run", lambda command, check=False: calls.append(command))
+    ev._notify_seat_warnings([
+        {"winner_id": "winner-live", "edge_status": "edge_rejected"},
+        {"winner_id": "winner-bench", "edge_status": "discovered"},
+    ], seats, dry_run=False)
+    output = capsys.readouterr().out
+    assert "winner-live" in output and "live_strategies.id=17" in output
+    assert "winner-bench" in output and "forward_test_bench.id=23 (apex)" in output
+    assert len(calls) == 1
+    assert "edge_validate_rescore_seat_warning" in calls[0]

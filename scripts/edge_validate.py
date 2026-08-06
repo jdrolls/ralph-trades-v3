@@ -86,9 +86,10 @@ import argparse
 import math
 import random
 import multiprocessing
+import subprocess
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from typing import Optional
 
@@ -251,6 +252,9 @@ EDGE_GATE_VERSION = "edge_validate/2.1"
 # one constant without the other would split provenance across two gate generations, which is
 # harder to detect than never having bumped at all.
 EDGE_GATE_VERSION_APPEAL = f"{EDGE_GATE_VERSION}-appeal"
+# #1474: a retrospective verified-winner re-score has distinct provenance from
+# both the normal drain and the stricter one-shot appeal.
+EDGE_GATE_VERSION_RESCORE = f"{EDGE_GATE_VERSION}-rescore"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1349,7 +1353,10 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
         # #1470 provenance. gate version + fill model are run properties → set on EVERY exit
         # path, including every DEFER. The OOS window is only knowable after a clean split,
         # so it stays None until one happens (NULL reads as "no window", never as day zero).
-        "edge_gate_version": EDGE_GATE_VERSION_APPEAL if is_appeal else EDGE_GATE_VERSION,
+        "edge_gate_version": (
+            EDGE_GATE_VERSION_RESCORE if getattr(args, "rescore_validated", False)
+            else EDGE_GATE_VERSION_APPEAL if is_appeal else EDGE_GATE_VERSION
+        ),
         "edge_fill_model": edge_fill_model_tag(conservative_tp_fill),
         "edge_oos_start": None,
         "edge_oos_end": None,
@@ -1476,9 +1483,32 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
     return result
 
 
+def _snapshot_original_verdict(winner: dict) -> dict:
+    """Capture the pre-#1474 validated verdict before its re-score overwrites it.
+
+    Values are normalised to JSON-safe strings so the snapshot can be stored in
+    the `edge_rescore_original_verdict` jsonb column without relying on the
+    driver's ad-hoc datetime-in-json handling.
+    """
+    keys = (
+        "edge_status", "edge_validated_at", "edge_scored_at", "edge_gate_version",
+        "edge_fill_model", "edge_oos_start", "edge_oos_end", "oos_expectancy",
+        "oos_ci_low", "oos_trade_count",
+    )
+    snapshot = {}
+    for key in keys:
+        value = winner.get(key)
+        if isinstance(value, (datetime, date)):
+            value = value.isoformat()
+        snapshot[key] = value
+    return snapshot
+
+
 def validate_winner(db, winner: dict, args, slippage_eta: float) -> dict:
     """Compute the edge verdict for one winner and (unless dry-run) persist it."""
     r = compute_winner_verdict(winner, args, slippage_eta)
+    if getattr(args, "rescore_validated", False):
+        r["rescore_original"] = _snapshot_original_verdict(winner)
     if not args.dry_run:
         persist_result(db, r, dry_run=False)
     return r
@@ -1543,12 +1573,14 @@ def _persist_result(db, r: dict, dry_run: bool):
         dry_run=dry_run,
         appeal_consumed=bool(r.get("appeal_consumed")),
         appeal_ci_confidence=r.get("appeal_ci_confidence"),
+        rescore_original=r.get("rescore_original"),
     )
 
 
 def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, *,
              gate_version, fill_model, oos_start, oos_end, dry_run: bool,
-             appeal_consumed: bool = False, appeal_ci_confidence: Optional[float] = None):
+             appeal_consumed: bool = False, appeal_ci_confidence: Optional[float] = None,
+             rescore_original: Optional[dict] = None):
     """Scoped single-row write of the verdict + OOS metrics + provenance. No-op under dry_run.
 
     edge_validated_at is set ONLY on a pass (unchanged). `edge_scored_at` is set on EVERY
@@ -1597,6 +1629,10 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, *,
         "gv": gate_version, "fm": fill_model, "os": oos_start, "oe": oos_end,
         "e": oos_exp, "c": oos_ci_low, "n": oos_n, "wid": wid,
     }
+    rescore_update = ""
+    if rescore_original is not None:
+        params["ro"] = rescore_original
+        rescore_update = ",\n                edge_rescore_original_verdict = :ro"
     if appeal_consumed:
         params["aci"] = appeal_ci_confidence
         params["aat"] = scored_at.replace(tzinfo=None)
@@ -1605,7 +1641,7 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, *,
         # overturn rate inferred from it would silently drift. This column is written
         # once and never revised, so the kill-switch measures what was actually decided.
         params["aout"] = "overturned" if status == "edge_validated" else "upheld"
-        sql = """
+        sql = f"""
             UPDATE winners SET
                 edge_status               = :s,
                 edge_appeal_outcome       = :aout,
@@ -1625,13 +1661,13 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, *,
                 edge_first_verdict_at     = COALESCE(edge_first_verdict_at, edge_scored_at),
                 edge_first_oos_n          = COALESCE(edge_first_oos_n, oos_trade_count),
                 edge_first_oos_expectancy = COALESCE(edge_first_oos_expectancy, oos_expectancy),
-                edge_first_oos_ci_low     = COALESCE(edge_first_oos_ci_low, oos_ci_low)
+                edge_first_oos_ci_low     = COALESCE(edge_first_oos_ci_low, oos_ci_low){rescore_update}
             WHERE id = :wid
               AND edge_status = 'edge_rejected'
               AND edge_appeal_count = 0
         """
     else:
-        sql = """
+        sql = f"""
             UPDATE winners SET
                 edge_status       = :s,
                 edge_validated_at = :va,
@@ -1642,7 +1678,7 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, *,
                 edge_oos_end      = :oe,
                 oos_expectancy    = :e,
                 oos_ci_low        = :c,
-                oos_trade_count   = :n
+                oos_trade_count   = :n{rescore_update}
             WHERE id = :wid
         """
     res = db.execute(text(sql), params)
@@ -1925,16 +1961,36 @@ def filter_appeal_eligible(winners, appeals_enabled: bool = True, now=None,
 def _load_winners(db, args, appeals_enabled: bool = True):
     from sqlalchemy import text  # type: ignore
 
+    rescore_mode = getattr(args, "rescore_validated_from", None) is not None
     cols = ["id", "strategy_type_id", "instrument_id", "parameters",
             "created_at", "discovery_data_end", "edge_status", "status",
             "apex_potential_score"]
     sel = ("id, strategy_type_id, instrument_id, parameters, created_at, "
            "discovery_data_end, edge_status, status, apex_potential_score")
-    if appeals_enabled:
+    if rescore_mode:
+        snapshot_cols = ("edge_scored_at", "edge_gate_version", "edge_fill_model", "edge_oos_start",
+                         "edge_oos_end", "edge_validated_at", "oos_expectancy", "oos_ci_low",
+                         "oos_trade_count")
+        cols.extend(snapshot_cols)
+        sel += ", " + ", ".join(snapshot_cols)
+    if appeals_enabled and not rescore_mode:
         cols += ["oos_trade_count", "edge_appeal_count", "edge_first_oos_n"]
         sel += ", oos_trade_count, edge_appeal_count, edge_first_oos_n"
 
-    if args.winner_id:
+    if rescore_mode:
+        # Inclusive whole-day bounds: from=start-of-day, to_exclusive=start-of-day after `to`.
+        to_exclusive = args.rescore_validated_to + timedelta(days=1)
+        rows = db.execute(text(f"""
+            SELECT {sel} FROM winners
+            WHERE status != 'archived'
+              AND edge_status = 'edge_validated'
+              AND edge_scored_at >= :from
+              AND edge_scored_at <  :to_exclusive
+              AND (edge_gate_version IS NULL OR edge_gate_version != :rgv)
+            ORDER BY apex_potential_score DESC NULLS LAST
+        """), {"from": args.rescore_validated_from, "to_exclusive": to_exclusive,
+               "rgv": EDGE_GATE_VERSION_RESCORE}).fetchall()
+    elif args.winner_id:
         rows = db.execute(text(f"SELECT {sel} FROM winners WHERE id = :wid"),
                           {"wid": args.winner_id}).fetchall()
     elif args.strategy_id:
@@ -1965,7 +2021,8 @@ def _load_winners(db, args, appeals_enabled: bool = True):
     # #1473 appeal batch — appended AFTER the discovered drain and bounded, so a
     # 4k-row backlog can never starve the primary producer inside the shared
     # timeout. Oldest-first: the longest-serving rejections get their look first.
-    if appeals_enabled and not args.winner_id and not args.strategy_id and args.appeal_batch_size > 0:
+    if (appeals_enabled and not rescore_mode and not args.winner_id and not args.strategy_id
+            and args.appeal_batch_size > 0):
         appeal_rows = db.execute(text(f"""
             SELECT {sel} FROM winners
             WHERE status != 'archived'
@@ -1980,6 +2037,97 @@ def _load_winners(db, args, appeals_enabled: bool = True):
     if args.limit:
         winners = winners[: args.limit]
     return winners
+
+
+def _load_seated_winners(db, winner_ids) -> list[dict]:
+    """Return enabled live and non-retired bench seats for the supplied winners (#1474)."""
+    if not winner_ids:
+        return []
+    from sqlalchemy import text  # type: ignore
+
+    ids = [str(winner_id) for winner_id in winner_ids]
+    live_rows = db.execute(text("""
+        SELECT winner_id, id FROM live_strategies
+        WHERE is_enabled = true AND winner_id = ANY(:winner_ids::uuid[])
+    """), {"winner_ids": ids}).fetchall()
+    bench_rows = db.execute(text("""
+        SELECT winner_id, id, firm FROM forward_test_bench
+        WHERE retired_at IS NULL AND winner_id = ANY(:winner_ids::uuid[])
+    """), {"winner_ids": ids}).fetchall()
+
+    seats = []
+    for row in live_rows:
+        winner_id, seat_id = row[0], row[1]
+        seats.append({"winner_id": str(winner_id), "seat_type": "live",
+                      "seat_label": f"live_strategies.id={seat_id}"})
+    for row in bench_rows:
+        winner_id, seat_id, firm = row[0], row[1], row[2]
+        label = f"forward_test_bench.id={seat_id}"
+        if firm:
+            label += f" ({firm})"
+        seats.append({"winner_id": str(winner_id), "seat_type": "bench", "seat_label": label})
+    return seats
+
+
+def _load_telegram_credentials_from_engine_env() -> None:
+    """Fill absent Telegram env vars from engine/.env without logging secret values."""
+    needed = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
+    if all(os.environ.get(key) for key in needed):
+        return
+    env_path = os.path.join(os.path.dirname(__file__), "..", "engine", ".env")
+    try:
+        with open(env_path, "r", encoding="utf-8") as env_file:
+            for raw_line in env_file:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                if key in needed and not os.environ.get(key):
+                    os.environ[key] = value.strip().strip("\"'")
+    except OSError:
+        # notify.sh's --silent-on-missing-creds owns the fail-safe delivery outcome.
+        return
+
+
+def _notify_seat_warnings(downgraded_results, seats, dry_run: bool) -> None:
+    """Warn once when a #1474 re-score downgrades winners with production seats."""
+    if not downgraded_results:
+        return
+    seats_by_winner = {}
+    for seat in seats or []:
+        seats_by_winner.setdefault(str(seat["winner_id"]), []).append(seat["seat_label"])
+
+    console_lines = ["#1474 validated-winner re-score downgraded the following winners:"]
+    seated_lines = []
+    for result in downgraded_results:
+        winner_id = str(result["winner_id"])
+        labels = seats_by_winner.get(winner_id, [])
+        suffix = f"; seats: {', '.join(labels)}" if labels else "; no active seat"
+        line = f"- winner {winner_id}: {result['edge_status']}{suffix}"
+        console_lines.append(line)
+        if labels:
+            seated_lines.append(line)
+    print(f"⚠ #1474 RESCORE SEAT WARNING\n" + "\n".join(console_lines))
+    if dry_run or not seated_lines:
+        return
+
+    _load_telegram_credentials_from_engine_env()
+    html_lines = ["#1474 validated-winner re-score downgraded winners holding seats:"] + seated_lines
+    # Telegram HTML needs explicit breaks; keep the message in a pre-block so IDs line up.
+    html_message = "<pre>" + "\n".join(html_lines) + "</pre>"
+    try:
+        subprocess.run([
+            os.path.join(os.path.dirname(__file__), "notify.sh"),
+            "--type", "edge_validate_rescore_seat_warning",
+            "--subject", "Edge re-score downgraded validated winners with seats",
+            "--severity", "WARNING",
+            "--source", "scripts/edge_validate.py",
+            "--message", html_message,
+            "--silent-on-missing-creds",
+        ], check=False)
+    except OSError as e:
+        print(f"⚠ edge_validate: could not invoke notify.sh for #1474 seat warning: {e}")
 
 
 def _compute_error_defer(winner: dict, error, args) -> dict:
@@ -2008,7 +2156,8 @@ def _compute_error_defer(winner: dict, error, args) -> dict:
         "is_error_defer": True,
         # #1470: a pool/worker crash is still a scoring ATTEMPT under a known gate + fill
         # model, so those stamp. No split ran, so the OOS window is genuinely unknown.
-        "edge_gate_version": EDGE_GATE_VERSION,
+        "edge_gate_version": (EDGE_GATE_VERSION_RESCORE if getattr(args, "rescore_validated", False)
+                              else EDGE_GATE_VERSION),
         "edge_fill_model": edge_fill_model_tag(
             not bool(getattr(args, "tp_optimistic_fill", False))),
         "edge_oos_start": None,
@@ -2144,6 +2293,14 @@ def compute_all_winner_verdicts(
             pass  # broken-pool teardown noise; the break is already handled fail-closed above
 
 
+def _parse_cli_date(value: str) -> date:
+    """argparse date parser for the bounded #1474 validated-winner re-score."""
+    try:
+        return date.fromisoformat(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"invalid DATE {value!r}; expected YYYY-MM-DD") from e
+
+
 def main():
     parser = argparse.ArgumentParser(description="Edge-validated engine — OOS backtest re-score (#486)")
     parser.add_argument("--winner-id", type=str, default=None, help="Single winner UUID")
@@ -2151,6 +2308,10 @@ def main():
     parser.add_argument("--limit", type=int, default=None, help="Max winners to process")
     parser.add_argument("--include-all-statuses", action="store_true",
                         help="Re-score winners regardless of current edge_status (default: only 'discovered')")
+    parser.add_argument("--rescore-validated-from", type=_parse_cli_date, default=None,
+                        help="Re-score edge_validated winners scored on/after DATE (YYYY-MM-DD; #1474)")
+    parser.add_argument("--rescore-validated-to", type=_parse_cli_date, default=None,
+                        help="Re-score edge_validated winners scored on/before DATE (YYYY-MM-DD; #1474)")
     parser.add_argument("--min-oos-trades", type=int, default=DEFAULT_MIN_OOS_TRADES)
     parser.add_argument("--ci-confidence", type=float, default=DEFAULT_CI_CONFIDENCE)
     parser.add_argument("--ci-bootstrap", type=int, default=DEFAULT_CI_BOOTSTRAP)
@@ -2181,6 +2342,17 @@ def main():
                         help="Stricter CI confidence the appeal is decided at (default 0.975 vs "
                              "0.95 for the first test) — the price of the second look.")
     args = parser.parse_args()
+    rescore_dates_supplied = (args.rescore_validated_from is not None,
+                              args.rescore_validated_to is not None)
+    if any(rescore_dates_supplied) and not all(rescore_dates_supplied):
+        parser.error("--rescore-validated-from and --rescore-validated-to must be supplied together")
+    args.rescore_validated = all(rescore_dates_supplied)
+    if args.rescore_validated:
+        if args.rescore_validated_from > args.rescore_validated_to:
+            parser.error("--rescore-validated-from must be <= --rescore-validated-to")
+        if args.winner_id or args.strategy_id or args.include_all_statuses:
+            parser.error("--rescore-validated-from/to cannot be combined with --winner-id, "
+                         "--strategy-id, or --include-all-statuses")
     if args.workers < 1:
         parser.error("--workers must be >= 1")
     if args.chunk_size < 1:
@@ -2236,7 +2408,8 @@ def main():
 
     from src.database.connection import get_db  # type: ignore
 
-    appeals_enabled = not args.no_appeals
+    # #1474 re-scores a closed edge_validated cohort; it neither needs nor may append appeals.
+    appeals_enabled = not args.no_appeals and not args.rescore_validated
     with get_db() as db:
         if appeals_enabled and not appeal_schema_present(db):
             # Degrade loudly (see appeal_schema_present): the wrapper pages on this
@@ -2256,6 +2429,12 @@ def main():
 
     if not winners:
         print("No winners to process.")
+        if args.rescore_validated:
+            print("#1474 RESCORE-VALIDATED SUMMARY")
+            print("  total re-scored          : 0")
+            print("  new verdicts             : none")
+            print("  downgraded               : 0")
+            print("  downgraded with seats    : 0")
         return
 
     appeals_admitted = sum(1 for w in winners if w.get("edge_status") == "edge_rejected")
@@ -2304,6 +2483,10 @@ def main():
                     except Exception:
                         pass
                     executor = None
+
+            if args.rescore_validated:
+                for winner, result in zip(chunk, chunk_results):
+                    result["rescore_original"] = _snapshot_original_verdict(winner)
 
             # Chunk boundaries depend only on input order + chunk size. Compute completes
             # before this chunk's persist session opens (#533), so a timeout preserves all
@@ -2396,6 +2579,18 @@ def main():
         if executor is not None:
             executor.shutdown()
 
+    rescore_downgraded = []
+    rescore_seats = []
+    if args.rescore_validated:
+        rescore_downgraded = [r for r in computed if r.get("edge_status") != "edge_validated"]
+        try:
+            with get_db() as db:
+                rescore_seats = _load_seated_winners(
+                    db, [r["winner_id"] for r in rescore_downgraded])
+        except Exception as e:
+            print(f"⚠ edge_validate: could not load #1474 seat warnings: {e}")
+        _notify_seat_warnings(rescore_downgraded, rescore_seats, args.dry_run)
+
     print("\n" + "=" * 80)
     print(f"SUMMARY{'  [DRY-RUN — no writes]' if args.dry_run else ''}")
     print(f"  edge_validated : {counts.get('edge_validated', 0)}")
@@ -2406,6 +2601,14 @@ def main():
     print(f"  appeals decided: {appeal_counts['decided']}  "
           f"(overturned {appeal_counts['overturned']} / upheld {appeal_counts['upheld']}; "
           f"deferred-not-consumed {appeal_counts['deferred']})")
+    if args.rescore_validated:
+        print("  #1474 RESCORE-VALIDATED SUMMARY")
+        print(f"    total re-scored          : {len(computed)}")
+        for status, count in sorted(counts.items()):
+            print(f"    new {status:<18}: {count}")
+        print(f"    downgraded               : {len(rescore_downgraded)}")
+        seated_downgrades = {str(seat["winner_id"]) for seat in rescore_seats}
+        print(f"    downgraded with seats    : {len({str(r['winner_id']) for r in rescore_downgraded} & seated_downgrades)}")
     _report_overturn_rate(appeal_counts, dry_run=args.dry_run)
 
     # Systemic-break alarm: a config/loader/data bug breaking many winners looks identical

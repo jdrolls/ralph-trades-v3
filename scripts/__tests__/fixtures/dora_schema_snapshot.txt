@@ -1493,6 +1493,7 @@ winners|edge_first_verdict_at|timestamp without time zone
 winners|edge_gate_version|text
 winners|edge_oos_end|date
 winners|edge_oos_start|date
+winners|edge_rescore_original_verdict|jsonb
 winners|edge_scored_at|timestamp with time zone
 winners|edge_status|character varying
 winners|edge_validated_at|timestamp without time zone
