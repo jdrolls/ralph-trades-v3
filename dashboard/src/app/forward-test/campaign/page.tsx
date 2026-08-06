@@ -11,6 +11,7 @@ type Campaign = {
   generated_at: string;
   overall: 'healthy' | 'degraded' | 'blocked';
   catalog: RecordValue;
+  completion: RecordValue;
   lanes: Record<string, number>;
   states: Record<string, number>;
   blockers: Record<string, number>;
@@ -58,7 +59,7 @@ function isRecord(value: unknown): value is RecordValue {
 
 function isCampaign(value: unknown): value is Campaign {
   if (!isRecord(value) || value.schema_version !== 'evidence-velocity-campaign/v1') return false;
-  const requiredObjects = ['catalog', 'lanes', 'states', 'blockers', 'targets', 'supersession', 'controller', 'capacity', 'breadth', 'slo'];
+  const requiredObjects = ['catalog', 'completion', 'lanes', 'states', 'blockers', 'targets', 'supersession', 'controller', 'capacity', 'breadth', 'slo'];
   return requiredObjects.every((key) => isRecord(value[key]))
     && Array.isArray(value.fingerprint_history)
     && Array.isArray(value.next_five_forecasts)
@@ -167,6 +168,9 @@ export default async function CampaignPage({ searchParams }: { searchParams: Sea
     </div>;
   }
   const catalog = campaign.catalog;
+  const completion = campaign.completion;
+  const unresolvedSample = Array.isArray(completion.unresolved_sample) ? completion.unresolved_sample.map(String) : [];
+  const unresolvedMore = Math.max(0, number(completion.unresolved_keys) - unresolvedSample.length);
   const controller = campaign.controller;
   const capacity = campaign.capacity;
   const breadth = campaign.breadth;
@@ -187,6 +191,19 @@ export default async function CampaignPage({ searchParams }: { searchParams: Sea
       <Summary title="Certification progress" values={{ 'Certified / dynamic current': `${number(catalog.certified_unique_keys)} / ${number(catalog.current)}`, 'Dynamic completion': `${number(catalog.completion_percentage).toFixed(1)}%`, 'Historical baseline': number(catalog.baseline), 'Current denominator delta': number(catalog.delta), 'Exact targets': campaign.targets.total }} />
       <Summary title="Capacity (observe-only)" values={{ Configured: number(capacity.configured_numbered_accounts), Active: number(capacity.active_bench_accounts), Occupied: number(capacity.occupied_active_bench_seats), 'Cold spares': number(capacity.cold_spares), 'Safe ceiling': text(capacity.safe_capacity_ceiling, 'MISSING — blocking') }} />
       <Summary title="Breadth" values={{ 'Strategy types': number(breadth.unique_strategy_types), Categories: number(breadth.unique_categories), Instruments: number(breadth.unique_instruments), 'Low-frequency share': `${percent(breadth.low_frequency_exact_target_share)} / 25.0%`, 'Low-frequency targets': number(breadth.low_frequency_exact_targets) }} />
+      <section className="bg-ralph-card border border-ralph-border rounded-lg p-4">
+        <h2 className="font-semibold text-ralph-text mb-3">Completion claim (AC-9)</h2>
+        <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+          <div><dt className="text-ralph-muted">Claimable</dt><dd className={completion.claimable === true ? 'text-ralph-text' : 'text-red-300'}>{completion.claimable === true ? 'YES' : 'NO'}</dd></div>
+          <div><dt className="text-ralph-muted">Reason</dt><dd className="text-ralph-text break-words">{text(completion.reason)}</dd></div>
+          <div><dt className="text-ralph-muted">Candidate-backed keys</dt><dd>{number(completion.candidate_backed_keys)}</dd></div>
+          <div><dt className="text-ralph-muted">Certified</dt><dd>{number(completion.certified_candidate_backed_keys)}</dd></div>
+          <div><dt className="text-ralph-muted">Externally blocked</dt><dd>{number(completion.externally_blocked_keys)}</dd></div>
+          <div><dt className="text-ralph-muted">Unresolved</dt><dd>{number(completion.unresolved_keys)}</dd></div>
+          <div className="col-span-2"><dt className="text-ralph-muted">Candidate-backed completion</dt><dd>{number(catalog.candidate_backed_completion_percentage).toFixed(1)}%</dd></div>
+        </dl>
+        {unresolvedSample.length > 0 && <p className="mt-3 text-xs text-ralph-muted">Unresolved sample: {unresolvedSample.join(', ')}{completion.unresolved_truncated === true ? ` … (+${unresolvedMore} more)` : ''}</p>}
+      </section>
     </div>
     <div className="grid gap-4 md:grid-cols-3"><CounterList title="Lanes" values={campaign.lanes} /><CounterList title="Lifecycle states" values={campaign.states} /><CounterList title="Blockers" values={campaign.blockers} /></div>
 

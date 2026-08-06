@@ -30,6 +30,7 @@ router.get('/api/forward-test/campaign', async (c) => {
       canaryConfigRows, canaryLatestEventRows, activationModeRows, activationTransitionRows] = await Promise.all([
       sql`SELECT t.archetype_key AS key,t.target_id,t.target_identity,t.strategy_type_id,t.instrument_id,t.identity_unavailable,
         st.category AS strategy_category,t.execution_fingerprint,t.fingerprint_schema_version,t.lifecycle_status,t.lane,t.blockers,
+        t.candidate_supply,t.edge_validated_supply,
         COALESCE(av.pooled_matched,0)::int AS pooled_matched,COALESCE(av.pooled_regimes,0)::int AS pooled_regimes,
         COALESCE(av.distinct_seats,0)::int AS distinct_seats,COALESCE(av.verified_seats,0)::int AS verified_seats,
         av.status AS current_status,ev.event_type AS latest_event_type,ev.resulting_lifecycle AS latest_event_lifecycle,
