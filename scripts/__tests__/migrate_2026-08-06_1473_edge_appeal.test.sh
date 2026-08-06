@@ -100,7 +100,8 @@ echo "── applying the migration ──"
 docker exec -i "$CONTAINER" psql -U postgres -d ralphtest -q -v ON_ERROR_STOP=1 < "$MIGRATION" >/dev/null
 
 echo "── AC2 / AC3 / AC4: the widened closed set and its guards ──"
-W1=$(psql_q -c "INSERT INTO winners (edge_status, edge_appeal_count, oos_trade_count) VALUES ('edge_rejected_final', 1, 30) RETURNING id;")
+W1=$(psql_q -c "INSERT INTO winners (edge_status, edge_appeal_count, edge_appeal_at, edge_appeal_ci_confidence, edge_appeal_outcome, oos_trade_count)
+                VALUES ('edge_rejected_final', 1, now(), 0.975, 'upheld', 30) RETURNING id;")
 [[ -n "$W1" ]] && pass "post-migration edge_rejected_final is accepted (AC2)" \
                || fail "edge_rejected_final still rejected after the migration"
 
@@ -114,6 +115,20 @@ if psql_q -c "INSERT INTO winners (edge_status, edge_appeal_count) VALUES ('edge
     fail "a final rejection was minted with NO appeal consumed (AC4)"
 else
     pass "edge_rejected_final requires edge_appeal_count=1 — cannot bypass the re-test (AC4)"
+fi
+# AC4b: the counter ALONE is not enough. A terminal rejection must carry the appeal
+# RECEIPT (timestamp + the stricter CI it was decided at), which only the appeal write
+# produces — so no other writer can mint one by bumping a counter.
+if psql_q -c "INSERT INTO winners (edge_status, edge_appeal_count, edge_appeal_outcome) VALUES ('edge_rejected_final', 1, 'upheld');" >/dev/null 2>&1; then
+    fail "a final rejection was minted with a bare counter and NO appeal receipt (AC4b)"
+else
+    pass "edge_rejected_final requires the full appeal receipt, not just a counter (AC4b)"
+fi
+# AC4c: an outcome exists exactly when an appeal was decided.
+if psql_q -c "INSERT INTO winners (edge_status, edge_appeal_count, edge_appeal_outcome) VALUES ('discovered', 0, 'overturned');" >/dev/null 2>&1; then
+    fail "an appeal outcome was recorded with no appeal consumed (AC4c)"
+else
+    pass "appeal outcome and appeal counter are paired — neither can exist alone (AC4c)"
 fi
 
 # ── Extract the REAL appeal UPDATE from the scorer (ast, no import) ───────────
@@ -141,6 +156,7 @@ if not found:
 binds = {
     ":s": "'edge_rejected_final'", ":va": "NULL", ":e": "-2.5", ":c": "-1.25",
     ":n": "41", ":wid": ":'wid'", ":aat": "'2026-08-06 12:00:00'", ":aci": "0.975",
+    ":aout": "'upheld'",
 }
 for k in sorted(binds, key=len, reverse=True):
     found = found.replace(k, binds[k])
@@ -181,7 +197,7 @@ SNAP=$(psql_q -c "SELECT edge_status || '|' || edge_first_verdict || '|' || edge
 echo "── AC8: an overturning appeal also consumes the counter ──"
 W3=$(psql_q -c "INSERT INTO winners (edge_status, created_at, oos_trade_count, oos_expectancy, oos_ci_low)
                 VALUES ('edge_rejected', now() - interval '150 days', 25, 0.60, -0.05) RETURNING id;")
-sed "s/'edge_rejected_final'/'edge_validated'/" "$APPEAL_SQL_FILE" \
+sed -e "s/'edge_rejected_final'/'edge_validated'/" -e "s/'upheld'/'overturned'/" "$APPEAL_SQL_FILE" \
   | docker exec -i "$CONTAINER" psql -U postgres -d ralphtest -q -v ON_ERROR_STOP=1 -v wid="$W3" >/dev/null
 OV=$(psql_q -c "SELECT edge_status || '|' || edge_appeal_count || '|' || edge_first_oos_n FROM winners WHERE id = '$W3';")
 [[ "$OV" == "edge_validated|1|25" ]] \
@@ -204,13 +220,26 @@ RATE2=$(psql_q -c "SELECT appeals_decided FROM edge_appeal_overturn_rate;")
                       || fail "denominator moved to '$RATE2' — attempts are being counted as decisions"
 
 # Cross the sample floor with a >40% rate.
-psql_q -c "INSERT INTO winners (edge_status, edge_appeal_count, edge_appeal_at)
-           SELECT 'edge_validated', 1, now() FROM generate_series(1, 30);" >/dev/null
-psql_q -c "INSERT INTO winners (edge_status, edge_appeal_count, edge_appeal_at)
-           SELECT 'edge_rejected_final', 1, now() FROM generate_series(1, 30);" >/dev/null
+psql_q -c "INSERT INTO winners (edge_status, edge_appeal_count, edge_appeal_at, edge_appeal_ci_confidence, edge_appeal_outcome)
+           SELECT 'edge_validated', 1, now(), 0.975, 'overturned' FROM generate_series(1, 30);" >/dev/null
+psql_q -c "INSERT INTO winners (edge_status, edge_appeal_count, edge_appeal_at, edge_appeal_ci_confidence, edge_appeal_outcome)
+           SELECT 'edge_rejected_final', 1, now(), 0.975, 'upheld' FROM generate_series(1, 30);" >/dev/null
 TRIP=$(psql_q -c "SELECT appeals_decided || '|' || kill_switch_tripped FROM edge_appeal_overturn_rate;")
 [[ "$TRIP" == "63|true" ]] && pass "kill-switch TRIPS above the sample floor at >40% (AC10)" \
                         || fail "kill-switch state wrong: got '$TRIP' (expected 63|true)"
+
+echo "── AC14: the overturn measurement survives a post-appeal re-score ──"
+BEFORE=$(psql_q -c "SELECT appeals_decided || '|' || appeals_overturned FROM edge_appeal_overturn_rate;")
+# The all-statuses sweep can re-score an OVERTURNED winner later and re-reject it.
+# Keyed off current edge_status, that row would leave the numerator while staying in
+# the denominator — silently deflating the rate the kill-switch reads.
+psql_q -c "UPDATE winners SET edge_status='edge_rejected_final'
+            WHERE edge_appeal_outcome='overturned' AND edge_status='edge_validated'
+              AND id = (SELECT id FROM winners WHERE edge_appeal_outcome='overturned' LIMIT 1);" >/dev/null
+AFTER=$(psql_q -c "SELECT appeals_decided || '|' || appeals_overturned FROM edge_appeal_overturn_rate;")
+[[ "$BEFORE" == "$AFTER" ]] \
+    && pass "overturn counts are keyed to the recorded DECISION, not mutable status (AC14)" \
+    || fail "a post-appeal re-score moved the measurement: $BEFORE -> $AFTER"
 
 echo "── AC11: the appeal-selection predicate ──"
 psql_q -c "INSERT INTO winners (edge_status, created_at) VALUES ('edge_rejected', now() - interval '10 days');" >/dev/null

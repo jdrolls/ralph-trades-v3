@@ -784,6 +784,14 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
         status, reason, consumed = decide_appeal_outcome(status, reason, oos_n, first_n)
         result.update(appeal_consumed=consumed, appeal_ci_confidence=ci_confidence)
         reason = f"[appeal ci={ci_confidence:g}] {reason}"
+    elif status == "edge_rejected" and (winner.get("edge_appeal_count") or 0) >= 1:
+        # A winner whose appeal was already SPENT (overturned to edge_validated, then
+        # re-scored later by the all-statuses sweep) has no look left. Landing it in
+        # plain 'edge_rejected' would claim an appeal it cannot have, and the overturn
+        # view would count it in the denominator while matching neither outcome —
+        # silently deflating the very rate the kill-switch reads.
+        status = EDGE_REJECTED_FINAL
+        reason = f"{reason}; appeal already spent — TERMINAL, no look remains"
 
     # A DEFER that came out of the verdict logic (sub-N / empty-OOS / uncomputable baseline)
     # is a benign data condition, NOT a systemic error.
@@ -822,6 +830,14 @@ def persist_result(db, r: dict, dry_run: bool) -> bool:
             f"edge_validate: verdict for winner {r.get('winner_id')} carries no 'is_appeal' key — "
             f"a result-dict producer skipped the #1473 appeal fields. Refusing to persist a "
             f"verdict whose appeal status is unknown."
+        )
+    if r.get("appeal_consumed") and not r["is_appeal"]:
+        # The appeal UPDATE stamps the counter, so reaching it from a non-appeal
+        # verdict would mint a terminal rejection that no stricter-bar re-test ever
+        # produced. Only the appeal path may spend an appeal.
+        raise RuntimeError(
+            f"edge_validate: verdict for winner {r.get('winner_id')} claims appeal_consumed "
+            f"without is_appeal — refusing to consume an appeal for a non-appeal verdict."
         )
     if r["is_appeal"] and not r.get("appeal_consumed"):
         return False
@@ -865,9 +881,15 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, dry_run: bool,
     if appeal_consumed:
         params["aci"] = appeal_ci_confidence
         params["aat"] = datetime.now().replace(tzinfo=None)
+        # Record the DECISION, not the current status. edge_status keeps moving (a
+        # later all-statuses re-score can re-reject an overturned winner), so an
+        # overturn rate inferred from it would silently drift. This column is written
+        # once and never revised, so the kill-switch measures what was actually decided.
+        params["aout"] = "overturned" if status == "edge_validated" else "upheld"
         sql = """
             UPDATE winners SET
                 edge_status               = :s,
+                edge_appeal_outcome       = :aout,
                 edge_validated_at         = :va,
                 oos_expectancy            = :e,
                 oos_ci_low                = :c,

@@ -84,6 +84,19 @@ ALTER TABLE winners ADD COLUMN IF NOT EXISTS edge_first_oos_n        INTEGER;
 ALTER TABLE winners ADD COLUMN IF NOT EXISTS edge_first_oos_expectancy DOUBLE PRECISION;
 ALTER TABLE winners ADD COLUMN IF NOT EXISTS edge_first_oos_ci_low   DOUBLE PRECISION;
 ALTER TABLE winners ADD COLUMN IF NOT EXISTS edge_appeal_ci_confidence DOUBLE PRECISION;
+-- The DECISION, recorded once and never revised. edge_status keeps moving (the
+-- all-statuses sweep can re-reject an overturned winner), so an overturn rate
+-- inferred from current status would silently drift: the re-rejected row would sit
+-- in the denominator while matching neither outcome, deflating the measured rate
+-- that the kill-switch reads. Measuring a decision means storing the decision.
+ALTER TABLE winners ADD COLUMN IF NOT EXISTS edge_appeal_outcome VARCHAR;
+ALTER TABLE winners DROP CONSTRAINT IF EXISTS winners_edge_appeal_outcome_chk;
+ALTER TABLE winners ADD CONSTRAINT winners_edge_appeal_outcome_chk
+    CHECK (edge_appeal_outcome IS NULL OR edge_appeal_outcome IN ('overturned', 'upheld'));
+-- An outcome exists exactly when an appeal was decided, and never otherwise.
+ALTER TABLE winners DROP CONSTRAINT IF EXISTS winners_edge_appeal_outcome_pairs_chk;
+ALTER TABLE winners ADD CONSTRAINT winners_edge_appeal_outcome_pairs_chk
+    CHECK ((edge_appeal_outcome IS NULL) = (edge_appeal_count = 0));
 
 ALTER TABLE winners DROP CONSTRAINT IF EXISTS winners_edge_appeal_count_chk;
 ALTER TABLE winners ADD CONSTRAINT winners_edge_appeal_count_chk
@@ -94,8 +107,14 @@ ALTER TABLE winners ADD CONSTRAINT winners_edge_appeal_count_chk
 -- counter having been consumed, so a caller cannot mint a final rejection that
 -- bypassed the stricter-bar re-test.
 ALTER TABLE winners DROP CONSTRAINT IF EXISTS winners_edge_rejected_final_needs_appeal_chk;
+-- Requires the full APPEAL RECEIPT, not merely a counter: a terminal rejection must
+-- carry the timestamp and the stricter CI it was decided at. A counter alone could be
+-- set by any write; the receipt can only come from the appeal path.
 ALTER TABLE winners ADD CONSTRAINT winners_edge_rejected_final_needs_appeal_chk
-    CHECK (edge_status <> 'edge_rejected_final' OR edge_appeal_count = 1);
+    CHECK (edge_status <> 'edge_rejected_final'
+           OR (edge_appeal_count = 1
+               AND edge_appeal_at IS NOT NULL
+               AND edge_appeal_ci_confidence IS NOT NULL));
 
 COMMENT ON COLUMN winners.edge_appeal_count IS
     '#1473: number of L1 appeals consumed (0 or 1). One pre-registered re-test at a stricter bar; capped by CHECK.';
@@ -105,6 +124,9 @@ COMMENT ON COLUMN winners.edge_first_verdict IS
     '#1473: the pre-appeal verdict (always edge_rejected today) — retained so both verdicts survive the re-score.';
 COMMENT ON COLUMN winners.edge_first_oos_n IS
     '#1473: OOS trade count at the FIRST test. The appeal is ripe only when current OOS n >= 2x this.';
+COMMENT ON COLUMN winners.edge_appeal_outcome IS
+    '#1473: the appeal DECISION (overturned|upheld), written once. The overturn rate reads this, '
+    'never the mutable edge_status, so a later re-score cannot drift the kill-switch measurement.';
 COMMENT ON COLUMN winners.edge_appeal_ci_confidence IS
     '#1473: the stricter CI confidence the appeal was decided at (0.975 by default vs 0.95 for the first test).';
 
@@ -133,10 +155,10 @@ DROP VIEW IF EXISTS edge_appeal_overturn_rate;
 CREATE VIEW edge_appeal_overturn_rate AS
 SELECT
     COUNT(*)                                                        AS appeals_decided,
-    COUNT(*) FILTER (WHERE edge_status = 'edge_validated')          AS appeals_overturned,
-    COUNT(*) FILTER (WHERE edge_status = 'edge_rejected_final')     AS appeals_upheld,
+    COUNT(*) FILTER (WHERE edge_appeal_outcome = 'overturned')      AS appeals_overturned,
+    COUNT(*) FILTER (WHERE edge_appeal_outcome = 'upheld')          AS appeals_upheld,
     ROUND(
-        COUNT(*) FILTER (WHERE edge_status = 'edge_validated')::numeric
+        COUNT(*) FILTER (WHERE edge_appeal_outcome = 'overturned')::numeric
         / NULLIF(COUNT(*), 0), 4)                                   AS overturn_rate,
     0.40::numeric                                                   AS kill_switch_threshold,
     -- Below the sample floor the ratio is noise, so the flag stays FALSE rather
@@ -144,7 +166,7 @@ SELECT
     -- below-floor cohort is never silently hidden (ralph #1393 sample-floor rule).
     50                                                              AS kill_switch_min_sample,
     (COUNT(*) >= 50
-     AND COUNT(*) FILTER (WHERE edge_status = 'edge_validated')::numeric
+     AND COUNT(*) FILTER (WHERE edge_appeal_outcome = 'overturned')::numeric
          / NULLIF(COUNT(*), 0) > 0.40)                              AS kill_switch_tripped,
     MIN(edge_appeal_at)                                             AS first_appeal_at,
     MAX(edge_appeal_at)                                             AS last_appeal_at

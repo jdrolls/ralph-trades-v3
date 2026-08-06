@@ -961,3 +961,56 @@ def test_every_result_dict_producer_declares_is_appeal(monkeypatch):
     for r in produced:
         assert "is_appeal" in r, f"producer omitted is_appeal: {r.get('reason')}"
         assert "appeal_consumed" in r
+
+
+def test_spent_appeal_rejecting_again_lands_terminal_not_appealable(monkeypatch):
+    """An overturned winner re-scored later by the all-statuses sweep has no look left.
+
+    Landing it in plain 'edge_rejected' would advertise an appeal it cannot have and
+    would put it in the overturn view's denominator while matching neither outcome —
+    silently deflating the rate the kill-switch reads.
+    """
+    monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"trades_df": object()})
+    monkeypatch.setattr(ev, "split_oos_insample", lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False))
+    monkeypatch.setattr(ev, "compute_expectancy_ci", lambda p, **k: (1.0, -0.5, 40))  # ci<=0 -> reject
+    w = _rejected(edge_status="edge_validated", edge_appeal_count=1)
+    r = ev.compute_winner_verdict(w, _AppealArgs(), 0.10)
+    assert r["edge_status"] == ev.EDGE_REJECTED_FINAL
+    assert r["is_appeal"] is False          # no second appeal was consumed
+    assert r["appeal_consumed"] is False
+    assert "appeal already spent" in r["reason"]
+
+
+def test_unspent_winner_rejecting_normally_stays_appealable(monkeypatch):
+    monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"trades_df": object()})
+    monkeypatch.setattr(ev, "split_oos_insample", lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False))
+    monkeypatch.setattr(ev, "compute_expectancy_ci", lambda p, **k: (1.0, -0.5, 40))
+    w = _rejected(edge_status="discovered", edge_appeal_count=0)
+    r = ev.compute_winner_verdict(w, _AppealArgs(), 0.10)
+    assert r["edge_status"] == "edge_rejected"     # first rejection is appealable
+    assert r["is_appeal"] is False
+
+
+def test_consuming_an_appeal_without_being_one_is_refused():
+    # The appeal UPDATE stamps the counter, so reaching it from a non-appeal verdict
+    # would mint a terminal rejection no stricter-bar re-test ever produced.
+    db = _FakeDB()
+    r = {"winner_id": "w", "edge_status": ev.EDGE_REJECTED_FINAL, "oos_expectancy": -1.0,
+         "oos_ci_low": -0.5, "oos_trade_count": 41, "is_appeal": False,
+         "appeal_consumed": True, "appeal_ci_confidence": 0.975}
+    with pytest.raises(RuntimeError) as exc:
+        ev.persist_result(db, r, dry_run=False)
+    assert "without is_appeal" in str(exc.value)
+    assert db.calls == []
+
+
+def test_appeal_write_records_the_decision_not_just_the_status():
+    for status, outcome in ((ev.EDGE_REJECTED_FINAL, "upheld"), ("edge_validated", "overturned")):
+        db = _FakeDB()
+        r = {"winner_id": "w", "edge_status": status, "oos_expectancy": 1.0,
+             "oos_ci_low": 0.2, "oos_trade_count": 41, "is_appeal": True,
+             "appeal_consumed": True, "appeal_ci_confidence": 0.975}
+        ev.persist_result(db, r, dry_run=False)
+        sql, params = db.calls[0]
+        assert "edge_appeal_outcome       = :aout" in sql
+        assert params["aout"] == outcome
