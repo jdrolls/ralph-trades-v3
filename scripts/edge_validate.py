@@ -114,6 +114,14 @@ DEFAULT_EXPECTANCY_BOUND_FRAC = 0.5  # OOS expectancy must be ≥ frac × discov
 DEFAULT_CI_SEED = 486                # deterministic bootstrap (reproducible verdicts)
 HARD_MIN_OOS_TRADES = 2              # never validate on fewer than this, regardless of CLI
 
+# Day-clustered block bootstrap (#1471): trades inside one OOS window are regime-autocorrelated,
+# so an i.i.d. resample understates the true uncertainty. Below this many distinct trading days
+# the BETWEEN-day variance cannot be estimated at all (resampling 1 cluster with replacement is
+# degenerate — every resample is the same day, yielding a zero-width CI that would read as
+# MAXIMALLY certain). That is the opposite of honest, so sub-floor samples fail-safe to
+# ci_low=None → DEFER, exactly like any other uncomputable mark.
+MIN_CI_DAY_CLUSTERS = 2
+
 # A mass run where >this fraction of winners DEFER due to ERROR/uncomputable marks (not
 # benign "no OOS data yet") signals a systemic break (config/loader/data) → loud alarm.
 ERROR_DEFER_ALARM_FRACTION = 0.25
@@ -223,27 +231,133 @@ APPEAL_OVERTURN_MIN_SAMPLE = 50
 # to the market regime; leaving it stale on a semantics change silently re-creates the #1469
 # confound in a new column. A pure refactor, a log-string edit, or a perf change does NOT bump.
 #
-# "2.0" = the first gate that stamps its own provenance. Every verdict written before this
+# "2.0" = the first gate that stamps its own provenance. Every verdict written before that
 # commit is backfilled as 'edge_validate/pre-2.0?' by
 # scripts/migrate_2026-08-06_winners_edge_verdict_provenance.sql — the trailing '?' marks a
-# value as INFERRED, and this constant must never carry one.
-EDGE_GATE_VERSION = "edge_validate/2.0"
+# value as INFERRED, and these constants must never carry one.
+#
+# "2.1" = #1471. The CI METHOD moved: the default interval is no longer the i.i.d. per-trade
+# bootstrap but min(day-clustered block bootstrap, i.i.d.), and a sample spanning fewer than
+# MIN_CI_DAY_CLUSTERS days now DEFERs instead of producing an interval. That is squarely the
+# "CI method" trigger named in the rule above — a 2.1 verdict and a 2.0 verdict on the same
+# winner are not comparable, and pooling them would let the rejection-rate shift this change
+# is EXPECTED to produce read as a regime shift, recreating the #1469 confound in the very
+# column #1470 added to break it.
+EDGE_GATE_VERSION = "edge_validate/2.1"
 # An APPEAL verdict (#1473) is decided at a different bar (CI 0.975, not 0.95), so by the rule
-# directly above it is not the same gate and must not be stamped as though it were. Pooling the
-# two under one version would let a cohort query mix strict-bar and lax-bar verdicts and read
-# the difference as a regime shift — the exact confound EDGE_GATE_VERSION exists to break.
-# Normal-path verdicts keep "2.0": their semantics did not move, only the appeal path is new.
-EDGE_GATE_VERSION_APPEAL = "edge_validate/2.0-appeal"
+# above it is not the same gate and must not be stamped as though it were. Pooling the two
+# under one version would let a cohort query mix strict-bar and lax-bar verdicts and read the
+# difference as a regime shift. The suffix relationship is asserted by the test suite: bumping
+# one constant without the other would split provenance across two gate generations, which is
+# harder to detect than never having bumped at all.
+EDGE_GATE_VERSION_APPEAL = f"{EDGE_GATE_VERSION}-appeal"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Pure logic — no heavy deps, fully unit-testable in isolation.
 # ─────────────────────────────────────────────────────────────────────────────
+def _day_clusters(vals, day_keys):
+    """Group per-trade profits into per-day (sum, count) clusters, in first-seen order.
+
+    Order is deterministic (first appearance), never dict/set iteration order, so the
+    bootstrap's index draws map to the same clusters on every run and in every worker.
+    """
+    sums = {}
+    counts = {}
+    order = []
+    for v, k in zip(vals, day_keys):
+        if k not in counts:
+            order.append(k)
+            sums[k] = 0.0
+            counts[k] = 0
+        sums[k] += v
+        counts[k] += 1
+    return ([sums[k] for k in order], [counts[k] for k in order])
+
+
+def _bootstrap_iid_means(vals, n_boot, seed):
+    """Sorted array/list of n_boot i.i.d.-resampled means (each resample: n trades)."""
+    n = len(vals)
+    try:
+        import numpy as np  # type: ignore
+        arr = np.asarray(vals, dtype=np.float64)
+        rng_np = np.random.default_rng(seed)
+        # Chunk the (n_boot, n) index draw to bound memory for very high trade counts.
+        chunk = max(1, min(n_boot, 2_000_000 // max(1, n)))
+        boot_means = np.empty(n_boot, dtype=np.float64)
+        done = 0
+        while done < n_boot:
+            take = min(chunk, n_boot - done)
+            idx = rng_np.integers(0, n, size=(take, n))
+            boot_means[done:done + take] = arr[idx].mean(axis=1)
+            done += take
+        boot_means.sort()
+        return boot_means
+    except Exception:
+        # Correctness-equivalent stdlib fallback (slower, no numpy). NOT a degraded path —
+        # it computes the same statistic, only with a different seeded stream.
+        rng = random.Random(seed)
+        return sorted(
+            sum(vals[rng.randrange(n)] for _ in range(n)) / n for _ in range(n_boot)
+        )
+
+
+def _bootstrap_cluster_means(day_sums, day_counts, n_boot, seed):
+    """Sorted array/list of n_boot DAY-CLUSTERED resampled means (#1471).
+
+    Each resample draws D trading days with replacement (D = the observed number of days)
+    and keeps every drawn day's trades together, so a day's whole regime moves as one unit.
+    The resample's expectancy is pooled-profit / pooled-trades, which is what makes the draw
+    fully vectorizable: only each day's (sum, count) is needed, never its individual trades.
+
+    Days carry unequal trade counts by construction, so the pooled mean is trade-weighted —
+    the same estimator the i.i.d. path computes, resampled at the honest unit of independence.
+    """
+    d = len(day_sums)
+    try:
+        import numpy as np  # type: ignore
+        sums = np.asarray(day_sums, dtype=np.float64)
+        counts = np.asarray(day_counts, dtype=np.float64)
+        rng_np = np.random.default_rng(seed)
+        chunk = max(1, min(n_boot, 2_000_000 // max(1, d)))
+        boot_means = np.empty(n_boot, dtype=np.float64)
+        done = 0
+        while done < n_boot:
+            take = min(chunk, n_boot - done)
+            idx = rng_np.integers(0, d, size=(take, d))
+            boot_means[done:done + take] = sums[idx].sum(axis=1) / counts[idx].sum(axis=1)
+            done += take
+        boot_means.sort()
+        return boot_means
+    except Exception:
+        rng = random.Random(seed)
+        out = []
+        for _ in range(n_boot):
+            tot = 0.0
+            cnt = 0
+            for _ in range(d):
+                j = rng.randrange(d)
+                tot += day_sums[j]
+                cnt += day_counts[j]
+            out.append(tot / cnt)
+        return sorted(out)
+
+
+def _percentile_low(boot_list, confidence, n_boot):
+    """Lower percentile bound of a SORTED bootstrap distribution (shared by both units)."""
+    alpha = (1.0 - confidence) / 2.0
+    lo_idx = int(alpha * n_boot)
+    if lo_idx >= n_boot:
+        lo_idx = n_boot - 1
+    return float(boot_list[lo_idx])
+
+
 def compute_expectancy_ci(
     profits,
     confidence: float = DEFAULT_CI_CONFIDENCE,
     n_boot: int = DEFAULT_CI_BOOTSTRAP,
     seed: int = DEFAULT_CI_SEED,
+    days=None,
 ):
     """Percentile-bootstrap CI of the per-trade expectancy (mean profit).
 
@@ -251,10 +365,35 @@ def compute_expectancy_ci(
     caller fail-safes. A bootstrap (vs a t-interval) is robust to the heavy-tailed,
     skewed per-trade P&L distributions futures strategies produce.
 
+    RESAMPLING UNIT — `days` (#1471). When `days` is None the resample is i.i.d. over
+    individual trades (the historical behavior; byte-identical, and what the session-grid
+    caller still injects). When `days` is supplied — a per-trade sequence of trading-day
+    keys, same length and order as `profits` — the resample is a DAY-CLUSTERED BLOCK
+    bootstrap: whole days are drawn with replacement and each day's trades stay together.
+    Trades inside one short OOS window are regime-autocorrelated, not independent draws, so
+    the i.i.d. interval is narrower than honest — a 39-trade single-regime sample reads as
+    more certain than it is. Clustering widens the CI exactly when the sample is one
+    regime's echo and leaves genuinely day-diverse samples alone (a sample with one trade
+    per day resamples identically either way), so borderline cases fall to DEFER through the
+    existing CI>0 gate rather than through a blunt higher n floor.
+
+    ONE-SIDED: `ci_low` under `days` is the LOWER of the clustered and i.i.d. bounds. A
+    cluster bootstrap resolves only BETWEEN-day variance, so it is NARROWER than i.i.d.
+    whenever day means are homogeneous relative to within-day noise — which would turn this
+    into a gate loosening (validating what the current gate rejects). Taking the minimum
+    keeps the change strictly one-directional: it can DEFER/REJECT more, never validate
+    more. Both AC shapes are unaffected — an autocorrelated sample's clustered bound IS the
+    lower one, and a day-diverse sample's two bounds are equal.
+
     Fail-safe inputs: an empty list, or any non-finite (NaN/inf/None) value, yields
     (None, None, 0) — a missing/uncomputable mark must DEFER, never pass. A single trade
     yields (mean, None, 1): ci_low=None forces the fail-safe path in ANY caller, so the
-    function is safe-by-construction rather than safe-by-caller-discipline.
+    function is safe-by-construction rather than safe-by-caller-discipline. Under `days`,
+    a sample spanning fewer than MIN_CI_DAY_CLUSTERS distinct days yields (mean, None, n)
+    for the same reason: with one cluster there is no between-day variance to estimate, and
+    a degenerate zero-width interval would read as maximal certainty. A `days` sequence
+    whose length disagrees with `profits` raises ValueError — misalignment would cluster
+    trades under the wrong days, and the caller's except-DEFER is the right landing.
 
     Production scale (~9,600 winners): a seeded numpy path is used when numpy is importable;
     a deterministic stdlib path is the fallback for minimal/test envs. Both are seeded and
@@ -277,36 +416,51 @@ def compute_expectancy_ci(
         # A single trade cannot bound a CI → ci_low=None forces the caller to fail-safe.
         return (mean, None, 1)
 
-    boot_list = None
-    try:
-        import numpy as np  # type: ignore
-        arr = np.asarray(vals, dtype=np.float64)
-        rng_np = np.random.default_rng(seed)
-        # Chunk the (n_boot, n) index draw to bound memory for very high trade counts.
-        chunk = max(1, min(n_boot, 2_000_000 // max(1, n)))
-        boot_means = np.empty(n_boot, dtype=np.float64)
-        done = 0
-        while done < n_boot:
-            take = min(chunk, n_boot - done)
-            idx = rng_np.integers(0, n, size=(take, n))
-            boot_means[done:done + take] = arr[idx].mean(axis=1)
-            done += take
-        boot_means.sort()
-        boot_list = boot_means
-    except Exception:
-        # Correctness-equivalent stdlib fallback (slower, no numpy). NOT a degraded path —
-        # it computes the same statistic, only with a different seeded stream.
-        rng = random.Random(seed)
-        boot_list = sorted(
-            sum(vals[rng.randrange(n)] for _ in range(n)) / n for _ in range(n_boot)
+    if days is None:
+        boot_list = _bootstrap_iid_means(vals, n_boot, seed)
+    else:
+        day_keys = list(days)
+        if len(day_keys) != n:
+            raise ValueError(
+                f"days length {len(day_keys)} != profits length {n} — refusing to cluster "
+                "trades under misaligned day keys"
+            )
+        # A missing/unplaceable day key is an uncomputable MARK, exactly like a non-finite
+        # profit — not a cluster of its own. Grouping the unplaceable trades together would
+        # invent a phantom trading day and could hand back a bounded CI built on it.
+        for k in day_keys:
+            if k is None or k != k or (isinstance(k, str) and (not k.strip() or k.strip() == "NaT")):
+                return (None, None, 0)
+        day_sums, day_counts = _day_clusters(vals, day_keys)
+        if len(day_sums) < MIN_CI_DAY_CLUSTERS:
+            # One trading day = one regime observation. Between-day variance is unestimable →
+            # fail-safe (strictly more conservative than the tight i.i.d. interval it replaces).
+            return (mean, None, n)
+        # ONE-SIDED CONSERVATISM (#1471): take the LOWER of the two lower bounds.
+        #
+        # A cluster bootstrap resolves only BETWEEN-day variance, so it is not uniformly wider
+        # than the i.i.d. one — when day means are homogeneous relative to within-day noise it
+        # is NARROWER. Measured: 10 days x 10 trades of [+105, -95] (every day's mean exactly
+        # +5, per-trade swing +-100) gives i.i.d. ci_low=-15.0 (REJECT) and pure-clustered
+        # ci_low=+5.0 (PASS). That inversion would make this change a gate LOOSENING —
+        # validating strategies the current gate rejects — which #1471 never asked for and
+        # which nothing downstream is expecting.
+        #
+        # So the gate enforces the more conservative envelope of the two resampling units. It
+        # can only ever DEFER/REJECT more than today, never validate more, which keeps the
+        # asymmetry the rest of this file already runs on (pessimistic slippage tier,
+        # worst-case TP fill, fail-safe DEFER on every uncomputable mark). The ACs still hold
+        # exactly: an autocorrelated sample widens (the clustered bound is the lower one), and
+        # a day-diverse sample is untouched (with one trade per day the two bounds are equal).
+        ci_low_clustered = _percentile_low(
+            _bootstrap_cluster_means(day_sums, day_counts, n_boot, seed), confidence, n_boot
         )
+        ci_low_iid = _percentile_low(
+            _bootstrap_iid_means(vals, n_boot, seed), confidence, n_boot
+        )
+        return (mean, min(ci_low_clustered, ci_low_iid), n)
 
-    alpha = (1.0 - confidence) / 2.0
-    lo_idx = int(alpha * n_boot)
-    if lo_idx >= n_boot:
-        lo_idx = n_boot - 1
-    ci_low = float(boot_list[lo_idx])
-    return (mean, ci_low, n)
+    return (mean, _percentile_low(boot_list, confidence, n_boot), n)
 
 
 def decide_edge_verdict(
@@ -1013,21 +1167,60 @@ def split_oos_insample(trades_df, boundary, date_granular_boundary: bool = True)
     """Split per-trade Profit by EntryTime at the discovery boundary.
 
     Returns (oos_profits: list[float], insample_profits: list[float], bad_mark: bool).
-
-    Thin 3-tuple facade over `_split_oos_insample_full`. The arity is deliberately FROZEN:
-    scripts/session_grid_score.py and two test modules unpack exactly three values, so the
-    #1470 OOS-window bounds are additive on the `_full` variant instead of widening this one.
+    Thin 3-tuple wrapper over `_split_oos_insample_full` (single masking implementation — the
+    day keys and the #1470 OOS window are dropped) so existing callers keep their arity.
+    The arity is deliberately FROZEN: scripts/session_grid_score.py and two test modules
+    unpack exactly three values.
     """
-    oos_profits, insample_profits, bad_mark, _start, _end = _split_oos_insample_full(
+    oos_profits, _oos_days, insample_profits, bad_mark, _start, _end = _split_oos_insample_full(
         trades_df, boundary, date_granular_boundary=date_granular_boundary
     )
     return (oos_profits, insample_profits, bad_mark)
 
 
-def _split_oos_insample_full(trades_df, boundary, date_granular_boundary: bool = True):
-    """`split_oos_insample` plus the OOS window the split actually covered (#1470).
+def split_oos_insample_with_days(trades_df, boundary, date_granular_boundary: bool = True):
+    """Split per-trade Profit by EntryTime at the discovery boundary, keeping OOS day keys.
 
-    Returns (oos_profits, insample_profits, bad_mark, oos_start_date, oos_end_date).
+    Returns (oos_profits: list[float], oos_days: list[str], insample_profits: list[float],
+    bad_mark: bool). `oos_days` is index-aligned with `oos_profits` — one `YYYY-MM-DD`
+    entry-date key per OOS trade — and feeds `compute_expectancy_ci(days=...)`'s
+    day-clustered block bootstrap (#1471). The key is the EntryTime CALENDAR date on the
+    same naive-UTC frame the boundary comparison in this function already uses — keeping the
+    two day notions consistent rather than introducing a second, differently-shaped one.
+
+    KNOWN LIMITATION: a Globex session straddling UTC midnight splits into TWO clusters even
+    though it is one trading session, so such a sample gets a weaker widening than a true
+    session-day key would give — and it slips past the single-cluster DEFER floor. That is
+    bounded, not dangerous: compute_expectancy_ci takes the more conservative of the
+    clustered and i.i.d. bounds, so extra clusters can never make the gate looser than it is
+    today. (An earlier revision of this comment claimed extra clusters were inherently
+    conservative. They are not — a cluster bootstrap resolves only BETWEEN-cluster variance,
+    so more clusters can narrow the interval; the min() envelope is what makes the claim
+    true, not the clustering.) A session-aware day key needs per-instrument session config
+    that this pure, engine-venv-free function deliberately does not import.
+
+    Thin 4-tuple facade over `_split_oos_insample_full` — the #1470 OOS-window bounds are
+    dropped here and stay additive on the `_full` variant, so this arity is frozen too.
+    """
+    oos_profits, oos_days, insample_profits, bad_mark, _start, _end = _split_oos_insample_full(
+        trades_df, boundary, date_granular_boundary=date_granular_boundary
+    )
+    return (oos_profits, oos_days, insample_profits, bad_mark)
+
+
+def _split_oos_insample_full(trades_df, boundary, date_granular_boundary: bool = True):
+    """`split_oos_insample` plus the OOS day keys (#1471) and the window it covered (#1470).
+
+    THE single masking implementation. Returns
+    (oos_profits, oos_days, insample_profits, bad_mark, oos_start_date, oos_end_date);
+    `split_oos_insample` (3-tuple) and `split_oos_insample_with_days` (4-tuple) are frozen-arity
+    facades over it. Every return path — including the empty-frame and missing-column early
+    returns — emits all six members: an early return at the old arity type-checks fine and
+    breaks only the real consumer's unpack.
+
+    `oos_days` is index-aligned with `oos_profits`, one `YYYY-MM-DD` EntryTime key per kept OOS
+    trade; see `split_oos_insample_with_days` for the day-key contract and its UTC-midnight
+    limitation.
 
     `oos_start_date` / `oos_end_date` are the min/max **entry dates of the OOS trades that
     were kept** — i.e. the window the verdict was literally computed over, not a nominal
@@ -1058,10 +1251,10 @@ def _split_oos_insample_full(trades_df, boundary, date_granular_boundary: bool =
     import pandas as pd  # type: ignore
 
     if trades_df is None or len(trades_df) == 0:
-        return ([], [], False, None, None)
+        return ([], [], [], False, None, None)
     if "EntryTime" not in trades_df.columns or "Profit" not in trades_df.columns:
         # Unexpected shape → uncomputable (fail-safe DEFER).
-        return ([], [], True, None, None)
+        return ([], [], [], True, None, None)
 
     df = trades_df
     # Normalize EntryTime to naive (via UTC) so a column mixing tz-aware/naive never raises.
@@ -1092,7 +1285,16 @@ def _split_oos_insample_full(trades_df, boundary, date_granular_boundary: bool =
         or profit.map(lambda x: not math.isfinite(x)).any()
     )
 
-    oos_profits = [float(x) for x in profit.loc[oos_mask].tolist() if x is not None and math.isfinite(x)]
+    # Filter profits and day keys TOGETHER so oos_days stays index-aligned with oos_profits
+    # (a drifting pair would cluster trades under another trade's day — the exact
+    # misalignment compute_expectancy_ci refuses on a length mismatch it could still detect).
+    oos_day_keys = entry.loc[oos_mask].dt.strftime("%Y-%m-%d").tolist()
+    oos_profits = []
+    oos_days = []
+    for x, k in zip(profit.loc[oos_mask].tolist(), oos_day_keys):
+        if x is not None and math.isfinite(x):
+            oos_profits.append(float(x))
+            oos_days.append(k)
     insample_profits = [float(x) for x in profit.loc[insample_mask].tolist() if x is not None and math.isfinite(x)]
 
     # #1470 OOS window — bounds of the entries the OOS mask actually kept. `oos_mask` already
@@ -1105,7 +1307,7 @@ def _split_oos_insample_full(trades_df, boundary, date_granular_boundary: bool =
         if not (pd.isna(lo) or pd.isna(hi)):
             oos_start, oos_end = lo.date(), hi.date()
 
-    return (oos_profits, insample_profits, bad_mark, oos_start, oos_end)
+    return (oos_profits, oos_days, insample_profits, bad_mark, oos_start, oos_end)
 
 
 def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
@@ -1176,7 +1378,7 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
         return _defer(f"defer: {bt['error']}", error=bt["error"])
 
     try:
-        oos_profits, insample_profits, bad_mark, oos_start, oos_end = _split_oos_insample_full(
+        oos_profits, oos_days, insample_profits, bad_mark, oos_start, oos_end = _split_oos_insample_full(
             bt["trades_df"], boundary
         )
     except Exception as e:
@@ -1196,8 +1398,14 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
                      if is_appeal else args.ci_confidence)
 
     try:
+        # Day-clustered block bootstrap (#1471) unless the operator asked for the legacy
+        # i.i.d. resample — that flag exists ONLY to measure the verdict delta of this
+        # change (same role --tp-optimistic-fill plays for the #494 fill model), never as
+        # the gate default.
+        ci_days = None if getattr(args, "ci_iid_bootstrap", False) else oos_days
         oos_exp, oos_ci_low, oos_n = compute_expectancy_ci(
-            oos_profits, confidence=ci_confidence, n_boot=args.ci_bootstrap, seed=args.ci_seed
+            oos_profits, confidence=ci_confidence, n_boot=args.ci_bootstrap,
+            seed=args.ci_seed, days=ci_days,
         )
     except Exception as e:
         return _defer(f"defer: CI error: {e}", n=len(oos_profits), error=str(e))
@@ -1956,6 +2164,10 @@ def main():
                         help="Revert to the LEGACY TP-optimistic fill (no slippage on take-profit "
                              "exits). For measuring the #494 validated-set delta ONLY — pair with "
                              "--dry-run. Default is the worst-case adverse-TP fill.")
+    parser.add_argument("--ci-iid-bootstrap", action="store_true",
+                        help="Revert to the LEGACY i.i.d. per-trade bootstrap CI instead of the "
+                             "day-clustered block bootstrap (#1471). For measuring the verdict "
+                             "delta ONLY — pair with --dry-run. Default is day-clustered.")
     # ── #1473 one-shot appeal ────────────────────────────────────────────────
     parser.add_argument("--no-appeals", action="store_true",
                         help="Do not re-score any 'edge_rejected' winner this run (#1473). The "
@@ -1973,6 +2185,13 @@ def main():
         parser.error("--workers must be >= 1")
     if args.chunk_size < 1:
         parser.error("--chunk-size must be >= 1")
+    # The legacy-CI flag is a MEASUREMENT lever, and its help text has always said so — but
+    # help text is not enforcement. Without this gate an operator could PERSIST verdicts
+    # computed on the less-conservative i.i.d. interval (including validating a single-day
+    # sample the default path must DEFER), silently re-introducing the bias #1471 removed.
+    if args.ci_iid_bootstrap and not args.dry_run:
+        parser.error("--ci-iid-bootstrap is for delta MEASUREMENT only — pair it with --dry-run "
+                     "(it computes the legacy, less-conservative CI and must never write verdicts)")
     if args.appeal_batch_size < 0:
         parser.error("--appeal-batch-size must be >= 0")
     if not (0 < args.appeal_ci_confidence < 1):

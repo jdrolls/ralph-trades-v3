@@ -296,13 +296,14 @@ def test_split_full_reports_kept_oos_date_bounds_and_empty_bounds(real_pandas):
         "Profit": [1.0, 2.0, 3.0],
     })
     full = ev._split_oos_insample_full(df, "2026-05-01 00:00:00")
-    assert full == ([2.0, 3.0], [1.0], False, date(2026, 5, 2), date(2026, 5, 10))
+    assert full == ([2.0, 3.0], ["2026-05-02", "2026-05-10"], [1.0], False,
+                    date(2026, 5, 2), date(2026, 5, 10))
 
     no_oos = _make_trades(real_pandas, {
         "EntryTime": pd.to_datetime(["2026-04-30 10:00", "2026-05-01 23:59"]),
         "Profit": [1.0, 2.0],
     })
-    assert ev._split_oos_insample_full(no_oos, "2026-05-01 00:00:00")[3:] == (None, None)
+    assert ev._split_oos_insample_full(no_oos, "2026-05-01 00:00:00")[4:] == (None, None)
 
 
 def test_split_three_value_facade_matches_full_prefix(real_pandas):
@@ -313,7 +314,13 @@ def test_split_three_value_facade_matches_full_prefix(real_pandas):
     full = ev._split_oos_insample_full(df, "2026-05-01 00:00:00")
     facade = ev.split_oos_insample(df, "2026-05-01 00:00:00")
     assert len(facade) == 3
-    assert facade == full[:3]
+    # The day keys sit at index 1 of the full tuple (#1471), so the 3-tuple facade is the
+    # full tuple with the day keys and the #1470 window bounds dropped — not a raw prefix.
+    assert facade == (full[0], full[2], full[3])
+
+    with_days = ev.split_oos_insample_with_days(df, "2026-05-01 00:00:00")
+    assert len(with_days) == 4
+    assert with_days == full[:4]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -357,6 +364,20 @@ def test_fill_model_tags_and_measured_gate_version_are_literal_contracts():
     assert ev.edge_fill_model_tag(True) == "pessimistic+conservative_tp"
     assert ev.edge_fill_model_tag(False) == "pessimistic+optimistic_tp"
     assert not ev.EDGE_GATE_VERSION.endswith("?")
+    assert not ev.EDGE_GATE_VERSION_APPEAL.endswith("?")
+
+
+def test_appeal_gate_version_tracks_the_normal_one(monkeypatch):
+    """A HALF-bump is worse than no bump — pin the two constants to one generation (#1471).
+
+    EDGE_GATE_VERSION must be bumped whenever the verdict semantics move. If only the normal
+    constant moved, appeal verdicts would keep stamping the OLD generation while being decided
+    by the NEW gate — provenance split across two versions, which reads as a real cohort
+    difference instead of a missed bump. Deriving the appeal tag from the normal one makes
+    that unrepresentable; this test is what keeps it derived.
+    """
+    assert ev.EDGE_GATE_VERSION_APPEAL == f"{ev.EDGE_GATE_VERSION}-appeal"
+    assert ev.EDGE_GATE_VERSION_APPEAL != ev.EDGE_GATE_VERSION
 
 
 def test_validate_winner_defers_on_null_boundary_no_write_when_dry():
@@ -466,12 +487,12 @@ def test_compute_winner_verdict_stamps_provenance_on_every_exit(monkeypatch):
                       "pessimistic+conservative_tp")
 
     monkeypatch.setattr(ev, "_split_oos_insample_full",
-                        lambda *a, **k: ([], [], True, None, None))
+                        lambda *a, **k: ([], [], [], True, None, None))
     assert_provenance(ev.compute_winner_verdict(winner, _Args(), 0.10),
                       "pessimistic+conservative_tp")
 
     monkeypatch.setattr(ev, "_split_oos_insample_full",
-                        lambda *a, **k: ([1.0, 1.0], [1.0, 1.0], False,
+                        lambda *a, **k: ([1.0, 1.0], ["2026-05-02", "2026-05-03"], [1.0, 1.0], False,
                                           date(2026, 5, 2), date(2026, 5, 3)))
     monkeypatch.setattr(ev, "compute_expectancy_ci",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("CI boom")))
@@ -1321,13 +1342,14 @@ def _bt_normal_regime(*a, **k):
 def test_appeal_re_scores_at_the_stricter_ci(monkeypatch):
     seen = {}
 
-    def _fake_ci(profits, confidence=None, n_boot=None, seed=None):
+    def _fake_ci(profits, confidence=None, n_boot=None, seed=None, days=None):
         seen["confidence"] = confidence
         return (1.0, 0.5, 40)
 
     monkeypatch.setattr(ev, "run_full_backtest", _bt_normal_regime)
     monkeypatch.setattr(ev, "_split_oos_insample_full",
-                        lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False, None, None))
+                        lambda df, b, **k: ([1.0] * 40, ["2026-05-%02d" % (i % 28 + 1) for i in range(40)],
+                                            [1.0] * 40, False, None, None))
     monkeypatch.setattr(ev, "compute_expectancy_ci", _fake_ci)
 
     r = ev.compute_winner_verdict(_rejected(), _AppealArgs(), 0.10)
@@ -1341,13 +1363,14 @@ def test_appeal_re_scores_at_the_stricter_ci(monkeypatch):
 def test_discovered_winner_still_uses_the_normal_bar(monkeypatch):
     seen = {}
 
-    def _fake_ci(profits, confidence=None, n_boot=None, seed=None):
+    def _fake_ci(profits, confidence=None, n_boot=None, seed=None, days=None):
         seen["confidence"] = confidence
         return (1.0, 0.5, 40)
 
     monkeypatch.setattr(ev, "run_full_backtest", _bt_normal_regime)
     monkeypatch.setattr(ev, "_split_oos_insample_full",
-                        lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False, None, None))
+                        lambda df, b, **k: ([1.0] * 40, ["2026-05-%02d" % (i % 28 + 1) for i in range(40)],
+                                            [1.0] * 40, False, None, None))
     monkeypatch.setattr(ev, "compute_expectancy_ci", _fake_ci)
 
     w = _rejected(edge_status="discovered")
@@ -1532,7 +1555,8 @@ def test_spent_appeal_rejecting_again_lands_terminal_not_appealable(monkeypatch)
     """
     monkeypatch.setattr(ev, "run_full_backtest", _bt_normal_regime)
     monkeypatch.setattr(ev, "_split_oos_insample_full",
-                        lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False, None, None))
+                        lambda df, b, **k: ([1.0] * 40, ["2026-05-%02d" % (i % 28 + 1) for i in range(40)],
+                                            [1.0] * 40, False, None, None))
     monkeypatch.setattr(ev, "compute_expectancy_ci", lambda p, **k: (1.0, -0.5, 40))  # ci<=0 -> reject
     w = _rejected(edge_status="edge_validated", edge_appeal_count=1)
     r = ev.compute_winner_verdict(w, _AppealArgs(), 0.10)
@@ -1545,7 +1569,8 @@ def test_spent_appeal_rejecting_again_lands_terminal_not_appealable(monkeypatch)
 def test_unspent_winner_rejecting_normally_stays_appealable(monkeypatch):
     monkeypatch.setattr(ev, "run_full_backtest", _bt_normal_regime)
     monkeypatch.setattr(ev, "_split_oos_insample_full",
-                        lambda df, b, **k: ([1.0] * 40, [1.0] * 40, False, None, None))
+                        lambda df, b, **k: ([1.0] * 40, ["2026-05-%02d" % (i % 28 + 1) for i in range(40)],
+                                            [1.0] * 40, False, None, None))
     monkeypatch.setattr(ev, "compute_expectancy_ci", lambda p, **k: (1.0, -0.5, 40))
     w = _rejected(edge_status="discovered", edge_appeal_count=0)
     r = ev.compute_winner_verdict(w, _AppealArgs(), 0.10)
