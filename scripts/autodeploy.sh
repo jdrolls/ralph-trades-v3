@@ -355,11 +355,29 @@ box_ssh() {
   ssh "${SSH_OPTS[@]}" "$host" "$command"
 }
 
-# list_expected_timers <live|discovery> — query the timer ownership manifest
+# list_expected_timers <live|discovery> — query the timer class registry
 # without contacting either box. Kept behind a seam for the stub harness.
 list_expected_timers() {
   local box="$1"
   bash "$(dirname "${BASH_SOURCE[0]}")/smoke-audit-timers.sh" "$box" --list-expected
+}
+
+# manifest_box_for <unit-basename> — print the manifest box that owns a unit.
+# A timer row wins when present; timer-less services use their service row.
+# AUTODEPLOY_UNITS_MANIFEST_FILE is a hermetic-test seam only.
+manifest_box_for() {
+  local name="$1" manifest
+  manifest="${AUTODEPLOY_UNITS_MANIFEST_FILE:-$(dirname "${BASH_SOURCE[0]}")/systemd/UNITS_MANIFEST.tsv}"
+  [ -f "$manifest" ] || return 1
+  awk -F $'\t' -v timer="${name}.timer" -v service="${name}.service" '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    $1 == timer { timer_box = $2; next }
+    $1 == service { service_box = $2 }
+    END {
+      if (timer_box != "") print timer_box
+      else if (service_box != "") print service_box
+    }
+  ' "$manifest"
 }
 
 # sleep_between <seconds> — verify polling seam; tests redefine this to a no-op.
@@ -678,6 +696,19 @@ timer_class_for() {
   echo ""
 }
 
+# enable_mode_for_timer_class <SAFE|HEAVY|DENY> — print the install enable
+# mode. HEAVY/DENY preserve their safe-window deferral; invalid classes fail.
+enable_mode_for_timer_class() {
+  local class="$1"
+  case "$class" in
+    SAFE) echo now ;;
+    HEAVY|DENY)
+      if window_ok; then echo now; else echo schedule; fi
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 # install_and_verify_systemd_unit <host> <name> <enable-mode> — install the
 # repo copies only when changed, daemon-reload after an install, and optionally
 # enable the classified timer. Modes: none (install only), now (enable --now +
@@ -715,13 +746,13 @@ install_and_verify_systemd_unit() {
   return 0
 }
 
-# deploy_systemd_units — install changed user units after code-sync. Timer
-# ownership comes solely from smoke-audit's manifest. Unknown units install on
-# both boxes but are intentionally not enabled: #1017's dormant-timer fix must
-# not guess an owner. SAFE timers are enabled immediately; HEAVY/DENY timers
-# defer --now until a safe market window to avoid Persistent=true catch-up runs.
+# deploy_systemd_units — install changed user units after code-sync. Manifest
+# boxes own placement and enablement; smoke-audit supplies only the per-box
+# SAFE/HEAVY/DENY class. system:* rows are skipped entirely because their units
+# are installed by hand with sudo at system scope. Unknown units install on both
+# boxes but are intentionally not enabled, so an omitted manifest row remains a fail-closed deploy error.
 deploy_systemd_units() {
-  local units live_timers discovery_timers ec=0 unit file name processed="" host class enable_mode nw units_failed=0
+  local units live_timers discovery_timers ec=0 unit file name processed="" class enable_mode nw units_failed=0 manifest_box live_listed discovery_listed
   units="$(changed_unit_files "$MERGE_SHA")" || ec=$?
   if [ "$ec" -ne 0 ]; then log "✗ [systemd-units] cannot derive changed unit files"; return 1; fi
   [ -n "$units" ] || { log "= [systemd-units] no changed timer/service files"; return 0; }
@@ -735,33 +766,115 @@ deploy_systemd_units() {
     file="${unit##*/}"; name="${file%.*}"
     case " $processed " in *" $name "*) continue ;; esac
     processed+=" $name"
-    if timer_list_contains "$name" "$live_timers" && timer_list_contains "$name" "$discovery_timers"; then
-      log "✗ [systemd-units] timer ownership conflict: $name is listed on live and discovery"
+
+    manifest_box="$(manifest_box_for "$name")" || {
+      log "✗ [systemd-units] cannot read scripts/systemd/UNITS_MANIFEST.tsv"
       return 1
-    elif timer_list_contains "$name" "$live_timers"; then
-      host="$LIVE_HOST"
-      class="$(timer_class_for "$name" "$live_timers")"
-    elif timer_list_contains "$name" "$discovery_timers"; then
-      host="$DISCOVERY_HOST"
-      class="$(timer_class_for "$name" "$discovery_timers")"
-    else
-      log "✗ [systemd-units] $name not registered in smoke-audit-timers.sh (no owning box) — installed but NOT enabled; register its box + redeploy"
+    }
+    live_listed=0; discovery_listed=0
+    timer_list_contains "$name" "$live_timers" && live_listed=1
+    timer_list_contains "$name" "$discovery_timers" && discovery_listed=1
+
+    if [ -z "$manifest_box" ]; then
+      log "✗ [systemd-units] $name not registered in scripts/systemd/UNITS_MANIFEST.tsv (no owning box) — installed but NOT enabled; add a manifest row + redeploy"
       install_and_verify_systemd_unit "$LIVE_HOST" "$name" none || return 1
       install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" none || return 1
       units_failed=1
       continue
     fi
-    case "$class" in
-      SAFE) enable_mode=now ;;
-      HEAVY|DENY)
-        if window_ok; then enable_mode=now; else enable_mode=schedule; fi
+
+    # A dual smoke-audit registration is valid only for an explicitly dual-box
+    # manifest row. `none` and system:* take their more specific classified-unit
+    # contradiction below; every other disagreement remains fail-closed.
+    if [ "$live_listed" -eq 1 ] && [ "$discovery_listed" -eq 1 ] && [ "$manifest_box" != both ] && [ "$manifest_box" != none ] && [ "$manifest_box" != system:live ] && [ "$manifest_box" != system:discovery ]; then
+      log "✗ [systemd-units] timer ownership conflict: $name is listed on live and discovery (manifest box=$manifest_box)"
+      return 1
+    fi
+
+    case "$manifest_box" in
+      discovery)
+        if [ "$discovery_listed" -ne 1 ]; then
+          log "✗ [systemd-units] timer ownership mismatch: $name is manifest discovery but not listed by smoke-audit for discovery"
+          return 1
+        fi
+        class="$(timer_class_for "$name" "$discovery_timers")"
+        enable_mode="$(enable_mode_for_timer_class "$class")" || {
+          log "✗ [systemd-units] timer $name has invalid ownership class: ${class:-missing}"
+          return 1
+        }
+        install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" "$enable_mode" || return 1
+        ;;
+      live)
+        if [ "$live_listed" -ne 1 ]; then
+          log "✗ [systemd-units] timer ownership mismatch: $name is manifest live but not listed by smoke-audit for live"
+          return 1
+        fi
+        class="$(timer_class_for "$name" "$live_timers")"
+        enable_mode="$(enable_mode_for_timer_class "$class")" || {
+          log "✗ [systemd-units] timer $name has invalid ownership class: ${class:-missing}"
+          return 1
+        }
+        install_and_verify_systemd_unit "$LIVE_HOST" "$name" "$enable_mode" || return 1
+        ;;
+      both)
+        if [ "$live_listed" -ne 1 ] || [ "$discovery_listed" -ne 1 ]; then
+          log "✗ [systemd-units] timer ownership mismatch: $name is manifest both but not listed by smoke-audit for both live and discovery"
+          return 1
+        fi
+        class="$(timer_class_for "$name" "$live_timers")"
+        enable_mode="$(enable_mode_for_timer_class "$class")" || {
+          log "✗ [systemd-units] timer $name has invalid ownership class: ${class:-missing}"
+          return 1
+        }
+        install_and_verify_systemd_unit "$LIVE_HOST" "$name" "$enable_mode" || return 1
+        # A `both` unit produces up to TWO deferrals — one per host — and the
+        # per-host class may legitimately differ. Emit each QUEUED line NAMED
+        # with its host and `continue` out of the loop body, so the shared
+        # single-host block below never fires a second, unlabelled line for the
+        # same unit (which is what a bare fall-through did).
+        if [ "$enable_mode" = schedule ]; then
+          DEPLOY_QUEUED=1
+          nw="$(next_window_ts)"
+          echo "QUEUED: systemd-unit $name enable --now deferred on $LIVE_HOST ($class, unsafe window) next_window=$nw"
+          log "QUEUED: systemd-unit $name enable --now deferred on $LIVE_HOST ($class, unsafe window) next_window=$nw"
+        fi
+        class="$(timer_class_for "$name" "$discovery_timers")"
+        enable_mode="$(enable_mode_for_timer_class "$class")" || {
+          log "✗ [systemd-units] timer $name has invalid ownership class: ${class:-missing}"
+          return 1
+        }
+        install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" "$enable_mode" || return 1
+        if [ "$enable_mode" = schedule ]; then
+          DEPLOY_QUEUED=1
+          nw="$(next_window_ts)"
+          echo "QUEUED: systemd-unit $name enable --now deferred on $DISCOVERY_HOST ($class, unsafe window) next_window=$nw"
+          log "QUEUED: systemd-unit $name enable --now deferred on $DISCOVERY_HOST ($class, unsafe window) next_window=$nw"
+        fi
+        continue
+        ;;
+      none)
+        if [ "$live_listed" -eq 1 ] || [ "$discovery_listed" -eq 1 ]; then
+          log "✗ [systemd-units] timer ownership contradiction: $name is manifest none but classified by smoke-audit"
+          return 1
+        fi
+        install_and_verify_systemd_unit "$LIVE_HOST" "$name" none || return 1
+        install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" none || return 1
+        continue
+        ;;
+      system:live|system:discovery)
+        if [ "$live_listed" -eq 1 ] || [ "$discovery_listed" -eq 1 ]; then
+          log "✗ [systemd-units] timer ownership contradiction: $name is manifest $manifest_box (SYSTEM-scope, installed by hand with sudo) but classified by smoke-audit"
+          return 1
+        fi
+        log "= [systemd-units] $name is manifest $manifest_box — SYSTEM-scope unit lives in /etc/systemd/system and is installed by hand with sudo; the user-unit rail skips it (#1421)"
+        continue
         ;;
       *)
-        log "✗ [systemd-units] timer $name has invalid ownership class: ${class:-missing}"
+        log "✗ [systemd-units] $name has invalid manifest box: $manifest_box"
         return 1
         ;;
     esac
-    install_and_verify_systemd_unit "$host" "$name" "$enable_mode" || return 1
+
     if [ "$enable_mode" = schedule ]; then
       DEPLOY_QUEUED=1
       nw="$(next_window_ts)"
@@ -987,7 +1100,7 @@ print_plan() {
       code-sync)
         log "  [code-sync] would: box_git $LIVE_HOST + $DISCOVERY_HOST fetch+pull --ff-only; assert containment; NO restart (timers load on next fire)" ;;
       systemd-units)
-        log "  [systemd-units] would: install changed unit files; daemon-reload if changed; enable --now owned .timer only (never a .service, no --allow-restart gate)" ;;
+        log "  [systemd-units] would: install changed user-unit files; daemon-reload if changed; route ownership from UNITS_MANIFEST.tsv and SAFE/HEAVY/DENY class from smoke-audit; skip system:* rows entirely; enable --now owned .timer only (never a .service, no --allow-restart gate)" ;;
       ralph-live)
         log "  [ralph-live] would: box_git $LIVE_HOST fetch+pull --ff-only; assert HEAD==$MERGE_SHA;"
         if [ "$ALLOW_RESTART" -eq 1 ]; then

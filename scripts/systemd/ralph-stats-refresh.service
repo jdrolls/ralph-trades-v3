@@ -4,7 +4,7 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+WorkingDirectory=%h/live/ralph-trades-v3/engine
 # Explicit Environment= per CLAUDE.md gotcha #41 — EnvironmentFile alone
 # can silently fail to expose variables to child processes. PGPASSWORD is
 # what `psql` reads (POSTGRES_PASSWORD is for our Python client).
@@ -13,7 +13,7 @@ Environment=PGPORT=5432
 Environment=PGUSER=ralph
 Environment=PGPASSWORD=ralph
 Environment=PGDATABASE=ralph
-EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
 # CONCURRENTLY does not lock the view, so this is safe during market hours.
 # psql exits non-zero if the view is missing; that surfaces in journal as
 # "relation does not exist" rather than failing silently.

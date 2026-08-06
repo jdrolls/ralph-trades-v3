@@ -1,0 +1,6 @@
+[Unit]
+Description=Ralph Engine Failure Pager - Crash Alert Hook
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/notify-engine-failure.sh ralph-engine.service

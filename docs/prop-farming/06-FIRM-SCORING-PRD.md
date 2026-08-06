@@ -144,7 +144,7 @@ log_telegram("firm_score: {scored} scored, {errors} errors, {pending} remaining"
 
 ### 5.2 Systemd units
 
-**`scripts/ralph-firm-score.service`** (user-level):
+**`scripts/systemd/ralph-firm-score.service`** (user-level):
 ```ini
 [Unit]
 Description=Ralph multi-firm winner scoring
@@ -165,7 +165,7 @@ StandardOutput=journal
 StandardError=journal
 ```
 
-**`scripts/ralph-firm-score.timer`:**
+**`scripts/systemd/ralph-firm-score.timer`:**
 ```ini
 [Unit]
 Description=Nightly firm-score sweep

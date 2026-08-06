@@ -10,16 +10,16 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3
+WorkingDirectory=%h/live/ralph-trades-v3
 # fail-loud on missing .env (Cato L2 finding from F2 close-out, copied verbatim
 # from forward-test-bench-refresh.service): the leading `-` prefix would have
 # made systemd ignore the missing env file and let the wrapper start without
 # TELEGRAM_BOT_TOKEN, producing silent runs. NO LEADING DASH.
-EnvironmentFile=/home/administrator/live/ralph-trades-v3/.env
+EnvironmentFile=%h/live/ralph-trades-v3/.env
 # Wrapper script applies gotcha #81 pattern (EXIT_CODE=0; cmd || EXIT_CODE=$?)
 # so a non-zero exit from forward_test_weekly_digest.ts produces a FAILED
 # Telegram alert (ISC-91 — silent cron failure is the worst mode).
-ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/forward-test-weekly-digest-wrapper.sh
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/forward-test-weekly-digest-wrapper.sh
 # Digest is read-only (one psql aggregate over forward_test_bench, one JSONL
 # tail-read, one Telegram POST, one Markdown write). 600s ceiling is generous;
 # expected runtime is <5s steady-state.

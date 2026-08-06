@@ -9,11 +9,11 @@ Type=oneshot
 # funnel host, which reaches the authoritative Postgres. Per issue #427: NO
 # `User=` directive in a --user unit (it fails the supplementary-groups syscall,
 # status=216/GROUP). Reads DB + Telegram creds directly from engine/.env.
-WorkingDirectory=/root/live/ralph-trades-v3
+WorkingDirectory=%h/live/ralph-trades-v3
 # No leading `-` — a missing engine/.env must fail loud (it holds TELEGRAM creds
 # and POSTGRES_PASSWORD; a silent watchdog with no alert channel is worthless).
-EnvironmentFile=/root/live/ralph-trades-v3/engine/.env
-ExecStart=/bin/bash /root/live/ralph-trades-v3/scripts/funnel_freshness_watchdog.sh
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/funnel_freshness_watchdog.sh
 TimeoutStartSec=120
 
 [Install]

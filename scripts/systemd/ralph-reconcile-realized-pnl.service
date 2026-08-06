@@ -7,9 +7,9 @@ After=network.target postgresql.service ralph-link-roundtrip.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
-EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
-ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/reconcile-realized-pnl-wrapper.sh
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/reconcile-realized-pnl-wrapper.sh
 # 1200s outer cap; the wrapper's own `timeout` (RECONCILE_REALIZED_PNL_TIMEOUT, default 900s)
 # yields a clean 124 first. Reconciling a single day's closed cohort is fast; the cap is a
 # hung-DB backstop, not a real budget.

@@ -4,9 +4,9 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
-EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
-ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/link-roundtrip-wrapper.sh
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/link-roundtrip-wrapper.sh
 # 1800s outer cap; the wrapper's own `timeout` (LINK_ROUNDTRIP_TIMEOUT, default 1800s)
 # yields a clean 124 first. The linker over the small bench cohort is fast; the cap is a
 # hung-DB backstop, not a real budget.

@@ -59,6 +59,20 @@ unset RALPH_BOX
 [[ "$RESULT" == "discovery" ]] || die "RALPH_BOX=discovery must override detection; got: $RESULT"
 ok "discovery RALPH_BOX override wins"
 
+# The closed set of manifest box values is DERIVED from check-units-manifest.sh,
+# never re-typed here. This file used to carry its own hardcoded copy, so adding
+# `system:live` in the checker left this suite asserting the old vocabulary and
+# failing a manifest the checker accepted — the same two-registries/divergent-
+# vocabulary trap #1421 fixed between the manifest and the deploy rail. Extraction
+# failure is fatal, not a silent fallback.
+VALID_BOX_PATTERN="|$(
+    sed -n 's/^[[:space:]]*\(discovery|live|both|none[^)]*\))[[:space:]]*;;.*$/\1/p' \
+        "$REPO_ROOT/scripts/check-units-manifest.sh" | head -1
+)|"
+[[ "$VALID_BOX_PATTERN" == "|discovery|live|both|none"*"|" ]] \
+    || die "could not derive the valid box set from check-units-manifest.sh (got '$VALID_BOX_PATTERN')"
+ok "valid manifest box set derived from the checker: ${VALID_BOX_PATTERN//|/ }"
+
 CATCHUP_DISCOVERY=0
 while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -z "${line//[[:space:]]/}" || "$line" == \#* ]] && continue
@@ -67,8 +81,8 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     [[ "$FIELD_COUNT" == "3" ]] || die "manifest row must have exactly 3 tab-separated fields: $line"
 
     IFS=$'\t' read -r unit box reason <<< "$line"
-    [[ "$box" == "discovery" || "$box" == "live" || "$box" == "both" || "$box" == "none" ]] \
-        || die "manifest row has invalid box '$box': $line"
+    [[ "$VALID_BOX_PATTERN" == *"|$box|"* ]] \
+        || die "manifest row has invalid box '$box' (valid: ${VALID_BOX_PATTERN//|/ }): $line"
     [[ -f "$REPO_ROOT/scripts/systemd/$unit" ]] \
         || die "manifest unit does not exist: $unit"
     [[ -n "$reason" ]] || die "manifest row has empty reason: $line"

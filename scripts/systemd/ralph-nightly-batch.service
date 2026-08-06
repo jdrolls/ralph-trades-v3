@@ -10,10 +10,10 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+WorkingDirectory=%h/live/ralph-trades-v3/engine
 # Dash prefix = optional: the unit still starts if .env is absent (creds fail-safe).
-EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
-ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/nightly-batch.sh
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/nightly-batch.sh
 # Cap must EXCEED the sum of the per-job timeouts (the sequential worst case), or
 # systemd SIGTERMs the batch mid-run before the last jobs get their full budget.
 # Envelope = backfill 1800 + link 900 + exec-verify 3900 + archetype 600 +

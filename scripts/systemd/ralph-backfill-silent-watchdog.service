@@ -20,15 +20,15 @@ Type=oneshot
 # dora-legacy when this unit was authored under PR #229/#427). This checked-in
 # copy had drifted from the installed ~/.config/systemd/user/ unit — paths below
 # now match the actual production install.
-WorkingDirectory=/home/ubuntu/live/ralph-trades-v3
-EnvironmentFile=-/home/ubuntu/live/ralph-trades-v3/engine/.env
+WorkingDirectory=%h/live/ralph-trades-v3
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
 # Destination override (2026-07-30): this alert (active_instrument_cache_unhealthy)
 # routes to the dedicated "Dora Media Ops" chat, not the shared Ralph "Jarvis" alert
 # chat from engine/.env. Environment= wins over EnvironmentFile= for the same key
 # because it is declared after it.
 Environment=TELEGRAM_BOT_TOKEN=8735835976:AAGiLb4qIjE40OpK0sAxDEr6-w86OhapT_k
 Environment=TELEGRAM_CHAT_ID=-5402462690
-ExecStart=/bin/bash /home/ubuntu/live/ralph-trades-v3/scripts/backfill_silent_watchdog.sh
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/backfill_silent_watchdog.sh
 TimeoutStartSec=120
 
 [Install]

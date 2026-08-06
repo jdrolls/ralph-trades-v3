@@ -4,9 +4,9 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
-EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
-ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/execution-verify-wrapper.sh
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/execution-verify-wrapper.sh
 # 3600s outer cap; the wrapper's own `timeout` (EXECUTION_VERIFY_TIMEOUT,
 # default 3600s) yields a clean 124 first. Per-seat verify over the small live
 # fleet is fast; the cap is a hung-DB backstop, not a real budget.
