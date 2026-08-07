@@ -144,6 +144,29 @@ grep -Fq 'FORWARD-TEST COVERAGE GAP' "$WORK/curl.log" || die "Case2b — coverag
 ! grep -Fq 'forward-test-bench-refresh FAILED' "$WORK/curl.log" || die "Case2b — generic failure Telegram sent for coverage gap"
 ok "Case2b — coverage gap completes downstream catalog and allocator work before reporting exit 7"
 
+# #1099 safety-guard refusals are loud and non-zero, but their no-write contract
+# permits the downstream read-only catalog verification and allocator work.
+set +e
+run_case 8 0 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 8 ] || die "Case2c — guard refusal should propagate exit 8 after downstream work (got $RC)"
+grep -Fq 'archetype_catalog_export.py' "$WORK/bun.log" || die "Case2c — catalog export was not invoked after guard refusal"
+grep -Fq 'archetype_catalog_snapshot.py' "$WORK/bun.log" || die "Case2c — catalog snapshot was not invoked after guard refusal"
+grep -Fq 'archetype_catalog_sync.py' "$WORK/bun.log" || die "Case2c — catalog sync was not invoked after guard refusal"
+grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case2c — allocator was not invoked after guard refusal"
+grep -Fq 'SAFETY-GUARD REFUSAL' "$WORK/curl.log" || die "Case2c — guard-refusal Telegram missing"
+ok "Case2c — guard refusal completes read-only downstream work before reporting exit 8"
+
+# Generic systemic failures remain an immediate hard stop; only exit 8 is deferred.
+set +e
+run_case 5 0 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 5 ] || die "Case2d — systemic refresh failure should propagate exit 5 (got $RC)"
+! grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case2d — allocator ran after systemic refresh failure"
+ok "Case2d — systemic refresh failure still skips allocator"
+
 # The allocator remains mandatory after successful content verification.
 set +e
 run_case 0 42 0 0 0 0 >/dev/null 2>&1
@@ -155,6 +178,16 @@ grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case3 — allo
 grep -Fq 'evidence-velocity-allocator FAILED' "$WORK/curl.log" || die "Case3 — allocator failure Telegram missing"
 ! grep -Fq -- '--apply' "$WORK/bun.log" || die "Case3 — failure path must never invoke --apply"
 ok "Case3 — allocator failure sends named Telegram and fails service"
+
+# Allocator failure remains more actionable than the deferred no-write guard signal.
+set +e
+run_case 8 42 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 42 ] || die "Case3b — allocator failure must outrank deferred guard refusal (got $RC)"
+grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case3b — allocator was not invoked after guard refusal"
+grep -Fq 'evidence-velocity-allocator FAILED' "$WORK/curl.log" || die "Case3b — allocator failure Telegram missing"
+ok "Case3b — allocator failure is not masked by deferred guard refusal"
 
 # Every canonical verification stage is a hard gate; no stale plan may be recorded after it fails.
 for case_name in export snapshot validation hash; do
