@@ -11,7 +11,7 @@
 // WHAT IT DOES:
 //   - Subscribes to Account.ExecutionUpdate for EVERY account (no filtering).
 //   - On each fill: logs to NT Output tab, appends to local CSV, POSTs JSON
-//     to dora:8900/fills over Tailscale. Primary URL uses MagicDNS; falls
+//     to ralph-live:8900/fills over Tailscale. Primary URL uses MagicDNS; falls
 //     back to Tailscale IP if DNS fails.
 //   - Subscribes to Account.AccountItemUpdate for cash/net-liq/PnL fields,
 //     buffers latest values per account, POSTs an /account_snapshot every
@@ -53,19 +53,23 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION   = "v2026-07-30-issue1354-fill-identity-dedupe";
-        // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from dora .env
+        private const string ADDON_VERSION   = "v2026-08-07-issue1500-snapshot-seed";
+        // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from ralph-live .env
         private const string AUTH_TOKEN      = "ba73e9204e28040cae9de0903aa8fdd55760c6e6cabb99e9f8c7a45ced8f10a1";
-        private const string WEBHOOK_PRIMARY = "http://dora:8900/fills";
-        private const string WEBHOOK_FALLBACK= "http://100.82.174.29:8900/fills";
+        // Endpoints target ralph-live (money-path box since the dora split).
+        // The old dora hostnames/IP (100.82.174.29) point at the RETIRED box —
+        // deploying them would silently drop every fill/snapshot/order event
+        // (drift caught 2026-08-07, issue #1500).
+        private const string WEBHOOK_PRIMARY = "http://ralph-live:8900/fills";
+        private const string WEBHOOK_FALLBACK= "http://100.92.182.40:8900/fills";
         // Account snapshot endpoints (issue #201) — same Bearer auth as /fills.
-        private const string SNAPSHOT_PRIMARY  = "http://dora:8900/account_snapshot";
-        private const string SNAPSHOT_FALLBACK = "http://100.82.174.29:8900/account_snapshot";
+        private const string SNAPSHOT_PRIMARY  = "http://ralph-live:8900/account_snapshot";
+        private const string SNAPSHOT_FALLBACK = "http://100.92.182.40:8900/account_snapshot";
         // Order-event endpoints (issue #752) — captures OrderUpdate state
         // transitions (submit/accept of the bracket stop/TP legs) so the
         // entry-fill → stop-placement gap is measured directly. Same Bearer auth.
-        private const string ORDER_PRIMARY   = "http://dora:8900/order_update";
-        private const string ORDER_FALLBACK  = "http://100.82.174.29:8900/order_update";
+        private const string ORDER_PRIMARY   = "http://ralph-live:8900/order_update";
+        private const string ORDER_FALLBACK  = "http://100.92.182.40:8900/order_update";
         // ───────────────────────────────────────────────────────────────────────
 
         // Session-end grid export at 16:05 ET
@@ -235,6 +239,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         private void TrySubscribeAccount(Account acct)
         {
             if (acct == null) return;
+            bool added = false;
             lock (_subscribed)
             {
                 if (_subscribed.Add(acct))
@@ -243,7 +248,70 @@ namespace NinjaTrader.NinjaScript.AddOns
                     acct.AccountItemUpdate += OnAccountItemUpdate;  // issue #201
                     acct.OrderUpdate       += OnAccountOrder;       // issue #752
                     Log($"Subscribed account={acct.Name}");
+                    added = true;
                 }
+            }
+            // issue #1500: seed the snapshot buffer at subscribe time. Event-only
+            // seeding left idle accounts dark after every NT restart — an account
+            // that never fires AccountItemUpdate never enters _snapshots and the
+            // 60s timer never posts it (observed: APEX 0059 dark 645 min on
+            // 2026-08-07 across three NT restarts while active peers resumed).
+            if (added) TrySeedSnapshot(acct, refreshExisting: false);
+        }
+
+        // issue #1500: seed or refresh _snapshots from the account's CURRENT
+        // values via Account.Get(). Two callers:
+        //   - TrySubscribeAccount (seed): idle accounts post from the first
+        //     timer fire instead of waiting for an AccountItemUpdate that may
+        //     never come.
+        //   - FireAccountSnapshots (refresh): idle-but-connected accounts get
+        //     re-read each tick, so the #253 staleness guard only fires on
+        //     genuinely dead feeds (its BX103090-04 target), not quiet accounts.
+        // Never seeds zeros — a not-yet-ready connection reads 0.0 from Get(),
+        // and dora treats CashValue as broker truth (a $0 snapshot on a funded
+        // account would read as blown). A refresh only runs while the account's
+        // connection reports Connected.
+        private void TrySeedSnapshot(Account acct, bool refreshExisting)
+        {
+            if (acct == null || string.IsNullOrEmpty(acct.Name)) return;
+            try
+            {
+                if (refreshExisting && acct.Connection?.Status != ConnectionStatus.Connected)
+                    return;
+                double cash   = acct.Get(AccountItem.CashValue,      Currency.UsDollar);
+                double netLiq = acct.Get(AccountItem.NetLiquidation, Currency.UsDollar);
+                if (cash == 0.0 || netLiq == 0.0) return; // not ready — retried next tick
+                double realized   = acct.Get(AccountItem.RealizedProfitLoss,   Currency.UsDollar);
+                double unrealized = acct.Get(AccountItem.UnrealizedProfitLoss, Currency.UsDollar);
+                double buyingPwr  = acct.Get(AccountItem.BuyingPower,          Currency.UsDollar);
+                bool seededNew;
+                lock (_snapshotLock)
+                {
+                    seededNew = !_snapshots.TryGetValue(acct.Name, out AccountSnapshot snap);
+                    if (seededNew)
+                    {
+                        snap = new AccountSnapshot();
+                        _snapshots[acct.Name] = snap;
+                    }
+                    else if (!refreshExisting)
+                    {
+                        return; // pure seed never overwrites event-driven values
+                    }
+                    snap.CashValue      = cash;
+                    snap.NetLiquidation = netLiq;
+                    snap.RealizedPnL    = realized;
+                    snap.UnrealizedPnL  = unrealized;
+                    if (buyingPwr != 0.0) snap.BuyingPower = buyingPwr;
+                    snap.LastUpdateUtc  = DateTime.UtcNow;
+                }
+                // Log seeds (rare, diagnostic); refreshes are silent — they fire
+                // every tick for every idle account and would flood the log.
+                if (seededNew)
+                    Log($"Seeded snapshot account={acct.Name} cash={cash} netLiq={netLiq} (issue #1500)");
+            }
+            catch (Exception ex)
+            {
+                Log($"SNAPSHOT_SEED_FAILED account={acct?.Name} err={ex.Message}");
             }
         }
 
@@ -483,6 +551,26 @@ namespace NinjaTrader.NinjaScript.AddOns
         // unrealized, and BuyingPower are nullable and may be omitted.
         private void FireAccountSnapshots()
         {
+            // issue #1500: before building rows, seed accounts that have never
+            // fired an AccountItemUpdate and refresh idle-but-connected accounts
+            // whose buffered values are older than ~1.5 ticks. Keeps active
+            // accounts event-driven while quiet accounts stay Get-driven, so the
+            // #253 staleness skip below only fires when refresh itself has been
+            // failing (disconnected / zero reads) — a genuinely dead feed.
+            List<Account> subscribedCopy;
+            lock (_subscribed) { subscribedCopy = new List<Account>(_subscribed); }
+            foreach (Account acct in subscribedCopy)
+            {
+                if (acct == null || string.IsNullOrEmpty(acct.Name)) continue;
+                bool needsSeedOrRefresh;
+                lock (_snapshotLock)
+                {
+                    needsSeedOrRefresh = !_snapshots.TryGetValue(acct.Name, out AccountSnapshot s)
+                        || (DateTime.UtcNow - s.LastUpdateUtc) > TimeSpan.FromSeconds(90);
+                }
+                if (needsSeedOrRefresh) TrySeedSnapshot(acct, refreshExisting: true);
+            }
+
             // Take a copy under lock so the POST loop never holds it.
             List<KeyValuePair<string, AccountSnapshot>> rows;
             lock (_snapshotLock)
