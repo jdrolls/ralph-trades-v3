@@ -166,7 +166,8 @@ WITH candidates AS (
   SELECT pfa.id, pfa.account_name, ...
          (SELECT COUNT(*) FROM nt_executions WHERE account = pfa.account_name) AS lifetime_fills,
          (SELECT MAX(nt_time)::date FROM nt_executions WHERE account = pfa.account_name) AS last_fill_date,
-         (SELECT COUNT(*) FROM nt_executions WHERE account = sa.name
+         (SELECT COUNT(*) FROM nt_executions
+          WHERE account = COALESCE(sa.broker_account_name, sa.name)
             AND nt_time >= NOW() - INTERVAL '7 days') AS sim_master_fills_7d
   FROM prop_farm_accounts pfa
   JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
@@ -177,6 +178,8 @@ SELECT * FROM candidates
 WHERE lifetime_fills = 0
    OR last_fill_date < CURRENT_DATE - INTERVAL '7 days';
 ```
+
+Broker-side `nt_executions.account` is keyed on `COALESCE(sa.broker_account_name, sa.name)`, not bare `sa.name`, so divergent broker names still match.
 
 When the result set is non-empty, the wrapper POSTs a Telegram message like:
 

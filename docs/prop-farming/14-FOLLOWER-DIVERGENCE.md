@@ -96,6 +96,89 @@ Key observations:
    SL filled $1 worse than the first (the entire slippage cost of the partial
    fill on a 1-contract micro).
 
+## `action_taken` vocabulary on `nt_rejection_events`
+
+Effective 2026-08-04 (ralph #1414):
+
+- `telegram_sent`: the naked-follower branch paged the operator.
+- `recorded_no_remediation`: a non-naked divergence was observed; no auto-flatten
+  applies because the sim is not flat, and no page is sent beyond the warning log.
+- `ct_closeposition_sent`, `ct_closeposition_failed`, and
+  `ct_closeposition_exception:*`: `auto_flatten_attempt` rows only.
+- Empty/NULL is a defect signal, not a benign default. Pre-2026-08-04 non-naked
+  rows legitimately may be empty, so historical queries must date-scope.
+
+## Account-name keying: broker-side tables use COALESCE(broker_account_name, name)
+
+The two tables the executor keys on the **sim master** — `nt_executions.account`
+and `nt_rejection_events.sim_account` — carry the broker-facing name, so consumers
+must join the same way:
+
+```sql
+AND ne.account = COALESCE(sa.broker_account_name, sa.name)
+```
+
+Verified live 2026-08-05: for `sim_accounts.id=70` both tables hold only the
+unhyphenated form (`nt_executions` 76 rows, `nt_rejection_events` 34 rows under
+`SimCT-Apex3`; zero rows under `SimCT-Apex-3`). `nt_account_snapshots` is **not**
+in this class — it has no `account` column and is keyed on `account_name`, the
+*follower*/prop account from `live_strategies.real_account_name`, so it needs no
+`sim_accounts` join at all.
+
+The one live deliberate divergence is `sim_accounts.id=70`: Ralph's canonical
+`SimCT-Apex-3` maps to NinjaTrader/CrossTrade's `SimCT-Apex3`. Do **not**
+"correct" `broker_account_name` to add the hyphen; NinjaTrader/CrossTrade genuinely
+uses the unhyphenated form. Under #1414 item 3, this convention fixed the
+fill-parity query in `engine/src/jobs/fill_parity_check.py`, the sim-master-fill
+subquery in `scripts/check_copy_trade_silent.ts`, and its operator-runbook copy in
+`docs/prop-farming/14-NEW-ACCOUNT-CHECKLIST.md`. The source guard
+`engine/tests/test_1414_sim_account_join_convention.py` keeps bare-`sa.name`
+broker-side joins from returning.
+
+## Backfill review of the 817 pre-2026-08-04 divergence events (#1414 item 5)
+
+This review answers #1414 item 5 and needs no code, but living only in a GitHub
+comment made it invisible to the repo.
+
+**Counts are an as-of-2026-08-04 snapshot; the population is still growing.**
+Re-probed 2026-08-05 the total was **833** (`telegram_sent` 527 across 30
+strategies, through 2026-08-05). The load-bearing figure — the 306 empty-`action_taken`
+rows spanning 2026-07-13→2026-08-03 — was unchanged, as was the zero-bench result.
+Reproduce with:
+
+```sql
+SELECT CASE WHEN sa.role='bench' THEN 'bench' ELSE 'live' END AS cohort,
+       COALESCE(NULLIF(r.action_taken,''),'(empty)') AS act,
+       count(*) AS n, count(DISTINCT r.strategy_id) AS strategies,
+       min(r.detected_at)::date AS lo, max(r.detected_at)::date AS hi
+  FROM nt_rejection_events r
+  LEFT JOIN sim_accounts sa
+         ON r.sim_account = COALESCE(sa.broker_account_name, sa.name)
+ WHERE r.event_type='follower_divergence'
+ GROUP BY 1,2 ORDER BY 1,2;
+```
+
+- All 817 `follower_divergence` rows since 2026-05-04 are the **LIVE** cohort;
+  zero are bench rows.
+- 511 rows have `action_taken='telegram_sent'`: the naked
+  `sim_pos==0 && follower_pos!=0` class across 29 strategies, from 2026-05-04
+  through 2026-07-31. These paged an operator in real time; the missing control
+  was the daily attestation, not the alert.
+- 306 rows have empty `action_taken`: the non-naked class across 13 strategies,
+  from 2026-07-13 through 2026-08-03. This is the genuinely unobserved subset.
+  Its 2026-07-13 start aligns with #800 removing the routine non-naked page, so
+  the dark window is roughly three weeks, not the three months implied by the
+  issue title.
+- Sampling the live-seat subset found no missed fidelity bug. The concentration
+  is broker-side partial-fill/latency noise on Goat and Tradeify seats:
+  `SimCT-Goat-2` (82 rows), `SimCT-Tradeify-2` (71), `SimCT-Tradeify-3` (57),
+  `SimCT-Apex-1` (50), `SimCT-Tradeify-1` (47), and `SimCT-Goat-3` (46). This
+  is the self-resolving Cause A/C class documented in this playbook.
+- Two data-quality oddities are logged for follow-up and deliberately out of
+  scope here: a `follower_account` literal with an inline annotation
+  (`BX103090-02 (→ BX-M103090052061)`), and `SimCT-Goat-1` appearing under both
+  `GFTEEJONATHAN40240` and `GFTEEODJONATHAN40240` across a rename.
+
 ## Why we keep `RALPH_AUTO_FLATTEN_FOLLOWER_DIVERGENCE=false`
 
 Documented decision per issue #326 acceptance criteria:
