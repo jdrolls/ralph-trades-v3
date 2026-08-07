@@ -16,7 +16,7 @@ Key difference from Tradovate:
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Literal, Optional
 
 from src.crosstrade.client import CrossTradeClient, CrossTradeTimeoutError
@@ -31,6 +31,8 @@ _MONTH_CODES = {
 
 # Futures expiry cycles per instrument family
 _QUARTERLY = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K", "NKD", "SR3", "PA", "HE", "LE", "GF", "6A", "6B", "6C", "6E", "6J", "6S", "6N", "6M", "M6A", "M6B", "M6E"}
+# Equity-index futures expire on the third Friday; roll Tuesday of expiry week (#1454).
+_INDEX_THIRD_FRIDAY = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K", "NKD"}
 _BIMONTHLY = {"GC", "MGC"}          # Gold: Feb/Apr/Jun/Aug/Dec (see _BIMONTHLY_MONTHS)
 _SILVER = {"SI", "SIL"}             # Silver: Mar/May/Jul/Sep/Dec (H/K/N/U/Z)
 _COPPER = {"HG", "MHG"}             # Copper: Mar/May/Jul/Sep/Dec (H/K/N/U/Z) — same metals cycle as silver
@@ -63,6 +65,12 @@ _MONTHLY_EARLY_ROLL_DAYS = {
 }
 
 
+def _third_friday(year: int, month: int) -> date:
+    """Return the third Friday of *month*."""
+    first = date(year, month, 1)
+    return first + timedelta(days=(4 - first.weekday()) % 7 + 14)
+
+
 def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None) -> str:
     """Get NinjaTrader-style 'MM-YY' for the front-month contract.
 
@@ -71,8 +79,9 @@ def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None)
     Roll conventions differ by settlement type:
     - Physically-delivered commodities (metals, energy) roll before the delivery
       month because first notice day is the last business day of the prior month.
-    - Financially-settled index futures roll after the 14th of the delivery month,
-      approximating their third-Friday expiry.
+    - Equity-index futures roll on Tuesday of expiry week, three calendar days
+      before their third-Friday expiry.
+    - Other quarterly futures retain the historical after-the-14th convention.
     """
     if ref_date is None:
         ref_date = datetime.utcnow()
@@ -118,8 +127,11 @@ def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None)
                 exp_month = vm - 1
                 expired = month > exp_month or (month == exp_month and day > roll_day)
         else:
-            # Financially-settled index futures expire near the third Friday of delivery month.
-            expired = month > vm or (month == vm and day > 14)
+            if base_symbol in _INDEX_THIRD_FRIDAY:
+                expired = ref_date.date() >= _third_friday(ref_date.year, vm) - timedelta(days=3)
+            else:
+                # Preserve the historical rule for non-index quarterly futures.
+                expired = month > vm or (month == vm and day > 14)
 
         if not expired:
             return f"{vm:02d}-{year:02d}"
