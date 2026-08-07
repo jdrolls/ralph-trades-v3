@@ -27,6 +27,7 @@ const deployedRow: CandidateLeaderboardRow = {
   instrument_id: 'CL.v.0',
   winner_mode: 'pa',
   sl_floor_status: 'pass',
+  edge_status: 'edge_validated',
   profit_factor: '1.85',
   max_drawdown: '-1200.5',
   best_session: 'RTH',
@@ -75,6 +76,7 @@ const undeployedStaleRow: CandidateLeaderboardRow = {
   instrument_id: 'YM.v.0',
   winner_mode: 'eval',
   sl_floor_status: 'pass',
+  edge_status: 'discovered',
   profit_factor: null,
   max_drawdown: null,
   best_session: 'GLOBEX',
@@ -147,6 +149,7 @@ describe('toCandidateEntry — structured gates object (ISC-2)', () => {
     expect(e.pa_score).toBe(91.2);
     expect(e.account_size).toBe(50000);
     expect(e.sl_floor_status).toBe('pass');
+    expect(e.edge_status).toBe('edge_validated');
     expect(e.live_seat_count).toBe(2);
     expect(typeof e.pa_score).toBe('number');
   });

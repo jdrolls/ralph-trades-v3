@@ -537,6 +537,11 @@ export interface CandidateEntry {
   strategy_type_id: string;
   instrument_id: string;
   winner_mode: string | null;
+  // #1486: L1 edge verdict passthrough from candidate_leaderboard.edge_status.
+  // The view default-excludes edge_rejected/edge_rejected_final, so this is
+  // 'discovered' (not yet decided) or 'edge_validated'. Optional so a dashboard
+  // build stays green against an API that predates the column.
+  edge_status?: string | null;
   profit_factor: number | null;
   max_drawdown: number | null;
   eval_score: number | null;
