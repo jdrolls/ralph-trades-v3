@@ -146,6 +146,16 @@ def _coerce_max_entries_per_day(parameters: Optional[dict]) -> int:
 # raises IBKRFeed.MAX_BARS_PER_INSTRUMENT so this wider request is not silently
 # truncated by the ring-buffer cap — validation proved raising the cap alone is
 # NOT sufficient (the request size is the binding constraint).
+#
+# #1448: the original floor of 500 left 1m strategies on only ~1000 bars (via
+# max(500, 1000*1)). 1000 1m bars ≈ 16.7 hours — enough for indicator warmup
+# but not for the rolling statistics to converge to the backtester's multi-month
+# baseline. Strategy 467 (bb_squeeze NQ.v.0) produced a phantom Buy on
+# 2026-08-05 because its ATR(50) ratio and BB bandwidth, computed over a ~16h
+# trailing window, diverged from the full-history values at the same timestamp.
+# Raising the floor to 3000 gives 1m strategies ~50 hours of depth, matching
+# the time-equivalent depth that validated the 5m fix (5000 1m bars → 1000 5m
+# bars → same ~83h window, well within MAX_BARS_PER_INSTRUMENT=5000).
 # #578 (Forge LOW-1): single source of truth for timeframe -> minutes. Must
 # stay key-aligned with StrategyExecutor._TF_TO_OFFSET — a TF present there
 # but missing here would silently fall back to 1 minute and disable the
@@ -163,8 +173,10 @@ def _signal_window_bar_limit(base_tf: str) -> int:
     tf_minutes = _TF_MINUTES
     tf_mult = tf_minutes.get(base_tf, 1)
     # 1000 1m bars per base_tf-minute => 5m -> 5000, 15m -> 15000 (capped by
-    # MAX_BARS_PER_INSTRUMENT). Floor of 500 keeps 1m strategies unchanged.
-    return max(500, 1000 * tf_mult)
+    # MAX_BARS_PER_INSTRUMENT). Floor raised from 500 to 3000 (#1448) so 1m
+    # strategies get ~50h of depth — enough for rolling indicators to converge
+    # to backtester-equivalent values.
+    return max(3000, 1000 * tf_mult)
 
 
 # Issue #578: resampled higher-timeframe frames must not include the trailing
