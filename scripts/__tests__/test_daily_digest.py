@@ -465,16 +465,10 @@ class TelegramDigestTests(unittest.TestCase):
         self.assertEqual(3, daily_digest.telegram_length("📬a"))
 
     def test_send_telegram_surfaces_telegram_error_description(self):
-        error = urllib.error.HTTPError(
-            "https://api.telegram.org/bottest/sendMessage",
-            400,
-            "Bad Request",
-            {},
-            io.BytesIO(b'{"ok":false,"description":"message is too long"}'),
-        )
+        """notify() returning False → send_telegram raises RuntimeError."""
         with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "token", "TELEGRAM_CHAT_ID": "chat"}), \
-             mock.patch("daily_digest.urlrequest.urlopen", side_effect=error):
-            with self.assertRaisesRegex(RuntimeError, "message is too long"):
+             mock.patch("daily_digest.notify", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, r"Telegram delivery failed on part 1/1"):
                 daily_digest.send_telegram("short message")
 
     def test_send_telegram_posts_once_per_part(self):

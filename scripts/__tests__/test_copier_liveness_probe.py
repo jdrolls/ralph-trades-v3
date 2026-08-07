@@ -38,13 +38,21 @@ def _restore_module_globals():
         setattr(m, n, fn)
 
 
+_FAKE_MODULES = ("src.database.connection", "src.live._alert_dedup")
+
 try:
     import pytest  # noqa: E402
 
     @pytest.fixture(autouse=True)
     def _auto_restore_globals():
+        saved = {k: sys.modules.get(k) for k in _FAKE_MODULES}
         yield
         _restore_module_globals()
+        for k, orig in saved.items():
+            if orig is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = orig
 except ImportError:  # depless standalone run — the __main__ loop restores instead
     pass
 
@@ -207,10 +215,19 @@ def _install_fakes(seats, check_fn, fire_sequence, ct_fetch=None):
     fake_dedup = types.ModuleType("src.live._alert_dedup")
     calls = []
     fseq = list(fire_sequence)
-    def _fire(alert_type, subject, window):
+    def _classify(alert_type, subject, window):
         calls.append((alert_type, subject, window))
-        return fseq.pop(0) if fseq else True
-    fake_dedup.should_fire_sync = _fire
+        raw = fseq.pop(0) if fseq else True
+        # Backward-compat: True → "new", False → "suppressed"
+        if raw is True:
+            return "new"
+        if raw is False:
+            return "suppressed"
+        return raw
+    fake_dedup.classify_fire_sync = _classify
+    fake_dedup.record_fire_sync = lambda *a, **kw: None
+    fake_dedup.list_open_subjects_sync = lambda *a, **kw: []
+    fake_dedup.acknowledge_sync = lambda *a, **kw: None
     sys.modules["src.database.connection"] = fake_conn
     sys.modules["src.live._alert_dedup"] = fake_dedup
     m.load_funded_seats = lambda db, sid: seats
