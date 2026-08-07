@@ -691,8 +691,11 @@ router.get('/api/winners', async (c) => {
   const mode = c.req.query('mode');  // V5.1: Filter by winner_mode ('eval' or 'pa')
   // Fail closed by default: no persisted pass means a winner is not deployable.
   const includeSubfloor = c.req.query('include_subfloor') === 'true';
+  // #1488: same fail-closed doctrine as sl_floor_status — L1-rejected winners
+  // are not deployable and should not appear in the default listing.
+  const includeRejected = c.req.query('include_rejected') === 'true';
 
-  const cacheKey = `${status ?? '*'}|${mode ?? '*'}|${includeSubfloor}`;
+  const cacheKey = `${status ?? '*'}|${mode ?? '*'}|${includeSubfloor}|${includeRejected}`;
   const now = Date.now();
   const cached = _winnersCache.get(cacheKey);
   if (cached && now - cached.ts < WINNERS_CACHE_TTL) {
@@ -729,6 +732,12 @@ router.get('/api/winners', async (c) => {
 
   if (!includeSubfloor) {
     query = sql`${query} AND w.sl_floor_status = 'pass'`;
+  }
+
+  // #1488: exclude L1-rejected winners from the default listing. Same doctrine
+  // as #1460's sl_floor_status gate — a rejected winner is not deployable.
+  if (!includeRejected) {
+    query = sql`${query} AND w.edge_status IS DISTINCT FROM 'edge_rejected' AND w.edge_status IS DISTINCT FROM 'edge_rejected_final'`;
   }
 
   query = sql`${query} ORDER BY w.created_at DESC LIMIT 100`;
