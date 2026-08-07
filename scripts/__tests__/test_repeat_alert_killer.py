@@ -18,6 +18,7 @@ import json
 import re
 import sys
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -32,9 +33,9 @@ import repeat_alert_killer as rak  # noqa: E402
 NOW = datetime(2026, 7, 28, 9, 0, tzinfo=timezone.utc)
 
 
-def fire(alert_type, subject_id, severity, days_ago, *, delivered=True, source="probe.py", hours=0):
+def fire(alert_type, subject_id, severity, days_ago, *, delivered=True, source="probe.py", hours=0, minutes=0, seconds=0):
     """One alert_fires row in the tuple shape psycopg2 returns."""
-    fired_at = NOW - timedelta(days=days_ago, hours=hours)
+    fired_at = NOW - timedelta(days=days_ago, hours=hours, minutes=minutes, seconds=seconds)
     return (alert_type, subject_id, severity, fired_at, delivered, source)
 
 
@@ -178,13 +179,16 @@ class FakeGh:
 
 
 class GroupingTests(unittest.TestCase):
+    # These pre-#1447 tests isolate legacy grouping semantics, not production gates.
+    ISOLATED_GATES = dict(min_distinct_days=0, max_fires_per_minute=0, severities=None)
+
     def test_groups_by_type_subject_severity_and_applies_threshold(self):
         rows = [
             *[fire("engine-stopped", "global", "CRITICAL", d) for d in range(5)],
             *[fire("stale-bar", "ES", "WARNING", d) for d in range(4)],
             *[fire("quiet", "x", "INFO", d) for d in range(3)],  # exactly 3 -> below "> 3"
         ]
-        found = rak.group_fires(rows, threshold=3)
+        found = rak.group_fires(rows, threshold=3, **self.ISOLATED_GATES)
         self.assertEqual(
             [("engine-stopped", "global", 5), ("stale-bar", "ES", 4)],
             [(c.alert_type, c.subject_id, c.fires) for c in found],
@@ -195,7 +199,7 @@ class GroupingTests(unittest.TestCase):
             *[fire("flap", "seat-1", "CRITICAL", d) for d in range(4)],
             *[fire("flap", "seat-1", "WARNING", d, hours=1) for d in range(5)],
         ]
-        found = rak.group_fires(rows, threshold=3)
+        found = rak.group_fires(rows, threshold=3, **self.ISOLATED_GATES)
         self.assertEqual([("WARNING", 5), ("CRITICAL", 4)], [(c.severity, c.fires) for c in found])
 
     def test_rollups_counts_histogram_and_sources(self):
@@ -205,7 +209,7 @@ class GroupingTests(unittest.TestCase):
             fire("noisy", "seat-9", "WARNING", 1, delivered=False, source="b.py"),
             fire("noisy", "seat-9", "WARNING", 0, delivered=False, source="a.sh"),
         ]
-        found = rak.group_fires(rows, threshold=3)
+        found = rak.group_fires(rows, threshold=3, **self.ISOLATED_GATES)
         self.assertEqual(1, len(found))
         item = found[0]
         self.assertEqual(4, item.fires)
@@ -225,20 +229,20 @@ class GroupingTests(unittest.TestCase):
             *[fire("big", "b", "INFO", d) for d in range(9)],
             *[fire("mid", "m", "INFO", d) for d in range(6)],
         ]
-        self.assertEqual(["big", "mid", "small"], [c.alert_type for c in rak.group_fires(rows, threshold=3)])
+        self.assertEqual(["big", "mid", "small"], [c.alert_type for c in rak.group_fires(rows, threshold=3, **self.ISOLATED_GATES)])
 
     def test_excludes_alert_types_case_insensitively(self):
         rows = [
             *[fire("repeat-alert-killer", "filed", "INFO", d) for d in range(6)],
             *[fire("real", "x", "INFO", d) for d in range(6)],
         ]
-        found = rak.group_fires(rows, threshold=3, exclude_alert_types=["Repeat-Alert-Killer"])
+        found = rak.group_fires(rows, threshold=3, exclude_alert_types=["Repeat-Alert-Killer"], **self.ISOLATED_GATES)
         self.assertEqual(["real"], [c.alert_type for c in found])
 
     def test_naive_timestamps_and_text_booleans_are_coerced(self):
         naive = NOW.replace(tzinfo=None)
         rows = [("t", "s", "warning", naive - timedelta(days=i), "t" if i else "f", "src") for i in range(5)]
-        item = rak.group_fires(rows, threshold=3)[0]
+        item = rak.group_fires(rows, threshold=3, **self.ISOLATED_GATES)[0]
         self.assertEqual("WARNING", item.severity)
         self.assertEqual(5, item.fires)
         self.assertEqual(4, item.delivered_fires)
@@ -246,8 +250,84 @@ class GroupingTests(unittest.TestCase):
 
     def test_threshold_is_a_parameter_not_a_constant(self):
         rows = [fire("t", "s", "INFO", d) for d in range(5)]
-        self.assertEqual(1, len(rak.group_fires(rows, threshold=4)))
-        self.assertEqual(0, len(rak.group_fires(rows, threshold=5)))
+        self.assertEqual(1, len(rak.group_fires(rows, threshold=4, **self.ISOLATED_GATES)))
+        self.assertEqual(0, len(rak.group_fires(rows, threshold=5, **self.ISOLATED_GATES)))
+
+
+class SpreadAndSeverityGateTests(unittest.TestCase):
+    def test_hand_built_candidate_defaults_effective_count_to_raw(self):
+        item = candidate(fires=11)
+        self.assertEqual((11, 0), (item.effective_fires, item.burst_suppressed_fires))
+
+    def test_burst_only_group_is_dropped_by_spread_gate(self):
+        rows = [fire("burst", "x", "CRITICAL", 0, seconds=i) for i in range(20)]
+        self.assertEqual([], rak.group_fires(rows))
+
+    def test_burst_collapse_arithmetic_and_disable_switches(self):
+        rows = (
+            [fire("burst", "x", "CRITICAL", 2, seconds=-i) for i in range(18)]
+            + [fire("burst", "x", "CRITICAL", 1, seconds=-i) for i in range(2)]
+            + [fire("burst", "x", "CRITICAL", 0, seconds=-i) for i in range(2)]
+        )
+        item = rak.group_fires(rows)[0]
+        self.assertEqual((6, 22, 16, 3), (item.effective_fires, item.fires, item.burst_suppressed_fires, item.distinct_days))
+        self.assertEqual(22, rak.group_fires(rows, max_fires_per_minute=0)[0].effective_fires)
+        single_day = [fire("single", "x", "CRITICAL", 0, seconds=i) for i in range(5)]
+        self.assertEqual(1, len(rak.group_fires(single_day, min_distinct_days=0, max_fires_per_minute=0)))
+
+    def test_live_daily_digest_shape_is_severity_dropped_and_collapses_to_22(self):
+        shape = [(7, 10, 2), (7, 225, 18), (6, 10, 2), (5, 10, 2), (5, 874, 9),
+                 (5, 875, 9), (2, 10, 3), (1, 10, 3), (0, 10, 3), (0, 1292, 18), (-1, 10, 3)]
+        rows = [fire("daily_digest", "global", "DIGEST", days, minutes=minute, seconds=-i)
+                for days, minute, count in shape for i in range(count)]
+        self.assertEqual([], rak.group_fires(rows))
+        item = rak.group_fires(rows, severities=None)[0]
+        self.assertEqual((72, 22, 7), (item.fires, item.effective_fires, item.distinct_days))
+
+    def test_spread_critical_and_warning_survive_but_info_does_not(self):
+        critical = [fire("overnight_follower_heartbeat_alert", "global", "CRITICAL", d, minutes=i)
+                    for d in range(9) for i in range(9)] + [fire("overnight_follower_heartbeat_alert", "global", "CRITICAL", 0, minutes=20+i) for i in range(4)]
+        warning = [fire("warn", "x", "WARNING", d) for d in range(4)]
+        info = [fire("archetype_verify_completed", "x", "INFO", d, minutes=i) for d in range(7) for i in range(2)]
+        found = rak.group_fires(critical + warning + info)
+        self.assertEqual(["overnight_follower_heartbeat_alert", "warn"], [c.alert_type for c in found])
+        self.assertEqual(85, found[0].effective_fires)
+        self.assertEqual(1, len(rak.group_fires(info, severities=(*rak.DEFAULT_ESCALATE_SEVERITIES, "INFO"))))
+
+    def test_ranking_uses_effective_count(self):
+        bursty = [fire("bursty", "x", "CRITICAL", d, seconds=-i) for d in range(3) for i in range(20)]
+        spread = [fire("spread", "x", "CRITICAL", d, minutes=i) for d in range(3) for i in range(8)]
+        self.assertEqual(["spread", "bursty"], [c.alert_type for c in rak.group_fires(bursty + spread)])
+
+    def test_severity_matching_is_case_insensitive(self):
+        rows = [fire("info", "x", "info", d) for d in range(4)]
+        self.assertEqual(1, len(rak.group_fires(rows, severities=["INFO"])))
+
+    def test_threshold_is_applied_after_burst_collapse(self):
+        rows = [fire("burst", "x", "CRITICAL", d, seconds=-i) for d in range(3) for i in range(10)]
+        self.assertEqual([], rak.group_fires(rows, threshold=6))
+        self.assertEqual(1, len(rak.group_fires(rows, threshold=6, max_fires_per_minute=0)))
+
+    def test_grouping_stats_audit_each_gate(self):
+        rows = (
+            [fire("info", "x", "INFO", d) for d in range(5)]
+            + [fire("low", "x", "CRITICAL", d) for d in range(3)]
+            + [fire("one-day", "x", "CRITICAL", 0, minutes=i) for i in range(4)]
+            + [fire("kept", "x", "CRITICAL", d, seconds=-i) for d in range(3) for i in range(5)]
+        )
+        found, stats = rak.group_fires_detailed(rows)
+        self.assertEqual(["kept"], [c.alert_type for c in found])
+        self.assertEqual((4, 1, 1, 1, 9), (stats.groups, stats.severity_dropped, stats.threshold_dropped, stats.spread_dropped, stats.burst_suppressed_fires))
+
+    def test_title_body_and_marker_use_effective_count(self):
+        item = replace(candidate(fires=22), effective_fires=6)
+        title = rak.build_issue_title(item, 7)
+        body = rak.build_issue_body(item, window_days=7, threshold=3, now=NOW)
+        self.assertIn("fired 6x", title)
+        self.assertIn("| Raw fires (uncollapsed) | 22 |", body)
+        self.assertIn("| Suppressed by burst collapse | 16 (max 2/minute) |", body)
+        self.assertIn("| Distinct days with >= 1 fire | 1 (floor: >= 3) |", body)
+        self.assertIn(rak.count_marker(6), body)
 
 
 class MarkerTests(unittest.TestCase):
@@ -577,7 +657,30 @@ class CliTests(unittest.TestCase):
     def test_defaults_match_the_issue_contract(self):
         args = rak.build_parser().parse_args([])
         self.assertEqual((7, 3, 5), (args.window_days, args.threshold, args.limit))
+        self.assertEqual((3, 2, None), (args.min_distinct_days, args.max_fires_per_minute, args.include_severity))
+        self.assertEqual(("CRITICAL", "WARNING"), rak.DEFAULT_ESCALATE_SEVERITIES)
         self.assertFalse(args.dry_run)
+
+    def test_include_severity_is_additive_and_all_is_an_escape_hatch(self):
+        self.assertEqual(["info"], rak.build_parser().parse_args(["--include-severity", "info"]).include_severity)
+        self.assertEqual(["info", "ALL"], rak.build_parser().parse_args(["--include-severity", "info", "--include-severity", "ALL"]).include_severity)
+
+    def test_main_resolves_include_severity_and_all(self):
+        rows = [fire("info", "x", "INFO", d) for d in range(4)]
+        captured = []
+        real_group = rak.group_fires_detailed
+
+        def capture(*args, **kwargs):
+            captured.append(kwargs["severities"])
+            return real_group(*args, **kwargs)
+
+        for flags, expected in ((["--include-severity", "info"], ("CRITICAL", "INFO", "WARNING")),
+                                (["--include-severity", "ALL"], None)):
+            with mock.patch.object(rak, "db_connect", return_value=FakeConn(rows)), \
+                 mock.patch.object(rak, "group_fires_detailed", side_effect=capture), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(0, rak.main(["--dry-run", *flags]))
+            self.assertEqual(expected, captured.pop())
 
     def test_main_reports_and_exits_1_when_the_table_is_unreadable(self):
         with mock.patch.object(rak, "gh_available", return_value=True), \
@@ -613,6 +716,30 @@ class CliTests(unittest.TestCase):
         self.assertTrue(conn.closed)
         self.assertTrue(conn.readonly)
         self.assertEqual((7, rak.DEFAULT_MAX_ROWS), conn.params)
+
+    def test_main_clamps_spread_gate_and_prints_parseable_filters(self):
+        rows = [fire("engine-stopped", "global", "CRITICAL", d, minutes=i) for d in range(2) for i in range(4)]
+        conn = FakeConn(rows)
+        buffer = io.StringIO()
+        with mock.patch.object(rak, "db_connect", return_value=conn), \
+             mock.patch.object(rak, "_run_gh", FakeGh()), \
+             contextlib.redirect_stdout(buffer):
+            self.assertEqual(0, rak.main(["--dry-run", "--window-days", "2", "--min-distinct-days", "5"]))
+        filters = next(line for line in buffer.getvalue().splitlines() if line.startswith("FILTERS:"))
+        for key in ("groups", "severity_dropped", "threshold_dropped", "spread_dropped", "burst_suppressed_fires", "escalate_severities", "min_distinct_days", "max_fires_per_minute"):
+            self.assertIn(f"{key}=", filters)
+        self.assertIn("min_distinct_days=2", filters)
+        self.assertIn("WOULD FILE type=engine-stopped", buffer.getvalue())
+
+    def test_json_summary_includes_filter_observability(self):
+        conn = FakeConn([fire("engine-stopped", "global", "CRITICAL", d) for d in range(4)])
+        buffer = io.StringIO()
+        with mock.patch.object(rak, "db_connect", return_value=conn), \
+             mock.patch.object(rak, "_run_gh", FakeGh()), \
+             contextlib.redirect_stdout(buffer):
+            self.assertEqual(0, rak.main(["--dry-run", "--json"]))
+        summary = json.loads(buffer.getvalue().splitlines()[-1])
+        self.assertEqual((1, ("CRITICAL", "WARNING")), (summary["groups"], tuple(summary["escalate_severities"])))
 
     def test_summary_line_shape_is_parseable_by_the_wrapper(self):
         gh = FakeGh()
