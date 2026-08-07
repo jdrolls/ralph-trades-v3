@@ -18,6 +18,7 @@ from __future__ import annotations
 import sys
 import os
 import re
+import math
 import argparse
 import json
 from datetime import datetime, date, timedelta, time as dtime
@@ -35,8 +36,11 @@ from sqlalchemy import bindparam, text
 from src.database.connection import SyncSessionLocal
 import execution_fidelity_evidence as fidelity_evidence
 from single_frame_price_sanity import (
+    assess_frozen_tick_frames,
     assess_single_frame_prices,
+    build_frozen_tick_findings,
     build_single_frame_findings,
+    print_frozen_tick_frames,
     print_single_frame_sanity,
 )
 from notify import notify  # noqa: E402
@@ -146,6 +150,12 @@ CATEGORY_ROSTER = (
 COPY_TRADE_WINDOW_PADDING_SECS = 120
 COPY_TRADE_EXTENDED_WINDOW_PADDING_SECS = 300
 COPY_TRADE_PNL_TOLERANCE_DOLLARS = 1.0
+
+# Issue #1413 — a paired source/mirror leg whose prices disagree by more than this many
+# DOLLARS (price delta x instrument point value) is a price-FRAME divergence, not copy
+# slippage. Real copy slippage on these seats is <=1-2 ticks; the 2026-07-31 GC seat
+# booked 3.9-7.4 points ($390-$740) per leg against a mirror that filled every leg.
+COPY_TRADE_PRICE_FRAME_DIVERGENCE_USD = 100.0
 
 # Point value per full price point. Used only by the post-market copy-trade
 # parity audit when reconstructing mirror P&L from nt_executions.
@@ -2989,6 +2999,29 @@ def _copy_trade_side_sign(side) -> int | None:
     return None
 
 
+def _copy_trade_pairing_side_sign(side) -> int | None:
+    """Side sign for #1413 fill PAIRING only — deliberately NOT the P&L helper.
+
+    ``nt_executions.side`` is Long/Short in production (verified 2026-08-03: 14298
+    Long / 14283 Short, zero Buy/Sell). Broker/CSV-shaped ``Buy``/``Sell`` synonyms are
+    accepted here so a price-frame divergence is still *detected* if that vocabulary
+    ever appears, but they are intentionally NOT taught to
+    ``_copy_trade_side_sign``: there an unknown side raises a reconstruction warning
+    that feeds ``missing_or_bad_mirror_fills``. Widening that helper would silently
+    disarm an existing guard on the money-path P&L reconstruction path, which is out
+    of scope for #1413.
+    """
+    sign = _copy_trade_side_sign(side)
+    if sign is not None:
+        return sign
+    side_s = str(side or "").strip().lower()
+    if side_s == "buy":
+        return 1
+    if side_s == "sell":
+        return -1
+    return None
+
+
 def reconstruct_copy_trade_mirror_pnl(fills: list[dict], instrument_root: str | None = None) -> dict:
     """Reconstruct mirror round-trip P&L from actual NT mirror executions.
 
@@ -3060,6 +3093,112 @@ def reconstruct_copy_trade_mirror_pnl(fills: list[dict], instrument_root: str | 
     return {
         "pnl": sum(rt["pnl"] for rt in roundtrips),
         "roundtrips": roundtrips,
+        "warnings": warnings,
+    }
+
+
+def detect_price_frame_divergence(
+    source_fills: list[dict],
+    mirror_fills: list[dict],
+    instrument_root: str | None = None,
+    pair_window_secs: float = 60.0,
+    threshold_usd: float = COPY_TRADE_PRICE_FRAME_DIVERGENCE_USD,
+) -> dict:
+    """Pair source and mirror legs by side+time and report price-frame disagreement."""
+    source_fills = source_fills or []
+    mirror_fills = mirror_fills or []
+    first_fill = next(iter(source_fills or mirror_fills), {})
+    root = _copy_trade_instrument_root(instrument_root or first_fill.get("instrument"))
+    point_value = COPY_TRADE_POINT_VALUE_BY_ROOT.get(root)
+    if point_value is None:
+        return {
+            "pairs": [],
+            "max_delta_usd": None,
+            "diverged": False,
+            "diverged_pair_count": 0,
+            "warnings": [f"missing point value for instrument root {root or '?'}"],
+        }
+    if not source_fills or not mirror_fills:
+        return {
+            "pairs": [],
+            "max_delta_usd": None,
+            "diverged": False,
+            "diverged_pair_count": 0,
+            "warnings": ["source or mirror fills are empty; price-frame divergence cannot be assessed"],
+        }
+
+    warnings = []
+
+    def _parse_fill(fill: dict, idx: int, label: str) -> dict | None:
+        try:
+            nt_time = _ts_naive(fill.get("nt_time"))
+        except (TypeError, ValueError):
+            warnings.append(f"invalid {label} fill timestamp at index {idx}")
+            return None
+        sign = _copy_trade_pairing_side_sign(fill.get("side"))
+        if sign is None:
+            warnings.append(f"invalid {label} fill side at index {idx}: {fill.get('side')}")
+            return None
+        try:
+            price = float(fill.get("price"))
+            quantity = abs(float(fill.get("quantity") or 0))
+        except (TypeError, ValueError):
+            warnings.append(f"invalid {label} fill price/quantity at index {idx}")
+            return None
+        if not math.isfinite(price) or not math.isfinite(quantity) or quantity <= 0:
+            warnings.append(f"invalid {label} fill price/quantity at index {idx}")
+            return None
+        return {
+            "idx": idx,
+            "nt_time": nt_time,
+            "sign": sign,
+            "price": price,
+            "side": fill.get("side"),
+        }
+
+    parsed_sources = [
+        parsed for idx, fill in enumerate(source_fills)
+        if (parsed := _parse_fill(fill, idx, "source")) is not None
+    ]
+    parsed_mirrors = [
+        parsed for idx, fill in enumerate(mirror_fills)
+        if (parsed := _parse_fill(fill, idx, "mirror")) is not None
+    ]
+    used_source_indices = set()
+    pairs = []
+    for mirror in sorted(parsed_mirrors, key=lambda fill: (fill["nt_time"], fill["idx"])):
+        candidates = []
+        for source in parsed_sources:
+            if source["idx"] in used_source_indices or source["sign"] != mirror["sign"]:
+                continue
+            delta_secs = abs((mirror["nt_time"] - source["nt_time"]).total_seconds())
+            if delta_secs <= pair_window_secs:
+                candidates.append((delta_secs, source["nt_time"], source["idx"], source))
+        if not candidates:
+            continue
+        _, _, _, source = min(candidates, key=lambda candidate: candidate[:3])
+        used_source_indices.add(source["idx"])
+        delta_price = mirror["price"] - source["price"]
+        delta_usd = abs(delta_price) * point_value
+        diverged = delta_usd > threshold_usd
+        pairs.append({
+            "side": mirror["side"],
+            "nt_time": mirror["nt_time"],
+            "source_nt_time": source["nt_time"],
+            "source_price": source["price"],
+            "mirror_price": mirror["price"],
+            "delta_price": delta_price,
+            "delta_usd": delta_usd,
+            "diverged": diverged,
+        })
+
+    max_delta_usd = max((pair["delta_usd"] for pair in pairs), default=None)
+    diverged_pair_count = sum(1 for pair in pairs if pair["diverged"])
+    return {
+        "pairs": pairs,
+        "max_delta_usd": max_delta_usd,
+        "diverged": diverged_pair_count > 0,
+        "diverged_pair_count": diverged_pair_count,
         "warnings": warnings,
     }
 
@@ -3585,6 +3724,7 @@ def build_copy_trade_parity_records(
             source_warnings = source_reconstructed["warnings"]
             source_missing_diagnostics = not source_diag_fills
         reconstructed = reconstruct_copy_trade_mirror_pnl(fills, root)
+        price_frame = detect_price_frame_divergence(source_diag_fills, fills, root)
         source_pnl = float(pos.get("realized_pnl") or 0.0)
         mirror_pnl = float(reconstructed["pnl"])
         if source_fill_pnl is not None:
@@ -3612,12 +3752,14 @@ def build_copy_trade_parity_records(
             or missing_or_bad_source_fills
             or missing_or_bad_mirror_fills
             or delayed_mirror_lifecycle
+            or price_frame["diverged"]
         )
         actionable_beyond_mirror_fills = (
             entry_suspect
             or sign_mismatch
             or missing_or_bad_source_fills
             or delayed_mirror_lifecycle
+            or price_frame["diverged"]
         )
         variance = (
             abs(diff) > pnl_tolerance
@@ -3689,6 +3831,10 @@ def build_copy_trade_parity_records(
             "fills": fills,
             "roundtrips": reconstructed["roundtrips"],
             "warnings": reconstructed["warnings"],
+            "missing_or_bad_mirror_fills": missing_or_bad_mirror_fills,
+            "price_frame_divergence": price_frame["diverged"],
+            "price_frame_max_delta_usd": price_frame["max_delta_usd"],
+            "price_frame_pairs": price_frame["pairs"],
             "fill_window_notes": [*fill_window_notes, *source_window_notes],
             "delayed_mirror_lifecycle": delayed_mirror_lifecycle,
             "source_missing_diagnostics": source_missing_diagnostics,
@@ -3712,6 +3858,18 @@ def build_copy_trade_parity_records(
         group["unmirrored_position_ids"] = [
             p["position_id"] for p in group["positions"] if not p["fills"]
         ]
+        group["price_frame_divergence_position_count"] = sum(
+            1 for p in group["positions"] if p.get("price_frame_divergence")
+        )
+        group["price_frame_max_delta_usd"] = max(
+            (
+                p["price_frame_max_delta_usd"]
+                for p in group["positions"]
+                if p.get("price_frame_max_delta_usd") is not None
+            ),
+            default=None,
+        )
+        group["terminal_amnesty_refused"] = False
         total_sign_mismatch = (
             abs(group["source_pnl"]) > pnl_tolerance
             and abs(group["mirror_pnl"]) > pnl_tolerance
@@ -3722,7 +3880,11 @@ def build_copy_trade_parity_records(
         mirror_telemetry_absent = group.pop("_mirror_telemetry_absent")
         mirror_account_status = group.pop("_mirror_account_status")
         mirror_account_blown_date = group.pop("_mirror_account_blown_date")
-        mirror_account_terminal = mirror_account_status in {"blown", "closed"}
+        mirror_fill_gap = any(
+            p.get("missing_or_bad_mirror_fills") for p in group["positions"]
+        )
+        mirror_account_status_terminal = mirror_account_status in {"blown", "closed"}
+        mirror_account_terminal = mirror_account_status_terminal and mirror_fill_gap
         group_fill_variance = (
             group["source_fill_pnl"] is not None
             and (
@@ -3760,6 +3922,13 @@ def build_copy_trade_parity_records(
                     "in the session; copy-trade parity cannot be attested"
                 )
             else:
+                if mirror_account_status_terminal and not mirror_fill_gap:
+                    group["terminal_amnesty_refused"] = True
+                    group["terminal_amnesty_refused_reason"] = (
+                        f"mirror account {group['mirror_account']} is {mirror_account_status} "
+                        "but executed every source leg (no missing mirror fills); divergence "
+                        "is NOT explained by the terminal account"
+                    )
                 group["kind"] = "F_COPY_TRADE_PNL_DIVERGENCE"
             records.append(group)
         elif has_variance:
@@ -4056,6 +4225,57 @@ def load_single_frame_price_sanity(db, target_date: date, sessions=8) -> dict:
         return empty
 
 
+def load_frozen_tick_frames(db, target_date: date) -> dict:
+    """Load target-day source fills and NT heartbeats for frozen-tick assessment.
+
+    This read-only supplement is best-effort: missing heartbeat telemetry remains
+    visibly unassessed and any loader failure must not abort the money-path audit.
+    """
+    empty = {
+        "cohorts": [], "frozen_fill_count": 0, "frozen_cohort_count": 0,
+        "unassessed_cohort_count": 0, "uncovered_fill_count": 0,
+        "assessed_cohort_count": 0, "max_frozen_age_s": None,
+    }
+    try:
+        start_dt = datetime.combine(target_date, dtime.min)
+        end_dt = datetime.combine(target_date + timedelta(days=1), dtime.min)
+        hb_start = start_dt - timedelta(hours=1)
+        fill_rows = db.execute(text("""
+            SELECT account, instrument, price, nt_time
+            FROM nt_executions
+            WHERE classification IN (
+                'matched_position', 'matched_position_backfill', 'matched_order'
+            )
+              AND nt_time >= :start
+              AND nt_time < :end_dt
+            ORDER BY nt_time, account
+        """), {"start": start_dt, "end_dt": end_dt}).fetchall()
+        heartbeat_rows = db.execute(text("""
+            SELECT instrument, last_tick_utc, received_at
+            FROM nt_tick_heartbeats
+            WHERE received_at >= :hb_start
+              AND received_at < :end_dt
+            ORDER BY instrument, received_at
+        """), {"hb_start": hb_start, "end_dt": end_dt}).fetchall()
+        fills = [
+            {
+                "account": row[0], "instrument": row[1], "price": row[2],
+                "nt_time": row[3],
+            }
+            for row in fill_rows
+        ]
+        heartbeats = [
+            {
+                "instrument": row[0], "last_tick_utc": row[1], "received_at": row[2],
+            }
+            for row in heartbeat_rows
+        ]
+        return assess_frozen_tick_frames(fills, heartbeats)
+    except Exception as exc:  # noqa: BLE001 — sanity supplement must never abort the audit
+        print(f"⚠ frozen-tick frame check unavailable: {exc} — continuing audit")
+        return empty
+
+
 def load_terminal_seat_strategies(db) -> list[dict]:
     """Enabled live_strategies whose sim seat maps ONLY to terminal prop_farm_accounts."""
     rows = db.execute(text("""
@@ -4154,13 +4374,24 @@ def print_copy_trade_parity(records: list[dict]) -> None:
             f" unmirrored_positions=[{', '.join(str(i) for i in unmirrored_ids)}]"
             if unmirrored_ids else ""
         )
+        price_frame_part = (
+            f" price_frame_divergence={f['price_frame_divergence_position_count']}pos "
+            f"max_delta=${f['price_frame_max_delta_usd']:,.2f}"
+            if f.get("price_frame_divergence_position_count")
+            and f.get("price_frame_max_delta_usd") is not None else ""
+        )
+        terminal_amnesty_refused_part = (
+            f" terminal_amnesty_refused={f['terminal_amnesty_refused_reason']}"
+            if f.get("terminal_amnesty_refused") else ""
+        )
         print(
             f"  {marker} [{f.get('kind')}] sid={f['live_strategy_id']} "
             f"source={f.get('source_account') or '?'} mirror={f.get('mirror_account') or '?'} "
             f"instr={f.get('instrument') or '?'} source_pnl=${f['source_pnl']:,.2f} "
             f"mirror_pnl=${f['mirror_pnl']:,.2f}{source_fill_part}{slippage_part} "
-            f"diff=${f['diff']:,.2f}{gross_part}{unmirrored_part} "
+            f"diff=${f['diff']:,.2f}{gross_part}{unmirrored_part}{price_frame_part} "
             f"entry_suspect={f.get('entry_suspect_count', 0)}{degraded_reason}"
+            f"{terminal_amnesty_refused_part}"
         )
         for p in f.get("positions", [])[:8]:
             fills_desc = ", ".join(
@@ -4188,11 +4419,16 @@ def print_copy_trade_parity(records: list[dict]) -> None:
                 f" note={'; '.join(p['fill_window_notes'])}"
                 if p.get("fill_window_notes") else ""
             )
+            price_frame_part = (
+                f" price_frame_max_delta=${p['price_frame_max_delta_usd']:,.2f}"
+                if p.get("price_frame_divergence")
+                and p.get("price_frame_max_delta_usd") is not None else ""
+            )
             print(
                 f"    pos={p.get('position_id')} source=${p['source_pnl']:,.2f} "
                 f"mirror=${p['mirror_pnl']:,.2f}{source_fill_part}{slippage_part} "
                 f"suspect={str(p.get('entry_suspect')).lower()} "
-                f"fills=[{fills_desc}]{warn}{source_warn}{source_diag}{window_note}"
+                f"fills=[{fills_desc}]{warn}{source_warn}{source_diag}{window_note}{price_frame_part}"
             )
 
 
@@ -6102,6 +6338,22 @@ def main() -> int:
 
     single_frame_findings = build_single_frame_findings(single_frame_assessment)
 
+    frozen_tick_assessment = {
+        "cohorts": [], "frozen_fill_count": 0, "frozen_cohort_count": 0,
+        "unassessed_cohort_count": 0, "uncovered_fill_count": 0,
+        "assessed_cohort_count": 0, "max_frozen_age_s": None,
+    }
+    try:
+        db_frozen_tick = SyncSessionLocal()
+        try:
+            frozen_tick_assessment = load_frozen_tick_frames(db_frozen_tick, target_date)
+        finally:
+            db_frozen_tick.close()
+    except Exception as exc:  # noqa: BLE001 — optional liveness check must not abort the audit
+        print(f"⚠ frozen-tick frame check unavailable: {exc} — continuing audit")
+
+    frozen_tick_findings = build_frozen_tick_findings(frozen_tick_assessment)
+
     terminal_seat_strategies = []
     try:
         db_terminal_seats = SyncSessionLocal()
@@ -6177,6 +6429,7 @@ def main() -> int:
     print(f"  Orphan auto-cleared (sweep recovered): {oac}")
     print_copy_trade_parity(copy_trade_records)
     print_single_frame_sanity(single_frame_assessment)
+    print_frozen_tick_frames(frozen_tick_assessment)
 
     if log_info.get("emergency_disabled_strategy_ids"):
         ids = sorted(log_info["emergency_disabled_strategy_ids"])
@@ -6781,6 +7034,21 @@ def main() -> int:
             f"FRAME: {len(single_frame_alerts)} single-frame sanity signal(s) on seats with no mirror — "
             f"{'; '.join(cohorts)}. The frame — not the strategy — is what is in question; "
             "inspect source market-data/contract basis at the stated cohort sensitivity."
+        )
+    frozen_tick_alerts = [
+        finding for finding in frozen_tick_findings
+        if finding.get("kind") == "H_FROZEN_TICK_FRAME"
+    ]
+    if frozen_tick_alerts:
+        cohorts = sorted({
+            f"{finding.get('root', '?')} ({finding.get('frozen_count', 0)} frozen leg(s), "
+            f"max {float(finding.get('max_frozen_age_s') or 0.0) / 60.0:.1f}m)"
+            for finding in frozen_tick_alerts
+        })
+        recs.append(
+            f"FROZEN-TICK: {len(frozen_tick_alerts)} sim-master tick-clock liveness signal(s) — "
+            f"{'; '.join(cohorts)}. The source tick clock — not the strategy — is frozen; "
+            "investigate NinjaTrader market-data/tick-clock health before trusting source fills."
         )
     for item in categories.get("F_BUG_EXTRA_TRADES", []):
         recs.append(f"SYSTEM: Strategy {item['id']} signal-bar dedup may have failed — check logs for signal_bar_dedup_skip events")
