@@ -115,6 +115,43 @@ The override path remains available for high-risk moments — set the env var
 before a known-volatile event (FOMC, NFP) where B is more likely, then unset
 it after.
 
+### The three-condition remediation gate (issue #1475, 2026-08-06)
+
+The table above describes what `true` *used* to mean: an unconditional market close
+on the first fired alert. That is no longer what the flag does. `true` now arms a
+gate that only reaches `closeposition` on scenario **B**:
+
+1. **Settle window + reconfirm** (covers **C**). The flatten decision waits
+   `ralph_copy_aware_flatten_settle_s` (default 15s) and then re-reads through
+   `_check_follower_divergence` — which carries its own 3s anti-flap re-read — and
+   proceeds only if the follower is *still* naked (`sim_pos == 0 and follower_pos != 0`).
+   A divergence that self-resolves inside the window sends nothing.
+2. **Working-order check** (covers **A**). CT `/orders` is queried for the follower
+   account; if any working order with remaining quantity exists on that instrument,
+   the flatten is refused — the broker is mid-execution and closing at market is
+   strictly worse (gotcha #88's 5m25s partial fill would have fired through a settle
+   window alone, since a working bracket persists for *minutes*).
+3. **Only then** is it treated as B and `closeposition` sent.
+
+Both no-op legs fail **closed**: a degraded/failed CT re-read
+(`settle_reconfirm_read_degraded`) and an unreadable `/orders`
+(`working_order_check_failed:<Error>`) both refuse to flatten. Every outcome writes an
+`auto_flatten_attempt` row to `nt_rejection_events` with the verdict in `action_taken`
+(`resolved_during_settle` | `working_order_present:<ids>` | `settle_reconfirm_read_degraded`
+| `working_order_check_failed:<Error>` | `ct_closeposition_sent` | `ct_closeposition_failed`
+| `ct_closeposition_exception:<Error>`), so the A:B:C population is directly queryable.
+
+**The CRITICAL naked-follower page is unaffected** — it fires immediately, on the alert
+path; only the flatten decision is scheduled behind the settle window.
+
+**This gate is the precondition for re-enabling, not a re-enable.** The code default
+stays `false`. Deciding whether `true` should ever be *global* rather than per-firm still
+needs the per-firm partial-fill rate the #326 record asks for, which depends on #1414.
+
+This is the same safety contract as the #1379 copy-aware master-flatten path
+(`_reconcile_followers_after_master_flatten`); both now read the settle window through
+`StrategyExecutor._flatten_settle_seconds()` so they cannot drift apart again.
+
 ## Detection cadence
 
 `_check_and_track_follower_divergences` is called from three places in

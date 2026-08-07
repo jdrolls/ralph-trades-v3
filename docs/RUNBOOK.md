@@ -1978,17 +1978,34 @@ Two layers fire the check:
   `_reconcile_positions()` loop. Catches steady-state divergence from
   silent rejections of stops armed mid-position.
 
-Telegram alerts deduped 300s per `(strategy_id, follower_account)`.
+Telegram alerts deduped per `(strategy_id, follower_account)` via the
+Postgres-backed `alert_dedup` table, 30-minute window (issue #224; was an
+in-memory 300s window before that).
 **CRITICAL** severity tag fires when sim is flat AND follower is non-zero
 (= naked exposure on a real-money account).
 
 ### Optional — Auto-flatten on critical divergence
 
 `RALPH_AUTO_FLATTEN_FOLLOWER_DIVERGENCE` env var (default `false`). When
-`true`, the divergence handler calls `ct_trader.flatten_position(follower,
-instrument)` on the sim-flat / follower-open scenario only. Same 300s
-dedup applies so we never spam closeposition webhooks. Separate Telegram
-alert fires after the attempt so the operator sees Ralph took an action.
+`true`, the divergence handler arms the three-condition remediation gate
+(issue #1475) on the sim-flat / follower-open scenario only — it does NOT
+flatten on the first fired alert:
+
+1. wait `ralph_copy_aware_flatten_settle_s` (default 15s), then reconfirm via
+   `_check_follower_divergence` that the follower is still naked;
+2. query CT `/orders` and refuse to flatten if any working order with remaining
+   quantity exists on that instrument (the broker's bracket is mid-fill — gotcha #88);
+3. only then call `ct_trader.flatten_position(follower, instrument)`.
+
+Both no-op legs fail closed (a degraded re-read or an unreadable `/orders` sends
+nothing). The CRITICAL naked-follower page still fires immediately — only the
+flatten decision waits. Every outcome writes an `auto_flatten_attempt` row to
+`nt_rejection_events` with the verdict in `action_taken`.
+
+Postgres-backed `alert_dedup` applies with a **30-minute** window per
+`(strategy_id, follower_account)` (issue #224 — the in-memory 300s window is
+gone), so we never spam closeposition webhooks. Separate Telegram alert fires
+after an actual flatten attempt so the operator sees Ralph took an action.
 
 **First deploy ships alert-only.** Flip the flag after at least one
 observed real divergence with correct alert + manual flatten outcome.

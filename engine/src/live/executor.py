@@ -61,6 +61,7 @@ from src.live._flatten_recovery import (
     match_bracket_orders,
     orders_for_instrument,
     reverify_siblings_after_global_cancel,
+    working_orders_with_remaining_qty,
 )
 
 log = logging.getLogger(__name__)
@@ -5097,6 +5098,9 @@ class StrategyExecutor:
         ralph_auto_flatten_follower_divergence (default OFF) and only fires
         when sim is flat AND follower is non-zero (no-stop risk).
 
+        #1475: auto-flatten waits a settle window, reconfirms the naked state,
+        and refuses to close over a still-working broker bracket.
+
         V4.1.38 / issue #224: dedup moved from in-memory 300s window
         (`_last_follower_alert_sent`) to Postgres-backed `alert_dedup` with a
         30-minute window. Old behavior re-fired roughly every 5 min for hours
@@ -5186,46 +5190,158 @@ class StrategyExecutor:
                     reason="sim_vs_follower_disagreement",
                 )
 
-            # Auto-flatten only when sim is flat (= no protective bracket
-            # could exist on the follower) and follower is open (= naked
-            # exposure on a real-money account).
+            # #1475: the flatten DECISION now waits a settle window, reconfirms the
+            # naked state, and refuses to close over a still-working broker bracket
+            # (scenario A, gotcha #88). The CRITICAL page above already fired —
+            # scheduling keeps the alert path unblocked.
             if (
                 settings.ralph_auto_flatten_follower_divergence
                 and is_naked_follower
             ):
                 log.warning(
-                    "follower_emergency_flatten: strategy_id=%d follower=%s "
-                    "instrument=%s follower_pos=%d",
+                    "follower_emergency_flatten_scheduled: strategy_id=%d follower=%s "
+                    "instrument=%s follower_pos=%d settle_s=%.1f",
                     strategy.id, follower, instrument, follower_pos,
+                    self._flatten_settle_seconds(),
                 )
-                action = "ct_closeposition_sent"
-                try:
-                    ok = await self.ct_trader.flatten_position(follower, instrument)
-                    if not ok:
-                        action = "ct_closeposition_failed"
-                except Exception as e:
-                    log.error(
-                        "follower_emergency_flatten_error: strategy_id=%d "
-                        "follower=%s error=%s",
-                        strategy.id, follower, str(e),
-                    )
-                    action = f"ct_closeposition_exception:{type(e).__name__}"
-                self._record_rejection_event(
-                    event_type="auto_flatten_attempt",
-                    strategy_id=strategy.id,
-                    sim_account=strategy.broker_account_name,
-                    follower_account=follower,
-                    instrument=instrument,
-                    sim_pos=sim_pos,
-                    follower_pos=follower_pos,
-                    reason="sim_flat_follower_open",
-                    action_taken=action,
+                self._schedule_follower_divergence_auto_flatten(
+                    strategy, follower, instrument, sim_pos, follower_pos,
                 )
-                asyncio.ensure_future(
-                    self._notify_auto_flatten(
-                        strategy, follower, follower_pos, action
-                    )
+
+    def _flatten_settle_seconds(self) -> float:
+        """#1475: single source of truth for the copy-aware flatten settle window.
+
+        Both remediation paths — the #1379 post-master-flatten reconcile and the
+        #1475 follower-divergence auto-flatten — read the settle window through
+        this helper so they cannot drift apart again.
+        """
+        try:
+            from src.config import get_settings
+            return float(get_settings().ralph_copy_aware_flatten_settle_s)
+        except Exception:
+            return 15.0
+
+    def _schedule_follower_divergence_auto_flatten(
+        self,
+        strategy: "LiveStrategy",
+        follower: str,
+        instrument: str,
+        sim_pos: int,
+        follower_pos: int,
+    ) -> None:
+        """#1475: run the settle+reconfirm+working-order gate off the alert path.
+
+        The CRITICAL naked-follower page must fire IMMEDIATELY; only the
+        `closeposition` decision waits for the settle window.
+        """
+        try:
+            gate = self._settle_reconfirm_and_flatten_follower
+            if not asyncio.iscoroutinefunction(gate):
+                return
+            tasks = getattr(self, "_auto_flatten_tasks", None)
+            if not isinstance(tasks, set):
+                tasks = set()
+                self._auto_flatten_tasks = tasks
+            task = asyncio.create_task(
+                gate(strategy, follower, instrument, sim_pos, follower_pos)
+            )
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+        except RuntimeError as e:
+            log.warning(
+                "follower_auto_flatten_schedule_failed: strategy_id=%d follower=%s instrument=%s error=%s",
+                strategy.id, follower, instrument, str(e),
+            )
+
+    async def _settle_reconfirm_and_flatten_follower(
+        self,
+        strategy: "LiveStrategy",
+        follower: str,
+        instrument: str,
+        sim_pos: int,
+        follower_pos: int,
+    ) -> None:
+        """#1475/#326/#1379: flatten only after settle, naked reconfirmation, and no
+        working broker order. This avoids racing copier latency (scenario C) or a
+        partial bracket fill (scenario A, gotcha #88), while retaining scenario B.
+        """
+        def record(action_taken: str) -> None:
+            self._record_rejection_event(
+                event_type="auto_flatten_attempt",
+                strategy_id=strategy.id,
+                sim_account=strategy.broker_account_name,
+                follower_account=follower,
+                instrument=instrument,
+                sim_pos=sim_pos,
+                follower_pos=follower_pos,
+                reason="sim_flat_follower_open",
+                action_taken=action_taken,
+            )
+
+        try:
+            await asyncio.sleep(self._flatten_settle_seconds())
+            divergences = await self._check_follower_divergence(strategy)
+            if not getattr(self, "_last_follower_check_ok", False):
+                log.warning(
+                    "follower_auto_flatten_skipped_degraded_read: strategy_id=%d follower=%s instrument=%s",
+                    strategy.id, follower, instrument,
                 )
+                record("settle_reconfirm_read_degraded")
+                return
+
+            confirmed = next((d for d in divergences if d[0] == follower), None)
+            if not confirmed or confirmed[1] != 0 or confirmed[2] == 0:
+                log.info(
+                    "follower_auto_flatten_resolved_during_settle: strategy_id=%d follower=%s instrument=%s",
+                    strategy.id, follower, instrument,
+                )
+                record("resolved_during_settle")
+                return
+            _, sim_pos, follower_pos = confirmed
+
+            base_symbol = instrument.replace(".v.0", "")
+            try:
+                orders = await self.ct_trader.get_orders(follower, raise_on_degraded=True)
+            except Exception as e:
+                record(f"working_order_check_failed:{type(e).__name__}")
+                log.warning(
+                    "follower_auto_flatten_skipped_orders_unreadable: strategy_id=%d follower=%s instrument=%s error=%s",
+                    strategy.id, follower, instrument, str(e),
+                )
+                return
+            working = working_orders_with_remaining_qty(orders, base_symbol)
+            if working:
+                record("working_order_present:" + ",".join(working[:5]))
+                log.warning(
+                    "follower_auto_flatten_skipped_working_order: strategy_id=%d follower=%s instrument=%s orders=%s",
+                    strategy.id, follower, instrument, working,
+                )
+                return
+
+            log.warning(
+                "follower_emergency_flatten: strategy_id=%d follower=%s instrument=%s follower_pos=%d",
+                strategy.id, follower, instrument, follower_pos,
+            )
+            action = "ct_closeposition_sent"
+            try:
+                ok = await self.ct_trader.flatten_position(follower, instrument)
+                if not ok:
+                    action = "ct_closeposition_failed"
+            except Exception as e:
+                log.error(
+                    "follower_emergency_flatten_error: strategy_id=%d follower=%s error=%s",
+                    strategy.id, follower, str(e),
+                )
+                action = f"ct_closeposition_exception:{type(e).__name__}"
+            record(action)
+            asyncio.ensure_future(
+                self._notify_auto_flatten(strategy, follower, follower_pos, action)
+            )
+        except Exception as e:
+            log.error(
+                "follower_auto_flatten_gate_error: strategy_id=%d follower=%s error=%s",
+                strategy.id, follower, str(e), exc_info=True,
+            )
 
     def _schedule_follower_reconcile_after_master_flatten(
         self, strategy: LiveStrategy, instrument: str, reason: str,
@@ -5277,10 +5393,7 @@ class StrategyExecutor:
         try:
             from src.config import get_settings
             settings = get_settings()
-            try:
-                settle_s = float(settings.ralph_copy_aware_flatten_settle_s)
-            except Exception:
-                settle_s = 15.0
+            settle_s = self._flatten_settle_seconds()
             await asyncio.sleep(settle_s)
             divergences = await self._check_follower_divergence(strategy)
             base_symbol = instrument.replace(".v.0", "")
