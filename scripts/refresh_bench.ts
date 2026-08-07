@@ -2510,39 +2510,75 @@ export function benchSeatAccruing(sql: Sql) {
 }
 
 export async function predicateRetireEdgeRejectedPostVerify(sql: Sql, opts: CliOptions): Promise<RetirePredicateRow[]> {
-  // Issue #870 — #798 correctly protects execution_verified seats from performance/age churn,
-  // but if the winner's edge gate later decays to edge_rejected, that protection turns the
-  // bench seat into a zombie. Release only active, verified bench seats whose CURRENT winner is
-  // edge_rejected; leave live_strategies.execution_* evidence latched and let retirePredicate's
-  // paired-disable flow stand the bench row down.
+  // Issue #870/#1430 — winner edge status is the authority for this cleanup. Every active,
+  // unpinned row whose CURRENT winner is rejected is otherwise eligible regardless of execution
+  // verification: disabled/missing paired bench strategies need no mutation and drain immediately.
+  // Enabled, non-pinned paired strategies are drained in deterministic batches capped at
+  // MASS_DISABLE_THRESHOLD, so retirePredicate's paired-disable flow remains below its independent
+  // blast-radius guard. An enabled verification-pinned pair is deliberately not selected: it must
+  // never leave an active enabled strategy after its bench row retires. Leave execution evidence
+  // latched; it has no authority over this winner-edge cleanup.
   //
   // #1473 — the rejected vocabulary is now TWO literals: 'edge_rejected' (appealable once) and
   // 'edge_rejected_final' (terminal, appeal spent and upheld at the stricter bar). Matching only
   // the first would have silently exempted the MOST definitively rejected winners from the very
   // cleanup #870 exists for — a zombie seat created by a fix, not by decay. Both belong here.
   return sql<RetirePredicateRow[]>`
+    WITH eligible AS (
+      SELECT b.id AS bench_row_id,
+             EXISTS (
+               SELECT 1 FROM live_strategies ls
+                WHERE ls.winner_id = b.winner_id
+                  AND ls.sim_account_id = b.sim_account_id
+                  AND ls.role = 'bench'
+                  AND ls.is_enabled = true
+             ) AS has_enabled_pair,
+             EXISTS (
+               SELECT 1 FROM live_strategies ls
+                WHERE ls.winner_id = b.winner_id
+                  AND ls.sim_account_id = b.sim_account_id
+                  AND ls.role = 'bench'
+                  AND ls.is_enabled = true
+                  AND ls.verification_pin = false
+             ) AS has_disableable_pair
+        FROM forward_test_bench b
+        JOIN winners w ON w.id = b.winner_id
+       WHERE b.status IN ('testing', 'graduated')
+         AND b.verification_pin = false
+         AND w.edge_status IN ('edge_rejected', 'edge_rejected_final')
+         AND NOT EXISTS (
+               SELECT 1 FROM live_positions lp
+                 JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+                WHERE ls.sim_account_id = b.sim_account_id
+                  AND ls.role = 'bench'
+                  AND lp.closed_at IS NULL
+             )
+         ${opts.firm ? sql`AND b.firm = ${opts.firm}` : sql``}
+    ), selected AS (
+      -- Disabled/missing exact pairs are already safe: retire every eligible dark row.
+      SELECT bench_row_id
+        FROM eligible
+       WHERE has_enabled_pair = false
+      UNION ALL
+      -- Enabled pairs require an is_enabled mutation, so bound this independent drain.
+      (
+        SELECT bench_row_id
+          FROM eligible
+         WHERE has_enabled_pair = true
+           AND has_disableable_pair = true
+         ORDER BY bench_row_id ASC
+         LIMIT ${MASS_DISABLE_THRESHOLD}
+      )
+    )
     UPDATE forward_test_bench
        SET status = 'retired',
            retired_at = now(),
            retire_reason = 'edge_rejected_post_verify'
-      FROM winners w
-     WHERE forward_test_bench.status IN ('testing', 'graduated')
-       AND forward_test_bench.verification_pin = false
-       AND w.id = forward_test_bench.winner_id
-       AND w.edge_status IN ('edge_rejected', 'edge_rejected_final')
-       AND ${benchSeatVerified(sql)}
-       AND NOT EXISTS (
-             SELECT 1 FROM live_positions lp
-               JOIN live_strategies ls ON lp.live_strategy_id = ls.id
-              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-                AND ls.role = 'bench'
-                AND lp.closed_at IS NULL
-           )
-       ${opts.firm ? sql`AND forward_test_bench.firm = ${opts.firm}` : sql``}
-     RETURNING forward_test_bench.id AS bench_row_id,
-               forward_test_bench.sim_account_id,
-               forward_test_bench.winner_id,
-               (forward_test_bench.graduated_pa_at IS NOT NULL OR forward_test_bench.graduated_eval_at IS NOT NULL) AS was_graduated
+     WHERE id IN (SELECT bench_row_id FROM selected)
+     RETURNING id AS bench_row_id,
+               sim_account_id,
+               winner_id,
+               (graduated_pa_at IS NOT NULL OR graduated_eval_at IS NOT NULL) AS was_graduated
   `;
 }
 
