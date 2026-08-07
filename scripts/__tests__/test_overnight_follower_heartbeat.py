@@ -17,6 +17,30 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import overnight_follower_heartbeat as m  # noqa: E402
 
+# Capture real module-level functions before any test replaces them.
+_PATCHABLE = ("load_funded_seats", "check_seat", "fetch_seat_fills",
+              "fetch_current_ct_positions", "_master_has_open_position")
+_REAL_FNS = {n: getattr(m, n) for n in _PATCHABLE}
+
+_FAKE_MODULES = ("src.database.connection", "src.live._alert_dedup", "src.live.session")
+
+try:
+    import pytest  # noqa: E402
+
+    @pytest.fixture(autouse=True)
+    def _auto_restore_globals():
+        saved = {k: sys.modules.get(k) for k in _FAKE_MODULES}
+        yield
+        for n, fn in _REAL_FNS.items():
+            setattr(m, n, fn)
+        for k, orig in saved.items():
+            if orig is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = orig
+except ImportError:
+    pass
+
 MAX_LAG = 600.0  # 10 minutes in seconds
 NOW = datetime(2026, 6, 16, 20, 0, 0, tzinfo=timezone.utc)
 
