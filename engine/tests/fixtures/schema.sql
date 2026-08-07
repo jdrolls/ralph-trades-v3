@@ -2972,6 +2972,9 @@ CREATE TABLE public.winners (
     bar_range_realism_score double precision,
     discovery_realism_penalty text,
     edge_status character varying DEFAULT 'discovered'::character varying NOT NULL,
+    sl_floor_status character varying(8),
+    sl_floor_checked_at timestamp with time zone,
+    metrics_entry_model text DEFAULT 'calendar_day'::text NOT NULL,
     edge_validated_at timestamp without time zone,
     edge_scored_at timestamp with time zone,
     edge_prior_fill_model text,
@@ -3023,6 +3026,7 @@ CREATE TABLE public.winners (
     CONSTRAINT winners_edge_appeal_count_chk CHECK (((edge_appeal_count >= 0) AND (edge_appeal_count <= 1))),
     CONSTRAINT winners_edge_appeal_outcome_chk CHECK (((edge_appeal_outcome IS NULL) OR ((edge_appeal_outcome)::text = ANY (ARRAY[('overturned'::character varying)::text, ('upheld'::character varying)::text])))),
     CONSTRAINT winners_edge_status_chk CHECK (((edge_status)::text = ANY (ARRAY[('discovered'::character varying)::text, ('edge_validated'::character varying)::text, ('edge_rejected'::character varying)::text, ('edge_rejected_final'::character varying)::text]))),
+    CONSTRAINT winners_metrics_entry_model_check CHECK ((metrics_entry_model = ANY (ARRAY['calendar_day'::text, 'trading_day'::text]))),
     CONSTRAINT winners_session_verdict_kind_chk CHECK (((session_verdict_kind IS NULL) OR ((session_verdict_kind)::text = ANY (ARRAY[('discovered'::character varying)::text, ('baseline'::character varying)::text, ('sentinel'::character varying)::text, ('fdr_rejected'::character varying)::text]))))
 );
 
@@ -3866,7 +3870,7 @@ CREATE VIEW public.candidate_leaderboard AS
          SELECT ls.winner_id,
             (count(*))::integer AS live_seat_count,
             bool_or(((ls.execution_status)::text = 'execution_verified'::text)) AS any_execution_verified,
-            bool_or(((ls.execution_status)::text = ANY (ARRAY[('exec_failed'::character varying)::text, ('quarantined'::character varying)::text]))) AS any_failed_or_quarantined
+            bool_or(((ls.execution_status)::text = ANY ((ARRAY['exec_failed'::character varying, 'quarantined'::character varying])::text[]))) AS any_failed_or_quarantined
            FROM public.live_strategies ls
           GROUP BY ls.winner_id
         ), selected_ftb AS (
@@ -3886,6 +3890,8 @@ CREATE VIEW public.candidate_leaderboard AS
             w.strategy_type_id,
             w.instrument_id,
             w.winner_mode,
+            w.sl_floor_status,
+            w.edge_status,
             r.profit_factor,
             r.max_drawdown,
             w.best_session,
@@ -3905,6 +3911,7 @@ CREATE VIEW public.candidate_leaderboard AS
             wfs.eval_avg_days,
             wfs.pa_avg_cycles,
             wfs.scored_at,
+            wfs.data_end_timestamp,
             ftb.ft_graduated_eval_at,
             ftb.ft_graduated_pa_at,
             ftb.ft_forward_score_eval,
@@ -3923,7 +3930,60 @@ CREATE VIEW public.candidate_leaderboard AS
              JOIN public.runs r ON ((r.id = w.run_id)))
              LEFT JOIN live_agg la ON ((la.winner_id = w.id)))
              LEFT JOIN selected_ftb ftb ON ((ftb.winner_id = w.id)))
-          WHERE (w.status <> 'disqualified'::text)
+          WHERE ((w.status <> 'disqualified'::text) AND ((wfs.firm)::text <> 'apex'::text) AND ((w.sl_floor_status)::text = 'pass'::text) AND ((w.edge_status)::text IS DISTINCT FROM 'edge_rejected'::text) AND ((w.edge_status)::text IS DISTINCT FROM 'edge_rejected_final'::text))
+        UNION ALL
+         SELECT w.id AS winner_id,
+            'apex'::character varying AS firm,
+            w.name AS winner_name,
+            w.strategy_type_id,
+            w.instrument_id,
+            w.winner_mode,
+            w.sl_floor_status,
+            w.edge_status,
+            r.profit_factor,
+            r.max_drawdown,
+            w.best_session,
+            w.session_verdict_kind,
+            w.session_grid_version,
+            w.session_oos_pvalue,
+            w.oos_trade_count,
+            w.trades_per_tradeable_day,
+            true AS news_safe,
+            NULL::double precision AS news_pct_pnl,
+            true AS contract_compatible,
+                CASE
+                    WHEN ((w.winner_mode)::text = 'eval'::text) THEN COALESCE(r.optimization_score, w.apex_potential_score)
+                    ELSE NULL::double precision
+                END AS eval_score,
+                CASE
+                    WHEN ((w.winner_mode)::text = 'pa'::text) THEN COALESCE(r.optimization_score, w.apex_potential_score)
+                    ELSE NULL::double precision
+                END AS pa_score,
+            50000 AS account_size,
+            (w.apex_pass_rate)::double precision AS eval_pass_rate,
+            NULL::double precision AS pa_survival_rate,
+            (w.apex_avg_days)::double precision AS eval_avg_days,
+            NULL::double precision AS pa_avg_cycles,
+            w.fresh_score_at AS scored_at,
+            w.fresh_data_end AS data_end_timestamp,
+            ftb.ft_graduated_eval_at,
+            ftb.ft_graduated_pa_at,
+            ftb.ft_forward_score_eval,
+            ftb.ft_forward_score_pa,
+            ftb.ft_sim_trade_count,
+            ftb.ft_status,
+            COALESCE(la.live_seat_count, 0) AS live_seat_count,
+            public.current_session_grid_version() AS current_grid_version,
+            (w.session_grid_version IS DISTINCT FROM public.current_session_grid_version()) AS stale_session,
+            (ftb.winner_id IS NOT NULL) AS has_forward_test_row,
+            (la.winner_id IS NOT NULL) AS has_live_seat,
+            COALESCE(la.any_execution_verified, false) AS any_execution_verified,
+            COALESCE(la.any_failed_or_quarantined, false) AS any_failed_or_quarantined
+           FROM (((public.winners w
+             JOIN public.runs r ON ((r.id = w.run_id)))
+             LEFT JOIN live_agg la ON ((la.winner_id = w.id)))
+             LEFT JOIN selected_ftb ftb ON ((ftb.winner_id = w.id)))
+          WHERE ((w.status <> 'disqualified'::text) AND ((w.sl_floor_status)::text = 'pass'::text) AND ((w.edge_status)::text IS DISTINCT FROM 'edge_rejected'::text) AND ((w.edge_status)::text IS DISTINCT FROM 'edge_rejected_final'::text) AND ((w.winner_mode)::text = ANY ((ARRAY['eval'::character varying, 'pa'::character varying])::text[])) AND (COALESCE(r.optimization_score, w.apex_potential_score) IS NOT NULL) AND (COALESCE(r.optimization_score, w.apex_potential_score) > (0)::double precision))
         )
  SELECT winner_id,
     firm,
@@ -3990,7 +4050,10 @@ CREATE VIEW public.candidate_leaderboard AS
     pa_survival_rate,
     eval_avg_days,
     pa_avg_cycles,
-    scored_at
+    scored_at,
+    data_end_timestamp,
+    sl_floor_status,
+    edge_status
    FROM base;
 
 
@@ -3998,106 +4061,28 @@ CREATE VIEW public.candidate_leaderboard AS
 -- Name: VIEW candidate_leaderboard; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON VIEW public.candidate_leaderboard IS 'Issue #771: read-only one-row-per-(winner_id, firm) candidate surface from winner_firm_scores. Unlike category_leaderboard, this view does not collapse a category to one top-scored winner.';
-
-
---
--- Name: COLUMN candidate_leaderboard.trades_per_tradeable_day; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.candidate_leaderboard.trades_per_tradeable_day IS 'Raw trade frequency evidence. gate_daily uses the default minimum 1.0 here; the #772 API re-thresholds this exposed raw value via query parameter.';
-
-
---
--- Name: COLUMN candidate_leaderboard.stale_session; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.candidate_leaderboard.stale_session IS 'True when winners.session_grid_version IS DISTINCT FROM current_session_grid_version(); NULL winner vintage is stale.';
-
-
---
--- Name: COLUMN candidate_leaderboard.gate_session; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.candidate_leaderboard.gate_session IS 'not_scored when session_verdict_kind is NULL; discovered at current grid passes; discovered at stale grid is pending; baseline/sentinel/fdr_rejected fail.';
-
-
---
--- Name: COLUMN candidate_leaderboard.gate_forward_test; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.candidate_leaderboard.gate_forward_test IS 'not_scored when no forward_test_bench row exists for the winner; graduated eval/PA passes; otherwise the selected bench row is pending.';
-
-
---
--- Name: COLUMN candidate_leaderboard.gate_execution_verified; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.candidate_leaderboard.gate_execution_verified IS 'not_scored when the winner has no live_strategies rows; any execution_verified seat passes; failed/quarantined seats fail only when none are verified.';
-
-
---
--- Name: COLUMN candidate_leaderboard.gate_news_safe; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.candidate_leaderboard.gate_news_safe IS 'not_scored when winner_firm_scores.news_safe is NULL; true passes; false fails.';
-
-
---
--- Name: COLUMN candidate_leaderboard.gate_contract_compatible; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.candidate_leaderboard.gate_contract_compatible IS 'not_scored when winner_firm_scores.contract_compatible is NULL; true passes; false fails.';
-
-
---
--- Name: COLUMN candidate_leaderboard.account_size; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.candidate_leaderboard.account_size IS 'Issue #772: winner_firm_scores.account_size. The view grain is one row per
-     (winner_id, firm, account_size); the #772 API defaults to account_size=50000
-     (the legacy firm-leaderboard convention) so the default grain is one row per
-     (winner_id, firm).';
-
-
---
--- Name: COLUMN candidate_leaderboard.eval_pass_rate; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.candidate_leaderboard.eval_pass_rate IS 'Issue #780: winner_firm_scores.eval_pass_rate. Display-only (FindStrategy
-     pass_rate, eval tier); not used by selection/deploy SQL.';
-
-
---
--- Name: COLUMN candidate_leaderboard.pa_survival_rate; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.candidate_leaderboard.pa_survival_rate IS 'Issue #780: winner_firm_scores.pa_survival_rate. Display-only (FindStrategy
-     pass_rate, PA tier); not used by selection/deploy SQL.';
-
-
---
--- Name: COLUMN candidate_leaderboard.eval_avg_days; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.candidate_leaderboard.eval_avg_days IS 'Issue #780: winner_firm_scores.eval_avg_days. Display-only (FindStrategy
-     avg_days, eval tier); not used by selection/deploy SQL.';
-
-
---
--- Name: COLUMN candidate_leaderboard.pa_avg_cycles; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.candidate_leaderboard.pa_avg_cycles IS 'Issue #780: winner_firm_scores.pa_avg_cycles. Display-only (FindStrategy
-     avg_days, PA tier); not used by selection/deploy SQL.';
+COMMENT ON VIEW public.candidate_leaderboard IS 'Issue #1460/#1486: deployable candidate surface; only winners with persisted sl_floor_status=pass and an edge_status other than edge_rejected/edge_rejected_final are included.';
 
 
 --
 -- Name: COLUMN candidate_leaderboard.scored_at; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.candidate_leaderboard.scored_at IS 'Issue #780: winner_firm_scores.scored_at — the #766 staleness-badge
-     timestamp. Display/diagnostic only; not used by selection/deploy SQL.';
+COMMENT ON COLUMN public.candidate_leaderboard.scored_at IS 'Score freshness timestamp. Non-Apex = winner_firm_scores.scored_at; Apex = winners.fresh_score_at.';
+
+
+--
+-- Name: COLUMN candidate_leaderboard.data_end_timestamp; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.candidate_leaderboard.data_end_timestamp IS 'Issue #941: freshness data_end source. Non-Apex = winner_firm_scores.data_end_timestamp; Apex = winners.fresh_data_end.';
+
+
+--
+-- Name: COLUMN candidate_leaderboard.edge_status; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.candidate_leaderboard.edge_status IS 'Issue #1486: winners.edge_status passthrough. The view default-EXCLUDES edge_rejected and edge_rejected_final, so surfaced values are discovered (not yet decided) or edge_validated — plus any future non-rejected literal, since the filter is a denylist.';
 
 
 --

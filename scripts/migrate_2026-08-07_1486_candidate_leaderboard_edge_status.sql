@@ -24,6 +24,13 @@
 -- Migration order: apply migrate_2026-08-06_winners_sl_floor_status.sql and
 -- migrate_2026-08-06_1473_edge_appeal.sql FIRST (this migration reads both columns).
 \set ON_ERROR_STOP on
+
+-- DB-safety preflight: echo the connection identity into the apply transcript BEFORE
+-- any DDL. This drops a money-path view; ralph-discovery's :5432 is a TUNNEL to the
+-- ralph-live DB (#1335), so "it's localhost" proves nothing about which database
+-- this is. Read the output — it must be the database you intended.
+SELECT current_database() AS applying_to_database, inet_server_port() AS server_port;
+
 BEGIN;
 
 -- Refuse to run against a schema that predates the columns this view now reads,

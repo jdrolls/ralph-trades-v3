@@ -35,8 +35,13 @@ export interface CandidateLeaderboardRow {
    * rather than that union because the verdict vocabulary is a DB-side closed set
    * that grows (#1473 added 'edge_rejected_final'), and the view's filter is a
    * denylist — a future non-rejected literal surfaces here the day it is added.
+   *
+   * Optional because migration and API restart are separately ordered: an API that
+   * comes up before the #1486 migration is applied still gets rows from `SELECT *`,
+   * just without this key. Typing it as required would make that transition window
+   * a silent lie rather than an explicit null.
    */
-  edge_status: string;
+  edge_status?: string | null;
   profit_factor: number | string | null;
   max_drawdown: number | string | null;
   best_session: string | null;
@@ -114,8 +119,11 @@ export interface CandidateEntry {
   instrument_id: string;
   winner_mode: string | null;
   sl_floor_status: 'pass';
-  /** #1486: L1 edge verdict; never a rejected value (the view excludes those). */
-  edge_status: string;
+  /**
+   * #1486: L1 edge verdict; never a rejected value (the view excludes those).
+   * null only in the pre-migration transition window described on the row type.
+   */
+  edge_status: string | null;
   profit_factor: number | null;
   max_drawdown: number | null;
   eval_score: number | null;
@@ -175,7 +183,7 @@ export function toCandidateEntry(row: CandidateLeaderboardRow): CandidateEntry {
     instrument_id: row.instrument_id,
     winner_mode: row.winner_mode,
     sl_floor_status: row.sl_floor_status,
-    edge_status: row.edge_status,
+    edge_status: row.edge_status ?? null,
     profit_factor: num(row.profit_factor),
     max_drawdown: num(row.max_drawdown),
     eval_score: num(row.eval_score),

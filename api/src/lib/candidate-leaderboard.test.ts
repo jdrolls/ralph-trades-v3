@@ -155,6 +155,23 @@ describe('toCandidateEntry — structured gates object (ISC-2)', () => {
   });
 });
 
+describe('toCandidateEntry — #1486 edge_status', () => {
+  test('passes the L1 verdict through for both surfaced verdicts', () => {
+    expect(toCandidateEntry(deployedRow).edge_status).toBe('edge_validated');
+    expect(toCandidateEntry(undeployedStaleRow).edge_status).toBe('discovered');
+  });
+
+  // Migration and API restart are separately ordered: an API up before the #1486
+  // migration lands still gets rows, just without the key. That must surface as an
+  // explicit null, not as `undefined` silently dropped from the JSON entry.
+  test('absent column (pre-migration API) maps to explicit null, not undefined', () => {
+    const { edge_status: _omitted, ...withoutEdgeStatus } = deployedRow;
+    const e = toCandidateEntry(withoutEdgeStatus as typeof deployedRow);
+    expect(e.edge_status).toBeNull();
+    expect('edge_status' in e).toBe(true);
+  });
+});
+
 describe('toCandidateEntry — #780 display metrics', () => {
   test('pass_rate / avg_days coerced to numbers; scored_at to ISO string', () => {
     const e = toCandidateEntry(deployedRow);
