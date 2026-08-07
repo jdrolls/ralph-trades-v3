@@ -282,6 +282,54 @@ def orders_for_instrument(ct_orders: list, base_symbol: str) -> list[str]:
     return ids
 
 
+def working_orders_with_remaining_qty(ct_orders: list, base_symbol: str) -> list[str]:
+    """Return working-order IDs on base_symbol that still have quantity left to fill.
+
+    #1475: the auto-flatten gate must distinguish "the broker's protective order is
+    mid-execution" (scenario A — a partially-filled SL bracket, gotcha #88) from "the
+    stop is genuinely gone" (scenario B). CT `/orders` is a WORKING-orders endpoint, so
+    a row's mere presence already means live at the broker; the quantity keys are only
+    used to drop a row that explicitly reports nothing left to fill.
+
+    Sibling of ``orders_for_instrument`` — same collision-safe root match
+    (``instrument_matches``, #898) so all three matchers agree on seat ownership.
+    Fail-OPEN on unknown shapes is deliberate: a row with NO recognizable quantity key
+    counts as working, because treating an unparseable order as "not working" would
+    let a market flatten race a live bracket.
+    """
+    ids: list[str] = []
+    quantity_keys = (
+        "remainingQuantity", "remaining", "leavesQuantity", "leaves", "quantity", "qty",
+    )
+    for o in ct_orders:
+        try:
+            o_inst = o.get("instrument", "") or ""
+        except AttributeError:
+            continue
+        if not instrument_matches(o_inst, base_symbol):
+            continue
+        try:
+            o_id = o.get("orderId") or o.get("id")
+        except AttributeError:
+            continue
+        if not o_id:
+            continue
+        remaining_qty = None
+        for key in quantity_keys:
+            value = o.get(key)
+            if value is None:
+                continue
+            try:
+                remaining_qty = float(value)
+                break
+            except (TypeError, ValueError):
+                continue
+        if remaining_qty is not None and remaining_qty <= 0:
+            continue
+        ids.append(str(o_id))
+    return ids
+
+
 async def reverify_siblings_after_global_cancel(
     *,
     siblings,
