@@ -39,10 +39,20 @@ The reference query from #1311 is::
     GROUP BY alert_type, subject_id, severity HAVING count(*) > 3
     ORDER BY count(*) DESC;
 
-Those exact semantics are preserved, but the aggregation happens in
-:func:`group_fires` over the raw window rows instead of in SQL. One pass then
-produces the counts, the per-day histogram and the ``source`` breakdown from a
-single source of truth — and the grouping is unit-testable without a database.
+Those SQL semantics are the starting point, but :func:`group_fires` applies
+spread and severity gates on top of them. One pass then produces the counts,
+the per-day histogram and the ``source`` breakdown from a single source of
+truth — and the grouping is unit-testable without a database.
+
+Gating
+------
+Issue #1447 prevents two false chronic-alert shapes: sub-minute manual/test
+bursts contaminating a window, and routine DIGEST/INFO status notifications
+turning into bug reports. Groups pass, in order, the exclusion list, severity
+filter (CRITICAL/WARNING by default), per-UTC-minute burst collapse (at most
+two fires per minute by default), strict threshold, and a three-distinct-day
+floor. This preserves genuinely recurring fault alerts while making the
+dry-run candidate list auditable.
 
 Usage::
 
@@ -82,6 +92,9 @@ DEFAULT_THRESHOLD = 3
 DEFAULT_LIMIT = 5
 DEFAULT_GROWTH_FACTOR = 2.0
 DEFAULT_MAX_ROWS = 200_000
+DEFAULT_MIN_DISTINCT_DAYS = 3
+DEFAULT_MAX_FIRES_PER_MINUTE = 2
+DEFAULT_ESCALATE_SEVERITIES = ("CRITICAL", "WARNING")
 DEFAULT_REPO = os.environ.get("RALPH_REPO", "jdrolls/ralph-trades-v3")
 
 GH_BIN = os.environ.get("RALPH_GH_BIN", "gh")
@@ -145,6 +158,13 @@ class RepeatCandidate:
     delivered_fires: int
     histogram: tuple[tuple[date, int], ...]
     sources: tuple[tuple[str, int], ...]
+    # -1 means no collapse was supplied. Keep one canonical count for every
+    # decision so a burst cannot be filtered one way and described another.
+    effective_fires: int = -1
+
+    def __post_init__(self) -> None:
+        if self.effective_fires == -1:
+            object.__setattr__(self, "effective_fires", self.fires)
 
     @property
     def suppressed_fires(self) -> int:
@@ -154,6 +174,28 @@ class RepeatCandidate:
     @property
     def is_critical(self) -> bool:
         return self.severity.strip().upper() == "CRITICAL"
+
+    @property
+    def distinct_days(self) -> int:
+        return len(self.histogram)
+
+    @property
+    def burst_suppressed_fires(self) -> int:
+        return self.fires - self.effective_fires
+
+
+@dataclass(frozen=True)
+class GroupingStats:
+    """Audit trail for every gate applied to a window grouping run."""
+
+    groups: int
+    severity_dropped: int
+    threshold_dropped: int
+    spread_dropped: int
+    burst_suppressed_fires: int
+    escalate_severities: tuple[str, ...]
+    min_distinct_days: int
+    max_fires_per_minute: int
 
 
 # ─── database (read-only) ──────────────────────────────────────────────────
@@ -241,20 +283,27 @@ def _unpack(row: Any) -> tuple[str, str, str, datetime, bool, str]:
     )
 
 
-def group_fires(
+def group_fires_detailed(
     rows: Iterable[Any],
     *,
     threshold: int = DEFAULT_THRESHOLD,
     exclude_alert_types: Iterable[str] = (),
-) -> list[RepeatCandidate]:
-    """Group window rows into chronic candidates.
+    min_distinct_days: int = DEFAULT_MIN_DISTINCT_DAYS,
+    max_fires_per_minute: int = DEFAULT_MAX_FIRES_PER_MINUTE,
+    severities: Optional[Iterable[str]] = DEFAULT_ESCALATE_SEVERITIES,
+) -> tuple[list[RepeatCandidate], GroupingStats]:
+    """Group window rows and return candidates plus auditable gate statistics.
 
-    Mirrors the #1311 reference SQL: group by ``(alert_type, subject_id,
-    severity)``, keep groups with ``count(*) > threshold`` (strictly greater),
-    order by fire count descending. Ties break on last-seen (most recent first)
-    then the key itself, so the ranking is deterministic run to run.
+    Gate order is deliberate: exclude alert types, filter severity, collapse
+    same-UTC-minute bursts, require ``effective_fires > threshold``, then
+    require the distinct-day floor. It prevents #1447's burst contamination
+    and routine status-notification false positives before filing can begin.
     """
     excluded = {str(item).strip().lower() for item in exclude_alert_types if str(item).strip()}
+    normalized_severities = (
+        None if severities is None
+        else tuple(sorted({str(item).strip().upper() for item in severities if str(item).strip()}))
+    )
     buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     for row in rows:
@@ -270,6 +319,7 @@ def group_fires(
                 "first_seen": fired_at,
                 "last_seen": fired_at,
                 "days": {},
+                "minutes": {},
                 "sources": {},
             }
             buckets[key] = bucket
@@ -282,28 +332,68 @@ def group_fires(
             bucket["last_seen"] = fired_at
         day = fired_at.date()
         bucket["days"][day] = bucket["days"].get(day, 0) + 1
+        minute = fired_at.replace(second=0, microsecond=0)
+        bucket["minutes"][minute] = bucket["minutes"].get(minute, 0) + 1
         bucket["sources"][source] = bucket["sources"].get(source, 0) + 1
 
     candidates: list[RepeatCandidate] = []
+    severity_dropped = threshold_dropped = spread_dropped = suppressed_total = 0
     for (alert_type, subject_id, severity), bucket in buckets.items():
-        if bucket["fires"] <= int(threshold):
+        if normalized_severities is not None and severity not in normalized_severities:
+            severity_dropped += 1
             continue
-        candidates.append(
-            RepeatCandidate(
-                alert_type=alert_type,
-                subject_id=subject_id,
-                severity=severity,
-                fires=bucket["fires"],
-                first_seen=bucket["first_seen"],
-                last_seen=bucket["last_seen"],
-                delivered_fires=bucket["delivered"],
-                histogram=tuple(sorted(bucket["days"].items())),
-                sources=tuple(sorted(bucket["sources"].items(), key=lambda item: (-item[1], item[0]))),
-            )
+        if int(max_fires_per_minute) <= 0:
+            effective_fires = bucket["fires"]
+        else:
+            effective_fires = sum(min(count, int(max_fires_per_minute)) for count in bucket["minutes"].values())
+        if effective_fires <= int(threshold):
+            threshold_dropped += 1
+            continue
+        if int(min_distinct_days) > 0 and len(bucket["days"]) < int(min_distinct_days):
+            spread_dropped += 1
+            continue
+        candidate = RepeatCandidate(
+            alert_type=alert_type,
+            subject_id=subject_id,
+            severity=severity,
+            fires=bucket["fires"],
+            first_seen=bucket["first_seen"],
+            last_seen=bucket["last_seen"],
+            delivered_fires=bucket["delivered"],
+            histogram=tuple(sorted(bucket["days"].items())),
+            sources=tuple(sorted(bucket["sources"].items(), key=lambda item: (-item[1], item[0]))),
+            effective_fires=effective_fires,
         )
+        candidates.append(candidate)
+        suppressed_total += candidate.burst_suppressed_fires
 
     candidates.sort(
-        key=lambda c: (-c.fires, -c.last_seen.timestamp(), c.alert_type, c.subject_id, c.severity)
+        key=lambda c: (-c.effective_fires, -c.last_seen.timestamp(), c.alert_type, c.subject_id, c.severity)
+    )
+    return candidates, GroupingStats(
+        groups=len(buckets), severity_dropped=severity_dropped,
+        threshold_dropped=threshold_dropped, spread_dropped=spread_dropped,
+        burst_suppressed_fires=suppressed_total,
+        escalate_severities=normalized_severities or (),
+        min_distinct_days=int(min_distinct_days),
+        max_fires_per_minute=int(max_fires_per_minute),
+    )
+
+
+def group_fires(
+    rows: Iterable[Any],
+    *,
+    threshold: int = DEFAULT_THRESHOLD,
+    exclude_alert_types: Iterable[str] = (),
+    min_distinct_days: int = DEFAULT_MIN_DISTINCT_DAYS,
+    max_fires_per_minute: int = DEFAULT_MAX_FIRES_PER_MINUTE,
+    severities: Optional[Iterable[str]] = DEFAULT_ESCALATE_SEVERITIES,
+) -> list[RepeatCandidate]:
+    """Public candidate-only grouping entry point; see :func:`group_fires_detailed`."""
+    candidates, _ = group_fires_detailed(
+        rows, threshold=threshold, exclude_alert_types=exclude_alert_types,
+        min_distinct_days=min_distinct_days, max_fires_per_minute=max_fires_per_minute,
+        severities=severities,
     )
     return candidates
 
@@ -353,7 +443,26 @@ def marker(alert_type: str, subject_id: str) -> str:
 
 
 def count_marker(fires: int) -> str:
-    """Machine-readable fire count, used to measure growth between runs."""
+    """Machine-readable fire count, used to measure growth between runs.
+
+    BASIS INVARIANT (#1447): the number written here is ``effective_fires`` — the
+    burst-collapsed count — and :func:`should_comment` compares against it on the
+    same basis. Before #1447 this marker carried the RAW count, so a marker
+    written by the old build and read by the new one would compare two different
+    metrics and could hold a real escalation quiet (raw 20 recorded, effective 11
+    current, silent until effective reaches 40).
+
+    That mixed state cannot occur here: the routine ships disabled and has never
+    filed, so no ``routine:repeat-alert-count`` marker exists in the tracker
+    (verified against jdrolls/ralph-trades-v3, 2026-08-06 — zero ``[repeat-alert]``
+    issues, and the #1447 dry-run reports ``existing=0``). Nothing to migrate, and
+    no basis flag is worth carrying for an unreachable state.
+
+    If a future change alters the basis again while filed issues DO exist, do not
+    just change the number — version the marker key and teach
+    :func:`parse_recorded_count` which basis it read, or the same silent-quiet bug
+    lands for real.
+    """
     return f"<!-- routine:repeat-alert-count:{int(fires)} -->"
 
 
@@ -429,7 +538,7 @@ def render_histogram(candidate: RepeatCandidate, window_start: date, window_end:
 def build_issue_title(candidate: RepeatCandidate, window_days: int) -> str:
     return (
         f"[repeat-alert] {candidate.alert_type} / {candidate.subject_id} "
-        f"fired {candidate.fires}x in {window_days}d"
+        f"fired {candidate.effective_fires}x in {window_days}d"
     )
 
 
@@ -444,10 +553,19 @@ def build_issue_body(
     window_days: int,
     threshold: int,
     now: datetime,
+    max_fires_per_minute: int = DEFAULT_MAX_FIRES_PER_MINUTE,
+    min_distinct_days: int = DEFAULT_MIN_DISTINCT_DAYS,
 ) -> str:
     window_end = now.astimezone(timezone.utc).date()
     window_start = window_end - timedelta(days=int(window_days) - 1)
     sources = "\n".join(f"- `{name}` ({count})" for name, count in candidate.sources) or "- (none recorded)"
+    recurrence_note = (
+        f"The count is burst-collapsed: at most {max_fires_per_minute} fires per UTC\n"
+        f"minute count, and this group cleared the {min_distinct_days}-distinct-day floor."
+        if max_fires_per_minute > 0 else
+        f"Burst collapse was disabled for this run, and this group cleared the\n"
+        f"{min_distinct_days}-distinct-day floor."
+    )
     return f"""Filed automatically by `scripts/repeat_alert_killer.py` (R1 routine). Part of #1309.
 
 This alert has fired repeatedly without being fixed. It is a bug report, not a
@@ -459,7 +577,10 @@ dedup window.
 | Alert type | `{candidate.alert_type}` |
 | Subject | `{candidate.subject_id}` |
 | Severity | `{candidate.severity}` |
-| Fires ({window_days}d) | **{candidate.fires}** (threshold: > {threshold}) |
+| Fires ({window_days}d, burst-collapsed) | **{candidate.effective_fires}** (threshold: > {threshold}) |
+| Raw fires (uncollapsed) | {candidate.fires} |
+| Suppressed by burst collapse | {candidate.burst_suppressed_fires} (max {max_fires_per_minute}/minute) |
+| Distinct days with >= 1 fire | {candidate.distinct_days} (floor: >= {min_distinct_days}) |
 | First seen | {candidate.first_seen.isoformat()} |
 | Last seen | {candidate.last_seen.isoformat()} |
 | Delivered | {candidate.delivered_fires} |
@@ -482,20 +603,23 @@ human in the loop. Raising the dedup window is NOT a fix — it hides the count
 without removing the cause. Closing this issue is a human decision; the routine
 never closes or re-files.
 
+{recurrence_note} That makes it a recurring condition rather than one loop of a
+script.
+
 Data source: `alert_fires` (issue #1310 chokepoint, `scripts/notify.py`).
 
 {marker(candidate.alert_type, candidate.subject_id)}
-{count_marker(candidate.fires)}
+{count_marker(candidate.effective_fires)}
 """
 
 
 def build_comment_body(candidate: RepeatCandidate, recorded: int, window_days: int) -> str:
-    return f"""Fire count has materially grown: **{recorded} -> {candidate.fires}** in the trailing {window_days} days.
+    return f"""Fire count has materially grown: **{recorded} -> {candidate.effective_fires}** in the trailing {window_days} days.
 
 - Last seen: {candidate.last_seen.isoformat()}
 - Delivered / not delivered: {candidate.delivered_fires} / {candidate.suppressed_fires}
 
-{count_marker(candidate.fires)}
+{count_marker(candidate.effective_fires)}
 """
 
 
@@ -693,6 +817,8 @@ def process(
     growth_factor: float = DEFAULT_GROWTH_FACTOR,
     dry_run: bool = False,
     allow_comments: bool = True,
+    max_fires_per_minute: int = DEFAULT_MAX_FIRES_PER_MINUTE,
+    min_distinct_days: int = DEFAULT_MIN_DISTINCT_DAYS,
     now: Optional[datetime] = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """File/report at most ``limit`` issues. Returns ``(summary, lines)``.
@@ -715,6 +841,9 @@ def process(
     seen_markers: set[str] = set()
 
     for candidate in candidates:
+        fires_log = f"fires={candidate.effective_fires}"
+        if candidate.burst_suppressed_fires > 0:
+            fires_log += f" raw={candidate.fires}"
         needle = marker(candidate.alert_type, candidate.subject_id)
         if needle in seen_markers:
             # Same (type, subject) at a second severity. One chronic alert gets
@@ -722,7 +851,7 @@ def process(
             collisions += 1
             lines.append(
                 f"SKIP marker-collision type={candidate.alert_type} subject={candidate.subject_id} "
-                f"severity={candidate.severity} fires={candidate.fires}"
+                f"severity={candidate.severity} {fires_log}"
             )
             continue
         seen_markers.add(needle)
@@ -736,12 +865,12 @@ def process(
             if dry_run:
                 lines.append(
                     f"UNVERIFIED type={candidate.alert_type} subject={candidate.subject_id} "
-                    f"fires={candidate.fires} (existence lookup failed; live run would NOT file)"
+                    f"{fires_log} (existence lookup failed; live run would NOT file)"
                 )
             else:
                 lines.append(
                     f"SKIP lookup-failed type={candidate.alert_type} subject={candidate.subject_id} "
-                    f"fires={candidate.fires} (fail-closed: not filing)"
+                    f"{fires_log} (fail-closed: not filing)"
                 )
             continue
 
@@ -750,7 +879,7 @@ def process(
             if not allow_comments:
                 lines.append(
                     f"EXISTS #{number} type={candidate.alert_type} subject={candidate.subject_id} "
-                    f"fires={candidate.fires} (comments disabled)"
+                    f"{fires_log} (comments disabled)"
                 )
                 continue
             text_status, texts = fetch_issue_texts(int(number), repo=repo)
@@ -759,17 +888,17 @@ def process(
                 lines.append(f"EXISTS #{number} type={candidate.alert_type} (could not read for growth)")
                 continue
             recorded = parse_recorded_count(texts)
-            if not should_comment(candidate.fires, recorded, growth_factor):
+            if not should_comment(candidate.effective_fires, recorded, growth_factor):
                 lines.append(
                     f"EXISTS #{number} type={candidate.alert_type} subject={candidate.subject_id} "
-                    f"fires={candidate.fires} recorded={recorded} (no material growth; staying quiet)"
+                    f"{fires_log} recorded={recorded} (no material growth; staying quiet)"
                 )
                 continue
             if dry_run:
                 commented += 1
                 lines.append(
                     f"WOULD COMMENT #{number} type={candidate.alert_type} subject={candidate.subject_id} "
-                    f"{recorded}->{candidate.fires}"
+                    f"{recorded}->{candidate.effective_fires}"
                 )
                 continue
             body = build_comment_body(candidate, int(recorded or 0), window_days)
@@ -777,7 +906,7 @@ def process(
                 commented += 1
                 lines.append(
                     f"COMMENTED #{number} type={candidate.alert_type} subject={candidate.subject_id} "
-                    f"{recorded}->{candidate.fires}"
+                    f"{recorded}->{candidate.effective_fires}"
                 )
             else:
                 errors += 1
@@ -789,19 +918,22 @@ def process(
             deferred += 1
             lines.append(
                 f"DEFERRED type={candidate.alert_type} subject={candidate.subject_id} "
-                f"fires={candidate.fires} (limit={limit} reached; next run picks it up)"
+                f"{fires_log} (limit={limit} reached; next run picks it up)"
             )
             continue
 
         title = build_issue_title(candidate, window_days)
-        body = build_issue_body(candidate, window_days=window_days, threshold=threshold, now=moment)
+        body = build_issue_body(
+            candidate, window_days=window_days, threshold=threshold, now=moment,
+            max_fires_per_minute=max_fires_per_minute, min_distinct_days=min_distinct_days,
+        )
         labels = issue_labels(candidate)
 
         if dry_run:
             filed += 1
             lines.append(
                 f"WOULD FILE type={candidate.alert_type} subject={candidate.subject_id} "
-                f"severity={candidate.severity} fires={candidate.fires} labels={','.join(labels)}"
+                f"severity={candidate.severity} {fires_log} labels={','.join(labels)}"
             )
             lines.append(f"  title: {title}")
             lines.append(f"  marker: {needle}")
@@ -815,7 +947,7 @@ def process(
         filed += 1
         lines.append(
             f"FILED #{issue_number if issue_number is not None else '?'} type={candidate.alert_type} "
-            f"subject={candidate.subject_id} severity={candidate.severity} fires={candidate.fires} "
+            f"subject={candidate.subject_id} severity={candidate.severity} {fires_log} "
             f"labels={','.join(labels)}"
         )
 
@@ -877,6 +1009,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"Trailing window in days (default {DEFAULT_WINDOW_DAYS})")
     parser.add_argument("--threshold", type=_non_negative_int, default=DEFAULT_THRESHOLD,
                         help=f"Fire count a group must EXCEED (default {DEFAULT_THRESHOLD})")
+    parser.add_argument("--min-distinct-days", type=_non_negative_int, default=DEFAULT_MIN_DISTINCT_DAYS,
+                        help=f"Distinct UTC days a group must cover (default {DEFAULT_MIN_DISTINCT_DAYS}; 0 disables the gate)")
+    parser.add_argument("--max-fires-per-minute", type=_non_negative_int, default=DEFAULT_MAX_FIRES_PER_MINUTE,
+                        help=f"Maximum counted fires per UTC minute (default {DEFAULT_MAX_FIRES_PER_MINUTE}; 0 disables burst collapse)")
+    parser.add_argument("--include-severity", action="append", default=None,
+                        help="Additional severity to escalate (repeatable; defaults to CRITICAL,WARNING; ALL disables the severity filter)")
     parser.add_argument("--limit", type=_non_negative_int, default=DEFAULT_LIMIT,
                         help=f"Max NEW issues filed per run (default {DEFAULT_LIMIT})")
     parser.add_argument("--growth-factor", type=_growth_factor, default=DEFAULT_GROWTH_FACTOR,
@@ -897,6 +1035,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     excludes = args.exclude_alert_type if args.exclude_alert_type is not None else [ALERT_TYPE]
+    requested_severities = [value.upper() for value in (args.include_severity or [])]
+    severities: Optional[tuple[str, ...]]
+    if "ALL" in requested_severities:
+        severities = None
+    else:
+        severities = tuple(sorted(set(DEFAULT_ESCALATE_SEVERITIES).union(requested_severities)))
+    min_distinct_days = min(args.min_distinct_days, args.window_days)
+    if min_distinct_days != args.min_distinct_days:
+        _warn(
+            f"min-distinct-days {args.min_distinct_days} exceeds window-days {args.window_days}; "
+            f"clamping to {min_distinct_days} so the spread gate remains satisfiable"
+        )
 
     if not args.dry_run and not gh_available():
         print("ALARM: repeat-alert-killer gh CLI unavailable — cannot file issues")
@@ -925,7 +1075,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     if truncated:
         _warn(f"row cap {args.max_rows} reached — counts are a LOWER bound for this window")
 
-    candidates = group_fires(rows, threshold=args.threshold, exclude_alert_types=excludes)
+    candidates, grouping_stats = group_fires_detailed(
+        rows, threshold=args.threshold, exclude_alert_types=excludes,
+        min_distinct_days=min_distinct_days, max_fires_per_minute=args.max_fires_per_minute,
+        severities=severities,
+    )
     summary, lines = process(
         candidates,
         repo=args.repo,
@@ -935,13 +1089,34 @@ def main(argv: Optional[list[str]] = None) -> int:
         growth_factor=args.growth_factor,
         dry_run=args.dry_run,
         allow_comments=not args.no_comment,
+        max_fires_per_minute=args.max_fires_per_minute,
+        min_distinct_days=min_distinct_days,
     )
 
+    severity_label = "ALL" if severities is None else ",".join(grouping_stats.escalate_severities)
+    print(
+        "FILTERS: groups={groups} severity_dropped={severity_dropped} "
+        "threshold_dropped={threshold_dropped} spread_dropped={spread_dropped} "
+        "burst_suppressed_fires={burst_suppressed_fires} escalate_severities={severities} "
+        "min_distinct_days={min_distinct_days} max_fires_per_minute={max_fires_per_minute}".format(
+            severities=severity_label, **grouping_stats.__dict__
+        )
+    )
     for line in lines:
         print(line)
     if args.json:
         summary["rows_read"] = len(rows)
         summary["truncated"] = truncated
+        summary.update({
+            "groups": grouping_stats.groups,
+            "severity_dropped": grouping_stats.severity_dropped,
+            "threshold_dropped": grouping_stats.threshold_dropped,
+            "spread_dropped": grouping_stats.spread_dropped,
+            "burst_suppressed_fires": grouping_stats.burst_suppressed_fires,
+            "escalate_severities": "ALL" if severities is None else grouping_stats.escalate_severities,
+            "min_distinct_days": grouping_stats.min_distinct_days,
+            "max_fires_per_minute": grouping_stats.max_fires_per_minute,
+        })
         print(json.dumps(summary, default=str))
     return 0
 
