@@ -2363,10 +2363,27 @@ def check_preflight(target_date, expected_unique_instruments: int = 0):
             warnings.append(f"{stale_count} parquet cache files > 7 days old")
 
     # Check 3: contract roll detection (simple calendar check)
-    # Quarterly: Mar/Jun/Sep/Dec 14th ±2 days
+    # Quarterly: index roll day (third Friday - 3) ±2 days — issue #1454. The roll
+    # day floats with the third Friday (the 12th through the 18th), so the old
+    # fixed "14th ±2" window silently missed late-third-Friday quarters.
     # Monthly: 25th of any month ±2 days
     d = target_date
-    near_quarterly = d.month in (3, 6, 9, 12) and abs(d.day - 14) <= 2
+    if d.month in (3, 6, 9, 12):
+        try:
+            from src.crosstrade.trading import _third_friday
+            roll_day = (_third_friday(d.year, d.month) - timedelta(days=3)).day
+        except Exception as exc:
+            # Degrade LOUDLY. The stale 14th window can sit up to 4 days off the
+            # real roll day, so a silent fallback would suppress the very warning
+            # this check exists to emit — exactly when the resolver is broken.
+            roll_day = 14
+            warnings.append(
+                f"ROLL-WINDOW DEGRADED: could not resolve the index roll day ({exc}); "
+                f"falling back to the stale 14th +/- 2 window — roll-week warnings may be missed"
+            )
+        near_quarterly = abs(d.day - roll_day) <= 2
+    else:
+        near_quarterly = False
     near_monthly = abs(d.day - 25) <= 2
     if near_quarterly:
         warnings.append(f"QUARTERLY CONTRACT ROLL WEEK: {d} — direction mismatches may be data artifacts")

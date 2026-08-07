@@ -7,11 +7,11 @@ NinjaTrader to reject the order with "Instrument not found", leading to
 silent live-execution failures.
 """
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
-from src.crosstrade.trading import _get_front_month_mmyy
+from src.crosstrade.trading import _get_front_month_mmyy, _third_friday
 
 
 # ---------------------------------------------------------------------------
@@ -22,10 +22,10 @@ from src.crosstrade.trading import _get_front_month_mmyy
 @pytest.mark.parametrize(
     "base, ref, expected",
     [
-        # _QUARTERLY (3/6/9/12). Roll after 14th of delivery month.
+        # _QUARTERLY (3/6/9/12). Equity indices roll Tuesday of expiry week.
         ("ES",  datetime(2026, 5, 19), "06-26"),
         ("NQ",  datetime(2026, 5, 19), "06-26"),
-        ("ES",  datetime(2026, 6, 15), "09-26"),  # June expired Jun 14
+        ("ES",  datetime(2026, 6, 15), "06-26"),  # #1454: roll is Jun 16
         # _BIMONTHLY = Gold {2,4,6,8,12}; first notice day is before delivery.
         ("GC",  datetime(2026, 5, 19), "06-26"),
         # _SILVER {3,5,7,9,12}; rolls before delivery month.
@@ -269,11 +269,11 @@ def test_metals_never_resolve_to_unlisted_month(base, listed):
         ("PL", datetime(2026, 9, 5), "10-26"),
         ("PL", datetime(2026, 12, 5), "01-27"),
         ("ES", datetime(2026, 1, 5), "03-26"),
-        ("ES", datetime(2026, 6, 15), "09-26"),
+        ("ES", datetime(2026, 6, 15), "06-26"),
         ("ES", datetime(2026, 9, 5), "09-26"),
         ("ES", datetime(2026, 12, 5), "12-26"),
         ("NQ", datetime(2026, 1, 5), "03-26"),
-        ("NQ", datetime(2026, 6, 15), "09-26"),
+        ("NQ", datetime(2026, 6, 15), "06-26"),
         ("NQ", datetime(2026, 9, 5), "09-26"),
         ("NQ", datetime(2026, 12, 5), "12-26"),
         ("MCL", datetime(2026, 1, 5), "02-26"),
@@ -284,6 +284,103 @@ def test_metals_never_resolve_to_unlisted_month(base, listed):
 )
 def test_issue_1449_preserves_other_instruments(base, ref, expected):
     assert _get_front_month_mmyy(base, ref_date=ref) == expected
+
+
+# ---------------------------------------------------------------------------
+# Issue #1454 — equity-index futures roll Tuesday of third-Friday expiry week
+# ---------------------------------------------------------------------------
+
+_INDEX_THIRD_FRIDAY_SYMBOLS = ("ES", "NQ", "YM", "RTY", "MES", "MNQ", "MYM", "M2K")
+
+
+@pytest.mark.parametrize("base", _INDEX_THIRD_FRIDAY_SYMBOLS)
+@pytest.mark.parametrize(
+    "ref, expected",
+    [
+        (datetime(2026, 6, 15), "06-26"),
+        (datetime(2026, 6, 16), "09-26"),
+    ],
+)
+def test_issue_1454_measured_june_2026_roll(base, ref, expected):
+    assert _get_front_month_mmyy(base, ref_date=ref) == expected
+
+
+@pytest.mark.parametrize(
+    "roll_day, front_month, deferred_month",
+    [
+        (datetime(2026, 3, 17), "03-26", "06-26"),
+        (datetime(2026, 9, 15), "09-26", "12-26"),
+        (datetime(2026, 12, 15), "12-26", "03-27"),
+        (datetime(2027, 6, 15), "06-27", "09-27"),
+    ],
+)
+@pytest.mark.parametrize("base", _INDEX_THIRD_FRIDAY_SYMBOLS)
+def test_issue_1454_roll_day_boundary(base, roll_day, front_month, deferred_month):
+    assert _get_front_month_mmyy(base, ref_date=roll_day - timedelta(days=1)) == front_month
+    assert _get_front_month_mmyy(base, ref_date=roll_day) == deferred_month
+
+
+@pytest.mark.parametrize(
+    "year, month, expected",
+    [
+        (2026, 3, datetime(2026, 3, 20).date()),
+        (2026, 6, datetime(2026, 6, 19).date()),
+        (2028, 9, datetime(2028, 9, 15).date()),
+        (2028, 12, datetime(2028, 12, 15).date()),
+        (2029, 6, datetime(2029, 6, 15).date()),
+        (2030, 3, datetime(2030, 3, 15).date()),
+    ],
+)
+def test_issue_1454_third_friday_known_months(year, month, expected):
+    assert _third_friday(year, month) == expected
+
+
+@pytest.mark.parametrize("base", _INDEX_THIRD_FRIDAY_SYMBOLS + ("NKD",))
+def test_issue_1454_index_contract_never_within_three_days_of_expiry(base):
+    ref = datetime(2026, 1, 1)
+    end = datetime(2032, 1, 1)
+    while ref < end:
+        delivery_month, delivery_year = map(int, _get_front_month_mmyy(base, ref_date=ref).split("-"))
+        delivery_year += 2000
+        if (delivery_year, delivery_month) == (ref.year, ref.month):
+            assert ref.date() < _third_friday(delivery_year, delivery_month) - timedelta(days=3), (
+                f"{base} on {ref:%Y-%m-%d} retained {delivery_month:02d}-{delivery_year % 100:02d} "
+                "within three days of expiry"
+            )
+        ref += timedelta(days=1)
+
+
+@pytest.mark.parametrize("base", _INDEX_THIRD_FRIDAY_SYMBOLS + ("NKD", "6E", "GC", "MCL"))
+@pytest.mark.parametrize("day", (15, 16))
+def test_issue_1454_accepts_plain_date_ref(base, day):
+    """A plain ``date`` has always worked here and must keep working.
+
+    ``_instrument_for_nt`` sits on the flatten path, where an AttributeError
+    escaping the resolver would be far worse than a broker rejection.
+    """
+    as_date = date(2026, 6, day)
+    as_datetime = datetime(2026, 6, day)
+    assert _get_front_month_mmyy(base, ref_date=as_date) == _get_front_month_mmyy(
+        base, ref_date=as_datetime
+    )
+
+
+def _old_quarterly_front_month_mmyy(ref: datetime) -> str:
+    """Pre-#1454 rule for non-index quarterly futures."""
+    for vm in (3, 6, 9, 12):
+        expired = ref.month > vm or (ref.month == vm and ref.day > 14)
+        if not expired:
+            return f"{vm:02d}-{ref.year % 100:02d}"
+    return f"03-{(ref.year + 1) % 100:02d}"
+
+
+@pytest.mark.parametrize("base", ("6E", "6B", "SR3", "PA"))
+def test_issue_1454_non_index_quarterly_symbols_keep_old_rule(base):
+    ref = datetime(2026, 1, 1)
+    end = datetime(2027, 1, 1)
+    while ref < end:
+        assert _get_front_month_mmyy(base, ref_date=ref) == _old_quarterly_front_month_mmyy(ref)
+        ref += timedelta(days=1)
 
 
 # ---------------------------------------------------------------------------
@@ -329,4 +426,3 @@ def test_issue_1451_gold_never_resolves_to_october(base):
             f"{base} on {ref:%Y-%m-%d} resolved to month {month}"
         )
         ref += timedelta(days=1)
-
