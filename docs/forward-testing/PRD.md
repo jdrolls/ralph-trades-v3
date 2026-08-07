@@ -1106,21 +1106,14 @@ WHERE status='testing'
 -- honored, never bypassed).
 
 -- RETIRE_EDGE_REJECTED_POST_VERIFY (testing/graduated → retired, reason=edge_rejected_post_verify)
--- Releases execution-verified bench seats whose winner later flips to edge_rejected;
--- preserves latched execution evidence while freeing the bench slot.
-UPDATE forward_test_bench SET status='retired', retired_at = now(), retire_reason='edge_rejected_post_verify'
-FROM winners w
-WHERE forward_test_bench.status IN ('testing','graduated')
-  AND w.id = forward_test_bench.winner_id
-  AND w.edge_status = 'edge_rejected'
-  AND EXISTS (
-    SELECT 1 FROM live_strategies ls
-    WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-      AND ls.role = 'bench'
-      AND ls.winner_id = forward_test_bench.winner_id
-      AND ls.is_enabled = true
-      AND ls.execution_status = 'execution_verified'
-  );
+-- Winner edge status is authoritative: release every eligible row whose exact
+-- bench pair is disabled/missing, plus at most MASS_DISABLE_THRESHOLD rows whose
+-- exact enabled pair can be disabled safely. This bounded drain preserves the
+-- #375 mass-disable guard while preventing disabled rows from becoming permanent
+-- zombies. Both edge_rejected and edge_rejected_final qualify; FTB/strategy pins,
+-- firm scope, and open bench positions remain protective. Execution-verification
+-- state is deliberately not a precondition. See predicateRetireEdgeRejectedPostVerify
+-- in scripts/refresh_bench.ts for the executable CTE and paired-disable transaction.
 
 -- RE_EVALUATE (upstream demotion mid-test)
 UPDATE forward_test_bench SET status='re_evaluate', upstream_demoted_at = now()
