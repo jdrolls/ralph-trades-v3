@@ -2362,8 +2362,15 @@ def check_preflight(target_date, expected_unique_instruments: int = 0):
         try:
             from src.crosstrade.trading import _third_friday
             roll_day = (_third_friday(d.year, d.month) - timedelta(days=3)).day
-        except Exception:
-            roll_day = 14  # resolver unavailable — fall back to the historical window
+        except Exception as exc:
+            # Degrade LOUDLY. The stale 14th window can sit up to 4 days off the
+            # real roll day, so a silent fallback would suppress the very warning
+            # this check exists to emit — exactly when the resolver is broken.
+            roll_day = 14
+            warnings.append(
+                f"ROLL-WINDOW DEGRADED: could not resolve the index roll day ({exc}); "
+                f"falling back to the stale 14th +/- 2 window — roll-week warnings may be missed"
+            )
         near_quarterly = abs(d.day - roll_day) <= 2
     else:
         near_quarterly = False

@@ -7,7 +7,7 @@ NinjaTrader to reject the order with "Instrument not found", leading to
 silent live-execution failures.
 """
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -348,6 +348,21 @@ def test_issue_1454_index_contract_never_within_three_days_of_expiry(base):
                 "within three days of expiry"
             )
         ref += timedelta(days=1)
+
+
+@pytest.mark.parametrize("base", _INDEX_THIRD_FRIDAY_SYMBOLS + ("NKD", "6E", "GC", "MCL"))
+@pytest.mark.parametrize("day", (15, 16))
+def test_issue_1454_accepts_plain_date_ref(base, day):
+    """A plain ``date`` has always worked here and must keep working.
+
+    ``_instrument_for_nt`` sits on the flatten path, where an AttributeError
+    escaping the resolver would be far worse than a broker rejection.
+    """
+    as_date = date(2026, 6, day)
+    as_datetime = datetime(2026, 6, day)
+    assert _get_front_month_mmyy(base, ref_date=as_date) == _get_front_month_mmyy(
+        base, ref_date=as_datetime
+    )
 
 
 def _old_quarterly_front_month_mmyy(ref: datetime) -> str:

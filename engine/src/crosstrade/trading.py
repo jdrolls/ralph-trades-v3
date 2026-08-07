@@ -86,6 +86,11 @@ def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None)
     if ref_date is None:
         ref_date = datetime.utcnow()
 
+    # The annotation says datetime, but a plain ``date`` has always worked here
+    # because only .month/.day/.year were read. Keep that tolerance: this helper
+    # is on the flatten path, where an AttributeError must never escape.
+    ref_day = ref_date.date() if isinstance(ref_date, datetime) else ref_date
+
     month = ref_date.month
     day = ref_date.day
     year = ref_date.year % 100  # 2-digit year
@@ -128,7 +133,7 @@ def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None)
                 expired = month > exp_month or (month == exp_month and day > roll_day)
         else:
             if base_symbol in _INDEX_THIRD_FRIDAY:
-                expired = ref_date.date() >= _third_friday(ref_date.year, vm) - timedelta(days=3)
+                expired = ref_day >= _third_friday(ref_date.year, vm) - timedelta(days=3)
             else:
                 # Preserve the historical rule for non-index quarterly futures.
                 expired = month > vm or (month == vm and day > 14)
