@@ -115,6 +115,7 @@ grep -Fq -- '--record' "$WORK/bun.log" || die "Case1 — allocator must persist 
 grep -Fq -- '--catalog-content-hash sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "$WORK/bun.log" || die "Case1 — allocator missing verified catalog hash"
 grep -Fq -- '--input-as-of' "$WORK/bun.log" || die "Case1 — allocator needs deterministic input-as-of"
 grep -Fq -- '--max-age-hours 26' "$WORK/bun.log" || die "Case1 — allocator freshness window missing"
+! grep -Fq -- '--bench-refresh-degraded' "$WORK/bun.log" || die "Case1 — healthy refresh must not degrade allocator freshness"
 grep -Fq 'BUN DATABASE_URL=postgres://stub/no-network' "$WORK/bun.log" || die "Case1 — allocator must inherit DATABASE_URL"
 ! grep -Fq -- '--apply' "$WORK/bun.log" || die "Case1 — wrapper must never invoke --apply"
 [ ! -s "$WORK/curl.log" ] || die "Case1 — successful run must not add Telegram spam"
@@ -142,6 +143,7 @@ grep -Fq 'archetype_catalog_snapshot.py' "$WORK/bun.log" || die "Case2b — cata
 grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case2b — allocator was not invoked after coverage gap"
 grep -Fq 'FORWARD-TEST COVERAGE GAP' "$WORK/curl.log" || die "Case2b — coverage-gap Telegram missing"
 ! grep -Fq 'forward-test-bench-refresh FAILED' "$WORK/curl.log" || die "Case2b — generic failure Telegram sent for coverage gap"
+! grep -Fq -- '--bench-refresh-degraded' "$WORK/bun.log" || die "Case2b — coverage gap must not degrade trustworthy seat state"
 ok "Case2b — coverage gap completes downstream catalog and allocator work before reporting exit 7"
 
 # #1099 safety-guard refusals are loud and non-zero, but their no-write contract
@@ -155,6 +157,7 @@ grep -Fq 'archetype_catalog_export.py' "$WORK/bun.log" || die "Case2c — catalo
 grep -Fq 'archetype_catalog_snapshot.py' "$WORK/bun.log" || die "Case2c — catalog snapshot was not invoked after guard refusal"
 grep -Fq 'archetype_catalog_sync.py' "$WORK/bun.log" || die "Case2c — catalog sync was not invoked after guard refusal"
 grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case2c — allocator was not invoked after guard refusal"
+grep -Fq -- '--bench-refresh-degraded' "$WORK/bun.log" || die "Case2c — guard refusal must degrade allocator freshness"
 grep -Fq 'SAFETY-GUARD REFUSAL' "$WORK/curl.log" || die "Case2c — guard-refusal Telegram missing"
 ok "Case2c — guard refusal completes read-only downstream work before reporting exit 8"
 

@@ -56,7 +56,8 @@ BEGIN
   IF EXISTS (
     SELECT 1 FROM jsonb_array_elements(p_body->'freshness'->'blockers') blocker(value)
     WHERE jsonb_typeof(blocker.value) IS DISTINCT FROM 'string'
-       OR blocker.value #>> '{}' NOT IN ('catalog_stale','archetype_verifier_stale','seat_evidence_stale')
+       -- #1099: a refused bench-refresh safety guard makes otherwise-current seat state untrustworthy.
+       OR blocker.value #>> '{}' NOT IN ('catalog_stale','archetype_verifier_stale','seat_evidence_stale','bench_refresh_degraded')
   ) THEN
     RAISE EXCEPTION 'evidence velocity plan freshness blockers must name known stale producers';
   END IF;

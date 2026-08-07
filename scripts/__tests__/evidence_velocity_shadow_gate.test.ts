@@ -40,6 +40,14 @@ test('#1099 names degraded freshness producers', () => {
   ] });
 });
 
+test('#1099: bench-refresh guard degradation makes a shadow session unclean', () => {
+  const candidate = plan();
+  bodyOf(candidate).freshness = { fresh: false, blockers: ['bench_refresh_degraded'] };
+  expect(evaluatePlan(candidate, rth)).toMatchObject({ clean: false, violations: [
+    'freshness_degraded', 'freshness_degraded:bench_refresh_degraded',
+  ] });
+});
+
 test('#1099 rejects a plan carrying lane ledger divergence without over-matching', () => {
   const divergent = plan();
   bodyOf(divergent).target_allocations[0].blockers = ['lane_ledger_divergence', 'lane_ledger_divergence', 1];

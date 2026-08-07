@@ -21,6 +21,7 @@ set -euo pipefail
 EXIT_CODE=0
 COVERAGE_GAP_EXIT=0
 GUARD_REFUSAL_EXIT=0
+ALLOCATOR_EXTRA_ARGS=()
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
 # Resolve bun: an explicit BUN_BIN (unit EnvironmentFile / .env) wins; otherwise
@@ -100,6 +101,9 @@ elif [ "${EXIT_CODE}" -eq 8 ]; then
     # observe-only allocator remain safe to run.
     send_tg "🚨 forward-test-bench: SAFETY-GUARD REFUSAL (exit=${EXIT_CODE}) — mass-disable blast radius / real-account link refused; no write executed. Downstream catalog + allocator steps still ran. Investigate: journalctl --user -u forward-test-bench-refresh"
     GUARD_REFUSAL_EXIT="${EXIT_CODE}"
+    # A guard refusal rolls back selected retires, so enabled bench seats are
+    # untrustworthy. A coverage gap ran correctly and must not degrade them.
+    ALLOCATOR_EXTRA_ARGS=(--bench-refresh-degraded)
     EXIT_CODE=0
 elif [ "${EXIT_CODE}" -ne 0 ]; then
     send_tg "🚨 forward-test-bench-refresh FAILED (exit=${EXIT_CODE}) — investigate journalctl --user -u forward-test-bench-refresh"
@@ -195,6 +199,7 @@ ALLOCATOR_EXIT=0
     --catalog-content-hash "${CATALOG_HASH}" \
     --input-as-of "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --max-age-hours 26 \
+    "${ALLOCATOR_EXTRA_ARGS[@]+"${ALLOCATOR_EXTRA_ARGS[@]}"}" \
     || ALLOCATOR_EXIT=$?
 
 if [ "${ALLOCATOR_EXIT}" -ne 0 ]; then

@@ -17,7 +17,7 @@ function currentSeats(n: number): Seat[] {
   }));
 }
 const catalogHash = `sha256:${'a'.repeat(64)}`;
-function input(extra: Partial<PlannerInput> = {}): PlannerInput { return { input_as_of: asOf, freshness: { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 }, targets: [target('t1')], candidates: [1, 2, 3, 4].map((n) => candidate('t1', n)), seats: [], available_account_ids: accounts(), ...extra }; }
+function input(extra: Partial<PlannerInput> = {}): PlannerInput { return { input_as_of: asOf, freshness: { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, bench_refresh_degraded: false, max_age_hours: 26 }, targets: [target('t1')], candidates: [1, 2, 3, 4].map((n) => candidate('t1', n)), seats: [], available_account_ids: accounts(), ...extra }; }
 function campaignAction(key: string, disposition: Action['disposition'], extra: Partial<Action> = {}): Action {
   const base = { key, disposition, classification: 'certified' as SeatClassification, live_strategy_id: 1,
     winner_id: seat.winner_id, fingerprint: 'fp-campaign', reason: disposition, projected_days: null };
@@ -303,23 +303,34 @@ describe('#1099 evidence velocity planner', () => {
     expect(allocation.lanes.every((lane) => lane.winner_id === null)).toBe(true); expect(allocation.blockers).toContain('inherited_same_fingerprint');
   });
   test('stale seat_evidence blocks writes and records blocked data', () => {
-    const plan = buildPlan(input({ seats: [{ ...seat, target_id: null }], freshness: { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: '2026-07-15T00:00:00Z', max_age_hours: 1 } }));
+    const plan = buildPlan(input({ seats: [{ ...seat, target_id: null }], freshness: { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: '2026-07-15T00:00:00Z', bench_refresh_degraded: false, max_age_hours: 1 } }));
     expect(plan.freshness.fresh).toBe(false); expect(plan.freshness.blockers).toContain('seat_evidence_stale'); expect(plan.actions[0]).toMatchObject({ classification: 'blocked_data', disposition: 'blocked' }); expect(plan.target_allocations[0].blockers).toContain('blocked_data');
   });
   test('#1198: a wall-clock-old catalog is fresh only when canonical content verification matches', () => {
-    const fresh = assessFreshness({ catalog_as_of: '2026-07-12T00:00:00.000Z', persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 }, asOf);
+    const fresh = assessFreshness({ catalog_as_of: '2026-07-12T00:00:00.000Z', persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, bench_refresh_degraded: false, max_age_hours: 26 }, asOf);
     expect(fresh).toEqual({ fresh: true, blockers: [] });
   });
   test('#1198: missing or mismatched catalog content verification fails closed', () => {
-    const base = { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 };
+    const base = { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, bench_refresh_degraded: false, max_age_hours: 26 };
     expect(assessFreshness({ ...base, catalog_content_hash: null }, asOf).blockers).toEqual(['catalog_stale']);
     expect(assessFreshness({ ...base, catalog_content_hash: `sha256:${'b'.repeat(64)}` }, asOf).blockers).toEqual(['catalog_stale']);
     expect(assessFreshness({ ...base, catalog_as_of: null }, asOf).blockers).toEqual(['catalog_stale']);
   });
   test('#1198: genuine verifier and seat producer staleness retain their age gates', () => {
-    const base = { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 };
+    const base = { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, bench_refresh_degraded: false, max_age_hours: 26 };
     expect(assessFreshness({ ...base, archetype_verifier_as_of: '2026-07-12T00:00:00.000Z' }, asOf).blockers).toEqual(['archetype_verifier_stale']);
     expect(assessFreshness({ ...base, seat_evidence_as_of: '2026-07-12T00:00:00.000Z' }, asOf).blockers).toEqual(['seat_evidence_stale']);
+  });
+  test('#1099: bench-refresh guard refusal degrades otherwise-fresh seat state', () => {
+    const base = { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 };
+    expect(assessFreshness({ ...base, bench_refresh_degraded: true }, asOf)).toEqual({ fresh: false, blockers: ['bench_refresh_degraded'] });
+    expect(assessFreshness({ ...base, bench_refresh_degraded: false }, asOf)).toEqual({ fresh: true, blockers: [] });
+  });
+  test('#1099: bench-refresh degradation composes once with stale producers', () => {
+    const freshness = assessFreshness({ catalog_as_of: null, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash,
+      archetype_verifier_as_of: '2026-07-12T00:00:00.000Z', seat_evidence_as_of: '2026-07-12T00:00:00.000Z',
+      bench_refresh_degraded: true, max_age_hours: 26 }, asOf);
+    expect(freshness).toEqual({ fresh: false, blockers: ['catalog_stale', 'archetype_verifier_stale', 'seat_evidence_stale', 'bench_refresh_degraded'] });
   });
   test('rolls back the complete selected release set when a later action refuses', async () => {
     const released = new Set<number>(); const actions: Action[] = [
