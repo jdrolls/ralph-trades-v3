@@ -764,6 +764,15 @@ class RiskManager:
 
             cfg = get_firm_config(str(firm), int(account_size))
             floor = float(high_water_mark) - float(cfg.trailing_drawdown)
+            # #1501: Firms with lock_drawdown_after > 0 freeze the trailing
+            # floor once the balance exceeds start + trailing_dd + lock_after.
+            # After that, floor = account_size + lock_after (e.g. Bulenox $50K
+            # locks at $50,100; Trade Day locks at $50,001). Without this cap,
+            # the raw hwm - trailing_dd formula gives a floor ABOVE the real
+            # locked floor, producing false CRITICALs.
+            if cfg.lock_drawdown_after > 0:
+                locked_floor = float(account_size) + float(cfg.lock_drawdown_after)
+                floor = min(floor, locked_floor)
         except Exception as exc:  # noqa: BLE001 — fail CLOSED (opposite of #387)
             _throttled_log(
                 log.error,
