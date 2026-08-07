@@ -1,13 +1,32 @@
 import { describe, expect, test } from 'bun:test';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
+  capacityFromSessions,
   classifySessionRegime,
   isRegimeReachable,
   regimeCapacityVerdict,
+  loadRegimeCapacityCached,
   loadRegimeCapacity,
+  REGIME_CAPACITY_CACHE_VERSION,
   REGIME_CAPACITY_MIN_BARS_PER_SESSION,
   REGIME_CAPACITY_MIN_SESSIONS,
+  REGIME_HIGH_VOL_RET_STD,
+  REGIME_LOW_VOL_RET_STD,
+  REGIME_TREND_NET_MOVE_FRAC,
   type RegimeCapacity,
 } from '../regime_capacity.ts';
+
+type TaggedSql = Parameters<typeof loadRegimeCapacity>[0];
+
+function session(instrumentId: string, sessionDate: string, closes = Array.from({ length: REGIME_CAPACITY_MIN_BARS_PER_SESSION }, () => 100)) {
+  return { instrument_id: instrumentId, session_date: sessionDate, closes };
+}
+
+async function tempDirectory(): Promise<string> {
+  return mkdtemp(join(Bun.env.TMPDIR ?? tmpdir(), 'regime-capacity-'));
+}
 
 describe('classifySessionRegime — execution_verify parity', () => {
   test.each([
@@ -30,6 +49,292 @@ describe('classifySessionRegime — execution_verify parity', () => {
     const trend = [100, 100.1, 100.2, 100.3, 100.6];
     expect(classifySessionRegime(treasuryLike)).toBe('low_vol');
     expect(classifySessionRegime(trend)).toBe('trend');
+  });
+});
+
+describe('capacityFromSessions', () => {
+  test('reproduces the allocator capacity shape', () => {
+    expect(capacityFromSessions([
+      { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol', bars: 120 },
+      { instrumentId: 'ES.v.0', sessionDate: '2026-08-02', regime: 'trend', bars: 120 },
+      { instrumentId: 'ES.v.0', sessionDate: '2026-08-03', regime: 'low_vol', bars: 120 },
+    ]).get('ES.v.0')).toEqual({
+      sessions: 3,
+      distinctRegimes: 2,
+      buckets: { low_vol: 2, trend: 1 },
+      minorityShare: 1 / 3,
+    });
+  });
+});
+
+describe('loadRegimeCapacity — query restrictions', () => {
+  test('empty instrumentIds short-circuits without a query', async () => {
+    let calls = 0;
+    const sql = (async () => {
+      calls += 1;
+      return [];
+    }) as unknown as TaggedSql;
+    expect(await loadRegimeCapacity(sql, { instrumentIds: [] })).toEqual(new Map());
+    expect(calls).toBe(0);
+  });
+
+  test('passes requested instruments and the server-side complete-session gate', async () => {
+    let source = '';
+    let values: unknown[] = [];
+    const sql = (async (strings: TemplateStringsArray, ...params: unknown[]) => {
+      source = strings.join('?');
+      values = params;
+      return [session('ES.v.0', '2026-08-01')];
+    }) as unknown as TaggedSql;
+    await loadRegimeCapacity(sql, { instrumentIds: ['ES.v.0'] });
+    expect(source).toContain('instrument_id = ANY(?::text[])');
+    expect(source).toContain('HAVING count(*) >= ?');
+    expect(values).toContain(REGIME_CAPACITY_MIN_BARS_PER_SESSION);
+    expect(values).toContainEqual(['ES.v.0']);
+  });
+});
+
+describe('loadRegimeCapacityCached', () => {
+  test('uses cached sessions without querying closes when no session is dirty', async () => {
+    const directory = await tempDirectory();
+    const cachePath = join(directory, 'capacity.json');
+    const cached = { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol' as const, bars: 120 };
+    await writeFile(cachePath, JSON.stringify({
+      version: REGIME_CAPACITY_CACHE_VERSION,
+      watermark: '2026-08-02T00:00:00.000Z',
+      windowDays: 90,
+      scope: null,
+      sessions: [cached],
+    }));
+    const calls: string[] = [];
+    const sql = (async (strings: TemplateStringsArray) => {
+      const source = strings.join('?');
+      calls.push(source);
+      if (source.includes('SELECT now()')) return [{ now: new Date('2026-08-03T00:00:00.000Z') }];
+      if (source.includes('SELECT DISTINCT')) return [];
+      if (source.includes('SELECT max(captured_at)')) return [];
+      throw new Error(`unexpected query: ${source}`);
+    }) as unknown as TaggedSql;
+    try {
+      expect(await loadRegimeCapacityCached(sql, { cachePath })).toEqual(capacityFromSessions([cached]));
+      expect(calls.some((source) => source.includes('JOIN unnest'))).toBe(false);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test('reclassifies a dirty session and replaces its cached classification', async () => {
+    const directory = await tempDirectory();
+    const cachePath = join(directory, 'capacity.json');
+    await writeFile(cachePath, JSON.stringify({
+      version: REGIME_CAPACITY_CACHE_VERSION,
+      watermark: '2026-08-02T00:00:00.000Z',
+      windowDays: 90,
+      scope: null,
+      sessions: [{ instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol', bars: 120 }],
+    }));
+    const sql = (async (strings: TemplateStringsArray) => {
+      const source = strings.join('?');
+      if (source.includes('SELECT now()')) return [{ now: new Date('2026-08-03T00:00:00.000Z') }];
+      if (source.includes('SELECT DISTINCT')) return [{ instrument_id: 'ES.v.0', session_date: '2026-08-01' }];
+      if (source.includes('JOIN unnest')) return [session('ES.v.0', '2026-08-01', Array.from({ length: 120 }, (_, index) => 100 + index * 0.1 + (index % 2) * 0.05))];
+      if (source.includes('SELECT max(captured_at)')) return [];
+      throw new Error(`unexpected query: ${source}`);
+    }) as unknown as TaggedSql;
+    try {
+      expect((await loadRegimeCapacityCached(sql, { cachePath })).get('ES.v.0')).toEqual({
+        sessions: 1, distinctRegimes: 1, buckets: { trend: 1 }, minorityShare: 0,
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test('removes a dirty session that no longer clears the complete-session gate', async () => {
+    const directory = await tempDirectory();
+    const cachePath = join(directory, 'capacity.json');
+    await writeFile(cachePath, JSON.stringify({
+      version: REGIME_CAPACITY_CACHE_VERSION,
+      watermark: '2026-08-02T00:00:00.000Z',
+      windowDays: 90,
+      scope: null,
+      sessions: [{ instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol', bars: 120 }],
+    }));
+    const sql = (async (strings: TemplateStringsArray) => {
+      const source = strings.join('?');
+      if (source.includes('SELECT now()')) return [{ now: new Date('2026-08-03T00:00:00.000Z') }];
+      if (source.includes('SELECT DISTINCT')) return [{ instrument_id: 'ES.v.0', session_date: '2026-08-01' }];
+      if (source.includes('JOIN unnest')) return [];
+      if (source.includes('SELECT max(captured_at)')) return [];
+      throw new Error(`unexpected query: ${source}`);
+    }) as unknown as TaggedSql;
+    try {
+      expect(await loadRegimeCapacityCached(sql, { cachePath })).toEqual(new Map());
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test('prunes sessions before the window without pruning future sessions', async () => {
+    const directory = await tempDirectory();
+    const cachePath = join(directory, 'capacity.json');
+    const future = { instrumentId: 'NQ.v.0', sessionDate: '2026-08-10', regime: 'trend' as const, bars: 120 };
+    await writeFile(cachePath, JSON.stringify({
+      version: REGIME_CAPACITY_CACHE_VERSION,
+      watermark: '2026-08-02T00:00:00.000Z',
+      windowDays: 10,
+      scope: null,
+      sessions: [
+        { instrumentId: 'ES.v.0', sessionDate: '2026-07-01', regime: 'low_vol', bars: 120 },
+        future,
+      ],
+    }));
+    const sql = (async (strings: TemplateStringsArray) => {
+      const source = strings.join('?');
+      if (source.includes('SELECT now()')) return [{ now: new Date('2026-08-03T00:00:00.000Z') }];
+      if (source.includes('SELECT DISTINCT')) return [];
+      if (source.includes('SELECT max(captured_at)')) return [];
+      throw new Error(`unexpected query: ${source}`);
+    }) as unknown as TaggedSql;
+    try {
+      expect(await loadRegimeCapacityCached(sql, { cachePath, windowDays: 10 })).toEqual(capacityFromSessions([future]));
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test('discards a stale version and fingerprints classification thresholds', async () => {
+    const directory = await tempDirectory();
+    const cachePath = join(directory, 'capacity.json');
+    await writeFile(cachePath, JSON.stringify({ version: 'stale', watermark: '2026-08-02T00:00:00.000Z', windowDays: 90, scope: null, sessions: [] }));
+    const warnings: string[] = [];
+    const calls: string[] = [];
+    const sql = (async (strings: TemplateStringsArray) => {
+      const source = strings.join('?');
+      calls.push(source);
+      if (source.includes('SELECT now()')) return [{ now: new Date('2026-08-03T00:00:00.000Z') }];
+      return [session('ES.v.0', '2026-08-01')];
+    }) as unknown as TaggedSql;
+    try {
+      await loadRegimeCapacityCached(sql, { cachePath, onCacheWarning: (warning) => warnings.push(warning) });
+      expect(calls.some((source) => source.includes('array_agg'))).toBe(true);
+      expect(warnings.some((warning) => warning.includes('stale cache version'))).toBe(true);
+      expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_HIGH_VOL_RET_STD));
+      expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_LOW_VOL_RET_STD));
+      expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_TREND_NET_MOVE_FRAC));
+      expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_CAPACITY_MIN_BARS_PER_SESSION));
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test('warns and fully recomputes for corrupt cache data', async () => {
+    const directory = await tempDirectory();
+    const cachePath = join(directory, 'capacity.json');
+    await writeFile(cachePath, '{not json');
+    const warnings: string[] = [];
+    const sql = (async (strings: TemplateStringsArray) => {
+      const source = strings.join('?');
+      if (source.includes('SELECT now()')) return [{ now: new Date('2026-08-03T00:00:00.000Z') }];
+      return [session('ES.v.0', '2026-08-01')];
+    }) as unknown as TaggedSql;
+    try {
+      expect((await loadRegimeCapacityCached(sql, { cachePath, onCacheWarning: (warning) => warnings.push(warning) })).get('ES.v.0')?.sessions).toBe(1);
+      expect(warnings.some((warning) => warning.includes('unable to parse cache'))).toBe(true);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test('warns on cache writes that cannot succeed but returns recomputed capacity', async () => {
+    const directory = await tempDirectory();
+    const blocker = join(directory, 'not-a-directory');
+    await writeFile(blocker, 'blocker');
+    const warnings: string[] = [];
+    const sql = (async (strings: TemplateStringsArray) => {
+      const source = strings.join('?');
+      if (source.includes('SELECT now()')) return [{ now: new Date('2026-08-03T00:00:00.000Z') }];
+      return [session('ES.v.0', '2026-08-01')];
+    }) as unknown as TaggedSql;
+    try {
+      expect((await loadRegimeCapacityCached(sql, {
+        cachePath: join(blocker, 'capacity.json'),
+        onCacheWarning: (warning) => warnings.push(warning),
+      })).get('ES.v.0')?.sessions).toBe(1);
+      expect(warnings.some((warning) => warning.includes('unable to write cache'))).toBe(true);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test('scope miss fully recomputes without a cache warning', async () => {
+    const directory = await tempDirectory();
+    const cachePath = join(directory, 'capacity.json');
+    await writeFile(cachePath, JSON.stringify({
+      version: REGIME_CAPACITY_CACHE_VERSION, watermark: '2026-08-02T00:00:00.000Z', windowDays: 90, scope: ['ES.v.0'],
+      sessions: [ { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol', bars: 120 } ],
+    }));
+    const warnings: string[] = [];
+    const calls: string[] = [];
+    const sql = (async (strings: TemplateStringsArray) => {
+      const source = strings.join('?'); calls.push(source);
+      if (source.includes('SELECT now()')) return [{ now: new Date('2026-08-03T00:00:00.000Z') }];
+      return [session('ES.v.0', '2026-08-01'), session('CL.v.0', '2026-08-01')];
+    }) as unknown as TaggedSql;
+    try {
+      expect((await loadRegimeCapacityCached(sql, { cachePath, instrumentIds: ['ES.v.0', 'CL.v.0'], onCacheWarning: (warning) => warnings.push(warning) })).has('CL.v.0')).toBe(true);
+      expect(calls.some((source) => source.includes('array_agg'))).toBe(true);
+      expect(warnings).toEqual([]);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  test('a covering restricted scope serves a subset from cache', async () => {
+    const directory = await tempDirectory(); const cachePath = join(directory, 'capacity.json');
+    const sessions = [
+      { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol' as const, bars: 120 },
+      { instrumentId: 'CL.v.0', sessionDate: '2026-08-01', regime: 'trend' as const, bars: 120 },
+    ];
+    await writeFile(cachePath, JSON.stringify({ version: REGIME_CAPACITY_CACHE_VERSION, watermark: '2026-08-02T00:00:00.000Z', windowDays: 90, scope: ['CL.v.0', 'ES.v.0'], sessions }));
+    const calls: string[] = [];
+    const sql = (async (strings: TemplateStringsArray) => { const source = strings.join('?'); calls.push(source); return source.includes('SELECT now()') ? [{ now: new Date('2026-08-03T00:00:00.000Z') }] : []; }) as unknown as TaggedSql;
+    try {
+      expect(await loadRegimeCapacityCached(sql, { cachePath, instrumentIds: ['ES.v.0'] })).toEqual(capacityFromSessions([sessions[0]]));
+      expect(calls.some((source) => source.includes('array_agg'))).toBe(false);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  test('an unrestricted cache serves a restricted request', async () => {
+    const directory = await tempDirectory(); const cachePath = join(directory, 'capacity.json');
+    const cached = { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol' as const, bars: 120 };
+    await writeFile(cachePath, JSON.stringify({ version: REGIME_CAPACITY_CACHE_VERSION, watermark: '2026-08-02T00:00:00.000Z', windowDays: 90, scope: null, sessions: [cached] }));
+    const calls: string[] = [];
+    const sql = (async (strings: TemplateStringsArray) => { const source = strings.join('?'); calls.push(source); return source.includes('SELECT now()') ? [{ now: new Date('2026-08-03T00:00:00.000Z') }] : []; }) as unknown as TaggedSql;
+    try {
+      expect(await loadRegimeCapacityCached(sql, { cachePath, instrumentIds: ['ES.v.0'] })).toEqual(capacityFromSessions([cached]));
+      expect(calls.some((source) => source.includes('array_agg'))).toBe(false);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  test('window mismatch fully recomputes without a cache warning', async () => {
+    const directory = await tempDirectory(); const cachePath = join(directory, 'capacity.json'); const warnings: string[] = []; const calls: string[] = [];
+    await writeFile(cachePath, JSON.stringify({ version: REGIME_CAPACITY_CACHE_VERSION, watermark: '2026-08-02T00:00:00.000Z', windowDays: 90, scope: null, sessions: [] }));
+    const sql = (async (strings: TemplateStringsArray) => { const source = strings.join('?'); calls.push(source); return source.includes('SELECT now()') ? [{ now: new Date('2026-08-03T00:00:00.000Z') }] : [session('ES.v.0', '2026-08-01')]; }) as unknown as TaggedSql;
+    try {
+      await loadRegimeCapacityCached(sql, { cachePath, windowDays: 180, onCacheWarning: (warning) => warnings.push(warning) });
+      expect(calls.some((source) => source.includes('array_agg'))).toBe(true); expect(warnings).toEqual([]);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  test('writes windowDays and normalized scope, while old cache shapes recompute', async () => {
+    const directory = await tempDirectory(); const cachePath = join(directory, 'capacity.json'); const warnings: string[] = []; const calls: string[] = [];
+    await writeFile(cachePath, JSON.stringify({ version: REGIME_CAPACITY_CACHE_VERSION, watermark: '2026-08-02T00:00:00.000Z', sessions: [] }));
+    const sql = (async (strings: TemplateStringsArray) => { const source = strings.join('?'); calls.push(source); return source.includes('SELECT now()') ? [{ now: new Date('2026-08-03T00:00:00.000Z') }] : [session('ES.v.0', '2026-08-01')]; }) as unknown as TaggedSql;
+    try {
+      await loadRegimeCapacityCached(sql, { cachePath, windowDays: 30, instrumentIds: ['ES.v.0', 'CL.v.0', 'ES.v.0'], onCacheWarning: (warning) => warnings.push(warning) });
+      expect(calls.some((source) => source.includes('array_agg'))).toBe(true);
+      expect(warnings.some((warning) => warning.includes('invalid cache shape'))).toBe(true);
+      expect(JSON.parse(await Bun.file(cachePath).text())).toMatchObject({ windowDays: 30, scope: ['CL.v.0', 'ES.v.0'] });
+    } finally { await rm(directory, { recursive: true, force: true }); }
   });
 });
 
@@ -88,5 +393,18 @@ describe('regimeCapacityVerdict — bootstrap-safe capacity evidence', () => {
   test('keys timestamptz sessions in UTC rather than the connection TimeZone', async () => {
     const source = await Bun.file(new URL('../regime_capacity.ts', import.meta.url)).text();
     expect(source).toContain("(bar_start_utc AT TIME ZONE 'UTC')::date");
+  });
+
+  test('projects every session key as unambiguous UTC text and rejects Date values', async () => {
+    const source = await Bun.file(new URL('../regime_capacity.ts', import.meta.url)).text();
+    expect(source.match(/to_char\([^\n]*::date, 'YYYY-MM-DD'\) AS session_date/g)?.length).toBe(7);
+    const directory = await tempDirectory();
+    const cachePath = join(directory, 'capacity.json');
+    const sql = (async (strings: TemplateStringsArray) => strings.join('?').includes('SELECT now()')
+      ? [{ now: new Date('2026-08-03T00:00:00.000Z') }]
+      : [session('ES.v.0', new Date('2026-08-01T00:00:00.000Z') as unknown as string)]) as unknown as TaggedSql;
+    try {
+      await expect(loadRegimeCapacityCached(sql, { cachePath })).rejects.toThrow('invalid live_bars session_date response');
+    } finally { await rm(directory, { recursive: true, force: true }); }
   });
 });

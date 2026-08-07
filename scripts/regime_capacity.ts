@@ -3,6 +3,9 @@
  *
  * This reads only live_bars. It never changes a seat or trading table.
  */
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname } from 'node:path';
 import type postgresType from 'postgres';
 
 export const REGIME_HIGH_VOL_RET_STD = 0.0015;
@@ -15,6 +18,17 @@ export const REGIME_CAPACITY_MIN_SESSIONS = 20;
 // 120 bars excludes executor-startup/reconnect preload stubs without discarding a
 // short but genuinely observed trading session from capacity evidence.
 export const REGIME_CAPACITY_MIN_BARS_PER_SESSION = 120;
+// Keep a small overlap for rows whose transaction was in flight when the prior run
+// read its DB clock. Without it, a concurrently committed bar could be skipped forever.
+export const REGIME_CAPACITY_WATERMARK_LAG_MS = 15 * 60 * 1000;
+const REGIME_CAPACITY_CACHE_SCHEMA_VERSION = 1;
+export const REGIME_CAPACITY_CACHE_VERSION = [
+  REGIME_CAPACITY_CACHE_SCHEMA_VERSION,
+  REGIME_HIGH_VOL_RET_STD,
+  REGIME_LOW_VOL_RET_STD,
+  REGIME_TREND_NET_MOVE_FRAC,
+  REGIME_CAPACITY_MIN_BARS_PER_SESSION,
+].join(':');
 
 export type SessionRegime = 'high_vol' | 'low_vol' | 'trend' | 'chop';
 export type RegimeVerdict = 'reachable' | 'capped' | 'unmeasured';
@@ -29,9 +43,37 @@ export interface RegimeCapacity {
 
 export interface RegimeCapacityOptions {
   windowDays?: number;
+  /** Restrict the live_bars scan to caller-needed instruments; omit for CLI-wide scans. */
+  instrumentIds?: readonly string[];
+}
+
+export interface ClassifiedSession {
+  instrumentId: string;
+  sessionDate: string;
+  regime: SessionRegime;
+  bars: number;
+}
+
+export interface RegimeCapacityCacheOptions extends RegimeCapacityOptions {
+  /** Absolute cache-file path. Undefined uses the default path; empty disables caching. */
+  cachePath?: string;
+  /** Reports non-fatal cache errors. */
+  onCacheWarning?: (message: string) => void;
+}
+
+interface RegimeCapacityCacheFile {
+  version: string;
+  watermark: string;
+  windowDays: number;
+  /** Sorted instrument ids the cache was built from, or null when built unrestricted. */
+  scope: string[] | null;
+  sessions: ClassifiedSession[];
 }
 
 type Sql = ReturnType<typeof postgresType>;
+
+type SessionRow = { instrument_id: unknown; session_date: unknown; closes: unknown };
+type DirtySessionRow = { instrument_id: unknown; session_date: unknown };
 
 /**
  * Faithful port of scripts/execution_verify.py::classify_session_regime.
@@ -75,6 +117,140 @@ function validatedWindowDays(windowDays: number | undefined): number {
   return value;
 }
 
+function normalizedInstrumentIds(instrumentIds: readonly string[] | undefined): string[] | undefined {
+  return instrumentIds === undefined ? undefined : [...new Set(instrumentIds)].sort();
+}
+
+function validateSessionRow(
+  row: SessionRow,
+  requireSessionDate: boolean,
+): { instrumentId: string; sessionDate: string; closes: Array<number | null> } {
+  if (typeof row.instrument_id !== 'string' || row.instrument_id.length === 0) {
+    throw new Error('regime_capacity: invalid live_bars instrument_id response');
+  }
+  if (requireSessionDate && (typeof row.session_date !== 'string' || row.session_date.length === 0)) {
+    throw new Error(`regime_capacity: invalid live_bars session_date response for ${row.instrument_id}`);
+  }
+  if (!Array.isArray(row.closes) || row.closes.some((close) => close !== null && typeof close !== 'number')) {
+    throw new Error(`regime_capacity: invalid live_bars closes response for ${row.instrument_id}`);
+  }
+  return { instrumentId: row.instrument_id, sessionDate: requireSessionDate ? row.session_date as string : '', closes: row.closes };
+}
+
+export function classifyCapacitySessions(rows: Iterable<SessionRow>, requireSessionDate: boolean): ClassifiedSession[] {
+  const sessions: ClassifiedSession[] = [];
+  for (const row of rows) {
+    const { instrumentId, sessionDate, closes: rawCloses } = validateSessionRow(row, requireSessionDate);
+    // count(*) below counts raw rows, exactly as this historical length gate did,
+    // including NULL closes. Keep the invariant explicit when callers use fake rows.
+    if (rawCloses.length < REGIME_CAPACITY_MIN_BARS_PER_SESSION) continue;
+    const closes = rawCloses.filter((close): close is number => typeof close === 'number');
+    sessions.push({
+      instrumentId,
+      sessionDate,
+      regime: classifySessionRegime(closes),
+      bars: rawCloses.length,
+    });
+  }
+  return sessions;
+}
+
+/** Reduce classified, complete sessions into the allocator's original capacity shape. */
+export function capacityFromSessions(sessions: Iterable<ClassifiedSession>): Map<string, RegimeCapacity> {
+  const bucketCounts = new Map<string, Record<string, number>>();
+  for (const session of sessions) {
+    const buckets = bucketCounts.get(session.instrumentId) ?? {};
+    buckets[session.regime] = (buckets[session.regime] ?? 0) + 1;
+    bucketCounts.set(session.instrumentId, buckets);
+  }
+  const capacity = new Map<string, RegimeCapacity>();
+  for (const [instrumentId, buckets] of bucketCounts) {
+    const sessionsCount = Object.values(buckets).reduce((sum, count) => sum + count, 0);
+    const modalCount = Math.max(...Object.values(buckets));
+    capacity.set(instrumentId, {
+      sessions: sessionsCount,
+      distinctRegimes: Object.keys(buckets).length,
+      buckets,
+      minorityShare: sessionsCount === 0 ? 0 : (sessionsCount - modalCount) / sessionsCount,
+    });
+  }
+  return capacity;
+}
+
+async function loadSessionRows(
+  sql: Sql,
+  windowStart: Date,
+  instrumentIds: readonly string[] | undefined,
+): Promise<SessionRow[]> {
+  if (instrumentIds !== undefined && instrumentIds.length === 0) return [];
+  if (instrumentIds !== undefined) {
+    return sql<SessionRow[]>`
+      SELECT instrument_id,
+             to_char((bar_start_utc AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS session_date,
+             array_agg(close ORDER BY bar_start_utc) AS closes
+        FROM live_bars
+       WHERE timeframe = '1m'
+         AND bar_start_utc >= ${windowStart}
+         AND instrument_id = ANY(${[...instrumentIds]}::text[])
+       -- live_bars.bar_start_utc is timestamptz; pin the session key to UTC so a
+       -- connection TimeZone cannot disagree with execution_verify.py (#1441 pattern).
+       GROUP BY instrument_id, (bar_start_utc AT TIME ZONE 'UTC')::date
+       HAVING count(*) >= ${REGIME_CAPACITY_MIN_BARS_PER_SESSION}
+       ORDER BY instrument_id, min((bar_start_utc AT TIME ZONE 'UTC')::date)
+    `;
+  }
+  return sql<SessionRow[]>`
+    SELECT instrument_id,
+           to_char((bar_start_utc AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS session_date,
+           array_agg(close ORDER BY bar_start_utc) AS closes
+      FROM live_bars
+     WHERE timeframe = '1m'
+       AND bar_start_utc >= ${windowStart}
+     -- live_bars.bar_start_utc is timestamptz; pin the session key to UTC so a
+     -- connection TimeZone cannot disagree with execution_verify.py (#1441 pattern).
+     GROUP BY instrument_id, (bar_start_utc AT TIME ZONE 'UTC')::date
+     HAVING count(*) >= ${REGIME_CAPACITY_MIN_BARS_PER_SESSION}
+     ORDER BY instrument_id, min((bar_start_utc AT TIME ZONE 'UTC')::date)
+  `;
+}
+
+async function loadUncachedSessionRows(
+  sql: Sql,
+  windowDays: number,
+  instrumentIds: readonly string[] | undefined,
+): Promise<SessionRow[]> {
+  if (instrumentIds !== undefined && instrumentIds.length === 0) return [];
+  if (instrumentIds !== undefined) {
+    return sql<SessionRow[]>`
+      SELECT instrument_id,
+             to_char((bar_start_utc AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS session_date,
+             array_agg(close ORDER BY bar_start_utc) AS closes
+        FROM live_bars
+       WHERE timeframe = '1m'
+         AND bar_start_utc >= now() - (${windowDays} * INTERVAL '1 day')
+         AND instrument_id = ANY(${[...instrumentIds]}::text[])
+       -- live_bars.bar_start_utc is timestamptz; pin the session key to UTC so a
+       -- connection TimeZone cannot disagree with execution_verify.py (#1441 pattern).
+       GROUP BY instrument_id, (bar_start_utc AT TIME ZONE 'UTC')::date
+       HAVING count(*) >= ${REGIME_CAPACITY_MIN_BARS_PER_SESSION}
+       ORDER BY instrument_id, min((bar_start_utc AT TIME ZONE 'UTC')::date)
+    `;
+  }
+  return sql<SessionRow[]>`
+    SELECT instrument_id,
+           to_char((bar_start_utc AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS session_date,
+           array_agg(close ORDER BY bar_start_utc) AS closes
+      FROM live_bars
+     WHERE timeframe = '1m'
+       AND bar_start_utc >= now() - (${windowDays} * INTERVAL '1 day')
+     -- live_bars.bar_start_utc is timestamptz; pin the session key to UTC so a
+     -- connection TimeZone cannot disagree with execution_verify.py (#1441 pattern).
+     GROUP BY instrument_id, (bar_start_utc AT TIME ZONE 'UTC')::date
+     HAVING count(*) >= ${REGIME_CAPACITY_MIN_BARS_PER_SESSION}
+     ORDER BY instrument_id, min((bar_start_utc AT TIME ZONE 'UTC')::date)
+  `;
+}
+
 /**
  * Load all 1m sessions in one round trip, then classify the ordered close arrays in
  * TypeScript so this module shares the exact execution verifier decision order.
@@ -84,52 +260,226 @@ export async function loadRegimeCapacity(
   opts: RegimeCapacityOptions = {},
 ): Promise<Map<string, RegimeCapacity>> {
   const windowDays = validatedWindowDays(opts.windowDays);
-  const rows = await sql<{ instrument_id: unknown; closes: unknown }[]>`
-    SELECT instrument_id,
-           array_agg(close ORDER BY bar_start_utc) AS closes
-      FROM live_bars
-     WHERE timeframe = '1m'
-       AND bar_start_utc >= now() - (${windowDays} * INTERVAL '1 day')
-     -- live_bars.bar_start_utc is timestamptz; pin the session key to UTC so a
-     -- connection TimeZone cannot disagree with execution_verify.py (#1441 pattern).
-     GROUP BY instrument_id, (bar_start_utc AT TIME ZONE 'UTC')::date
-     ORDER BY instrument_id, min((bar_start_utc AT TIME ZONE 'UTC')::date)
-  `;
+  const instrumentIds = normalizedInstrumentIds(opts.instrumentIds);
+  if (instrumentIds?.length === 0) return new Map<string, RegimeCapacity>();
+  // The uncached CLI path intentionally uses a live server-side clock.
+  const rows = await loadUncachedSessionRows(sql, windowDays, instrumentIds);
+  // The uncached caller only needs aggregated capacity, not cacheable session keys.
+  return capacityFromSessions(classifyCapacitySessions(rows, false));
+}
 
-  const bucketCounts = new Map<string, Record<string, number>>();
-  for (const row of rows) {
-    if (typeof row.instrument_id !== 'string' || row.instrument_id.length === 0) {
-      throw new Error('regime_capacity: invalid live_bars instrument_id response');
-    }
+function defaultCachePath(): string {
+  return `${process.env.XDG_CACHE_HOME ?? `${homedir()}/.cache`}/ralph/regime_capacity.json`;
+}
+
+function cacheWarning(opts: RegimeCapacityCacheOptions, message: string): void {
+  (opts.onCacheWarning ?? ((warning: string) => process.stderr.write(`${warning}\n`)))(message);
+}
+
+function hasErrorCode(error: unknown, code: string): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === code;
+}
+
+function isSessionRegime(value: unknown): value is SessionRegime {
+  return value === 'high_vol' || value === 'low_vol' || value === 'trend' || value === 'chop';
+}
+
+function cacheFileFromUnknown(value: unknown): RegimeCapacityCacheFile | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const candidate = value as { version?: unknown; watermark?: unknown; windowDays?: unknown; scope?: unknown; sessions?: unknown };
+  if (
+    typeof candidate.version !== 'string' || typeof candidate.watermark !== 'string'
+    || !Number.isSafeInteger(candidate.windowDays) || candidate.windowDays < 1
+    || !(candidate.scope === null || (Array.isArray(candidate.scope) && candidate.scope.every((id) => typeof id === 'string' && id.length > 0)))
+    || !Array.isArray(candidate.sessions)
+  ) {
+    return undefined;
+  }
+  if (Number.isNaN(new Date(candidate.watermark).getTime())) return undefined;
+  const sessions: ClassifiedSession[] = [];
+  for (const session of candidate.sessions) {
+    if (typeof session !== 'object' || session === null || Array.isArray(session)) return undefined;
+    const value = session as { instrumentId?: unknown; sessionDate?: unknown; regime?: unknown; bars?: unknown };
     if (
-      !Array.isArray(row.closes)
-      || row.closes.some((close) => close !== null && typeof close !== 'number')
-    ) {
-      throw new Error(`regime_capacity: invalid live_bars closes response for ${row.instrument_id}`);
-    }
-    // A trailing executor preload is a partial date, not evidence about that date's
-    // regime. Exclude its entire session from both the denominator and buckets.
-    if (row.closes.length < REGIME_CAPACITY_MIN_BARS_PER_SESSION) continue;
-    // NULL bars are unusable just like Python's _is_finite_number rejects them.
-    const closes = row.closes.filter((close): close is number => typeof close === 'number');
-    const regime = classifySessionRegime(closes);
-    const buckets = bucketCounts.get(row.instrument_id) ?? {};
-    buckets[regime] = (buckets[regime] ?? 0) + 1;
-    bucketCounts.set(row.instrument_id, buckets);
+      typeof value.instrumentId !== 'string' || value.instrumentId.length === 0
+      || typeof value.sessionDate !== 'string' || value.sessionDate.length === 0
+      || !isSessionRegime(value.regime)
+      || typeof value.bars !== 'number' || !Number.isSafeInteger(value.bars)
+      || value.bars < REGIME_CAPACITY_MIN_BARS_PER_SESSION
+    ) return undefined;
+    sessions.push({ instrumentId: value.instrumentId, sessionDate: value.sessionDate, regime: value.regime, bars: value.bars });
   }
+  return { version: candidate.version, watermark: candidate.watermark, windowDays: candidate.windowDays, scope: candidate.scope, sessions };
+}
 
-  const capacity = new Map<string, RegimeCapacity>();
-  for (const [instrumentId, buckets] of bucketCounts) {
-    const sessions = Object.values(buckets).reduce((sum, count) => sum + count, 0);
-    const modalCount = Math.max(...Object.values(buckets));
-    capacity.set(instrumentId, {
-      sessions,
-      distinctRegimes: Object.keys(buckets).length,
-      buckets,
-      minorityShare: sessions === 0 ? 0 : (sessions - modalCount) / sessions,
-    });
+async function readCacheFile(path: string, opts: RegimeCapacityCacheOptions): Promise<RegimeCapacityCacheFile | undefined> {
+  let text: string;
+  try {
+    text = await readFile(path, 'utf8');
+  } catch (error) {
+    if (!hasErrorCode(error, 'ENOENT')) cacheWarning(opts, `regime_capacity: unable to read cache ${path}: ${String(error)}`);
+    return undefined;
   }
-  return capacity;
+  try {
+    const cache = cacheFileFromUnknown(JSON.parse(text));
+    if (cache === undefined) {
+      cacheWarning(opts, `regime_capacity: invalid cache shape at ${path}; recomputing`);
+      return undefined;
+    }
+    if (cache.version !== REGIME_CAPACITY_CACHE_VERSION) {
+      cacheWarning(opts, `regime_capacity: stale cache version at ${path}; recomputing`);
+      return undefined;
+    }
+    return cache;
+  } catch (error) {
+    cacheWarning(opts, `regime_capacity: unable to parse cache ${path}: ${String(error)}`);
+    return undefined;
+  }
+}
+
+async function loadDirtySessions(
+  sql: Sql,
+  watermark: Date,
+  watermarkCeiling: Date,
+  windowStart: Date,
+  instrumentIds: readonly string[] | undefined,
+): Promise<Array<{ instrumentId: string; sessionDate: string }>> {
+  if (instrumentIds !== undefined && instrumentIds.length === 0) return [];
+  const rows = instrumentIds === undefined
+    ? await sql<DirtySessionRow[]>`
+        SELECT DISTINCT instrument_id, to_char((bar_start_utc AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS session_date
+          FROM live_bars
+         WHERE timeframe = '1m'
+           AND captured_at > ${watermark}
+           AND captured_at <= ${watermarkCeiling}
+           AND bar_start_utc >= ${windowStart}
+      `
+    : await sql<DirtySessionRow[]>`
+        SELECT DISTINCT instrument_id, to_char((bar_start_utc AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS session_date
+          FROM live_bars
+         WHERE timeframe = '1m'
+           AND captured_at > ${watermark}
+           AND captured_at <= ${watermarkCeiling}
+           AND bar_start_utc >= ${windowStart}
+           AND instrument_id = ANY(${[...instrumentIds]}::text[])
+      `;
+  return rows.map((row) => {
+    if (typeof row.instrument_id !== 'string' || row.instrument_id.length === 0 || typeof row.session_date !== 'string' || row.session_date.length === 0) {
+      throw new Error('regime_capacity: invalid dirty-session response');
+    }
+    return { instrumentId: row.instrument_id, sessionDate: row.session_date };
+  });
+}
+
+async function loadDirtySessionRows(
+  sql: Sql,
+  dirtySessions: readonly { instrumentId: string; sessionDate: string }[],
+  windowStart: Date,
+): Promise<SessionRow[]> {
+  if (dirtySessions.length === 0) return [];
+  const instrumentIds = dirtySessions.map((session) => session.instrumentId);
+  const sessionDates = dirtySessions.map((session) => session.sessionDate);
+  return sql<SessionRow[]>`
+    SELECT bars.instrument_id,
+           to_char((bars.bar_start_utc AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS session_date,
+           array_agg(bars.close ORDER BY bars.bar_start_utc) AS closes
+      FROM live_bars bars
+      JOIN unnest(${instrumentIds}::text[], ${sessionDates}::date[]) AS dirty(instrument_id, session_date)
+        ON dirty.instrument_id = bars.instrument_id
+       AND dirty.session_date = (bars.bar_start_utc AT TIME ZONE 'UTC')::date
+     WHERE bars.timeframe = '1m'
+       AND bars.bar_start_utc >= ${windowStart}
+     GROUP BY bars.instrument_id, (bars.bar_start_utc AT TIME ZONE 'UTC')::date
+     HAVING count(*) >= ${REGIME_CAPACITY_MIN_BARS_PER_SESSION}
+     ORDER BY bars.instrument_id, min((bars.bar_start_utc AT TIME ZONE 'UTC')::date)
+  `;
+}
+
+async function loadWatermark(
+  sql: Sql,
+  watermarkCeiling: Date,
+  instrumentIds: readonly string[] | undefined,
+): Promise<Date> {
+  const rows = instrumentIds === undefined
+    ? await sql<Array<{ watermark: unknown }>>`
+        SELECT max(captured_at) AS watermark FROM live_bars WHERE captured_at <= ${watermarkCeiling}
+      `
+    : await sql<Array<{ watermark: unknown }>>`
+        SELECT max(captured_at) AS watermark
+          FROM live_bars
+         WHERE captured_at <= ${watermarkCeiling}
+           AND instrument_id = ANY(${[...instrumentIds]}::text[])
+      `;
+  const value = rows[0]?.watermark;
+  const watermark = value instanceof Date ? value : new Date(typeof value === 'string' ? value : '');
+  return Number.isNaN(watermark.getTime()) ? watermarkCeiling : watermark;
+}
+
+async function writeCacheFile(path: string, cache: RegimeCapacityCacheFile, opts: RegimeCapacityCacheOptions): Promise<void> {
+  const temporaryPath = `${path}.tmp-${process.pid}`;
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(temporaryPath, `${JSON.stringify(cache)}\n`, 'utf8');
+    await rename(temporaryPath, path);
+  } catch (error) {
+    cacheWarning(opts, `regime_capacity: unable to write cache ${path}: ${String(error)}`);
+  }
+}
+
+/**
+ * #1463 — completed UTC sessions are immutable. Reclassify only sessions with bars
+ * captured since the prior watermark, preserving the TypeScript classifier as truth.
+ */
+export async function loadRegimeCapacityCached(
+  sql: Sql,
+  opts: RegimeCapacityCacheOptions = {},
+): Promise<Map<string, RegimeCapacity>> {
+  const configuredPath = opts.cachePath ?? process.env.REGIME_CAPACITY_CACHE_PATH ?? defaultCachePath();
+  if (configuredPath === '') return loadRegimeCapacity(sql, opts);
+  const instrumentIds = normalizedInstrumentIds(opts.instrumentIds);
+  if (instrumentIds?.length === 0) return new Map<string, RegimeCapacity>();
+  const windowDays = validatedWindowDays(opts.windowDays);
+  const clockRows = await sql<Array<{ now: unknown }>>`SELECT now() AS now`;
+  const dbNowValue = clockRows[0]?.now;
+  const dbNow = dbNowValue instanceof Date ? dbNowValue : new Date(typeof dbNowValue === 'string' ? dbNowValue : '');
+  if (Number.isNaN(dbNow.getTime())) throw new Error('regime_capacity: invalid database clock response');
+  const windowStart = new Date(dbNow.getTime() - windowDays * 24 * 60 * 60 * 1000);
+  const watermarkCeiling = new Date(dbNow.getTime() - REGIME_CAPACITY_WATERMARK_LAG_MS);
+  const cache = await readCacheFile(configuredPath, opts);
+  let sessions: ClassifiedSession[];
+  // #1463: volumeByArchetype churn changes requested instruments between runs, so a
+  // cache may only be incrementally reused when it fully covers this request and window.
+  const cacheUsable = cache !== undefined
+    && cache.windowDays === windowDays
+    && (cache.scope === null || (instrumentIds !== undefined && instrumentIds.every((id) => cache.scope!.includes(id))));
+  if (!cacheUsable) {
+    sessions = classifyCapacitySessions(await loadSessionRows(sql, windowStart, instrumentIds), true);
+  } else {
+    // cacheUsable implies cache is defined.
+    const dirtySessions = await loadDirtySessions(sql, new Date(cache.watermark), watermarkCeiling, windowStart, instrumentIds);
+    const dirtyKeys = new Set(dirtySessions.map((session) => `${session.instrumentId}|${session.sessionDate}`));
+    const updates = classifyCapacitySessions(await loadDirtySessionRows(sql, dirtySessions, windowStart), true);
+    const merged = new Map<string, ClassifiedSession>();
+    for (const session of cache.sessions) merged.set(`${session.instrumentId}|${session.sessionDate}`, session);
+    for (const dirtyKey of dirtyKeys) merged.delete(dirtyKey);
+    for (const session of updates) merged.set(`${session.instrumentId}|${session.sessionDate}`, session);
+    sessions = [...merged.values()];
+  }
+  const windowStartDate = windowStart.toISOString().slice(0, 10);
+  // YYYY-MM-DD strings sort chronologically, so this lexicographic prune is date-correct.
+  sessions = sessions.filter((session) => session.sessionDate >= windowStartDate);
+  const nextWatermark = await loadWatermark(sql, watermarkCeiling, instrumentIds);
+  await writeCacheFile(configuredPath, {
+    version: REGIME_CAPACITY_CACHE_VERSION,
+    // Use the newest actually captured row, not the DB clock, so delayed ingestion
+    // remains visible while the next dirty lookup stays index-selective.
+    watermark: nextWatermark.toISOString(),
+    windowDays,
+    scope: instrumentIds === undefined ? null : instrumentIds,
+    sessions,
+  }, opts);
+  const requested = instrumentIds === undefined ? sessions : sessions.filter((session) => instrumentIds.includes(session.instrumentId));
+  return capacityFromSessions(requested);
 }
 
 /** Pure capacity predicate used by the bench allocator and unit tests. */

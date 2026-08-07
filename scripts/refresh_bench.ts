@@ -24,7 +24,7 @@ import {
   type WaitingCandidate,
 } from './auto_bump.ts';
 import {
-  loadRegimeCapacity,
+  loadRegimeCapacityCached,
   regimeCapacityVerdict,
   type RegimeCapacity,
   type RegimeVerdict,
@@ -2989,7 +2989,11 @@ async function runCoverageEnrollment(
   // seats restore the executor subscription required to measure the missing capacity.
   const [regimeCapacity, verdictRows] = await Promise.all([
     loadCoverageRegimeCapacity(
-      () => loadRegimeCapacity(sql),
+      // #1463 — reuse immutable completed-session classifications during coverage.
+      () => loadRegimeCapacityCached(sql, {
+        instrumentIds: [...new Set([...volumeByArchetype.values()].map((volume) => volume.instrumentId))],
+        onCacheWarning: (warning) => pushRowError(summary, `coverage regime-capacity cache warning: ${warning}`, new Error(warning)),
+      }),
       (error) => pushRowError(summary, 'coverage regime-capacity load failed; treating all targets as unmeasured/fail-open', error),
     ),
     sql<Array<{ archetype_key: string; verdict_archetype_key: string | null } & CoverageVerdictRow>>`
