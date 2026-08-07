@@ -25,6 +25,10 @@ import { describe, expect, test } from 'bun:test';
 import {
   assertDisableCountWithinThreshold,
   MASS_DISABLE_THRESHOLD,
+  MassDisableGuardError,
+  RealAccountLinkError,
+  freshSummary,
+  pushRowError,
 } from '../refresh_bench.ts';
 
 const OFF = { wipeBench: false };
@@ -76,5 +80,33 @@ describe('Issue #375: assertDisableCountWithinThreshold', () => {
       expect(err.threshold).toBe(MASS_DISABLE_THRESHOLD);
       expect(err.message).toContain('--wipe-bench');
     }
+  });
+});
+
+describe('Issue #1099: safety guard refusal classification', () => {
+  const summary = () => freshSummary({ command: 'full', dryRun: true });
+
+  test('MassDisableGuardError is a guard refusal, not a systemic or row error', () => {
+    const s = summary();
+    pushRowError(s, 'retire(edge_rejected_post_verify)', new MassDisableGuardError(31, 10));
+    expect(s.guardRefusals).toHaveLength(1);
+    expect(s.errors).toHaveLength(0);
+    expect(s.rowErrors).toHaveLength(0);
+  });
+
+  test('RealAccountLinkError is a guard refusal, not a systemic or row error', () => {
+    const s = summary();
+    pushRowError(s, 'retire(edge_rejected_post_verify)', new RealAccountLinkError(407));
+    expect(s.guardRefusals).toHaveLength(1);
+    expect(s.errors).toHaveLength(0);
+    expect(s.rowErrors).toHaveLength(0);
+  });
+
+  test('ordinary errors remain non-fatal row errors', () => {
+    const s = summary();
+    pushRowError(s, 'retire(edge_rejected_post_verify)', new Error('ordinary failure'));
+    expect(s.guardRefusals).toHaveLength(0);
+    expect(s.errors).toHaveLength(0);
+    expect(s.rowErrors).toEqual(['retire(edge_rejected_post_verify): ordinary failure']);
   });
 });

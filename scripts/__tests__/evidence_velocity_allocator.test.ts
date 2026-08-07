@@ -17,7 +17,7 @@ function currentSeats(n: number): Seat[] {
   }));
 }
 const catalogHash = `sha256:${'a'.repeat(64)}`;
-function input(extra: Partial<PlannerInput> = {}): PlannerInput { return { input_as_of: asOf, freshness: { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 }, targets: [target('t1')], candidates: [1, 2, 3, 4].map((n) => candidate('t1', n)), seats: [], available_account_ids: accounts(), ...extra }; }
+function input(extra: Partial<PlannerInput> = {}): PlannerInput { return { input_as_of: asOf, freshness: { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, bench_refresh_degraded: false, max_age_hours: 26 }, targets: [target('t1')], candidates: [1, 2, 3, 4].map((n) => candidate('t1', n)), seats: [], available_account_ids: accounts(), ...extra }; }
 function campaignAction(key: string, disposition: Action['disposition'], extra: Partial<Action> = {}): Action {
   const base = { key, disposition, classification: 'certified' as SeatClassification, live_strategy_id: 1,
     winner_id: seat.winner_id, fingerprint: 'fp-campaign', reason: disposition, projected_days: null };
@@ -126,11 +126,24 @@ describe('#1099 evidence velocity planner', () => {
     expect(allocation.lanes.every((lane) => lane.reason === 'current_exact')).toBe(true);
     expect(allocation.lanes.some((lane) => lane.reason === 'selected')).toBe(false);
   });
-  test('still throws on a target current-lane count mismatch', () => {
-    expect(() => allocateTargets(input({
-      targets: [target('t1', { current_lanes: 4 })],
-      seats: currentSeats(5),
-    }))).toThrow('current exact lane count mismatch for t1: expected 4, found 5');
+  test('freezes a divergent target without poisoning normal allocation', () => {
+    const divergent = target('divergent', { current_lanes: 1, candidate_supply: 4, edge_validated_supply: 4 });
+    const healthy = target('healthy', { candidate_supply: 1, edge_validated_supply: 1 });
+    const allocations = allocateTargets(input({
+      targets: [divergent, healthy],
+      candidates: [1, 2, 3, 4].map((n) => candidate('divergent', n)).concat(candidate('healthy', 1)),
+      available_account_ids: accounts(8),
+    }));
+    const frozen = allocations.find((row) => row.target_id === 'divergent')!;
+    const normal = allocations.find((row) => row.target_id === 'healthy')!;
+    expect(frozen.blockers).toEqual(['lane_ledger_divergence']);
+    expect(frozen.lanes).toHaveLength(4);
+    expect(frozen.lanes).toEqual(Array.from({ length: 4 }, (_, index) => ({
+      lane: index + 1, winner_id: null, sim_account_id: null,
+      blocker: 'lane_ledger_divergence', reason: 'lane_ledger_divergence',
+    })));
+    expect(normal.lanes[0]).toMatchObject({ winner_id: 'winner-healthy-1', reason: 'selected' });
+    expect(normal.lanes.some((lane) => lane.reason === 'selected')).toBe(true);
   });
   test('makes capacity and target-specific machine-readable legality blockers explicit', () => {
     expect(allocateTargets(input({ candidates: [], targets: [target('t1', { candidate_supply: 0, edge_validated_supply: 0 })] }))[0].blockers).toContain('candidate_supply');
@@ -290,23 +303,34 @@ describe('#1099 evidence velocity planner', () => {
     expect(allocation.lanes.every((lane) => lane.winner_id === null)).toBe(true); expect(allocation.blockers).toContain('inherited_same_fingerprint');
   });
   test('stale seat_evidence blocks writes and records blocked data', () => {
-    const plan = buildPlan(input({ seats: [{ ...seat, target_id: null }], freshness: { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: '2026-07-15T00:00:00Z', max_age_hours: 1 } }));
+    const plan = buildPlan(input({ seats: [{ ...seat, target_id: null }], freshness: { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: '2026-07-15T00:00:00Z', bench_refresh_degraded: false, max_age_hours: 1 } }));
     expect(plan.freshness.fresh).toBe(false); expect(plan.freshness.blockers).toContain('seat_evidence_stale'); expect(plan.actions[0]).toMatchObject({ classification: 'blocked_data', disposition: 'blocked' }); expect(plan.target_allocations[0].blockers).toContain('blocked_data');
   });
   test('#1198: a wall-clock-old catalog is fresh only when canonical content verification matches', () => {
-    const fresh = assessFreshness({ catalog_as_of: '2026-07-12T00:00:00.000Z', persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 }, asOf);
+    const fresh = assessFreshness({ catalog_as_of: '2026-07-12T00:00:00.000Z', persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, bench_refresh_degraded: false, max_age_hours: 26 }, asOf);
     expect(fresh).toEqual({ fresh: true, blockers: [] });
   });
   test('#1198: missing or mismatched catalog content verification fails closed', () => {
-    const base = { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 };
+    const base = { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, bench_refresh_degraded: false, max_age_hours: 26 };
     expect(assessFreshness({ ...base, catalog_content_hash: null }, asOf).blockers).toEqual(['catalog_stale']);
     expect(assessFreshness({ ...base, catalog_content_hash: `sha256:${'b'.repeat(64)}` }, asOf).blockers).toEqual(['catalog_stale']);
     expect(assessFreshness({ ...base, catalog_as_of: null }, asOf).blockers).toEqual(['catalog_stale']);
   });
   test('#1198: genuine verifier and seat producer staleness retain their age gates', () => {
-    const base = { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 };
+    const base = { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, bench_refresh_degraded: false, max_age_hours: 26 };
     expect(assessFreshness({ ...base, archetype_verifier_as_of: '2026-07-12T00:00:00.000Z' }, asOf).blockers).toEqual(['archetype_verifier_stale']);
     expect(assessFreshness({ ...base, seat_evidence_as_of: '2026-07-12T00:00:00.000Z' }, asOf).blockers).toEqual(['seat_evidence_stale']);
+  });
+  test('#1099: bench-refresh guard refusal degrades otherwise-fresh seat state', () => {
+    const base = { catalog_as_of: asOf, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash, archetype_verifier_as_of: asOf, seat_evidence_as_of: asOf, max_age_hours: 26 };
+    expect(assessFreshness({ ...base, bench_refresh_degraded: true }, asOf)).toEqual({ fresh: false, blockers: ['bench_refresh_degraded'] });
+    expect(assessFreshness({ ...base, bench_refresh_degraded: false }, asOf)).toEqual({ fresh: true, blockers: [] });
+  });
+  test('#1099: bench-refresh degradation composes once with stale producers', () => {
+    const freshness = assessFreshness({ catalog_as_of: null, persisted_catalog_hash: catalogHash, catalog_content_hash: catalogHash,
+      archetype_verifier_as_of: '2026-07-12T00:00:00.000Z', seat_evidence_as_of: '2026-07-12T00:00:00.000Z',
+      bench_refresh_degraded: true, max_age_hours: 26 }, asOf);
+    expect(freshness).toEqual({ fresh: false, blockers: ['catalog_stale', 'archetype_verifier_stale', 'seat_evidence_stale', 'bench_refresh_degraded'] });
   });
   test('rolls back the complete selected release set when a later action refuses', async () => {
     const released = new Set<number>(); const actions: Action[] = [
@@ -452,5 +476,15 @@ describe('#1214 lane-over-capacity migration allowlists', () => {
       expect(allowlist).toContain("'lane_over_capacity'");
       expect(allowlist).toContain("'research_cap'");
     }
+  });
+});
+
+describe('#1099 lane-ledger-divergence migration allowlists', () => {
+  test('widens both table checks and both plan-body function allowlists', async () => {
+    const migration = await Bun.file(
+      new URL('../migrate_2026-08-05_evidence_velocity_lane_ledger_divergence.sql', import.meta.url),
+    ).text();
+    expect((migration.match(/'lane_ledger_divergence'/g) ?? [])).toHaveLength(4);
+    expect(migration).toContain('SELECT current_database(), inet_server_port();');
   });
 });

@@ -20,6 +20,8 @@ set -euo pipefail
 
 EXIT_CODE=0
 COVERAGE_GAP_EXIT=0
+GUARD_REFUSAL_EXIT=0
+ALLOCATOR_EXTRA_ARGS=()
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
 # Resolve bun: an explicit BUN_BIN (unit EnvironmentFile / .env) wins; otherwise
@@ -93,6 +95,15 @@ if [ "${EXIT_CODE}" -eq 7 ]; then
     # the config is fixed would starve unrelated evidence pipelines.
     send_tg "🚨 forward-test-bench: FORWARD-TEST COVERAGE GAP (exit=${EXIT_CODE}) — a firm holds non-terminal prop_farm_accounts rows without forward-test bench coverage (no/disabled config capacity, or its bench decayed to zero and the first-run guard will not refill it). Run: bun scripts/refresh_bench.ts status. Downstream catalog/allocator steps still ran."
     COVERAGE_GAP_EXIT="${EXIT_CODE}"
+    EXIT_CODE=0
+elif [ "${EXIT_CODE}" -eq 8 ]; then
+    # #375: guard refused before its mutation, so catalog verification and the
+    # observe-only allocator remain safe to run.
+    send_tg "🚨 forward-test-bench: SAFETY-GUARD REFUSAL (exit=${EXIT_CODE}) — mass-disable blast radius / real-account link refused; no write executed. Downstream catalog + allocator steps still ran. Investigate: journalctl --user -u forward-test-bench-refresh"
+    GUARD_REFUSAL_EXIT="${EXIT_CODE}"
+    # A guard refusal rolls back selected retires, so enabled bench seats are
+    # untrustworthy. A coverage gap ran correctly and must not degrade them.
+    ALLOCATOR_EXTRA_ARGS=(--bench-refresh-degraded)
     EXIT_CODE=0
 elif [ "${EXIT_CODE}" -ne 0 ]; then
     send_tg "🚨 forward-test-bench-refresh FAILED (exit=${EXIT_CODE}) — investigate journalctl --user -u forward-test-bench-refresh"
@@ -188,6 +199,7 @@ ALLOCATOR_EXIT=0
     --catalog-content-hash "${CATALOG_HASH}" \
     --input-as-of "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --max-age-hours 26 \
+    "${ALLOCATOR_EXTRA_ARGS[@]+"${ALLOCATOR_EXTRA_ARGS[@]}"}" \
     || ALLOCATOR_EXIT=$?
 
 if [ "${ALLOCATOR_EXIT}" -ne 0 ]; then
@@ -195,5 +207,9 @@ if [ "${ALLOCATOR_EXIT}" -ne 0 ]; then
     exit "${ALLOCATOR_EXIT}"
 fi
 
-# A coverage gap is reported only after downstream catalog and allocator steps have run.
+# Deferred guard/coverage exits remain non-zero on purpose: systemd stays failed and
+# Telegram still fires; only the ordering of the read-only downstream steps changed.
+if [ "${GUARD_REFUSAL_EXIT}" -ne 0 ]; then
+    exit "${GUARD_REFUSAL_EXIT}"
+fi
 exit "${COVERAGE_GAP_EXIT}"

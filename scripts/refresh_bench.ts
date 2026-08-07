@@ -38,6 +38,14 @@ import {
  */
 export const COVERAGE_GAP_EXIT_CODE = 7;
 
+/**
+ * Issue #375 — a mass-disable / real-account-link guard refusal is intentional:
+ * no write executed. It gets its own exit code so the nightly wrapper pages loudly
+ * WITHOUT skipping downstream read-only catalog/allocator steps as a generic exit-5
+ * abort would. Systemic errors (exit 5) still outrank it.
+ */
+export const GUARD_REFUSAL_EXIT_CODE = 8;
+
 // ============================================================================
 // TYPES — explicit, no implicit any
 // ============================================================================
@@ -486,6 +494,12 @@ interface RefreshSummary {
    */
   errors: string[];
   /**
+   * Issue #375 — intentional mass-disable blast-radius / real-account-link refusals
+   * where no write executed. They remain loud and non-zero, but are not systemic so
+   * downstream read-only catalog and allocator steps may still run.
+   */
+  guardRefusals: string[];
+  /**
    * Issue #1431/#1441 — firms holding non-terminal prop_farm_accounts rows with no
    * forward-test bench coverage. Drives COVERAGE_GAP_EXIT_CODE, never exit 5:
    * the pipeline itself succeeded, the fleet coverage did not.
@@ -770,7 +784,7 @@ const UPDATE_ALLOWED_COLUMNS = [
 // CUSTOM ERROR TYPES — distinguishable in catch blocks
 // ============================================================================
 
-class RealAccountLinkError extends Error {
+export class RealAccountLinkError extends Error {
   constructor(public readonly simAccountId: number, public readonly benchRowId?: number) {
     super(`Bench master sim_account_id=${simAccountId} is linked to a real prop firm account; refusing to mutate.`);
     this.name = 'RealAccountLinkError';
@@ -803,7 +817,7 @@ class LockAcquisitionError extends Error {
  * MASS_DISABLE_THRESHOLD `live_strategies` rows in a single run without the
  * operator passing `--wipe-bench`. The UPDATE is NOT executed when this throws.
  */
-class MassDisableGuardError extends Error {
+export class MassDisableGuardError extends Error {
   constructor(public readonly requestedCount: number, public readonly threshold: number) {
     super(
       `refresh_bench: refusing to disable ${requestedCount} live_strategies rows in one run ` +
@@ -837,7 +851,8 @@ Commands:
   full              All of the above in sequence (update -> retire -> enroll -> rotate -> graduate -> promote)
   status            Print per-firm bench inventory; exits 7 when held non-terminal prop-firm accounts
                     lack forward-test bench coverage (issue #1431/#1441). enroll/full also exit 7
-                    for this coverage gap; exit 5 remains reserved for systemic pipeline errors.
+                    for this coverage gap; exit 8 signals a no-write safety-guard refusal;
+                    exit 5 remains reserved for systemic pipeline errors.
 
 Options:
   --firm <firm>                Limit to one firm (default: all enabled firms in forward_test_config)
@@ -1337,20 +1352,21 @@ async function makeClient(): Promise<Sql> {
 /**
  * pushRowError — record a NON-FATAL per-row / per-firm skip into `summary.rowErrors`,
  * UNLESS the underlying error is a safety-guard trip (mass-disable blast-radius or
- * real-account link). Those MUST remain SYSTEMIC/fatal even when they happen to be
- * caught inside a per-firm loop — they are intentional refusals, not transient row
- * noise, and the whole run should fail loud rather than silently proceed.
+ * real-account link). Those remain NON-transient and NON-silent (loud stderr +
+ * non-zero exit), but stop being classified as SYSTEMIC: that distinction decides
+ * whether downstream read-only catalog and allocator steps run.
  *
  * Issue 2026-05-31: one bench row that overflowed its NUMERIC(6,3) column threw
  * `numeric field overflow`, landed in `summary.errors`, and the `errors.length > 0
  * → exit 5` rule aborted the entire daily refresh. This split makes row-level noise
- * non-fatal while keeping the #375 / real-account guards fatal.
+ * non-fatal while keeping the #375 / real-account guards loud.
  */
-function pushRowError(summary: RefreshSummary, context: string, e: unknown): void {
+export function pushRowError(summary: RefreshSummary, context: string, e: unknown): void {
   const err = e as Error;
   if (err instanceof MassDisableGuardError || err instanceof RealAccountLinkError) {
-    // Safety-guard refusal — keep it fatal (drives non-zero exit / FAILED Telegram).
-    summary.errors.push(`${context}: ${err.message}`);
+    // Safety-guard refusal — no write executed; drives exit 8 / Telegram without
+    // suppressing downstream read-only work.
+    summary.guardRefusals.push(`${context}: ${err.message}`);
     return;
   }
   // Per-row / per-firm transient failure — log + skip, do NOT fail the cron.
@@ -1875,6 +1891,10 @@ function appendLearning(summary: RefreshSummary): void {
         graduations: summary.graduations.length,
         promotions: summary.promotions.length,
         errors: summary.errors.length,
+        // #375/#1099: a guard refusal no longer lands in errors[], so the durable
+        // learning surface must carry it explicitly — otherwise a night the blast-radius
+        // guard refused reads as `errors: 0` and looks clean in the JSONL history.
+        guardRefusals: summary.guardRefusals.length,
         rowErrors: summary.rowErrors.length,
         bypass: summary.bypassCount,
       },
@@ -1884,6 +1904,7 @@ function appendLearning(summary: RefreshSummary): void {
       enrollments: summary.enrollments,
       rotations: summary.rotations,
       errors: summary.errors,
+      guardRefusals: summary.guardRefusals,
       rowErrors: summary.rowErrors,
       // Issue #558 Phase 2 (SFH re-review blocker): the coverage section — incl. the
       // demand queue — gets a DURABLE surface even on digest-silent nights.
@@ -6049,7 +6070,7 @@ export async function applyAutoBumpEvictions(
         summary.rowErrors.push(`auto_bump disable skipped sim_account_id=${simAccountId}: open bench position`);
       }
     } catch (e) {
-      // A MassDisableGuardError here is fatal (pushRowError routes it to summary.errors).
+      // A MassDisableGuardError here is a loud no-write refusal (exit 8).
       pushRowError(summary, 'auto_bump batch disable', e);
     }
   }
@@ -6497,10 +6518,13 @@ async function runSingleStep(sql: Sql, opts: CliOptions): Promise<number> {
       for (const errMsg of s.errors) {
         process.stderr.write(`refresh_bench: error: ${errMsg}\n`);
       }
+      for (const guardRefusal of s.guardRefusals) {
+        process.stderr.write(`refresh_bench: guard-refusal (no write executed; downstream read-only steps still run): ${guardRefusal}\n`);
+      }
       for (const coverageGap of s.coverageGaps) {
         process.stderr.write(`refresh_bench: coverage-gap: ${coverageGap}\n`);
       }
-      return exitCode;
+      return exitCode === 0 ? resolveExitCode(s) : exitCode;
     }
     default:
       process.stderr.write(`refresh_bench: runSingleStep called with unsupported command ${opts.command}\n`);
@@ -6515,11 +6539,21 @@ async function runSingleStep(sql: Sql, opts: CliOptions): Promise<number> {
   for (const errMsg of s.errors) {
     process.stderr.write(`refresh_bench: error: ${errMsg}\n`);
   }
+  for (const guardRefusal of s.guardRefusals) {
+    process.stderr.write(`refresh_bench: guard-refusal (no write executed; downstream read-only steps still run): ${guardRefusal}\n`);
+  }
   for (const coverageGap of s.coverageGaps) {
     process.stderr.write(`refresh_bench: coverage-gap: ${coverageGap}\n`);
   }
-  // Systemic errors outrank coverage configuration alarms; per-row skips are non-fatal.
+  return resolveExitCode(s);
+}
+
+/** Systemic errors outrank guard refusals, which outrank coverage alarms. */
+export function resolveExitCode(
+  s: Pick<RefreshSummary, 'errors' | 'guardRefusals' | 'coverageGaps'>,
+): number {
   if (s.errors.length > 0) return 5;
+  if (s.guardRefusals.length > 0) return GUARD_REFUSAL_EXIT_CODE;
   return s.coverageGaps.length > 0 ? COVERAGE_GAP_EXIT_CODE : 0;
 }
 
@@ -6538,6 +6572,7 @@ export function freshSummary(opts: CliOptions): RefreshSummary {
     promotions: [],
     reservedSlices: [],
     errors: [],
+    guardRefusals: [],
     coverageGaps: [],
     rowErrors: [],
     bypassCount: 0,
@@ -6736,6 +6771,9 @@ async function main(): Promise<number> {
       for (const coverageGap of s.coverageGaps) {
         process.stderr.write(`refresh_bench: coverage-gap: ${coverageGap}\n`);
       }
+      for (const guardRefusal of s.guardRefusals) {
+        process.stderr.write(`refresh_bench: guard-refusal (no write executed; downstream read-only steps still run): ${guardRefusal}\n`);
+      }
       if (s.errors.length > 0) {
         // SYSTEMIC failures only — emit to stderr so the cron wrapper's FAILED
         // Telegram carries real context (not a contextless exit 5). Found
@@ -6744,10 +6782,8 @@ async function main(): Promise<number> {
         for (const errMsg of s.errors) {
           process.stderr.write(`refresh_bench: error: ${errMsg}\n`);
         }
-        exitCode = 5;
-      } else if (s.coverageGaps.length > 0) {
-        exitCode = COVERAGE_GAP_EXIT_CODE;
       }
+      exitCode = resolveExitCode(s);
     } else {
       exitCode = await runSingleStep(sql, opts);
     }

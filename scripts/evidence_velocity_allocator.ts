@@ -20,7 +20,7 @@ export type Disposition = 'keep' | 'repair' | 'replace_candidate' | 'release_cer
 export type PlannerMode = 'observe' | 'bounded_write' | 'campaign';
 export type Blocker = 'candidate_supply' | 'capacity' | 'research_cap' | 'lane_over_capacity' | 'firm_legality' | 'instrument_legality' |
   'session_legality' | 'roll_legality' | 'stop_legality' | 'enrollment_legality' |
-  'edge_legality' | 'zero_valid_candidate' | 'inherited_same_fingerprint' | 'certified_exact' | 'blocked_data';
+  'edge_legality' | 'zero_valid_candidate' | 'inherited_same_fingerprint' | 'certified_exact' | 'blocked_data' | 'lane_ledger_divergence';
 
 export type FreshnessInput = {
   catalog_as_of: string | null;
@@ -30,6 +30,8 @@ export type FreshnessInput = {
   catalog_content_hash: string | null;
   archetype_verifier_as_of: string | null;
   seat_evidence_as_of: string | null;
+  /** Upstream nightly bench refresh reported a safety-guard refusal, so this run's seat state is known-degraded (for example, selected retires rolled back and remain enabled). Not a timestamp age gate — a producer-integrity signal. */
+  bench_refresh_degraded: boolean;
   max_age_hours: number;
 };
 export type Freshness = { fresh: boolean; blockers: string[] };
@@ -196,6 +198,9 @@ export function assessFreshness(input: FreshnessInput, inputAsOf: string): Fresh
     const age = ageHours(timestamp, inputAsOf);
     if (age === null || age > input.max_age_hours) blockers.push(`${name}_stale`);
   }
+  // This is producer integrity, not a timestamp gate: a refused retire rolls
+  // back selected seats and leaves their enabled bench state untrustworthy.
+  if (input.bench_refresh_degraded) blockers.push('bench_refresh_degraded');
   return { fresh: blockers.length === 0, blockers };
 }
 
@@ -283,12 +288,20 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
   const usedAccounts = new Set(activeSeats.map((seat) => seat.sim_account_id));
   const freeAccounts = [...new Set(input.available_account_ids)].sort((a, b) => a.localeCompare(b));
   let capacity = freeAccounts.length;
+  const laneLedgerDivergent = new Set<string>();
   for (const target of input.targets) {
     const allocation = allocations.get(target.target_id)!;
     const current = activeSeats.filter((seat) => seat.target_id === target.target_id)
       .sort((a, b) => a.id - b.id);
     if (current.length !== target.current_lanes) {
-      throw new Error(`current exact lane count mismatch for ${target.target_id}: expected ${target.current_lanes}, found ${current.length}`);
+      // #1099: the two derivations of "current lanes for this exact target"
+      // disagree (the catalog-side count omits the forward_test_bench join the
+      // seat query requires), so this target's occupancy is unknown. Freeze
+      // only this target — aborting the planner took the whole nightly observe
+      // plan down for every target for 8 days.
+      laneLedgerDivergent.add(target.target_id);
+      allocation.blockers.push('lane_ledger_divergence');
+      continue;
     }
     if (current.length > 4) allocation.blockers.push('lane_over_capacity');
     // #1214: the target is frozen above capacity. Persist only four current lanes
@@ -334,6 +347,7 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
     ];
     for (const target of order) {
       const allocation = allocations.get(target.target_id)!;
+      if (laneLedgerDivergent.has(target.target_id)) continue;
       if (target.certificate_current_exact || target.inherited_same_fingerprint) {
         if (lane === 1) allocation.blockers.push(target.inherited_same_fingerprint ? 'inherited_same_fingerprint' : 'certified_exact');
         continue;
@@ -374,7 +388,7 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
     for (const target of research) {
       if (capacity === 0) break;
       const allocation = allocations.get(target.target_id)!;
-      if (!researchSweepTargets.has(target.target_id) || allocation.lanes.length >= 4 ||
+      if (laneLedgerDivergent.has(target.target_id) || !researchSweepTargets.has(target.target_id) || allocation.lanes.length >= 4 ||
         target.certificate_current_exact || target.inherited_same_fingerprint || !freshness.fresh) continue;
       const chosen = (byTarget.get(target.target_id) ?? [])
         .filter((candidate) => !usedWinners.has(candidate.winner_id) && candidateBlocker(candidate) === null)
@@ -391,16 +405,20 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
   // `research_cap` records actual deployable displacement only. If research
   // itself exhausted the bench, report genuine capacity exhaustion instead.
   if (capacity > 0 || !deployableDisplacedResearch) for (const allocation of allocations.values()) {
-    if (!allocation.blockers.includes('research_cap')) continue;
+    if (laneLedgerDivergent.has(allocation.target_id) || !allocation.blockers.includes('research_cap')) continue;
     allocation.blockers = allocation.blockers.filter((blocker) => blocker !== 'research_cap');
     if (capacity === 0 && !allocation.blockers.includes('capacity')) allocation.blockers.push('capacity');
   }
   for (const target of input.targets) {
+    if (laneLedgerDivergent.has(target.target_id)) continue;
     const allocation = allocations.get(target.target_id)!;
     for (const blocker of target.catalog_blockers) {
       const mapped = blocker === 'capacity' ? 'capacity' : blocker === 'candidate_supply' || blocker === 'no_supply' ? 'candidate_supply' : null;
       if (mapped && !allocation.blockers.includes(mapped)) allocation.blockers.push(mapped);
     }
+  }
+  for (const target of input.targets) {
+    const allocation = allocations.get(target.target_id)!;
     while (allocation.lanes.length < 4) {
       const lane = allocation.lanes.length + 1;
       const blocker = allocation.blockers[0] ?? (allocation.lanes.length ? 'candidate_supply' : 'zero_valid_candidate');
@@ -708,7 +726,7 @@ export function validateExactTargets<T extends ExactTargetRow>(rows: T[]): Array
   });
 }
 
-async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: number, catalogContentHash: string | null): Promise<PlannerInput> {
+async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: number, catalogContentHash: string | null, benchRefreshDegraded: boolean): Promise<PlannerInput> {
   const snapshots = await sql<{ id: number; created_at: string; snapshot_hash: string }[]>`SELECT id,created_at::text,snapshot_hash FROM archetype_catalog_snapshots WHERE is_current=true ORDER BY id`;
   if (snapshots.length !== 1) throw new Error(`expected exactly one current catalog snapshot, found ${snapshots.length}`);
   type LoadedTargetRow = ExactTargetRow & Record<string, any>;
@@ -835,7 +853,8 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
   const seats: Seat[] = seatRows.map((row) => ({ ...row, evidence: { execution_status: row.execution_status, t0_count: row.t0_count, expected_counterfactual_signal: expectedCounterfactualSignal(row.matched, row.unmatched_bt), signal_emitted: row.signal_emitted, expected_gate_blocked: row.expected_gate_blocked, live_orders: row.live_orders, broker_fills: row.broker_fills, nt_fills: row.nt_fills, reconciled_fills: row.reconciled_fills, matched: row.matched, unmatched_bt: row.unmatched_bt, unmatched_live: row.unmatched_live, reason: row.fail_reason, fresh: true } }));
   return { input_as_of: inputAsOf, freshness: { catalog_as_of: snapshots[0].created_at,
     persisted_catalog_hash: snapshots[0].snapshot_hash, catalog_content_hash: catalogContentHash,
-    archetype_verifier_as_of: verifierAsOf, seat_evidence_as_of: seatAsOf, max_age_hours: maxAgeHours },
+    archetype_verifier_as_of: verifierAsOf, seat_evidence_as_of: seatAsOf,
+    bench_refresh_degraded: benchRefreshDegraded, max_age_hours: maxAgeHours },
   targets, candidates, seats, available_account_ids: availableAccounts.map((account) => account.id) };
 }
 async function main(): Promise<void> {
@@ -843,6 +862,7 @@ async function main(): Promise<void> {
   const confirm = process.argv.includes('--confirm'); const expectedHash = option('--plan-hash');
   const rollbackKeys = options('--rollback'); const repairs = parseRepairResolutions(); const maxApply = parseMaxApply();
   const inputAsOf = option('--input-as-of'); const maxAgeHours = Number(option('--max-age-hours') ?? '26');
+  const benchRefreshDegraded = process.argv.includes('--bench-refresh-degraded');
   const suppliedCatalogContentHash = option('--catalog-content-hash');
   const catalogContentHash = suppliedCatalogContentHash && /^sha256:[a-f0-9]{64}$/.test(suppliedCatalogContentHash)
     ? suppliedCatalogContentHash : null;
@@ -884,7 +904,15 @@ async function main(): Promise<void> {
     // must stay available after its stage has been disarmed. Missing registry rows
     // throw rather than defaulting to armed; apply the migration before this code.
     assertPlannerModeActivated(await loadActivationStates(sql), mode);
-    const plan = buildPlan(await loadInput(sql, inputAsOf!, maxAgeHours, catalogContentHash)); const hash = planHash(plan);
+    const plan = buildPlan(await loadInput(sql, inputAsOf!, maxAgeHours, catalogContentHash, benchRefreshDegraded)); const hash = planHash(plan);
+    // #1099: degrading a divergent target keeps the read-only plan flowing, but a
+    // ledger whose two occupancy derivations disagree must never be written against.
+    if (apply) {
+      const divergent = plan.target_allocations.filter((allocation) => allocation.blockers.includes('lane_ledger_divergence'));
+      if (divergent.length) {
+        throw new Error(`refusing to apply: lane ledger divergence on ${divergent.length} target(s), first ${divergent[0]!.target_id}`);
+      }
+    }
     if (apply && expectedHash !== hash) throw new Error('--plan-hash does not match generated plan');
     let planId: number | null = null;
     if (record) planId = await sql.begin((tx) => persistEvidenceVelocityPlan(tx, hash, mode, plan));

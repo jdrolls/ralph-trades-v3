@@ -169,6 +169,10 @@ export function evaluatePlan(plan: PersistedPlan, rthSessionDates: RthSessionDat
       }
     }
   }
+  if (body.target_allocations.some((rawAllocation) => isRecord(rawAllocation) && Array.isArray(rawAllocation.blockers) &&
+      rawAllocation.blockers.filter((value): value is string => typeof value === 'string').includes('lane_ledger_divergence'))) {
+    violations.push('lane_ledger_divergence');
+  }
 
   const sorted = stable(violations);
   return { plan_id: plan.id, plan_hash: plan.plan_hash, mode: plan.mode, input_as_of: plan.input_as_of,
