@@ -2,14 +2,29 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import {
   coverageCandidateIsPlannable,
+  coverageTargetFromVerdict,
+  loadCoverageRegimeCapacity,
+  orderCoverageDemandForDigest,
   pickLeastLoadedAttributionFirm,
   planCoverageEnrollment,
   planDepthStackEnrollment,
+  type ArchetypeTarget,
   type Candidate,
   type CoverageCandidate,
   type DiversitySnapshot,
   type NearVerifiedArchetype,
 } from '../refresh_bench.ts';
+
+function makeTarget(overrides: Partial<ArchetypeTarget> & Pick<ArchetypeTarget, 'akey'>): ArchetypeTarget {
+  return {
+    akey: overrides.akey,
+    instrumentId: overrides.instrumentId ?? 'ES.v.0',
+    discoveryVolume: overrides.discoveryVolume ?? 100,
+    currentDistinctBenchWinners: overrides.currentDistinctBenchWinners ?? 0,
+    regimeVerdict: overrides.regimeVerdict ?? 'reachable',
+    gatesRemaining: overrides.gatesRemaining ?? 5,
+  };
+}
 
 function makeCandidate(overrides: Partial<{
   winner_id: string;
@@ -73,8 +88,8 @@ describe('planCoverageEnrollment — globally capacity-ranked coverage', () => {
   test('fills physical global capacity even when every per-firm quota would be exhausted', () => {
     const plan = planCoverageEnrollment({
       targets: [
-        { akey: 'HIGH', discoveryVolume: 100, currentDistinctBenchWinners: 0 },
-        { akey: 'LOW', discoveryVolume: 10, currentDistinctBenchWinners: 0 },
+        makeTarget({ akey: 'HIGH', discoveryVolume: 100 }),
+        makeTarget({ akey: 'LOW', discoveryVolume: 10 }),
       ],
       validatedCandidates: [
         makeCandidate({ winner_id: 'H1', akey: 'HIGH', score: 1 }),
@@ -95,9 +110,9 @@ describe('planCoverageEnrollment — globally capacity-ranked coverage', () => {
   test('orders uncovered keys by discovery volume before candidate score and has no firm axis', () => {
     const plan = planCoverageEnrollment({
       targets: [
-        { akey: 'COVERED', discoveryVolume: 999, currentDistinctBenchWinners: 2 },
-        { akey: 'UNcovered-low', discoveryVolume: 10, currentDistinctBenchWinners: 0 },
-        { akey: 'UNcovered-high', discoveryVolume: 100, currentDistinctBenchWinners: 0 },
+        makeTarget({ akey: 'COVERED', discoveryVolume: 999, currentDistinctBenchWinners: 2 }),
+        makeTarget({ akey: 'UNcovered-low', discoveryVolume: 10 }),
+        makeTarget({ akey: 'UNcovered-high', discoveryVolume: 100 }),
       ],
       validatedCandidates: [
         makeCandidate({ winner_id: 'LOW', akey: 'UNcovered-low', score: 1000 }),
@@ -112,7 +127,7 @@ describe('planCoverageEnrollment — globally capacity-ranked coverage', () => {
 
   test('preserves uniqueness and reports physical capacity starvation', () => {
     const plan = planCoverageEnrollment({
-      targets: [{ akey: 'A', discoveryVolume: 50, currentDistinctBenchWinners: 0 }],
+      targets: [makeTarget({ akey: 'A', discoveryVolume: 50 })],
       validatedCandidates: [
         makeCandidate({ winner_id: 'DUP', akey: 'A', score: 100 }),
         makeCandidate({ winner_id: 'DUP', akey: 'A', score: 90 }),
@@ -127,7 +142,7 @@ describe('planCoverageEnrollment — globally capacity-ranked coverage', () => {
 
   test('retains quorum math and distinguishes candidate supply from capacity', () => {
     const supplied = planCoverageEnrollment({
-      targets: [{ akey: 'A', discoveryVolume: 50, currentDistinctBenchWinners: 1 }],
+      targets: [makeTarget({ akey: 'A', discoveryVolume: 50, currentDistinctBenchWinners: 1 })],
       validatedCandidates: [
         makeCandidate({ winner_id: 'A1', akey: 'A', score: 100 }),
         makeCandidate({ winner_id: 'A2', akey: 'A', score: 90 }),
@@ -139,7 +154,7 @@ describe('planCoverageEnrollment — globally capacity-ranked coverage', () => {
     expect(supplied.demand).toEqual([]);
 
     const unavailable = planCoverageEnrollment({
-      targets: [{ akey: 'B', discoveryVolume: 10, currentDistinctBenchWinners: 0 }],
+      targets: [makeTarget({ akey: 'B', discoveryVolume: 10 })],
       validatedCandidates: [],
       verificationSeatCapacity: 99,
       quorum: 1,
@@ -150,8 +165,8 @@ describe('planCoverageEnrollment — globally capacity-ranked coverage', () => {
   test('is deterministic across equal discovery-volume keys', () => {
     const input = {
       targets: [
-        { akey: 'B', discoveryVolume: 50, currentDistinctBenchWinners: 0 },
-        { akey: 'A', discoveryVolume: 50, currentDistinctBenchWinners: 0 },
+        makeTarget({ akey: 'B', discoveryVolume: 50 }),
+        makeTarget({ akey: 'A', discoveryVolume: 50 }),
       ],
       validatedCandidates: [
         makeCandidate({ winner_id: 'B2', akey: 'B', score: 100 }),
@@ -166,6 +181,259 @@ describe('planCoverageEnrollment — globally capacity-ranked coverage', () => {
       { winner_id: 'A1', akey: 'A' },
       { winner_id: 'B1', akey: 'B' },
     ]);
+  });
+
+  test('records regime-capped demand without seating an unreachable target', () => {
+    const plan = planCoverageEnrollment({
+      targets: [makeTarget({ akey: 'YM', discoveryVolume: 999, regimeVerdict: 'capped', gatesRemaining: 1 })],
+      validatedCandidates: [makeCandidate({ winner_id: 'YM1', akey: 'YM' })],
+      verificationSeatCapacity: 1,
+      quorum: 1,
+    });
+    expect(plan.picks).toEqual([]);
+    expect(plan.demand).toEqual([expect.objectContaining({ akey: 'YM', reason: 'regime_capped', shortfall: 1 })]);
+  });
+
+  test('seats an unmeasured target but reports bootstrap state outside unmet demand', () => {
+    const plan = planCoverageEnrollment({
+      targets: [makeTarget({ akey: 'NEW', regimeVerdict: 'unmeasured', gatesRemaining: 1 })],
+      validatedCandidates: [makeCandidate({ winner_id: 'NEW1', akey: 'NEW' })],
+      verificationSeatCapacity: 1,
+      quorum: 1,
+    });
+    expect(plan.picks).toEqual([{ winner_id: 'NEW1', akey: 'NEW' }]);
+    expect(plan.demand).toEqual([]);
+    expect(plan.capacityUnmeasured).toEqual(['NEW']);
+  });
+
+  test('keeps unmeasured targets visible without duplicate or satisfied demand rows', () => {
+    const plan = planCoverageEnrollment({
+      targets: [
+        makeTarget({ akey: 'NO_SUPPLY', regimeVerdict: 'unmeasured' }),
+        makeTarget({ akey: 'ALREADY_SEATED', regimeVerdict: 'unmeasured', currentDistinctBenchWinners: 1 }),
+      ],
+      validatedCandidates: [],
+      verificationSeatCapacity: 1,
+      quorum: 1,
+    });
+    expect(plan.capacityUnmeasured).toEqual(['ALREADY_SEATED', 'NO_SUPPLY']);
+    expect(plan.demand).toEqual([expect.objectContaining({ akey: 'NO_SUPPLY', shortfall: 1, reason: 'no_validated_supply' })]);
+    expect(new Set(plan.demand.map((row) => row.akey)).size).toBe(plan.demand.length);
+    expect(plan.demand.every((row) => row.shortfall > 0)).toBe(true);
+  });
+
+  test('keeps an under-sampled one-bucket target seatable', () => {
+    const target = coverageTargetFromVerdict({
+      akey: 'SHORT_HISTORY',
+      instrumentId: 'ZN.v.0',
+      discoveryVolume: 100,
+      currentDistinctBenchWinners: 0,
+      capacity: { sessions: 19, distinctRegimes: 1, buckets: { low_vol: 19 }, minorityShare: 0 },
+      verdict: undefined,
+    });
+    expect(target?.regimeVerdict).toBe('unmeasured');
+    expect(planCoverageEnrollment({
+      targets: [target!],
+      validatedCandidates: [makeCandidate({ winner_id: 'SHORT_1', akey: 'SHORT_HISTORY' })],
+      verificationSeatCapacity: 1,
+      quorum: 1,
+    }).picks).toEqual([{ winner_id: 'SHORT_1', akey: 'SHORT_HISTORY' }]);
+  });
+
+  test('archetype evidence promotes ES despite an instrument-level capped prediction', () => {
+    const esCapacity = {
+      sessions: 71,
+      distinctRegimes: 2,
+      buckets: { low_vol: 68, trend: 3 },
+      minorityShare: 3 / 71,
+    };
+    const verdict = (pooled_regimes: number) => ({
+      status: 'archetype_unverified',
+      verified_seats: 1,
+      pooled_regimes,
+      pooled_matched: 77,
+      distinct_seats: 1,
+      every_contributor_t0_zero: true,
+    });
+    const demonstrated = coverageTargetFromVerdict({
+      akey: 'ES|standard|stop_breakout|tight',
+      instrumentId: 'ES.v.0',
+      discoveryVolume: 77,
+      currentDistinctBenchWinners: 1,
+      capacity: esCapacity,
+      verdict: verdict(3),
+    });
+    const notYetDemonstrated = coverageTargetFromVerdict({
+      akey: 'ES|standard|type:trend_mtf|mid',
+      instrumentId: 'ES.v.0',
+      discoveryVolume: 77,
+      currentDistinctBenchWinners: 0,
+      capacity: esCapacity,
+      verdict: verdict(1),
+    });
+
+    expect(demonstrated?.regimeVerdict).toBe('reachable');
+    expect(notYetDemonstrated?.regimeVerdict).toBe('capped');
+    const plan = planCoverageEnrollment({
+      targets: [demonstrated!, notYetDemonstrated!],
+      validatedCandidates: [
+        makeCandidate({ winner_id: 'ES_DEMONSTRATED', akey: demonstrated!.akey }),
+        makeCandidate({ winner_id: 'ES_NOT_DEMONSTRATED', akey: notYetDemonstrated!.akey }),
+      ],
+      verificationSeatCapacity: 1,
+      quorum: 3,
+    });
+    expect(plan.picks).toEqual([{ winner_id: 'ES_DEMONSTRATED', akey: demonstrated!.akey }]);
+    expect(plan.demand).toContainEqual(expect.objectContaining({
+      akey: notYetDemonstrated!.akey,
+      reason: 'regime_capped',
+    }));
+  });
+
+  test('omits an at-quorum regime-capped target from demand', () => {
+    const plan = planCoverageEnrollment({
+      targets: [makeTarget({
+        akey: 'YM|standard|stop_breakout|wide',
+        currentDistinctBenchWinners: 3,
+        regimeVerdict: 'capped',
+        gatesRemaining: 1,
+        discoveryVolume: 246,
+      })],
+      validatedCandidates: [],
+      verificationSeatCapacity: 1,
+      quorum: 3,
+    });
+    expect(plan.demand).toEqual([]);
+  });
+
+  test('prioritizes one remaining certification gate over tenfold candidate supply', () => {
+    const plan = planCoverageEnrollment({
+      targets: [
+        makeTarget({ akey: 'FAR', discoveryVolume: 1_000, gatesRemaining: 4 }),
+        makeTarget({ akey: 'NEAR', discoveryVolume: 100, gatesRemaining: 1 }),
+      ],
+      validatedCandidates: [
+        makeCandidate({ winner_id: 'FAR1', akey: 'FAR' }),
+        makeCandidate({ winner_id: 'NEAR1', akey: 'NEAR' }),
+      ],
+      verificationSeatCapacity: 1,
+      quorum: 1,
+    });
+    expect(plan.picks).toEqual([{ winner_id: 'NEAR1', akey: 'NEAR' }]);
+  });
+
+  test('counts the t0 gate and excludes an already-certified target', () => {
+    const base = {
+      instrumentId: 'ES.v.0',
+      currentDistinctBenchWinners: 0,
+      capacity: undefined,
+    };
+    const t0Failure = coverageTargetFromVerdict({
+      ...base,
+      akey: 'T0_FAILURE',
+      discoveryVolume: 5,
+      verdict: {
+        status: 'archetype_unverified',
+        pooled_matched: 60,
+        pooled_regimes: 2,
+        distinct_seats: 4,
+        verified_seats: 4,
+        every_contributor_t0_zero: false,
+      },
+    });
+    const realGate = coverageTargetFromVerdict({
+      ...base,
+      akey: 'REAL_GATE',
+      discoveryVolume: 900,
+      verdict: {
+        status: 'archetype_unverified',
+        pooled_matched: 19,
+        pooled_regimes: 2,
+        distinct_seats: 4,
+        verified_seats: 4,
+        every_contributor_t0_zero: true,
+      },
+    });
+    expect(t0Failure?.gatesRemaining).toBe(1);
+    expect(realGate?.gatesRemaining).toBe(1);
+    expect(planCoverageEnrollment({
+      targets: [t0Failure!, realGate!],
+      validatedCandidates: [
+        makeCandidate({ winner_id: 'T0', akey: 'T0_FAILURE' }),
+        makeCandidate({ winner_id: 'REAL', akey: 'REAL_GATE' }),
+      ],
+      verificationSeatCapacity: 1,
+      quorum: 1,
+    }).picks).toEqual([{ winner_id: 'REAL', akey: 'REAL_GATE' }]);
+
+    const certified = coverageTargetFromVerdict({
+      ...base,
+      akey: 'CERTIFIED',
+      discoveryVolume: 100,
+      verdict: {
+        status: 'archetype_verified',
+        pooled_matched: 60,
+        pooled_regimes: 2,
+        distinct_seats: 4,
+        verified_seats: 4,
+        every_contributor_t0_zero: true,
+      },
+    });
+    expect(certified).toBeNull();
+    expect(planCoverageEnrollment({
+      targets: certified === null ? [] : [certified],
+      validatedCandidates: [makeCandidate({ winner_id: 'CERTIFIED_WINNER', akey: 'CERTIFIED' })],
+      verificationSeatCapacity: 1,
+      quorum: 1,
+    }).picks).toEqual([]);
+  });
+
+  test('continues with unmeasured targets after a capacity-load failure', async () => {
+    const reported: unknown[] = [];
+    const capacity = await loadCoverageRegimeCapacity(
+      async () => { throw new Error('live_bars unavailable'); },
+      (error) => reported.push(error),
+    );
+    const target = coverageTargetFromVerdict({
+      akey: 'FAIL_OPEN',
+      instrumentId: 'ES.v.0',
+      discoveryVolume: 100,
+      currentDistinctBenchWinners: 0,
+      capacity: capacity.get('ES.v.0'),
+      verdict: undefined,
+    });
+    expect(reported).toHaveLength(1);
+    expect(target?.regimeVerdict).toBe('unmeasured');
+    expect(planCoverageEnrollment({
+      targets: [target!],
+      validatedCandidates: [makeCandidate({ winner_id: 'FAIL_OPEN_1', akey: 'FAIL_OPEN' })],
+      verificationSeatCapacity: 1,
+      quorum: 1,
+    }).picks).toEqual([{ winner_id: 'FAIL_OPEN_1', akey: 'FAIL_OPEN' }]);
+  });
+
+  test('puts actionable demand ahead of regime-only telemetry in the digest window', () => {
+    const demand = [
+      { akey: 'CAPPED_A', discoveryVolume: 1, have: 0, need: 1, validatedSupply: 1, shortfall: 1, reason: 'regime_capped' as const },
+      { akey: 'ACTIONABLE', discoveryVolume: 1, have: 0, need: 1, validatedSupply: 0, shortfall: 1, reason: 'no_validated_supply' as const },
+      { akey: 'CAPPED_B', discoveryVolume: 1, have: 0, need: 1, validatedSupply: 1, shortfall: 1, reason: 'regime_capped' as const },
+    ];
+    expect(orderCoverageDemandForDigest(demand).slice(0, 3).map((row) => row.reason)).toEqual([
+      'no_validated_supply', 'regime_capped', 'regime_capped',
+    ]);
+  });
+
+  test('preserves planner priority within actionable digest demand', () => {
+    // Incoming order is the planner's gatesRemaining-then-discoveryVolume ranking.
+    const demand = [
+      { akey: 'Z_NEAR_CERTIFICATION', discoveryVolume: 900, have: 0, need: 1, validatedSupply: 0, shortfall: 1, reason: 'no_validated_supply' as const },
+      { akey: 'A_FAR', discoveryVolume: 10, have: 0, need: 1, validatedSupply: 0, shortfall: 1, reason: 'no_validated_supply' as const },
+      { akey: 'B_FAR', discoveryVolume: 10, have: 0, need: 1, validatedSupply: 0, shortfall: 1, reason: 'no_validated_supply' as const },
+      { akey: 'C_FAR', discoveryVolume: 10, have: 0, need: 1, validatedSupply: 0, shortfall: 1, reason: 'no_validated_supply' as const },
+    ];
+    const topThree = orderCoverageDemandForDigest(demand).slice(0, 3).map((row) => row.akey);
+    expect(topThree).toEqual(['Z_NEAR_CERTIFICATION', 'A_FAR', 'B_FAR']);
+    expect(topThree).toContain('Z_NEAR_CERTIFICATION');
   });
 
   test('attribution selection is post-plan label balancing, never a capacity constraint', () => {
@@ -226,8 +494,8 @@ describe("coverageCandidateIsPlannable (guard pre-filter)", () => {
     const pool = [mk("PLANNABLE", "GC|standard|stop_breakout|wide", 50)];
     const plan = planCoverageEnrollment({
       targets: [
-        { akey: "NG|micro|limit_scalp|wide", discoveryVolume: 500, currentDistinctBenchWinners: 0 },
-        { akey: "GC|standard|stop_breakout|wide", discoveryVolume: 84, currentDistinctBenchWinners: 2 },
+        makeTarget({ akey: "NG|micro|limit_scalp|wide", discoveryVolume: 500 }),
+        makeTarget({ akey: "GC|standard|stop_breakout|wide", discoveryVolume: 84, currentDistinctBenchWinners: 2 }),
       ],
       validatedCandidates: pool, // roll-blocked NG candidate already filtered OUT
       verificationSeatCapacity: 1,

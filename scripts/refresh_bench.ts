@@ -23,6 +23,12 @@ import {
   type SeatOccupant,
   type WaitingCandidate,
 } from './auto_bump.ts';
+import {
+  loadRegimeCapacityCached,
+  regimeCapacityVerdict,
+  type RegimeCapacity,
+  type RegimeVerdict,
+} from './regime_capacity.ts';
 
 /**
  * Issue #1431/#1441 — a firm-coverage gap is an operational coverage alarm, not a pipeline failure:
@@ -147,6 +153,16 @@ export const EXACT_TARGET_LANE_CAP = 4;                   // #1214 — hard cap 
 export const DEPTH_STACK_RESERVED_FRACTION = 0.35;
 export const NEAR_VERIFIED_MIN_POOLED_MATCHED = 100;
 const COVERAGE_MIN_DISCOVERY_VOLUME = 10;
+// #1450 — archetype certification requires two observed regimes. A one-off minority
+// bucket is not usable capacity: 5% excludes the 1–3% YM/MYM tail while retaining
+// instruments that can realistically produce evidence in both buckets.
+// Keep ARCHETYPE_MIN_MATCHED, ARCHETYPE_MIN_REGIMES, and ARCHETYPE_MIN_DISTINCT_SEATS
+// in sync with scripts/archetype_verify.py: pooled-matched, pooled-regimes,
+// distinct-seats, every-contributor-t0==0, and verified-seats are all five gates.
+export const ARCHETYPE_MIN_MATCHED = 20;
+export const ARCHETYPE_MIN_REGIMES = 2;
+export const ARCHETYPE_MIN_DISTINCT_SEATS = 3;
+export const REGIME_CAPACITY_MIN_MINORITY_SHARE = 0.05;
 
 // #664 — SESSION_GRID time windows for bench enrollment. Maps winners.best_session
 // to [session_start, session_end] strings written into live_strategies. GLOBEX maps to
@@ -328,8 +344,13 @@ export interface Candidate {
 
 export interface ArchetypeTarget {
   akey: string;
+  instrumentId: string;
   discoveryVolume: number;
   currentDistinctBenchWinners: number;
+  // #1450 — three-state live_bars verdict; unknown capacity is deliberately seatable.
+  regimeVerdict: RegimeVerdict;
+  // Number of archetype_verify.py certification gates still failing.
+  gatesRemaining: number;
 }
 
 export interface CoverageCandidate extends Candidate {
@@ -348,12 +369,14 @@ export interface CoverageDemand {
   need: number;
   validatedSupply: number;
   shortfall: number;
-  reason: 'no_validated_supply' | 'capacity_starved';
+  reason: 'no_validated_supply' | 'capacity_starved' | 'regime_capped';
 }
 
 export interface CoveragePlan {
   picks: CoveragePick[];
   demand: CoverageDemand[];
+  /** Targets whose instrument capacity is still below the measurement floor. */
+  capacityUnmeasured: string[];
 }
 
 interface CoverageSummarySection {
@@ -362,6 +385,8 @@ interface CoverageSummarySection {
   picks_attempted: number;
   picks_enrolled: number;
   demand: CoverageDemand[];
+  /** Bootstrap visibility; intentionally separate from the unmet-demand contract. */
+  capacity_unmeasured: string[];
 }
 
 export interface NearVerifiedArchetype {
@@ -504,6 +529,13 @@ export function deriveArchetypeKey(
   return `${root}|${scale}|${mechanic}|${band}`;
 }
 
+function verifiedArchetypeMetric(value: unknown, field: string, akey: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new Error(`coverage target ${akey} has invalid archetype_verdicts.${field}`);
+  }
+  return value;
+}
+
 /**
  * Coverage pool guard pre-filter (PURE). Mirrors the two deterministic enroll
  * guards so the headroom-bounded planner never spends a slot on a certain reject:
@@ -526,13 +558,106 @@ export function coverageCandidateIsPlannable(
   return true;
 }
 
+export interface CoverageVerdictRow {
+  status: string | null;
+  verified_seats: number | null;
+  pooled_regimes: number | null;
+  pooled_matched: number | null;
+  distinct_seats: number | null;
+  every_contributor_t0_zero: boolean | null;
+}
+
+/**
+ * #1450 — translate verifier evidence into the allocator's compact target. The
+ * verifier's five certification gates are all counted here; already-certified
+ * archetypes are intentionally absent because coverage enrollment needs no more proof.
+ */
+export function coverageTargetFromVerdict(input: {
+  akey: string;
+  instrumentId: string;
+  discoveryVolume: number;
+  currentDistinctBenchWinners: number;
+  capacity: RegimeCapacity | undefined;
+  verdict: CoverageVerdictRow | undefined;
+}): ArchetypeTarget | null {
+  const { akey, verdict } = input;
+  if (verdict !== undefined && typeof verdict.status !== 'string') {
+    throw new Error(`coverage target ${akey} has invalid archetype_verdicts.status`);
+  }
+  if (verdict?.status === 'archetype_verified') return null;
+
+  const verifiedSeats = verifiedArchetypeMetric(verdict?.verified_seats ?? 0, 'verified_seats', akey);
+  const pooledRegimes = verifiedArchetypeMetric(verdict?.pooled_regimes ?? 0, 'pooled_regimes', akey);
+  const pooledMatched = verifiedArchetypeMetric(verdict?.pooled_matched ?? 0, 'pooled_matched', akey);
+  const distinctSeats = verifiedArchetypeMetric(verdict?.distinct_seats ?? 0, 'distinct_seats', akey);
+  const everyContributorT0Zero = verdict === undefined
+    ? false
+    : verdict.every_contributor_t0_zero;
+  if (typeof everyContributorT0Zero !== 'boolean') {
+    throw new Error(`coverage target ${akey} has invalid archetype_verdicts.every_contributor_t0_zero`);
+  }
+
+  const instrumentRegimeVerdict = regimeCapacityVerdict(
+    input.capacity,
+    ARCHETYPE_MIN_REGIMES,
+    REGIME_CAPACITY_MIN_MINORITY_SHARE,
+  );
+
+  return {
+    akey,
+    instrumentId: input.instrumentId,
+    discoveryVolume: input.discoveryVolume,
+    currentDistinctBenchWinners: input.currentDistinctBenchWinners,
+    // Archetype observation promotes but never demotes instrument prediction: ES
+    // stop_breakout/tight already pooled three regimes despite ES's 4.23% minority tail.
+    regimeVerdict: pooledRegimes >= ARCHETYPE_MIN_REGIMES ? 'reachable' : instrumentRegimeVerdict,
+    gatesRemaining:
+      Number(pooledMatched < ARCHETYPE_MIN_MATCHED) +
+      Number(pooledRegimes < ARCHETYPE_MIN_REGIMES) +
+      Number(distinctSeats < ARCHETYPE_MIN_DISTINCT_SEATS) +
+      Number(!everyContributorT0Zero) +
+      Number(verifiedSeats < ARCHETYPE_MIN_DISTINCT_SEATS),
+  };
+}
+
+/** Keep actionable edge-validation backlog ahead of regime-only telemetry in the digest. */
+export function orderCoverageDemandForDigest(demand: readonly CoverageDemand[]): CoverageDemand[] {
+  const priority = (reason: CoverageDemand['reason']): number =>
+    reason === 'no_validated_supply' || reason === 'capacity_starved' ? 0 : 1;
+  // Preserve the planner's gates-remaining/discovery-volume order within each
+  // priority group; an alphabetical akey tiebreak would erase that ranking.
+  return demand
+    .map((entry, index) => ({ entry, index }))
+    .sort((left, right) => priority(left.entry.reason) - priority(right.entry.reason) || left.index - right.index)
+    .map(({ entry }) => entry);
+}
+
+/**
+ * #1450 — capacity is an enrollment optimization, never a prerequisite. A failed
+ * live_bars read degrades every instrument to unmeasured and leaves the pass seatable.
+ */
+export async function loadCoverageRegimeCapacity(
+  load: () => Promise<Map<string, RegimeCapacity>>,
+  reportFailure: (error: unknown) => void,
+): Promise<Map<string, RegimeCapacity>> {
+  try {
+    return await load();
+  } catch (error) {
+    reportFailure(error);
+    return new Map<string, RegimeCapacity>();
+  }
+}
+
 export function planCoverageEnrollment(input: {
   targets: ArchetypeTarget[];
   validatedCandidates: CoverageCandidate[];
   verificationSeatCapacity: number;
   quorum: number;
 }): CoveragePlan {
+  // #1450 — candidate supply is only a tiebreaker. Prioritize the archetypes
+  // nearest all five immutable verifier gates so the next seat can certify one.
   const targets = [...input.targets].sort((a, b) => {
+    if (a.gatesRemaining !== b.gatesRemaining) return a.gatesRemaining - b.gatesRemaining;
     if (b.discoveryVolume !== a.discoveryVolume) return b.discoveryVolume - a.discoveryVolume;
     return a.akey.localeCompare(b.akey);
   });
@@ -557,12 +682,30 @@ export function planCoverageEnrollment(input: {
   const pickedWinnerIds = new Set<string>();
   const picks: CoveragePick[] = [];
   const demand: CoverageDemand[] = [];
+  const capacityUnmeasured: string[] = [];
 
   for (const target of targets) {
+    if (target.regimeVerdict === 'unmeasured') capacityUnmeasured.push(target.akey);
     if (target.currentDistinctBenchWinners >= input.quorum) continue;
     const need = input.quorum - target.currentDistinctBenchWinners;
     const candidates = candidatesByArchetype.get(target.akey) ?? [];
     const validatedSupply = distinctSupplyByArchetype.get(target.akey)?.size ?? 0;
+
+    // #1450 — pooled_regimes is max-per-seat, not a union; parallel seats cannot
+    // overcome an instrument whose observed sessions lack usable regime diversity.
+    // Keep the unmet target in demand rather than silently dropping telemetry.
+    if (target.regimeVerdict === 'capped') {
+      demand.push({
+        akey: target.akey,
+        discoveryVolume: target.discoveryVolume,
+        have: target.currentDistinctBenchWinners,
+        need,
+        validatedSupply,
+        shortfall: need,
+        reason: 'regime_capped',
+      });
+      continue;
+    }
     let seated = 0;
     let blockedByCapacity = false;
 
@@ -592,7 +735,7 @@ export function planCoverageEnrollment(input: {
     }
   }
 
-  return { picks, demand };
+  return { picks, demand, capacityUnmeasured };
 }
 
 interface DigestPayload {
@@ -1658,7 +1801,8 @@ async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
   const activity =
     payload.graduations.length + payload.retirements.length +
     payload.enrollments.length + payload.rotations.length +
-    payload.promotions.length + (payload.coverage?.picks_attempted ?? 0);
+    payload.promotions.length + (payload.coverage?.picks_attempted ?? 0) +
+    (payload.coverage?.capacity_unmeasured.length ?? 0);
   if (activity === 0 && payload.rowErrors.length === 0) {
     return;
   }
@@ -1678,12 +1822,17 @@ async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
   // SFH F1: coverage block — attempted-vs-enrolled divergence + top demand.
   if (payload.coverage) {
     const c = payload.coverage;
-    lines.push(`Coverage (quorum ${c.quorum}): attempted=${c.picks_attempted} enrolled=${c.picks_enrolled}, demand=${c.demand.length} archetypes`);
-    for (const d of c.demand.slice(0, 3)) {
+    const regimeCapped = c.demand.filter((d) => d.reason === 'regime_capped').length;
+    lines.push(`Coverage (quorum ${c.quorum}): attempted=${c.picks_attempted} enrolled=${c.picks_enrolled}, demand=${c.demand.length} archetypes${regimeCapped > 0 ? ` (regime-capped: ${regimeCapped})` : ''}`);
+    if (c.capacity_unmeasured.length > 0) {
+      lines.push(`Capacity unmeasured: ${c.capacity_unmeasured.length} archetypes (${c.capacity_unmeasured.slice(0, 3).join(', ')}${c.capacity_unmeasured.length > 3 ? ', …' : ''})`);
+    }
+    const digestDemand = orderCoverageDemandForDigest(c.demand);
+    for (const d of digestDemand.slice(0, 3)) {
       lines.push(`  • ${d.akey}: need ${d.shortfall} more (${d.reason}, vol=${d.discoveryVolume})`);
     }
-    if (c.demand.length > 3) {
-      lines.push(`  • …and ${c.demand.length - 3} more below quorum`);
+    if (digestDemand.length > 3) {
+      lines.push(`  • …and ${digestDemand.length - 3} more coverage items`);
     }
   }
   for (const reserved of payload.reservedSlices) {
@@ -2829,10 +2978,47 @@ async function runCoverageEnrollment(
                    THEN (w.parameters->>'sl_ticks')::float
                    ELSE NULL END
   `;
-  const volumeByArchetype = new Map<string, number>();
+  const volumeByArchetype = new Map<string, { discoveryVolume: number; instrumentId: string }>();
   for (const row of volumeRows) {
     const akey = deriveArchetypeKey(row.instrument_id, row.contract_size, row.strategy_type_id, row.sl_ticks);
-    volumeByArchetype.set(akey, (volumeByArchetype.get(akey) ?? 0) + Number(row.n));
+    const existing = volumeByArchetype.get(akey);
+    volumeByArchetype.set(akey, {
+      discoveryVolume: (existing?.discoveryVolume ?? 0) + Number(row.n),
+      instrumentId: existing?.instrumentId ?? row.instrument_id,
+    });
+  }
+
+  // #1450 — capacity and the matching verifier verdict are loaded before planning.
+  // The target-key join retains absent verdicts, which intentionally count as all five
+  // certification gates remaining. A live_bars outage is explicitly fail-open: coverage
+  // seats restore the executor subscription required to measure the missing capacity.
+  const [regimeCapacity, verdictRows] = await Promise.all([
+    loadCoverageRegimeCapacity(
+      // #1463 — reuse immutable completed-session classifications during coverage.
+      () => loadRegimeCapacityCached(sql, {
+        instrumentIds: [...new Set([...volumeByArchetype.values()].map((volume) => volume.instrumentId))],
+        onCacheWarning: (warning) => pushRowError(summary, `coverage regime-capacity cache warning: ${warning}`, new Error(warning)),
+      }),
+      (error) => pushRowError(summary, 'coverage regime-capacity load failed; treating all targets as unmeasured/fail-open', error),
+    ),
+    sql<Array<{ archetype_key: string; verdict_archetype_key: string | null } & CoverageVerdictRow>>`
+      SELECT target.archetype_key,
+             av.archetype_key AS verdict_archetype_key,
+             av.status,
+             av.verified_seats,
+             av.pooled_regimes,
+             av.pooled_matched,
+             av.distinct_seats,
+             av.every_contributor_t0_zero
+        FROM unnest(${[...volumeByArchetype.keys()]}::text[]) AS target(archetype_key)
+        LEFT JOIN archetype_verdicts av ON av.archetype_key = target.archetype_key
+    `,
+  ]);
+  const verdictByArchetype = new Map<string, CoverageVerdictRow>();
+  for (const row of verdictRows) {
+    if (row.verdict_archetype_key !== null) {
+      verdictByArchetype.set(row.archetype_key, row);
+    }
   }
 
   // (2) Current bench distinct-winner count per archetype (enabled execution rows).
@@ -2864,13 +3050,22 @@ async function runCoverageEnrollment(
   }
 
   const targets: ArchetypeTarget[] = [];
-  for (const [akey, n] of volumeByArchetype.entries()) {
-    if (n < COVERAGE_MIN_DISCOVERY_VOLUME) continue;
-    targets.push({
-      akey,
-      discoveryVolume: n,
-      currentDistinctBenchWinners: benchWinnersByArchetype.get(akey)?.size ?? 0,
-    });
+  for (const [akey, volume] of volumeByArchetype.entries()) {
+    if (volume.discoveryVolume < COVERAGE_MIN_DISCOVERY_VOLUME) continue;
+    try {
+      const target = coverageTargetFromVerdict({
+        akey,
+        instrumentId: volume.instrumentId,
+        discoveryVolume: volume.discoveryVolume,
+        currentDistinctBenchWinners: benchWinnersByArchetype.get(akey)?.size ?? 0,
+        capacity: regimeCapacity.get(volume.instrumentId),
+        verdict: verdictByArchetype.get(akey),
+      });
+      if (target !== null) targets.push(target);
+    } catch (error) {
+      // One malformed verdict row must not abort otherwise valid coverage enrollment.
+      pushRowError(summary, `coverage target akey=${akey}`, error);
+    }
   }
 
   // (3) Validated candidate pool — edge_status gate (FT-pipeline, PR #556 doctrine:
@@ -3016,6 +3211,7 @@ async function runCoverageEnrollment(
     picks_attempted: plan.picks.length,
     picks_enrolled: 0,
     demand: plan.demand,
+    capacity_unmeasured: plan.capacityUnmeasured,
   };
   summary.coverage = coverageSection;
 
@@ -3031,6 +3227,7 @@ async function runCoverageEnrollment(
       guards_not_applied: true,
       picks: plan.picks,
       demand: plan.demand,
+      capacity_unmeasured: plan.capacityUnmeasured,
     });
     // SFH F5: claim dry-run picks in the shared ledger so the legacy pass's dry-run
     // cannot render the same winner seated twice in one combined preview.
