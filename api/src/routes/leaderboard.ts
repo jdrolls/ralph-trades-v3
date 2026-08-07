@@ -113,6 +113,16 @@ router.get('/api/leaderboard', async (c) => {
   const hideStale = c.req.query('hide_stale') === 'true';
   const FRESH_CUTOFF = '2026-04-26 15:11:00';
 
+  // #1489: verdict filter — orthogonal to eligibility (#1460). Whitelisted to a
+  // fixed set, so the filter is a static fragment (never interpolated from input).
+  const verdictParam = c.req.query('verdict') || 'exclude_rejected';
+  const verdictFilter: string =
+    verdictParam === 'validated_only'
+      ? `AND w.edge_status = 'edge_validated'`
+      : verdictParam === 'all'
+        ? ''
+        : `AND w.edge_status IS DISTINCT FROM 'edge_rejected' AND w.edge_status IS DISTINCT FROM 'edge_rejected_final'`;
+
   // Whitelist valid sort columns to prevent SQL injection
   // Note: Column names must NOT have table prefixes (w., r.) because the
   // ORDER BY operates on the CTE result, not the inner tables
@@ -133,7 +143,8 @@ router.get('/api/leaderboard', async (c) => {
     'created_at': 'created_at',
     'refinement_status': 'refinement_status',
     'fresh_score': 'fresh_score',
-    'fresh_score_at': 'fresh_score_at'
+    'fresh_score_at': 'fresh_score_at',
+    'edge_status': 'edge_status'
   };
   
   const sortColumn = validSortColumns[sort] || 'optimization_score';
@@ -211,12 +222,14 @@ router.get('/api/leaderboard', async (c) => {
           w.best_session,
           w.session_scored_at,
           w.session_grid_version,
+          w.edge_status,
           ${profitColumn} as period_profit,
           ${avgDaysExpr} as avg_days_to_pass
         FROM winners w
         JOIN runs r ON r.id = w.run_id
         WHERE r.apex_potential_score IS NOT NULL
           AND w.status NOT IN ('disqualified', 'invalid_contract_size'${includeLegacy ? '' : ", 'archived'"})
+        ${verdictFilter}
         ${hideStale ? `AND w.fresh_score_at >= '${FRESH_CUTOFF}'::timestamp` : ''}
         ${strategy ? `AND w.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
         ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
@@ -270,6 +283,7 @@ router.get('/api/leaderboard', async (c) => {
         JOIN runs r ON r.id = w.run_id
         WHERE r.apex_potential_score IS NOT NULL
           AND w.status NOT IN ('disqualified', 'invalid_contract_size'${includeLegacy ? '' : ", 'archived'"})
+        ${verdictFilter}
         ${hideStale ? `AND w.fresh_score_at >= '${FRESH_CUTOFF}'::timestamp` : ''}
         ${strategy ? `AND w.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
         ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
@@ -603,6 +617,16 @@ router.get('/api/categories/firm/:firm', async (c) => {
     ? sql`AND eligibility_status = 'Eligible' AND fresh_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day')`
     : sql``;
 
+  // #1489: verdict filter — orthogonal to eligibility (#1460). Whitelisted to a
+  // fixed set, so the filter is a static fragment (never interpolated from input).
+  const verdictParam = c.req.query('verdict') || 'exclude_rejected';
+  const verdictFilter: ReturnType<typeof sql> =
+    verdictParam === 'validated_only'
+      ? sql`AND edge_status = 'edge_validated'`
+      : verdictParam === 'all'
+        ? sql``
+        : sql`AND edge_status IS DISTINCT FROM 'edge_rejected' AND edge_status IS DISTINCT FROM 'edge_rejected_final'`;
+
   // Every lens starts from the same winner-derived category universe. A missing
   // firm score is therefore returned as Pending/Unscored instead of silently
   // removing the category. The API's pass_rate and duration always describe the
@@ -651,9 +675,13 @@ router.get('/api/categories/firm/:firm', async (c) => {
       ), ranked AS (
         SELECT *,
           COUNT(*) OVER (PARTITION BY strategy_type_id, instrument_id, timeframe)::int AS category_variant_count,
+          COUNT(*) FILTER (WHERE edge_status = 'edge_validated') OVER (PARTITION BY strategy_type_id, instrument_id, timeframe)::int AS validated_count,
+          COUNT(*) FILTER (WHERE edge_status = 'discovered') OVER (PARTITION BY strategy_type_id, instrument_id, timeframe)::int AS discovered_count,
+          COUNT(*) FILTER (WHERE edge_status IN ('edge_rejected', 'edge_rejected_final')) OVER (PARTITION BY strategy_type_id, instrument_id, timeframe)::int AS rejected_count,
           ROW_NUMBER() OVER (
           PARTITION BY strategy_type_id, instrument_id, timeframe
           ORDER BY
+            (edge_status IN ('edge_rejected', 'edge_rejected_final')) ASC,
             COALESCE(fresh_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day') AND fresh_score_at IS NOT NULL, false) DESC,
             loser_tier ASC,
             uncapped_risk_adjusted DESC NULLS LAST,
@@ -677,6 +705,10 @@ router.get('/api/categories/firm/:firm', async (c) => {
           id::text AS best_winner_id,
           name AS best_winner_name,
           parameters AS best_winner_params,
+          edge_status,
+          validated_count,
+          discovered_count,
+          rejected_count,
           fresh_score AS display_score,
           recent_score,
           recent_score_at,
@@ -720,7 +752,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
       const categories = await sql`
         ${apexCte}
         SELECT * FROM normalized
-        WHERE 1=1 ${staleFilter} ${eligibilityFilter}
+        WHERE 1=1 ${staleFilter} ${eligibilityFilter} ${verdictFilter}
         ORDER BY
           COALESCE(fresh_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day'), false) DESC,
           CASE eligibility_status WHEN 'Eligible' THEN 0 WHEN 'Unscored' THEN 1 WHEN 'Pending' THEN 1 ELSE 2 END ASC,
@@ -735,7 +767,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
       const countResult = await sql`
         ${apexCte}
         SELECT COUNT(*) AS count FROM normalized
-        WHERE 1=1 ${staleFilter} ${eligibilityFilter}
+        WHERE 1=1 ${staleFilter} ${eligibilityFilter} ${verdictFilter}
       `;
       const decoratedCategories = normalizeFirmCategoryFreshness(categories);
       const total = parseInt(countResult[0]?.count || '0');
@@ -788,6 +820,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
         w.parameters,
         w.strategy_type_id,
         w.instrument_id,
+        w.edge_status,
         COALESCE(w.base_timeframe, r.base_timeframe, '1m') AS timeframe,
         w.apex_potential_score AS discovery_score,
         w.recent_score,
@@ -817,10 +850,14 @@ router.get('/api/categories/firm/:firm', async (c) => {
     ), ranked AS (
       SELECT *,
         COUNT(*) OVER (PARTITION BY strategy_type_id, instrument_id, timeframe)::int AS category_variant_count,
+        COUNT(*) FILTER (WHERE edge_status = 'edge_validated') OVER (PARTITION BY strategy_type_id, instrument_id, timeframe)::int AS validated_count,
+        COUNT(*) FILTER (WHERE edge_status = 'discovered') OVER (PARTITION BY strategy_type_id, instrument_id, timeframe)::int AS discovered_count,
+        COUNT(*) FILTER (WHERE edge_status IN ('edge_rejected', 'edge_rejected_final')) OVER (PARTITION BY strategy_type_id, instrument_id, timeframe)::int AS rejected_count,
         COUNT(*) FILTER (WHERE contract_compatible IS TRUE) OVER (PARTITION BY strategy_type_id, instrument_id, timeframe)::int AS category_compatible_count,
         ROW_NUMBER() OVER (
         PARTITION BY strategy_type_id, instrument_id, timeframe
         ORDER BY
+          (edge_status IN ('edge_rejected', 'edge_rejected_final')) ASC,
           COALESCE(firm_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day'), false) DESC,
           (contract_compatible IS TRUE) DESC,
           (firm_score > 0) DESC,
@@ -845,6 +882,10 @@ router.get('/api/categories/firm/:firm', async (c) => {
         id::text AS best_winner_id,
         name AS best_winner_name,
         parameters AS best_winner_params,
+        edge_status,
+        validated_count,
+        discovered_count,
+        rejected_count,
         firm_score AS display_score,
         recent_score,
         recent_score_at,
@@ -885,7 +926,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
     const categories = await sql`
       ${firmCte}
       SELECT * FROM normalized
-      WHERE 1=1 ${staleFilter} ${eligibilityFilter}
+      WHERE 1=1 ${staleFilter} ${eligibilityFilter} ${verdictFilter}
       ORDER BY
         COALESCE(fresh_data_end > NOW() - (${STALE_DATA_DAYS + 1} * INTERVAL '1 day'), false) DESC,
         CASE eligibility_status WHEN 'Eligible' THEN 0 WHEN 'Unscored' THEN 1 WHEN 'Pending' THEN 1 ELSE 2 END ASC,
@@ -900,7 +941,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
     const countResult = await sql`
       ${firmCte}
       SELECT COUNT(*) AS count FROM normalized
-      WHERE 1=1 ${staleFilter} ${eligibilityFilter}
+      WHERE 1=1 ${staleFilter} ${eligibilityFilter} ${verdictFilter}
     `;
     const decoratedCategories = normalizeFirmCategoryFreshness(categories);
     const total = parseInt(countResult[0]?.count || '0');

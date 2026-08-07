@@ -35,6 +35,10 @@ const fixtureBaseline = {
   fresh_data_end: '2099-07-13T00:00:00Z',
   eligibility_status: 'Eligible',
   status_reason: 'Current causal evidence is eligible',
+  edge_status: 'edge_validated',
+  validated_count: 2,
+  discovered_count: 1,
+  rejected_count: 0,
 };
 let fixture = { ...fixtureBaseline };
 
@@ -197,5 +201,63 @@ describe('GET /api/categories/firm/:firm normalized contract', () => {
     expect(allValues()).not.toContain('score;DROP TABLE winners');
     expect(allSql()).toContain('ranking_score DESC NULLS LAST');
     expect(allSql()).toContain('category_key ASC');
+  });
+
+  // ── #1489: verdict-aware tabs — edge_status + verdict filter ──────────────
+
+  test('apex branch exposes edge_status + verdict counts in the normalized SELECT', async () => {
+    await router.request('/api/categories/firm/apex');
+    expect(allSql()).toContain('edge_status');
+    expect(allSql()).toContain('AS validated_count');
+    expect(allSql()).toContain('AS discovered_count');
+    expect(allSql()).toContain('AS rejected_count');
+    // tiebreaker present in ranked ORDER BY
+    expect(allSql()).toContain("(edge_status IN ('edge_rejected', 'edge_rejected_final')) ASC");
+  });
+
+  test('non-apex branch exposes edge_status + verdict counts in the normalized SELECT', async () => {
+    await router.request('/api/categories/firm/tradeify?phase=pa');
+    expect(allSql()).toContain('w.edge_status');
+    expect(allSql()).toContain('AS validated_count');
+    expect(allSql()).toContain('AS discovered_count');
+    expect(allSql()).toContain('AS rejected_count');
+    expect(allSql()).toContain("(edge_status IN ('edge_rejected', 'edge_rejected_final')) ASC");
+  });
+
+  test("verdict=validated_only produces AND edge_status = 'edge_validated'", async () => {
+    await router.request('/api/categories/firm/apex?verdict=validated_only');
+    expect(allSql()).toContain("edge_status = 'edge_validated'");
+  });
+
+  test("verdict=exclude_rejected (default) produces IS DISTINCT FROM 'edge_rejected'", async () => {
+    await router.request('/api/categories/firm/apex');
+    expect(allSql()).toContain("edge_status IS DISTINCT FROM 'edge_rejected'");
+    expect(allSql()).toContain("edge_status IS DISTINCT FROM 'edge_rejected_final'");
+  });
+
+  test('verdict=all does NOT include the edge_status filter', async () => {
+    await router.request('/api/categories/firm/apex?verdict=all');
+    // The WHERE-clause filter fragments must be absent. The COUNT(*) FILTER
+    // expressions always mention edge_status, so check for the AND-prefixed
+    // filter form that only appears in the normalized WHERE clause.
+    expect(allSql()).not.toContain("AND edge_status = 'edge_validated'");
+    expect(allSql()).not.toContain("AND edge_status IS DISTINCT FROM 'edge_rejected'");
+  });
+
+  test('an invalid verdict value falls back to exclude_rejected', async () => {
+    await router.request('/api/categories/firm/apex?verdict=bogus');
+    expect(allSql()).toContain("AND edge_status IS DISTINCT FROM 'edge_rejected'");
+    // The validated_only WHERE filter must be absent (counts always mention it).
+    expect(allSql()).not.toContain("AND edge_status = 'edge_validated'");
+  });
+
+  test('fixture row carries edge_status and verdict counts', async () => {
+    const body = await (await router.request('/api/categories/firm/apex')).json();
+    expect(body.categories[0]).toMatchObject({
+      edge_status: 'edge_validated',
+      validated_count: 2,
+      discovered_count: 1,
+      rejected_count: 0,
+    });
   });
 });

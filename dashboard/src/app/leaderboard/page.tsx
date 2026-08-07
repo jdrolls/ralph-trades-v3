@@ -149,6 +149,10 @@ export default function LeaderboardPage() {
   // posture is to show only post-2026-04-26 fresh-scored winners by default.
   const [hideStale, setHideStale] = useState(true);
   const [eligibleOnly, setEligibleOnly] = useState(false);
+  // #1489: verdict filter — orthogonal to eligibility (#1460). Default excludes
+  // edge-rejected representatives so the Categories/Individual tabs never front a
+  // rejected winner. The Candidates view already excludes rejected at the view level.
+  const [verdictFilter, setVerdictFilter] = useState<'all' | 'validated_only' | 'exclude_rejected'>('exclude_rejected');
   const [advancedFilters, setAdvancedFilters] = useState<AdvancedFilters>({});
   const [profitPeriod, setProfitPeriod] = useState<ProfitPeriod>('90');
   const [sortConfig, setSortConfig] = useState<{ key: string; order: 'asc' | 'desc' }>({
@@ -216,6 +220,7 @@ export default function LeaderboardPage() {
           instrument: filters.instrument || undefined,
           hide_stale: hideStale,
           eligible_only: eligibleOnly,
+          verdict: verdictFilter,
         });
         if (!loadEpoch.current.isCurrent(requestEpoch)) return;
         setFirmCategories(result.categories || []);
@@ -251,6 +256,7 @@ export default function LeaderboardPage() {
           ...advancedFilters,
           ...(showLegacy ? { include_legacy: 'true' } : {}),
           hide_stale: hideStale,
+          verdict: verdictFilter,
         });
         if (!loadEpoch.current.isCurrent(requestEpoch)) return;
         setWinners(result.winners);
@@ -272,7 +278,7 @@ export default function LeaderboardPage() {
     } finally {
       if (loadEpoch.current.isCurrent(requestEpoch)) setLoading(false);
     }
-  }, [viewMode, activeTab, page, filters, advancedFilters, sortConfig, profitPeriod, categoryPhase, showLegacy, hideStale, eligibleOnly, selectedFirm, candidateFilters]);
+  }, [viewMode, activeTab, page, filters, advancedFilters, sortConfig, profitPeriod, categoryPhase, showLegacy, hideStale, eligibleOnly, verdictFilter, selectedFirm, candidateFilters]);
 
   useEffect(() => {
     loadData();
@@ -625,6 +631,21 @@ export default function LeaderboardPage() {
             <div className={`w-3.5 h-3.5 bg-white rounded-full absolute top-0.5 transition-transform ${eligibleOnly ? 'translate-x-4' : 'translate-x-0.5'}`} />
           </button>
         </div>}
+
+        {viewMode !== 'candidate' && (
+        <div className="flex items-center gap-2" title="Filter by L1 edge verdict. Exclude rejected hides edge-rejected representatives; validated only shows just edge-validated winners.">
+          <span className="text-xs text-ralph-muted">Verdict</span>
+          <select
+            value={verdictFilter}
+            onChange={(e) => { setVerdictFilter(e.target.value as 'all' | 'validated_only' | 'exclude_rejected'); setPage(1); }}
+            className="bg-ralph-bg border border-ralph-border rounded-md px-2 py-1 text-xs text-ralph-text focus:outline-none focus:border-ralph-accent"
+          >
+            <option value="exclude_rejected">Exclude rejected</option>
+            <option value="validated_only">Validated only</option>
+            <option value="all">All</option>
+          </select>
+        </div>
+        )}
 
         {viewMode === 'individual' && <label className="flex items-center gap-2 cursor-pointer" title="Show archived winners from the pre-V5 engine">
           <span className="text-xs text-ralph-muted">Show Legacy</span>
