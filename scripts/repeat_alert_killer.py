@@ -443,7 +443,26 @@ def marker(alert_type: str, subject_id: str) -> str:
 
 
 def count_marker(fires: int) -> str:
-    """Machine-readable fire count, used to measure growth between runs."""
+    """Machine-readable fire count, used to measure growth between runs.
+
+    BASIS INVARIANT (#1447): the number written here is ``effective_fires`` — the
+    burst-collapsed count — and :func:`should_comment` compares against it on the
+    same basis. Before #1447 this marker carried the RAW count, so a marker
+    written by the old build and read by the new one would compare two different
+    metrics and could hold a real escalation quiet (raw 20 recorded, effective 11
+    current, silent until effective reaches 40).
+
+    That mixed state cannot occur here: the routine ships disabled and has never
+    filed, so no ``routine:repeat-alert-count`` marker exists in the tracker
+    (verified against jdrolls/ralph-trades-v3, 2026-08-06 — zero ``[repeat-alert]``
+    issues, and the #1447 dry-run reports ``existing=0``). Nothing to migrate, and
+    no basis flag is worth carrying for an unreachable state.
+
+    If a future change alters the basis again while filed issues DO exist, do not
+    just change the number — version the marker key and teach
+    :func:`parse_recorded_count` which basis it read, or the same silent-quiet bug
+    lands for real.
+    """
     return f"<!-- routine:repeat-alert-count:{int(fires)} -->"
 
 
