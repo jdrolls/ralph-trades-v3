@@ -45,6 +45,15 @@ Environment=POSTGRES_DB=ralph
 
 ExecStart=/home/ubuntu/live/ralph-trades-v3/engine/.venv/bin/python -m src.live
 
+# #1499: Fire the unit-failure observer on every non-clean stop. The executor
+# crash-looped for 8.5h / 490 fatals and no alert reached the operator because
+# nothing wired this unit to the existing notify-unit-failure.sh observer.
+# ExecStopPost= (not OnFailure=) per the convention established in
+# ralph-sunday-ibkr-backfill.service — needs no companion unit, runs after
+# EVERY stop (the observer itself exits early on SERVICE_RESULT=success).
+# Absolute path (not %h) because this is a system-level unit (lines 8-11 above).
+ExecStopPost=/bin/bash /home/ubuntu/live/ralph-trades-v3/scripts/notify-unit-failure.sh ralph-live.service
+
 # V4.1.8: Graceful shutdown — SIGTERM first, SIGKILL after 15s
 KillMode=mixed
 KillSignal=SIGTERM
