@@ -557,7 +557,14 @@ describe('Scenario 9: #798 — graduation keyed to execution fidelity, not perfo
   // execStatus controls the bench seat's execution_verify verdict; fwd/trades let a sub-test
   // make the row FAIL the deleted perf gate (forward_score < 0.70 AND/OR sim_trade_count < 6*ewt)
   // while still passing the kept fidelity clauses (coverage, quarantine).
-  type Seed = { execStatus: string; fwd: number; trades: number; ageDays: number };
+  type Seed = {
+    execStatus: string;
+    fwd: number;
+    trades: number;
+    ageDays: number;
+    isEnabled?: boolean;
+    verificationPin?: boolean;
+  };
   async function allowEdgeRejectedPostVerifyReason(tx: ReturnType<typeof postgres>): Promise<void> {
     await tx`ALTER TABLE forward_test_bench DROP CONSTRAINT IF EXISTS bench_retire_reason_chk`;
     await tx`
@@ -605,8 +612,13 @@ describe('Scenario 9: #798 — graduation keyed to execution fidelity, not perfo
     // live_strategies_verified_at_chk: execution_verified_at must be set iff status is execution_verified.
     const verifiedAt = s.execStatus === 'execution_verified' ? new Date() : null;
     await tx`
-      INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, role, execution_status, execution_verified_at)
-      VALUES (${w[0].id}, ${sa[0].id}, true, 'bench', ${s.execStatus}, ${verifiedAt})
+      INSERT INTO live_strategies (
+        winner_id, sim_account_id, is_enabled, role, execution_status, execution_verified_at, verification_pin
+      )
+      VALUES (
+        ${w[0].id}, ${sa[0].id}, ${s.isEnabled ?? true}, 'bench', ${s.execStatus}, ${verifiedAt},
+        ${s.verificationPin ?? false}
+      )
     `;
     const bench = await tx<{ id: number }[]>`
       INSERT INTO forward_test_bench (
@@ -695,6 +707,98 @@ describe('Scenario 9: #798 — graduation keyed to execution fidelity, not perfo
       `;
       expect(row[0].status).toBe('retired');
       expect(row[0].retire_reason).toBe('edge_rejected_post_verify');
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
+
+  test('#1430: retires an edge-rejected row when its paired bench strategy is disabled and non-verified', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      await allowEdgeRejectedPostVerifyReason(tx as unknown as ReturnType<typeof postgres>);
+      // This is the dark-row shape: the paired strategy cannot satisfy benchSeatVerified,
+      // but the winner's rejected edge verdict remains authoritative for cleanup.
+      const { benchId } = await seed(tx as unknown as ReturnType<typeof postgres>,
+        { execStatus: 'verifying', isEnabled: false, fwd: -50, trades: 55, ageDays: 10 });
+      await tx`
+        UPDATE winners w
+           SET edge_status = 'edge_rejected'
+          FROM forward_test_bench b
+         WHERE b.id = ${benchId}
+           AND w.id = b.winner_id
+      `;
+      const retired = await mod.predicateRetireEdgeRejectedPostVerify(tx as never, { firm: 'apex' } as never);
+      expect(retired.map((r) => r.bench_row_id)).toContain(benchId);
+      const row = await tx<{ status: string; retire_reason: string | null }[]>`
+        SELECT status, retire_reason FROM forward_test_bench WHERE id = ${benchId}
+      `;
+      expect(row[0].status).toBe('retired');
+      expect(row[0].retire_reason).toBe('edge_rejected_post_verify');
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
+
+  test('#1430: drains every dark row plus no more than the enabled-pair disable threshold', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      await allowEdgeRejectedPostVerifyReason(tx as unknown as ReturnType<typeof postgres>);
+      const markRejected = async (benchId: number): Promise<void> => {
+        await tx`
+          UPDATE winners w
+             SET edge_status = 'edge_rejected'
+            FROM forward_test_bench b
+           WHERE b.id = ${benchId}
+             AND w.id = b.winner_id
+        `;
+      };
+
+      // Dark rows never require a live_strategies mutation, so they bypass the bounded
+      // enabled-pair drain. The enabled population deliberately exceeds its cap.
+      const disabled = await seed(tx as unknown as ReturnType<typeof postgres>,
+        { execStatus: 'verifying', isEnabled: false, fwd: -50, trades: 55, ageDays: 10 });
+      await markRejected(disabled.benchId);
+      const enabled = [] as Array<{ benchId: number; saId: number }>;
+      for (let i = 0; i <= mod.MASS_DISABLE_THRESHOLD; i += 1) {
+        const row = await seed(tx as unknown as ReturnType<typeof postgres>,
+          { execStatus: 'verifying', fwd: -50, trades: 55, ageDays: 10 });
+        enabled.push(row);
+        await markRejected(row.benchId);
+      }
+      // A pinned enabled pair is neither dark nor safe to disable; it must not retire
+      // while its companion strategy remains enabled.
+      const pinned = await seed(tx as unknown as ReturnType<typeof postgres>,
+        { execStatus: 'verifying', verificationPin: true, fwd: -50, trades: 55, ageDays: 10 });
+      await markRejected(pinned.benchId);
+
+      const retired = await mod.predicateRetireEdgeRejectedPostVerify(tx as never, { firm: 'apex' } as never);
+      const retiredIds = new Set(retired.map((row) => row.bench_row_id));
+      expect(retired).toHaveLength(mod.MASS_DISABLE_THRESHOLD + 1);
+      expect(retiredIds.has(disabled.benchId)).toBe(true);
+      for (const row of enabled.slice(0, mod.MASS_DISABLE_THRESHOLD)) {
+        expect(retiredIds.has(row.benchId)).toBe(true);
+      }
+      expect(retiredIds.has(enabled[mod.MASS_DISABLE_THRESHOLD].benchId)).toBe(false);
+      expect(retiredIds.has(pinned.benchId)).toBe(false);
+
+      const rows = await tx<{ id: number; status: string; retire_reason: string | null }[]>`
+        SELECT id, status, retire_reason
+          FROM forward_test_bench
+         WHERE id IN ${tx([disabled.benchId, ...enabled.map((row) => row.benchId), pinned.benchId])}
+      `;
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      expect(byId.get(disabled.benchId)).toMatchObject({
+        status: 'retired', retire_reason: 'edge_rejected_post_verify',
+      });
+      expect(byId.get(enabled[mod.MASS_DISABLE_THRESHOLD].benchId)).toMatchObject({
+        status: 'testing', retire_reason: null,
+      });
+      expect(byId.get(pinned.benchId)).toMatchObject({ status: 'testing', retire_reason: null });
+      const pinnedStrategy = await tx<{ is_enabled: boolean; verification_pin: boolean }[]>`
+        SELECT is_enabled, verification_pin
+          FROM live_strategies
+         WHERE sim_account_id = ${pinned.saId}
+           AND role = 'bench'
+      `;
+      expect(pinnedStrategy[0]).toMatchObject({ is_enabled: true, verification_pin: true });
       throw new Error('intentional rollback');
     }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
   });
