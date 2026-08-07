@@ -1672,37 +1672,61 @@ class StrategyExecutor:
                     row.id, row.last_trade_date, daily_pnl,
                 )
                 daily_pnl = 0.0
-                with get_db() as db2:
-                    db2.execute(
-                        text("UPDATE live_strategies SET daily_pnl = 0 WHERE id = :id"),
-                        {"id": row.id},
+                try:
+                    with get_db() as db2:
+                        db2.execute(
+                            text("UPDATE live_strategies SET daily_pnl = 0 WHERE id = :id"),
+                            {"id": row.id},
+                        )
+                except Exception:
+                    # #1498: The FT verification guard trigger rejects UPDATEs on
+                    # live+enabled rows whose winner is not edge_validated.  A
+                    # daily_pnl reset is non-critical bookkeeping — log and continue
+                    # so a poison row cannot crash-loop the entire executor.
+                    log.critical(
+                        "startup_daily_pnl_reset_guard_rejected: strategy_id=%d — "
+                        "FT guard rejected daily_pnl reset (winner likely not edge_validated); "
+                        "proceeding with in-memory daily_pnl=0",
+                        row.id,
+                        exc_info=True,
                     )
             elif row.last_trade_date and row.last_trade_date == today and daily_pnl != 0:
                 # V4.1.7: Same-day restart — reconcile daily_pnl against actual
                 # closed positions in DB rather than trusting stale in-memory values.
                 # Prevents global_daily_loss_limit from blocking all strategies on restart.
-                with get_db() as db2:
-                    reconciled = db2.execute(
-                        text("""
-                            SELECT COALESCE(SUM(realized_pnl), 0) as actual_pnl
-                            FROM live_positions
-                            WHERE live_strategy_id = :sid
-                              AND closed_at IS NOT NULL
-                              AND opened_at::date = :today
-                        """),
-                        {"sid": row.id, "today": today},
-                    ).fetchone()
-                    actual_pnl = float(reconciled[0]) if reconciled else 0.0
-                    if abs(actual_pnl - daily_pnl) > 0.01:
-                        log.warning(
-                            "startup_daily_pnl_reconciled: strategy_id=%d stale=%.2f actual=%.2f",
-                            row.id, daily_pnl, actual_pnl,
-                        )
-                        daily_pnl = actual_pnl
-                        db2.execute(
-                            text("UPDATE live_strategies SET daily_pnl = :pnl WHERE id = :id"),
-                            {"pnl": daily_pnl, "id": row.id},
-                        )
+                try:
+                    with get_db() as db2:
+                        reconciled = db2.execute(
+                            text("""
+                                SELECT COALESCE(SUM(realized_pnl), 0) as actual_pnl
+                                FROM live_positions
+                                WHERE live_strategy_id = :sid
+                                  AND closed_at IS NOT NULL
+                                  AND opened_at::date = :today
+                            """),
+                            {"sid": row.id, "today": today},
+                        ).fetchone()
+                        actual_pnl = float(reconciled[0]) if reconciled else 0.0
+                        if abs(actual_pnl - daily_pnl) > 0.01:
+                            log.warning(
+                                "startup_daily_pnl_reconciled: strategy_id=%d stale=%.2f actual=%.2f",
+                                row.id, daily_pnl, actual_pnl,
+                            )
+                            daily_pnl = actual_pnl
+                            db2.execute(
+                                text("UPDATE live_strategies SET daily_pnl = :pnl WHERE id = :id"),
+                                {"pnl": daily_pnl, "id": row.id},
+                            )
+                except Exception:
+                    # #1498: Same guard-rejection risk on same-day reconciliation.
+                    # Keep the stale daily_pnl rather than crashing.
+                    log.critical(
+                        "startup_daily_pnl_reconcile_guard_rejected: strategy_id=%d — "
+                        "FT guard rejected daily_pnl reconciliation; "
+                        "proceeding with stale daily_pnl=%.2f",
+                        row.id, daily_pnl,
+                        exc_info=True,
+                    )
 
             strat = LiveStrategy(
                 id=row.id,
