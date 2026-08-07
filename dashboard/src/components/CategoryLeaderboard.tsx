@@ -47,6 +47,24 @@ function Status({ category }: { category: FirmCategory }) {
   );
 }
 
+const EDGE_STATUS_BADGE: Record<string, { label: string; cls: string }> = {
+  edge_validated: { label: 'Validated', cls: 'text-green-400 border-green-500/30 bg-green-500/10' },
+  discovered: { label: 'Discovered', cls: 'text-blue-400 border-blue-500/30 bg-blue-500/10' },
+  edge_rejected: { label: 'Rejected', cls: 'text-red-400 border-red-500/30 bg-red-500/10' },
+  edge_rejected_final: { label: 'Rejected', cls: 'text-red-400 border-red-500/30 bg-red-500/10' },
+};
+
+function EdgeStatusBadge({ status }: { status?: string | null }) {
+  if (!status) return null;
+  const badge = EDGE_STATUS_BADGE[status];
+  if (!badge) return null;
+  return (
+    <span className={`inline-flex rounded border px-1.5 py-0.5 text-[10px] ${badge.cls}`} title={`Edge verdict: ${status}`}>
+      {badge.label}
+    </span>
+  );
+}
+
 function SortHeader({ label, sortKey, sortConfig, onSort, title }: {
   label: string;
   sortKey: string;
@@ -93,6 +111,7 @@ function CategoryDetails({ category, mobile = false }: { category: FirmCategory;
       <div><span className="text-ralph-muted">Ranking evidence:</span> <span className="text-zinc-300">{category.ranking_score == null ? 'Unavailable' : Number(category.ranking_score).toFixed(3)} · {category.ranking_provenance}</span></div>
       <div><span className="text-ralph-muted">Display score:</span> <span className="text-zinc-300">{category.display_score == null ? 'Unavailable' : Number(category.display_score).toFixed(1)} · {category.display_score_provenance}</span></div>
       <div><span className="text-ralph-muted">Discovery fallback:</span> <span className="text-zinc-300">{category.discovery_score == null ? 'Unavailable' : Number(category.discovery_score).toFixed(2)}</span></div>
+      <div><span className="text-ralph-muted">Verdict:</span> <span className="text-zinc-300">{category.validated_count ?? 0} validated, {category.discovered_count ?? 0} discovered, {category.rejected_count ?? 0} rejected</span></div>
       <div className="sm:col-span-2 text-xs text-ralph-muted">This normalized expansion deliberately replaces Apex-only variant scoring with comparable representative evidence for every firm. Open the representative strategy for its full parameters and analysis.</div>
       {category.best_winner_id && <a className="text-ralph-accent hover:underline" href={`/explorer/${category.best_winner_id}`}>Open representative strategy →</a>}
     </div>
@@ -149,7 +168,7 @@ export default function CategoryLeaderboard({
                     <td className="px-3 py-3 text-zinc-500 font-mono">{(page - 1) * pageSize + index + 1}</td>
                     <td className="px-3 py-3"><CategoryName category={category} /></td>
                     <td className="px-3 py-3 font-mono text-zinc-400 max-w-[170px] truncate">
-                      {category.best_winner_id ? <a href={`/explorer/${category.best_winner_id}`} onClick={(e) => e.stopPropagation()} className="hover:text-ralph-accent">{category.best_winner_name || 'View'}</a> : '—'}
+                      {category.best_winner_id ? <span className="inline-flex items-center gap-1.5"><a href={`/explorer/${category.best_winner_id}`} onClick={(e) => e.stopPropagation()} className="hover:text-ralph-accent">{category.best_winner_name || 'View'}</a><EdgeStatusBadge status={category.edge_status} /></span> : '—'}
                     </td>
                     <td className="px-3 py-3"><Status category={category} /></td>
                     <td className="px-3 py-3 text-right font-bold text-teal-400" title={category.display_score_provenance}>{category.display_score == null ? '—' : Number(category.display_score).toFixed(1)}</td>
@@ -198,6 +217,7 @@ export default function CategoryLeaderboard({
             ['Updated', formatRelativeTime(category.rescored_at)?.label || 'Unknown'],
             ['Data cutoff', category.fresh_data_end ? new Date(category.fresh_data_end).toLocaleDateString() : 'Unknown'],
             ['Variants', String(category.variant_count)],
+            ['Verdict', `${category.validated_count ?? 0} validated, ${category.discovered_count ?? 0} discovered, ${category.rejected_count ?? 0} rejected`],
             ['Compatible', `${category.compatible_count}/${category.variant_count}`],
           ];
           return (

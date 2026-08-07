@@ -243,6 +243,8 @@ export interface LeaderboardEntry extends Winner {
   required_timeframes: string[];
   // V6: surfaced via /api/leaderboard CTE
   winner_apex_potential_score?: number | null;
+  // #1489: L1 edge verdict passthrough from winners.edge_status.
+  edge_status?: string | null;
 }
 
 export interface HeatmapCell {
@@ -393,6 +395,12 @@ export interface FirmCategory {
   stale: boolean;
   eligibility_status: FirmCategoryStatus;
   status_reason: string;
+  // #1489: L1 edge verdict passthrough from winners.edge_status on the
+  // representative. The verdict filter is orthogonal to eligibility (#1460).
+  edge_status?: string | null;
+  validated_count?: number | null;
+  discovered_count?: number | null;
+  rejected_count?: number | null;
 }
 
 export interface FirmCategoryParams {
@@ -404,6 +412,7 @@ export interface FirmCategoryParams {
   instrument?: string;
   hide_stale?: boolean;
   eligible_only?: boolean;
+  verdict?: 'all' | 'validated_only' | 'exclude_rejected';
   sort?: 'score' | 'variants' | 'newest' | 'name' | 'pass_rate' | 'avg_days' | 'recent' | 'forward';
   order?: 'asc' | 'desc';
 }
@@ -434,6 +443,7 @@ export function buildFirmCategorySearchParams(params: FirmCategoryParams): URLSe
   if (params.instrument) searchParams.set('instrument', params.instrument);
   if (params.hide_stale) searchParams.set('hide_stale', 'true');
   if (params.eligible_only) searchParams.set('eligible_only', 'true');
+  if (params.verdict) searchParams.set('verdict', params.verdict);
   return searchParams;
 }
 
@@ -493,6 +503,8 @@ export interface LeaderboardParams {
   max_profit_factor?: number;
   // V6: hide winners with stale (pre-Databento or NULL) fresh_score_at
   hide_stale?: boolean;
+  // #1489: verdict filter — orthogonal to eligibility (#1460).
+  verdict?: 'all' | 'validated_only' | 'exclude_rejected';
 }
 
 // ── #772 Candidate leaderboard (wave 2/5 of #769) ──────────────────────────
@@ -688,6 +700,7 @@ export const api = {
     if (params?.max_profit_factor !== undefined) searchParams.set('max_profit_factor', String(params.max_profit_factor));
     if (params?.include_legacy) searchParams.set('include_legacy', params.include_legacy);
     if (params?.hide_stale) searchParams.set('hide_stale', 'true');
+    if (params?.verdict) searchParams.set('verdict', params.verdict);
     return fetchAPI<{ winners: LeaderboardEntry[] } & PaginatedResponse<LeaderboardEntry>>(
       `/api/leaderboard?${searchParams}`
     );
