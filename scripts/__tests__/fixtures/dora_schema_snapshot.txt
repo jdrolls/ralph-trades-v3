@@ -287,6 +287,8 @@ candidate_leaderboard|account_size|integer
 candidate_leaderboard|best_session|character varying
 candidate_leaderboard|contract_compatible|boolean
 candidate_leaderboard|current_grid_version|integer
+candidate_leaderboard|data_end_timestamp|timestamp without time zone
+candidate_leaderboard|edge_status|character varying
 candidate_leaderboard|eval_avg_days|double precision
 candidate_leaderboard|eval_pass_rate|double precision
 candidate_leaderboard|eval_score|double precision
