@@ -141,8 +141,9 @@ def fill_insert_plan(payload):
 # optional (NT may deliver them in separate AccountItem ticks).
 SNAPSHOT_INSERT_SQL = """
 INSERT INTO nt_account_snapshots
-    (account_name, cash_value, net_liquidation, realized_pnl, unrealized_pnl, buying_power, observed_at)
-VALUES (%s, %s, %s, %s, %s, %s, %s)
+    (account_name, cash_value, net_liquidation, realized_pnl, unrealized_pnl, buying_power,
+     observed_at, source, event_observed_at, connection_state)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 RETURNING id
 """
 
@@ -341,6 +342,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": f"bad numeric field: {e}"})
             return
 
+        source = payload.get("source", "event")
+        if source not in ("event", "get_refresh"):
+            self._send(400, {"error": "bad source"})
+            return
+        event_observed_at = payload.get("event_observed_at")
+        connection_state = payload.get("connection_state")
+
         try:
             with psycopg2.connect(DB_DSN) as conn:
                 with conn.cursor() as cur:
@@ -354,6 +362,9 @@ class Handler(BaseHTTPRequestHandler):
                             unrealized_pnl,
                             buying_power,
                             payload["observed_at"],
+                            source,
+                            event_observed_at,
+                            connection_state,
                         ),
                     )
                     row = cur.fetchone()

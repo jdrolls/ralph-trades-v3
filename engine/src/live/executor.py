@@ -1391,6 +1391,11 @@ class StrategyExecutor:
         # stopped snapshot stream.
         self._snapshot_cache: dict[str, tuple[float, Optional[tuple]]] = {}
         self._snapshot_cache_ttl_s: float = 5.0
+        # #1500 provenance: tri-state schema-detect for the source/connection_state
+        # columns (None = not probed yet / probe failed → legacy read + re-probe),
+        # and a per-account warn latch for unproven get_refresh rows.
+        self._snapshot_provenance_cols: Optional[bool] = None
+        self._get_refresh_unproven_warned: set[str] = set()
 
         # Strategy type name cache (populated in load_strategies)
         self._strategy_names: dict[str, str] = {}  # strategy_type_id -> human name
@@ -2181,12 +2186,49 @@ class StrategyExecutor:
 
         from sqlalchemy import text
 
+        # #1500 provenance: snapshots now carry source ('event' | 'get_refresh')
+        # and connection_state. Policy: a Get()-refreshed row is valid broker
+        # truth ONLY when the exporter sampled the connection as 'connected';
+        # any other/absent connection_state on a get_refresh row is NOT proof of
+        # fresh broker truth → treated exactly like a missing snapshot (BLOCK,
+        # fail-closed). Event rows (incl. every pre-migration row via the
+        # DEFAULT 'event') are unaffected. Schema-detect once so deploying this
+        # code BEFORE the migration cannot turn the enriched SELECT's failure
+        # into a fleet-wide false block.
+        if self._snapshot_provenance_cols is None:
+            try:
+                with get_db() as db:
+                    probe = db.execute(
+                        text("""
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_name = 'nt_account_snapshots'
+                              AND column_name = 'source'
+                        """),
+                    ).fetchone()
+                self._snapshot_provenance_cols = probe is not None
+                if not self._snapshot_provenance_cols:
+                    log.info(
+                        "snapshot_provenance_cols_absent: nt_account_snapshots has no "
+                        "'source' column yet (migration pending) — firm-floor breaker "
+                        "reads run in legacy mode, all rows treated as source='event'"
+                    )
+            except Exception as exc:  # noqa: BLE001 — probe failure ≠ schema truth; stay legacy, retry next call
+                log.warning("snapshot_provenance_probe_failed: err=%s — legacy read this call", exc)
+                self._snapshot_provenance_cols = None
+
+        provenance = bool(self._snapshot_provenance_cols)
+        select_cols = (
+            "cash_value, net_liquidation, received_at, source, connection_state"
+            if provenance
+            else "cash_value, net_liquidation, received_at"
+        )
+
         result: Optional[tuple[float, datetime]] = None
         try:
             with get_db() as db:
                 row = db.execute(
-                    text("""
-                        SELECT cash_value, net_liquidation, received_at
+                    text(f"""
+                        SELECT {select_cols}
                         FROM nt_account_snapshots
                         WHERE account_name = :acct
                         ORDER BY received_at DESC NULLS LAST
@@ -2194,6 +2236,24 @@ class StrategyExecutor:
                     """),
                     {"acct": key},
                 ).fetchone()
+            if (
+                provenance
+                and row is not None
+                and (row.source or "event") == "get_refresh"
+                and (row.connection_state or "") != "connected"
+            ):
+                if key not in self._get_refresh_unproven_warned:
+                    self._get_refresh_unproven_warned.add(key)
+                    log.warning(
+                        "firm_floor_snapshot_unproven: account=%s latest snapshot is "
+                        "source=get_refresh with connection_state=%r — not fresh broker "
+                        "truth; breaker treats as NO snapshot (fail-closed)",
+                        key, row.connection_state,
+                    )
+                row = None
+            elif row is not None:
+                # A proven-fresh row clears the warn latch so a later relapse re-logs.
+                self._get_refresh_unproven_warned.discard(key)
             if row is not None and row.received_at is not None:
                 cash = float(row.cash_value) if row.cash_value is not None else None
                 netliq = (
