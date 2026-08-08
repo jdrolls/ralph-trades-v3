@@ -7,20 +7,20 @@
 //      at session close, POST each connected prop-firm account's CashValue to
 //      the Ralph API balance endpoint.
 //
-//          PATCH http://dora:4000/api/prop-farm/accounts/{id}/balance
+//          PATCH http://ralph-live:4000/api/prop-farm/accounts/{id}/balance
 //          { "current_balance": <CashValue> }
 //
 //   2. SESSION LOG (#124): once at ~16:35 ET, walk SystemPerformance.RealTimeTrades
 //      for the day and POST a per-account summary so PostMarketCheck has the
 //      NT-side ground truth without a manual export step.
 //
-//          POST http://dora:4000/api/live/nt-session-log
+//          POST http://ralph-live:4000/api/live/nt-session-log
 //          { "session_date": "...", "account": "...", "firm": "...",
 //            "trades": [...], "session_pnl": ..., "session_trades": ... }
 //
 // SETUP (one time):
 //   1. Set AUTH_TOKEN below to the value of RALPH_API_INTERNAL_SECRET from
-//      dora:~/live/ralph-trades-v3/api/.env (NOT the nt-webhook token — that
+//      ralph-live:~/live/ralph-trades-v3/api/.env (NOT the nt-webhook token — that
 //      one is for the fills exporter only).
 //   2. Confirm the ACCOUNT_TO_ID dictionary matches the current
 //      prop_farm_accounts.id mapping (keep in sync with issue #123).
@@ -30,7 +30,7 @@
 //   5. Enable: Tools > Add Ons > RalphAccountSync > Enable
 //
 // HOW IT'S WIRED:
-//   - Reaches the Ralph API over Tailscale (http://dora:4000) so we don't
+//   - Reaches the Ralph API over Tailscale (http://ralph-live:4000) so we don't
 //     traverse the public internet or hit the Cloudflare Access boundary on
 //     ralph.rhds.dev. Falls back to the Tailscale IP if MagicDNS isn't routing.
 //   - Bearer auth uses RALPH_API_INTERNAL_SECRET — the same token the API
@@ -72,10 +72,15 @@ namespace NinjaTrader.NinjaScript.AddOns
     public class RalphAccountSync : AddOnBase
     {
         // ── Configuration ──────────────────────────────────────────────────────
-        // TODO: replace with value of RALPH_API_INTERNAL_SECRET from dora:~/live/ralph-trades-v3/api/.env
+        // TODO: replace with value of RALPH_API_INTERNAL_SECRET from ralph-live:~/live/ralph-trades-v3/api/.env
         private const string AUTH_TOKEN     = "REPLACE_WITH_RALPH_API_INTERNAL_SECRET";
-        private const string API_PRIMARY    = "http://dora:4000";          // Tailscale MagicDNS
-        private const string API_FALLBACK   = "http://100.82.174.29:4000"; // Tailscale IP
+        // NOTE (2026-08-08, PR #1504 review): endpoints retargeted from the
+        // RETIRED dora box (100.82.174.29) to ralph-live. This add-on is NOT
+        // currently deployed on ninjatrader-jdr (absent from the AddOns dir) —
+        // the placeholder AUTH_TOKEN was never provisioned — but a future
+        // deploy of the old constants would have silently dropped every POST.
+        private const string API_PRIMARY    = "http://ralph-live:4000";    // Tailscale MagicDNS
+        private const string API_FALLBACK   = "http://100.92.182.40:4000"; // Tailscale IP
 
         // Balance sync timer (5 minutes during the trading day).
         private static readonly TimeSpan BALANCE_INTERVAL = TimeSpan.FromMinutes(5);

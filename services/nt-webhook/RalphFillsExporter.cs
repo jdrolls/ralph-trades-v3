@@ -2,7 +2,7 @@
 //
 // SETUP (one time):
 //   1. Set AUTH_TOKEN below to the value of RALPH_NT_WEBHOOK_TOKEN from
-//      dora:~/live/ralph-trades-v3/services/nt-webhook/.env
+//      ralph-live:~/live/ralph-trades-v3/services/nt-webhook/.env
 //   2. Copy this file to:
 //      %USERPROFILE%\Documents\NinjaTrader 8\bin\Custom\AddOns\RalphFillsExporter.cs
 //   3. In NinjaScript Editor press F5 to compile, then restart NinjaTrader.
@@ -11,7 +11,7 @@
 // WHAT IT DOES:
 //   - Subscribes to Account.ExecutionUpdate for EVERY account (no filtering).
 //   - On each fill: logs to NT Output tab, appends to local CSV, POSTs JSON
-//     to dora:8900/fills over Tailscale. Primary URL uses MagicDNS; falls
+//     to ralph-live:8900/fills over Tailscale. Primary URL uses MagicDNS; falls
 //     back to Tailscale IP if DNS fails.
 //   - Subscribes to Account.AccountItemUpdate for cash/net-liq/PnL fields,
 //     buffers latest values per account, POSTs an /account_snapshot every
@@ -53,19 +53,23 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION   = "v2026-07-30-issue1354-fill-identity-dedupe";
-        // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from dora .env
+        private const string ADDON_VERSION   = "v2026-08-08-issue1500-snapshot-seed-r2";
+        // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from ralph-live .env
         private const string AUTH_TOKEN      = "ba73e9204e28040cae9de0903aa8fdd55760c6e6cabb99e9f8c7a45ced8f10a1";
-        private const string WEBHOOK_PRIMARY = "http://dora:8900/fills";
-        private const string WEBHOOK_FALLBACK= "http://100.82.174.29:8900/fills";
+        // Endpoints target ralph-live (money-path box since the dora split).
+        // The old dora hostnames/IP (100.82.174.29) point at the RETIRED box —
+        // deploying them would silently drop every fill/snapshot/order event
+        // (drift caught 2026-08-07, issue #1500).
+        private const string WEBHOOK_PRIMARY = "http://ralph-live:8900/fills";
+        private const string WEBHOOK_FALLBACK= "http://100.92.182.40:8900/fills";
         // Account snapshot endpoints (issue #201) — same Bearer auth as /fills.
-        private const string SNAPSHOT_PRIMARY  = "http://dora:8900/account_snapshot";
-        private const string SNAPSHOT_FALLBACK = "http://100.82.174.29:8900/account_snapshot";
+        private const string SNAPSHOT_PRIMARY  = "http://ralph-live:8900/account_snapshot";
+        private const string SNAPSHOT_FALLBACK = "http://100.92.182.40:8900/account_snapshot";
         // Order-event endpoints (issue #752) — captures OrderUpdate state
         // transitions (submit/accept of the bracket stop/TP legs) so the
         // entry-fill → stop-placement gap is measured directly. Same Bearer auth.
-        private const string ORDER_PRIMARY   = "http://dora:8900/order_update";
-        private const string ORDER_FALLBACK  = "http://100.82.174.29:8900/order_update";
+        private const string ORDER_PRIMARY   = "http://ralph-live:8900/order_update";
+        private const string ORDER_FALLBACK  = "http://100.92.182.40:8900/order_update";
         // ───────────────────────────────────────────────────────────────────────
 
         // Session-end grid export at 16:05 ET
@@ -122,7 +126,18 @@ namespace NinjaTrader.NinjaScript.AddOns
             public double? UnrealizedPnL;
             public double? BuyingPower;
             public DateTime LastUpdateUtc;
+            // issue #1500: time of the last REAL AccountItemUpdate (never set by
+            // the Get()-driven refresh). The frozen-feed gate compares this
+            // against fill activity to keep the #253 staleness guard honest.
+            public DateTime LastEventUtc;
         }
+        // issue #1500 frozen-feed detection state: last fill time per account,
+        // once-per-account log dedupe sets, and the activity-vs-event grace.
+        private static readonly TimeSpan FROZEN_FEED_GRACE = TimeSpan.FromMinutes(2);
+        private readonly Dictionary<string, DateTime> _lastActivityUtc =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _seedZeroLogged   = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _frozenFeedLogged = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, AccountSnapshot> _snapshots =
             new Dictionary<string, AccountSnapshot>(StringComparer.OrdinalIgnoreCase);
         private readonly object _snapshotLock = new object();
@@ -156,7 +171,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (State == State.SetDefaults)
             {
                 Name        = "RalphFillsExporter";
-                Description = "POSTs every NT execution to dora:8900/fills for Ralph P&L reconciliation";
+                Description = "POSTs every NT execution to ralph-live:8900/fills for Ralph P&L reconciliation";
             }
             else if (State == State.Configure)
             {
@@ -245,6 +260,103 @@ namespace NinjaTrader.NinjaScript.AddOns
                     Log($"Subscribed account={acct.Name}");
                 }
             }
+            // issue #1500: seeding deliberately does NOT happen here. State.Active
+            // calls this inside lock(Account.All), and running Account.Get() under
+            // that platform lock risks deadlocking NT at startup (PR #1504 review).
+            // The snapshot timer's seed pass (first fire 30s post-init, outside
+            // any platform lock) owns all seeding and refreshing.
+        }
+
+        // issue #1500 (rev 2, PR #1504 review): Get()-driven seed/refresh for
+        // accounts the event stream leaves dark — an account that never fires
+        // AccountItemUpdate never enters _snapshots and the 60s timer never
+        // posts it (observed: APEX 0059 dark 645 min on 2026-08-07 across three
+        // NT restarts while active peers resumed). Called ONLY from the snapshot
+        // timer tick. Guards, in order:
+        //   1. Connection gate: skip only when a connection EXISTS and reports
+        //      non-Connected. Null Connection is allowed through — blocking it
+        //      silently re-creates the idle-darkness this fix cures.
+        //   2. Frozen-feed gate (#253 preserved): fills advancing while
+        //      AccountItemUpdate stays silent is the provable frozen-feed tell
+        //      (the BX103090-04 mode) — do NOT refresh-stamp; let SNAPSHOT_STALE
+        //      fire. A truly idle account refreshes freely: with no activity its
+        //      Get() values cannot be meaningfully stale.
+        //   3. Zero gate: refuse only when cash AND netLiq BOTH read 0.0 (a
+        //      not-ready connection); a $0 snapshot on a funded account would
+        //      read as blown broker truth. Logged once per account.
+        //   4. CAS gate: the caller passes the LastUpdateUtc it observed; if an
+        //      event-driven update landed in between, the refresh yields —
+        //      older Get() reads must never overwrite fresher event values.
+        private void TrySeedSnapshot(Account acct, DateTime? observedLastUpdateUtc)
+        {
+            if (acct == null || string.IsNullOrEmpty(acct.Name)) return;
+            try
+            {
+                var connStatus = acct.Connection?.Status;
+                if (connStatus.HasValue && connStatus.Value != ConnectionStatus.Connected)
+                    return;
+
+                DateTime lastEvent;
+                DateTime lastActivity;
+                lock (_snapshotLock)
+                {
+                    lastEvent = _snapshots.TryGetValue(acct.Name, out AccountSnapshot cur)
+                        ? cur.LastEventUtc : DateTime.MinValue;
+                    _lastActivityUtc.TryGetValue(acct.Name, out lastActivity);
+                }
+                if (lastActivity != default(DateTime) && lastActivity > lastEvent + FROZEN_FEED_GRACE)
+                {
+                    if (_frozenFeedLogged.Add(acct.Name))
+                        Log($"SNAPSHOT_REFRESH_SUPPRESSED account={acct.Name} reason=fills_advancing_without_item_updates — leaving #253 staleness guard armed (issue #1500)");
+                    return;
+                }
+
+                double cash   = acct.Get(AccountItem.CashValue,      Currency.UsDollar);
+                double netLiq = acct.Get(AccountItem.NetLiquidation, Currency.UsDollar);
+                if (cash == 0.0 && netLiq == 0.0)
+                {
+                    if (_seedZeroLogged.Add(acct.Name))
+                        Log($"SNAPSHOT_SEED_ZERO account={acct.Name} — Get() reads 0/0 (connection not ready?); retrying every tick (issue #1500)");
+                    return;
+                }
+                double realized   = acct.Get(AccountItem.RealizedProfitLoss,   Currency.UsDollar);
+                double unrealized = acct.Get(AccountItem.UnrealizedProfitLoss, Currency.UsDollar);
+                double buyingPwr  = acct.Get(AccountItem.BuyingPower,          Currency.UsDollar);
+                bool seededNew;
+                lock (_snapshotLock)
+                {
+                    bool exists = _snapshots.TryGetValue(acct.Name, out AccountSnapshot snap);
+                    // CAS: yield to any event-driven update that landed after the
+                    // caller sampled LastUpdateUtc.
+                    if (exists != observedLastUpdateUtc.HasValue) return;
+                    if (exists && snap.LastUpdateUtc != observedLastUpdateUtc.Value) return;
+                    seededNew = !exists;
+                    if (seededNew)
+                    {
+                        snap = new AccountSnapshot();
+                        _snapshots[acct.Name] = snap;
+                    }
+                    snap.CashValue      = cash;
+                    snap.NetLiquidation = netLiq;
+                    snap.RealizedPnL    = realized;
+                    snap.UnrealizedPnL  = unrealized;
+                    // Trusted once the zero gate passed — a genuine $0 buying
+                    // power must ship (PR #1504 review: the old falsy-zero guard
+                    // kept a stale non-zero value alive forever).
+                    snap.BuyingPower    = buyingPwr;
+                    snap.LastUpdateUtc  = DateTime.UtcNow;
+                    // LastEventUtc deliberately untouched — it tracks only real
+                    // AccountItemUpdate arrivals, which the frozen-feed gate reads.
+                }
+                // Log seeds (rare, diagnostic); refreshes are silent — they fire
+                // every tick for every idle account and would flood the log.
+                if (seededNew)
+                    Log($"Seeded snapshot account={acct.Name} cash={cash} netLiq={netLiq} (issue #1500)");
+            }
+            catch (Exception ex)
+            {
+                Log($"SNAPSHOT_SEED_FAILED account={acct?.Name} err={ex.Message}");
+            }
         }
 
         // ── Execution handler ─────────────────────────────────────────────────
@@ -253,6 +365,12 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             Execution ex = e.Execution;
             if (ex == null) return;
+
+            // issue #1500: record per-account fill activity. Fills advancing while
+            // AccountItemUpdate stays silent is the provable frozen-feed tell the
+            // snapshot refresh uses to keep the #253 staleness guard armed.
+            if (ex.Account != null && !string.IsNullOrEmpty(ex.Account.Name))
+                lock (_snapshotLock) { _lastActivityUtc[ex.Account.Name] = DateTime.UtcNow; }
 
             string account   = ex.Account?.Name ?? "unknown";
             string instrument= ex.Instrument?.FullName ?? "unknown";  // e.g. "GC 06-26"
@@ -469,7 +587,21 @@ namespace NinjaTrader.NinjaScript.AddOns
                     default: return;
                 }
                 snap.LastUpdateUtc = DateTime.UtcNow;
+                // issue #1500: LastEventUtc records REAL item-update arrivals only
+                // (the refresh path never writes it); recovering events also
+                // re-arm the frozen-feed log for a future freeze.
+                snap.LastEventUtc  = snap.LastUpdateUtc;
+                _frozenFeedLogged.Remove(accountName);
             }
+        }
+
+        // PR #1504 review: a 401/403 is a normal HTTP response, not an exception —
+        // it takes neither the fallback path nor any retry, so a token mismatch
+        // silently kills all telemetry while logs look routine. Make it greppable.
+        private void WarnIfAuthFailure(int status, string surface)
+        {
+            if (status == 401 || status == 403)
+                Log($"AUTH_FAILED surface={surface} status={status} — RALPH_NT_WEBHOOK_TOKEN mismatch with receiver? {surface} POSTs are being dropped.");
         }
 
         private void SafeFireAccountSnapshots()
@@ -483,6 +615,35 @@ namespace NinjaTrader.NinjaScript.AddOns
         // unrealized, and BuyingPower are nullable and may be omitted.
         private void FireAccountSnapshots()
         {
+            // issue #1500: before building rows, seed accounts that have never
+            // fired an AccountItemUpdate and refresh quiet accounts whose values
+            // are older than ~1.5 ticks. Active accounts stay event-driven; the
+            // #253 staleness skip below fires only when TrySeedSnapshot's own
+            // guards (frozen feed / disconnected / zero reads) keep refusing —
+            // a genuinely dead feed. The observed LastUpdateUtc rides along as
+            // a CAS token so a refresh can never clobber a fresher event update.
+            List<Account> subscribedCopy;
+            lock (_subscribed) { subscribedCopy = new List<Account>(_subscribed); }
+            foreach (Account acct in subscribedCopy)
+            {
+                if (acct == null || string.IsNullOrEmpty(acct.Name)) continue;
+                DateTime? observed = null;
+                bool needsSeedOrRefresh;
+                lock (_snapshotLock)
+                {
+                    if (_snapshots.TryGetValue(acct.Name, out AccountSnapshot s))
+                    {
+                        observed = s.LastUpdateUtc;
+                        needsSeedOrRefresh = (DateTime.UtcNow - s.LastUpdateUtc) > TimeSpan.FromSeconds(90);
+                    }
+                    else
+                    {
+                        needsSeedOrRefresh = true;
+                    }
+                }
+                if (needsSeedOrRefresh) TrySeedSnapshot(acct, observed);
+            }
+
             // Take a copy under lock so the POST loop never holds it.
             List<KeyValuePair<string, AccountSnapshot>> rows;
             lock (_snapshotLock)
@@ -576,6 +737,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 var response = await _http.PostAsync(url, content).ConfigureAwait(false);
                 long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
                 Log($"SNAPSHOT_POSTED account={account} status={(int)response.StatusCode} latency={ms}ms url={url}");
+                WarnIfAuthFailure((int)response.StatusCode, "account_snapshot");
                 return;
             }
             catch (Exception ex)
@@ -590,6 +752,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 var response = await _http.PostAsync(url, content).ConfigureAwait(false);
                 long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
                 Log($"SNAPSHOT_POSTED(fallback) account={account} status={(int)response.StatusCode} latency={ms}ms url={url}");
+                WarnIfAuthFailure((int)response.StatusCode, "account_snapshot");
             }
             catch (Exception ex)
             {
@@ -608,6 +771,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 var response = await _http.PostAsync(url, content).ConfigureAwait(false);
                 long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
                 Log($"POSTED account={account} instrument={instrument} status={(int)response.StatusCode} latency={ms}ms url={url}");
+                WarnIfAuthFailure((int)response.StatusCode, "fills");
                 return;
             }
             catch (Exception ex)
@@ -623,6 +787,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 var response = await _http.PostAsync(url, content).ConfigureAwait(false);
                 long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
                 Log($"POSTED(fallback) account={account} instrument={instrument} status={(int)response.StatusCode} latency={ms}ms url={url}");
+                WarnIfAuthFailure((int)response.StatusCode, "fills");
             }
             catch (Exception ex)
             {
@@ -641,6 +806,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 var response = await _http.PostAsync(url, content).ConfigureAwait(false);
                 long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
                 Log($"ORDER_POSTED account={account} order_id={orderId} status={(int)response.StatusCode} latency={ms}ms url={url}");
+                WarnIfAuthFailure((int)response.StatusCode, "order_update");
                 return;
             }
             catch (Exception ex)
@@ -655,6 +821,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 var response = await _http.PostAsync(url, content).ConfigureAwait(false);
                 long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
                 Log($"ORDER_POSTED(fallback) account={account} order_id={orderId} status={(int)response.StatusCode} latency={ms}ms url={url}");
+                WarnIfAuthFailure((int)response.StatusCode, "order_update");
             }
             catch (Exception ex)
             {
