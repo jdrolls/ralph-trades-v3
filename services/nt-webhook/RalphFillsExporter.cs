@@ -56,20 +56,23 @@ namespace NinjaTrader.NinjaScript.AddOns
         private const string ADDON_VERSION   = "v2026-08-09-issue1500-provenance";
         // Configure from RALPH_NT_WEBHOOK_TOKEN on the NT deployment host.
         private const string AUTH_TOKEN      = "ba73e9204e28040cae9de0903aa8fdd55760c6e6cabb99e9f8c7a45ced8f10a1";
-        // Endpoints target ralph-live (money-path box since the dora split).
-        // The old dora hostnames/IP (100.82.174.29) point at the RETIRED box —
-        // deploying them would silently drop every fill/snapshot/order event
-        // (drift caught 2026-08-07, issue #1500).
-        private const string WEBHOOK_PRIMARY = "http://ralph-live:8900/fills";
-        private const string WEBHOOK_FALLBACK= "http://100.92.182.40:8900/fills";
+        // Receiver host, defined ONCE (PR #1504 review: the host was duplicated
+        // across six constants — one drift-prone copy per endpoint). Targets
+        // ralph-live (money-path box since the dora split); the old dora
+        // hostnames/IP (100.82.174.29) point at the RETIRED box — deploying
+        // them would silently drop every fill/snapshot/order event (#1500).
+        private const string HOST_PRIMARY  = "http://ralph-live:8900";
+        private const string HOST_FALLBACK = "http://100.92.182.40:8900"; // Tailscale IP if MagicDNS fails
+        private const string WEBHOOK_PRIMARY = HOST_PRIMARY  + "/fills";
+        private const string WEBHOOK_FALLBACK= HOST_FALLBACK + "/fills";
         // Account snapshot endpoints (issue #201) — same Bearer auth as /fills.
-        private const string SNAPSHOT_PRIMARY  = "http://ralph-live:8900/account_snapshot";
-        private const string SNAPSHOT_FALLBACK = "http://100.92.182.40:8900/account_snapshot";
+        private const string SNAPSHOT_PRIMARY  = HOST_PRIMARY  + "/account_snapshot";
+        private const string SNAPSHOT_FALLBACK = HOST_FALLBACK + "/account_snapshot";
         // Order-event endpoints (issue #752) — captures OrderUpdate state
         // transitions (submit/accept of the bracket stop/TP legs) so the
         // entry-fill → stop-placement gap is measured directly. Same Bearer auth.
-        private const string ORDER_PRIMARY   = "http://ralph-live:8900/order_update";
-        private const string ORDER_FALLBACK  = "http://100.92.182.40:8900/order_update";
+        private const string ORDER_PRIMARY   = HOST_PRIMARY  + "/order_update";
+        private const string ORDER_FALLBACK  = HOST_FALLBACK + "/order_update";
         // ───────────────────────────────────────────────────────────────────────
 
         // Session-end grid export at 16:05 ET
@@ -734,9 +737,15 @@ namespace NinjaTrader.NinjaScript.AddOns
                 var content = new StringContent(json, Encoding.UTF8, "application/json");
                 var response = await _http.PostAsync(primaryUrl, content).ConfigureAwait(false);
                 long ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
-                Log($"{primaryPostedPrefix} status={(int)response.StatusCode} latency={ms}ms url={primaryUrl}");
-                WarnIfAuthFailure((int)response.StatusCode, surface);
-                return;
+                int status = (int)response.StatusCode;
+                Log($"{primaryPostedPrefix} status={status} latency={ms}ms url={primaryUrl}");
+                WarnIfAuthFailure(status, surface);
+                // PR #1504 review: a non-2xx response is a delivery failure, not
+                // a success with a funny number (404 route rename, 422 schema
+                // mismatch, 500) — fall through to the fallback URL instead of
+                // silently dropping the event.
+                if (response.IsSuccessStatusCode) return;
+                Log($"{retryPrefix} primary_status={status} trying fallback");
             }
             catch (Exception ex)
             {
@@ -748,8 +757,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 var content = new StringContent(json, Encoding.UTF8, "application/json");
                 var response = await _http.PostAsync(fallbackUrl, content).ConfigureAwait(false);
                 long ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
-                Log($"{fallbackPostedPrefix} status={(int)response.StatusCode} latency={ms}ms url={fallbackUrl}");
-                WarnIfAuthFailure((int)response.StatusCode, surface);
+                int status = (int)response.StatusCode;
+                Log($"{fallbackPostedPrefix} status={status} latency={ms}ms url={fallbackUrl}");
+                WarnIfAuthFailure(status, surface);
+                if (!response.IsSuccessStatusCode)
+                    Log($"{failurePrefix} fallback_status={status}{failureSuffix}");
             }
             catch (Exception ex)
             {
