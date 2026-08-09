@@ -167,6 +167,41 @@ SELECT edge_status, count(*) FROM winners GROUP BY 1;
 --  edge_rejected 20537 | discovered 14788 | edge_validated 273 | edge_rejected_final 11
 ```
 
+### Why the expectancy itself collapsed — the pre-2.0 numbers were not measuring OOS
+
+The selection argument explains the *rate*. It does not explain why the point estimate moved
++235.52 → −5.28, and attributing that to the extended window alone would be inference: the
+window grew ~52% (358 → 543 trades), which would require the added trades to average about
+**−$471/trade** to drag the mean that far. That is not credible.
+
+The actual cause is measurable. Correlate each gate generation's "OOS" expectancy against the
+winner's **discovery-time** (in-sample) per-trade P&L:
+
+```sql
+SELECT corr(edge_prior_oos_expectancy, net_profit / NULLIF(fresh_total_trades,0)) AS prior_vs_insample,
+       corr(oos_expectancy,            net_profit / NULLIF(fresh_total_trades,0)) AS gate21_vs_insample
+  FROM winners WHERE edge_rescore_batch = 'rescore-1474-apply' AND fresh_total_trades > 0;
+```
+
+| n | `corr(prior_OOS, in-sample)` | `corr(2.1_OOS, in-sample)` |
+|---|---|---|
+| 4,721 | **+0.786** | **−0.166** |
+
+A genuine out-of-sample measurement of a *discovery-selected* population should be close to
+**uncorrelated** with the in-sample number — regression to the mean is the entire reason OOS
+testing exists. **+0.79 means the pre-2.0 "OOS" expectancy was largely re-measuring the
+in-sample edge.** 2.1's is uncorrelated, which is what an honest OOS estimate looks like.
+
+That single fact explains all three symptoms at once, with no appeal to edge decay:
+
+- **the 0% rejection rate** — a gate scoring in-sample performance rejects almost nothing on a
+  population that was selected for in-sample performance;
+- **the 6.8× over-prediction** against realized live P&L (§1) — in-sample expectancy is exactly
+  the number that does not survive contact with live execution;
+- **the +235.52 → −2.15 shift** — it is not a collapse in edge, it is the difference between an
+  in-sample number and an out-of-sample one. Mean discovery per-trade across the batch is
+  **+$617.43**, against a prior "OOS" mean of **+$231.01** and a 2.1 mean of **−$2.15**.
+
 Across the whole book the rejection rate among **decided** verdicts is
 **20,537 / 20,810 = 98.7%**. The 4,721-winner pool re-scored at **95.5%** — *below* the
 book's standing rate. Far from being an anomalous outlier, this batch brought a pool that had

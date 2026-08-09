@@ -61,11 +61,22 @@ def check(ok, label, detail=""):
 #     FROM live_strategies ls JOIN winners w ON w.id = ls.winner_id
 #    WHERE ls.role = 'live' AND ls.is_enabled;
 #
-# `insample` is the discovery-time expectancy the gate anchors its bound on. It is not a
-# stored column, so each row carries the value implied by the persisted verdict; rows whose
-# verdict is decided BEFORE gate 5 (i.e. by the CI>0 gate) do not depend on it at all, and
-# those are marked `insample=None` to make that independence explicit rather than to smuggle
-# in an assumption. Only the two rows that actually reach the bound gate carry a number.
+# SCOPE OF THIS CHECK — stated precisely, because it is easy to overclaim.
+# `insample_expectancy` is NOT a stored column, so it cannot be recovered for any row. That
+# limits what "reproduction" can mean here:
+#
+#   * REJECTED rows (insample=None below) are decided at gate 3 (`ci_low <= 0`), which runs
+#     BEFORE the baseline and bound gates and does not read insample at all. For those rows
+#     the reproduction is COMPLETE — every input the decision consumed is persisted, and the
+#     placeholder passed in is provably unreachable.
+#   * VALIDATED rows carry an `insample` value that is NOT a recovered input. It is a value
+#     consistent with the written verdict. For those rows this asserts only that the persisted
+#     (expectancy, ci_low, n) clear gates 1-3; it CANNOT confirm gate 5, because the number
+#     gate 5 compared against is gone. A different original insample could have produced a
+#     different gate-5 outcome, and nothing here would see it.
+#
+# So: the rejections — the 4,480 this issue is about — reproduce completely. The validations
+# reproduce only up to the bound gate, and that limit is asserted below rather than papered over.
 # ─────────────────────────────────────────────────────────────────────────────
 # (seat, oos_expectancy, oos_ci_low, oos_n, insample, expected_verdict)
 PROD_ROWS = [
@@ -105,7 +116,9 @@ for seat, exp, ci_low, n, insample, expected in PROD_ROWS:
 
 check(
     not mismatches,
-    f"all {len(PROD_ROWS)} money-path verdicts reproduce from their own persisted inputs",
+    f"all {len(PROD_ROWS)} money-path verdicts re-decide consistently "
+    f"({len([r for r in PROD_ROWS if r[4] is None])} rejections from COMPLETE persisted inputs; "
+    f"{len([r for r in PROD_ROWS if r[4] is not None])} validations up to the bound gate only)",
     f"mismatches: {mismatches}",
 )
 

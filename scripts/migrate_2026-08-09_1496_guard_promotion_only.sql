@@ -33,8 +33,9 @@
 --   ft_pipeline_config.invariant_enforced was forced OFF on 2026-08-07 12:55 UTC to break the
 --   crash loop, and has been OFF since — the money-path guard is suspended. Re-arming it under
 --   the OLD guard recreates the crash loop on the next demotion, so the guard fix and the
---   re-arm must land in ONE transaction. This migration does both. It is otherwise
---   structural-only: no live_strategies row is written or probed here.
+--   re-arm must land in ONE transaction. This migration does both. It WRITES no
+--   live_strategies row; it does READ the table once in the final DO block, to count enabled
+--   live seats sitting outside a live-legal tier and refuse the re-arm if any exist.
 --
 -- PROVENANCE: the function body below is the #641 session-aware definition
 --   (scripts/migrate_2026-06-16_session_aware_verification_guard.sql) verbatim, with exactly
