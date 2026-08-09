@@ -12,6 +12,10 @@ import type postgresType from 'postgres';
 export const REGIME_HIGH_VOL_RET_STD = 0.0015;
 export const REGIME_LOW_VOL_RET_STD = 0.0004;
 export const REGIME_TREND_NET_MOVE_FRAC = 0.005;
+// #1095: calibrate against each instrument's trailing session-std distribution.
+export const REGIME_LOW_VOL_PCTL = 33;
+export const REGIME_HIGH_VOL_PCTL = 90;
+export const REGIME_BASELINE_MIN_SESSIONS = 20;
 // #1450 — never declare an instrument regime-capped from a handful of executor
 // sessions; unmeasured instruments need a seat before the executor can collect bars.
 export const REGIME_CAPACITY_MIN_SESSIONS = 20;
@@ -22,21 +26,27 @@ export const REGIME_CAPACITY_MIN_BARS_PER_SESSION = 120;
 // Keep a small overlap for rows whose transaction was in flight when the prior run
 // read its DB clock. Without it, a concurrently committed bar could be skipped forever.
 export const REGIME_CAPACITY_WATERMARK_LAG_MS = 15 * 60 * 1000;
-const REGIME_CAPACITY_CACHE_SCHEMA_VERSION = 1;
+const REGIME_CAPACITY_CACHE_SCHEMA_VERSION = 2;
 export const REGIME_CAPACITY_CACHE_VERSION = [
   REGIME_CAPACITY_CACHE_SCHEMA_VERSION,
   REGIME_HIGH_VOL_RET_STD,
   REGIME_LOW_VOL_RET_STD,
   REGIME_TREND_NET_MOVE_FRAC,
+  REGIME_LOW_VOL_PCTL,
+  REGIME_HIGH_VOL_PCTL,
+  REGIME_BASELINE_MIN_SESSIONS,
   REGIME_CAPACITY_MIN_BARS_PER_SESSION,
 ].join(':');
 // #1462: parquet evidence must fingerprint the certifier thresholds too.
-export const REGIME_CAPACITY_SNAPSHOT_SCHEMA_VERSION = 1;
+export const REGIME_CAPACITY_SNAPSHOT_SCHEMA_VERSION = 2;
 export const REGIME_CAPACITY_SNAPSHOT_VERSION = [
   REGIME_CAPACITY_SNAPSHOT_SCHEMA_VERSION,
   REGIME_HIGH_VOL_RET_STD,
   REGIME_LOW_VOL_RET_STD,
   REGIME_TREND_NET_MOVE_FRAC,
+  REGIME_LOW_VOL_PCTL,
+  REGIME_HIGH_VOL_PCTL,
+  REGIME_BASELINE_MIN_SESSIONS,
   REGIME_CAPACITY_MIN_BARS_PER_SESSION,
 ].join(':');
 export const REGIME_CAPACITY_SNAPSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -99,36 +109,69 @@ type Sql = ReturnType<typeof postgresType>;
 type SessionRow = { instrument_id: unknown; session_date: unknown; closes: unknown };
 type DirtySessionRow = { instrument_id: unknown; session_date: unknown };
 
+/** Faithful port of scripts/execution_verify.py::session_return_std. */
+export function sessionReturnStd(closes: readonly number[]): number | undefined {
+  const finiteCloses = closes.filter((close) => Number.isFinite(close));
+  if (finiteCloses.length < 2) return undefined;
+
+  const returns: number[] = [];
+  for (let index = 1; index < finiteCloses.length; index += 1) {
+    const previous = finiteCloses[index - 1];
+    if (previous !== 0) {
+      returns.push((finiteCloses[index] - previous) / previous);
+    }
+  }
+  if (returns.length === 0) return undefined;
+
+  const mean = returns.reduce((sum, value) => sum + value, 0) / returns.length;
+  // Python uses / len(rets), i.e. population rather than sample variance.
+  const variance = returns.reduce((sum, value) => sum + (value - mean) ** 2, 0) / returns.length;
+  return Math.sqrt(variance);
+}
+
+function percentile(values: readonly number[], pct: number): number {
+  const sorted = [...values].sort((left, right) => left - right);
+  if (sorted.length === 0) return 0;
+  if (sorted.length === 1) return sorted[0];
+  const k = (sorted.length - 1) * pct / 100;
+  const floor = Math.floor(k);
+  const ceil = Math.ceil(k);
+  if (floor === ceil) return sorted[floor];
+  return sorted[floor] + (sorted[ceil] - sorted[floor]) * (k - floor);
+}
+
 /**
  * Faithful port of scripts/execution_verify.py::classify_session_regime.
- * Keep the thresholds above aligned with that Python source of truth so classifier
- * drift is visible during review.
+ * Keep the thresholds AND the #1095 percentile calibration above aligned with that Python
+ * source of truth so classifier drift is visible during review. Called without
+ * `baselineStds` the behavior is the pre-#1095 absolute-threshold classifier.
  */
-export function classifySessionRegime(closes: number[]): SessionRegime {
+export function classifySessionRegime(closes: number[], baselineStds?: readonly number[]): SessionRegime {
   if (closes.length < 2) return 'low_vol';
 
   const usableCloses = closes.filter((close) => Number.isFinite(close));
   if (usableCloses.length < 2) return 'low_vol';
 
-  const returns: number[] = [];
-  for (let index = 1; index < usableCloses.length; index += 1) {
-    const previous = usableCloses[index - 1];
-    if (previous !== 0) {
-      returns.push((usableCloses[index] - previous) / previous);
-    }
-  }
-  if (returns.length === 0) return 'low_vol';
-
-  const mean = returns.reduce((sum, value) => sum + value, 0) / returns.length;
-  // Python uses / len(rets), i.e. population rather than sample variance.
-  const variance = returns.reduce((sum, value) => sum + (value - mean) ** 2, 0) / returns.length;
-  const std = Math.sqrt(variance);
+  const std = sessionReturnStd(usableCloses);
+  if (std === undefined) return 'low_vol';
   const netMoveFraction = usableCloses[0] === 0
     ? 0
     : Math.abs(usableCloses[usableCloses.length - 1] - usableCloses[0]) / usableCloses[0];
 
-  if (std >= REGIME_HIGH_VOL_RET_STD) return 'high_vol';
-  if (std <= REGIME_LOW_VOL_RET_STD) return 'low_vol';
+  const baseline = (baselineStds ?? []).filter((value) => Number.isFinite(value) && value > 0);
+  let lowCut = REGIME_LOW_VOL_RET_STD;
+  let highCut = REGIME_HIGH_VOL_RET_STD;
+  if (baseline.length >= REGIME_BASELINE_MIN_SESSIONS) {
+    lowCut = percentile(baseline, REGIME_LOW_VOL_PCTL);
+    highCut = percentile(baseline, REGIME_HIGH_VOL_PCTL);
+    if (highCut <= lowCut) {
+      lowCut = REGIME_LOW_VOL_RET_STD;
+      highCut = REGIME_HIGH_VOL_RET_STD;
+    }
+  }
+
+  if (std >= highCut) return 'high_vol';
+  if (std <= lowCut) return 'low_vol';
   if (netMoveFraction >= REGIME_TREND_NET_MOVE_FRAC) return 'trend';
   return 'chop';
 }
@@ -166,7 +209,7 @@ function validateSessionRow(
 }
 
 export function classifyCapacitySessions(rows: Iterable<SessionRow>, requireSessionDate: boolean): ClassifiedSession[] {
-  const sessions: ClassifiedSession[] = [];
+  const sessions: Array<{ instrumentId: string; sessionDate: string; closes: number[]; bars: number }> = [];
   for (const row of rows) {
     const { instrumentId, sessionDate, closes: rawCloses } = validateSessionRow(row, requireSessionDate);
     // count(*) below counts raw rows, exactly as this historical length gate did,
@@ -176,11 +219,25 @@ export function classifyCapacitySessions(rows: Iterable<SessionRow>, requireSess
     sessions.push({
       instrumentId,
       sessionDate,
-      regime: classifySessionRegime(closes),
+      closes,
       bars: rawCloses.length,
     });
   }
-  return sessions;
+  const baselines = new Map<string, number[]>();
+  for (const session of sessions) {
+    const std = sessionReturnStd(session.closes);
+    if (std !== undefined) {
+      const baseline = baselines.get(session.instrumentId) ?? [];
+      baseline.push(std);
+      baselines.set(session.instrumentId, baseline);
+    }
+  }
+  return sessions.map(({ instrumentId, sessionDate, closes, bars }) => ({
+    instrumentId,
+    sessionDate,
+    regime: classifySessionRegime(closes, baselines.get(instrumentId)),
+    bars,
+  }));
 }
 
 /** Reduce classified, complete sessions into the allocator's original capacity shape. */
@@ -344,7 +401,9 @@ export function parseRegimeCapacitySnapshot(value: unknown): { meta: RegimeCapac
     || !Array.isArray(candidate.errors) || !Array.isArray(candidate.sessions)
   ) return undefined;
   const thresholds = candidate.thresholds as Record<string, unknown>;
-  if (thresholds.high_vol_ret_std !== REGIME_HIGH_VOL_RET_STD || thresholds.low_vol_ret_std !== REGIME_LOW_VOL_RET_STD || thresholds.trend_net_move_frac !== REGIME_TREND_NET_MOVE_FRAC) return undefined;
+  if (thresholds.high_vol_ret_std !== REGIME_HIGH_VOL_RET_STD || thresholds.low_vol_ret_std !== REGIME_LOW_VOL_RET_STD || thresholds.trend_net_move_frac !== REGIME_TREND_NET_MOVE_FRAC
+    || thresholds.low_vol_pctl !== REGIME_LOW_VOL_PCTL || thresholds.high_vol_pctl !== REGIME_HIGH_VOL_PCTL
+    || thresholds.baseline_min_sessions !== REGIME_BASELINE_MIN_SESSIONS) return undefined;
   const errors: Array<{ instrumentId: string; error: string }> = [];
   for (const error of candidate.errors) {
     if (typeof error !== 'object' || error === null || Array.isArray(error)) return undefined;

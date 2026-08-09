@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   capacityFromSessions,
+  classifyCapacitySessions,
   classifySessionRegime,
   isRegimeReachable,
   regimeCapacityVerdict,
@@ -15,6 +16,9 @@ import {
   REGIME_HIGH_VOL_RET_STD,
   REGIME_LOW_VOL_RET_STD,
   REGIME_TREND_NET_MOVE_FRAC,
+  REGIME_LOW_VOL_PCTL,
+  REGIME_HIGH_VOL_PCTL,
+  REGIME_BASELINE_MIN_SESSIONS,
   REGIME_CAPACITY_SNAPSHOT_VERSION,
   REGIME_CAPACITY_SNAPSHOT_MAX_AGE_MS,
   loadRegimeCapacitySnapshot,
@@ -38,7 +42,11 @@ function snapshot(sessions: unknown[], overrides: Record<string, unknown> = {}) 
   return {
     version: REGIME_CAPACITY_SNAPSHOT_VERSION, source: 'dataloader', session_keying: 'utc_date',
     generated_at: '2026-08-03T00:00:00.000Z', window_days: 90, min_bars_per_session: 120,
-    thresholds: { high_vol_ret_std: REGIME_HIGH_VOL_RET_STD, low_vol_ret_std: REGIME_LOW_VOL_RET_STD, trend_net_move_frac: REGIME_TREND_NET_MOVE_FRAC },
+    thresholds: {
+      high_vol_ret_std: REGIME_HIGH_VOL_RET_STD, low_vol_ret_std: REGIME_LOW_VOL_RET_STD,
+      trend_net_move_frac: REGIME_TREND_NET_MOVE_FRAC, low_vol_pctl: REGIME_LOW_VOL_PCTL,
+      high_vol_pctl: REGIME_HIGH_VOL_PCTL, baseline_min_sessions: REGIME_BASELINE_MIN_SESSIONS,
+    },
     instruments: ['ES.v.0', 'CL.v.0'], errors: [], sessions, ...overrides,
   };
 }
@@ -64,6 +72,44 @@ describe('classifySessionRegime — execution_verify parity', () => {
     const trend = [100, 100.1, 100.2, 100.3, 100.6];
     expect(classifySessionRegime(treasuryLike)).toBe('low_vol');
     expect(classifySessionRegime(trend)).toBe('trend');
+  });
+
+  test('short and degenerate baselines fall back to absolute cutoffs', () => {
+    const highVol = [100, 100.2, 99.8];
+    expect(classifySessionRegime(highVol, Array(REGIME_BASELINE_MIN_SESSIONS - 1).fill(0.00001))).toBe('high_vol');
+    expect(classifySessionRegime(highVol, Array(REGIME_BASELINE_MIN_SESSIONS).fill(0.00001))).toBe('high_vol');
+  });
+});
+
+function closesForStd(amplitude: number): number[] {
+  const closes = [100];
+  for (let index = 1; index < REGIME_CAPACITY_MIN_BARS_PER_SESSION; index += 1) {
+    closes.push(closes[index - 1] * (1 + (index % 2 === 0 ? -amplitude : amplitude)));
+  }
+  return closes;
+}
+
+describe('classifyCapacitySessions — #1095 instrument-relative calibration', () => {
+  test('splits a treasury-shaped instrument that absolute cutoffs pin to low_vol', () => {
+    const rows = Array.from({ length: REGIME_BASELINE_MIN_SESSIONS }, (_, index) => session(
+      'ZF.v.0', `session-${index}`, closesForStd(0.00002 + index * 0.000006),
+    ));
+    expect(new Set(rows.map((row) => classifySessionRegime(row.closes as number[]))).size).toBe(1);
+    expect(new Set(classifyCapacitySessions(rows, false).map((item) => item.regime)).size).toBeGreaterThanOrEqual(2);
+  });
+
+  test('derives each instrument baseline independently', () => {
+    const rows = [
+      ...Array.from({ length: REGIME_BASELINE_MIN_SESSIONS }, (_, index) => session(
+        'ZF.v.0', `low-${index}`, closesForStd(0.00002 + index * 0.000006),
+      )),
+      ...Array.from({ length: REGIME_BASELINE_MIN_SESSIONS }, (_, index) => session(
+        'CL.v.0', `high-${index}`, closesForStd(0.003 + index * 0.0002),
+      )),
+    ];
+    const lowScaleRegimes = classifyCapacitySessions(rows, false)
+      .filter((item) => item.instrumentId === 'ZF.v.0').map((item) => item.regime);
+    expect(new Set(lowScaleRegimes).size).toBeGreaterThanOrEqual(2);
   });
 });
 
@@ -160,7 +206,7 @@ describe('loadRegimeCapacityCached', () => {
   });
 
   test('snapshot version matches the Python certifier constants', () => {
-    const result = Bun.spawnSync(['python3', '-c', "import sys; sys.path.insert(0, 'scripts'); from execution_verify import REGIME_HIGH_VOL_RET_STD as h, REGIME_LOW_VOL_RET_STD as l, REGIME_TREND_NET_MOVE_FRAC as t; print(f'1:{h}:{l}:{t}:120')"]);
+    const result = Bun.spawnSync(['python3', '-c', "import sys; sys.path.insert(0, 'scripts'); from execution_verify import REGIME_HIGH_VOL_RET_STD as h, REGIME_LOW_VOL_RET_STD as l, REGIME_TREND_NET_MOVE_FRAC as t, REGIME_LOW_VOL_PCTL as lp, REGIME_HIGH_VOL_PCTL as hp, REGIME_BASELINE_MIN_SESSIONS as b; print(f'2:{h}:{l}:{t}:{lp}:{hp}:{b}:120')"]);
     expect(result.exitCode).toBe(0);
     expect(new TextDecoder().decode(result.stdout).trim()).toBe(REGIME_CAPACITY_SNAPSHOT_VERSION);
     expect(REGIME_CAPACITY_SNAPSHOT_MAX_AGE_MS).toBe(604800000);
@@ -292,6 +338,9 @@ describe('loadRegimeCapacityCached', () => {
       expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_HIGH_VOL_RET_STD));
       expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_LOW_VOL_RET_STD));
       expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_TREND_NET_MOVE_FRAC));
+      expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_LOW_VOL_PCTL));
+      expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_HIGH_VOL_PCTL));
+      expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_BASELINE_MIN_SESSIONS));
       expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_CAPACITY_MIN_BARS_PER_SESSION));
     } finally {
       await rm(directory, { recursive: true, force: true });

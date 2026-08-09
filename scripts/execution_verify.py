@@ -248,8 +248,9 @@ REGIME_TREND_NET_MOVE_FRAC = 0.005 # |net move|/first_price above this => trend,
 # unsatisfiable for them. When a per-instrument baseline is available the classifier calibrates
 # against that instrument's own trailing session-std distribution instead. Percentile split
 # mirrors the established relative-baseline pattern in scripts/edge_validate.py.
-REGIME_LOW_VOL_PCTL = 33.0            # session std at/below the instrument's p33 => low_vol
-REGIME_HIGH_VOL_PCTL = 90.0           # session std at/above the instrument's p90 => high_vol
+REGIME_LOW_VOL_PCTL = 33              # session std at/below the instrument's p33 => low_vol
+REGIME_HIGH_VOL_PCTL = 90             # session std at/above the instrument's p90 => high_vol
+# Keep percentile tunables as ints so Python and TypeScript version fingerprints stringify alike.
 REGIME_BASELINE_MIN_SESSIONS = 20     # fewer baseline sessions than this => fall back to absolutes
 REGIME_BASELINE_DAYS = 120            # trailing calendar-day window used to build the baseline
 
@@ -2246,32 +2247,47 @@ _REGIME_BASELINE_CACHE = {}
 
 
 def _load_regime_baseline_stds(instrument_id, window_days=REGIME_BASELINE_DAYS,
-                               min_bars_per_session=120):
+                               min_bars_per_session=120, keying_session=None):
     """Per-session 1m return-stds for `instrument_id` over a trailing window (#1095).
 
-    Distributional baseline only, so naive UTC-date session keying is sufficient — this never
-    feeds per-session labelling, only the percentile cutoffs. Returns [] on ANY failure so
-    classify_session_regime falls back to the absolute thresholds.
+    Returns [] on ANY failure so classify_session_regime falls back to the absolute thresholds.
 
-    Memoized per (symbol, window, floor) for the life of the process: a nightly run scores
+    Memoized per (symbol, window, floor, session key) for the life of the process: a nightly run scores
     O(100) seats and the bench concentrates on a handful of roots, so without the cache this
     would re-load and re-group the same multi-year frame once per seat. A [] result is cached
     too — a symbol whose frame is missing stays missing for the run, and re-probing it would
     just re-print the same WARN per seat.
     """
-    symbol = str(instrument_id).split(".")[0]
-    cache_key = (symbol, window_days, min_bars_per_session)
-    if cache_key in _REGIME_BASELINE_CACHE:
-        return _REGIME_BASELINE_CACHE[cache_key]
-    baseline = _compute_regime_baseline_stds(symbol, window_days, min_bars_per_session)
-    _REGIME_BASELINE_CACHE[cache_key] = baseline
-    return baseline
+    try:
+        symbol = str(instrument_id).split(".")[0]
+    except Exception:
+        return []
+    try:
+        session_identity = (
+            getattr(keying_session, "name", None),
+            getattr(keying_session, "start_time", None),
+            getattr(keying_session, "end_time", None),
+        ) if keying_session is not None else None
+        hash(session_identity)
+    except Exception:
+        # Cache-key derivation is advisory only; never let an odd session object break calibration.
+        session_identity = None
+    try:
+        cache_key = (symbol, window_days, min_bars_per_session, session_identity)
+        if cache_key in _REGIME_BASELINE_CACHE:
+            return _REGIME_BASELINE_CACHE[cache_key]
+        baseline = _compute_regime_baseline_stds(symbol, window_days, min_bars_per_session, keying_session)
+        _REGIME_BASELINE_CACHE[cache_key] = baseline
+        return baseline
+    except Exception:
+        return []
 
 
-def _compute_regime_baseline_stds(symbol, window_days, min_bars_per_session):
+def _compute_regime_baseline_stds(symbol, window_days, min_bars_per_session, keying_session=None):
     """Uncached baseline computation — see _load_regime_baseline_stds. Never raises."""
     try:
         from src.data.loader import DataLoader
+        import pandas as pd
         df = DataLoader().get_data(symbol)
         if df is None or getattr(df, "empty", True) or "Close" not in df.columns:
             print(f"WARN: execution_verify regime baseline unavailable for {symbol} "
@@ -2286,8 +2302,19 @@ def _compute_regime_baseline_stds(symbol, window_days, min_bars_per_session):
         cutoff = idx.max() - timedelta(days=window_days)
         sub = df.loc[idx >= cutoff].copy()
         sub["_utc_date"] = idx[idx >= cutoff].date
+        # #1095: baseline and scored bars must partition the same bar stream, or a wrap
+        # session's percentile cutoffs come from a different partition than the labels they gate.
+        wrap = keying_session is not None and keying_session.start_time > keying_session.end_time
+        if wrap:
+            from src.live.session import session_date as _session_date_key
+            sub["_session_date"] = [
+                _session_date_key(ts, keying_session)
+                for ts in pd.DatetimeIndex(sub.index).to_pydatetime()
+            ]
+        else:
+            sub["_session_date"] = sub["_utc_date"]
         baseline = []
-        for _, group in sub.groupby("_utc_date"):
+        for _, group in sub.groupby("_session_date"):
             if len(group) < min_bars_per_session:
                 continue
             std = session_return_std(group["Close"].to_numpy())
@@ -2593,7 +2620,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # issue #507: load real 1m closes per session so classify_session_regime is truthful
         # (was hardcoded [] -> always low_vol -> regimes always 1). Fail-safe: {} on any failure.
         regime_closes_by_day = _load_session_closes(instrument_id, session_dates, keying_session)
-        regime_baseline = _load_regime_baseline_stds(instrument_id)
+        regime_baseline = _load_regime_baseline_stds(instrument_id, keying_session=keying_session)
         sessions = []
         for session_date in session_dates:
             bt_entries_day = bt_by_day.get(session_date, [])
