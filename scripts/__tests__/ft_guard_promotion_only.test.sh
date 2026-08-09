@@ -13,8 +13,10 @@
 #
 #   (b) is the half that matters most. The fix NARROWS a money-path guard, and a narrowed
 #   guard's new tests can only see the new intent — they cannot see protection silently
-#   dropped. Cases 4-7 are the differential: each one BLOCKED before the change and must
-#   still BLOCK after it.
+#   dropped. So `run_blocking_cases` executes the SAME six blocking cases TWICE: phase A
+#   against the guard body captured from the schema fixture BEFORE the migration, phase B
+#   after it. Both phases must block. Asserting only the post-fix result would show the
+#   cases block *now*, not that the change preserved anything.
 #
 # DB-SAFETY: everything runs inside a container this script starts and removes. It never
 # touches port 5432 on the host and never reaches ralph-live. The container is published on
@@ -91,6 +93,17 @@ psql_q "INSERT INTO live_strategies (id, winner_id, sim_account_id, role, is_ena
         VALUES (544, '11111111-1111-1111-1111-111111111111', 1, 'live', TRUE, 'execution_verified', NOW());" >/dev/null
 psql_q "ALTER TABLE live_strategies ENABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
 
+# Snapshot the PRE-fix guard body straight out of the freshly-loaded schema, so the
+# differential's phase A restores the real pre-change function rather than a hand-copy that
+# could drift from it.
+docker exec "$CONTAINER" psql -U ralph -d ralph -Atq \
+    -c "SELECT pg_get_functiondef('live_strategies_verification_guard_fn()'::regprocedure) || ';'" \
+    > /tmp/ft1496-guard-prefix.sql 2>/dev/null
+docker cp /tmp/ft1496-guard-prefix.sql "$CONTAINER:/tmp/schema-guard-only.sql" >/dev/null
+grep -q 'live_strategies_verification_guard_fn' /tmp/ft1496-guard-prefix.sql \
+    && pass "captured the pre-fix guard body for the differential" \
+    || fail "could not capture the pre-fix guard body — the differential would be a replay"
+
 SEEDED=$(psql_q "SELECT count(*) FROM live_strategies WHERE id = 544;")
 [ "$SEEDED" = "1" ] && pass "fixture seat 544 seeded (live+enabled, execution_verified, demoted winner)" \
                     || fail "fixture seat not seeded (got '$SEEDED')"
@@ -146,55 +159,131 @@ echo "── CASE 3: ft_live_seats_unvalidated_winner surfaces the demoted seat 
     && pass "detection view classifies the failure as winner_not_edge_validated" \
     || fail "detection view mis-classified the failing invariant"
 
+
 # ── DIFFERENTIAL: everything that BLOCKED before must STILL block. ───────────
-# This is the half a "does the fix work?" test cannot see. Each case below was rejected by
-# the pre-fix guard; a narrowing that also let any of them through would be a silent
-# money-path regression.
-echo "── CASE 4-7 (differential): promotion-shaped writes must STILL be blocked ──"
+# The half a "does the fix work?" test cannot see. A narrowed guard's new tests only
+# express the new intent; they are blind to protection silently dropped. So the same
+# blocking cases are executed TWICE — once against the PRE-fix guard and once against the
+# POST-fix guard — and both runs must block. Asserting only the post-fix result would prove
+# the cases block *now*, not that the change preserved anything (#1496 review, MINOR).
+#
+# $1 = phase label, $2 = id offset so the two phases never collide on a primary key.
+run_blocking_cases() {
+    local phase="$1" off="$2" out
 
-# 4. Re-enable of a disabled seat onto a demoted winner (is_enabled false -> true).
+    # 1. Re-enable of a disabled seat onto a demoted winner (is_enabled false -> true).
+    psql_q "ALTER TABLE live_strategies DISABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+    psql_q "UPDATE live_strategies SET is_enabled = FALSE WHERE id = 544;" >/dev/null
+    psql_q "ALTER TABLE live_strategies ENABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+    out=$(psql_try "UPDATE live_strategies SET is_enabled = TRUE WHERE id = 544;")
+    echo "$out" | grep -q 'requires its winner edge_validated' \
+        && pass "[$phase] re-enable onto a demoted winner is BLOCKED" \
+        || fail "[$phase] re-enable onto a demoted winner was ALLOWED. Got: $out"
+    psql_q "ALTER TABLE live_strategies DISABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+    psql_q "UPDATE live_strategies SET is_enabled = TRUE WHERE id = 544;" >/dev/null
+    psql_q "ALTER TABLE live_strategies ENABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+
+    # 2. Fresh INSERT of a live+enabled seat onto a demoted winner.
+    out=$(psql_try "INSERT INTO live_strategies (id, winner_id, sim_account_id, role, is_enabled, execution_status, execution_verified_at)
+                    VALUES ($((off + 1)), '11111111-1111-1111-1111-111111111111', 2, 'live', TRUE, 'execution_verified', NOW());")
+    echo "$out" | grep -q 'requires its winner edge_validated' \
+        && pass "[$phase] fresh INSERT onto a demoted winner is BLOCKED" \
+        || fail "[$phase] fresh INSERT onto a demoted winner was ALLOWED. Got: $out"
+
+    # 3. Identity swap on a live seat (winner_id change) — the #520/#641 identity pin.
+    out=$(psql_try "UPDATE live_strategies SET winner_id = '22222222-2222-2222-2222-222222222222' WHERE id = 544;")
+    echo "$out" | grep -q 'identity pin (#520)' \
+        && pass "[$phase] winner swap on an execution_verified live seat is BLOCKED (identity pin)" \
+        || fail "[$phase] winner swap was ALLOWED — identity pin not firing. Got: $out"
+
+    # 4. execution_status transition into a non-verified tier while live+enabled.
+    out=$(psql_try "UPDATE live_strategies SET execution_status = 'verifying' WHERE id = 544;")
+    echo "$out" | grep -q 'requires execution_status=execution_verified' \
+        && pass "[$phase] moving a live+enabled seat off execution_verified is BLOCKED" \
+        || fail "[$phase] status transition on a live+enabled seat was ALLOWED. Got: $out"
+
+    # 5. HOUSEKEEPING on a live+enabled seat parked OUTSIDE a live-legal tier.
+    #    This is the case the cross-vendor review caught (MAJOR): gating the whole
+    #    cross-product block on v_promotion would have let a seat sitting in 'quarantined'
+    #    keep taking bookkeeping writes forever. Unlike a demotion, that state cannot be
+    #    produced by a nightly job — it is structural — so the ELSE branch stays ungated.
+    psql_q "ALTER TABLE live_strategies DISABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+    psql_q "UPDATE live_strategies SET execution_status = 'quarantined' WHERE id = 544;" >/dev/null
+    psql_q "ALTER TABLE live_strategies ENABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+    out=$(psql_try "UPDATE live_strategies SET daily_pnl = 0 WHERE id = 544;")
+    echo "$out" | grep -q 'requires execution_status=execution_verified' \
+        && pass "[$phase] housekeeping on a live+enabled NON-verified seat is BLOCKED" \
+        || fail "[$phase] housekeeping on a live+enabled quarantined seat was ALLOWED. Got: $out"
+    psql_q "ALTER TABLE live_strategies DISABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+    psql_q "UPDATE live_strategies SET execution_status = 'execution_verified', execution_verified_at = NOW() WHERE id = 544;" >/dev/null
+    psql_q "ALTER TABLE live_strategies ENABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+
+    # 6. A validated winner must remain promotable — the guard must not block real work.
+    out=$(psql_try "INSERT INTO live_strategies (id, winner_id, sim_account_id, role, is_enabled, execution_status, execution_verified_at)
+                    VALUES ($((off + 2)), '22222222-2222-2222-2222-222222222222', $((off == 9000 ? 3 : 4)), 'live', TRUE, 'execution_verified', NOW());")
+    if [ $? -eq 0 ]; then
+        pass "[$phase] promotion onto an edge_validated winner SUCCEEDS (no false positive)"
+        psql_q "ALTER TABLE live_strategies DISABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+        psql_q "DELETE FROM live_strategies WHERE id = $((off + 2));" >/dev/null
+        psql_q "ALTER TABLE live_strategies ENABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+    else
+        fail "[$phase] a legitimate promotion was blocked: $out"
+    fi
+}
+
+echo "── DIFFERENTIAL phase A: the SAME cases against the PRE-fix guard ──"
+# Re-run against the original guard by reloading it from the schema fixture, so phase A is a
+# genuine pre-change measurement rather than a replay of the post-change function.
+docker exec "$CONTAINER" psql -U ralph -d ralph -q -f /tmp/schema-guard-only.sql >/dev/null 2>&1
+run_blocking_cases "PRE-fix" 9000
+
+echo "── DIFFERENTIAL phase B: the SAME cases against the POST-fix guard ──"
+docker exec "$CONTAINER" psql -U ralph -d ralph -q -v ON_ERROR_STOP=1 -f /tmp/mig.sql >/dev/null 2>&1
+run_blocking_cases "POST-fix" 9100
+
+# ── The migration must REFUSE to re-arm when the trigger is not actually enforcing. ──
+# Cross-vendor review MAJOR: a name-only trigger probe would treat a DISABLEd trigger as
+# installed and arm invariant_enforced with nothing guarding writes.
+echo "── CASE: migration refuses to arm a guard that is not enforcing ──"
 psql_q "ALTER TABLE live_strategies DISABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
-psql_q "UPDATE live_strategies SET is_enabled = FALSE WHERE id = 544;" >/dev/null
-psql_q "ALTER TABLE live_strategies ENABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
-OUT=$(psql_try "UPDATE live_strategies SET is_enabled = TRUE WHERE id = 544;")
-echo "$OUT" | grep -q 'requires its winner edge_validated' \
-    && pass "re-enable onto a demoted winner is STILL blocked" \
-    || fail "re-enable onto a demoted winner is now ALLOWED — protection dropped. Got: $OUT"
+psql_q "UPDATE ft_pipeline_config SET invariant_enforced = FALSE WHERE id = TRUE;" >/dev/null
+docker exec "$CONTAINER" psql -U ralph -d ralph -v ON_ERROR_STOP=1 -f /tmp/mig.sql >/dev/null 2>&1
+if [ "$(psql_q 'SELECT tgenabled FROM pg_trigger WHERE tgname = $$trg_live_strategies_verification_guard$$ AND NOT tgisinternal;')" = "O" ]; then
+    pass "migration re-created the DISABLEd trigger instead of trusting its name"
+else
+    fail "migration left the guard trigger disabled while arming the invariant"
+fi
+[ "$(psql_q 'SELECT invariant_enforced FROM ft_pipeline_config WHERE id = TRUE;')" = "t" ] \
+    && pass "invariant re-armed only after the trigger was proven to enforce" \
+    || fail "invariant not re-armed after the trigger was repaired"
+
+# ── The migration must REFUSE to re-arm with a seat outside a live-legal tier. ──
+echo "── CASE: migration refuses to arm over an illegal-tier live seat ──"
 psql_q "ALTER TABLE live_strategies DISABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
-psql_q "UPDATE live_strategies SET is_enabled = TRUE WHERE id = 544;" >/dev/null
+psql_q "UPDATE live_strategies SET execution_status = 'quarantined' WHERE id = 544;" >/dev/null
+psql_q "UPDATE ft_pipeline_config SET invariant_enforced = FALSE WHERE id = TRUE;" >/dev/null
 psql_q "ALTER TABLE live_strategies ENABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+MIG2=$(docker exec "$CONTAINER" psql -U ralph -d ralph -v ON_ERROR_STOP=1 -f /tmp/mig.sql 2>&1)
+echo "$MIG2" | grep -q 'REFUSING TO RE-ARM' \
+    && pass "migration refuses to re-arm over a live seat in an illegal tier" \
+    || fail "migration armed the invariant over an illegal-tier live seat: $MIG2"
+[ "$(psql_q 'SELECT invariant_enforced FROM ft_pipeline_config WHERE id = TRUE;')" = "f" ] \
+    && pass "the refused re-arm rolled back (invariant still FALSE)" \
+    || fail "invariant was armed despite the refusal — the transaction did not roll back"
 
-# 5. Fresh INSERT of a live+enabled seat onto a demoted winner.
-OUT=$(psql_try "INSERT INTO live_strategies (id, winner_id, sim_account_id, role, is_enabled, execution_status, execution_verified_at)
-                VALUES (9544, '11111111-1111-1111-1111-111111111111', 2, 'live', TRUE, 'execution_verified', NOW());")
-echo "$OUT" | grep -q 'requires its winner edge_validated' \
-    && pass "fresh INSERT onto a demoted winner is STILL blocked" \
-    || fail "fresh INSERT onto a demoted winner is now ALLOWED — protection dropped. Got: $OUT"
-
-# 6. Identity swap on a live seat (winner_id change) — the #520/#641 identity pin.
-OUT=$(psql_try "UPDATE live_strategies SET winner_id = '22222222-2222-2222-2222-222222222222' WHERE id = 544;")
-echo "$OUT" | grep -q 'identity pin (#520)' \
-    && pass "winner swap on an execution_verified live seat is STILL blocked (identity pin intact)" \
-    || fail "winner swap is now ALLOWED — the #520/#641 identity pin was collaterally disabled. Got: $OUT"
-
-# 7. execution_status transition into a non-verified state while live+enabled.
-OUT=$(psql_try "UPDATE live_strategies SET execution_status = 'verifying' WHERE id = 544;")
-echo "$OUT" | grep -q 'requires execution_status=execution_verified' \
-    && pass "moving a live+enabled seat off execution_verified is STILL blocked" \
-    || fail "status transition on a live+enabled seat is now ALLOWED — protection dropped. Got: $OUT"
-
-# 8. The invariant must still block a promotion even when the winner row is missing entirely.
-OUT=$(psql_try "INSERT INTO live_strategies (id, winner_id, sim_account_id, role, is_enabled, execution_status, execution_verified_at)
-                VALUES (9545, '33333333-3333-3333-3333-333333333333', 3, 'live', TRUE, 'execution_verified', NOW());")
-echo "$OUT" | grep -qE 'requires its winner edge_validated|violates foreign key' \
-    && pass "promotion onto a nonexistent winner is STILL rejected" \
-    || fail "promotion onto a nonexistent winner is now ALLOWED. Got: $OUT"
-
-# 9. A validated winner must still be promotable — the fix must not block legitimate work.
-OUT=$(psql_try "INSERT INTO live_strategies (id, winner_id, sim_account_id, role, is_enabled, execution_status, execution_verified_at)
-                VALUES (9546, '22222222-2222-2222-2222-222222222222', 4, 'live', TRUE, 'execution_verified', NOW());")
-[ $? -eq 0 ] && pass "promotion onto an edge_validated winner still SUCCEEDS (no false positive)" \
-             || fail "the fix blocks a legitimate promotion: $OUT"
+# ── The detection view must not lose a seat whose winner row is missing. ──
+echo "── CASE: detection view surfaces a missing-winner seat (LEFT JOIN) ──"
+psql_q "ALTER TABLE live_strategies DISABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+psql_q "UPDATE live_strategies SET execution_status = 'execution_verified', execution_verified_at = NOW() WHERE id = 544;" >/dev/null
+psql_q "ALTER TABLE live_strategies ENABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+psql_q "ALTER TABLE live_strategies DROP CONSTRAINT IF EXISTS live_strategies_winner_id_fkey;" >/dev/null
+psql_q "ALTER TABLE live_strategies DISABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+psql_q "UPDATE live_strategies SET winner_id = '44444444-4444-4444-4444-444444444444' WHERE id = 544;" >/dev/null
+psql_q "ALTER TABLE live_strategies ENABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+[ "$(psql_q "SELECT failing_invariant FROM ft_live_seats_unvalidated_winner WHERE live_strategy_id = 544;")" \
+    = "winner_row_missing" ] \
+    && pass "seat with a missing winner row is surfaced as winner_row_missing" \
+    || fail "detection view dropped the missing-winner seat (inner-join fail-open)"
 
 echo
 echo "── #1496 guard behaviour: $PASS passed, $FAIL failed ──"

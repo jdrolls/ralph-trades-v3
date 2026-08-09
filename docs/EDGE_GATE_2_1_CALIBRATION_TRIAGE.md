@@ -98,6 +98,33 @@ SELECT CASE WHEN oos_ci_low IS NULL THEN 'null_ci'
 those samples had a *negative point estimate*. They do not need a wide interval to fail;
 they fail because the measured edge is gone under the extended window.
 
+### Reproduced, not asserted
+
+`scripts/test_edge_validate_1496_calibration.py` re-runs `decide_edge_verdict` over the
+frozen persisted numbers for all 18 money-path seats in the batch. **All 18 verdicts
+reproduce exactly from their own inputs**, and every rejected seat has `ci_low <= 0` — they
+fell at the CI gate, not the expectancy-bound gate. **9 of the 15 rejected seats have a
+non-positive point estimate**, which no CI method of any width can rescue.
+
+The same file measures #1471 directly on 1,000+ trade series, which is what the issue asked
+for. Two results, and the second one is *not* a clean exoneration:
+
+| 1,200-trade series | i.i.d. `ci_low` | shipped `ci_low` |
+|---|---|---|
+| homogeneous day means | −0.6667 | −0.6667 (clustered bound discarded by `min()`) |
+| heterogeneous day means | **+1.5500** | **−17.3729** |
+
+On the homogeneous shape the memory note warns about, clustering *is* narrower — and
+`min(clustered, iid)` throws that away, so the gate does not loosen. But on a
+**day-heterogeneous** high-n series clustering widens enough to flip `+1.55` (validate) to
+`−17.37` (reject). **So #1471 genuinely can turn a validation into a rejection on 1,000+
+trade series**, and on a book whose OOS windows span real regime variation it will do so
+more often than not. That is the change working as designed — it is one-directional by
+construction (verified across five high-n shapes: the clustered path never raises `ci_low`)
+— but it is fair to say #1471 is an *accelerant* of this batch's rejection count. What it
+cannot be is the *cause*: it does not touch the point estimate, and the cohort's point
+estimate went +235.52 → −5.28.
+
 **Not a fill-model change either.** The issue's point 3 assumed both sides of the comparison
 were untrusted because `edge_prior_fill_model` carries the inferred-marker `?`. The inferred
 value turns out to equal the current one:

@@ -193,9 +193,22 @@ BEGIN
                      OR NEW.execution_status IS DISTINCT FROM OLD.execution_status);
     END IF;
 
-    -- ── Cross-product invariant (promotion-shaped INSERT + UPDATE only, #1496) ──
-    IF v_promotion AND NEW.role = 'live' AND NEW.is_enabled = TRUE THEN
-        IF NEW.execution_status = 'grandfathered' THEN
+    -- ── Cross-product invariant (INSERT + UPDATE) ──
+    -- NOTE the gating placement (#1496 review, cross-vendor MAJOR): v_promotion gates the two
+    -- VERDICT-DEPENDENT branches only, NOT this outer block. The `ELSE RAISE` at the bottom —
+    -- "a live+enabled seat must be in a live-legal tier at all" — stays unconditional.
+    -- Gating the whole block would have let a live+enabled seat sitting in 'verifying' /
+    -- 'quarantined' / 'exec_failed' / 'pending' keep taking housekeeping writes forever, a
+    -- protection the pre-#1496 guard DID enforce on every UPDATE. That is not the same class
+    -- as the crash this issue fixes: a demotion or a TTL lapse is a SCORING/CALENDAR event that
+    -- arrives asynchronously under a live seat, whereas a seat with no verification tier is a
+    -- structural error that no nightly job can produce. Only the former may be allowed to
+    -- coexist with routine bookkeeping.
+    IF NEW.role = 'live' AND NEW.is_enabled = TRUE THEN
+        IF NOT v_promotion
+           AND NEW.execution_status IN ('execution_verified', 'grandfathered') THEN
+            NULL;   -- housekeeping on a seat already sitting in a live-legal tier: pass through.
+        ELSIF NEW.execution_status = 'grandfathered' THEN
             -- CONTINUATION check: only an UPDATE of a seat that was ALREADY live+enabled
             -- (not a re-enable, not a fresh INSERT) may ride the grandfather exemption — AND
             -- (Forge #1, extended #641) its identity must be UNCHANGED across winner_id,
@@ -253,18 +266,38 @@ $$ LANGUAGE plpgsql;
 -- points at the function by name, so CREATE OR REPLACE FUNCTION above is sufficient to
 -- swap the body; re-creating the trigger buys nothing on an installed database and is
 -- kept only so a fresh install still ends up wired.
+-- The predicate below is CORRECT-BY-SHAPE, not merely by-name (#1496 review, cross-vendor
+-- MAJOR). Matching on tgname alone would treat a trigger that is DISABLED
+-- (`ALTER TABLE ... DISABLE TRIGGER`, tgenabled='D'), wired to a DIFFERENT function, or
+-- registered with the wrong timing/events as "already installed" — and this migration would
+-- then go on to RE-ARM invariant_enforced with no guard actually running on writes. Every
+-- attribute the guard's protection depends on is checked: origin-enabled, our function, and
+-- BEFORE + ROW + INSERT|UPDATE (tgtype bit 0 = BEFORE, bit 1 = ROW, bit 2 = INSERT,
+-- bit 4 = UPDATE).
 DO $$
+DECLARE
+    ok BOOLEAN;
 BEGIN
-    IF NOT EXISTS (
+    SELECT EXISTS (
         SELECT 1 FROM pg_trigger
          WHERE tgrelid = 'live_strategies'::regclass
            AND tgname  = 'trg_live_strategies_verification_guard'
            AND NOT tgisinternal
-    ) THEN
+           AND tgenabled IN ('O', 'A', 'R')                                    -- not DISABLEd
+           AND tgfoid = 'live_strategies_verification_guard_fn()'::regprocedure -- our function
+           AND (tgtype & 1) = 1                                                -- BEFORE
+           AND (tgtype & 2) = 2                                                -- FOR EACH ROW
+           AND (tgtype & 4) = 4                                                -- ON INSERT
+           AND (tgtype & 16) = 16                                              -- ON UPDATE
+    ) INTO ok;
+    IF NOT ok THEN
+        -- Absent, disabled, mis-wired or mis-timed: replace it outright so the re-arm below
+        -- cannot arm an invariant that nothing enforces.
+        DROP TRIGGER IF EXISTS trg_live_strategies_verification_guard ON live_strategies;
         CREATE TRIGGER trg_live_strategies_verification_guard
             BEFORE INSERT OR UPDATE ON live_strategies
             FOR EACH ROW EXECUTE FUNCTION live_strategies_verification_guard_fn();
-        RAISE NOTICE '#1496: verification-guard trigger was ABSENT — created it';
+        RAISE NOTICE '#1496: verification-guard trigger was absent/disabled/mis-wired — (re)created it';
     END IF;
 END $$;
 
@@ -287,12 +320,18 @@ SELECT ls.id            AS live_strategy_id,
        w.oos_ci_low,
        w.oos_trade_count,
        CASE
+         WHEN w.id IS NULL                               THEN 'winner_row_missing'
          WHEN ls.execution_status = 'execution_verified' THEN 'winner_not_edge_validated'
          WHEN ls.execution_status = 'grandfathered'      THEN 'grandfather_exemption_expired'
          ELSE 'execution_status_not_verified'
        END AS failing_invariant
   FROM live_strategies ls
-  JOIN winners w ON w.id = ls.winner_id
+  -- LEFT JOIN, not JOIN (#1496 review, cross-vendor MINOR): the guard's execution_verified
+  -- branch rejects a MISSING winners row too (w_edge is NULL, and NULL IS DISTINCT FROM
+  -- 'edge_validated' is true). An inner join would make exactly that row vanish from the
+  -- view instead of being reported — fail-OPEN observability in the one case where the data
+  -- is most broken. A foreign key should make it unreachable; the view must not depend on that.
+  LEFT JOIN winners w ON w.id = ls.winner_id
   -- LEFT, not CROSS: a missing ft_pipeline_config row must not empty the whole view.
   -- CROSS JOIN LATERAL would silently return zero rows for every seat — fail-OPEN
   -- observability, and the config row going missing is precisely when you want to look.
@@ -303,7 +342,8 @@ SELECT ls.id            AS live_strategy_id,
  WHERE ls.role = 'live'
    AND ls.is_enabled = TRUE
    AND (
-        (ls.execution_status = 'execution_verified'
+        w.id IS NULL
+     OR (ls.execution_status = 'execution_verified'
          AND w.edge_status IS DISTINCT FROM 'edge_validated')
      OR (ls.execution_status = 'grandfathered'
          AND c.grandfather_cutover_at IS NOT NULL
@@ -326,8 +366,13 @@ DO $$
 DECLARE
     src TEXT;
     n_unvalidated BIGINT;
+    n_illegal BIGINT;
+    illegal_ids TEXT;
     v_enforced BOOLEAN;
 BEGIN
+    -- Everything above ran inside this migration's single transaction, so any RAISE below
+    -- rolls back the function replacement, the view, AND the invariant re-arm together.
+    -- "Refusing to re-arm" is therefore literally true, not just advisory.
     IF to_regprocedure('live_strategies_verification_guard_fn()') IS NULL THEN
         RAISE EXCEPTION '#1496 promotion-only guard FAILED — live_strategies_verification_guard_fn() is missing';
     END IF;
@@ -337,6 +382,38 @@ BEGIN
     END IF;
     IF to_regclass('ft_live_seats_unvalidated_winner') IS NULL THEN
         RAISE EXCEPTION '#1496 promotion-only guard FAILED — ft_live_seats_unvalidated_winner view is missing';
+    END IF;
+    -- The trigger must be enabled AND wired to THIS function with BEFORE/ROW/INSERT|UPDATE
+    -- timing, or the re-arm below arms an invariant nothing enforces.
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+         WHERE tgrelid = 'live_strategies'::regclass
+           AND tgname  = 'trg_live_strategies_verification_guard'
+           AND NOT tgisinternal
+           AND tgenabled IN ('O', 'A', 'R')
+           AND tgfoid = 'live_strategies_verification_guard_fn()'::regprocedure
+           AND (tgtype & 1) = 1 AND (tgtype & 2) = 2
+           AND (tgtype & 4) = 4 AND (tgtype & 16) = 16
+    ) THEN
+        RAISE EXCEPTION '#1496 promotion-only guard FAILED — trigger trg_live_strategies_verification_guard is absent, disabled, mis-wired, or mis-timed; refusing to re-arm invariant_enforced';
+    END IF;
+    -- PRE-RE-ARM SAFETY: the `ELSE RAISE` branch is deliberately NOT gated by v_promotion, so
+    -- an enabled live seat parked outside a live-legal tier WOULD raise on its next
+    -- housekeeping write once enforcement is back on — re-creating this issue's crash loop in
+    -- a new shape. invariant_enforced has been OFF since 2026-08-07, which is exactly the
+    -- window in which such a row could have been created. Refuse to re-arm if one exists, and
+    -- name it rather than discovering it from a restart storm.
+    SELECT count(*) INTO n_illegal
+      FROM live_strategies
+     WHERE role = 'live' AND is_enabled = TRUE
+       AND execution_status NOT IN ('execution_verified', 'grandfathered');
+    IF n_illegal > 0 THEN
+        SELECT string_agg(id::text || ':' || execution_status, ', ' ORDER BY id) INTO illegal_ids
+          FROM live_strategies
+         WHERE role = 'live' AND is_enabled = TRUE
+           AND execution_status NOT IN ('execution_verified', 'grandfathered');
+        RAISE EXCEPTION '#1496 REFUSING TO RE-ARM — % enabled live seat(s) sit outside a live-legal execution tier and would raise on their next housekeeping UPDATE once enforcement is on: %. Resolve each seat (verify it or disable it), then re-apply this migration.',
+            n_illegal, illegal_ids;
     END IF;
     SELECT invariant_enforced INTO v_enforced FROM ft_pipeline_config WHERE id = TRUE;
     IF v_enforced IS DISTINCT FROM TRUE THEN
