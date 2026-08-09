@@ -283,7 +283,12 @@ BEGIN
          WHERE tgrelid = 'live_strategies'::regclass
            AND tgname  = 'trg_live_strategies_verification_guard'
            AND NOT tgisinternal
-           AND tgenabled IN ('O', 'A', 'R')                                    -- not DISABLEd
+           -- 'O' = origin (the default: fires on ordinary writes), 'A' = always.
+           -- 'D' is DISABLEd. 'R' is ENABLE REPLICA, which fires ONLY when
+           -- session_replication_role='replica' — i.e. NOT for the executor's normal
+           -- origin-mode writes. Accepting 'R' here would let a replica-only trigger
+           -- pass as installed and arm the invariant over a guard that never runs.
+           AND tgenabled IN ('O', 'A')
            AND tgfoid = 'live_strategies_verification_guard_fn()'::regprocedure -- our function
            AND (tgtype & 1) = 1                                                -- BEFORE
            AND (tgtype & 2) = 2                                                -- FOR EACH ROW
@@ -390,7 +395,7 @@ BEGIN
          WHERE tgrelid = 'live_strategies'::regclass
            AND tgname  = 'trg_live_strategies_verification_guard'
            AND NOT tgisinternal
-           AND tgenabled IN ('O', 'A', 'R')
+           AND tgenabled IN ('O', 'A')   -- origin/always only; 'R' never fires on origin writes
            AND tgfoid = 'live_strategies_verification_guard_fn()'::regprocedure
            AND (tgtype & 1) = 1 AND (tgtype & 2) = 2
            AND (tgtype & 4) = 4 AND (tgtype & 16) = 16

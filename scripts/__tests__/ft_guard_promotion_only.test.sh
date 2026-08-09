@@ -257,6 +257,27 @@ fi
     && pass "invariant re-armed only after the trigger was proven to enforce" \
     || fail "invariant not re-armed after the trigger was repaired"
 
+# ── ENABLE REPLICA is not "enabled" for production writes. ──
+# Cross-vendor review round 2, MAJOR: tgenabled='R' fires ONLY when
+# session_replication_role='replica', never for the executor's ordinary origin-mode writes.
+# A probe that accepted 'R' would arm invariant_enforced over a guard that never runs.
+echo "── CASE: an ENABLE REPLICA trigger is treated as NOT enforcing ──"
+psql_q "ALTER TABLE live_strategies ENABLE REPLICA TRIGGER trg_live_strategies_verification_guard;" >/dev/null
+[ "$(psql_q 'SELECT tgenabled FROM pg_trigger WHERE tgname = $$trg_live_strategies_verification_guard$$ AND NOT tgisinternal;')" = "R" ] \
+    && pass "fixture put the guard trigger into ENABLE REPLICA mode" \
+    || fail "could not set the trigger to ENABLE REPLICA — the case would pass vacuously"
+psql_q "UPDATE ft_pipeline_config SET invariant_enforced = FALSE WHERE id = TRUE;" >/dev/null
+docker exec "$CONTAINER" psql -U ralph -d ralph -v ON_ERROR_STOP=1 -f /tmp/mig.sql >/dev/null 2>&1
+[ "$(psql_q 'SELECT tgenabled FROM pg_trigger WHERE tgname = $$trg_live_strategies_verification_guard$$ AND NOT tgisinternal;')" = "O" ] \
+    && pass "migration recreated the REPLICA-only trigger as origin-enabled" \
+    || fail "migration accepted an ENABLE REPLICA trigger — the guard would not run on production writes"
+# And the guard must actually fire again afterwards.
+OUT=$(psql_try "INSERT INTO live_strategies (id, winner_id, sim_account_id, role, is_enabled, execution_status, execution_verified_at)
+                VALUES (9300, '11111111-1111-1111-1111-111111111111', 2, 'live', TRUE, 'execution_verified', NOW());")
+echo "$OUT" | grep -q 'requires its winner edge_validated' \
+    && pass "the repaired trigger enforces on an ordinary origin-mode INSERT" \
+    || fail "guard did not fire after repair — invariant armed over a dead trigger. Got: $OUT"
+
 # ── The migration must REFUSE to re-arm with a seat outside a live-legal tier. ──
 echo "── CASE: migration refuses to arm over an illegal-tier live seat ──"
 psql_q "ALTER TABLE live_strategies DISABLE TRIGGER trg_live_strategies_verification_guard;" >/dev/null
