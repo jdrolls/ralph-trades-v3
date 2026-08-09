@@ -242,7 +242,24 @@ BRACKET_FLIP_RESULT_KEYS = (
     "bracket_divergent_rate",
     "bracket_divergent_live_leg_only",
     "bracket_divergence_excluded",
+    # #1525: the per-direction basis diagnostics. Same two-projection hazard, same tuple.
+    "per_direction_basis_active",
+    "per_direction_basis_mixed_sessions",
+    "per_direction_basis_groups_used",
+    "per_direction_basis_fallback_groups",
+    "per_direction_basis_max_split_ticks",
 )
+
+# #1525: minimum pairs a single direction must contribute inside one session before that
+# direction may carry its OWN basis median. This is NOT hygiene — it closes a fail-OPEN hole.
+# `basis` is the band CENTRE, so a direction group of size 1 sets the centre to that pair's own
+# entry diff and its scored delta becomes exactly 0.0 by construction: the pair defines the
+# reference it is then measured against and passes the band unconditionally. Measured on the
+# production bench (1,094 scored pairs, 2026-08-09) the ENTIRE headline improvement #1525
+# reported came from groups of size 1-2; at floor >= 3 the centre gain disappears into the
+# degrees-of-freedom null (see scripts/score_basis_split_null.py). Below the floor the group
+# falls back to the session-wide basis — the deployed behaviour, i.e. fail-closed.
+DEFAULT_PER_DIRECTION_BASIS_MIN_PAIRS = 3
 
 # regime classifier thresholds (PRD §13 tunables)
 REGIME_HIGH_VOL_RET_STD = 0.0015   # std of 1m simple returns above this => high_vol
@@ -1016,6 +1033,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                       bracket_flip_exclusion=False,
                       bracket_divergence_exclusion=False,
                       bracket_flip_tol_ticks=DEFAULT_BRACKET_FLIP_TOL_TICKS,
+                      # #1525: derive the per-session fill-delta `basis` separately for the long
+                      # and the short pairs of a direction-MIXED session. Off by default.
+                      per_direction_basis=False,
+                      per_direction_basis_min_pairs=DEFAULT_PER_DIRECTION_BASIS_MIN_PAIRS,
                       *, physical_lag_secs=None,
                       # #1323 step 2: judge tier TIMING against the measured physical envelope
                       # instead of the bar-wide pairing window. False is the one-flag rollback.
@@ -1113,6 +1134,21 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     bracket_divergent_live_leg_only = 0
     _bracket_exclusion_active = bool(bracket_flip_exclusion)
     _divergence_exclusion_active = bool(bracket_divergence_exclusion)
+    # #1525: per-direction basis accounting. Measured on BOTH paths (the split is always
+    # computed; only whether it is USED is flag-gated), same discipline as the #1248/#1523
+    # flip counters — one nightly cycle then compares the two paths off these keys alone.
+    _per_direction_basis_active = bool(per_direction_basis)
+    try:
+        _per_direction_min_pairs = int(per_direction_basis_min_pairs)
+    except Exception:
+        _per_direction_min_pairs = DEFAULT_PER_DIRECTION_BASIS_MIN_PAIRS
+    # A floor below 2 would re-open the singleton self-fitting hole the constant documents, so
+    # it is clamped here rather than trusted from the caller.
+    _per_direction_min_pairs = max(2, _per_direction_min_pairs)
+    per_direction_basis_mixed_sessions = 0
+    per_direction_basis_groups_used = 0
+    per_direction_basis_fallback_groups = 0
+    per_direction_basis_max_split_ticks = None
     # #1247: initialized before _result() closes over the exit evidence provenance below.
     n_exit_bracket = 0
     n_exit_flatten = 0
@@ -1254,6 +1290,14 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             "bracket_divergent_rate": bracket_divergent_rate,
             "bracket_divergent_live_leg_only": bracket_divergent_live_leg_only,
             "bracket_divergence_excluded": _divergence_exclusion_active,
+            # #1525: per-direction basis diagnostics. `mixed_sessions` and `max_split_ticks`
+            # are measured on both paths; `groups_used`/`fallback_groups` only move when the
+            # flag is active (with it off every group is, by definition, a fallback-to-deployed).
+            "per_direction_basis_active": _per_direction_basis_active,
+            "per_direction_basis_mixed_sessions": per_direction_basis_mixed_sessions,
+            "per_direction_basis_groups_used": per_direction_basis_groups_used,
+            "per_direction_basis_fallback_groups": per_direction_basis_fallback_groups,
+            "per_direction_basis_max_split_ticks": per_direction_basis_max_split_ticks,
             "error_defer": error_defer,
         }
 
@@ -1357,17 +1401,61 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     for session_index, session in enumerate(sessions):
         pairs = session.get("pairs") or []
         diffs = []
+        # #1525: the same entry diffs, additionally bucketed by the BACKTEST direction of the
+        # pair. Long and short entry slippage enters `diffs` with opposite PRICE signs (a long
+        # pays up, a short receives down), so in a direction-mixed session the session-wide
+        # median is pulled by the direction mixture rather than by the market-frame offset the
+        # basis exists to recover. Bucketed unconditionally so the diagnostics below measure the
+        # split whether or not it is used. Keyed off the SAME predicate the scoring loop's
+        # `_bt_dir` uses, so a pair can never be grouped under one direction and scored as the
+        # other.
+        diffs_by_dir = {"L": [], "S": []}
         for pair in pairs:
             bt_trade, live_trade = _pair_parts(pair)
             try:
-                diffs.append(float(live_trade.get("entry_price")) - float(bt_trade.get("entry_price")))
+                _diff = float(live_trade.get("entry_price")) - float(bt_trade.get("entry_price"))
             except Exception:
-                pass
-        basis = _median(diffs) if diffs else 0.0
+                continue
+            diffs.append(_diff)
+            diffs_by_dir["L" if bt_trade.get("action") in ("Buy", "Long") else "S"].append(_diff)
+        # The deployed session-wide value. Held under its own name because `basis` is rebound
+        # per pair below — reusing one name would make the fallback read the PREVIOUS pair's
+        # basis instead of the session's.
+        session_basis = _median(diffs) if diffs else 0.0
+
+        # Per-direction basis applies to direction-MIXED sessions only. In a single-direction
+        # session that direction's diffs ARE the session's diffs, so its median is the
+        # session-wide median by construction — restricting to mixed sessions keeps the
+        # single-direction path byte-identical rather than merely numerically equal, and keeps
+        # the counters below meaningful.
+        _session_is_mixed = bool(diffs_by_dir["L"] and diffs_by_dir["S"])
+        _basis_by_dir = {}
+        if _session_is_mixed:
+            per_direction_basis_mixed_sessions += 1
+            _split = abs(_median(diffs_by_dir["L"]) - _median(diffs_by_dir["S"]))
+            if _is_finite_number(tick_size) and float(tick_size) > 0.0:
+                _split_ticks = _split / float(tick_size)
+                if (per_direction_basis_max_split_ticks is None
+                        or _split_ticks > per_direction_basis_max_split_ticks):
+                    per_direction_basis_max_split_ticks = _split_ticks
+            for _d, _dd in diffs_by_dir.items():
+                if _per_direction_basis_active and len(_dd) >= _per_direction_min_pairs:
+                    _basis_by_dir[_d] = _median(_dd)
+                    per_direction_basis_groups_used += 1
+                else:
+                    # Fail-closed: below the floor (or with the flag off) the group keeps the
+                    # deployed session-wide basis. A too-small group must never get its own
+                    # centre — see DEFAULT_PER_DIRECTION_BASIS_MIN_PAIRS.
+                    _basis_by_dir[_d] = session_basis
+                    per_direction_basis_fallback_groups += 1
 
         for item in selected_by_session.get(session_index, []):
             pair = item["pair"]
             bt_trade, live_trade = _pair_parts(pair)
+            # The basis this pair is actually scored against. Equal to `session_basis` on every
+            # path except an active-flag, mixed-session, above-floor direction group.
+            basis = _basis_by_dir.get(
+                "L" if bt_trade.get("action") in ("Buy", "Long") else "S", session_basis)
             tier = classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs,
                                        expected_lag_secs=expected_lag_secs,
                                        timing_lag_secs=tier_timing_lag_secs)
@@ -1534,7 +1622,12 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             f"dt_s={'None' if _d_dt is None else format(_d_dt, '.1f')} "
                             # #1339: appended so the established dump field order is unchanged.
                             f"late_entry={'1' if _late_entry else '0'} "
-                            f"entry_lateness_s={'None' if _entry_lateness is None else format(_entry_lateness, '+.1f')}"
+                            f"entry_lateness_s={'None' if _entry_lateness is None else format(_entry_lateness, '+.1f')} "
+                            # #1525: which basis the `basis=` field above actually carries, so a
+                            # dump can be re-scored without re-deriving the session grouping.
+                            # Appended last, so the established field ORDER is unchanged.
+                            f"basis_src={'dir' if basis != session_basis else 'session'} "
+                            f"session_basis={float(session_basis):.6g}"
                         )
             if tier == "T0":
                 t0 += 1
@@ -2934,6 +3027,10 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             bracket_flip_exclusion=bool(getattr(args, "bracket_flip_exclusion", False)),
             bracket_divergence_exclusion=bool(
                 getattr(args, "bracket_divergence_exclusion", False)),
+            per_direction_basis=bool(getattr(args, "per_direction_basis", False)),
+            per_direction_basis_min_pairs=int(getattr(
+                args, "per_direction_basis_min_pairs",
+                DEFAULT_PER_DIRECTION_BASIS_MIN_PAIRS)),
             bracket_flip_tol_ticks=float(getattr(
                 args, "bracket_flip_tol_ticks", DEFAULT_BRACKET_FLIP_TOL_TICKS)),
         )
@@ -3881,6 +3978,36 @@ def _parse_args(argv=None):
                              "there the delta does measure the live exit, and that is where an "
                              "adverse stop fill presents. Off by default — judge it by FP/FN "
                              "against #1256's labeled corpus first.")
+    # #1525: per-direction fill-delta basis. OFF by default, and unlike #1248/#1523 this one is
+    # off on a MEASURED REFUTATION of its own headline, not merely for want of calibration.
+    # #1525 reported a 43% cut in the median |entry delta| of direction-mixed sessions. Scored
+    # against a size-matched RANDOM 2-way split of the same sessions (the degrees-of-freedom
+    # null — fitting two medians instead of one shrinks residuals no matter what the split
+    # means), the direction split is indistinguishable from chance on the CENTRE at every floor:
+    # p = 0.46 / 0.22 / 0.92 / 0.93 at floors 1 / 2 / 3 / 5, and at floors >= 3 it is WORSE than
+    # the null. The whole reported centre gain came from direction groups of size 1-2, which are
+    # the self-fitting case the floor now forbids. What DOES survive the null is the TAIL:
+    # p95 |entry delta| 128.55t observed vs a 141.75t null mean at floor 3 (p = 0.004, deployed
+    # 139.01t). So the mechanism is real but ~3x smaller than filed and lives somewhere the
+    # median gate never looks. Reproduce with scripts/score_basis_split_null.py; full numbers in
+    # docs/forward-testing/1525-basis-split-null-model.md.
+    parser.add_argument("--per-direction-basis", action="store_true",
+                        help="#1525: derive the per-session fill-delta basis SEPARATELY for the "
+                             "long and the short pairs of a direction-mixed session. Off by "
+                             "default: the centre improvement this was filed for does not beat a "
+                             "size-matched random split of the same sessions (p=0.92 at the "
+                             "default floor) — it is a degrees-of-freedom artifact. Only the p95 "
+                             "TAIL effect survives the null (p=0.004). Judge it by FP/FN against "
+                             "#1256's labeled corpus before making it the default.")
+    parser.add_argument("--per-direction-basis-min-pairs", type=int,
+                        default=DEFAULT_PER_DIRECTION_BASIS_MIN_PAIRS,
+                        dest="per_direction_basis_min_pairs",
+                        help="#1525: minimum pairs one direction must contribute inside a session "
+                             "before it may carry its own basis. Below the floor that direction "
+                             "keeps the session-wide basis (fail-closed). A group of 1 would set "
+                             "the band centre to its own entry diff and score a delta of exactly "
+                             "0 — clamped to a minimum of 2 regardless of what is passed. "
+                             f"Default {DEFAULT_PER_DIRECTION_BASIS_MIN_PAIRS}.")
     parser.add_argument("--bracket-flip-tol-ticks", type=float,
                         default=DEFAULT_BRACKET_FLIP_TOL_TICKS,
                         help="#1248: tolerance (ticks) when matching a realized move to a "
