@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -288,7 +289,9 @@ async def test_flat_resolve_before_dwell_keeps_halt_without_clear_audit_row():
     ex = _executor()
     strategy = _strategy()
     ex._copy_leg_halted[strategy.id] = "prior halt"
-    ex._copy_leg_halt_last_divergence[strategy.id] = 1e20
+    # Anchor to the real clock: time.monotonic() is boot-relative on Linux, so a
+    # literal sentinel would make the dwell arithmetic depend on host uptime.
+    ex._copy_leg_halt_last_divergence[strategy.id] = time.monotonic()
     ex._check_follower_divergence = AsyncMock(return_value=[])
     ex._last_follower_check_ok = True
     ex._last_follower_check_sim_net = 0
@@ -307,7 +310,7 @@ async def test_flat_resolve_after_dwell_clears_with_quiet_dwell_reason():
     ex = _executor()
     strategy = _strategy()
     ex._copy_leg_halted[strategy.id] = "prior halt"
-    ex._copy_leg_halt_last_divergence[strategy.id] = 0.0
+    ex._copy_leg_halt_last_divergence[strategy.id] = time.monotonic() - 7200.0
     ex._check_follower_divergence = AsyncMock(return_value=[])
     ex._last_follower_check_ok = True
     ex._last_follower_check_sim_net = 0
@@ -326,7 +329,7 @@ async def test_zero_clear_minutes_is_sticky_until_informative_resolve():
     ex = _executor()
     strategy = _strategy()
     ex._copy_leg_halted[strategy.id] = "prior halt"
-    ex._copy_leg_halt_last_divergence[strategy.id] = 0.0
+    ex._copy_leg_halt_last_divergence[strategy.id] = time.monotonic() - 7200.0
     ex._check_follower_divergence = AsyncMock(return_value=[])
     ex._last_follower_check_ok = True
     ex._last_follower_check_sim_net = 0
@@ -348,7 +351,7 @@ async def test_streak_ttl_resets_retained_incident_before_next_alert():
     strategy = _strategy()
     follower = strategy.follower_accounts[0]
     ex._follower_divergence_streak[(strategy.id, follower)] = 2
-    ex._follower_divergence_streak_ts[(strategy.id, follower)] = 0.0
+    ex._follower_divergence_streak_ts[(strategy.id, follower)] = time.monotonic() - 7200.0
 
     await _handle_fired(ex, strategy, ttl_minutes=1)
 
