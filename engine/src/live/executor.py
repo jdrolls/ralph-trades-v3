@@ -1336,13 +1336,20 @@ class StrategyExecutor:
 
         # Issue #1432: consecutive FIRED divergence alerts per (strategy_id, follower).
         self._follower_divergence_streak: dict[tuple[int, str], int] = {}
+        # Issue #1432: monotonic time of each pair's most recent fired alert.
+        self._follower_divergence_streak_ts: dict[tuple[int, str], float] = {}
         # Issue #1432: strategy_id -> human-readable halt reason. Presence == new entries
         # are halted for that seat. Cleared on the divergence resolve transition.
         self._copy_leg_halted: dict[int, str] = {}
+        # Issue #1432: monotonic time of a seat's most recent fired divergence.
+        self._copy_leg_halt_last_divergence: dict[int, float] = {}
         # Issue #1432: did the last _check_follower_divergence complete a real read?
         # `[]` from that detector means "no divergence" OR "CT read failed"; only a
         # successful read may disarm the copy-leg halt.
         self._last_follower_check_ok: bool = False
+        # Issue #1432: sim net from the last clean CT follower read. A zero net
+        # is non-informative: matching flats do not prove the copy leg is alive.
+        self._last_follower_check_sim_net: Optional[int] = None
 
         # V4.1.41 (issue #252 H3): Per-export-tick buffer for the
         # bar-export-short rollup. Filled by `_export_daily_bars_per_instrument`
@@ -2550,7 +2557,9 @@ class StrategyExecutor:
         saved_failures = dict(self._consecutive_failures)
         saved_pauses = dict(self._failure_pause_until)
         saved_follower_divergence_streak = dict(self._follower_divergence_streak)
+        saved_follower_divergence_streak_ts = dict(self._follower_divergence_streak_ts)
         saved_copy_leg_halted = dict(self._copy_leg_halted)
+        saved_copy_leg_halt_last_divergence = dict(self._copy_leg_halt_last_divergence)
         old_instruments = {s.instrument_id for s in self.strategies}
 
         # Rebuild strategy list from DB
@@ -2585,9 +2594,41 @@ class StrategyExecutor:
         for key, streak in saved_follower_divergence_streak.items():
             if key[0] in new_strategy_map:
                 self._follower_divergence_streak[key] = streak
+        for key, timestamp in saved_follower_divergence_streak_ts.items():
+            if key[0] in new_strategy_map:
+                self._follower_divergence_streak_ts[key] = timestamp
         for sid, reason in saved_copy_leg_halted.items():
             if sid in new_strategy_map:
                 self._copy_leg_halted[sid] = reason
+        for sid, timestamp in saved_copy_leg_halt_last_divergence.items():
+            if sid in new_strategy_map:
+                self._copy_leg_halt_last_divergence[sid] = timestamp
+        # Issue #1432: evict copy-leg state for seats that vanished from the reload,
+        # so a removed strategy cannot leave a latent halt or retained alert
+        # timestamp behind. PRUNE, never rebuild-from-snapshot: `load_strategies()`
+        # above is an await, and a concurrent follower-divergence task can arm a
+        # halt inside that window. Replacing the live dicts with the pre-await
+        # snapshot would silently discard that halt and re-open the entry gate.
+        self._follower_divergence_streak = {
+            key: streak
+            for key, streak in self._follower_divergence_streak.items()
+            if key[0] in new_strategy_map
+        }
+        self._follower_divergence_streak_ts = {
+            key: timestamp
+            for key, timestamp in self._follower_divergence_streak_ts.items()
+            if key[0] in new_strategy_map
+        }
+        self._copy_leg_halted = {
+            sid: reason
+            for sid, reason in self._copy_leg_halted.items()
+            if sid in new_strategy_map
+        }
+        self._copy_leg_halt_last_divergence = {
+            sid: timestamp
+            for sid, timestamp in self._copy_leg_halt_last_divergence.items()
+            if sid in new_strategy_map
+        }
 
         # Update IBKR instrument subscriptions
         new_instruments = {s.instrument_id for s in self.strategies}
@@ -5084,6 +5125,7 @@ class StrategyExecutor:
         first_read = await _read_nets()
         if first_read is None:
             self._last_follower_check_ok = False  # CT read failed; never disarm a halt.
+            self._last_follower_check_sim_net = None
             return []
         sim_pos, first_followers = first_read
 
@@ -5092,6 +5134,7 @@ class StrategyExecutor:
         ]
         if not candidates:
             self._last_follower_check_ok = True  # Clean CT read confirmed no divergence.
+            self._last_follower_check_sim_net = sim_pos
             return []
 
         # Anti-flap: reconfirm divergent followers after a short sleep. Re-read
@@ -5103,6 +5146,7 @@ class StrategyExecutor:
             # Couldn't reconfirm — be conservative, do not report. Next
             # poll cycle will try again.
             self._last_follower_check_ok = False  # Reconfirm CT read failed; keep any halt armed.
+            self._last_follower_check_sim_net = None
             return []
         sim_pos, second_followers = second_read
 
@@ -5112,6 +5156,7 @@ class StrategyExecutor:
             if second_pos != sim_pos:
                 divergences.append((acct, sim_pos, second_pos))
         self._last_follower_check_ok = True  # Both CT reads completed successfully.
+        self._last_follower_check_sim_net = sim_pos
         return divergences
 
     def _ensure_copy_leg_halt_state(self) -> None:
@@ -5120,8 +5165,14 @@ class StrategyExecutor:
         # test_executor_alert_dedup_wiring's __new__-constructed executors.
         if not hasattr(self, "_follower_divergence_streak"):
             self._follower_divergence_streak = {}
+        if not hasattr(self, "_follower_divergence_streak_ts"):
+            self._follower_divergence_streak_ts = {}
         if not hasattr(self, "_copy_leg_halted"):
             self._copy_leg_halted = {}
+        if not hasattr(self, "_copy_leg_halt_last_divergence"):
+            self._copy_leg_halt_last_divergence = {}
+        if not hasattr(self, "_last_follower_check_sim_net"):
+            self._last_follower_check_sim_net = None
 
     async def _handle_follower_divergences(
         self,
@@ -5161,6 +5212,7 @@ class StrategyExecutor:
 
         from src.config import get_settings
         from src.live._alert_dedup import should_fire
+        import time
         self._ensure_copy_leg_halt_state()
         settings = get_settings()
         instrument = strategy.live_instrument_id or strategy.instrument_id
@@ -5182,8 +5234,21 @@ class StrategyExecutor:
             # suppressed by the 30-min Postgres dedup window. A persistent dead
             # copy leg then halts fresh source entries without touching exits.
             key = (strategy.id, follower)
+            now = time.monotonic()
+            ttl_minutes = getattr(
+                settings, "ralph_follower_divergence_streak_ttl_minutes", 180
+            )
+            prior = self._follower_divergence_streak_ts.get(key)
+            if (
+                ttl_minutes > 0
+                and prior is not None
+                and now - prior > ttl_minutes * 60
+            ):
+                self._follower_divergence_streak.pop(key, None)
             streak = self._follower_divergence_streak.get(key, 0) + 1
             self._follower_divergence_streak[key] = streak
+            self._follower_divergence_streak_ts[key] = now
+            self._copy_leg_halt_last_divergence[strategy.id] = now
             halt_streak = getattr(settings, "ralph_follower_divergence_halt_streak", 3)
             if (
                 halt_streak > 0
@@ -10373,10 +10438,19 @@ class StrategyExecutor:
                 for key, streak in self._follower_divergence_streak.items()
                 if key[0] != strategy.id
             }
+            self._follower_divergence_streak_ts = {
+                key: timestamp
+                for key, timestamp in self._follower_divergence_streak_ts.items()
+                if key[0] != strategy.id
+            }
             self._copy_leg_halted.pop(strategy.id, None)
+            self._copy_leg_halt_last_divergence.pop(strategy.id, None)
             return
 
         divergences = await self._check_follower_divergence(strategy)
+        sim_net = getattr(self, "_last_follower_check_sim_net", None)
+        read_ok = getattr(self, "_last_follower_check_ok", False)
+        informative = read_ok and sim_net not in (None, 0)
         # The set of follower accounts currently divergent for this strategy.
         now_divergent_followers = {follower for follower, _, _ in divergences}
 
@@ -10405,26 +10479,63 @@ class StrategyExecutor:
                 )
                 await acknowledge("follower_divergence", subject_id)
                 self._follower_divergence_active.discard((strategy.id, follower))
-                self._follower_divergence_streak.pop((strategy.id, follower), None)
+                if informative:
+                    self._follower_divergence_streak.pop((strategy.id, follower), None)
+                    self._follower_divergence_streak_ts.pop((strategy.id, follower), None)
 
         # Issue #1432: an unread/failed CT poll must not disarm the halt; the
-        # next successful poll will clear it if the divergence is genuinely gone.
+        # next successful, informative poll will clear it if the divergence is
+        # genuinely gone. A matching flat read proves nothing about the copy leg.
         # The pre-existing acknowledge(...) dedup-reset path above has the same
         # blind spot, but changing it alters #783/#252 dedup behavior and is
         # deliberately out of scope here. A multi-follower seat remains halted
         # until ALL followers are clear.
+        clear_reason: Optional[str] = None
         if (
             not now_divergent_followers
-            and getattr(self, "_last_follower_check_ok", False)
+            and read_ok
             and strategy.id in self._copy_leg_halted
         ):
+            import time
+
+            try:
+                from src.config import get_settings
+                settings = get_settings()
+                clear_minutes = getattr(
+                    settings, "ralph_follower_divergence_halt_clear_minutes", 60
+                )
+            except Exception:
+                # The import itself must sit inside the guard: a config-module
+                # failure here would otherwise propagate out of a clean-read
+                # clear path that previously imported nothing, aborting the whole
+                # per-strategy tracking pass instead of falling back.
+                clear_minutes = 60
+            now_mono = time.monotonic()
+            # An armed halt ALWAYS gets a timestamp when it arms, and reload
+            # prunes the two together — but if the pair is ever out of sync, the
+            # dwell must still be able to elapse. Backfill once (starting the
+            # dwell now) rather than defaulting inline, which would re-anchor to
+            # "now" on every poll and wedge the seat halted forever.
+            if strategy.id not in self._copy_leg_halt_last_divergence:
+                self._copy_leg_halt_last_divergence[strategy.id] = now_mono
+            dwell_elapsed = (
+                clear_minutes > 0
+                and now_mono - self._copy_leg_halt_last_divergence[strategy.id]
+                >= clear_minutes * 60
+            )
+            if informative:
+                clear_reason = "divergence_resolved"
+            elif dwell_elapsed:
+                clear_reason = "divergence_quiet_dwell"
+
+        if clear_reason is not None:
             reason = self._copy_leg_halted.pop(strategy.id)
             resolved_follower_accounts = ",".join(sorted(resolved_followers)) or reason
             instrument = strategy.live_instrument_id or strategy.instrument_id
             log.warning(
-                "copy_leg_halt_cleared: strategy_id=%d instrument=%s prior=%s "
+                "copy_leg_halt_cleared: strategy_id=%d instrument=%s prior=%s reason=%s "
                 "— new entries re-enabled",
-                strategy.id, instrument, reason,
+                strategy.id, instrument, reason, clear_reason,
             )
             self._record_rejection_event(
                 event_type="follower_divergence_halt",
@@ -10432,7 +10543,7 @@ class StrategyExecutor:
                 sim_account=strategy.broker_account_name,
                 follower_account=resolved_follower_accounts,
                 instrument=instrument,
-                reason="divergence_resolved",
+                reason=clear_reason,
                 action_taken="halt_cleared",
             )
             asyncio.ensure_future(
