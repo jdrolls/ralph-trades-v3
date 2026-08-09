@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import { CAMPAIGN_ACTIVATION_MODES, type ActivationState } from '../campaign_activation_controls.ts';
 import {
-  drillOutcome, evaluateArmed, evaluateAuthorityGranted, evaluateAuthorityRevoked, evaluateBaseline,
+  backfillAbortedSteps, drillOutcome, evaluateArmed, evaluateAuthorityGranted, evaluateAuthorityRevoked, evaluateBaseline,
   evaluateCanaryBlastRadius, evaluateRollback, expectedRefusalMessage, probeActivationCapability, type DrillStep,
+  pageBeforePersistingReceipt,
 } from '../campaign_activation_drill.ts';
 
 function states(enabled: readonly string[] = ['catalog_report_only', 'controller_observe_only']): ActivationState[] {
@@ -123,5 +124,28 @@ describe('#1100 campaign activation drill proof', () => {
     expect(drillOutcome([...allOk, allOk[0]], true)).toEqual({ outcome: 'failed', failure_reason: 'incomplete_step_ledger' });
     expect(drillOutcome([{ ...allOk[0], ok: false, reason: 'registry_incomplete' }, ...allOk.slice(1)], false))
       .toEqual({ outcome: 'failed_unreverted', failure_reason: 'unreverted:observe_only_baseline:registry_incomplete' });
+  });
+
+  test('labels every post-abort ledger entry without asserting an unobserved rollback state', () => {
+    const steps = allOk.slice(0, 4);
+    backfillAbortedSteps(steps, new Error('reverse-check table unavailable'));
+    expect(steps.slice(4).map((entry) => `${entry.id}:${entry.reason}`)).toEqual([
+      'rolled_back_to_baseline:drill_aborted_before_step',
+      'bounded_write_authority_revoked:drill_aborted_before_step',
+    ]);
+    expect(steps.map((entry) => entry.reason)).not.toContain('state_not_restored');
+    expect(steps[4].evidence).toMatchObject({ error: 'reverse-check table unavailable', unrestored_modes: [] });
+  });
+
+  test('pages an unreverted drill before a failed receipt write and preserves that write failure', async () => {
+    const events: string[] = [];
+    const outcome = { outcome: 'failed_unreverted' as const, failure_reason: 'unreverted:registry_not_restored' };
+    await expect(pageBeforePersistingReceipt(outcome, 'controller_bounded_write', { outcome: outcome.outcome }, async () => {
+      events.push('page');
+    }, async () => {
+      events.push('persist');
+      throw new Error('database disconnected');
+    })).rejects.toThrow('database disconnected');
+    expect(events).toEqual(['page', 'persist']);
   });
 });

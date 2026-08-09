@@ -931,7 +931,8 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
   });
 
   test('accepts a fresh passed drill that proves at least the armed stage', async () => {
-    const receipt = { id: 1, outcome: 'passed', drilled_stage: 3, finished_at: now.toISOString(), steps: drillSteps() };
+    // PostgreSQL bigint values arrive as strings through this route.
+    const receipt = { id: 1, outcome: 'passed', drilled_stage: 3, finished_at: now.toISOString(), steps: drillSteps(), enable_transition_id: '7', rollback_transition_id: '8' };
     const body = await campaign(healthyResponses({ activationDrill: [receipt] }));
     expect(body.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven')).toMatchObject({ ok: true,
       evidence: { reason: 'ok', proven_stage: 3, armed_stage: 2 } });
@@ -939,7 +940,7 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
   });
 
   test('fails closed for stale, unreverted, under-proven, and future drill receipts', async () => {
-    const passed = { id: 1, outcome: 'passed', drilled_stage: 3, finished_at: now.toISOString(), steps: drillSteps() };
+    const passed = { id: 1, outcome: 'passed', drilled_stage: 3, finished_at: now.toISOString(), steps: drillSteps(), enable_transition_id: 7, rollback_transition_id: 8 };
     const stale = await campaign(healthyResponses({ activationDrill: [{ ...passed, finished_at: new Date(now.getTime() - 91 * 86_400_000).toISOString() }] }));
     expect(stale.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven')).toMatchObject({ ok: false, evidence: { reason: 'drill_receipt_stale' } });
     expect(stale.slo.stop_conditions).toContain('activation_reversibility_drill_proven');
@@ -975,6 +976,19 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
     const duplicatedStep = await campaign(healthyResponses({ activationDrill: [{ ...base, steps: [...drillSteps(), { id: 'bounded_write_authority_revoked', ok: true, reason: 'ok', evidence: {} }] }] }));
     expect(duplicatedStep.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven'))
       .toMatchObject({ ok: false, evidence: { reason: 'drill_proof_missing_capability_steps', unproven_steps: ['bounded_write_authority_revoked'] } });
+  });
+
+  test.each([
+    ['a null enable link', { enable_transition_id: null, rollback_transition_id: 8 }],
+    ['equal links', { enable_transition_id: 7, rollback_transition_id: 7 }],
+    ['a zero link', { enable_transition_id: 0, rollback_transition_id: 8 }],
+    ['a negative link', { enable_transition_id: -1, rollback_transition_id: 8 }],
+    ['a non-numeric link', { enable_transition_id: 'abc', rollback_transition_id: 8 }],
+  ])('blocks a passed receipt with %s', async (_label, links) => {
+    const receipt = { id: 1, outcome: 'passed', drilled_stage: 3, finished_at: now.toISOString(), steps: drillSteps(), ...links };
+    const body = await campaign(healthyResponses({ activationDrill: [receipt] }));
+    expect(body.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven'))
+      .toMatchObject({ ok: false, evidence: { reason: 'drill_receipt_missing_transition_link', ...links } });
   });
 });
 

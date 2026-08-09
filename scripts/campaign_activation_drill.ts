@@ -149,6 +149,35 @@ export function drillOutcome(steps: readonly DrillStep[], reverted: boolean): { 
   return failed ? { outcome: 'failed', failure_reason: `${failed.id}:${failed.reason}` } : { outcome: 'passed', failure_reason: null };
 }
 
+/** Backfilled entries mean execution stopped before their checks ran; they do not
+ * claim a production-state verdict that the drill did not observe. */
+export function backfillAbortedSteps(steps: DrillStep[], error: Error | null): void {
+  if (error === null) return;
+  while (steps.length < STEP_IDS.length) {
+    const id = STEP_IDS[steps.length];
+    steps.push(step(id, false, 'drill_aborted_before_step', {
+      error: error.message,
+      ...(id === 'rolled_back_to_baseline' ? { unrestored_modes: [] } : {}),
+    }));
+  }
+}
+
+/** Page before persistence because the receipt database can be the failed dependency.
+ * The receipt payload is deliberately emitted to stderr if that persistence fails. */
+export async function pageBeforePersistingReceipt<T>(
+  outcome: ReturnType<typeof drillOutcome>, mode: string, receiptPayload: Record<string, unknown>,
+  page: (outcome: ReturnType<typeof drillOutcome>, mode: string) => Promise<void>, persist: () => Promise<T>,
+): Promise<T> {
+  await page(outcome, mode);
+  try {
+    return await persist();
+  } catch (caught) {
+    const error = caught instanceof Error ? caught : new Error(String(caught));
+    process.stderr.write(`${JSON.stringify({ receipt_unpersisted: receiptPayload, persistence_error: error.message })}\n`);
+    throw caught;
+  }
+}
+
 function option(name: string): string | undefined {
   const inline = process.argv.find((argument) => argument.startsWith(`${name}=`));
   if (inline) return inline.slice(name.length + 1);
@@ -259,26 +288,30 @@ async function run(sql: postgres.Sql): Promise<number> {
     }
     try { finalStates = await loadActivationStates(sql); } catch (caught) { error ??= caught instanceof Error ? caught : new Error(String(caught)); }
   }
-  if (steps.length === 1 && error) steps.push(step('bounded_write_armed', false, 'transition_receipt_malformed', { error: error.message }));
-  if (steps.length === 2 && error) steps.push(step('bounded_write_authority_granted', false, 'authority_not_granted_while_armed', { error: error.message }));
-  if (steps.length === 3 && error) steps.push(step('canary_blast_radius_verified', false, 'unexpected_transition_count', { error: error.message }));
-  if (steps.length === 4 && error) steps.push(step('rolled_back_to_baseline', false, 'state_not_restored', { error: error.message, unrestored_modes: [] }));
-  if (steps.length === 5 && error) steps.push(step('bounded_write_authority_revoked', false, 'authority_still_granted_after_rollback', { error: error.message }));
+  backfillAbortedSteps(steps, error);
   let reverted = false;
   if (finalStates) {
     try { reverted = JSON.stringify(modeMap(finalStates)) === JSON.stringify(modeMap(baseline)) && activationStateMap(finalStates).get(mode) === false; } catch { reverted = false; }
   }
   const outcome = drillOutcome(steps, reverted);
-  const rows = await sql<Record<string, unknown>[]>`INSERT INTO campaign_activation_drill_runs(
-    started_at,finished_at,actor,git_head,drilled_mode,drilled_stage,outcome,baseline_states,final_states,steps,
-    enable_transition_id,rollback_transition_id,canary_evidence,failure_reason
-  ) VALUES (${startedAt.toISOString()},now(),${actor},${gitHead()},${mode},${drilledStage},${outcome.outcome},${sql.json(baseline)},
-    ${finalStates === null ? null : sql.json(finalStates)},${sql.json(steps)},${positiveInteger(enableTransition?.transition_id)},
-    ${positiveInteger(rollbackTransition?.transition_id)},${canaryEvidence === null ? null : sql.json(canaryEvidence)},${outcome.failure_reason})
-  RETURNING *`;
-  if (rows.length !== 1) throw new Error('invalid activation drill receipt');
+  const receiptPayload = {
+    started_at: startedAt.toISOString(), actor, git_head: gitHead(), drilled_mode: mode, drilled_stage: drilledStage,
+    outcome: outcome.outcome, baseline_states: baseline, final_states: finalStates, steps,
+    enable_transition_id: positiveInteger(enableTransition?.transition_id), rollback_transition_id: positiveInteger(rollbackTransition?.transition_id),
+    canary_evidence: canaryEvidence, failure_reason: outcome.failure_reason,
+  };
+  const rows = await pageBeforePersistingReceipt(outcome, mode, receiptPayload, pageUnreverted, async () => {
+    const persisted = await sql<Record<string, unknown>[]>`INSERT INTO campaign_activation_drill_runs(
+      started_at,finished_at,actor,git_head,drilled_mode,drilled_stage,outcome,baseline_states,final_states,steps,
+      enable_transition_id,rollback_transition_id,canary_evidence,failure_reason
+    ) VALUES (${receiptPayload.started_at},now(),${receiptPayload.actor},${receiptPayload.git_head},${receiptPayload.drilled_mode},${receiptPayload.drilled_stage},${receiptPayload.outcome},${sql.json(receiptPayload.baseline_states)},
+      ${receiptPayload.final_states === null ? null : sql.json(receiptPayload.final_states)},${sql.json(receiptPayload.steps)},${receiptPayload.enable_transition_id},
+      ${receiptPayload.rollback_transition_id},${receiptPayload.canary_evidence === null ? null : sql.json(receiptPayload.canary_evidence)},${receiptPayload.failure_reason})
+    RETURNING *`;
+    if (persisted.length !== 1) throw new Error('invalid activation drill receipt');
+    return persisted;
+  });
   process.stdout.write(JSON.stringify({ receipt: rows[0] }, null, 2) + '\n');
-  await pageUnreverted(outcome, mode);
   return outcome.outcome === 'passed' ? 0 : 1;
 }
 
