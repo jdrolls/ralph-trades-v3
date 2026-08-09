@@ -392,3 +392,73 @@ async def test_reload_preserves_new_halt_state_only_for_surviving_strategies():
 
     assert ex._follower_divergence_streak_ts == {(803, "BX-A"): 10.0}
     assert ex._copy_leg_halt_last_divergence == {803: 30.0}
+
+
+@pytest.mark.asyncio
+async def test_reload_keeps_a_halt_armed_during_the_load_strategies_await():
+    """A halt armed by a concurrent task inside the reload await must survive.
+
+    `_reload_strategies` snapshots state, then awaits `load_strategies()`. A
+    follower-divergence task can arm a halt inside that window. Rebuilding the
+    dicts from the pre-await snapshot would silently drop that halt and re-open
+    the entry gate on a seat whose mirror leg is dead — so reload PRUNES.
+    """
+    ex = _executor()
+    ex.strategies = [_strategy(803)]
+    ex._pending_orders = []
+    ex._consecutive_failures = {}
+    ex._failure_pause_until = {}
+    ex.md_feed = SimpleNamespace(
+        subscribe_instrument=AsyncMock(return_value=True),
+        unsubscribe_instrument=MagicMock(),
+    )
+    ex._reconcile_positions = AsyncMock()
+
+    async def _load_and_arm_midway() -> None:
+        # The yield is the whole point: it models the real await inside
+        # load_strategies() during which another task can arm the halt.
+        await asyncio.sleep(0)
+        ex._copy_leg_halted[803] = "armed mid-reload"
+        ex._copy_leg_halt_last_divergence[803] = time.monotonic()
+        ex._follower_divergence_streak[(803, "BX-A")] = 3
+        ex._follower_divergence_streak_ts[(803, "BX-A")] = time.monotonic()
+        ex.strategies = [_strategy(803)]
+
+    ex.load_strategies = AsyncMock(side_effect=_load_and_arm_midway)
+
+    await ex._reload_strategies()
+
+    assert ex._copy_leg_halted.get(803) == "armed mid-reload"
+    assert 803 in ex._copy_leg_halt_last_divergence
+    assert ex._follower_divergence_streak.get((803, "BX-A")) == 3
+
+
+@pytest.mark.asyncio
+async def test_armed_halt_without_a_timestamp_backfills_instead_of_wedging():
+    """A missing dwell anchor must start the dwell, not re-anchor every poll."""
+    ex = _executor()
+    strategy = _strategy()
+    ex._copy_leg_halted[strategy.id] = "prior halt"
+    ex._copy_leg_halt_last_divergence.clear()
+    ex._check_follower_divergence = AsyncMock(return_value=[])
+    ex._last_follower_check_ok = True
+    ex._last_follower_check_sim_net = 0
+    settings = SimpleNamespace(ralph_follower_divergence_halt_clear_minutes=60)
+
+    with patch("src.config.get_settings", return_value=settings):
+        await ex._check_and_track_follower_divergences(strategy)
+    # Backfilled, halt held (dwell has not elapsed yet).
+    assert strategy.id in ex._copy_leg_halted
+    anchor = ex._copy_leg_halt_last_divergence[strategy.id]
+
+    # A later poll must NOT re-anchor — otherwise the seat stays halted forever.
+    with patch("src.config.get_settings", return_value=settings):
+        await ex._check_and_track_follower_divergences(strategy)
+    assert ex._copy_leg_halt_last_divergence[strategy.id] == anchor
+
+    # Once that anchor ages past the dwell, the halt releases.
+    ex._copy_leg_halt_last_divergence[strategy.id] = time.monotonic() - 7200.0
+    with patch("src.config.get_settings", return_value=settings):
+        await ex._check_and_track_follower_divergences(strategy)
+    await asyncio.sleep(0)
+    assert strategy.id not in ex._copy_leg_halted

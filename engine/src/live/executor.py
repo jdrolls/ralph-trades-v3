@@ -2566,13 +2566,6 @@ class StrategyExecutor:
         await self.load_strategies()
 
         new_strategy_map = {s.id: s for s in self.strategies}
-        # Reload keeps only state belonging to seats that still exist.  Rebuild
-        # these maps from the snapshots below so removed strategy IDs cannot
-        # leave a latent halt or retained alert timestamp behind.
-        self._follower_divergence_streak = {}
-        self._follower_divergence_streak_ts = {}
-        self._copy_leg_halted = {}
-        self._copy_leg_halt_last_divergence = {}
 
         # Restore pending orders — update strategy references
         restored_pending = []
@@ -2610,6 +2603,32 @@ class StrategyExecutor:
         for sid, timestamp in saved_copy_leg_halt_last_divergence.items():
             if sid in new_strategy_map:
                 self._copy_leg_halt_last_divergence[sid] = timestamp
+        # Issue #1432: evict copy-leg state for seats that vanished from the reload,
+        # so a removed strategy cannot leave a latent halt or retained alert
+        # timestamp behind. PRUNE, never rebuild-from-snapshot: `load_strategies()`
+        # above is an await, and a concurrent follower-divergence task can arm a
+        # halt inside that window. Replacing the live dicts with the pre-await
+        # snapshot would silently discard that halt and re-open the entry gate.
+        self._follower_divergence_streak = {
+            key: streak
+            for key, streak in self._follower_divergence_streak.items()
+            if key[0] in new_strategy_map
+        }
+        self._follower_divergence_streak_ts = {
+            key: timestamp
+            for key, timestamp in self._follower_divergence_streak_ts.items()
+            if key[0] in new_strategy_map
+        }
+        self._copy_leg_halted = {
+            sid: reason
+            for sid, reason in self._copy_leg_halted.items()
+            if sid in new_strategy_map
+        }
+        self._copy_leg_halt_last_divergence = {
+            sid: timestamp
+            for sid, timestamp in self._copy_leg_halt_last_divergence.items()
+            if sid in new_strategy_map
+        }
 
         # Update IBKR instrument subscriptions
         new_instruments = {s.instrument_id for s in self.strategies}
@@ -10477,20 +10496,31 @@ class StrategyExecutor:
             and read_ok
             and strategy.id in self._copy_leg_halted
         ):
-            from src.config import get_settings
             import time
 
             try:
+                from src.config import get_settings
                 settings = get_settings()
                 clear_minutes = getattr(
                     settings, "ralph_follower_divergence_halt_clear_minutes", 60
                 )
             except Exception:
+                # The import itself must sit inside the guard: a config-module
+                # failure here would otherwise propagate out of a clean-read
+                # clear path that previously imported nothing, aborting the whole
+                # per-strategy tracking pass instead of falling back.
                 clear_minutes = 60
+            now_mono = time.monotonic()
+            # An armed halt ALWAYS gets a timestamp when it arms, and reload
+            # prunes the two together — but if the pair is ever out of sync, the
+            # dwell must still be able to elapse. Backfill once (starting the
+            # dwell now) rather than defaulting inline, which would re-anchor to
+            # "now" on every poll and wedge the seat halted forever.
+            if strategy.id not in self._copy_leg_halt_last_divergence:
+                self._copy_leg_halt_last_divergence[strategy.id] = now_mono
             dwell_elapsed = (
                 clear_minutes > 0
-                and time.monotonic()
-                - self._copy_leg_halt_last_divergence.get(strategy.id, time.monotonic())
+                and now_mono - self._copy_leg_halt_last_divergence[strategy.id]
                 >= clear_minutes * 60
             )
             if informative:
