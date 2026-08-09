@@ -64,6 +64,10 @@ function activationModes(armed = 2, extraEnabled: string[] = []) {
     enabled: index < armed || extraEnabled.includes(mode),
     updated_at: now.toISOString(), updated_by: 'migration:#1240', rollback_procedure: 'disable via campaign_activation_controls.ts disable' }));
 }
+const drillSteps = (overrides: Record<string, boolean> = {}) => [
+  'observe_only_baseline', 'bounded_write_armed', 'bounded_write_authority_granted',
+  'canary_blast_radius_verified', 'rolled_back_to_baseline', 'bounded_write_authority_revoked',
+].map((id) => ({ id, ok: overrides[id] ?? true, reason: 'ok', evidence: {} }));
 const canaryCheck = (ok = true, extra: Record<string, unknown> = {}) => ({
   id: 'canary_expected_commit_and_canary_first_verified', blocking: true, ok,
   evidence: { result: ok ? 'pass' : 'fail', feature_name: 'exec-fidelity', expected_commit: 'abc1234def',
@@ -927,7 +931,7 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
   });
 
   test('accepts a fresh passed drill that proves at least the armed stage', async () => {
-    const receipt = { id: 1, outcome: 'passed', drilled_stage: 3, finished_at: now.toISOString() };
+    const receipt = { id: 1, outcome: 'passed', drilled_stage: 3, finished_at: now.toISOString(), steps: drillSteps() };
     const body = await campaign(healthyResponses({ activationDrill: [receipt] }));
     expect(body.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven')).toMatchObject({ ok: true,
       evidence: { reason: 'ok', proven_stage: 3, armed_stage: 2 } });
@@ -935,7 +939,7 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
   });
 
   test('fails closed for stale, unreverted, under-proven, and future drill receipts', async () => {
-    const passed = { id: 1, outcome: 'passed', drilled_stage: 3, finished_at: now.toISOString() };
+    const passed = { id: 1, outcome: 'passed', drilled_stage: 3, finished_at: now.toISOString(), steps: drillSteps() };
     const stale = await campaign(healthyResponses({ activationDrill: [{ ...passed, finished_at: new Date(now.getTime() - 91 * 86_400_000).toISOString() }] }));
     expect(stale.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven')).toMatchObject({ ok: false, evidence: { reason: 'drill_receipt_stale' } });
     expect(stale.slo.stop_conditions).toContain('activation_reversibility_drill_proven');
@@ -950,6 +954,27 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
     const futureCheck = future.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven');
     expect(futureCheck).toMatchObject({ ok: false, evidence: { reason: 'drill_finished_at_in_future' } });
     expect(futureCheck.evidence.reason).not.toBe('drill_receipt_stale');
+  });
+
+  test('requires the six successful capability-ledger claims from a passed drill receipt', async () => {
+    const base = { id: 1, outcome: 'passed', drilled_stage: 3, finished_at: now.toISOString() };
+    const legacy = await campaign(healthyResponses({ activationDrill: [base] }));
+    const legacyCheck = legacy.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven');
+    expect(legacyCheck).toMatchObject({ ok: false, evidence: { reason: 'drill_proof_missing_capability_steps' } });
+    expect(legacyCheck.evidence.unproven_steps.length).toBeGreaterThan(0);
+    expect(legacy.slo.stop_conditions).toContain('activation_reversibility_drill_proven');
+
+    const empty = await campaign(healthyResponses({ activationDrill: [{ ...base, steps: [] }] }));
+    expect(empty.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven'))
+      .toMatchObject({ ok: false, evidence: { reason: 'drill_proof_missing_capability_steps' } });
+
+    const failedRevocation = await campaign(healthyResponses({ activationDrill: [{ ...base, steps: drillSteps({ bounded_write_authority_revoked: false }) }] }));
+    expect(failedRevocation.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven'))
+      .toMatchObject({ ok: false, evidence: { reason: 'drill_proof_missing_capability_steps' } });
+
+    const duplicatedStep = await campaign(healthyResponses({ activationDrill: [{ ...base, steps: [...drillSteps(), { id: 'bounded_write_authority_revoked', ok: true, reason: 'ok', evidence: {} }] }] }));
+    expect(duplicatedStep.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven'))
+      .toMatchObject({ ok: false, evidence: { reason: 'drill_proof_missing_capability_steps', unproven_steps: ['bounded_write_authority_revoked'] } });
   });
 });
 

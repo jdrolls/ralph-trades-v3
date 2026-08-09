@@ -241,23 +241,41 @@ DATABASE_URL="$DATABASE_URL" bun scripts/campaign_activation_drill.ts run \
 
 Use `--mode controller_bounded_write` to state the target explicitly (it is the default), or
 `--dry-run` to evaluate and print only the observe-only baseline; dry-run makes no change and writes no receipt.
-The runner performs four recorded steps:
+The runner performs six recorded steps:
 
 1. `observe_only_baseline`: the registry is complete, the mode is disabled, and it is exactly the next stage.
 2. `bounded_write_armed`: the enable transition is recorded and advances the contiguous armed stage.
-3. `canary_blast_radius_verified`: exactly the planned mode changes and exactly one transition is appended.
-4. `rolled_back_to_baseline`: the linked rollback transition restores every mode, not merely the drilled one.
+3. `bounded_write_authority_granted`: the **real** production gate (`assertPlannerModeActivated`) grants the
+   drilled stage's planner authority while it is armed.
+4. `canary_blast_radius_verified`: exactly the planned mode changes, exactly one transition is appended, and
+   the next planner stage up is still refused — the grant's blast radius is exactly one capability.
+5. `rolled_back_to_baseline`: the linked rollback transition restores every mode, not merely the drilled one.
+6. `bounded_write_authority_revoked`: the same production gate now refuses, **with its own disabled-mode
+   message**. This is the negative control: a gate that always granted would pass steps 1–5 unchanged.
+
+Steps 3, 4, and 6 execute the production gate rather than reimplementing it, so the drill proves the
+*authority* the stage confers was granted and withdrawn — not merely that a boolean column moved. Step 6
+demands the exact refusal string because a registry-integrity fault (`missing activation mode …`) also makes
+the gate throw; accepting any throw would let a broken registry impersonate a successful revocation.
 
 Step reasons are `ok`, `registry_incomplete`, `drilled_mode_already_enabled`,
 `armed_stage_not_immediately_below_drilled_stage`, `transition_not_recorded`,
 `transition_receipt_malformed`, `armed_stage_did_not_advance`, `unexpected_modes_changed`,
-`drilled_mode_unchanged`, `unexpected_transition_count`, `rollback_not_linked_to_enable`,
-`rollback_transition_missing`, `rollback_transition_malformed`, and `state_not_restored`.
+`drilled_mode_unchanged`, `unexpected_transition_count`, `canary_blast_radius_exceeded`,
+`higher_stage_refusal_misattributed`, `no_higher_stage_capability_probe`, `rollback_not_linked_to_enable`,
+`rollback_transition_missing`, `rollback_transition_malformed`, `state_not_restored`,
+`authority_not_granted_while_armed`, `authority_probe_inconsistent`,
+`authority_still_granted_after_rollback`, `authority_refusal_misattributed`, and
+`no_capability_probe_for_mode`.
 
 The receipt records the actor, git head, drilled mode/stage, baseline and final state arrays, full step ledger,
 enable and rollback transition IDs, latest reverse-check context, outcome, and failure reason. It is append-only.
 The campaign SLO's blocking `activation_reversibility_drill_proven` check requires the latest receipt to pass,
-be no more than 90 days old, and prove at least the currently armed stage.
+be no more than 90 days old, prove at least the currently armed stage, and carry each of the six required step
+ids exactly once with `ok:true`. That last clause reads the receipt's own evidence ledger rather than a version
+number the producer asserts about itself: a receipt written by an older drill build made a weaker claim, so it
+is reported `drill_proof_missing_capability_steps` with `unproven_steps` naming the claims it never made
+(absent, duplicated, or failed).
 
 The drill is self-reverting: rollback runs in a `finally` block and state is freshly reloaded before declaring it
 restored. If it cannot restore the registry, it records `failed_unreverted` and pages at WARNING severity.
@@ -272,6 +290,12 @@ First execution against the production registry, which until this run had **zero
 | `id=1` | `failed` | 3 | enable `1`, rollback `2` | `rolled_back_to_baseline:rollback_not_linked_to_enable` — the step asserted `rolled_back_from` against `set_campaign_activation_mode`'s receipt, which never returns that column. The registry was still restored exactly. |
 | `id=2` | `passed` | 3 | enable `3` → rollback `4` | After reading the link from the persisted `campaign_activation_transitions` row. |
 | `id=3` | `passed` | 3 | enable `5` → rollback `6` | Re-run at the fix commit so `git_head` names the code that produced the pass. |
+| `id=4` | `passed` | 3 | enable `7` → rollback `8` | 2026-08-09. First run of the six-step build; all three capability probes recorded the production gate's own messages. |
+
+Receipts `id=1..3` predate the capability steps, so the current SLO check reports them
+`drill_proof_missing_capability_steps` with `unproven_steps = [bounded_write_authority_granted,
+bounded_write_authority_revoked]`. They are retained, not rewritten — an older receipt is weaker evidence, not
+false evidence.
 
 Every run finished with `controller_bounded_write` disabled and the registry map byte-identical to
 its baseline; `armed_stage` returned to 2. The append-only guarantee is enforced twice — `ralph`

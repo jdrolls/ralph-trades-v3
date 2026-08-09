@@ -134,7 +134,7 @@ router.get('/api/forward-test/campaign', async (c) => {
         FROM campaign_activation_transitions ORDER BY transitioned_at DESC,id DESC LIMIT 50`,
       // finished_at is cast to text so the projection reads an ISO-8601 UTC string, not
       // the driver's locale-formatted Date — an evidence field must not depend on server locale.
-      sql`SELECT id,actor,git_head,drilled_mode,drilled_stage,outcome,finished_at::text,
+      sql`SELECT id,actor,git_head,drilled_mode,drilled_stage,outcome,finished_at::text,steps,
         enable_transition_id,rollback_transition_id,failure_reason
         FROM campaign_activation_drill_runs ORDER BY finished_at DESC NULLS LAST,id DESC LIMIT 1`,
     ]) as any[];

@@ -72,10 +72,13 @@ export function armedStage(states: ReadonlyMap<CampaignActivationMode, boolean>)
   return armed;
 }
 
+export const activationDisabledMessage = (mode: CampaignActivationMode): string =>
+  `activation mode ${mode} is disabled; enable it via scripts/campaign_activation_controls.ts enable`;
+
 export function assertActivationEnabled(states: readonly ActivationState[], mode: string): void {
   const knownMode = assertKnownActivationMode(mode);
   if (!activationStateMap(states).get(knownMode)) {
-    throw new Error(`activation mode ${knownMode} is disabled; enable it via scripts/campaign_activation_controls.ts enable`);
+    throw new Error(activationDisabledMessage(knownMode));
   }
 }
 
