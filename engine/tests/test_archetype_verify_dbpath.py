@@ -75,6 +75,13 @@ _DDL = [
         t1_count INTEGER,
         t2_count INTEGER,
         regime_buckets_covered INTEGER,
+        -- #1517: the label identities behind the count. Declared `text` here for the same
+        -- reason the migration declares it `text` in Postgres — a `jsonb` column written
+        -- through the repo's CAST-AS-jsonb bind pattern evaluates to the INTEGER 0 under
+        -- SQLite, which would make this hermetic test silently stop proving anything.
+        -- (No colon-prefixed token in this comment: SQLAlchemy text() parses one as a
+        -- bind parameter even inside a SQL comment and the whole DDL then fails to run.)
+        regime_buckets_seen TEXT,
         last_signal_time TEXT
     )
     """,
@@ -111,7 +118,8 @@ _DDL = [
         inherited_status TEXT,
         inherit_reason TEXT,
         gold_gated INTEGER DEFAULT 0,
-        soak_outcome TEXT
+        soak_outcome TEXT,
+        seat_regime_labels TEXT
     )
     """,
 ]
@@ -129,13 +137,16 @@ def _winner(wid, instrument, stype="donchian", sl_ticks=10, edge="edge_validated
 
 def _seat(sid, wid, role="bench", matched=10, t1=10, t0=0, t2=0,
           contract_size=1.0, execution_status="verifying", regimes=2,
-          is_enabled=True, inherited_status=None):
+          is_enabled=True, inherited_status=None, regime_labels=None):
     return {
         "id": sid, "role": role, "is_enabled": is_enabled,
         "execution_status": execution_status, "inherited_status": inherited_status,
         "contract_size": contract_size, "winner_id": wid,
         "matched_trades": matched, "t0_count": t0, "t1_count": t1,
         "t2_count": t2, "regime_buckets_covered": regimes,
+        # #1517: default None reproduces pre-migration evidence, which every existing
+        # test in this file relies on staying verdict-identical.
+        "regime_buckets_seen": regime_labels,
     }
 
 
@@ -163,9 +174,9 @@ def _seed(db, winners, seats):
     for s in seats:
         db.execute(text(
             "INSERT INTO live_strategies (id, role, is_enabled, execution_status, inherited_status, contract_size, winner_id, "
-            "matched_trades, t0_count, t1_count, t2_count, regime_buckets_covered) VALUES "
+            "matched_trades, t0_count, t1_count, t2_count, regime_buckets_covered, regime_buckets_seen) VALUES "
             "(:id, :role, :is_enabled, :execution_status, :inherited_status, :contract_size, :winner_id, :matched_trades, "
-            ":t0_count, :t1_count, :t2_count, :regime_buckets_covered)"
+            ":t0_count, :t1_count, :t2_count, :regime_buckets_covered, :regime_buckets_seen)"
         ), s)
     db.commit()
 
@@ -615,3 +626,106 @@ def test_staleness_sweep_exempts_ever_certified_keys_at_runtime():
     expected_certified = "e.resulting_lifecycle = 'certified'"
     assert expected_guard in db.sweep_sql, f"expected {expected_guard!r} in sweep: {db.sweep_sql}"
     assert expected_certified in db.sweep_sql, f"expected {expected_certified!r} in sweep: {db.sweep_sql}"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #1517 — regime labels survive the real SELECT -> pool -> INSERT DB path
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_regime_labels_round_trip_the_db_path_and_union_across_seats(db):
+    """End-to-end: three seats each spanning ONE regime, but three DIFFERENT ones.
+
+    This is the #1517 defect exercised through the real SQL path, not the pure function:
+    _load_seats must SELECT the labels, _build_shadow_rows must carry them, the pooler must
+    union them, and _insert_shadow_rows must persist each seat's own set into the ledger.
+
+    Pre-fix, pooled_regimes = max(1,1,1) = 1 and the archetype stayed unverified forever.
+    """
+    winners = [_winner(f"w-rty-{i}", "RTY.v.0") for i in range(1, 4)]
+    seats = [
+        _seat(21, "w-rty-1", execution_status="execution_verified", regimes=1,
+              regime_labels="low_vol"),
+        _seat(22, "w-rty-2", execution_status="execution_verified", regimes=1,
+              regime_labels="high_vol"),
+        _seat(23, "w-rty-3", execution_status="execution_verified", regimes=1,
+              regime_labels="trend"),
+    ]
+    _seed(db, winners, seats)
+
+    rows, pooled_by_key, skipped = av._build_shadow_rows(av._load_seats(db, _args()))
+    assert skipped == 0
+    key = rows[0]["archetype_key"]
+    pooled = pooled_by_key[key]
+
+    assert pooled["pooled_regimes"] == 3, pooled["reason"]
+    assert pooled["pooled_regime_labels"] == "high_vol,low_vol,trend"
+    assert pooled["status"] == "archetype_verified", pooled["reason"]
+
+    av._insert_shadow_rows(db, rows)
+    db.commit()
+
+    # The persisted ledger value must be the readable canonical TEXT, not the integer 0 a
+    # CAST(:x AS jsonb) bind would collapse to under SQLite. This assertion is the guard
+    # that keeps the column's dialect choice honest.
+    persisted = db.execute(text(
+        "SELECT live_strategy_id, seat_regime_labels FROM archetype_shadow_verdicts "
+        "ORDER BY live_strategy_id"
+    )).fetchall()
+    assert [(r[0], r[1]) for r in persisted] == [
+        (21, "low_vol"), (22, "high_vol"), (23, "trend"),
+    ]
+
+
+def test_unlabelled_seats_leave_every_verdict_byte_identical(db):
+    """Pre-migration evidence (all labels NULL) must not move a single pooled number.
+
+    The existing cohort seeds no labels at all, so this asserts the deploy-time blast
+    radius directly: absent labels contribute zero union members and pooled_regimes falls
+    back to its pre-#1517 max-of-counts.
+    """
+    _build_cohort(db)
+    rows, pooled_by_key, _ = av._build_shadow_rows(av._load_seats(db, _args()))
+
+    for key, pooled in pooled_by_key.items():
+        assert pooled["pooled_regime_labels"] is None, key
+        # Every seat in the cohort carries regimes=2 with no labels -> max() still governs.
+        assert pooled["pooled_regimes"] == 2, (key, pooled["reason"])
+    assert all(row["seat_regime_labels"] is None for row in rows)
+
+
+def test_lifetime_ledger_unions_labels_across_a_rotated_out_seat(db):
+    """A disabled seat's ledger labels must still donate breadth (#1326 durability)."""
+    winners = [_winner(f"w-ub-{i}", "UB.v.0") for i in range(1, 4)]
+    seats = [
+        _seat(31, "w-ub-1", execution_status="execution_verified", regimes=1,
+              regime_labels="low_vol"),
+        _seat(32, "w-ub-2", execution_status="execution_verified", regimes=1,
+              regime_labels="low_vol"),
+        _seat(33, "w-ub-3", execution_status="execution_verified", regimes=1,
+              regime_labels="low_vol"),
+    ]
+    _seed(db, winners, seats)
+
+    seat_rows = av._load_seats(db, _args())
+    rows, pooled_by_key, _ = av._build_shadow_rows(seat_rows)
+    key = rows[0]["archetype_key"]
+    # All three seats sat in the same regime -> genuinely blocked, no union to be had.
+    assert pooled_by_key[key]["pooled_regimes"] == 1
+    assert pooled_by_key[key]["status"] == "archetype_unverified"
+
+    # Now a rotated-off pair whose ledger rows recorded a DIFFERENT regime.
+    lifetime = {key: {"regimes": 0, "pairs": [
+        {"live_strategy_id": 34, "winner_id": "w-ub-4", "matched": 10, "t0": 0, "t1": 10,
+         "t2": 0, "regimes": 1, "regime_labels": "high_vol",
+         "ever_verified": True, "is_inherited": False},
+        {"live_strategy_id": 35, "winner_id": "w-ub-5", "matched": 10, "t0": 0, "t1": 10,
+         "t2": 0, "regimes": 1, "regime_labels": "trend",
+         "ever_verified": True, "is_inherited": False},
+    ]}}
+    _rows, pooled_with_lifetime, _ = av._build_shadow_rows(seat_rows, lifetime)
+
+    assert pooled_with_lifetime[key]["pooled_regimes"] == 3
+    assert pooled_with_lifetime[key]["pooled_regime_labels"] == "high_vol,low_vol,trend"
+    assert pooled_with_lifetime[key]["status"] == "archetype_verified", \
+        pooled_with_lifetime[key]["reason"]

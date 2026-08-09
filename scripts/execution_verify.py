@@ -257,6 +257,58 @@ REGIME_BASELINE_MIN_SESSIONS = 20     # fewer baseline sessions than this => fal
 # cutoffs. A caller-overridden allocator window remains a known residual divergence.
 REGIME_BASELINE_DAYS = 90             # trailing calendar-day window used to build the baseline
 
+# #1517: every label classify_session_regime can emit. The set is closed — an unknown literal
+# is a producer bug, not new evidence, so the codec below drops it rather than letting it
+# inflate a pooled union. `low_vol` doubles as the degradation label (classify_session_regime
+# returns it on absent/short/unparseable bars), which is why a degraded seat can only ever
+# contribute ONE union member and degradation cannot manufacture regime diversity.
+REGIME_LABELS = ("chop", "high_vol", "low_vol", "trend")
+
+
+def encode_regime_labels(labels) -> Optional[str]:
+    """Canonicalize a regime-label set into the persisted `regime_buckets_seen` text form.
+
+    Encoding is a sorted, deduplicated, comma-joined list of REGIME_LABELS members
+    ("chop,low_vol"). Returns None for an empty/absent/all-unknown input so a seat that
+    produced no classifiable session persists SQL NULL rather than an empty string that a
+    consumer could mistake for "zero regimes measured, authoritative".
+
+    Why text and not jsonb (#1517): the value is a <=4-member closed set that every consumer
+    unions in Python — no jsonb operator or index is needed. The repo's Postgres write pattern
+    is `CAST(:x AS jsonb)`, but that expression evaluates to the INTEGER 0 under SQLite
+    (verified: `SELECT CAST('["a"]' AS jsonb)` -> 0, because `jsonb` carries NUMERIC affinity),
+    and archetype_verify._insert_shadow_rows is exercised by a hermetic in-memory SQLite
+    DB-path test. Dialect-sniffing was explicitly rejected in archetype_verify._load_lifetime_evidence
+    (Session.bind can raise, and the raise is swallowed into a silent evidence-disabling WARN),
+    so one dialect-identical `text` column beats two code paths.
+    """
+    try:
+        allowed = set(REGIME_LABELS)
+        seen = {str(label) for label in (labels or []) if str(label) in allowed}
+        return ",".join(sorted(seen)) if seen else None
+    except Exception:
+        return None
+
+
+def decode_regime_labels(encoded) -> set:
+    """Parse the persisted `regime_buckets_seen` text form back into a label set.
+
+    Tolerant by construction: unknown members, whitespace, empty segments and non-string
+    input all degrade to "contributes nothing", never to an exception. A seat with no
+    persisted labels therefore contributes zero union members, which is what keeps the
+    #1517 union from loosening the gate retroactively for pre-migration evidence.
+    Also accepts an already-decoded list/tuple/set so callers can pass either form.
+    """
+    try:
+        if encoded is None:
+            return set()
+        allowed = set(REGIME_LABELS)
+        if isinstance(encoded, (list, tuple, set, frozenset)):
+            return {str(item).strip() for item in encoded if str(item).strip() in allowed}
+        return {part.strip() for part in str(encoded).split(",") if part.strip() in allowed}
+    except Exception:
+        return set()
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Lazy sibling imports
@@ -1041,6 +1093,11 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             "matched_unscorable": matched_unscorable,
             "coverage": coverage,
             "regimes": len(regimes_seen), "sessions": len(sessions_seen),
+            # #1517: persist the label IDENTITIES alongside the cardinality. `regimes` alone
+            # cannot be unioned across seats — archetype_verify could only max() it, which made
+            # the pooled `regimes >= 2` gate mathematically identical to the seat-level gate
+            # #1174 demoted. The label set is what makes a true cross-seat union possible.
+            "regime_labels": encode_regime_labels(regimes_seen),
             "roll_intersected": bool(roll_intersected),
             "pnl_gap": pnl_gap, "live_pnl": live_pnl, "bt_pnl": bt_pnl,
             "median_entry_fill_delta_ticks": median_entry_fill_delta_ticks,
@@ -1777,7 +1834,8 @@ def _epoch_seconds(ts) -> Optional[float]:
 
 
 def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt, unmatched_live,
-             regimes, pnl_gap, fail_reason, dry_run, evidence_entry_model=None):
+             regimes, pnl_gap, fail_reason, dry_run, evidence_entry_model=None,
+             regime_labels=None):
     if dry_run or db is None:
         return
     if current_status == "grandfathered":
@@ -1821,7 +1879,11 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt
         text(
             "UPDATE live_strategies SET execution_status=:s, t0_count=:t0, "
             "t1_count=:t1, t2_count=:t2, matched_trades=:m, unmatched_bt=:ubt, unmatched_live=:ulive, "
-            "regime_buckets_covered=:r, pnl_gap=:pg, fail_reason=:fr, "
+            # #1517: regime_buckets_seen is written UNCONDITIONALLY alongside regime_buckets_covered,
+            # from the same recomputed set, so the two can never disagree. Preserving stale labels
+            # when the recomputed set is empty would let a seat's union exceed its own count — a
+            # phantom regime the evidence no longer supports.
+            "regime_buckets_covered=:r, regime_buckets_seen=:rls, pnl_gap=:pg, fail_reason=:fr, "
             "execution_verified_at=:va, "
             "evidence_entry_model=CASE WHEN :eem IS NULL THEN evidence_entry_model ELSE :eem END "
             "WHERE id=:sid"
@@ -1836,6 +1898,7 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt
             "ubt": unmatched_bt,
             "ulive": unmatched_live,
             "r": regimes,
+            "rls": encode_regime_labels(decode_regime_labels(regime_labels)),
             "pg": pnl_gap,
             "fr": fail_reason,
             "va": verified_at,
@@ -2154,7 +2217,8 @@ def persist_seat_result(db, result, args) -> None:
                  result.get("regimes", 0),
                  result.get("pnl_gap", 0.0),
                  result["reason"], args.dry_run,
-                 result.get("evidence_entry_model"))
+                 result.get("evidence_entry_model"),
+                 result.get("regime_labels"))
         return
 
     _persist(
@@ -2163,6 +2227,7 @@ def persist_seat_result(db, result, args) -> None:
         result["regimes"], result["pnl_gap"],
         result["reason"], args.dry_run,
         result.get("evidence_entry_model"),
+        result.get("regime_labels"),
     )
 
 
