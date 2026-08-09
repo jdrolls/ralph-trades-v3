@@ -82,6 +82,24 @@ if [ "${RECONCILE_EXIT}" -ne 0 ]; then
     send_tg "⚠️ reconcile_sim_accounts pre-step FAILED (exit=${RECONCILE_EXIT}) — bench refresh continuing with existing pool"
 fi
 
+# #1462: regenerate capacity from the certifier's parquet/DataLoader source before
+# allocation. This is intentionally fail-open: live_bars remains the documented
+# fallback if the engine venv/cache is unavailable.
+REGIME_CAPACITY_SNAPSHOT_EXIT=0
+if [ ! -x "${CATALOG_PYTHON_BIN}" ]; then
+    _msg="⚠️ regime capacity snapshot unavailable: engine venv Python not executable (${CATALOG_PYTHON_BIN}); capacity measurement degrades to live_bars"
+    send_tg "${_msg}"
+    echo "${_msg}" >&2
+else
+    "${CATALOG_PYTHON_BIN}" "${PROJECT_ROOT}/scripts/regime_capacity_snapshot.py" \
+        || REGIME_CAPACITY_SNAPSHOT_EXIT=$?
+    if [ "${REGIME_CAPACITY_SNAPSHOT_EXIT}" -ne 0 ]; then
+        _msg="⚠️ regime capacity snapshot FAILED (exit=${REGIME_CAPACITY_SNAPSHOT_EXIT}); capacity measurement degrades to live_bars"
+        send_tg "${_msg}"
+        echo "${_msg}" >&2
+    fi
+fi
+
 # Gotcha #81: under `set -e`, `cmd; EXIT_CODE=$?` aborts the script before
 # capture. Use the `|| EXIT_CODE=$?` fallback pattern so a non-zero exit is
 # captured into EXIT_CODE rather than terminating the script silently.

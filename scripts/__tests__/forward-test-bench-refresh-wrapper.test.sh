@@ -54,6 +54,9 @@ write_output() {
   printf '%s\n' "$content" > "$output"
 }
 case "$1" in
+  */regime_capacity_snapshot.py)
+    exit "${REGIME_CAPACITY_SNAPSHOT_RC:-0}"
+    ;;
   */archetype_catalog_export.py)
     write_output '{"source":"stub"}' "$@"
     exit "${EXPORT_RC:-0}"
@@ -85,7 +88,7 @@ run_case() {
     BUN_LOG="$WORK/bun.log" CURL_LOG="$WORK/curl.log" \
     BUN_BIN="$STUB/bun" DATABASE_URL='postgres://stub/no-network' \
     TELEGRAM_BOT_TOKEN='token' TELEGRAM_CHAT_ID='chat' \
-    REFRESH_RC="$1" ALLOCATOR_RC="$2" EXPORT_RC="$3" SNAPSHOT_RC="$4" VALIDATE_RC="$5" HASH_RC="$6" RECONCILE_RC=0 \
+    REFRESH_RC="$1" ALLOCATOR_RC="$2" EXPORT_RC="$3" SNAPSHOT_RC="$4" VALIDATE_RC="$5" HASH_RC="$6" RECONCILE_RC=0 REGIME_CAPACITY_SNAPSHOT_RC="${REGIME_CAPACITY_SNAPSHOT_RC:-0}" \
     PATH="$STUB:$PATH" bash "$PROJECT/scripts/forward-test-bench-refresh-wrapper.sh"
 }
 
@@ -100,15 +103,17 @@ RC=$?
 set -e
 [ "$RC" -eq 0 ] || die "Case1 — successful refresh + verification + allocator should exit 0 (got $RC)"
 REFRESH_LINE="$(line_for 'refresh_bench.ts')"
+REGIME_CAPACITY_LINE="$(line_for 'regime_capacity_snapshot.py')"
 EXPORT_LINE="$(line_for 'archetype_catalog_export.py')"
 SNAPSHOT_LINE="$(line_for 'archetype_catalog_snapshot.py')"
 VALIDATE_LINE="$(line_for 'archetype_catalog_sync.py')"
 HASH_LINE="$(line_for 'ARGS=- ' )"
 ALLOCATOR_LINE="$(line_for 'evidence_velocity_allocator.ts')"
 [ -n "$REFRESH_LINE" ] || die "Case1 — refresh was not called"
+[ -n "$REGIME_CAPACITY_LINE" ] || die "Case1 — regime capacity snapshot was not called"
 [ -n "$EXPORT_LINE" ] && [ -n "$SNAPSHOT_LINE" ] && [ -n "$VALIDATE_LINE" ] && [ -n "$HASH_LINE" ] || die "Case1 — canonical catalog verification pipeline incomplete"
 [ -n "$ALLOCATOR_LINE" ] || die "Case1 — allocator was not called"
-[ "$REFRESH_LINE" -lt "$EXPORT_LINE" ] && [ "$EXPORT_LINE" -lt "$SNAPSHOT_LINE" ] && [ "$SNAPSHOT_LINE" -lt "$VALIDATE_LINE" ] && [ "$VALIDATE_LINE" -lt "$HASH_LINE" ] && [ "$HASH_LINE" -lt "$ALLOCATOR_LINE" ] || die "Case1 — refresh, export, snapshot, validation, hash, allocator ordering violated"
+[ "$REGIME_CAPACITY_LINE" -lt "$REFRESH_LINE" ] && [ "$REFRESH_LINE" -lt "$EXPORT_LINE" ] && [ "$EXPORT_LINE" -lt "$SNAPSHOT_LINE" ] && [ "$SNAPSHOT_LINE" -lt "$VALIDATE_LINE" ] && [ "$VALIDATE_LINE" -lt "$HASH_LINE" ] && [ "$HASH_LINE" -lt "$ALLOCATOR_LINE" ] || die "Case1 — regime-capacity snapshot, refresh, export, catalog snapshot, validation, hash, allocator ordering violated"
 grep -Fq "$PROJECT/engine/.venv/bin/python" "$WORK/bun.log" || die "Case1 — catalog pipeline must use the engine venv Python"
 grep -Fq -- '--mode observe' "$WORK/bun.log" || die "Case1 — allocator must use observe mode"
 grep -Fq -- '--record' "$WORK/bun.log" || die "Case1 — allocator must persist its plan"
@@ -120,6 +125,17 @@ grep -Fq 'BUN DATABASE_URL=postgres://stub/no-network' "$WORK/bun.log" || die "C
 ! grep -Fq -- '--apply' "$WORK/bun.log" || die "Case1 — wrapper must never invoke --apply"
 [ ! -s "$WORK/curl.log" ] || die "Case1 — successful run must not add Telegram spam"
 ok "Case1 — canonical content verification precedes observe-only plan recording"
+
+# The producer is evidence-only: failure must not prevent refresh or alter its exit.
+set +e
+REGIME_CAPACITY_SNAPSHOT_RC=23 run_case 0 0 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 0 ] || die "Case1b — snapshot failure must not alter successful refresh exit (got $RC)"
+grep -Fq 'regime_capacity_snapshot.py' "$WORK/bun.log" || die "Case1b — snapshot producer was not invoked"
+grep -Fq 'refresh_bench.ts' "$WORK/bun.log" || die "Case1b — refresh did not run after producer failure"
+grep -Fq 'capacity measurement degrades to live_bars' "$WORK/curl.log" || die "Case1b — producer failure Telegram missing"
+ok "Case1b — failed snapshot producer degrades safely and refresh still runs"
 
 # A failed refresh preserves its existing fail-loud behavior and never reaches verification/allocator.
 set +e

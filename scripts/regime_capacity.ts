@@ -1,7 +1,8 @@
 /*
  * Regime-capacity measurement for archetype bench allocation.
  *
- * This reads only live_bars. It never changes a seat or trading table.
+ * Prefer a certifier-source parquet snapshot; live_bars is the documented
+ * fallback. This never changes a seat or trading table.
  */
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -29,6 +30,16 @@ export const REGIME_CAPACITY_CACHE_VERSION = [
   REGIME_TREND_NET_MOVE_FRAC,
   REGIME_CAPACITY_MIN_BARS_PER_SESSION,
 ].join(':');
+// #1462: parquet evidence must fingerprint the certifier thresholds too.
+export const REGIME_CAPACITY_SNAPSHOT_SCHEMA_VERSION = 1;
+export const REGIME_CAPACITY_SNAPSHOT_VERSION = [
+  REGIME_CAPACITY_SNAPSHOT_SCHEMA_VERSION,
+  REGIME_HIGH_VOL_RET_STD,
+  REGIME_LOW_VOL_RET_STD,
+  REGIME_TREND_NET_MOVE_FRAC,
+  REGIME_CAPACITY_MIN_BARS_PER_SESSION,
+].join(':');
+export const REGIME_CAPACITY_SNAPSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type SessionRegime = 'high_vol' | 'low_vol' | 'trend' | 'chop';
 export type RegimeVerdict = 'reachable' | 'capped' | 'unmeasured';
@@ -59,6 +70,19 @@ export interface RegimeCapacityCacheOptions extends RegimeCapacityOptions {
   cachePath?: string;
   /** Reports non-fatal cache errors. */
   onCacheWarning?: (message: string) => void;
+  /** Absolute certifier-source snapshot path. Empty disables parquet snapshots. */
+  snapshotPath?: string;
+  /** Injectable wall clock for snapshot freshness checks. */
+  now?: () => number;
+}
+
+export interface RegimeCapacitySnapshotMeta {
+  generatedAt: string;
+  source: string;
+  sessionKeying: string;
+  windowDays: number;
+  instruments: string[];
+  errors: Array<{ instrumentId: string; error: string }>;
 }
 
 interface RegimeCapacityCacheFile {
@@ -119,6 +143,10 @@ function validatedWindowDays(windowDays: number | undefined): number {
 
 function normalizedInstrumentIds(instrumentIds: readonly string[] | undefined): string[] | undefined {
   return instrumentIds === undefined ? undefined : [...new Set(instrumentIds)].sort();
+}
+
+function symbolOf(instrumentId: string): string {
+  return instrumentId.split('.')[0];
 }
 
 function validateSessionRow(
@@ -272,8 +300,16 @@ function defaultCachePath(): string {
   return `${process.env.XDG_CACHE_HOME ?? `${homedir()}/.cache`}/ralph/regime_capacity.json`;
 }
 
+function defaultSnapshotPath(): string {
+  return `${process.env.XDG_CACHE_HOME ?? `${homedir()}/.cache`}/ralph/regime_capacity_snapshot.json`;
+}
+
 function cacheWarning(opts: RegimeCapacityCacheOptions, message: string): void {
   (opts.onCacheWarning ?? ((warning: string) => process.stderr.write(`${warning}\n`)))(message);
+}
+
+function snapshotFallbackWarning(opts: RegimeCapacityCacheOptions, reason: string): void {
+  cacheWarning(opts, `regime_capacity: ${reason}; falling back to live_bars (executor-captured bars are a different population than the certifier's DataLoader source — see issue #1462)`);
 }
 
 function hasErrorCode(error: unknown, code: string): boolean {
@@ -284,12 +320,108 @@ function isSessionRegime(value: unknown): value is SessionRegime {
   return value === 'high_vol' || value === 'low_vol' || value === 'trend' || value === 'chop';
 }
 
+function isDateString(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+function isUtcIsoTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && value.endsWith('Z') && !Number.isNaN(new Date(value).getTime());
+}
+
+/** Strictly parse the Python producer's snake_case, certifier-source payload. */
+export function parseRegimeCapacitySnapshot(value: unknown): { meta: RegimeCapacitySnapshotMeta; sessions: ClassifiedSession[] } | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const candidate = value as Record<string, unknown>;
+  if (
+    candidate.version !== REGIME_CAPACITY_SNAPSHOT_VERSION || candidate.source !== 'dataloader' || candidate.session_keying !== 'utc_date'
+    || !isUtcIsoTimestamp(candidate.generated_at)
+    || typeof candidate.window_days !== 'number' || !Number.isSafeInteger(candidate.window_days) || candidate.window_days < 1
+    || typeof candidate.min_bars_per_session !== 'number' || !Number.isSafeInteger(candidate.min_bars_per_session) || candidate.min_bars_per_session !== REGIME_CAPACITY_MIN_BARS_PER_SESSION
+    || typeof candidate.thresholds !== 'object' || candidate.thresholds === null || Array.isArray(candidate.thresholds)
+    || !Array.isArray(candidate.instruments) || !candidate.instruments.every((id) => typeof id === 'string' && id.length > 0)
+    || !Array.isArray(candidate.errors) || !Array.isArray(candidate.sessions)
+  ) return undefined;
+  const thresholds = candidate.thresholds as Record<string, unknown>;
+  if (thresholds.high_vol_ret_std !== REGIME_HIGH_VOL_RET_STD || thresholds.low_vol_ret_std !== REGIME_LOW_VOL_RET_STD || thresholds.trend_net_move_frac !== REGIME_TREND_NET_MOVE_FRAC) return undefined;
+  const errors: Array<{ instrumentId: string; error: string }> = [];
+  for (const error of candidate.errors) {
+    if (typeof error !== 'object' || error === null || Array.isArray(error)) return undefined;
+    const item = error as Record<string, unknown>;
+    if (typeof item.instrument_id !== 'string' || item.instrument_id.length === 0 || typeof item.error !== 'string') return undefined;
+    errors.push({ instrumentId: item.instrument_id, error: item.error });
+  }
+  const sessions: ClassifiedSession[] = [];
+  for (const session of candidate.sessions) {
+    if (typeof session !== 'object' || session === null || Array.isArray(session)) return undefined;
+    const item = session as Record<string, unknown>;
+    if (typeof item.instrument_id !== 'string' || item.instrument_id.length === 0 || !isDateString(item.session_date)
+      || !isSessionRegime(item.regime) || typeof item.bars !== 'number' || !Number.isSafeInteger(item.bars) || item.bars < REGIME_CAPACITY_MIN_BARS_PER_SESSION) return undefined;
+    sessions.push({ instrumentId: item.instrument_id, sessionDate: item.session_date, regime: item.regime, bars: item.bars });
+  }
+  return { meta: { generatedAt: candidate.generated_at, source: candidate.source, sessionKeying: candidate.session_keying,
+    windowDays: candidate.window_days, instruments: candidate.instruments as string[], errors }, sessions };
+}
+
+/** Load #1462 certifier-source capacity; undefined leaves the documented live_bars fallback. */
+export async function loadRegimeCapacitySnapshot(opts: RegimeCapacityCacheOptions = {}): Promise<{ capacity: Map<string, RegimeCapacity>; meta: RegimeCapacitySnapshotMeta } | undefined> {
+  const path = opts.snapshotPath ?? process.env.REGIME_CAPACITY_SNAPSHOT_PATH ?? defaultSnapshotPath();
+  if (path === '') return undefined;
+  let text: string;
+  try {
+    text = await readFile(path, 'utf8');
+  } catch (error) {
+    if (!hasErrorCode(error, 'ENOENT')) snapshotFallbackWarning(opts, `unable to read parquet snapshot ${path}: ${String(error)}`);
+    return undefined;
+  }
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch (error) {
+    snapshotFallbackWarning(opts, `unable to parse parquet snapshot ${path}: ${String(error)}`);
+    return undefined;
+  }
+  if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+    && 'version' in raw && (raw as { version: unknown }).version !== REGIME_CAPACITY_SNAPSHOT_VERSION) {
+    snapshotFallbackWarning(opts, `parquet snapshot version mismatch at ${path}`);
+    return undefined;
+  }
+  const parsed = parseRegimeCapacitySnapshot(raw);
+  if (parsed === undefined) { snapshotFallbackWarning(opts, `invalid parquet snapshot shape at ${path}`); return undefined; }
+  const requestedWindow = validatedWindowDays(opts.windowDays);
+  if (parsed.meta.windowDays < requestedWindow) { snapshotFallbackWarning(opts, `parquet snapshot window_days is smaller than requested at ${path}`); return undefined; }
+  if ((opts.now ?? Date.now)() - new Date(parsed.meta.generatedAt).getTime() > REGIME_CAPACITY_SNAPSHOT_MAX_AGE_MS) {
+    snapshotFallbackWarning(opts, `parquet snapshot is stale at ${path}`); return undefined;
+  }
+  const instrumentIds = normalizedInstrumentIds(opts.instrumentIds);
+  const windowStart = new Date((opts.now ?? Date.now)() - requestedWindow * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const sessions = parsed.sessions.filter((session) => session.sessionDate >= windowStart);
+  if (instrumentIds === undefined) return { capacity: capacityFromSessions(sessions), meta: parsed.meta };
+
+  // #1462: capacity is symbol-level because the certifier's DataLoader bar source
+  // is one parquet cache per base symbol, independent of an instrument-id suffix.
+  const sessionsBySymbol = new Map<string, ClassifiedSession[]>();
+  for (const session of sessions) {
+    const symbol = symbolOf(session.instrumentId);
+    const grouped = sessionsBySymbol.get(symbol) ?? [];
+    grouped.push(session);
+    sessionsBySymbol.set(symbol, grouped);
+  }
+  const capacity = new Map<string, RegimeCapacity>();
+  for (const instrumentId of instrumentIds) {
+    const symbolSessions = sessionsBySymbol.get(symbolOf(instrumentId));
+    if (symbolSessions === undefined) continue;
+    const symbolCapacity = capacityFromSessions(symbolSessions.map((session) => ({ ...session, instrumentId }))).get(instrumentId);
+    if (symbolCapacity !== undefined) capacity.set(instrumentId, symbolCapacity);
+  }
+  return { capacity, meta: parsed.meta };
+}
+
 function cacheFileFromUnknown(value: unknown): RegimeCapacityCacheFile | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const candidate = value as { version?: unknown; watermark?: unknown; windowDays?: unknown; scope?: unknown; sessions?: unknown };
   if (
     typeof candidate.version !== 'string' || typeof candidate.watermark !== 'string'
-    || !Number.isSafeInteger(candidate.windowDays) || candidate.windowDays < 1
+    || typeof candidate.windowDays !== 'number' || !Number.isSafeInteger(candidate.windowDays) || candidate.windowDays < 1
     || !(candidate.scope === null || (Array.isArray(candidate.scope) && candidate.scope.every((id) => typeof id === 'string' && id.length > 0)))
     || !Array.isArray(candidate.sessions)
   ) {
@@ -309,7 +441,7 @@ function cacheFileFromUnknown(value: unknown): RegimeCapacityCacheFile | undefin
     ) return undefined;
     sessions.push({ instrumentId: value.instrumentId, sessionDate: value.sessionDate, regime: value.regime, bars: value.bars });
   }
-  return { version: candidate.version, watermark: candidate.watermark, windowDays: candidate.windowDays, scope: candidate.scope, sessions };
+  return { version: candidate.version, watermark: candidate.watermark, windowDays: candidate.windowDays, scope: candidate.scope as string[] | null, sessions };
 }
 
 async function readCacheFile(path: string, opts: RegimeCapacityCacheOptions): Promise<RegimeCapacityCacheFile | undefined> {
@@ -434,6 +566,10 @@ export async function loadRegimeCapacityCached(
   sql: Sql,
   opts: RegimeCapacityCacheOptions = {},
 ): Promise<Map<string, RegimeCapacity>> {
+  // #1462: this is the certifier's DataLoader population. Do this before even
+  // reading the DB clock: a usable snapshot must execute no SQL whatsoever.
+  const snapshot = await loadRegimeCapacitySnapshot(opts);
+  if (snapshot !== undefined) return snapshot.capacity;
   const configuredPath = opts.cachePath ?? process.env.REGIME_CAPACITY_CACHE_PATH ?? defaultCachePath();
   if (configuredPath === '') return loadRegimeCapacity(sql, opts);
   const instrumentIds = normalizedInstrumentIds(opts.instrumentIds);
@@ -546,30 +682,43 @@ async function main(): Promise<void> {
   if (args.some((arg) => arg !== '--json')) {
     throw new Error('Usage: bun scripts/regime_capacity.ts [--json]');
   }
-  const sql = await makeClient();
-  try {
-    const capacity = await loadRegimeCapacity(sql);
-    const rows = [...capacity.entries()]
+  const snapshot = await loadRegimeCapacitySnapshot();
+  let capacity: Map<string, RegimeCapacity>;
+  let source: string;
+  let generatedAt: string | null;
+  if (snapshot !== undefined) {
+    capacity = snapshot.capacity;
+    source = 'dataloader snapshot';
+    generatedAt = snapshot.meta.generatedAt;
+  } else {
+    const sql = await makeClient();
+    try {
+      capacity = await loadRegimeCapacity(sql);
+    } finally {
+      await sql.end({ timeout: 5 });
+    }
+    source = 'live_bars (fallback)';
+    generatedAt = null;
+  }
+  const rows = [...capacity.entries()]
       .map(([instrumentId, value]) => ({ instrumentId, ...value }))
       .sort((left, right) => left.instrumentId.localeCompare(right.instrumentId));
-    if (args.includes('--json')) {
-      process.stdout.write(`${JSON.stringify(rows, null, 2)}\n`);
-      return;
-    }
-    process.stdout.write('instrument  sessions  regimes  minority  buckets\n');
-    process.stdout.write('----------  --------  -------  --------  -------------------------------\n');
-    for (const row of rows) {
-      const buckets = Object.entries(row.buckets)
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([bucket, count]) => `${bucket}=${count}`)
-        .join(', ');
-      process.stdout.write(
-        `${row.instrumentId.padEnd(10)}  ${String(row.sessions).padStart(8)}  ` +
-        `${String(row.distinctRegimes).padStart(7)}  ${formatPercent(row.minorityShare).padStart(8)}  ${buckets}\n`,
-      );
-    }
-  } finally {
-    await sql.end({ timeout: 5 });
+  if (args.includes('--json')) {
+    process.stdout.write(`${JSON.stringify({ source, generated_at: generatedAt, rows }, null, 2)}\n`);
+    return;
+  }
+  process.stdout.write(`source: ${source}${generatedAt === null ? '' : ` (generated_at=${generatedAt})`}\n`);
+  process.stdout.write('instrument  sessions  regimes  minority  buckets\n');
+  process.stdout.write('----------  --------  -------  --------  -------------------------------\n');
+  for (const row of rows) {
+    const buckets = Object.entries(row.buckets)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([bucket, count]) => `${bucket}=${count}`)
+      .join(', ');
+    process.stdout.write(
+      `${row.instrumentId.padEnd(10)}  ${String(row.sessions).padStart(8)}  ` +
+      `${String(row.distinctRegimes).padStart(7)}  ${formatPercent(row.minorityShare).padStart(8)}  ${buckets}\n`,
+    );
   }
 }
 
