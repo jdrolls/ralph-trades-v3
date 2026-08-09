@@ -73,6 +73,9 @@ export interface ClassifiedSession {
   sessionDate: string;
   regime: SessionRegime;
   bars: number;
+  // Persisted so a merged/incremental set can be re-calibrated without re-reading bars (#1095).
+  std: number;
+  netMoveFrac: number;
 }
 
 export interface RegimeCapacityCacheOptions extends RegimeCapacityOptions {
@@ -126,7 +129,15 @@ export function sessionReturnStd(closes: readonly number[]): number | undefined 
   const mean = returns.reduce((sum, value) => sum + value, 0) / returns.length;
   // Python uses / len(rets), i.e. population rather than sample variance.
   const variance = returns.reduce((sum, value) => sum + (value - mean) ** 2, 0) / returns.length;
-  return Math.sqrt(variance);
+  // Keep Python parity: NaN variance is uncomputable, but infinity remains infinity.
+  return variance >= 0 ? Math.sqrt(variance) : undefined;
+}
+
+/** Net first-to-last move fraction used by the session regime classifier. */
+export function sessionNetMoveFraction(closes: readonly number[]): number {
+  const finiteCloses = closes.filter((close) => Number.isFinite(close));
+  if (finiteCloses.length < 2 || finiteCloses[0] === 0) return 0;
+  return Math.abs(finiteCloses[finiteCloses.length - 1] - finiteCloses[0]) / finiteCloses[0];
 }
 
 function percentile(values: readonly number[], pct: number): number {
@@ -154,10 +165,11 @@ export function classifySessionRegime(closes: number[], baselineStds?: readonly 
 
   const std = sessionReturnStd(usableCloses);
   if (std === undefined) return 'low_vol';
-  const netMoveFraction = usableCloses[0] === 0
-    ? 0
-    : Math.abs(usableCloses[usableCloses.length - 1] - usableCloses[0]) / usableCloses[0];
+  return regimeFromMeasures(std, sessionNetMoveFraction(usableCloses), baselineStds);
+}
 
+/** Apply absolute or #1095 instrument-relative cutoffs to persisted session measures. */
+export function regimeFromMeasures(std: number, netMoveFrac: number, baselineStds?: readonly number[]): SessionRegime {
   const baseline = (baselineStds ?? []).filter((value) => Number.isFinite(value) && value > 0);
   let lowCut = REGIME_LOW_VOL_RET_STD;
   let highCut = REGIME_HIGH_VOL_RET_STD;
@@ -172,7 +184,7 @@ export function classifySessionRegime(closes: number[], baselineStds?: readonly 
 
   if (std >= highCut) return 'high_vol';
   if (std <= lowCut) return 'low_vol';
-  if (netMoveFraction >= REGIME_TREND_NET_MOVE_FRAC) return 'trend';
+  if (netMoveFrac >= REGIME_TREND_NET_MOVE_FRAC) return 'trend';
   return 'chop';
 }
 
@@ -232,11 +244,34 @@ export function classifyCapacitySessions(rows: Iterable<SessionRow>, requireSess
       baselines.set(session.instrumentId, baseline);
     }
   }
-  return sessions.map(({ instrumentId, sessionDate, closes, bars }) => ({
-    instrumentId,
-    sessionDate,
-    regime: classifySessionRegime(closes, baselines.get(instrumentId)),
-    bars,
+  return sessions.map(({ instrumentId, sessionDate, closes, bars }) => {
+    const sessionStd = sessionReturnStd(closes);
+    const std = sessionStd ?? 0;
+    const netMoveFrac = sessionNetMoveFraction(closes);
+    return {
+      instrumentId,
+      sessionDate,
+      regime: sessionStd === undefined ? 'low_vol' : regimeFromMeasures(std, netMoveFrac, baselines.get(instrumentId)),
+      bars,
+      std,
+      netMoveFrac,
+    };
+  });
+}
+
+/** Reapply each instrument's #1095 baseline to persisted session measures. */
+export function recalibrateCapacitySessions(sessions: readonly ClassifiedSession[]): ClassifiedSession[] {
+  const baselines = new Map<string, number[]>();
+  for (const session of sessions) {
+    if (Number.isFinite(session.std) && session.std > 0) {
+      const baseline = baselines.get(session.instrumentId) ?? [];
+      baseline.push(session.std);
+      baselines.set(session.instrumentId, baseline);
+    }
+  }
+  return sessions.map((session) => ({
+    ...session,
+    regime: regimeFromMeasures(session.std, session.netMoveFrac, baselines.get(session.instrumentId)),
   }));
 }
 
@@ -417,7 +452,8 @@ export function parseRegimeCapacitySnapshot(value: unknown): { meta: RegimeCapac
     const item = session as Record<string, unknown>;
     if (typeof item.instrument_id !== 'string' || item.instrument_id.length === 0 || !isDateString(item.session_date)
       || !isSessionRegime(item.regime) || typeof item.bars !== 'number' || !Number.isSafeInteger(item.bars) || item.bars < REGIME_CAPACITY_MIN_BARS_PER_SESSION) return undefined;
-    sessions.push({ instrumentId: item.instrument_id, sessionDate: item.session_date, regime: item.regime, bars: item.bars });
+    // Snapshot sessions are fully classified by Python and never incrementally merged (#1095).
+    sessions.push({ instrumentId: item.instrument_id, sessionDate: item.session_date, regime: item.regime, bars: item.bars, std: 0, netMoveFrac: 0 });
   }
   return { meta: { generatedAt: candidate.generated_at, source: candidate.source, sessionKeying: candidate.session_keying,
     windowDays: candidate.window_days, instruments: candidate.instruments as string[], errors }, sessions };
@@ -490,15 +526,17 @@ function cacheFileFromUnknown(value: unknown): RegimeCapacityCacheFile | undefin
   const sessions: ClassifiedSession[] = [];
   for (const session of candidate.sessions) {
     if (typeof session !== 'object' || session === null || Array.isArray(session)) return undefined;
-    const value = session as { instrumentId?: unknown; sessionDate?: unknown; regime?: unknown; bars?: unknown };
+    const value = session as { instrumentId?: unknown; sessionDate?: unknown; regime?: unknown; bars?: unknown; std?: unknown; netMoveFrac?: unknown };
     if (
       typeof value.instrumentId !== 'string' || value.instrumentId.length === 0
       || typeof value.sessionDate !== 'string' || value.sessionDate.length === 0
       || !isSessionRegime(value.regime)
       || typeof value.bars !== 'number' || !Number.isSafeInteger(value.bars)
       || value.bars < REGIME_CAPACITY_MIN_BARS_PER_SESSION
+      || typeof value.std !== 'number' || !Number.isFinite(value.std)
+      || typeof value.netMoveFrac !== 'number' || !Number.isFinite(value.netMoveFrac)
     ) return undefined;
-    sessions.push({ instrumentId: value.instrumentId, sessionDate: value.sessionDate, regime: value.regime, bars: value.bars });
+    sessions.push({ instrumentId: value.instrumentId, sessionDate: value.sessionDate, regime: value.regime, bars: value.bars, std: value.std, netMoveFrac: value.netMoveFrac });
   }
   return { version: candidate.version, watermark: candidate.watermark, windowDays: candidate.windowDays, scope: candidate.scope as string[] | null, sessions };
 }
@@ -658,7 +696,8 @@ export async function loadRegimeCapacityCached(
     for (const session of cache.sessions) merged.set(`${session.instrumentId}|${session.sessionDate}`, session);
     for (const dirtyKey of dirtyKeys) merged.delete(dirtyKey);
     for (const session of updates) merged.set(`${session.instrumentId}|${session.sessionDate}`, session);
-    sessions = [...merged.values()];
+    // #1095: dirty batches fall back to absolute cutoffs; recalibrate the merged set together.
+    sessions = recalibrateCapacitySessions([...merged.values()]);
   }
   const windowStartDate = windowStart.toISOString().slice(0, 10);
   // YYYY-MM-DD strings sort chronologically, so this lexicographic prune is date-correct.

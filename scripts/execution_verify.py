@@ -252,7 +252,10 @@ REGIME_LOW_VOL_PCTL = 33              # session std at/below the instrument's p3
 REGIME_HIGH_VOL_PCTL = 90             # session std at/above the instrument's p90 => high_vol
 # Keep percentile tunables as ints so Python and TypeScript version fingerprints stringify alike.
 REGIME_BASELINE_MIN_SESSIONS = 20     # fewer baseline sessions than this => fall back to absolutes
-REGIME_BASELINE_DAYS = 120            # trailing calendar-day window used to build the baseline
+# Deliberately matches the capacity-snapshot / allocator 90-day window and the 90-day evidence
+# staleness window in DEFAULT_MIN_REGIMES above, so certifier and allocator derive the same
+# cutoffs. A caller-overridden allocator window remains a known residual divergence.
+REGIME_BASELINE_DAYS = 90             # trailing calendar-day window used to build the baseline
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
