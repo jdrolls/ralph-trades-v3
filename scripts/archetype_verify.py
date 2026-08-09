@@ -386,12 +386,15 @@ def merge_lifetime_contributors(current, lifetime_pairs):
         return list(current or [])
 
 
-def pool_archetype_evidence(contributors, lifetime_regimes=0) -> dict:
+def pool_archetype_evidence(contributors) -> dict:
     """Pool persisted per-seat evidence for one archetype.
 
     Pooled sessions are intentionally omitted in shadow phase because no persisted
     per-seat sessions count exists; breadth is covered by at least M distinct seats
     plus each seat's own soak precondition.
+
+    Every pooled dimension is derived from CONTRIBUTOR evidence only. The removed
+    `lifetime_regimes` floor (#1326) is documented at `_load_lifetime_evidence`.
     """
     try:
         rows = contributors or []
@@ -427,7 +430,6 @@ def pool_archetype_evidence(contributors, lifetime_regimes=0) -> dict:
                 pooled_regime_labels |= decode_regime_labels(contributor.get("regime_labels"))
         pooled_regimes = max(
             max((_safe_int(c.get("regimes")) for c in eligible), default=0),
-            _safe_int(lifetime_regimes),
             len(pooled_regime_labels),
         )
         # Check t0 over ALL contributors, not just the matched>0 `eligible` set (code-reviewer
@@ -630,7 +632,42 @@ def _load_seats(db, args):
 
 
 def _load_lifetime_evidence(db, args):
-    """Load fingerprint-scoped, append-only evidence for lifetime archetype pooling."""
+    """Load fingerprint-scoped, append-only evidence for lifetime archetype pooling.
+
+    Returns per-archetype PAIR evidence only. #1326 additionally returned a key-level
+    `regimes` floor computed as `MAX(archetype_shadow_verdicts.pooled_regimes)`, which
+    `pool_archetype_evidence` applied under its own union. That floor was removed because
+    it was a closed feedback loop, not evidence:
+
+      pool_archetype_evidence() publishes pooled_regimes
+        -> _insert_shadow_rows writes it to archetype_shadow_verdicts.pooled_regimes
+        -> this loader reads it back as the next run's floor
+        -> pool_archetype_evidence() republishes at least that value
+
+    Because the floor was a `max()` over the same column the function had written, once a
+    value was reached it re-fed itself every run and was monotone non-decreasing and
+    INDEPENDENT OF THE UNDERLYING EVIDENCE. It could not fall back when the evidence was
+    later corrected away — which is exactly what #1516 (per-instrument regime calibration)
+    and #1517 (measured-labels-only union) were built to do. Both corrections were
+    silently un-appliable to any archetype that had already ratcheted.
+
+    Two independent leaks, both closed by the removal:
+
+    1. Provenance. `pooled_regimes` is a DERIVED VERDICT, not a measurement. Re-importing
+       it means the gate is satisfied by a number whose contributing evidence can no
+       longer be inspected, re-classified, or invalidated.
+    2. Eligibility. The floor was keyed per ARCHETYPE, so it bypassed the `matched > 0`
+       filter that every other pooled dimension applies. A seat with no real-signal
+       evidence must not donate regime breadth (pinned by
+       test_pooled_regimes_union_excludes_zero_matched_and_degraded_seats); the key-level
+       floor was the one path around that rule.
+
+    #1326's actual intent — a rotated-out seat keeps donating its evidence — is unaffected
+    and is served by the PAIR path below: every ledger pair is merged into the contributor
+    set by merge_lifetime_contributors, so its persisted `seat_regimes` count and (since
+    #1517) its `seat_regime_labels` set are pooled under the normal eligibility filter.
+    The floor was redundant for legitimate evidence and load-bearing only for the ratchet.
+    """
     try:
         from sqlalchemy import text
 
@@ -658,7 +695,6 @@ def _load_lifetime_evidence(db, args):
             "MAX(COALESCE(sv.seat_t1, 0)) AS t1, "
             "MAX(COALESCE(sv.seat_t2, 0)) AS t2, "
             "MAX(COALESCE(sv.seat_regimes, 0)) AS seat_regimes, "
-            "MAX(COALESCE(sv.pooled_regimes, 0)) AS run_pooled_regimes, "
             # #1517: seat_regime_labels joins the GROUP BY key rather than being aggregated.
             # There is no dialect-portable set-union aggregate (string_agg vs group_concat),
             # and the dialect sniff was rejected for the reason stated above, so the label
@@ -679,7 +715,7 @@ def _load_lifetime_evidence(db, args):
             fingerprint = _row_get(source, "fingerprint")
             if fingerprint is not None and fingerprint != derive_execution_fingerprint(key):
                 continue
-            entry = lifetime.setdefault(key, {"pairs": {}, "regimes": 0})
+            entry = lifetime.setdefault(key, {"pairs": {}})
             pair_key = (_row_get(source, "live_strategy_id"), _row_get(source, "winner_key", ""))
             pair = entry["pairs"].setdefault(pair_key, {
                 "live_strategy_id": pair_key[0], "winner_id": pair_key[1],
@@ -697,9 +733,8 @@ def _load_lifetime_evidence(db, args):
                 decode_regime_labels(_row_get(source, "seat_regime_labels"))
             pair["ever_verified"] = pair["ever_verified"] or bool(_row_get(source, "ever_verified"))
             pair["is_inherited"] = pair["is_inherited"] or bool(_row_get(source, "is_inherited"))
-            entry["regimes"] = max(entry["regimes"], _safe_int(_row_get(source, "run_pooled_regimes")))
         return {
-            key: {"pairs": list(entry["pairs"].values()), "regimes": entry["regimes"]}
+            key: {"pairs": list(entry["pairs"].values())}
             for key, entry in lifetime.items()
         }
     except Exception as exc:
@@ -877,9 +912,7 @@ def _build_shadow_rows(seats, lifetime_by_key=None):
         try:
             lifetime = (lifetime_by_key or {}).get(key) or {}
             merged = merge_lifetime_contributors(groups.get(key, []), lifetime.get("pairs", []))
-            pooled_by_key[key] = pool_archetype_evidence(
-                merged, lifetime_regimes=lifetime.get("regimes", 0)
-            )
+            pooled_by_key[key] = pool_archetype_evidence(merged)
         except Exception as exc:
             print(f"WARN: archetype_verify lifetime pooling failed for {key}; using current-run evidence: {exc}")
             pooled_by_key[key] = pool_archetype_evidence(groups.get(key, []))

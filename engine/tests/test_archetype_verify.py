@@ -9,6 +9,8 @@ import os
 import re
 import importlib.util
 
+import pytest
+
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _MOD_PATH = os.path.join(_HERE, "..", "..", "scripts", "archetype_verify.py")
@@ -559,15 +561,112 @@ def test_decide_inheritance_none_matched_no_crash():
     assert "own matched 0 < 5" in reason
 
 
-def test_pool_archetype_evidence_lifetime_regimes_arg_raises_pooled_regimes():
-    """#1326 lifetime archetype regime coverage supplements historical seat rows."""
+def test_pool_archetype_evidence_takes_no_lifetime_regimes_floor():
+    """#1095: the key-level lifetime regime floor is GONE and must stay gone.
+
+    #1326 added `pool_archetype_evidence(contribs, lifetime_regimes=N)`, sourced from
+    `MAX(archetype_shadow_verdicts.pooled_regimes)` — the very column this function's
+    return value is written to. That made the floor a self-feeding ratchet: once a value
+    was published it re-floored every later run regardless of the evidence, so neither
+    #1516's recalibration nor #1517's measured-labels-only union could ever correct it
+    down. The predecessor of this test asserted exactly that fail-open as intent.
+
+    Pinned as a SIGNATURE check, not just a behaviour check: a future caller that passes
+    a floor must fail loudly at the call site rather than silently re-arming the ratchet.
+    """
+    import inspect
+
+    params = inspect.signature(av.pool_archetype_evidence).parameters
+    assert list(params) == ["contributors"], (
+        f"pool_archetype_evidence must derive pooled_regimes from contributor evidence "
+        f"alone; got extra parameters {list(params)[1:]}"
+    )
+
     contribs = _contributors(matched_each=10, regimes_each=1, count=3)
-    before = av.pool_archetype_evidence(contribs)
-    after = av.pool_archetype_evidence(contribs, lifetime_regimes=2)
-    assert before["pooled_regimes"] == 1
-    assert before["status"] == "archetype_unverified"
-    assert after["pooled_regimes"] == 2
-    assert after["status"] == "archetype_verified", after["reason"]
+    pooled = av.pool_archetype_evidence(contribs)
+    assert pooled["pooled_regimes"] == 1
+    assert pooled["status"] == "archetype_unverified"
+
+    with pytest.raises(TypeError):
+        av.pool_archetype_evidence(contribs, lifetime_regimes=2)
+
+
+def test_lifetime_evidence_loader_never_reimports_its_own_published_verdict():
+    """#1095: the ratchet's source column must not be read back as an input.
+
+    `pooled_regimes` is a DERIVED VERDICT this module publishes into
+    archetype_shadow_verdicts. Selecting it back out closes a feedback loop in which the
+    gate is satisfied by a number whose contributing evidence can no longer be inspected
+    or invalidated. Per-seat `seat_regimes`/`seat_regime_labels` are measurements and stay.
+    """
+    with open(_MOD_PATH) as f:
+        source = f.read()
+    loader = source.split("def _load_lifetime_evidence")[1].split("\ndef ")[0]
+
+    assert "sv.seat_regimes" in loader, "per-seat measured evidence must still be loaded"
+    assert "sv.seat_regime_labels" in loader, "#1517 label sets must still be loaded"
+    assert "sv.pooled_regimes" not in loader, (
+        "_load_lifetime_evidence must not read back the pooled_regimes verdict it publishes "
+        "(#1095 self-feeding ratchet)"
+    )
+    assert "run_pooled_regimes" not in source
+
+
+def test_lifetime_evidence_returns_pair_evidence_without_a_key_level_floor():
+    """#1095: rotated-out seats still donate (#1326 intent); no key-level floor survives."""
+
+    class _Result:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+    key = "NQ|standard|stop_breakout|wide"
+
+    class _Db:
+        def execute(self, _stmt, _params=None):
+            # One rotated-off pair: modest MEASURED per-seat evidence, but a historical
+            # published pooled verdict of 4. Only the measurement may survive.
+            return _Result([{
+                "archetype_key": key,
+                "live_strategy_id": 41,
+                "winner_key": "w41",
+                "fingerprint": None,
+                "matched": 30, "t0": 0, "t1": 30, "t2": 0,
+                "seat_regimes": 1,
+                # The pre-fix loader aliased MAX(sv.pooled_regimes) AS run_pooled_regimes;
+                # supplying it under that exact alias is what makes this a faithful
+                # mutation check — against the pre-fix build the key-level floor comes
+                # back as 4 off one seat that measured 1.
+                "run_pooled_regimes": 4,
+                "seat_regime_labels": "chop",
+                "ever_verified": 1,
+                "is_inherited": 0,
+            }])
+
+    class _Args:
+        strategy_id = None
+
+    lifetime = av._load_lifetime_evidence(_Db(), _Args)
+
+    assert set(lifetime) == {key}
+    entry = lifetime[key]
+    assert "regimes" not in entry, "key-level lifetime regime floor must not be returned"
+    assert len(entry["pairs"]) == 1
+
+    pair = entry["pairs"][0]
+    assert pair["matched"] == 30 and pair["regimes"] == 1
+    assert pair["regime_labels"] == {"chop"}
+
+    # End to end: the rotated-off pair's MEASURED breadth is credited, the published 4 is not.
+    pooled = av.pool_archetype_evidence(
+        av.merge_lifetime_contributors([], entry["pairs"])
+    )
+    assert pooled["pooled_regimes"] == 1, pooled["reason"]
 
 
 def test_merge_lifetime_contributors_rotated_off_seat_keeps_credit():
@@ -745,11 +844,13 @@ def test_pooled_regimes_union_never_undercuts_the_legacy_max_floor():
     pooled = av.pool_archetype_evidence(contribs)
     assert pooled["pooled_regimes"] == 3, pooled["reason"]
 
-    # And the lifetime floor still applies underneath the union.
-    lifetime_floored = av.pool_archetype_evidence(
-        [dict(c, regimes=1, regime_labels="chop") for c in contribs], lifetime_regimes=4
+    # #1095: the count floor is the CONTRIBUTORS' own persisted counts — there is no
+    # key-level lifetime floor above them any more (see
+    # test_pool_archetype_evidence_takes_no_lifetime_regimes_floor).
+    count_floored = av.pool_archetype_evidence(
+        [dict(c, regimes=2, regime_labels="chop") for c in contribs]
     )
-    assert lifetime_floored["pooled_regimes"] == 4
+    assert count_floored["pooled_regimes"] == 2
 
 
 def test_pooled_regimes_union_excludes_zero_matched_and_degraded_seats():
