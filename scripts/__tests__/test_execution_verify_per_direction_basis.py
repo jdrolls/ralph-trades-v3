@@ -227,3 +227,34 @@ def test_a_malformed_pair_defers_instead_of_crashing_the_basis_lookup():
     session["pairs"].append({"bt_trade": None, "live_trade": None})
     result = _run(session, per_direction=True)   # must not raise
     assert result["error_defer"] is True
+
+
+def test_basis_src_reports_provenance_not_value_equality(capsys):
+    """A direction whose own median COINCIDES with the session's still used the directional
+    branch; a `basis != session_basis` comparison would label it `session` and hide that."""
+    # Three longs and three shorts all sitting on the SAME live-minus-backtest diff, so
+    # basis_long == basis_short == session_basis and every value comparison is equal.
+    pairs = []
+    for i in range(3):
+        for action in ("Buy", "Sell"):
+            sign = 1.0 if action == "Buy" else -1.0
+            pairs.append({
+                "bt_trade": {"action": action, "size": 1, "entry_price": ENTRY,
+                             "exit_price": ENTRY + sign * 20 * TICK,
+                             "entry_time_s": 1000.0 + 60.0 * len(pairs)},
+                "live_trade": {"action": action, "size": 1,
+                               "entry_price": ENTRY + OFFSET,
+                               "exit_price": ENTRY + sign * 20 * TICK + OFFSET,
+                               "opened_at_s": 1005.0 + 60.0 * len(pairs)},
+            })
+    session = {"session_date": datetime.date(2026, 8, 6), "pairs": pairs,
+               "unmatched_bt": 0, "unmatched_live": 0,
+               "session_bars": [100.0, 101.0, 100.5, 102.0]}
+    result = ev.accumulate_window(
+        sessions=[session], band_ticks=BAND, tick_size=TICK, timing_tol_secs=120,
+        roll_intersected=False, min_matched=len(pairs),
+        per_direction_basis=True, dump_pairs=True, seat_id=1)
+    assert result["per_direction_basis_groups_used"] == 2
+    lines = [l for l in capsys.readouterr().out.splitlines() if l.startswith("PAIR ")]
+    assert len(lines) == 6
+    assert all("basis_src=dir" in l for l in lines), lines[:2]

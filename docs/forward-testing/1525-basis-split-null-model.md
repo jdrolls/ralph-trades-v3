@@ -87,7 +87,7 @@ scripts/score_basis_split_null.py --corpus scripts/__fixtures__/fidelity_corpus/
 | deployed vs branch, flag OFF — verdict lines | **0 differing lines** (identical) |
 | deployed vs branch, flag OFF — 1,094 PAIR lines | **identical** after stripping the two appended diagnostic fields |
 | `basis_src` with the flag OFF | 1094/1094 `session` |
-| `basis_src` with the flag ON | 447 `dir` / 647 `session` |
+| `basis_src` with the flag ON | 485 `dir` / 609 `session` |
 | fleet tier counts, OFF → ON | T1 **359 → 357**, T2 735 → 737 (moves *against* the split) |
 | seat status changes, OFF → ON | **exactly one**: seat 907 `verifying` → `execution_verified` |
 

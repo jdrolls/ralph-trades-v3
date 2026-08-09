@@ -1450,6 +1450,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
         # the counters below meaningful.
         _session_is_mixed = bool(diffs_by_dir["L"] and diffs_by_dir["S"])
         _basis_by_dir = {}
+        # Provenance, tracked explicitly rather than inferred from `basis != session_basis`: a
+        # direction whose own median happens to EQUAL the session-wide one still used the
+        # directional branch, and a value comparison would report it as `session` and hide that.
+        _dir_basis_used = set()
         if _session_is_mixed:
             per_direction_basis_mixed_sessions += 1
             _split = abs(_median(diffs_by_dir["L"]) - _median(diffs_by_dir["S"]))
@@ -1461,6 +1465,7 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             for _d, _dd in diffs_by_dir.items():
                 if _per_direction_basis_active and len(_dd) >= _per_direction_min_pairs:
                     _basis_by_dir[_d] = _median(_dd)
+                    _dir_basis_used.add(_d)
                     per_direction_basis_groups_used += 1
                 else:
                     # Fail-closed: below the floor (or with the flag off) the group keeps the
@@ -1476,7 +1481,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             # path except an active-flag, mixed-session, above-floor direction group — and on
             # an unreadable direction, which falls back rather than raising (the pair is about
             # to DEFER inside classify_trade_tier anyway).
-            basis = _basis_by_dir.get(_bt_direction_key(bt_trade), session_basis)
+            _pair_dir_key = _bt_direction_key(bt_trade)
+            basis = _basis_by_dir.get(_pair_dir_key, session_basis)
             tier = classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs,
                                        expected_lag_secs=expected_lag_secs,
                                        timing_lag_secs=tier_timing_lag_secs)
@@ -1646,8 +1652,11 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             f"entry_lateness_s={'None' if _entry_lateness is None else format(_entry_lateness, '+.1f')} "
                             # #1525: which basis the `basis=` field above actually carries, so a
                             # dump can be re-scored without re-deriving the session grouping.
+                            # Reads the PROVENANCE set, not `basis != session_basis` — the two
+                            # disagree exactly when a direction's own median coincides with the
+                            # session's, which is the case a value comparison would misreport.
                             # Appended last, so the established field ORDER is unchanged.
-                            f"basis_src={'dir' if basis != session_basis else 'session'} "
+                            f"basis_src={'dir' if _pair_dir_key in _dir_basis_used else 'session'} "
                             f"session_basis={float(session_basis):.6g}"
                         )
             if tier == "T0":

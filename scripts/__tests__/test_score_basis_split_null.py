@@ -174,19 +174,58 @@ _CORPUS = os.path.join(_SCRIPTS, "__fixtures__", "fidelity_corpus",
                        "corpus_2026-07-27_43seat.jsonl")
 
 
-def test_corpus_mode_separates_the_intended_class_from_the_collateral_ones():
-    """The split's own labeled verdict: it must fix FRAME_OFFSET and leave the rest alone."""
+def test_corpus_crossings_match_an_independent_recomputation_from_the_raw_rows():
+    """Cross-check the crossing counts against a from-scratch derivation.
+
+    Deliberately NOT `collateral == genuine + flip`: that is `score_corpus`'s own definition
+    restated, so it would hold even if every crossing count were wrong. This recomputes each
+    label's band crossings straight from the corpus JSON, without touching `score_corpus`'s
+    grouping or basis code, and requires the two to agree.
+    """
+    import json as _json
+    from collections import defaultdict as _dd
+
+    rows = [_json.loads(line) for line in open(_CORPUS, encoding="utf-8") if line.strip()]
+    sessions = _dd(list)
+    for row in rows:
+        sessions[(row["seat_id"], row["session_date"])].append(row)
+
+    def _med(values):
+        ordered = sorted(values)
+        n = len(ordered)
+        return 0.0 if not n else (ordered[n // 2] if n % 2 else
+                                  (ordered[n // 2 - 1] + ordered[n // 2]) / 2)
+
+    expected = _dd(lambda: {"breach_to_pass": 0, "pass_to_breach": 0})
+    for pairs in sessions.values():
+        diffs = [p["inputs"]["lv_e"] - p["inputs"]["bt_e"] for p in pairs]
+        session_basis = _med(diffs)
+        by_dir = _dd(list)
+        for p in pairs:
+            by_dir[p["direction"]].append(p)
+        for members in by_dir.values():
+            if len(by_dir) > 1 and len(members) >= 3:
+                basis = _med([p["inputs"]["lv_e"] - p["inputs"]["bt_e"] for p in members])
+            else:
+                basis = session_basis
+            for p in members:
+                sign = 1.0 if p["bt_dir"] == 1 else -1.0
+                tick, band = p["inputs"]["tick_size"], p["inputs"]["band_ticks"]
+                before = abs(sign * ((p["inputs"]["lv_e"] - session_basis)
+                                     - p["inputs"]["bt_e"]) / tick)
+                after = abs(sign * ((p["inputs"]["lv_e"] - basis) - p["inputs"]["bt_e"]) / tick)
+                if before > band >= after:
+                    expected[p["label"]]["breach_to_pass"] += 1
+                elif after > band >= before:
+                    expected[p["label"]]["pass_to_breach"] += 1
+
     report = sbn.score_corpus(sbn.load_corpus(_CORPUS), floor=3)
     assert set(report["labels"]) == {"BRACKET_FLIP", "FRAME_OFFSET", "GENUINE_SLIPPAGE"}
-    # GENUINE_SLIPPAGE crossings are the ones that must stay near zero — a breach->pass there
-    # is real slippage the fidelity gate used to catch and would stop catching.
-    genuine = report["labels"]["GENUINE_SLIPPAGE"]
-    assert genuine["breach_to_pass"] + genuine["pass_to_breach"] == (
-        report["collateral_label_crossings"]
-        - report["labels"]["BRACKET_FLIP"]["breach_to_pass"]
-        - report["labels"]["BRACKET_FLIP"]["pass_to_breach"])
-    assert report["collateral_ratio"] == (
-        report["collateral_label_crossings"] / report["intended_frame_offset_fixes"])
+    # Every labeled row is accounted for exactly once.
+    assert sum(stats["n"] for stats in report["labels"].values()) == len(rows)
+    for label, stats in report["labels"].items():
+        assert stats["breach_to_pass"] == expected[label]["breach_to_pass"], label
+        assert stats["pass_to_breach"] == expected[label]["pass_to_breach"], label
 
 
 def test_the_measured_verdict_on_this_corpus_vintage_is_a_failure():
