@@ -162,6 +162,7 @@ archetype_shadow_verdicts|run_at|timestamp without time zone
 archetype_shadow_verdicts|seat_edge_status|text
 archetype_shadow_verdicts|seat_execution_status|text
 archetype_shadow_verdicts|seat_matched|integer
+archetype_shadow_verdicts|seat_regime_labels|text
 archetype_shadow_verdicts|seat_regimes|integer
 archetype_shadow_verdicts|seat_t0|integer
 archetype_shadow_verdicts|seat_t1|integer
@@ -839,6 +840,7 @@ live_strategies|max_positions|integer
 live_strategies|orphan_quarantined_at|timestamp without time zone
 live_strategies|pnl_gap|numeric
 live_strategies|regime_buckets_covered|integer
+live_strategies|regime_buckets_seen|text
 live_strategies|role|character varying
 live_strategies|session_end|time without time zone
 live_strategies|session_start|time without time zone

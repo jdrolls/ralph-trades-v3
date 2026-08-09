@@ -42,6 +42,11 @@ if _execution_verify is not None:
     DEFAULT_T1_RATE_THRESHOLD = _execution_verify.DEFAULT_T1_RATE_THRESHOLD
     HARD_MIN_MATCHED = _execution_verify.HARD_MIN_MATCHED
     _expected_contract_qty = _execution_verify._expected_contract_qty
+    # #1517: the persisted regime-label codec. Canonical home is execution_verify (the producer
+    # that writes the column); archetype_verify only reads it back to union across seats.
+    REGIME_LABELS = _execution_verify.REGIME_LABELS
+    encode_regime_labels = _execution_verify.encode_regime_labels
+    decode_regime_labels = _execution_verify.decode_regime_labels
 else:
     # Canonical values live in scripts/execution_verify.py; these fail-safe fallbacks keep
     # pure module import usable if the sibling script cannot be loaded. Surface the
@@ -67,6 +72,31 @@ else:
             return max(int(cs), 1)
         except Exception:
             return 1
+
+    # Keep in sync with execution_verify.REGIME_LABELS / encode_regime_labels /
+    # decode_regime_labels (#1517). Degrading to an empty set here means the union
+    # contributes nothing and pooled_regimes falls back to its pre-#1517 max() — a
+    # strict undercount, never a loosened gate.
+    REGIME_LABELS = ("chop", "high_vol", "low_vol", "trend")
+
+    def encode_regime_labels(labels):
+        try:
+            allowed = set(REGIME_LABELS)
+            seen = {str(label) for label in (labels or []) if str(label) in allowed}
+            return ",".join(sorted(seen)) if seen else None
+        except Exception:
+            return None
+
+    def decode_regime_labels(encoded):
+        try:
+            if encoded is None:
+                return set()
+            allowed = set(REGIME_LABELS)
+            if isinstance(encoded, (list, tuple, set, frozenset)):
+                return {str(item).strip() for item in encoded if str(item).strip() in allowed}
+            return {part.strip() for part in str(encoded).split(",") if part.strip() in allowed}
+        except Exception:
+            return set()
 
 
 # Jonathan explicitly authorized activation on 2026-07-15. Default ON, with a
@@ -315,6 +345,9 @@ def merge_lifetime_contributors(current, lifetime_pairs):
                 "t1": _safe_int(current_row.get("t1")),
                 "t2": _safe_int(current_row.get("t2")),
                 "regimes": _safe_int(current_row.get("regimes")),
+                # #1517: carried as a decoded SET, not the encoded text, so the merge below
+                # can union across the current row and every ledger row for the same pair.
+                "regime_labels": decode_regime_labels(current_row.get("regime_labels")),
                 "execution_status": current_row.get("execution_status"),
                 "inherited_status": current_row.get("inherited_status"),
                 "_current": True,
@@ -329,6 +362,7 @@ def merge_lifetime_contributors(current, lifetime_pairs):
                 row = {
                     "id": key[0], "seat_id": key[0], "winner_id": lifetime_row.get("winner_id", ""),
                     "matched": 0, "t0": 0, "t1": 0, "t2": 0, "regimes": 0,
+                    "regime_labels": set(),
                     "execution_status": "verifying",
                     "inherited_status": "inherited_from_archetype"
                     if lifetime_row.get("is_inherited") else None,
@@ -337,6 +371,12 @@ def merge_lifetime_contributors(current, lifetime_pairs):
                 merged[key] = row
             for field in ("matched", "t0", "t1", "t2", "regimes"):
                 row[field] = max(_safe_int(row.get(field)), _safe_int(lifetime_row.get(field)))
+            # #1517: labels UNION rather than max — the ledger is append-only, so a pair's
+            # historical rows each recorded the labels its own evidence window spanned, and the
+            # pair's true lifetime coverage is their union. Union is monotone, matching the
+            # max() semantics used for the counted fields above.
+            row["regime_labels"] = decode_regime_labels(row.get("regime_labels")) | \
+                decode_regime_labels(lifetime_row.get("regime_labels"))
             if lifetime_row.get("ever_verified") or row.get("execution_status") == "execution_verified":
                 row["execution_status"] = "execution_verified"
         for row in merged.values():
@@ -361,9 +401,34 @@ def pool_archetype_evidence(contributors, lifetime_regimes=0) -> dict:
         pooled_t1 = sum(_safe_int(c.get("t1")) for c in eligible)
         pooled_t2 = sum(_safe_int(c.get("t2")) for c in eligible)
         distinct_seats = len(eligible)
+        # #1517: pooled regime coverage is the UNION of the eligible contributors' regime
+        # LABEL SETS, floored by the legacy max-of-counts.
+        #
+        # Before this, `pooled_regimes` was only `max(per-seat counts)` — a max can never
+        # exceed its largest input, so "pooled regimes >= 2" was mathematically identical to
+        # "some SINGLE contributing seat spans >= 2 regimes". That re-imposed at the archetype
+        # layer exactly the seat-level requirement #1174 demoted to a diagnostic ("a single seat
+        # need not span N regimes to have FAITHFUL execution"). Two seats whose evidence windows
+        # sat in a quiet and a volatile stretch respectively genuinely span 2 regimes; the old
+        # computation reported 1.
+        #
+        # Keeping max() as a FLOOR makes the correction provably monotone: any single seat's
+        # label set is a subset of the union, and pre-#1517 evidence carries no labels at all
+        # (contributing zero union members), so this can only ever RAISE pooled_regimes. No
+        # already-granted certificate can regress, and the gate does not loosen retroactively —
+        # it becomes correct as labelled evidence lands.
+        #
+        # Union is taken over `eligible` (matched > 0) only, matching every other pooled
+        # dimension's eligibility filter: a seat with no matched trades contributed no
+        # real-signal evidence and must not contribute regime breadth either.
+        pooled_regime_labels = set()
+        for contributor in eligible:
+            if isinstance(contributor, dict):
+                pooled_regime_labels |= decode_regime_labels(contributor.get("regime_labels"))
         pooled_regimes = max(
             max((_safe_int(c.get("regimes")) for c in eligible), default=0),
             _safe_int(lifetime_regimes),
+            len(pooled_regime_labels),
         )
         # Check t0 over ALL contributors, not just the matched>0 `eligible` set (code-reviewer
         # hardening): a future producer that records t0>0 with matched==0 must still block the
@@ -412,6 +477,9 @@ def pool_archetype_evidence(contributors, lifetime_regimes=0) -> dict:
             "pooled_t1": pooled_t1,
             "pooled_t2": pooled_t2,
             "pooled_regimes": pooled_regimes,
+            # Diagnostic only — the identities behind the count, so an operator reading a
+            # verdict can see WHICH regimes the pooled evidence spans, not just how many.
+            "pooled_regime_labels": encode_regime_labels(pooled_regime_labels),
             "distinct_seats": distinct_seats,
             "every_contributor_t0_zero": every_contributor_t0_zero,
             "pooled_t1_rate": pooled_t1_rate,
@@ -426,6 +494,7 @@ def pool_archetype_evidence(contributors, lifetime_regimes=0) -> dict:
             "pooled_t1": 0,
             "pooled_t2": 0,
             "pooled_regimes": 0,
+            "pooled_regime_labels": None,
             "distinct_seats": 0,
             "every_contributor_t0_zero": False,
             "pooled_t1_rate": 0.0,
@@ -550,7 +619,7 @@ def _load_seats(db, args):
             "SELECT ls.id, ls.execution_status, ls.inherited_status, ls.contract_size, ls.winner_id, "
             "w.edge_status, w.strategy_type_id, w.instrument_id, w.parameters, "
             "ls.matched_trades, ls.t0_count, ls.t1_count, ls.t2_count, "
-            "ls.regime_buckets_covered, ls.last_signal_time "
+            "ls.regime_buckets_covered, ls.regime_buckets_seen, ls.last_signal_time "
             "FROM live_strategies ls "
             "JOIN winners w ON ls.winner_id = w.id "
             "WHERE " + " AND ".join(where) + " "
@@ -590,10 +659,17 @@ def _load_lifetime_evidence(db, args):
             "MAX(COALESCE(sv.seat_t2, 0)) AS t2, "
             "MAX(COALESCE(sv.seat_regimes, 0)) AS seat_regimes, "
             "MAX(COALESCE(sv.pooled_regimes, 0)) AS run_pooled_regimes, "
+            # #1517: seat_regime_labels joins the GROUP BY key rather than being aggregated.
+            # There is no dialect-portable set-union aggregate (string_agg vs group_concat),
+            # and the dialect sniff was rejected for the reason stated above, so the label
+            # column is grouped instead and the Python reducer below unions the resulting
+            # per-label-string rows. Every counted field is reduced with max() across all rows
+            # for the same pair, so the finer grouping leaves those values bit-identical.
+            "COALESCE(sv.seat_regime_labels, '') AS seat_regime_labels, "
             f"{ever_verified} AS ever_verified, {is_inherited} AS is_inherited "
             "FROM archetype_shadow_verdicts sv "
             "LEFT JOIN live_strategies ls ON ls.id = sv.live_strategy_id" + where + " "
-            "GROUP BY 1, 2, 3, 4"
+            "GROUP BY 1, 2, 3, 4, sv.seat_regime_labels"
         ), params).mappings().all()
         lifetime = {}
         for source in result:
@@ -608,6 +684,7 @@ def _load_lifetime_evidence(db, args):
             pair = entry["pairs"].setdefault(pair_key, {
                 "live_strategy_id": pair_key[0], "winner_id": pair_key[1],
                 "matched": 0, "t0": 0, "t1": 0, "t2": 0, "regimes": 0,
+                "regime_labels": set(),
                 "ever_verified": False, "is_inherited": False,
             })
             for field, source_field in (
@@ -615,6 +692,9 @@ def _load_lifetime_evidence(db, args):
                 ("t2", "t2"), ("regimes", "seat_regimes"),
             ):
                 pair[field] = max(_safe_int(pair[field]), _safe_int(_row_get(source, source_field)))
+            # #1517: union the label sets this pair recorded across every ledger run.
+            pair["regime_labels"] = decode_regime_labels(pair.get("regime_labels")) | \
+                decode_regime_labels(_row_get(source, "seat_regime_labels"))
             pair["ever_verified"] = pair["ever_verified"] or bool(_row_get(source, "ever_verified"))
             pair["is_inherited"] = pair["is_inherited"] or bool(_row_get(source, "is_inherited"))
             entry["regimes"] = max(entry["regimes"], _safe_int(_row_get(source, "run_pooled_regimes")))
@@ -766,6 +846,7 @@ def _build_shadow_rows(seats, lifetime_by_key=None):
             t1 = _safe_int(_row_get(seat, "t1_count"))
             t2 = _safe_int(_row_get(seat, "t2_count"))
             regimes = _safe_int(_row_get(seat, "regime_buckets_covered"))
+            regime_labels = decode_regime_labels(_row_get(seat, "regime_buckets_seen"))
             seat_record = {
                 "id": _row_get(seat, "id"),
                 "winner_id": _row_get(seat, "winner_id"),
@@ -782,6 +863,7 @@ def _build_shadow_rows(seats, lifetime_by_key=None):
                 "t1": t1,
                 "t2": t2,
                 "regimes": regimes,
+                "regime_labels": regime_labels,
                 "last_signal_time": _row_get(seat, "last_signal_time"),
             }
             seat_records.append(seat_record)
@@ -827,6 +909,11 @@ def _build_shadow_rows(seats, lifetime_by_key=None):
                     "pooled_t2": pooled["pooled_t2"],
                     "pooled_regimes": pooled["pooled_regimes"],
                     "distinct_seats": pooled["distinct_seats"],
+                    # #1517: the seat's own label identities, persisted into the append-only
+                    # ledger so a rotated-out seat's regime evidence survives its row being
+                    # disabled — the whole point of the lifetime ledger (#1326). Without this,
+                    # _load_lifetime_evidence could union nothing across rotation.
+                    "seat_regime_labels": encode_regime_labels(seat.get("regime_labels")),
                     "pooled_t1_rate": pooled["pooled_t1_rate"],
                     "archetype_status": pooled["status"],
                     "seat_matched": seat_matched,
@@ -860,13 +947,15 @@ def _insert_shadow_rows(db, rows, run_at=None):
         "live_strategy_id, winner_id, instrument_root, entry_mechanic, bracket_band, contract_scale, "
         "pooled_matched, pooled_t0, pooled_t1, pooled_t2, pooled_regimes, distinct_seats, pooled_t1_rate, "
         "archetype_status, seat_matched, seat_t0, seat_t1, seat_t2, seat_regimes, seat_t1_rate, seat_execution_status, "
-        "seat_edge_status, inherited_status, inherit_reason, gold_gated, soak_outcome"
+        "seat_edge_status, inherited_status, inherit_reason, gold_gated, soak_outcome, "
+        "seat_regime_labels"
         ") VALUES ("
         ":run_at, :archetype_key, :key_schema_version, :execution_fingerprint, :fingerprint_schema_version, "
         ":live_strategy_id, :winner_id, :instrument_root, :entry_mechanic, :bracket_band, :contract_scale, "
         ":pooled_matched, :pooled_t0, :pooled_t1, :pooled_t2, :pooled_regimes, :distinct_seats, :pooled_t1_rate, "
         ":archetype_status, :seat_matched, :seat_t0, :seat_t1, :seat_t2, :seat_regimes, :seat_t1_rate, :seat_execution_status, "
-        ":seat_edge_status, :inherited_status, :inherit_reason, :gold_gated, :soak_outcome"
+        ":seat_edge_status, :inherited_status, :inherit_reason, :gold_gated, :soak_outcome, "
+        ":seat_regime_labels"
         ")"
     )
     for row in rows:

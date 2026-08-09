@@ -684,3 +684,165 @@ def test_latch_requires_positive_divergence_literals():
     expected_gate = "and not divergent"
     assert av.DIVERGENCE_STATUSES == expected_statuses, expected_statuses
     assert expected_gate in source, expected_gate
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #1517 — pooled regime coverage is a UNION of label sets, floored by the old max
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_regime_label_codec_round_trips_and_drops_unknown_literals():
+    """The persisted form is canonical (sorted, deduped) and closed-set."""
+    assert av.encode_regime_labels(["trend", "chop", "trend"]) == "chop,trend"
+    assert av.encode_regime_labels({"low_vol"}) == "low_vol"
+    # Unknown literals are producer bugs, not new evidence — they must not inflate a union.
+    assert av.encode_regime_labels(["news", "banana"]) is None
+    assert av.decode_regime_labels("chop,news,trend") == {"chop", "trend"}
+    # Empty / absent / malformed all degrade to "contributes nothing", never to an exception.
+    assert av.encode_regime_labels([]) is None
+    assert av.encode_regime_labels(None) is None
+    assert av.decode_regime_labels(None) == set()
+    assert av.decode_regime_labels("") == set()
+    assert av.decode_regime_labels(" chop , trend ") == {"chop", "trend"}
+    assert av.decode_regime_labels(12345) == set()
+    # Already-decoded collections are accepted so callers can pass either form.
+    assert av.decode_regime_labels(["chop", "trend"]) == {"chop", "trend"}
+
+
+def test_pooled_regimes_unions_disjoint_single_regime_seats():
+    """THE #1517 DEFECT: three seats each spanning ONE regime, but three DIFFERENT ones.
+
+    Pre-fix, pooled_regimes = max(1,1,1) = 1 and the archetype was blocked forever.
+    The evidence genuinely spans three regimes, so the union reports 3 and it certifies.
+    """
+    contribs = _contributors(matched_each=10, t1_each=10, regimes_each=1, count=3)
+    for contributor, label in zip(contribs, ("low_vol", "high_vol", "trend")):
+        contributor["regime_labels"] = label
+
+    pooled = av.pool_archetype_evidence(contribs)
+
+    assert pooled["pooled_regimes"] == 3, pooled["reason"]
+    assert pooled["pooled_regime_labels"] == "high_vol,low_vol,trend"
+    assert pooled["status"] == "archetype_verified", pooled["reason"]
+
+    # Control: identical evidence WITHOUT persisted labels is still blocked at 1. The fix
+    # does not loosen the gate for unlabelled (pre-migration) evidence.
+    unlabelled = av.pool_archetype_evidence(
+        _contributors(matched_each=10, t1_each=10, regimes_each=1, count=3)
+    )
+    assert unlabelled["pooled_regimes"] == 1
+    assert unlabelled["status"] == "archetype_unverified"
+
+
+def test_pooled_regimes_union_never_undercuts_the_legacy_max_floor():
+    """Monotonicity: max() is retained as a FLOOR so no granted certificate can regress.
+
+    A seat carrying a stale/short label set (count says 3, labels say 1) must still be
+    credited its persisted COUNT — the union corrects an undercount, it never introduces one.
+    """
+    contribs = _contributors(matched_each=10, t1_each=10, regimes_each=3, count=3)
+    contribs[0]["regime_labels"] = "chop"
+    pooled = av.pool_archetype_evidence(contribs)
+    assert pooled["pooled_regimes"] == 3, pooled["reason"]
+
+    # And the lifetime floor still applies underneath the union.
+    lifetime_floored = av.pool_archetype_evidence(
+        [dict(c, regimes=1, regime_labels="chop") for c in contribs], lifetime_regimes=4
+    )
+    assert lifetime_floored["pooled_regimes"] == 4
+
+
+def test_pooled_regimes_union_excludes_zero_matched_and_degraded_seats():
+    """Union obeys the same matched>0 eligibility filter as every other pooled dimension."""
+    contribs = _contributors(matched_each=10, t1_each=10, regimes_each=1, count=3)
+    contribs[0]["regime_labels"] = "low_vol"
+    contribs[1]["regime_labels"] = "low_vol"
+    contribs[2]["regime_labels"] = "low_vol"
+    # A seat with no real-signal evidence must not donate regime breadth.
+    contribs.append({
+        "seat_id": 99, "matched": 0, "t0": 0, "t1": 0, "t2": 0, "regimes": 3,
+        "regime_labels": "chop,high_vol,trend", "execution_status": "execution_verified",
+    })
+
+    pooled = av.pool_archetype_evidence(contribs)
+
+    assert pooled["distinct_seats"] == 3
+    assert pooled["pooled_regimes"] == 1, pooled["reason"]
+    assert pooled["pooled_regime_labels"] == "low_vol"
+    assert pooled["status"] == "archetype_unverified"
+    assert "pooled regimes 1" in pooled["reason"]
+
+
+def test_pooled_regimes_degradation_cannot_manufacture_diversity():
+    """classify_session_regime degrades to `low_vol`, so degraded seats collapse to ONE member."""
+    contribs = _contributors(matched_each=10, t1_each=10, regimes_each=1, count=3)
+    for contributor in contribs:
+        contributor["regime_labels"] = "low_vol"
+    pooled = av.pool_archetype_evidence(contribs)
+    assert pooled["pooled_regimes"] == 1
+    assert pooled["status"] == "archetype_unverified"
+
+
+def test_merge_lifetime_contributors_unions_labels_across_rotation():
+    """#1326 ledger rows carry label identities so rotated-out seats keep donating breadth."""
+    current = [{"id": 1, "winner_id": "w1", "matched": 10, "t0": 0, "t1": 10, "t2": 0,
+                "regimes": 1, "regime_labels": "low_vol",
+                "execution_status": "execution_verified"}]
+    lifetime = [
+        # Same pair, an EARLIER ledger run whose window sat in a different regime.
+        {"live_strategy_id": 1, "winner_id": "w1", "matched": 8, "t0": 0, "t1": 8, "t2": 0,
+         "regimes": 1, "regime_labels": "high_vol", "ever_verified": True, "is_inherited": False},
+        # A rotated-off pair that no longer appears in the current run at all.
+        {"live_strategy_id": 2, "winner_id": "w2", "matched": 10, "t0": 0, "t1": 10, "t2": 0,
+         "regimes": 1, "regime_labels": "trend", "ever_verified": True, "is_inherited": False},
+    ]
+
+    merged = av.merge_lifetime_contributors(current, lifetime)
+    by_seat = {row["seat_id"]: row for row in merged}
+
+    assert by_seat[1]["regime_labels"] == {"high_vol", "low_vol"}
+    assert by_seat[2]["regime_labels"] == {"trend"}
+    assert av.pool_archetype_evidence(merged)["pooled_regimes"] == 3
+
+
+def test_pooled_regime_labels_absent_on_the_pooling_error_path():
+    """The fail-closed except branch still returns the full contract (no KeyError downstream).
+
+    The input must actually RAISE inside the try — a list of junk does not, because the
+    isinstance guards just leave `eligible` empty and it returns down the success path.
+    Iterating a non-iterable is what genuinely reaches the handler.
+    """
+    pooled = av.pool_archetype_evidence(object())
+    assert "pooling error" in pooled["reason"], pooled["reason"]
+    assert pooled["pooled_regimes"] == 0
+    assert pooled["pooled_regime_labels"] is None
+    assert pooled["status"] == "archetype_unverified"
+
+    # And the non-raising junk path still degrades safely, just via the success branch.
+    junk = av.pool_archetype_evidence(["not-a-dict", 7])
+    assert junk["pooled_regimes"] == 0
+    assert junk["pooled_regime_labels"] is None
+    assert junk["status"] == "archetype_unverified"
+
+
+def test_regime_union_cannot_substitute_for_seat_independence():
+    """Review boundary (PR #1518): temporal union across ONE pair's ledger rows is allowed
+    — the lifetime ledger's whole purpose (#1326) is durable evidence, and every counted
+    field already max()es across time — but it must never let a single seat certify.
+
+    `distinct_seats >= 3` and `verified_seats >= 3` are the independence gates; the regime
+    check is a market-CONDITION breadth check and is deliberately orthogonal to them.
+    """
+    lone_seat_many_regimes = [{
+        "seat_id": 1, "winner_id": "w1", "matched": 40, "t0": 0, "t1": 40, "t2": 0,
+        "regimes": 1, "regime_labels": "chop,high_vol,low_vol,trend",
+        "execution_status": "execution_verified",
+    }]
+
+    pooled = av.pool_archetype_evidence(lone_seat_many_regimes)
+
+    assert pooled["pooled_regimes"] == 4           # the regime check alone is satisfied
+    assert pooled["distinct_seats"] == 1
+    assert pooled["verified_seats"] == 1
+    assert pooled["status"] == "archetype_unverified", pooled["reason"]
+    assert "distinct seats" in pooled["reason"] and "verified seats" in pooled["reason"]
