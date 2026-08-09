@@ -7,6 +7,7 @@ bars consumed by:
 - Post-market audit (`scripts/post_market_audit.py`)
 - Live executor data-validation step (`engine/src/live/executor.py`)
 - Forward-test bench (`scripts/refresh_bench.ts`)
+- Regime-capacity snapshot producer (`scripts/regime_capacity_snapshot.py`, consumed by the forward-test bench)
 - Most ad-hoc dashboard and CLI tools that ask "what was the bar at time T?"
 
 Location on dora:
@@ -14,6 +15,25 @@ Location on dora:
 
 One file per active instrument base symbol (no `.v.0` suffix in filename —
 the stitcher drops it).
+
+## Forward-test regime capacity (issue #1462)
+
+Before the forward-test bench refresh, `regime_capacity_snapshot.py` classifies
+the parquet cache with the certifier's own classifier and writes a local JSON
+snapshot. This is the certifier-equivalent capacity source: it avoids treating
+executor-captured `live_bars` preloads and uptime gaps as the historical bar
+population that certification will replay. If the snapshot is absent, stale, or
+invalid, the allocator deliberately fails open to its documented `live_bars`
+fallback.
+
+`bun scripts/regime_capacity.ts --json` reports the source alongside its rows
+(`source`, `generated_at`, and `rows`); its JSON output is therefore an object,
+not the historical bare array.
+
+Capacity is keyed by UTC calendar date, exactly matching non-wrap certifier
+seats. ASIA-wrap re-keying remains a bounded per-seat property: it is not
+applied to instrument-level capacity, so this residual is intentional and
+visible rather than silently conflated with the common non-wrap path.
 
 ---
 

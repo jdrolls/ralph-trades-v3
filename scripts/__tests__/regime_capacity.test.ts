@@ -15,8 +15,14 @@ import {
   REGIME_HIGH_VOL_RET_STD,
   REGIME_LOW_VOL_RET_STD,
   REGIME_TREND_NET_MOVE_FRAC,
+  REGIME_CAPACITY_SNAPSHOT_VERSION,
+  REGIME_CAPACITY_SNAPSHOT_MAX_AGE_MS,
+  loadRegimeCapacitySnapshot,
   type RegimeCapacity,
 } from '../regime_capacity.ts';
+
+// Cache-only tests must not read ralph-discovery's real nightly snapshot.
+process.env.REGIME_CAPACITY_SNAPSHOT_PATH = '';
 
 type TaggedSql = Parameters<typeof loadRegimeCapacity>[0];
 
@@ -26,6 +32,15 @@ function session(instrumentId: string, sessionDate: string, closes = Array.from(
 
 async function tempDirectory(): Promise<string> {
   return mkdtemp(join(Bun.env.TMPDIR ?? tmpdir(), 'regime-capacity-'));
+}
+
+function snapshot(sessions: unknown[], overrides: Record<string, unknown> = {}) {
+  return {
+    version: REGIME_CAPACITY_SNAPSHOT_VERSION, source: 'dataloader', session_keying: 'utc_date',
+    generated_at: '2026-08-03T00:00:00.000Z', window_days: 90, min_bars_per_session: 120,
+    thresholds: { high_vol_ret_std: REGIME_HIGH_VOL_RET_STD, low_vol_ret_std: REGIME_LOW_VOL_RET_STD, trend_net_move_frac: REGIME_TREND_NET_MOVE_FRAC },
+    instruments: ['ES.v.0', 'CL.v.0'], errors: [], sessions, ...overrides,
+  };
 }
 
 describe('classifySessionRegime — execution_verify parity', () => {
@@ -95,6 +110,61 @@ describe('loadRegimeCapacity — query restrictions', () => {
 });
 
 describe('loadRegimeCapacityCached', () => {
+  test('prefers a valid certifier-source snapshot without querying SQL', async () => {
+    const directory = await tempDirectory(); const snapshotPath = join(directory, 'snapshot.json');
+    await writeFile(snapshotPath, JSON.stringify(snapshot([{ instrument_id: 'ES.v.0', session_date: '2026-08-02', regime: 'trend', bars: 120 }])));
+    const sql = (() => { throw new Error('SQL must not run for usable snapshot'); }) as unknown as TaggedSql;
+    try {
+      expect(await loadRegimeCapacityCached(sql, { snapshotPath, now: () => Date.parse('2026-08-03T00:00:00.000Z') })).toEqual(capacityFromSessions([{ instrumentId: 'ES.v.0', sessionDate: '2026-08-02', regime: 'trend', bars: 120 }]));
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  test.each([
+    ['stale snapshot', snapshot([], { generated_at: '2026-07-26T00:00:00.000Z' })],
+    ['version mismatch', snapshot([], { version: 'wrong' })],
+    ['short window', snapshot([], { window_days: 30 })],
+    ['malformed snapshot', { nope: true }],
+  ])('%s warns and falls back to live_bars', async (_name, body) => {
+    const directory = await tempDirectory(); const snapshotPath = join(directory, 'snapshot.json'); const warnings: string[] = [];
+    await writeFile(snapshotPath, JSON.stringify(body));
+    const sql = (async (strings: TemplateStringsArray) => strings.join('?').includes('SELECT now()')
+      ? [{ now: new Date('2026-08-03T00:00:00.000Z') }] : [session('ES.v.0', '2026-08-01')]) as unknown as TaggedSql;
+    try {
+      expect((await loadRegimeCapacityCached(sql, { snapshotPath, windowDays: _name === 'short window' ? 90 : undefined, onCacheWarning: (warning) => warnings.push(warning) })).get('ES.v.0')?.sessions).toBe(1);
+      expect(warnings.length).toBeGreaterThan(0);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  test('missing snapshot silently falls back to live_bars', async () => {
+    const directory = await tempDirectory(); const warnings: string[] = [];
+    const sql = (async (strings: TemplateStringsArray) => strings.join('?').includes('SELECT now()')
+      ? [{ now: new Date('2026-08-03T00:00:00.000Z') }] : [session('ES.v.0', '2026-08-01')]) as unknown as TaggedSql;
+    try {
+      await loadRegimeCapacityCached(sql, { snapshotPath: join(directory, 'missing.json'), onCacheWarning: (warning) => warnings.push(warning) });
+      expect(warnings).toEqual([]);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  test('matches snapshot sessions by base symbol for every requested instrument id', async () => {
+    const directory = await tempDirectory(); const snapshotPath = join(directory, 'snapshot.json');
+    await writeFile(snapshotPath, JSON.stringify(snapshot([
+      { instrument_id: 'ES.v.0', session_date: '2026-08-02', regime: 'trend', bars: 120 },
+      { instrument_id: 'CL.v.0', session_date: '2026-08-02', regime: 'low_vol', bars: 120 },
+      { instrument_id: 'ES.v.0', session_date: '2026-07-01', regime: 'chop', bars: 120 },
+    ])));
+    try {
+      const loaded = await loadRegimeCapacitySnapshot({ snapshotPath, instrumentIds: ['ES.v.1', 'ES.v.2'], windowDays: 2, now: () => Date.parse('2026-08-03T00:00:00.000Z') });
+      const expected = { sessions: 1, distinctRegimes: 1, buckets: { trend: 1 }, minorityShare: 0 };
+      expect(loaded?.capacity).toEqual(new Map([['ES.v.1', expected], ['ES.v.2', expected]]));
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  test('snapshot version matches the Python certifier constants', () => {
+    const result = Bun.spawnSync(['python3', '-c', "import sys; sys.path.insert(0, 'scripts'); from execution_verify import REGIME_HIGH_VOL_RET_STD as h, REGIME_LOW_VOL_RET_STD as l, REGIME_TREND_NET_MOVE_FRAC as t; print(f'1:{h}:{l}:{t}:120')"]);
+    expect(result.exitCode).toBe(0);
+    expect(new TextDecoder().decode(result.stdout).trim()).toBe(REGIME_CAPACITY_SNAPSHOT_VERSION);
+    expect(REGIME_CAPACITY_SNAPSHOT_MAX_AGE_MS).toBe(604800000);
+  });
   test('uses cached sessions without querying closes when no session is dirty', async () => {
     const directory = await tempDirectory();
     const cachePath = join(directory, 'capacity.json');
