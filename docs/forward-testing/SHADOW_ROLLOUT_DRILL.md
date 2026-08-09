@@ -293,6 +293,7 @@ First execution against the production registry, which until this run had **zero
 | `id=2` | `passed` | 3 | enable `3` → rollback `4` | After reading the link from the persisted `campaign_activation_transitions` row. |
 | `id=3` | `passed` | 3 | enable `5` → rollback `6` | Re-run at the fix commit so `git_head` names the code that produced the pass. |
 | `id=4` | `passed` | 3 | enable `7` → rollback `8` | 2026-08-09. First run of the six-step build; all three capability probes recorded the production gate's own messages. |
+| `id=5` | `passed` | 3 | enable `9` → rollback `10` | 2026-08-09. Re-run after the review fixes so `git_head` names the code that produced the pass. |
 
 Receipts `id=1..3` predate the capability steps, so the current SLO check reports them
 `drill_proof_missing_capability_steps` with `unproven_steps = [bounded_write_authority_granted,
