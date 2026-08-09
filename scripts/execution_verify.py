@@ -236,6 +236,12 @@ BRACKET_FLIP_RESULT_KEYS = (
     "bracket_flip_unclassifiable_pairs",
     "bracket_flip_candidate_pairs",
     "bracket_flip_excluded",
+    # #1523: the wider bracket-OUTCOME divergence population (flips are a subset). Same
+    # two-projection hazard as the flip keys above, so they live in the same tuple.
+    "bracket_divergent_count",
+    "bracket_divergent_rate",
+    "bracket_divergent_live_leg_only",
+    "bracket_divergence_excluded",
 )
 
 # regime classifier thresholds (PRD §13 tunables)
@@ -919,14 +925,61 @@ def classify_bracket_flip(bt_entry, bt_exit, live_entry, live_exit, bt_dir, tick
     by the price band, so filtering on it would make the gate score only pairs that already
     passed it (#1248's circular-filter gotcha).
 
+    #1523 — `flip` is only the both-legs-resolved CORNER of the class this function describes.
+    The docstring above defines case 2 as "live and backtest resolving opposite legs of the same
+    bracket", but the predicate requires BOTH sides in {TP, SL}. A pair where live resolved its
+    stop and the backtest resolved neither bracket leg is the same kind of event — the two sides
+    exited on different triggers — and it is by far the larger population. Measured over the whole
+    production bench (1,094 scored pairs, 2026-08-09):
+
+        bt_leg/live_leg    n     median exit delta (ticks)   sign
+        TP/TP            427                  -0.00          10% negative
+        SL/SL            109                  -1.00          85% negative
+        OTHER/OTHER      132                  +0.19          49% negative
+        OTHER/SL         293                  -5.95         100% negative
+        OTHER/TP          29                -424.28         100% negative
+        TP/SL             25                +153.00           0% negative  <- flip
+        SL/TP              5                -125.90         100% negative  <- flip
+
+    The asymmetry that matters is WHICH SIDE pinned the leg. With the anchored exit model the
+    exit delta reduces to `bt_move - live_move`, so:
+
+    * **live pinned a leg** (`OTHER/SL`, `OTHER/TP`, and both flip shapes) — `live_move` is a
+      CONSTANT (`-sl_ticks` / `+tp_ticks`), so the delta's sign is decided entirely by which side
+      of that constant the BACKTEST's own move landed. It carries no information about the live
+      fill. Production is 293/293 and 29/29 with `bt_move < live_move`, and the per-seat spreads
+      say why: live stop exits cluster on the exact stop distance (seat 787: -15.00..-14.30) while
+      the backtest's exit on the SAME trades always overshoots it (-19.70..-15.50). That is the
+      backtest's stop-fill model being pessimistic, not the live fill diverging from its own
+      bracket — and the ±2-tick leg tolerance is the only thing sorting one continuous phenomenon
+      into `SL/SL` (small overshoot, scored near 0) and `OTHER/SL` (larger overshoot, scored as
+      "favourable drift").
+    * **the backtest pinned a leg and live did not** (`TP/OTHER`, `SL/OTHER`) — now `bt_move` is
+      the constant and the delta measures where the LIVE exit landed relative to the modeled
+      bracket. That IS fill quality, and it is exactly how an adverse stop fill more than a tick
+      or two beyond the stop presents. These stay scored, and their measured distributions agree:
+      median -3.00t / +0.31t, 52% / 47% negative — symmetric, unlike the 100%-negative rows above.
+
+    So `divergent` is deliberately NOT "the legs differ"; it is "the LIVE side pinned a bracket leg
+    and the backtest resolved a different one". `flip` is the corner of that where the backtest
+    pinned the opposite leg, and keeps its exact prior meaning so the flip rate/skew metrics and
+    the #1248 exclusion lever are unchanged.
+
+    This is why every one of the fleet's median-gate breaches is FAVOURABLE (#1523: 20 of 20) —
+    the same-leg populations, which do measure fill price against the same event, sit at a median
+    of 0.00 ticks.
+
     Returns a dict:
       classifiable — both bracket offsets and all four prices were usable
       flip         — classifiable AND the two sides resolved different legs, both in {TP, SL}
+      divergent    — classifiable AND live_leg in {TP, SL} AND bt_leg != live_leg. A superset of
+                     `flip`. False when the live side did not pin a leg, because then the delta
+                     still measures the live exit against a fixed reference.
       bt_leg / live_leg — "TP" | "SL" | "OTHER" | None
       direction    — "bt_tp_live_sl" | "bt_sl_live_tp" | None (only set on a flip)
     """
-    miss = {"classifiable": False, "flip": False, "bt_leg": None, "live_leg": None,
-            "direction": None}
+    miss = {"classifiable": False, "flip": False, "divergent": False, "bt_leg": None,
+            "live_leg": None, "direction": None}
     if sl_ticks is None or tp_ticks is None:
         return miss
     if not (_is_finite_number(tick_size) and float(tick_size) > 0.0):
@@ -941,11 +994,16 @@ def classify_bracket_flip(bt_entry, bt_exit, live_entry, live_exit, bt_dir, tick
     bt_leg = _bracket_leg(bt_move, sl_ticks, tp_ticks, tol_ticks)
     live_leg = _bracket_leg(live_move, sl_ticks, tp_ticks, tol_ticks)
     flip = (bt_leg != live_leg) and bt_leg in ("TP", "SL") and live_leg in ("TP", "SL")
+    # #1523: the LIVE side pinned a bracket leg and the backtest resolved a different one, so
+    # live_move is a constant and the delta only reports where the BACKTEST landed. `TP/OTHER`
+    # and `SL/OTHER` are deliberately NOT divergent — there the backtest is the constant and the
+    # delta is a genuine measurement of the live exit (an adverse stop fill lands exactly here).
+    divergent = live_leg in ("TP", "SL") and bt_leg != live_leg
     direction = None
     if flip:
         direction = "bt_tp_live_sl" if bt_leg == "TP" else "bt_sl_live_tp"
-    return {"classifiable": True, "flip": flip, "bt_leg": bt_leg, "live_leg": live_leg,
-            "direction": direction}
+    return {"classifiable": True, "flip": flip, "divergent": divergent, "bt_leg": bt_leg,
+            "live_leg": live_leg, "direction": direction}
 
 
 def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_intersected,
@@ -956,6 +1014,7 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                       dump_pairs=False, seat_id=None, evidence_based=True,
                       sl_ticks=None, tp_ticks=None,
                       bracket_flip_exclusion=False,
+                      bracket_divergence_exclusion=False,
                       bracket_flip_tol_ticks=DEFAULT_BRACKET_FLIP_TOL_TICKS,
                       *, physical_lag_secs=None,
                       # #1323 step 2: judge tier TIMING against the measured physical envelope
@@ -1047,7 +1106,13 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     # therefore fine" (#1248 AC 8): a fleet-wide jump here means the geometry source regressed,
     # which would make the whole exclusion a silent no-op (the #533 dead-gate class).
     bracket_flip_unclassifiable_pairs = 0
+    # #1523: the wider bracket-OUTCOME divergence population — flips PLUS the pairs where only one
+    # side pinned a bracket leg. Counted unconditionally on both exclusion paths (same discipline
+    # as the flip counters) so one nightly run measures the class whether or not it is excluded.
+    bracket_divergent_count = 0
+    bracket_divergent_live_leg_only = 0
     _bracket_exclusion_active = bool(bracket_flip_exclusion)
+    _divergence_exclusion_active = bool(bracket_divergence_exclusion)
     # #1247: initialized before _result() closes over the exit evidence provenance below.
     n_exit_bracket = 0
     n_exit_flatten = 0
@@ -1120,6 +1185,11 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
         bracket_flip_direction_skew = (
             (max(bracket_flip_bt_tp_live_sl, bracket_flip_bt_sl_live_tp) / bracket_flip_count)
             if bracket_flip_count > 0 else None)
+        # #1523: same stable denominator as the flip rate, so flip rate and divergence rate are
+        # directly comparable on one line and neither moves when an exclusion path removes pairs.
+        bracket_divergent_rate = (
+            (bracket_divergent_count / n_bracket_candidate_pairs)
+            if n_bracket_candidate_pairs > 0 else None)
         return {
             "t0": t0, "t1": t1, "t2": t2, "matched": matched,
             "unmatched_bt": unmatched_bt_total, "unmatched_live": unmatched_live_total,
@@ -1179,6 +1249,11 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             "bracket_flip_unclassifiable_pairs": bracket_flip_unclassifiable_pairs,
             "bracket_flip_candidate_pairs": n_bracket_candidate_pairs,
             "bracket_flip_excluded": _bracket_exclusion_active,
+            # #1523: the wider divergence class (flips ⊆ divergent). Same both-paths discipline.
+            "bracket_divergent_count": bracket_divergent_count,
+            "bracket_divergent_rate": bracket_divergent_rate,
+            "bracket_divergent_live_leg_only": bracket_divergent_live_leg_only,
+            "bracket_divergence_excluded": _divergence_exclusion_active,
             "error_defer": error_defer,
         }
 
@@ -1363,6 +1438,14 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             bracket_flip_bt_tp_live_sl += 1
                         else:
                             bracket_flip_bt_sl_live_tp += 1
+                    # #1523: the wider class, counted independently of the flip branch above so a
+                    # flip increments BOTH (flips ⊆ divergent) and the two rates stay comparable.
+                    # `live_leg_only` is the non-flip remainder — the backtest resolved no bracket
+                    # leg at all — which is the one-directional-by-construction population.
+                    if _flip["classifiable"] and _flip["divergent"]:
+                        bracket_divergent_count += 1
+                        if not _flip["flip"]:
+                            bracket_divergent_live_leg_only += 1
                     # A flip is a bracket-OUTCOME divergence, not a fill-price divergence: the
                     # exit "slippage" it manufactures is mechanically tp_ticks + sl_ticks
                     # regardless of how good the fills were. Drop it from the fill-delta
@@ -1370,7 +1453,12 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                     # consistent with the mixture the gate reads) and keep it as its own metric.
                     # It stays in `matched`, in the tier counts and in the realized-P&L sums —
                     # it IS a real matched trade; it just is not evidence about fill quality.
-                    _flip_pair_excluded = bool(_flip["flip"] and _bracket_exclusion_active)
+                    # #1523 extends the SAME removal to the wider divergence class behind its own
+                    # independent flag, so the #1248 lever's meaning is unchanged and the two can
+                    # be measured separately. Neither is on by default.
+                    _flip_pair_excluded = bool(
+                        (_flip["flip"] and _bracket_exclusion_active)
+                        or (_flip["divergent"] and _divergence_exclusion_active))
                     if _flip_pair_excluded:
                         _skip_deltas = True
                     else:
@@ -1438,6 +1526,9 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             f"bt_leg={_flip['bt_leg']} lv_leg={_flip['live_leg']} "
                             f"flip={'1' if _flip['flip'] else '0'} "
                             f"flip_excluded={'1' if _flip_pair_excluded else '0'} "
+                            # #1523: appended after the established fields so the dump's field
+                            # ORDER is unchanged for anything parsing it positionally.
+                            f"divergent={'1' if _flip['divergent'] else '0'} "
 
                             f"bt_t={_d_bt_t} lv_t={_d_lv_t} "
                             f"dt_s={'None' if _d_dt is None else format(_d_dt, '.1f')} "
@@ -1538,7 +1629,14 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                              # DEFERS rather than skips so insufficient evidence never certifies.
                              # Kept at the very end for positional-caller compatibility.
                              fill_delta_median_min_matched=(
-                                 DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED)) -> (str, str):
+                                 DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED),
+                             # #1523: the wider bracket-outcome divergence diagnostics. Reported
+                             # in every fill-delta verdict string; they gate nothing. Kept at the
+                             # very end so every positional caller stays byte-compatible.
+                             bracket_divergent_count=0,
+                             bracket_divergent_rate=None,
+                             bracket_divergent_live_leg_only=0,
+                             bracket_divergence_excluded=False) -> (str, str):
     """
     Convert accumulated fidelity counts into a fail-safe execution_status verdict.
 
@@ -1662,6 +1760,18 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
             if int(bracket_flip_unclassifiable_pairs) > 0:
                 parts.append(f"unclassifiable {int(bracket_flip_unclassifiable_pairs)}")
             parts.append("excluded" if bracket_flip_excluded else "not excluded")
+            # #1523: the flip count alone understates the bracket-outcome population by ~10x on
+            # this fleet (30 flips vs 352 divergent pairs), and it is the wider class that
+            # explains why every median breach is favourable. A reader triaging a breach needs
+            # both numbers in the same sentence, so this is appended to EVERY fill-delta verdict
+            # string — including the verified one — exactly like the flip summary above.
+            div = [f"bracket_divergent {int(bracket_divergent_count)}"]
+            if bracket_divergent_rate is not None:
+                div.append(f"rate {float(bracket_divergent_rate):.3f}")
+            if int(bracket_divergent_count) > 0:
+                div.append(f"live_leg_only {int(bracket_divergent_live_leg_only)}")
+            div.append("excluded" if bracket_divergence_excluded else "not excluded")
+            parts.append("; ".join(div))
             return "; ".join(parts)
 
         def _direction_word(value):
@@ -2822,6 +2932,8 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             sl_ticks=_bracket_sl_ticks,
             tp_ticks=_bracket_tp_ticks,
             bracket_flip_exclusion=bool(getattr(args, "bracket_flip_exclusion", False)),
+            bracket_divergence_exclusion=bool(
+                getattr(args, "bracket_divergence_exclusion", False)),
             bracket_flip_tol_ticks=float(getattr(
                 args, "bracket_flip_tol_ticks", DEFAULT_BRACKET_FLIP_TOL_TICKS)),
         )
@@ -2876,6 +2988,11 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             bracket_flip_asymmetry_min_flips=getattr(
                 args, "bracket_flip_asymmetry_min_flips",
                 DEFAULT_BRACKET_FLIP_ASYMMETRY_MIN_FLIPS),
+            # #1523: wider bracket-outcome divergence diagnostics (report-only).
+            bracket_divergent_count=acc.get("bracket_divergent_count", 0),
+            bracket_divergent_rate=acc.get("bracket_divergent_rate"),
+            bracket_divergent_live_leg_only=acc.get("bracket_divergent_live_leg_only", 0),
+            bracket_divergence_excluded=acc.get("bracket_divergence_excluded", False),
         )
         return {
             "id": sid,
@@ -3743,6 +3860,27 @@ def _parse_args(argv=None):
                              "every flip regardless of fill quality. Off by default: the flip "
                              "counts are recorded on both paths so one nightly cycle can compare "
                              "them before this becomes the default.")
+    # #1523: the same removal for the WIDER bracket-outcome class the flip predicate misses —
+    # pairs where one side pinned a bracket leg and the other resolved something else. Its own
+    # flag, so --bracket-flip-exclusion keeps its exact #1248 meaning and the two counterfactuals
+    # can be scored independently against #1256's labeled corpus. OFF by default for the same
+    # money-path reason: this is a fidelity gate's matching behaviour, and #1246's standing
+    # guardrail is to judge a gate change by FP/FN against the labeled set, never by how many
+    # seats graduated. The counts ride into every reason string on both paths regardless.
+    parser.add_argument("--bracket-divergence-exclusion", action="store_true",
+                        help="#1523: EXCLUDE the wider bracket-OUTCOME divergence class (the LIVE "
+                             "side pinned a bracket leg and the backtest resolved a different "
+                             "one) from the fill-delta accumulators. A superset of "
+                             "--bracket-flip-exclusion. On the production bench these are 352 of "
+                             "1094 scored pairs against 30 flips, and the 322 non-flip ones are "
+                             "one-directional BY CONSTRUCTION: once live pins a leg the anchored "
+                             "delta reduces to bt_move - live_move, so the sign is decided by "
+                             "which side of that constant the backtest landed, not by fill "
+                             "quality (production: 322/322 with bt_move < live_move). Pairs where "
+                             "the BACKTEST pinned the leg and live did not are NOT excluded — "
+                             "there the delta does measure the live exit, and that is where an "
+                             "adverse stop fill presents. Off by default — judge it by FP/FN "
+                             "against #1256's labeled corpus first.")
     parser.add_argument("--bracket-flip-tol-ticks", type=float,
                         default=DEFAULT_BRACKET_FLIP_TOL_TICKS,
                         help="#1248: tolerance (ticks) when matching a realized move to a "
@@ -4350,6 +4488,11 @@ def main(argv=None):
                         f"/sl_tp={result.get('bracket_flip_bt_sl_live_tp')}"
                         f"|unclass={result.get('bracket_flip_unclassifiable_pairs')}"
                         f"|excl={result.get('bracket_flip_excluded')} "
+                        # #1523: the wider divergence class on the same fleet line, so a nightly
+                        # log read shows flips and divergence side by side.
+                        f"divergent={result.get('bracket_divergent_count')}"
+                        f"|live_leg={result.get('bracket_divergent_live_leg_only')}"
+                        f"|excl={result.get('bracket_divergence_excluded')} "
                         f"regimes={result['regimes']} reason={result['reason']}"
                     )
             finally:
