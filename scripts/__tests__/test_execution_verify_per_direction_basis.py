@@ -209,3 +209,21 @@ def test_cli_exposes_both_levers_and_defaults_them_off():
     on = ev._parse_args(["--per-direction-basis", "--per-direction-basis-min-pairs", "5"])
     assert on.per_direction_basis is True
     assert on.per_direction_basis_min_pairs == 5
+
+
+def test_a_malformed_pair_defers_instead_of_crashing_the_basis_lookup():
+    """The basis lookup runs BEFORE classify_trade_tier, so it must not raise where the
+    deployed path merely DEFERs. `_pair_parts` yields None for a dict pair missing its
+    bt_trade key, and non-dicts for the 2-tuple shape the engine suite still passes."""
+    assert ev._bt_direction_key(None) is None
+    assert ev._bt_direction_key(("Buy", 1)) is None
+    assert ev._bt_direction_key({"action": "Buy"}) == "L"
+    assert ev._bt_direction_key({"action": "Sell"}) == "S"
+    # An action the schema never emits is grouped short — the SAME way the scoring loop's
+    # `_bt_dir` reads it — so grouping and scoring can never disagree.
+    assert ev._bt_direction_key({"action": "Bogus"}) == "S"
+
+    session = _session(3, 3)
+    session["pairs"].append({"bt_trade": None, "live_trade": None})
+    result = _run(session, per_direction=True)   # must not raise
+    assert result["error_defer"] is True

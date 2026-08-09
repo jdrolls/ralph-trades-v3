@@ -766,6 +766,24 @@ def _pair_parts(pair):
     return pair[0], pair[1]
 
 
+def _bt_direction_key(bt_trade):
+    """#1525: 'L'/'S' for the BACKTEST side's direction, or None when it cannot be read.
+
+    Mirrors the `_bt_dir` predicate in the scoring loop exactly, so a pair can never be
+    GROUPED under one direction and then SCORED as the other.
+
+    Returns None rather than raising. `_pair_parts` yields None for a dict pair missing its
+    `bt_trade` key and arbitrary objects for the 2-tuple shape the engine test-suite still
+    passes; on the deployed path such a pair reaches `classify_trade_tier`, which catches and
+    DEFERs it. A basis lookup runs BEFORE that, so an unguarded `.get` here would turn a
+    deferred seat into a crashed run.
+    """
+    try:
+        return "L" if bt_trade.get("action") in ("Buy", "Long") else "S"
+    except Exception:
+        return None
+
+
 def _pair_sort_epoch(pair):
     """Sort key timestamp for the #589 rolling recent-N matched slice.
 
@@ -1417,7 +1435,9 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             except Exception:
                 continue
             diffs.append(_diff)
-            diffs_by_dir["L" if bt_trade.get("action") in ("Buy", "Long") else "S"].append(_diff)
+            _dir_key = _bt_direction_key(bt_trade)
+            if _dir_key is not None:
+                diffs_by_dir[_dir_key].append(_diff)
         # The deployed session-wide value. Held under its own name because `basis` is rebound
         # per pair below — reusing one name would make the fallback read the PREVIOUS pair's
         # basis instead of the session's.
@@ -1453,9 +1473,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             pair = item["pair"]
             bt_trade, live_trade = _pair_parts(pair)
             # The basis this pair is actually scored against. Equal to `session_basis` on every
-            # path except an active-flag, mixed-session, above-floor direction group.
-            basis = _basis_by_dir.get(
-                "L" if bt_trade.get("action") in ("Buy", "Long") else "S", session_basis)
+            # path except an active-flag, mixed-session, above-floor direction group — and on
+            # an unreadable direction, which falls back rather than raising (the pair is about
+            # to DEFER inside classify_trade_tier anyway).
+            basis = _basis_by_dir.get(_bt_direction_key(bt_trade), session_basis)
             tier = classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs,
                                        expected_lag_secs=expected_lag_secs,
                                        timing_lag_secs=tier_timing_lag_secs)
