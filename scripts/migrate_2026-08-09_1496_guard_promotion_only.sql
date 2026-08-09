@@ -294,6 +294,12 @@ BEGIN
            AND (tgtype & 2) = 2                                                -- FOR EACH ROW
            AND (tgtype & 4) = 4                                                -- ON INSERT
            AND (tgtype & 16) = 16                                              -- ON UPDATE
+           -- tgqual: a WHEN clause would make the guard conditional. tgattr: an
+           -- `UPDATE OF <cols>` list would make it fire on only some columns. Either one
+           -- lets a promotion write bypass a trigger that otherwise looks correctly wired
+           -- (cross-vendor review round 3, MAJOR), so both must be absent.
+           AND tgqual IS NULL
+           AND COALESCE(array_length(string_to_array(tgattr::text, ' '), 1), 0) = 0
     ) INTO ok;
     IF NOT ok THEN
         -- Absent, disabled, mis-wired or mis-timed: replace it outright so the re-arm below
@@ -341,7 +347,7 @@ SELECT ls.id            AS live_strategy_id,
   -- CROSS JOIN LATERAL would silently return zero rows for every seat — fail-OPEN
   -- observability, and the config row going missing is precisely when you want to look.
   LEFT JOIN LATERAL (
-      SELECT cfg.grandfather_cutover_at, cfg.grandfather_ttl_days
+      SELECT cfg.grandfather_cutover_at, cfg.grandfather_ttl_days, TRUE AS cfg_present
         FROM ft_pipeline_config cfg WHERE cfg.id = TRUE
   ) c ON TRUE
  WHERE ls.role = 'live'
@@ -351,9 +357,14 @@ SELECT ls.id            AS live_strategy_id,
      OR (ls.execution_status = 'execution_verified'
          AND w.edge_status IS DISTINCT FROM 'edge_validated')
      OR (ls.execution_status = 'grandfathered'
-         AND c.grandfather_cutover_at IS NOT NULL
-         AND c.grandfather_ttl_days > 0
-         AND NOW() > c.grandfather_cutover_at + make_interval(days => c.grandfather_ttl_days))
+         -- A MISSING config row is the guard's cfg_missing fail-CLOSED branch: it forces every
+         -- grandfather exemption to be treated as EXPIRED. The view must agree, or the one
+         -- state where the config is gone is the one state the detection surface goes quiet
+         -- (cross-vendor review round 3, MINOR).
+         AND (c.cfg_present IS NULL
+              OR (c.grandfather_cutover_at IS NOT NULL
+                  AND c.grandfather_ttl_days > 0
+                  AND NOW() > c.grandfather_cutover_at + make_interval(days => c.grandfather_ttl_days))))
      OR ls.execution_status NOT IN ('execution_verified', 'grandfathered')
    );
 
@@ -382,8 +393,15 @@ BEGIN
         RAISE EXCEPTION '#1496 promotion-only guard FAILED — live_strategies_verification_guard_fn() is missing';
     END IF;
     SELECT pg_get_functiondef('live_strategies_verification_guard_fn()'::regprocedure) INTO src;
-    IF src NOT LIKE '%v_promotion%' THEN
-        RAISE EXCEPTION '#1496 promotion-only guard FAILED — function source is missing v_promotion';
+    -- Assert the GATING CODE, not merely the identifier: this file is comment-heavy and every
+    -- one of those comments contains the string 'v_promotion', so a bare LIKE '%v_promotion%'
+    -- would pass against a hand-altered body that dropped the gate entirely (cross-vendor
+    -- review round 3, MINOR). Pin the two statements the behaviour actually depends on.
+    IF src NOT LIKE '%v_promotion := (OLD.role IS DISTINCT FROM%' THEN
+        RAISE EXCEPTION '#1496 promotion-only guard FAILED — function source does not compute v_promotion from OLD.role/is_enabled/identity/status';
+    END IF;
+    IF src NOT LIKE '%IF NOT v_promotion%' THEN
+        RAISE EXCEPTION '#1496 promotion-only guard FAILED — function source has no `IF NOT v_promotion` housekeeping pass-through; it would still re-adjudicate bookkeeping writes';
     END IF;
     IF to_regclass('ft_live_seats_unvalidated_winner') IS NULL THEN
         RAISE EXCEPTION '#1496 promotion-only guard FAILED — ft_live_seats_unvalidated_winner view is missing';
@@ -399,6 +417,8 @@ BEGIN
            AND tgfoid = 'live_strategies_verification_guard_fn()'::regprocedure
            AND (tgtype & 1) = 1 AND (tgtype & 2) = 2
            AND (tgtype & 4) = 4 AND (tgtype & 16) = 16
+           AND tgqual IS NULL   -- no WHEN clause
+           AND COALESCE(array_length(string_to_array(tgattr::text, ' '), 1), 0) = 0  -- no UPDATE OF list
     ) THEN
         RAISE EXCEPTION '#1496 promotion-only guard FAILED — trigger trg_live_strategies_verification_guard is absent, disabled, mis-wired, or mis-timed; refusing to re-arm invariant_enforced';
     END IF;

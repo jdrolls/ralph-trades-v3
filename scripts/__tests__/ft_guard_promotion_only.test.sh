@@ -64,8 +64,8 @@ done
 docker exec "$CONTAINER" pg_isready -U ralph -d ralph >/dev/null 2>&1 \
     || { echo "FAIL: postgres never became ready"; exit 1; }
 
-# DB-Safety rule 2: echo the identity of the database we are about to write to.
-echo "  target database: $(psql_q 'SELECT current_database();') (ephemeral container — NOT prod)"
+# DB-Safety rule 2 verbatim: database AND port, echoed into the transcript.
+echo "  target database: $(psql_q 'SELECT current_database(), inet_server_port();') (ephemeral container — NOT prod)"
 
 docker cp "$SCHEMA" "$CONTAINER:/tmp/schema.sql" >/dev/null
 docker exec "$CONTAINER" psql -U ralph -d ralph -q -f /tmp/schema.sql >/tmp/ft1496-schema.log 2>&1

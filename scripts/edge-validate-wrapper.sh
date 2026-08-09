@@ -120,10 +120,15 @@ send_telegram_receipted() {
         "$SCRIPT_DIR/notify.sh" --type "$alert_type" --subject - --severity "$severity" \
         --source scripts/edge-validate-wrapper.sh --message "$msg" --parse-mode HTML \
         --timeout 15 --silent-on-missing-creds > /dev/null 2>&1 || rc=$?
+    # Both log writes are `|| true`. Under `set -e` a failing simple command inside an if-body
+    # aborts the SHELL immediately — the `return 0` below would never run, and this function is
+    # invoked one block above the independent #1473 kill-switch page, so an unwritable log could
+    # swallow that alert (cross-vendor review round 3, MAJOR). A receipt is diagnostics; it must
+    # never be able to cost a page.
     if [ "$rc" -eq 0 ]; then
-        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ALERT-RECEIPT ok type=${alert_type}" >> "$LOG_FILE"
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ALERT-RECEIPT ok type=${alert_type}" >> "$LOG_FILE" || true
     else
-        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') 🚨 ALERT-RECEIPT FAILED type=${alert_type} rc=${rc} — the tripwire fired but the page did NOT deliver" >> "$LOG_FILE"
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') 🚨 ALERT-RECEIPT FAILED type=${alert_type} rc=${rc} — the tripwire fired but the page did NOT deliver" >> "$LOG_FILE" || true
     fi
     return 0
 }
