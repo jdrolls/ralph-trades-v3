@@ -38,10 +38,26 @@ unresolved divergence rather than three poll ticks.
 
 While armed, the halt blocks **NEW entries on the source seat only**. Exits,
 reconciliation, orphan remediation, session flattening, and every flatten path
-remain unaffected; the halt never flattens a position. It has no timer: it
-self-clears only when the divergence resolves, at which point new entries are
-automatically re-enabled. Set `RALPH_FOLLOWER_DIVERGENCE_HALT_STREAK=0` to
-disable it and restore alert-only behavior.
+remain unaffected; the halt never flattens a position. Set
+`RALPH_FOLLOWER_DIVERGENCE_HALT_STREAK=0` to disable it and restore alert-only
+behavior.
+
+An equal broker-net comparison is a resolve only when it is informative: a
+clean read with a non-zero sim-master net and no divergent followers proves that
+the live copy leg replicated an open position. A clean all-flat comparison is
+non-informative; it proves neither leg can currently be observed, not that the
+mirror is alive. On 2026-08-06, strategy 803's flat gaps reset the old counter
+after each alert, requiring 7 alerts over 173 minutes to arm instead of about 3
+alerts / 90 minutes; its halt then cleared after 25 minutes on a flat read.
+
+The retained streak expires after
+`RALPH_FOLLOWER_DIVERGENCE_STREAK_TTL_MINUTES` (default `180`; `0` disables
+expiry). An armed halt clears immediately on an informative resolve, or after
+`RALPH_FOLLOWER_DIVERGENCE_HALT_CLEAR_MINUTES` (default `60`) of no fired
+divergence on a clean read. Set the latter to `0` for a sticky halt that clears
+only on positive proof (apart from follower-loss, reload, or restart paths).
+Timed releases record `reason='divergence_quiet_dwell'`; positively proven
+resolves retain `reason='divergence_resolved'`.
 
 For diagnosis, grep the executor journal for `copy_leg_halt_activated` and
 `copy_leg_halt_cleared`; the durable audit rows use

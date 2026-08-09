@@ -499,6 +499,11 @@ class Settings(BaseSettings):
     # behavior. Default ON at 3 because a dead real-money mirror can persist for
     # hours without this safety gate.
     ralph_follower_divergence_halt_streak: int = Field(default=3)
+    # #1432: retained alert streaks older than this reset before the next alert;
+    # 0 disables expiry so a retained incident never ages out.
+    ralph_follower_divergence_streak_ttl_minutes: int = Field(default=180)
+    # #1432: quiet dwell before an unproven flat read can release a halt; 0 is sticky.
+    ralph_follower_divergence_halt_clear_minutes: int = Field(default=60)
 
     # #575: Auto-flatten a naked position when a bracket entry FILLS but the
     # protective TP/SL never become trackable Working orders (CrossTrade
