@@ -137,7 +137,13 @@ export function sessionReturnStd(closes: readonly number[]): number | undefined 
 export function sessionNetMoveFraction(closes: readonly number[]): number {
   const finiteCloses = closes.filter((close) => Number.isFinite(close));
   if (finiteCloses.length < 2 || finiteCloses[0] === 0) return 0;
-  return Math.abs(finiteCloses[finiteCloses.length - 1] - finiteCloses[0]) / finiteCloses[0];
+  const fraction = Math.abs(finiteCloses[finiteCloses.length - 1] - finiteCloses[0]) / finiteCloses[0];
+  // #1095: this is persisted in the capacity cache, and JSON.stringify writes a non-finite
+  // number as `null`, which the reader rejects — a writer emitting what its own reader refuses
+  // would rebuild the cache forever. Overflow is unreachable at real futures prices; MAX_VALUE
+  // keeps the classifier verdict identical (still >= the trend threshold, matching Python's
+  // `inf`) while staying JSON-round-trippable.
+  return Number.isFinite(fraction) ? fraction : Number.MAX_VALUE;
 }
 
 function percentile(values: readonly number[], pct: number): number {
