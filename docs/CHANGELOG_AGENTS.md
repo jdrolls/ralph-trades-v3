@@ -2,6 +2,16 @@
 
 > Split out of [`AGENTS.md`](../AGENTS.md) (issue [#1043](https://github.com/jdrolls/ralph-trades-v3/issues/1043)) so the entry-point file stays under OpenAI Codex's 32 KiB read window. Nothing here is deleted — it is the full feature history that previously lived inline in AGENTS.md. Current operational content (Quick Start, Review guidelines, key files, VPS ops, gotchas) remains in AGENTS.md.
 
+## 2026-08-09 IssueChain reliability wrap-up
+
+Five scoped issues shipped in this loop:
+
+- **#1462 / PR #1509:** forward-test regime capacity now comes from a pre-refresh parquet snapshot built with the certifier's classifier; source metadata stays visible, while an unavailable snapshot retains the documented fail-open `live_bars` fallback.
+- **#1464 / PR #1512:** consecutive regime-capacity load failures persist across refreshes, stay ahead of truncated row errors in the digest, and escalate through a dedicated warning after three failed runs without changing fail-open enrollment semantics.
+- **#1505 / PR #1513:** the never-deployed `RalphAccountSync` add-on and unreachable `/api/live/nt-session-log` route were retired; `RalphFillsExporter` remains the canonical account-snapshot and Grid-CSV producer.
+- **#1480 / PR #1514:** the copier-liveness suite now pins explicit Globex-open and Globex-closed clocks, eliminating weekday-dependent verdicts and guarding every probe invocation against ambient wall-clock use.
+- **#1432 / PR #1515:** flat source/follower comparisons no longer reset divergence streaks or release a copy-leg halt; streak TTL and quiet-dwell release controls preserve fail-safe entry blocking until a non-zero match proves recovery.
+
 ## 2026-08-05 IssueChain Treasury-roll wrap-up
 
 One scoped issue shipped in this loop:

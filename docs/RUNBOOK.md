@@ -1876,7 +1876,7 @@ If the Mac-side reverse-check fires, the runbook is:
 4. If none, the cron itself failed — restart cron / re-deploy `live-trading-check.sh`.
 5. Once recovered, manually re-run: `ssh ralph-live 'cd ~/live/ralph-trades-v3 && bash scripts/live-trading-check.sh'` with `INVOCATION_HOUR` close to 22 (or set `RALPH_INVOCATION_PHASE_OVERRIDE=post_market` for an out-of-window manual invocation).
 
-### Forward-test bench coverage alarms (#1431, #1441)
+### Forward-test bench coverage and capacity alarms (#1431, #1441, #1464)
 
 The nightly `forward-test-bench-refresh` treats missing firm coverage as a
 configuration alarm with exit code **7**, separate from systemic refresh errors.
@@ -1898,6 +1898,16 @@ or missing `forward_test_config` rows. Its coverage verdicts are:
 The classifier is the sole writer of the coverage-gap paging channel. The
 first-run enrollment guard may explain a skip in the journal, but it must not
 bypass the `never_seeded` grace window or page a broader population.
+
+A regime-capacity load failure remains fail-open: all instruments become
+unmeasured and stay seatable. The refresh persists the consecutive-failure streak
+at `$XDG_CACHE_HOME/ralph/regime_capacity_failures.json` (or
+`~/.cache/ralph/regime_capacity_failures.json` when unset), includes it
+ahead of the digest's truncated row-error list, and emits a dedicated WARNING at
+three consecutive failed refreshes. A successful load resets the streak. Diagnose
+the snapshot producer and cache source rather than treating the warning as an
+enrollment failure; `REGIME_CAPACITY_FAILURE_STATE_PATH` is a test/diagnostic path
+override, and an empty value disables persistence.
 
 ```bash
 ssh ralph-discovery "cd ~/live/ralph-trades-v3 && bun scripts/refresh_bench.ts status"
