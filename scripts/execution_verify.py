@@ -4492,7 +4492,10 @@ def main(argv=None):
                         # log read shows flips and divergence side by side.
                         f"divergent={result.get('bracket_divergent_count')}"
                         f"|live_leg={result.get('bracket_divergent_live_leg_only')}"
-                        f"|excl={result.get('bracket_divergence_excluded')} "
+                        # Distinct key from the flip summary's `excl=` above — two tokens named
+                        # `excl=` on one line would make a log grep ambiguous about which lever
+                        # it just read.
+                        f"|div_excl={result.get('bracket_divergence_excluded')} "
                         f"regimes={result['regimes']} reason={result['reason']}"
                     )
             finally:
