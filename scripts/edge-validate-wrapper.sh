@@ -109,6 +109,25 @@ send_telegram() {
         --timeout 15 --silent-on-missing-creds > /dev/null 2>&1 || true
 }
 
+# #1496 delivery receipt: the mass-rejection page is the one alarm designed for a
+# cohort-wide verdict event, and on 2026-08-07 the operator's first question was
+# "did it even fire?". Record the answer in the log rather than inferring it from
+# alert_fires later. notify.sh already writes the append-only alert_fires audit row
+# (#1310); this is the wrapper-side receipt that says whether the send returned 0.
+send_telegram_receipted() {
+    local msg="$1" alert_type="$2" severity="$3" rc=0
+    TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" --type "$alert_type" --subject - --severity "$severity" \
+        --source scripts/edge-validate-wrapper.sh --message "$msg" --parse-mode HTML \
+        --timeout 15 --silent-on-missing-creds > /dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ALERT-RECEIPT ok type=${alert_type}" >> "$LOG_FILE"
+    else
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') 🚨 ALERT-RECEIPT FAILED type=${alert_type} rc=${rc} — the tripwire fired but the page did NOT deliver" >> "$LOG_FILE"
+    fi
+    return 0
+}
+
 html_escape() {
     # Order matters: ampersand first.
     printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
@@ -183,16 +202,6 @@ KILL_SWITCH="$(grep -F '🚨 KILL-SWITCH' "$RUN_OUT" || true)"
 
 if [ "$EXIT_CODE" -eq 0 ]; then
     echo "$END_TS Edge-validate completed (exit 0)" >> "$LOG_FILE"
-    if [[ -n "$MASS_REJECT" ]]; then
-        # Routed through notify.sh via send_telegram (the alert chokepoint + alert_fires
-        # audit row, #1310 — never a raw api.telegram.org curl). WARNING, not INFO:
-        # INFO/DIGEST map to DeliveryAction.BATCH and there is no batch drain, so an INFO
-        # tripwire would be logged and never reach a phone (gotchas #104-105).
-        send_telegram "🚨 <b>${LABEL}: COHORT MASS-REJECTION</b>
-This run's decided verdicts are overwhelmingly rejections — suspect a hostile OOS window or a fill-model version change, NOT that many independent strategies each went bad (epic #1469).
-<pre>$(html_escape "$MASS_REJECT")</pre>
-$(html_escape "$SUMMARY")" edge_validate_mass_rejection WARNING
-    fi
     if [[ -n "$ALARM" ]]; then
         # Producer/consumer signal-emission: surface the alarm even on success.
         send_telegram "🚨 <b>${LABEL}: SYSTEMIC-BREAK ALARM</b>
@@ -240,6 +249,19 @@ Log: ${LOG_FILE}
 <b>Last 20 log lines:</b>
 <pre>${LOG_TAIL}</pre>"
     fi
+fi
+
+# #1496: independent of exit code, like the kill-switch below. The old exit-0-only
+# placement silently dropped this tripwire when a timed-out run banked 100+ rejections
+# before the cap; edge_validate emits it early precisely so it survives rc=124.
+if [[ -n "$MASS_REJECT" ]]; then
+    # Routed through notify.sh (the alert chokepoint + alert_fires audit row, #1310).
+    # WARNING, not INFO: INFO/DIGEST batch with no drain. Use the receipted variant
+    # because this is the cohort-wide alarm whose actual delivery must be explicit.
+    send_telegram_receipted "🚨 <b>${LABEL}: COHORT MASS-REJECTION</b>
+This run's decided verdicts are overwhelmingly rejections — suspect a hostile OOS window or a fill-model version change, NOT that many independent strategies each went bad (epic #1469).
+<pre>$(html_escape "$MASS_REJECT")</pre>
+$(html_escape "$SUMMARY")" edge_validate_mass_rejection WARNING
 fi
 
 # #1473 kill-switch page — independent of exit code and of the systemic-break
