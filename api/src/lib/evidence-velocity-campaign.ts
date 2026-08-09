@@ -142,7 +142,22 @@ export function activationDrillProjection(input: CampaignInput, now: Date, armed
     return matching.length !== 1 || record(matching[0])?.ok !== true;
   }).sort();
   if (unproven_steps.length) return { present: true, outcome, finished_at, age_days, fresh: true, proven_stage, ok: false, reason: 'drill_proof_missing_capability_steps', unproven_steps };
+  // The DB CHECK already requires these links for a passed receipt; repeat it at the
+  // read boundary so malformed or legacy data cannot satisfy the blocking SLO.
+  const enable_transition_id = receipt.enable_transition_id;
+  const rollback_transition_id = receipt.rollback_transition_id;
+  const enableId = positiveSafeInteger(enable_transition_id);
+  const rollbackId = positiveSafeInteger(rollback_transition_id);
+  if (enableId === null || rollbackId === null || enableId === rollbackId) {
+    return { present: true, outcome, finished_at, age_days, fresh: true, proven_stage, ok: false,
+      reason: 'drill_receipt_missing_transition_link', enable_transition_id, rollback_transition_id };
+  }
   return { present: true, outcome, finished_at, age_days, fresh: true, proven_stage, ok: true, reason: 'ok' };
+}
+
+function positiveSafeInteger(value: unknown): number | null {
+  const parsed = typeof value === 'number' ? value : typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
 const record = (value: unknown): Record<string, any> | null =>
@@ -531,7 +546,9 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     { id: 'activation_reversibility_drill_proven', blocking: true, ok: drill.ok,
       evidence: { reason: drill.reason, present: drill.present, outcome: drill.outcome, finished_at: drill.finished_at,
         age_days: drill.age_days, proven_stage: drill.proven_stage, armed_stage: activation.armed_stage, max_age_days: DRILL_MAX_AGE_DAYS,
-        ...(drill.reason === 'drill_proof_missing_capability_steps' ? { unproven_steps: drill.unproven_steps } : {}) } },
+        ...(drill.reason === 'drill_proof_missing_capability_steps' ? { unproven_steps: drill.unproven_steps } : {}),
+        ...(drill.reason === 'drill_receipt_missing_transition_link'
+          ? { enable_transition_id: drill.enable_transition_id, rollback_transition_id: drill.rollback_transition_id } : {}) } },
     { id: 'identity_available', blocking: true, ok: identityAvailable, evidence: { unavailable_target_ids: exact.filter((target) => target.identity_unavailable).map((target) => target.target_id) } },
     // Zero candidate-backed keys makes the completion claim vacuously satisfiable, and an
     // unclassified blocker literal silently redefines what "externally blocked" means. Both

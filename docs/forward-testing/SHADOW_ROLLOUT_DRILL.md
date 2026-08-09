@@ -264,6 +264,7 @@ Step reasons are `ok`, `registry_incomplete`, `drilled_mode_already_enabled`,
 `drilled_mode_unchanged`, `unexpected_transition_count`, `canary_blast_radius_exceeded`,
 `higher_stage_refusal_misattributed`, `no_higher_stage_capability_probe`, `rollback_not_linked_to_enable`,
 `rollback_transition_missing`, `rollback_transition_malformed`, `state_not_restored`,
+`drill_aborted_before_step`,
 `authority_not_granted_while_armed`, `authority_probe_inconsistent`,
 `authority_still_granted_after_rollback`, `authority_refusal_misattributed`, and
 `no_capability_probe_for_mode`.
@@ -278,7 +279,8 @@ is reported `drill_proof_missing_capability_steps` with `unproven_steps` naming 
 (absent, duplicated, or failed).
 
 The drill is self-reverting: rollback runs in a `finally` block and state is freshly reloaded before declaring it
-restored. If it cannot restore the registry, it records `failed_unreverted` and pages at WARNING severity.
+restored. If it cannot restore the registry, it pages at WARNING severity before attempting to persist a
+`failed_unreverted` receipt; if that receipt write fails, its JSON payload is emitted to stderr and the run exits non-zero.
 
 ### Recorded production drill — 2026-08-05 (ralph-live `ralph`)
 
