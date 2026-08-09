@@ -16,6 +16,7 @@
 // --help works before `bun add postgres @types/bun`. No `pg`. No npm. No npx.
 import type postgresType from 'postgres';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, appendFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname } from 'node:path';
 import {
   DEFAULT_AUTO_BUMP_CONFIG,
@@ -512,6 +513,8 @@ interface RefreshSummary {
    * aborted the entire run). Surfaced to stderr + Telegram digest for visibility.
    */
   rowErrors: string[];
+  /** #1464 — durable streak for the fail-open regime-capacity load. */
+  regimeCapacityFailure?: RegimeCapacityFailureState;
   bypassCount: number;
 }
 
@@ -662,6 +665,97 @@ export async function loadCoverageRegimeCapacity(
   }
 }
 
+/** #1464 — three consecutive failed loads means the regime gate has been fail-open for ~3 days. */
+export const REGIME_CAPACITY_FAILURE_ESCALATION_THRESHOLD = 3;
+
+export interface RegimeCapacityFailureState {
+  consecutiveFailures: number;
+  firstFailureAt: string | null;
+  lastFailureAt: string | null;
+  lastError: string | null;
+}
+
+function regimeCapacityFailureErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.slice(0, 300);
+}
+
+export function nextRegimeCapacityFailureState(
+  prior: RegimeCapacityFailureState | null,
+  outcome: { failed: boolean; at: string; error?: unknown },
+): RegimeCapacityFailureState {
+  if (!outcome.failed) {
+    return { consecutiveFailures: 0, firstFailureAt: null, lastFailureAt: null, lastError: null };
+  }
+  const priorFailures = typeof prior?.consecutiveFailures === 'number' &&
+    Number.isFinite(prior.consecutiveFailures) && prior.consecutiveFailures >= 0
+    ? prior.consecutiveFailures
+    : 0;
+  return {
+    consecutiveFailures: priorFailures + 1,
+    firstFailureAt: priorFailures > 0 && typeof prior?.firstFailureAt === 'string' ? prior.firstFailureAt : outcome.at,
+    lastFailureAt: outcome.at,
+    lastError: regimeCapacityFailureErrorMessage(outcome.error),
+  };
+}
+
+export function regimeCapacityFailureDigestLine(
+  state: RegimeCapacityFailureState | null | undefined,
+  threshold = REGIME_CAPACITY_FAILURE_ESCALATION_THRESHOLD,
+): string | null {
+  if (state === null || state === undefined || state.consecutiveFailures <= 0) return null;
+  const line = `Regime-capacity load FAILED ${state.consecutiveFailures} consecutive run(s) since ${state.firstFailureAt ?? 'unknown'} — ` +
+    `regime gate is fail-open (all instruments unmeasured/seatable): ${state.lastError ?? 'unknown error'}`;
+  return state.consecutiveFailures >= threshold ? `ESCALATED: ${line}` : line;
+}
+
+export function regimeCapacityFailureStatePath(): string {
+  return process.env.REGIME_CAPACITY_FAILURE_STATE_PATH ??
+    `${process.env.XDG_CACHE_HOME ?? `${homedir()}/.cache`}/ralph/regime_capacity_failures.json`;
+}
+
+function isRegimeCapacityFailureState(value: unknown): value is RegimeCapacityFailureState {
+  if (typeof value !== 'object' || value === null) return false;
+  const state = value as Record<string, unknown>;
+  return typeof state.consecutiveFailures === 'number' && Number.isFinite(state.consecutiveFailures) && state.consecutiveFailures >= 0 &&
+    (typeof state.firstFailureAt === 'string' || state.firstFailureAt === null) &&
+    (typeof state.lastFailureAt === 'string' || state.lastFailureAt === null) &&
+    (typeof state.lastError === 'string' || state.lastError === null);
+}
+
+export function readRegimeCapacityFailureState(
+  path: string,
+  onWarning: (message: string) => void,
+): RegimeCapacityFailureState | null {
+  if (path === '') return null;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
+    if (!isRegimeCapacityFailureState(parsed)) {
+      onWarning(`regime-capacity failure state at ${path} has invalid shape`);
+      return null;
+    }
+    return parsed;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    onWarning(`could not read regime-capacity failure state at ${path}: ${regimeCapacityFailureErrorMessage(error)}`);
+    return null;
+  }
+}
+
+export function writeRegimeCapacityFailureState(
+  path: string,
+  state: RegimeCapacityFailureState,
+  onWarning: (message: string) => void,
+): void {
+  if (path === '') return;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(state) + '\n');
+  } catch (error) {
+    onWarning(`could not write regime-capacity failure state at ${path}: ${regimeCapacityFailureErrorMessage(error)}`);
+  }
+}
+
 export function planCoverageEnrollment(input: {
   targets: ArchetypeTarget[];
   validatedCandidates: CoverageCandidate[];
@@ -752,7 +846,7 @@ export function planCoverageEnrollment(input: {
   return { picks, demand, capacityUnmeasured };
 }
 
-interface DigestPayload {
+export interface DigestPayload {
   graduations: GraduationDelta[];
   retirements: RetireDelta[];
   enrollments: EnrollmentResult[];
@@ -765,6 +859,7 @@ interface DigestPayload {
   // surface — the demand list is the edge_validate backlog-drain priority queue.
   coverage?: CoverageSummarySection;
   reservedSlices: ReservedSliceSummary[];
+  regimeCapacityFailure?: RegimeCapacityFailureState | null;
 }
 
 // Allowlist of columns the UPDATE path may touch. Snapshot columns are explicitly
@@ -1809,7 +1904,7 @@ async function emitTelegramWarning(html: string): Promise<void> {
   await postTelegram(`<b>[refresh_bench WARNING]</b>\n${html}`, 'WARNING');
 }
 
-async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
+export function buildDigestLines(payload: DigestPayload): string[] | null {
   // PRD §7.3 step 7: silent on zero activity AND zero row-skips. We DO surface a
   // digest when there are non-fatal row skips (e.g. an overflowing/transient row)
   // even with no graduations/etc. — silence on skipped rows would hide a real
@@ -1819,8 +1914,8 @@ async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
     payload.enrollments.length + payload.rotations.length +
     payload.promotions.length + (payload.coverage?.picks_attempted ?? 0) +
     (payload.coverage?.capacity_unmeasured.length ?? 0);
-  if (activity === 0 && payload.rowErrors.length === 0) {
-    return;
+  if (activity === 0 && payload.rowErrors.length === 0 && (payload.regimeCapacityFailure?.consecutiveFailures ?? 0) <= 0) {
+    return null;
   }
   const lines: string[] = [];
   lines.push('<b>Forward-Test Bench Digest</b>');
@@ -1858,6 +1953,8 @@ async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
       `(${reserved.enrollment_state})`,
     );
   }
+  const capacityFailureLine = regimeCapacityFailureDigestLine(payload.regimeCapacityFailure);
+  if (capacityFailureLine !== null) lines.push(capacityFailureLine);
   if (payload.rowErrors.length > 0) {
     lines.push(`Row skips (non-fatal): ${payload.rowErrors.length}`);
     for (const re of payload.rowErrors.slice(0, 5)) {
@@ -1867,7 +1964,12 @@ async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
       lines.push(`  • …and ${payload.rowErrors.length - 5} more`);
     }
   }
-  await postTelegram(lines.join('\n'));
+  return lines;
+}
+
+async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
+  const lines = buildDigestLines(payload);
+  if (lines !== null) await postTelegram(lines.join('\n'));
 }
 
 // ============================================================================
@@ -1910,6 +2012,7 @@ function appendLearning(summary: RefreshSummary): void {
       // demand queue — gets a DURABLE surface even on digest-silent nights.
       coverage: summary.coverage ?? null,
       reserved_slices: summary.reservedSlices,
+      regime_capacity_failure: summary.regimeCapacityFailure ?? null,
     };
     appendFileSync(path, JSON.stringify(record) + '\n');
   } catch (e) {
@@ -3049,6 +3152,7 @@ async function runCoverageEnrollment(
   // The target-key join retains absent verdicts, which intentionally count as all five
   // certification gates remaining. A live_bars outage is explicitly fail-open: coverage
   // seats restore the executor subscription required to measure the missing capacity.
+  let capacityLoadError: unknown = null;
   const [regimeCapacity, verdictRows] = await Promise.all([
     loadCoverageRegimeCapacity(
       // #1463 — reuse immutable completed-session classifications during coverage.
@@ -3056,7 +3160,10 @@ async function runCoverageEnrollment(
         instrumentIds: [...new Set([...volumeByArchetype.values()].map((volume) => volume.instrumentId))],
         onCacheWarning: (warning) => pushRowError(summary, `coverage regime-capacity cache warning: ${warning}`, new Error(warning)),
       }),
-      (error) => pushRowError(summary, 'coverage regime-capacity load failed; treating all targets as unmeasured/fail-open', error),
+      (error) => {
+        capacityLoadError = error;
+        pushRowError(summary, 'coverage regime-capacity load failed; treating all targets as unmeasured/fail-open', error);
+      },
     ),
     sql<Array<{ archetype_key: string; verdict_archetype_key: string | null } & CoverageVerdictRow>>`
       SELECT target.archetype_key,
@@ -3071,6 +3178,30 @@ async function runCoverageEnrollment(
         LEFT JOIN archetype_verdicts av ON av.archetype_key = target.archetype_key
     `,
   ]);
+  const failureStatePath = regimeCapacityFailureStatePath();
+  const priorFailureState = readRegimeCapacityFailureState(
+    failureStatePath,
+    (message) => pushRowError(summary, 'regime-capacity failure-state read', new Error(message)),
+  );
+  const nextFailureState = nextRegimeCapacityFailureState(priorFailureState, {
+    failed: capacityLoadError !== null,
+    at: new Date().toISOString(),
+    error: capacityLoadError,
+  });
+  if (!opts.dryRun) {
+    writeRegimeCapacityFailureState(
+      failureStatePath,
+      nextFailureState,
+      (message) => pushRowError(summary, 'regime-capacity failure-state write', new Error(message)),
+    );
+  }
+  summary.regimeCapacityFailure = nextFailureState;
+  if (nextFailureState.consecutiveFailures >= REGIME_CAPACITY_FAILURE_ESCALATION_THRESHOLD && !opts.dryRun) {
+    const html = `Regime-capacity load has failed <b>${nextFailureState.consecutiveFailures}</b> consecutive run(s) since ` +
+      `${nextFailureState.firstFailureAt ?? 'unknown'}; last error: ${nextFailureState.lastError ?? 'unknown error'}. ` +
+      'Regime gate fail-open — every instrument reads unmeasured and stays seatable.';
+    await emitTelegramWarning(html).catch(() => { /* best effort */ });
+  }
   const verdictByArchetype = new Map<string, CoverageVerdictRow>();
   for (const row of verdictRows) {
     if (row.verdict_archetype_key !== null) {
@@ -6522,6 +6653,7 @@ async function runFull(sql: Sql, opts: CliOptions): Promise<RefreshSummary> {
       rowErrors: summary.rowErrors,
       coverage: summary.coverage,
       reservedSlices: summary.reservedSlices,
+      regimeCapacityFailure: summary.regimeCapacityFailure ?? null,
     });
   }
 
