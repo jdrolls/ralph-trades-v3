@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { CAMPAIGN_ACTIVATION_MODES, type ActivationState } from '../campaign_activation_controls.ts';
 import {
-  drillOutcome, evaluateArmed, evaluateBaseline, evaluateCanaryBlastRadius, evaluateRollback, type DrillStep,
+  drillOutcome, evaluateArmed, evaluateAuthorityGranted, evaluateAuthorityRevoked, evaluateBaseline,
+  evaluateCanaryBlastRadius, evaluateRollback, expectedRefusalMessage, probeActivationCapability, type DrillStep,
 } from '../campaign_activation_drill.ts';
 
 function states(enabled: readonly string[] = ['catalog_report_only', 'controller_observe_only']): ActivationState[] {
@@ -16,11 +17,14 @@ const enableReceipt = { transition_id: 10, previous_enabled: false, new_enabled:
 const rollbackRow = { id: 11, mode: 'controller_bounded_write', previous_enabled: true, new_enabled: false, rolled_back_from: 10 };
 // Exactly what set_campaign_activation_mode RETURNS TABLE(...) emits for the rollback call.
 const rollbackReceiptShape = { transition_id: 11, mode: 'controller_bounded_write', previous_enabled: true, new_enabled: false, changed: true };
+const higherRefused = { granted: false, error: expectedRefusalMessage('controller_full_campaign') };
 const allOk: DrillStep[] = [
   { id: 'observe_only_baseline', ok: true, reason: 'ok', evidence: {} },
   { id: 'bounded_write_armed', ok: true, reason: 'ok', evidence: {} },
+  { id: 'bounded_write_authority_granted', ok: true, reason: 'ok', evidence: {} },
   { id: 'canary_blast_radius_verified', ok: true, reason: 'ok', evidence: {} },
   { id: 'rolled_back_to_baseline', ok: true, reason: 'ok', evidence: {} },
+  { id: 'bounded_write_authority_revoked', ok: true, reason: 'ok', evidence: {} },
 ];
 
 describe('#1100 campaign activation drill proof', () => {
@@ -46,13 +50,46 @@ describe('#1100 campaign activation drill proof', () => {
 
   test('limits the canary to exactly the drilled mode and one transition', () => {
     const baseline = states(); const armed = states(['catalog_report_only', 'controller_observe_only', 'controller_bounded_write']);
-    expect(evaluateCanaryBlastRadius(baseline, [...armed.map((row) => row.mode === 'controller_full_campaign' ? { ...row, enabled: true } : row)], 'controller_bounded_write', 1))
+    expect(evaluateCanaryBlastRadius(baseline, [...armed.map((row) => row.mode === 'controller_full_campaign' ? { ...row, enabled: true } : row)], 'controller_bounded_write', 1, higherRefused))
       .toMatchObject({ ok: false, reason: 'unexpected_modes_changed', evidence: { changed_modes: ['controller_bounded_write', 'controller_full_campaign'] } });
-    expect(evaluateCanaryBlastRadius(baseline, states(['catalog_report_only', 'controller_observe_only', 'controller_full_campaign']), 'controller_bounded_write', 1))
+    expect(evaluateCanaryBlastRadius(baseline, states(['catalog_report_only', 'controller_observe_only', 'controller_full_campaign']), 'controller_bounded_write', 1, higherRefused))
       .toMatchObject({ ok: false, reason: 'drilled_mode_unchanged' });
-    for (const delta of [0, 2]) expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', delta))
+    for (const delta of [0, 2]) expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', delta, higherRefused))
       .toMatchObject({ ok: false, reason: 'unexpected_transition_count', evidence: { transition_delta: delta } });
-    expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', 1)).toMatchObject({ ok: true, reason: 'ok' });
+    expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', 1, { granted: true, error: null }))
+      .toMatchObject({ ok: false, reason: 'canary_blast_radius_exceeded' });
+    expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', 1, { granted: false, error: 'missing activation mode controller_full_campaign' }))
+      .toMatchObject({ ok: false, reason: 'higher_stage_refusal_misattributed' });
+    expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', 1, higherRefused)).toMatchObject({ ok: true, reason: 'ok' });
+  });
+
+  test('fails accurately when the drilled mode has no higher planner capability to probe', () => {
+    const baseline = states(['catalog_report_only', 'controller_observe_only', 'controller_bounded_write']);
+    const armed = states(['catalog_report_only', 'controller_observe_only', 'controller_bounded_write', 'controller_full_campaign']);
+    const result = evaluateCanaryBlastRadius(baseline, armed, 'controller_full_campaign', 1, { granted: false, error: null } as any);
+    expect(result).toMatchObject({ ok: false, reason: 'no_higher_stage_capability_probe' });
+    expect(result.reason).not.toBe('higher_stage_refusal_misattributed');
+  });
+
+  test('requires authority to be granted while armed and revoked by the gate after rollback', () => {
+    const armed = states(['catalog_report_only', 'controller_observe_only', 'controller_bounded_write']);
+    const refusal = expectedRefusalMessage('controller_bounded_write');
+    expect(evaluateAuthorityGranted(armed, 'controller_bounded_write', { granted: true, error: null })).toMatchObject({ ok: true, reason: 'ok' });
+    expect(evaluateAuthorityGranted(armed, 'controller_bounded_write', { granted: false, error: refusal })).toMatchObject({ ok: false, reason: 'authority_not_granted_while_armed' });
+    expect(evaluateAuthorityGranted(armed, 'controller_bounded_write', { granted: true, error: 'unexpected' })).toMatchObject({ ok: false, reason: 'authority_probe_inconsistent' });
+    expect(evaluateAuthorityGranted(armed, 'auto_file', { granted: true, error: null })).toMatchObject({ ok: false, reason: 'no_capability_probe_for_mode' });
+    expect(evaluateAuthorityRevoked(states(), 'controller_bounded_write', { granted: false, error: refusal }, refusal)).toMatchObject({ ok: true, reason: 'ok' });
+    expect(evaluateAuthorityRevoked(states(), 'controller_bounded_write', { granted: true, error: null }, refusal)).toMatchObject({ ok: false, reason: 'authority_still_granted_after_rollback' });
+    expect(evaluateAuthorityRevoked(states(), 'controller_bounded_write', { granted: false, error: 'missing activation mode controller_full_campaign' }, refusal))
+      .toMatchObject({ ok: false, reason: 'authority_refusal_misattributed' });
+    expect(evaluateAuthorityRevoked(states(), 'auto_file', { granted: false, error: 'anything' }, 'anything')).toMatchObject({ ok: false, reason: 'no_capability_probe_for_mode' });
+  });
+
+  test('runs the real activation gate so registry integrity cannot impersonate revocation', () => {
+    const armed = states(['catalog_report_only', 'controller_observe_only', 'controller_bounded_write']);
+    expect(probeActivationCapability(armed, 'bounded_write')).toEqual({ granted: true, error: null });
+    expect(probeActivationCapability(states(), 'bounded_write')).toEqual({ granted: false, error: expectedRefusalMessage('controller_bounded_write') });
+    expect(probeActivationCapability(states().slice(1), 'bounded_write')).toEqual({ granted: false, error: 'missing activation mode catalog_report_only' });
   });
 
   test('requires a linked persisted rollback row and restores every registry mode', () => {
@@ -82,6 +119,7 @@ describe('#1100 campaign activation drill proof', () => {
   test('only passes a complete successful, reverted ledger', () => {
     expect(drillOutcome(allOk, true)).toEqual({ outcome: 'passed', failure_reason: null });
     expect(drillOutcome([], true)).toEqual({ outcome: 'failed', failure_reason: 'incomplete_step_ledger' });
+    expect(drillOutcome(allOk.filter((entry) => !entry.id.includes('authority')), true)).toEqual({ outcome: 'failed', failure_reason: 'incomplete_step_ledger' });
     expect(drillOutcome([...allOk, allOk[0]], true)).toEqual({ outcome: 'failed', failure_reason: 'incomplete_step_ledger' });
     expect(drillOutcome([{ ...allOk[0], ok: false, reason: 'registry_incomplete' }, ...allOk.slice(1)], false))
       .toEqual({ outcome: 'failed_unreverted', failure_reason: 'unreverted:observe_only_baseline:registry_incomplete' });

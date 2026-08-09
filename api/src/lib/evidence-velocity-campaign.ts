@@ -58,6 +58,10 @@ const THRESHOLDS = { matched_trades: 20, regimes: 2, distinct_seats: 3, verified
 const MAX_FRESHNESS_HOURS = 26;
 const MAX_CLOCK_SKEW_MS = 5 * 60_000;
 export const DRILL_MAX_AGE_DAYS = 90;
+export const REQUIRED_DRILL_STEP_IDS = [
+  'observe_only_baseline', 'bounded_write_armed', 'bounded_write_authority_granted',
+  'canary_blast_radius_verified', 'rolled_back_to_baseline', 'bounded_write_authority_revoked',
+] as const;
 const UNRESOLVED_CANARY_ACTIONS = ['slo_fail', 'rollback'];
 // Mirrors the canary_rollout_events_action_check closed set.
 const KNOWN_CANARY_ACTIONS = ['slo_pass', 'slo_fail', 'promote_stable', 'rollback', 'closure_blocked', 'closure_ready'];
@@ -130,6 +134,14 @@ export function activationDrillProjection(input: CampaignInput, now: Date, armed
   }
   if (age_days > DRILL_MAX_AGE_DAYS) return { present: true, outcome, finished_at, age_days, fresh: false, proven_stage, ok: false, reason: 'drill_receipt_stale' };
   if (proven_stage < armedStage) return { present: true, outcome, finished_at, age_days, fresh: true, proven_stage, ok: false, reason: 'drill_proof_below_armed_stage' };
+  // Older receipts assert only registry reversibility; read the evidence ledger, never a producer-asserted version.
+  const steps = receipt.steps;
+  // Covers absent, duplicated, and failed required steps.
+  const unproven_steps = !Array.isArray(steps) || steps.length === 0 ? [...REQUIRED_DRILL_STEP_IDS] : REQUIRED_DRILL_STEP_IDS.filter((id) => {
+    const matching = steps.filter((entry: unknown) => record(entry)?.id === id);
+    return matching.length !== 1 || record(matching[0])?.ok !== true;
+  }).sort();
+  if (unproven_steps.length) return { present: true, outcome, finished_at, age_days, fresh: true, proven_stage, ok: false, reason: 'drill_proof_missing_capability_steps', unproven_steps };
   return { present: true, outcome, finished_at, age_days, fresh: true, proven_stage, ok: true, reason: 'ok' };
 }
 
@@ -518,7 +530,8 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     /** Stage ordering proves a prerequisite is armed, never that the chain can be walked back. */
     { id: 'activation_reversibility_drill_proven', blocking: true, ok: drill.ok,
       evidence: { reason: drill.reason, present: drill.present, outcome: drill.outcome, finished_at: drill.finished_at,
-        age_days: drill.age_days, proven_stage: drill.proven_stage, armed_stage: activation.armed_stage, max_age_days: DRILL_MAX_AGE_DAYS } },
+        age_days: drill.age_days, proven_stage: drill.proven_stage, armed_stage: activation.armed_stage, max_age_days: DRILL_MAX_AGE_DAYS,
+        ...(drill.reason === 'drill_proof_missing_capability_steps' ? { unproven_steps: drill.unproven_steps } : {}) } },
     { id: 'identity_available', blocking: true, ok: identityAvailable, evidence: { unavailable_target_ids: exact.filter((target) => target.identity_unavailable).map((target) => target.target_id) } },
     // Zero candidate-backed keys makes the completion claim vacuously satisfiable, and an
     // unclassified blocker literal silently redefines what "externally blocked" means. Both
@@ -609,7 +622,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
       issue_1097_remediation_or_canary_required: true, observe_only_current_mode: true, identity_available: true,
       activation_stage_chain_contiguous: true, completion_claim_evidence_non_vacuous: true,
       completion_blocker_vocabulary_known: true, activation_reversibility_drill_proven: true,
-      activation_drill_max_age_days: DRILL_MAX_AGE_DAYS },
+      activation_drill_max_age_days: DRILL_MAX_AGE_DAYS, required_drill_steps: REQUIRED_DRILL_STEP_IDS },
       checks, alerts, stop_conditions },
     activation_readiness: { observe_only: observeOnly, ready: overall === 'healthy' && observeOnly && drill.ok, blockers: stop_conditions,
       reversibility_proven: drill.ok, drill,

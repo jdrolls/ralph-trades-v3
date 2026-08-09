@@ -1,16 +1,17 @@
 /** #1100 executable, self-reverting proof that one activation stage can be walked back. */
 import postgres from 'postgres';
 import {
-  CAMPAIGN_ACTIVATION_MODES, activationStateMap, armedStage, assertKnownActivationMode, loadActivationStates,
-  type ActivationState,
+  CAMPAIGN_ACTIVATION_MODES, PLANNER_MODE_ACTIVATION, activationStateMap, armedStage, assertKnownActivationMode,
+  activationDisabledMessage, assertPlannerModeActivated, loadActivationStates, type ActivationState, type CampaignActivationMode,
 } from './campaign_activation_controls.ts';
 
 export const DRILL_MAX_AGE_DAYS = 90;
-export type DrillStepId = 'observe_only_baseline' | 'bounded_write_armed' | 'canary_blast_radius_verified' | 'rolled_back_to_baseline';
+export type DrillStepId = 'observe_only_baseline' | 'bounded_write_armed' | 'bounded_write_authority_granted' | 'canary_blast_radius_verified' | 'rolled_back_to_baseline' | 'bounded_write_authority_revoked';
 export type DrillStep = { id: DrillStepId; ok: boolean; reason: string; evidence: Record<string, unknown> };
+export type CapabilityProbe = { granted: boolean; error: string | null };
 type TransitionReceipt = Record<string, unknown>;
 
-const STEP_IDS: readonly DrillStepId[] = ['observe_only_baseline', 'bounded_write_armed', 'canary_blast_radius_verified', 'rolled_back_to_baseline'];
+const STEP_IDS: readonly DrillStepId[] = ['observe_only_baseline', 'bounded_write_armed', 'bounded_write_authority_granted', 'canary_blast_radius_verified', 'rolled_back_to_baseline', 'bounded_write_authority_revoked'];
 const positiveInteger = (value: unknown): number | null => {
   const parsed = typeof value === 'number' ? value : typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
@@ -21,6 +22,41 @@ const stateEvidence = (states: readonly ActivationState[]) => {
   try { return Object.fromEntries(modeMap(states)); } catch { return { registry_incomplete: true }; }
 };
 const step = (id: DrillStepId, ok: boolean, reason: string, evidence: Record<string, unknown>): DrillStep => ({ id, ok, reason, evidence });
+
+export function plannerModeFor(mode: string): string | null {
+  return Object.entries(PLANNER_MODE_ACTIVATION).find(([, activationMode]) => activationMode === mode)?.[0] ?? null;
+}
+export const expectedRefusalMessage = activationDisabledMessage;
+export function higherPlannerModeFor(mode: string): { planner_mode: string; activation_mode: CampaignActivationMode } | null {
+  const drilledStage = stageFor(mode);
+  if (drilledStage === undefined) return null;
+  const candidate = Object.entries(PLANNER_MODE_ACTIVATION)
+    .map(([planner_mode, activation_mode]) => ({ planner_mode, activation_mode, stage: stageFor(activation_mode) }))
+    .filter((entry): entry is { planner_mode: string; activation_mode: CampaignActivationMode; stage: number } => entry.stage !== undefined && entry.stage > drilledStage)
+    .sort((left, right) => left.stage - right.stage)[0];
+  return candidate ? { planner_mode: candidate.planner_mode, activation_mode: candidate.activation_mode } : null;
+}
+export function probeActivationCapability(states: readonly ActivationState[], plannerMode: string): CapabilityProbe {
+  try { assertPlannerModeActivated(states, plannerMode); return { granted: true, error: null }; }
+  catch (caught) { return { granted: false, error: caught instanceof Error ? caught.message : String(caught) }; }
+}
+
+export function evaluateAuthorityGranted(armedStates: readonly ActivationState[], drilledMode: string, probe: CapabilityProbe): DrillStep {
+  const plannerMode = plannerModeFor(drilledMode);
+  const evidence = { drilled_mode: drilledMode, planner_mode: plannerMode, probe };
+  if (plannerMode === null) return step('bounded_write_authority_granted', false, 'no_capability_probe_for_mode', evidence);
+  if (!probe.granted) return step('bounded_write_authority_granted', false, 'authority_not_granted_while_armed', evidence);
+  return step('bounded_write_authority_granted', probe.error === null, probe.error === null ? 'ok' : 'authority_probe_inconsistent', evidence);
+}
+
+export function evaluateAuthorityRevoked(restoredStates: readonly ActivationState[], drilledMode: string, probe: CapabilityProbe, expectedRefusal: string): DrillStep {
+  const plannerMode = plannerModeFor(drilledMode);
+  const evidence = { drilled_mode: drilledMode, planner_mode: plannerMode, expected_refusal: expectedRefusal, probe };
+  if (plannerMode === null) return step('bounded_write_authority_revoked', false, 'no_capability_probe_for_mode', evidence);
+  if (probe.granted) return step('bounded_write_authority_revoked', false, 'authority_still_granted_after_rollback', evidence);
+  return step('bounded_write_authority_revoked', probe.error === expectedRefusal,
+    probe.error === expectedRefusal ? 'ok' : 'authority_refusal_misattributed', evidence);
+}
 
 export function evaluateBaseline(states: readonly ActivationState[], drilledMode: string): DrillStep {
   const drilledStage = stageFor(drilledMode);
@@ -58,18 +94,24 @@ export function evaluateArmed(
 }
 
 export function evaluateCanaryBlastRadius(
-  baselineStates: readonly ActivationState[], armedStates: readonly ActivationState[], drilledMode: string, newTransitionCount: number,
+  baselineStates: readonly ActivationState[], armedStates: readonly ActivationState[], drilledMode: string, newTransitionCount: number, higherStageProbe: CapabilityProbe,
 ): DrillStep {
   let changedModes: string[] = [];
   try {
     const baseline = new Map(modeMap(baselineStates)); const armed = new Map(modeMap(armedStates));
     changedModes = [...new Set([...baseline.keys(), ...armed.keys()])].filter((mode) => baseline.get(mode) !== armed.get(mode)).sort();
   } catch { changedModes = ['registry_incomplete']; }
-  const evidence = { changed_modes: changedModes, transition_delta: newTransitionCount };
+  const higherPlannerMode = higherPlannerModeFor(drilledMode);
+  const higherStageMode = higherPlannerMode?.activation_mode ?? null;
+  const evidence = { changed_modes: changedModes, transition_delta: newTransitionCount, higher_stage_probe: higherStageProbe, higher_stage_mode: higherStageMode };
   if (changedModes.length !== 1) return step('canary_blast_radius_verified', false, 'unexpected_modes_changed', evidence);
   if (changedModes[0] !== drilledMode) return step('canary_blast_radius_verified', false, 'drilled_mode_unchanged', evidence);
-  return step('canary_blast_radius_verified', newTransitionCount === 1,
-    newTransitionCount === 1 ? 'ok' : 'unexpected_transition_count', evidence);
+  if (newTransitionCount !== 1) return step('canary_blast_radius_verified', false, 'unexpected_transition_count', evidence);
+  if (higherPlannerMode === null) return step('canary_blast_radius_verified', false, 'no_higher_stage_capability_probe', evidence);
+  if (higherStageProbe.granted) return step('canary_blast_radius_verified', false, 'canary_blast_radius_exceeded', evidence);
+  const expectedRefusal = expectedRefusalMessage(higherPlannerMode.activation_mode);
+  return step('canary_blast_radius_verified', higherStageProbe.error === expectedRefusal,
+    higherStageProbe.error === expectedRefusal ? 'ok' : 'higher_stage_refusal_misattributed', evidence);
 }
 
 /** `rollbackRow` is the PERSISTED campaign_activation_transitions row, not the
@@ -186,7 +228,11 @@ async function run(sql: postgres.Sql): Promise<number> {
       { drill: true, captured_at: startedAt.toISOString(), git_head: gitHead(), states_before: baseline }, null);
     const armedStates = await loadActivationStates(sql); const countAfter = await transitionCount(sql);
     steps.push(evaluateArmed(baseline, armedStates, mode, enableTransition));
-    steps.push(evaluateCanaryBlastRadius(baseline, armedStates, mode, countAfter - countBefore));
+    const plannerMode = plannerModeFor(mode);
+    steps.push(evaluateAuthorityGranted(armedStates, mode, plannerMode === null ? { granted: false, error: null } : probeActivationCapability(armedStates, plannerMode)));
+    const higherPlannerMode = higherPlannerModeFor(mode);
+    steps.push(evaluateCanaryBlastRadius(baseline, armedStates, mode, countAfter - countBefore,
+      higherPlannerMode === null ? { granted: false, error: null } : probeActivationCapability(armedStates, higherPlannerMode.planner_mode)));
     canaryEvidence = await latestCanaryEvidence(sql);
     const enableId = positiveInteger(enableTransition.transition_id);
     rollbackTransition = await setActivationMode(sql, mode, false, actor, `activation drill rollback: ${reason}`,
@@ -194,6 +240,7 @@ async function run(sql: postgres.Sql): Promise<number> {
     finalStates = await loadActivationStates(sql);
     steps.push(evaluateRollback(baseline, finalStates, await transitionRow(sql, positiveInteger(rollbackTransition.transition_id)), enableId));
     rollbackStepCompleted = steps[steps.length - 1].ok;
+    steps.push(evaluateAuthorityRevoked(finalStates, mode, plannerMode === null ? { granted: false, error: null } : probeActivationCapability(finalStates, plannerMode), expectedRefusalMessage(mode)));
   } catch (caught) {
     error = caught instanceof Error ? caught : new Error(String(caught));
   } finally {
@@ -213,8 +260,10 @@ async function run(sql: postgres.Sql): Promise<number> {
     try { finalStates = await loadActivationStates(sql); } catch (caught) { error ??= caught instanceof Error ? caught : new Error(String(caught)); }
   }
   if (steps.length === 1 && error) steps.push(step('bounded_write_armed', false, 'transition_receipt_malformed', { error: error.message }));
-  if (steps.length === 2 && error) steps.push(step('canary_blast_radius_verified', false, 'unexpected_transition_count', { error: error.message }));
-  if (steps.length === 3 && error) steps.push(step('rolled_back_to_baseline', false, 'state_not_restored', { error: error.message, unrestored_modes: [] }));
+  if (steps.length === 2 && error) steps.push(step('bounded_write_authority_granted', false, 'authority_not_granted_while_armed', { error: error.message }));
+  if (steps.length === 3 && error) steps.push(step('canary_blast_radius_verified', false, 'unexpected_transition_count', { error: error.message }));
+  if (steps.length === 4 && error) steps.push(step('rolled_back_to_baseline', false, 'state_not_restored', { error: error.message, unrestored_modes: [] }));
+  if (steps.length === 5 && error) steps.push(step('bounded_write_authority_revoked', false, 'authority_still_granted_after_rollback', { error: error.message }));
   let reverted = false;
   if (finalStates) {
     try { reverted = JSON.stringify(modeMap(finalStates)) === JSON.stringify(modeMap(baseline)) && activationStateMap(finalStates).get(mode) === false; } catch { reverted = false; }
