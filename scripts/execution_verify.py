@@ -71,6 +71,11 @@ DEFAULT_T1_RATE_THRESHOLD = 0.90
 # the most-recent min_matched pairs loaded over a 90-DAY staleness window, which spans multiple
 # regimes almost surely, so requiring 2 is reachable for genuinely-faithful seats. Regime is
 # still RECORDED truthfully (real bars, see verify_seat); --min-regimes can override per-run.
+# #1095 correction: "reachable almost surely" was FALSE while the classifier used absolute
+# std cutoffs — 100% of ZF/ZB/MYM sessions labelled low_vol over 120 days, so 2 regimes was
+# unreachable for those roots at ANY window length. Fixed by the per-instrument percentile
+# calibration below (REGIME_LOW_VOL_PCTL / REGIME_HIGH_VOL_PCTL). This seat-level floor is a
+# DIAGNOSTIC since #1174; the live consumer of regime breadth is archetype_verify's pooled gate.
 DEFAULT_MIN_REGIMES = 2
 # PRD §13 tunable
 DEFAULT_MIN_SESSIONS = 3
@@ -237,6 +242,16 @@ BRACKET_FLIP_RESULT_KEYS = (
 REGIME_HIGH_VOL_RET_STD = 0.0015   # std of 1m simple returns above this => high_vol
 REGIME_LOW_VOL_RET_STD  = 0.0004   # below this => low_vol
 REGIME_TREND_NET_MOVE_FRAC = 0.005 # |net move|/first_price above this => trend, else chop
+# #1095: the absolute std cutoffs above are instrument-scale dependent — measured 1m return-std
+# p50 spans 5.6e-5 (ZF) to 8.5e-4 (CL), a ~14x range, so a single absolute cutoff pins whole
+# instruments into ONE bucket forever and makes the pooled `regimes >= 2` certification gate
+# unsatisfiable for them. When a per-instrument baseline is available the classifier calibrates
+# against that instrument's own trailing session-std distribution instead. Percentile split
+# mirrors the established relative-baseline pattern in scripts/edge_validate.py.
+REGIME_LOW_VOL_PCTL = 33.0            # session std at/below the instrument's p33 => low_vol
+REGIME_HIGH_VOL_PCTL = 90.0           # session std at/above the instrument's p90 => high_vol
+REGIME_BASELINE_MIN_SESSIONS = 20     # fewer baseline sessions than this => fall back to absolutes
+REGIME_BASELINE_DAYS = 120            # trailing calendar-day window used to build the baseline
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -538,7 +553,26 @@ def classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timi
         return "DEFER"
 
 
-def classify_session_regime(session_bars) -> str:
+def session_return_std(closes) -> float | None:
+    """Population std of 1m simple returns for one session. None when uncomputable."""
+    try:
+        finite_closes = [float(c) for c in closes if _is_finite_number(c)]
+        if len(finite_closes) < 2:
+            return None
+        rets = [
+            (finite_closes[i] - finite_closes[i - 1]) / finite_closes[i - 1]
+            for i in range(1, len(finite_closes)) if finite_closes[i - 1] != 0
+        ]
+        if not rets:
+            return None
+        mean = sum(rets) / len(rets)
+        var = sum((r - mean) ** 2 for r in rets) / len(rets)
+        return math.sqrt(var) if var >= 0 else None
+    except Exception:
+        return None
+
+
+def classify_session_regime(session_bars, baseline_stds=None) -> str:
     """
     Classify a session as trend, chop, high_vol, or low_vol.
 
@@ -555,22 +589,30 @@ def classify_session_regime(session_bars) -> str:
         if len(closes) < 2:
             return "low_vol"
 
-        rets = []
-        for i in range(1, len(closes)):
-            prev = closes[i - 1]
-            if prev != 0:
-                rets.append((closes[i] - prev) / prev)
-        if not rets:
+        std = session_return_std(closes)
+        if std is None:
             return "low_vol"
 
-        mean = sum(rets) / len(rets)
-        var = sum((r - mean) ** 2 for r in rets) / len(rets)
-        std = math.sqrt(var) if var >= 0 else 0.0
         net_move_frac = abs(closes[-1] - closes[0]) / closes[0] if closes[0] else 0.0
+        baseline = []
+        try:
+            baseline = [float(value) for value in baseline_stds
+                        if _is_finite_number(value) and float(value) > 0]
+        except Exception:
+            baseline = []
+        if len(baseline) >= REGIME_BASELINE_MIN_SESSIONS:
+            low_cut = _percentile(baseline, REGIME_LOW_VOL_PCTL)
+            high_cut = _percentile(baseline, REGIME_HIGH_VOL_PCTL)
+            if high_cut <= low_cut:
+                low_cut = REGIME_LOW_VOL_RET_STD
+                high_cut = REGIME_HIGH_VOL_RET_STD
+        else:
+            low_cut = REGIME_LOW_VOL_RET_STD
+            high_cut = REGIME_HIGH_VOL_RET_STD
 
-        if std >= REGIME_HIGH_VOL_RET_STD:
+        if std >= high_cut:
             return "high_vol"
-        elif std <= REGIME_LOW_VOL_RET_STD:
+        elif std <= low_cut:
             return "low_vol"
         elif net_move_frac >= REGIME_TREND_NET_MOVE_FRAC:
             return "trend"
@@ -1335,7 +1377,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                     return _result(error_defer=True)
 
         if selected_by_session.get(session_index):
-            regimes_seen.add(classify_session_regime(session.get("session_bars") or []))
+            regimes_seen.add(classify_session_regime(session.get("session_bars") or [],
+                                                     session.get("regime_baseline")))
             if session_date is not None:
                 sessions_seen.add(session_date)
 
@@ -2199,6 +2242,64 @@ def _load_session_closes(instrument_id, session_dates, keying_session=None):
     return out
 
 
+_REGIME_BASELINE_CACHE = {}
+
+
+def _load_regime_baseline_stds(instrument_id, window_days=REGIME_BASELINE_DAYS,
+                               min_bars_per_session=120):
+    """Per-session 1m return-stds for `instrument_id` over a trailing window (#1095).
+
+    Distributional baseline only, so naive UTC-date session keying is sufficient — this never
+    feeds per-session labelling, only the percentile cutoffs. Returns [] on ANY failure so
+    classify_session_regime falls back to the absolute thresholds.
+
+    Memoized per (symbol, window, floor) for the life of the process: a nightly run scores
+    O(100) seats and the bench concentrates on a handful of roots, so without the cache this
+    would re-load and re-group the same multi-year frame once per seat. A [] result is cached
+    too — a symbol whose frame is missing stays missing for the run, and re-probing it would
+    just re-print the same WARN per seat.
+    """
+    symbol = str(instrument_id).split(".")[0]
+    cache_key = (symbol, window_days, min_bars_per_session)
+    if cache_key in _REGIME_BASELINE_CACHE:
+        return _REGIME_BASELINE_CACHE[cache_key]
+    baseline = _compute_regime_baseline_stds(symbol, window_days, min_bars_per_session)
+    _REGIME_BASELINE_CACHE[cache_key] = baseline
+    return baseline
+
+
+def _compute_regime_baseline_stds(symbol, window_days, min_bars_per_session):
+    """Uncached baseline computation — see _load_regime_baseline_stds. Never raises."""
+    try:
+        from src.data.loader import DataLoader
+        df = DataLoader().get_data(symbol)
+        if df is None or getattr(df, "empty", True) or "Close" not in df.columns:
+            print(f"WARN: execution_verify regime baseline unavailable for {symbol} "
+                  f"(no data or missing Close column) — using absolute thresholds")
+            return []
+        idx = df.index
+        try:
+            if getattr(idx, "tz", None) is not None:
+                idx = idx.tz_convert("UTC").tz_localize(None)
+        except (TypeError, AttributeError):
+            pass
+        cutoff = idx.max() - timedelta(days=window_days)
+        sub = df.loc[idx >= cutoff].copy()
+        sub["_utc_date"] = idx[idx >= cutoff].date
+        baseline = []
+        for _, group in sub.groupby("_utc_date"):
+            if len(group) < min_bars_per_session:
+                continue
+            std = session_return_std(group["Close"].to_numpy())
+            if std is not None:
+                baseline.append(std)
+        return baseline
+    except Exception as exc:
+        print(f"WARN: execution_verify regime baseline load failed for {symbol}: {exc} "
+              f"— using absolute thresholds")
+        return []
+
+
 def _params_from_seat(seat):
     params = _row_get(seat, "parameters")
     if params is None:
@@ -2492,6 +2593,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # issue #507: load real 1m closes per session so classify_session_regime is truthful
         # (was hardcoded [] -> always low_vol -> regimes always 1). Fail-safe: {} on any failure.
         regime_closes_by_day = _load_session_closes(instrument_id, session_dates, keying_session)
+        regime_baseline = _load_regime_baseline_stds(instrument_id)
         sessions = []
         for session_date in session_dates:
             bt_entries_day = bt_by_day.get(session_date, [])
@@ -2529,6 +2631,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
                 "live_trades_full": live_trades_day,
                 # Real bars (#507); empty list -> degenerate low_vol (fail-safe, never crashes).
                 "session_bars": regime_closes_by_day.get(session_date, []),
+                "regime_baseline": regime_baseline,
                 "pairs": pairs,
                 "unmatched_bt": unmatched_bt_count,
                 "unmatched_live": len(unmapped_live),
