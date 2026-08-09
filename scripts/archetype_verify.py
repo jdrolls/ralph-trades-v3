@@ -563,6 +563,66 @@ def decide_demotion(seat, pnl_gap_threshold=DEMOTE_PNL_GAP_THRESHOLD):
         return (None, f"decide_demotion error: {exc}")
 
 
+def divergent_contributors(contributors):
+    """#1326 fresh-divergence evidence: a contributor carrying a fatal t0 or a failed seat status.
+
+    Extracted pure (#1521) so the certificate-latch decision can be exercised by a behavioural
+    test instead of asserted by grepping this file's source.
+    """
+    return [
+        c for c in contributors
+        if _safe_int(c.get("seat_t0")) > 0
+        or str(c.get("seat_execution_status") or "") in DIVERGENCE_STATUSES
+    ]
+
+
+def decide_certificate_latch(pre_ever_certified, lifecycle, pooled_status, pooled_reason, divergent):
+    """#1326 certificate-durability decision, extracted pure for #1521.
+
+    Returns ``(outcome, lifecycle, status, reason)`` where ``outcome`` is ``"latched"``,
+    ``"diverged"``, or ``None`` when the certificate state is untouched. Only a key that was
+    ALREADY certified and whose live pooled gate now fails is eligible: absent fresh divergence
+    the certificate latches (certification is durable), and with fresh divergence it de-certifies.
+
+    **This deliberately does NOT feed `decide_inheritance` (#1521).** The two gates answer
+    different questions and are kept apart on purpose:
+
+    - the latch asks *"may this archetype KEEP a certificate it already earned?"* — durable, and
+      only positive divergence evidence revokes it;
+    - `decide_inheritance` asks *"may a NEW seat skip its own execution proof?"* — which grants
+      execution-verified status without full per-seat evidence, so it is answered against the
+      CURRENT pooled gate, never against a historical latch.
+
+    The consequence is intentional and fail-closed: a latched-but-ungated archetype keeps its
+    certificate while new same-archetype candidates land ``not_inherited``. That is a withheld
+    promotion, never a false one. `test_certificate_latch_and_inheritance_deliberately_diverge`
+    pins the divergence so it stays a decision rather than an accident.
+    """
+    if pre_ever_certified and lifecycle != "certified":
+        if not divergent:
+            return (
+                "latched",
+                "certified",
+                "archetype_verified",
+                "latched: #1326 certification is durable — no new divergence evidence "
+                "(no contributor with t0>0 or exec_failed/quarantined). "
+                "Current pooled gate result retained for audit: " + pooled_reason,
+            )
+        return (
+            "diverged",
+            lifecycle,
+            pooled_status,
+            "de-certified on new divergence evidence: "
+            + "; ".join(
+                f"seat {c.get('live_strategy_id')} winner {c.get('winner_id')} "
+                f"status={c.get('seat_execution_status')} t0={_safe_int(c.get('seat_t0'))}"
+                for c in divergent
+            )
+            + " | " + pooled_reason,
+        )
+    return (None, lifecycle, pooled_status, pooled_reason)
+
+
 def _params_from_row(row):
     try:
         params = _row_get(row, "parameters")
@@ -921,6 +981,14 @@ def _build_shadow_rows(seats, lifetime_by_key=None):
         try:
             pooled = pooled_by_key.get(seat["archetype_key"], pool_archetype_evidence([]))
             gold_gated = seat["instrument_root"] in GOLD_GATED_ROOTS
+            # #1521: `pooled["status"]` here is the PRE-LATCH gate result — the #1326 certificate
+            # latch runs later, in _persist_live_archetype_state, and can restore
+            # "archetype_verified" for a durably-certified key whose live gate now fails. Passing
+            # the pre-latch status is DELIBERATE, not an ordering accident: inheritance grants a
+            # new seat execution-verified status without its own full proof, so it is gated on
+            # CURRENT pooled evidence rather than on a historical certificate. The divergence is
+            # fail-closed (a withheld promotion, never a false one) and is pinned by
+            # test_certificate_latch_and_inheritance_deliberately_diverge.
             inherited_status, inherit_reason = decide_inheritance(seat, pooled.get("status"), gold_gated)
             seat_matched = _safe_int(seat.get("matched"))
             seat_t1_rate = (_safe_int(seat.get("t1")) / seat_matched) if seat_matched > 0 else 0.0
@@ -1101,32 +1169,15 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
             "SELECT 1 FROM archetype_certificate_events WHERE certificate_id=:certificate_id "
             "AND resulting_lifecycle='certified' LIMIT 1"
         ), {"certificate_id": prior_certificate["id"]}).scalar())
-        divergent = [
-            c for c in contributors
-            if _safe_int(c.get("seat_t0")) > 0
-            or str(c.get("seat_execution_status") or "") in DIVERGENCE_STATUSES
-        ]
-        latched = pre_ever_certified and lifecycle != "certified" and not divergent
-        if latched:
-            lifecycle = "certified"
-            pooled_status = "archetype_verified"
-            reason = (
-                "latched: #1326 certification is durable — no new divergence evidence "
-                "(no contributor with t0>0 or exec_failed/quarantined). "
-                "Current pooled gate result retained for audit: " + pooled["reason"]
-            )
-            counts["latched"] += 1
-        elif pre_ever_certified and lifecycle != "certified" and divergent:
-            counts["diverged"] += 1
-            reason = (
-                "de-certified on new divergence evidence: "
-                + "; ".join(
-                    f"seat {c.get('live_strategy_id')} winner {c.get('winner_id')} "
-                    f"status={c.get('seat_execution_status')} t0={_safe_int(c.get('seat_t0'))}"
-                    for c in divergent
-                )
-                + " | " + pooled["reason"]
-            )
+        divergent = divergent_contributors(contributors)
+        # #1521: the latch mutates the CERTIFICATE state written below. It deliberately runs
+        # AFTER _build_shadow_rows has already decided inheritance against the pre-latch pooled
+        # status — see decide_certificate_latch's docstring for why the two gates stay apart.
+        outcome, lifecycle, pooled_status, reason = decide_certificate_latch(
+            pre_ever_certified, lifecycle, pooled["status"], pooled["reason"], divergent)
+        latched = outcome == "latched"
+        if outcome:
+            counts[outcome] += 1
         db.execute(upsert, {
             "key": key, "status": pooled_status, "matched": pooled["pooled_matched"],
             "t0": pooled["pooled_t0"], "regimes": pooled["pooled_regimes"],

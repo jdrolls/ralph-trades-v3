@@ -776,13 +776,22 @@ def test_lifetime_evidence_query_scopes_fingerprint_and_joins_live_strategies():
 
 
 def test_latch_requires_positive_divergence_literals():
-    """#1326 latch only opens on explicit fresh divergence evidence."""
+    """#1326 latch only opens on explicit fresh divergence evidence.
+
+    #1521: the gate itself was previously asserted by grepping this module for the literal
+    `and not divergent`, which pinned a source string rather than the rule. The closed-set
+    status pin is kept; the gate is now exercised through `decide_certificate_latch`, so a
+    refactor that preserves behaviour passes and one that widens the revocation set fails.
+    """
     expected_statuses = frozenset({"exec_failed", "quarantined"})
-    with open(_MOD_PATH) as f:
-        source = f.read()
-    expected_gate = "and not divergent"
     assert av.DIVERGENCE_STATUSES == expected_statuses, expected_statuses
-    assert expected_gate in source, expected_gate
+    # No divergence evidence -> the certificate is retained.
+    assert av.decide_certificate_latch(True, "certifying", "archetype_unverified", "r", [])[0] == "latched"
+    # Any divergent contributor -> retention is refused.
+    divergent = [{"live_strategy_id": 1, "winner_id": 2, "seat_t0": 0,
+                  "seat_execution_status": "exec_failed"}]
+    assert av.decide_certificate_latch(
+        True, "certifying", "archetype_unverified", "r", divergent)[0] == "diverged"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -947,3 +956,143 @@ def test_regime_union_cannot_substitute_for_seat_independence():
     assert pooled["verified_seats"] == 1
     assert pooled["status"] == "archetype_unverified", pooled["reason"]
     assert "distinct seats" in pooled["reason"] and "verified seats" in pooled["reason"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #1521 — certificate latch vs inheritance: a DELIBERATE, behaviourally-pinned split
+#
+# The #1326 latch can restore "archetype_verified" for a durably-certified key whose
+# live pooled gate now fails, but it runs in _persist_live_archetype_state — AFTER
+# _build_shadow_rows has already decided inheritance against the pre-latch status.
+# The two therefore disagree for a latched-but-ungated key. That divergence is
+# intentional and fail-closed; these tests pin it as a decision rather than an
+# ordering accident. Prior latch coverage grepped the source; these exercise behaviour.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _bench_seat_row(seat_id, winner_id, execution_status="verifying", matched=40, t0=0):
+    """A live_strategies-shaped bench-seat row; all rows here land on ONE archetype key."""
+    return {
+        "id": seat_id,
+        "winner_id": winner_id,
+        "execution_status": execution_status,
+        "inherited_status": None,
+        "edge_status": "edge_validated",
+        "instrument_id": "NQ",
+        "contract_size": 1,
+        "strategy_type_id": "stop_breakout",
+        "parameters": {"sl_ticks": 40},
+        "matched_trades": matched,
+        "t0_count": t0,
+        "t1_count": matched,
+        "t2_count": 0,
+        "regime_buckets_covered": 2,
+        "regime_buckets_seen": "chop,trend",
+        "last_signal_time": None,
+    }
+
+
+def test_certificate_latch_and_inheritance_deliberately_diverge():
+    """The end-to-end latch-plus-candidate case #1521 says did not exist.
+
+    One pooled result feeds both gates. The certificate latches to verified; the fresh
+    same-archetype candidate still lands not_inherited. Both assertions come off the SAME
+    pooled input, so this fails the moment either side is silently re-pointed at the other.
+    """
+    candidate_id = 9001
+    # Two seats only -> distinct_seats 2 < 3 and verified_seats 0 < 3, so the live gate fails
+    # while every OTHER pooled dimension (matched, regimes, t0) is clean. That is exactly the
+    # latch-eligible shape: a previously-certified key with no fresh divergence evidence.
+    seats = [_bench_seat_row(candidate_id, 7001), _bench_seat_row(9002, 7002)]
+    rows, pooled_by_key, skipped = av._build_shadow_rows(seats)
+    assert skipped == 0
+    assert len(pooled_by_key) == 1
+    key, pooled = next(iter(pooled_by_key.items()))
+
+    # Precondition: the live gate genuinely fails, and fails ONLY on seat independence.
+    assert pooled["status"] == "archetype_unverified", pooled["reason"]
+    assert "distinct seats" in pooled["reason"]
+    assert pooled["pooled_t0"] == 0
+
+    # Side A — inheritance, decided on the PRE-LATCH status inside _build_shadow_rows.
+    candidate_row = next(r for r in rows if r["live_strategy_id"] == candidate_id)
+    assert candidate_row["archetype_key"] == key
+    assert candidate_row["archetype_status"] == "archetype_unverified"
+    assert candidate_row["inherited_status"] == "not_inherited"
+    assert candidate_row["inherit_reason"] == "archetype not verified"
+
+    # Side B — the certificate latch, off that same pooled result.
+    outcome, lifecycle, status, reason = av.decide_certificate_latch(
+        True, "certifying", pooled["status"], pooled["reason"],
+        av.divergent_contributors(rows))
+    assert outcome == "latched"
+    assert lifecycle == "certified"
+    assert status == "archetype_verified"
+    assert reason.startswith("latched:")
+    # The pin: certificate says verified, candidate says not_inherited, same input.
+    assert status != candidate_row["archetype_status"]
+
+
+def test_inheritance_is_blocked_only_by_the_pre_latch_status():
+    """The candidate is otherwise fully eligible — the pre-latch status is the sole blocker.
+
+    Without this, the divergence test above could pass for an unrelated reason (a candidate
+    that fails the edge/regime/matched floors anyway), which would make the pin vacuous.
+    """
+    seats = [_bench_seat_row(9001, 7001), _bench_seat_row(9002, 7002)]
+    rows, pooled_by_key, _ = av._build_shadow_rows(seats)
+    pooled = next(iter(pooled_by_key.values()))
+    seat = {
+        "t0": 0,
+        "edge_status": "edge_validated",
+        "execution_status": "verifying",
+        "regimes": 2,
+        "matched": 40,
+    }
+    assert av.decide_inheritance(seat, pooled["status"], False)[0] == "not_inherited"
+    # Feed the post-latch status the certificate would carry and the same seat inherits.
+    assert av.decide_inheritance(seat, "archetype_verified", False)[0] == "inherit_execution_verified"
+
+
+def test_certificate_latch_opens_only_on_positive_divergence_evidence():
+    """#1326: exec_failed / quarantined / t0>0 revoke; anything else keeps the certificate."""
+    clean = [{"live_strategy_id": 1, "winner_id": 2, "seat_t0": 0,
+              "seat_execution_status": "verifying"}]
+    assert av.divergent_contributors(clean) == []
+    assert av.decide_certificate_latch(True, "certifying", "archetype_unverified", "r", [])[0] == "latched"
+
+    for status in sorted(av.DIVERGENCE_STATUSES):
+        contributors = [{"live_strategy_id": 3, "winner_id": 4, "seat_t0": 0,
+                         "seat_execution_status": status}]
+        divergent = av.divergent_contributors(contributors)
+        assert divergent, status
+        outcome, lifecycle, pooled_status, reason = av.decide_certificate_latch(
+            True, "certifying", "archetype_unverified", "gate reason", divergent)
+        assert outcome == "diverged", status
+        # A de-certification must NOT rewrite the verdict the live gate produced.
+        assert lifecycle == "certifying"
+        assert pooled_status == "archetype_unverified"
+        assert "de-certified on new divergence evidence" in reason
+        assert "gate reason" in reason
+
+    fatal_t0 = [{"live_strategy_id": 5, "winner_id": 6, "seat_t0": 1,
+                 "seat_execution_status": "verifying"}]
+    assert av.divergent_contributors(fatal_t0) == fatal_t0
+    assert av.decide_certificate_latch(
+        True, "certifying", "archetype_unverified", "r", fatal_t0)[0] == "diverged"
+
+
+def test_certificate_latch_never_fires_without_a_prior_certification():
+    """The latch may only RESTORE a certificate, never manufacture one."""
+    outcome, lifecycle, status, reason = av.decide_certificate_latch(
+        False, "certifying", "archetype_unverified", "gate reason", [])
+    assert outcome is None
+    assert (lifecycle, status, reason) == ("certifying", "archetype_unverified", "gate reason")
+
+
+def test_certificate_latch_is_a_noop_when_the_live_gate_already_passes():
+    """A passing gate is not a latch — it must not be counted as one."""
+    outcome, lifecycle, status, reason = av.decide_certificate_latch(
+        True, "certified", "archetype_verified", "gate reason", [])
+    assert outcome is None
+    assert (lifecycle, status, reason) == ("certified", "archetype_verified", "gate reason")
