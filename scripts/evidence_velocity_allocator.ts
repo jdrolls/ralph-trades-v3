@@ -182,6 +182,40 @@ function ageHours(value: string | null, asOf: string): number | null {
   return Math.max(0, (Date.parse(asOf) - Date.parse(value)) / HOUR_MS);
 }
 
+/**
+ * A time-series producer's recency is its MOST RECENT write, not the oldest member
+ * of the population it wrote about. A row the producer has nothing to say about yet
+ * (an unverified catalog target, a seat not rewritten today) is a per-row coverage
+ * fact and must never be reported as producer staleness — collapsing the population
+ * minimum to `null` pinned `archetype_verifier_stale`/`seat_evidence_stale` on every
+ * plan since 2026-07-16 and made the #1099 activation gate unsatisfiable (#1099).
+ *
+ * Fail-closed is preserved at both ends: no timestamps at all (producer never ran)
+ * and any unparseable timestamp both yield `null`, which `assessFreshness` treats as
+ * stale.
+ */
+export function producerAsOf(times: Array<string | null | undefined>): string | null {
+  let newest: string | null = null; let newestMs = Number.NEGATIVE_INFINITY;
+  for (const time of times) {
+    if (time === null || time === undefined || time === '') continue;
+    const timeMs = Date.parse(time);
+    if (Number.isNaN(timeMs)) return null;
+    if (timeMs > newestMs) { newest = time; newestMs = timeMs; }
+  }
+  return newest;
+}
+
+/**
+ * A seat's own evidence age. Previously every seat was hardcoded `fresh: true` and
+ * relied on the (broken) global gate, so once the global gate is measured correctly a
+ * seat with genuinely stale evidence would be diagnosed as if its evidence were current.
+ * This keeps that seat — and only that seat — fail-closed as `blocked_data` (#1099).
+ */
+export function seatEvidenceFresh(evidenceAsOf: string | null | undefined, inputAsOf: string, maxAgeHours: number): boolean {
+  const age = ageHours(evidenceAsOf ?? null, inputAsOf);
+  return age !== null && Number.isFinite(maxAgeHours) && maxAgeHours >= 0 && age <= maxAgeHours;
+}
+
 export function assessFreshness(input: FreshnessInput, inputAsOf: string): Freshness {
   const blockers: string[] = [];
   // A content-addressed catalog is fresh only when the persisted is_current snapshot
@@ -196,7 +230,8 @@ export function assessFreshness(input: FreshnessInput, inputAsOf: string): Fresh
     seat_evidence: input.seat_evidence_as_of,
   })) {
     const age = ageHours(timestamp, inputAsOf);
-    if (age === null || age > input.max_age_hours) blockers.push(`${name}_stale`);
+    // Fail closed: NaN or negative CLI windows previously made `age > max_age_hours` false.
+    if (age === null || !Number.isFinite(input.max_age_hours) || input.max_age_hours < 0 || age > input.max_age_hours) blockers.push(`${name}_stale`);
   }
   // This is producer integrity, not a timestamp gate: a refused retire rolls
   // back selected seats and leaves their enabled bench state untrustworthy.
@@ -848,9 +883,9 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
     ORDER BY sa.id`;
   const verifierTimes = targetRows.map((target) => target.verifier_as_of);
   const seatTimes = seatRows.map((seat) => seat.evidence_as_of);
-  const verifierAsOf = verifierTimes.some((value) => !value) ? null : [...verifierTimes].sort()[0] ?? null;
-  const seatAsOf = seatTimes.some((value) => !value) ? null : [...seatTimes].sort()[0] ?? null;
-  const seats: Seat[] = seatRows.map((row) => ({ ...row, evidence: { execution_status: row.execution_status, t0_count: row.t0_count, expected_counterfactual_signal: expectedCounterfactualSignal(row.matched, row.unmatched_bt), signal_emitted: row.signal_emitted, expected_gate_blocked: row.expected_gate_blocked, live_orders: row.live_orders, broker_fills: row.broker_fills, nt_fills: row.nt_fills, reconciled_fills: row.reconciled_fills, matched: row.matched, unmatched_bt: row.unmatched_bt, unmatched_live: row.unmatched_live, reason: row.fail_reason, fresh: true } }));
+  const verifierAsOf = producerAsOf(verifierTimes);
+  const seatAsOf = producerAsOf(seatTimes);
+  const seats: Seat[] = seatRows.map((row) => ({ ...row, evidence: { execution_status: row.execution_status, t0_count: row.t0_count, expected_counterfactual_signal: expectedCounterfactualSignal(row.matched, row.unmatched_bt), signal_emitted: row.signal_emitted, expected_gate_blocked: row.expected_gate_blocked, live_orders: row.live_orders, broker_fills: row.broker_fills, nt_fills: row.nt_fills, reconciled_fills: row.reconciled_fills, matched: row.matched, unmatched_bt: row.unmatched_bt, unmatched_live: row.unmatched_live, reason: row.fail_reason, fresh: seatEvidenceFresh(row.evidence_as_of, inputAsOf, maxAgeHours) } }));
   return { input_as_of: inputAsOf, freshness: { catalog_as_of: snapshots[0].created_at,
     persisted_catalog_hash: snapshots[0].snapshot_hash, catalog_content_hash: catalogContentHash,
     archetype_verifier_as_of: verifierAsOf, seat_evidence_as_of: seatAsOf,
