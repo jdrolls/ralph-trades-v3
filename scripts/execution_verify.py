@@ -678,6 +678,35 @@ def classify_session_regime(session_bars, baseline_stds=None) -> str:
         return "low_vol"
 
 
+def regime_classification_is_measured(session_bars) -> bool:
+    """True when classify_session_regime MEASURED a regime rather than degrading to `low_vol`.
+
+    #1517: classify_session_regime returns the literal `low_vol` on absent, too-short, or
+    unparseable bars — indistinguishable from a genuinely quiet session. That is harmless
+    for the seat-level COUNT (a degraded seat still reports 1), but it is NOT harmless for
+    the pooled UNION: a seat whose parquet bars failed to load would donate `low_vol` as the
+    second regime next to another seat's real `high_vol`, and the archetype would certify on
+    "we could not read one seat's bars" as its regime diversity.
+
+    So the union is fed only by MEASURED labels. The count keeps every classification, which
+    preserves the max() floor and therefore monotonicity — this filter can only ever withhold
+    breadth, never invent it.
+
+    Mirrors classify_session_regime's own degradation preconditions and reuses the same two
+    primitives so the pair cannot drift apart on a threshold change. The paired test asserts
+    over a bar-shape corpus that `not measured` always implies the classifier degraded.
+    """
+    try:
+        if not session_bars or len(session_bars) < 2:
+            return False
+        closes = [float(c) for c in session_bars if _is_finite_number(c)]
+        if len(closes) < 2:
+            return False
+        return session_return_std(closes) is not None
+    except Exception:
+        return False
+
+
 def _median(values):
     vals = sorted(float(v) for v in values)
     if not vals:
@@ -974,6 +1003,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     # trades are mostly unverifiable (the verdict on the scorable minority would be a biased sample).
     matched_unscorable = 0
     regimes_seen = set()
+    # #1517: the subset of regimes_seen that was actually MEASURED from loadable bars, as
+    # opposed to classify_session_regime's `low_vol` degradation fallback. Only this set is
+    # persisted as the seat's label identities and unioned at the archetype layer.
+    regimes_measured = set()
     sessions_seen = set()
     # #736: realized P&L over the scored matched set, accumulated per-contract (price-delta x
     # direction, size-normalized). Deps #472/#473 are CLOSED, so the prior "pnl_gap intentionally
@@ -1097,7 +1130,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             # cannot be unioned across seats — archetype_verify could only max() it, which made
             # the pooled `regimes >= 2` gate mathematically identical to the seat-level gate
             # #1174 demoted. The label set is what makes a true cross-seat union possible.
-            "regime_labels": encode_regime_labels(regimes_seen),
+            # MEASURED labels only: a degradation-derived `low_vol` must never become another
+            # seat's second regime. len(labels) <= regimes by construction, so the max() floor
+            # in pool_archetype_evidence keeps the correction monotone.
+            "regime_labels": encode_regime_labels(regimes_measured),
             "roll_intersected": bool(roll_intersected),
             "pnl_gap": pnl_gap, "live_pnl": live_pnl, "bt_pnl": bt_pnl,
             "median_entry_fill_delta_ticks": median_entry_fill_delta_ticks,
@@ -1438,8 +1474,14 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                     return _result(error_defer=True)
 
         if selected_by_session.get(session_index):
-            regimes_seen.add(classify_session_regime(session.get("session_bars") or [],
-                                                     session.get("regime_baseline")))
+            session_bars = session.get("session_bars") or []
+            session_regime = classify_session_regime(session_bars, session.get("regime_baseline"))
+            regimes_seen.add(session_regime)
+            # #1517: only a MEASURED classification may donate a member to the pooled union.
+            # A degraded `low_vol` still counts toward regime_buckets_covered (unchanged
+            # behaviour) but must not become another seat's second regime.
+            if regime_classification_is_measured(session_bars):
+                regimes_measured.add(session_regime)
             if session_date is not None:
                 sessions_seen.add(session_date)
 
@@ -2172,6 +2214,9 @@ def _defer_result(db, seat, args, reason, is_error_defer=False):
         "unmatched_live": 0,
         "coverage": 0.0,
         "regimes": 0,
+        # #1517: an explicit None (not an absent key) so a deferred run CLEARS any stale
+        # persisted labels in lockstep with regimes=0 — the two must never disagree.
+        "regime_labels": None,
         "pnl_gap": 0.0,
         "is_error_defer": is_error_defer,
     }
@@ -2193,6 +2238,9 @@ def _defer_result_dict(seat, reason, is_error_defer=False):
         "unmatched_live": 0,
         "coverage": 0.0,
         "regimes": 0,
+        # #1517: an explicit None (not an absent key) so a deferred run CLEARS any stale
+        # persisted labels in lockstep with regimes=0 — the two must never disagree.
+        "regime_labels": None,
         "pnl_gap": 0.0,
         "is_error_defer": is_error_defer,
     }
@@ -2849,6 +2897,12 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             "matched_unscorable": acc.get("matched_unscorable", 0),
             "coverage": acc["coverage"],
             "regimes": acc["regimes"],
+            # #1517: MUST travel with `regimes`. compute_seat_verdict rebuilds the result dict
+            # key-by-key rather than splatting `acc`, so omitting this here silently makes the
+            # whole label pipeline a no-op — persist_seat_result would read None and write NULL
+            # on every run while regime_buckets_covered kept updating. The paired assertion is
+            # test_compute_seat_verdict_carries_regime_labels_out_of_the_accumulator.
+            "regime_labels": acc.get("regime_labels"),
             "pnl_gap": acc["pnl_gap"],
             # #736 diagnostics (not persisted — no columns): per-contract realized live/BT net
             # P&L over the scored set. Surfaced so the dry-run verdict distribution shows WHY a

@@ -806,8 +806,43 @@ def test_merge_lifetime_contributors_unions_labels_across_rotation():
 
 
 def test_pooled_regime_labels_absent_on_the_pooling_error_path():
-    """The fail-closed except branch still returns the full contract (no KeyError downstream)."""
-    pooled = av.pool_archetype_evidence(["not-a-dict-and-not-iterable-as-expected", 7])
+    """The fail-closed except branch still returns the full contract (no KeyError downstream).
+
+    The input must actually RAISE inside the try — a list of junk does not, because the
+    isinstance guards just leave `eligible` empty and it returns down the success path.
+    Iterating a non-iterable is what genuinely reaches the handler.
+    """
+    pooled = av.pool_archetype_evidence(object())
+    assert "pooling error" in pooled["reason"], pooled["reason"]
     assert pooled["pooled_regimes"] == 0
     assert pooled["pooled_regime_labels"] is None
     assert pooled["status"] == "archetype_unverified"
+
+    # And the non-raising junk path still degrades safely, just via the success branch.
+    junk = av.pool_archetype_evidence(["not-a-dict", 7])
+    assert junk["pooled_regimes"] == 0
+    assert junk["pooled_regime_labels"] is None
+    assert junk["status"] == "archetype_unverified"
+
+
+def test_regime_union_cannot_substitute_for_seat_independence():
+    """Review boundary (PR #1518): temporal union across ONE pair's ledger rows is allowed
+    — the lifetime ledger's whole purpose (#1326) is durable evidence, and every counted
+    field already max()es across time — but it must never let a single seat certify.
+
+    `distinct_seats >= 3` and `verified_seats >= 3` are the independence gates; the regime
+    check is a market-CONDITION breadth check and is deliberately orthogonal to them.
+    """
+    lone_seat_many_regimes = [{
+        "seat_id": 1, "winner_id": "w1", "matched": 40, "t0": 0, "t1": 40, "t2": 0,
+        "regimes": 1, "regime_labels": "chop,high_vol,low_vol,trend",
+        "execution_status": "execution_verified",
+    }]
+
+    pooled = av.pool_archetype_evidence(lone_seat_many_regimes)
+
+    assert pooled["pooled_regimes"] == 4           # the regime check alone is satisfied
+    assert pooled["distinct_seats"] == 1
+    assert pooled["verified_seats"] == 1
+    assert pooled["status"] == "archetype_unverified", pooled["reason"]
+    assert "distinct seats" in pooled["reason"] and "verified seats" in pooled["reason"]

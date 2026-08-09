@@ -729,3 +729,50 @@ def test_lifetime_ledger_unions_labels_across_a_rotated_out_seat(db):
     assert pooled_with_lifetime[key]["pooled_regime_labels"] == "high_vol,low_vol,trend"
     assert pooled_with_lifetime[key]["status"] == "archetype_verified", \
         pooled_with_lifetime[key]["reason"]
+
+
+def test_load_lifetime_evidence_sql_unions_labels_across_ledger_runs(db):
+    """Covers the REAL `_load_lifetime_evidence` SQL, not a hand-built lifetime dict.
+
+    #1517 added `sv.seat_regime_labels` to that query's GROUP BY key (there is no
+    dialect-portable set-union aggregate), so one pair now returns one row PER distinct
+    label string and the Python reducer unions them. This test is the only thing that
+    exercises that grouping + reducer; without it the SQL change is unverified.
+    """
+    winners = [_winner("w-zb-1", "ZB.v.0")]
+    seats = [_seat(41, "w-zb-1", execution_status="execution_verified", regimes=1,
+                   regime_labels="low_vol")]
+    _seed(db, winners, seats)
+
+    key = av.derive_archetype_key("ZB.v.0", 1.0, "donchian", None, 10)
+    fingerprint = av.derive_execution_fingerprint(key)
+
+    # Three ledger runs for the SAME (seat, winner) pair, each recording a different regime.
+    for run, (labels, matched) in enumerate(
+        [("low_vol", 4), ("high_vol", 7), ("trend", 6)], start=1
+    ):
+        db.execute(text(
+            "INSERT INTO archetype_shadow_verdicts (run_at, archetype_key, execution_fingerprint, "
+            "live_strategy_id, winner_id, seat_matched, seat_t0, seat_t1, seat_t2, seat_regimes, "
+            "pooled_regimes, seat_execution_status, seat_regime_labels) VALUES "
+            "(:run_at, :key, :fp, 41, 'w-zb-1', :m, 0, :m, 0, 1, 1, 'execution_verified', :labels)"
+        ), {"run_at": f"2026-08-0{run} 00:00:00", "key": key, "fp": fingerprint,
+            "m": matched, "labels": labels})
+    db.commit()
+
+    lifetime = av._load_lifetime_evidence(db, _args())
+
+    assert key in lifetime, lifetime
+    pairs = lifetime[key]["pairs"]
+    assert len(pairs) == 1, "the finer GROUP BY must still collapse to ONE pair"
+    pair = pairs[0]
+    assert pair["regime_labels"] == {"high_vol", "low_vol", "trend"}
+    # Counted fields must stay bit-identical under the finer grouping: max, never sum.
+    assert pair["matched"] == 7, pair
+    assert pair["regimes"] == 1
+    assert pair["ever_verified"] is True
+
+    # And the union flows through to the pooled verdict.
+    rows, pooled_by_key, _ = av._build_shadow_rows(av._load_seats(db, _args()), lifetime)
+    assert pooled_by_key[key]["pooled_regimes"] == 3
+    assert pooled_by_key[key]["pooled_regime_labels"] == "high_vol,low_vol,trend"

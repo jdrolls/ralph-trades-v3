@@ -195,13 +195,77 @@ def test_persist_seat_result_forwards_labels_on_both_the_defer_and_normal_paths(
         assert params["rls"] == "chop,high_vol", reason
 
 
-def test_persisted_label_count_always_equals_the_persisted_regime_count():
-    """The invariant every consumer relies on: len(labels) == regime_buckets_covered.
+def test_compute_seat_verdict_carries_regime_labels_out_of_the_accumulator():
+    """REGRESSION (review of PR #1518): the key must survive the result-dict rebuild.
 
-    Both are derived from the same `regimes_seen` set in _result, so a union can never
-    exceed a seat's own recorded count for post-#1517 evidence.
+    compute_seat_verdict does NOT splat the accumulator — it copies ~45 keys by hand. The
+    first cut of #1517 set `regime_labels` on the accumulator and never copied it out, so
+    persist_seat_result read None and wrote regime_buckets_seen=NULL on every single run
+    while regime_buckets_covered kept updating: a silent production no-op that every
+    hand-built-result-dict test in this file was structurally blind to.
+
+    Asserted against the source of the returned literal rather than a live seat, because
+    compute_seat_verdict needs pandas + a DB session that this environment cannot provide.
     """
-    for labels in ([], ["low_vol"], ["low_vol", "trend"], ["chop", "high_vol", "low_vol", "trend"]):
-        seen = set(labels)
-        encoded = xv.encode_regime_labels(seen)
-        assert len(xv.decode_regime_labels(encoded)) == len(seen)
+    import ast
+    import inspect
+    import textwrap
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(xv.compute_seat_verdict)))
+    returned_keys = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict):
+            returned_keys |= {
+                k.value for k in node.value.keys
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)
+            }
+
+    assert "regimes" in returned_keys, "sanity: the count is returned"
+    assert "regime_labels" in returned_keys, (
+        "compute_seat_verdict dropped regime_labels — persist_seat_result would write NULL "
+        "labels forever and the #1517 union would be a no-op in production"
+    )
+
+
+def test_defer_result_dicts_clear_the_labels_in_lockstep_with_the_count():
+    """A deferred run writes regimes=0; stale labels must not outlive it."""
+    seat = {"id": 3, "execution_status": "verifying"}
+    for builder in (xv._defer_result_dict,):
+        result = builder(seat, "defer: no bars")
+        assert result["regimes"] == 0
+        assert "regime_labels" in result and result["regime_labels"] is None
+
+
+def test_degradation_cannot_donate_a_union_member():
+    """A `low_vol` that came from UNREADABLE bars is not evidence of a quiet market.
+
+    classify_session_regime returns the same `low_vol` literal for "genuinely quiet" and
+    "could not parse the bars". Feeding the latter into the pooled union would let one
+    seat's parquet-sync failure supply another archetype's second regime.
+    """
+    degraded_inputs = [[], [100.0], [None, None], ["x", "y"], None]
+    for bars in degraded_inputs:
+        assert xv.classify_session_regime(bars or []) == "low_vol", bars
+        assert xv.regime_classification_is_measured(bars) is False, bars
+
+    # A real session with real variance IS measured.
+    real = [100.0, 100.4, 99.8, 100.9, 100.1]
+    assert xv.regime_classification_is_measured(real) is True
+
+
+def test_measured_predicate_never_outruns_the_classifier_degradation_path():
+    """Drift guard: `not measured` must ALWAYS imply the classifier degraded to low_vol.
+
+    The predicate mirrors classify_session_regime's preconditions; if the classifier's
+    degradation conditions change and the predicate does not, the union could start
+    accepting degradation-derived labels again. This corpus pins the implication.
+    """
+    corpus = [
+        [], [100.0], [None], [None, None], ["a", "b"], [float("nan"), float("nan")],
+        [100.0, None], [100.0, 100.0], [100.0, 100.0, 100.0],
+        [100.0, 101.0, 102.0, 103.0], [100.0, 99.0, 101.0, 98.0],
+        [0.0, 0.0], [1e-9, 2e-9, 3e-9],
+    ]
+    for bars in corpus:
+        if not xv.regime_classification_is_measured(bars):
+            assert xv.classify_session_regime(bars) == "low_vol", bars
