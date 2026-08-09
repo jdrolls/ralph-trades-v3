@@ -37,12 +37,12 @@ both account snapshots and the end-of-session Grid CSV. Its 60-second
 and live risk gates consume that broker-truth stream. Its Grid export feeds the
 post-market audit through the bridge documented here.
 
-Do **not** deploy or revive `services/nt-webhook/RalphAccountSync.cs`. That dormant
-legacy add-on predates the snapshot pipeline, hard-codes account-to-database IDs, and
-would create a second writer for `prop_farm_accounts.current_balance`. Its
-`/api/live/nt-session-log` path is not part of the current post-market audit. If a
-future audit needs richer NT session data, extend the canonical exporter/webhook path
-with dynamic account discovery rather than restoring the legacy add-on.
+`services/nt-webhook/RalphAccountSync.cs` and its `/api/live/nt-session-log` endpoint
+were removed in issue #1505. Its balance sync was superseded by the `/account_snapshot`
+pipeline above, and it was unreachable from the NT host anyway because the API binds
+loopback-only on :4000. If a future audit needs richer NT session data, extend the
+canonical `RalphFillsExporter.cs` / webhook path with dynamic account discovery rather
+than restoring the legacy add-on.
 
 ## Why the old bridge silently rotted
 
