@@ -16,14 +16,18 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from execution_verify import (  # noqa: E402
+    REGIME_BASELINE_MIN_SESSIONS,
     REGIME_HIGH_VOL_RET_STD,
+    REGIME_HIGH_VOL_PCTL,
     REGIME_LOW_VOL_RET_STD,
+    REGIME_LOW_VOL_PCTL,
     REGIME_TREND_NET_MOVE_FRAC,
     _is_finite_number,
     classify_session_regime,
+    session_return_std,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_WINDOW_DAYS = 90
 DEFAULT_MIN_BARS_PER_SESSION = 120
 
@@ -31,6 +35,8 @@ DEFAULT_MIN_BARS_PER_SESSION = 120
 def snapshot_version(min_bars_per_session: int) -> str:
     return ":".join(map(str, (SCHEMA_VERSION, REGIME_HIGH_VOL_RET_STD,
                                REGIME_LOW_VOL_RET_STD, REGIME_TREND_NET_MOVE_FRAC,
+                               REGIME_LOW_VOL_PCTL, REGIME_HIGH_VOL_PCTL,
+                               REGIME_BASELINE_MIN_SESSIONS,
                                min_bars_per_session)))
 
 
@@ -47,8 +53,10 @@ def group_sessions(bars: Iterable[tuple[str, float | None]], *, min_bars_per_ses
 
 
 def classify_sessions(instrument_id: str, grouped: OrderedDict[str, dict]) -> list[dict]:
+    baseline = [std for std in (session_return_std(group["closes"]) for group in grouped.values())
+                if std is not None]
     return [{"instrument_id": instrument_id, "session_date": date,
-             "regime": classify_session_regime(group["closes"]), "bars": group["bars"]}
+             "regime": classify_session_regime(group["closes"], baseline), "bars": group["bars"]}
             for date, group in grouped.items()]
 
 
@@ -58,7 +66,9 @@ def build_snapshot(*, sessions: list[dict], instruments: list[str], errors: list
         "version": snapshot_version(min_bars_per_session), "source": "dataloader", "session_keying": "utc_date",
         "generated_at": generated_at, "window_days": window_days, "min_bars_per_session": min_bars_per_session,
         "thresholds": {"high_vol_ret_std": REGIME_HIGH_VOL_RET_STD, "low_vol_ret_std": REGIME_LOW_VOL_RET_STD,
-                       "trend_net_move_frac": REGIME_TREND_NET_MOVE_FRAC},
+                       "trend_net_move_frac": REGIME_TREND_NET_MOVE_FRAC,
+                       "low_vol_pctl": REGIME_LOW_VOL_PCTL, "high_vol_pctl": REGIME_HIGH_VOL_PCTL,
+                       "baseline_min_sessions": REGIME_BASELINE_MIN_SESSIONS},
         "instruments": instruments, "errors": errors, "sessions": sessions,
     }
 
