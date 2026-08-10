@@ -99,7 +99,7 @@ def activation_evidence_gaps(transition: dict[str, Any]) -> list[str]:
                     gaps.append("slo_snapshot_missing_run_at")
                 if not isinstance(snapshot.get("failing_checks"), list):
                     gaps.append("slo_snapshot_missing_failing_checks")
-                gaps.extend(_slo_receipt_gaps(snapshot, transition.get("slo_receipt")))
+                gaps.extend(_slo_receipt_gaps(snapshot, transition.get("slo_receipt"), transition.get("captured_at")))
             gaps.extend(_arm_evidence_gaps(transition, snapshot))
 
     # The previous-state snapshot must agree with the ledger column for the mode being
@@ -120,7 +120,13 @@ def _arm_evidence_gaps(transition: dict[str, Any], snapshot: object) -> list[str
     is_arm = transition.get("previous_enabled") is False and transition.get("new_enabled") is True
     if not is_arm or not isinstance(snapshot, dict):
         return []
-    blocked = snapshot.get("available") is not True or bool(snapshot.get("failing_checks"))
+    # Parity with sloSnapshotBlockers: unavailable, ANY failing blocking check, or a
+    # non-healthy receipt status. Omitting the status test let a bypass writer persist
+    # `available:true, status:'degraded', failing_checks:[]` — an arm the writer gate
+    # would have refused.
+    blocked = (snapshot.get("available") is not True
+               or bool(snapshot.get("failing_checks"))
+               or snapshot.get("status") != "healthy")
     if not blocked:
         return []
     acknowledged = snapshot.get("acknowledged")
@@ -130,10 +136,13 @@ def _arm_evidence_gaps(transition: dict[str, Any], snapshot: object) -> list[str
     reason = acknowledged.get("reason")
     if not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip():
         return ["arm_acknowledgement_unattributable"]
+    # An override that does not say WHAT it overrode is not an audit record.
+    if not isinstance(acknowledged.get("blockers"), list) or not acknowledged.get("blockers"):
+        return ["arm_acknowledgement_names_no_blockers"]
     return []
 
 
-def _slo_receipt_gaps(snapshot: dict[str, Any], receipt: object) -> list[str]:
+def _slo_receipt_gaps(snapshot: dict[str, Any], receipt: object, captured_at: object = None) -> list[str]:
     """A green snapshot asserts a receipt id, run time, status and failing-check set.
     Every one of those is writer-supplied, so each is checked against the producer's own
     row. Without this join the provenance fields are decoration a forger simply fills in."""
@@ -150,7 +159,24 @@ def _slo_receipt_gaps(snapshot: dict[str, Any], receipt: object) -> list[str]:
     actual = receipt.get("failing_checks")
     if not isinstance(claimed, list) or not isinstance(actual, list) or sorted(map(str, claimed)) != sorted(map(str, actual)):
         gaps.append("slo_snapshot_failing_checks_mismatch")
+    # Freshness is revalidated against the moment of CAPTURE, not against now: a
+    # transition from last week legitimately had a fresh receipt then. Comparing to now
+    # would fault correct history; not comparing at all lets a writer cite a year-old
+    # receipt as green evidence.
+    gaps.extend(_receipt_freshness_gaps(captured_at, actual_run_at))
     return gaps
+
+
+def _receipt_freshness_gaps(captured_at: object, run_at: datetime | None) -> list[str]:
+    captured = parse_timestamp(captured_at)
+    if captured is None or run_at is None:
+        return ["slo_snapshot_freshness_unverifiable"]
+    age = captured - run_at
+    if age < -timedelta(minutes=5):
+        return ["slo_snapshot_receipt_ran_after_capture"]
+    if age > timedelta(hours=MAX_FRESHNESS_HOURS):
+        return ["slo_snapshot_receipt_stale_at_capture"]
+    return []
 
 
 def utc_now() -> datetime:

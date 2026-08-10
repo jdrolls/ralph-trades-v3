@@ -575,6 +575,7 @@ def test_activation_check_rejects_a_forged_green_slo_snapshot_by_value():
         "slo_snapshot_missing_run_at", "slo_snapshot_missing_failing_checks",
         "slo_snapshot_run_at_mismatch", "slo_snapshot_status_mismatch",
         "slo_snapshot_failing_checks_mismatch",
+        "arm_on_unhealthy_slo_evidence_unacknowledged",
     ]
 
 
@@ -680,7 +681,9 @@ def test_persisted_arm_with_an_attributable_acknowledgement_is_accepted():
     now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
     payload = healthy_payload(now.isoformat())
     payload["activation"]["transitions"] = [complete_transition(
-        slo_snapshot={**DEAD_SLO, "acknowledged": {"actor": "jdrolls", "reason": "staged drill", "blockers": []}},
+        slo_snapshot={**DEAD_SLO, "acknowledged": {
+            "actor": "jdrolls", "reason": "staged drill",
+            "blockers": ["slo_snapshot_unavailable:reverse_check_receipt_stale"]}},
         slo_receipt=None,
     )]
     assert activation_check(module, payload, now)["ok"] is True
@@ -742,3 +745,69 @@ def test_states_before_missing_the_transitioned_mode_contradicts_the_ledger():
     payload = healthy_payload(now.isoformat())
     payload["activation"]["transitions"] = [complete_transition(states_before_mode_enabled=None)]
     assert activation_check(module, payload, now)["ok"] is False
+
+
+def test_persisted_arm_on_a_degraded_receipt_needs_an_acknowledgement():
+    """`available:true, status:'degraded', failing_checks:[]` is an arm the writer gate
+    refuses. The persisted grader must refuse it too, or the mirror has a hole."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    transition = complete_transition()
+    transition["slo_snapshot"] = {**transition["slo_snapshot"], "status": "degraded"}
+    transition["slo_receipt"] = {**transition["slo_receipt"], "status": "degraded"}
+    payload["activation"]["transitions"] = [transition]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "arm_on_unhealthy_slo_evidence_unacknowledged" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_persisted_acknowledgement_must_name_the_blockers_it_overrode():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    for acknowledged in ({"actor": "jdrolls", "reason": "drill"},
+                         {"actor": "jdrolls", "reason": "drill", "blockers": []},
+                         {"actor": "jdrolls", "reason": "drill", "blockers": "stale"}):
+        payload = healthy_payload(now.isoformat())
+        payload["activation"]["transitions"] = [complete_transition(
+            slo_snapshot={**DEAD_SLO, "acknowledged": acknowledged}, slo_receipt=None)]
+        check = activation_check(module, payload, now)
+        assert check["ok"] is False, acknowledged
+        assert "arm_acknowledgement_names_no_blockers" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_persisted_green_snapshot_must_cite_a_receipt_that_was_fresh_AT_CAPTURE():
+    """Freshness is judged against the capture moment, so correct history is never
+    faulted — but a writer citing a year-old receipt as green evidence is."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    stale_run_at = "2026-07-01T13:00:00+00:00"
+    transition = complete_transition()
+    transition["slo_snapshot"] = {**transition["slo_snapshot"], "run_at": stale_run_at}
+    transition["slo_receipt"] = {**transition["slo_receipt"], "run_at": stale_run_at}
+    payload["activation"]["transitions"] = [transition]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "slo_snapshot_receipt_stale_at_capture" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_persisted_green_snapshot_rejects_a_receipt_that_ran_after_the_capture():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    future = "2026-08-10T20:00:00+00:00"
+    transition = complete_transition()
+    transition["slo_snapshot"] = {**transition["slo_snapshot"], "run_at": future}
+    transition["slo_receipt"] = {**transition["slo_receipt"], "run_at": future}
+    payload["activation"]["transitions"] = [transition]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "slo_snapshot_receipt_ran_after_capture" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_an_old_but_correctly_captured_transition_is_never_retroactively_faulted():
+    module = load_module()
+    now = datetime(2026, 9, 30, 15, 0, tzinfo=timezone.utc)  # weeks later
+    payload = healthy_payload("2026-09-30T15:00:00+00:00")
+    assert activation_check(module, payload, now)["ok"] is True
