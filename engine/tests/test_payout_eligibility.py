@@ -733,3 +733,202 @@ def test_build_notifications_appends_stall_as_a_third_notification() -> None:
         payout_eligibility.STALL_ALERT_TYPE,
     ]
     assert len(payout_eligibility.build_notifications([result], ["activation"])) == 2
+
+
+def dropped_account(account_id: int = 24, status: str | None = "pa_pending", label: str | None = "bulenox BX-24") -> payout_eligibility.DroppedAccount:
+    return payout_eligibility.DroppedAccount(account_id, dt.date(2026, 8, 3), status, label)
+
+
+def test_payout_received_is_a_monitored_query_status() -> None:
+    assert "payout_received" in payout_eligibility.MONITORED_STATUSES
+    assert payout_eligibility.QUERY_STATUSES == payout_eligibility.MONITORED_STATUSES + ("eval_passed",)
+    assert "ANY(:statuses)" in payout_eligibility.ACCOUNTS_QUERY.text
+
+
+def test_monitored_statuses_are_all_allowed_by_the_live_status_constraint() -> None:
+    """Every monitored/terminal literal must exist in prop_farm_accounts_status_check."""
+    allowed = {"eval", "eval_passed", "pa_pending", "pa_active", "funded", "blown", "payout_received", "closed"}
+    assert set(payout_eligibility.QUERY_STATUSES) <= allowed
+    assert payout_eligibility.EXPECTED_EXIT_STATUSES <= allowed
+    assert not (set(payout_eligibility.MONITORED_STATUSES) & payout_eligibility.EXPECTED_EXIT_STATUSES)
+
+
+def test_detect_dropped_accounts_flags_nonterminal_exit_from_plain_dict() -> None:
+    dropped = payout_eligibility.detect_dropped_accounts([{
+        "account_id": 24, "snapshot_date": dt.date(2026, 8, 3), "status": "pa_pending", "firm": "bulenox", "account_name": "BX-24",
+    }], set())
+    assert dropped == (dropped_account(),)
+
+
+@pytest.mark.parametrize("status", ["blown", "closed"])
+def test_detect_dropped_accounts_allows_declared_terminal_exits(status: str) -> None:
+    dropped = payout_eligibility.detect_dropped_accounts([{
+        "account_id": 24, "snapshot_date": dt.date(2026, 8, 3), "status": status, "firm": "bulenox", "account_name": "BX-24",
+    }], set())
+    assert dropped == ()
+
+
+def test_detect_dropped_accounts_fails_closed_for_unknown_status() -> None:
+    dropped = payout_eligibility.detect_dropped_accounts([{
+        "account_id": 24, "snapshot_date": dt.date(2026, 8, 3), "status": "some_future_status", "firm": "bulenox", "account_name": "BX-24",
+    }], set())
+    assert dropped == (dropped_account(status="some_future_status"),)
+
+
+def test_detect_dropped_accounts_flags_deleted_account_row() -> None:
+    dropped = payout_eligibility.detect_dropped_accounts([{
+        "account_id": 24, "snapshot_date": dt.date(2026, 8, 3), "status": None, "firm": None, "account_name": None,
+    }], set())
+    assert dropped == (dropped_account(status=None, label=None),)
+
+
+def test_detect_dropped_accounts_ignores_evaluated_account_regardless_of_status() -> None:
+    dropped = payout_eligibility.detect_dropped_accounts([SimpleNamespace(
+        account_id=24, snapshot_date=dt.date(2026, 8, 3), status="some_future_status", firm="bulenox", account_name="BX-24",
+    )], {24})
+    assert dropped == ()
+
+
+def test_route_monitoring_dropped_is_warning_with_sorted_subjects() -> None:
+    dropped = (dropped_account(25), dropped_account(24))
+    assert payout_eligibility.route_monitoring_dropped(dropped) == payout_eligibility.AlertRoute(
+        payout_eligibility.MONITORING_DROPPED_ALERT_TYPE, "WARNING", "24,25")
+    assert payout_eligibility.route_monitoring_dropped(()) is None
+
+
+def test_monitoring_dropped_alert_names_account_date_and_status() -> None:
+    assert payout_eligibility.monitoring_dropped_alert(()) is None
+    message = payout_eligibility.monitoring_dropped_alert((dropped_account(),))
+    assert message is not None
+    assert "bulenox BX-24 (#24)" in message
+    assert "last evaluated 2026-08-03" in message
+    assert "status now 'pa_pending'" in message
+    assert "#25: last evaluated 2026-08-03, account removed from prop_farm_accounts" in (
+        payout_eligibility.monitoring_dropped_alert((dropped_account(25, None, None),)) or "")
+
+
+def test_should_notify_with_only_monitoring_drop() -> None:
+    assert should_notify([], [], None, (dropped_account(),))
+    assert not should_notify([], [], None, ())
+    assert not should_notify([], [])
+
+
+def test_build_notifications_separates_monitoring_drops_and_removes_empty_classes() -> None:
+    results, alerts, dropped = [notification_result()], ["PA activation overdue"], (dropped_account(),)
+    notifications = payout_eligibility.build_notifications(
+        results, alerts, stall_alerts=["stalled"], stall_account_ids=[24], dropped=dropped,
+    )
+    assert [route.alert_type for route, _ in notifications] == [
+        payout_eligibility.ELIGIBILITY_ALERT_TYPE, payout_eligibility.ACTIVATION_ALERT_TYPE,
+        payout_eligibility.STALL_ALERT_TYPE, payout_eligibility.MONITORING_DROPPED_ALERT_TYPE,
+    ]
+    assert len(payout_eligibility.build_notifications(results, alerts, dropped=dropped)) == 3
+    assert len(payout_eligibility.build_notifications(results, alerts)) == 2
+    assert len(payout_eligibility.build_notifications([], alerts)) == 1
+    assert payout_eligibility.build_notifications([], []) == []
+
+
+def test_build_notifications_with_empty_drops_preserves_steady_state_output() -> None:
+    results, alerts = [notification_result()], ["PA activation overdue"]
+    legacy = payout_eligibility.build_notifications(results, alerts, stall_alerts=["stalled"], stall_account_ids=[24])
+    assert payout_eligibility.build_notifications(
+        results, alerts, stall_alerts=["stalled"], stall_account_ids=[24], dropped=(),
+    ) == legacy
+
+
+def test_stall_fires_on_a_retained_payout_received_account() -> None:
+    """Retention is only real if the retained account is still stall-checked."""
+    today = dt.date(2026, 7, 31)
+    daily = tuple(DailyPnl(today - dt.timedelta(days=offset), Decimal("0")) for offset in range(3))
+    seat = payout_progress_account(status="payout_received")
+    result = compute_eligibility(seat, get_firm_config("bulenox", 50000), (), daily, today)
+    stalled, _, _ = payout_eligibility.progress_stall(seat, get_firm_config("bulenox", 50000), result, daily, today)
+    assert stalled is True
+
+
+class FakeCoverageSession(FakePayoutSession):
+    """FakePayoutSession that also answers (or fails) the coverage-read query."""
+
+    def __init__(self, rows: list[dict[str, object]], coverage: list[dict[str, object]] | None = None, coverage_raises: bool = False) -> None:
+        super().__init__(rows)
+        self.coverage, self.coverage_raises = coverage or [], coverage_raises
+
+    def execute(self, statement: object, params: object) -> FakeQueryResult:
+        if statement is payout_eligibility.PRIOR_MONITORED_QUERY:
+            if self.coverage_raises:
+                raise RuntimeError("coverage read blew up")
+            return FakeQueryResult(self.coverage)
+        return super().execute(statement, params)
+
+
+def coverage_row(account_id: int = 41, status: str | None = "pa_pending") -> dict[str, object]:
+    return {"account_id": account_id, "snapshot_date": dt.date(2026, 8, 3), "status": status,
+            "firm": "bulenox", "account_name": f"BX-{account_id}"}
+
+
+def test_run_failed_coverage_read_is_a_job_error(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """A coverage read that fails must not let the run claim full coverage silently."""
+    monkeypatch.setattr(payout_eligibility, "get_db", lambda: FakeCoverageSession([monitored_account_row("pa_active")], coverage_raises=True))
+    monkeypatch.setattr(payout_eligibility, "compute_eligibility", lambda account, *args, **kwargs: SimpleNamespace(
+        account_id=account.id, verdict="not_eligible", withdrawable_amount=None, binding_constraint=None))
+    with caplog.at_level("ERROR"):
+        assert payout_eligibility.run(run_args()) == 1
+    assert "monitoring_coverage_read_failed" in caplog.text
+
+
+def test_run_reports_an_account_that_left_the_monitor(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Account 41 had a snapshot yesterday and is absent today — that must be loud, not silent."""
+    monkeypatch.setattr(payout_eligibility, "get_db", lambda: FakeCoverageSession([monitored_account_row("pa_active")], coverage=[coverage_row(41)]))
+    monkeypatch.setattr(payout_eligibility, "compute_eligibility", lambda account, *args, **kwargs: SimpleNamespace(
+        account_id=account.id, verdict="not_eligible", withdrawable_amount=None, binding_constraint=None))
+    assert payout_eligibility.run(run_args()) == 0
+    assert "PAYOUT MONITORING DROPPED" in capsys.readouterr().out
+
+
+def test_run_does_not_report_a_still_evaluated_account(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(payout_eligibility, "get_db", lambda: FakeCoverageSession([monitored_account_row("pa_active")], coverage=[coverage_row(24)]))
+    monkeypatch.setattr(payout_eligibility, "compute_eligibility", lambda account, *args, **kwargs: SimpleNamespace(
+        account_id=account.id, verdict="not_eligible", withdrawable_amount=None, binding_constraint=None))
+    assert payout_eligibility.run(run_args()) == 0
+    assert "PAYOUT MONITORING DROPPED" not in capsys.readouterr().out
+
+
+def test_run_targeted_account_id_skips_the_coverage_read(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """A deliberately narrow --account-id run must not look like a coverage loss."""
+    session = FakeCoverageSession([monitored_account_row("pa_active")], coverage_raises=True)
+    monkeypatch.setattr(payout_eligibility, "get_db", lambda: session)
+    monkeypatch.setattr(payout_eligibility, "compute_eligibility", lambda account, *args, **kwargs: SimpleNamespace(
+        account_id=account.id, verdict="not_eligible", withdrawable_amount=None, binding_constraint=None))
+    with caplog.at_level("ERROR"):
+        assert payout_eligibility.run(run_args(account_id=24)) == 0
+    assert "monitoring_coverage_read_failed" not in caplog.text
+
+
+def test_run_binds_the_monitored_statuses_into_the_accounts_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The status list must reach the query as a bind param, not stay a module constant."""
+    session = FakeCoverageSession([monitored_account_row("payout_received")])
+    captured: list[object] = []
+    original = session.execute
+
+    def spy(statement: object, params: object) -> FakeQueryResult:
+        if statement is payout_eligibility.ACCOUNTS_QUERY:
+            captured.append(params)
+        return original(statement, params)
+
+    session.execute = spy  # type: ignore[method-assign]
+    monkeypatch.setattr(payout_eligibility, "get_db", lambda: session)
+    monkeypatch.setattr(payout_eligibility, "compute_eligibility", lambda account, *args, **kwargs: SimpleNamespace(
+        account_id=account.id, verdict="not_eligible", withdrawable_amount=None, binding_constraint=None))
+    assert payout_eligibility.run(run_args()) == 0
+    assert captured == [{"account_id": None, "statuses": list(payout_eligibility.QUERY_STATUSES)}]
+
+
+def test_run_payout_received_account_is_still_evaluated(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]) -> None:
+    """The account that just paid out must remain a monitored subject, not vanish."""
+    monkeypatch.setattr(payout_eligibility, "get_db", lambda: FakeCoverageSession([monitored_account_row("payout_received")]))
+    monkeypatch.setattr(payout_eligibility, "compute_eligibility", lambda account, *args, **kwargs: SimpleNamespace(
+        account_id=account.id, verdict="not_eligible", withdrawable_amount=None, binding_constraint=None))
+    with caplog.at_level("ERROR"):
+        assert payout_eligibility.run(run_args()) == 0
+    assert "the payout producer has no subject" not in caplog.text
+    assert "#24: not_eligible" in capsys.readouterr().out
