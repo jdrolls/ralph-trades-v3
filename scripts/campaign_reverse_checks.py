@@ -30,6 +30,154 @@ MAX_FRESHNESS_HOURS = 26
 EXPECTED_PRODUCERS = {"catalog", "archetype_verifier", "seat_evidence"}
 PRODUCER_VERSION = "campaign-reverse-check/v1"
 
+# #1100 AC-7 — mirrors ACTIVATION_EVIDENCE_REQUIRED_KEYS in
+# scripts/campaign_activation_controls.ts. The CLI validates its own writes; this is the
+# independent half, so a caller that bypasses the CLI (a drill, a psql one-liner, a future
+# producer) cannot record an authority change with an empty evidence payload unnoticed.
+ACTIVATION_EVIDENCE_REQUIRED_KEYS = ("captured_at", "states_before", "campaign_health", "slo_snapshot")
+ACTIVATION_EVIDENCE_CONTRACT_SINCE = "2026-08-10T00:00:00Z"
+# `transitioned_at` alone is evadable: a bypass writer doing a raw INSERT can backdate
+# itself out of the window. `id` is a bigserial on an append-only, trigger-immutable
+# table, so anchoring the carve-out to the known legacy high-water mark as WELL as the
+# timestamp means a backdated row still gets graded.
+ACTIVATION_EVIDENCE_LEGACY_MAX_ID = 10
+SLO_SNAPSHOT_SOURCE = "evidence_velocity_campaign_reverse_check_results"
+# Mirrors CAMPAIGN_ACTIVATION_MODES. Deliberately restated rather than imported: this
+# producer is the INDEPENDENT half, and a check that trusts the writer's own definition
+# of a valid payload cannot catch the writer.
+ACTIVATION_MODES = (
+    "catalog_report_only", "controller_observe_only", "controller_bounded_write",
+    "controller_full_campaign", "remediation_judge_observe_only", "auto_file",
+    "auto_patch_draft_pr", "auto_merge_classifier_infra", "auto_merge_sim_canary_executor",
+    "full_automatic_rollout",
+)
+
+
+def activation_evidence_gaps(transition: dict[str, Any]) -> list[str]:
+    """Grade a persisted transition against the evidence contract by VALUE, not by key
+    name. Mirrors activationEvidenceGaps in scripts/campaign_activation_controls.ts."""
+    keys = transition.get("evidence_keys")
+    if not isinstance(keys, list):
+        return ["evidence_keys_unreadable", *[f"missing:{key}" for key in ACTIVATION_EVIDENCE_REQUIRED_KEYS]]
+    gaps = [f"missing:{key}" for key in ACTIVATION_EVIDENCE_REQUIRED_KEYS if key not in keys]
+
+    if "captured_at" in keys and (transition.get("captured_at_type") != "string"
+                                  or parse_timestamp(transition.get("captured_at")) is None):
+        gaps.append("captured_at_not_timestamp")
+
+    if "campaign_health" in keys and transition.get("campaign_health_type") not in ("object", "null"):
+        gaps.append("campaign_health_not_object_or_null")
+
+    if "states_before" in keys:
+        modes = transition.get("states_before_modes")
+        length = transition.get("states_before_length")
+        if transition.get("states_before_type") != "array":
+            gaps.append("states_before_not_array")
+        elif (not isinstance(modes, list) or not isinstance(length, int) or isinstance(length, bool)
+              or length != len(ACTIVATION_MODES) or len(modes) != len(ACTIVATION_MODES)
+              or set(modes) != set(ACTIVATION_MODES)):
+            gaps.append("states_before_incomplete")
+
+    if "slo_snapshot" in keys:
+        snapshot = transition.get("slo_snapshot")
+        if not isinstance(snapshot, dict):
+            gaps.append("slo_snapshot_not_object")
+        else:
+            if not isinstance(snapshot.get("available"), bool):
+                gaps.append("slo_snapshot_missing_available")
+            if not isinstance(snapshot.get("reason"), str) or not snapshot.get("reason"):
+                gaps.append("slo_snapshot_missing_reason")
+            # Provenance is demanded only of a GREEN snapshot; an honest "unavailable"
+            # one is exactly what a disarm during a dead producer must be able to record.
+            if snapshot.get("available") is True:
+                if snapshot.get("source") != SLO_SNAPSHOT_SOURCE:
+                    gaps.append("slo_snapshot_source_unrecognised")
+                receipt_id = snapshot.get("receipt_id")
+                if not isinstance(receipt_id, int) or isinstance(receipt_id, bool) or receipt_id < 1:
+                    gaps.append("slo_snapshot_missing_receipt_id")
+                if parse_timestamp(snapshot.get("run_at")) is None:
+                    gaps.append("slo_snapshot_missing_run_at")
+                if not isinstance(snapshot.get("failing_checks"), list):
+                    gaps.append("slo_snapshot_missing_failing_checks")
+                gaps.extend(_slo_receipt_gaps(snapshot, transition.get("slo_receipt"), transition.get("captured_at")))
+            gaps.extend(_arm_evidence_gaps(transition, snapshot))
+
+    # The previous-state snapshot must agree with the ledger column for the mode being
+    # transitioned. Mode COVERAGE without value agreement lets a receipt claim a complete
+    # prior state while recording a false one.
+    if "states_before" in keys and isinstance(transition.get("previous_enabled"), bool):
+        recorded = transition.get("states_before_mode_enabled")
+        if recorded is not transition.get("previous_enabled"):
+            gaps.append("states_before_contradicts_previous_enabled")
+    return gaps
+
+
+def _arm_evidence_gaps(transition: dict[str, Any], snapshot: object) -> list[str]:
+    """Mirrors evaluateEvidenceGate's asymmetry on the persisted side. A DISARM records
+    whatever the SLOs looked like and is never faulted — blocking the authority-reducing
+    direction is the failure mode the gate exists to avoid. An ARM on unavailable or
+    failing evidence is legitimate only with an attributable acknowledgement."""
+    is_arm = transition.get("previous_enabled") is False and transition.get("new_enabled") is True
+    if not is_arm or not isinstance(snapshot, dict):
+        return []
+    # Parity with sloSnapshotBlockers: unavailable, ANY failing blocking check, or a
+    # non-healthy receipt status. Omitting the status test let a bypass writer persist
+    # `available:true, status:'degraded', failing_checks:[]` — an arm the writer gate
+    # would have refused.
+    blocked = (snapshot.get("available") is not True
+               or bool(snapshot.get("failing_checks"))
+               or snapshot.get("status") != "healthy")
+    if not blocked:
+        return []
+    acknowledged = snapshot.get("acknowledged")
+    if not isinstance(acknowledged, dict):
+        return ["arm_on_unhealthy_slo_evidence_unacknowledged"]
+    actor = acknowledged.get("actor")
+    reason = acknowledged.get("reason")
+    if not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip():
+        return ["arm_acknowledgement_unattributable"]
+    # An override that does not say WHAT it overrode is not an audit record.
+    if not isinstance(acknowledged.get("blockers"), list) or not acknowledged.get("blockers"):
+        return ["arm_acknowledgement_names_no_blockers"]
+    return []
+
+
+def _slo_receipt_gaps(snapshot: dict[str, Any], receipt: object, captured_at: object = None) -> list[str]:
+    """A green snapshot asserts a receipt id, run time, status and failing-check set.
+    Every one of those is writer-supplied, so each is checked against the producer's own
+    row. Without this join the provenance fields are decoration a forger simply fills in."""
+    if not isinstance(receipt, dict):
+        return ["slo_snapshot_receipt_not_found"]
+    gaps: list[str] = []
+    claimed_run_at = parse_timestamp(snapshot.get("run_at"))
+    actual_run_at = parse_timestamp(receipt.get("run_at"))
+    if claimed_run_at is None or actual_run_at is None or claimed_run_at != actual_run_at:
+        gaps.append("slo_snapshot_run_at_mismatch")
+    if snapshot.get("status") != receipt.get("status"):
+        gaps.append("slo_snapshot_status_mismatch")
+    claimed = snapshot.get("failing_checks")
+    actual = receipt.get("failing_checks")
+    if not isinstance(claimed, list) or not isinstance(actual, list) or sorted(map(str, claimed)) != sorted(map(str, actual)):
+        gaps.append("slo_snapshot_failing_checks_mismatch")
+    # Freshness is revalidated against the moment of CAPTURE, not against now: a
+    # transition from last week legitimately had a fresh receipt then. Comparing to now
+    # would fault correct history; not comparing at all lets a writer cite a year-old
+    # receipt as green evidence.
+    gaps.extend(_receipt_freshness_gaps(captured_at, actual_run_at))
+    return gaps
+
+
+def _receipt_freshness_gaps(captured_at: object, run_at: datetime | None) -> list[str]:
+    captured = parse_timestamp(captured_at)
+    if captured is None or run_at is None:
+        return ["slo_snapshot_freshness_unverifiable"]
+    age = captured - run_at
+    if age < -timedelta(minutes=5):
+        return ["slo_snapshot_receipt_ran_after_capture"]
+    if age > timedelta(hours=MAX_FRESHNESS_HOURS):
+        return ["slo_snapshot_receipt_stale_at_capture"]
+    return []
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -178,6 +326,36 @@ def evaluate_checks(
     else:
         certificate_reason = "ok"
 
+    activation = database.get("activation") if isinstance(database.get("activation"), dict) else None
+    activation_transitions = activation.get("transitions") if isinstance(activation, dict) else None
+    if activation is None or not isinstance(activation_transitions, list):
+        activation_offenders: list[dict[str, Any]] = []
+        activation_reason = "activation_payload_missing"
+    else:
+        activation_offenders = []
+        # A bounded sample that does not cover the post-contract population cannot
+        # support a "no violations" verdict — an incomplete transition could sit
+        # outside it. Say so instead of grading the sample as if it were the whole.
+        post_contract_count = activation.get("post_contract_count")
+        sample_covers_population = (
+            isinstance(post_contract_count, int)
+            and not isinstance(post_contract_count, bool)
+            and post_contract_count == len(activation_transitions)
+        )
+        for transition in activation_transitions:
+            if not isinstance(transition, dict):
+                activation_offenders.append({"id": None, "missing": ["unreadable_transition_row"]})
+                continue
+            missing = activation_evidence_gaps(transition)
+            if missing:
+                activation_offenders.append({"id": transition.get("id"), "mode": transition.get("mode"), "missing": missing})
+        if activation_offenders:
+            activation_reason = "transition_evidence_incomplete"
+        elif not sample_covers_population:
+            activation_reason = "transition_sample_truncated"
+        else:
+            activation_reason = "ok"
+
     certificate_evidence = {
         "granting_event_count": granting_event_count if isinstance(granting_event_count, int)
         and not isinstance(granting_event_count, bool) else None,
@@ -215,6 +393,21 @@ def evaluate_checks(
                       "measured_at": measured_at, "max_age_hours": MAX_FRESHNESS_HOURS, "reason": capacity_reason}},
         {"id": "certificate_grants_backed_by_current_fingerprint_evidence", "blocking": True,
          "ok": certificate_reason == "ok", "evidence": certificate_evidence},
+        {"id": "activation_transitions_record_required_evidence", "blocking": True,
+         "ok": activation_reason == "ok",
+         "evidence": {
+             "contract_since": ACTIVATION_EVIDENCE_CONTRACT_SINCE,
+             "legacy_max_id": ACTIVATION_EVIDENCE_LEGACY_MAX_ID,
+             "required_keys": list(ACTIVATION_EVIDENCE_REQUIRED_KEYS),
+             "inspected_count": (activation or {}).get("inspected_count"),
+             "post_contract_count": (activation or {}).get("post_contract_count"),
+             # Named, never silent: pre-contract transitions are excluded from the verdict,
+             # so a legacy backlog can never be mistaken for coverage.
+             "legacy_transitions_excluded": (activation or {}).get("legacy_transitions_excluded"),
+             "offending_transitions": activation_offenders[:20],
+             "offending_count": len(activation_offenders),
+             "reason": activation_reason,
+         }},
     ]
 
 
@@ -269,6 +462,12 @@ WITH latest_plan AS (
   SELECT safe_capacity_ceiling, measured_at FROM campaign_safe_capacity_measurements
   WHERE verdict='proven' AND safe_capacity_ceiling IS NOT NULL
   ORDER BY measured_at DESC, id DESC LIMIT 1
+), activation_recent AS (
+  -- Only transitions recorded at or after the evidence contract took effect are graded.
+  -- The excluded legacy count is reported alongside, so the carve-out is auditable.
+  SELECT id, mode, previous_enabled, new_enabled, evidence FROM campaign_activation_transitions
+  WHERE id > 10 OR transitioned_at >= timestamptz '2026-08-10T00:00:00Z'
+  ORDER BY id DESC LIMIT 500
 ), granting_certificate_events AS (
   -- pooled_matched/pooled_regimes/distinct_seats/verified_seats are NULLABLE, so the
   -- predicate can evaluate to NULL. Without the COALESCE, `WHERE NOT evidence_qualified`
@@ -316,6 +515,48 @@ SELECT jsonb_build_object(
     'actionable_signals',actionable_signals,'actionable_new_count',actionable_new_count,
     'actionable_carried_count',actionable_carried_count)
     FROM daily_digest_deliveries ORDER BY trading_date DESC LIMIT 1), '{}'::jsonb),
+  'activation', jsonb_build_object(
+    'contract_since', '2026-08-10T00:00:00Z',
+    'inspected_count', (SELECT count(*)::int FROM activation_recent),
+    -- The sample is bounded; the population count is not. A sample smaller than the
+    -- population means violations could sit outside it, which fails closed below
+    -- rather than reading as "no violations found".
+    'post_contract_count', (SELECT count(*)::int FROM campaign_activation_transitions
+      WHERE id > 10 OR transitioned_at >= timestamptz '2026-08-10T00:00:00Z'),
+    'legacy_transitions_excluded', (SELECT count(*)::int FROM campaign_activation_transitions
+      WHERE id <= 10 AND transitioned_at < timestamptz '2026-08-10T00:00:00Z'),
+    'transitions', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+      'id', a.id, 'mode', a.mode,
+      'previous_enabled', a.previous_enabled, 'new_enabled', a.new_enabled,
+      -- Direction is load-bearing: an ARM on unavailable SLO evidence is only legitimate
+      -- with a recorded acknowledgement, and a DISARM is legitimate regardless.
+      'states_before_mode_enabled', CASE WHEN jsonb_typeof(a.evidence->'states_before')='array' THEN
+        (SELECT s->'enabled' FROM jsonb_array_elements(a.evidence->'states_before') s
+          WHERE s->>'mode' = a.mode LIMIT 1) END,
+      'evidence_keys', COALESCE((SELECT jsonb_agg(k ORDER BY k) FROM jsonb_object_keys(a.evidence) AS k), '[]'::jsonb),
+      -- Key NAMES prove nothing: a bypass writer can spell all four and store junk.
+      -- These are the VALUES the contract actually constrains.
+      'captured_at', a.evidence->>'captured_at',
+      'captured_at_type', jsonb_typeof(a.evidence->'captured_at'),
+      'campaign_health_type', jsonb_typeof(a.evidence->'campaign_health'),
+      'states_before_type', jsonb_typeof(a.evidence->'states_before'),
+      'states_before_length', CASE WHEN jsonb_typeof(a.evidence->'states_before')='array'
+        THEN jsonb_array_length(a.evidence->'states_before') END,
+      'states_before_modes', CASE WHEN jsonb_typeof(a.evidence->'states_before')='array' THEN
+        COALESCE((SELECT jsonb_agg(s->>'mode') FROM jsonb_array_elements(a.evidence->'states_before') s
+          WHERE jsonb_typeof(s)='object' AND jsonb_typeof(s->'mode')='string'
+            AND jsonb_typeof(s->'enabled')='boolean'), '[]'::jsonb) END,
+      'slo_snapshot', a.evidence->'slo_snapshot',
+      -- Provenance FIELDS are self-asserted. This joins the claimed receipt back to the
+      -- producer's own table so a forged id/run_at/status/failing_checks cannot stand.
+      'slo_receipt', CASE WHEN (a.evidence->'slo_snapshot'->>'receipt_id') ~ '^[0-9]+$' THEN
+        (SELECT jsonb_build_object('id', r.id, 'run_at', r.run_at, 'status', r.status,
+           'failing_checks', COALESCE((SELECT jsonb_agg(c->>'id' ORDER BY c->>'id')
+             FROM jsonb_array_elements(r.checks) c
+             WHERE c->'blocking' = 'true'::jsonb AND c->'ok' IS DISTINCT FROM 'true'::jsonb), '[]'::jsonb))
+         FROM evidence_velocity_campaign_reverse_check_results r
+         WHERE r.id = (a.evidence->'slo_snapshot'->>'receipt_id')::bigint) END
+    ) ORDER BY a.id DESC) FROM activation_recent a), '[]'::jsonb)),
   'certificates', jsonb_build_object(
     'granting_event_count', (SELECT count(*)::int FROM granting_certificate_events),
     'unbacked_event_count', (SELECT count(*)::int FROM granting_certificate_events WHERE NOT evidence_qualified),
