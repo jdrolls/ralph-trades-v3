@@ -100,7 +100,37 @@ def activation_evidence_gaps(transition: dict[str, Any]) -> list[str]:
                 if not isinstance(snapshot.get("failing_checks"), list):
                     gaps.append("slo_snapshot_missing_failing_checks")
                 gaps.extend(_slo_receipt_gaps(snapshot, transition.get("slo_receipt")))
+            gaps.extend(_arm_evidence_gaps(transition, snapshot))
+
+    # The previous-state snapshot must agree with the ledger column for the mode being
+    # transitioned. Mode COVERAGE without value agreement lets a receipt claim a complete
+    # prior state while recording a false one.
+    if "states_before" in keys and isinstance(transition.get("previous_enabled"), bool):
+        recorded = transition.get("states_before_mode_enabled")
+        if recorded is not transition.get("previous_enabled"):
+            gaps.append("states_before_contradicts_previous_enabled")
     return gaps
+
+
+def _arm_evidence_gaps(transition: dict[str, Any], snapshot: object) -> list[str]:
+    """Mirrors evaluateEvidenceGate's asymmetry on the persisted side. A DISARM records
+    whatever the SLOs looked like and is never faulted — blocking the authority-reducing
+    direction is the failure mode the gate exists to avoid. An ARM on unavailable or
+    failing evidence is legitimate only with an attributable acknowledgement."""
+    is_arm = transition.get("previous_enabled") is False and transition.get("new_enabled") is True
+    if not is_arm or not isinstance(snapshot, dict):
+        return []
+    blocked = snapshot.get("available") is not True or bool(snapshot.get("failing_checks"))
+    if not blocked:
+        return []
+    acknowledged = snapshot.get("acknowledged")
+    if not isinstance(acknowledged, dict):
+        return ["arm_on_unhealthy_slo_evidence_unacknowledged"]
+    actor = acknowledged.get("actor")
+    reason = acknowledged.get("reason")
+    if not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip():
+        return ["arm_acknowledgement_unattributable"]
+    return []
 
 
 def _slo_receipt_gaps(snapshot: dict[str, Any], receipt: object) -> list[str]:
@@ -409,7 +439,7 @@ WITH latest_plan AS (
 ), activation_recent AS (
   -- Only transitions recorded at or after the evidence contract took effect are graded.
   -- The excluded legacy count is reported alongside, so the carve-out is auditable.
-  SELECT id, mode, evidence FROM campaign_activation_transitions
+  SELECT id, mode, previous_enabled, new_enabled, evidence FROM campaign_activation_transitions
   WHERE id > 10 OR transitioned_at >= timestamptz '2026-08-10T00:00:00Z'
   ORDER BY id DESC LIMIT 500
 ), granting_certificate_events AS (
@@ -471,6 +501,12 @@ SELECT jsonb_build_object(
       WHERE id <= 10 AND transitioned_at < timestamptz '2026-08-10T00:00:00Z'),
     'transitions', COALESCE((SELECT jsonb_agg(jsonb_build_object(
       'id', a.id, 'mode', a.mode,
+      'previous_enabled', a.previous_enabled, 'new_enabled', a.new_enabled,
+      -- Direction is load-bearing: an ARM on unavailable SLO evidence is only legitimate
+      -- with a recorded acknowledgement, and a DISARM is legitimate regardless.
+      'states_before_mode_enabled', CASE WHEN jsonb_typeof(a.evidence->'states_before')='array' THEN
+        (SELECT s->'enabled' FROM jsonb_array_elements(a.evidence->'states_before') s
+          WHERE s->>'mode' = a.mode LIMIT 1) END,
       'evidence_keys', COALESCE((SELECT jsonb_agg(k ORDER BY k) FROM jsonb_object_keys(a.evidence) AS k), '[]'::jsonb),
       -- Key NAMES prove nothing: a bypass writer can spell all four and store junk.
       -- These are the VALUES the contract actually constrains.

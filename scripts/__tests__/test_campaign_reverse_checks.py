@@ -51,6 +51,8 @@ ACTIVATION_MODES = (
 def complete_transition(**overrides):
     transition = {
         "id": 11, "mode": "controller_bounded_write",
+        "previous_enabled": False, "new_enabled": True,
+        "states_before_mode_enabled": False,
         "evidence_keys": ["campaign_health", "captured_at", "git_head", "slo_snapshot", "states_before"],
         "captured_at": "2026-08-10T14:00:00+00:00", "captured_at_type": "string",
         "campaign_health_type": "null",
@@ -576,11 +578,12 @@ def test_activation_check_rejects_a_forged_green_slo_snapshot_by_value():
     ]
 
 
-def test_activation_check_accepts_an_honest_unavailable_snapshot():
+def test_activation_check_accepts_an_honest_unavailable_snapshot_on_a_disarm():
     module = load_module()
     now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
     payload = healthy_payload(now.isoformat())
     payload["activation"]["transitions"] = [complete_transition(
+        previous_enabled=True, new_enabled=False, states_before_mode_enabled=True,
         slo_snapshot={"available": False, "reason": "reverse_check_receipt_stale",
                       "source": "evidence_velocity_campaign_reverse_check_results"},
     )]
@@ -651,6 +654,91 @@ def test_activation_check_does_not_demand_a_receipt_join_for_an_unavailable_snap
     now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
     payload = healthy_payload(now.isoformat())
     payload["activation"]["transitions"] = [complete_transition(
+        previous_enabled=True, new_enabled=False, states_before_mode_enabled=True,
         slo_snapshot={"available": False, "reason": "no_reverse_check_receipt"}, slo_receipt=None,
     )]
     assert activation_check(module, payload, now)["ok"] is True
+
+
+DEAD_SLO = {"available": False, "reason": "reverse_check_receipt_stale"}
+
+
+def test_persisted_arm_on_unavailable_slo_evidence_needs_an_acknowledgement():
+    """The independent half mirrors the writer-side asymmetry, or a bypass writer simply
+    persists an arm with an honest-looking 'evidence was unavailable' and walks."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(slo_snapshot=DEAD_SLO, slo_receipt=None)]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "arm_on_unhealthy_slo_evidence_unacknowledged" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_persisted_arm_with_an_attributable_acknowledgement_is_accepted():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(
+        slo_snapshot={**DEAD_SLO, "acknowledged": {"actor": "jdrolls", "reason": "staged drill", "blockers": []}},
+        slo_receipt=None,
+    )]
+    assert activation_check(module, payload, now)["ok"] is True
+
+
+def test_persisted_arm_acknowledgement_must_name_an_actor_and_a_reason():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    for acknowledged in ({"actor": "", "reason": "drill"}, {"actor": "jdrolls", "reason": "  "}, {"reason": "drill"}):
+        payload = healthy_payload(now.isoformat())
+        payload["activation"]["transitions"] = [complete_transition(
+            slo_snapshot={**DEAD_SLO, "acknowledged": acknowledged}, slo_receipt=None,
+        )]
+        check = activation_check(module, payload, now)
+        assert check["ok"] is False, acknowledged
+        assert "arm_acknowledgement_unattributable" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_persisted_disarm_on_dead_slo_evidence_is_never_faulted():
+    """Negative control on the persisted side: the same evidence that condemns an arm
+    must leave a disarm clean, or the check re-creates the un-rollbackable failure mode."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(
+        previous_enabled=True, new_enabled=False, states_before_mode_enabled=True,
+        slo_snapshot=DEAD_SLO, slo_receipt=None,
+    )]
+    assert activation_check(module, payload, now)["ok"] is True
+
+
+def test_persisted_arm_with_a_failing_blocking_check_needs_an_acknowledgement():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    transition = complete_transition()
+    transition["slo_snapshot"] = {**transition["slo_snapshot"], "failing_checks": ["ledger_counters_zero"]}
+    transition["slo_receipt"] = {**transition["slo_receipt"], "failing_checks": ["ledger_counters_zero"]}
+    payload["activation"]["transitions"] = [transition]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "arm_on_unhealthy_slo_evidence_unacknowledged" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_states_before_must_agree_with_the_ledger_previous_enabled_column():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    # Claims the mode was already enabled while the ledger column says it was not.
+    payload["activation"]["transitions"] = [complete_transition(states_before_mode_enabled=True)]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "states_before_contradicts_previous_enabled" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_states_before_missing_the_transitioned_mode_contradicts_the_ledger():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(states_before_mode_enabled=None)]
+    assert activation_check(module, payload, now)["ok"] is False
