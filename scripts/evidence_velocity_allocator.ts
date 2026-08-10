@@ -846,9 +846,16 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
     -- Tradeify eval, and counting it as occupancy is what made that target look divergent.
     -- Enrollment eligibility is an EXISTS, never a JOIN: a (winner, sim_account) pair
     -- can carry MORE THAN ONE active forward_test_bench row (collapsing exactly those
-    -- duplicates is what the refresh_bench.ts reconcile command is for), and a join would multiply
-    -- count(*) per duplicate. That would break the superset property the divergence
-    -- differential rests on and freeze healthy targets on join cardinality alone.
+    -- duplicates is what the refresh_bench.ts reconcile command is for), and a join would
+    -- multiply count(*) per duplicate. What EXISTS buys is the SUPERSET property the
+    -- divergence differential rests on: occupancy_lanes >= current_lanes always, so
+    -- occupancy != current means an un-enrolled row and never join cardinality.
+    -- It does NOT make a duplicate enrollment invisible. The seat query still emits one
+    -- row per (seat, enrollment), so a duplicated pair yields seats > current_lanes and
+    -- the target freezes as derivation_mismatch — which is the accurate label, since
+    -- the two derivations genuinely disagree. That target also froze pre-#1555 (unscoped
+    -- count 1 vs 2 seat rows); this changes the label, not the outcome. Deduplicating
+    -- the seat side is reconcile's job, not the planner's.
     COALESCE((SELECT count(*) FROM live_strategies cls JOIN winners cw ON cw.id=cls.winner_id
       JOIN sim_accounts csa ON csa.id=cls.sim_account_id AND csa.role='bench'
       JOIN archetype_verdicts cav ON cav.archetype_key=cls.archetype_key AND cav.key_schema_version=t.key_schema_version
