@@ -12417,6 +12417,90 @@ class StrategyExecutor:
 
         log.info("warmup_complete: strategies_with_simulated_positions=%d", warmed_up)
 
+    def _active_canary_lease(
+        self, account: str, symbol_root: str,
+    ) -> Optional[dict]:
+        """Return the copy-path canary's ownership lease for this exact seat (#1538).
+
+        The scheduled canary (#1268) intentionally opens a synthetic position on a
+        sim master. To this reconciler that is indistinguishable from an orphan,
+        so on 2026-08-10 it flattened a canary GC hold 53s in — mirroring the
+        close onto a funded follower — and paged a mismatch against strategy 913,
+        a seat that had not traded. `copy_path_canary_leases` is the shared
+        ownership protocol the two components lacked.
+
+        EVERY uncertain path returns None, which restores the pre-#1538 orphan
+        behaviour exactly:
+
+          * no row, a released row, or an expired row — nothing to defer to;
+          * a different account or a different symbol root — a lease is never
+            wildcard and never account-wide;
+          * a malformed row (wrong types, blank run_id, missing expiry);
+          * ANY database error, including the table not existing on a box where
+            the migration has not been applied yet.
+
+        Expiry is evaluated against the DATABASE clock (`NOW()` selected
+        alongside the row), not this process's clock, so a skewed executor host
+        can neither extend nor curtail a lease.
+        """
+        if not account or not symbol_root:
+            return None
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                row = db.execute(text("""
+                    SELECT run_id, account, symbol_root, expires_at, NOW() AS db_now
+                      FROM copy_path_canary_leases
+                     WHERE account = :account
+                       AND symbol_root = :symbol
+                       AND released_at IS NULL
+                     ORDER BY expires_at DESC
+                     LIMIT 1
+                """), {"account": account, "symbol": symbol_root.upper()}).fetchone()
+        except Exception as e:
+            log.warning(
+                "canary_lease_lookup_failed: account=%s symbol=%s error=%s "
+                "— treating as UNLEASED (orphan handling proceeds)",
+                account, symbol_root, str(e),
+            )
+            return None
+
+        if row is None:
+            return None
+        mapping = getattr(row, "_mapping", None)
+        if mapping is None:
+            return None
+        run_id = mapping.get("run_id")
+        lease_account = mapping.get("account")
+        lease_symbol = mapping.get("symbol_root")
+        expires_at = mapping.get("expires_at")
+        db_now = mapping.get("db_now")
+        if (
+            not isinstance(run_id, str) or not run_id
+            or not isinstance(expires_at, datetime) or not isinstance(db_now, datetime)
+            # Re-assert the key in Python. The WHERE clause already filtered, but
+            # a lease is an authorization to skip flattening a real money-path
+            # position — it gets checked on both sides of the wire.
+            or lease_account != account
+            or not isinstance(lease_symbol, str)
+            or lease_symbol.upper() != symbol_root.upper()
+        ):
+            log.warning(
+                "canary_lease_malformed: account=%s symbol=%s row=%r "
+                "— treating as UNLEASED (orphan handling proceeds)",
+                account, symbol_root, dict(mapping),
+            )
+            return None
+        if expires_at <= db_now:
+            log.info(
+                "canary_lease_expired: account=%s symbol=%s run_id=%s expired_at=%s "
+                "— orphan handling proceeds",
+                account, symbol_root, run_id, expires_at.isoformat(),
+            )
+            return None
+        return {"run_id": run_id, "expires_at": expires_at}
+
     async def _reconcile_positions(self) -> None:
         """Reconcile DB position state with actual NinjaTrader positions.
 
@@ -12466,6 +12550,31 @@ class StrategyExecutor:
                 "reconcile_mismatch: strategy_id=%d account=%s db_pos=%d nt_pos=%d nt_price=%.2f",
                 strategy.id, strategy.broker_account_name, db_pos, nt_pos, nt_price,
             )
+
+            # #1538: the copy-path canary (#1268) holds an intentional synthetic
+            # position that looks exactly like an orphan from here. Defer ONLY on
+            # the orphan direction (db flat, broker open) and ONLY for an exact,
+            # unreleased, unexpired lease on this account + symbol root; every
+            # other state fails closed through _active_canary_lease(). Deferring
+            # also suppresses the page, because attributing a canary hold to this
+            # strategy is what made the 2026-08-10 alert misleading — it named
+            # strategy 913 for a trade 913 never placed.
+            if db_pos == 0 and nt_pos != 0:
+                canary_lease = self._active_canary_lease(
+                    strategy.broker_account_name, base_symbol,
+                )
+                if canary_lease is not None:
+                    log.warning(
+                        "reconcile_canary_lease_deferred: strategy_id=%d account=%s "
+                        "symbol=%s nt_pos=%d canary_run_id=%s lease_expires_at=%s "
+                        "— intentional copy-path-canary hold, NOT an orphan; "
+                        "flatten and mismatch page both deferred until the lease "
+                        "is released or expires",
+                        strategy.id, strategy.broker_account_name, base_symbol,
+                        nt_pos, canary_lease["run_id"],
+                        canary_lease["expires_at"].isoformat(),
+                    )
+                    continue
             # Issue #783: the dominant false positive is the benign DB-close lag —
             # a fast exit fill leaves the broker flat (nt_pos==0) while the DB
             # current_position hasn't been closed yet. PAGE-suppress (keep the

@@ -9,6 +9,7 @@ exception and timeout branches, not just the happy path.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
 import sys
 import unittest
@@ -95,6 +96,66 @@ class FillDb:
         else:
             raise AssertionError(f"unexpected account: {account}")
         return FakeResult([FakeRow(fills=fills)])
+
+
+@contextlib.contextmanager
+def all_patches(patches: list):
+    """Enter a list of patchers as one context manager."""
+    with contextlib.ExitStack() as stack:
+        for patcher in patches:
+            stack.enter_context(patcher)
+        yield
+
+
+class LeaseDb:
+    """Records the ownership-lease traffic #1538 added, in order.
+
+    Doubles as the `_get_db()` context manager so `run()` can be exercised
+    end-to-end. Anything that is not lease SQL is answered generically, which
+    keeps this usable for the run-level tests that patch out the DB helpers.
+    """
+
+    def __init__(self, *, fail_on_insert: bool = False) -> None:
+        self.fail_on_insert = fail_on_insert
+        self.events: list[tuple[str, dict]] = []
+        self.commits = 0
+
+    # -- context manager -------------------------------------------------
+    def __enter__(self) -> "LeaseDb":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    # -- session ---------------------------------------------------------
+    def execute(self, statement: object, params: dict | None = None) -> FakeResult:
+        sql = " ".join(str(statement).split())
+        params = dict(params or {})
+        if "INSERT INTO copy_path_canary_leases" in sql:
+            if self.fail_on_insert:
+                raise RuntimeError("lease insert refused (simulated)")
+            self.events.append(("acquire", params))
+            return FakeResult()
+        if "UPDATE copy_path_canary_leases" in sql:
+            self.events.append(("release", params))
+            return FakeResult()
+        self.events.append(("other", params))
+        return FakeResult()
+
+    def commit(self) -> None:
+        self.commits += 1
+        self.events.append(("commit", {}))
+
+    # -- helpers ---------------------------------------------------------
+    @property
+    def kinds(self) -> list[str]:
+        return [kind for kind, _ in self.events if kind != "commit"]
+
+    def last(self, kind: str) -> dict:
+        for seen, params in reversed(self.events):
+            if seen == kind:
+                return params
+        raise AssertionError(f"no {kind} event recorded: {self.events!r}")
 
 
 class FakePosition:
@@ -483,12 +544,7 @@ class ExecutionTests(unittest.TestCase):
             asyncio.run(canary._verify_flat(DegradedTrader(), [_PAIRS[1].leader], "MES", 0))
 
     def test_run_returns_zero_for_flat_lag_warning_only(self) -> None:
-        class DbContext:
-            def __enter__(self) -> object:
-                return self
-
-            def __exit__(self, *_: object) -> None:
-                return None
+        DbContext = LeaseDb
 
         warning = canary.CanaryOutcome(
             canary.VERDICT_LAYER1_UNOBSERVED, "detection lag", _PAIRS[1], "MES",
@@ -739,8 +795,18 @@ class ReviewHardeningTests(unittest.TestCase):
         )
         self.assertEqual(same, outcome)
 
-    def test_tagging_cap_never_exceeds_the_leader_fill_count(self) -> None:
-        """A mirror cannot exceed its master; a surplus means foreign traffic."""
+    def test_tagging_cap_allows_the_round_trip_pair_and_no_more(self) -> None:
+        """#1538: the cap is TWO legs per observed leader fill — entry and exit.
+
+        The pre-#1538 cap was one leg per observed leader fill, and the leader
+        count is sampled at entry-poll time (so it is 1 by construction). Every
+        completed round trip therefore produced two follower rows against a cap
+        of one and refused to tag ANY of them — logged as "refused to tag 2
+        follower rows ... expected <= 1" on 2026-08-05, -06, -07 and -10.
+
+        The bound still exists and is still hard: it is 2x, not unbounded, and
+        `_MAX_TAGGABLE_MIRROR_FILLS` remains the absolute ceiling.
+        """
         seen: list[int] = []
 
         def spy(_db, _follower, _symbol, _since, _until, max_rows):
@@ -752,8 +818,23 @@ class ReviewHardeningTests(unittest.TestCase):
         )
         with patch.object(canary, "tag_canary_mirror_fills", spy):
             canary._tag_outcome(object(), _PAIRS[1], "MNQ", datetime.now(timezone.utc), outcome)
-        self.assertEqual(seen, [1])
+        self.assertEqual(seen, [2])
         self.assertLessEqual(seen[0], canary._MAX_TAGGABLE_MIRROR_FILLS)
+
+    def test_tagging_cap_stays_bounded_by_the_absolute_ceiling(self) -> None:
+        """A high leader count cannot buy unbounded re-classification."""
+        seen: list[int] = []
+
+        def spy(_db, _follower, _symbol, _since, _until, max_rows):
+            seen.append(max_rows)
+            return 0, ""
+
+        outcome = canary.CanaryOutcome(
+            canary.VERDICT_PASS, "ok", _PAIRS[1], "MNQ", leader_fills=50, orders_placed=2,
+        )
+        with patch.object(canary, "tag_canary_mirror_fills", spy):
+            canary._tag_outcome(object(), _PAIRS[1], "MNQ", datetime.now(timezone.utc), outcome)
+        self.assertEqual(seen, [canary._MAX_TAGGABLE_MIRROR_FILLS])
 
 
 class OutputTests(unittest.TestCase):
@@ -789,6 +870,249 @@ class OutputTests(unittest.TestCase):
         outcome = canary.CanaryOutcome(canary.VERDICT_PASS, "ok", _PAIRS[0], "MES")
         payload = json.loads(canary._output_lines(outcome, include_json=True)[-1])
         self.assertEqual(payload["verdict"], canary.VERDICT_PASS)
+
+
+class CanaryLeaseTests(unittest.TestCase):
+    """#1538 — the ownership lease the canary and the reconciler now share."""
+
+    def _run_kwargs(self, **overrides: object) -> dict:
+        kwargs = dict(
+            instrument="GC", hold_seconds=canary.HOLD_FLOOR_SECONDS,
+            leader_wait_seconds=1, mirror_wait_seconds=1, margin_seconds=1,
+            dry_run=False, enabled=True,
+        )
+        kwargs.update(overrides)
+        return kwargs
+
+    def _patches(self, db: LeaseDb, execute: object) -> list:
+        return [
+            patch.object(canary, "_get_db", return_value=db),
+            patch.object(canary, "load_pairs", return_value=[_PAIRS[0]]),
+            patch.object(canary, "read_copier_tabs", return_value=[]),
+            patch.object(canary, "latest_contract_for", return_value=None),
+            patch.object(
+                canary, "copier_route_status", return_value=(canary.ROUTE_ARMED, "armed"),
+            ),
+            patch.object(canary, "follower_is_active", return_value=True),
+            patch.object(canary, "has_open_canary_position", return_value=False),
+            patch.object(canary, "fits_completion_deadline", return_value=True),
+            patch.object(canary, "_build_and_execute", new=execute),
+        ]
+
+    # -- bounds ----------------------------------------------------------
+
+    def test_lease_seconds_cover_the_whole_run_and_stay_bounded(self) -> None:
+        seconds = canary.resolve_lease_seconds(150, 30, 60)
+        self.assertGreaterEqual(seconds, 150)
+        self.assertLessEqual(seconds, canary.LEASE_MAX_SECONDS)
+
+    def test_lease_seconds_are_clamped_not_raised(self) -> None:
+        """An operator-raised hold buys a longer run, never unbounded suppression."""
+        self.assertEqual(
+            canary.resolve_lease_seconds(canary.LEASE_MAX_SECONDS * 10, 30, 60),
+            canary.LEASE_MAX_SECONDS * 10,
+        )
+        # ...but the acquire refuses anything above the ceiling outright, so the
+        # clamp above can never reach the database as an unbounded lease.
+        with self.assertRaises(ValueError):
+            canary.acquire_canary_lease(
+                LeaseDb(), "run", "SimCT-Bulenox-2", "GC", canary.LEASE_MAX_SECONDS + 1,
+            )
+
+    def test_acquire_refuses_blank_keys(self) -> None:
+        for run_id, account, symbol in (("", "a", "GC"), ("r", "", "GC"), ("r", "a", "")):
+            with self.assertRaises(ValueError):
+                canary.acquire_canary_lease(LeaseDb(), run_id, account, symbol, 60)
+
+    # -- visibility ------------------------------------------------------
+
+    def test_acquire_commits_so_the_executor_can_see_the_lease(self) -> None:
+        """The explicit commit is the whole point, not boilerplate.
+
+        `get_db()` commits only when its context manager exits, and the canary
+        holds ONE session for the entire run. Without this commit the lease row
+        would stay invisible to the executor's separate session for exactly the
+        period it exists to cover.
+        """
+        db = LeaseDb()
+        canary.acquire_canary_lease(db, "run-1", "SimCT-Bulenox-2", "gc", 300)
+        self.assertEqual(db.kinds, ["acquire"])
+        self.assertEqual(db.commits, 1)
+        self.assertEqual(db.last("acquire")["account"], "SimCT-Bulenox-2")
+        self.assertEqual(db.last("acquire")["symbol"], "GC")  # normalised on write
+        self.assertEqual(db.last("acquire")["secs"], 300)
+
+    def test_release_commits_and_no_ops_without_a_run_id(self) -> None:
+        db = LeaseDb()
+        canary.release_canary_lease(db, "run-1", "verdict=PASS flat_verified=True")
+        self.assertEqual(db.kinds, ["release"])
+        self.assertEqual(db.commits, 1)
+
+        quiet = LeaseDb()
+        canary.release_canary_lease(quiet, "", "nothing to release")
+        self.assertEqual(quiet.events, [])
+
+    # -- lifecycle -------------------------------------------------------
+
+    def test_lease_is_acquired_before_the_entry_and_released_after(self) -> None:
+        db = LeaseDb()
+        order: list[str] = []
+
+        async def execute(*_args: object, **_kwargs: object) -> object:
+            order.append(db.kinds[-1])  # what the DB last saw before we trade
+            return canary.CanaryOutcome(
+                canary.VERDICT_PASS, "ok", _PAIRS[0], "GC",
+                leader_fills=1, mirror_fills=1, flat_verified=True, orders_placed=2,
+            )
+
+        with all_patches(self._patches(db, execute)):
+            code, outcome = canary.run(**self._run_kwargs())
+
+        self.assertEqual(code, 0)
+        self.assertEqual(order, ["acquire"], "lease must exist BEFORE the entry order")
+        self.assertEqual(db.kinds, ["acquire", "release"])
+        self.assertTrue(outcome.lease_run_id)
+        self.assertIn("verdict=PASS", db.last("release")["note"])
+
+    def test_lease_is_released_when_the_canary_crashes(self) -> None:
+        """AC: an abandoned lease must not leave a position unmanaged.
+
+        Two independent bounds hold here — this release on the crash path, and
+        the DB CHECK that caps every lease at 15 minutes regardless.
+        """
+        db = LeaseDb()
+
+        async def execute(*_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("canary died mid-hold")
+
+        with all_patches(self._patches(db, execute)):
+            code, outcome = canary.run(**self._run_kwargs())
+
+        self.assertEqual(code, 1)
+        self.assertEqual(db.kinds, ["acquire", "release"])
+        self.assertIn("raised before producing an outcome", db.last("release")["note"])
+        self.assertEqual(outcome.verdict, canary.VERDICT_ERROR)
+
+    def test_lease_is_released_even_when_flat_could_not_be_verified(self) -> None:
+        """Holding a lease over an un-flattenable position would suppress the
+        only automatic remediation that position has."""
+        db = LeaseDb()
+
+        async def execute(*_args: object, **_kwargs: object) -> object:
+            return canary.CanaryOutcome(
+                canary.VERDICT_PASS, "POSITION NOT FLAT on ['SimCT-Bulenox-2']",
+                _PAIRS[0], "GC", leader_fills=1, mirror_fills=1,
+                flat_verified=False, orders_placed=2,
+            )
+
+        with all_patches(self._patches(db, execute)):
+            code, _ = canary.run(**self._run_kwargs())
+
+        self.assertEqual(code, 1)
+        self.assertEqual(db.kinds, ["acquire", "release"])
+        self.assertIn("flat_verified=False", db.last("release")["note"])
+
+    def test_a_lease_that_cannot_be_taken_places_no_orders(self) -> None:
+        """Fail closed: no lease, no trade. The canary must never open a
+        position it cannot claim — that is the 2026-08-10 collision."""
+        db = LeaseDb(fail_on_insert=True)
+        traded = []
+
+        async def execute(*_args: object, **_kwargs: object) -> object:
+            traded.append(True)
+            return canary.CanaryOutcome(canary.VERDICT_PASS, "ok", _PAIRS[0], "GC")
+
+        with all_patches(self._patches(db, execute)):
+            code, outcome = canary.run(**self._run_kwargs())
+
+        self.assertEqual(code, 1)
+        self.assertEqual(traded, [], "no order may be placed without a lease")
+        self.assertEqual(outcome.verdict, canary.VERDICT_ERROR)
+        self.assertIn("lease insert refused", outcome.reason)
+
+
+class BrokerExposureTests(unittest.TestCase):
+    """#1538 — telemetry must report broker exposure, not the requested sleep."""
+
+    _STARTED = datetime(2026, 8, 10, 12, 45, 7, tzinfo=timezone.utc)
+    _ENTRY = datetime(2026, 8, 10, 12, 45, 10, 952000, tzinfo=timezone.utc)
+    _EXIT = datetime(2026, 8, 10, 12, 46, 3, 501000, tzinfo=timezone.utc)
+
+    def _measure(self, window: object, outcome: object | None = None) -> object:
+        outcome = outcome or canary.CanaryOutcome(
+            canary.VERDICT_PASS, "ok", _PAIRS[0], "GC",
+            leader_fills=1, mirror_fills=1, held_seconds=150,
+            flat_verified=True, orders_placed=2,
+        )
+        with patch.object(canary, "leader_fill_window", window):
+            return asyncio.run(canary._measure_broker_exposure(
+                object(), outcome, _PAIRS[0].leader, "GC", self._STARTED, settle_seconds=0,
+            ))
+
+    def test_reports_the_real_2026_08_10_exposure_not_the_150s_sleep(self) -> None:
+        """The incident run printed held_seconds=150 for 52.5s of real exposure."""
+        measured = self._measure(lambda *_a, **_k: (self._ENTRY, self._EXIT, 2))
+        self.assertEqual(measured.broker_entry_at, self._ENTRY.isoformat())
+        self.assertEqual(measured.broker_exit_at, self._EXIT.isoformat())
+        self.assertAlmostEqual(measured.broker_exposure_seconds, 52.549, places=3)
+        self.assertNotEqual(measured.broker_exposure_seconds, measured.held_seconds)
+
+    def test_a_single_leg_is_open_ended_never_a_duration(self) -> None:
+        measured = self._measure(lambda *_a, **_k: (self._ENTRY, self._ENTRY, 1))
+        self.assertIsNone(measured.broker_exposure_seconds)
+        self.assertEqual(measured.broker_entry_at, self._ENTRY.isoformat())
+        self.assertTrue(measured.exposure_note.startswith("exposure open-ended"))
+
+    def test_open_ended_exposure_raises_an_alarm_line(self) -> None:
+        measured = self._measure(lambda *_a, **_k: (self._ENTRY, self._ENTRY, 1))
+        text = "\n".join(canary._output_lines(measured, include_json=False))
+        self.assertIn("ENTRY WITH NO OBSERVED EXIT", text)
+
+    def test_no_observed_fills_is_unmeasured_never_zero(self) -> None:
+        measured = self._measure(lambda *_a, **_k: (None, None, 0))
+        self.assertIsNone(measured.broker_exposure_seconds)
+        self.assertIn("unmeasured", measured.exposure_note)
+
+    def test_a_query_failure_is_unmeasured_and_never_fatal(self) -> None:
+        def boom(*_a: object, **_k: object) -> tuple:
+            raise RuntimeError("db down")
+
+        measured = self._measure(boom)
+        self.assertIsNone(measured.broker_exposure_seconds)
+        self.assertIn("db down", measured.exposure_note)
+
+    def test_summary_carries_broker_exposure(self) -> None:
+        outcome = canary.CanaryOutcome(
+            canary.VERDICT_PASS, "ok", _PAIRS[0], "GC", held_seconds=150,
+            broker_entry_at=self._ENTRY.isoformat(),
+            broker_exit_at=self._EXIT.isoformat(),
+            broker_exposure_seconds=52.549,
+        )
+        summary = next(
+            line for line in canary._output_lines(outcome, include_json=False)
+            if line.startswith("SUMMARY: ")
+        )
+        self.assertIn("broker_exposure_seconds=52.549", summary)
+        self.assertIn(f"broker_entry_at={self._ENTRY.isoformat()}", summary)
+        self.assertIn("script_wall_clock_seconds=150", summary)
+
+    def test_no_leader_fill_skips_the_settle_poll_entirely(self) -> None:
+        calls: list[int] = []
+
+        def window(*_a: object, **_k: object) -> tuple:
+            calls.append(1)
+            return None, None, 0
+
+        outcome = canary.CanaryOutcome(
+            canary.VERDICT_LAYER1, "never filled", _PAIRS[0], "GC", leader_fills=0,
+        )
+        with patch.object(canary, "leader_fill_window", window), \
+             patch.object(canary, "_tag_outcome", lambda *_a, **kw: kw["outcome"]):
+            result = asyncio.run(canary._finalize_outcome(
+                object(), _PAIRS[0], "GC", self._STARTED, outcome,
+            ))
+        self.assertEqual(calls, [])
+        self.assertIn("no leader fill observed", result.exposure_note)
 
 
 if __name__ == "__main__":
