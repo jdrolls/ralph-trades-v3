@@ -165,19 +165,34 @@ AUTODEPLOY_CT_CMD="echo FLAT"          # genuine live-and-flat → the ONLY pass
 ralph_live_restart_safe || die "Case4g — real FLAT + 0 orders must PASS (reason=$BLOCK_REASON)"
 ok "Case4g — CT '[]'/empty (degraded fail-open) blocks; only literal FLAT passes the copier gate"
 
-# ── Case 5 (session-awareness): window_safe_at across CT sessions ──
+# ── Case 5 (session-awareness): window_safe_at vs the NY cash session ──
+# Policy changed 2026-08-09 from a CME/Globex-shaped window to "avoid NY RTH
+# only" (08:30-15:00 CT Mon-Fri). Case5d below is the flip: Globex reopening on
+# Sunday evening used to be unsafe and is now safe, because the Globex session
+# is not what gates a restart — the NY session and the flat-checks are.
 resource
 ep() { TZ='America/Chicago' date -j -f '%Y-%m-%d %H:%M' "$1" +%s 2>/dev/null \
        || TZ='America/Chicago' date -d "$1" +%s 2>/dev/null; }
-sat=$(ep '2026-07-04 12:00'); wed_noon=$(ep '2026-07-01 12:00')
-wed_break=$(ep '2026-07-01 16:30'); sun_open=$(ep '2026-07-05 18:00')
+sat=$(ep '2026-07-04 12:00');       wed_noon=$(ep '2026-07-01 12:00')
+wed_evening=$(ep '2026-07-01 16:30'); sun_open=$(ep '2026-07-05 18:00')
 fri_wknd=$(ep '2026-07-03 17:00')
+wed_pre=$(ep '2026-07-01 08:29');   wed_open=$(ep '2026-07-01 08:30')
+wed_last=$(ep '2026-07-01 14:59');  wed_close=$(ep '2026-07-01 15:00')
+wed_night=$(ep '2026-07-01 23:00')
 [ -n "$sat" ] && [ -n "$wed_noon" ] || die "Case5 — epoch helper produced nothing (date parsing failed)"
-window_safe_at "$sat"       && ok "Case5a — Sat noon CT = weekend safe" || die "Case5a — Sat must be safe"
-window_safe_at "$wed_noon"  && die "Case5b — Wed noon CT must be UNSAFE" ; ok "Case5b — Wed noon CT = unsafe (market open)"
-window_safe_at "$wed_break" && ok "Case5c — Wed 16:30 CT = daily maintenance break safe" || die "Case5c — Wed 16:30 must be safe"
-window_safe_at "$sun_open"  && die "Case5d — Sun 18:00 CT must be UNSAFE" ; ok "Case5d — Sun 18:00 CT = unsafe (Globex reopened)"
-window_safe_at "$fri_wknd"  && ok "Case5e — Fri 17:00 CT = weekend safe" || die "Case5e — Fri 17:00 must be safe"
+window_safe_at "$sat"        && ok "Case5a — Sat noon CT = weekend safe" || die "Case5a — Sat must be safe"
+window_safe_at "$wed_noon"   && die "Case5b — Wed noon CT must be UNSAFE" ; ok "Case5b — Wed noon CT = unsafe (NY session)"
+window_safe_at "$wed_evening" && ok "Case5c — Wed 16:30 CT = after the NY close, safe" || die "Case5c — Wed 16:30 must be safe"
+window_safe_at "$sun_open"   && ok "Case5d — Sun 18:00 CT = safe (Globex open, no NY session)" || die "Case5d — Sun 18:00 must now be SAFE"
+window_safe_at "$fri_wknd"   && ok "Case5e — Fri 17:00 CT = weekend safe" || die "Case5e — Fri 17:00 must be safe"
+# Exact RTH boundaries, in CT. 08:30 inclusive, 15:00 exclusive.
+window_safe_at "$wed_pre"    && ok "Case5f — Wed 08:29 CT = one minute before the open, safe" || die "Case5f — 08:29 must be safe"
+window_safe_at "$wed_open"   && die "Case5g — Wed 08:30 CT must be UNSAFE (open)" ; ok "Case5g — Wed 08:30 CT = unsafe at the open"
+window_safe_at "$wed_last"   && die "Case5h — Wed 14:59 CT must be UNSAFE" ; ok "Case5h — Wed 14:59 CT = unsafe until the close"
+window_safe_at "$wed_close"  && ok "Case5i — Wed 15:00 CT = safe at the close" || die "Case5i — 15:00 must be safe"
+window_safe_at "$wed_night"  && ok "Case5j — Wed 23:00 CT = safe (Globex open, no NY session)" || die "Case5j — 23:00 must be safe"
+# Fail-closed on an unparseable epoch.
+window_safe_at "not-an-epoch" && die "Case5k — an unparseable epoch must be UNSAFE" ; ok "Case5k — unparseable epoch = unsafe (fail-closed)"
 
 # ── Case 6 (AC4): exit-42 QUEUED line from deploy_live when the gate blocks ──
 resource
