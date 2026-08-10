@@ -213,6 +213,7 @@ rm -rf "$temp/etc-log"
 : > "$args"
 : > "$stdin_capture"
 pytest_log="$temp/pytest-guard.log"
+pytest_stderr="$temp/pytest-guard.stderr"
 rc=0
 (
     cd "$temp" || exit 1
@@ -220,16 +221,22 @@ rc=0
         RALPH_BUZZ_BIN=/bin/sh RALPH_BUZZ_ALERT_ENV="$env_file" \
         RALPH_BUZZ_ALERT_LOG="$pytest_log" BUZZ_ARGS="$args" BUZZ_STDIN="$stdin_capture" \
         /bin/sh "$ROOT/scripts/buzz_alert.sh" --source test --severity CRITICAL \
-        --subject 2026-05-19 >/dev/null 2>&1
+        --subject 2026-05-19 >/dev/null 2>"$pytest_stderr"
 ) || rc=$?
 if [[ "$rc" -eq 0 && ! -s "$args" ]]; then
     ok "a fully-configured sink refuses to publish under PYTEST_CURRENT_TEST"
 else
     bad "pytest run reached the relay (rc=$rc, argv=$(tr '\n' ' ' < "$args"))"
 fi
-grep -q 'refusing to publish from a pytest run' "$pytest_log" \
-    && ok "the pytest refusal is logged, not silent" \
+grep -q 'refusing to publish from a pytest run' "$pytest_stderr" \
+    && ok "the pytest refusal is announced on stderr, not silent" \
     || bad "pytest refusal was silent"
+# ...and NOT into the operator's sink log: that file is where a real dropped
+# alert shows up, and one expected line per test would bury it (#1539 from the
+# other end). Agents run pytest on ralph-discovery, so this is a live surface.
+[[ ! -f "$pytest_log" ]] \
+    && ok "the pytest refusal stays out of the operator sink log" \
+    || bad "pytest refusal polluted the sink log: $(cat "$pytest_log")"
 
 # The escape hatch keeps the publish path testable for a suite that stubs the
 # relay client deliberately.

@@ -117,11 +117,19 @@ done
 # test directory reopens it. pytest exports PYTEST_CURRENT_TEST for the duration
 # of each test and subprocesses inherit it.
 #
-# Loud, not silent: this is a deliberate suppression, so it is logged (#1539's
-# lesson). RALPH_BUZZ_ALERT_ALLOW_PYTEST=1 is the escape hatch for a test that
+# Loud, not silent (#1539's lesson) — but on STDERR, not through log_failure.
+# This is a test-time event, so it belongs to whoever ran the tests, not in
+# ~/logs/ralph-buzz-alert.log: that file is where an operator looks for dropped
+# alerts, and burying a real sink failure under one expected line per test would
+# re-create #1539's blindness from the other end. Agents run pytest on
+# ralph-discovery, so that log is a live operator surface there. stderr is safe
+# here specifically because a pytest run is never a cron job (the reason
+# everything else in this sink avoids stderr).
+#
+# RALPH_BUZZ_ALERT_ALLOW_PYTEST=1 is the escape hatch for a test that
 # deliberately exercises the publish path against a stubbed relay client.
 if [ -n "${PYTEST_CURRENT_TEST:-}" ] && [ "${RALPH_BUZZ_ALERT_ALLOW_PYTEST:-0}" != 1 ]; then
-    log_failure "buzz_alert: refusing to publish from a pytest run (source=$SOURCE)"
+    printf 'buzz_alert: refusing to publish from a pytest run (source=%s)\n' "$SOURCE" >&2
     exit 0
 fi
 
