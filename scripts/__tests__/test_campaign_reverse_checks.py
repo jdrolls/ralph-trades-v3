@@ -61,6 +61,8 @@ def complete_transition(**overrides):
             "receipt_id": 8, "run_at": "2026-08-10T13:00:00+00:00", "reason": "ok",
             "failing_checks": [], "status": "healthy",
         },
+        "slo_receipt": {"id": 8, "run_at": "2026-08-10T13:00:00+00:00",
+                        "status": "healthy", "failing_checks": []},
     }
     transition.update(overrides)
     return transition
@@ -569,6 +571,8 @@ def test_activation_check_rejects_a_forged_green_slo_snapshot_by_value():
     assert check["evidence"]["offending_transitions"][0]["missing"] == [
         "slo_snapshot_source_unrecognised", "slo_snapshot_missing_receipt_id",
         "slo_snapshot_missing_run_at", "slo_snapshot_missing_failing_checks",
+        "slo_snapshot_run_at_mismatch", "slo_snapshot_status_mismatch",
+        "slo_snapshot_failing_checks_mismatch",
     ]
 
 
@@ -612,3 +616,41 @@ def test_activation_check_rejects_a_duplicated_mode_in_states_before():
     check = activation_check(module, payload, now)
     assert check["ok"] is False
     assert "states_before_incomplete" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_activation_check_rejects_a_snapshot_naming_a_receipt_that_does_not_exist():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(slo_receipt=None)]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "slo_snapshot_receipt_not_found" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_activation_check_rejects_a_snapshot_that_contradicts_its_own_receipt():
+    """Every provenance field is writer-supplied. Each is checked against the producer row."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    for receipt_override, expected in (
+        ({"run_at": "2026-08-10T09:00:00+00:00"}, "slo_snapshot_run_at_mismatch"),
+        ({"status": "degraded"}, "slo_snapshot_status_mismatch"),
+        ({"failing_checks": ["ledger_counters_zero"]}, "slo_snapshot_failing_checks_mismatch"),
+    ):
+        payload = healthy_payload(now.isoformat())
+        receipt = {"id": 8, "run_at": "2026-08-10T13:00:00+00:00", "status": "healthy", "failing_checks": []}
+        receipt.update(receipt_override)
+        payload["activation"]["transitions"] = [complete_transition(slo_receipt=receipt)]
+        check = activation_check(module, payload, now)
+        assert check["ok"] is False, receipt_override
+        assert expected in check["evidence"]["offending_transitions"][0]["missing"], receipt_override
+
+
+def test_activation_check_does_not_demand_a_receipt_join_for_an_unavailable_snapshot():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(
+        slo_snapshot={"available": False, "reason": "no_reverse_check_receipt"}, slo_receipt=None,
+    )]
+    assert activation_check(module, payload, now)["ok"] is True

@@ -94,6 +94,27 @@ def activation_evidence_gaps(transition: dict[str, Any]) -> list[str]:
                     gaps.append("slo_snapshot_missing_run_at")
                 if not isinstance(snapshot.get("failing_checks"), list):
                     gaps.append("slo_snapshot_missing_failing_checks")
+                gaps.extend(_slo_receipt_gaps(snapshot, transition.get("slo_receipt")))
+    return gaps
+
+
+def _slo_receipt_gaps(snapshot: dict[str, Any], receipt: object) -> list[str]:
+    """A green snapshot asserts a receipt id, run time, status and failing-check set.
+    Every one of those is writer-supplied, so each is checked against the producer's own
+    row. Without this join the provenance fields are decoration a forger simply fills in."""
+    if not isinstance(receipt, dict):
+        return ["slo_snapshot_receipt_not_found"]
+    gaps: list[str] = []
+    claimed_run_at = parse_timestamp(snapshot.get("run_at"))
+    actual_run_at = parse_timestamp(receipt.get("run_at"))
+    if claimed_run_at is None or actual_run_at is None or claimed_run_at != actual_run_at:
+        gaps.append("slo_snapshot_run_at_mismatch")
+    if snapshot.get("status") != receipt.get("status"):
+        gaps.append("slo_snapshot_status_mismatch")
+    claimed = snapshot.get("failing_checks")
+    actual = receipt.get("failing_checks")
+    if not isinstance(claimed, list) or not isinstance(actual, list) or sorted(map(str, claimed)) != sorted(map(str, actual)):
+        gaps.append("slo_snapshot_failing_checks_mismatch")
     return gaps
 
 
@@ -456,7 +477,16 @@ SELECT jsonb_build_object(
         COALESCE((SELECT jsonb_agg(s->>'mode') FROM jsonb_array_elements(a.evidence->'states_before') s
           WHERE jsonb_typeof(s)='object' AND jsonb_typeof(s->'mode')='string'
             AND jsonb_typeof(s->'enabled')='boolean'), '[]'::jsonb) END,
-      'slo_snapshot', a.evidence->'slo_snapshot'
+      'slo_snapshot', a.evidence->'slo_snapshot',
+      -- Provenance FIELDS are self-asserted. This joins the claimed receipt back to the
+      -- producer's own table so a forged id/run_at/status/failing_checks cannot stand.
+      'slo_receipt', CASE WHEN (a.evidence->'slo_snapshot'->>'receipt_id') ~ '^[0-9]+$' THEN
+        (SELECT jsonb_build_object('id', r.id, 'run_at', r.run_at, 'status', r.status,
+           'failing_checks', COALESCE((SELECT jsonb_agg(c->>'id' ORDER BY c->>'id')
+             FROM jsonb_array_elements(r.checks) c
+             WHERE c->'blocking' = 'true'::jsonb AND c->'ok' IS DISTINCT FROM 'true'::jsonb), '[]'::jsonb))
+         FROM evidence_velocity_campaign_reverse_check_results r
+         WHERE r.id = (a.evidence->'slo_snapshot'->>'receipt_id')::bigint) END
     ) ORDER BY a.id DESC) FROM activation_recent a), '[]'::jsonb)),
   'certificates', jsonb_build_object(
     'granting_event_count', (SELECT count(*)::int FROM granting_certificate_events),
