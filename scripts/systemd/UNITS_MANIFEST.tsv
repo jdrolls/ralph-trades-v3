@@ -26,6 +26,7 @@ ralph-db-backup.timer	live	daily pg_dump of the small money-path tables, enabled
 ralph-account-snapshot-liveness.timer	live	NT account-snapshot liveness pager, enabled on ralph-live (#1055)
 ralph-dark-follower-liveness.timer	live	connected dark-follower copier liveness pager, enabled on ralph-live (#1057)
 ralph-copier-coverage-reconcile.timer	live	hourly copier-tab coverage + firm-policy reconcile against CopyTrading.xml on nt-windows (#1380)
+ralph-nt-addon-parity.timer	live	daily read-only NinjaScript deploy-drift check of nt-windows AddOns against origin/main, 11:30 UTC (#1534)
 ralph-copy-trade-silent.timer	live	daily zero-fill copy-trade follower watchdog, 12:45 UTC (#327, scheduled by #1380)
 ralph-overnight-follower-heartbeat.timer	live	P3-E overnight follower-propagation heartbeat pager, enabled on ralph-live (#645)
 ralph-ft-funnel.timer	discovery	daily FT funnel surface; ran on ralph-discovery through 2026-07-23 then went dark with the timer disabled (#489)

@@ -1,0 +1,15 @@
+# Operator-activated deploy step (ralph-live): copy unit, then enable this timer.
+# 11:30 UTC daily = 05:30 MT — the market is closed, so the one remediation
+# (recompile in the NinjaTrader GUI, #1360) is actually available when the alert
+# lands. Daily is sufficient: this surface drifts on the scale of weeks.
+# Persistent=true so a box that was down at 11:30 still runs the check on boot
+# rather than silently skipping a day of coverage.
+[Unit]
+Description=Ralph NinjaScript deploy-drift check against nt-windows (#1534)
+
+[Timer]
+OnCalendar=*-*-* 11:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -165,6 +165,7 @@ else # live
         ralph-overnight-follower-heartbeat ralph-prop-farm-balance
         ralph-daily-digest ralph-dark-follower-liveness
         ralph-copier-coverage-reconcile # (#1380) read-only copier XML + money-path policy coverage reconcile
+        ralph-nt-addon-parity # (#1534) read-only NinjaScript source hash + git ref read over ssh; never writes to nt-windows, places no orders, pauses no engine
         ralph-copy-trade-silent # (#1380) read-only zero-fill copy-trade follower watchdog
         ralph-winner-reeval ralph-live-eval ralph-canary-live-strategies
         ralph-post-market-audit # (#821) money-path post-market audit, co-located on ralph-live

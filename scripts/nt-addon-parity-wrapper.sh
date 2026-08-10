@@ -1,0 +1,121 @@
+#!/bin/bash
+# nt-addon-parity-wrapper.sh — daily NinjaScript deploy-drift pager (#1534).
+#
+# Runs on ralph-live, which is the only box that both reaches nt-windows over ssh
+# and holds a checkout to compare against. READ-ONLY and alert-only: it never
+# copies a file to the box and never recompiles anything — a NinjaTrader
+# recompile needs an NT restart, therefore a market-closed window and a human
+# (#1360). The wrapper's whole job is to make the drift *say something*.
+#
+# Alerts go through scripts/notify.sh, never a fresh api.telegram.org curl
+# (gotchas #104-105: INFO/DIGEST map to DeliveryAction.BATCH and there is no
+# batch drain, so anything that must reach a phone is WARNING or above). Both
+# drift and an operational failure alert at WARNING: a detector that cannot
+# reach the box did not run, and silence there is precisely the failure mode
+# this job exists to end. CRITICAL is deliberately unused — a stale addon is a
+# weeks-scale problem, and paging at CRITICAL daily would train the pager away.
+#
+# The checker is stdlib-only Python, so the system python3 a systemd shell-out
+# inherits is sufficient — no engine venv dependency (gotcha #104).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+ENV_FILE="$REPO_DIR/engine/.env"
+LOG_FILE="${NT_ADDON_PARITY_LOG:-$HOME/logs/ralph-nt-addon-parity.log}"
+LOCK_FILE="${NT_ADDON_PARITY_LOCK:-/tmp/ralph-nt-addon-parity.lock}"
+RUN_TIMEOUT="${NT_ADDON_PARITY_TIMEOUT:-180}"
+NT_HOST="${NT_ADDON_PARITY_HOST:-nt-windows}"
+REF="${NT_ADDON_PARITY_REF:-origin/main}"
+PYTHON_BIN="${NT_ADDON_PARITY_PYTHON:-python3}"
+
+mkdir -p "$(dirname "$LOG_FILE")"
+
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is running (lock: $LOCK_FILE)" >> "$LOG_FILE"
+    exit 0
+fi
+
+TELEGRAM_BOT_TOKEN=""
+TELEGRAM_CHAT_ID=""
+if [[ -f "$ENV_FILE" ]]; then
+    TELEGRAM_BOT_TOKEN=$(grep '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | cut -d= -f2- || true)
+    TELEGRAM_CHAT_ID=$(grep '^TELEGRAM_CHAT_ID=' "$ENV_FILE" | cut -d= -f2- || true)
+fi
+
+send_telegram() {
+    local msg="$1" alert_type="${2:-nt_addon_parity}" severity="${3:-WARNING}"
+    TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
+        "$SCRIPT_DIR/notify.sh" --type "$alert_type" --subject nt_addon_parity --severity "$severity" \
+        --source "scripts/nt-addon-parity-wrapper.sh" --message "$msg" \
+        --parse-mode HTML --timeout 15 --silent-on-missing-creds > /dev/null 2>&1 || true
+}
+
+html_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+echo "$START_TS Starting NT addon parity check (host=$NT_HOST ref=$REF timeout=${RUN_TIMEOUT}s)..." >> "$LOG_FILE"
+
+if ! command -v "$PYTHON_BIN" > /dev/null 2>&1; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: $PYTHON_BIN not found — aborting" >> "$LOG_FILE"
+    send_telegram "⚠️ <b>NT Addon Parity (#1534): ABORTED</b>
+${PYTHON_BIN} not found on $(hostname) — the NinjaScript drift check did not run." nt_addon_parity_aborted WARNING
+    exit 2
+fi
+
+# Refresh the comparison baseline. The check asserts the box matches what was
+# MERGED, so a stale origin/main would quietly compare against yesterday's tip.
+# A fetch failure is not fatal on its own — the checker's own ref resolution
+# below turns an unresolvable ref into a loud operational failure.
+if ! git -C "$REPO_DIR" fetch origin main -q 2>> "$LOG_FILE"; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') WARN: git fetch origin main failed — comparing against the local ref" >> "$LOG_FILE"
+fi
+
+RUN_OUT="$(mktemp)"
+RAN=0
+trap 'rc=$?; rm -f "$RUN_OUT"; if [ "$RAN" -eq 0 ] && [ "$rc" -ne 0 ]; then send_telegram "⚠️ <b>NT Addon Parity (#1534): ABORTED before run</b>
+Wrapper aborted (rc=${rc}) before the checker executed. Host: $(hostname)" nt_addon_parity_aborted WARNING; fi' EXIT
+
+EXIT_CODE=0
+# Gotcha #81: under `set -e` a bare `cmd; rc=$?` never reaches the capture line.
+timeout "$RUN_TIMEOUT" "$PYTHON_BIN" -u "$SCRIPT_DIR/nt_addon_parity.py" \
+    --nt-host "$NT_HOST" --repo-dir "$REPO_DIR" --ref "$REF" "$@" > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
+RAN=1
+cat "$RUN_OUT" >> "$LOG_FILE" 2>/dev/null || true
+
+END_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+SUMMARY="$(grep -E '^SUMMARY:' "$RUN_OUT" || true)"
+[[ -z "$SUMMARY" ]] && SUMMARY="(no summary line — see $LOG_FILE)"
+DRIFT_LINES="$(grep -E '^DRIFT: ' "$RUN_OUT" || true)"
+
+if [[ "$EXIT_CODE" -eq 1 && -n "$DRIFT_LINES" ]]; then
+    # One aggregated delivery naming every drifted file and its deployed
+    # ADDON_VERSION — the version string is unreadable outside the NT GUI, so
+    # this alert is the only machine-readable place it appears.
+    send_telegram "⚠️ <b>NT Addon Parity (#1534): DRIFT</b>
+Deployed NinjaScript on ${NT_HOST} does not match ${REF}.
+<b>${SUMMARY}</b>
+<pre>$(html_escape "$DRIFT_LINES")</pre>
+Remediation is manual: recompile in NinjaTrader during a market-closed window (#1360).
+Time: ${END_TS} · Host: $(hostname)" nt_addon_parity_drift WARNING
+    echo "$END_TS NT addon parity DRIFT. ${SUMMARY}" >> "$LOG_FILE"
+elif [[ "$EXIT_CODE" -eq 0 ]]; then
+    echo "$END_TS NT addon parity OK. ${SUMMARY}" >> "$LOG_FILE"
+else
+    LOG_TAIL="$(html_escape "$(tail -n 20 "$RUN_OUT" 2>/dev/null || echo '(unable to read run output)')")"
+    if [[ "$EXIT_CODE" -eq 124 ]]; then
+        send_telegram "⚠️ <b>NT Addon Parity (#1534): TIMED OUT</b>
+Exit 124 after the ${RUN_TIMEOUT}s budget (started ${START_TS}) — the drift check did not complete.
+<pre>${LOG_TAIL}</pre>" nt_addon_parity_timeout WARNING
+    else
+        send_telegram "⚠️ <b>NT Addon Parity (#1534): FAILED</b>
+The drift check did not run (exit ${EXIT_CODE}) — deployed NinjaScript state is UNKNOWN, not proven clean.
+Started: ${START_TS}
+Finished: ${END_TS}
+<pre>${LOG_TAIL}</pre>" nt_addon_parity_failed WARNING
+    fi
+    echo "$END_TS NT addon parity FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"
+fi
+
+exit "$EXIT_CODE"
