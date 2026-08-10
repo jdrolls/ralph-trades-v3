@@ -6369,25 +6369,30 @@ export function planReconcile(ftbRows: ReconcileFtbRow[], lsRows: ReconcileLsRow
   }
 
   const seenDisablePairs = new Set<string>();
+  const seenAnomalyPairs = new Set<string>();
   const lsDisablePairs: BenchLiveStrategyPair[] = [];
   const nonBenchAccountAnomalies: Array<BenchLiveStrategyPair & { sim_account_role: string | null }> = [];
   for (const row of lsRows) {
-    if (row.role !== 'bench' || row.is_enabled !== true || row.verification_pin === true) continue;
+    if (row.role !== 'bench' || row.is_enabled !== true) continue;
     const key = activePairKey(row.winner_id, row.sim_account_id);
-    if (seenDisablePairs.has(key)) continue;
-    seenDisablePairs.add(key);
-    // #1555: the non-bench check runs BEFORE the active-enrollment check, so an
-    // ENROLLED seat on a non-bench account is still reported. It was never a disable
-    // candidate, but "not a disable candidate" must not mean "unmentioned" — that is
-    // the silent skip this command forbids everywhere else.
-    // Fail closed on an unknown/absent role: this command only disables seats it can
-    // positively confirm are bench seats.
+    // #1555: the non-bench check runs FIRST — ahead of the verification-pin skip and the
+    // active-enrollment check — because each of those is a reason not to DISABLE the row,
+    // and none of them is a reason not to MENTION it. A withheld row that appears in
+    // neither list is the silent skip this command forbids everywhere else. Fail closed
+    // on an unknown/absent role: only positively-confirmed bench seats are disabled.
     if (row.sim_account_role !== 'bench') {
-      nonBenchAccountAnomalies.push({ winner_id: row.winner_id, sim_account_id: row.sim_account_id,
-        sim_account_role: row.sim_account_role ?? null });
+      if (!seenAnomalyPairs.has(key)) {
+        seenAnomalyPairs.add(key);
+        nonBenchAccountAnomalies.push({ winner_id: row.winner_id, sim_account_id: row.sim_account_id,
+          sim_account_role: row.sim_account_role ?? null });
+      }
       continue;
     }
-    if (activeAfterCollapse.has(key)) continue;
+    // Below here the row is on a confirmed bench account, and the ordering is exactly
+    // the pre-#1555 ordering so bench-seat behaviour is unchanged.
+    if (row.verification_pin === true) continue;
+    if (activeAfterCollapse.has(key) || seenDisablePairs.has(key)) continue;
+    seenDisablePairs.add(key);
     lsDisablePairs.push({ winner_id: row.winner_id, sim_account_id: row.sim_account_id });
   }
 
