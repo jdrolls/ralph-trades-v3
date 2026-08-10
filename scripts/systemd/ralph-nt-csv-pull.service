@@ -1,0 +1,17 @@
+[Unit]
+Description=Ralph NT Grid CSV direct pull nt-windows→ralph-live (#1560) — second delivery path for the post-market audit's NT CSV cross-reference
+Documentation=https://github.com/jdrolls/ralph-trades-v3/issues/1560
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/pull_nt_csv_from_windows.sh
+# One SSH listing plus at most one ~250 KB SCP; a longer run means the Windows host
+# is wedged, and surfacing that as a systemd timeout beats hanging the slot.
+TimeoutStartSec=300
+StandardOutput=journal
+StandardError=journal
+# NO [Install] section — driven exclusively by the timer (enable the TIMER, not the
+# service). Manual one-off: systemctl --user start ralph-nt-csv-pull.service
