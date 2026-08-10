@@ -121,6 +121,13 @@ export type CatalogTarget = {
    * `refresh_bench.ts reconcile` owns the repair for.
    */
   occupancy_lanes: number;
+  /**
+   * #1555 — enabled bench rows on this target whose sim account is NOT a bench account
+   * (or has no `sim_accounts` row at all). Excluded from both counts above because they
+   * are not this planner's lanes, and counted here so that exclusion can never be the
+   * reason a target looks healthy. Any non-zero value is a ledger divergence.
+   */
+  non_bench_occupancy_lanes: number;
   low_frequency: boolean;
   /** This target's own archetype-verifier row is within the producer freshness window. */
   verifier_fresh: boolean;
@@ -364,22 +371,31 @@ function compareTargets(a: CatalogTarget, b: CatalogTarget, candidates: Map<stri
  *     owned by `bun scripts/refresh_bench.ts reconcile` (its `lsDisablePairs` plan is
  *     this exact set), NOT by this planner.
  *
- * Because `occupancy_lanes` counts a superset of `current_lanes`, every target the
- * pre-#1555 check froze is still frozen here: an orphan makes
- * `occupancy_lanes > current_lanes` fire clause 2, and with no orphan the two counts
- * are equal, so the old `seats !== occupancy` inequality reappears as clause 1.
- * Nothing that BLOCKED before can now silently pass.
+ *  3. `non_bench_account` — an enabled bench row on this target sits on a sim account
+ *     that is not a bench account. The lane counts exclude it (it is not a lane this
+ *     planner could ever fill), and this clause is what stops that exclusion from
+ *     becoming an unfreeze: production carries one such row on a `copy_master` that is
+ *     the sole signal source for a live Tradeify eval. Repair needs a deliberate
+ *     decision, NOT `reconcile` — disabling it would cut the copy stream (#1557).
+ *
+ * The differential that matters: every target the pre-#1555 check froze
+ * (`seats !== old_catalog_count`) is still frozen. `occupancy_lanes +
+ * non_bench_occupancy_lanes` reconstructs that old count exactly, and each of its two
+ * parts has its own clause — so a mismatch cannot hide in the split. With neither
+ * clause firing, `occupancy == current` and `non_bench == 0`, which collapses the old
+ * inequality into clause 1. Nothing that BLOCKED before can now silently pass.
  */
 export function laneLedgerDivergence(
-  target: Pick<CatalogTarget, 'current_lanes' | 'occupancy_lanes'>,
+  target: Pick<CatalogTarget, 'current_lanes' | 'occupancy_lanes' | 'non_bench_occupancy_lanes'>,
   seatCount: number,
-): 'derivation_mismatch' | 'enrollment_orphan' | null {
+): 'derivation_mismatch' | 'enrollment_orphan' | 'non_bench_account' | null {
   if (seatCount !== target.current_lanes) return 'derivation_mismatch';
   // Fail closed on a malformed/absent occupancy count rather than reading it as "no
   // orphans": a missing column must never be the reason a target looks healthy.
   // Exact inequality, not `>`: occupancy counts a superset of the enrolled population,
   // so occupancy < current is impossible and means one of the two counts is wrong.
   if (!Number.isInteger(target.occupancy_lanes) || target.occupancy_lanes !== target.current_lanes) return 'enrollment_orphan';
+  if (!Number.isInteger(target.non_bench_occupancy_lanes) || target.non_bench_occupancy_lanes !== 0) return 'non_bench_account';
   return null;
 }
 
@@ -860,14 +876,19 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
     -- below. A seat the bench planner could never own is not a bench lane: production
     -- carries one enabled role='bench' row on a copy_master account that feeds a live
     -- Tradeify eval, and counting it as occupancy is what made that target look divergent.
+    -- Enrollment eligibility is an EXISTS, never a JOIN: a (winner, sim_account) pair
+    -- can carry MORE THAN ONE active forward_test_bench row (collapsing exactly those
+    -- duplicates is what the refresh_bench.ts reconcile command is for), and a join would multiply
+    -- count(*) per duplicate. That would break the superset property the divergence
+    -- differential rests on and freeze healthy targets on join cardinality alone.
     COALESCE((SELECT count(*) FROM live_strategies cls JOIN winners cw ON cw.id=cls.winner_id
       JOIN sim_accounts csa ON csa.id=cls.sim_account_id AND csa.role='bench'
-      JOIN forward_test_bench cftb ON cftb.winner_id=cls.winner_id AND cftb.sim_account_id=cls.sim_account_id
-        AND cftb.status IN ('testing','graduated')
       JOIN archetype_verdicts cav ON cav.archetype_key=cls.archetype_key AND cav.key_schema_version=t.key_schema_version
         AND cav.execution_fingerprint=t.execution_fingerprint AND cav.fingerprint_schema_version=t.fingerprint_schema_version
       WHERE cls.role='bench' AND cls.is_enabled=true AND cls.archetype_key=t.archetype_key
-        AND cw.strategy_type_id=t.strategy_type_id AND cw.instrument_id=t.instrument_id),0)::int AS current_lanes,
+        AND cw.strategy_type_id=t.strategy_type_id AND cw.instrument_id=t.instrument_id
+        AND EXISTS(SELECT 1 FROM forward_test_bench cftb WHERE cftb.winner_id=cls.winner_id
+          AND cftb.sim_account_id=cls.sim_account_id AND cftb.status IN ('testing','graduated'))),0)::int AS current_lanes,
     -- #1555: the identical population WITHOUT the enrollment filter. Keeping the
     -- pre-#1555 count as its own column is what stops the join above from silently
     -- erasing the orphaned-row detection the mismatch used to provide incidentally.
@@ -876,7 +897,19 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
       JOIN archetype_verdicts oav ON oav.archetype_key=ols.archetype_key AND oav.key_schema_version=t.key_schema_version
         AND oav.execution_fingerprint=t.execution_fingerprint AND oav.fingerprint_schema_version=t.fingerprint_schema_version
       WHERE ols.role='bench' AND ols.is_enabled=true AND ols.archetype_key=t.archetype_key
-        AND ow.strategy_type_id=t.strategy_type_id AND ow.instrument_id=t.instrument_id),0)::int AS occupancy_lanes
+        AND ow.strategy_type_id=t.strategy_type_id AND ow.instrument_id=t.instrument_id),0)::int AS occupancy_lanes,
+    -- #1555: the population the two counts above EXCLUDE — enabled bench rows on a
+    -- sim account this planner can never own. Excluding them from the lane counts is
+    -- correct (they are not lanes), but they must not become invisible: without this
+    -- column the sim-account scope would silently unfreeze a target the pre-#1555 check
+    -- froze, which is precisely the "detector stops firing" failure #1555 forbids.
+    COALESCE((SELECT count(*) FROM live_strategies nls JOIN winners nw ON nw.id=nls.winner_id
+      LEFT JOIN sim_accounts nsa ON nsa.id=nls.sim_account_id
+      JOIN archetype_verdicts nav ON nav.archetype_key=nls.archetype_key AND nav.key_schema_version=t.key_schema_version
+        AND nav.execution_fingerprint=t.execution_fingerprint AND nav.fingerprint_schema_version=t.fingerprint_schema_version
+      WHERE nls.role='bench' AND nls.is_enabled=true AND nls.archetype_key=t.archetype_key
+        AND nw.strategy_type_id=t.strategy_type_id AND nw.instrument_id=t.instrument_id
+        AND (nsa.role IS DISTINCT FROM 'bench')),0)::int AS non_bench_occupancy_lanes
     FROM archetype_catalog_targets t LEFT JOIN archetype_verdicts av ON av.archetype_key=t.archetype_key
       AND av.key_schema_version=t.key_schema_version AND av.execution_fingerprint=t.execution_fingerprint
       AND av.fingerprint_schema_version=t.fingerprint_schema_version
@@ -944,7 +977,8 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
       opportunity_rate: usableVelocity, edge_health: row.candidate_supply > 0 ? edgeMapped.length / row.candidate_supply : 0,
       execution_health: verifierFresh && edgeMapped.some((candidate) => candidate.execution_health > 0) ? 1 : 0,
       near_certified_depth: Math.max(0, Number(row.verified_seats ?? 0)),
-      current_lanes: Number(row.current_lanes), occupancy_lanes: Number(row.occupancy_lanes), low_frequency: knownLow,
+      current_lanes: Number(row.current_lanes), occupancy_lanes: Number(row.occupancy_lanes),
+      non_bench_occupancy_lanes: Number(row.non_bench_occupancy_lanes), low_frequency: knownLow,
       verifier_fresh: verifierFresh,
       certificate_current_exact: row.certificate_current_exact === true && verifierFresh,
       inherited_same_fingerprint: row.inherited_same_fingerprint === true };

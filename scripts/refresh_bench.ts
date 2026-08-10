@@ -6374,16 +6374,20 @@ export function planReconcile(ftbRows: ReconcileFtbRow[], lsRows: ReconcileLsRow
   for (const row of lsRows) {
     if (row.role !== 'bench' || row.is_enabled !== true || row.verification_pin === true) continue;
     const key = activePairKey(row.winner_id, row.sim_account_id);
-    if (activeAfterCollapse.has(key) || seenDisablePairs.has(key)) continue;
+    if (seenDisablePairs.has(key)) continue;
     seenDisablePairs.add(key);
-    // #1555: fail closed on an unknown/absent sim-account role too. This command only
-    // disables seats it can positively confirm are bench seats; anything else is
-    // surfaced for a human rather than acted on.
+    // #1555: the non-bench check runs BEFORE the active-enrollment check, so an
+    // ENROLLED seat on a non-bench account is still reported. It was never a disable
+    // candidate, but "not a disable candidate" must not mean "unmentioned" — that is
+    // the silent skip this command forbids everywhere else.
+    // Fail closed on an unknown/absent role: this command only disables seats it can
+    // positively confirm are bench seats.
     if (row.sim_account_role !== 'bench') {
       nonBenchAccountAnomalies.push({ winner_id: row.winner_id, sim_account_id: row.sim_account_id,
         sim_account_role: row.sim_account_role ?? null });
       continue;
     }
+    if (activeAfterCollapse.has(key)) continue;
     lsDisablePairs.push({ winner_id: row.winner_id, sim_account_id: row.sim_account_id });
   }
 
