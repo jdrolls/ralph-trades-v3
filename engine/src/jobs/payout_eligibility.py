@@ -275,7 +275,6 @@ def compute_eligibility(
     max_row = max(daily_rows, key=lambda row: row.pnl, default=None)
     max_day_profit = max_row.pnl if max_row else None
     max_day_date = max_row.date if max_row else None
-    fills_lifetime_profit = sum((row.pnl for row in daily_rows), Decimal("0"))
     total_profit: Optional[Decimal] = None
     if balance is not None and size is not None:
         # The firm's own consistency denominator, pinned to the 2026-07-23 Bulenox
@@ -284,17 +283,15 @@ def compute_eligibility(
         # not. Prior payouts are therefore EXCLUDED here even though derive_daily_pnl()
         # deliberately adds them back — the daily series measures trading days, this
         # measures the profit the firm will price a withdrawal against.
+        # This is the ONLY denominator. The derived daily series is not a second opinion
+        # about it — it is a different quantity, and mixing the two is wrong in BOTH
+        # directions: letting it replace a non-positive firm profit publishes a ratio
+        # against money already withdrawn (fail-open), and letting it tighten a positive
+        # one overstates the ratio and can withhold a legitimate withdrawal (fail-closed).
         balance_profit = balance - size
         if balance_profit > 0:
-            # The independently-derived fill series is a second opinion, but only ever a
-            # downward one. It is on the payout-inclusive basis, so it may tighten the
-            # firm's number and must never replace it.
-            total_profit = min(balance_profit, fills_lifetime_profit) if fills_lifetime_profit > 0 else balance_profit
+            total_profit = balance_profit
         else:
-            # No firm-recognised profit. Letting the payout-inclusive series supply a
-            # positive denominator here would publish a ratio the firm does not
-            # recognise, and would suppress this flag — fail-open in exactly the
-            # direction #1236 warned about.
             flags.append(NO_POSITIVE_PROFIT_DENOMINATOR_FLAG)
 
     ratio: Optional[float] = None
