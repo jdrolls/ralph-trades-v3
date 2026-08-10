@@ -149,6 +149,22 @@ echo "🚨 KILL-SWITCH: appeal overturn rate 50.0% (60/120) exceeds the 40% crit
 exit 0
 EOF
             ;;
+        timeout124_massreject)
+            # #1496: edge_validate emits the tripwire before a later timeout. The
+            # timeout stub below runs this output-producing child, then returns 124,
+            # reproducing the healthy backlog-drain path that used to swallow the page.
+            cat > "$stub_bin/python3" <<EOF
+#!/bin/bash
+echo "python3 \$@" >> "$TRANSCRIPT"
+echo "  edge_validated : 16"
+echo "  edge_rejected  : 6400"
+echo "  discovered/defer: 12  (of which error/uncomputable defers: 0)"
+echo "  errors         : 0"
+echo "🚨 MASS-REJECTION TRIPWIRE: 6400/6416 (99.8%) of this run's DECIDED verdicts are rejections"
+echo "🚨 MASS-REJECTION | cohort 2026-07: decided=6416 validated=16 rejected=6400 (99.8%) deferred=12"
+exit 0
+EOF
+            ;;
         *)
             # used by the timeout124/novenv/lockheld modes (python3 may not run)
             cat > "$stub_bin/python3" <<EOF
@@ -190,6 +206,13 @@ EOF
             cat > "$stub_bin/timeout" <<'EOF'
 #!/bin/bash
 echo 77 > "$EDGE_VALIDATE_PROGRESS_FILE"
+exit 124
+EOF
+        elif [[ "$mode" == "timeout124_massreject" ]]; then
+            cat > "$stub_bin/timeout" <<'EOF'
+#!/bin/bash
+shift
+"$@"
 exit 124
 EOF
         else
@@ -403,6 +426,20 @@ grep -q "Banked 77 winner" "$TRANSCRIPT" && pass "banked count surfaced as healt
 grep -q "ZERO winners banked" "$TRANSCRIPT" \
     && fail "false WEDGE warning when progress was banked" \
     || pass "no false WEDGE when progress banked"
+rm -rf "$TEST_TMP"
+
+echo "── CASE timeout124_massreject (#1496 tripwire survives timeout) ──"
+run_case timeout124_massreject
+[ "$RC" -eq 124 ] && pass "propagated exit 124 on mass-rejection timeout" || fail "exit was $RC, expected 124"
+grep -q "COHORT MASS-REJECTION" "$TRANSCRIPT" \
+    && pass "MASS-REJECTION Telegram fired despite timeout (#1496)" \
+    || fail "MASS-REJECTION Telegram swallowed on exit 124 — #1496 regression"
+grep -q "TIMED OUT" "$TRANSCRIPT" \
+    && pass "TIMED OUT Telegram also fired alongside the tripwire" \
+    || fail "TIMED OUT Telegram missing alongside mass-rejection tripwire"
+grep -q "ALERT-RECEIPT .*type=edge_validate_mass_rejection" "$LOGFILE" \
+    && pass "mass-rejection page delivery receipt logged (#1496)" \
+    || fail "ALERT-RECEIPT missing for mass-rejection page"
 rm -rf "$TEST_TMP"
 
 echo "── CASE novenv ──"
