@@ -278,13 +278,23 @@ def compute_eligibility(
     fills_lifetime_profit = sum((row.pnl for row in daily_rows), Decimal("0"))
     total_profit: Optional[Decimal] = None
     if balance is not None and size is not None:
-        # Firm balance profit excludes prior payouts. The independently-derived
-        # daily series remains a conservative second denominator when available.
+        # The firm's own consistency denominator, pinned to the 2026-07-23 Bulenox
+        # account report in #1236: 6236.14 / (62427.74 - 50000) = 50.18% reproduces the
+        # firm's displayed 50%, while adding the $1,500 payout back gives 44.78% and does
+        # not. Prior payouts are therefore EXCLUDED here even though derive_daily_pnl()
+        # deliberately adds them back — the daily series measures trading days, this
+        # measures the profit the firm will price a withdrawal against.
         balance_profit = balance - size
-        positives = [value for value in (balance_profit, fills_lifetime_profit) if value > 0]
-        if positives:
-            total_profit = min(positives)
+        if balance_profit > 0:
+            # The independently-derived fill series is a second opinion, but only ever a
+            # downward one. It is on the payout-inclusive basis, so it may tighten the
+            # firm's number and must never replace it.
+            total_profit = min(balance_profit, fills_lifetime_profit) if fills_lifetime_profit > 0 else balance_profit
         else:
+            # No firm-recognised profit. Letting the payout-inclusive series supply a
+            # positive denominator here would publish a ratio the firm does not
+            # recognise, and would suppress this flag — fail-open in exactly the
+            # direction #1236 warned about.
             flags.append(NO_POSITIVE_PROFIT_DENOMINATOR_FLAG)
 
     ratio: Optional[float] = None
