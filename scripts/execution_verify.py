@@ -188,6 +188,49 @@ DEFAULT_FILL_DELTA_TAIL_MULT = 4.0
 # matched 11-13; a 20-pair floor needs ~2 fills in the top decile before the tail can gate.
 DEFAULT_FILL_DELTA_TAIL_MIN_MATCHED = 20
 
+# #1523 (decision 2): is the tail guard CONFOUNDED BY THE CENTRE? The guard is documented as
+# catching what the median cannot ("the median gate only catches a drifted CENTER; a seat whose
+# median is clean but whose p95 |per-leg fill delta| is a fat adverse tail..."), but it measures a
+# magnitude tail around ZERO, not around the seat's own median. #1523 argued that a seat with a
+# systematic -84t centre therefore carries |delta| ~ 84 on nearly every pair and blows the 32t
+# threshold MECHANICALLY, however tight its true dispersion — i.e. one centre defect trips both
+# gates and they are not independent.
+#
+# THE UNBOUNDED VERSION OF THAT CLAIM IS REFUTED BY GATE ORDERING, and the bound is exact.
+# decide_execution_verdict runs the median gate FIRST and RETURNS on breach, so the tail guard is
+# only ever reached by a seat whose |median| is already <= max_fill_delta_ticks on BOTH legs. The
+# difference between the two measures is bounded by the centre offset:
+#
+#     | p95(|d|) - p95(|d - median|) | <= |median| <= max_fill_delta_ticks
+#
+# so the contamination cannot exceed one band (8t) of a 4-band (32t) threshold. A -84t centre never
+# reaches the tail guard at all — it exec_fails on the median. The confound is therefore real but
+# CAPPED AT 25% OF THE THRESHOLD, not the unbounded mechanism #1523 described, and the class it can
+# actually mislabel is narrow: a seat whose median sits near the band edge AND whose centred p95
+# lands inside (threshold - |median|, threshold].
+#
+# MEASURED, that window is empty. On the production fleet (ralph-discovery, 70 seats, 16
+# exec_failed) 4 of the 16 breach the MEDIAN gate and never reach the tail at all (seats 736, 772,
+# 841, 844 — |median| 8.47 .. 11.51t, precisely the centre defect #1523 believed was reaching the
+# tail guard). Of the 12 that do reach it, the SMALLEST breaching p95 is 56.55t against a 32t
+# threshold, and the largest |median| anywhere in that cohort is 7.78t — so even the worst case
+# re-centres to 48.77t and still fails. Re-centring is consequently NOT the "largest lever" on the
+# `verified_seats >= 3` blocker: the entry-tail breaches that dominate the fleet
+# (56 / 71 / 107 / 135 / 139 / 147 / 156 / 230 / 237 t) stand against entry medians of
+# -0.00 / -1.51 / -0.86 / -1.64 / -2.63 / -0.00 / -4.81 / -5.84 / -2.82 t and survive intact.
+#
+# The COUNTERFACTUAL confirms it directly: the same 70-seat fleet re-scored with the flag ON
+# returns 0 status changes (verified 1, exec_failed 16, verifying 53 — unchanged), and the centred
+# measure moves each tail by at most ~4t, in BOTH directions (seat 253 106.47 vs 107.15 zero-
+# anchored; seat 255 233.83 vs 229.74; seat 785 63.52 vs 63.00). Re-anchoring is not a one-way
+# loosening — for a seat whose deltas straddle its own median it TIGHTENS.
+#
+# So the centred p95 ships as a RECORDED DIAGNOSTIC on both paths — the claim stays measurable in
+# every nightly instead of being settled once by a dry-run — and gating on it is an opt-in flag,
+# default OFF, exactly like #1248's and #1524's exclusions. Flipping the default is a calibration
+# decision against #1256's labeled corpus (#1246's standing guardrail), never a graduation count.
+DEFAULT_FILL_DELTA_TAIL_CENTERED = False
+
 # #1393: min-matched EVIDENCE floor on the median fill-delta gate. Bootstrap measurement on the
 # 43-seat labeled corpus found point-median false-fire rates falling from 18.70% at N=10 to 12.40%
 # at N=20 while power rises slightly (69.81% -> 71.02%). This deliberately differs from #1178's
@@ -1220,6 +1263,21 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             _percentile([abs(x) for x in entry_fill_deltas], 95) if entry_fill_deltas else None)
         exit_fill_delta_p95_ticks = (
             _percentile([abs(x) for x in exit_fill_deltas], 95) if exit_fill_deltas else None)
+        # #1523 (decision 2): the same tail, measured as DISPERSION AROUND THE SEAT'S OWN MEDIAN
+        # instead of around zero — p95(|delta - median|). This is the measure that is genuinely
+        # independent of the centre the median gate already owns. Recorded UNCONDITIONALLY on both
+        # paths (only the GATING is flag-gated), so the "is the tail confounded by the centre?"
+        # question is answerable from any nightly log rather than from a one-off dry-run. None
+        # exactly where the zero-anchored sibling is None — never a fabricated 0.0 on absent
+        # evidence. By construction it differs from the zero-anchored p95 by at most |median|,
+        # which the median gate has already bounded to max_fill_delta_ticks by the time the tail
+        # guard is reachable (see DEFAULT_FILL_DELTA_TAIL_CENTERED).
+        entry_fill_delta_p95_centered_ticks = (
+            _percentile([abs(x - median_entry_fill_delta_ticks) for x in entry_fill_deltas], 95)
+            if entry_fill_deltas else None)
+        exit_fill_delta_p95_centered_ticks = (
+            _percentile([abs(x - median_exit_fill_delta_ticks) for x in exit_fill_deltas], 95)
+            if exit_fill_deltas else None)
         # Entry's gated and raw series are equal by construction. The exit retains its
         # pure-anchored sibling because bracket exits have a second physical reference.
         median_exit_fill_delta_ticks_adj = _median(exit_fill_deltas_adj) if exit_fill_deltas_adj else None
@@ -1266,6 +1324,9 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             "median_exit_fill_delta_ticks_raw": median_exit_fill_delta_ticks_raw,
             "entry_fill_delta_p95_ticks": entry_fill_delta_p95_ticks,
             "exit_fill_delta_p95_ticks": exit_fill_delta_p95_ticks,
+            # #1523 (decision 2): centre-relative tail, recorded on both paths.
+            "entry_fill_delta_p95_centered_ticks": entry_fill_delta_p95_centered_ticks,
+            "exit_fill_delta_p95_centered_ticks": exit_fill_delta_p95_centered_ticks,
             "median_exit_fill_delta_ticks_adj": median_exit_fill_delta_ticks_adj,
             "entry_fill_delta_p95_ticks_raw": entry_fill_delta_p95_ticks_raw,
             "exit_fill_delta_p95_ticks_raw": exit_fill_delta_p95_ticks_raw,
@@ -1759,7 +1820,17 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                              bracket_divergent_count=0,
                              bracket_divergent_rate=None,
                              bracket_divergent_live_leg_only=0,
-                             bracket_divergence_excluded=False) -> (str, str):
+                             bracket_divergence_excluded=False,
+                             # #1523 (decision 2): centre-relative tail — p95(|delta - median|).
+                             # ALWAYS reported in the tail-breach reason string beside the
+                             # zero-anchored measure the gate reads; `fill_delta_tail_centered`
+                             # is what switches which of the two the gate CONSUMES, and it is
+                             # False by default so the deployed verdict is byte-identical.
+                             # Kept at the very end so every positional caller stays compatible.
+                             entry_fill_delta_p95_centered_ticks=None,
+                             exit_fill_delta_p95_centered_ticks=None,
+                             fill_delta_tail_centered=DEFAULT_FILL_DELTA_TAIL_CENTERED
+                             ) -> (str, str):
     """
     Convert accumulated fidelity counts into a fail-safe execution_status verdict.
 
@@ -1906,6 +1977,28 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
             # ONLY — the symmetric test is correct and deliberately untouched (a seat filling
             # far better than backtest is still unpredicted by the backtest, and certification
             # is a claim about predictiveness).
+            #
+            # #1523 (decision 3) — "should a symmetric fidelity test stand at all, given it
+            # fires 100% in the direction its own documentation says it exists to NOT catch?"
+            # SETTLED YES, but the justification is now measured rather than assumed, and it is
+            # NOT #1245's. #1245 kept the symmetric test while believing the favourable medians
+            # were real price improvement. #1524 measured the pairs and refuted that: on the
+            # production bench the SAME-LEG populations — the ones actually comparing two prices
+            # for the same exit event — sit at a median of 0.00t (TP/TP 427 pairs -0.00t, SL/SL
+            # 109 pairs -1.00t). Every favourable median came from rows where the two sides
+            # resolved DIFFERENT exits, where the delta is not a fill-price difference at all.
+            # There was never a fleet of seats filling 21 index points better than backtest.
+            #
+            # So this gate is a PREDICTIVENESS gate, stated deliberately: it asks "did the fill
+            # land where the backtest said it would", and a two-sided answer is the only honest
+            # one, because an unmodelled favourable divergence is exactly as much evidence that
+            # the backtest does not predict this seat as an unmodelled adverse one. It is NOT an
+            # adverse-slippage gate — adverse slippage is a strict subset of what it catches, and
+            # naming it that way is what made #1244's triage read 8-of-10 favourable breaches as
+            # a paradox. The remedy for a favourable breach is to find the divergence the model
+            # is missing (#1524's exclusion path), never to make the test one-sided: a one-sided
+            # test would certify a seat whose fills are wildly unpredicted so long as the surprise
+            # happened to pay, which is the winner's-curse hazard #835 built this gate against.
             return "adverse" if float(value) > 0 else "favorable"
 
         for _leg, _median_delta in (("entry", median_entry_fill_delta_ticks),
@@ -1948,10 +2041,29 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
         # outlier/linkage-artifact fill would exec_fail a clean-median seat. Below the floor the p95
         # remains recorded (result dict, entry/exit_fill_delta_p95_ticks) as a diagnostic — it is
         # simply not gated. The median gate above and coverage/unmatched-live gates already ran.
+        # #1523 (decision 2): which tail measure the gate CONSUMES. Default (False) is the
+        # zero-anchored p95 the gate has always read, so the deployed verdict is byte-identical.
+        # With --fill-delta-tail-centered the gate reads p95(|delta - median|) instead — genuinely
+        # independent of the centre the median gate above already owns and already returned on.
+        # The two differ by at most |median| <= max_fill_delta_ticks by the time this line is
+        # reachable, so this is a bounded re-anchoring, not an open-ended loosening; the measured
+        # production consequence is zero seats moved (see DEFAULT_FILL_DELTA_TAIL_CENTERED).
+        # NOTE the selection falls back to the zero-anchored value when the centred one is absent
+        # (a legacy caller that never passed it): a centred None must SKIP nothing the deployed
+        # gate would have caught, so the guard stays fail-closed on the evidence it does have.
         _tail_threshold = float(fill_delta_tail_mult) * float(max_fill_delta_ticks)
         _tail_active = matched >= int(fill_delta_tail_min_matched)
-        for _leg, _p95 in (("entry", entry_fill_delta_p95_ticks),
-                           ("exit", exit_fill_delta_p95_ticks)):
+        _tail_centered = bool(fill_delta_tail_centered)
+
+        def _tail_measure(_zero_anchored, _centered):
+            if _tail_centered and _centered is not None:
+                return _centered
+            return _zero_anchored
+
+        for _leg, _p95_zero, _p95_centered in (
+                ("entry", entry_fill_delta_p95_ticks, entry_fill_delta_p95_centered_ticks),
+                ("exit", exit_fill_delta_p95_ticks, exit_fill_delta_p95_centered_ticks)):
+            _p95 = _tail_measure(_p95_zero, _p95_centered)
             if _tail_active and _p95 is not None and float(_p95) > _tail_threshold:
                 # #1245: the p95 is taken over abs(x) (a MAGNITUDE tail, both directions), so it
                 # cannot assert "adverse". Report the two-sided tail and let the signed medians
@@ -1961,8 +2073,16 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                 _tail_dir = ("" if _tail_median is None
                              else f", median {float(_tail_median):+.2f}t "
                                   f"({_direction_word(_tail_median)})")
+                # #1523 (decision 2): report the OTHER tail measure beside the gating one, so the
+                # first question a triager asks of a tail breach — "is this just the centre?" —
+                # is answered on the line that failed the seat instead of needing a re-score.
+                _tail_other = (_p95_centered if not _tail_centered else _p95_zero)
+                _tail_other_label = ("centered" if not _tail_centered else "zero-anchored")
+                _tail_alt = ("" if _tail_other is None
+                             else f" [{_tail_other_label} {float(_tail_other):.2f}t]")
                 return ("exec_failed",
-                        f"exec_failed: {_leg} fill-delta p95 {float(_p95):.2f} ticks exceeds "
+                        f"exec_failed: {_leg} fill-delta p95 {float(_p95):.2f} ticks{_tail_alt} "
+                        f"exceeds "
                         f"{float(fill_delta_tail_mult):.1f}x band ({_tail_threshold:.1f}) over "
                         f"{matched} matched trade(s) — fat two-sided fill-delta tail"
                         f"{_tail_dir} (P&L-orthogonal "
@@ -3089,6 +3209,13 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             entry_fill_delta_p95_ticks=acc.get("entry_fill_delta_p95_ticks"),
             exit_fill_delta_p95_ticks=acc.get("exit_fill_delta_p95_ticks"),
             fill_delta_tail_mult=getattr(args, "fill_delta_tail_mult", DEFAULT_FILL_DELTA_TAIL_MULT),
+            # #1523 (decision 2): centre-relative tail. Always supplied (so the reason string can
+            # report it); only the flag decides whether the gate reads it instead of the
+            # zero-anchored p95 above.
+            entry_fill_delta_p95_centered_ticks=acc.get("entry_fill_delta_p95_centered_ticks"),
+            exit_fill_delta_p95_centered_ticks=acc.get("exit_fill_delta_p95_centered_ticks"),
+            fill_delta_tail_centered=bool(getattr(
+                args, "fill_delta_tail_centered", DEFAULT_FILL_DELTA_TAIL_CENTERED)),
             # #1166: raw medians for the auditable "(raw X)" rendering in breach reasons.
             median_entry_fill_delta_ticks_raw=acc.get("median_entry_fill_delta_ticks_raw"),
             median_exit_fill_delta_ticks_raw=acc.get("median_exit_fill_delta_ticks_raw"),
@@ -3166,6 +3293,11 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             # input, surfaced so a seat creeping toward the tail threshold is watchable in dry-runs.
             "entry_fill_delta_p95_ticks": acc.get("entry_fill_delta_p95_ticks"),
             "exit_fill_delta_p95_ticks": acc.get("exit_fill_delta_p95_ticks"),
+            # #1523 (decision 2): the centre-relative sibling, projection 1.
+            "entry_fill_delta_p95_centered_ticks": acc.get("entry_fill_delta_p95_centered_ticks"),
+            "exit_fill_delta_p95_centered_ticks": acc.get("exit_fill_delta_p95_centered_ticks"),
+            "fill_delta_tail_centered": bool(getattr(
+                args, "fill_delta_tail_centered", DEFAULT_FILL_DELTA_TAIL_CENTERED)),
             # #1393: this floor is diagnostic-only like #1178's tail floor (no DB column).
             # Its active state lets a deferred median breach be audited after the run.
             "fill_delta_median_min_matched": getattr(
@@ -3589,6 +3721,11 @@ def _historical_row_record(seat, result):
         # full #1244 run. The p95 pair below was already missing; add it with the new keys.
         "entry_fill_delta_p95_ticks": result.get("entry_fill_delta_p95_ticks"),
         "exit_fill_delta_p95_ticks": result.get("exit_fill_delta_p95_ticks"),
+        # #1523 (decision 2): the centre-relative sibling, projection 2 — heeding the warning
+        # directly above, which is why the print site can render it at all.
+        "entry_fill_delta_p95_centered_ticks": result.get("entry_fill_delta_p95_centered_ticks"),
+        "exit_fill_delta_p95_centered_ticks": result.get("exit_fill_delta_p95_centered_ticks"),
+        "fill_delta_tail_centered": result.get("fill_delta_tail_centered"),
         "fill_delta_median_min_matched": result.get("fill_delta_median_min_matched"),
         "median_gate_active": result.get("median_gate_active"),
         "median_exit_fill_delta_ticks_adj": result.get("median_exit_fill_delta_ticks_adj"),
@@ -3946,6 +4083,19 @@ def _parse_args(argv=None):
                              "worst fill at small N), so the tail check is a no-op (p95 recorded as a "
                              "diagnostic; median + coverage/unmatched-live gates still apply). "
                              "Default = 20.")
+    parser.add_argument("--fill-delta-tail-centered", action="store_true",
+                        dest="fill_delta_tail_centered",
+                        help="#1523 (decision 2): gate the #9b fill-delta TAIL guard on "
+                             "p95(|delta - median|) — dispersion around the SEAT'S OWN median — "
+                             "instead of the zero-anchored p95(|delta|), making the tail measure "
+                             "genuinely independent of the centre the median gate already owns. "
+                             "OFF by default: the median gate returns FIRST, so the tail guard is "
+                             "only reachable when |median| <= --max-fill-delta-ticks, which bounds "
+                             "the difference between the two measures to one band of a four-band "
+                             "threshold. Measured on production it moves ZERO seats. The centred "
+                             "p95 is recorded on BOTH paths regardless of this flag; flipping the "
+                             "default needs an FP/FN run against #1256's labeled corpus (#1246), "
+                             "never a graduation count.")
     parser.add_argument("--fill-delta-median-min-matched", type=int,
                         default=DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED,
                         dest="fill_delta_median_min_matched",
@@ -4627,10 +4777,16 @@ def main(argv=None):
                         f"|raw={result.get('median_exit_fill_delta_ticks_raw')} "
                         f"|anchored={result.get('median_exit_fill_delta_ticks_adj')} "
                         f"p95_entry={result.get('entry_fill_delta_p95_ticks')}"
-                        f"|raw={result.get('entry_fill_delta_p95_ticks_raw')} "
+                        f"|raw={result.get('entry_fill_delta_p95_ticks_raw')}"
+                        # #1523 (decision 2): the centre-relative tail on the fleet line. Without
+                        # it, "is this tail just the centre?" needs a re-score to answer; with it,
+                        # one nightly log read settles it for every seat at once.
+                        f"|centered={result.get('entry_fill_delta_p95_centered_ticks')} "
                         f"p95_exit={result.get('exit_fill_delta_p95_ticks')}"
                         f"|raw={result.get('exit_fill_delta_p95_ticks_raw')}"
-                        f"|anchored={result.get('exit_fill_delta_p95_ticks_adj')} "
+                        f"|anchored={result.get('exit_fill_delta_p95_ticks_adj')}"
+                        f"|centered={result.get('exit_fill_delta_p95_centered_ticks')} "
+                        f"tail_centered={result.get('fill_delta_tail_centered')} "
                         f"exit_adj_sel={result.get('n_exit_adj_selected')} "
                         f"scored_pairs={result.get('n_scored_pairs')} "
                         f"exit_model={result.get('exit_model_selected')} "
