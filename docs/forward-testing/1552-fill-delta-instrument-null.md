@@ -1,0 +1,157 @@
+# Is the entry fill-delta tail an instrument property? (#1552, epic #1095)
+
+**Date:** 2026-08-10 · **Verdict:** the hypothesis **fails its control**. Do not normalize the
+fill-delta gate by instrument on this evidence. One thing does stand independently, and it is
+arithmetic rather than statistical: a single absolute tick threshold is **23x** stricter on the
+bench's fastest instrument than on its slowest.
+
+## Why this was asked
+
+Since 2026-08-09 this epic has carried an unexplained blocker. The scored `exec_failed` fleet
+fails overwhelmingly on **entry fill-delta p95** — breaches at 56 / 71 / 107 / 135 / 139 / 147 /
+156 / 230 / 237 ticks against a 32-tick threshold — while the corresponding entry *medians* sit
+at −0.00 to −5.84 t. #1524 removed the exit-leg explanation, #1526 removed the direction-mixture
+explanation, #1543 removed the centre-confound explanation. The standing note read:
+
+> **Whatever explains that tail, it is not the direction mixture.**
+
+The candidate tested here: the gate's unit. `band_ticks` (8) and the tail threshold (`8 x 4.0` =
+32) are **absolute ticks**, applied identically to every instrument. A tick is a unit of price,
+not of execution quality — the same milliseconds between signal and fill buy a different number
+of ticks on NQ than on ZB. If the tail is made of that, then which archetypes can certify is
+decided by which instrument they name.
+
+## What the fleet looks like
+
+Production bench, ralph-discovery, `execution_verify.py --dry-run --include-failed
+--cross-seat-fills --dump-pairs` (70 seats, 1 verified / 16 exec_failed / 53 verifying — the
+same distribution #1543 reported), 1,003 scored pairs, every one mapped to an instrument:
+
+| inst | n | seats | ticks/min | med \|d_e\| | p95 \|d_e\| | tail >32t | 32t as minutes of movement |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| NQ | 252 | 11 | 46.0 | 16.8 | 138.1 | 33% | **0.70** |
+| MNQ | 328 | 4 | 44.0 | 34.4 | 205.8 | 52% | 0.73 |
+| GC | 105 | 7 | 10.0 | 13.2 | 86.6 | 28% | 3.20 |
+| YM | 81 | 3 | 9.0 | 5.3 | 46.8 | 7% | 3.56 |
+| PL | 18 | 4 | 9.0 | 0.0 | 15.5 | 0% | 3.56 |
+| SI | 59 | 6 | 8.0 | 2.5 | 29.5 | 3% | 4.00 |
+| MCL | 16 | 3 | 6.0 | 0.0 | 7.8 | 0% | 5.33 |
+| ES | 98 | 2 | 6.0 | 1.7 | 14.5 | 1% | 5.33 |
+| HG | 15 | 5 | 4.0 | 0.0 | 0.8 | 0% | 8.00 |
+| NG | 15 | 2 | 2.0 | 0.0 | 1.9 | 0% | **16.00** |
+
+(`ticks/min` = median non-zero 1-minute high−low range over the trailing ~90 days of the
+instrument's own stitched bars, in ticks. RTY/QM/ZB are below the 15-pair floor and are excluded
+from every statistic, not merely from this table.)
+
+Read naively that is a perfect story: the tail rate rises monotonically with tick-velocity, and
+regressing the per-instrument aggregates gives pearson +0.87. Entry *lateness* — the obvious
+rival explanation — is flat across the same instruments (median 14–52 s, with MNQ carrying the
+**lowest** lateness and the **highest** tail), so it is not simply that the bad instruments are
+executed more slowly.
+
+## The control, and what it did
+
+The story has a confound that the aggregate regression cannot see: **instrument is nested inside
+seat.** All 328 MNQ pairs come from 4 seats; all 98 ES pairs come from 2. "MNQ is worse than ES"
+and "these four seats are worse than those two" are the same observation until something
+separates them.
+
+`scripts/score_fill_delta_instrument_null.py` separates them with a **seat-level permutation
+null**: reassign whole seats to instrument-sized buckets at random — each seat's pairs stay
+together — and ask whether the observed between-instrument spread beats random bucketing of the
+same seats. A pair-level shuffle would be the wrong control; it destroys the seat clustering
+along with the labels and would declare almost any grouping significant.
+
+5,000 draws, all three available statistics reported (no statistic was selected after seeing its
+p-value):
+
+| statistic | observed spread | null median | null p95 | p |
+|---|---:|---:|---:|---:|
+| tail rate (>32t) | 0.5152 | 0.4615 | 0.5389 | **0.157** |
+| median \|d_e\| | 34.44 | 28.79 | 37.09 | **0.201** |
+| p95 \|d_e\| | 204.93 | 177.43 | 209.18 | **0.079** |
+
+**Nothing clears 0.05.** Randomly bucketing these same 70 seats into groups of these sizes
+routinely produces a between-group tail-rate spread of 0.46 — against the 0.52 the real
+instrument labels produce. On the evidence the bench has today, "the fill-delta tail is a
+property of the instrument" is not distinguishable from "a handful of seats are bad, and they
+happen to be on NQ and MNQ."
+
+### A methodological warning worth keeping
+
+The first run of this analysis used a seat→instrument map truncated to 80 rows, which silently
+dropped 483 of the 1,003 pairs — and reported **p = 0.0020** on the identical statistic. The
+truncation removed 7 of NQ's 11 seats and most of MNQ's pairs, leaving the surviving seats
+looking far more homogeneous within instrument than they are. A partial mapping does not weaken
+this measurement toward null; it can manufacture significance outright. The tool therefore
+counts and prints `unmapped=` on every run, and a run with a non-zero count should not be quoted.
+
+## #1246's guardrail says the same thing from the other side
+
+Scored against #1256's labeled corpus (1,160 labeled pairs), replacing the absolute 32t threshold
+with a per-instrument one at `k x ticks-per-minute`:
+
+| k | FRAME_OFFSET newly passing | GENUINE_SLIPPAGE newly passing | FRAME_OFFSET newly breaching | GENUINE_SLIPPAGE newly breaching |
+|---|---:|---:|---:|---:|
+| 1.0 | 11 | **10** | 59 | 82 |
+| 2.0 | 64 | **40** | 26 | 38 |
+
+Neither setting is clean. At `k=1.0` normalization makes the gate stricter almost everywhere and
+adds 59 FRAME_OFFSET breaches — frame offsets are exactly what a fill-*quality* gate should not
+fire on. At `k=2.0` it corrects 64 FRAME_OFFSET breaches but **stops catching 40 GENUINE_SLIPPAGE
+pairs** — real slippage the deployed gate catches today. Per #1246 the judgement is FP/FN, never
+a graduation count, and on that basis neither variant earns a default flip.
+
+## What does stand
+
+The strictness column is not a statistical claim and is unaffected by the null. Among the ten
+instruments with adequate evidence, one absolute 32-tick threshold demands that a fill land
+within **0.70 minutes** of ordinary movement on NQ and within **16.0 minutes** on NG — a **23x**
+range in what the gate actually asks for. Including the under-floor instruments it reaches 46x
+(ZB at 32.0). That is a property of the gate's design, visible without any hypothesis about the
+tail, and it cuts both ways: it is a false-positive pressure on the fast instruments and an
+equally real **fail-open** hole on the slow ones, where a genuinely bad fill would have to be
+enormous in the instrument's own terms before it registered.
+
+Whether that inequality should be corrected — and if so with what unit and what multiple — is
+the operator decision filed alongside this note. What this run establishes is that the fleet's
+current entry-tail distribution is **not** the evidence for it.
+
+## Reproducing
+
+```bash
+# on ralph-discovery, read-only, market hours are fine (nothing is persisted)
+cd ~/live/ralph-trades-v3/engine
+.venv/bin/python3 ../scripts/execution_verify.py --dry-run --include-failed \
+    --cross-seat-fills --dump-pairs --workers 8 > /tmp/pairs.log
+
+# seat -> instrument for EVERY bench seat (a truncated map invalidates the run; see above)
+psql -c "SELECT ls.id, i.symbol, i.tick_size FROM live_strategies ls
+           JOIN winners w ON ls.winner_id=w.id JOIN instruments i ON w.instrument_id=i.id
+          WHERE ls.role='bench'" -t -A -F',' > /tmp/seats.csv
+
+.venv/bin/python3 ../scripts/score_fill_delta_instrument_null.py measure-scale \
+    --seat-instrument /tmp/seats.csv \
+    --cache ~/live/ralph-trades-v3/engine/data/nt_exports/cache > /tmp/scale.csv
+
+.venv/bin/python3 ../scripts/score_fill_delta_instrument_null.py score /tmp/pairs.log \
+    --seat-instrument /tmp/seats.csv --scale /tmp/scale.csv --draws 5000
+
+.venv/bin/python3 ../scripts/score_fill_delta_instrument_null.py corpus \
+    ../scripts/__fixtures__/fidelity_corpus/corpus_2026-07-27_43seat.jsonl \
+    --seat-instrument /tmp/seats.csv --scale /tmp/scale.csv --multiple 2.0
+```
+
+**Operational note.** `--cross-seat-fills` is not optional. The nightly wrapper
+(`scripts/execution-verify-wrapper.sh`) passes it by default, and omitting it changes the live
+evidence pool from the winner-wide union to the seat's own fills: the same fleet drops from
+1,003 scored pairs and 16 `exec_failed` to 117 pairs and 0. A dump taken without it is not the
+production cohort and must not be compared against production verdicts.
+
+## Related
+
+- #1095 (epic) · #1552 (the operator decision this note supports)
+- #835 the fill-delta gate · #1174 its tail guard · #1246 the FP/FN guardrail · #1256 the corpus
+- #1523 / #1543 the centre confound · #1524 the bracket-outcome leg · #1525 / #1526 the
+  per-direction basis and the first null model (`scripts/score_basis_split_null.py`)
