@@ -58,8 +58,10 @@ THE FOUR DECISIONS (#1544 "Decide")
 4. MONEY-PATH SCOPE — `role='bench'` is a hard SQL predicate, not a flag: `live`,
    `grandfathered` and `test` seats are structurally unreachable, so no L3-monitored
    money-path seat can have its evidence epoch or verdict moved mid-flight. A seat with an
-   OPEN `live_positions` row is refused as well (the gotcha #83 analogue), and the guard is
-   re-asserted inside the UPDATE's own WHERE clause so a concurrent open cannot race it.
+   OPEN `live_positions` row is refused as well (the gotcha #83 analogue). Every guard is
+   re-asserted against a row-locked seat inside the UPDATE's own WHERE clause; the
+   open-position half is a check-at-time-of-write, NOT mutual exclusion — LOCK_SEAT_SQL
+   below states exactly why, and why the residual window is bounded and benign here.
    `quarantined` is out of scope: that is a T0 per-trade divergence signal, a different
    claim from a threshold gate, and it deserves its own adjudication.
 
@@ -126,6 +128,29 @@ SELECT ls.id,
    AND ls.execution_status = 'exec_failed'
    {seat_filter}
  ORDER BY ls.id
+"""
+
+#: Row lock taken before the guards are re-checked. It serializes this clear against every
+#: other writer of the SEAT row — the scorer's own `_persist`, the allocator, refresh_bench —
+#: so two processes cannot interleave a status change on the same seat.
+#:
+#: It does NOT make the open-position check atomic, and pretending otherwise would be worse
+#: than saying so: the executor does not lock `live_strategies` when it opens a position, so
+#: under READ COMMITTED a position inserted after this statement's snapshot is invisible to
+#: the `NOT EXISTS` below. The check is therefore check-at-time-of-write, not mutual
+#: exclusion. The residual race is bounded and benign by construction — a clear neither
+#: disables the seat nor touches the position, it only moves a verdict from `exec_failed` to
+#: `verifying` for the nightly scorer to recompute. Gotcha #83's actual harm (the executor
+#: stops monitoring a seat that still holds a position) cannot arise, because nothing here
+#: disables anything. Closing the window properly would require the position-opening path to
+#: take the same lock; that is a change to the money path and is deliberately not made here.
+LOCK_SEAT_SQL = """
+SELECT ls.id
+  FROM live_strategies ls
+ WHERE ls.id = :sid
+   AND ls.role = 'bench'
+   AND ls.execution_status = 'exec_failed'
+   FOR UPDATE
 """
 
 #: The clear. Every guard is re-asserted here so the write cannot land on a row that moved
@@ -434,6 +459,14 @@ def main(argv=None) -> int:
                 continue
 
             try:
+                # Lock the seat row first, then re-assert the guards against the locked row.
+                # A seat that moved out of the cohort between the candidate read and here
+                # returns no row — skip it rather than clearing a verdict we never graded.
+                if db.execute(text(LOCK_SEAT_SQL), {"sid": sid}).fetchone() is None:
+                    db.rollback()
+                    record["skip_reason"] = "seat left the cohort between read and write"
+                    rows.append(record)
+                    continue
                 db.execute(text(AUDIT_SQL), {
                     "sid": sid,
                     "winner_id": _row_get(seat, "winner_id"),

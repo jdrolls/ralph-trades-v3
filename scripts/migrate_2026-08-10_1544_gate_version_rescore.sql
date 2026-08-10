@@ -150,12 +150,28 @@ BEGIN
         RAISE EXCEPTION '#1544 FAILED — execution_verdict_rescore_audit missing (found %)', n_tbl;
     END IF;
 
-    SELECT count(*) INTO n_uniq FROM pg_indexes
-     WHERE tablename = 'execution_verdict_rescore_audit'
-       AND indexname = 'execution_verdict_rescore_audit_once_per_gate';
-    IF n_uniq <> 1 THEN
-        RAISE EXCEPTION '#1544 FAILED — one-shot unique index missing; without it the '
-                        're-score path has an unlimited retry budget (found %)', n_uniq;
+    -- Verify the CONSTRAINT, not the NAME. `CREATE UNIQUE INDEX IF NOT EXISTS` is a no-op
+    -- when an index of that name already exists — including a NON-unique one, or one over
+    -- different columns. A name-only check would then pass while the one-shot rule does not
+    -- exist at all, leaving the re-score path with the unlimited retry budget this whole
+    -- migration is meant to prevent. So assert uniqueness and the exact key columns, and do
+    -- not bind to the name: any index that enforces the rule satisfies it.
+    SELECT count(*) INTO n_uniq
+      FROM pg_index i
+      JOIN pg_class t ON t.oid = i.indrelid
+     WHERE t.relname = 'execution_verdict_rescore_audit'
+       AND i.indisunique
+       AND i.indnkeyatts = 2
+       AND (SELECT array_agg(a.attname::text ORDER BY a.attname)
+              FROM pg_attribute a
+             WHERE a.attrelid = t.oid AND a.attnum = ANY (i.indkey))
+           = ARRAY['live_strategy_id', 'superseded_gate_version'];
+    IF n_uniq < 1 THEN
+        RAISE EXCEPTION '#1544 FAILED — no UNIQUE index on '
+                        'execution_verdict_rescore_audit(live_strategy_id, superseded_gate_version). '
+                        'Without it the re-score path has an unlimited retry budget. '
+                        'A pre-existing index of the same NAME makes CREATE UNIQUE INDEX IF NOT '
+                        'EXISTS a silent no-op — drop it and re-run.';
     END IF;
 
     SELECT count(*) INTO n_unstamped FROM live_strategies

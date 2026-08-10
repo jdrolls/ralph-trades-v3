@@ -333,6 +333,24 @@ PY
     && pass "_persist still writes verdicts when the gate-version column is absent" \
     || fail "unmigrated persist broke: $NOSTAMP_OUT"
 
+# ── 9. the migration cannot be fooled into skipping the one-shot rule ─────────────────
+# `CREATE UNIQUE INDEX IF NOT EXISTS` is a silent no-op when an index of that NAME already
+# exists — including a NON-unique one. A name-only verification would pass while the
+# laundry-cycle brake did not exist at all. Reproduce that exact shape and require a RAISE.
+# (Cross-vendor review finding, PR #1550.)
+echo "── phase 6: the one-shot verification checks the constraint, not the name ──"
+# Rebuild the real objects (phase 5 dropped them), then degrade ONLY the index — the exact
+# state a hand-repaired or half-applied database can be left in.
+docker exec -i "$CONTAINER" psql -U ralph -d ralph -v ON_ERROR_STOP=1 -f /tmp/m.sql >/dev/null 2>&1
+psql_q "DROP INDEX execution_verdict_rescore_audit_once_per_gate;" >/dev/null
+psql_q "CREATE INDEX execution_verdict_rescore_audit_once_per_gate ON execution_verdict_rescore_audit (live_strategy_id, superseded_gate_version);" >/dev/null
+[ "$(psql_q "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relname='execution_verdict_rescore_audit_once_per_gate' AND i.indisunique;")" = "0" ] \
+    || fail "decoy setup did not actually remove uniqueness"
+DECOY_OUT="$(docker exec -i "$CONTAINER" psql -U ralph -d ralph -v ON_ERROR_STOP=1 -f /tmp/m.sql 2>&1)"
+echo "$DECOY_OUT" | grep -q 'no UNIQUE index' \
+    && pass "a same-named NON-unique index is caught, not silently accepted" \
+    || fail "migration accepted a decoy index: $(echo "$DECOY_OUT" | tail -3)"
+
 echo
 echo "── result: $PASS passed, $FAIL failed ──"
 [ "$FAIL" -eq 0 ] || exit 1
