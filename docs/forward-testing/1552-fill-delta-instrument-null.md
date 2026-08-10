@@ -44,8 +44,11 @@ same distribution #1543 reported), 1,003 scored pairs, every one mapped to an in
 instrument's own stitched bars, in ticks. RTY/QM/ZB are below the 15-pair floor and are excluded
 from every statistic, not merely from this table.)
 
-Read naively that is a perfect story: the tail rate rises monotonically with tick-velocity, and
-regressing the per-instrument aggregates gives pearson +0.87. Entry *lateness* — the obvious
+Read naively that is a compelling story: the tail rate tracks tick-velocity closely across the
+ten instruments above the pair floor — pearson **+0.880**, spearman **+0.879** on the
+per-instrument aggregates (the same for median |d_e|: +0.870 / +0.879). It is not strictly
+monotonic — MNQ out-tails the faster NQ, and SI out-tails the faster PL — but the ordering is
+close enough that eyeballing the table sells the conclusion. Entry *lateness* — the obvious
 rival explanation — is flat across the same instruments (median 14–52 s, with MNQ carrying the
 **lowest** lateness and the **highest** tail), so it is not simply that the bad instruments are
 executed more slowly.
@@ -71,6 +74,10 @@ p-value):
 | tail rate (>32t) | 0.5152 | 0.4615 | 0.5389 | **0.157** |
 | median \|d_e\| | 34.44 | 28.79 | 37.09 | **0.201** |
 | p95 \|d_e\| | 204.93 | 177.43 | 209.18 | **0.079** |
+
+The one place the null is *anti*-conservative works in the conclusion's favour: a draw in which
+fewer than two buckets clear the 15-pair floor scores a spread of 0, which deflates the null and
+makes significance easier to reach. The observed spread failed anyway.
 
 **Nothing clears 0.05.** Randomly bucketing these same 70 seats into groups of these sizes
 routinely produces a between-group tail-rate spread of 0.46 — against the 0.52 the real
