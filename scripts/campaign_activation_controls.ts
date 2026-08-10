@@ -134,6 +134,9 @@ function unavailableSnapshot(reason: string, partial: Partial<SloSnapshot> = {})
  *  producer. This reads that receipt rather than re-deriving verdicts, so the ledger cannot
  *  become the second source of truth this issue's non-goals forbid. */
 export function buildSloSnapshot(row: ReverseCheckReceiptRow | null, now: Date): SloSnapshot {
+  // An unreadable clock makes every age comparison NaN — and NaN fails BOTH the
+  // future and the stale test, so a receipt of any age would read fresh.
+  if (Number.isNaN(now.getTime())) return unavailableSnapshot('evaluation_clock_unreadable');
   if (!row) return unavailableSnapshot('no_reverse_check_receipt');
   const receiptId = typeof row.id === 'number' ? row.id : typeof row.id === 'string' && /^\d+$/.test(row.id) ? Number(row.id) : null;
   const runAt = typeof row.run_at === 'string' ? row.run_at : null;

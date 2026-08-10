@@ -36,6 +36,65 @@ PRODUCER_VERSION = "campaign-reverse-check/v1"
 # producer) cannot record an authority change with an empty evidence payload unnoticed.
 ACTIVATION_EVIDENCE_REQUIRED_KEYS = ("captured_at", "states_before", "campaign_health", "slo_snapshot")
 ACTIVATION_EVIDENCE_CONTRACT_SINCE = "2026-08-10T00:00:00Z"
+SLO_SNAPSHOT_SOURCE = "evidence_velocity_campaign_reverse_check_results"
+# Mirrors CAMPAIGN_ACTIVATION_MODES. Deliberately restated rather than imported: this
+# producer is the INDEPENDENT half, and a check that trusts the writer's own definition
+# of a valid payload cannot catch the writer.
+ACTIVATION_MODES = (
+    "catalog_report_only", "controller_observe_only", "controller_bounded_write",
+    "controller_full_campaign", "remediation_judge_observe_only", "auto_file",
+    "auto_patch_draft_pr", "auto_merge_classifier_infra", "auto_merge_sim_canary_executor",
+    "full_automatic_rollout",
+)
+
+
+def activation_evidence_gaps(transition: dict[str, Any]) -> list[str]:
+    """Grade a persisted transition against the evidence contract by VALUE, not by key
+    name. Mirrors activationEvidenceGaps in scripts/campaign_activation_controls.ts."""
+    keys = transition.get("evidence_keys")
+    if not isinstance(keys, list):
+        return ["evidence_keys_unreadable", *[f"missing:{key}" for key in ACTIVATION_EVIDENCE_REQUIRED_KEYS]]
+    gaps = [f"missing:{key}" for key in ACTIVATION_EVIDENCE_REQUIRED_KEYS if key not in keys]
+
+    if "captured_at" in keys and (transition.get("captured_at_type") != "string"
+                                  or parse_timestamp(transition.get("captured_at")) is None):
+        gaps.append("captured_at_not_timestamp")
+
+    if "campaign_health" in keys and transition.get("campaign_health_type") not in ("object", "null"):
+        gaps.append("campaign_health_not_object_or_null")
+
+    if "states_before" in keys:
+        modes = transition.get("states_before_modes")
+        length = transition.get("states_before_length")
+        if transition.get("states_before_type") != "array":
+            gaps.append("states_before_not_array")
+        elif (not isinstance(modes, list) or not isinstance(length, int) or isinstance(length, bool)
+              or length != len(ACTIVATION_MODES) or len(modes) != len(ACTIVATION_MODES)
+              or set(modes) != set(ACTIVATION_MODES)):
+            gaps.append("states_before_incomplete")
+
+    if "slo_snapshot" in keys:
+        snapshot = transition.get("slo_snapshot")
+        if not isinstance(snapshot, dict):
+            gaps.append("slo_snapshot_not_object")
+        else:
+            if not isinstance(snapshot.get("available"), bool):
+                gaps.append("slo_snapshot_missing_available")
+            if not isinstance(snapshot.get("reason"), str) or not snapshot.get("reason"):
+                gaps.append("slo_snapshot_missing_reason")
+            # Provenance is demanded only of a GREEN snapshot; an honest "unavailable"
+            # one is exactly what a disarm during a dead producer must be able to record.
+            if snapshot.get("available") is True:
+                if snapshot.get("source") != SLO_SNAPSHOT_SOURCE:
+                    gaps.append("slo_snapshot_source_unrecognised")
+                receipt_id = snapshot.get("receipt_id")
+                if not isinstance(receipt_id, int) or isinstance(receipt_id, bool) or receipt_id < 1:
+                    gaps.append("slo_snapshot_missing_receipt_id")
+                if parse_timestamp(snapshot.get("run_at")) is None:
+                    gaps.append("slo_snapshot_missing_run_at")
+                if not isinstance(snapshot.get("failing_checks"), list):
+                    gaps.append("slo_snapshot_missing_failing_checks")
+    return gaps
 
 
 def utc_now() -> datetime:
@@ -205,11 +264,7 @@ def evaluate_checks(
             if not isinstance(transition, dict):
                 activation_offenders.append({"id": None, "missing": ["unreadable_transition_row"]})
                 continue
-            keys = transition.get("evidence_keys")
-            observed = set(keys) if isinstance(keys, list) else set()
-            missing = [key for key in ACTIVATION_EVIDENCE_REQUIRED_KEYS if key not in observed]
-            if not isinstance(keys, list):
-                missing = ["evidence_keys_unreadable", *missing]
+            missing = activation_evidence_gaps(transition)
             if missing:
                 activation_offenders.append({"id": transition.get("id"), "mode": transition.get("mode"), "missing": missing})
         if activation_offenders:
@@ -388,7 +443,20 @@ SELECT jsonb_build_object(
       WHERE transitioned_at < timestamptz '2026-08-10T00:00:00Z'),
     'transitions', COALESCE((SELECT jsonb_agg(jsonb_build_object(
       'id', a.id, 'mode', a.mode,
-      'evidence_keys', COALESCE((SELECT jsonb_agg(k ORDER BY k) FROM jsonb_object_keys(a.evidence) AS k), '[]'::jsonb)
+      'evidence_keys', COALESCE((SELECT jsonb_agg(k ORDER BY k) FROM jsonb_object_keys(a.evidence) AS k), '[]'::jsonb),
+      -- Key NAMES prove nothing: a bypass writer can spell all four and store junk.
+      -- These are the VALUES the contract actually constrains.
+      'captured_at', a.evidence->>'captured_at',
+      'captured_at_type', jsonb_typeof(a.evidence->'captured_at'),
+      'campaign_health_type', jsonb_typeof(a.evidence->'campaign_health'),
+      'states_before_type', jsonb_typeof(a.evidence->'states_before'),
+      'states_before_length', CASE WHEN jsonb_typeof(a.evidence->'states_before')='array'
+        THEN jsonb_array_length(a.evidence->'states_before') END,
+      'states_before_modes', CASE WHEN jsonb_typeof(a.evidence->'states_before')='array' THEN
+        COALESCE((SELECT jsonb_agg(s->>'mode') FROM jsonb_array_elements(a.evidence->'states_before') s
+          WHERE jsonb_typeof(s)='object' AND jsonb_typeof(s->'mode')='string'
+            AND jsonb_typeof(s->'enabled')='boolean'), '[]'::jsonb) END,
+      'slo_snapshot', a.evidence->'slo_snapshot'
     ) ORDER BY a.id DESC) FROM activation_recent a), '[]'::jsonb)),
   'certificates', jsonb_build_object(
     'granting_event_count', (SELECT count(*)::int FROM granting_certificate_events),

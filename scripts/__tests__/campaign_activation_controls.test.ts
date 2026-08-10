@@ -381,3 +381,10 @@ describe('#1100 round-3 refutations', () => {
     expect(sloSnapshotBlockers(snapshot)).toEqual([]);
   });
 });
+
+test('an unreadable evaluation clock cannot make a receipt of any age read fresh', () => {
+  // NaN fails BOTH the future test and the stale test, so every comparison passes.
+  const snapshot = buildSloSnapshot(receipt(), new Date('not-a-date'));
+  expect(snapshot.available).toBe(false);
+  expect(snapshot.reason).toBe('evaluation_clock_unreadable');
+});
