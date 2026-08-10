@@ -190,6 +190,60 @@ def test_end_to_end_counting_sees_the_1539_drop(tmp_path):
     assert "SUMMARY:" in rendered
 
 
+def test_reconcile_flags_a_source_that_reached_buzz_with_no_audit_row():
+    # The #1549 shape, and the mirror image of #1539's: engine/tests published
+    # 31 fixture-date messages as scripts/post_market_audit.py while the #1335 DB
+    # guard correctly refused every alert_fires row.
+    rows = canary.reconcile({}, {"scripts/post_market_audit.py": 31})
+    orphaned = [row.source for row in rows if row.orphaned]
+    assert orphaned == ["scripts/post_market_audit.py"]
+    # An orphan is a bookkeeping defect, not a lost alert — it must never be
+    # scored as the #1539 shape, which is what the wrapper pages on.
+    assert [row for row in rows if row.missing] == []
+
+
+def test_orphaned_and_missing_are_mutually_exclusive_and_ignore_matched_sources():
+    rows = canary.reconcile({"matched": 4, "missing": 4}, {"matched": 4, "orphan": 4})
+    by_source = {row.source: row for row in rows}
+    assert by_source["matched"].missing is False and by_source["matched"].orphaned is False
+    assert by_source["missing"].missing is True and by_source["missing"].orphaned is False
+    assert by_source["orphan"].missing is False and by_source["orphan"].orphaned is True
+
+
+def test_orphans_sort_after_missing_so_a_truncated_report_still_leads_with_the_loss():
+    rows = canary.reconcile({"lost": 9}, {"orphan": 2})
+    assert [row.source for row in rows] == ["lost", "orphan"]
+
+
+def test_render_reports_orphans_as_warnings_not_alarms():
+    rows = canary.reconcile({}, {"scripts/post_market_audit.py": 31})
+    report = canary.ParityReport(window_start=0, window_end=3_600, rows=rows)
+    rendered = canary.render(report, as_json=False)
+    # The wrapper pages on `^🚨 ALARM: buzz-parity ` lines, so an orphan must not
+    # produce one — a stray test run is not worth a phone push.
+    assert "🚨 ALARM" not in rendered
+    assert (
+        "⚠️ WARN: buzz-parity-orphan source=scripts/post_market_audit.py telegram=0 buzz=31"
+        in rendered
+    )
+    assert "orphaned=1" in rendered
+
+
+def test_orphans_do_not_change_the_exit_status_contract():
+    rows = canary.reconcile({}, {"scripts/post_market_audit.py": 31})
+    report = canary.ParityReport(window_start=0, window_end=3_600, rows=rows)
+    assert report.alarms == []
+    assert [row.source for row in report.orphans] == ["scripts/post_market_audit.py"]
+
+
+def test_json_render_exposes_the_orphan_flag():
+    rows = canary.reconcile({"lost": 3}, {"orphan": 2})
+    report = canary.ParityReport(window_start=0, window_end=3_600, rows=rows)
+    payload = json.loads(canary.render(report, as_json=True))
+    flags = {row["source"]: (row["missing"], row["orphaned"]) for row in payload["sources"]}
+    assert flags == {"lost": (True, False), "orphan": (False, True)}
+
+
 def test_render_downgrades_alarms_to_warnings_on_a_truncated_walk():
     rows = canary.reconcile({"s": 5}, {})
     report = canary.ParityReport(window_start=0, window_end=3_600, rows=rows, truncated=True)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -127,3 +128,72 @@ def test_buzz_sink_failures_do_not_change_notify_return(monkeypatch):
         lambda *args, **kwargs: (_ for _ in ()).throw(OSError("missing sink")),
     )
     assert notify_module.notify("raises", "subject", "CRITICAL", "body", source="test") is True
+
+
+# The autouse fixture above stubs the dotenv fallback out, so hold a reference to
+# the real implementation for the #1549 cases that exercise it directly.
+_REAL_LOAD_TELEGRAM_ENVIRONMENT = notify_module._load_telegram_environment
+
+
+def _write_dotenv(tmp_path, monkeypatch, token="dotenv-production-token"):
+    """Point the chokepoint's dotenv fallback at a throwaway engine/.env."""
+    engine_dir = tmp_path / "engine"
+    engine_dir.mkdir()
+    (engine_dir / ".env").write_text(
+        f"TELEGRAM_BOT_TOKEN={token}\nTELEGRAM_CHAT_ID=99999\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(notify_module, "ENGINE_DIR", engine_dir)
+    monkeypatch.setattr(notify_module, "REPO_ROOT", tmp_path)
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
+    return engine_dir
+
+
+def test_dotenv_fallback_is_refused_under_pytest(tmp_path, monkeypatch):
+    """#1549: the dotenv fallback is what turns a test into a real Telegram.
+
+    A test that patches only its caller's module attribute leaves os.environ
+    empty, and this fallback then loads the box's production bot token — verified
+    on ralph-discovery, where a bare shell exports no credentials and the fallback
+    yielded a live 46-character token.
+    """
+    _write_dotenv(tmp_path, monkeypatch)
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_x.py::test_y (call)")
+    monkeypatch.delenv("RALPH_NOTIFY_ALLOW_PYTEST_DOTENV", raising=False)
+
+    _REAL_LOAD_TELEGRAM_ENVIRONMENT()
+
+    assert os.environ.get("TELEGRAM_BOT_TOKEN") is None
+    assert os.environ.get("TELEGRAM_CHAT_ID") is None
+
+
+def test_dotenv_fallback_still_loads_outside_pytest(tmp_path, monkeypatch):
+    _write_dotenv(tmp_path, monkeypatch)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    _REAL_LOAD_TELEGRAM_ENVIRONMENT()
+
+    assert os.environ["TELEGRAM_BOT_TOKEN"] == "dotenv-production-token"
+
+
+def test_dotenv_escape_hatch_re_enables_the_fallback_under_pytest(tmp_path, monkeypatch):
+    _write_dotenv(tmp_path, monkeypatch, token="explicitly-allowed")
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_x.py::test_y (call)")
+    monkeypatch.setenv("RALPH_NOTIFY_ALLOW_PYTEST_DOTENV", "1")
+
+    _REAL_LOAD_TELEGRAM_ENVIRONMENT()
+
+    assert os.environ["TELEGRAM_BOT_TOKEN"] == "explicitly-allowed"
+
+
+def test_a_test_that_exports_its_own_credentials_is_unaffected(tmp_path, monkeypatch):
+    # monkeypatch.setenv still wins: load_dotenv only ever used setdefault, and
+    # the pytest refusal happens before it, so an explicit test credential is the
+    # one the chokepoint sees either way.
+    _write_dotenv(tmp_path, monkeypatch)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-owned-token")
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_x.py::test_y (call)")
+
+    _REAL_LOAD_TELEGRAM_ENVIRONMENT()
+
+    assert os.environ["TELEGRAM_BOT_TOKEN"] == "test-owned-token"
