@@ -46,6 +46,7 @@ def _make_executor(strategies, md_bars):
     ex._stale_tick_suspect_contracts = set()
     ex._stale_tick_suspect_counts = {}
     ex._stale_tick_suspect_contract_counts = {}
+    ex._stale_tick_last_eval_utc = None
     ex._nt_contract_key_for_strategy = lambda s: f"{s.instrument_id.replace('.v.0', '')} 06-26"
     md = mock.MagicMock()
     md.is_ready.return_value = True
@@ -245,11 +246,12 @@ def _gate_settings(**overrides):
     return SimpleNamespace(**base)
 
 
-def _gate_executor(contract, *, suspect_contracts, probes_seen):
+def _gate_executor(contract, *, suspect_contracts, probes_seen, eval_age_s=0.0):
     ex = object.__new__(StrategyExecutor)
     ex._stale_tick_suspect_roots = {c.split(" ")[0] for c in suspect_contracts}
     ex._stale_tick_suspect_contracts = set(suspect_contracts)
     ex._stale_tick_suspect_contract_counts = {c: probes_seen for c in suspect_contracts}
+    ex._stale_tick_last_eval_utc = datetime.now(timezone.utc) - timedelta(seconds=eval_age_s)
     ex._nt_contract_key_for_strategy = lambda _s: contract
     return ex
 
@@ -259,6 +261,7 @@ def test_stale_tick_entry_gate_blocks_exact_suspect_contract_only():
     ex._stale_tick_suspect_roots = {"SI"}
     ex._stale_tick_suspect_contracts = {"SI 07-26"}
     ex._stale_tick_suspect_contract_counts = {"SI 07-26": 2}
+    ex._stale_tick_last_eval_utc = datetime.now(timezone.utc)
     strategy = SimpleNamespace(id=1, instrument_id="SI.v.0", live_instrument_id=None)
     # Fleet-wide scope so this test stays about CONTRACT matching, not #1437 scoping.
     with mock.patch("src.config.get_settings", return_value=_gate_settings(ralph_stale_tick_entry_gate_roots="*")):
@@ -273,6 +276,7 @@ def test_stale_tick_entry_gate_unresolved_contract_is_unknown_not_root_blocked()
     ex._stale_tick_suspect_roots = {"SI"}
     ex._stale_tick_suspect_contracts = set()
     ex._stale_tick_suspect_contract_counts = {}
+    ex._stale_tick_last_eval_utc = None
     ex._nt_contract_key_for_strategy = lambda _s: ""
     strategy = SimpleNamespace(id=1, instrument_id="SI.v.0", live_instrument_id=None)
     with mock.patch("src.config.get_settings", return_value=_gate_settings(ralph_stale_tick_entry_gate_roots="*")):
@@ -414,3 +418,135 @@ def test_entry_gate_cannot_reach_an_exit_or_a_flatten():
 
     flatten_src = inspect.getsource(StrategyExecutor._flatten_with_verify)
     assert "_stale_tick_entry_block" not in flatten_src
+
+
+def test_entry_gate_expires_a_verdict_nobody_reconfirmed(caplog):
+    """A suspect set from a detector run that stopped happening must not gate.
+
+    Cross-vendor review finding on PR #1536: the armed gate read a suspect set
+    that no longer had to be re-confirmed, so a wedged recovery loop could
+    phantom-disable a seat indefinitely (#476/#550 class).
+    """
+    fresh = _gate_executor("GC 08-26", suspect_contracts={"GC 08-26"}, probes_seen=3)
+    stale = _gate_executor(
+        "GC 08-26", suspect_contracts={"GC 08-26"}, probes_seen=3,
+        eval_age_s=ex_mod._STALE_TICK_EVAL_MAX_AGE_S + 1,
+    )
+    never = _gate_executor("GC 08-26", suspect_contracts={"GC 08-26"}, probes_seen=3)
+    never._stale_tick_last_eval_utc = None
+    strategy = SimpleNamespace(id=31, instrument_id="GC.v.0", live_instrument_id=None)
+    with caplog.at_level("WARNING"), \
+         mock.patch("src.config.get_settings", return_value=_gate_settings()):
+        assert fresh._stale_tick_entry_block(strategy) == "stale_tick_suspect"
+        assert stale._stale_tick_entry_block(strategy) is None
+        assert never._stale_tick_entry_block(strategy) is None
+    assert caplog.text.count("stale_tick_entry_gate_eval_stale") == 2
+
+
+def test_heartbeat_query_failure_clears_standing_suspects():
+    """Fail-open: a DB error must drop the suspect set, not freeze it armed."""
+    now = datetime.now(timezone.utc)
+    ex = _make_executor(
+        [SimpleNamespace(instrument_id="GC.v.0")],
+        {"GC.v.0": now - timedelta(seconds=5)},
+    )
+    rows = [_row("GC 06-26", now - timedelta(seconds=300))]
+    _run(ex, rows)
+    _run(ex, rows)
+    assert ex._stale_tick_suspect_contracts == {"GC 06-26"}
+
+    @contextlib.contextmanager
+    def _boom():
+        raise RuntimeError("db down")
+        yield  # pragma: no cover
+
+    _run(ex, rows=[], get_db=_boom)
+    assert ex._stale_tick_suspect_contracts == set()
+    assert ex._stale_tick_suspect_contract_counts == {}
+    assert ex._stale_tick_last_eval_utc is None
+    strategy = SimpleNamespace(id=32, instrument_id="GC.v.0", live_instrument_id=None)
+    ex._nt_contract_key_for_strategy = lambda _s: "GC 06-26"
+    with mock.patch("src.config.get_settings", return_value=_gate_settings()):
+        assert ex._stale_tick_entry_block(strategy) is None
+
+
+def test_disabled_detector_and_empty_seat_list_clear_standing_suspects():
+    now = datetime.now(timezone.utc)
+    for disable_via in ("detection_off", "no_strategies"):
+        ex = _make_executor(
+            [SimpleNamespace(instrument_id="GC.v.0")],
+            {"GC.v.0": now - timedelta(seconds=5)},
+        )
+        rows = [_row("GC 06-26", now - timedelta(seconds=300))]
+        _run(ex, rows)
+        assert ex._stale_tick_suspect_contracts == {"GC 06-26"}, disable_via
+
+        settings = SimpleNamespace(
+            ralph_stale_tick_detection_enabled=(disable_via != "detection_off"),
+            ralph_stale_tick_nt_threshold_seconds=60.0,
+            ralph_stale_tick_ibkr_fresh_max_age_seconds=60.0,
+            ralph_stale_tick_persistence_probes=2,
+        )
+        if disable_via == "no_strategies":
+            ex.strategies = []
+        with mock.patch.object(ex_mod, "get_db", _fake_get_db(rows)), \
+             mock.patch("src.config.get_settings", return_value=settings), \
+             mock.patch("src.live._alert_dedup.should_fire", mock.AsyncMock(return_value=True)):
+            asyncio.run(ex._check_stale_ticks())
+        assert ex._stale_tick_suspect_contracts == set(), disable_via
+        assert ex._stale_tick_last_eval_utc is None, disable_via
+
+
+def test_malformed_wildcard_scope_does_not_silently_go_fleet_wide():
+    """`*` is a TOKEN, not a substring — "GC,*oops" must stay metals-only.
+
+    Cross-vendor review finding on PR #1536: substring matching turned any typo
+    containing an asterisk into a fleet-wide arming.
+    """
+    scope = "GC,*oops"
+    es = _gate_executor("ES 09-26", suspect_contracts={"ES 09-26"}, probes_seen=2)
+    gc = _gate_executor("GC 08-26", suspect_contracts={"GC 08-26"}, probes_seen=2)
+    es_strategy = SimpleNamespace(id=41, instrument_id="ES.v.0", live_instrument_id=None)
+    gc_strategy = SimpleNamespace(id=42, instrument_id="GC.v.0", live_instrument_id=None)
+    with mock.patch(
+        "src.config.get_settings",
+        return_value=_gate_settings(ralph_stale_tick_entry_gate_roots=scope),
+    ):
+        assert es._stale_tick_entry_block(es_strategy) is None
+        assert gc._stale_tick_entry_block(gc_strategy) == "stale_tick_suspect"
+
+
+def test_settings_missing_new_attrs_fall_back_to_the_shipped_defaults():
+    """Pinned, deliberate behaviour for a settings object predating #1437.
+
+    `enabled` absent -> never gates (the gate cannot arm itself). `enabled` set
+    but `roots`/`persistence` absent -> the SHIPPED defaults apply (metals-only,
+    2 probes), so a partial settings shape can never be WIDER than production.
+    """
+    strategy = SimpleNamespace(id=51, instrument_id="GC.v.0", live_instrument_id=None)
+
+    gc = _gate_executor("GC 08-26", suspect_contracts={"GC 08-26"}, probes_seen=2)
+    with mock.patch("src.config.get_settings", return_value=SimpleNamespace()):
+        assert gc._stale_tick_entry_block(strategy) is None  # enabled absent -> off
+
+    gc = _gate_executor("GC 08-26", suspect_contracts={"GC 08-26"}, probes_seen=2)
+    with mock.patch(
+        "src.config.get_settings",
+        return_value=SimpleNamespace(ralph_stale_tick_entry_gate_enabled=True),
+    ):
+        assert gc._stale_tick_entry_block(strategy) == "stale_tick_suspect"
+
+    es = _gate_executor("ES 09-26", suspect_contracts={"ES 09-26"}, probes_seen=2)
+    es_strategy = SimpleNamespace(id=52, instrument_id="ES.v.0", live_instrument_id=None)
+    with mock.patch(
+        "src.config.get_settings",
+        return_value=SimpleNamespace(ralph_stale_tick_entry_gate_enabled=True),
+    ):
+        assert es._stale_tick_entry_block(es_strategy) is None  # never wider than default
+
+    one_probe = _gate_executor("GC 08-26", suspect_contracts={"GC 08-26"}, probes_seen=1)
+    with mock.patch(
+        "src.config.get_settings",
+        return_value=SimpleNamespace(ralph_stale_tick_entry_gate_enabled=True),
+    ):
+        assert one_probe._stale_tick_entry_block(strategy) is None  # default 2 probes

@@ -373,6 +373,13 @@ def _compute_real_balance_stale(
 # settings.ralph_firm_floor_snapshot_max_age_seconds at call time.
 NT_SNAPSHOT_STALENESS_SECONDS = 900.0
 
+# #1437: how long an armed stale-tick entry gate may act on the last completed
+# detector evaluation. `_check_stale_ticks` runs once per recovery cycle (~60s in
+# production), so five missed cycles expire the verdict and the gate fails OPEN.
+# Without this, a wedged recovery loop would freeze the last suspect set forever
+# and silently phantom-disable every seat on those contracts.
+_STALE_TICK_EVAL_MAX_AGE_S = 300.0
+
 
 def _compute_snapshot_stale(
     snapshot_received_at: Optional[datetime],
@@ -1326,6 +1333,9 @@ class StrategyExecutor:
         # #571's alert guard does) would let a single-probe blip block a live
         # entry — the safety property #1437's body assumed was already in force.
         self._stale_tick_suspect_contract_counts: dict[str, int] = {}
+        # #1437: when the last COMPLETED detector evaluation ran. The armed gate
+        # refuses to act on a verdict older than _STALE_TICK_EVAL_MAX_AGE_S.
+        self._stale_tick_last_eval_utc: Optional[datetime] = None
 
         # V4.1.28 (issue #102): Follower-divergence alert dedup keyed by
         # (strategy_id, follower_account); 5-min window matches sim mismatch.
@@ -2710,10 +2720,23 @@ class StrategyExecutor:
             )
             return ""
 
+    def _clear_stale_tick_suspects(self) -> None:
+        """Drop every standing stale-tick suspect and invalidate the eval clock.
+
+        #1437 fail-open: an armed gate must never block an entry on evidence the
+        current cycle could not re-confirm. Every ``_check_stale_ticks`` path that
+        returns without completing an evaluation calls this.
+        """
+        self._stale_tick_suspect_roots = set()
+        self._stale_tick_suspect_contracts = set()
+        self._stale_tick_suspect_counts = {}
+        self._stale_tick_suspect_contract_counts = {}
+        self._stale_tick_last_eval_utc = None
+
     def _stale_tick_entry_block(self, strategy: "LiveStrategy") -> Optional[str]:
         """ARMED (#1437) pre-entry gate for proven stale NT tick clocks (#904).
 
-        Four independent conditions must ALL hold before a new entry is blocked:
+        Five independent conditions must ALL hold before a new entry is blocked:
 
           1. ``ralph_stale_tick_entry_gate_enabled`` (default True since #1437).
           2. The seat's traded NT contract RESOLVES. Missing heartbeat or an
@@ -2724,7 +2747,10 @@ class StrategyExecutor:
              for ``ralph_stale_tick_persistence_probes`` consecutive probes. #571
              applied persistence to the ALERT only; an armed gate needs it too,
              or a single-probe blip can block a live entry.
-          4. The contract's root is in ``ralph_stale_tick_entry_gate_roots``
+          4. The suspect set comes from a RECENT evaluation
+             (``_STALE_TICK_EVAL_MAX_AGE_S``). If ``_check_stale_ticks`` stopped
+             running, the last verdict expires instead of gating forever.
+          5. The contract's root is in ``ralph_stale_tick_entry_gate_roots``
              (default ``GC,MGC``). An out-of-scope root stays observe-only and
              logs ``stale_tick_entry_gate_would_block`` — the per-ENTRY would-be
              block rate #1437 asks for, which a per-probe alarm count cannot give.
@@ -2767,14 +2793,32 @@ class StrategyExecutor:
             )
             return None
 
-        # (4) Scope — metals-first arming; every other root stays observe-only.
+        # (4) Evaluation freshness — a verdict nobody re-confirmed expires.
+        last_eval = getattr(self, "_stale_tick_last_eval_utc", None)
+        eval_age = None if last_eval is None else (
+            datetime.now(timezone.utc) - last_eval
+        ).total_seconds()
+        if eval_age is None or eval_age > _STALE_TICK_EVAL_MAX_AGE_S:
+            log.warning(
+                "stale_tick_entry_gate_eval_stale: strategy_id=%d nt_contract=%s eval_age=%s "
+                "max=%.0fs — entry ALLOWED (no fresh detector verdict to gate on)",
+                strategy.id, contract,
+                "never" if eval_age is None else "%.0fs" % eval_age,
+                _STALE_TICK_EVAL_MAX_AGE_S,
+            )
+            return None
+
+        # (5) Scope — metals-first arming; every other root stays observe-only.
+        #     `*` is a TOKEN, not a substring: "GC,*oops" must not silently go
+        #     fleet-wide (cross-vendor review finding on PR #1536).
         from src.live.stale_tick_detector import normalize_root
-        scope = {
-            normalize_root(part)
+        scope_tokens = [
+            part.strip()
             for part in str(scope_raw or "").replace(";", ",").split(",")
             if part.strip()
-        }
-        fleet_wide = (not scope) or ("*" in str(scope_raw or ""))
+        ]
+        scope = {normalize_root(part) for part in scope_tokens}
+        fleet_wide = (not scope_tokens) or ("*" in scope_tokens)
         root = normalize_root(contract)
         instrument = strategy.live_instrument_id or strategy.instrument_id
         if not fleet_wide and root not in scope:
@@ -6758,21 +6802,29 @@ class StrategyExecutor:
         against the executor's OWN live IBKR bar freshness. When NT's tick clock
         for an instrument is frozen (older than the threshold) WHILE the IBKR feed
         for it is proven-live, the NT feed is suspect and any fill it produces may
-        be stale (the 2026-06-10/06-11 GC incident class). Fire an observe-only
-        alarm — this does NOT gate or disable anything (entry-gating is a deferred
-        follow-up per #571). The pure decision lives in stale_tick_detector so it
-        unit-tests without the executor stack.
+        be stale (the 2026-06-10/06-11 GC incident class). Fires the alarm and, since
+        #1437, publishes the suspect set the ARMED entry gate reads. The pure
+        decision lives in stale_tick_detector so it unit-tests without the
+        executor stack.
 
         FAIL-SAFE (ISC-4): a MISSING NT heartbeat is UNKNOWN, never stale — an
         empty heartbeat table (before the NT addon is deployed) yields ZERO
         alarms. Only a heartbeat that EXISTS and is old, with a proven-fresh IBKR
         reference, alarms.
+
+        FAIL-OPEN (#1437): every path that returns WITHOUT a completed evaluation
+        first clears the suspect set. Once the gate is armed, a suspect set left
+        standing by a DB error / disabled detector / empty seat list would keep
+        blocking entries from evidence nobody re-confirmed — the phantom-disable
+        class (#476/#550). No fresh evaluation means no gating, never stale gating.
         """
         from src.config import get_settings
         settings = get_settings()
         if not getattr(settings, "ralph_stale_tick_detection_enabled", True):
+            self._clear_stale_tick_suspects()
             return
         if not self.strategies:
+            self._clear_stale_tick_suspects()
             return
 
         nt_threshold = float(getattr(settings, "ralph_stale_tick_nt_threshold_seconds", 60.0))
@@ -6814,6 +6866,7 @@ class StrategyExecutor:
             ibkr_last_bar_utc[detector_key] = ts
 
         if not ibkr_last_bar_utc:
+            self._clear_stale_tick_suspects()
             return
 
         # 2) Latest NT heartbeat per instrument (bounded to a recent window so the
@@ -6836,8 +6889,11 @@ class StrategyExecutor:
                 nt_last_tick_utc[row.instrument] = row.last_tick_utc
         except Exception as e:
             # No heartbeat data (table absent / empty / query error) → nothing to
-            # attribute. Fail-safe silence: never fabricate a stale finding.
+            # attribute. Fail-safe silence: never fabricate a stale finding, and
+            # (#1437) drop any standing suspect so the armed gate cannot keep
+            # blocking entries off evidence this cycle could not re-confirm.
             log.debug("stale_tick_heartbeat_query_failed: %s", str(e))
+            self._clear_stale_tick_suspects()
             return
 
         # 3) Pure detection.
@@ -6852,11 +6908,10 @@ class StrategyExecutor:
             instrument_nt_contracts=instrument_nt_contracts,
         )
         if not findings:
-            # Clear any prior suspect set — the feed recovered.
-            self._stale_tick_suspect_roots = set()
-            self._stale_tick_suspect_contracts = set()
-            self._stale_tick_suspect_counts = {}
-            self._stale_tick_suspect_contract_counts = {}
+            # Clear any prior suspect set — the feed recovered. This IS a completed
+            # evaluation, so re-stamp the freshness clock the armed gate reads.
+            self._clear_stale_tick_suspects()
+            self._stale_tick_last_eval_utc = datetime.now(timezone.utc)
             return
 
         # Expose suspect roots/contracts for the default-OFF #904 entry gate.
@@ -6895,6 +6950,10 @@ class StrategyExecutor:
             self._stale_tick_suspect_contract_counts[contract] = (
                 self._stale_tick_suspect_contract_counts.get(contract, 0) + 1
             )
+
+        # Completed evaluation — the armed gate may act on this suspect set until
+        # it goes stale (_STALE_TICK_EVAL_MAX_AGE_S).
+        self._stale_tick_last_eval_utc = datetime.now(timezone.utc)
 
         from src.live._alert_dedup import should_fire
 
