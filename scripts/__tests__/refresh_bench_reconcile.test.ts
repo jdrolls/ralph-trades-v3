@@ -301,6 +301,43 @@ describe('#1555 reconcile never disables a seat on a non-bench sim account', () 
     ]);
   });
 
+  test('a verification-PINNED seat on a non-bench account is reported, and still never disabled', () => {
+    // The pin is a reason not to DISABLE, not a reason not to MENTION. Before the fix
+    // the pin skip ran ahead of the non-bench check and this row vanished from both lists.
+    const plan = planReconcile([], [
+      ls({ winner_id: 'PINNED_NON_BENCH', sim_account_id: 24, sim_account_role: 'copy_master', verification_pin: true }),
+      ls({ winner_id: 'PINNED_NULL_ROLE', sim_account_id: 25, sim_account_role: null, verification_pin: true }),
+    ]);
+    expect(plan.lsDisablePairs).toEqual([]);
+    expect(plan.nonBenchAccountAnomalies).toEqual([
+      { winner_id: 'PINNED_NON_BENCH', sim_account_id: 24, sim_account_role: 'copy_master' },
+      { winner_id: 'PINNED_NULL_ROLE', sim_account_id: 25, sim_account_role: null },
+    ]);
+  });
+
+  test('a verification-PINNED seat on a bench account stays silent, as before #1555', () => {
+    // The complement: pinned BENCH seats are intentional operator state, not anomalies.
+    const plan = planReconcile([], [ls({ winner_id: 'PINNED_BENCH', sim_account_id: 9, verification_pin: true })]);
+    expect(plan.lsDisablePairs).toEqual([]);
+    expect(plan.nonBenchAccountAnomalies).toEqual([]);
+  });
+
+  test('every withheld non-bench row lands in exactly one list, whatever else is true of it', () => {
+    // Sweep the reasons a row might be withheld from disable — pinned, enrolled, both,
+    // neither — and assert a non-bench row is reported in all four.
+    for (const pin of [false, true]) {
+      for (const enrolled of [false, true]) {
+        const ftbRows = enrolled
+          ? [ftb({ id: 1, winner_id: 'W', firm: 'tradeify', sim_account_id: 24, status: 'testing' })] : [];
+        const plan = planReconcile(ftbRows, [
+          ls({ winner_id: 'W', sim_account_id: 24, sim_account_role: 'copy_master', verification_pin: pin }),
+        ]);
+        expect(plan.lsDisablePairs).toEqual([]);
+        expect(plan.nonBenchAccountAnomalies).toHaveLength(1);
+      }
+    }
+  });
+
   test('an enrolled seat on a BENCH account stays absent from both lists', () => {
     // The healthy steady state: enrolled, on a bench account, nothing to say about it.
     const plan = planReconcile(
