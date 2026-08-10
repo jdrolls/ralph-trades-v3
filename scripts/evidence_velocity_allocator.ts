@@ -96,7 +96,31 @@ export type CatalogTarget = {
   edge_health: number;
   execution_health: number;
   near_certified_depth: number;
+  /**
+   * #1555 — THE definition of "a current lane for this exact target": an enabled
+   * `role='bench'` `live_strategies` row, ON A `role='bench'` SIM ACCOUNT, whose
+   * (winner_id, sim_account_id) pair carries an ACTIVE (`testing`|`graduated`)
+   * `forward_test_bench` enrollment. The active enrollment is what supplies the
+   * evidence epoch (`ftb.enrolled_at`), so a row without one bears no attributable
+   * evidence; and a seat on an account `availableAccounts` can never hand out is not
+   * this planner's lane at all. The catalog-side count and the seat query apply that
+   * same predicate, so `current_lanes` and the seat list are like-with-like.
+   *
+   * The seat query deliberately does NOT carry the sim-account scope: an enrolled seat
+   * that drifts onto a non-bench account must surface as `derivation_mismatch` and
+   * freeze the target, not vanish silently from the plan's action list.
+   */
   current_lanes: number;
+  /**
+   * #1555 — the same population WITHOUT the enrollment filter: every enabled bench
+   * `live_strategies` row mapped to this target, whether or not it is evidence-bearing.
+   * This is the pre-#1555 meaning of `current_lanes`, retained as a distinct field so
+   * the gap between the two ledgers stays visible instead of being erased by the join.
+   * `occupancy_lanes > current_lanes` means at least one enabled bench row on this
+   * target has no active enrollment — the recurring two-ledger defect that
+   * `refresh_bench.ts reconcile` owns the repair for.
+   */
+  occupancy_lanes: number;
   low_frequency: boolean;
   certificate_current_exact: boolean;
   inherited_same_fingerprint: boolean;
@@ -274,6 +298,49 @@ function compareTargets(a: CatalogTarget, b: CatalogTarget, candidates: Map<stri
     a.archetype_key.localeCompare(b.archetype_key) || a.target_id.localeCompare(b.target_id);
 }
 
+/**
+ * #1555 — the single definition of "the two ledgers disagree about this target".
+ *
+ * `lane_ledger_divergence` names a disagreement between the BENCH ledger
+ * (`forward_test_bench`) and the LIVE ledger (`live_strategies`). There are exactly
+ * two shapes of it, and both must freeze the target:
+ *
+ *  1. `derivation_mismatch` — the catalog-side lane count and the seat list disagree.
+ *     Both now apply the same predicate (an enabled bench row WITH an active
+ *     enrollment), so this is a should-never-fire invariant guard rather than the
+ *     nightly-firing condition it was before #1555. It stays because the two queries
+ *     still attribute seats to targets by different routes (a correlated subquery vs.
+ *     a `LIMIT 1` LATERAL), and a future catalog carrying two targets that share an
+ *     archetype_key would surface exactly here.
+ *
+ *  2. `enrollment_orphan` — an enabled bench `live_strategies` row mapped to this
+ *     target has NO active `forward_test_bench` enrollment. Before #1555 this was
+ *     caught only INCIDENTALLY, as the mismatch the missing join produced; adding the
+ *     join without this clause would have silently retired the protection. The row is
+ *     real: it holds a bench sim account and the live executor still trades it, but it
+ *     carries no evidence epoch, so no evidence can be attributed to it. Repair is
+ *     owned by `bun scripts/refresh_bench.ts reconcile` (its `lsDisablePairs` plan is
+ *     this exact set), NOT by this planner.
+ *
+ * Because `occupancy_lanes` counts a superset of `current_lanes`, every target the
+ * pre-#1555 check froze is still frozen here: an orphan makes
+ * `occupancy_lanes > current_lanes` fire clause 2, and with no orphan the two counts
+ * are equal, so the old `seats !== occupancy` inequality reappears as clause 1.
+ * Nothing that BLOCKED before can now silently pass.
+ */
+export function laneLedgerDivergence(
+  target: Pick<CatalogTarget, 'current_lanes' | 'occupancy_lanes'>,
+  seatCount: number,
+): 'derivation_mismatch' | 'enrollment_orphan' | null {
+  if (seatCount !== target.current_lanes) return 'derivation_mismatch';
+  // Fail closed on a malformed/absent occupancy count rather than reading it as "no
+  // orphans": a missing column must never be the reason a target looks healthy.
+  // Exact inequality, not `>`: occupancy counts a superset of the enrolled population,
+  // so occupancy < current is impossible and means one of the two counts is wrong.
+  if (!Number.isInteger(target.occupancy_lanes) || target.occupancy_lanes !== target.current_lanes) return 'enrollment_orphan';
+  return null;
+}
+
 /** Allocates at most four lanes with global winner/account uniqueness and explicit empties. */
 export function allocateTargets(input: PlannerInput, freshness = assessFreshness(input.freshness, input.input_as_of)): TargetAllocation[] {
   const byTarget = new Map<string, Candidate[]>();
@@ -293,12 +360,11 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
     const allocation = allocations.get(target.target_id)!;
     const current = activeSeats.filter((seat) => seat.target_id === target.target_id)
       .sort((a, b) => a.id - b.id);
-    if (current.length !== target.current_lanes) {
-      // #1099: the two derivations of "current lanes for this exact target"
-      // disagree (the catalog-side count omits the forward_test_bench join the
-      // seat query requires), so this target's occupancy is unknown. Freeze
-      // only this target — aborting the planner took the whole nightly observe
-      // plan down for every target for 8 days.
+    if (laneLedgerDivergence(target, current.length) !== null) {
+      // #1099/#1555: the bench ledger (forward_test_bench) and the live ledger
+      // (live_strategies) disagree about this target's seats, so its occupancy is
+      // unknown. Freeze only this target — aborting the planner took the whole
+      // nightly observe plan down for every target for 8 days.
       laneLedgerDivergent.add(target.target_id);
       allocation.blockers.push('lane_ledger_divergence');
       continue;
@@ -736,11 +802,33 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
     COALESCE(av.pooled_matched,0)::int AS pooled_matched,COALESCE(av.verified_seats,0)::int AS verified_seats,
     (av.status='archetype_verified' AND av.lifecycle_status='certified') AS certificate_current_exact,
     (t.lifecycle_status='inherited') AS inherited_same_fingerprint,av.source_run_at::text AS verifier_as_of,
+    -- #1555: current_lanes counts EVIDENCE-BEARING lanes — the forward_test_bench
+    -- join below is the same INNER join the seat query applies, so the two
+    -- derivations of "a current lane for this exact target" are like-with-like.
+    -- Without it this side counted an enabled bench row with no active enrollment
+    -- while the seat side dropped it, and allocateTargets froze the target on the
+    -- resulting mismatch every night.
+    -- The sim_accounts.role='bench' scope is the SAME predicate availableAccounts uses
+    -- below. A seat the bench planner could never own is not a bench lane: production
+    -- carries one enabled role='bench' row on a copy_master account that feeds a live
+    -- Tradeify eval, and counting it as occupancy is what made that target look divergent.
     COALESCE((SELECT count(*) FROM live_strategies cls JOIN winners cw ON cw.id=cls.winner_id
+      JOIN sim_accounts csa ON csa.id=cls.sim_account_id AND csa.role='bench'
+      JOIN forward_test_bench cftb ON cftb.winner_id=cls.winner_id AND cftb.sim_account_id=cls.sim_account_id
+        AND cftb.status IN ('testing','graduated')
       JOIN archetype_verdicts cav ON cav.archetype_key=cls.archetype_key AND cav.key_schema_version=t.key_schema_version
         AND cav.execution_fingerprint=t.execution_fingerprint AND cav.fingerprint_schema_version=t.fingerprint_schema_version
       WHERE cls.role='bench' AND cls.is_enabled=true AND cls.archetype_key=t.archetype_key
-        AND cw.strategy_type_id=t.strategy_type_id AND cw.instrument_id=t.instrument_id),0)::int AS current_lanes
+        AND cw.strategy_type_id=t.strategy_type_id AND cw.instrument_id=t.instrument_id),0)::int AS current_lanes,
+    -- #1555: the identical population WITHOUT the enrollment filter. Keeping the
+    -- pre-#1555 count as its own column is what stops the join above from silently
+    -- erasing the orphaned-row detection the mismatch used to provide incidentally.
+    COALESCE((SELECT count(*) FROM live_strategies ols JOIN winners ow ON ow.id=ols.winner_id
+      JOIN sim_accounts osa ON osa.id=ols.sim_account_id AND osa.role='bench'
+      JOIN archetype_verdicts oav ON oav.archetype_key=ols.archetype_key AND oav.key_schema_version=t.key_schema_version
+        AND oav.execution_fingerprint=t.execution_fingerprint AND oav.fingerprint_schema_version=t.fingerprint_schema_version
+      WHERE ols.role='bench' AND ols.is_enabled=true AND ols.archetype_key=t.archetype_key
+        AND ow.strategy_type_id=t.strategy_type_id AND ow.instrument_id=t.instrument_id),0)::int AS occupancy_lanes
     FROM archetype_catalog_targets t LEFT JOIN archetype_verdicts av ON av.archetype_key=t.archetype_key
       AND av.key_schema_version=t.key_schema_version AND av.execution_fingerprint=t.execution_fingerprint
       AND av.fingerprint_schema_version=t.fingerprint_schema_version
@@ -807,7 +895,7 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
       opportunity_rate: usableVelocity, edge_health: row.candidate_supply > 0 ? edgeMapped.length / row.candidate_supply : 0,
       execution_health: row.verifier_as_of && edgeMapped.some((candidate) => candidate.execution_health > 0) ? 1 : 0,
       near_certified_depth: Math.max(0, Number(row.verified_seats ?? 0)),
-      current_lanes: Number(row.current_lanes), low_frequency: knownLow,
+      current_lanes: Number(row.current_lanes), occupancy_lanes: Number(row.occupancy_lanes), low_frequency: knownLow,
       certificate_current_exact: row.certificate_current_exact === true, inherited_same_fingerprint: row.inherited_same_fingerprint === true };
   });
   const seatRows = await sql<any[]>`SELECT ls.id,ls.winner_id::text,ls.sim_account_id::text,ftb.firm,ct.target_id,ls.archetype_key,ct.execution_fingerprint AS fingerprint,ls.is_enabled AS enabled,
