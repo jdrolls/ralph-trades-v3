@@ -4,6 +4,9 @@
 #
 # Detects migration-declared public SQL functions that were committed but never
 # applied, plus deferred migrations whose written preconditions have expired.
+# Also warns when a live non-extension public function/table/view has no CREATE
+# declaration anywhere in the repo's *.sql corpus (#1564). The inverse audit is
+# warning-tier only: it never changes this script's exit code.
 # Closes #1303: migrate_2026-07-12_inherited_bench_demotion.sql was committed
 # for 16 days before its missing function was discovered in production.
 #
@@ -11,6 +14,7 @@
 #   0 — every persistent declared function is present; open deferrals still hold
 #   1 — a function is missing, or an open deferral has expired
 #   2 — configuration, ledger, precondition, or live-function query failure
+#   The undeclared-object audit never influences the exit code.
 #
 # Gotcha #81: callers running under set -e must capture this command with
 # `cmd || RC=$?`; `cmd; RC=$?` aborts before the failure can be reported.
@@ -33,14 +37,23 @@
 # Identifier folding follows PostgreSQL: unquoted names are lowercased, while
 # double-quoted names have their quotes stripped but retain their exact case.
 # Never blanket-lowercase live names; pg_proc.proname is authoritative.
+#
+# Inverse-audit configuration: RALPH_LIVE_OBJECTS_CMD overrides the query used
+# to list kind|name rows; UNDECLARED_LEDGER overrides
+# scripts/migrations/UNDECLARED_LIVE_OBJECTS.tsv. The default object query
+# excludes extension-owned objects via pg_depend.deptype='e', otherwise pgcrypto
+# functions become false positives.
 # =============================================================================
 set -euo pipefail
 
 REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 MIGRATIONS_GLOB="${MIGRATIONS_GLOB:-$REPO_ROOT/scripts/migrate_*.sql}"
 LEDGER="${LEDGER:-$REPO_ROOT/scripts/migrations/DEFERRED_MIGRATIONS.tsv}"
+UNDECLARED_LEDGER="${UNDECLARED_LEDGER:-$REPO_ROOT/scripts/migrations/UNDECLARED_LIVE_OBJECTS.tsv}"
 
 LIVE_FUNCTIONS_SQL="SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname='public' AND p.prokind='f'"
+LIVE_FUNCTIONS_CMD_OVERRIDDEN=0
+[[ -n "${RALPH_LIVE_FUNCTIONS_CMD+x}" ]] && LIVE_FUNCTIONS_CMD_OVERRIDDEN=1
 if [[ -z "${RALPH_LIVE_FUNCTIONS_CMD+x}" ]]; then
     # RALPH_DB_LOCAL=1 is set by scripts/systemd/ralph-schema-snapshot-refresh.service:
     # ralph-live's hostname is vps-20eea485, NOT "dora", so a hostname check can never
@@ -90,6 +103,8 @@ normalize_declaration_name() {
 SQL_IDENTIFIER='("[a-z_][a-z0-9_]*"|[a-z_][a-z0-9_]*)'
 PUBLIC_SCHEMA='(public|"public")'
 CREATE_FUNCTION_RE="create[[:space:]]+((or[[:space:]]+replace)[[:space:]]+)?function[[:space:]]+(${PUBLIC_SCHEMA}[[:space:]]*\.[[:space:]]*)?${SQL_IDENTIFIER}"
+CREATE_TABLE_RE="create[[:space:]]+table[[:space:]]+(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?(${PUBLIC_SCHEMA}[[:space:]]*\.[[:space:]]*)?${SQL_IDENTIFIER}"
+CREATE_VIEW_RE="create[[:space:]]+(or[[:space:]]+replace[[:space:]]+)?(materialized[[:space:]]+)?view[[:space:]]+(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?(${PUBLIC_SCHEMA}[[:space:]]*\.[[:space:]]*)?${SQL_IDENTIFIER}"
 
 WORK_DIR="$(mktemp -d)" || fatal "failed to create temporary workspace"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -98,9 +113,19 @@ DECLARED_NAMES_FILE="$WORK_DIR/declared-names.txt"
 LIVE_FUNCTIONS_RAW_FILE="$WORK_DIR/live-functions.raw"
 LIVE_FUNCTIONS_FILE="$WORK_DIR/live-functions.txt"
 DEFERRED_HOLDING_FILE="$WORK_DIR/deferred-holding.txt"
+DECLARED_OBJECT_FUNCTIONS_FILE="$WORK_DIR/declared-object-functions.txt"
+DECLARED_OBJECT_RELATIONS_FILE="$WORK_DIR/declared-object-relations.txt"
+LIVE_OBJECTS_FILE="$WORK_DIR/live-objects.txt"
+UNDECLARED_ACKS_FILE="$WORK_DIR/undeclared-acks.tsv"
+DECLARATION_FIND_ERRORS_FILE="$WORK_DIR/declaration-find-errors.txt"
 : > "$DECLARED_SOURCE_FILE"
 : > "$LIVE_FUNCTIONS_RAW_FILE"
 : > "$DEFERRED_HOLDING_FILE"
+: > "$DECLARED_OBJECT_FUNCTIONS_FILE"
+: > "$DECLARED_OBJECT_RELATIONS_FILE"
+: > "$LIVE_OBJECTS_FILE"
+: > "$UNDECLARED_ACKS_FILE"
+: > "$DECLARATION_FIND_ERRORS_FILE"
 
 # An unmatched glob is a literal path in bash, so skip non-files explicitly.
 matched_file_count=0
@@ -403,6 +428,140 @@ done < "$DECLARED_NAMES_FILE"
 
 if (( missing_count > 0 )); then
     echo "Remediation: apply the migration on ralph-live, or record a deferral in scripts/migrations/DEFERRED_MIGRATIONS.tsv" >&2
+fi
+
+# #1564 — The forward check above proves declared ⊆ live. This deliberately
+# lenient inverse scan proves the useful converse without making a warning
+# capable of breaking the Sunday timer. Matching CREATE text inside a retained
+# dollar-quoted body can only suppress a warning; it can never invent one.
+if [[ -n "${RALPH_LIVE_OBJECTS_CMD+x}" ]]; then
+    audit_objects_cmd="$RALPH_LIVE_OBJECTS_CMD"
+elif (( LIVE_FUNCTIONS_CMD_OVERRIDDEN == 0 )); then
+    LIVE_OBJECTS_SQL="SELECT 'function', p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname='public' AND p.prokind='f' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid=p.oid AND d.classid='pg_proc'::regclass AND d.deptype='e') UNION ALL SELECT CASE WHEN c.relkind='r' THEN 'table' ELSE 'view' END, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','v','m') AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid=c.oid AND d.classid='pg_class'::regclass AND d.deptype='e')"
+    # Keep this locality branch byte-for-byte equivalent in intent to the
+    # forward query: ralph-live must never ssh to itself (#1303/#107).
+    if [[ "${RALPH_DB_LOCAL:-0}" == "1" || "$(hostname)" == "dora" ]]; then
+        audit_objects_cmd="PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -A -t -c \"${LIVE_OBJECTS_SQL}\""
+    else
+        # Outer double quotes preserve SQL's single-quoted literals through ssh.
+        audit_objects_cmd="ssh dora \"PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -A -t -c \\\"${LIVE_OBJECTS_SQL}\\\"\""
+    fi
+else
+    echo "undeclared-object audit: skipped (RALPH_LIVE_FUNCTIONS_CMD overridden without RALPH_LIVE_OBJECTS_CMD)"
+    audit_objects_cmd=""
+fi
+
+if [[ -n "$audit_objects_cmd" ]]; then
+    if ! live_objects_output="$(eval "$audit_objects_cmd")"; then
+        echo "undeclared-object audit: skipped (live object query failed)"
+    elif [[ -z "${live_objects_output//[[:space:]]/}" ]]; then
+        echo "undeclared-object audit: skipped (live object query returned no rows)"
+    else
+        while IFS='|' read -r object_kind object_name extra; do
+            object_kind="$(printf '%s' "$object_kind" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            object_name="$(printf '%s' "$object_name" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            [[ -n "$object_kind" && -n "$object_name" && -z "${extra:-}" ]] || continue
+            case "$object_kind" in
+                function|table|view) printf '%s\t%s\n' "$object_kind" "$object_name" >> "$LIVE_OBJECTS_FILE" ;;
+                *) continue ;;
+            esac
+        done <<< "$live_objects_output"
+        LC_ALL=C sort -u -o "$LIVE_OBJECTS_FILE" "$LIVE_OBJECTS_FILE"
+
+        # Declarations intentionally span all repo SQL, not only migration files:
+        # init scripts and engine migrations legitimately own live objects too.
+        while IFS= read -r sql_file; do
+            # Unlike the authoritative forward migration set, this is a lenient
+            # best-effort corpus: a skipped file can only add false warnings.
+            # Suppress the tool's per-file noise because the warning below is the
+            # one warning-tier signal for this skipped SQL file.
+            if ! object_scan="$(sanitize_migration 0 "$sql_file" 2>/dev/null | tr '\n' ' ')"; then
+                echo "undeclared-object audit: skipped unreadable SQL file ${sql_file} (warning-tier false positives possible)" >&2
+                continue
+            fi
+            for object_re in "$CREATE_FUNCTION_RE" "$CREATE_TABLE_RE" "$CREATE_VIEW_RE"; do
+                if object_matches="$(printf '%s\n' "$object_scan" | grep -Eio "$object_re")"; then
+                    while IFS= read -r object_declaration; do
+                        [[ -n "$object_declaration" ]] || continue
+                        object_name="$(normalize_declaration_name "$object_declaration")"
+                        if [[ "$object_re" == "$CREATE_FUNCTION_RE" ]]; then
+                            printf '%s\n' "$object_name" >> "$DECLARED_OBJECT_FUNCTIONS_FILE"
+                        else
+                            # Tables and views share one set: conflation can only
+                            # suppress a warning, never create a false positive.
+                            printf '%s\n' "$object_name" >> "$DECLARED_OBJECT_RELATIONS_FILE"
+                        fi
+                    done <<< "$object_matches"
+                else
+                    grep_status=$?
+                    (( grep_status == 1 )) || fatal "failed to extract undeclared-object declarations from SQL file: $sql_file"
+                fi
+            done
+        # Keep find diagnostics out of the journal's per-path stream, but retain
+        # their count: an unreadable path can only cause a false UNDECLARED warning.
+        done < <(find "$REPO_ROOT" -type f -name '*.sql' ! -path '*/node_modules/*' ! -path '*/.git/*' 2> "$DECLARATION_FIND_ERRORS_FILE")
+        unreadable_path_count="$(wc -l < "$DECLARATION_FIND_ERRORS_FILE")"
+        if (( unreadable_path_count > 0 )); then
+            echo "undeclared-object audit: ${unreadable_path_count} path(s) unreadable during the declaration scan — a missed declaration can only produce a false UNDECLARED warning, never hide a missing function" >&2
+        fi
+        LC_ALL=C sort -u -o "$DECLARED_OBJECT_FUNCTIONS_FILE" "$DECLARED_OBJECT_FUNCTIONS_FILE"
+        LC_ALL=C sort -u -o "$DECLARED_OBJECT_RELATIONS_FILE" "$DECLARED_OBJECT_RELATIONS_FILE"
+
+        # Unlike deferrals, an absent acknowledgment ledger only makes the audit
+        # noisier, never quieter, so it must not turn a warning tier into fatal.
+        if [[ -f "$UNDECLARED_LEDGER" ]]; then
+            while IFS=$'\t' read -r ledger_kind ledger_name ledger_reference ledger_note ledger_extra || [[ -n "${ledger_kind:-}" ]]; do
+                [[ -z "${ledger_kind//[[:space:]]/}" || "$ledger_kind" == \#* ]] && continue
+                [[ -z "${ledger_extra:-}" && -n "${ledger_kind:-}" && -n "${ledger_name:-}" && -n "${ledger_reference:-}" && -n "${ledger_note:-}" ]] \
+                    || fatal "malformed undeclared-object ledger row: ${ledger_kind:-<empty>}"
+                case "$ledger_kind" in
+                    function|table|view) ;;
+                    *) fatal "invalid undeclared-object ledger kind '${ledger_kind}' (expected function, table, or view)" ;;
+                esac
+                ledger_name="$(normalize_identifier "$ledger_name")"
+                printf '%s\t%s\t%s\t%s\n' "$ledger_kind" "$ledger_name" "$ledger_reference" "$ledger_note" >> "$UNDECLARED_ACKS_FILE"
+            done < "$UNDECLARED_LEDGER"
+        fi
+
+        stale_count=0
+        while IFS=$'\t' read -r ledger_kind ledger_name ledger_reference ledger_note; do
+            [[ -n "$ledger_kind" ]] || continue
+            if ! grep -qxF "${ledger_kind}"$'\t'"${ledger_name}" "$LIVE_OBJECTS_FILE"; then
+                echo "⚠ STALE ALLOWLIST ROW: ${ledger_kind} ${ledger_name} — object is not live" >&2
+                echo "Remediation: remove or update the stale row in ${UNDECLARED_LEDGER}" >&2
+                stale_count=$((stale_count + 1))
+            elif { [[ "$ledger_kind" == function ]] && grep -qxF "$ledger_name" "$DECLARED_OBJECT_FUNCTIONS_FILE"; } \
+                || { [[ "$ledger_kind" != function ]] && grep -qxF "$ledger_name" "$DECLARED_OBJECT_RELATIONS_FILE"; }; then
+                echo "⚠ STALE ALLOWLIST ROW: ${ledger_kind} ${ledger_name} — object is now declared in the repo" >&2
+                echo "Remediation: remove or update the stale row in ${UNDECLARED_LEDGER}" >&2
+                stale_count=$((stale_count + 1))
+            fi
+        done < "$UNDECLARED_ACKS_FILE"
+
+        undeclared_count=0
+        acknowledged_count=0
+        while IFS=$'\t' read -r object_kind object_name; do
+            [[ -n "$object_kind" ]] || continue
+            if { [[ "$object_kind" == function ]] && grep -qxF "$object_name" "$DECLARED_OBJECT_FUNCTIONS_FILE"; } \
+                || { [[ "$object_kind" != function ]] && grep -qxF "$object_name" "$DECLARED_OBJECT_RELATIONS_FILE"; }; then
+                continue
+            fi
+            if acknowledged_row="$(awk -F $'\t' -v kind="$object_kind" -v name="$object_name" '$1 == kind && $2 == name { print; exit }' "$UNDECLARED_ACKS_FILE")"; then
+                if [[ -n "$acknowledged_row" ]]; then
+                    IFS=$'\t' read -r _ _ acknowledged_reference _ <<< "$acknowledged_row"
+                    echo "undeclared (acknowledged): ${object_kind} ${object_name} — ${acknowledged_reference}"
+                    acknowledged_count=$((acknowledged_count + 1))
+                    continue
+                fi
+            fi
+            echo "⚠ UNDECLARED ON MAIN: ${object_kind} ${object_name}  (live in prod, no CREATE declaration in any repo *.sql)" >&2
+            undeclared_count=$((undeclared_count + 1))
+        done < "$LIVE_OBJECTS_FILE"
+        if (( undeclared_count > 0 )); then
+            echo "Remediation: land the declaring migration on main, revert the prod DDL, or acknowledge it in scripts/migrations/UNDECLARED_LIVE_OBJECTS.tsv" >&2
+        fi
+        echo "UNDECLARED-AUDIT: ${undeclared_count} undeclared, ${acknowledged_count} acknowledged, ${stale_count} stale"
+    fi
 fi
 
 if (( expired_deferral > 0 || missing_count > 0 )); then
