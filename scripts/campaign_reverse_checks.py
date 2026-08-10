@@ -192,6 +192,15 @@ def evaluate_checks(
         activation_reason = "activation_payload_missing"
     else:
         activation_offenders = []
+        # A bounded sample that does not cover the post-contract population cannot
+        # support a "no violations" verdict — an incomplete transition could sit
+        # outside it. Say so instead of grading the sample as if it were the whole.
+        post_contract_count = activation.get("post_contract_count")
+        sample_covers_population = (
+            isinstance(post_contract_count, int)
+            and not isinstance(post_contract_count, bool)
+            and post_contract_count == len(activation_transitions)
+        )
         for transition in activation_transitions:
             if not isinstance(transition, dict):
                 activation_offenders.append({"id": None, "missing": ["unreadable_transition_row"]})
@@ -203,7 +212,12 @@ def evaluate_checks(
                 missing = ["evidence_keys_unreadable", *missing]
             if missing:
                 activation_offenders.append({"id": transition.get("id"), "mode": transition.get("mode"), "missing": missing})
-        activation_reason = "ok" if not activation_offenders else "transition_evidence_incomplete"
+        if activation_offenders:
+            activation_reason = "transition_evidence_incomplete"
+        elif not sample_covers_population:
+            activation_reason = "transition_sample_truncated"
+        else:
+            activation_reason = "ok"
 
     certificate_evidence = {
         "granting_event_count": granting_event_count if isinstance(granting_event_count, int)
@@ -248,6 +262,7 @@ def evaluate_checks(
              "contract_since": ACTIVATION_EVIDENCE_CONTRACT_SINCE,
              "required_keys": list(ACTIVATION_EVIDENCE_REQUIRED_KEYS),
              "inspected_count": (activation or {}).get("inspected_count"),
+             "post_contract_count": (activation or {}).get("post_contract_count"),
              # Named, never silent: pre-contract transitions are excluded from the verdict,
              # so a legacy backlog can never be mistaken for coverage.
              "legacy_transitions_excluded": (activation or {}).get("legacy_transitions_excluded"),
@@ -313,7 +328,7 @@ WITH latest_plan AS (
   -- Only transitions recorded at or after the evidence contract took effect are graded.
   -- The excluded legacy count is reported alongside, so the carve-out is auditable.
   SELECT id, mode, evidence FROM campaign_activation_transitions
-  WHERE transitioned_at >= timestamptz '2026-08-10T00:00:00Z' ORDER BY id DESC LIMIT 50
+  WHERE transitioned_at >= timestamptz '2026-08-10T00:00:00Z' ORDER BY id DESC LIMIT 500
 ), granting_certificate_events AS (
   -- pooled_matched/pooled_regimes/distinct_seats/verified_seats are NULLABLE, so the
   -- predicate can evaluate to NULL. Without the COALESCE, `WHERE NOT evidence_qualified`
@@ -364,6 +379,11 @@ SELECT jsonb_build_object(
   'activation', jsonb_build_object(
     'contract_since', '2026-08-10T00:00:00Z',
     'inspected_count', (SELECT count(*)::int FROM activation_recent),
+    -- The sample is bounded; the population count is not. A sample smaller than the
+    -- population means violations could sit outside it, which fails closed below
+    -- rather than reading as "no violations found".
+    'post_contract_count', (SELECT count(*)::int FROM campaign_activation_transitions
+      WHERE transitioned_at >= timestamptz '2026-08-10T00:00:00Z'),
     'legacy_transitions_excluded', (SELECT count(*)::int FROM campaign_activation_transitions
       WHERE transitioned_at < timestamptz '2026-08-10T00:00:00Z'),
     'transitions', COALESCE((SELECT jsonb_agg(jsonb_build_object(

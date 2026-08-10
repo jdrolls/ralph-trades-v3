@@ -152,7 +152,14 @@ export function buildSloSnapshot(row: ReverseCheckReceiptRow | null, now: Date):
   for (const check of row.checks) {
     if (typeof check !== 'object' || check === null) return unavailableSnapshot('reverse_check_receipt_checks_unreadable', base);
     const entry = check as { id?: unknown; ok?: unknown; blocking?: unknown };
-    if (entry.blocking === true && entry.ok !== true) failing.push(typeof entry.id === 'string' ? entry.id : 'unnamed_check');
+    // A check whose `blocking` is absent or non-boolean is NOT advisory — it is
+    // unreadable. Treating it as advisory is the fail-open shape this surface keeps
+    // finding: `{id:'critical_gate', ok:false}` would then produce a green snapshot
+    // with zero failing checks and permit an arm.
+    if (typeof entry.id !== 'string' || !entry.id || typeof entry.ok !== 'boolean' || typeof entry.blocking !== 'boolean') {
+      return unavailableSnapshot('reverse_check_receipt_checks_unreadable', base);
+    }
+    if (entry.blocking && !entry.ok) failing.push(entry.id);
   }
   return {
     available: true, source: 'evidence_velocity_campaign_reverse_check_results',
@@ -207,9 +214,29 @@ export function activationEvidenceGaps(evidence: unknown): string[] {
   if (typeof evidence !== 'object' || evidence === null || Array.isArray(evidence)) return ['evidence_not_object'];
   const payload = evidence as Record<string, unknown>;
   const gaps = ACTIVATION_EVIDENCE_REQUIRED_KEYS.filter((key) => !(key in payload)).map((key) => `missing:${key}`);
+  // Presence is not the claim. A key holding `false`, `null`, or ten empty objects would
+  // satisfy a presence check while recording nothing — so each required key is validated
+  // against the property it is supposed to carry.
+  if ('captured_at' in payload
+      && (typeof payload.captured_at !== 'string' || Number.isNaN(Date.parse(payload.captured_at)))) {
+    gaps.push('captured_at_not_timestamp');
+  }
+  if ('campaign_health' in payload && payload.campaign_health !== null
+      && (typeof payload.campaign_health !== 'object' || Array.isArray(payload.campaign_health))) {
+    gaps.push('campaign_health_not_object_or_null');
+  }
   if ('states_before' in payload && !Array.isArray(payload.states_before)) gaps.push('states_before_not_array');
-  else if (Array.isArray(payload.states_before) && payload.states_before.length !== CAMPAIGN_ACTIVATION_MODES.length) {
-    gaps.push('states_before_incomplete');
+  else if (Array.isArray(payload.states_before)) {
+    const seen = new Set<string>();
+    for (const state of payload.states_before) {
+      if (typeof state !== 'object' || state === null || Array.isArray(state)) continue;
+      const entry = state as { mode?: unknown; enabled?: unknown };
+      if (typeof entry.mode !== 'string' || !MODES.has(entry.mode) || typeof entry.enabled !== 'boolean') continue;
+      seen.add(entry.mode);
+    }
+    // Every canonical mode represented exactly once — duplicates, unknown modes and
+    // shapeless entries all collapse to "not covered" and fail the same way.
+    if (seen.size !== CAMPAIGN_ACTIVATION_MODES.length) gaps.push('states_before_incomplete');
   }
   if ('slo_snapshot' in payload) {
     const snapshot = payload.slo_snapshot;

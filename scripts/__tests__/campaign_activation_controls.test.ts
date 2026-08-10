@@ -256,3 +256,54 @@ describe('#1100 activation evidence contract', () => {
     expect(() => assertActivationEvidenceComplete(null)).toThrow(/activation evidence incomplete: evidence_not_object/);
   });
 });
+
+/* Review round 1 (cross-vendor adversarial) found three false-PASS paths. Each closed
+ * one below; each is a property test, not an implementation test. */
+describe('#1100 evidence contract validates properties, not presence', () => {
+  test('a check entry with no boolean `blocking` makes the receipt unreadable, not advisory', () => {
+    // {id, ok:false} with no `blocking` previously read as advisory: available snapshot,
+    // zero failing checks, arm permitted — a critical gate silently downgraded.
+    const snapshot = buildSloSnapshot(receipt({ checks: [{ id: 'critical_gate', ok: false }] }), NOW);
+    expect(snapshot.available).toBe(false);
+    expect(snapshot.reason).toBe('reverse_check_receipt_checks_unreadable');
+    expect(evaluateEvidenceGate('arm', snapshot, null).allowed).toBe(false);
+  });
+
+  test('a check entry with a non-boolean ok or a blank id is unreadable', () => {
+    expect(buildSloSnapshot(receipt({ checks: [{ id: 'g', ok: 'yes', blocking: true }] }), NOW).reason)
+      .toBe('reverse_check_receipt_checks_unreadable');
+    expect(buildSloSnapshot(receipt({ checks: [{ id: '', ok: true, blocking: true }] }), NOW).reason)
+      .toBe('reverse_check_receipt_checks_unreadable');
+  });
+
+  test('captured_at must be a real timestamp, not merely present', () => {
+    expect(activationEvidenceGaps(completeEvidence({ captured_at: false }))).toEqual(['captured_at_not_timestamp']);
+    expect(activationEvidenceGaps(completeEvidence({ captured_at: 'someday' }))).toEqual(['captured_at_not_timestamp']);
+  });
+
+  test('campaign_health may be null but never a scalar stand-in', () => {
+    expect(activationEvidenceGaps(completeEvidence({ campaign_health: null }))).toEqual([]);
+    expect(activationEvidenceGaps(completeEvidence({ campaign_health: 'healthy' })))
+      .toEqual(['campaign_health_not_object_or_null']);
+  });
+
+  test('ten shapeless entries are not a previous-state snapshot', () => {
+    expect(activationEvidenceGaps(completeEvidence({ states_before: Array(10).fill({}) })))
+      .toEqual(['states_before_incomplete']);
+  });
+
+  test('ten entries that are all the SAME mode are not a previous-state snapshot', () => {
+    const duplicated = Array(10).fill({ mode: 'catalog_report_only', enabled: true });
+    expect(activationEvidenceGaps(completeEvidence({ states_before: duplicated })))
+      .toEqual(['states_before_incomplete']);
+  });
+
+  test('an unknown mode or a non-boolean enabled does not count toward coverage', () => {
+    const withUnknown = [...states().slice(1), { mode: 'not_a_real_mode', enabled: true }];
+    expect(activationEvidenceGaps(completeEvidence({ states_before: withUnknown })))
+      .toEqual(['states_before_incomplete']);
+    const withBadEnabled = states().map((s, i) => (i === 0 ? { ...s, enabled: 'true' } : s));
+    expect(activationEvidenceGaps(completeEvidence({ states_before: withBadEnabled })))
+      .toEqual(['states_before_incomplete']);
+  });
+});

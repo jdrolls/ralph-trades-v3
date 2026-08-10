@@ -33,6 +33,7 @@ def healthy_payload(now: str):
         "activation": {
             "contract_since": "2026-08-10T00:00:00Z",
             "inspected_count": 1,
+            "post_contract_count": 1,
             "legacy_transitions_excluded": 10,
             "transitions": [{
                 "id": 11, "mode": "controller_bounded_write",
@@ -491,6 +492,40 @@ def test_activation_check_is_vacuously_ok_only_when_no_post_contract_transition_
     payload = healthy_payload(now.isoformat())
     payload["activation"]["transitions"] = []
     payload["activation"]["inspected_count"] = 0
+    payload["activation"]["post_contract_count"] = 0
     check = activation_check(module, payload, now)
     assert check["ok"] is True
     assert check["evidence"]["inspected_count"] == 0
+
+
+def test_activation_check_fails_closed_when_the_sample_does_not_cover_the_population():
+    """A bounded sample cannot support a "no violations" verdict. An incomplete
+    transition older than the sample window would otherwise be invisible and the
+    check would read green — the exact silent-cap shape this surface exists to catch."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["post_contract_count"] = 700  # 500-row LIMIT truncated the sample
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert check["evidence"]["reason"] == "transition_sample_truncated"
+    assert check["evidence"]["post_contract_count"] == 700
+
+
+def test_activation_check_fails_closed_when_the_population_count_is_unreadable():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    del payload["activation"]["post_contract_count"]
+    assert activation_check(module, payload, now)["reason" if False else "ok"] is False
+
+
+def test_activation_check_reports_real_violations_ahead_of_truncation():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["post_contract_count"] = 700
+    payload["activation"]["transitions"] = [{"id": 9, "mode": "auto_file", "evidence_keys": []}]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert check["evidence"]["reason"] == "transition_evidence_incomplete"
