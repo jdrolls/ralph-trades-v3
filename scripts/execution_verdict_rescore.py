@@ -58,10 +58,13 @@ THE FOUR DECISIONS (#1544 "Decide")
 4. MONEY-PATH SCOPE — `role='bench'` is a hard SQL predicate, not a flag: `live`,
    `grandfathered` and `test` seats are structurally unreachable, so no L3-monitored
    money-path seat can have its evidence epoch or verdict moved mid-flight. A seat with an
-   OPEN `live_positions` row is refused as well (the gotcha #83 analogue). Every guard is
-   re-asserted against a row-locked seat inside the UPDATE's own WHERE clause; the
-   open-position half is a check-at-time-of-write, NOT mutual exclusion — LOCK_SEAT_SQL
-   below states exactly why, and why the residual window is bounded and benign here.
+   OPEN `live_positions` row is refused as well (the gotcha #83 analogue). Say the strength
+   of that second guard precisely, because it is weaker than the first: it is a
+   check-before-write plus a re-check-after-write in a fresh snapshot, on a row-locked seat —
+   NOT mutual exclusion. A position committing in the last instants before COMMIT is still
+   possible, because the executor does not lock `live_strategies` when opening one.
+   LOCK_SEAT_SQL / POST_CHECK_SQL below carry the full argument, including why that residual
+   window cannot cause gotcha #83's harm: a clear disables nothing and touches no position.
    `quarantined` is out of scope: that is a T0 per-trade divergence signal, a different
    claim from a threshold gate, and it deserves its own adjudication.
 
@@ -156,9 +159,14 @@ SELECT ls.id
    FOR UPDATE
 """
 
-#: The clear. Every guard is re-asserted here so the write cannot land on a row that moved
-#: between the read and the update (another process enabling it, opening a position, or
-#: re-scoring it). rowcount != 1 means the seat changed underneath us — skip it.
+#: The clear. The selection predicates are re-asserted here so the write cannot land on a row
+#: that left the cohort between the read and the update — re-scored to another status, or
+#: moved to `role='live'`. rowcount != 1 means the seat changed underneath us; skip it.
+#:
+#: `is_enabled` is deliberately NOT a predicate: enabled bench seats are legitimate
+#: candidates (12 of the 74 persisted exec_failed rows were enabled on 2026-08-10), so a seat
+#: being enabled mid-run changes nothing about whether its stale verdict should be cleared.
+#: Role is what separates a promotion candidate from the money path, and role IS asserted.
 APPLY_SQL = """
 UPDATE live_strategies ls
    SET execution_status = 'verifying',
