@@ -125,6 +125,39 @@ class CanaryExclusionTests(unittest.TestCase):
         self.assertIn(actuator.master_fill_predicate(), sql)
         self.assertNotIn("IN ('matched_order', 'matched_position')", sql)
 
+    def test_mirror_count_requires_a_paired_counted_master_fill(self) -> None:
+        """#1371: an unpaired mirror row must not prove copy health.
+
+        The pre-market check writes its master leg as `pre_session_test` (excluded
+        from master_fills) and the follower leg as plain `mirror`. Counting that row
+        marked a session HEALTHY and reset the dark streak for a seat that mirrored
+        none of the strategy's fills — a fail-open in the actuator that protects a
+        funded account. Coverage now requires the pairing, and the pairing window is
+        the same 120s the #1057 pager uses.
+        """
+        db = HistoryDb()
+        windows = actuator.trailing_session_windows(
+            datetime(2026, 8, 7, 20, 0, tzinfo=timezone.utc), 1
+        )
+        actuator.load_follower_histories(db, None, windows)
+        sql, params = [call for call in db.calls if "master_fills" in call[0]][0]
+        mirror_clause = sql.split("AS master_fills", 1)[1].split("AS mirror_fills", 1)[0]
+        self.assertIn("EXISTS", mirror_clause)
+        self.assertIn(actuator.master_fill_predicate("m.classification"), mirror_clause)
+        self.assertEqual(timedelta(seconds=120), params["pair_window"])
+        self.assertEqual(
+            timedelta(seconds=actuator._DEFAULT_PAIR_WINDOW_SECONDS), params["pair_window"],
+        )
+
+    def test_load_follower_histories_rejects_nonpositive_pair_window(self) -> None:
+        with self.assertRaisesRegex(ValueError, "pair_window_seconds must be > 0"):
+            actuator.load_follower_histories(
+                HistoryDb(), None,
+                actuator.trailing_session_windows(
+                    datetime(2026, 8, 7, 20, 0, tzinfo=timezone.utc), 1),
+                pair_window_seconds=0,
+            )
+
     def test_canary_symbol_honours_env_override(self) -> None:
         with patch.dict(os.environ, {"COPY_PATH_CANARY_INSTRUMENT": "m2k "}):
             self.assertEqual(actuator.canary_symbol(), "M2K")
