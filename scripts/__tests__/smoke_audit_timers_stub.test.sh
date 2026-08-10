@@ -333,6 +333,38 @@ grep -q 'box=discovery' <<<"$out" \
   || bad "S17 expected box=discovery; rc=$rc out=$(head -3 <<<"$out")"
 cleanup
 
+# S18 (#1100): --resolve-box publishes the ladder as a pure query, so the campaign
+#   reverse-check producer reuses this resolver instead of reimplementing the
+#   asymmetric topology test in Python. It must print ONLY the box and audit nothing.
+make_env
+printf 'ralph-edge-validate\n' > "${STATE}/timers"
+printf 'ralph-engine.service\n' > "${STATE}/services"
+out="$(run_isolated --resolve-box 2>&1)"; rc=$?
+{ [ $rc -eq 0 ] && [ "$out" = "discovery" ]; } \
+  && ok "S18 (#1100) --resolve-box prints only the box, audits nothing" \
+  || bad "S18 expected rc0 + bare 'discovery'; rc=$rc out=$out"
+cleanup
+
+# S19 (#1100): the resolver's failure is the CALLER's fail-closed signal — an
+#   unresolvable box must exit non-zero and print no box name to stdout, or the
+#   Python probe would read empty output as a resolved box.
+make_env
+printf 'ralph-edge-validate\n' > "${STATE}/timers"
+out="$(RALPH_BOX= run_isolated --resolve-box 2>/dev/null)"; rc=$?
+{ [ $rc -eq 2 ] && [ -z "$out" ]; } \
+  && ok "S19 (#1100) unresolvable --resolve-box -> exit 2, empty stdout" \
+  || bad "S19 expected rc2 + empty stdout; rc=$rc out=$out"
+cleanup
+
+# S20 (#1100): --help must not silently truncate. It was a hardcoded '2,52p' line
+#   range that dropped the EXIT contract the moment the header grew.
+make_env
+out="$(run_isolated --help 2>&1)"; rc=$?
+{ [ $rc -eq 0 ] && grep -q 'EXIT: 0 =' <<<"$out" && grep -q -- '--resolve-box' <<<"$out"; } \
+  && ok "S20 (#1100) --help prints the whole header incl. EXIT contract" \
+  || bad "S20 expected rc0 + EXIT contract + --resolve-box in help; rc=$rc"
+cleanup
+
 echo "=================================================================="
 echo "smoke_audit_timers_stub: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
