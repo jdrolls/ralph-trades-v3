@@ -90,6 +90,26 @@ test('#1242 an incomplete shadow rollout cannot be armed into nightly writes', (
   expect(decision.reasons).toContain('shadow_gate:insufficient_clean_sessions:1/3');
 });
 
+test('#1242 a long blocker list is truncated with the dropped count named', () => {
+  const blockers = Array.from({ length: 27 }, (_value, index) => `unclean_session:2026-07-${10 + index}:freshness_degraded`);
+  const decision = resolveControllerMode(input({
+    shadow_gate: gate({ gate_met: false, clean_sessions: [], blockers }),
+  }));
+  const quoted = decision.reasons.filter((reason) => reason.startsWith('shadow_gate:'));
+  expect(quoted).toHaveLength(5);
+  expect(decision.reasons).toContain('shadow_gate_blockers_truncated:22');
+  // The decisive summary survives truncation.
+  expect(decision.reasons).toContain('shadow_gate_unmet_at_arming:0/3');
+});
+
+test('#1242 a blocker list at the cap reports no truncation', () => {
+  const decision = resolveControllerMode(input({
+    shadow_gate: gate({ gate_met: false, clean_sessions: [], blockers: ['a', 'b', 'c', 'd', 'e'] }),
+  }));
+  expect(decision.reasons.filter((reason) => reason.startsWith('shadow_gate:'))).toHaveLength(5);
+  expect(decision.reasons.some((reason) => reason.startsWith('shadow_gate_blockers_truncated'))).toBe(false);
+});
+
 test('#1242 an unevaluable shadow gate blocks writes rather than reading as clean', () => {
   const decision = resolveControllerMode(input({ shadow_gate: null }));
   expect(decision.mode).toBe('observe');

@@ -49,6 +49,8 @@ export const BOUNDED_WRITE_STAGE = 3;
 export const FULL_CAMPAIGN_STAGE = 4;
 /** Same 30-day window the shadow-gate CLI defaults to. */
 export const SHADOW_GATE_SINCE_DAYS = 30;
+/** How many individual shadow-gate blockers the decision quotes before truncating. */
+export const SHADOW_GATE_BLOCKER_DETAIL = 5;
 
 export type ControllerModeInput = {
   armed_stage: number;
@@ -102,7 +104,15 @@ export function resolveControllerMode(input: ControllerModeInput): ControllerDec
   if (!input.shadow_gate) blockers.push('shadow_gate_unavailable');
   else if (!input.shadow_gate.gate_met) {
     blockers.push(`shadow_gate_unmet_at_arming:${input.shadow_gate.clean_sessions.length}/${REQUIRED_CLEAN_SESSIONS}`);
-    for (const blocker of input.shadow_gate.blockers) blockers.push(`shadow_gate:${blocker}`);
+    // A real unmet gate carries one blocker per unclean session per violation —
+    // production currently emits 27 — which would bury the decisive reason in a
+    // single log line. Cap the detail, and NAME what was dropped: a silent
+    // truncation would read as "that was all of them".
+    const detail = input.shadow_gate.blockers;
+    for (const blocker of detail.slice(0, SHADOW_GATE_BLOCKER_DETAIL)) blockers.push(`shadow_gate:${blocker}`);
+    if (detail.length > SHADOW_GATE_BLOCKER_DETAIL) {
+      blockers.push(`shadow_gate_blockers_truncated:${detail.length - SHADOW_GATE_BLOCKER_DETAIL}`);
+    }
   }
   if (blockers.length) return observeDecision(stage, blockers, false);
 

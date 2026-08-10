@@ -1,6 +1,8 @@
 # Evidence-velocity allocator (#1099)
 
-The allocator is a deterministic, evidence-first planner for forward-test bench seats. Its initial production posture is **observe-only with immutable plan recording**. It does not activate bounded writes, create a timer, or change the existing bench-refresh service/timer.
+The allocator is a deterministic, evidence-first planner for forward-test bench seats. Its initial production posture is **observe-only with immutable plan recording**, and it stays there until an operator arms a write stage. It creates no timer and does not change the existing bench-refresh service/timer.
+
+**Posture is a function of the armed stage, not of the wrapper (#1242).** The scheduled run resolves its planner mode from the #1240 activation registry through the read-only `scripts/evidence_velocity_controller_mode.ts`. While `controller_bounded_write` is disabled — the seeded state — the resolved mode is exactly the observe-only record described below. Once an operator arms stage 3 or 4 with a receipt, the same daily run drives bounded campaign progress; nobody has to remember a separate manual invocation for the campaign to move.
 
 ## Schedule and current target universe
 
@@ -12,7 +14,9 @@ link roundtrip 22:35 UTC
   -> edge validate 23:45
   -> archetype verify 23:55
   -> existing forward-test bench refresh 00:00
-     -> allocator: observe + record
+     -> controller-mode resolve (read-only, from the activation registry)
+     -> allocator: observe + record        (stage <3, the seeded posture)
+        | bounded_write/campaign + record + apply   (stage 3/4, once armed)
 ```
 
 The allocator is called only after `refresh_bench.ts full --emit-telegram` succeeds inside the existing 00:00 wrapper. Before it records a plan, the wrapper runs the canonical read-only catalog exporter, deterministic snapshot builder, and dry-run validator using the engine venv; it passes the resulting snapshot hash to the allocator. There is no new timer: adding one would race the already ordered producer chain. Refresh or catalog-verification failure skips the allocator; allocator failure fails that same service and sends a named Telegram failure. Successful allocator runs do not add Telegram noise.
@@ -37,7 +41,7 @@ The plan body and every action payload are JSONB **objects**. Postgres.js caller
 | `bounded_write` | explicit reviewed application only | Small, independently reviewed changes |
 | `campaign` | explicit reviewed application only | A deliberate, separately approved campaign |
 
-`--apply` is never valid for `observe`; it requires `--record --confirm --plan-hash` and either `bounded_write` or `campaign`. The scheduled wrapper contains no `--apply`, bounded mode, or campaign mode.
+`--apply` is never valid for `observe`; it requires `--record --confirm --plan-hash` and either `bounded_write` or `campaign`. The scheduled wrapper reaches those flags only through an armed stage (#1242): with stages 3 and 4 disabled it emits no `--apply`, no bounded mode, and no campaign mode at all.
 
 The planner modes are now one leg of a fail-closed, ten-stage activation chain
 (#1240), persisted in `campaign_activation_modes`. The migration seeds only
@@ -68,6 +72,8 @@ armed prefix and treats an out-of-order row as a blocking condition.
 The scheduled record uses `--max-age-hours 26`. Catalog snapshot age is intentionally exempt: an old snapshot with a matching recomputed content hash is fresh, while a missing hash, missing snapshot, or hash mismatch is `catalog_stale`. A stale verifier or seat source still blocks on its 26-hour age gate. Even a fresh explicit write is stopped by the database's **at most 10 seat changes per UTC day** breaker, checks flat/open-position state and ledger invariants, and records an inverse manifest before it reports success.
 
 Before an operator can request bounded writes, three distinct **real shadow sessions** must be observed end-to-end: the existing producer chain completes, the allocator records a fresh plan, and the resulting evidence is reviewed without an unresolved classifier/freshness failure. Synthetic smoke orders, manual SQL, and repeated checks of one session do not satisfy this activation gate.
+
+Since #1242 that gate is also enforced in code on every scheduled run, and it is evaluated **at the arming receipt's instant** rather than at "now". The gate counts clean *observe* plans; an armed controller stops producing them, so a nightly re-evaluation would decay below three sessions, flap back to observe, resume observe plans, re-meet the gate, and flip again. Anchoring on `campaign_activation_modes.updated_at` for `controller_bounded_write` asks the only question that stays stable while the stage is armed: *was the three-session rollout actually complete when a human armed write authority?* An armed stage whose receipt carries no timestamp, or whose arming instant fails the gate, resolves back to observe with a named blocker.
 
 ## Operator commands
 
@@ -112,7 +118,7 @@ Record the initial, write-free plan:
   --input-as-of "$AS_OF" --max-age-hours 26
 ```
 
-An explicit bounded apply is not a scheduled command. After the three-session gate, first record a new bounded plan for review. Do not try to promote the prior observe plan: plan rows are immutable, including mode. Capture the returned hash, then rerun with the same input time and hash. If source changes make the hash differ, the apply refuses and the new plan must be reviewed again.
+This is the manual form of the sequence the scheduled run performs for itself once a write stage is armed (#1242); it stays the operator's tool for an out-of-band apply. After the three-session gate, first record a new bounded plan for review. Do not try to promote the prior observe plan: plan rows are immutable, including mode, and `plan_hash` is UNIQUE without covering the mode — an observe record of the same plan is resolved by `ON CONFLICT DO NOTHING` and pins the row to `observe`, after which every apply against it refuses as `stale: persisted plan is not write-fresh`. That is why the armed scheduled run records once, in the armed mode, and never also records an observe plan for the same input time. Capture the returned hash, then rerun with the same input time and hash. If source changes make the hash differ, the apply refuses and the new plan must be reviewed again.
 
 ```bash
 AS_OF="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -161,7 +167,7 @@ psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
   "SELECT producer,is_fresh,blockers FROM evidence_velocity_producer_freshness WHERE plan_id=(SELECT max(id) FROM evidence_velocity_plans) ORDER BY producer;"
 ```
 
-The first plan must show `mode = observe`; no applied action is expected. If the allocator exits nonzero, the wrapper sends `evidence-velocity-allocator FAILED` and exits nonzero so systemd exposes the failure.
+With no write stage armed the first plan must show `mode = observe`; no applied action is expected. The journal also carries one `evidence-velocity controller: mode=... apply=... armed_stage=... reasons=...` line per run, which is the record of why that posture was chosen. If the allocator exits nonzero, the wrapper sends `evidence-velocity-allocator FAILED` and exits nonzero so systemd exposes the failure.
 
 Inspect activation state and receipts without changing them:
 
@@ -177,6 +183,31 @@ stages in ascending order and disable them in descending order:
 "${BUN_BIN:-bun}" scripts/campaign_activation_controls.ts enable \
   --mode controller_bounded_write \
   --actor '<operator>' --reason '<reviewed evidence>' \
+  --rollback-procedure '<exact rollback procedure>'
+```
+
+Arming stage 3 is what promotes the daily controller; there is no second switch to flip. Ask the resolver what the next scheduled run will do, without changing anything:
+
+```bash
+"${BUN_BIN:-bun}" scripts/evidence_velocity_controller_mode.ts        # JSON verdict on stderr, env allowlist on stdout
+"${BUN_BIN:-bun}" scripts/evidence_velocity_controller_mode.ts --bench-refresh-degraded   # what a guard-refused refresh would resolve to
+```
+
+What the armed run then does, and how each safety property is preserved:
+
+| Armed stage | Scheduled mode | Per-run seat-change budget | Dispositions dispatched |
+|---:|---|---:|---|
+| ≤2 | `observe` (record only) | 0 | none |
+| 3 | `bounded_write` | 3 | `release_certified` |
+| ≥4 | `campaign` | 10 (the database's own daily breaker) | `release_certified`, `replace_candidate` |
+
+`repair` actions are never auto-applied at any stage: they still require an operator's `--repair <key>=<outcome>:<issue>` resolution, and are recorded as `deferred` otherwise. The nightly write is bounded by the per-run cap *and* the database's at-most-10-seat-changes-per-UTC-day breaker, refuses open positions and stale/divergent state, and writes an inverse manifest for every applied action. Any of these conditions — plus a resolver failure, an unparsable decision, a missing arming receipt, an unmet arming-instant shadow gate, or a `--bench-refresh-degraded` run — resolves back to observe, alerts, and still records the nightly plan. A failed apply rolls its transaction back, sends `evidence-velocity <mode> APPLY FAILED`, and fails the service so systemd surfaces it.
+
+To stop nightly writes without unwinding anything, disarm the stage; the next run resolves to observe:
+
+```bash
+"${BUN_BIN:-bun}" scripts/campaign_activation_controls.ts disable \
+  --mode controller_bounded_write --actor '<operator>' --reason '<why>' \
   --rollback-procedure '<exact rollback procedure>'
 ```
 
