@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import {
   CAMPAIGN_ACTIVATION_MODES, PLANNER_MODE_ACTIVATION, activationStateMap, armedStage, assertActivationEnabled,
   assertKnownActivationMode, assertPlannerModeActivated, evaluateActivationTransition, type ActivationState,
+  activationEvidenceGaps, assertActivationEvidenceComplete, buildSloSnapshot, evaluateEvidenceGate,
+  sloSnapshotBlockers, transitionDirection,
 } from '../campaign_activation_controls.ts';
 
 function states(enabled: readonly string[] = ['catalog_report_only', 'controller_observe_only']): ActivationState[] {
@@ -83,4 +85,174 @@ test('armedStage reports the contiguous enabled prefix, never the highest enable
   expect(armedStage(map)).toBe(2);
   expect(armedStage(new Map(CAMPAIGN_ACTIVATION_MODES.map((entry) => [entry.mode, false] as const)))).toBe(0);
   expect(armedStage(new Map(CAMPAIGN_ACTIVATION_MODES.map((entry) => [entry.mode, true] as const)))).toBe(10);
+});
+
+/* ── #1100 AC-7 — the evidence/SLO snapshot every transition must record ────────────
+ * The registry enforced stage ORDER. Nothing enforced what a transition had to KNOW
+ * about the campaign at the moment authority moved: `set_campaign_activation_mode`
+ * accepts any jsonb object, and the ten transitions on prod prove what that permits —
+ * ten with no SLO evidence, five with no previous-state snapshot either. */
+
+const RECEIPT_AT = '2026-08-10T12:00:00.000Z';
+const NOW = new Date('2026-08-10T13:00:00.000Z');
+
+function receipt(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 42, run_at: RECEIPT_AT, status: 'healthy',
+    checks: [{ id: 'ledger_counters_zero', blocking: true, ok: true }],
+    ...overrides,
+  };
+}
+
+function completeEvidence(extra: Record<string, unknown> = {}) {
+  return {
+    captured_at: NOW.toISOString(), git_head: 'abc123', states_before: states(),
+    campaign_health: null, slo_snapshot: buildSloSnapshot(receipt(), NOW), ...extra,
+  };
+}
+
+describe('#1100 SLO snapshot', () => {
+  test('reads the independent reverse-check receipt rather than re-deriving verdicts', () => {
+    const snapshot = buildSloSnapshot(receipt(), NOW);
+    expect(snapshot.source).toBe('evidence_velocity_campaign_reverse_check_results');
+    expect(snapshot).toMatchObject({ available: true, receipt_id: 42, status: 'healthy', reason: 'ok', age_hours: 1 });
+    expect(sloSnapshotBlockers(snapshot)).toEqual([]);
+  });
+
+  test('an absent receipt is unavailable evidence, never an empty healthy state', () => {
+    const snapshot = buildSloSnapshot(null, NOW);
+    expect(snapshot.available).toBe(false);
+    expect(snapshot.reason).toBe('no_reverse_check_receipt');
+    expect(sloSnapshotBlockers(snapshot)).toEqual(['slo_snapshot_unavailable:no_reverse_check_receipt']);
+  });
+
+  test('a receipt older than the 26h window is stale, not evidence', () => {
+    const snapshot = buildSloSnapshot(receipt({ run_at: '2026-08-09T10:00:00.000Z' }), NOW);
+    expect(snapshot.available).toBe(false);
+    expect(snapshot.reason).toBe('reverse_check_receipt_stale');
+    expect(snapshot.age_hours).toBe(27);
+  });
+
+  test('a receipt stamped in the future is a broken producer, not fresh evidence', () => {
+    const snapshot = buildSloSnapshot(receipt({ run_at: '2026-08-11T13:00:00.000Z' }), NOW);
+    expect(snapshot.available).toBe(false);
+    expect(snapshot.reason).toBe('reverse_check_receipt_run_at_in_future');
+  });
+
+  test('tolerates sub-tolerance clock skew instead of calling a live producer broken', () => {
+    const snapshot = buildSloSnapshot(receipt({ run_at: '2026-08-10T13:02:00.000Z' }), NOW);
+    expect(snapshot.available).toBe(true);
+    expect(snapshot.reason).toBe('ok');
+  });
+
+  test('an unreadable receipt fails closed rather than reporting zero failing checks', () => {
+    expect(buildSloSnapshot(receipt({ checks: 'not-an-array' }), NOW).reason)
+      .toBe('reverse_check_receipt_checks_unreadable');
+    expect(buildSloSnapshot(receipt({ checks: [null] }), NOW).reason)
+      .toBe('reverse_check_receipt_checks_unreadable');
+    expect(buildSloSnapshot(receipt({ run_at: 'not-a-timestamp' }), NOW).reason)
+      .toBe('reverse_check_receipt_unreadable');
+  });
+
+  test('names each failing BLOCKING check and ignores advisory ones', () => {
+    const snapshot = buildSloSnapshot(receipt({
+      checks: [
+        { id: 'ledger_counters_zero', blocking: true, ok: false },
+        { id: 'low_frequency_target_share_25_percent', blocking: false, ok: false },
+      ],
+    }), NOW);
+    expect(snapshot.available).toBe(true);
+    expect(snapshot.failing_checks).toEqual(['ledger_counters_zero']);
+    expect(sloSnapshotBlockers(snapshot)).toEqual(['slo_check_failing:ledger_counters_zero']);
+  });
+
+  test('a degraded receipt status blocks even with every blocking check green', () => {
+    expect(sloSnapshotBlockers(buildSloSnapshot(receipt({ status: 'degraded' }), NOW)))
+      .toEqual(['slo_receipt_status:degraded']);
+  });
+});
+
+describe('#1100 evidence gate direction asymmetry', () => {
+  const dead = buildSloSnapshot(null, NOW);
+
+  test('refuses to ARM authority on unavailable SLO evidence', () => {
+    const gate = evaluateEvidenceGate('arm', dead, null);
+    expect(gate.allowed).toBe(false);
+    expect(gate.blockers).toEqual(['slo_snapshot_unavailable:no_reverse_check_receipt']);
+  });
+
+  test('NEVER blocks a DISARM — a guard must not make an elevated state un-rollbackable', () => {
+    // Negative control: the exact snapshot that refuses an arm must allow a disarm.
+    const gate = evaluateEvidenceGate('disarm', dead, null);
+    expect(gate.allowed).toBe(true);
+    expect(gate.blockers).toEqual([]);
+    // and it still records what the SLOs looked like, rather than omitting the field.
+    expect(gate.snapshot.reason).toBe('no_reverse_check_receipt');
+  });
+
+  test('a no-op transition changes no authority and is not gated', () => {
+    expect(evaluateEvidenceGate('no_change', dead, null).allowed).toBe(true);
+  });
+
+  test('an acknowledged arm is allowed and records WHO overrode WHAT', () => {
+    const gate = evaluateEvidenceGate('arm', dead, { actor: 'jdrolls', reason: 'staged drill' });
+    expect(gate.allowed).toBe(true);
+    expect(gate.snapshot.acknowledged).toEqual({
+      actor: 'jdrolls', reason: 'staged drill',
+      blockers: ['slo_snapshot_unavailable:no_reverse_check_receipt'],
+    });
+  });
+
+  test('a blank acknowledgement is not an acknowledgement', () => {
+    expect(evaluateEvidenceGate('arm', dead, { actor: 'jdrolls', reason: '   ' }).allowed).toBe(false);
+  });
+
+  test('a clean arm records no acknowledgement field at all', () => {
+    const gate = evaluateEvidenceGate('arm', buildSloSnapshot(receipt(), NOW), null);
+    expect(gate.allowed).toBe(true);
+    expect(gate.snapshot.acknowledged).toBeUndefined();
+  });
+
+  test('direction is derived from the evaluated transition, not the requested value', () => {
+    expect(transitionDirection(true, true)).toBe('arm');
+    expect(transitionDirection(true, false)).toBe('disarm');
+    expect(transitionDirection(false, true)).toBe('no_change');
+  });
+});
+
+describe('#1100 activation evidence contract', () => {
+  test('accepts a complete payload', () => {
+    expect(activationEvidenceGaps(completeEvidence())).toEqual([]);
+    expect(() => assertActivationEvidenceComplete(completeEvidence())).not.toThrow();
+  });
+
+  test('an empty object satisfies the DB constraint and fails the contract', () => {
+    expect(activationEvidenceGaps({})).toEqual([
+      'missing:captured_at', 'missing:states_before', 'missing:campaign_health', 'missing:slo_snapshot',
+    ]);
+  });
+
+  test('catches the exact shape of the five rollback receipts already on prod', () => {
+    const gaps = activationEvidenceGaps({ drill: true, git_head: 'abc123', captured_at: NOW.toISOString() });
+    expect(gaps).toEqual(['missing:states_before', 'missing:campaign_health', 'missing:slo_snapshot']);
+  });
+
+  test('a truncated previous-state snapshot is not a previous-state snapshot', () => {
+    expect(activationEvidenceGaps(completeEvidence({ states_before: states().slice(0, 3) })))
+      .toEqual(['states_before_incomplete']);
+    expect(activationEvidenceGaps(completeEvidence({ states_before: 'all-good' })))
+      .toEqual(['states_before_not_array']);
+  });
+
+  test('a placeholder SLO snapshot is rejected on shape, not merely on presence', () => {
+    expect(activationEvidenceGaps(completeEvidence({ slo_snapshot: {} })))
+      .toEqual(['slo_snapshot_missing_available', 'slo_snapshot_missing_reason']);
+    expect(activationEvidenceGaps(completeEvidence({ slo_snapshot: 'healthy' })))
+      .toEqual(['slo_snapshot_not_object']);
+  });
+
+  test('non-objects are never a valid evidence payload', () => {
+    for (const value of [null, [], 'x', 7]) expect(activationEvidenceGaps(value)).toEqual(['evidence_not_object']);
+    expect(() => assertActivationEvidenceComplete(null)).toThrow(/activation evidence incomplete: evidence_not_object/);
+  });
 });

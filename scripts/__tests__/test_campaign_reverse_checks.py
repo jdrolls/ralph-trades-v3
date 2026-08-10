@@ -30,7 +30,22 @@ def healthy_payload(now: str):
             "orphan_fingerprint_event_count": 0,
             "orphan_fingerprint_event_ids": [],
         },
+        "activation": {
+            "contract_since": "2026-08-10T00:00:00Z",
+            "inspected_count": 1,
+            "legacy_transitions_excluded": 10,
+            "transitions": [{
+                "id": 11, "mode": "controller_bounded_write",
+                "evidence_keys": ["campaign_health", "captured_at", "git_head", "slo_snapshot", "states_before"],
+            }],
+        },
     }
+
+
+def activation_check(module, payload, now):
+    return next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "activation_transitions_record_required_evidence")
 
 
 def no_promotion():
@@ -398,3 +413,84 @@ def test_producer_has_no_money_path_write_statement():
         assert f"INSERT INTO {table}" not in source
         assert f"UPDATE {table}" not in source
         assert f"DELETE FROM {table}" not in source
+
+
+# ── #1100 AC-7: activation transitions must carry the evidence/SLO snapshot ──────────
+# The DB constrains `evidence` only to `jsonb_typeof(evidence) = 'object'`, so '{}' is a
+# legal authority-change receipt. This is the independent half of the contract: it grades
+# what was actually persisted, so a caller that bypasses the CLI is still caught.
+
+
+def test_activation_check_passes_when_every_recent_transition_carries_required_evidence():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    check = activation_check(module, healthy_payload(now.isoformat()), now)
+    assert check["ok"] is True
+    assert check["blocking"] is True
+    assert check["evidence"]["reason"] == "ok"
+    assert check["evidence"]["offending_count"] == 0
+    # The grandfathered backlog is reported, never silently dropped.
+    assert check["evidence"]["legacy_transitions_excluded"] == 10
+
+
+def test_activation_check_names_the_transition_missing_the_slo_snapshot():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    # The exact shape of the five rollback rows on prod: no states_before, no slo_snapshot.
+    payload["activation"]["transitions"] = [{
+        "id": 12, "mode": "controller_bounded_write",
+        "evidence_keys": ["captured_at", "drill", "git_head"],
+    }]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert check["evidence"]["reason"] == "transition_evidence_incomplete"
+    assert check["evidence"]["offending_transitions"] == [
+        {"id": 12, "mode": "controller_bounded_write",
+         "missing": ["states_before", "campaign_health", "slo_snapshot"]},
+    ]
+
+
+def test_activation_check_rejects_an_empty_evidence_object():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [{"id": 13, "mode": "auto_file", "evidence_keys": []}]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert check["evidence"]["offending_transitions"][0]["missing"] == list(
+        module.ACTIVATION_EVIDENCE_REQUIRED_KEYS
+    )
+
+
+def test_activation_check_fails_closed_when_the_feeder_payload_is_absent():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    del payload["activation"]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert check["evidence"]["reason"] == "activation_payload_missing"
+
+
+def test_activation_check_treats_unreadable_evidence_keys_as_a_violation():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [{"id": 14, "mode": "auto_file", "evidence_keys": "captured_at"}]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert check["evidence"]["offending_transitions"][0]["missing"][0] == "evidence_keys_unreadable"
+
+
+def test_activation_check_is_vacuously_ok_only_when_no_post_contract_transition_exists():
+    """An empty inspected set is a legitimate pass — but it must SAY the set was empty,
+    so 'zero violations' can never be read as 'the contract is being met'."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = []
+    payload["activation"]["inspected_count"] = 0
+    check = activation_check(module, payload, now)
+    assert check["ok"] is True
+    assert check["evidence"]["inspected_count"] == 0

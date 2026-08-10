@@ -30,6 +30,13 @@ MAX_FRESHNESS_HOURS = 26
 EXPECTED_PRODUCERS = {"catalog", "archetype_verifier", "seat_evidence"}
 PRODUCER_VERSION = "campaign-reverse-check/v1"
 
+# #1100 AC-7 — mirrors ACTIVATION_EVIDENCE_REQUIRED_KEYS in
+# scripts/campaign_activation_controls.ts. The CLI validates its own writes; this is the
+# independent half, so a caller that bypasses the CLI (a drill, a psql one-liner, a future
+# producer) cannot record an authority change with an empty evidence payload unnoticed.
+ACTIVATION_EVIDENCE_REQUIRED_KEYS = ("captured_at", "states_before", "campaign_health", "slo_snapshot")
+ACTIVATION_EVIDENCE_CONTRACT_SINCE = "2026-08-10T00:00:00Z"
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -178,6 +185,26 @@ def evaluate_checks(
     else:
         certificate_reason = "ok"
 
+    activation = database.get("activation") if isinstance(database.get("activation"), dict) else None
+    activation_transitions = activation.get("transitions") if isinstance(activation, dict) else None
+    if activation is None or not isinstance(activation_transitions, list):
+        activation_offenders: list[dict[str, Any]] = []
+        activation_reason = "activation_payload_missing"
+    else:
+        activation_offenders = []
+        for transition in activation_transitions:
+            if not isinstance(transition, dict):
+                activation_offenders.append({"id": None, "missing": ["unreadable_transition_row"]})
+                continue
+            keys = transition.get("evidence_keys")
+            observed = set(keys) if isinstance(keys, list) else set()
+            missing = [key for key in ACTIVATION_EVIDENCE_REQUIRED_KEYS if key not in observed]
+            if not isinstance(keys, list):
+                missing = ["evidence_keys_unreadable", *missing]
+            if missing:
+                activation_offenders.append({"id": transition.get("id"), "mode": transition.get("mode"), "missing": missing})
+        activation_reason = "ok" if not activation_offenders else "transition_evidence_incomplete"
+
     certificate_evidence = {
         "granting_event_count": granting_event_count if isinstance(granting_event_count, int)
         and not isinstance(granting_event_count, bool) else None,
@@ -215,6 +242,19 @@ def evaluate_checks(
                       "measured_at": measured_at, "max_age_hours": MAX_FRESHNESS_HOURS, "reason": capacity_reason}},
         {"id": "certificate_grants_backed_by_current_fingerprint_evidence", "blocking": True,
          "ok": certificate_reason == "ok", "evidence": certificate_evidence},
+        {"id": "activation_transitions_record_required_evidence", "blocking": True,
+         "ok": activation_reason == "ok",
+         "evidence": {
+             "contract_since": ACTIVATION_EVIDENCE_CONTRACT_SINCE,
+             "required_keys": list(ACTIVATION_EVIDENCE_REQUIRED_KEYS),
+             "inspected_count": (activation or {}).get("inspected_count"),
+             # Named, never silent: pre-contract transitions are excluded from the verdict,
+             # so a legacy backlog can never be mistaken for coverage.
+             "legacy_transitions_excluded": (activation or {}).get("legacy_transitions_excluded"),
+             "offending_transitions": activation_offenders[:20],
+             "offending_count": len(activation_offenders),
+             "reason": activation_reason,
+         }},
     ]
 
 
@@ -269,6 +309,11 @@ WITH latest_plan AS (
   SELECT safe_capacity_ceiling, measured_at FROM campaign_safe_capacity_measurements
   WHERE verdict='proven' AND safe_capacity_ceiling IS NOT NULL
   ORDER BY measured_at DESC, id DESC LIMIT 1
+), activation_recent AS (
+  -- Only transitions recorded at or after the evidence contract took effect are graded.
+  -- The excluded legacy count is reported alongside, so the carve-out is auditable.
+  SELECT id, mode, evidence FROM campaign_activation_transitions
+  WHERE transitioned_at >= timestamptz '2026-08-10T00:00:00Z' ORDER BY id DESC LIMIT 50
 ), granting_certificate_events AS (
   -- pooled_matched/pooled_regimes/distinct_seats/verified_seats are NULLABLE, so the
   -- predicate can evaluate to NULL. Without the COALESCE, `WHERE NOT evidence_qualified`
@@ -316,6 +361,15 @@ SELECT jsonb_build_object(
     'actionable_signals',actionable_signals,'actionable_new_count',actionable_new_count,
     'actionable_carried_count',actionable_carried_count)
     FROM daily_digest_deliveries ORDER BY trading_date DESC LIMIT 1), '{}'::jsonb),
+  'activation', jsonb_build_object(
+    'contract_since', '2026-08-10T00:00:00Z',
+    'inspected_count', (SELECT count(*)::int FROM activation_recent),
+    'legacy_transitions_excluded', (SELECT count(*)::int FROM campaign_activation_transitions
+      WHERE transitioned_at < timestamptz '2026-08-10T00:00:00Z'),
+    'transitions', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+      'id', a.id, 'mode', a.mode,
+      'evidence_keys', COALESCE((SELECT jsonb_agg(k ORDER BY k) FROM jsonb_object_keys(a.evidence) AS k), '[]'::jsonb)
+    ) ORDER BY a.id DESC) FROM activation_recent a), '[]'::jsonb)),
   'certificates', jsonb_build_object(
     'granting_event_count', (SELECT count(*)::int FROM granting_certificate_events),
     'unbacked_event_count', (SELECT count(*)::int FROM granting_certificate_events WHERE NOT evidence_qualified),
