@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -55,6 +56,11 @@ MANIFEST_BOXES_FOR = {"discovery": ("discovery", "both"), "live": ("live", "both
 # from the unit's presence in the manifest: an earlier review round on this issue
 # caught a check grading key NAMES rather than states, which catches nothing.
 ENABLED_STATE = "enabled"
+# Unit names reach `systemctl` as argv, so shell injection is not the risk — argument
+# injection is. A manifest row beginning with `-` would be parsed as a systemctl FLAG
+# rather than a unit, and the probe would report a state for something it never asked
+# about. Anything not matching is graded as an offender, never skipped.
+UNIT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]*\.timer$")
 PRODUCER_VERSION = "campaign-reverse-check/v1"
 
 # #1100 AC-7 — mirrors ACTIVATION_EVIDENCE_REQUIRED_KEYS in
@@ -595,6 +601,9 @@ def probe_scheduler_enablement() -> dict[str, Any]:
 
     units: list[dict[str, Any]] = []
     for unit in declared:
+        if not UNIT_NAME_PATTERN.match(unit):
+            units.append({"unit": unit, "state": "unsafe_unit_name"})
+            continue
         try:
             completed = subprocess.run(["systemctl", "--user", "is-enabled", unit],
                                        capture_output=True, text=True, check=False, timeout=60)

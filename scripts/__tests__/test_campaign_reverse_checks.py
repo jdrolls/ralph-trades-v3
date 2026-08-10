@@ -1010,3 +1010,27 @@ def test_the_probe_fails_closed_when_the_box_cannot_be_resolved(monkeypatch):
     assert probe["available"] is False
     assert probe["reason"] == "box_unresolved"
     assert module.scheduler_enablement_gaps(probe)[0] == "box_unresolved"
+
+
+def test_a_manifest_row_that_could_inject_a_systemctl_flag_is_an_offender():
+    """Unit names reach systemctl as argv, so the risk is ARGUMENT injection, not shell
+    injection: a row beginning with `-` would be parsed as a flag, and the probe would
+    report a state for something it never asked about. Such a row must be graded, not
+    skipped — skipping it would shrink the declared set and trip the truncation guard
+    instead of naming the real problem."""
+    module = load_module()
+    for name in ("-x.timer", "--now", "x.service", "", "; rm -rf /.timer", ".timer"):
+        assert not module.UNIT_NAME_PATTERN.match(name), name
+    for name in ("ralph-ft-funnel.timer", "forward-test-bench-refresh.timer",
+                 "a@b.timer", "ok_1.timer"):
+        assert module.UNIT_NAME_PATTERN.match(name), name
+
+
+def test_every_real_manifest_timer_passes_the_unit_name_guard():
+    """The guard must not reject a legitimate declared unit — that would turn a healthy
+    box permanently red."""
+    module = load_module()
+    manifest = Path(__file__).resolve().parents[1] / "systemd" / "UNITS_MANIFEST.tsv"
+    for box in ("discovery", "live"):
+        for unit in module.read_declared_timers(str(manifest), box):
+            assert module.UNIT_NAME_PATTERN.match(unit), unit
