@@ -21,6 +21,7 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional, Sequence
@@ -69,6 +70,13 @@ _DEFAULT_HOLD_SECONDS = 150
 
 CANARY_MIRROR_CLASSIFICATION = "copy_path_canary_mirror"
 _MAX_TAGGABLE_MIRROR_FILLS = 4
+# A canary round trip is exactly TWO follower legs — the mirrored entry and the
+# mirrored exit. The old cap was derived from the leader fill count sampled at
+# entry-poll time, which is 1 by construction (the exit fill has not happened
+# yet), so every completed run exceeded its own cap and tagged nothing. Four
+# consecutive runs (2026-08-05/06/07/10) logged "refused to tag 2 follower rows
+# ... expected <= 1" before this was fixed (#1538).
+_CANARY_ROUND_TRIP_LEGS = 2
 # The incident's lag was reconciler lag, not fill lag: its webhook rows arrived
 # 60ms and 43ms after execution. Once detection does not wait on classification,
 # these 30s/60s windows are ample.
@@ -76,10 +84,29 @@ _DEFAULT_MIRROR_WAIT_SECONDS = 60
 _DEFAULT_LEADER_WAIT_SECONDS = 30
 _DEFAULT_FLAT_SETTLE_SECONDS = 30
 _DEFAULT_MARGIN_SECONDS = 120
+# The exit webhook row lands ~1s after execution (measured 43-60ms on the
+# 2026-08-10 incident rows); 15s is generous without stretching the run.
+_DEFAULT_EXPOSURE_SETTLE_SECONDS = 15
 _POLL_INTERVAL_SECONDS = 3
 
 # Everything must be flat and reconciled before the 13:30 UTC session open.
 COMPLETION_DEADLINE_UTC = time(13, 30)
+
+# --- Ownership lease (#1538) ---------------------------------------------
+# The executor's position reconciler flattens any broker position it cannot
+# explain from live_strategies/live_positions state. A canary hold is exactly
+# that shape, so on 2026-08-10 the reconciler flattened a canary GC position
+# 53s into its 150s hold — mirroring the close onto the funded follower — and
+# paged a strategy-attributed mismatch for a seat that had not traded.
+#
+# The lease is the shared ownership protocol. It is deliberately SMALL: one row,
+# keyed by the exact (account, symbol root) the reconciler compares against, with
+# a hard expiry. Everything about it fails closed — an absent, released, expired,
+# malformed or mismatched lease leaves orphan flattening exactly as it was.
+LEASE_MAX_SECONDS = 600
+# Post-entry work the lease must still cover: leader-fill poll + mirror poll +
+# two flatten/verify settle rounds, plus slack for CrossTrade round trips.
+_LEASE_OVERHEAD_SECONDS = 120
 
 _ACTIVE_FOLLOWER_STATUSES = ("eval", "eval_passed", "pa_pending", "pa_active", "funded")
 # Measured reconciler lag, 2026-07-28..08-04: matched_position 0.08s–5m11s
@@ -122,6 +149,16 @@ class CanaryOutcome:
     orders_placed: int = 0
     mirror_fills_tagged: int = 0
     tagging_note: str = ""
+    # #1538: `held_seconds` is the script's own wall clock — on 2026-08-10 it
+    # reported 150s for a position the broker actually held for 53s, because the
+    # executor had already flattened it. These three come from the leader's
+    # nt_executions rows, so they describe what the BROKER did, not what the
+    # script slept through.
+    broker_entry_at: Optional[str] = None
+    broker_exit_at: Optional[str] = None
+    broker_exposure_seconds: Optional[float] = None
+    exposure_note: str = ""
+    lease_run_id: str = ""
 
 
 def _to_aware_utc(value: datetime) -> datetime:
@@ -162,6 +199,38 @@ def resolve_hold_seconds(requested: Optional[int]) -> int:
             "(Goat deducts profit on sub-2-minute holds; Lucid prohibits microscalping)"
         )
     return hold
+
+
+def resolve_lease_seconds(
+    hold_seconds: int, leader_wait_seconds: int, mirror_wait_seconds: int,
+) -> int:
+    """Bound the ownership lease to the run it is meant to cover (#1538).
+
+    Two rules, and they point the same way:
+
+      * the lease may never exceed `LEASE_MAX_SECONDS`, because a lease that
+        outlives its run suppresses real orphan remediation;
+      * it must still cover the whole hold, because a lease that expires
+        mid-hold hands the position back to the reconciler and re-creates the
+        2026-08-10 collision for the tail of the run.
+
+    A hold too long to satisfy both is a configuration that cannot be run
+    safely, so it is refused here — loudly, before any order — rather than
+    quietly half-covered. Such a hold is already unrunnable anyway: the wrapper
+    kills the canary at its 420s budget.
+
+    The database enforces its own 15-minute ceiling independently. This is the
+    polite bound; the CHECK constraint is the one that cannot be regressed.
+    """
+    if hold_seconds <= 0:
+        raise ValueError("copy-path-canary lease needs a positive hold")
+    if hold_seconds > LEASE_MAX_SECONDS:
+        raise ValueError(
+            f"hold of {hold_seconds}s cannot be covered by an ownership lease bounded at "
+            f"{LEASE_MAX_SECONDS}s — refusing to trade a position the lease would outlive"
+        )
+    needed = hold_seconds + leader_wait_seconds + mirror_wait_seconds + _LEASE_OVERHEAD_SECONDS
+    return max(hold_seconds, min(LEASE_MAX_SECONDS, needed))
 
 
 def copier_route_status(
@@ -368,6 +437,94 @@ def has_open_canary_position(db: object, sim_account_id: int, symbol: str) -> bo
     return value
 
 
+def acquire_canary_lease(
+    db: object, run_id: str, account: str, symbol: str, lease_seconds: int,
+) -> str:
+    """Register bounded ownership of the position this run is about to open.
+
+    Called BEFORE the entry order, never after: a lease taken after the fill
+    leaves exactly the window #1538 is about to close.
+
+    `db.commit()` is load-bearing and NOT redundant. `get_db()` commits only when
+    its context manager exits, and this script holds ONE session open for the
+    whole run — so without an explicit commit the lease row would stay invisible
+    to the executor's separate session for the entire canary hold, i.e. for
+    precisely the period it exists to cover.
+    """
+    if not run_id or not account or not symbol:
+        raise ValueError("copy-path-canary lease needs run_id, account and symbol")
+    if lease_seconds <= 0 or lease_seconds > LEASE_MAX_SECONDS:
+        raise ValueError(
+            f"copy-path-canary lease of {lease_seconds}s is outside (0, {LEASE_MAX_SECONDS}]"
+        )
+    db.execute(_text("""
+        INSERT INTO copy_path_canary_leases (run_id, account, symbol_root, expires_at)
+        VALUES (:run_id, :account, :symbol, NOW() + make_interval(secs => :secs))
+    """), {
+        "run_id": run_id, "account": account,
+        "symbol": symbol.upper(), "secs": lease_seconds,
+    })
+    db.commit()
+    return run_id
+
+
+def release_canary_lease(db: object, run_id: str, note: str) -> None:
+    """Hand ownership back to orphan reconciliation.
+
+    Released on EVERY exit path once flatten-and-verify has run — including the
+    could-not-verify-flat path. Holding the lease open on a position we failed to
+    close would suppress the only automatic remediation that position has, which
+    is strictly worse than the bounded double-handling a release can cause. The
+    release note records which of the two happened.
+    """
+    if not run_id:
+        return
+    db.execute(_text("""
+        UPDATE copy_path_canary_leases
+           SET released_at = COALESCE(released_at, NOW()),
+               release_note = :note
+         WHERE run_id = :run_id
+    """), {"run_id": run_id, "note": note[:500]})
+    db.commit()
+
+
+def leader_fill_window(
+    db: object, account: str, excluded: Sequence[str], symbol: str, since: datetime,
+) -> tuple[Optional[datetime], Optional[datetime], int]:
+    """First fill, last fill and count for this run's leader rows.
+
+    The broker's own record of when exposure started and ended. Returning
+    (None, None, 0) means "nothing observed" — never "zero exposure".
+    """
+    classification_predicate = ""
+    if excluded:
+        classification_predicate = (
+            "\n           AND (classification IS NULL OR classification NOT IN "
+            f"({_quoted_literals(excluded)}))"
+        )
+    row = db.execute(_text(f"""
+        SELECT MIN(nt_time) AS first_fill,
+               MAX(nt_time) AS last_fill,
+               COUNT(*)::integer AS fills
+          FROM nt_executions
+         WHERE account = :account{classification_predicate}
+           AND UPPER(SPLIT_PART(instrument, ' ', 1)) = :symbol
+           AND nt_time >= :since
+    """), {"account": account, "symbol": symbol.upper(), "since": since}).fetchone()
+    if row is None:
+        raise RuntimeError("copy-path-canary fill-window query returned no row")
+    fills = _row_value(row, "fills")
+    if not isinstance(fills, int) or isinstance(fills, bool) or fills < 0:
+        raise RuntimeError("copy-path-canary returned an invalid fill-window count")
+    if fills == 0:
+        return None, None, 0
+    first = _row_value(row, "first_fill")
+    last = _row_value(row, "last_fill")
+    if not isinstance(first, datetime) or not isinstance(last, datetime):
+        raise RuntimeError("copy-path-canary returned an invalid fill-window timestamp")
+    return _to_aware_utc(first), _to_aware_utc(last), fills
+
+
 def _quoted_literals(values: Sequence[str]) -> str:
     """Quote internal SQL literals, refusing values that could escape them."""
     if any("'" in value for value in values):
@@ -521,8 +678,12 @@ def _tag_outcome(
         so no row in the window can be attributed to us.
       * no orders placed — nothing of ours can be in the window, so anything there
         belongs to someone else.
-      * more follower rows than the leader produced — a mirror cannot exceed its
-        master, so the surplus is foreign traffic and the whole set is unsafe.
+      * more follower rows than the leader's round trip can explain — the cap is
+        two legs (mirrored entry + mirrored exit) per observed leader fill, so a
+        surplus beyond that is foreign traffic and the whole set is unsafe.
+        Before #1538 the cap was ONE leg per observed leader fill, and since the
+        leader count is sampled at entry-poll time it is 1 by construction: every
+        completed round trip therefore refused to tag its own two rows.
 
     Every refusal leaves rows UNTAGGED and says so. That direction is deliberate:
     an untagged canary fill costs one spurious F_COPY_TRADE_PNL_DIVERGENCE, while a
@@ -536,11 +697,65 @@ def _tag_outcome(
     try:
         tagged, note = tag_canary_mirror_fills(
             db, pair.follower, symbol, started, datetime.now(timezone.utc),
-            min(_MAX_TAGGABLE_MIRROR_FILLS, max(outcome.leader_fills, 1)),
+            min(
+                _MAX_TAGGABLE_MIRROR_FILLS,
+                _CANARY_ROUND_TRIP_LEGS * max(outcome.leader_fills, 1),
+            ),
         )
     except Exception as exc:
         tagged, note = 0, f"tagging failed: {exc}"
     return replace(outcome, mirror_fills_tagged=tagged, tagging_note=note)
+
+
+async def _measure_broker_exposure(
+    db: object, outcome: CanaryOutcome, account: str, symbol: str, started: datetime,
+    settle_seconds: int = _DEFAULT_EXPOSURE_SETTLE_SECONDS,
+) -> CanaryOutcome:
+    """Replace the slept-through hold with what the broker actually held (#1538).
+
+    Webhook rows land ~1s after execution, so the exit leg is usually still in
+    flight when the flatten returns; poll briefly for it rather than reporting a
+    one-sided window. Anything we cannot observe is reported as unknown with a
+    note — never silently as zero, and never by falling back to the sleep
+    duration, which is the number that lied on 2026-08-10.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + settle_seconds
+    first = last = None
+    fills = 0
+    while True:
+        try:
+            first, last, fills = leader_fill_window(
+                db, account, LEADER_EXCLUDED_CLASSIFICATIONS, symbol, started,
+            )
+        except Exception as exc:
+            return replace(outcome, exposure_note=f"exposure unmeasured: {exc}")
+        if fills >= _CANARY_ROUND_TRIP_LEGS or loop.time() >= deadline:
+            break
+        await asyncio.sleep(min(_POLL_INTERVAL_SECONDS, max(deadline - loop.time(), 0.1)))
+
+    if fills == 0 or first is None or last is None:
+        return replace(
+            outcome, exposure_note="exposure unmeasured: no leader fills observed in window",
+        )
+    if fills < _CANARY_ROUND_TRIP_LEGS:
+        # One leg only: the entry is on the record but the exit fill never
+        # arrived within the settle budget. Report the entry and say plainly that
+        # the exit is unknown — an open-ended exposure is the alarming case, so
+        # it must not be rendered as a duration at all.
+        return replace(
+            outcome, broker_entry_at=first.isoformat(),
+            exposure_note=(
+                f"exposure open-ended: entry observed at {first.isoformat()} but no exit "
+                f"fill landed within {settle_seconds}s"
+            ),
+        )
+    return replace(
+        outcome,
+        broker_entry_at=first.isoformat(),
+        broker_exit_at=last.isoformat(),
+        broker_exposure_seconds=round((last - first).total_seconds(), 3),
+    )
 
 
 async def _poll_for_fills(
@@ -641,6 +856,26 @@ async def _flatten_and_verify(
     return True, "; ".join(notes), orders_placed
 
 
+async def _finalize_outcome(
+    db: object, pair: Pair, symbol: str, started: datetime,
+    outcome: CanaryOutcome, tag_guard: Optional[str] = None,
+) -> CanaryOutcome:
+    """Measure real broker exposure, then apply audit tagging.
+
+    Exposure reads the LEADER's rows and tagging rewrites the FOLLOWER's, so the
+    two never interact; the ordering is only so the returned outcome carries both.
+    A run with no observed leader fill has nothing to measure and skips the poll
+    rather than burning its settle budget proving an absence it already knows.
+    """
+    if outcome.leader_fills > 0:
+        outcome = await _measure_broker_exposure(db, outcome, pair.leader, symbol, started)
+    else:
+        outcome = replace(
+            outcome, exposure_note="exposure unmeasured: no leader fill observed this run",
+        )
+    return _tag_outcome(db, pair, symbol, started, outcome=outcome, tag_guard=tag_guard)
+
+
 async def execute_canary(
     db: object, trader: object, pair: Pair, instrument_id: str, symbol: str,
     hold_seconds: int, leader_wait_seconds: int, mirror_wait_seconds: int,
@@ -672,14 +907,14 @@ async def execute_canary(
                 db, pair.leader, LEADER_EXCLUDED_CLASSIFICATIONS, symbol, started,
             )
             if rechecked_fills > 0:
-                return _tag_outcome(db, pair, symbol, started, tag_guard=tag_guard, outcome=CanaryOutcome(
+                return await _finalize_outcome(db, pair, symbol, started, tag_guard=tag_guard, outcome=CanaryOutcome(
                     VERDICT_LAYER1_UNOBSERVED,
                     f"leader {pair.leader} fill was not observed within {leader_wait_seconds}s but "
                     f"{rechecked_fills} fill(s) are now present — detection lag, copier leg unproven this run"
                     + (f"; {note}" if note else ""),
                     pair, symbol, rechecked_fills, 0, 0, flat, orders_placed,
                 ))
-            return _tag_outcome(db, pair, symbol, started, tag_guard=tag_guard, outcome=CanaryOutcome(
+            return await _finalize_outcome(db, pair, symbol, started, tag_guard=tag_guard, outcome=CanaryOutcome(
                 VERDICT_LAYER1,
                 f"leader {pair.leader} never filled within {leader_wait_seconds}s; {note}".strip("; "),
                 pair, symbol, 0, 0, 0, flat, orders_placed,
@@ -709,7 +944,7 @@ async def execute_canary(
         }.get(verdict, verdict)
         if note:
             reason = f"{reason}; {note}"
-        return _tag_outcome(db, pair, symbol, started, tag_guard=tag_guard, outcome=CanaryOutcome(
+        return await _finalize_outcome(db, pair, symbol, started, tag_guard=tag_guard, outcome=CanaryOutcome(
             verdict, reason, pair, symbol, leader_fills, mirror_fills, held, flat, orders_placed,
         ))
     except Exception as exc:
@@ -721,7 +956,7 @@ async def execute_canary(
         reason = f"{exc}"
         if note:
             reason = f"{reason}; {note}"
-        return _tag_outcome(db, pair, symbol, started, tag_guard=tag_guard, outcome=CanaryOutcome(
+        return await _finalize_outcome(db, pair, symbol, started, tag_guard=tag_guard, outcome=CanaryOutcome(
             VERDICT_ERROR, reason, pair, symbol, 0, 0, 0, flat, orders_placed,
         ))
 
@@ -857,10 +1092,31 @@ def run(
                     "kill switch off (set COPY_PATH_CANARY_ENABLED=1 to place real orders)",
                     pair, symbol,
                 )
-            outcome = asyncio.run(_build_and_execute(
-                db, pair, instrument_id, symbol, hold,
-                leader_wait_seconds, mirror_wait_seconds, now, tag_guard,
-            ))
+            # #1538: register bounded ownership BEFORE the entry order exists.
+            # A lease taken after the fill leaves open exactly the window the
+            # 2026-08-10 reconciler swept, and an acquire failure is fail-closed
+            # by construction — the raise aborts before any order is placed, so
+            # the canary can never trade a position it cannot claim.
+            lease_run_id = uuid.uuid4().hex
+            acquire_canary_lease(
+                db, lease_run_id, pair.leader, symbol,
+                resolve_lease_seconds(hold, leader_wait_seconds, mirror_wait_seconds),
+            )
+            outcome = None
+            try:
+                outcome = asyncio.run(_build_and_execute(
+                    db, pair, instrument_id, symbol, hold,
+                    leader_wait_seconds, mirror_wait_seconds, now, tag_guard,
+                ))
+            finally:
+                # Ordered strictly AFTER _build_and_execute's flatten-and-verify.
+                # The not-flat path releases too: see release_canary_lease().
+                release_canary_lease(db, lease_run_id, (
+                    f"verdict={outcome.verdict} flat_verified={outcome.flat_verified}"
+                    if outcome is not None
+                    else "canary run raised before producing an outcome"
+                ))
+            outcome = replace(outcome, lease_run_id=lease_run_id)
     except Exception as exc:
         return 1, CanaryOutcome(VERDICT_ERROR, str(exc), None, symbol)
 
@@ -897,6 +1153,14 @@ def _output_lines(outcome: CanaryOutcome, include_json: bool) -> list[str]:
             "⚠️ WARNING: copy-path-canary COULD NOT TAG MIRROR FILLS — "
             f"{outcome.tagging_note}"
         )
+    # An entry on the record with no observed exit is the one exposure shape that
+    # is worse than an unmeasured one — page it rather than let it read as a
+    # missing field in the SUMMARY line (#1538).
+    if outcome.exposure_note.startswith("exposure open-ended"):
+        lines.append(
+            "🚨 ALARM: copy-path-canary ENTRY WITH NO OBSERVED EXIT — "
+            f"{outcome.exposure_note}"
+        )
 
     pair = outcome.pair
     lines.append("SUMMARY: " + " ".join([
@@ -907,7 +1171,17 @@ def _output_lines(outcome: CanaryOutcome, include_json: bool) -> list[str]:
         f"instrument={outcome.instrument or 'none'}",
         f"leader_fills={outcome.leader_fills}",
         f"mirror_fills={outcome.mirror_fills}",
-        f"held_seconds={outcome.held_seconds}",
+        # #1538: broker_* first — the exposure that actually happened. The
+        # 2026-08-10 run reported held_seconds=150 for 53s of real exposure, so
+        # the script's wall clock stays only as a secondary, explicitly-labelled
+        # number and never as the answer to "how long was the account exposed".
+        f"broker_entry_at={outcome.broker_entry_at or 'unknown'}",
+        f"broker_exit_at={outcome.broker_exit_at or 'unknown'}",
+        f"broker_exposure_seconds="
+        f"{'unknown' if outcome.broker_exposure_seconds is None else outcome.broker_exposure_seconds}",
+        f"exposure_note={outcome.exposure_note}",
+        f"script_wall_clock_seconds={outcome.held_seconds}",
+        f"lease_run_id={outcome.lease_run_id or 'none'}",
         f"flat_verified={outcome.flat_verified}",
         f"orders_placed={outcome.orders_placed}",
         f"mirror_fills_tagged={outcome.mirror_fills_tagged}",
