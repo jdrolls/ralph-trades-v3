@@ -4,6 +4,9 @@
 
 All figures below were read from the money-path database on ralph-live (`ralph`, port 5432)
 read-only on 2026-08-09. Every query is reproducible; the query is given with each finding.
+The two re-backtest measurements (§1 "Reproduced from the trades", §2 "The causal version")
+were added 2026-08-10 and ran on **ralph-discovery**, which has the engine venv and the
+parquet bars; they read the same DB read-only.
 
 ---
 
@@ -11,9 +14,9 @@ read-only on 2026-08-09. Every query is reproducible; the query is given with ea
 
 | # | Issue claim | Verdict | Evidence |
 |---|---|---|---|
-| 1 | `edge_validate/2.1` is miscalibrated | **REFUTED** | 2.1's expectancy estimate is ~7.8× more accurate than the prior gate's, measured against 912 realized live trades |
-| 2 | "0% → 96% rejection" is a step change | **REFUTED — it is a selection artifact** | All 4,721 rescored winners were selected *because* they were `edge_validated`. The "0%" is definitional, not a measurement |
-| 3 | Prior verdicts came from a different (unrecorded) fill model | **REFUTED** | `edge_prior_fill_model` and `edge_fill_model` are the same value on all 4,721 rows |
+| 1 | `edge_validate/2.1` is miscalibrated | **REFUTED** | 2.1's expectancy estimate is ~7.8× more accurate than the prior gate's, measured against 912 realized live trades. A 40-winner sample reproduces **40/40** verdicts from fresh backtests off raw bars |
+| 2 | "0% → 96% rejection" is a step change | **REFUTED — selection artifact for the rate, backtester re-pricing for the expectancy** | The "0%" is definitional (the pool is *defined* as previously-validated). The `+235.52 → −5.28` move is measured: replaying June's own window under today's backtester re-prices **11 of 14** winners, mean **−$131.22/trade** |
+| 3 | Prior verdicts came from a different (unrecorded) fill model | **REFUTED** | `edge_prior_fill_model` and `edge_fill_model` are the same value on all 4,721 rows — and all 4,721 prior verdicts postdate the 2026-06-09 commit that made the conservative TP fill the default |
 | 4 | The `MASS_REJECTION` tripwire was silent | **REFUTED — it fired and delivered** | Two `edge_validate_mass_rejection` rows in `alert_fires`, `delivered=t`, the first at 2026-08-07 01:35:43 UTC — 2h24m *before* the crash loop began |
 | 5 | The guard weaponises a demotion into an outage | **CONFIRMED — and it is the real defect** | Fixed by `scripts/migrate_2026-08-09_1496_guard_promotion_only.sql` |
 | 6 | This batch may have consumed the #1473 one-shot appeal | **REFUTED — no appeal was spent** | `edge_appeal_count = 0` on all 4,721 rows |
@@ -137,6 +140,47 @@ SELECT edge_fill_model, edge_prior_fill_model, count(*)
 
 The `?` marks provenance that was *inferred*, not a model that was *different*.
 
+That inference is now independently corroborated, which matters because an inferred tag
+cannot prove anything on its own. The TP leg is the only switchable part of the fill model,
+and `cc87618` made the conservative (adverse) TP fill the default on **2026-06-09**. Every
+prior verdict in this batch was rendered *after* that date:
+
+```sql
+SELECT min(edge_prior_verdict_at), max(edge_prior_verdict_at),
+       count(*) FILTER (WHERE edge_prior_verdict_at < '2026-06-09') AS before_tp_flip
+  FROM winners WHERE edge_rescore_batch = 'rescore-1474-apply';
+--  2026-06-10 00:23:58+00 | 2026-06-29 04:26:51+00 | 0
+```
+
+Zero of 4,721 predate the flip, so both sides really did run the same fill model — a
+temporal fact rather than a re-reading of the tag that was in question.
+
+### Reproduced from the trades, not from the persisted numbers (AC1)
+
+The frozen-input test above proves the *decision function* is self-consistent. It cannot
+prove the *statistics* were right, because it never recomputes them.
+`scripts/test_edge_validate_1496_rescore_reproduction.py` closes that gap: for a
+deterministic `md5(id)` sample of the batch it calls edge_validate's own
+`compute_winner_verdict`, which reloads the parquet bars, re-runs the full-history
+backtest, re-splits OOS at `discovery_data_end`, and re-bootstraps the CI from the
+individual trades. Only the strategy identity, its parameters and its boundary come from
+the winners row.
+
+One trap had to be disarmed first. `compute_winner_verdict` treats any currently-rejected
+row as its #1473 one-shot appeal and re-decides it at the **stricter 0.975** appeal
+confidence — so the obvious `edge_validate.py --dry-run --winner-id <id>` loop grades the
+rejections on a bar they were never scored against, and "reproduces" would have meant
+strictly less than it appears to. The harness pins `appeal_ci_confidence == ci_confidence`
+so every winner is re-decided at the same **0.95** the batch used.
+
+```
+── #1496 AC1 rescore reproduction: 40 sampled, 40 decided, 0 deferred, 0 errored ──
+  verdict reproduced from a fresh backtest: 40/40 (100.0%)
+```
+
+**40/40, computed from raw bars at the batch's own bar.** The sampled rejections are not an
+artifact of the persisted statistics; they survive recomputation from the trades.
+
 ---
 
 ## 2. Explaining the 0% → 96% step change (AC2)
@@ -192,7 +236,12 @@ A genuine out-of-sample measurement of a *discovery-selected* population should 
 testing exists. **+0.79 means the pre-2.0 "OOS" expectancy was largely re-measuring the
 in-sample edge.** 2.1's is uncorrelated, which is what an honest OOS estimate looks like.
 
-That single fact explains all three symptoms at once, with no appeal to edge decay:
+That single fact is suggestive, but it is a **correlation**, and on its own it cannot
+establish that the pre-2.0 numbers re-measured in-sample data. The causal version is below;
+this correlation is retained because it points the same direction, not because it settles
+anything.
+
+That correlation is consistent with all three symptoms, with no appeal to edge decay:
 
 - **the 0% rejection rate** — a gate scoring in-sample performance rejects almost nothing on a
   population that was selected for in-sample performance;
@@ -208,6 +257,84 @@ book's standing rate. Far from being an anomalous outlier, this batch brought a 
 been validated under an over-optimistic gate **into line with the rest of the book**. This is
 also exactly what epic #1469 recorded ("98–99.8% rejection for three consecutive discovery
 cohorts") — the anomaly was always the 4,721 survivors, not the rejections.
+
+### The causal version: hold the window fixed and vary only the code
+
+Two things changed between the June scoring (all verdicts 2026-06-10..29) and the
+2026-08-06 rescore, and both produce the same headline symptom:
+
+| | change |
+|---|---|
+| **(W) window** | OOS end moved from June to 2026-08-06, roughly doubling the trade count |
+| **(C) code** | five backtest-semantics commits landed in the interval |
+
+The five: `e5ab802` holiday early-close dates (07-05), `664a2dc` HTF signals enter at the
+bucket-close bar (#1331, 07-29), `7be8929` session-close mask split into force-exit and
+entry-block arms (#1388, 08-01), `f403cb6` per-pair trading-day entry eligibility (#1390,
+08-01), and `73ef9e5` the realistic fill/fee model (#834, 07-01). #834 is the loudest of
+them — its own commit message says the backtester was "optimistic on the loss tail and
+undercharged commissions, **inflating edge**" — but it landed **default-OFF** and
+`realistic_fill` appears nowhere in `edge_validate.py`, so it is *not* implicated here. The
+other four are unconditional.
+
+(W) and (C) demand opposite conclusions — (W) means the collapse is real edge decay in the
+added trades; (C) means prior and new are not the same measurement at all — and no
+correlation can separate them. Re-running the backtest can, by holding the window fixed:
+
+> Take **today's** backtester. Score each winner. Keep only the OOS trades entered at or
+> before that winner's own `edge_prior_verdict_at` — reconstructing the exact window June
+> scored — and compute the expectancy over it. If that reproduces
+> `edge_prior_oos_expectancy`, the backtester is stable and (W) holds. If the same window
+> re-prices, (C) holds.
+
+`scripts/test_edge_validate_1496_window_decomposition.py`, on a 14-winner `md5(id)` sample:
+
+```
+winner     strat/instr           JUNE n  today n   JUNE exp  today@June  today full  verdict
+39631093   trend/HG.v.0             208      154     105.76       83.51       38.58  REPRODUCES
+a1e1da43   trend_mtf/QM.v.0        1016       54      11.82       22.32        9.59  RE-PRICED
+eeed34ff   orb/YM.v.0                67       83     395.02       66.60      -32.91  RE-PRICED
+183a948d   bb_squeeze/HG.v.0         46       50     443.33       93.57       20.40  RE-PRICED
+c2c42c03   orb/GC.v.0               196      137     119.38      174.13       79.73  RE-PRICED
+bb5145c8   trend_mtf/YM.v.0         935      621      28.67       22.47        4.10  REPRODUCES
+088bf133   orb/MES.v.0               93       83      66.04       -1.14       -5.17  RE-PRICED
+b5854f27   trend/GC.v.0             243      190     176.10      155.71      128.46  REPRODUCES
+dddf757b   orb/CL.v.0                75       91     385.82     -106.71      -38.77  RE-PRICED
+4f57faaa   bb_squeeze/YM.v.0        444      349     154.70      -10.15      -12.06  RE-PRICED
+9826dd14   orb/PL.v.0               212      205     141.99       43.05       22.20  RE-PRICED
+ae0342f5   stoch_pop/NQ.v.0         442      363     174.07       42.27        5.22  RE-PRICED
+1e609145   orb/PL.v.0                57       66     136.32       23.13       24.96  RE-PRICED
+7fbcfe0e   keltner/QM.v.0           156      164     138.22       31.36       23.44  RE-PRICED
+
+  reproduce June's expectancy on June's own window (±25%): 3/14
+  mean(today@June − June recorded) = -131.22 per trade
+```
+
+**11 of 14 re-price on their own June window, by a mean of −$131.22/trade.** So the
+prior and new expectancies are **not two measurements of the same quantity** — the June
+number was produced by a backtester that no longer exists. `+235.52 → −5.28` is
+substantially a re-pricing, not edge decay.
+
+This is also the missing explanation for the symptom the issue called the signature of
+miscalibration: *"donchian, orb, stoch_pop, bb_squeeze, trend_mtf and micro_scalp on
+NQ/YM/MNQ/PL/RTY/UB/M2K all collapse on the same night."* Real edge decay does not
+synchronize across strategy family, instrument and timeframe — but **a backtester change
+does, by construction.** The synchronization was evidence all along; it just pointed at the
+backtester rather than at the gate.
+
+**Honest limit of this measurement.** It holds the *window* fixed, not the trade
+*population* — and `#1388`/`#1390` changed entry eligibility, so the trade counts move too
+(a1e1da43: 1,016 → 54). "today@June" is therefore the same span scored by today's rules,
+not the same trades re-priced. That is the right comparison for the question asked — is the
+June number reproducible today? — but it does not attribute the delta across the four
+commits individually, and this sample cannot say which dominates.
+
+**This does not rehabilitate the June verdicts.** The direction is the one everything else
+already pointed: the prior numbers were the inflated side. Against 912 realized live trades
+the pre-2.0 gate over-predicted by 6.8× while 2.1 under-predicts by 3.8× (§1), and the
+sampled rejections reproduce 40/40 from fresh backtests. Both the untrustworthy side and
+the correction are the same as before — this section only replaces an inference about *why*
+with a measurement.
 
 ---
 
@@ -338,3 +465,18 @@ overturn rate: `APPEAL_OVERTURN_KILL_SWITCH = 0.40` over `APPEAL_OVERTURN_MIN_SA
 decided appeals. If 2.1 really is rejecting real edges at scale, the overturn rate is the
 instrument that will say so with a bigger sample than this triage had, and the kill-switch
 already pages CRITICAL when it does. That data does not exist yet; it accrues as appeals ripen.
+
+## Follow-up this triage surfaced but does not fix
+
+§2 establishes that four backtest-semantics commits (#1331, #1388, #1390, #923) re-price
+stored OOS statistics **unconditionally** — no flag, no re-score requirement. The #1474
+rescore only re-adjudicated the June-validated pool, so every *other* winner still carries
+statistics computed by whichever backtester was current when it was last scored. The 14-seat
+sample here re-prices by a mean of −$131.22/trade, which is not a rounding error.
+
+That is a book-wide staleness question, not a #1496 question, and it is deliberately left
+out of scope here: this issue is the guard outage and the calibration of the gate that
+triggered it. It should be filed separately — the useful shape is a scored-under-gate-version
+audit (`edge_gate_version` / `edge_scored_at` vs the backtest-semantics commit dates) to size
+how much of the inventory predates the current backtester, and a policy for re-scoring on a
+backtester change rather than only on a gate change.
