@@ -15,6 +15,30 @@ Selection (see :data:`SELECTION_SQL`):
     ``--window-days`` (default 7) so the routine never excavates history.
   * NOT acknowledged: no ``alert_dedup`` row for the key with ``ack_at`` set.
     An ``ack_at`` stamp means a human deliberately handled the incident.
+  * NOT excluded by :func:`excluded_reason` — see below.
+
+EXCLUSION GATE (#1447 face 1, the #1312 half):
+
+    A CRITICAL row is not automatically a real incident. Some are *deliberate
+    artifacts*: an ``OnFailure=`` probe fired on purpose to prove the failure
+    path works, or this routine's own wrapper alerts. #1447 found
+    ``unit_failure:ralph-1341-onfailure-probe.service`` — the intentional probe
+    from PR #1341 — sitting in this routine's would-file set, where it would
+    have earned a ``P1`` ``reliability`` issue about a service that was *made*
+    to fail as a test.
+
+    #1311 fixed its half of that finding (PR #1491: burst collapse, distinct-day
+    floor, severity allowlist). This routine got no equivalent, and that
+    asymmetry is what kept it unarmed. The gate here is deliberately NOT a copy
+    of #1311's: a distinct-day floor would gut this routine, whose entire
+    premise is the CRITICAL that fires **once** and is never tracked. What
+    transfers is exclusion, not spread.
+
+    Exclusion is keyed on BOTH fields because the probe case needs it:
+    ``unit_failure`` is a legitimate alert type — ``ralph-sunday-ibkr-backfill``
+    failing is a real incident — while ``ralph-1341-onfailure-probe.service`` is
+    the deliberate one. Excluding the whole type would blind the routine to real
+    unit failures, so subjects are matched by glob and types by exact name.
 
 PRECEDENCE WITH #1311 (repeat-alert killer) — the load-bearing rule:
 
@@ -53,6 +77,7 @@ Exit code: 0 on a clean run (even when nothing is filed), 1 on error.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import subprocess
@@ -72,6 +97,21 @@ DEFAULT_REPO = "jdrolls/ralph-trades-v3"
 DEFAULT_MIN_AGE_HOURS = 24
 DEFAULT_WINDOW_DAYS = 7
 DEFAULT_LIMIT = 5
+
+# Self-exclusion, mirroring `repeat_alert_killer.ALERT_TYPE`. This routine's
+# wrapper notifies through the #1310 chokepoint, so every run of it appends
+# alert_fires rows under this type. Those are WARNING today and this routine is
+# CRITICAL-only, so nothing selects them yet — but a future CRITICAL abort path
+# would make the routine file an issue about itself, which is the same
+# self-reference #1311 already defends against. Defence in depth, and symmetric.
+DEFAULT_EXCLUDE_ALERT_TYPES = ("critical-alert-promoter",)
+
+# Deliberate failure probes. `scripts/notify-unit-failure.sh` is the generic
+# OnFailure= handler, so ANY intentional probe unit reaches alert_fires as a
+# CRITICAL `unit_failure` — PR #1341's `ralph-1341-onfailure-probe.service` is
+# the evidenced case (#1447). The glob keys on the `-onfailure-probe.service`
+# naming convention those probes use, so real unit failures still select.
+DEFAULT_EXCLUDE_SUBJECT_PATTERNS = ("*-onfailure-probe.service",)
 
 GH_TIMEOUT_SECONDS = 60
 # The repo carries a couple of dozen open issues; scanning them all and doing
@@ -259,6 +299,42 @@ def fetch_candidates(conn, *, oldest: datetime, newest: datetime) -> list:
             )
         )
     return out
+
+
+def excluded_reason(
+    alert_type: str,
+    subject_id: str,
+    *,
+    exclude_alert_types: Sequence = DEFAULT_EXCLUDE_ALERT_TYPES,
+    exclude_subject_patterns: Sequence = DEFAULT_EXCLUDE_SUBJECT_PATTERNS,
+) -> Optional[str]:
+    """Return why this key is a deliberate artifact, or ``None`` to let it through.
+
+    Pure and Postgres-free so the gate is provable without a live database —
+    the same reason :func:`row_in_window` mirrors the window clause.
+
+    Matching is case-insensitive on both fields: alert types by exact name
+    (byte-for-byte with ``repeat_alert_killer.group_fires_detailed``), subjects
+    by shell glob. ``fnmatchcase`` on pre-lowered operands rather than
+    ``fnmatch``, because ``fnmatch`` folds case using the HOST filesystem's
+    rules — it is case-insensitive on macOS and case-sensitive on the Linux box
+    this actually runs on, so the same pattern would gate differently in a
+    developer's test run than in production.
+    """
+    wanted_types = {
+        str(item).strip().lower() for item in exclude_alert_types if str(item).strip()
+    }
+    if str(alert_type).strip().lower() in wanted_types:
+        return f"alert_type '{alert_type}' is excluded"
+
+    subject = str(subject_id).strip().lower()
+    for pattern in exclude_subject_patterns:
+        text = str(pattern).strip()
+        if not text:
+            continue
+        if fnmatch.fnmatchcase(subject, text.lower()):
+            return f"subject_id '{subject_id}' matches excluded pattern '{text}'"
+    return None
 
 
 def assert_ack_table_present(conn) -> None:
@@ -602,17 +678,20 @@ class Summary:
     commented: int = 0
     skipped_tracked: int = 0
     skipped_noted: int = 0
+    skipped_excluded: int = 0
     deferred_by_limit: int = 0
     errors: int = 0
     filed_issues: list = field(default_factory=list)
     commented_issues: list = field(default_factory=list)
 
     def line(self) -> str:
+        # `candidates` stays the raw selection count, so the dispositions below
+        # sum back to it and a silent drop is impossible to hide.
         return (
             f"SUMMARY: candidates={self.candidates} filed={self.filed} "
             f"commented={self.commented} skipped_tracked={self.skipped_tracked} "
-            f"skipped_noted={self.skipped_noted} deferred_by_limit={self.deferred_by_limit} "
-            f"errors={self.errors}"
+            f"skipped_noted={self.skipped_noted} skipped_excluded={self.skipped_excluded} "
+            f"deferred_by_limit={self.deferred_by_limit} errors={self.errors}"
         )
 
 
@@ -625,12 +704,19 @@ def run(
     window_days: int = DEFAULT_WINDOW_DAYS,
     limit: int = DEFAULT_LIMIT,
     dry_run: bool = False,
+    exclude_alert_types: Sequence = DEFAULT_EXCLUDE_ALERT_TYPES,
+    exclude_subject_patterns: Sequence = DEFAULT_EXCLUDE_SUBJECT_PATTERNS,
 ) -> Summary:
     """Select, plan, and (unless ``dry_run``) act. Returns a :class:`Summary`.
 
     ``limit`` bounds the number of GitHub WRITES per run (files + comments).
     Skips are free and never consume it, so a backlog drains a few per night
     instead of dumping everything at once.
+
+    The exclusion defaults are bound HERE rather than only in :func:`main`, so a
+    direct ``run()`` call — which is how every test drives this — exercises the
+    same gate production does. A gate that only exists on the CLI path is a gate
+    the tests cannot see.
     """
     now = now or datetime.now(timezone.utc)
     oldest, newest = selection_bounds(now, min_age_hours, window_days)
@@ -640,11 +726,31 @@ def run(
     )
 
     assert_ack_table_present(conn)
-    candidates = fetch_candidates(conn, oldest=oldest, newest=newest)
+    selected = fetch_candidates(conn, oldest=oldest, newest=newest)
+    summary = Summary(candidates=len(selected))
 
-    summary = Summary(candidates=len(candidates))
+    # Drop deliberate artifacts BEFORE anything reaches GitHub: an excluded key
+    # must not consume --limit, must not cost a `gh` read, and must not be able
+    # to reach a write path at all.
+    candidates = []
+    for candidate in selected:
+        reason = excluded_reason(
+            candidate.alert_type,
+            candidate.subject_id,
+            exclude_alert_types=exclude_alert_types,
+            exclude_subject_patterns=exclude_subject_patterns,
+        )
+        if reason is not None:
+            summary.skipped_excluded += 1
+            _log(f"skip  {candidate.key}: {reason}")
+            continue
+        candidates.append(candidate)
+
     if not candidates:
-        _log("no unresolved CRITICAL alerts in the window")
+        _log(
+            f"nothing actionable: {len(selected)} selected, "
+            f"{summary.skipped_excluded} excluded as deliberate artifacts"
+        )
         return summary
 
     open_issues = github.list_open_issues()
@@ -795,6 +901,30 @@ def build_parser() -> argparse.ArgumentParser:
             f"(default {DEFAULT_MIN_AGE_HOURS})"
         ),
     )
+    # Both flags follow `repeat_alert_killer.py --exclude-alert-type`: repeating
+    # the flag REPLACES the default set rather than adding to it, so an operator
+    # can always widen or fully clear the gate from the unit file.
+    parser.add_argument(
+        "--exclude-alert-type",
+        action="append",
+        default=None,
+        metavar="TYPE",
+        help=(
+            "Never file for this alert_type (repeatable; exact, case-insensitive). "
+            f"Replaces the default {list(DEFAULT_EXCLUDE_ALERT_TYPES)}."
+        ),
+    )
+    parser.add_argument(
+        "--exclude-subject",
+        action="append",
+        default=None,
+        metavar="GLOB",
+        help=(
+            "Never file for a subject_id matching this glob (repeatable, "
+            "case-insensitive) — deliberate failure probes. Replaces the default "
+            f"{list(DEFAULT_EXCLUDE_SUBJECT_PATTERNS)}."
+        ),
+    )
     parser.add_argument(
         "--repo",
         default=os.environ.get("RALPH_GH_REPO", DEFAULT_REPO),
@@ -832,6 +962,16 @@ def main(argv: Optional[list] = None) -> int:
             window_days=args.window_days,
             limit=args.limit,
             dry_run=args.dry_run,
+            exclude_alert_types=(
+                args.exclude_alert_type
+                if args.exclude_alert_type is not None
+                else list(DEFAULT_EXCLUDE_ALERT_TYPES)
+            ),
+            exclude_subject_patterns=(
+                args.exclude_subject
+                if args.exclude_subject is not None
+                else list(DEFAULT_EXCLUDE_SUBJECT_PATTERNS)
+            ),
         )
     except Exception as exc:
         _warn(f"run failed: {exc}")
