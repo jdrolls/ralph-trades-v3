@@ -138,7 +138,11 @@ export function buildSloSnapshot(row: ReverseCheckReceiptRow | null, now: Date):
   // future and the stale test, so a receipt of any age would read fresh.
   if (Number.isNaN(now.getTime())) return unavailableSnapshot('evaluation_clock_unreadable');
   if (!row) return unavailableSnapshot('no_reverse_check_receipt');
-  const receiptId = typeof row.id === 'number' ? row.id : typeof row.id === 'string' && /^\d+$/.test(row.id) ? Number(row.id) : null;
+  // Guard the identifier the same way the persisted contract does, so the gate and the
+  // validator cannot disagree about what counts as a real receipt. 0, negatives,
+  // fractions, NaN and Infinity identify no row.
+  const rawId = typeof row.id === 'number' ? row.id : typeof row.id === 'string' && /^\d+$/.test(row.id) ? Number(row.id) : null;
+  const receiptId = rawId !== null && Number.isInteger(rawId) && rawId >= 1 ? rawId : null;
   const runAt = typeof row.run_at === 'string' ? row.run_at : null;
   const parsed = runAt === null ? Number.NaN : Date.parse(runAt);
   if (receiptId === null || runAt === null || Number.isNaN(parsed)) {

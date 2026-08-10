@@ -36,6 +36,11 @@ PRODUCER_VERSION = "campaign-reverse-check/v1"
 # producer) cannot record an authority change with an empty evidence payload unnoticed.
 ACTIVATION_EVIDENCE_REQUIRED_KEYS = ("captured_at", "states_before", "campaign_health", "slo_snapshot")
 ACTIVATION_EVIDENCE_CONTRACT_SINCE = "2026-08-10T00:00:00Z"
+# `transitioned_at` alone is evadable: a bypass writer doing a raw INSERT can backdate
+# itself out of the window. `id` is a bigserial on an append-only, trigger-immutable
+# table, so anchoring the carve-out to the known legacy high-water mark as WELL as the
+# timestamp means a backdated row still gets graded.
+ACTIVATION_EVIDENCE_LEGACY_MAX_ID = 10
 SLO_SNAPSHOT_SOURCE = "evidence_velocity_campaign_reverse_check_results"
 # Mirrors CAMPAIGN_ACTIVATION_MODES. Deliberately restated rather than imported: this
 # producer is the INDEPENDENT half, and a check that trusts the writer's own definition
@@ -336,6 +341,7 @@ def evaluate_checks(
          "ok": activation_reason == "ok",
          "evidence": {
              "contract_since": ACTIVATION_EVIDENCE_CONTRACT_SINCE,
+             "legacy_max_id": ACTIVATION_EVIDENCE_LEGACY_MAX_ID,
              "required_keys": list(ACTIVATION_EVIDENCE_REQUIRED_KEYS),
              "inspected_count": (activation or {}).get("inspected_count"),
              "post_contract_count": (activation or {}).get("post_contract_count"),
@@ -404,7 +410,8 @@ WITH latest_plan AS (
   -- Only transitions recorded at or after the evidence contract took effect are graded.
   -- The excluded legacy count is reported alongside, so the carve-out is auditable.
   SELECT id, mode, evidence FROM campaign_activation_transitions
-  WHERE transitioned_at >= timestamptz '2026-08-10T00:00:00Z' ORDER BY id DESC LIMIT 500
+  WHERE id > 10 OR transitioned_at >= timestamptz '2026-08-10T00:00:00Z'
+  ORDER BY id DESC LIMIT 500
 ), granting_certificate_events AS (
   -- pooled_matched/pooled_regimes/distinct_seats/verified_seats are NULLABLE, so the
   -- predicate can evaluate to NULL. Without the COALESCE, `WHERE NOT evidence_qualified`
@@ -459,9 +466,9 @@ SELECT jsonb_build_object(
     -- population means violations could sit outside it, which fails closed below
     -- rather than reading as "no violations found".
     'post_contract_count', (SELECT count(*)::int FROM campaign_activation_transitions
-      WHERE transitioned_at >= timestamptz '2026-08-10T00:00:00Z'),
+      WHERE id > 10 OR transitioned_at >= timestamptz '2026-08-10T00:00:00Z'),
     'legacy_transitions_excluded', (SELECT count(*)::int FROM campaign_activation_transitions
-      WHERE transitioned_at < timestamptz '2026-08-10T00:00:00Z'),
+      WHERE id <= 10 AND transitioned_at < timestamptz '2026-08-10T00:00:00Z'),
     'transitions', COALESCE((SELECT jsonb_agg(jsonb_build_object(
       'id', a.id, 'mode', a.mode,
       'evidence_keys', COALESCE((SELECT jsonb_agg(k ORDER BY k) FROM jsonb_object_keys(a.evidence) AS k), '[]'::jsonb),

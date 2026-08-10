@@ -388,3 +388,10 @@ test('an unreadable evaluation clock cannot make a receipt of any age read fresh
   expect(snapshot.available).toBe(false);
   expect(snapshot.reason).toBe('evaluation_clock_unreadable');
 });
+
+test('a receipt id that identifies no row is not a readable receipt', () => {
+  for (const id of [0, -1, 4.2, Number.NaN, Number.POSITIVE_INFINITY, '0', null, true]) {
+    expect(buildSloSnapshot(receipt({ id }), NOW).reason).toBe('reverse_check_receipt_unreadable');
+  }
+  expect(buildSloSnapshot(receipt({ id: '42' }), NOW).receipt_id).toBe(42);
+});
