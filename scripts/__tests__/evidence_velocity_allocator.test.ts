@@ -255,6 +255,19 @@ describe('#1099 evidence velocity planner', () => {
     // Guard the guard: a sweep that never exercised the blocked branch proves nothing.
     expect(everBlockedBefore).toBeGreaterThan(50);
   });
+  test('#1555: a duplicated active enrollment freezes as derivation_mismatch, not a miscount', () => {
+    // A (winner, sim_account) pair can carry two active forward_test_bench rows —
+    // collapsing exactly that is what reconcile's collapse step is for. The seat query
+    // emits one row per (seat, enrollment), so the pair yields TWO seats against ONE
+    // enrolled lane. EXISTS keeps current_lanes from multiplying to match, so the
+    // disagreement stays visible and carries the accurate label.
+    expect(laneLedgerDivergence({ current_lanes: 1, occupancy_lanes: 1, non_bench_occupancy_lanes: 0 }, 2))
+      .toBe('derivation_mismatch');
+    // And the superset property EXISTS actually buys: occupancy is never below current,
+    // so occupancy != current always means an un-enrolled row, never join cardinality.
+    expect(laneLedgerDivergence({ current_lanes: 2, occupancy_lanes: 1, non_bench_occupancy_lanes: 0 }, 2))
+      .toBe('enrollment_orphan');
+  });
   test('#1555: a malformed lane count fails closed instead of coercing to a healthy zero', () => {
     // Number(null) and Number('') are both 0 — a plain Number() in the row mapper would
     // turn a malformed column into a clean-looking target before any check ran.
