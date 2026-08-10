@@ -151,6 +151,7 @@ export function buildSloSnapshot(row: ReverseCheckReceiptRow | null, now: Date):
   // loop below, reports zero failing checks and — with `status: 'healthy'` — permits an
   // arm on vacuous evidence. That is the empty-input-set shape this surface keeps hitting.
   if (row.checks.length === 0) return unavailableSnapshot('reverse_check_receipt_graded_no_checks', base);
+  let blockingChecks = 0;
   const status = typeof row.status === 'string' ? row.status : null;
   const failing: string[] = [];
   for (const check of row.checks) {
@@ -163,8 +164,13 @@ export function buildSloSnapshot(row: ReverseCheckReceiptRow | null, now: Date):
     if (typeof entry.id !== 'string' || !entry.id || typeof entry.ok !== 'boolean' || typeof entry.blocking !== 'boolean') {
       return unavailableSnapshot('reverse_check_receipt_checks_unreadable', base);
     }
+    if (entry.blocking) blockingChecks += 1;
     if (entry.blocking && !entry.ok) failing.push(entry.id);
   }
+  // "No failing blocking check" is only evidence if a blocking check was graded at all.
+  // A receipt carrying nothing but advisory checks is vacuous with respect to the
+  // property the arm gate reads — the empty-input-set shape one level in.
+  if (blockingChecks === 0) return unavailableSnapshot('reverse_check_receipt_graded_no_blocking_checks', base);
   return {
     available: true, source: 'evidence_velocity_campaign_reverse_check_results',
     ...base, status, failing_checks: failing, reason: 'ok',
@@ -256,6 +262,17 @@ export function activationEvidenceGaps(evidence: unknown): string[] {
       const entry = snapshot as Record<string, unknown>;
       if (typeof entry.available !== 'boolean') gaps.push('slo_snapshot_missing_available');
       if (typeof entry.reason !== 'string' || !entry.reason) gaps.push('slo_snapshot_missing_reason');
+      // A green snapshot must name the receipt it came from. Without this, a bypass
+      // caller persists `{available:true, reason:'ok'}` — a claim of SLO health with no
+      // provenance — and both this validator and the reverse check accept it.
+      if (entry.available === true) {
+        if (entry.source !== 'evidence_velocity_campaign_reverse_check_results') gaps.push('slo_snapshot_source_unrecognised');
+        if (typeof entry.receipt_id !== 'number' || !Number.isInteger(entry.receipt_id) || entry.receipt_id < 1) {
+          gaps.push('slo_snapshot_missing_receipt_id');
+        }
+        if (typeof entry.run_at !== 'string' || Number.isNaN(Date.parse(entry.run_at))) gaps.push('slo_snapshot_missing_run_at');
+        if (!Array.isArray(entry.failing_checks)) gaps.push('slo_snapshot_missing_failing_checks');
+      }
     }
   }
   return gaps;

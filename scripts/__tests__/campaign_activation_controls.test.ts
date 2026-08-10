@@ -335,3 +335,49 @@ describe('#1100 round-2 refutations', () => {
       .toEqual(['states_before_incomplete']);
   });
 });
+
+/* Review round 3 — provenance and the advisory-only receipt. */
+describe('#1100 round-3 refutations', () => {
+  test('a green snapshot with no receipt provenance is forgery, not evidence', () => {
+    expect(activationEvidenceGaps(completeEvidence({ slo_snapshot: { available: true, reason: 'ok' } })))
+      .toEqual([
+        'slo_snapshot_source_unrecognised', 'slo_snapshot_missing_receipt_id',
+        'slo_snapshot_missing_run_at', 'slo_snapshot_missing_failing_checks',
+      ]);
+  });
+
+  test('provenance is required only of a GREEN snapshot — an honest unavailable one stands', () => {
+    // Otherwise the contract would refuse to record the very state it exists to capture:
+    // a disarm taken while the SLO producer is dead.
+    expect(activationEvidenceGaps(completeEvidence({ slo_snapshot: buildSloSnapshot(null, NOW) }))).toEqual([]);
+  });
+
+  test('a real snapshot from a real receipt carries its provenance', () => {
+    expect(activationEvidenceGaps(completeEvidence())).toEqual([]);
+    const snapshot = buildSloSnapshot(receipt(), NOW);
+    expect(snapshot).toMatchObject({ available: true, receipt_id: 42, run_at: RECEIPT_AT, failing_checks: [] });
+  });
+
+  test('a forged receipt_id of the wrong type does not pass provenance', () => {
+    for (const receipt_id of ['42', 0, -1, 4.2, null]) {
+      expect(activationEvidenceGaps(completeEvidence({
+        slo_snapshot: { ...buildSloSnapshot(receipt(), NOW), receipt_id },
+      }))).toEqual(['slo_snapshot_missing_receipt_id']);
+    }
+  });
+
+  test('a receipt of advisory checks only cannot prove the blocking property', () => {
+    const snapshot = buildSloSnapshot(receipt({ checks: [{ id: 'advisory', blocking: false, ok: true }] }), NOW);
+    expect(snapshot.available).toBe(false);
+    expect(snapshot.reason).toBe('reverse_check_receipt_graded_no_blocking_checks');
+    expect(evaluateEvidenceGate('arm', snapshot, null).allowed).toBe(false);
+  });
+
+  test('one graded blocking check alongside advisory ones is sufficient evidence', () => {
+    const snapshot = buildSloSnapshot(receipt({
+      checks: [{ id: 'advisory', blocking: false, ok: false }, { id: 'ledger_counters_zero', blocking: true, ok: true }],
+    }), NOW);
+    expect(snapshot.available).toBe(true);
+    expect(sloSnapshotBlockers(snapshot)).toEqual([]);
+  });
+});
