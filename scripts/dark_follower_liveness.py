@@ -46,7 +46,24 @@ _NEW_YORK = ZoneInfo("America/New_York")
 
 @dataclass(frozen=True)
 class FollowerObservation:
-    """One active follower and the bounded facts needed for pure evaluation."""
+    """One active follower and the bounded facts needed for pure evaluation.
+
+    Mirror fills fall into THREE disjoint buckets, not two (#1371):
+
+    * ``matched_mirror_fills`` — paired with a counted strategy master fill. Only
+      these are copier coverage.
+    * ``unmatched_mirror_fills`` — paired with NO master-account row at all. An
+      unattributed order on a funded account; this is what alarms.
+    * neither — paired only with a master row whose class is excluded from the
+      strategy denominator (``pre_session_test`` and friends). The pre-market
+      check's own test trade mirroring correctly lands here. It is not coverage
+      and it is not an anomaly, so it must feed neither number.
+
+    ``matched`` is therefore read from its own column rather than derived as
+    ``own_mirror_fills - unmatched_mirror_fills``: that subtraction is only valid
+    when the third bucket is empty, and it never is on a seat whose master runs a
+    pre-session test.
+    """
 
     account_name: str
     firm: str
@@ -54,6 +71,7 @@ class FollowerObservation:
     snapshot_fresh: bool
     master_matched_fills: int
     own_mirror_fills: int
+    matched_mirror_fills: int
     unmatched_mirror_fills: int
 
 
@@ -93,7 +111,12 @@ class PartialCoverageFinding:
 
 @dataclass(frozen=True)
 class UnmatchedMirrorFinding:
-    """A mirror fill without nearby same-instrument master work."""
+    """A mirror fill with no nearby same-instrument row on the master account.
+
+    Deliberately keyed on the ABSENCE of any master row, not on the absence of a
+    counted strategy fill: a mirror of the master's pre-session test is attributed
+    work, and alarming on it pages a human about a healthy copier every session.
+    """
 
     subject_id: str
     account_name: str
@@ -112,6 +135,7 @@ class CoverageHistoryRow:
     session_date: date
     master_fills: int
     mirror_fills: int
+    matched_fills: int
     unmatched_mirror_fills: int
 
 
@@ -209,7 +233,9 @@ def evaluate_dark_followers(
                 qualifying.append(follower)
 
     def matched(follower: FollowerObservation) -> int:
-        return follower.own_mirror_fills - follower.unmatched_mirror_fills
+        # Read the measured column; do NOT subtract unmatched from the mirror total.
+        # See FollowerObservation's three-bucket note (#1371).
+        return follower.matched_mirror_fills
 
     dark = [follower for follower in qualifying if matched(follower) == 0]
     partial = tuple(
@@ -344,6 +370,7 @@ def load_active_followers(
                latest_snapshot.received_at,
                master_fills.fill_count AS master_matched_fills,
                mirror_fills.fill_count AS own_mirror_fills,
+               matched_mirror_fills.fill_count AS matched_mirror_fills,
                unmatched_mirror_fills.fill_count AS unmatched_mirror_fills
           FROM prop_farm_accounts pfa
           JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
@@ -371,6 +398,29 @@ def load_active_followers(
                  AND ne.classification = '{MIRROR_CLASSIFICATION}'
                  AND ne.nt_time >= :session_start
           ) mirror_fills ON TRUE
+          -- COVERAGE numerator: mirror fills paired with a COUNTED strategy master
+          -- fill. Measured directly rather than derived, because a mirror of an
+          -- excluded-class master leg (pre_session_test) belongs to neither this
+          -- bucket nor the unattributed one (#1371).
+          LEFT JOIN LATERAL (
+              SELECT COUNT(*)::integer AS fill_count
+                FROM nt_executions ne
+               WHERE ne.account = pfa.account_name
+                 AND ne.classification = '{MIRROR_CLASSIFICATION}'
+                 AND ne.nt_time >= :session_start
+                 AND EXISTS (
+                     SELECT 1 FROM nt_executions m
+                      WHERE m.account = COALESCE(sa.broker_account_name, sa.name)
+                        AND {master_fill_predicate("m.classification")}
+                        AND m.instrument = ne.instrument
+                        AND m.nt_time BETWEEN ne.nt_time - :pair_window
+                                          AND ne.nt_time + :pair_window
+                 )
+          ) matched_mirror_fills ON TRUE
+          -- ANOMALY bucket: mirror fills with NO master-account row of ANY class
+          -- nearby. The absence of a classification filter here is the whole point
+          -- — an order on a funded account that no master action explains. A mirror
+          -- of the master's pre-session test IS explained, so it must not alarm.
           LEFT JOIN LATERAL (
               SELECT COUNT(*)::integer AS fill_count
                 FROM nt_executions ne
@@ -380,7 +430,6 @@ def load_active_followers(
                  AND NOT EXISTS (
                      SELECT 1 FROM nt_executions m
                       WHERE m.account = COALESCE(sa.broker_account_name, sa.name)
-                        AND {master_fill_predicate("m.classification")}
                         AND m.instrument = ne.instrument
                         AND m.nt_time BETWEEN ne.nt_time - :pair_window
                                           AND ne.nt_time + :pair_window
@@ -409,6 +458,7 @@ def load_active_followers(
         received_at = _row_value(row, "received_at")
         master_count = _row_value(row, "master_matched_fills")
         mirror_count = _row_value(row, "own_mirror_fills")
+        matched_count = _row_value(row, "matched_mirror_fills")
         unmatched_count = _row_value(row, "unmatched_mirror_fills")
         if not all(isinstance(value, str) and value for value in (name, firm, master)):
             raise RuntimeError("dark-follower query returned blank account, firm, or master")
@@ -416,10 +466,15 @@ def load_active_followers(
             raise RuntimeError("dark-follower query returned non-datetime received_at")
         if (not isinstance(master_count, int) or isinstance(master_count, bool)
                 or not isinstance(mirror_count, int) or isinstance(mirror_count, bool)
+                or not isinstance(matched_count, int) or isinstance(matched_count, bool)
                 or not isinstance(unmatched_count, int) or isinstance(unmatched_count, bool)
-                or master_count < 0 or mirror_count < 0 or unmatched_count < 0):
+                or master_count < 0 or mirror_count < 0
+                or matched_count < 0 or unmatched_count < 0):
             raise RuntimeError("dark-follower query returned invalid fill count")
-        if unmatched_count > mirror_count:
+        # matched and unmatched are disjoint subsets of the mirror total, so their
+        # sum can never exceed it. A violation means the buckets overlap and the
+        # coverage ratio is unsound — fail loudly rather than page on a bad number.
+        if matched_count + unmatched_count > mirror_count:
             raise RuntimeError("dark-follower query returned unmatched fills above mirror fills")
         snapshot_fresh = (
             received_at is not None
@@ -432,6 +487,7 @@ def load_active_followers(
             snapshot_fresh=snapshot_fresh,
             master_matched_fills=master_count,
             own_mirror_fills=mirror_count,
+            matched_mirror_fills=matched_count,
             unmatched_mirror_fills=unmatched_count,
         ))
     return observations
@@ -472,13 +528,27 @@ def load_coverage_history(
                    WHERE ne.account = af.account_name
                      AND ne.classification = '{MIRROR_CLASSIFICATION}'
                )::integer AS mirror_fills,
+               -- Coverage numerator: paired with a COUNTED strategy master fill.
+               COUNT(*) FILTER (
+                   WHERE ne.account = af.account_name
+                     AND ne.classification = '{MIRROR_CLASSIFICATION}'
+                     AND EXISTS (
+                         SELECT 1 FROM nt_executions m
+                          WHERE m.account = af.master_name
+                            AND {master_fill_predicate("m.classification")}
+                            AND m.instrument = ne.instrument
+                            AND m.nt_time BETWEEN ne.nt_time - :pair_window
+                                              AND ne.nt_time + :pair_window
+                     )
+               )::integer AS matched_fills,
+               -- Anomaly bucket: no master-account row of ANY class nearby. The
+               -- missing classification filter is deliberate — see the live query.
                COUNT(*) FILTER (
                    WHERE ne.account = af.account_name
                      AND ne.classification = '{MIRROR_CLASSIFICATION}'
                      AND NOT EXISTS (
                          SELECT 1 FROM nt_executions m
                           WHERE m.account = af.master_name
-                            AND {master_fill_predicate("m.classification")}
                             AND m.instrument = ne.instrument
                             AND m.nt_time BETWEEN ne.nt_time - :pair_window
                                               AND ne.nt_time + :pair_window
@@ -519,6 +589,7 @@ def load_coverage_history(
         session_date = _row_value(row, "session_date")
         master_fills = _row_value(row, "master_fills")
         mirror_fills = _row_value(row, "mirror_fills")
+        matched_fills = _row_value(row, "matched_fills")
         unmatched_mirror_fills = _row_value(row, "unmatched_mirror_fills")
         if not all(isinstance(value, str) and value for value in (name, master)):
             raise RuntimeError("coverage-history query returned blank account or master")
@@ -526,10 +597,13 @@ def load_coverage_history(
             raise RuntimeError("coverage-history query returned invalid session_date")
         if (not isinstance(master_fills, int) or isinstance(master_fills, bool)
                 or not isinstance(mirror_fills, int) or isinstance(mirror_fills, bool)
+                or not isinstance(matched_fills, int) or isinstance(matched_fills, bool)
                 or not isinstance(unmatched_mirror_fills, int) or isinstance(unmatched_mirror_fills, bool)
-                or master_fills < 0 or mirror_fills < 0 or unmatched_mirror_fills < 0):
+                or master_fills < 0 or mirror_fills < 0
+                or matched_fills < 0 or unmatched_mirror_fills < 0):
             raise RuntimeError("coverage-history query returned invalid fill count")
-        if unmatched_mirror_fills > mirror_fills:
+        # Disjoint buckets — see the FollowerObservation note (#1371).
+        if matched_fills + unmatched_mirror_fills > mirror_fills:
             raise RuntimeError("coverage-history query returned unmatched fills above mirror fills")
         if master_fills == 0 and mirror_fills == 0:
             # The HAVING clause already excludes this shape; keep the guard anyway so a
@@ -538,7 +612,8 @@ def load_coverage_history(
             # never existed.
             continue
         history.append(CoverageHistoryRow(
-            name, master, session_date, master_fills, mirror_fills, unmatched_mirror_fills,
+            name, master, session_date, master_fills, mirror_fills,
+            matched_fills, unmatched_mirror_fills,
         ))
     return history
 
@@ -555,7 +630,7 @@ def _coverage_history_lines(
         raise ValueError("coverage_floor must be in (0.0, 1.0]")
     lines = []
     for row in history:
-        matched_fills = row.mirror_fills - row.unmatched_mirror_fills
+        matched_fills = row.matched_fills
         coverage = "n/a" if row.master_fills == 0 else f"{matched_fills / row.master_fills:.2f}"
         lines.append(
             "COVERAGE_HISTORY "
@@ -574,7 +649,7 @@ def _coverage_history_lines(
         streak = 0
         first_failing_date: Optional[date] = None
         for row in rows:
-            matched_fills = row.mirror_fills - row.unmatched_mirror_fills
+            matched_fills = row.matched_fills
             coverage = 0.0 if row.master_fills == 0 else matched_fills / row.master_fills
             if (row.master_fills > 0 and coverage >= coverage_floor
                     and row.unmatched_mirror_fills == 0):

@@ -25,6 +25,9 @@ from copier_fill_classes import master_fill_predicate
 _DEFAULT_SESSIONS = 2
 _DEFAULT_MIN_MASTER_FILLS = 1
 _DEFAULT_MAX_DISABLES = 5
+# Same master/mirror pairing window the #1057 pager uses; kept in sync deliberately
+# so the two copy-health surfaces cannot disagree about what "mirrored" means.
+_DEFAULT_PAIR_WINDOW_SECONDS = 120
 _NEW_YORK = ZoneInfo("America/New_York")
 
 # The #1268 copy-path canary places one mirror fill per morning on the follower.
@@ -182,9 +185,12 @@ def _nonnegative_int(value: object, field: str) -> int:
 
 
 def load_follower_histories(
-    db: object, account_name: Optional[str], windows: tuple[SessionWindow, ...]
+    db: object, account_name: Optional[str], windows: tuple[SessionWindow, ...],
+    *, pair_window_seconds: int = _DEFAULT_PAIR_WINDOW_SECONDS,
 ) -> list[FollowerObservation]:
     """Load active mapped followers and bounded facts for every completed window."""
+    if pair_window_seconds <= 0:
+        raise ValueError("pair_window_seconds must be > 0")
     account_clause = "AND pfa.account_name = :account_name" if account_name else ""
     followers_query = _text(f"""
         SELECT pfa.account_name, COALESCE(pfa.firm, 'unknown') AS firm,
@@ -212,7 +218,23 @@ def load_follower_histories(
           (SELECT COUNT(*)::integer FROM nt_executions ne
             WHERE ne.account = :account_name AND ne.classification = 'mirror'
               AND UPPER(SPLIT_PART(ne.instrument, ' ', 1)) <> :canary_symbol
-              AND ne.nt_time >= :window_start AND ne.nt_time < :window_end) AS mirror_fills,
+              AND ne.nt_time >= :window_start AND ne.nt_time < :window_end
+              -- #1371: only a mirror paired with a COUNTED strategy master fill
+              -- proves the copier carried strategy work. Counting every mirror row
+              -- let the pre-market check's own test trade (master leg classified
+              -- pre_session_test, follower leg classified plain 'mirror') mark a
+              -- session HEALTHY and reset the dark streak for a seat that mirrored
+              -- none of the strategy's fills -- a fail-open in the one actuator
+              -- that protects a funded account. The canary_symbol exclusion above
+              -- is retained: it covers a canary that books its master leg in a
+              -- counted class, which this pairing check would otherwise accept.
+              AND EXISTS (
+                SELECT 1 FROM nt_executions m
+                 WHERE m.account = :master_name
+                   AND {master_fill_predicate("m.classification")}
+                   AND m.instrument = ne.instrument
+                   AND m.nt_time BETWEEN ne.nt_time - :pair_window
+                                     AND ne.nt_time + :pair_window)) AS mirror_fills,
           EXISTS(SELECT 1 FROM nt_account_snapshots nas
             WHERE nas.account_name = :account_name
               AND nas.received_at >= :window_start AND nas.received_at < :window_end) AS has_snapshot
@@ -228,6 +250,7 @@ def load_follower_histories(
             result = db.execute(window_query, {
                 "master_name": master, "account_name": follower,
                 "canary_symbol": canary_symbol(),
+                "pair_window": timedelta(seconds=pair_window_seconds),
                 "window_start": window.start, "window_end": window.end,
             }).fetchone()
             if result is None:
