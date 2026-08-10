@@ -1321,6 +1321,11 @@ class StrategyExecutor:
         # before paging, while preserving _stale_tick_suspect_roots immediately
         # for future observe-only gating/inspection.
         self._stale_tick_suspect_counts: dict[str, int] = {}
+        # #1437 arming guard: the ENTRY GATE blocks on the CONTRACT, so its
+        # persistence must be counted per contract too. Counting only roots (as
+        # #571's alert guard does) would let a single-probe blip block a live
+        # entry — the safety property #1437's body assumed was already in force.
+        self._stale_tick_suspect_contract_counts: dict[str, int] = {}
 
         # V4.1.28 (issue #102): Follower-divergence alert dedup keyed by
         # (strategy_id, follower_account); 5-min window matches sim mismatch.
@@ -2706,16 +2711,35 @@ class StrategyExecutor:
             return ""
 
     def _stale_tick_entry_block(self, strategy: "LiveStrategy") -> Optional[str]:
-        """Default-OFF #904 pre-entry gate for proven stale NT tick clocks.
+        """ARMED (#1437) pre-entry gate for proven stale NT tick clocks (#904).
 
-        Missing heartbeat / unresolved contract remains UNKNOWN and does not gate.
-        When a contract can be resolved, block only that exact currently-suspect
-        NT contract; do not root-gate on roll days where another contract of the
-        same root is live.
+        Four independent conditions must ALL hold before a new entry is blocked:
+
+          1. ``ralph_stale_tick_entry_gate_enabled`` (default True since #1437).
+          2. The seat's traded NT contract RESOLVES. Missing heartbeat or an
+             unresolved contract stays UNKNOWN and never gates — no root
+             fallback, because a root-only block can phantom-disable the traded
+             contract on a roll day when a sibling contract is the real suspect.
+          3. That exact contract is currently ``stale_tick_suspect`` AND has been
+             for ``ralph_stale_tick_persistence_probes`` consecutive probes. #571
+             applied persistence to the ALERT only; an armed gate needs it too,
+             or a single-probe blip can block a live entry.
+          4. The contract's root is in ``ralph_stale_tick_entry_gate_roots``
+             (default ``GC,MGC``). An out-of-scope root stays observe-only and
+             logs ``stale_tick_entry_gate_would_block`` — the per-ENTRY would-be
+             block rate #1437 asks for, which a per-probe alarm count cannot give.
+
+        Exits and flattens are never gated: this is called only from the entry
+        path, which ``generate_signal`` already restricts to flat seats.
         """
         try:
             from src.config import get_settings
-            enabled = bool(getattr(get_settings(), "ralph_stale_tick_entry_gate_enabled", False))
+            settings = get_settings()
+            enabled = bool(getattr(settings, "ralph_stale_tick_entry_gate_enabled", False))
+            scope_raw = getattr(settings, "ralph_stale_tick_entry_gate_roots", "GC,MGC")
+            persistence_probes = max(
+                1, int(getattr(settings, "ralph_stale_tick_persistence_probes", 2))
+            )
         except Exception as exc:  # noqa: BLE001 — config read failure must not phantom-disable
             log.warning(
                 "stale_tick_entry_gate_config_failed: strategy_id=%d err=%s — entry gate skipped",
@@ -2726,22 +2750,47 @@ class StrategyExecutor:
             return None
 
         contract = self._nt_contract_key_for_strategy(strategy)
-        if contract:
-            if contract not in self._stale_tick_suspect_contracts:
-                return None
-            log.warning(
-                "stale_tick_entry_gate_block: strategy_id=%d instrument=%s nt_contract=%s — stale_tick_suspect active",
-                strategy.id,
-                strategy.live_instrument_id or strategy.instrument_id,
-                contract,
-            )
-            return "stale_tick_suspect"
+        if not contract:
+            # Contract resolution failed or produced no key -> UNKNOWN, never gate.
+            return None
+        if contract not in self._stale_tick_suspect_contracts:
+            return None
 
-        # Contract resolution failed or produced no key. UNKNOWN must not gate:
-        # no root fallback, because a root-only block can phantom-disable the
-        # traded contract on roll days when another contract of the same root is
-        # the actual suspect.
-        return None
+        # (3) Persistence — the suspect must survive N consecutive probes.
+        contract_counts = getattr(self, "_stale_tick_suspect_contract_counts", None) or {}
+        probes_seen = int(contract_counts.get(contract, 0))
+        if probes_seen < persistence_probes:
+            log.info(
+                "stale_tick_entry_gate_probe_pending: strategy_id=%d nt_contract=%s probes=%d/%d "
+                "— entry allowed until the suspect persists",
+                strategy.id, contract, probes_seen, persistence_probes,
+            )
+            return None
+
+        # (4) Scope — metals-first arming; every other root stays observe-only.
+        from src.live.stale_tick_detector import normalize_root
+        scope = {
+            normalize_root(part)
+            for part in str(scope_raw or "").replace(";", ",").split(",")
+            if part.strip()
+        }
+        fleet_wide = (not scope) or ("*" in str(scope_raw or ""))
+        root = normalize_root(contract)
+        instrument = strategy.live_instrument_id or strategy.instrument_id
+        if not fleet_wide and root not in scope:
+            log.warning(
+                "stale_tick_entry_gate_would_block: strategy_id=%d instrument=%s nt_contract=%s "
+                "root=%s probes=%d — observe-only (root outside gate scope %s); entry ALLOWED",
+                strategy.id, instrument, contract, root, probes_seen, sorted(scope),
+            )
+            return None
+
+        log.warning(
+            "stale_tick_entry_gate_block: strategy_id=%d instrument=%s nt_contract=%s probes=%d "
+            "— stale_tick_suspect active",
+            strategy.id, instrument, contract, probes_seen,
+        )
+        return "stale_tick_suspect"
 
     def _live_only_entry_block(
         self,
@@ -6807,6 +6856,7 @@ class StrategyExecutor:
             self._stale_tick_suspect_roots = set()
             self._stale_tick_suspect_contracts = set()
             self._stale_tick_suspect_counts = {}
+            self._stale_tick_suspect_contract_counts = {}
             return
 
         # Expose suspect roots/contracts for the default-OFF #904 entry gate.
@@ -6830,6 +6880,20 @@ class StrategyExecutor:
         for root in current_roots:
             self._stale_tick_suspect_counts[root] = (
                 self._stale_tick_suspect_counts.get(root, 0) + 1
+            )
+
+        # #1437: the ARMED entry gate blocks per CONTRACT, so persistence is
+        # counted per contract as well. A contract that clears (fresh tick, or a
+        # roll onto a live month) resets to zero, exactly like the root counter.
+        if not hasattr(self, "_stale_tick_suspect_contract_counts"):
+            self._stale_tick_suspect_contract_counts = {}
+        current_contracts = set(self._stale_tick_suspect_contracts)
+        for contract in list(self._stale_tick_suspect_contract_counts):
+            if contract not in current_contracts:
+                self._stale_tick_suspect_contract_counts.pop(contract, None)
+        for contract in current_contracts:
+            self._stale_tick_suspect_contract_counts[contract] = (
+                self._stale_tick_suspect_contract_counts.get(contract, 0) + 1
             )
 
         from src.live._alert_dedup import should_fire

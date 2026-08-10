@@ -138,8 +138,19 @@ class Settings(BaseSettings):
         description="#571: the IBKR reference bar must be younger than this (seconds) to attribute an NT freeze — else IBKR may itself be quiet/halted and we cannot blame NT",
     )
     ralph_stale_tick_entry_gate_enabled: bool = Field(
-        default=False,
-        description="#904: default-OFF entry gate; when true, skip new entries whose traded NT contract is currently stale_tick_suspect. Missing heartbeat remains UNKNOWN and never gates.",
+        default=True,
+        description="#904/#1437: ARMED entry gate; skip new entries whose traded NT contract is a PERSISTED stale_tick_suspect and whose root is in ralph_stale_tick_entry_gate_roots. Missing heartbeat / unresolved contract remains UNKNOWN and never gates; exits and flattens are never gated (the gate is only reachable from the flat-position entry path).",
+    )
+    ralph_stale_tick_entry_gate_roots: str = Field(
+        default="GC,MGC",
+        description=(
+            "#1437: comma-separated roots the ARMED entry gate may block; empty or '*' = fleet-wide. "
+            "Metals-only by default from the 2026-07-23→08-10 soak: gold's NT tick clock was frozen for "
+            "most of RTH on 5 of 12 sessions (max age 4h02m) — the incident class that blew the Tradeify "
+            "account — while every other root's suspect minutes collapse to two anomalous all-fleet days. "
+            "Out-of-scope roots stay observe-only and log stale_tick_entry_gate_would_block on each entry "
+            "they WOULD have blocked, so widening the scope is decided on a per-entry rate, not a per-probe one."
+        ),
     )
     ralph_stale_tick_persistence_probes: int = Field(
         default=2,
