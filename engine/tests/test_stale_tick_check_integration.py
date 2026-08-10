@@ -550,3 +550,71 @@ def test_settings_missing_new_attrs_fall_back_to_the_shipped_defaults():
         return_value=SimpleNamespace(ralph_stale_tick_entry_gate_enabled=True),
     ):
         assert one_probe._stale_tick_entry_block(strategy) is None  # default 2 probes
+
+
+def test_unexpected_evaluation_failure_clears_standing_suspects():
+    """Round-2 review finding: an exception BEFORE the inner guards left the
+    previous verdict armed for up to _STALE_TICK_EVAL_MAX_AGE_S."""
+    now = datetime.now(timezone.utc)
+    ex = _make_executor(
+        [SimpleNamespace(instrument_id="GC.v.0")],
+        {"GC.v.0": now - timedelta(seconds=5)},
+    )
+    rows = [_row("GC 06-26", now - timedelta(seconds=300))]
+    _run(ex, rows)
+    _run(ex, rows)
+    assert ex._stale_tick_suspect_contracts == {"GC 06-26"}
+    assert ex._stale_tick_last_eval_utc is not None
+
+    async def _boom():
+        raise RuntimeError("settings blew up")
+
+    ex._check_stale_ticks_impl = _boom
+    with pytest.raises(RuntimeError):
+        asyncio.run(ex._check_stale_ticks())
+    assert ex._stale_tick_suspect_contracts == set()
+    assert ex._stale_tick_suspect_contract_counts == {}
+    assert ex._stale_tick_last_eval_utc is None
+
+    strategy = SimpleNamespace(id=61, instrument_id="GC.v.0", live_instrument_id=None)
+    ex._nt_contract_key_for_strategy = lambda _s: "GC 06-26"
+    with mock.patch("src.config.get_settings", return_value=_gate_settings()):
+        assert ex._stale_tick_entry_block(strategy) is None
+
+
+def test_gate_scope_naming_no_live_seat_warns_once(caplog):
+    """Round-2 review finding: a bogus scope ("GCC") silently gates nothing."""
+    now = datetime.now(timezone.utc)
+    ex = _make_executor(
+        [SimpleNamespace(instrument_id="GC.v.0", live_instrument_id=None)],
+        {"GC.v.0": now - timedelta(seconds=5)},
+    )
+    settings = SimpleNamespace(
+        ralph_stale_tick_detection_enabled=True,
+        ralph_stale_tick_nt_threshold_seconds=60.0,
+        ralph_stale_tick_ibkr_fresh_max_age_seconds=60.0,
+        ralph_stale_tick_persistence_probes=2,
+        ralph_stale_tick_entry_gate_enabled=True,
+        ralph_stale_tick_entry_gate_roots="GCC",
+    )
+    rows = [_row("GC 06-26", now - timedelta(seconds=300))]
+    with caplog.at_level("WARNING"):
+        for _ in range(3):
+            with mock.patch.object(ex_mod, "get_db", _fake_get_db(rows)), \
+                 mock.patch("src.config.get_settings", return_value=settings), \
+                 mock.patch("src.live._alert_dedup.should_fire", mock.AsyncMock(return_value=True)), \
+                 mock.patch.object(ex, "_notify_stale_tick_suspect", mock.AsyncMock()):
+                asyncio.run(ex._check_stale_ticks())
+    assert caplog.text.count("stale_tick_entry_gate_scope_unmatched") == 1
+    assert "GCC" in caplog.text
+
+    # A scope that DOES match a live seat stays quiet.
+    caplog.clear()
+    settings.ralph_stale_tick_entry_gate_roots = "GC"
+    with caplog.at_level("WARNING"):
+        with mock.patch.object(ex_mod, "get_db", _fake_get_db(rows)), \
+             mock.patch("src.config.get_settings", return_value=settings), \
+             mock.patch("src.live._alert_dedup.should_fire", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(ex, "_notify_stale_tick_suspect", mock.AsyncMock()):
+            asyncio.run(ex._check_stale_ticks())
+    assert "stale_tick_entry_gate_scope_unmatched" not in caplog.text

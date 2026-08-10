@@ -1336,6 +1336,8 @@ class StrategyExecutor:
         # #1437: when the last COMPLETED detector evaluation ran. The armed gate
         # refuses to act on a verdict older than _STALE_TICK_EVAL_MAX_AGE_S.
         self._stale_tick_last_eval_utc: Optional[datetime] = None
+        # #1437: last gate-scope value we warned about (typo diagnostic, once each).
+        self._stale_tick_scope_warned_for: Optional[str] = None
 
         # V4.1.28 (issue #102): Follower-divergence alert dedup keyed by
         # (strategy_id, follower_account); 5-min window matches sim mismatch.
@@ -2719,6 +2721,40 @@ class StrategyExecutor:
                 strategy.id, effective_instrument, exc,
             )
             return ""
+
+    def _warn_unmatched_stale_tick_scope(self, settings) -> None:
+        """Surface a stale-tick gate scope that names roots no live seat trades.
+
+        A typo (`GCC` for `GC`) silently narrows the ARMED gate to nothing, and
+        the only other symptom would be an entry that quietly is not blocked.
+        Warn once per distinct scope value, never more (this runs every cycle).
+        """
+        try:
+            if not bool(getattr(settings, "ralph_stale_tick_entry_gate_enabled", False)):
+                return
+            scope_raw = str(getattr(settings, "ralph_stale_tick_entry_gate_roots", "") or "")
+            if getattr(self, "_stale_tick_scope_warned_for", None) == scope_raw:
+                return
+            tokens = [p.strip() for p in scope_raw.replace(";", ",").split(",") if p.strip()]
+            if not tokens or "*" in tokens:
+                self._stale_tick_scope_warned_for = scope_raw
+                return
+            from src.live.stale_tick_detector import normalize_root
+            seat_roots = {
+                normalize_root(getattr(s, "live_instrument_id", None) or s.instrument_id)
+                for s in (self.strategies or [])
+            }
+            unmatched = sorted({normalize_root(t) for t in tokens} - seat_roots)
+            if unmatched:
+                log.warning(
+                    "stale_tick_entry_gate_scope_unmatched: roots=%s in "
+                    "ralph_stale_tick_entry_gate_roots=%r match no enabled seat — those "
+                    "roots are NOT gated (check for a typo)",
+                    unmatched, scope_raw,
+                )
+            self._stale_tick_scope_warned_for = scope_raw
+        except Exception as exc:  # noqa: BLE001 — a diagnostic must never break detection
+            log.debug("stale_tick_scope_warn_failed: %s", exc)
 
     def _clear_stale_tick_suspects(self) -> None:
         """Drop every standing stale-tick suspect and invalidate the eval clock.
@@ -6795,7 +6831,23 @@ class StrategyExecutor:
             log.warning("telegram_instrument_dark_failed: %s", str(e))
 
     async def _check_stale_ticks(self) -> None:
-        """#571 Ask #2 — observe-only stale-tick PREVENTION (NT data-health).
+        """Fail-open wrapper around the stale-tick evaluation (#1437).
+
+        ANY unexpected failure means this cycle produced no verdict, so the
+        standing suspect set is dropped before the error propagates to the
+        recovery loop's `stale_tick_check_error` log. Without this, an exception
+        raised before the inner guards (e.g. a settings read/convert failure)
+        would leave the armed gate blocking entries on the previous cycle's
+        evidence for up to `_STALE_TICK_EVAL_MAX_AGE_S`.
+        """
+        try:
+            await self._check_stale_ticks_impl()
+        except Exception:
+            self._clear_stale_tick_suspects()
+            raise
+
+    async def _check_stale_ticks_impl(self) -> None:
+        """#571 Ask #2 — stale-tick PREVENTION (NT data-health).
 
         Compare the NT sim-master's per-instrument market-data liveness clock
         (nt_tick_heartbeats.last_tick_utc, exported by RalphTickHeartbeatExporter)
@@ -6833,6 +6885,7 @@ class StrategyExecutor:
             1,
             int(getattr(settings, "ralph_stale_tick_persistence_probes", 2)),
         )
+        self._warn_unmatched_stale_tick_scope(settings)
 
         # 1) IBKR reference freshness per live-seat instrument (executor's own feed).
         #    Only instruments with a ready feed contribute — an un-ready seat has no
