@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { allocateTargets, applyCampaignActions, applySelectedCertifiedReleases, assessFreshness, buildPlan, classifyEvidence, classifySeat, expectedCounterfactualSignal, laneLedgerDivergence, persistEvidenceVelocityPlan, planHash, producerAsOf, rollbackCampaignActions, seatEvidenceFresh, validateExactTargets, type Action, type CampaignDispatchers, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
+import { allocateTargets, applyCampaignActions, applySelectedCertifiedReleases, assessFreshness, buildPlan, classifyEvidence, classifySeat, exactLaneCount, expectedCounterfactualSignal, laneLedgerDivergence, persistEvidenceVelocityPlan, planHash, producerAsOf, rollbackCampaignActions, seatEvidenceFresh, validateExactTargets, type Action, type CampaignDispatchers, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
 
 const asOf = '2026-07-17T12:00:00.000Z';
 const evidence: ExecutionEvidence = { execution_status: 'execution_verified', t0_count: 0, expected_counterfactual_signal: true, signal_emitted: true, expected_gate_blocked: false, live_orders: 1, broker_fills: 1, nt_fills: 1, reconciled_fills: 1, matched: 1, unmatched_bt: 0, unmatched_live: 0, reason: null, fresh: true };
@@ -254,6 +254,37 @@ describe('#1099 evidence velocity planner', () => {
     }
     // Guard the guard: a sweep that never exercised the blocked branch proves nothing.
     expect(everBlockedBefore).toBeGreaterThan(50);
+  });
+  test('#1555: a malformed lane count fails closed instead of coercing to a healthy zero', () => {
+    // Number(null) and Number('') are both 0 — a plain Number() in the row mapper would
+    // turn a malformed column into a clean-looking target before any check ran.
+    for (const bad of [null, undefined, '', '  ', 'x', Number.NaN, 1.5, -1, '-1', '1.5', {}, []]) {
+      expect(Number.isNaN(exactLaneCount(bad))).toBe(true);
+    }
+    // Exact non-negative integers survive, in the shapes a pg driver actually returns.
+    expect(exactLaneCount(0)).toBe(0);
+    expect(exactLaneCount(3)).toBe(3);
+    expect(exactLaneCount('7')).toBe(7);
+    expect(exactLaneCount(' 7 ')).toBe(7);
+    expect(exactLaneCount(2n)).toBe(2);
+    // And a NaN reaching the check is a divergence on every clause, never a pass.
+    expect(laneLedgerDivergence({ current_lanes: Number.NaN, occupancy_lanes: 0, non_bench_occupancy_lanes: 0 }, 0)).toBe('derivation_mismatch');
+    expect(laneLedgerDivergence({ current_lanes: 0, occupancy_lanes: Number.NaN, non_bench_occupancy_lanes: 0 }, 0)).toBe('enrollment_orphan');
+    expect(laneLedgerDivergence({ current_lanes: 0, occupancy_lanes: 0, non_bench_occupancy_lanes: Number.NaN }, 0)).toBe('non_bench_account');
+  });
+  test('#1555: a malformed count freezes its own target without reordering the others', () => {
+    const broken = target('broken', { current_lanes: Number.NaN, candidate_supply: 4, edge_validated_supply: 4 });
+    const healthy = target('healthy', { candidate_supply: 1, edge_validated_supply: 1 });
+    const allocations = allocateTargets(input({
+      targets: [broken, healthy],
+      candidates: [1, 2, 3, 4].map((n) => candidate('broken', n)).concat(candidate('healthy', 1)),
+      seats: [], available_account_ids: accounts(8),
+    }));
+    expect(allocations.find((row) => row.target_id === 'broken')!.blockers).toEqual(['lane_ledger_divergence']);
+    const normal = allocations.find((row) => row.target_id === 'healthy')!;
+    expect(normal.blockers).toEqual([]);
+    expect(Number.isFinite(normal.priority)).toBe(true);
+    expect(normal.lanes.some((lane) => lane.reason === 'selected')).toBe(true);
   });
   test('#1555: an enabled bench seat with no active enrollment freezes its target', () => {
     // The production shape: live_strategies 407/629 are enabled bench rows the seat
