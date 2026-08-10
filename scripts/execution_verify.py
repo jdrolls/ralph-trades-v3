@@ -29,6 +29,12 @@ from functools import partial
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+# #1544: the gate generation this scorer stamps on every verdict it persists. Kept in its own
+# stdlib-only module so the re-score tool, the migration test, and the unit tests can read the
+# gate identity without importing this multi-worker scorer. Bump rules live in that file.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from execution_gate_version import EXECUTION_GATE_VERSION  # noqa: E402
+
 # Eastern Time — the frame the live executor's SessionConfig gate operates in, and the
 # frame the VectorizedBacktester uses for its session-close flatten. _normalize_time_series
 # yields naive-UTC EntryTimes, so the #590 session filter localizes UTC -> ET before
@@ -2228,6 +2234,27 @@ def _epoch_seconds(ts) -> Optional[float]:
         return None
 
 
+#: #1544 gate-version column presence, probed once per process. None = not yet probed.
+#: A checkout running ahead of migrate_2026-08-10_1544_gate_version_rescore.sql must keep
+#: scoring exactly as before rather than failing every persist on an unknown column, so this
+#: fails toward "do not stamp" on any probe error.
+_GATE_VERSION_COLUMN_PRESENT = None
+
+
+def _has_gate_version_column(db) -> bool:
+    global _GATE_VERSION_COLUMN_PRESENT
+    if _GATE_VERSION_COLUMN_PRESENT is None:
+        from sqlalchemy import text
+        try:
+            _GATE_VERSION_COLUMN_PRESENT = bool(db.execute(text(
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_name='live_strategies' AND column_name='execution_gate_version'"
+            )).scalar())
+        except Exception:
+            _GATE_VERSION_COLUMN_PRESENT = False
+    return _GATE_VERSION_COLUMN_PRESENT
+
+
 def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt, unmatched_live,
              regimes, pnl_gap, fail_reason, dry_run, evidence_entry_model=None,
              regime_labels=None):
@@ -2270,6 +2297,13 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt
         _guard(res)
 
     verified_at = datetime.now().replace(tzinfo=None) if verdict == "execution_verified" else None
+    # #1544: stamp the gate generation that produced this verdict. Without it, a verdict whose
+    # evidence later ages out is unattributable — you cannot tell whether it was written by a
+    # gate we still believe in or by one that has since been removed/recalibrated, which is what
+    # made every exec_failed row a permanent, unrevisitable block. Column-presence is probed once
+    # per process so a checkout running ahead of the migration keeps scoring unchanged rather
+    # than failing every write on an unknown column.
+    _gate_set = ", execution_gate_version=:gv" if _has_gate_version_column(db) else ""
     res = db.execute(
         text(
             "UPDATE live_strategies SET execution_status=:s, t0_count=:t0, "
@@ -2281,7 +2315,8 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt
             "regime_buckets_covered=:r, regime_buckets_seen=:rls, pnl_gap=:pg, fail_reason=:fr, "
             "execution_verified_at=:va, "
             "evidence_entry_model=CASE WHEN :eem IS NULL THEN evidence_entry_model ELSE :eem END "
-            "WHERE id=:sid"
+            + _gate_set +
+            " WHERE id=:sid"
         ),
         {
             "sid": sid,
@@ -2299,6 +2334,7 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt
             "va": verified_at,
             # Only a counterfactual that actually ran may name its evidence model.
             "eem": evidence_entry_model,
+            "gv": EXECUTION_GATE_VERSION,
         },
     )
     _guard(res)
