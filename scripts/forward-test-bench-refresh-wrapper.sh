@@ -204,29 +204,165 @@ if [ "${CATALOG_VERIFY_EXIT}" -ne 0 ]; then
     exit "${CATALOG_VERIFY_EXIT}"
 fi
 
+# #1242: the controller's planner mode is resolved from the #1240 ten-stage
+# activation registry instead of being hardcoded. Until an operator arms
+# `controller_bounded_write` (stage 3) this resolves to exactly the observe-only
+# posture below, so the seeded production behaviour is unchanged; once armed,
+# the same daily run drives bounded campaign progress rather than waiting for
+# somebody to remember a manual CLI invocation. The resolver is read-only and
+# fails closed to observe, so an unreadable registry degrades the mode but never
+# blocks the nightly evidence record.
+CONTROLLER_MODE=observe
+CONTROLLER_APPLY=0
+CONTROLLER_MAX_APPLY=0
+CONTROLLER_ARMED_STAGE=0
+CONTROLLER_DEGRADED=0
+CONTROLLER_REASONS=resolver_not_run
+CONTROLLER_ENV=""
+CONTROLLER_RESOLVE_EXIT=0
+CONTROLLER_ENV="$("${BUN_BIN}" "${PROJECT_ROOT}/scripts/evidence_velocity_controller_mode.ts" \
+    "${ALLOCATOR_EXTRA_ARGS[@]+"${ALLOCATOR_EXTRA_ARGS[@]}"}")" || CONTROLLER_RESOLVE_EXIT=$?
+
+if [ "${CONTROLLER_RESOLVE_EXIT}" -ne 0 ]; then
+    CONTROLLER_DEGRADED=1
+    CONTROLLER_REASONS="resolver_exit_${CONTROLLER_RESOLVE_EXIT}"
+else
+    # Line-oriented allowlist parse. `eval`/`source` would let a database-sourced
+    # blocker string become shell; every accepted line is matched against its
+    # exact permitted values instead, and anything unrecognised degrades to observe.
+    while IFS= read -r _line; do
+        [ -n "${_line}" ] || continue
+        case "${_line}" in
+            EVIDENCE_VELOCITY_MODE=observe|EVIDENCE_VELOCITY_MODE=bounded_write|EVIDENCE_VELOCITY_MODE=campaign)
+                CONTROLLER_MODE="${_line#*=}" ;;
+            EVIDENCE_VELOCITY_APPLY=0|EVIDENCE_VELOCITY_APPLY=1) CONTROLLER_APPLY="${_line#*=}" ;;
+            EVIDENCE_VELOCITY_MAX_APPLY=[0-9]|EVIDENCE_VELOCITY_MAX_APPLY=10) CONTROLLER_MAX_APPLY="${_line#*=}" ;;
+            EVIDENCE_VELOCITY_ARMED_STAGE=[0-9]|EVIDENCE_VELOCITY_ARMED_STAGE=10) CONTROLLER_ARMED_STAGE="${_line#*=}" ;;
+            EVIDENCE_VELOCITY_DEGRADED=0|EVIDENCE_VELOCITY_DEGRADED=1) CONTROLLER_DEGRADED="${_line#*=}" ;;
+            EVIDENCE_VELOCITY_REASONS=*) CONTROLLER_REASONS="${_line#*=}" ;;
+            *) CONTROLLER_DEGRADED=1; CONTROLLER_REASONS="unparsable_resolver_line" ;;
+        esac
+    done <<CONTROLLER_EOF
+${CONTROLLER_ENV}
+CONTROLLER_EOF
+fi
+
+# A write mode and a write permission must agree, and a write must carry a
+# non-zero budget. Any disagreement is a resolver contract break, not a licence.
+if [ "${CONTROLLER_APPLY}" = "1" ] && { [ "${CONTROLLER_MODE}" = "observe" ] || [ "${CONTROLLER_MAX_APPLY}" -lt 1 ]; }; then
+    CONTROLLER_DEGRADED=1
+    CONTROLLER_REASONS="inconsistent_decision:${CONTROLLER_MODE}:${CONTROLLER_MAX_APPLY}"
+fi
+if [ "${CONTROLLER_DEGRADED}" = "1" ]; then
+    CONTROLLER_MODE=observe
+    CONTROLLER_APPLY=0
+    CONTROLLER_MAX_APPLY=0
+    send_tg "⚠️ evidence-velocity controller mode DEGRADED to observe (${CONTROLLER_REASONS}) — no campaign writes were attempted; the observe-only plan record still ran"
+fi
+echo "evidence-velocity controller: mode=${CONTROLLER_MODE} apply=${CONTROLLER_APPLY} max_apply=${CONTROLLER_MAX_APPLY} armed_stage=${CONTROLLER_ARMED_STAGE} reasons=${CONTROLLER_REASONS}"
+
 # #1099: this is deliberately part of the existing 00:00 UTC bench-refresh
 # service, not a new timer. The prior chain has already produced its inputs:
 # link-roundtrip (22:35) -> execution-verify (22:45) -> edge-validate (23:45)
 # -> archetype-verify (23:55) -> bench refresh (00:00). Observe mode with
 # --record persists an immutable plan and its actions but never applies a seat
 # change. DATABASE_URL is inherited from the existing service environment.
+#
+# One as-of serves every allocator call in this run: the write path re-derives
+# the plan under --apply and refuses unless the regenerated hash is identical,
+# which is only a meaningful check when the input time is held fixed.
+ALLOCATOR_AS_OF="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ALLOCATOR_EXIT=0
-"${BUN_BIN}" "${PROJECT_ROOT}/scripts/evidence_velocity_allocator.ts" \
-    --mode observe \
-    --record \
-    --catalog-content-hash "${CATALOG_HASH}" \
-    --input-as-of "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    --max-age-hours 26 \
-    "${ALLOCATOR_EXTRA_ARGS[@]+"${ALLOCATOR_EXTRA_ARGS[@]}"}" \
-    || ALLOCATOR_EXIT=$?
+CAMPAIGN_EXIT=0
 
-if [ "${ALLOCATOR_EXIT}" -ne 0 ]; then
-    send_tg "🚨 evidence-velocity-allocator FAILED (exit=${ALLOCATOR_EXIT}) after forward-test-bench-refresh — investigate journalctl --user -u forward-test-bench-refresh"
-    exit "${ALLOCATOR_EXIT}"
+if [ "${CONTROLLER_APPLY}" != "1" ]; then
+    "${BUN_BIN}" "${PROJECT_ROOT}/scripts/evidence_velocity_allocator.ts" \
+        --mode observe \
+        --record \
+        --catalog-content-hash "${CATALOG_HASH}" \
+        --input-as-of "${ALLOCATOR_AS_OF}" \
+        --max-age-hours 26 \
+        "${ALLOCATOR_EXTRA_ARGS[@]+"${ALLOCATOR_EXTRA_ARGS[@]}"}" \
+        || ALLOCATOR_EXIT=$?
+
+    if [ "${ALLOCATOR_EXIT}" -ne 0 ]; then
+        send_tg "🚨 evidence-velocity-allocator FAILED (exit=${ALLOCATOR_EXIT}) after forward-test-bench-refresh — investigate journalctl --user -u forward-test-bench-refresh"
+        exit "${ALLOCATOR_EXIT}"
+    fi
+else
+    # #1242 armed write path. `evidence_velocity_plans.plan_hash` is UNIQUE and the
+    # hash does not cover the mode, so an observe record of this same plan would be
+    # resolved by the allocator's ON CONFLICT DO NOTHING and pin the row to
+    # mode='observe' — after which every apply is refused as "not write-fresh".
+    # The armed run therefore records ONCE, in the armed mode, and never in observe.
+    CAMPAIGN_PLAN="${CATALOG_WORKDIR}/campaign-plan.json"
+    "${BUN_BIN}" "${PROJECT_ROOT}/scripts/evidence_velocity_allocator.ts" \
+        --mode "${CONTROLLER_MODE}" \
+        --record \
+        --catalog-content-hash "${CATALOG_HASH}" \
+        --input-as-of "${ALLOCATOR_AS_OF}" \
+        --max-age-hours 26 \
+        "${ALLOCATOR_EXTRA_ARGS[@]+"${ALLOCATOR_EXTRA_ARGS[@]}"}" \
+        > "${CAMPAIGN_PLAN}" \
+        || ALLOCATOR_EXIT=$?
+    cat "${CAMPAIGN_PLAN}" 2>/dev/null || true
+
+    if [ "${ALLOCATOR_EXIT}" -ne 0 ]; then
+        send_tg "🚨 evidence-velocity-allocator FAILED (exit=${ALLOCATOR_EXIT}) recording a ${CONTROLLER_MODE} plan after forward-test-bench-refresh — no write was attempted; investigate journalctl --user -u forward-test-bench-refresh"
+        exit "${ALLOCATOR_EXIT}"
+    fi
+
+    CAMPAIGN_PLAN_HASH=""
+    PLAN_HASH_EXIT=0
+    CAMPAIGN_PLAN_HASH="$("${CATALOG_PYTHON_BIN}" - "${CAMPAIGN_PLAN}" <<'PY'
+import json
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    plan_hash = json.load(handle).get("plan_hash")
+if not isinstance(plan_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", plan_hash):
+    raise SystemExit("plan_hash is not a canonical SHA-256 hash")
+print(plan_hash)
+PY
+)" || PLAN_HASH_EXIT=$?
+    if [ "${PLAN_HASH_EXIT}" -ne 0 ] || [ -z "${CAMPAIGN_PLAN_HASH}" ]; then
+        send_tg "🚨 evidence-velocity ${CONTROLLER_MODE} apply ABORTED: recorded plan hash unreadable (exit=${PLAN_HASH_EXIT}) — the plan is recorded but nothing was applied"
+        CAMPAIGN_EXIT=${PLAN_HASH_EXIT:-1}
+    else
+        # The apply re-derives the plan from current inputs and refuses unless it
+        # is byte-identical to the hash just recorded. That equality — not a human
+        # in the loop at 00:00 UTC — is what makes an unattended write safe: any
+        # source drift between record and apply aborts before a seat changes.
+        APPLY_EXIT=0
+        "${BUN_BIN}" "${PROJECT_ROOT}/scripts/evidence_velocity_allocator.ts" \
+            --mode "${CONTROLLER_MODE}" \
+            --record \
+            --apply \
+            --confirm \
+            --plan-hash "${CAMPAIGN_PLAN_HASH}" \
+            --max-apply "${CONTROLLER_MAX_APPLY}" \
+            --catalog-content-hash "${CATALOG_HASH}" \
+            --input-as-of "${ALLOCATOR_AS_OF}" \
+            --max-age-hours 26 \
+            "${ALLOCATOR_EXTRA_ARGS[@]+"${ALLOCATOR_EXTRA_ARGS[@]}"}" \
+            || APPLY_EXIT=$?
+        if [ "${APPLY_EXIT}" -ne 0 ]; then
+            send_tg "🚨 evidence-velocity ${CONTROLLER_MODE} APPLY FAILED (exit=${APPLY_EXIT}, stage=${CONTROLLER_ARMED_STAGE}, plan=${CAMPAIGN_PLAN_HASH}) — the write transaction rolled back; investigate journalctl --user -u forward-test-bench-refresh"
+            CAMPAIGN_EXIT="${APPLY_EXIT}"
+        else
+            send_tg "✅ evidence-velocity ${CONTROLLER_MODE} apply completed (stage=${CONTROLLER_ARMED_STAGE}, max_apply=${CONTROLLER_MAX_APPLY}, plan=${CAMPAIGN_PLAN_HASH}) — seat changes are capped and reversible via rollback_evidence_velocity_action"
+        fi
+    fi
 fi
 
 # Deferred guard/coverage exits remain non-zero on purpose: systemd stays failed and
 # Telegram still fires; only the ordering of the read-only downstream steps changed.
+# #1242: a failed write attempt outranks both — it is the only one of the three that
+# reports something was tried against seat state and did not complete.
+if [ "${CAMPAIGN_EXIT}" -ne 0 ]; then
+    exit "${CAMPAIGN_EXIT}"
+fi
 if [ "${GUARD_REFUSAL_EXIT}" -ne 0 ]; then
     exit "${GUARD_REFUSAL_EXIT}"
 fi
