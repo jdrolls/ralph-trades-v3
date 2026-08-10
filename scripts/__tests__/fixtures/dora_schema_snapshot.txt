@@ -179,9 +179,9 @@ archetype_verdicts|execution_fingerprint|text
 archetype_verdicts|fingerprint_schema_version|text
 archetype_verdicts|first_observed_at|timestamp without time zone
 archetype_verdicts|key_schema_version|text
-archetype_verdicts|latched_at|timestamp without time zone
 archetype_verdicts|last_observed_at|timestamp without time zone
 archetype_verdicts|last_real_signal_at|timestamp without time zone
+archetype_verdicts|latched_at|timestamp without time zone
 archetype_verdicts|lifecycle_status|text
 archetype_verdicts|pooled_matched|integer
 archetype_verdicts|pooled_regimes|integer
@@ -241,6 +241,21 @@ blowout_events|reason|text
 blowout_events|sim_account_id|integer
 blowout_events|strategy_id|integer
 blowout_events|winner_id|uuid
+campaign_activation_drill_runs|actor|text
+campaign_activation_drill_runs|baseline_states|jsonb
+campaign_activation_drill_runs|canary_evidence|jsonb
+campaign_activation_drill_runs|drilled_mode|text
+campaign_activation_drill_runs|drilled_stage|smallint
+campaign_activation_drill_runs|enable_transition_id|bigint
+campaign_activation_drill_runs|failure_reason|text
+campaign_activation_drill_runs|final_states|jsonb
+campaign_activation_drill_runs|finished_at|timestamp with time zone
+campaign_activation_drill_runs|git_head|text
+campaign_activation_drill_runs|id|bigint
+campaign_activation_drill_runs|outcome|text
+campaign_activation_drill_runs|rollback_transition_id|bigint
+campaign_activation_drill_runs|started_at|timestamp with time zone
+campaign_activation_drill_runs|steps|jsonb
 campaign_activation_modes|enabled|boolean
 campaign_activation_modes|mode|text
 campaign_activation_modes|rollback_procedure|text
@@ -435,6 +450,9 @@ category_summary_all|refined_count|bigint
 category_summary_all|strategy_type_id|text
 category_summary_all|timeframe|character varying
 category_summary_all|variant_count|bigint
+contract_preflight_validations|instrument|text
+contract_preflight_validations|resolved_contract|text
+contract_preflight_validations|validated_at|timestamp with time zone
 copy_path_canary_leases|account|text
 copy_path_canary_leases|acquired_at|timestamp with time zone
 copy_path_canary_leases|expires_at|timestamp with time zone
@@ -442,6 +460,9 @@ copy_path_canary_leases|release_note|text
 copy_path_canary_leases|released_at|timestamp with time zone
 copy_path_canary_leases|run_id|text
 copy_path_canary_leases|symbol_root|text
+daily_digest_deliveries|actionable_carried_count|integer
+daily_digest_deliveries|actionable_new_count|integer
+daily_digest_deliveries|actionable_signals|jsonb
 daily_digest_deliveries|delivered_at|timestamp with time zone
 daily_digest_deliveries|fingerprint|text
 daily_digest_deliveries|part_count|integer
@@ -828,6 +849,7 @@ live_strategies|current_position|integer
 live_strategies|daily_loss_limit|numeric
 live_strategies|daily_pnl|numeric
 live_strategies|entry_timing_mode|text
+live_strategies|evidence_entry_model|text
 live_strategies|execution_evidence_reset_at|timestamp without time zone
 live_strategies|execution_status|character varying
 live_strategies|execution_verified_at|timestamp without time zone
@@ -850,6 +872,7 @@ live_strategies|regime_buckets_covered|integer
 live_strategies|regime_buckets_seen|text
 live_strategies|role|character varying
 live_strategies|session_end|time without time zone
+live_strategies|session_entry_model|text
 live_strategies|session_start|time without time zone
 live_strategies|sim_account_id|integer
 live_strategies|t0_count|integer
@@ -1350,6 +1373,21 @@ strategy_types|description|text
 strategy_types|id|text
 strategy_types|name|text
 strategy_types|parameter_schema|jsonb
+trading_day_entry_eligibility|bench_count|integer
+trading_day_entry_eligibility|cell_count|integer
+trading_day_entry_eligibility|evaluated_at|timestamp without time zone
+trading_day_entry_eligibility|evidence|jsonb
+trading_day_entry_eligibility|globex_reachable_seats|integer
+trading_day_entry_eligibility|headroom_budget_pct|numeric
+trading_day_entry_eligibility|instrument|text
+trading_day_entry_eligibility|live_seat_count|integer
+trading_day_entry_eligibility|min_cushion_usd|numeric
+trading_day_entry_eligibility|panel_source|text
+trading_day_entry_eligibility|strategy|text
+trading_day_entry_eligibility|verdict|text
+trading_day_entry_eligibility|worst_dd_increase_usd|numeric
+trading_day_entry_eligibility|worst_headroom_consumed_pct|numeric
+trading_day_entry_eligibility|worst_net_profit_delta_pct|numeric
 unvalidated_winners|apex_potential_score|double precision
 unvalidated_winners|created_at|timestamp without time zone
 unvalidated_winners|hours_waiting|numeric
@@ -1529,6 +1567,7 @@ winners|fresh_win_rate|real
 winners|id|uuid
 winners|instrument_id|text
 winners|live_enabled|boolean
+winners|metrics_entry_model|text
 winners|name|character varying
 winners|net_profit|real
 winners|ninja_script|text
@@ -1697,6 +1736,7 @@ FUNCTION|begin_grandfather_verification|p_target_ids integer[], p_max_rows integ
 FUNCTION|block_disable_live_strategy_with_open_position|
 FUNCTION|block_real_account_on_bench_master|
 FUNCTION|block_role_change_when_linked_to_real_account|
+FUNCTION|campaign_activation_drill_runs_immutable|
 FUNCTION|campaign_activation_transitions_immutable|
 FUNCTION|campaign_safe_capacity_measurements_immutable|
 FUNCTION|canary_rollout_config_stamp_updated_at|
@@ -1741,12 +1781,15 @@ FUNCTION|grant_bench_execution_verdict|p_winner_id uuid, p_target_sim_account_id
 FUNCTION|hmac|bytea, bytea, text
 FUNCTION|hmac|text, text, text
 FUNCTION|inherit_archetype_bench_strategy|p_id integer, p_archetype_key text, p_source_run_at timestamp without time zone, p_actor text
+FUNCTION|is_money_seat|p_id integer
 FUNCTION|live_strategies_audit_fn|
+FUNCTION|live_strategies_bench_seat_account_guard_fn|
 FUNCTION|live_strategies_canary_isolation_guard|
 FUNCTION|live_strategies_real_seat_breaker_guard_fn|
 FUNCTION|live_strategies_verification_guard_fn|
 FUNCTION|lock_canary_rollout_config|
 FUNCTION|mark_winner_assignment_ineligible|p_winner_id uuid, p_reason text, p_actor text
+FUNCTION|money_account_statuses|
 FUNCTION|pgp_armor_headers|text, OUT key text, OUT value text
 FUNCTION|pgp_key_id|bytea
 FUNCTION|pgp_pub_decrypt|bytea, bytea
