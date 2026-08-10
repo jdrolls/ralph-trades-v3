@@ -35,6 +35,8 @@ function ls(overrides: Partial<ReconcileLsRow> & { winner_id: string; sim_accoun
     role: overrides.role ?? 'bench',
     is_enabled: overrides.is_enabled ?? true,
     verification_pin: overrides.verification_pin ?? false,
+    // #1555: seats live on bench accounts unless a case says otherwise.
+    sim_account_role: overrides.sim_account_role === undefined ? 'bench' : overrides.sim_account_role,
   };
 }
 
@@ -124,6 +126,7 @@ describe('planReconcile', () => {
       collapseRetires: [],
       survivorFirmsUpdates: [],
       lsDisablePairs: [],
+      nonBenchAccountAnomalies: [],
     });
   });
 
@@ -239,5 +242,59 @@ describe('filterRotateCandidates', () => {
     );
 
     expect(result.map((c) => c.winner_id)).toEqual(['FRESH_TOP', 'FRESH_NEXT']);
+  });
+});
+
+describe('#1555 reconcile never disables a seat on a non-bench sim account', () => {
+  test('withholds a copy_master seat from the disable plan and reports it instead', () => {
+    // The production shape: live_strategies 407 is role='bench' on SimCT-Tradeify-1,
+    // a copy_master that is the ONLY enabled signal source for a live Tradeify eval.
+    // Pre-#1555 planReconcile put it straight into lsDisablePairs.
+    const plan = planReconcile([], [
+      ls({ winner_id: 'COPY_MASTER_ORPHAN', sim_account_id: 24, sim_account_role: 'copy_master' }),
+      ls({ winner_id: 'REAL_BENCH_ORPHAN', sim_account_id: 138, sim_account_role: 'bench' }),
+    ]);
+    expect(plan.lsDisablePairs).toEqual([{ winner_id: 'REAL_BENCH_ORPHAN', sim_account_id: 138 }]);
+    expect(plan.nonBenchAccountAnomalies).toEqual([
+      { winner_id: 'COPY_MASTER_ORPHAN', sim_account_id: 24, sim_account_role: 'copy_master' },
+    ]);
+  });
+
+  test('fails closed on an unknown or missing sim-account role', () => {
+    for (const role of [null, '', 'live', 'verification', 'copy_master']) {
+      const plan = planReconcile([], [ls({ winner_id: 'W', sim_account_id: 1, sim_account_role: role })]);
+      expect(plan.lsDisablePairs).toEqual([]);
+      expect(plan.nonBenchAccountAnomalies).toHaveLength(1);
+    }
+    // A row whose sim_account_role key is absent entirely (an older caller, or a query
+    // that forgot the join) must also fail closed rather than be disabled.
+    const bare = { winner_id: 'W', sim_account_id: 1, role: 'bench', is_enabled: true, verification_pin: false };
+    const plan = planReconcile([], [bare as unknown as ReconcileLsRow]);
+    expect(plan.lsDisablePairs).toEqual([]);
+    expect(plan.nonBenchAccountAnomalies).toEqual([{ winner_id: 'W', sim_account_id: 1, sim_account_role: null }]);
+  });
+
+  test('a withheld row is never silently dropped — it appears in exactly one of the two lists', () => {
+    const rows = [
+      ls({ winner_id: 'A', sim_account_id: 1, sim_account_role: 'bench' }),
+      ls({ winner_id: 'B', sim_account_id: 2, sim_account_role: 'copy_master' }),
+      ls({ winner_id: 'C', sim_account_id: 3, sim_account_role: null }),
+      ls({ winner_id: 'D', sim_account_id: 4, sim_account_role: 'bench' }),
+    ];
+    const plan = planReconcile([], rows);
+    const accounted = [...plan.lsDisablePairs, ...plan.nonBenchAccountAnomalies].map((p) => p.winner_id).sort();
+    expect(accounted).toEqual(['A', 'B', 'C', 'D']);
+    expect(plan.lsDisablePairs.map((p) => p.winner_id).sort()).toEqual(['A', 'D']);
+  });
+
+  test('an enrolled seat on a non-bench account is neither disabled nor reported as an anomaly', () => {
+    // It still has an active enrollment, so it was never a disable candidate; the
+    // allocator's derivation_mismatch is what surfaces that drift (#1555).
+    const plan = planReconcile(
+      [ftb({ id: 1, winner_id: 'ENROLLED', firm: 'tradeify', sim_account_id: 24, status: 'testing' })],
+      [ls({ winner_id: 'ENROLLED', sim_account_id: 24, sim_account_role: 'copy_master' })],
+    );
+    expect(plan.lsDisablePairs).toEqual([]);
+    expect(plan.nonBenchAccountAnomalies).toEqual([]);
   });
 });

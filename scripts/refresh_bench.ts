@@ -6268,6 +6268,13 @@ export interface ReconcileLsRow {
   role: string;
   is_enabled: boolean;
   verification_pin: boolean;
+  /**
+   * #1555 — `sim_accounts.role` for this row's seat. A `live_strategies.role='bench'`
+   * row can sit on an account that is NOT a bench account; production carries one on a
+   * `copy_master` that is the sole enabled signal source for a live Tradeify eval.
+   * Disabling it would silently cut that copy stream, so it is never a disable candidate.
+   */
+  sim_account_role: string | null;
 }
 
 export interface ReconcileCollapseRetire {
@@ -6288,6 +6295,13 @@ export interface ReconcilePlan {
   collapseRetires: ReconcileCollapseRetire[];
   survivorFirmsUpdates: ReconcileSurvivorFirmsUpdate[];
   lsDisablePairs: BenchLiveStrategyPair[];
+  /**
+   * #1555 — enabled `role='bench'` rows withheld from `lsDisablePairs` because their sim
+   * account is not a bench account. Reported, never disabled and never silently dropped:
+   * the row is a real anomaly someone must resolve deliberately, but this command is not
+   * allowed to guess that cutting a copy-master's only signal source is safe.
+   */
+  nonBenchAccountAnomalies: Array<BenchLiveStrategyPair & { sim_account_role: string | null }>;
 }
 
 function activePairKey(winnerId: string, simAccountId: number): string {
@@ -6356,15 +6370,41 @@ export function planReconcile(ftbRows: ReconcileFtbRow[], lsRows: ReconcileLsRow
 
   const seenDisablePairs = new Set<string>();
   const lsDisablePairs: BenchLiveStrategyPair[] = [];
+  const nonBenchAccountAnomalies: Array<BenchLiveStrategyPair & { sim_account_role: string | null }> = [];
   for (const row of lsRows) {
     if (row.role !== 'bench' || row.is_enabled !== true || row.verification_pin === true) continue;
     const key = activePairKey(row.winner_id, row.sim_account_id);
     if (activeAfterCollapse.has(key) || seenDisablePairs.has(key)) continue;
     seenDisablePairs.add(key);
+    // #1555: fail closed on an unknown/absent sim-account role too. This command only
+    // disables seats it can positively confirm are bench seats; anything else is
+    // surfaced for a human rather than acted on.
+    if (row.sim_account_role !== 'bench') {
+      nonBenchAccountAnomalies.push({ winner_id: row.winner_id, sim_account_id: row.sim_account_id,
+        sim_account_role: row.sim_account_role ?? null });
+      continue;
+    }
     lsDisablePairs.push({ winner_id: row.winner_id, sim_account_id: row.sim_account_id });
   }
 
-  return { collapseRetires, survivorFirmsUpdates, lsDisablePairs };
+  return { collapseRetires, survivorFirmsUpdates, lsDisablePairs, nonBenchAccountAnomalies };
+}
+
+/**
+ * #1555 — surface every enabled `role='bench'` row whose seat is not a bench account.
+ * These are withheld from the disable plan, so they MUST be reported: a withheld row
+ * that nothing mentions is the silent-skip failure this command already forbids
+ * elsewhere. Reported on both the dry-run and apply paths.
+ */
+function reportNonBenchAccountAnomalies(plan: ReconcilePlan, summary: RefreshSummary): void {
+  for (const anomaly of plan.nonBenchAccountAnomalies) {
+    summary.rowErrors.push(
+      `reconcile: NOT disabling winner=${anomaly.winner_id} seat=${anomaly.sim_account_id} — ` +
+      `live_strategies.role='bench' but sim_accounts.role='${anomaly.sim_account_role ?? '(missing)'}'. ` +
+      `A non-bench account can be the sole enabled signal source for a live copy-trade follower ` +
+      `(issue #1555); resolve the role mismatch deliberately instead of disabling the row here.`
+    );
+  }
 }
 
 async function runReconcile(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
@@ -6383,15 +6423,20 @@ async function runReconcile(sql: Sql, opts: CliOptions, summary: RefreshSummary)
        ORDER BY winner_id, id
     `;
     const lsRows = await sql<ReconcileLsRow[]>`
-      SELECT winner_id,
-             sim_account_id,
-             role,
-             is_enabled,
-             verification_pin
-        FROM live_strategies
-       WHERE role = 'bench'
-         AND is_enabled = true
-       ORDER BY winner_id, sim_account_id
+      SELECT ls.winner_id,
+             ls.sim_account_id,
+             ls.role,
+             ls.is_enabled,
+             ls.verification_pin,
+             -- #1555: LEFT JOIN so a seat whose sim_accounts row is missing yields NULL
+             -- and fails closed into the anomaly list, rather than disappearing from the
+             -- plan entirely the way an INNER join would.
+             sa.role AS sim_account_role
+        FROM live_strategies ls
+        LEFT JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+       WHERE ls.role = 'bench'
+         AND ls.is_enabled = true
+       ORDER BY ls.winner_id, ls.sim_account_id
     `;
     const plan = planReconcile(ftbRows, lsRows);
     const thresholdWarning =
@@ -6405,14 +6450,18 @@ async function runReconcile(sql: Sql, opts: CliOptions, summary: RefreshSummary)
           collapse_retires: plan.collapseRetires.length,
           survivor_firms_updates: plan.survivorFirmsUpdates.length,
           ls_disable_pairs: plan.lsDisablePairs.length,
+          non_bench_account_anomalies: plan.nonBenchAccountAnomalies.length,
         },
         threshold_warning: thresholdWarning,
         collapse_retires: plan.collapseRetires,
         survivor_firms_updates: plan.survivorFirmsUpdates,
         ls_disable_pairs: plan.lsDisablePairs,
+        non_bench_account_anomalies: plan.nonBenchAccountAnomalies,
       });
+      reportNonBenchAccountAnomalies(plan, summary);
       return;
     }
+    reportNonBenchAccountAnomalies(plan, summary);
 
     assertDisableCountWithinThreshold(plan.lsDisablePairs.length, opts);
 
