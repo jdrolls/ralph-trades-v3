@@ -62,11 +62,20 @@ send_tg() {
         # semantically distinct failure modes once #1311 arms. Mirrors the dedicated
         # schema_snapshot_drift type in schema-snapshot-refresh.ts.
         type="schema_snapshot_migrations_check_failed"
+    elif [[ "$text" == "⚠️ prod carries objects declared nowhere on main"* ]]; then
+        type="schema_snapshot_undeclared_objects"
     fi
+
+    local severity
+    case "$type" in
+        schema_snapshot_refresh_starting) severity="INFO" ;;
+        schema_snapshot_undeclared_objects) severity="WARNING" ;;
+        *) severity="CRITICAL" ;;
+    esac
 
     if TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
         "$SCRIPT_DIR/notify.sh" --type "$type" --subject "-" --severity \
-        "$([[ "$type" == "schema_snapshot_refresh_starting" ]] && echo INFO || echo CRITICAL)" \
+        "$severity" \
         --source "scripts/schema-snapshot-refresh.sh" --message "$text" \
         --parse-mode none --timeout 15; then
         return 0
@@ -86,6 +95,8 @@ finish() {
     exit "${code}"
 }
 MIG_EXIT=0
+MIGRATIONS_OUTPUT="$(mktemp)" || exit 2
+trap 'rm -f "$MIGRATIONS_OUTPUT"' EXIT
 
 # STARTING heartbeat (silence is diagnostic).
 if ! send_tg "🗂️  schema-snapshot-refresh STARTING ($(date -u +%Y-%m-%dT%H:%M:%SZ))"; then
@@ -95,12 +106,31 @@ fi
 # #1303 — a migration can be committed and never applied. The snapshot differ only
 # sees that as a missing FUNCTION| line if the fixture was refreshed AFTER the
 # migration landed; this check asserts it directly against the migration corpus.
-# Gotcha #81 capture pattern applies here too.
+# Gotcha #81 capture pattern applies here too. Capture to a file rather than a
+# pipeline so the checker's status remains authoritative under pipefail, then
+# replay it unchanged for journal visibility.
+MIG_EXIT=0
 bash "${MIGRATIONS_CHECK:-${PROJECT_ROOT}/scripts/check_migrations_applied.sh}" \
-    || MIG_EXIT=$?
+    >"$MIGRATIONS_OUTPUT" 2>&1 || MIG_EXIT=$?
+cat "$MIGRATIONS_OUTPUT"
 if [ "${MIG_EXIT}" -ne 0 ]; then
     send_tg "🚨 check_migrations_applied FAILED (exit=${MIG_EXIT}) — a migration-declared SQL function is missing from prod, or a deferred-migration precondition expired. See issue #1303. journalctl --user -u ralph-schema-snapshot-refresh -n 200" \
         || echo "WARN: migrations-check Telegram POST also failed — check journal manually" >&2
+fi
+
+# A skipped warning-tier audit has no summary line and must not change wrapper
+# behavior. The final summary is used because the checker may emit diagnostics.
+if audit_summary="$(grep -E 'UNDECLARED-AUDIT: [0-9]+ undeclared, [0-9]+ acknowledged, [0-9]+ stale' "$MIGRATIONS_OUTPUT" | tail -n 1)"; then
+    if [[ "$audit_summary" =~ UNDECLARED-AUDIT:\ ([0-9]+)\ undeclared,\ ([0-9]+)\ acknowledged,\ ([0-9]+)\ stale ]]; then
+        AUDIT_UNDECLARED="${BASH_REMATCH[1]}"
+        AUDIT_STALE="${BASH_REMATCH[3]}"
+        if (( AUDIT_UNDECLARED > 0 || AUDIT_STALE > 0 )); then
+            audit_objects="$(grep -E '⚠ UNDECLARED ON MAIN:|⚠ STALE ALLOWLIST ROW:' "$MIGRATIONS_OUTPUT" | head -n 20 | cut -c1-300 || true)"
+            send_tg "⚠️ prod carries objects declared nowhere on main — ${audit_summary}
+${audit_objects}" \
+                || echo "WARN: undeclared-object Telegram POST also failed — check journal manually" >&2
+        fi
+    fi
 fi
 
 # Gotcha #81: capture exit code via `|| EXIT_CODE=$?` (the `cmd; EXIT_CODE=$?`
