@@ -2117,3 +2117,260 @@ def test_1308_loud_config_gate_prevents_rejection_demotion():
     _lines, findings = mod.render_signal_parity([r])
     assert r["emitted_gap_broker_rejected"] is False
     assert any(f["kind"] == "I_SUPPRESSION_DIVERGENCE" for f in findings)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Issue #1503 — UNKNOWN webhook outcome proven fill-less is a transport
+# miss, not a suppression divergence.
+#
+# Grounded in the real 2026-08-07 session: a CrossTrade webhook outage
+# produced `order_outcome_unknown` (#1379 ReadTimeout) for sid 561 (1) and
+# sid 755 (2); each was then resolved by `ct_fill_discarded` after the full
+# recovery ladder (CT /positions → nt_executions fast-SL pair →
+# nt_executions entry-only) found no broker fill. No suppression gate fired,
+# so the residual emit gaps reached Category I with top_gate=unknown and the
+# #982 filing rule auto-filed tracker #1503.
+# ────────────────────────────────────────────────────────────────────────
+
+_UNKNOWN_REASON = "Webhook timed out after 15.0s (ReadTimeout)"
+
+# Verbatim shape of the 2026-08-07 markers (journalctl `-o short-iso` strips
+# the syslog prefix the parser's timestamp regex skips).
+_1503_FIXTURE = (
+    "2026-08-07 14:02:11,397 CRITICAL src.live.executor: order_outcome_unknown: "
+    "strategy_id=755 instrument=PL.v.0 error=Webhook timed out after 15.0s "
+    "(ReadTimeout) — outcome UNKNOWN, order may have reached the broker — NOT a "
+    "rejection; registering pending order for fill reconciliation (no resend)\n"
+    "2026-08-07 14:04:06,643 INFO src.live.executor: ct_fill_discarded: "
+    "strategy_id=755 instrument=PL.v.0 — no CT position after 60s\n"
+    "2026-08-07 14:08:07,354 CRITICAL src.live.executor: order_outcome_unknown: "
+    "strategy_id=755 instrument=PL.v.0 error=Webhook timed out after 15.0s "
+    "(ReadTimeout) — outcome UNKNOWN, order may have reached the broker — NOT a "
+    "rejection; registering pending order for fill reconciliation (no resend)\n"
+    "2026-08-07 14:09:35,717 INFO src.live.executor: ct_fill_discarded: "
+    "strategy_id=755 instrument=PL.v.0 — no CT position after 60s\n"
+)
+
+
+def _ev(hh, mm, ss=0):
+    return datetime(2026, 8, 7, hh, mm, ss)
+
+
+def _compute_1503_record(
+    mod,
+    emitted,
+    executed,
+    *,
+    sid=755,
+    unknowns=None,
+    discards=None,
+    gates=None,
+):
+    """Build one parity record with #1503 transport evidence attached."""
+    log_info = {
+        "signal_emit_by_strategy": {sid: emitted},
+        "suppression_gates_by_strategy": {sid: gates or {}},
+        "order_outcome_unknown_events_by_strategy": {
+            sid: [(ts, _UNKNOWN_REASON) for ts in (unknowns or [])]
+        },
+        "ct_fill_discarded_events_by_strategy": {sid: list(discards or [])},
+    }
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        return mod.compute_signal_parity(
+            [_strategy_tuple(sid, "PL.v.0")], _pos_map_with(sid, executed),
+            log_info, set(), date(2026, 8, 7), False,
+        )[0]
+
+
+def _sid_755_covered(mod, emitted=5, executed=3):
+    """The real 2026-08-07 sid-755 shape: 5 emitted, 3 filled, 2 proven fill-less."""
+    return _compute_1503_record(
+        mod, emitted, executed,
+        unknowns=[_ev(14, 2, 11), _ev(14, 8, 7)],
+        discards=[_ev(14, 4, 6), _ev(14, 9, 35)],
+    )
+
+
+def test_1503_parse_executor_logs_pairs_unknown_outcome_with_discard(monkeypatch):
+    mod = load_post_market_audit_module()
+    _patch_journalctl_fixture(monkeypatch, mod, _1503_FIXTURE)
+    patterns = mod.parse_executor_logs("2026-08-07", target_date=date(2026, 8, 7))
+
+    unknowns = patterns["order_outcome_unknown_events_by_strategy"][755]
+    discards = patterns["ct_fill_discarded_events_by_strategy"][755]
+    assert [ts for ts, _ in unknowns] == [_ev(14, 2, 11), _ev(14, 8, 7)]
+    assert [r for _, r in unknowns] == [_UNKNOWN_REASON, _UNKNOWN_REASON]
+    assert discards == [_ev(14, 4, 6), _ev(14, 9, 35)]
+    # The pre-#1503 aggregate counter must keep working.
+    assert patterns["ct_fill_discarded"] == 2
+    # An UNKNOWN outcome is NOT a rejection (#1379) — it must not leak into
+    # the #1308 broker-rejection lane.
+    assert not patterns["order_rejected_by_strategy"]
+
+
+def test_1503_unknown_outcome_parse_miss_is_loud(monkeypatch, capsys):
+    mod = load_post_market_audit_module()
+    _patch_journalctl_fixture(
+        monkeypatch, mod,
+        "CRITICAL src.live.executor: order_outcome_unknown: error=timeout\n",
+    )
+    patterns = mod.parse_executor_logs("2026-08-07", target_date=date(2026, 8, 7))
+    assert "order_outcome_unknown_parse_miss" in capsys.readouterr().err
+    assert not patterns["order_outcome_unknown_events_by_strategy"]
+
+
+def test_1503_ct_fill_discarded_parse_miss_is_loud(monkeypatch, capsys):
+    """A timeless discard cannot be paired — surface it, never bank a zero."""
+    mod = load_post_market_audit_module()
+    _patch_journalctl_fixture(
+        monkeypatch, mod,
+        "INFO src.live.executor: ct_fill_discarded: instrument=PL.v.0 — no CT position after 60s\n",
+    )
+    patterns = mod.parse_executor_logs("2026-08-07", target_date=date(2026, 8, 7))
+    assert "ct_fill_discarded_parse_miss" in capsys.readouterr().err
+    assert not patterns["ct_fill_discarded_events_by_strategy"]
+    assert patterns["ct_fill_discarded"] == 1  # aggregate counter still fires
+
+
+def test_1503_compute_fully_covered_preserves_gap_and_gate_fields():
+    r = _sid_755_covered(load_post_market_audit_module())
+    assert r["emitted_but_not_executed"] == 2          # gap number untouched
+    assert r["order_outcome_unknown"] == 2
+    assert r["order_outcome_unknown_discarded"] == 2
+    assert r["emitted_gap_outcome_unknown"] is True
+    assert r["explainable"] is False                   # gate lane untouched
+    assert r["emitted_gap_explainable"] is False
+
+
+def test_1503_render_fully_covered_demotes_with_attribution():
+    mod = load_post_market_audit_module()
+    lines, findings = mod.render_signal_parity([_sid_755_covered(mod)])
+    assert not any(f["kind"] == "I_SUPPRESSION_DIVERGENCE" for f in findings)
+    attribution = [line for line in lines if "#1503 unknown-outcome attribution" in line]
+    assert len(attribution) == 1
+    assert "id=755" in attribution[0]
+    assert "emit_gap=2" in attribution[0]
+    assert "proven-no-fill=2" in attribution[0]
+    assert _UNKNOWN_REASON in attribution[0]
+    assert "fully-covered gap demoted from Category I" in attribution[0]
+    # The demoted row must stay visible in the per-strategy table.
+    assert any("[unknown-outcome]" in line for line in lines)
+
+
+def test_1503_sid_561_real_session_shape_demotes():
+    """2026-08-07 sid 561: 2 emitted, 1 filled, 1 UNKNOWN proven fill-less."""
+    mod = load_post_market_audit_module()
+    r = _compute_1503_record(
+        mod, 2, 1, sid=561, unknowns=[_ev(14, 2, 26)], discards=[_ev(14, 4, 26)],
+    )
+    _lines, findings = mod.render_signal_parity([r])
+    assert r["emitted_but_not_executed"] == 1
+    assert r["order_outcome_unknown_discarded"] == 1
+    assert not any(f["kind"] == "I_SUPPRESSION_DIVERGENCE" for f in findings)
+
+
+def test_1503_partial_cover_remains_category_i():
+    """One proven fill-less order cannot explain a gap of two."""
+    mod = load_post_market_audit_module()
+    r = _compute_1503_record(
+        mod, 5, 3, unknowns=[_ev(14, 2, 11)], discards=[_ev(14, 4, 6)],
+    )
+    lines, findings = mod.render_signal_parity([r])
+    hard = [f for f in findings if f["kind"] == "I_SUPPRESSION_DIVERGENCE"]
+    assert r["emitted_gap_outcome_unknown"] is False
+    assert len(hard) == 1
+    assert "1 order(s) returned an UNKNOWN webhook outcome" in hard[0]["detail"]
+    assert "1 proven fill-less" in hard[0]["detail"]
+    assert any("partial coverage; Category I remains eligible" in line for line in lines)
+
+
+def test_1503_loud_config_gate_prevents_demotion():
+    mod = load_post_market_audit_module()
+    config_gate = next(iter(mod.FIRM_FLOOR_LOUD_CONFIG_GATES))
+    r = _sid_755_covered(mod)
+    r_gated = _compute_1503_record(
+        mod, 5, 3,
+        unknowns=[_ev(14, 2, 11), _ev(14, 8, 7)],
+        discards=[_ev(14, 4, 6), _ev(14, 9, 35)],
+        gates={config_gate: 1},
+    )
+    assert r["emitted_gap_outcome_unknown"] is True
+    assert r_gated["emitted_gap_outcome_unknown"] is False
+    _lines, findings = mod.render_signal_parity([r_gated])
+    assert any(f["kind"] == "I_SUPPRESSION_DIVERGENCE" for f in findings)
+
+
+# ── Anti-masking: what must STILL reach Category I ──────────────────────
+
+
+def test_1503_unpaired_discard_never_attributes():
+    """CT acked, NT silently refused (V4.1.16 phantom class) — a discard with
+    no preceding UNKNOWN outcome is a REAL divergence and must keep filing."""
+    mod = load_post_market_audit_module()
+    r = _compute_1503_record(mod, 5, 3, unknowns=[], discards=[_ev(14, 4, 6), _ev(14, 9, 35)])
+    _lines, findings = mod.render_signal_parity([r])
+    assert r["order_outcome_unknown_discarded"] == 0
+    assert r["emitted_gap_outcome_unknown"] is False
+    assert any(f["kind"] == "I_SUPPRESSION_DIVERGENCE" for f in findings)
+
+
+def test_1503_discard_before_its_unknown_never_pairs():
+    mod = load_post_market_audit_module()
+    r = _compute_1503_record(
+        mod, 2, 1, unknowns=[_ev(14, 8, 7)], discards=[_ev(14, 4, 6)],
+    )
+    assert r["order_outcome_unknown_discarded"] == 0
+    assert r["emitted_gap_outcome_unknown"] is False
+
+
+def test_1503_discard_outside_pairing_window_never_pairs():
+    mod = load_post_market_audit_module()
+    window = mod.UNKNOWN_OUTCOME_DISCARD_PAIR_WINDOW_SECONDS
+    inside = _compute_1503_record(
+        mod, 2, 1,
+        unknowns=[_ev(14, 2, 11)],
+        discards=[_ev(14, 2, 11) + timedelta(seconds=window)],
+    )
+    outside = _compute_1503_record(
+        mod, 2, 1,
+        unknowns=[_ev(14, 2, 11)],
+        discards=[_ev(14, 2, 11) + timedelta(seconds=window + 1)],
+    )
+    assert inside["order_outcome_unknown_discarded"] == 1
+    assert outside["order_outcome_unknown_discarded"] == 0
+    assert outside["emitted_gap_outcome_unknown"] is False
+
+
+def test_1503_each_discard_is_consumed_at_most_once():
+    """Two UNKNOWN outcomes, one discard → only one order is proven fill-less."""
+    mod = load_post_market_audit_module()
+    r = _compute_1503_record(
+        mod, 5, 3,
+        unknowns=[_ev(14, 2, 11), _ev(14, 2, 30)],
+        discards=[_ev(14, 4, 6)],
+    )
+    assert r["order_outcome_unknown"] == 2
+    assert r["order_outcome_unknown_discarded"] == 1
+    assert r["emitted_gap_outcome_unknown"] is False
+
+
+def test_1503_no_gap_never_synthesises_an_attribution_demotion():
+    mod = load_post_market_audit_module()
+    r = _compute_1503_record(
+        mod, 3, 3, unknowns=[_ev(14, 2, 11)], discards=[_ev(14, 4, 6)],
+    )
+    assert r["emitted_but_not_executed"] == 0
+    assert r["emitted_gap_outcome_unknown"] is False
+
+
+def test_1503_jsonl_sidecar_carries_the_attribution(tmp_path, monkeypatch):
+    mod = load_post_market_audit_module()
+    path = _redirect_signal_parity_jsonl(tmp_path, monkeypatch)
+    r = _sid_755_covered(mod)
+    _lines, findings = mod.render_signal_parity([r])
+    assert mod.write_signal_parity_jsonl([r], findings, date(2026, 8, 7))
+    row = json.loads(path.read_text().strip())["signal_parity"][0]
+    assert row["order_outcome_unknown"] == 2
+    assert row["order_outcome_unknown_discarded"] == 2
+    assert row["emitted_gap_outcome_unknown"] is True
+    assert row["emitted_but_not_executed"] == 2
