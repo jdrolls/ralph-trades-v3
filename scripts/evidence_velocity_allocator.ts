@@ -103,12 +103,20 @@ export type CatalogTarget = {
    * `forward_test_bench` enrollment. The active enrollment is what supplies the
    * evidence epoch (`ftb.enrolled_at`), so a row without one bears no attributable
    * evidence; and a seat on an account `availableAccounts` can never hand out is not
-   * this planner's lane at all. The catalog-side count and the seat query apply that
-   * same predicate, so `current_lanes` and the seat list are like-with-like.
+   * this planner's lane at all.
    *
-   * The seat query deliberately does NOT carry the sim-account scope: an enrolled seat
-   * that drifts onto a non-bench account must surface as `derivation_mismatch` and
-   * freeze the target, not vanish silently from the plan's action list.
+   * Where the two derivations are and are NOT symmetric — state it exactly, because the
+   * whole point of #1555 is that an unstated asymmetry is what fired nightly:
+   *   - The ENROLLMENT predicate is shared. Both sides require an active enrollment, so
+   *     the mismatch #1555 fixed cannot recur.
+   *   - The SIM-ACCOUNT scope is catalog-side only, deliberately. An enrolled seat that
+   *     drifts onto a non-bench account must surface as `derivation_mismatch` and freeze
+   *     the target, not vanish silently from the plan's action list.
+   * That asymmetry cannot hide a divergence, because `non_bench_occupancy_lanes` counts
+   * exactly the rows the scope excludes and clause 3 blocks on any non-zero value. Every
+   * enabled bench row on this target is therefore counted by exactly one of the three
+   * columns, and each column has a clause — which is the sense in which the comparison
+   * is like-with-like: not "both queries are byte-identical", but "no row escapes".
    */
   current_lanes: number;
   /**
