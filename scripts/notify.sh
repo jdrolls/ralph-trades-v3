@@ -78,6 +78,37 @@ fi
 # newline; this exists for the callers written against the old contract.
 MESSAGE="${MESSAGE//%0A/$'\n'}"
 
+# Telegram remains the primary transport. Buzz is an independently best-effort
+# durable sink, so neither an absent local config nor a sink failure may alter
+# Telegram's stdout, control flow, or exit status.
+#
+# It must ALSO be independent of Telegram's *configuration* (issue #1539). The
+# sink used to live at the bottom of this file, below three guards that exit
+# early — missing notify.endpoint, empty TG_BASE, missing bot token/chat id — so
+# removing the Telegram credentials (exactly what the #1446 cutover contemplates)
+# would have taken all shell-path alerting to zero while looking like a clean
+# cutover. scripts/notify.py never had this bug; its _send_buzz_alert() sits
+# outside the creds guard.
+#
+# The trap is the structural fix, not a stylistic one: the defect was "someone
+# added an early exit above the sink", and three explicit call sites re-open that
+# class the moment a fourth guard is added. send_buzz is idempotent, so the
+# explicit post-Telegram call below keeps the happy-path ordering (Telegram
+# first, never delayed by the secondary sink) and the trap only fires on a path
+# that returned early.
+BUZZ_SENT=0
+send_buzz() {
+    [[ "$BUZZ_SENT" == 1 ]] && return 0
+    BUZZ_SENT=1
+    if [[ -f "$BUZZ_ALERT_BIN" ]]; then
+        printf '%s' "$MESSAGE" | /bin/sh "$BUZZ_ALERT_BIN" \
+            --source "$SOURCE" --severity "$SEVERITY" --subject "$SUBJECT" \
+            >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+trap send_buzz EXIT
+
 # Resolve the interpreter used for the alert_fires audit row.
 #
 # The row writer imports psycopg2, which lives ONLY in the engine virtualenv on
@@ -163,14 +194,10 @@ else
 fi
 log_delivery "$DELIVERED"
 
-# Telegram remains the primary transport. Buzz is an independently best-effort
-# durable sink, so neither an absent local config nor a sink failure may alter
-# Telegram's stdout, control flow, or exit status.
-if [[ -f "$BUZZ_ALERT_BIN" ]]; then
-    printf '%s' "$MESSAGE" | /bin/sh "$BUZZ_ALERT_BIN" \
-        --source "$SOURCE" --severity "$SEVERITY" --subject "$SUBJECT" \
-        >/dev/null 2>&1 || true
-fi
+# Publish to Buzz in the same position as before so the happy path keeps its
+# Telegram-first ordering; the EXIT trap installed above covers every early-exit
+# path this call cannot reach.
+send_buzz
 
 # Callers with status-aware logging (e.g. distinct lines for 401/429/000) opt in
 # here so migrating onto the chokepoint does not flatten their diagnostics.
