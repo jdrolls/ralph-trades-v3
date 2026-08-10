@@ -1227,6 +1227,60 @@ def _base_timeframe_of_strategy(strategy) -> str:
     return "1m"
 
 
+# #1503 — maximum seconds between an `order_outcome_unknown` marker and the
+# `ct_fill_discarded` that resolved it. The reconciliation ladder rechecks CT at
+# 60s and then runs two nt_executions recovery probes; the observed 2026-08-07
+# pairs landed at 88-120s. 300s leaves headroom for a slow probe while keeping
+# the window far too short for an UNRELATED discard — a CT-acked order NT
+# silently refused, the April-22 phantom class — to be mispaired against an
+# unknown outcome from earlier in the session.
+UNKNOWN_OUTCOME_DISCARD_PAIR_WINDOW_SECONDS = 300.0
+
+
+def _pair_unknown_outcome_discards(
+    unknown_events,
+    discard_events,
+    window_secs: float = UNKNOWN_OUTCOME_DISCARD_PAIR_WINDOW_SECONDS,
+) -> int:
+    """#1503 — count orders whose UNKNOWN webhook outcome was PROVEN fill-less.
+
+    ``unknown_events`` is ``[(utc_ts, reason), ...]`` from the #1379
+    ``order_outcome_unknown`` marker; ``discard_events`` is ``[utc_ts, ...]``
+    from ``ct_fill_discarded``. Returns the number of unknown-outcome orders
+    that a discard resolved within ``window_secs``.
+
+    **Pairing, not counting** — deliberately. ``ct_fill_discarded`` also fires
+    for an order that was cleanly ACKed and simply never filled (CT acked, NT
+    silently refused: the V4.1.16 phantom-position class). That is a genuine
+    divergence and must keep reaching Category I, so a bare per-day count of
+    discards would over-attribute. Each discard is consumed at most once, must
+    fall at or AFTER its unknown outcome, and must land inside the window.
+
+    Greedy earliest-first matching is optimal here because both sequences are
+    sorted and every unknown shares one window length: taking the earliest
+    eligible discard can never strand a later unknown that the same discard
+    would have served.
+    """
+    unknowns = sorted(ts for ts, _ in (unknown_events or []) if ts is not None)
+    discards = sorted(ts for ts in (discard_events or []) if ts is not None)
+    consumed = [False] * len(discards)
+    paired = 0
+    for u in unknowns:
+        for i, d in enumerate(discards):
+            delta = (d - u).total_seconds()
+            if delta < 0:
+                continue
+            if delta > window_secs:
+                # Sorted ascending — every later discard is further out too.
+                break
+            if consumed[i]:
+                continue
+            consumed[i] = True
+            paired += 1
+            break
+    return paired
+
+
 def _count_position_cap_declines(entries, live_trades, base_tf: str, max_positions) -> int:
     """#1481 — count BT signals a ``max_positions=1`` seat could not take because
     live PROVABLY held an open position at the moment the signal became
@@ -1846,6 +1900,21 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # Issue #1308 — attribute broker refusals per strategy, not as suppression.
         "order_rejected_by_strategy": defaultdict(int),
         "order_rejected_reasons_by_strategy": defaultdict(list),
+        # Issue #1503 — a webhook TIMEOUT is an UNKNOWN outcome, NOT a rejection
+        # (#1379): the executor registers a pending order and lets the
+        # reconciliation ladder decide the true outcome. When that ladder
+        # exhausts every recovery it has (CT `/positions`, the nt_executions
+        # fast-SL pair probe, the nt_executions entry-only probe) it logs
+        # `ct_fill_discarded` — POSITIVE evidence that no broker fill exists.
+        # The signal WAS emitted and the order DID leave; nothing came back.
+        # That is a broker-transport miss, not an engine suppression, but it
+        # fires no suppression gate, so the residual lands in Category I with
+        # `top_gate=unknown` and the #982 filing rule auto-files it. Stored as
+        # per-strategy (ts, reason) / ts lists so compute_signal_parity can PAIR
+        # each unknown outcome with the discard that resolved it rather than
+        # trusting a bare daily count.
+        "order_outcome_unknown_events_by_strategy": defaultdict(list),
+        "ct_fill_discarded_events_by_strategy": defaultdict(list),
         # Issue #837 — per-strategy count of actionable signals the executor
         # rejected because the market had already run in the signal's favor past
         # the bracket-scaled tolerance since the signal bar closed
@@ -1982,6 +2051,37 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                         f"(missing strategy_id=): {line.strip()[:200]}",
                         file=sys.stderr,
                     )
+            elif "order_outcome_unknown" in line:
+                # #1503 — #1379's UNKNOWN-outcome marker. Needs BOTH a
+                # strategy_id and a timestamp: the timestamp is what lets the
+                # pairing below bind this order to the discard that resolved
+                # it, so a timeless marker is a parse MISS, never a silent
+                # zero-second event (gotcha #81 / #586 review LOW).
+                m = re.search(r"strategy_id=(\d+)", line)
+                tm = _LOG_TIMESTAMP_RE.match(line)
+                ts = None
+                if tm:
+                    try:
+                        ts = datetime.strptime(
+                            f"{tm.group(1)} {tm.group(2)}", "%Y-%m-%d %H:%M:%S"
+                        )
+                    except ValueError:
+                        ts = None
+                if m and ts is not None:
+                    reason_match = re.search(r"error=(.*)$", line)
+                    reason = (
+                        reason_match.group(1).strip().split(" — ")[0].strip()[:200]
+                        if reason_match else ""
+                    ) or "unknown"
+                    patterns["order_outcome_unknown_events_by_strategy"][
+                        int(m.group(1))
+                    ].append((ts, reason))
+                else:
+                    print(
+                        f"order_outcome_unknown_parse_miss: unparseable marker "
+                        f"(missing strategy_id= or timestamp): {line.strip()[:200]}",
+                        file=sys.stderr,
+                    )
             elif "signal_bar_dedup_skip" in line:
                 patterns["signal_bar_dedup_skip"] += 1
                 m = re.search(r"strategy_id=(\d+)", line)
@@ -2067,6 +2167,29 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                 patterns["ct_fill_assumed"] += 1
             elif "ct_fill_discarded" in line:
                 patterns["ct_fill_discarded"] += 1
+                # #1503 — per-strategy timestamps so an unknown-outcome order
+                # can be paired with the discard that PROVED no broker fill
+                # exists. The aggregate counter above is unchanged.
+                m = re.search(r"strategy_id=(\d+)", line)
+                tm = _LOG_TIMESTAMP_RE.match(line)
+                ts = None
+                if tm:
+                    try:
+                        ts = datetime.strptime(
+                            f"{tm.group(1)} {tm.group(2)}", "%Y-%m-%d %H:%M:%S"
+                        )
+                    except ValueError:
+                        ts = None
+                if m and ts is not None:
+                    patterns["ct_fill_discarded_events_by_strategy"][
+                        int(m.group(1))
+                    ].append(ts)
+                else:
+                    print(
+                        f"ct_fill_discarded_parse_miss: unparseable marker "
+                        f"(missing strategy_id= or timestamp): {line.strip()[:200]}",
+                        file=sys.stderr,
+                    )
             elif "ct_late_fill_detected" in line:
                 patterns["ct_late_fill_detected"] += 1
             elif "orphan_quarantined:" in line or "orphan_quarantine_restored" in line:
@@ -4980,6 +5103,14 @@ def compute_signal_parity(
     )
     rejection_counts = log_info.get("order_rejected_by_strategy", {}) if log_info else {}
     rejection_reasons = log_info.get("order_rejected_reasons_by_strategy", {}) if log_info else {}
+    # #1503 — per-strategy #1379 UNKNOWN-outcome orders and the ct_fill_discarded
+    # events that resolved them. Paired (not counted) below.
+    unknown_outcome_events = (
+        log_info.get("order_outcome_unknown_events_by_strategy", {}) if log_info else {}
+    )
+    ct_discard_events = (
+        log_info.get("ct_fill_discarded_events_by_strategy", {}) if log_info else {}
+    )
     # #969 — (sid, reason) firm-floor first/last timestamps captured at
     # parse time. A protective reason's span clearing the 1800s session
     # coverage threshold elevates an explainable count-demoted finding to
@@ -5000,6 +5131,16 @@ def compute_signal_parity(
         stale_move_rejects = int(stale_move_reject_counts.get(sid, 0))
         broker_rejections = int(rejection_counts.get(sid, 0))
         broker_rejection_reasons = list(rejection_reasons.get(sid, []) or [])
+        # #1503 — orders whose webhook outcome was UNKNOWN (#1379) AND whose
+        # reconciliation ladder then PROVED no broker fill exists.
+        unknown_outcome_evs = list(unknown_outcome_events.get(sid, []) or [])
+        order_outcome_unknown = len(unknown_outcome_evs)
+        order_outcome_unknown_discarded = _pair_unknown_outcome_discards(
+            unknown_outcome_evs, ct_discard_events.get(sid, []) or []
+        )
+        order_outcome_unknown_reasons = list(
+            dict.fromkeys(reason for _, reason in unknown_outcome_evs)
+        )
 
         # max(...,0) defends against the rare case where a position was
         # opened from a stale signal carried across an executor restart
@@ -5100,6 +5241,18 @@ def compute_signal_parity(
             and broker_rejections >= emitted_but_not_executed
             and not loud_config_gate_fired
         )
+        # #1503 — transport-side attribution, same discipline as #1308: the gap
+        # number and every gate field stay untouched; we only assert the gap is
+        # EXPLAINED. Positive evidence only — each covered signal needs an
+        # UNKNOWN-outcome order that a ct_fill_discarded PROVED never filled.
+        # A partial cover is NOT a demotion (Category I still files, with the
+        # evidence inlined), and a loud firm-floor config gate blocks it
+        # outright exactly as it blocks the #1308 demotion.
+        emitted_gap_outcome_unknown = (
+            emitted_but_not_executed >= 1
+            and order_outcome_unknown_discarded >= emitted_but_not_executed
+            and not loud_config_gate_fired
+        )
         expected_gap_explainable = (
             expected_but_not_emitted >= 1
             and explainable_gate_hits >= (
@@ -5178,6 +5331,14 @@ def compute_signal_parity(
             "broker_rejections": broker_rejections,
             "broker_rejection_reasons": broker_rejection_reasons,
             "emitted_gap_broker_rejected": emitted_gap_broker_rejected,
+            # #1503 — transport attribution observability. `_unknown` is what
+            # was OBSERVED (#1379 markers), `_discarded` is how many of those
+            # a ct_fill_discarded PROVED never filled — only the latter
+            # explains a gap.
+            "order_outcome_unknown": order_outcome_unknown,
+            "order_outcome_unknown_discarded": order_outcome_unknown_discarded,
+            "order_outcome_unknown_reasons": order_outcome_unknown_reasons,
+            "emitted_gap_outcome_unknown": emitted_gap_outcome_unknown,
             "suppression_gates_fired": gates,
             "top_gate": top_gate,
             "data_fresh": data_fresh,                  # legacy bool
@@ -5245,6 +5406,9 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
         # stale-signal move-reject EXPECTED-MISS subtraction.
         or r.get("stale_move_rejects", 0) > 0
         or r.get("broker_rejections", 0) > 0
+        # #1503: a row whose emit gap was fully attributed to an UNKNOWN-outcome
+        # order must stay visible too, else the attribution is un-auditable.
+        or r.get("order_outcome_unknown", 0) > 0
     ]
     if interesting:
         lines.append(
@@ -5265,11 +5429,15 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             broker_rejected_flag = (
                 "  [broker-rejected]" if r.get("emitted_gap_broker_rejected") else ""
             )
+            unknown_outcome_flag = (
+                "  [unknown-outcome]" if r.get("emitted_gap_outcome_unknown") else ""
+            )
             lines.append(
                 f"  {r['strategy_id']:>4}  {r['signals_emitted_today']:>4}  "
                 f"{r['signals_executed_today']:>4}  {bt_cell:>4}  "
                 f"{r['emitted_but_not_executed']:>7}  "
-                f"{r['expected_but_not_emitted']:>7}  {gate_cell}{explain_flag}{broker_rejected_flag}"
+                f"{r['expected_but_not_emitted']:>7}  {gate_cell}{explain_flag}"
+                f"{broker_rejected_flag}{unknown_outcome_flag}"
             )
     else:
         lines.append("  (no non-bench strategies had signals or fills today)")
@@ -5328,6 +5496,24 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                 f"{(', '.join(dict.fromkeys(r.get('broker_rejection_reasons', []) or []))[:200] or 'unknown')}; "
                 f"{'fully-covered gap demoted from Category I' if r.get('emitted_gap_broker_rejected') else 'partial coverage; Category I remains eligible'})"
                 for r in sorted(rejection_rows, key=lambda x: x["strategy_id"])
+            )
+        )
+
+    # #1503 — the transport attribution must never be silent either. Name every
+    # seat that had an UNKNOWN webhook outcome, show how many of those the
+    # reconciliation ladder PROVED fill-less, and say plainly whether that
+    # covered the emit gap. Partial coverage still files Category I.
+    unknown_rows = [r for r in non_bench if r.get("order_outcome_unknown", 0) > 0]
+    if unknown_rows:
+        lines.append(
+            "  ℹ #1503 unknown-outcome attribution: "
+            + "; ".join(
+                f"id={r['strategy_id']}(emit_gap={r['emitted_but_not_executed']}, "
+                f"unknown={r['order_outcome_unknown']}, "
+                f"proven-no-fill={r.get('order_outcome_unknown_discarded', 0)}, reasons="
+                f"{(', '.join(r.get('order_outcome_unknown_reasons', []) or [])[:200] or 'unknown')}; "
+                f"{'fully-covered gap demoted from Category I' if r.get('emitted_gap_outcome_unknown') else 'partial coverage; Category I remains eligible'})"
+                for r in sorted(unknown_rows, key=lambda x: x["strategy_id"])
             )
         )
 
@@ -5422,6 +5608,7 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             r["emitted_but_not_executed"] >= 1
             and not emitted_gap_explainable
             and not r.get("emitted_gap_broker_rejected", False)
+            and not r.get("emitted_gap_outcome_unknown", False)
         ):
             loud_config_gate = _loud_firm_floor_config_gate(
                 r.get("suppression_gates_fired")
@@ -5443,6 +5630,19 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                 broker_rejection_detail = (
                     f" Broker rejected {r['broker_rejections']} order(s): {reasons}."
                 )
+            # #1503 — partial transport coverage: the gap still files, but the
+            # operator must see the evidence that explains PART of it inline.
+            unknown_outcome_detail = ""
+            if r.get("order_outcome_unknown", 0) > 0:
+                u_reasons = ", ".join(
+                    r.get("order_outcome_unknown_reasons", []) or []
+                )[:200] or "unknown"
+                unknown_outcome_detail = (
+                    f" {r['order_outcome_unknown']} order(s) returned an UNKNOWN "
+                    f"webhook outcome ({u_reasons}); "
+                    f"{r.get('order_outcome_unknown_discarded', 0)} proven fill-less "
+                    f"by the reconciliation ladder."
+                )
             findings.append({
                 "kind": "I_SUPPRESSION_DIVERGENCE",
                 "strategy_id": r["strategy_id"],
@@ -5455,6 +5655,7 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                     f"{r['signals_executed_today']} reached the broker. Top gate: "
                     f"{hard_top_gate or 'unknown'}."
                     f"{broker_rejection_detail}"
+                    f"{unknown_outcome_detail}"
                     f"{loud_config_detail}"
                 ),
             })
@@ -5801,6 +6002,16 @@ def write_signal_parity_jsonl(
                 ),
                 "late_bucket_skips": r.get("late_bucket_skips", 0),
                 "stale_move_rejects": r.get("stale_move_rejects", 0),
+                # #1503 — transport attribution must be reconstructable from the
+                # sidecar alone: what was observed, what was proven fill-less,
+                # and whether that demoted the emit gap out of Category I.
+                "order_outcome_unknown": r.get("order_outcome_unknown", 0),
+                "order_outcome_unknown_discarded": r.get(
+                    "order_outcome_unknown_discarded", 0
+                ),
+                "emitted_gap_outcome_unknown": bool(
+                    r.get("emitted_gap_outcome_unknown", False)
+                ),
                 "signals_emitted_today": r["signals_emitted_today"],
                 "signals_executed_today": r["signals_executed_today"],
                 "backtest_signals_today": r["backtest_signals_today"],
