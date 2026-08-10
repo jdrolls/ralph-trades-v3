@@ -14,9 +14,22 @@ One check does NOT read the database: `declared_timers_enabled_on_this_box`
 compares scripts/systemd/UNITS_MANIFEST.tsv's declared timer ownership against
 each timer's real `systemctl --user is-enabled` state on the box this producer is
 running on. Everything else here can only observe a producer that RAN, so none of
-them can see a producer that was never scheduled at all. It is deliberately
-box-local and says so in its evidence — ralph-discovery cannot reach ralph-live
-over ssh, so this verdict never claims fleet coverage.
+them can see a producer that was never scheduled at all.
+
+Two limits, stated because a watchdog that overstates its coverage is worse than
+one that admits a gap:
+
+  * It is BOX-LOCAL, and says so in its evidence (`scope`, `box`, `ungraded_boxes`).
+    ralph-discovery cannot reach ralph-live over ssh, so this verdict never claims
+    fleet coverage. Fleet-wide coverage is ralph-timer-smoke-audit's job.
+  * It CANNOT see its own timer being disabled. Disabling
+    ralph-campaign-reverse-checks.timer stops this process from running at all, so
+    no receipt is written and no alert fires — the classic watchdog blind spot, and
+    the reason the #1421 detector must exist as a separate unit. What covers this
+    case is external and already in place: the activation control plane treats a
+    receipt older than MAX_SLO_SNAPSHOT_AGE_HOURS (26h) as `available:false` and
+    refuses to ARM on it (#1420, #1528), while always permitting a disarm. So this
+    producer going dark blocks authority escalation rather than passing silently.
 """
 from __future__ import annotations
 
@@ -61,6 +74,17 @@ ENABLED_STATE = "enabled"
 # rather than a unit, and the probe would report a state for something it never asked
 # about. Anything not matching is graded as an offender, never skipped.
 UNIT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]*\.timer$")
+# The manifest header's full box vocabulary. An unrecognised token is a manifest the
+# deploy plane and this checker would read DIFFERENTLY, so it fails the probe closed
+# rather than being skipped into a silently smaller declared set.
+MANIFEST_BOX_VOCABULARY = frozenset(
+    {"discovery", "live", "both", "none", "system:live", "system:discovery"}
+)
+
+
+class ManifestRowError(ValueError):
+    """A non-comment UNITS_MANIFEST.tsv row that could not be parsed."""
+
 PRODUCER_VERSION = "campaign-reverse-check/v1"
 
 # #1100 AC-7 — mirrors ACTIVATION_EVIDENCE_REQUIRED_KEYS in
@@ -546,23 +570,30 @@ def read_declared_timers(manifest_path: str, box: str) -> list[str]:
     this issue's non-goals state outright. `none` and `system:*` rows are excluded:
     the former ships deliberately inert, the latter is installed by hand at system
     scope and is invisible to `systemctl --user` by design.
+
+    Every non-comment row must PARSE. A row that is silently skipped shrinks the
+    declared set, and because declared_count is derived from that same set, the
+    truncation guard cannot fire — so one un-parseable row for a disabled timer would
+    have produced a fully GREEN verdict. That is a dropped protection, not a smaller
+    sample, so an unreadable ownership file fails the whole probe closed instead.
     """
     if box not in MANIFEST_BOXES_FOR:
         raise ValueError(f"unknown box {box!r}; expected one of {sorted(MANIFEST_BOXES_FOR)}")
     declared: set[str] = set()
-    with open(manifest_path, encoding="utf-8") as handle:
-        for raw in handle:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            fields = raw.rstrip("\n").split("\t")
-            if len(fields) < 2:
-                continue
-            unit, unit_box = fields[0].strip(), fields[1].strip()
-            if not unit.endswith(".timer"):
-                continue
-            if unit_box in MANIFEST_BOXES_FOR[box]:
-                declared.add(unit)
+    for number, raw in enumerate(open(manifest_path, encoding="utf-8"), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = raw.rstrip("\n").split("\t")
+        if len(fields) < 2 or not fields[0].strip() or not fields[1].strip():
+            raise ManifestRowError(f"line {number}: expected <unit>\\t<box>\\t<reason>, got {line!r}")
+        unit, unit_box = fields[0].strip(), fields[1].strip()
+        if unit_box not in MANIFEST_BOX_VOCABULARY:
+            raise ManifestRowError(f"line {number}: unknown box {unit_box!r} for unit {unit!r}")
+        if not unit.endswith(".timer"):
+            continue
+        if unit_box in MANIFEST_BOXES_FOR[box]:
+            declared.add(unit)
     return sorted(declared)
 
 
@@ -585,17 +616,23 @@ def resolve_box() -> str | None:
     return box if box in MANIFEST_BOXES_FOR else None
 
 
-def probe_scheduler_enablement() -> dict[str, Any]:
+def units_manifest_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), UNITS_MANIFEST_RELPATH)
+
+
+def probe_scheduler_enablement(manifest_path: str | None = None) -> dict[str, Any]:
     """Box-local: declared timer ownership vs each timer's real systemd state."""
     unavailable = {"scope": "box_local", "box": None, "declared_count": 0, "units": [], "available": False}
     box = resolve_box()
     if box is None:
         return {**unavailable, "reason": "box_unresolved"}
-    manifest_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), UNITS_MANIFEST_RELPATH)
+    manifest_path = manifest_path or units_manifest_path()
     try:
         declared = read_declared_timers(manifest_path, box)
     except OSError as error:
         return {**unavailable, "box": box, "reason": "units_manifest_unreadable", "error": str(error)}
+    except ManifestRowError as error:
+        return {**unavailable, "box": box, "reason": "units_manifest_unparseable", "error": str(error)}
     if not declared:
         return {**unavailable, "box": box, "reason": "no_declared_timers_for_box"}
 

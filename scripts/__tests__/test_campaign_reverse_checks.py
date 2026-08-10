@@ -1034,3 +1034,51 @@ def test_every_real_manifest_timer_passes_the_unit_name_guard():
     for box in ("discovery", "live"):
         for unit in module.read_declared_timers(str(manifest), box):
             assert module.UNIT_NAME_PATTERN.match(unit), unit
+
+
+def _write_manifest(tmp_path, rows):
+    path = tmp_path / "UNITS_MANIFEST.tsv"
+    path.write_text("# header comment\n\n" + "".join(rows), encoding="utf-8")
+    return str(path)
+
+
+def test_a_row_that_cannot_be_parsed_fails_the_probe_instead_of_shrinking_it(tmp_path):
+    """The fail-OPEN this closes: a skipped row shrinks `declared`, and because
+    declared_count is derived from that same set, the truncation guard cannot fire.
+    One un-parseable row for a DISABLED timer would then produce a fully green verdict.
+    """
+    module = load_module()
+    good = "ralph-nightly-batch.timer\tdiscovery\tnightly batch\n"
+    for bad in (
+        "ralph-firm-score.timer discovery spaces not tabs\n",   # lost its tab
+        "ralph-firm-score.timer\t\treason but no box\n",         # empty box field
+        "ralph-firm-score.timer\n",                              # no box field at all
+        "ralph-firm-score.timer\tdiscovery-ish\ttypo in box\n",   # outside the vocabulary
+    ):
+        path = _write_manifest(tmp_path, [good, bad])
+        try:
+            module.read_declared_timers(path, "discovery")
+        except module.ManifestRowError:
+            pass
+        else:
+            raise AssertionError(f"expected ManifestRowError for {bad!r}")
+
+
+def test_an_unparseable_manifest_makes_the_check_red_with_its_own_reason(tmp_path, monkeypatch):
+    module = load_module()
+    path = _write_manifest(tmp_path, ["ralph-firm-score.timer discovery no tabs\n"])
+    monkeypatch.setattr(module, "resolve_box", lambda: "discovery")
+    probe = module.probe_scheduler_enablement(manifest_path=path)
+    assert probe["available"] is False
+    assert probe["reason"] == "units_manifest_unparseable"
+    assert module.scheduler_enablement_gaps(probe)[0] == "units_manifest_unparseable"
+
+
+def test_the_whole_real_manifest_parses_with_no_row_rejected():
+    """The guard must not reject the real file — that would take the check permanently
+    red on both boxes, which is the hardcoded-red shape."""
+    module = load_module()
+    manifest = Path(__file__).resolve().parents[1] / "systemd" / "UNITS_MANIFEST.tsv"
+    for box in ("discovery", "live"):
+        units = module.read_declared_timers(str(manifest), box)
+        assert units, box
