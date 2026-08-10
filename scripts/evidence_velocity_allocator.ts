@@ -286,7 +286,9 @@ function targetPriority(target: CatalogTarget, candidates: Candidate[] = []): nu
   return (10_000 / (1 + remaining)) + target.opportunity_rate * 100 + target.edge_health * 20 +
     target.execution_health * 20 + target.near_certified_depth * 10 + candidateVelocity * 50 +
     (Number.isFinite(candidateDays) ? 100 / (1 + candidateDays) : 0) +
-    Math.max(0, 4 - target.current_lanes) * 5;
+    // #1555: a malformed count freezes its own target; it must not also poison the
+    // priority ordering of every other target through a NaN comparison.
+    (Number.isFinite(target.current_lanes) ? Math.max(0, 4 - target.current_lanes) * 5 : 0);
 }
 function candidateBlocker(candidate: Candidate): Blocker | null {
   for (const [key, blocker] of legalBlockers) if (candidate.legal[key] !== true) return blocker;
@@ -303,6 +305,20 @@ function compareCandidates(a: Candidate, b: Candidate): number {
 function compareTargets(a: CatalogTarget, b: CatalogTarget, candidates: Map<string, Candidate[]>): number {
   return targetPriority(b, candidates.get(b.target_id)) - targetPriority(a, candidates.get(a.target_id)) ||
     a.archetype_key.localeCompare(b.archetype_key) || a.target_id.localeCompare(b.target_id);
+}
+
+/**
+ * #1555 — coerce a lane count WITHOUT laundering a malformed value into a healthy zero.
+ * `Number(null)` and `Number('')` are both 0, so a plain `Number()` in the row mapper
+ * would defeat the fail-closed checks in `laneLedgerDivergence` before they ever ran.
+ * Anything that is not an exact non-negative integer becomes NaN, which every one of
+ * those checks treats as a divergence.
+ */
+export function exactLaneCount(value: unknown): number {
+  if (typeof value === 'number') return Number.isInteger(value) && value >= 0 ? value : Number.NaN;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number.parseInt(value, 10);
+  if (typeof value === 'bigint' && value >= 0n) return Number(value);
+  return Number.NaN;
 }
 
 /**
@@ -928,8 +944,8 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
       opportunity_rate: usableVelocity, edge_health: row.candidate_supply > 0 ? edgeMapped.length / row.candidate_supply : 0,
       execution_health: row.verifier_as_of && edgeMapped.some((candidate) => candidate.execution_health > 0) ? 1 : 0,
       near_certified_depth: Math.max(0, Number(row.verified_seats ?? 0)),
-      current_lanes: Number(row.current_lanes), occupancy_lanes: Number(row.occupancy_lanes),
-      non_bench_occupancy_lanes: Number(row.non_bench_occupancy_lanes), low_frequency: knownLow,
+      current_lanes: exactLaneCount(row.current_lanes), occupancy_lanes: exactLaneCount(row.occupancy_lanes),
+      non_bench_occupancy_lanes: exactLaneCount(row.non_bench_occupancy_lanes), low_frequency: knownLow,
       certificate_current_exact: row.certificate_current_exact === true, inherited_same_fingerprint: row.inherited_same_fingerprint === true };
   });
   const seatRows = await sql<any[]>`SELECT ls.id,ls.winner_id::text,ls.sim_account_id::text,ftb.firm,ct.target_id,ls.archetype_key,ct.execution_fingerprint AS fingerprint,ls.is_enabled AS enabled,
