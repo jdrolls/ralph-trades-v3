@@ -287,12 +287,25 @@ describe('#1555 reconcile never disables a seat on a non-bench sim account', () 
     expect(plan.lsDisablePairs.map((p) => p.winner_id).sort()).toEqual(['A', 'D']);
   });
 
-  test('an enrolled seat on a non-bench account is neither disabled nor reported as an anomaly', () => {
-    // It still has an active enrollment, so it was never a disable candidate; the
-    // allocator's derivation_mismatch is what surfaces that drift (#1555).
+  test('an ENROLLED seat on a non-bench account is still reported, never disabled', () => {
+    // It was never a disable candidate (it has an active enrollment), but "not a
+    // disable candidate" must not mean "unmentioned" — the non-bench check runs before
+    // the active-enrollment check so this row cannot fall through both lists.
     const plan = planReconcile(
       [ftb({ id: 1, winner_id: 'ENROLLED', firm: 'tradeify', sim_account_id: 24, status: 'testing' })],
       [ls({ winner_id: 'ENROLLED', sim_account_id: 24, sim_account_role: 'copy_master' })],
+    );
+    expect(plan.lsDisablePairs).toEqual([]);
+    expect(plan.nonBenchAccountAnomalies).toEqual([
+      { winner_id: 'ENROLLED', sim_account_id: 24, sim_account_role: 'copy_master' },
+    ]);
+  });
+
+  test('an enrolled seat on a BENCH account stays absent from both lists', () => {
+    // The healthy steady state: enrolled, on a bench account, nothing to say about it.
+    const plan = planReconcile(
+      [ftb({ id: 1, winner_id: 'ENROLLED', firm: 'apex', sim_account_id: 7, status: 'testing' })],
+      [ls({ winner_id: 'ENROLLED', sim_account_id: 7, sim_account_role: 'bench' })],
     );
     expect(plan.lsDisablePairs).toEqual([]);
     expect(plan.nonBenchAccountAnomalies).toEqual([]);
