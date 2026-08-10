@@ -172,6 +172,7 @@ else # live
         ralph-payout-eligibility # (#1224) read-only eligibility computation off the money-path DB + notify chokepoint; no orders, IBKR gateway, or engine pause
         ralph-account-snapshot-liveness # (#1055) read-only NT account-snapshot liveness pager
         ralph-sl-floor-recheck # (#1460) idempotent winner sl_floor_status reconcile off the local DB + notify chokepoint; no orders, IBKR gateway, or engine pause
+        ralph-buzz-parity-canary # (#1539) read-only alert_fires aggregate + Buzz channel read; no orders, IBKR gateway, or engine pause
         ralph-timer-smoke-audit # (#1421) THIS audit — see the discovery block for the bounded-recursion note
     )
     DENY_UNIT=(  ralph-eval-threshold-monitor   ralph-daily-ibkr-backfill        ralph-sunday-ibkr-backfill      ralph-link-roundtrip ralph-archetype-verify )
