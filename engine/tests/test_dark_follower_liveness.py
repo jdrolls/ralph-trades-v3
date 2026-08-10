@@ -349,5 +349,130 @@ class DarkFollowerLivenessTests(unittest.TestCase):
             monitor.load_active_followers(None, 90, self.now, self.session_start, pair_window_seconds=0)
 
 
+class WholeHostDedupSubjectTests(unittest.TestCase):
+    """#1502: the whole-host dedup subject must track WHICH followers are dark."""
+
+    def setUp(self) -> None:
+        self.now = datetime(2026, 8, 7, 17, tzinfo=timezone.utc)
+        self.session_start = monitor.session_start_for(self.now)
+
+    def follower(self, name: str, *, master: int = 3, mirror: int = 0) -> object:
+        return monitor.FollowerObservation(name, "Bulenox", "SimCT-Bulenox-2", True, master, mirror, 0)
+
+    def dark_subject(self, names: list[str]) -> str:
+        result = monitor.evaluate_dark_followers(
+            [self.follower(name) for name in names], 1, self.now, self.session_start)
+        self.assertIsNotNone(result.whole_host_finding)
+        return result.whole_host_finding.subject_id
+
+    def test_a_follower_joining_the_dark_set_changes_the_dedup_subject(self) -> None:
+        before = self.dark_subject(["TDFYSL50820595056"])
+        after = self.dark_subject(["TDFYSL50820595056", "BX-M103090050562"])
+        self.assertNotEqual(before, after)
+        self.assertIn("BX-M103090050562", after)
+
+    def test_same_membership_in_any_row_order_keeps_one_subject(self) -> None:
+        # A stable outage must dedup exactly as before; DB row order is not a change.
+        self.assertEqual(
+            self.dark_subject(["BX-M103090050562", "TDFYSL50820595056"]),
+            self.dark_subject(["TDFYSL50820595056", "BX-M103090050562"]),
+        )
+
+    def test_paged_account_list_matches_the_subject_membership(self) -> None:
+        result = monitor.evaluate_dark_followers(
+            [self.follower("TDFYSL50820595056"), self.follower("BX-M103090050562")],
+            1, self.now, self.session_start)
+        finding = result.whole_host_finding
+        self.assertEqual(("BX-M103090050562", "TDFYSL50820595056"), finding.account_names)
+        self.assertEqual(monitor.whole_host_subject_id(finding.account_names), finding.subject_id)
+
+
+class WholeHostDedupReplayTests(unittest.TestCase):
+    """#1502 regression: replay the 2026-08-07 sequence end-to-end through run().
+
+    14:31Z one follower dark -> page. 16:45Z funded BX-M103090050562 joins the dark
+    set mid-trade (strategy 913 / position 13821). Before the fix every run between
+    the first page and the 240-minute reminder classified `suppressed`, so the newly
+    unprotected money-path seat was never named; the post-market audit found it the
+    next day as F_COPY_TRADE_PNL_DIVERGENCE.
+    """
+
+    REMINDER_MINUTES = 240
+
+    def setUp(self) -> None:
+        self.fired: dict[str, datetime] = {}
+        self.now = datetime(2026, 8, 7, 14, 31, tzinfo=timezone.utc)
+
+    def _dedup_helpers(self) -> tuple[object, object, object, object]:
+        def classify_fire(alert_type: str, subject_id: str, reminder_minutes: int) -> str:
+            last = self.fired.get(subject_id)
+            if last is None:
+                return "new"
+            if self.now - last < timedelta(minutes=reminder_minutes):
+                return "suppressed"
+            return "reminder"
+
+        def record_fire(alert_type: str, subject_id: str) -> None:
+            self.fired[subject_id] = self.now
+
+        def list_open(alert_type: str) -> list[str]:
+            return sorted(self.fired)
+
+        def acknowledge(alert_type: str, subject_id: str) -> None:
+            self.fired.pop(subject_id, None)
+
+        return classify_fire, record_fire, list_open, acknowledge
+
+    def run_at(self, when: datetime, dark_accounts: list[str]) -> dict[str, object]:
+        from unittest.mock import patch
+
+        self.now = when
+        followers = [
+            monitor.FollowerObservation(name, "Bulenox", "SimCT-Bulenox-2", True, 3, 0, 0)
+            for name in dark_accounts
+        ]
+        with patch.object(monitor, "load_active_followers", lambda *a, **k: followers), \
+             patch.object(monitor, "_dedup_helpers", self._dedup_helpers):
+            _, payload = monitor.run(90, 1, self.REMINDER_MINUTES, False, None, now_utc=when)
+        return payload
+
+    def test_newly_dark_funded_follower_pages_instead_of_being_suppressed(self) -> None:
+        first = self.run_at(datetime(2026, 8, 7, 14, 31, tzinfo=timezone.utc),
+                            ["TDFYSL50820595056"])
+        self.assertEqual(1, first["findings"])
+
+        # 16:45Z — position 13821 opens on SimCT-Bulenox-2 and the funded Bulenox
+        # follower goes dark alongside the already-dark peers. This is the page that
+        # never went out on 2026-08-07.
+        joined = self.run_at(datetime(2026, 8, 7, 16, 46, tzinfo=timezone.utc),
+                             ["BX-M103090050562", "TDFYSL50820595056", "TDFYSL50948981871"])
+        self.assertEqual(1, joined["findings"], "newly-dark funded follower must page")
+        self.assertEqual(0, joined["suppressed_dedup"])
+        surfaced = joined["surfaced"][0]
+        self.assertIsInstance(surfaced, monitor.WholeHostFinding)
+        self.assertIn("BX-M103090050562", surfaced.account_names)
+        # The superseded membership resolves rather than lingering open forever.
+        self.assertEqual([monitor.whole_host_subject_id(["TDFYSL50820595056"])],
+                         joined["resolved"])
+
+    def test_unchanged_dark_membership_still_suppresses_inside_the_reminder(self) -> None:
+        # The fix must not turn a stable outage into a page every 15 minutes.
+        self.run_at(datetime(2026, 8, 7, 14, 31, tzinfo=timezone.utc), ["TDFYSL50820595056"])
+        for minute in (46, 61, 76):
+            repeat = self.run_at(
+                datetime(2026, 8, 7, 14, tzinfo=timezone.utc) + timedelta(minutes=minute),
+                ["TDFYSL50820595056"])
+            self.assertEqual(0, repeat["findings"])
+            self.assertEqual(1, repeat["suppressed_dedup"])
+            self.assertEqual([], repeat["resolved"])
+
+    def test_reminder_still_re_fires_once_the_window_elapses(self) -> None:
+        self.run_at(datetime(2026, 8, 7, 14, 31, tzinfo=timezone.utc), ["TDFYSL50820595056"])
+        reminder = self.run_at(datetime(2026, 8, 7, 18, 31, tzinfo=timezone.utc),
+                               ["TDFYSL50820595056"])
+        self.assertEqual(1, reminder["findings"])
+        self.assertEqual(0, reminder["suppressed_dedup"])
+
+
 if __name__ == "__main__":
     unittest.main()
