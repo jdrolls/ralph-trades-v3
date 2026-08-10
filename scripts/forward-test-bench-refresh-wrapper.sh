@@ -21,6 +21,7 @@ set -euo pipefail
 EXIT_CODE=0
 COVERAGE_GAP_EXIT=0
 GUARD_REFUSAL_EXIT=0
+CATALOG_PUBLISH_EXIT=0
 ALLOCATOR_EXTRA_ARGS=()
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
@@ -132,7 +133,8 @@ fi
 # Before recording a plan, rebuild the canonical catalog from current authorities
 # in the engine venv, validate it through the snapshot pipeline, and pass its hash
 # to the allocator for equality against the persisted is_current snapshot. Export
-# is repeatable-read/read-only; sync is deliberately validation-only (no --apply).
+# is repeatable-read/read-only; this sync invocation is validation-only. The
+# publication step that follows the hash read is the only writer (#1099).
 if [ ! -x "${CATALOG_PYTHON_BIN}" ]; then
     _msg="🚨 catalog content verification ABORTED: engine venv Python not executable (${CATALOG_PYTHON_BIN}); allocator was not invoked"
     send_tg "${_msg}"
@@ -204,6 +206,38 @@ if [ "${CATALOG_VERIFY_EXIT}" -ne 0 ]; then
     exit "${CATALOG_VERIFY_EXIT}"
 fi
 
+# #1099: publish the snapshot that was just rebuilt and validated, so the plan
+# below is built on the catalog derived from tonight's authorities.
+#
+# Why this must be scheduled and not left to a reviewed operator apply: the
+# catalog is content-addressed and its content changes continuously (every
+# nightly rebuild between 2026-07-28 and 2026-08-10 produced a distinct
+# snapshot_hash, and two exports 20 minutes apart already differ), while the
+# published pointer had not moved since 2026-07-17. The allocator's catalog gate
+# compares the published hash against this recomputed one, so with no scheduled
+# publication it reported catalog_stale on every plan and #1099's three-clean-
+# session precondition was unsatisfiable by construction. #1108 already granted
+# the runtime role exactly the INSERT/UPDATE needed for this publication.
+#
+# `--unattended` is what makes an unreviewed apply safe: it resolves the
+# compare-and-swap target inside the advisory lock, no-ops when the content is
+# unchanged, and refuses any publication whose schema versions moved or whose
+# target/denominator count shrank beyond the envelope. A refusal is deliberately
+# NOT fatal here — the published catalog simply stays where it is, so the
+# allocator below reports catalog_stale and the session cannot count as clean.
+CATALOG_PUBLISH_EXIT=0
+"${CATALOG_PYTHON_BIN}" "${PROJECT_ROOT}/scripts/archetype_catalog_sync.py" "${CATALOG_SNAPSHOT}" \
+    --apply --unattended \
+    --database-url "${DATABASE_URL:-}" \
+    --expect-database "${CATALOG_EXPECT_DATABASE}" \
+    --expect-current-hash auto \
+    --confirm-hash "${CATALOG_HASH}" \
+    || CATALOG_PUBLISH_EXIT=$?
+if [ "${CATALOG_PUBLISH_EXIT}" -ne 0 ]; then
+    send_tg "🚨 catalog publication REFUSED (exit=${CATALOG_PUBLISH_EXIT}) — the published catalog stays at its prior snapshot, so the allocator will report catalog_stale and this session cannot count as a clean #1099 shadow session. Review and publish by hand per docs/prop-farming/18-ARCHETYPE-CATALOG.md. Investigate: journalctl --user -u forward-test-bench-refresh"
+    CATALOG_PUBLISH_EXIT=9
+fi
+
 # #1099: this is deliberately part of the existing 00:00 UTC bench-refresh
 # service, not a new timer. The prior chain has already produced its inputs:
 # link-roundtrip (22:35) -> execution-verify (22:45) -> edge-validate (23:45)
@@ -225,8 +259,14 @@ if [ "${ALLOCATOR_EXIT}" -ne 0 ]; then
     exit "${ALLOCATOR_EXIT}"
 fi
 
-# Deferred guard/coverage exits remain non-zero on purpose: systemd stays failed and
-# Telegram still fires; only the ordering of the read-only downstream steps changed.
+# Deferred publish/guard/coverage exits remain non-zero on purpose: systemd stays failed
+# and Telegram still fires; only the ordering of the read-only downstream steps changed.
+# A publication refusal outranks the other two for the exit code because it is the rare,
+# shape-driven signal, while the guard refusal currently recurs nightly and would mask it.
+# Every one of them sent its own named Telegram above, so no signal is lost either way.
+if [ "${CATALOG_PUBLISH_EXIT}" -ne 0 ]; then
+    exit "${CATALOG_PUBLISH_EXIT}"
+fi
 if [ "${GUARD_REFUSAL_EXIT}" -ne 0 ]; then
     exit "${GUARD_REFUSAL_EXIT}"
 fi

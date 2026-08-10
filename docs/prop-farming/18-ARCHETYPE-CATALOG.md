@@ -49,6 +49,22 @@ The database is authoritative only for mutable facts: active instruments and tic
 
 The exporter opens one `REPEATABLE READ, READ ONLY` transaction, verifies `current_database()`, `inet_server_port()`, `transaction_read_only`, and `transaction_isolation`, and derives every fact from that single transaction timestamp. Identity or authority mismatch fails without producing a trusted source artifact.
 
+## Scheduled publication (#1099)
+
+The reviewed CAS command above is the operator path. It is not the only publisher: `scripts/forward-test-bench-refresh-wrapper.sh` publishes the snapshot it just rebuilt and validated, immediately before recording the #1099 evidence-velocity plan, so that plan is built on tonight's catalog.
+
+This exists because the catalog's content is not stable. Every nightly rebuild between 2026-07-28 and 2026-08-10 produced a distinct `snapshot_hash`, and two exports twenty minutes apart already differ — new winners and edge-status changes move the candidate maps continuously. The published pointer, meanwhile, had not moved since 2026-07-17. Since the allocator's catalog gate compares the published hash against a hash recomputed from current authorities, a catalog published only on operator initiative left every plan `catalog_stale` and made #1099's three-clean-session precondition unsatisfiable by construction.
+
+`--unattended` is what makes an unreviewed apply safe. It only ever runs with `--apply`, and it:
+
+- resolves `--expect-current-hash auto` **inside** the `pg_advisory_xact_lock(1098)` transaction, so the compare-and-swap still serialises against a concurrent publication;
+- treats unchanged content as a no-op (`catalog_snapshot_unchanged`) rather than churning rows;
+- refuses — before any write — a publication whose `catalog_schema_version`, `key_schema_version` or `fingerprint_schema_version` differs from the published snapshot's, whose target set is empty, or whose target count or denominator shrank by more than `UNATTENDED_MAX_SHRINK_PCT` (10%) against the published snapshot. Growth is unconstrained; only collapse and schema movement need a human.
+
+A refusal is deliberately non-fatal to the read-only pipeline. The published catalog simply stays where it is, the wrapper sends a named Telegram and exits 9, and the allocator that runs afterwards finds the hash mismatch and reports `catalog_stale` itself — so a refused publication can never let a session count as a clean shadow session. Recover by reviewing the refusal and publishing by hand with the operator CAS command above.
+
+Every guarantee of the reviewed path is retained: identity assertion, advisory lock, compare-and-swap, target identity rehashing, candidate-map scoping, persisted row readback, target count check, and the atomic pointer move. `--expect-current-hash auto` is rejected without `--unattended`, so the operator path cannot accidentally skip its own hash review.
+
 Rollback does not edit an existing snapshot or move a pointer by hand. Retrieve a previously reviewed immutable snapshot, dry-run it again, review its hash, and republish it through the same CAS command using the currently published hash as `--expect-current-hash` and the prior snapshot's hash as `--confirm-hash`.
 
 This pipeline writes only catalog snapshot/target publication state during the explicit sync step. Export and snapshot generation are read-only with respect to the database. No step activates or rotates strategies, changes `live_strategies`, seats or unseats forward-test winners, places orders, or mutates prop-farm/trading accounts.

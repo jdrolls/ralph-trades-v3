@@ -16,6 +16,41 @@ assert _spec.loader is not None
 _spec.loader.exec_module(catalog)
 
 
+# #1099: an unattended nightly publication has no human reviewing the hash, so it
+# only proceeds inside a shape envelope. Anything outside it is refused and left
+# for a reviewed apply — the published catalog then stays put and the allocator
+# correctly reports catalog_stale.
+UNATTENDED_MAX_SHRINK_PCT = 10
+
+
+def evaluate_unattended_envelope(report: dict, current: dict | None) -> list[str]:
+    """Return the sorted violations that forbid publishing `report` unattended.
+
+    `current` describes the currently published snapshot: its three schema
+    versions, its ``current_denominator`` and its persisted ``target_count``.
+    ``None`` means nothing is published yet — a first publication is always a
+    reviewed operator action.
+    """
+    if not current:
+        return ["no_current_snapshot"]
+    violations: list[str] = []
+    for field in ("catalog_schema_version", "key_schema_version", "fingerprint_schema_version"):
+        if report.get(field) != current.get(field):
+            violations.append(f"{field}_changed")
+    new_targets = sum(len(entry["targets"]) for entry in report["entries"])
+    if new_targets <= 0:
+        violations.append("empty_catalog")
+    published_targets = int(current.get("target_count") or 0)
+    # Integer comparison: a float ratio would make the boundary depend on rounding.
+    if published_targets > 0 and new_targets * 100 < published_targets * (100 - UNATTENDED_MAX_SHRINK_PCT):
+        violations.append("target_count_shrink")
+    new_denominator = int(report["denominator"]["current"])
+    published_denominator = int(current.get("current_denominator") or 0)
+    if published_denominator > 0 and new_denominator * 100 < published_denominator * (100 - UNATTENDED_MAX_SHRINK_PCT):
+        violations.append("denominator_shrink")
+    return sorted(violations)
+
+
 def _load(path: str) -> dict:
     with open(path, encoding="utf-8") as handle:
         report = json.load(handle)
@@ -106,6 +141,7 @@ def _apply(
     *,
     expected_database: str,
     expected_current_hash: str,
+    unattended: bool = False,
 ) -> int:
     from sqlalchemy import create_engine, text
 
@@ -118,13 +154,38 @@ def _apply(
             raise RuntimeError(f"database identity mismatch: expected {expected_database}, got {database_name}")
         db.execute(text("SELECT pg_advisory_xact_lock(1098)"))
         prior = db.execute(text(
-            "SELECT snapshot_hash,current_denominator FROM archetype_catalog_snapshots WHERE is_current=true"
+            "SELECT id,snapshot_hash,catalog_schema_version,key_schema_version,fingerprint_schema_version,"
+            "current_denominator FROM archetype_catalog_snapshots WHERE is_current=true"
         )).mappings().first()
         actual_current_hash = prior["snapshot_hash"] if prior else "none"
+        # `auto` resolves the compare-and-swap target inside the advisory lock. It is
+        # accepted only for unattended runs, where no human read a hash to quote back;
+        # the lock still serialises publication and the envelope below still applies.
+        if expected_current_hash == "auto":
+            if not unattended:
+                raise RuntimeError("--expect-current-hash auto requires --unattended")
+            expected_current_hash = actual_current_hash
         if actual_current_hash != expected_current_hash:
             raise RuntimeError(
                 f"current snapshot changed: expected {expected_current_hash}, got {actual_current_hash}"
             )
+        if unattended:
+            # Identical content is a no-op, not a republication: the pointer already
+            # names this exact snapshot, so writing again would only churn rows.
+            if actual_current_hash == report["snapshot_hash"]:
+                print(f"catalog_snapshot_unchanged id={prior['id']} hash={actual_current_hash}")
+                return int(prior["id"])
+            published = None if prior is None else {
+                **dict(prior),
+                "target_count": int(db.execute(text(
+                    "SELECT count(*) FROM archetype_catalog_targets WHERE snapshot_id=:snapshot_id"
+                ), {"snapshot_id": prior["id"]}).scalar_one()),
+            }
+            violations = evaluate_unattended_envelope(report, published)
+            if violations:
+                raise RuntimeError(
+                    "unattended publication envelope refused: " + ",".join(violations)
+                )
         snapshot_id = db.execute(text(
             "INSERT INTO archetype_catalog_snapshots (snapshot_hash,catalog_schema_version,key_schema_version,"
             "fingerprint_schema_version,baseline_version,baseline_denominator,current_denominator,denominator_delta,"
@@ -208,8 +269,16 @@ def main(argv=None) -> int:
     parser.add_argument("--apply", action="store_true", help="persist after validation; default is dry-run")
     parser.add_argument("--database-url", help="required with --apply")
     parser.add_argument("--expect-database", help="required with --apply; exact current_database() value")
-    parser.add_argument("--expect-current-hash", help="required with --apply; use 'none' for first publication")
+    parser.add_argument(
+        "--expect-current-hash",
+        help="required with --apply; use 'none' for first publication, or 'auto' with --unattended",
+    )
     parser.add_argument("--confirm-hash", help="must exactly match snapshot_hash with --apply")
+    parser.add_argument(
+        "--unattended",
+        action="store_true",
+        help="scheduled publication with no hash review: enforces the shape envelope and allows --expect-current-hash auto",
+    )
     args = parser.parse_args(argv)
     report = _load(args.snapshot)
     # Validate exact target maps before opening a write-capable database connection.
@@ -218,6 +287,8 @@ def main(argv=None) -> int:
         f"snapshot_hash={report['snapshot_hash']} denominator={report['denominator']['current']} "
         f"delta={report['denominator']['delta']} mode={'apply' if args.apply else 'dry-run'}"
     )
+    if args.unattended and not args.apply:
+        raise SystemExit("--unattended requires --apply")
     if not args.apply:
         return 0
     if not args.database_url:
@@ -226,13 +297,18 @@ def main(argv=None) -> int:
         raise SystemExit("--expect-database is required with --apply")
     if not args.expect_current_hash:
         raise SystemExit("--expect-current-hash is required with --apply")
+    if args.expect_current_hash == "auto" and not args.unattended:
+        raise SystemExit("--expect-current-hash auto requires --unattended")
     if args.confirm_hash != report["snapshot_hash"]:
         raise SystemExit("--confirm-hash must exactly match the validated snapshot hash")
+    if args.unattended:
+        print(f"publication_mode=unattended max_shrink_pct={UNATTENDED_MAX_SHRINK_PCT}")
     snapshot_id = _apply(
         report,
         args.database_url,
         expected_database=args.expect_database,
         expected_current_hash=args.expect_current_hash,
+        unattended=args.unattended,
     )
     print(f"catalog_snapshot_applied id={snapshot_id} hash={report['snapshot_hash']}")
     return 0

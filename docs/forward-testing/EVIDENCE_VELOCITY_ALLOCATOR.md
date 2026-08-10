@@ -15,7 +15,9 @@ link roundtrip 22:35 UTC
      -> allocator: observe + record
 ```
 
-The allocator is called only after `refresh_bench.ts full --emit-telegram` succeeds inside the existing 00:00 wrapper. Before it records a plan, the wrapper runs the canonical read-only catalog exporter, deterministic snapshot builder, and dry-run validator using the engine venv; it passes the resulting snapshot hash to the allocator. There is no new timer: adding one would race the already ordered producer chain. Refresh or catalog-verification failure skips the allocator; allocator failure fails that same service and sends a named Telegram failure. Successful allocator runs do not add Telegram noise.
+The allocator is called only after `refresh_bench.ts full --emit-telegram` succeeds inside the existing 00:00 wrapper. Before it records a plan, the wrapper runs the canonical read-only catalog exporter, deterministic snapshot builder, and dry-run validator using the engine venv; it then publishes that validated snapshot (`--apply --unattended --expect-current-hash auto`) and passes its hash to the allocator. There is no new timer: adding one would race the already ordered producer chain. Refresh or catalog-verification failure skips the allocator; allocator failure fails that same service and sends a named Telegram failure. Successful allocator runs do not add Telegram noise.
+
+Publication is scheduled rather than operator-initiated because the catalog's content changes continuously — every nightly rebuild produces a distinct `snapshot_hash` — so a pointer that only moves on operator initiative makes `catalog_stale` permanent and AC-9 unsatisfiable. A publication refused by its shape envelope is not fatal: the published catalog stays put, the wrapper exits 9 with a named Telegram, and the allocator then reports `catalog_stale` on its own, so the session cannot count as clean. The envelope, its refusal reasons, and the operator recovery path are specified in [../prop-farming/18-ARCHETYPE-CATALOG.md](../prop-farming/18-ARCHETYPE-CATALOG.md).
 
 The old 136 figure was a count-only planning baseline, not a historical manifest. It is corrected by the catalog's current generated universe. **Observation dated 2026-07-17:** the catalog had 990 keys and 1,485 exact targets. Those are reporting observations, never runtime constants: the current catalog snapshot is the source of truth.
 
@@ -87,7 +89,9 @@ SNAPSHOT_JSON="$CATALOG_WORKDIR/snapshot.json"
 chmod 0444 "$SOURCE_JSON"
 "$CATALOG_PYTHON_BIN" scripts/archetype_catalog_snapshot.py --input "$SOURCE_JSON" --output "$SNAPSHOT_JSON"
 chmod 0444 "$SNAPSHOT_JSON"
-"$CATALOG_PYTHON_BIN" scripts/archetype_catalog_sync.py "$SNAPSHOT_JSON" # validation only; never add --apply
+# Validation only. An ad-hoc read-only allocator run must not republish the catalog:
+# scheduled publication belongs to the wrapper (see 18-ARCHETYPE-CATALOG.md).
+"$CATALOG_PYTHON_BIN" scripts/archetype_catalog_sync.py "$SNAPSHOT_JSON"
 CATALOG_CONTENT_HASH="$("$CATALOG_PYTHON_BIN" - "$SNAPSHOT_JSON" <<'PY'
 import json
 import sys
