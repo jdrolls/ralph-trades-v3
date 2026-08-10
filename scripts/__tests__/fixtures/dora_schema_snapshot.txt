@@ -1736,6 +1736,7 @@ FUNCTION|hmac|text, text, text
 FUNCTION|inherit_archetype_bench_strategy|p_id integer, p_archetype_key text, p_source_run_at timestamp without time zone, p_actor text
 FUNCTION|live_strategies_audit_fn|
 FUNCTION|live_strategies_canary_isolation_guard|
+FUNCTION|live_strategies_real_seat_breaker_guard_fn|
 FUNCTION|live_strategies_verification_guard_fn|
 FUNCTION|lock_canary_rollout_config|
 FUNCTION|mark_winner_assignment_ineligible|p_winner_id uuid, p_reason text, p_actor text
