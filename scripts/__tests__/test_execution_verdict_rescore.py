@@ -127,6 +127,33 @@ def test_version_mismatch_trigger_catches_a_within_family_recalibration():
     assert selected and EXECUTION_GATE_VERSION in why
 
 
+def test_version_mismatch_selects_a_pre_stamp_current_family_row():
+    """The backfill's honesty has to actually pay off.
+
+    A pre-#1544 verdict whose prose looks like a current-gate reason is stamped
+    `pre-stamp:current-family`, NOT the current version — precisely so the wider trigger can
+    still reach it. Its generation resolves to `current`, so this asserts that the
+    version-mismatch branch is evaluated for current-generation rows rather than falling
+    through to the default refusal. (Raised as a coverage gap by the round-2 cross-vendor
+    review of PR #1550, which read the control flow as falling through; it does not, and
+    this test is what makes that non-negotiable.)
+    """
+    current_prose = PRODUCTION_CORPUS[-1][0]
+    stamp = "pre-stamp:current-family"
+    generation = resolve_generation(stamp, current_prose)
+    assert generation == GEN_CURRENT
+    assert not is_candidate(generation, stamp, "superseded-gate", False)[0]
+    selected, why = is_candidate(generation, stamp, "version-mismatch", False)
+    assert selected, "a pre-stamp current-family row must be reachable by version-mismatch"
+    assert stamp in why and EXECUTION_GATE_VERSION in why
+
+
+def test_version_mismatch_leaves_a_genuinely_current_verdict_alone():
+    """The wider trigger is still a trigger, not a select-all."""
+    selected, why = is_candidate(GEN_CURRENT, EXECUTION_GATE_VERSION, "version-mismatch", False)
+    assert not selected and why == "current gate version"
+
+
 def _sql_backfill_rules():
     """Extract the migration's CASE arms as (python-regex, stamp) pairs, in SQL order."""
     with open(MIGRATION, encoding="utf-8") as handle:

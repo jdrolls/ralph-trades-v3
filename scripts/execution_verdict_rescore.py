@@ -138,12 +138,15 @@ SELECT ls.id,
 #: than saying so: the executor does not lock `live_strategies` when it opens a position, so
 #: under READ COMMITTED a position inserted after this statement's snapshot is invisible to
 #: the `NOT EXISTS` below. The check is therefore check-at-time-of-write, not mutual
-#: exclusion. The residual race is bounded and benign by construction — a clear neither
-#: disables the seat nor touches the position, it only moves a verdict from `exec_failed` to
-#: `verifying` for the nightly scorer to recompute. Gotcha #83's actual harm (the executor
-#: stops monitoring a seat that still holds a position) cannot arise, because nothing here
-#: disables anything. Closing the window properly would require the position-opening path to
-#: take the same lock; that is a change to the money path and is deliberately not made here.
+#: exclusion. POST_CHECK_SQL below shrinks that window to almost nothing by re-reading the
+#: predicate in a fresh snapshot after the write and rolling back on a hit; what is left is
+#: only a position committing between that statement and COMMIT. The residual race is also
+#: benign by construction — a clear neither disables the seat nor touches the position, it
+#: only moves a verdict from `exec_failed` to `verifying` for the nightly scorer to
+#: recompute. Gotcha #83's actual harm (the executor stops monitoring a seat that still holds
+#: a position) cannot arise, because nothing here disables anything. Closing the window
+#: completely would require the position-opening path to take this same lock; that is a
+#: change to the money path and is deliberately not made here.
 LOCK_SEAT_SQL = """
 SELECT ls.id
   FROM live_strategies ls
@@ -168,6 +171,18 @@ UPDATE live_strategies ls
        SELECT 1 FROM live_positions lp
         WHERE lp.live_strategy_id = ls.id AND lp.closed_at IS NULL
    )
+"""
+
+#: Post-write re-check of the open-position guard, run as its own statement INSIDE the same
+#: transaction. Under READ COMMITTED each statement takes a FRESH snapshot, so this sees any
+#: position that committed after APPLY_SQL's snapshot — the exact interleaving APPLY_SQL's own
+#: NOT EXISTS cannot see. A hit rolls the whole seat back (audit row included), turning an
+#: invisible race into a detected-and-aborted one. What remains is only a position committing
+#: between this statement and COMMIT, which follows immediately.
+POST_CHECK_SQL = """
+SELECT 1 FROM live_positions lp
+ WHERE lp.live_strategy_id = :sid AND lp.closed_at IS NULL
+ LIMIT 1
 """
 
 AUDIT_SQL = """
@@ -490,6 +505,13 @@ def main(argv=None) -> int:
                     write_failures += 1
                     record["skip_reason"] = (
                         f"guarded UPDATE touched {rowcount} rows (seat changed under the read)")
+                    rows.append(record)
+                    continue
+                if db.execute(text(POST_CHECK_SQL), {"sid": sid}).fetchone() is not None:
+                    db.rollback()
+                    skipped_open_position += 1
+                    record["skip_reason"] = (
+                        "a live_positions row opened during the clear — rolled back")
                     rows.append(record)
                     continue
                 db.commit()
