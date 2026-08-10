@@ -206,6 +206,63 @@ rm -rf "$temp/etc-log"
     && ok "ALERT_LOG_FILE from config redirects sink diagnostics" \
     || bad "ALERT_LOG_FILE was ignored"
 
+# A pytest run must never publish to the production channel (issue #1549). The
+# sink is invoked as a real subprocess by notify(), so a test that reaches the
+# chokepoint on a box with a provisioned config published for real — 38 times in
+# one 96h window from engine/tests/, whose conftest had no sink fixture.
+: > "$args"
+: > "$stdin_capture"
+pytest_log="$temp/pytest-guard.log"
+pytest_stderr="$temp/pytest-guard.stderr"
+rc=0
+(
+    cd "$temp" || exit 1
+    printf 'body' | PYTEST_CURRENT_TEST='tests/test_x.py::test_y (call)' \
+        RALPH_BUZZ_BIN=/bin/sh RALPH_BUZZ_ALERT_ENV="$env_file" \
+        RALPH_BUZZ_ALERT_LOG="$pytest_log" BUZZ_ARGS="$args" BUZZ_STDIN="$stdin_capture" \
+        /bin/sh "$ROOT/scripts/buzz_alert.sh" --source test --severity CRITICAL \
+        --subject 2026-05-19 >/dev/null 2>"$pytest_stderr"
+) || rc=$?
+if [[ "$rc" -eq 0 && ! -s "$args" ]]; then
+    ok "a fully-configured sink refuses to publish under PYTEST_CURRENT_TEST"
+else
+    bad "pytest run reached the relay (rc=$rc, argv=$(tr '\n' ' ' < "$args"))"
+fi
+grep -q 'refusing to publish from a pytest run' "$pytest_stderr" \
+    && ok "the pytest refusal is announced on stderr, not silent" \
+    || bad "pytest refusal was silent"
+# ...and NOT into the operator's sink log: that file is where a real dropped
+# alert shows up, and one expected line per test would bury it (#1539 from the
+# other end). Agents run pytest on ralph-discovery, so this is a live surface.
+[[ ! -f "$pytest_log" ]] \
+    && ok "the pytest refusal stays out of the operator sink log" \
+    || bad "pytest refusal polluted the sink log: $(cat "$pytest_log")"
+
+# The escape hatch keeps the publish path testable for a suite that stubs the
+# relay client deliberately.
+: > "$args"
+rc=0
+(
+    cd "$temp" || exit 1
+    printf 'body' | PYTEST_CURRENT_TEST='tests/test_x.py::test_y (call)' \
+        RALPH_BUZZ_ALERT_ALLOW_PYTEST=1 \
+        RALPH_BUZZ_BIN=/bin/sh RALPH_BUZZ_ALERT_ENV="$env_file" \
+        RALPH_BUZZ_ALERT_LOG="$pytest_log" BUZZ_ARGS="$args" BUZZ_STDIN="$stdin_capture" \
+        /bin/sh "$ROOT/scripts/buzz_alert.sh" --source test >/dev/null 2>&1
+) || rc=$?
+[[ "$rc" -eq 0 ]] && grep -Fxq 'send' "$args" \
+    && ok "RALPH_BUZZ_ALERT_ALLOW_PYTEST=1 restores the publish path" \
+    || bad "escape hatch did not restore the publish path (rc=$rc)"
+
+# The guard must not swallow an argument contract violation: a caller with no
+# --source is still a defect worth failing on, pytest or not.
+rc=0
+PYTEST_CURRENT_TEST='tests/test_x.py::test_y (call)' RALPH_BUZZ_ALERT_ENV="$env_file" \
+    RALPH_BUZZ_ALERT_LOG="$pytest_log" \
+    /bin/sh "$ROOT/scripts/buzz_alert.sh" --severity CRITICAL >/dev/null 2>&1 || rc=$?
+[[ "$rc" -ne 0 ]] && ok "missing --source still fails under pytest" \
+    || bad "pytest guard swallowed a missing --source"
+
 if [[ "$FAILURES" -eq 0 ]]; then
     echo "ALL PASSED — buzz alert sink"
     exit 0

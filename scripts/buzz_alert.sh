@@ -99,6 +99,40 @@ done
 
 [ -n "$SOURCE" ] || fail "--source is required"
 
+# A test run must never publish to the production channel (issue #1549).
+#
+# notify() shells out to this sink as a REAL subprocess, so any pytest test that
+# reaches the chokepoint publishes a real message to #ralph-alerts on any box
+# with a provisioned config. scripts/__tests__/conftest.py points
+# RALPH_BUZZ_ALERT_ENV at /dev/null for exactly this reason — but a per-directory
+# fixture only covers the directory it lives in. engine/tests/ never had one, so
+# fixture-date alerts (CRITICAL · 2026-05-19, DIGEST · 2026-07-08, WARNING · -)
+# from test_post_market_audit_signal_parity.py and test_eval_threshold_monitor.py
+# reached the human-read channel 38 times in a single 96h window, while their
+# alert_fires rows were correctly refused by the #1335 DB guard — which is the
+# telegram=0/buzz>0 shape #1549 was filed on.
+#
+# The refusal lives HERE, at the single point every caller passes through,
+# because the conftest fixture is the fix that does not close the class: the next
+# test directory reopens it. pytest exports PYTEST_CURRENT_TEST for the duration
+# of each test and subprocesses inherit it.
+#
+# Loud, not silent (#1539's lesson) — but on STDERR, not through log_failure.
+# This is a test-time event, so it belongs to whoever ran the tests, not in
+# ~/logs/ralph-buzz-alert.log: that file is where an operator looks for dropped
+# alerts, and burying a real sink failure under one expected line per test would
+# re-create #1539's blindness from the other end. Agents run pytest on
+# ralph-discovery, so that log is a live operator surface there. stderr is safe
+# here specifically because a pytest run is never a cron job (the reason
+# everything else in this sink avoids stderr).
+#
+# RALPH_BUZZ_ALERT_ALLOW_PYTEST=1 is the escape hatch for a test that
+# deliberately exercises the publish path against a stubbed relay client.
+if [ -n "${PYTEST_CURRENT_TEST:-}" ] && [ "${RALPH_BUZZ_ALERT_ALLOW_PYTEST:-0}" != 1 ]; then
+    printf 'buzz_alert: refusing to publish from a pytest run (source=%s)\n' "$SOURCE" >&2
+    exit 0
+fi
+
 # A missing local configuration is the expected developer/test-machine state.
 # Return before reading stdin so the absent optional sink is completely inert.
 #

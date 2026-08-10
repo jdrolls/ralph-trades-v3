@@ -27,6 +27,13 @@ window, and alarm on any source with a nonzero Telegram count and a **zero** Buz
 count. That is the exact shape of a silently-dropped sink, and it is the shape
 that no per-host log can show.
 
+The reverse direction — Buzz messages with a **zero** ``alert_fires`` count — is
+reported separately as an ``orphan`` warning (#1549). Every chokepoint writes the
+audit row unconditionally, so that shape means the row was rejected or the
+publish never went through a chokepoint at all; either way ``alert_fires`` stops
+being a complete census of what alerted, which is what #1311/#1312 read. It warns
+rather than pages: an incomplete audit log is a hygiene defect, not a lost alert.
+
 Posture
 -------
 * **Read-only.** The Postgres session is opened read-only; the Buzz leg only
@@ -115,6 +122,23 @@ class SourceParity:
     def missing(self) -> bool:
         return self.telegram > 0 and self.buzz == 0
 
+    @property
+    def orphaned(self) -> bool:
+        """Reached Buzz and left no ``alert_fires`` row (issue #1549).
+
+        The mirror image of :attr:`missing`, and a different defect: every
+        chokepoint writes the audit row unconditionally, so a source that
+        published to Buzz without one either had its row rejected (a DB outage,
+        or the #1335 test guard refusing a production database) or never went
+        through a chokepoint at all. Both make ``alert_fires`` an incomplete
+        census, which starves the #1311 repeat-alert killer and the #1312
+        critical-alert promoter of their only input.
+
+        Reported, never paged: this shape is a bookkeeping/hygiene defect rather
+        than a lost alert, and the wrapper's page is reserved for :attr:`missing`.
+        """
+        return self.buzz > 0 and self.telegram == 0
+
     def shortfall(self) -> int:
         return max(0, self.telegram - self.buzz)
 
@@ -132,6 +156,10 @@ class ParityReport:
     @property
     def alarms(self) -> list[SourceParity]:
         return [row for row in self.rows if row.missing]
+
+    @property
+    def orphans(self) -> list[SourceParity]:
+        return [row for row in self.rows if row.orphaned]
 
 
 def source_from_message(content: str) -> Optional[tuple[str, ...]]:
@@ -166,8 +194,9 @@ def reconcile(
 ) -> list[SourceParity]:
     """Join the two per-source count maps into a ranked parity table.
 
-    Ranked missing-first, then by how many alerts the shortfall represents, so a
-    truncated report still leads with the worst loss.
+    Ranked missing-first, then orphaned (#1549: reached Buzz with no audit row),
+    then by how many alerts the shortfall represents, so a truncated report still
+    leads with the worst loss.
     """
     excluded_set = set(excluded)
     sources = (set(telegram_counts) | set(buzz_counts)) - excluded_set
@@ -176,7 +205,7 @@ def reconcile(
         for source in sources
     ]
     rows = [row for row in rows if row.telegram >= min_fires or row.buzz > 0]
-    rows.sort(key=lambda row: (not row.missing, -row.shortfall(), row.source))
+    rows.sort(key=lambda row: (not row.missing, not row.orphaned, -row.shortfall(), row.source))
     return rows
 
 
@@ -371,7 +400,13 @@ def render(report: ParityReport, as_json: bool) -> str:
                 "truncated": report.truncated,
                 "notes": report.notes,
                 "sources": [
-                    {"source": row.source, "telegram": row.telegram, "buzz": row.buzz, "missing": row.missing}
+                    {
+                        "source": row.source,
+                        "telegram": row.telegram,
+                        "buzz": row.buzz,
+                        "missing": row.missing,
+                        "orphaned": row.orphaned,
+                    }
                     for row in report.rows
                 ],
             },
@@ -385,6 +420,14 @@ def render(report: ParityReport, as_json: bool) -> str:
     alarm_prefix = "⚠️ WARN: buzz-parity (unconfirmed, truncated walk)" if report.truncated else "🚨 ALARM: buzz-parity"
     for row in report.alarms:
         lines.append(f"{alarm_prefix} source={row.source} telegram={row.telegram} buzz=0")
+    # The reverse direction (#1549). Deliberately a WARN, never an ALARM: the
+    # wrapper pages on `^🚨 ALARM: buzz-parity ` lines only, and an incomplete
+    # audit log is a hygiene defect rather than an alert that never arrived.
+    for row in report.orphans:
+        lines.append(
+            f"⚠️ WARN: buzz-parity-orphan source={row.source} telegram=0 buzz={row.buzz} "
+            "(published to Buzz with no alert_fires row — audit log is incomplete)"
+        )
     for note in report.notes:
         lines.append(f"⚠️ WARN: buzz-parity {note}")
     for row in report.rows:
@@ -392,7 +435,8 @@ def render(report: ParityReport, as_json: bool) -> str:
     window_hours = (report.window_end - report.window_start) / 3600.0
     lines.append(
         f"SUMMARY: window={window_hours:.1f}h sources={len(report.rows)} "
-        f"missing={len(report.alarms)} buzz_messages={report.buzz_messages_seen} "
+        f"missing={len(report.alarms)} orphaned={len(report.orphans)} "
+        f"buzz_messages={report.buzz_messages_seen} "
         f"unmapped={report.unmapped_buzz_messages} truncated={str(report.truncated).lower()}"
     )
     return "\n".join(lines)
