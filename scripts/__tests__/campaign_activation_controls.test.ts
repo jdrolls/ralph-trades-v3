@@ -307,3 +307,31 @@ describe('#1100 evidence contract validates properties, not presence', () => {
       .toEqual(['states_before_incomplete']);
   });
 });
+
+/* Review round 2 — three more refutations, closed. */
+describe('#1100 round-2 refutations', () => {
+  test('a receipt that graded NO checks is vacuous evidence, not healthy evidence', () => {
+    const snapshot = buildSloSnapshot(receipt({ checks: [] }), NOW);
+    expect(snapshot.available).toBe(false);
+    expect(snapshot.reason).toBe('reverse_check_receipt_graded_no_checks');
+    expect(evaluateEvidenceGate('arm', snapshot, null).allowed).toBe(false);
+  });
+
+  test('an override with no actor is not an accountable override', () => {
+    const dead = buildSloSnapshot(null, NOW);
+    expect(evaluateEvidenceGate('arm', dead, { actor: '', reason: 'drill' }).allowed).toBe(false);
+    expect(evaluateEvidenceGate('arm', dead, { actor: '  ', reason: 'drill' }).allowed).toBe(false);
+    expect(evaluateEvidenceGate('arm', dead, { actor: 'jdrolls', reason: 'drill' }).allowed).toBe(true);
+  });
+
+  test('a duplicated mode alongside a full set is not one unambiguous prior state', () => {
+    const eleven = [...states(), { mode: 'catalog_report_only', enabled: true, updated_at: null, updated_by: null, rollback_procedure: null }];
+    expect(activationEvidenceGaps(completeEvidence({ states_before: eleven })))
+      .toEqual(['states_before_incomplete']);
+  });
+
+  test('an extra junk entry alongside a full set is rejected', () => {
+    expect(activationEvidenceGaps(completeEvidence({ states_before: [...states(), {}] })))
+      .toEqual(['states_before_incomplete']);
+  });
+});

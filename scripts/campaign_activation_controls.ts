@@ -147,6 +147,10 @@ export function buildSloSnapshot(row: ReverseCheckReceiptRow | null, now: Date):
   if (ageMs < -SLO_SNAPSHOT_FUTURE_TOLERANCE_MS) return unavailableSnapshot('reverse_check_receipt_run_at_in_future', base);
   if (ageMs > MAX_SLO_SNAPSHOT_AGE_HOURS * 3_600_000) return unavailableSnapshot('reverse_check_receipt_stale', base);
   if (!Array.isArray(row.checks)) return unavailableSnapshot('reverse_check_receipt_checks_unreadable', base);
+  // A receipt that graded nothing proves nothing. Without this, `checks: []` walks the
+  // loop below, reports zero failing checks and — with `status: 'healthy'` — permits an
+  // arm on vacuous evidence. That is the empty-input-set shape this surface keeps hitting.
+  if (row.checks.length === 0) return unavailableSnapshot('reverse_check_receipt_graded_no_checks', base);
   const status = typeof row.status === 'string' ? row.status : null;
   const failing: string[] = [];
   for (const check of row.checks) {
@@ -200,7 +204,11 @@ export function evaluateEvidenceGate(
   if (direction !== 'arm') return { allowed: true, blockers: [], snapshot };
   const blockers = sloSnapshotBlockers(snapshot);
   if (blockers.length === 0) return { allowed: true, blockers: [], snapshot };
-  if (!acknowledgement || !acknowledgement.reason.trim()) return { allowed: false, blockers, snapshot };
+  // An override whose actor is blank records WHAT was overridden but not WHO — which is
+  // the half of the audit property that matters. An unattributable override is not one.
+  if (!acknowledgement || !acknowledgement.reason.trim() || !acknowledgement.actor.trim()) {
+    return { allowed: false, blockers, snapshot };
+  }
   return {
     allowed: true, blockers: [],
     snapshot: { ...snapshot, acknowledged: { actor: acknowledgement.actor, reason: acknowledgement.reason, blockers } },
@@ -227,16 +235,19 @@ export function activationEvidenceGaps(evidence: unknown): string[] {
   }
   if ('states_before' in payload && !Array.isArray(payload.states_before)) gaps.push('states_before_not_array');
   else if (Array.isArray(payload.states_before)) {
+    // Every canonical mode represented EXACTLY once. A duplicate or an extra junk entry
+    // alongside a full set would otherwise pass a distinct-count check while the payload
+    // no longer describes one unambiguous prior state.
     const seen = new Set<string>();
+    let wellFormed = payload.states_before.length === CAMPAIGN_ACTIVATION_MODES.length;
     for (const state of payload.states_before) {
-      if (typeof state !== 'object' || state === null || Array.isArray(state)) continue;
+      if (typeof state !== 'object' || state === null || Array.isArray(state)) { wellFormed = false; continue; }
       const entry = state as { mode?: unknown; enabled?: unknown };
-      if (typeof entry.mode !== 'string' || !MODES.has(entry.mode) || typeof entry.enabled !== 'boolean') continue;
+      if (typeof entry.mode !== 'string' || !MODES.has(entry.mode) || typeof entry.enabled !== 'boolean') { wellFormed = false; continue; }
+      if (seen.has(entry.mode)) wellFormed = false;
       seen.add(entry.mode);
     }
-    // Every canonical mode represented exactly once — duplicates, unknown modes and
-    // shapeless entries all collapse to "not covered" and fail the same way.
-    if (seen.size !== CAMPAIGN_ACTIVATION_MODES.length) gaps.push('states_before_incomplete');
+    if (!wellFormed || seen.size !== CAMPAIGN_ACTIVATION_MODES.length) gaps.push('states_before_incomplete');
   }
   if ('slo_snapshot' in payload) {
     const snapshot = payload.slo_snapshot;
