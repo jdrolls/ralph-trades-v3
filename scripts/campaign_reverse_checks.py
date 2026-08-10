@@ -9,12 +9,34 @@ snapshot evidence.  Its sole database write is one immutable receipt row.
 The #1097 slice-4 exact-artifact/canary-first verifier is a blocking campaign
 reverse check. Absence is acceptable only when no canary promotion exists;
 once a promotion receipt exists, missing or degraded deploy evidence fails.
+
+One check does NOT read the database: `declared_timers_enabled_on_this_box`
+compares scripts/systemd/UNITS_MANIFEST.tsv's declared timer ownership against
+each timer's real `systemctl --user is-enabled` state on the box this producer is
+running on. Everything else here can only observe a producer that RAN, so none of
+them can see a producer that was never scheduled at all.
+
+Two limits, stated because a watchdog that overstates its coverage is worse than
+one that admits a gap:
+
+  * It is BOX-LOCAL, and says so in its evidence (`scope`, `box`, `ungraded_boxes`).
+    ralph-discovery cannot reach ralph-live over ssh, so this verdict never claims
+    fleet coverage. Fleet-wide coverage is ralph-timer-smoke-audit's job.
+  * It CANNOT see its own timer being disabled. Disabling
+    ralph-campaign-reverse-checks.timer stops this process from running at all, so
+    no receipt is written and no alert fires — the classic watchdog blind spot, and
+    the reason the #1421 detector must exist as a separate unit. What covers this
+    case is external and already in place: the activation control plane treats a
+    receipt older than MAX_SLO_SNAPSHOT_AGE_HOURS (26h) as `available:false` and
+    refuses to ARM on it (#1420, #1528), while always permitting a disarm. So this
+    producer going dark blocks authority escalation rather than passing silently.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -28,6 +50,41 @@ from notify import notify
 
 MAX_FRESHNESS_HOURS = 26
 EXPECTED_PRODUCERS = {"catalog", "archetype_verifier", "seat_evidence"}
+
+# #1100 AC-6, scheduler half. Every other check here reads the DATABASE, so it can
+# only observe a producer that ran. None of them can see a producer whose timer was
+# never enabled — that producer writes nothing, and "no row" is indistinguishable
+# from "no work to do" for anything that is not already expected in a fixed set.
+# scripts/systemd/UNITS_MANIFEST.tsv is the declared ownership source of truth, but
+# autodeploy only reconciles it for unit files that CHANGED in the deployed merge
+# (deploy_systemd_units -> changed_unit_files), so a row added or a timer disabled
+# afterwards is never re-applied. Declared ownership was therefore aspirational.
+# Measured on ralph-discovery 2026-08-10: 5 of 13 declared timers were not enabled,
+# including this producer's own timer and ralph-timer-smoke-audit.timer — the fleet's
+# dark-timer detector, dark on both boxes, which is why nothing noticed for weeks.
+UNITS_MANIFEST_RELPATH = os.path.join("systemd", "UNITS_MANIFEST.tsv")
+# A `both` row must be enabled on the box being graded, same as its own box's rows.
+MANIFEST_BOXES_FOR = {"discovery": ("discovery", "both"), "live": ("live", "both")}
+# systemctl's own word for a healthy enabled unit. Graded as a VALUE, never inferred
+# from the unit's presence in the manifest: an earlier review round on this issue
+# caught a check grading key NAMES rather than states, which catches nothing.
+ENABLED_STATE = "enabled"
+# Unit names reach `systemctl` as argv, so shell injection is not the risk — argument
+# injection is. A manifest row beginning with `-` would be parsed as a systemctl FLAG
+# rather than a unit, and the probe would report a state for something it never asked
+# about. Anything not matching is graded as an offender, never skipped.
+UNIT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]*\.timer$")
+# The manifest header's full box vocabulary. An unrecognised token is a manifest the
+# deploy plane and this checker would read DIFFERENTLY, so it fails the probe closed
+# rather than being skipped into a silently smaller declared set.
+MANIFEST_BOX_VOCABULARY = frozenset(
+    {"discovery", "live", "both", "none", "system:live", "system:discovery"}
+)
+
+
+class ManifestRowError(ValueError):
+    """A non-comment UNITS_MANIFEST.tsv row that could not be parsed."""
+
 PRODUCER_VERSION = "campaign-reverse-check/v1"
 
 # #1100 AC-7 — mirrors ACTIVATION_EVIDENCE_REQUIRED_KEYS in
@@ -179,6 +236,50 @@ def _receipt_freshness_gaps(captured_at: object, run_at: datetime | None) -> lis
     return []
 
 
+def scheduler_enablement_gaps(scheduler: object) -> tuple[str, list[dict[str, Any]]]:
+    """Grade a box-local timer-enablement probe. Returns (reason, offenders).
+
+    Fails closed on every unreadable shape. The three guards that matter, each of
+    which a prior review round on this issue caught missing somewhere else:
+
+      * absent probe -> red, never green-by-omission;
+      * declared_count == 0 -> red. An empty declared set would otherwise grade
+        "no offenders" as healthy, so deleting this box's manifest rows (or a parse
+        that silently matched nothing) would read as a fully-scheduled box. This is
+        the empty-input-set shape, and it has landed on #1100 seven times already;
+      * len(units) != declared_count -> red. A truncated probe cannot support a
+        no-offender verdict, because the offender could sit outside the sample.
+    """
+    if not isinstance(scheduler, dict):
+        return "scheduler_probe_absent", []
+    if scheduler.get("available") is not True:
+        reason = scheduler.get("reason")
+        return (reason if isinstance(reason, str) and reason else "scheduler_probe_unavailable"), []
+    if scheduler.get("box") not in MANIFEST_BOXES_FOR:
+        return "box_unresolved", []
+    declared_count = scheduler.get("declared_count")
+    if not isinstance(declared_count, int) or isinstance(declared_count, bool) or declared_count <= 0:
+        return "no_declared_timers_for_box", []
+    units = scheduler.get("units")
+    if not isinstance(units, list) or len(units) != declared_count:
+        return "enablement_probe_incomplete", []
+
+    offenders: list[dict[str, Any]] = []
+    for entry in units:
+        if not isinstance(entry, dict) or not isinstance(entry.get("unit"), str) or not entry["unit"].strip():
+            offenders.append({"unit": None, "state": "unreadable_probe_row"})
+            continue
+        state = entry.get("state")
+        if not isinstance(state, str) or state.strip() != ENABLED_STATE:
+            offenders.append({
+                "unit": entry["unit"],
+                "state": state.strip() if isinstance(state, str) and state.strip() else "unreadable",
+            })
+    if offenders:
+        return "declared_timer_not_enabled", offenders
+    return "ok", []
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -214,7 +315,10 @@ def evaluate_checks(
     crosstrade_names: list[str],
     now: datetime,
     deploy_verification: dict[str, Any],
+    scheduler: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
+    # Defaulting to None is deliberate and fail-CLOSED: a caller that forgets the
+    # scheduler probe gets a red check, not a silent pass.
     plan = database.get("plan") if isinstance(database.get("plan"), dict) else {}
     freshness = database.get("freshness") if isinstance(database.get("freshness"), list) else []
     freshness_by_producer = {
@@ -356,6 +460,17 @@ def evaluate_checks(
         else:
             activation_reason = "ok"
 
+    scheduler_reason, scheduler_offenders = scheduler_enablement_gaps(scheduler)
+    scheduler_probe = scheduler if isinstance(scheduler, dict) else {}
+    scheduler_box = scheduler_probe.get("box") if scheduler_probe.get("box") in MANIFEST_BOXES_FOR else None
+    # Name the box this verdict covers AND the box it does not. A box-local probe that
+    # reported a bare pass/fail would be a bounded sample presented as the population —
+    # the exact shape a prior review round on this issue caught being graded as if it
+    # covered everything. ralph-discovery cannot reach ralph-live over ssh (host key
+    # verification fails, verified 2026-08-10), so cross-box grading is not available
+    # here and must not be implied.
+    ungraded_boxes = sorted(box for box in MANIFEST_BOXES_FOR if box != scheduler_box)
+
     certificate_evidence = {
         "granting_event_count": granting_event_count if isinstance(granting_event_count, int)
         and not isinstance(granting_event_count, bool) else None,
@@ -408,6 +523,20 @@ def evaluate_checks(
              "offending_count": len(activation_offenders),
              "reason": activation_reason,
          }},
+        # "did each daily producer and controller run complete on fresh inputs?" has a
+        # precondition every other check assumes: the producer is actually SCHEDULED.
+        {"id": "declared_timers_enabled_on_this_box", "blocking": True,
+         "ok": scheduler_reason == "ok",
+         "evidence": {
+             "scope": "box_local",
+             "box": scheduler_box,
+             "ungraded_boxes": ungraded_boxes,
+             "ownership_source": UNITS_MANIFEST_RELPATH,
+             "declared_count": scheduler_probe.get("declared_count"),
+             "offending_units": scheduler_offenders[:20],
+             "offending_count": len(scheduler_offenders),
+             "reason": scheduler_reason,
+         }},
     ]
 
 
@@ -416,10 +545,14 @@ def receipt_payload(
     crosstrade_names: list[str],
     checks: list[dict[str, Any]],
     deploy_verification: dict[str, Any],
+    scheduler: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "database": database,
         "crosstrade_account_count": len(crosstrade_names),
+        # Persisted so the enablement verdict is re-derivable from the receipt alone,
+        # rather than trusting the summary line the producer wrote about itself.
+        "scheduler": scheduler if isinstance(scheduler, dict) else {"available": False, "reason": "scheduler_probe_absent"},
         "canary_actuator": {
             "issue": 1097,
             "status": "wired",
@@ -427,6 +560,98 @@ def receipt_payload(
         },
         "check_ids": [check["id"] for check in checks],
     }
+
+
+def read_declared_timers(manifest_path: str, box: str) -> list[str]:
+    """Timers UNITS_MANIFEST.tsv declares this box must have ENABLED.
+
+    Reads the manifest itself — the deploy plane's single ownership source — rather
+    than keeping a second list here, which is the "no second source of truth" rule
+    this issue's non-goals state outright. `none` and `system:*` rows are excluded:
+    the former ships deliberately inert, the latter is installed by hand at system
+    scope and is invisible to `systemctl --user` by design.
+
+    Every non-comment row must PARSE. A row that is silently skipped shrinks the
+    declared set, and because declared_count is derived from that same set, the
+    truncation guard cannot fire — so one un-parseable row for a disabled timer would
+    have produced a fully GREEN verdict. That is a dropped protection, not a smaller
+    sample, so an unreadable ownership file fails the whole probe closed instead.
+    """
+    if box not in MANIFEST_BOXES_FOR:
+        raise ValueError(f"unknown box {box!r}; expected one of {sorted(MANIFEST_BOXES_FOR)}")
+    declared: set[str] = set()
+    for number, raw in enumerate(open(manifest_path, encoding="utf-8"), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = raw.rstrip("\n").split("\t")
+        if len(fields) < 2 or not fields[0].strip() or not fields[1].strip():
+            raise ManifestRowError(f"line {number}: expected <unit>\\t<box>\\t<reason>, got {line!r}")
+        unit, unit_box = fields[0].strip(), fields[1].strip()
+        if unit_box not in MANIFEST_BOX_VOCABULARY:
+            raise ManifestRowError(f"line {number}: unknown box {unit_box!r} for unit {unit!r}")
+        if not unit.endswith(".timer"):
+            continue
+        if unit_box in MANIFEST_BOXES_FOR[box]:
+            declared.add(unit)
+    return sorted(declared)
+
+
+def resolve_box() -> str | None:
+    """Resolve box identity through the ONE production resolver (#1421 ladder).
+
+    Shells out to scripts/smoke-audit-timers.sh --resolve-box instead of copying its
+    asymmetric web-before-engine topology test. Reimplementing a resolver that
+    disagrees with production in a way no offline test can see is gotcha #115.
+    """
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "smoke-audit-timers.sh")
+    try:
+        completed = subprocess.run(["bash", script, "--resolve-box"],
+                                   capture_output=True, text=True, check=False, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    box = completed.stdout.strip()
+    return box if box in MANIFEST_BOXES_FOR else None
+
+
+def units_manifest_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), UNITS_MANIFEST_RELPATH)
+
+
+def probe_scheduler_enablement(manifest_path: str | None = None) -> dict[str, Any]:
+    """Box-local: declared timer ownership vs each timer's real systemd state."""
+    unavailable = {"scope": "box_local", "box": None, "declared_count": 0, "units": [], "available": False}
+    box = resolve_box()
+    if box is None:
+        return {**unavailable, "reason": "box_unresolved"}
+    manifest_path = manifest_path or units_manifest_path()
+    try:
+        declared = read_declared_timers(manifest_path, box)
+    except OSError as error:
+        return {**unavailable, "box": box, "reason": "units_manifest_unreadable", "error": str(error)}
+    except ManifestRowError as error:
+        return {**unavailable, "box": box, "reason": "units_manifest_unparseable", "error": str(error)}
+    if not declared:
+        return {**unavailable, "box": box, "reason": "no_declared_timers_for_box"}
+
+    units: list[dict[str, Any]] = []
+    for unit in declared:
+        if not UNIT_NAME_PATTERN.match(unit):
+            units.append({"unit": unit, "state": "unsafe_unit_name"})
+            continue
+        try:
+            completed = subprocess.run(["systemctl", "--user", "is-enabled", unit],
+                                       capture_output=True, text=True, check=False, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            # No systemd at all (a container, a broken user manager) cannot be graded
+            # per-unit — abandon the whole probe rather than report partial offenders.
+            return {**unavailable, "box": box, "reason": "systemctl_unavailable"}
+        lines = [line.strip() for line in (completed.stdout or "").splitlines() if line.strip()]
+        units.append({"unit": unit, "state": lines[-1] if lines else "unreadable"})
+    return {"scope": "box_local", "box": box, "ownership_source": UNITS_MANIFEST_RELPATH,
+            "declared_count": len(declared), "units": units, "available": True, "reason": "ok"}
 
 
 def run_canary_deploy_verification() -> dict[str, Any]:
@@ -672,9 +897,10 @@ def main() -> int:
         database = read_database_payload()
         crosstrade_names = fetch_crosstrade_names()
         deploy_verification = run_canary_deploy_verification()
-        checks = evaluate_checks(database, crosstrade_names, utc_now(), deploy_verification)
+        scheduler = probe_scheduler_enablement()
+        checks = evaluate_checks(database, crosstrade_names, utc_now(), deploy_verification, scheduler)
         status = "healthy" if all(check["ok"] for check in checks) else "degraded"
-        payload = receipt_payload(database, crosstrade_names, checks, deploy_verification)
+        payload = receipt_payload(database, crosstrade_names, checks, deploy_verification, scheduler)
         receipt_hash = append_receipt(status, database.get("plan", {}).get("id"), checks, payload)
         print(canonical_json({"status": status, "receipt_hash": receipt_hash, "checks": checks}))
         if status == "degraded":

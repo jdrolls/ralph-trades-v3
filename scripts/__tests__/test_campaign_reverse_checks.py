@@ -80,6 +80,25 @@ def no_promotion():
     return {"result": "not_applicable", "reasons": ["no_promoted_canary_rollout"]}
 
 
+def healthy_scheduler(box="discovery", units=None, **overrides):
+    units = units if units is not None else [
+        {"unit": "ralph-nightly-batch.timer", "state": "enabled"},
+        {"unit": "ralph-campaign-reverse-checks.timer", "state": "enabled"},
+    ]
+    scheduler = {
+        "scope": "box_local", "box": box, "ownership_source": "systemd/UNITS_MANIFEST.tsv",
+        "declared_count": len(units), "units": units, "available": True, "reason": "ok",
+    }
+    scheduler.update(overrides)
+    return scheduler
+
+
+def scheduler_check(module, now, scheduler):
+    return next(check for check in module.evaluate_checks(
+        healthy_payload(now.isoformat()), ["SimRalph-1", "SimRalph-2"], now, no_promotion(), scheduler
+    ) if check["id"] == "declared_timers_enabled_on_this_box")
+
+
 def test_reverse_checks_accept_fresh_reconciled_evidence():
     module = load_module()
     now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
@@ -88,6 +107,7 @@ def test_reverse_checks_accept_fresh_reconciled_evidence():
         ["SimRalph-1", "SimRalph-2"],
         now,
         no_promotion(),
+        healthy_scheduler(),
     )
     assert all(check["ok"] for check in checks)
 
@@ -208,7 +228,7 @@ def test_reverse_checks_fail_loud_for_stale_ledger_and_account_disagreement():
     payload["ledger"] = {"planned_count": 2, "applied_count": 1}
     payload["accounts"]["nt_names"] = ["SimRalph-1"]
     payload["capacity"]["measured_at"] = now.isoformat()
-    checks = module.evaluate_checks(payload, ["SimRalph-1"], now, no_promotion())
+    checks = module.evaluate_checks(payload, ["SimRalph-1"], now, no_promotion(), healthy_scheduler())
     failed = {check["id"] for check in checks if not check["ok"]}
     assert failed == {
         "daily_producers_and_controller_fresh",
@@ -231,6 +251,7 @@ def test_canary_deploy_verification_is_blocking_after_a_promotion():
         ["SimRalph-1", "SimRalph-2"],
         now,
         failed_deploy,
+        healthy_scheduler(),
     )
     failed = {check["id"] for check in checks if not check["ok"]}
     assert failed == {"canary_expected_commit_and_canary_first_verified"}
@@ -811,3 +832,253 @@ def test_an_old_but_correctly_captured_transition_is_never_retroactively_faulted
     now = datetime(2026, 9, 30, 15, 0, tzinfo=timezone.utc)  # weeks later
     payload = healthy_payload("2026-09-30T15:00:00+00:00")
     assert activation_check(module, payload, now)["ok"] is True
+
+
+# --- #1100 AC-6 scheduler half: declared timer ownership vs real systemd state ----
+# Every other reverse check reads the database and therefore only sees producers that
+# RAN. A producer whose timer was never enabled writes nothing, so its absence is
+# invisible to them. These pin the guards that keep that verdict non-vacuous.
+
+
+def test_every_declared_timer_enabled_passes_the_scheduler_check():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    check = scheduler_check(module, now, healthy_scheduler())
+    assert check["ok"] is True
+    assert check["evidence"]["reason"] == "ok"
+    assert check["blocking"] is True
+
+
+def test_a_disabled_declared_timer_fails_and_is_named():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    check = scheduler_check(module, now, healthy_scheduler(units=[
+        {"unit": "ralph-nightly-batch.timer", "state": "enabled"},
+        {"unit": "ralph-campaign-reverse-checks.timer", "state": "disabled"},
+    ]))
+    assert check["ok"] is False
+    assert check["evidence"]["reason"] == "declared_timer_not_enabled"
+    assert check["evidence"]["offending_count"] == 1
+    assert check["evidence"]["offending_units"] == [
+        {"unit": "ralph-campaign-reverse-checks.timer", "state": "disabled"}
+    ]
+
+
+def test_a_never_installed_declared_timer_fails():
+    """The live 2026-08-10 case: ralph-timer-smoke-audit.timer, the fleet's own
+    dark-timer detector, declared `both` and installed on neither box."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    for dark_state in ("not-found", "masked", "linked", ""):
+        check = scheduler_check(module, now, healthy_scheduler(units=[
+            {"unit": "ralph-timer-smoke-audit.timer", "state": dark_state},
+        ]))
+        assert check["ok"] is False, dark_state
+        assert check["evidence"]["reason"] == "declared_timer_not_enabled"
+
+
+def test_the_scheduler_check_grades_states_not_declared_names():
+    """A grader that only checked the declared units were PRESENT in the probe would
+    pass this: every name is there, and not one of them is scheduled."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    check = scheduler_check(module, now, healthy_scheduler(units=[
+        {"unit": "ralph-nightly-batch.timer", "state": "disabled"},
+        {"unit": "ralph-campaign-reverse-checks.timer", "state": "disabled"},
+    ]))
+    assert check["ok"] is False
+    assert check["evidence"]["offending_count"] == 2
+
+
+def test_an_absent_scheduler_probe_fails_closed():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    for absent in (None, [], "ok", 0):
+        check = scheduler_check(module, now, absent)
+        assert check["ok"] is False, absent
+        assert check["evidence"]["reason"] == "scheduler_probe_absent"
+        assert check["evidence"]["box"] is None
+
+
+def test_an_unavailable_probe_propagates_its_named_reason():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    for reason in ("box_unresolved", "systemctl_unavailable", "units_manifest_unreadable"):
+        check = scheduler_check(module, now, {
+            "scope": "box_local", "box": None, "declared_count": 0,
+            "units": [], "available": False, "reason": reason,
+        })
+        assert check["ok"] is False, reason
+        assert check["evidence"]["reason"] == reason
+
+
+def test_an_empty_declared_set_is_red_not_vacuously_green():
+    """The empty-input-set shape, seven prior instances on this issue. Zero declared
+    timers means zero offenders, which must never read as a fully-scheduled box."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    check = scheduler_check(module, now, healthy_scheduler(units=[], declared_count=0))
+    assert check["ok"] is False
+    assert check["evidence"]["reason"] == "no_declared_timers_for_box"
+
+
+def test_a_truncated_probe_cannot_support_a_no_offender_verdict():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    check = scheduler_check(module, now, healthy_scheduler(
+        units=[{"unit": "ralph-nightly-batch.timer", "state": "enabled"}],
+        declared_count=13,
+    ))
+    assert check["ok"] is False
+    assert check["evidence"]["reason"] == "enablement_probe_incomplete"
+
+
+def test_an_unreadable_probe_row_is_an_offender():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    check = scheduler_check(module, now, healthy_scheduler(units=[
+        {"unit": "ralph-nightly-batch.timer"},                 # no state at all
+        {"unit": "", "state": "enabled"},                       # no unit name
+        {"state": "enabled"},                                   # not even a unit key
+        {"unit": "ralph-firm-score.timer", "state": True},      # non-string state
+    ]))
+    assert check["ok"] is False
+    assert check["evidence"]["offending_count"] == 4
+
+
+def test_an_unresolved_box_is_red_even_when_the_probe_claims_available():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    check = scheduler_check(module, now, healthy_scheduler(box="jarvis"))
+    assert check["ok"] is False
+    assert check["evidence"]["reason"] == "box_unresolved"
+
+
+def test_the_verdict_names_the_box_it_does_not_cover():
+    """A box-local sample must never read as a fleet verdict."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    check = scheduler_check(module, now, healthy_scheduler(box="discovery"))
+    assert check["evidence"]["scope"] == "box_local"
+    assert check["evidence"]["box"] == "discovery"
+    assert check["evidence"]["ungraded_boxes"] == ["live"]
+
+
+# --- ownership parsing against the REAL manifest ---------------------------------
+
+
+def test_declared_timers_come_from_the_real_units_manifest():
+    module = load_module()
+    manifest = Path(__file__).resolve().parents[1] / "systemd" / "UNITS_MANIFEST.tsv"
+    discovery = module.read_declared_timers(str(manifest), "discovery")
+    live = module.read_declared_timers(str(manifest), "live")
+
+    # `both` rows are owed by each box independently.
+    assert "ralph-timer-smoke-audit.timer" in discovery
+    assert "ralph-timer-smoke-audit.timer" in live
+    # this issue's own producer is declared on discovery, not live
+    assert "ralph-campaign-reverse-checks.timer" in discovery
+    assert "ralph-campaign-reverse-checks.timer" not in live
+    # `none` rows ship deliberately inert and are owed by neither box
+    for box_units in (discovery, live):
+        assert "ralph-copy-path-canary.timer" not in box_units
+        assert "ralph-repeat-alert-killer.timer" not in box_units
+        # system:* units are installed by hand at system scope; `systemctl --user`
+        # cannot see them, so grading them here would be permanently red
+        assert "ralph-live-heartbeat.timer" not in box_units
+        assert "cloudflared.service" not in box_units
+        # a timer-less service row is not a timer
+        assert "ralph-engine-onfailure.service" not in box_units
+        assert all(unit.endswith(".timer") for unit in box_units)
+    assert discovery and live
+
+
+def test_a_missing_manifest_fails_closed_rather_than_reporting_no_offenders():
+    module = load_module()
+    try:
+        module.read_declared_timers("/nonexistent/UNITS_MANIFEST.tsv", "discovery")
+    except OSError:
+        pass
+    else:
+        raise AssertionError("a missing manifest must raise, not return an empty set")
+
+
+def test_the_probe_fails_closed_when_the_box_cannot_be_resolved(monkeypatch):
+    module = load_module()
+    monkeypatch.setattr(module, "resolve_box", lambda: None)
+    probe = module.probe_scheduler_enablement()
+    assert probe["available"] is False
+    assert probe["reason"] == "box_unresolved"
+    assert module.scheduler_enablement_gaps(probe)[0] == "box_unresolved"
+
+
+def test_a_manifest_row_that_could_inject_a_systemctl_flag_is_an_offender():
+    """Unit names reach systemctl as argv, so the risk is ARGUMENT injection, not shell
+    injection: a row beginning with `-` would be parsed as a flag, and the probe would
+    report a state for something it never asked about. Such a row must be graded, not
+    skipped — skipping it would shrink the declared set and trip the truncation guard
+    instead of naming the real problem."""
+    module = load_module()
+    for name in ("-x.timer", "--now", "x.service", "", "; rm -rf /.timer", ".timer"):
+        assert not module.UNIT_NAME_PATTERN.match(name), name
+    for name in ("ralph-ft-funnel.timer", "forward-test-bench-refresh.timer",
+                 "a@b.timer", "ok_1.timer"):
+        assert module.UNIT_NAME_PATTERN.match(name), name
+
+
+def test_every_real_manifest_timer_passes_the_unit_name_guard():
+    """The guard must not reject a legitimate declared unit — that would turn a healthy
+    box permanently red."""
+    module = load_module()
+    manifest = Path(__file__).resolve().parents[1] / "systemd" / "UNITS_MANIFEST.tsv"
+    for box in ("discovery", "live"):
+        for unit in module.read_declared_timers(str(manifest), box):
+            assert module.UNIT_NAME_PATTERN.match(unit), unit
+
+
+def _write_manifest(tmp_path, rows):
+    path = tmp_path / "UNITS_MANIFEST.tsv"
+    path.write_text("# header comment\n\n" + "".join(rows), encoding="utf-8")
+    return str(path)
+
+
+def test_a_row_that_cannot_be_parsed_fails_the_probe_instead_of_shrinking_it(tmp_path):
+    """The fail-OPEN this closes: a skipped row shrinks `declared`, and because
+    declared_count is derived from that same set, the truncation guard cannot fire.
+    One un-parseable row for a DISABLED timer would then produce a fully green verdict.
+    """
+    module = load_module()
+    good = "ralph-nightly-batch.timer\tdiscovery\tnightly batch\n"
+    for bad in (
+        "ralph-firm-score.timer discovery spaces not tabs\n",   # lost its tab
+        "ralph-firm-score.timer\t\treason but no box\n",         # empty box field
+        "ralph-firm-score.timer\n",                              # no box field at all
+        "ralph-firm-score.timer\tdiscovery-ish\ttypo in box\n",   # outside the vocabulary
+    ):
+        path = _write_manifest(tmp_path, [good, bad])
+        try:
+            module.read_declared_timers(path, "discovery")
+        except module.ManifestRowError:
+            pass
+        else:
+            raise AssertionError(f"expected ManifestRowError for {bad!r}")
+
+
+def test_an_unparseable_manifest_makes_the_check_red_with_its_own_reason(tmp_path, monkeypatch):
+    module = load_module()
+    path = _write_manifest(tmp_path, ["ralph-firm-score.timer discovery no tabs\n"])
+    monkeypatch.setattr(module, "resolve_box", lambda: "discovery")
+    probe = module.probe_scheduler_enablement(manifest_path=path)
+    assert probe["available"] is False
+    assert probe["reason"] == "units_manifest_unparseable"
+    assert module.scheduler_enablement_gaps(probe)[0] == "units_manifest_unparseable"
+
+
+def test_the_whole_real_manifest_parses_with_no_row_rejected():
+    """The guard must not reject the real file — that would take the check permanently
+    red on both boxes, which is the hardcoded-red shape."""
+    module = load_module()
+    manifest = Path(__file__).resolve().parents[1] / "systemd" / "UNITS_MANIFEST.tsv"
+    for box in ("discovery", "live"):
+        units = module.read_declared_timers(str(manifest), box)
+        assert units, box
