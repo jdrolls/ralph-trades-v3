@@ -6924,22 +6924,60 @@ class StrategyExecutor:
 
         # 2) Latest NT heartbeat per instrument (bounded to a recent window so the
         #    scan stays cheap and a long-dead heartbeat can't masquerade as live).
+        from src.live.stale_tick_detector import HeartbeatWindow, detect_stale_ticks
+
         nt_last_tick_utc: dict[str, Optional[datetime]] = {}
+        nt_heartbeat_windows: dict[str, HeartbeatWindow] = {}
         try:
             from sqlalchemy import text  # local import, per this file's DB-method convention
             with get_db() as db:
+                # One aggregate over the SAME 10-minute window that already
+                # feeds the freshest-tick lookup. MAX(last_tick_utc) is the
+                # value the detector ages; the MIN/MAX pairs and tick sum are
+                # what `classify_stale_mode` needs to say WHY a clock is behind
+                # (#1537) — a clock advancing 1:1 behind a fixed offset is a
+                # DELAYED feed, not a frozen one. No extra round-trip.
                 rows = db.execute(
                     text(
                         """
-                        SELECT DISTINCT ON (instrument) instrument, last_tick_utc
+                        SELECT instrument,
+                               MAX(last_tick_utc)  AS last_tick_utc,
+                               MIN(last_tick_utc)  AS first_last_tick_utc,
+                               MIN(received_at)    AS first_received_at,
+                               MAX(received_at)    AS last_received_at,
+                               COALESCE(SUM(tick_count), 0) AS tick_count,
+                               COUNT(*)            AS samples,
+                               MIN(EXTRACT(EPOCH FROM (received_at - last_tick_utc)))
+                                                   AS min_lag_s
                         FROM nt_tick_heartbeats
                         WHERE received_at > NOW() - INTERVAL '10 minutes'
-                        ORDER BY instrument, last_tick_utc DESC
+                        GROUP BY instrument
                         """
                     )
                 ).fetchall()
             for row in rows:
                 nt_last_tick_utc[row.instrument] = row.last_tick_utc
+                # The window is DIAGNOSTIC (#1537) and must never be able to cost
+                # us a finding: read every window column defensively so a row
+                # shape that lacks them degrades that instrument to mode=unknown
+                # instead of raising into the except below — which would clear the
+                # suspect set and silently unarm the gate for the whole fleet.
+                try:
+                    min_lag_raw = getattr(row, "min_lag_s", None)
+                    nt_heartbeat_windows[row.instrument] = HeartbeatWindow(
+                        first_received_utc=getattr(row, "first_received_at", None),
+                        last_received_utc=getattr(row, "last_received_at", None),
+                        first_last_tick_utc=getattr(row, "first_last_tick_utc", None),
+                        last_last_tick_utc=row.last_tick_utc,
+                        tick_count=int(getattr(row, "tick_count", 0) or 0),
+                        samples=int(getattr(row, "samples", 0) or 0),
+                        min_lag_s=None if min_lag_raw is None else float(min_lag_raw),
+                    )
+                except Exception as e:  # noqa: BLE001 — diagnostic only, never fatal
+                    log.debug(
+                        "stale_tick_window_build_failed: instrument=%s err=%s",
+                        row.instrument, str(e),
+                    )
         except Exception as e:
             # No heartbeat data (table absent / empty / query error) → nothing to
             # attribute. Fail-safe silence: never fabricate a stale finding, and
@@ -6950,8 +6988,6 @@ class StrategyExecutor:
             return
 
         # 3) Pure detection.
-        from src.live.stale_tick_detector import detect_stale_ticks
-
         findings = detect_stale_ticks(
             now_utc=datetime.now(timezone.utc),
             ibkr_last_bar_utc=ibkr_last_bar_utc,
@@ -6959,6 +6995,7 @@ class StrategyExecutor:
             nt_stale_threshold_s=nt_threshold,
             ibkr_fresh_max_age_s=ibkr_fresh_max,
             instrument_nt_contracts=instrument_nt_contracts,
+            nt_heartbeat_windows=nt_heartbeat_windows,
         )
         if not findings:
             # Clear any prior suspect set — the feed recovered. This IS a completed
@@ -7013,9 +7050,9 @@ class StrategyExecutor:
         for f in findings:
             log.warning(
                 "stale_tick_suspect: root=%s instrument=%s nt_contract=%s nt_last_tick_age=%.0fs "
-                "ibkr_bar_age=%.0fs threshold=%.0fs",
+                "ibkr_bar_age=%.0fs threshold=%.0fs mode=%s",
                 f.root, f.instrument_id, f.nt_contract or "unknown",
-                f.nt_last_tick_age_s, f.ibkr_bar_age_s, nt_threshold,
+                f.nt_last_tick_age_s, f.ibkr_bar_age_s, nt_threshold, f.mode,
             )
 
         eligible_roots = sorted(
@@ -7068,14 +7105,22 @@ class StrategyExecutor:
         lines = "\n".join(
             f"- {f.root}: NT tick {f.nt_last_tick_age_s:.0f}s ago "
             f"(threshold {nt_threshold_s:.0f}s); IBKR {f.instrument_id} live "
-            f"({f.ibkr_bar_age_s:.0f}s old)"
+            f"({f.ibkr_bar_age_s:.0f}s old) [{f.mode}]"
             for f in findings
         )
+        # #1537: `mode` tells the operator which runbook to open. `delayed` = NT
+        # is on its delayed-data fallback (check the connection / "Instrument with
+        # delayed data" in the NT log) — restart-induced and fleet-wide. `frozen`
+        # = that contract is not printing at all; the usual cause is a stale
+        # contract binding (we are still on a contract that entered its delivery
+        # period), so check the roll before you check the feed.
         msg = (
             f"🚨 <b>Ralph Stale-Tick Suspect: {roots}</b>\n\n"
             f"{lines}\n"
             f"NT market-data feed may be FROZEN — fills on these roots risk "
-            f"being stale. Check the NT chart / data subscription on nt-windows.\n"
+            f"being stale. mode=frozen → check the contract roll first (a "
+            f"delivery-period contract stops printing); mode=delayed → NT is on "
+            f"delayed data, check the connection on nt-windows.\n"
             f"(observe-only — no auto-disable; #571)"
         )
         url = f"https://api.telegram.org/bot{token}/sendMessage"
