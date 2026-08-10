@@ -435,6 +435,13 @@ category_summary_all|refined_count|bigint
 category_summary_all|strategy_type_id|text
 category_summary_all|timeframe|character varying
 category_summary_all|variant_count|bigint
+copy_path_canary_leases|account|text
+copy_path_canary_leases|acquired_at|timestamp with time zone
+copy_path_canary_leases|expires_at|timestamp with time zone
+copy_path_canary_leases|release_note|text
+copy_path_canary_leases|released_at|timestamp with time zone
+copy_path_canary_leases|run_id|text
+copy_path_canary_leases|symbol_root|text
 daily_digest_deliveries|delivered_at|timestamp with time zone
 daily_digest_deliveries|fingerprint|text
 daily_digest_deliveries|part_count|integer
