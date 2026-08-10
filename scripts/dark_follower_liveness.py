@@ -21,7 +21,7 @@ import os
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Optional
+from typing import Optional, Sequence
 from zoneinfo import ZoneInfo
 
 _SCRIPT_DIR = os.path.dirname(__file__)
@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.join(_SCRIPT_DIR, "..", "engine"))
 from copier_fill_classes import MIRROR_CLASSIFICATION, master_fill_predicate
 
 _ALERT_TYPE = "dark-follower-liveness"
-_WHOLE_HOST_SUBJECT = "__whole_copier_dark__"
+_WHOLE_HOST_SUBJECT_PREFIX = "__whole_copier_dark__"
 _DEFAULT_STALE_MINUTES = 90
 _DEFAULT_MIN_MASTER_FILLS = 1
 _DEFAULT_REMINDER_MINUTES = 240
@@ -137,6 +137,31 @@ def _to_aware_utc(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
+def whole_host_subject_id(account_names: Sequence[str]) -> str:
+    """Return the MEMBERSHIP-KEYED alert_dedup subject for a whole-host dark finding.
+
+    This subject used to be the bare ``__whole_copier_dark__`` constant, which made
+    the dedup key invariant to WHICH followers were dark — so once any whole-host
+    page had fired, a follower JOINING the dark set could not re-page until the
+    240-minute reminder elapsed. On 2026-08-07 that swallowed a money-path outage
+    (#1502): the first page fired 14:31Z for one follower, funded Bulenox follower
+    BX-M103090050562 went dark at 16:45Z mid-trade (strategy 913 / position 13821 —
+    3 master fills, 0 mirror fills, source -$530 vs mirror $0), and every 15-minute
+    run in between classified `suppressed`. The newly-unprotected seat was named in
+    a page only at ~18:31Z, ~1h46m after it went dark and long after the position
+    had opened and closed unmirrored; the next-day post-market audit found it first.
+
+    Keying on the sorted dark membership leaves a STABLE outage deduped exactly as
+    before (same set -> same subject -> same suppress/reminder cadence) while making
+    any change to the dark set page immediately. The superseded subject is
+    auto-acknowledged by ``run()``'s existing resolve loop, so a membership change
+    surfaces as one ``RESOLVED`` plus one ``ALARM`` naming the new set. Set changes
+    on the money path are exactly the event a human must see, so re-paging on a
+    shrinking set too is deliberate, not an accident of the encoding.
+    """
+    return f"{_WHOLE_HOST_SUBJECT_PREFIX}:{','.join(sorted(account_names))}"
+
+
 def session_start_for(now_utc: datetime) -> datetime:
     """Return the latest 09:30 America/New_York session boundary in UTC."""
     local_now = _to_aware_utc(now_utc).astimezone(_NEW_YORK)
@@ -240,9 +265,12 @@ def evaluate_dark_followers(
         whole_host_finding = None
     elif dark:
         isolated = ()
+        # Sorted so the dedup subject and the paged account list agree, and so a
+        # change in DB row order can never masquerade as a membership change (#1502).
+        dark_accounts = tuple(sorted(follower.account_name for follower in dark))
         whole_host_finding = WholeHostFinding(
-            subject_id=_WHOLE_HOST_SUBJECT,
-            account_names=tuple(follower.account_name for follower in dark),
+            subject_id=whole_host_subject_id(dark_accounts),
+            account_names=dark_accounts,
         )
     else:
         isolated = ()
