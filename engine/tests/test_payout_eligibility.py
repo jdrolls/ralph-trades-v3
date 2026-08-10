@@ -173,6 +173,113 @@ def test_denominator_excludes_prior_payouts() -> None:
     assert result.consistency_ratio != pytest.approx(firm_wrong_ratio, rel=1e-4)
 
 
+# balance - account_size is the firm's denominator (#1236, pinned to the 07-23 report).
+# derive_daily_pnl() adds prior payouts back, so the fill series sits on a different,
+# payout-inclusive basis. It is not a second opinion about the firm's number and must not
+# move it in EITHER direction, whatever it sums to.
+@pytest.mark.parametrize(
+    "balance, fills_total, expected_total_profit",
+    [
+        # Fill series LOWER than the firm's number: tightening it here would overstate the
+        # consistency ratio and could withhold a withdrawal the firm would allow.
+        (Decimal("62427.74"), Decimal("11000.00"), Decimal("12427.74")),
+        # Fill series higher (the ordinary shape — a payout has been added back).
+        (Decimal("62427.74"), Decimal("13927.74"), Decimal("12427.74")),
+        # Fill series non-positive.
+        (Decimal("62427.74"), Decimal("-500.00"), Decimal("12427.74")),
+        # Firm profit exhausted, fill series positive ONLY because a $1,500 payout was
+        # added back. The firm recognises no profit, so neither do we.
+        (Decimal("50000.00"), Decimal("1500.00"), None),
+        # Both non-positive.
+        (Decimal("49000.00"), Decimal("-1000.00"), None),
+    ],
+)
+def test_fill_series_never_moves_the_firm_denominator(
+    balance: Decimal, fills_total: Decimal, expected_total_profit: Decimal | None
+) -> None:
+    daily = (DailyPnl(dt.date(2026, 7, 1), fills_total),)
+    result = compute_eligibility(
+        account(current_balance=balance, high_water_mark=balance), get_firm_config("bulenox", 50000),
+        (PayoutRecord(dt.date(2026, 6, 23), Decimal("1500")),), daily, TODAY)
+    assert result.total_profit == expected_total_profit
+    assert ("no_positive_profit_denominator" in result.data_quality_flags) is (expected_total_profit is None)
+
+
+def test_fill_series_total_cannot_move_the_ratio_or_the_verdict() -> None:
+    """Same account, same peak day, two very different fill-series totals.
+
+    The firm prices consistency off balance - account_size, so the reported ratio and the
+    verdict must be identical in both runs. A lower fill total tightening the denominator
+    would report 54.55% instead of the firm's 48.28% and could withhold a withdrawal.
+    """
+    cfg = get_firm_config("bulenox", 50000)
+    payouts = (PayoutRecord(dt.date(2026, 6, 23), Decimal("1500")),)
+    peak = DailyPnl(dt.date(2026, 7, 20), Decimal("6000"))
+
+    def run(fills_total: Decimal):
+        filler = (fills_total - peak.pnl) / 10
+        daily = tuple(DailyPnl(dt.date(2026, 7, 1) + dt.timedelta(days=index), filler) for index in range(10))
+        return compute_eligibility(account(current_balance=Decimal("62427.74"),
+            high_water_mark=Decimal("62427.74")), cfg, payouts, daily + (peak,), TODAY)
+
+    low, high = run(Decimal("11000.00")), run(Decimal("13927.74"))
+    assert low.total_profit == high.total_profit == Decimal("12427.74")
+    assert low.consistency_ratio == high.consistency_ratio == pytest.approx(6000 / 12427.74, rel=1e-9)
+    assert low.consistency_ratio != pytest.approx(6000 / 11000, rel=1e-4)
+    assert low.verdict == high.verdict
+    assert low.binding_constraint == high.binding_constraint
+
+
+def test_withdrawn_account_back_at_starting_size_publishes_no_ratio() -> None:
+    """A funded account that withdrew $1,500 and gave the profit back has zero firm profit.
+
+    The fill series still sums positive (the payout is added back), and letting it supply
+    the denominator would publish a confident consistency ratio against profit the firm
+    does not recognise — the fail-open direction #1236 warned about.
+    """
+    daily = tuple(DailyPnl(dt.date(2026, 7, day), Decimal("100")) for day in range(1, 16))
+    result = compute_eligibility(
+        account(current_balance=Decimal("50000.00"), high_water_mark=Decimal("50000.00")),
+        get_firm_config("bulenox", 50000), (PayoutRecord(dt.date(2026, 6, 23), Decimal("1500")),),
+        daily, TODAY)
+    assert result.total_profit is None
+    assert result.consistency_ratio is None
+    assert result.verdict != "eligible"
+    assert "no_positive_profit_denominator" in result.data_quality_flags
+    assert set(result.data_quality_flags) & payout_eligibility.BLOCKING_FLAGS != set()
+
+
+def test_withdrawn_profit_cannot_fire_a_green_alert_on_an_underwater_account() -> None:
+    """The un-locked trailing regime -- where account 41 sits today (HWM $50,023.56).
+
+    Peaked at $51,000, withdrew the full $1,000 of profit, then gave $500 back. Cash is
+    now BELOW the starting balance and withdrawable is $0.00, but the fill series still
+    sums to +$500 because the payout is added back. Sourcing the consistency denominator
+    from that number satisfied every constraint and fired the 24/7 CRITICAL "request the
+    withdrawal" alert against an account with nothing to withdraw.
+    """
+    payouts = (PayoutRecord(dt.date(2026, 6, 1), Decimal("1000")),)
+    daily = tuple(DailyPnl(dt.date(2026, 6, 5) + dt.timedelta(days=index), Decimal("200")) for index in range(10))
+    daily += (DailyPnl(dt.date(2026, 6, 20), Decimal("-1500")),)
+    today = dt.date(2026, 6, 30)
+    snapshot = account(id=41, account_name="BX-41", status="payout_received", current_balance=Decimal("49500"),
+        total_payouts=Decimal("1000"), pa_activation_date=dt.date(2026, 5, 1),
+        first_payout_date=dt.date(2026, 6, 1), high_water_mark=Decimal("51000"),
+        balance_updated_at=dt.datetime(2026, 6, 30, tzinfo=dt.timezone.utc))
+    result = compute_eligibility(snapshot, get_firm_config("bulenox", 50000), payouts, daily, today)
+
+    assert result.withdrawable_amount == Decimal("0.00")
+    assert result.verdict == "cannot_determine"
+    assert result.total_profit is None
+    assert "no_positive_profit_denominator" in result.data_quality_flags
+
+    transition = classify_transition(PriorSnapshot(today - dt.timedelta(days=1), "not_eligible", "consistency"), result)
+    assert transition.newly_eligible is False
+    assert payout_eligibility.route_eligibility([result], {41: transition}) == payout_eligibility.AlertRoute(
+        payout_eligibility.ELIGIBILITY_UNDETERMINED_ALERT_TYPE, "WARNING", "41")
+    assert "🟢 PAYOUT ELIGIBLE" not in build_telegram_message([result], [], {41: transition})
+
+
 def test_balance_fallback_is_flagged_but_proxy_is_not_a_hard_block() -> None:
     cfg = get_firm_config("bulenox", 50000)
     daily = tuple(DailyPnl(dt.date(2026, 6, day), Decimal("100")) for day in range(1, 11))
