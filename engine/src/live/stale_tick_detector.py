@@ -20,9 +20,14 @@ incidents are the receipts. The robust prevention signal is the tick CLOCK.
 Design contract:
   * PURE + stdlib-only (no ib_async / pandas / SQLAlchemy import) so it unit-tests
     on any host without the heavy executor stack.
-  * OBSERVE-ONLY: this module only *detects*; the executor fires an alarm. Entry-
-    gating is a deferred follow-up (issue #571: "only later gates entries once the
-    alarm has proven itself"), so nothing here blocks a trade.
+  * DETECTION-ONLY *in this module*: it computes findings; the executor owns the
+    alarm and the gate. The gate is ARMED as of #1437 — `_stale_tick_entry_block`
+    blocks a NEW ENTRY whose traded contract is a suspect that persisted across
+    `ralph_stale_tick_persistence_probes` probes AND whose root is inside
+    `ralph_stale_tick_entry_gate_roots` (default `GC,MGC`, from the 2026-07-23→
+    08-10 soak). Every other root stays observe-only and only logs the entry it
+    WOULD have blocked. Nothing in THIS module blocks a trade, and no path gates
+    an exit or a flatten — the gate is reachable only from the flat-seat entry path.
   * FAIL-SAFE on missing data (ISC-4): a MISSING NT heartbeat is UNKNOWN, never
     stale. The detector emits ZERO findings from absent data — the addon may not
     be deployed / subscribed yet, and the heartbeat table starts empty. It fires

@@ -1206,6 +1206,92 @@ def apply_position_window_to_bt_entries(entries, live_trades, timing_tolerance_s
     )
 
 
+def _base_timeframe_of_strategy(strategy) -> str:
+    """Read `base_timeframe` out of the strategy tuple's params blob (index [3]).
+
+    load_live_data hands the params through as a JSON *string*; the parity unit
+    fixtures use short tuples and plain dicts. Anything unreadable degrades to
+    "1m", which makes the #1481 actionable-time offset a no-op rather than a
+    wrong-by-a-bar comparison.
+    """
+    raw = strategy[3] if len(strategy) > 3 else None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (ValueError, TypeError):
+            return "1m"
+    if isinstance(raw, dict):
+        tf = raw.get("base_timeframe")
+        if isinstance(tf, str) and tf in TF_MINUTES:
+            return tf
+    return "1m"
+
+
+def _count_position_cap_declines(entries, live_trades, base_tf: str, max_positions) -> int:
+    """#1481 — count BT signals a ``max_positions=1`` seat could not take because
+    live PROVABLY held an open position at the moment the signal became
+    ACTIONABLE: its base-timeframe bar CLOSE (``signal_time + base_tf``), the
+    same boundary ``_signal_is_live_entryable`` already uses.
+
+    This is the Category-I sibling of ``apply_position_window_to_bt_entries``
+    (#895/#1195), which models the same position cap for ``classify_divergence``
+    but on different terms: it compares the signal's START label and keeps any
+    entry with a live fill within 3 base-tf bars. On a 15m seat that shields
+    both (a) a signal whose bar had not yet closed when the position opened and
+    (b) a signal sitting a few minutes after a live entry — which is exactly how
+    the two 2026-08-06 sid-803 signals (bars 14:45 and 16:00 UTC, actionable at
+    15:00 and 16:15 inside live-held windows 14:45:28-15:13:33 and
+    15:47:10-17:18:47) reached Category I as `expected_but_not_emitted` with
+    `top_gate=None`. Counting them here keeps `classify_divergence` untouched.
+
+    SAFE BY CONSTRUCTION (same anti-masking contract as #895):
+      * Positive evidence only — a seat with no live position window returns 0.
+      * ``max_positions == 1`` only; pyramiding/uncapped seats return 0, since
+        they could legitimately stack entries while another position is open.
+      * STRICT-inside only — a signal actionable AT or AFTER live's own exit
+        fill is NOT counted, so "live should have re-entered once it was flat"
+        still surfaces as a Category I divergence.
+      * Returns a COUNT; the caller clamps the subtraction to the gap the
+        #586/#837 subtractions left, so this can never over-explain a gap or
+        drive the reported value negative.
+    """
+    if max_positions != 1 or not entries or not live_trades:
+        return 0
+
+    windows = []
+    for lt in live_trades:
+        try:
+            opened = _ts_naive(lt["opened_at"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        closed_raw = lt.get("closed_at") if hasattr(lt, "get") else None
+        closed = None
+        if closed_raw is not None:
+            try:
+                closed = _ts_naive(closed_raw)
+            except (KeyError, TypeError, ValueError):
+                closed = None
+        windows.append((opened, closed))
+
+    if not windows:
+        return 0
+
+    bar_close_offset = pd.Timedelta(minutes=TF_MINUTES.get(base_tf, 1))
+    declines = 0
+    for entry in entries:
+        try:
+            actionable = _ts_naive(entry["time"]) + bar_close_offset
+        except (KeyError, TypeError, ValueError):
+            continue
+        for opened, closed in windows:
+            # closed_at None => still open at audit time: live held from
+            # `opened` through the rest of the session and could not re-enter.
+            if (actionable > opened) if closed is None else (opened < actionable < closed):
+                declines += 1
+                break
+    return declines
+
+
 def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minutes_val, log_info=None,
                         position_window_suppressed=False):
     """Classify the divergence into categories A-H (requires backtest signals).
@@ -4834,6 +4920,7 @@ def compute_signal_parity(
     target_date,
     run_backtests: bool,
     bt_entry_counts: dict | None = None,
+    bt_entry_map: dict | None = None,
 ) -> list[dict]:
     """Per-strategy signal-emission parity (issue #312).
 
@@ -4930,9 +5017,28 @@ def compute_signal_parity(
         # ≥ 0) — both are would-be-but-never-emitted trades explained by an
         # intentional executor fail-safe (late-bucket discard / adverse-selection
         # reject), not a fidelity divergence.
-        expected_but_not_emitted = max(
+        expected_after_marker_evidence = max(
             expected_but_not_emitted_raw - late_bucket_skips - stale_move_rejects, 0
         )
+        # #1481 — position-cap EXPECTED-MISS. A `max_positions=1` seat cannot
+        # enter while it already holds a position, but the signal-only backtest
+        # counterfactual has no such cap, so those signals arrive here as
+        # `expected_but_not_emitted` with NO suppression gate (`top_gate=None`)
+        # and the #982 filing rule auto-files them as Category I. Subtract them
+        # — but only from what the marker-backed subtractions above left. The
+        # clamp keeps the arithmetic auditable (raw - late - stale - poscap =
+        # reported) and stops an over-attribution from swallowing an unrelated,
+        # genuinely-unexplained gap. Never silent: render_signal_parity prints a
+        # mandatory `#1481 position-cap EXPECTED-MISS` attribution line, and the
+        # observed-vs-applied counts land in the JSONL sidecar.
+        position_cap_declines = _count_position_cap_declines(
+            (bt_entry_map or {}).get(sid),
+            pos_map.get(sid, []),
+            _base_timeframe_of_strategy(s),
+            s[12] if len(s) > 12 else None,
+        )
+        position_cap_applied = min(position_cap_declines, expected_after_marker_evidence)
+        expected_but_not_emitted = expected_after_marker_evidence - position_cap_applied
 
         gates_raw = gate_counts.get(sid, {}) if gate_counts else {}
         gates = {k: int(v) for k, v in gates_raw.items() if int(v) > 0}
@@ -5062,6 +5168,13 @@ def compute_signal_parity(
             # #837 — EXPECTED-MISS observability: stale-signal move-rejects also
             # subtracted (raw - late - stale_move = reported).
             "stale_move_rejects": stale_move_rejects,
+            # #1481 — EXPECTED-MISS observability: BT signals a max_positions=1
+            # seat could not take because live held a position at the signal's
+            # bar close. `_declines` is what was OBSERVED, `_applied` is what was
+            # actually subtracted after the residual clamp (raw - late - stale -
+            # position_cap_applied = reported).
+            "position_cap_declines": position_cap_declines,
+            "position_cap_applied": position_cap_applied,
             "broker_rejections": broker_rejections,
             "broker_rejection_reasons": broker_rejection_reasons,
             "emitted_gap_broker_rejected": emitted_gap_broker_rejected,
@@ -5177,6 +5290,30 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                 f"id={r['strategy_id']}(raw={r.get('expected_but_not_emitted_raw', r['expected_but_not_emitted'])}"
                 f"-late={r['late_bucket_skips']}→{r['expected_but_not_emitted']})"
                 for r in sorted(late_rows, key=lambda x: x["strategy_id"])
+            )
+        )
+
+    # #1481 — the position-cap subtraction must never be silent either: name
+    # every seat whose expect_gap was reduced because live PROVABLY held a
+    # position when the signal became actionable, and show both the observed
+    # decline count and the (clamped) amount actually subtracted.
+    poscap_rows = [r for r in non_bench if r.get("position_cap_applied", 0) > 0]
+    if poscap_rows:
+        total_poscap = sum(r["position_cap_applied"] for r in poscap_rows)
+        lines.append(
+            f"  ℹ #1481 position-cap EXPECTED-MISS: subtracted {total_poscap} signal(s) "
+            f"from expect_gap across {len(poscap_rows)} strategy/strategies "
+            "(max_positions=1 seats holding an open position at the signal's bar "
+            "close). Per strategy: "
+            + ", ".join(
+                f"id={r['strategy_id']}("
+                f"raw={r.get('expected_but_not_emitted_raw', r['expected_but_not_emitted'])}"
+                f"-late={r.get('late_bucket_skips', 0)}"
+                f"-stale={r.get('stale_move_rejects', 0)}"
+                f"-poscap={r['position_cap_applied']}"
+                f"→{r['expected_but_not_emitted']}; "
+                f"{r.get('position_cap_declines', 0)} position-cap decline(s) observed)"
+                for r in sorted(poscap_rows, key=lambda x: x["strategy_id"])
             )
         )
 
@@ -6707,11 +6844,17 @@ def main() -> int:
     # so the JSONL sidecar lands even when the rest of the audit later
     # raises (sidecar = primary observability artifact for #312).
     bt_entry_counts: dict[int, int] = {}
+    # #1481 — the parity lane also needs the entry TIMES (not just the count) so
+    # it can attribute a signal to live's position cap. These are the SAME
+    # post-filter entries the classification lane used (risk-gate #761 and
+    # position-window #895 already applied), so nothing is double-counted.
+    bt_entry_map: dict[int, list] = {}
     if args.run_backtests:
         for cat_list in categories.values():
             for item in cat_list:
                 if item.get("bt_entries") is not None:
                     bt_entry_counts[int(item["id"])] = len(item["bt_entries"])
+                    bt_entry_map[int(item["id"])] = item["bt_entries"]
 
     parity_records = compute_signal_parity(
         strats=strats,
@@ -6721,6 +6864,7 @@ def main() -> int:
         target_date=target_date,
         run_backtests=args.run_backtests,
         bt_entry_counts=bt_entry_counts,
+        bt_entry_map=bt_entry_map,
     )
     parity_lines, parity_findings = render_signal_parity(parity_records)
     for line in parity_lines:

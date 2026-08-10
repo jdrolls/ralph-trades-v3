@@ -30,7 +30,50 @@ def healthy_payload(now: str):
             "orphan_fingerprint_event_count": 0,
             "orphan_fingerprint_event_ids": [],
         },
+        "activation": {
+            "contract_since": "2026-08-10T00:00:00Z",
+            "inspected_count": 1,
+            "post_contract_count": 1,
+            "legacy_transitions_excluded": 10,
+            "transitions": [complete_transition()],
+        },
     }
+
+
+ACTIVATION_MODES = (
+    "catalog_report_only", "controller_observe_only", "controller_bounded_write",
+    "controller_full_campaign", "remediation_judge_observe_only", "auto_file",
+    "auto_patch_draft_pr", "auto_merge_classifier_infra", "auto_merge_sim_canary_executor",
+    "full_automatic_rollout",
+)
+
+
+def complete_transition(**overrides):
+    transition = {
+        "id": 11, "mode": "controller_bounded_write",
+        "previous_enabled": False, "new_enabled": True,
+        "states_before_mode_enabled": False,
+        "evidence_keys": ["campaign_health", "captured_at", "git_head", "slo_snapshot", "states_before"],
+        "captured_at": "2026-08-10T14:00:00+00:00", "captured_at_type": "string",
+        "campaign_health_type": "null",
+        "states_before_type": "array", "states_before_length": 10,
+        "states_before_modes": list(ACTIVATION_MODES),
+        "slo_snapshot": {
+            "available": True, "source": "evidence_velocity_campaign_reverse_check_results",
+            "receipt_id": 8, "run_at": "2026-08-10T13:00:00+00:00", "reason": "ok",
+            "failing_checks": [], "status": "healthy",
+        },
+        "slo_receipt": {"id": 8, "run_at": "2026-08-10T13:00:00+00:00",
+                        "status": "healthy", "failing_checks": []},
+    }
+    transition.update(overrides)
+    return transition
+
+
+def activation_check(module, payload, now):
+    return next(check for check in module.evaluate_checks(
+        payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
+    ) if check["id"] == "activation_transitions_record_required_evidence")
 
 
 def no_promotion():
@@ -398,3 +441,373 @@ def test_producer_has_no_money_path_write_statement():
         assert f"INSERT INTO {table}" not in source
         assert f"UPDATE {table}" not in source
         assert f"DELETE FROM {table}" not in source
+
+
+# ── #1100 AC-7: activation transitions must carry the evidence/SLO snapshot ──────────
+# The DB constrains `evidence` only to `jsonb_typeof(evidence) = 'object'`, so '{}' is a
+# legal authority-change receipt. This is the independent half of the contract: it grades
+# what was actually persisted, so a caller that bypasses the CLI is still caught.
+
+
+def test_activation_check_passes_when_every_recent_transition_carries_required_evidence():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    check = activation_check(module, healthy_payload(now.isoformat()), now)
+    assert check["ok"] is True
+    assert check["blocking"] is True
+    assert check["evidence"]["reason"] == "ok"
+    assert check["evidence"]["offending_count"] == 0
+    # The grandfathered backlog is reported, never silently dropped.
+    assert check["evidence"]["legacy_transitions_excluded"] == 10
+
+
+def test_activation_check_names_the_transition_missing_the_slo_snapshot():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    # The exact shape of the five rollback rows on prod: no states_before, no slo_snapshot.
+    payload["activation"]["transitions"] = [{
+        "id": 12, "mode": "controller_bounded_write",
+        "evidence_keys": ["captured_at", "drill", "git_head"],
+        "captured_at": "2026-08-09T14:39:47+00:00", "captured_at_type": "string",
+    }]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert check["evidence"]["reason"] == "transition_evidence_incomplete"
+    assert check["evidence"]["offending_transitions"] == [
+        {"id": 12, "mode": "controller_bounded_write",
+         "missing": ["missing:states_before", "missing:campaign_health", "missing:slo_snapshot"]},
+    ]
+
+
+def test_activation_check_rejects_an_empty_evidence_object():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [{"id": 13, "mode": "auto_file", "evidence_keys": []}]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert check["evidence"]["offending_transitions"][0]["missing"] == [
+        f"missing:{key}" for key in module.ACTIVATION_EVIDENCE_REQUIRED_KEYS
+    ]
+
+
+def test_activation_check_fails_closed_when_the_feeder_payload_is_absent():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    del payload["activation"]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert check["evidence"]["reason"] == "activation_payload_missing"
+
+
+def test_activation_check_treats_unreadable_evidence_keys_as_a_violation():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [{"id": 14, "mode": "auto_file", "evidence_keys": "captured_at"}]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert check["evidence"]["offending_transitions"][0]["missing"][0] == "evidence_keys_unreadable"
+
+
+def test_activation_check_is_vacuously_ok_only_when_no_post_contract_transition_exists():
+    """An empty inspected set is a legitimate pass — but it must SAY the set was empty,
+    so 'zero violations' can never be read as 'the contract is being met'."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = []
+    payload["activation"]["inspected_count"] = 0
+    payload["activation"]["post_contract_count"] = 0
+    check = activation_check(module, payload, now)
+    assert check["ok"] is True
+    assert check["evidence"]["inspected_count"] == 0
+
+
+def test_activation_check_fails_closed_when_the_sample_does_not_cover_the_population():
+    """A bounded sample cannot support a "no violations" verdict. An incomplete
+    transition older than the sample window would otherwise be invisible and the
+    check would read green — the exact silent-cap shape this surface exists to catch."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["post_contract_count"] = 700  # 500-row LIMIT truncated the sample
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert check["evidence"]["reason"] == "transition_sample_truncated"
+    assert check["evidence"]["post_contract_count"] == 700
+
+
+def test_activation_check_fails_closed_when_the_population_count_is_unreadable():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    del payload["activation"]["post_contract_count"]
+    assert activation_check(module, payload, now)["reason" if False else "ok"] is False
+
+
+def test_activation_check_reports_real_violations_ahead_of_truncation():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["post_contract_count"] = 700
+    payload["activation"]["transitions"] = [{"id": 9, "mode": "auto_file", "evidence_keys": []}]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert check["evidence"]["reason"] == "transition_evidence_incomplete"
+
+
+def test_activation_check_rejects_a_forged_green_slo_snapshot_by_value():
+    """The independent half must grade VALUES. A bypass writer that spells all four key
+    names and stores `{available:true, reason:'ok'}` claims SLO health with no receipt."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(
+        slo_snapshot={"available": True, "reason": "ok"},
+    )]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert check["evidence"]["offending_transitions"][0]["missing"] == [
+        "slo_snapshot_source_unrecognised", "slo_snapshot_missing_receipt_id",
+        "slo_snapshot_missing_run_at", "slo_snapshot_missing_failing_checks",
+        "slo_snapshot_run_at_mismatch", "slo_snapshot_status_mismatch",
+        "slo_snapshot_failing_checks_mismatch",
+        "arm_on_unhealthy_slo_evidence_unacknowledged",
+    ]
+
+
+def test_activation_check_accepts_an_honest_unavailable_snapshot_on_a_disarm():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(
+        previous_enabled=True, new_enabled=False, states_before_mode_enabled=True,
+        slo_snapshot={"available": False, "reason": "reverse_check_receipt_stale",
+                      "source": "evidence_velocity_campaign_reverse_check_results"},
+    )]
+    assert activation_check(module, payload, now)["ok"] is True
+
+
+def test_activation_check_rejects_junk_values_behind_correct_key_names():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    for override, expected in (
+        ({"captured_at_type": "boolean", "captured_at": None}, "captured_at_not_timestamp"),
+        ({"captured_at": "someday"}, "captured_at_not_timestamp"),
+        ({"campaign_health_type": "string"}, "campaign_health_not_object_or_null"),
+        ({"states_before_type": "string"}, "states_before_not_array"),
+        ({"states_before_length": 10, "states_before_modes": []}, "states_before_incomplete"),
+        ({"states_before_length": 11}, "states_before_incomplete"),
+        ({"slo_snapshot": "healthy"}, "slo_snapshot_not_object"),
+    ):
+        payload = healthy_payload(now.isoformat())
+        payload["activation"]["transitions"] = [complete_transition(**override)]
+        check = activation_check(module, payload, now)
+        assert check["ok"] is False, override
+        assert expected in check["evidence"]["offending_transitions"][0]["missing"], override
+
+
+def test_activation_check_rejects_a_duplicated_mode_in_states_before():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(
+        states_before_modes=["catalog_report_only"] * 10,
+    )]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "states_before_incomplete" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_activation_check_rejects_a_snapshot_naming_a_receipt_that_does_not_exist():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(slo_receipt=None)]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "slo_snapshot_receipt_not_found" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_activation_check_rejects_a_snapshot_that_contradicts_its_own_receipt():
+    """Every provenance field is writer-supplied. Each is checked against the producer row."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    for receipt_override, expected in (
+        ({"run_at": "2026-08-10T09:00:00+00:00"}, "slo_snapshot_run_at_mismatch"),
+        ({"status": "degraded"}, "slo_snapshot_status_mismatch"),
+        ({"failing_checks": ["ledger_counters_zero"]}, "slo_snapshot_failing_checks_mismatch"),
+    ):
+        payload = healthy_payload(now.isoformat())
+        receipt = {"id": 8, "run_at": "2026-08-10T13:00:00+00:00", "status": "healthy", "failing_checks": []}
+        receipt.update(receipt_override)
+        payload["activation"]["transitions"] = [complete_transition(slo_receipt=receipt)]
+        check = activation_check(module, payload, now)
+        assert check["ok"] is False, receipt_override
+        assert expected in check["evidence"]["offending_transitions"][0]["missing"], receipt_override
+
+
+def test_activation_check_does_not_demand_a_receipt_join_for_an_unavailable_snapshot():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(
+        previous_enabled=True, new_enabled=False, states_before_mode_enabled=True,
+        slo_snapshot={"available": False, "reason": "no_reverse_check_receipt"}, slo_receipt=None,
+    )]
+    assert activation_check(module, payload, now)["ok"] is True
+
+
+DEAD_SLO = {"available": False, "reason": "reverse_check_receipt_stale"}
+
+
+def test_persisted_arm_on_unavailable_slo_evidence_needs_an_acknowledgement():
+    """The independent half mirrors the writer-side asymmetry, or a bypass writer simply
+    persists an arm with an honest-looking 'evidence was unavailable' and walks."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(slo_snapshot=DEAD_SLO, slo_receipt=None)]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "arm_on_unhealthy_slo_evidence_unacknowledged" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_persisted_arm_with_an_attributable_acknowledgement_is_accepted():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(
+        slo_snapshot={**DEAD_SLO, "acknowledged": {
+            "actor": "jdrolls", "reason": "staged drill",
+            "blockers": ["slo_snapshot_unavailable:reverse_check_receipt_stale"]}},
+        slo_receipt=None,
+    )]
+    assert activation_check(module, payload, now)["ok"] is True
+
+
+def test_persisted_arm_acknowledgement_must_name_an_actor_and_a_reason():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    for acknowledged in ({"actor": "", "reason": "drill"}, {"actor": "jdrolls", "reason": "  "}, {"reason": "drill"}):
+        payload = healthy_payload(now.isoformat())
+        payload["activation"]["transitions"] = [complete_transition(
+            slo_snapshot={**DEAD_SLO, "acknowledged": acknowledged}, slo_receipt=None,
+        )]
+        check = activation_check(module, payload, now)
+        assert check["ok"] is False, acknowledged
+        assert "arm_acknowledgement_unattributable" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_persisted_disarm_on_dead_slo_evidence_is_never_faulted():
+    """Negative control on the persisted side: the same evidence that condemns an arm
+    must leave a disarm clean, or the check re-creates the un-rollbackable failure mode."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(
+        previous_enabled=True, new_enabled=False, states_before_mode_enabled=True,
+        slo_snapshot=DEAD_SLO, slo_receipt=None,
+    )]
+    assert activation_check(module, payload, now)["ok"] is True
+
+
+def test_persisted_arm_with_a_failing_blocking_check_needs_an_acknowledgement():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    transition = complete_transition()
+    transition["slo_snapshot"] = {**transition["slo_snapshot"], "failing_checks": ["ledger_counters_zero"]}
+    transition["slo_receipt"] = {**transition["slo_receipt"], "failing_checks": ["ledger_counters_zero"]}
+    payload["activation"]["transitions"] = [transition]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "arm_on_unhealthy_slo_evidence_unacknowledged" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_states_before_must_agree_with_the_ledger_previous_enabled_column():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    # Claims the mode was already enabled while the ledger column says it was not.
+    payload["activation"]["transitions"] = [complete_transition(states_before_mode_enabled=True)]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "states_before_contradicts_previous_enabled" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_states_before_missing_the_transitioned_mode_contradicts_the_ledger():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["activation"]["transitions"] = [complete_transition(states_before_mode_enabled=None)]
+    assert activation_check(module, payload, now)["ok"] is False
+
+
+def test_persisted_arm_on_a_degraded_receipt_needs_an_acknowledgement():
+    """`available:true, status:'degraded', failing_checks:[]` is an arm the writer gate
+    refuses. The persisted grader must refuse it too, or the mirror has a hole."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    transition = complete_transition()
+    transition["slo_snapshot"] = {**transition["slo_snapshot"], "status": "degraded"}
+    transition["slo_receipt"] = {**transition["slo_receipt"], "status": "degraded"}
+    payload["activation"]["transitions"] = [transition]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "arm_on_unhealthy_slo_evidence_unacknowledged" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_persisted_acknowledgement_must_name_the_blockers_it_overrode():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    for acknowledged in ({"actor": "jdrolls", "reason": "drill"},
+                         {"actor": "jdrolls", "reason": "drill", "blockers": []},
+                         {"actor": "jdrolls", "reason": "drill", "blockers": "stale"}):
+        payload = healthy_payload(now.isoformat())
+        payload["activation"]["transitions"] = [complete_transition(
+            slo_snapshot={**DEAD_SLO, "acknowledged": acknowledged}, slo_receipt=None)]
+        check = activation_check(module, payload, now)
+        assert check["ok"] is False, acknowledged
+        assert "arm_acknowledgement_names_no_blockers" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_persisted_green_snapshot_must_cite_a_receipt_that_was_fresh_AT_CAPTURE():
+    """Freshness is judged against the capture moment, so correct history is never
+    faulted — but a writer citing a year-old receipt as green evidence is."""
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    stale_run_at = "2026-07-01T13:00:00+00:00"
+    transition = complete_transition()
+    transition["slo_snapshot"] = {**transition["slo_snapshot"], "run_at": stale_run_at}
+    transition["slo_receipt"] = {**transition["slo_receipt"], "run_at": stale_run_at}
+    payload["activation"]["transitions"] = [transition]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "slo_snapshot_receipt_stale_at_capture" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_persisted_green_snapshot_rejects_a_receipt_that_ran_after_the_capture():
+    module = load_module()
+    now = datetime(2026, 8, 10, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    future = "2026-08-10T20:00:00+00:00"
+    transition = complete_transition()
+    transition["slo_snapshot"] = {**transition["slo_snapshot"], "run_at": future}
+    transition["slo_receipt"] = {**transition["slo_receipt"], "run_at": future}
+    payload["activation"]["transitions"] = [transition]
+    check = activation_check(module, payload, now)
+    assert check["ok"] is False
+    assert "slo_snapshot_receipt_ran_after_capture" in check["evidence"]["offending_transitions"][0]["missing"]
+
+
+def test_an_old_but_correctly_captured_transition_is_never_retroactively_faulted():
+    module = load_module()
+    now = datetime(2026, 9, 30, 15, 0, tzinfo=timezone.utc)  # weeks later
+    payload = healthy_payload("2026-09-30T15:00:00+00:00")
+    assert activation_check(module, payload, now)["ok"] is True

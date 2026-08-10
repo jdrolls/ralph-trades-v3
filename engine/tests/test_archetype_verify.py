@@ -9,6 +9,8 @@ import os
 import re
 import importlib.util
 
+import pytest
+
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _MOD_PATH = os.path.join(_HERE, "..", "..", "scripts", "archetype_verify.py")
@@ -559,15 +561,112 @@ def test_decide_inheritance_none_matched_no_crash():
     assert "own matched 0 < 5" in reason
 
 
-def test_pool_archetype_evidence_lifetime_regimes_arg_raises_pooled_regimes():
-    """#1326 lifetime archetype regime coverage supplements historical seat rows."""
+def test_pool_archetype_evidence_takes_no_lifetime_regimes_floor():
+    """#1095: the key-level lifetime regime floor is GONE and must stay gone.
+
+    #1326 added `pool_archetype_evidence(contribs, lifetime_regimes=N)`, sourced from
+    `MAX(archetype_shadow_verdicts.pooled_regimes)` — the very column this function's
+    return value is written to. That made the floor a self-feeding ratchet: once a value
+    was published it re-floored every later run regardless of the evidence, so neither
+    #1516's recalibration nor #1517's measured-labels-only union could ever correct it
+    down. The predecessor of this test asserted exactly that fail-open as intent.
+
+    Pinned as a SIGNATURE check, not just a behaviour check: a future caller that passes
+    a floor must fail loudly at the call site rather than silently re-arming the ratchet.
+    """
+    import inspect
+
+    params = inspect.signature(av.pool_archetype_evidence).parameters
+    assert list(params) == ["contributors"], (
+        f"pool_archetype_evidence must derive pooled_regimes from contributor evidence "
+        f"alone; got extra parameters {list(params)[1:]}"
+    )
+
     contribs = _contributors(matched_each=10, regimes_each=1, count=3)
-    before = av.pool_archetype_evidence(contribs)
-    after = av.pool_archetype_evidence(contribs, lifetime_regimes=2)
-    assert before["pooled_regimes"] == 1
-    assert before["status"] == "archetype_unverified"
-    assert after["pooled_regimes"] == 2
-    assert after["status"] == "archetype_verified", after["reason"]
+    pooled = av.pool_archetype_evidence(contribs)
+    assert pooled["pooled_regimes"] == 1
+    assert pooled["status"] == "archetype_unverified"
+
+    with pytest.raises(TypeError):
+        av.pool_archetype_evidence(contribs, lifetime_regimes=2)
+
+
+def test_lifetime_evidence_loader_never_reimports_its_own_published_verdict():
+    """#1095: the ratchet's source column must not be read back as an input.
+
+    `pooled_regimes` is a DERIVED VERDICT this module publishes into
+    archetype_shadow_verdicts. Selecting it back out closes a feedback loop in which the
+    gate is satisfied by a number whose contributing evidence can no longer be inspected
+    or invalidated. Per-seat `seat_regimes`/`seat_regime_labels` are measurements and stay.
+    """
+    with open(_MOD_PATH) as f:
+        source = f.read()
+    loader = source.split("def _load_lifetime_evidence")[1].split("\ndef ")[0]
+
+    assert "sv.seat_regimes" in loader, "per-seat measured evidence must still be loaded"
+    assert "sv.seat_regime_labels" in loader, "#1517 label sets must still be loaded"
+    assert "sv.pooled_regimes" not in loader, (
+        "_load_lifetime_evidence must not read back the pooled_regimes verdict it publishes "
+        "(#1095 self-feeding ratchet)"
+    )
+    assert "run_pooled_regimes" not in source
+
+
+def test_lifetime_evidence_returns_pair_evidence_without_a_key_level_floor():
+    """#1095: rotated-out seats still donate (#1326 intent); no key-level floor survives."""
+
+    class _Result:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+    key = "NQ|standard|stop_breakout|wide"
+
+    class _Db:
+        def execute(self, _stmt, _params=None):
+            # One rotated-off pair: modest MEASURED per-seat evidence, but a historical
+            # published pooled verdict of 4. Only the measurement may survive.
+            return _Result([{
+                "archetype_key": key,
+                "live_strategy_id": 41,
+                "winner_key": "w41",
+                "fingerprint": None,
+                "matched": 30, "t0": 0, "t1": 30, "t2": 0,
+                "seat_regimes": 1,
+                # The pre-fix loader aliased MAX(sv.pooled_regimes) AS run_pooled_regimes;
+                # supplying it under that exact alias is what makes this a faithful
+                # mutation check — against the pre-fix build the key-level floor comes
+                # back as 4 off one seat that measured 1.
+                "run_pooled_regimes": 4,
+                "seat_regime_labels": "chop",
+                "ever_verified": 1,
+                "is_inherited": 0,
+            }])
+
+    class _Args:
+        strategy_id = None
+
+    lifetime = av._load_lifetime_evidence(_Db(), _Args)
+
+    assert set(lifetime) == {key}
+    entry = lifetime[key]
+    assert "regimes" not in entry, "key-level lifetime regime floor must not be returned"
+    assert len(entry["pairs"]) == 1
+
+    pair = entry["pairs"][0]
+    assert pair["matched"] == 30 and pair["regimes"] == 1
+    assert pair["regime_labels"] == {"chop"}
+
+    # End to end: the rotated-off pair's MEASURED breadth is credited, the published 4 is not.
+    pooled = av.pool_archetype_evidence(
+        av.merge_lifetime_contributors([], entry["pairs"])
+    )
+    assert pooled["pooled_regimes"] == 1, pooled["reason"]
 
 
 def test_merge_lifetime_contributors_rotated_off_seat_keeps_credit():
@@ -677,10 +776,323 @@ def test_lifetime_evidence_query_scopes_fingerprint_and_joins_live_strategies():
 
 
 def test_latch_requires_positive_divergence_literals():
-    """#1326 latch only opens on explicit fresh divergence evidence."""
+    """#1326 latch only opens on explicit fresh divergence evidence.
+
+    #1521: the gate itself was previously asserted by grepping this module for the literal
+    `and not divergent`, which pinned a source string rather than the rule. The closed-set
+    status pin is kept; the gate is now exercised through `decide_certificate_latch`, so a
+    refactor that preserves behaviour passes and one that widens the revocation set fails.
+    """
     expected_statuses = frozenset({"exec_failed", "quarantined"})
-    with open(_MOD_PATH) as f:
-        source = f.read()
-    expected_gate = "and not divergent"
     assert av.DIVERGENCE_STATUSES == expected_statuses, expected_statuses
-    assert expected_gate in source, expected_gate
+    # No divergence evidence -> the certificate is retained.
+    assert av.decide_certificate_latch(True, "certifying", "archetype_unverified", "r", [])[0] == "latched"
+    # Any divergent contributor -> retention is refused.
+    divergent = [{"live_strategy_id": 1, "winner_id": 2, "seat_t0": 0,
+                  "seat_execution_status": "exec_failed"}]
+    assert av.decide_certificate_latch(
+        True, "certifying", "archetype_unverified", "r", divergent)[0] == "diverged"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #1517 — pooled regime coverage is a UNION of label sets, floored by the old max
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_regime_label_codec_round_trips_and_drops_unknown_literals():
+    """The persisted form is canonical (sorted, deduped) and closed-set."""
+    assert av.encode_regime_labels(["trend", "chop", "trend"]) == "chop,trend"
+    assert av.encode_regime_labels({"low_vol"}) == "low_vol"
+    # Unknown literals are producer bugs, not new evidence — they must not inflate a union.
+    assert av.encode_regime_labels(["news", "banana"]) is None
+    assert av.decode_regime_labels("chop,news,trend") == {"chop", "trend"}
+    # Empty / absent / malformed all degrade to "contributes nothing", never to an exception.
+    assert av.encode_regime_labels([]) is None
+    assert av.encode_regime_labels(None) is None
+    assert av.decode_regime_labels(None) == set()
+    assert av.decode_regime_labels("") == set()
+    assert av.decode_regime_labels(" chop , trend ") == {"chop", "trend"}
+    assert av.decode_regime_labels(12345) == set()
+    # Already-decoded collections are accepted so callers can pass either form.
+    assert av.decode_regime_labels(["chop", "trend"]) == {"chop", "trend"}
+
+
+def test_pooled_regimes_unions_disjoint_single_regime_seats():
+    """THE #1517 DEFECT: three seats each spanning ONE regime, but three DIFFERENT ones.
+
+    Pre-fix, pooled_regimes = max(1,1,1) = 1 and the archetype was blocked forever.
+    The evidence genuinely spans three regimes, so the union reports 3 and it certifies.
+    """
+    contribs = _contributors(matched_each=10, t1_each=10, regimes_each=1, count=3)
+    for contributor, label in zip(contribs, ("low_vol", "high_vol", "trend")):
+        contributor["regime_labels"] = label
+
+    pooled = av.pool_archetype_evidence(contribs)
+
+    assert pooled["pooled_regimes"] == 3, pooled["reason"]
+    assert pooled["pooled_regime_labels"] == "high_vol,low_vol,trend"
+    assert pooled["status"] == "archetype_verified", pooled["reason"]
+
+    # Control: identical evidence WITHOUT persisted labels is still blocked at 1. The fix
+    # does not loosen the gate for unlabelled (pre-migration) evidence.
+    unlabelled = av.pool_archetype_evidence(
+        _contributors(matched_each=10, t1_each=10, regimes_each=1, count=3)
+    )
+    assert unlabelled["pooled_regimes"] == 1
+    assert unlabelled["status"] == "archetype_unverified"
+
+
+def test_pooled_regimes_union_never_undercuts_the_legacy_max_floor():
+    """Monotonicity: max() is retained as a FLOOR so no granted certificate can regress.
+
+    A seat carrying a stale/short label set (count says 3, labels say 1) must still be
+    credited its persisted COUNT — the union corrects an undercount, it never introduces one.
+    """
+    contribs = _contributors(matched_each=10, t1_each=10, regimes_each=3, count=3)
+    contribs[0]["regime_labels"] = "chop"
+    pooled = av.pool_archetype_evidence(contribs)
+    assert pooled["pooled_regimes"] == 3, pooled["reason"]
+
+    # #1095: the count floor is the CONTRIBUTORS' own persisted counts — there is no
+    # key-level lifetime floor above them any more (see
+    # test_pool_archetype_evidence_takes_no_lifetime_regimes_floor).
+    count_floored = av.pool_archetype_evidence(
+        [dict(c, regimes=2, regime_labels="chop") for c in contribs]
+    )
+    assert count_floored["pooled_regimes"] == 2
+
+
+def test_pooled_regimes_union_excludes_zero_matched_and_degraded_seats():
+    """Union obeys the same matched>0 eligibility filter as every other pooled dimension."""
+    contribs = _contributors(matched_each=10, t1_each=10, regimes_each=1, count=3)
+    contribs[0]["regime_labels"] = "low_vol"
+    contribs[1]["regime_labels"] = "low_vol"
+    contribs[2]["regime_labels"] = "low_vol"
+    # A seat with no real-signal evidence must not donate regime breadth.
+    contribs.append({
+        "seat_id": 99, "matched": 0, "t0": 0, "t1": 0, "t2": 0, "regimes": 3,
+        "regime_labels": "chop,high_vol,trend", "execution_status": "execution_verified",
+    })
+
+    pooled = av.pool_archetype_evidence(contribs)
+
+    assert pooled["distinct_seats"] == 3
+    assert pooled["pooled_regimes"] == 1, pooled["reason"]
+    assert pooled["pooled_regime_labels"] == "low_vol"
+    assert pooled["status"] == "archetype_unverified"
+    assert "pooled regimes 1" in pooled["reason"]
+
+
+def test_pooled_regimes_degradation_cannot_manufacture_diversity():
+    """classify_session_regime degrades to `low_vol`, so degraded seats collapse to ONE member."""
+    contribs = _contributors(matched_each=10, t1_each=10, regimes_each=1, count=3)
+    for contributor in contribs:
+        contributor["regime_labels"] = "low_vol"
+    pooled = av.pool_archetype_evidence(contribs)
+    assert pooled["pooled_regimes"] == 1
+    assert pooled["status"] == "archetype_unverified"
+
+
+def test_merge_lifetime_contributors_unions_labels_across_rotation():
+    """#1326 ledger rows carry label identities so rotated-out seats keep donating breadth."""
+    current = [{"id": 1, "winner_id": "w1", "matched": 10, "t0": 0, "t1": 10, "t2": 0,
+                "regimes": 1, "regime_labels": "low_vol",
+                "execution_status": "execution_verified"}]
+    lifetime = [
+        # Same pair, an EARLIER ledger run whose window sat in a different regime.
+        {"live_strategy_id": 1, "winner_id": "w1", "matched": 8, "t0": 0, "t1": 8, "t2": 0,
+         "regimes": 1, "regime_labels": "high_vol", "ever_verified": True, "is_inherited": False},
+        # A rotated-off pair that no longer appears in the current run at all.
+        {"live_strategy_id": 2, "winner_id": "w2", "matched": 10, "t0": 0, "t1": 10, "t2": 0,
+         "regimes": 1, "regime_labels": "trend", "ever_verified": True, "is_inherited": False},
+    ]
+
+    merged = av.merge_lifetime_contributors(current, lifetime)
+    by_seat = {row["seat_id"]: row for row in merged}
+
+    assert by_seat[1]["regime_labels"] == {"high_vol", "low_vol"}
+    assert by_seat[2]["regime_labels"] == {"trend"}
+    assert av.pool_archetype_evidence(merged)["pooled_regimes"] == 3
+
+
+def test_pooled_regime_labels_absent_on_the_pooling_error_path():
+    """The fail-closed except branch still returns the full contract (no KeyError downstream).
+
+    The input must actually RAISE inside the try — a list of junk does not, because the
+    isinstance guards just leave `eligible` empty and it returns down the success path.
+    Iterating a non-iterable is what genuinely reaches the handler.
+    """
+    pooled = av.pool_archetype_evidence(object())
+    assert "pooling error" in pooled["reason"], pooled["reason"]
+    assert pooled["pooled_regimes"] == 0
+    assert pooled["pooled_regime_labels"] is None
+    assert pooled["status"] == "archetype_unverified"
+
+    # And the non-raising junk path still degrades safely, just via the success branch.
+    junk = av.pool_archetype_evidence(["not-a-dict", 7])
+    assert junk["pooled_regimes"] == 0
+    assert junk["pooled_regime_labels"] is None
+    assert junk["status"] == "archetype_unverified"
+
+
+def test_regime_union_cannot_substitute_for_seat_independence():
+    """Review boundary (PR #1518): temporal union across ONE pair's ledger rows is allowed
+    — the lifetime ledger's whole purpose (#1326) is durable evidence, and every counted
+    field already max()es across time — but it must never let a single seat certify.
+
+    `distinct_seats >= 3` and `verified_seats >= 3` are the independence gates; the regime
+    check is a market-CONDITION breadth check and is deliberately orthogonal to them.
+    """
+    lone_seat_many_regimes = [{
+        "seat_id": 1, "winner_id": "w1", "matched": 40, "t0": 0, "t1": 40, "t2": 0,
+        "regimes": 1, "regime_labels": "chop,high_vol,low_vol,trend",
+        "execution_status": "execution_verified",
+    }]
+
+    pooled = av.pool_archetype_evidence(lone_seat_many_regimes)
+
+    assert pooled["pooled_regimes"] == 4           # the regime check alone is satisfied
+    assert pooled["distinct_seats"] == 1
+    assert pooled["verified_seats"] == 1
+    assert pooled["status"] == "archetype_unverified", pooled["reason"]
+    assert "distinct seats" in pooled["reason"] and "verified seats" in pooled["reason"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #1521 — certificate latch vs inheritance: a DELIBERATE, behaviourally-pinned split
+#
+# The #1326 latch can restore "archetype_verified" for a durably-certified key whose
+# live pooled gate now fails, but it runs in _persist_live_archetype_state — AFTER
+# _build_shadow_rows has already decided inheritance against the pre-latch status.
+# The two therefore disagree for a latched-but-ungated key. That divergence is
+# intentional and fail-closed; these tests pin it as a decision rather than an
+# ordering accident. Prior latch coverage grepped the source; these exercise behaviour.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _bench_seat_row(seat_id, winner_id, execution_status="verifying", matched=40, t0=0):
+    """A live_strategies-shaped bench-seat row; all rows here land on ONE archetype key."""
+    return {
+        "id": seat_id,
+        "winner_id": winner_id,
+        "execution_status": execution_status,
+        "inherited_status": None,
+        "edge_status": "edge_validated",
+        "instrument_id": "NQ",
+        "contract_size": 1,
+        "strategy_type_id": "stop_breakout",
+        "parameters": {"sl_ticks": 40},
+        "matched_trades": matched,
+        "t0_count": t0,
+        "t1_count": matched,
+        "t2_count": 0,
+        "regime_buckets_covered": 2,
+        "regime_buckets_seen": "chop,trend",
+        "last_signal_time": None,
+    }
+
+
+def test_certificate_latch_and_inheritance_deliberately_diverge():
+    """The end-to-end latch-plus-candidate case #1521 says did not exist.
+
+    One pooled result feeds both gates. The certificate latches to verified; the fresh
+    same-archetype candidate still lands not_inherited. Both assertions come off the SAME
+    pooled input, so this fails the moment either side is silently re-pointed at the other.
+    """
+    candidate_id = 9001
+    # Two seats only -> distinct_seats 2 < 3 and verified_seats 0 < 3, so the live gate fails
+    # while every OTHER pooled dimension (matched, regimes, t0) is clean. That is exactly the
+    # latch-eligible shape: a previously-certified key with no fresh divergence evidence.
+    seats = [_bench_seat_row(candidate_id, 7001), _bench_seat_row(9002, 7002)]
+    rows, pooled_by_key, skipped = av._build_shadow_rows(seats)
+    assert skipped == 0
+    assert len(pooled_by_key) == 1
+    key, pooled = next(iter(pooled_by_key.items()))
+
+    # Precondition: the live gate genuinely fails, and fails ONLY on seat independence.
+    assert pooled["status"] == "archetype_unverified", pooled["reason"]
+    assert "distinct seats" in pooled["reason"]
+    assert pooled["pooled_t0"] == 0
+
+    # Side A — inheritance, decided on the PRE-LATCH status inside _build_shadow_rows.
+    candidate_row = next(r for r in rows if r["live_strategy_id"] == candidate_id)
+    assert candidate_row["archetype_key"] == key
+    assert candidate_row["archetype_status"] == "archetype_unverified"
+    assert candidate_row["inherited_status"] == "not_inherited"
+    assert candidate_row["inherit_reason"] == "archetype not verified"
+
+    # Side B — the certificate latch, off that same pooled result.
+    outcome, lifecycle, status, reason = av.decide_certificate_latch(
+        True, "certifying", pooled["status"], pooled["reason"],
+        av.divergent_contributors(rows))
+    assert outcome == "latched"
+    assert lifecycle == "certified"
+    assert status == "archetype_verified"
+    assert reason.startswith("latched:")
+    # The pin: certificate says verified, candidate says not_inherited, same input.
+    assert status != candidate_row["archetype_status"]
+
+
+def test_inheritance_is_blocked_only_by_the_pre_latch_status():
+    """The candidate is otherwise fully eligible — the pre-latch status is the sole blocker.
+
+    Without this, the divergence test above could pass for an unrelated reason (a candidate
+    that fails the edge/regime/matched floors anyway), which would make the pin vacuous.
+    """
+    seats = [_bench_seat_row(9001, 7001), _bench_seat_row(9002, 7002)]
+    rows, pooled_by_key, _ = av._build_shadow_rows(seats)
+    pooled = next(iter(pooled_by_key.values()))
+    seat = {
+        "t0": 0,
+        "edge_status": "edge_validated",
+        "execution_status": "verifying",
+        "regimes": 2,
+        "matched": 40,
+    }
+    assert av.decide_inheritance(seat, pooled["status"], False)[0] == "not_inherited"
+    # Feed the post-latch status the certificate would carry and the same seat inherits.
+    assert av.decide_inheritance(seat, "archetype_verified", False)[0] == "inherit_execution_verified"
+
+
+def test_certificate_latch_opens_only_on_positive_divergence_evidence():
+    """#1326: exec_failed / quarantined / t0>0 revoke; anything else keeps the certificate."""
+    clean = [{"live_strategy_id": 1, "winner_id": 2, "seat_t0": 0,
+              "seat_execution_status": "verifying"}]
+    assert av.divergent_contributors(clean) == []
+    assert av.decide_certificate_latch(True, "certifying", "archetype_unverified", "r", [])[0] == "latched"
+
+    for status in sorted(av.DIVERGENCE_STATUSES):
+        contributors = [{"live_strategy_id": 3, "winner_id": 4, "seat_t0": 0,
+                         "seat_execution_status": status}]
+        divergent = av.divergent_contributors(contributors)
+        assert divergent, status
+        outcome, lifecycle, pooled_status, reason = av.decide_certificate_latch(
+            True, "certifying", "archetype_unverified", "gate reason", divergent)
+        assert outcome == "diverged", status
+        # A de-certification must NOT rewrite the verdict the live gate produced.
+        assert lifecycle == "certifying"
+        assert pooled_status == "archetype_unverified"
+        assert "de-certified on new divergence evidence" in reason
+        assert "gate reason" in reason
+
+    fatal_t0 = [{"live_strategy_id": 5, "winner_id": 6, "seat_t0": 1,
+                 "seat_execution_status": "verifying"}]
+    assert av.divergent_contributors(fatal_t0) == fatal_t0
+    assert av.decide_certificate_latch(
+        True, "certifying", "archetype_unverified", "r", fatal_t0)[0] == "diverged"
+
+
+def test_certificate_latch_never_fires_without_a_prior_certification():
+    """The latch may only RESTORE a certificate, never manufacture one."""
+    outcome, lifecycle, status, reason = av.decide_certificate_latch(
+        False, "certifying", "archetype_unverified", "gate reason", [])
+    assert outcome is None
+    assert (lifecycle, status, reason) == ("certifying", "archetype_unverified", "gate reason")
+
+
+def test_certificate_latch_is_a_noop_when_the_live_gate_already_passes():
+    """A passing gate is not a latch — it must not be counted as one."""
+    outcome, lifecycle, status, reason = av.decide_certificate_latch(
+        True, "certified", "archetype_verified", "gate reason", [])
+    assert outcome is None
+    assert (lifecycle, status, reason) == ("certified", "archetype_verified", "gate reason")

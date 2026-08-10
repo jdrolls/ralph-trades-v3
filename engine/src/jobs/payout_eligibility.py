@@ -35,6 +35,18 @@ ELIGIBILITY_UNDETERMINED_ALERT_TYPE = "payout_eligibility_undetermined"
 ELIGIBILITY_STATUS_ALERT_TYPE = "payout_eligibility_status"
 ACTIVATION_ALERT_TYPE = "payout_activation_sla"
 STALL_ALERT_TYPE = "payout_progress_stalled"
+MONITORING_DROPPED_ALERT_TYPE = "payout_monitoring_dropped"
+# `payout_received` is the post-withdrawal status; the whole economic model is repeat
+# payouts (payout_ordinal, payout_split_after), so the account that just paid must stay
+# under the monitor rather than leave it on first success.
+MONITORED_STATUSES = ("pa_active", "funded", "payout_received")
+QUERY_STATUSES = MONITORED_STATUSES + ("eval_passed",)
+# An account may leave the eligibility monitor only for a declared terminal status.
+# Anything else — including a status literal added to prop_farm_accounts_status_check
+# after this line was written — is a silent loss of payout coverage and must alert.
+# Intersect against a declared expected set; never subtract from an allowlist (#1407).
+EXPECTED_EXIT_STATUSES = frozenset({"blown", "closed"})
+COVERAGE_LOOKBACK_DAYS = 10
 QUALIFYING_DAYS_PROXY_FLAG = "qualifying_days_proxy"
 DRAWDOWN_TYPE_MISMATCH_FLAG = "drawdown_type_mismatch"
 ACTIVATION_DATE_MISSING_FLAG = "activation_date_missing"
@@ -142,6 +154,14 @@ class AlertRoute:
     alert_type: str
     severity: str
     subject_id: str
+
+
+@dataclass(frozen=True)
+class DroppedAccount:
+    account_id: int
+    prior_snapshot_date: dt.date
+    current_status: Optional[str]
+    label: Optional[str]
 
 
 def money(value: Any) -> Optional[Decimal]:
@@ -362,7 +382,7 @@ def progress_stall(
 ) -> tuple[bool, Optional[int], int]:
     """Return (stalled, days_since_qualifying_day, observed_recent_days) for a funded account
     whose qualifying-day production has stopped."""
-    if account.status not in {"pa_active", "funded"} or result.verdict == "eligible" or firm_cfg is None:
+    if account.status not in set(MONITORED_STATUSES) or result.verdict == "eligible" or firm_cfg is None:
         return False, None, 0
     minimum = money(firm_cfg.payout_min_day_profit) or Decimal("0")
     rows = tuple(sorted((row for row in daily_pnl if row.date <= today), key=lambda row: row.date))
@@ -413,7 +433,7 @@ def progress_stall_alert(
 
 ACCOUNTS_QUERY = text("""SELECT id, firm, account_name, account_size, drawdown_type, status, current_balance, total_payouts,
  pa_activation_date, first_payout_date, eval_pass_date, activation_cost, balance_updated_at, high_water_mark
- FROM prop_farm_accounts WHERE status IN ('pa_active', 'funded', 'eval_passed') AND (:account_id IS NULL OR id = :account_id) ORDER BY id""")
+ FROM prop_farm_accounts WHERE status = ANY(:statuses) AND (:account_id IS NULL OR id = :account_id) ORDER BY id""")
 PAYOUTS_QUERY = text("SELECT payout_date, amount FROM prop_farm_payouts WHERE account_id = :account_id ORDER BY payout_date")
 LATEST_BALANCE_QUERY = text("""SELECT cash_value, observed_at FROM nt_account_snapshots
  WHERE account_name = :account_name AND cash_value IS NOT NULL
@@ -429,6 +449,14 @@ PRIOR_SNAPSHOT_QUERY = text("""SELECT snapshot_date, verdict, binding_constraint
  FROM payout_eligibility_snapshots
  WHERE account_id = :account_id AND snapshot_date < :today
  ORDER BY snapshot_date DESC LIMIT 1""")
+# Who was evaluated recently, and what is their status now? A LEFT JOIN so an account
+# row deleted outright still surfaces (status NULL) instead of vanishing with its history.
+PRIOR_MONITORED_QUERY = text("""WITH latest AS (
+ SELECT account_id, MAX(snapshot_date) AS snapshot_date FROM payout_eligibility_snapshots
+ WHERE snapshot_date < :today GROUP BY account_id
+) SELECT l.account_id, l.snapshot_date, pfa.status, pfa.firm, pfa.account_name
+ FROM latest l LEFT JOIN prop_farm_accounts pfa ON pfa.id = l.account_id
+ WHERE l.snapshot_date >= :since ORDER BY l.account_id""")
 UPSERT_QUERY = text("""INSERT INTO payout_eligibility_snapshots (account_id, snapshot_date, verdict, withdrawable_amount, payout_ordinal, total_profit, max_day_profit, max_day_date, consistency_ratio, consistency_threshold, qualifying_days, qualifying_days_required, buffer_above_floor, binding_constraint, binding_constraint_detail, next_eligible_date, data_quality_flags) VALUES (:account_id, :snapshot_date, :verdict, :withdrawable_amount, :payout_ordinal, :total_profit, :max_day_profit, :max_day_date, :consistency_ratio, :consistency_threshold, :qualifying_days, :qualifying_days_required, :buffer_above_floor, :binding_constraint, :binding_constraint_detail, :next_eligible_date, :data_quality_flags) ON CONFLICT (account_id, snapshot_date) DO UPDATE SET verdict=EXCLUDED.verdict, withdrawable_amount=EXCLUDED.withdrawable_amount, payout_ordinal=EXCLUDED.payout_ordinal, total_profit=EXCLUDED.total_profit, max_day_profit=EXCLUDED.max_day_profit, max_day_date=EXCLUDED.max_day_date, consistency_ratio=EXCLUDED.consistency_ratio, consistency_threshold=EXCLUDED.consistency_threshold, qualifying_days=EXCLUDED.qualifying_days, qualifying_days_required=EXCLUDED.qualifying_days_required, buffer_above_floor=EXCLUDED.buffer_above_floor, binding_constraint=EXCLUDED.binding_constraint, binding_constraint_detail=EXCLUDED.binding_constraint_detail, next_eligible_date=EXCLUDED.next_eligible_date, data_quality_flags=EXCLUDED.data_quality_flags, computed_at=NOW()""")
 
 
@@ -460,11 +488,56 @@ def json_default(value: Any) -> Any:
 TELEGRAM_MAX_CHARS = 4096  # Telegram sendMessage limit, in UTF-16 code units
 
 
+def _dropped_row_value(row: Any, key: str) -> Any:
+    mapping = getattr(row, "_mapping", row)
+    try: return mapping[key]
+    except TypeError: return getattr(row, key)
+
+
+def detect_dropped_accounts(prior_rows: Iterable[Any], evaluated_ids: set[int]) -> tuple[DroppedAccount, ...]:
+    """Report recently-evaluated accounts that are absent from today's monitored set.
+
+    Silence requires the account's current status to be an explicitly declared
+    terminal exit; every other absence — an unrecognized status literal, a deleted
+    row — is loud by construction rather than by enumeration.
+    """
+    dropped: list[DroppedAccount] = []
+    for row in prior_rows:
+        account_id = int(_dropped_row_value(row, "account_id"))
+        status = _dropped_row_value(row, "status")
+        if account_id in evaluated_ids or status in EXPECTED_EXIT_STATUSES: continue
+        snapshot_date = _date(_dropped_row_value(row, "snapshot_date"))
+        if snapshot_date is None: raise TypeError("prior snapshot_date must be date")
+        firm, account_name = _dropped_row_value(row, "firm"), _dropped_row_value(row, "account_name")
+        label = f"{firm} {account_name}" if firm and account_name else firm or None
+        dropped.append(DroppedAccount(account_id, snapshot_date, status, label))
+    return tuple(sorted(dropped, key=lambda account: account.account_id))
+
+
+def monitoring_dropped_alert(dropped: Iterable[DroppedAccount]) -> Optional[str]:
+    accounts = tuple(sorted(dropped, key=lambda account: account.account_id))
+    if not accounts: return None
+    lines = ["🟠 PAYOUT MONITORING DROPPED — an account left the eligibility monitor"]
+    for account in accounts:
+        name = f"{account.label} (#{account.account_id})" if account.label else f"#{account.account_id}"
+        status = "account removed from prop_farm_accounts" if account.current_status is None else f"status now '{account.current_status}'"
+        lines.append(f"{name}: last evaluated {account.prior_snapshot_date.isoformat()}, {status}")
+    lines.append("Action: confirm this is intended — if the account is still funded it is no longer being checked for payout eligibility.")
+    return "\n".join(lines)
+
+
+def route_monitoring_dropped(dropped: Iterable[DroppedAccount]) -> Optional[AlertRoute]:
+    accounts = tuple(sorted(dropped, key=lambda account: account.account_id))
+    if not accounts: return None
+    return AlertRoute(MONITORING_DROPPED_ALERT_TYPE, "WARNING", ",".join(str(account.account_id) for account in accounts))
+
+
 def should_notify(
     results: list[EligibilityResult], alerts: list[str], stall_alerts: Optional[list[str]] = None,
+    dropped: Iterable[DroppedAccount] = (),
 ) -> bool:
-    """Notify when there is any funded-account result, SLA alert, or stall alert."""
-    return bool(results or alerts or stall_alerts)
+    """Notify on any funded-account result, SLA alert, stall alert, or coverage drop."""
+    return bool(results or alerts or stall_alerts or tuple(dropped))
 
 
 def route_eligibility(results: list[EligibilityResult], transitions: Optional[dict[int, Transition]]) -> Optional[AlertRoute]:
@@ -500,6 +573,7 @@ def build_notifications(
     results: list[EligibilityResult], alerts: list[str], transitions: Optional[dict[int, Transition]] = None,
     labels: Optional[dict[int, str]] = None, sla_account_ids: Optional[list[int]] = None,
     stall_alerts: Optional[list[str]] = None, stall_account_ids: Optional[list[int]] = None,
+    dropped: Optional[Iterable[DroppedAccount]] = None,
 ) -> list[tuple[AlertRoute, str]]:
     notifications: list[tuple[AlertRoute, str]] = []
     eligibility_route = route_eligibility(results, transitions)
@@ -515,6 +589,11 @@ def build_notifications(
     stall_body = "\n".join(stalled)
     if stall_route is not None and stall_body:
         notifications.append((stall_route, stall_body))
+    dropped_rows = tuple(dropped or ())
+    dropped_route = route_monitoring_dropped(dropped_rows)
+    dropped_body = monitoring_dropped_alert(dropped_rows)
+    if dropped_route is not None and dropped_body:
+        notifications.append((dropped_route, dropped_body))
     return notifications
 
 
@@ -630,19 +709,20 @@ def run(args: argparse.Namespace) -> int:
     sla_account_ids: list[int] = []
     stall_alerts: list[str] = []
     stall_account_ids: list[int] = []
+    dropped: tuple[DroppedAccount, ...] = ()
     transitions: dict[int, Transition] = {}; labels: dict[int, str] = {}
     try:
         with get_db() as session:
-            rows = [dict(row._mapping) for row in session.execute(ACCOUNTS_QUERY, {"account_id": args.account_id}).fetchall()]
-            monitored = [row for row in rows if row["status"] in {"pa_active", "funded"}]
+            rows = [dict(row._mapping) for row in session.execute(ACCOUNTS_QUERY, {"account_id": args.account_id, "statuses": list(QUERY_STATUSES)}).fetchall()]
+            monitored = [row for row in rows if row["status"] in set(MONITORED_STATUSES)]
             if args.account_id is None and not monitored:
-                errors += 1; log.error("payout_eligibility_no_monitored_accounts: rows=%d matched the account query but none are pa_active/funded — the payout producer has no subject; a zero-account run would otherwise notify nothing and exit 0", len(rows))
+                errors += 1; log.error("payout_eligibility_no_monitored_accounts: rows=%d matched the account query but none are %s — the payout producer has no subject; a zero-account run would otherwise notify nothing and exit 0", len(rows), "/".join(MONITORED_STATUSES))
             for row in rows:
                 account = snapshot_from_row(row)
                 try:
                     try: cfg = get_firm_config(account.firm, account.account_size) if account.account_size is not None else None
                     except KeyError: cfg = None; log.warning("unknown_firm_config: account_id=%s", account.id)
-                    if account.status in {"pa_active", "funded"}:
+                    if account.status in set(MONITORED_STATUSES):
                         payouts = tuple(PayoutRecord(_date(item._mapping["payout_date"]), money(item._mapping["amount"]) or Decimal("0")) for item in session.execute(PAYOUTS_QUERY, {"account_id": account.id}).fetchall())
                         latest = session.execute(LATEST_BALANCE_QUERY, {"account_name": account.account_name}).fetchone() if account.account_name else None
                         fallback = latest is None
@@ -681,20 +761,33 @@ def run(args: argparse.Namespace) -> int:
                     if alert is not None: alerts.append(alert); sla_account_ids.append(account.id)
                 except Exception as exc:
                     errors += 1; log.exception("account_compute_failed: account_id=%s error=%s", account.id, exc)
+            if args.account_id is None:
+                try:
+                    prior_rows = session.execute(PRIOR_MONITORED_QUERY, {"today": today, "since": today - dt.timedelta(days=COVERAGE_LOOKBACK_DAYS)}).fetchall()
+                    # A detected drop carries its own WARNING alert; it must not also
+                    # increment errors, or #1386's ExecStopPost observer double-alerts
+                    # the same condition at CRITICAL. A failed READ is a real error.
+                    dropped = detect_dropped_accounts(prior_rows, {result.account_id for result in results})
+                except Exception:
+                    errors += 1; log.exception("monitoring_coverage_read_failed")
             if not args.dry_run: session.commit()
     except Exception as exc:
         log.exception("payout_eligibility_fatal_error: %s", exc); return 1
-    if args.json: print(json.dumps({"snapshot_date": today, "results": [asdict(item) for item in results], "activation_sla_alerts": alerts, "progress_stall_alerts": stall_alerts}, default=json_default))
+    if args.json: print(json.dumps({"snapshot_date": today, "results": [asdict(item) for item in results], "activation_sla_alerts": alerts, "progress_stall_alerts": stall_alerts, "monitoring_dropped": [asdict(item) for item in dropped]}, default=json_default))
     else:
         for result in results: print(f"#{result.account_id}: {result.verdict}; withdrawable {format_money(result.withdrawable_amount) if result.withdrawable_amount is not None else 'unknown'}; blocker {result.binding_constraint or 'none'}")
         for alert in alerts: print(alert)
         for alert in stall_alerts: print(alert)
-    if should_notify(results, alerts, stall_alerts) and not args.dry_run:
-        for route, body in build_notifications(results, alerts, transitions, labels, sla_account_ids, stall_alerts, stall_account_ids):
+        for account in dropped:
+            name = f"{account.label} (#{account.account_id})" if account.label else f"#{account.account_id}"
+            status = "account removed from prop_farm_accounts" if account.current_status is None else f"status now '{account.current_status}'"
+            print(f"PAYOUT MONITORING DROPPED {name}: last evaluated {account.prior_snapshot_date.isoformat()}, {status}")
+    if should_notify(results, alerts, stall_alerts, dropped) and not args.dry_run:
+        for route, body in build_notifications(results, alerts, transitions, labels, sla_account_ids, stall_alerts, stall_account_ids, dropped):
             if not send_telegram(body, args.no_telegram, route):
                 errors += 1
-                log.error("payout_eligibility_notification_failed: alert_type=%s results=%d alerts=%d stalls=%d", route.alert_type, len(results), len(alerts), len(stall_alerts))
-    log.info("payout_eligibility_complete: accounts=%d sla_alerts=%d errors=%d", len(results), len(alerts), errors)
+                log.error("payout_eligibility_notification_failed: alert_type=%s results=%d alerts=%d stalls=%d drops=%d", route.alert_type, len(results), len(alerts), len(stall_alerts), len(dropped))
+    log.info("payout_eligibility_complete: accounts=%d sla_alerts=%d dropped=%d errors=%d", len(results), len(alerts), len(dropped), errors)
     return 0 if errors == 0 else 1
 
 

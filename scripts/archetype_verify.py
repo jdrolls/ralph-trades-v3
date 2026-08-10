@@ -42,6 +42,11 @@ if _execution_verify is not None:
     DEFAULT_T1_RATE_THRESHOLD = _execution_verify.DEFAULT_T1_RATE_THRESHOLD
     HARD_MIN_MATCHED = _execution_verify.HARD_MIN_MATCHED
     _expected_contract_qty = _execution_verify._expected_contract_qty
+    # #1517: the persisted regime-label codec. Canonical home is execution_verify (the producer
+    # that writes the column); archetype_verify only reads it back to union across seats.
+    REGIME_LABELS = _execution_verify.REGIME_LABELS
+    encode_regime_labels = _execution_verify.encode_regime_labels
+    decode_regime_labels = _execution_verify.decode_regime_labels
 else:
     # Canonical values live in scripts/execution_verify.py; these fail-safe fallbacks keep
     # pure module import usable if the sibling script cannot be loaded. Surface the
@@ -67,6 +72,31 @@ else:
             return max(int(cs), 1)
         except Exception:
             return 1
+
+    # Keep in sync with execution_verify.REGIME_LABELS / encode_regime_labels /
+    # decode_regime_labels (#1517). Degrading to an empty set here means the union
+    # contributes nothing and pooled_regimes falls back to its pre-#1517 max() — a
+    # strict undercount, never a loosened gate.
+    REGIME_LABELS = ("chop", "high_vol", "low_vol", "trend")
+
+    def encode_regime_labels(labels):
+        try:
+            allowed = set(REGIME_LABELS)
+            seen = {str(label) for label in (labels or []) if str(label) in allowed}
+            return ",".join(sorted(seen)) if seen else None
+        except Exception:
+            return None
+
+    def decode_regime_labels(encoded):
+        try:
+            if encoded is None:
+                return set()
+            allowed = set(REGIME_LABELS)
+            if isinstance(encoded, (list, tuple, set, frozenset)):
+                return {str(item).strip() for item in encoded if str(item).strip() in allowed}
+            return {part.strip() for part in str(encoded).split(",") if part.strip() in allowed}
+        except Exception:
+            return set()
 
 
 # Jonathan explicitly authorized activation on 2026-07-15. Default ON, with a
@@ -315,6 +345,9 @@ def merge_lifetime_contributors(current, lifetime_pairs):
                 "t1": _safe_int(current_row.get("t1")),
                 "t2": _safe_int(current_row.get("t2")),
                 "regimes": _safe_int(current_row.get("regimes")),
+                # #1517: carried as a decoded SET, not the encoded text, so the merge below
+                # can union across the current row and every ledger row for the same pair.
+                "regime_labels": decode_regime_labels(current_row.get("regime_labels")),
                 "execution_status": current_row.get("execution_status"),
                 "inherited_status": current_row.get("inherited_status"),
                 "_current": True,
@@ -329,6 +362,7 @@ def merge_lifetime_contributors(current, lifetime_pairs):
                 row = {
                     "id": key[0], "seat_id": key[0], "winner_id": lifetime_row.get("winner_id", ""),
                     "matched": 0, "t0": 0, "t1": 0, "t2": 0, "regimes": 0,
+                    "regime_labels": set(),
                     "execution_status": "verifying",
                     "inherited_status": "inherited_from_archetype"
                     if lifetime_row.get("is_inherited") else None,
@@ -337,6 +371,12 @@ def merge_lifetime_contributors(current, lifetime_pairs):
                 merged[key] = row
             for field in ("matched", "t0", "t1", "t2", "regimes"):
                 row[field] = max(_safe_int(row.get(field)), _safe_int(lifetime_row.get(field)))
+            # #1517: labels UNION rather than max — the ledger is append-only, so a pair's
+            # historical rows each recorded the labels its own evidence window spanned, and the
+            # pair's true lifetime coverage is their union. Union is monotone, matching the
+            # max() semantics used for the counted fields above.
+            row["regime_labels"] = decode_regime_labels(row.get("regime_labels")) | \
+                decode_regime_labels(lifetime_row.get("regime_labels"))
             if lifetime_row.get("ever_verified") or row.get("execution_status") == "execution_verified":
                 row["execution_status"] = "execution_verified"
         for row in merged.values():
@@ -346,12 +386,15 @@ def merge_lifetime_contributors(current, lifetime_pairs):
         return list(current or [])
 
 
-def pool_archetype_evidence(contributors, lifetime_regimes=0) -> dict:
+def pool_archetype_evidence(contributors) -> dict:
     """Pool persisted per-seat evidence for one archetype.
 
     Pooled sessions are intentionally omitted in shadow phase because no persisted
     per-seat sessions count exists; breadth is covered by at least M distinct seats
     plus each seat's own soak precondition.
+
+    Every pooled dimension is derived from CONTRIBUTOR evidence only. The removed
+    `lifetime_regimes` floor (#1326) is documented at `_load_lifetime_evidence`.
     """
     try:
         rows = contributors or []
@@ -361,9 +404,33 @@ def pool_archetype_evidence(contributors, lifetime_regimes=0) -> dict:
         pooled_t1 = sum(_safe_int(c.get("t1")) for c in eligible)
         pooled_t2 = sum(_safe_int(c.get("t2")) for c in eligible)
         distinct_seats = len(eligible)
+        # #1517: pooled regime coverage is the UNION of the eligible contributors' regime
+        # LABEL SETS, floored by the legacy max-of-counts.
+        #
+        # Before this, `pooled_regimes` was only `max(per-seat counts)` — a max can never
+        # exceed its largest input, so "pooled regimes >= 2" was mathematically identical to
+        # "some SINGLE contributing seat spans >= 2 regimes". That re-imposed at the archetype
+        # layer exactly the seat-level requirement #1174 demoted to a diagnostic ("a single seat
+        # need not span N regimes to have FAITHFUL execution"). Two seats whose evidence windows
+        # sat in a quiet and a volatile stretch respectively genuinely span 2 regimes; the old
+        # computation reported 1.
+        #
+        # Keeping max() as a FLOOR makes the correction provably monotone: any single seat's
+        # label set is a subset of the union, and pre-#1517 evidence carries no labels at all
+        # (contributing zero union members), so this can only ever RAISE pooled_regimes. No
+        # already-granted certificate can regress, and the gate does not loosen retroactively —
+        # it becomes correct as labelled evidence lands.
+        #
+        # Union is taken over `eligible` (matched > 0) only, matching every other pooled
+        # dimension's eligibility filter: a seat with no matched trades contributed no
+        # real-signal evidence and must not contribute regime breadth either.
+        pooled_regime_labels = set()
+        for contributor in eligible:
+            if isinstance(contributor, dict):
+                pooled_regime_labels |= decode_regime_labels(contributor.get("regime_labels"))
         pooled_regimes = max(
             max((_safe_int(c.get("regimes")) for c in eligible), default=0),
-            _safe_int(lifetime_regimes),
+            len(pooled_regime_labels),
         )
         # Check t0 over ALL contributors, not just the matched>0 `eligible` set (code-reviewer
         # hardening): a future producer that records t0>0 with matched==0 must still block the
@@ -412,6 +479,9 @@ def pool_archetype_evidence(contributors, lifetime_regimes=0) -> dict:
             "pooled_t1": pooled_t1,
             "pooled_t2": pooled_t2,
             "pooled_regimes": pooled_regimes,
+            # Diagnostic only — the identities behind the count, so an operator reading a
+            # verdict can see WHICH regimes the pooled evidence spans, not just how many.
+            "pooled_regime_labels": encode_regime_labels(pooled_regime_labels),
             "distinct_seats": distinct_seats,
             "every_contributor_t0_zero": every_contributor_t0_zero,
             "pooled_t1_rate": pooled_t1_rate,
@@ -426,6 +496,7 @@ def pool_archetype_evidence(contributors, lifetime_regimes=0) -> dict:
             "pooled_t1": 0,
             "pooled_t2": 0,
             "pooled_regimes": 0,
+            "pooled_regime_labels": None,
             "distinct_seats": 0,
             "every_contributor_t0_zero": False,
             "pooled_t1_rate": 0.0,
@@ -492,6 +563,66 @@ def decide_demotion(seat, pnl_gap_threshold=DEMOTE_PNL_GAP_THRESHOLD):
         return (None, f"decide_demotion error: {exc}")
 
 
+def divergent_contributors(contributors):
+    """#1326 fresh-divergence evidence: a contributor carrying a fatal t0 or a failed seat status.
+
+    Extracted pure (#1521) so the certificate-latch decision can be exercised by a behavioural
+    test instead of asserted by grepping this file's source.
+    """
+    return [
+        c for c in contributors
+        if _safe_int(c.get("seat_t0")) > 0
+        or str(c.get("seat_execution_status") or "") in DIVERGENCE_STATUSES
+    ]
+
+
+def decide_certificate_latch(pre_ever_certified, lifecycle, pooled_status, pooled_reason, divergent):
+    """#1326 certificate-durability decision, extracted pure for #1521.
+
+    Returns ``(outcome, lifecycle, status, reason)`` where ``outcome`` is ``"latched"``,
+    ``"diverged"``, or ``None`` when the certificate state is untouched. Only a key that was
+    ALREADY certified and whose live pooled gate now fails is eligible: absent fresh divergence
+    the certificate latches (certification is durable), and with fresh divergence it de-certifies.
+
+    **This deliberately does NOT feed `decide_inheritance` (#1521).** The two gates answer
+    different questions and are kept apart on purpose:
+
+    - the latch asks *"may this archetype KEEP a certificate it already earned?"* — durable, and
+      only positive divergence evidence revokes it;
+    - `decide_inheritance` asks *"may a NEW seat skip its own execution proof?"* — which grants
+      execution-verified status without full per-seat evidence, so it is answered against the
+      CURRENT pooled gate, never against a historical latch.
+
+    The consequence is intentional and fail-closed: a latched-but-ungated archetype keeps its
+    certificate while new same-archetype candidates land ``not_inherited``. That is a withheld
+    promotion, never a false one. `test_certificate_latch_and_inheritance_deliberately_diverge`
+    pins the divergence so it stays a decision rather than an accident.
+    """
+    if pre_ever_certified and lifecycle != "certified":
+        if not divergent:
+            return (
+                "latched",
+                "certified",
+                "archetype_verified",
+                "latched: #1326 certification is durable — no new divergence evidence "
+                "(no contributor with t0>0 or exec_failed/quarantined). "
+                "Current pooled gate result retained for audit: " + pooled_reason,
+            )
+        return (
+            "diverged",
+            lifecycle,
+            pooled_status,
+            "de-certified on new divergence evidence: "
+            + "; ".join(
+                f"seat {c.get('live_strategy_id')} winner {c.get('winner_id')} "
+                f"status={c.get('seat_execution_status')} t0={_safe_int(c.get('seat_t0'))}"
+                for c in divergent
+            )
+            + " | " + pooled_reason,
+        )
+    return (None, lifecycle, pooled_status, pooled_reason)
+
+
 def _params_from_row(row):
     try:
         params = _row_get(row, "parameters")
@@ -550,7 +681,7 @@ def _load_seats(db, args):
             "SELECT ls.id, ls.execution_status, ls.inherited_status, ls.contract_size, ls.winner_id, "
             "w.edge_status, w.strategy_type_id, w.instrument_id, w.parameters, "
             "ls.matched_trades, ls.t0_count, ls.t1_count, ls.t2_count, "
-            "ls.regime_buckets_covered, ls.last_signal_time "
+            "ls.regime_buckets_covered, ls.regime_buckets_seen, ls.last_signal_time "
             "FROM live_strategies ls "
             "JOIN winners w ON ls.winner_id = w.id "
             "WHERE " + " AND ".join(where) + " "
@@ -561,7 +692,42 @@ def _load_seats(db, args):
 
 
 def _load_lifetime_evidence(db, args):
-    """Load fingerprint-scoped, append-only evidence for lifetime archetype pooling."""
+    """Load fingerprint-scoped, append-only evidence for lifetime archetype pooling.
+
+    Returns per-archetype PAIR evidence only. #1326 additionally returned a key-level
+    `regimes` floor computed as `MAX(archetype_shadow_verdicts.pooled_regimes)`, which
+    `pool_archetype_evidence` applied under its own union. That floor was removed because
+    it was a closed feedback loop, not evidence:
+
+      pool_archetype_evidence() publishes pooled_regimes
+        -> _insert_shadow_rows writes it to archetype_shadow_verdicts.pooled_regimes
+        -> this loader reads it back as the next run's floor
+        -> pool_archetype_evidence() republishes at least that value
+
+    Because the floor was a `max()` over the same column the function had written, once a
+    value was reached it re-fed itself every run and was monotone non-decreasing and
+    INDEPENDENT OF THE UNDERLYING EVIDENCE. It could not fall back when the evidence was
+    later corrected away — which is exactly what #1516 (per-instrument regime calibration)
+    and #1517 (measured-labels-only union) were built to do. Both corrections were
+    silently un-appliable to any archetype that had already ratcheted.
+
+    Two independent leaks, both closed by the removal:
+
+    1. Provenance. `pooled_regimes` is a DERIVED VERDICT, not a measurement. Re-importing
+       it means the gate is satisfied by a number whose contributing evidence can no
+       longer be inspected, re-classified, or invalidated.
+    2. Eligibility. The floor was keyed per ARCHETYPE, so it bypassed the `matched > 0`
+       filter that every other pooled dimension applies. A seat with no real-signal
+       evidence must not donate regime breadth (pinned by
+       test_pooled_regimes_union_excludes_zero_matched_and_degraded_seats); the key-level
+       floor was the one path around that rule.
+
+    #1326's actual intent — a rotated-out seat keeps donating its evidence — is unaffected
+    and is served by the PAIR path below: every ledger pair is merged into the contributor
+    set by merge_lifetime_contributors, so its persisted `seat_regimes` count and (since
+    #1517) its `seat_regime_labels` set are pooled under the normal eligibility filter.
+    The floor was redundant for legitimate evidence and load-bearing only for the ratchet.
+    """
     try:
         from sqlalchemy import text
 
@@ -589,11 +755,17 @@ def _load_lifetime_evidence(db, args):
             "MAX(COALESCE(sv.seat_t1, 0)) AS t1, "
             "MAX(COALESCE(sv.seat_t2, 0)) AS t2, "
             "MAX(COALESCE(sv.seat_regimes, 0)) AS seat_regimes, "
-            "MAX(COALESCE(sv.pooled_regimes, 0)) AS run_pooled_regimes, "
+            # #1517: seat_regime_labels joins the GROUP BY key rather than being aggregated.
+            # There is no dialect-portable set-union aggregate (string_agg vs group_concat),
+            # and the dialect sniff was rejected for the reason stated above, so the label
+            # column is grouped instead and the Python reducer below unions the resulting
+            # per-label-string rows. Every counted field is reduced with max() across all rows
+            # for the same pair, so the finer grouping leaves those values bit-identical.
+            "COALESCE(sv.seat_regime_labels, '') AS seat_regime_labels, "
             f"{ever_verified} AS ever_verified, {is_inherited} AS is_inherited "
             "FROM archetype_shadow_verdicts sv "
             "LEFT JOIN live_strategies ls ON ls.id = sv.live_strategy_id" + where + " "
-            "GROUP BY 1, 2, 3, 4"
+            "GROUP BY 1, 2, 3, 4, sv.seat_regime_labels"
         ), params).mappings().all()
         lifetime = {}
         for source in result:
@@ -603,11 +775,12 @@ def _load_lifetime_evidence(db, args):
             fingerprint = _row_get(source, "fingerprint")
             if fingerprint is not None and fingerprint != derive_execution_fingerprint(key):
                 continue
-            entry = lifetime.setdefault(key, {"pairs": {}, "regimes": 0})
+            entry = lifetime.setdefault(key, {"pairs": {}})
             pair_key = (_row_get(source, "live_strategy_id"), _row_get(source, "winner_key", ""))
             pair = entry["pairs"].setdefault(pair_key, {
                 "live_strategy_id": pair_key[0], "winner_id": pair_key[1],
                 "matched": 0, "t0": 0, "t1": 0, "t2": 0, "regimes": 0,
+                "regime_labels": set(),
                 "ever_verified": False, "is_inherited": False,
             })
             for field, source_field in (
@@ -615,11 +788,13 @@ def _load_lifetime_evidence(db, args):
                 ("t2", "t2"), ("regimes", "seat_regimes"),
             ):
                 pair[field] = max(_safe_int(pair[field]), _safe_int(_row_get(source, source_field)))
+            # #1517: union the label sets this pair recorded across every ledger run.
+            pair["regime_labels"] = decode_regime_labels(pair.get("regime_labels")) | \
+                decode_regime_labels(_row_get(source, "seat_regime_labels"))
             pair["ever_verified"] = pair["ever_verified"] or bool(_row_get(source, "ever_verified"))
             pair["is_inherited"] = pair["is_inherited"] or bool(_row_get(source, "is_inherited"))
-            entry["regimes"] = max(entry["regimes"], _safe_int(_row_get(source, "run_pooled_regimes")))
         return {
-            key: {"pairs": list(entry["pairs"].values()), "regimes": entry["regimes"]}
+            key: {"pairs": list(entry["pairs"].values())}
             for key, entry in lifetime.items()
         }
     except Exception as exc:
@@ -766,6 +941,7 @@ def _build_shadow_rows(seats, lifetime_by_key=None):
             t1 = _safe_int(_row_get(seat, "t1_count"))
             t2 = _safe_int(_row_get(seat, "t2_count"))
             regimes = _safe_int(_row_get(seat, "regime_buckets_covered"))
+            regime_labels = decode_regime_labels(_row_get(seat, "regime_buckets_seen"))
             seat_record = {
                 "id": _row_get(seat, "id"),
                 "winner_id": _row_get(seat, "winner_id"),
@@ -782,6 +958,7 @@ def _build_shadow_rows(seats, lifetime_by_key=None):
                 "t1": t1,
                 "t2": t2,
                 "regimes": regimes,
+                "regime_labels": regime_labels,
                 "last_signal_time": _row_get(seat, "last_signal_time"),
             }
             seat_records.append(seat_record)
@@ -795,9 +972,7 @@ def _build_shadow_rows(seats, lifetime_by_key=None):
         try:
             lifetime = (lifetime_by_key or {}).get(key) or {}
             merged = merge_lifetime_contributors(groups.get(key, []), lifetime.get("pairs", []))
-            pooled_by_key[key] = pool_archetype_evidence(
-                merged, lifetime_regimes=lifetime.get("regimes", 0)
-            )
+            pooled_by_key[key] = pool_archetype_evidence(merged)
         except Exception as exc:
             print(f"WARN: archetype_verify lifetime pooling failed for {key}; using current-run evidence: {exc}")
             pooled_by_key[key] = pool_archetype_evidence(groups.get(key, []))
@@ -806,6 +981,14 @@ def _build_shadow_rows(seats, lifetime_by_key=None):
         try:
             pooled = pooled_by_key.get(seat["archetype_key"], pool_archetype_evidence([]))
             gold_gated = seat["instrument_root"] in GOLD_GATED_ROOTS
+            # #1521: `pooled["status"]` here is the PRE-LATCH gate result — the #1326 certificate
+            # latch runs later, in _persist_live_archetype_state, and can restore
+            # "archetype_verified" for a durably-certified key whose live gate now fails. Passing
+            # the pre-latch status is DELIBERATE, not an ordering accident: inheritance grants a
+            # new seat execution-verified status without its own full proof, so it is gated on
+            # CURRENT pooled evidence rather than on a historical certificate. The divergence is
+            # fail-closed (a withheld promotion, never a false one) and is pinned by
+            # test_certificate_latch_and_inheritance_deliberately_diverge.
             inherited_status, inherit_reason = decide_inheritance(seat, pooled.get("status"), gold_gated)
             seat_matched = _safe_int(seat.get("matched"))
             seat_t1_rate = (_safe_int(seat.get("t1")) / seat_matched) if seat_matched > 0 else 0.0
@@ -827,6 +1010,11 @@ def _build_shadow_rows(seats, lifetime_by_key=None):
                     "pooled_t2": pooled["pooled_t2"],
                     "pooled_regimes": pooled["pooled_regimes"],
                     "distinct_seats": pooled["distinct_seats"],
+                    # #1517: the seat's own label identities, persisted into the append-only
+                    # ledger so a rotated-out seat's regime evidence survives its row being
+                    # disabled — the whole point of the lifetime ledger (#1326). Without this,
+                    # _load_lifetime_evidence could union nothing across rotation.
+                    "seat_regime_labels": encode_regime_labels(seat.get("regime_labels")),
                     "pooled_t1_rate": pooled["pooled_t1_rate"],
                     "archetype_status": pooled["status"],
                     "seat_matched": seat_matched,
@@ -860,13 +1048,15 @@ def _insert_shadow_rows(db, rows, run_at=None):
         "live_strategy_id, winner_id, instrument_root, entry_mechanic, bracket_band, contract_scale, "
         "pooled_matched, pooled_t0, pooled_t1, pooled_t2, pooled_regimes, distinct_seats, pooled_t1_rate, "
         "archetype_status, seat_matched, seat_t0, seat_t1, seat_t2, seat_regimes, seat_t1_rate, seat_execution_status, "
-        "seat_edge_status, inherited_status, inherit_reason, gold_gated, soak_outcome"
+        "seat_edge_status, inherited_status, inherit_reason, gold_gated, soak_outcome, "
+        "seat_regime_labels"
         ") VALUES ("
         ":run_at, :archetype_key, :key_schema_version, :execution_fingerprint, :fingerprint_schema_version, "
         ":live_strategy_id, :winner_id, :instrument_root, :entry_mechanic, :bracket_band, :contract_scale, "
         ":pooled_matched, :pooled_t0, :pooled_t1, :pooled_t2, :pooled_regimes, :distinct_seats, :pooled_t1_rate, "
         ":archetype_status, :seat_matched, :seat_t0, :seat_t1, :seat_t2, :seat_regimes, :seat_t1_rate, :seat_execution_status, "
-        ":seat_edge_status, :inherited_status, :inherit_reason, :gold_gated, :soak_outcome"
+        ":seat_edge_status, :inherited_status, :inherit_reason, :gold_gated, :soak_outcome, "
+        ":seat_regime_labels"
         ")"
     )
     for row in rows:
@@ -979,32 +1169,15 @@ def _persist_live_archetype_state(db, rows, pooled_by_key, run_at):
             "SELECT 1 FROM archetype_certificate_events WHERE certificate_id=:certificate_id "
             "AND resulting_lifecycle='certified' LIMIT 1"
         ), {"certificate_id": prior_certificate["id"]}).scalar())
-        divergent = [
-            c for c in contributors
-            if _safe_int(c.get("seat_t0")) > 0
-            or str(c.get("seat_execution_status") or "") in DIVERGENCE_STATUSES
-        ]
-        latched = pre_ever_certified and lifecycle != "certified" and not divergent
-        if latched:
-            lifecycle = "certified"
-            pooled_status = "archetype_verified"
-            reason = (
-                "latched: #1326 certification is durable — no new divergence evidence "
-                "(no contributor with t0>0 or exec_failed/quarantined). "
-                "Current pooled gate result retained for audit: " + pooled["reason"]
-            )
-            counts["latched"] += 1
-        elif pre_ever_certified and lifecycle != "certified" and divergent:
-            counts["diverged"] += 1
-            reason = (
-                "de-certified on new divergence evidence: "
-                + "; ".join(
-                    f"seat {c.get('live_strategy_id')} winner {c.get('winner_id')} "
-                    f"status={c.get('seat_execution_status')} t0={_safe_int(c.get('seat_t0'))}"
-                    for c in divergent
-                )
-                + " | " + pooled["reason"]
-            )
+        divergent = divergent_contributors(contributors)
+        # #1521: the latch mutates the CERTIFICATE state written below. It deliberately runs
+        # AFTER _build_shadow_rows has already decided inheritance against the pre-latch pooled
+        # status — see decide_certificate_latch's docstring for why the two gates stay apart.
+        outcome, lifecycle, pooled_status, reason = decide_certificate_latch(
+            pre_ever_certified, lifecycle, pooled["status"], pooled["reason"], divergent)
+        latched = outcome == "latched"
+        if outcome:
+            counts[outcome] += 1
         db.execute(upsert, {
             "key": key, "status": pooled_status, "matched": pooled["pooled_matched"],
             "t0": pooled["pooled_t0"], "regimes": pooled["pooled_regimes"],

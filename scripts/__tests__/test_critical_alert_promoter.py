@@ -336,6 +336,168 @@ class PrecedenceTests(unittest.TestCase):
         self.assertEqual(len(github.created), 1)
 
 
+# ─── Exclusion gate (#1447 face 1, the #1312 half) ─────────────────────────
+
+
+# The exact production row #1447 named: PR #1341's deliberate OnFailure= probe,
+# CRITICAL, unacknowledged, filed through the generic notify-unit-failure.sh
+# handler. Confirmed present in ralph-live `alert_fires` on 2026-08-10.
+PROBE_TYPE = "unit_failure"
+PROBE_SUBJECT = "ralph-1341-onfailure-probe.service"
+# Same alert_type, real incident — the row that proves the gate is keyed on the
+# subject and did NOT blind the routine to genuine unit failures.
+REAL_UNIT_SUBJECT = "ralph-sunday-ibkr-backfill.service"
+
+
+class ExclusionGateTests(unittest.TestCase):
+    def test_deliberate_onfailure_probe_is_not_filed_by_default(self):
+        """The #1447 regression: a probe made to fail earned a P1 issue."""
+        conn = FakeConn(rows=[fire(PROBE_TYPE, PROBE_SUBJECT)])
+        github = FakeGitHub()
+
+        summary = cap.run(conn, github, now=NOW, limit=10)
+
+        self.assertEqual(github.created, [], "a deliberate probe must never be filed")
+        self.assertEqual(summary.filed, 0)
+        self.assertEqual(summary.candidates, 1, "it is still SELECTED, just not filed")
+        self.assertEqual(summary.skipped_excluded, 1)
+
+    def test_a_real_unit_failure_of_the_same_type_still_files(self):
+        """Excluding by subject, not by type — otherwise this gate hides incidents."""
+        conn = FakeConn(rows=[fire(PROBE_TYPE, REAL_UNIT_SUBJECT)])
+        github = FakeGitHub()
+
+        summary = cap.run(conn, github, now=NOW, limit=10)
+
+        self.assertEqual(summary.filed, 1)
+        self.assertEqual(summary.skipped_excluded, 0)
+        self.assertIn(REAL_UNIT_SUBJECT, github.created[0]["title"])
+
+    def test_the_routine_never_files_an_issue_about_itself(self):
+        conn = FakeConn(rows=[fire("critical-alert-promoter", "wrapper")])
+        github = FakeGitHub()
+
+        summary = cap.run(conn, github, now=NOW, limit=10)
+
+        self.assertEqual(github.created, [])
+        self.assertEqual(summary.skipped_excluded, 1)
+
+    def test_excluded_candidates_consume_no_limit_and_no_gh_writes(self):
+        """An excluded key must not push a real incident past --limit."""
+        rows = [fire(PROBE_TYPE, PROBE_SUBJECT, ago_hours=25)]
+        rows += [fire(f"real-{i}", f"subj-{i}", ago_hours=26 + i) for i in range(2)]
+        conn = FakeConn(rows=rows)
+        github = FakeGitHub()
+
+        summary = cap.run(conn, github, now=NOW, limit=2)
+
+        self.assertEqual(summary.filed, 2, "both real incidents fit under --limit 2")
+        self.assertEqual(summary.deferred_by_limit, 0)
+        self.assertEqual(summary.skipped_excluded, 1)
+        self.assertNotIn(
+            PROBE_SUBJECT, "".join(c["title"] for c in github.created)
+        )
+
+    def test_an_all_excluded_window_never_touches_github(self):
+        conn = FakeConn(rows=[fire(PROBE_TYPE, PROBE_SUBJECT)])
+
+        class ExplodingGitHub(FakeGitHub):
+            def list_open_issues(self):  # pragma: no cover - must not run
+                raise AssertionError("gh must not be called when nothing is actionable")
+
+        summary = cap.run(conn, ExplodingGitHub(), now=NOW, limit=10)
+        self.assertEqual(summary.skipped_excluded, 1)
+        self.assertEqual(summary.filed, 0)
+
+    def test_dispositions_sum_back_to_the_selected_count(self):
+        """`candidates` stays the raw selection, so no drop can hide in the gap."""
+        conn = FakeConn(
+            rows=[
+                fire(PROBE_TYPE, PROBE_SUBJECT),
+                fire("tracked", "s"),
+                fire("fresh", "s"),
+            ]
+        )
+        github = FakeGitHub(issues=[critical_issue(1400, "tracked", "s")])
+
+        s = cap.run(conn, github, now=NOW, limit=10)
+
+        self.assertEqual(s.candidates, 3)
+        self.assertEqual(
+            s.filed + s.commented + s.skipped_tracked + s.skipped_noted
+            + s.skipped_excluded + s.deferred_by_limit,
+            s.candidates,
+        )
+        self.assertIn("skipped_excluded=1", s.line())
+
+
+class ExcludedReasonUnitTests(unittest.TestCase):
+    """The gate is a pure function, so its contract is provable without a DB."""
+
+    def test_returns_none_for_an_ordinary_incident(self):
+        self.assertIsNone(cap.excluded_reason("engine_failure", "ralph-engine.service"))
+
+    def test_matches_regardless_of_case_on_both_fields(self):
+        self.assertIsNotNone(cap.excluded_reason("CRITICAL-ALERT-PROMOTER", "wrapper"))
+        self.assertIsNotNone(cap.excluded_reason("unit_failure", PROBE_SUBJECT.upper()))
+
+    def test_glob_case_folding_does_not_depend_on_the_host_filesystem(self):
+        """fnmatchcase on pre-lowered operands — fnmatch() would differ Mac vs Linux."""
+        self.assertIsNotNone(
+            cap.excluded_reason(
+                "t", "RALPH-9-ONFAILURE-PROBE.SERVICE",
+                exclude_subject_patterns=("*-OnFailure-Probe.service",),
+            )
+        )
+
+    def test_alert_type_match_is_exact_not_a_substring(self):
+        self.assertIsNone(
+            cap.excluded_reason("critical-alert-promoter-downstream", "s")
+        )
+
+    def test_empty_exclusion_sets_let_everything_through(self):
+        self.assertIsNone(
+            cap.excluded_reason(
+                PROBE_TYPE, PROBE_SUBJECT,
+                exclude_alert_types=(), exclude_subject_patterns=(),
+            )
+        )
+
+    def test_blank_entries_are_ignored_rather_than_matching_everything(self):
+        self.assertIsNone(
+            cap.excluded_reason(
+                "anything", "any-subject",
+                exclude_alert_types=("", "   "), exclude_subject_patterns=("", "  "),
+            )
+        )
+
+    def test_reason_names_the_field_that_matched(self):
+        self.assertIn("subject_id", cap.excluded_reason(PROBE_TYPE, PROBE_SUBJECT))
+        self.assertIn(
+            "alert_type", cap.excluded_reason("critical-alert-promoter", "wrapper")
+        )
+
+
+class ExclusionCliTests(unittest.TestCase):
+    def test_flags_default_to_none_so_main_can_tell_unset_from_cleared(self):
+        args = cap.build_parser().parse_args([])
+        self.assertIsNone(args.exclude_alert_type)
+        self.assertIsNone(args.exclude_subject)
+
+    def test_flags_are_repeatable(self):
+        args = cap.build_parser().parse_args(
+            ["--exclude-subject", "a*", "--exclude-subject", "b*", "--exclude-alert-type", "t"]
+        )
+        self.assertEqual(args.exclude_subject, ["a*", "b*"])
+        self.assertEqual(args.exclude_alert_type, ["t"])
+
+    def test_defaults_match_the_repeat_alert_killer_self_exclusion_convention(self):
+        self.assertEqual(cap.DEFAULT_EXCLUDE_ALERT_TYPES, ("critical-alert-promoter",))
+        self.assertEqual(
+            cap.DEFAULT_EXCLUDE_SUBJECT_PATTERNS, ("*-onfailure-probe.service",)
+        )
+
+
 # ─── --limit ───────────────────────────────────────────────────────────────
 
 

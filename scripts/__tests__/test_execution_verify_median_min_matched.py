@@ -38,7 +38,11 @@ def test_at_floor_breach_fails_with_pre_1393_wording():
     assert reason == (
         "exec_failed: median entry fill delta +9.00 ticks exceeds +/-8.00 band over "
         "20 matched trade(s) — consistent adverse fill drift (P&L-orthogonal fidelity; "
-        "entry +9.00t exit +0.00t; bracket_flips 0; not excluded)"
+        # #1523 appends the wider bracket-outcome divergence summary next to the flip summary,
+        # on EVERY fill-delta verdict string. Rendered even at zero so a reader can tell
+        # "measured, none found" from "not measured" — the same reason the flip count is.
+        "entry +9.00t exit +0.00t; bracket_flips 0; not excluded; "
+        "bracket_divergent 0; not excluded)"
     )
 
 

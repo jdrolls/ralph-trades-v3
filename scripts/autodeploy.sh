@@ -35,7 +35,7 @@
 #   - ralph-live (money path): pull + SHA-assert. DEFAULT = hot-reload, NO
 #     restart (executor hot-reloads strategy config from DB within 60s —
 #     knowledge_executor_hot_reload_60s). Restart ONLY with --allow-restart AND
-#     ALL of: inside a CME-maintenance / weekend safe window, DB flat, CrossTrade
+#     ALL of: outside NY regular trading hours (08:30-15:00 CT Mon-Fri), DB flat, CrossTrade
 #     copier live-and-flat (NOT []-on-degraded, knowledge_652_copier_liveness_probe),
 #     zero working orders. Otherwise exit 42 (queued) with the blocking reason.
 #
@@ -296,29 +296,43 @@ fmt_epoch() {
     || TZ='America/Chicago' date -r "$epoch" +"$fmt" 2>/dev/null
 }
 
-# window_safe_at <epoch> — 0 if the CME/Globex account is in a safe restart
-# window at <epoch> (CT): the daily maintenance break (16:00–16:59 CT Sun–Thu
-# evenings, i.e. Mon–Thu top-of-session halt) OR the weekend (Fri 16:00 CT →
-# Sun 17:00 CT). A single "market closed" boolean is wrong for Globex — this is
-# per-session aware.
+# window_safe_at <epoch> — 0 if <epoch> is OUTSIDE New York regular trading
+# hours, i.e. a safe time to restart the live service.
+#
+# Policy (2026-08-09): the ONLY period we refuse to restart in is the NY cash
+# session — 09:30–16:00 ET, which is 08:30–15:00 CT. Everything else is safe,
+# including the Globex overnight session and Sunday's reopen.
+#
+# This deliberately REPLACED a CME/Globex-shaped window (weekend, plus the
+# 16:00–16:59 CT maintenance hour). That permitted restarts in only 53 of the
+# 168 hours in a week and left merged work sitting undeployed for days — issue
+# #1432 shipped its code to the box on a Sunday morning and still had not
+# restarted by that evening. The Globex session is not what we care about; the
+# NY session is.
+#
+# The window is the SECOND layer, never the only one. The caller independently
+# requires a flat DB, a live-and-flat CrossTrade copier, and zero working
+# orders, and every one of those FAILS CLOSED. So a restart during the Globex
+# overnight session still cannot happen while anything is actually open — the
+# window now expresses "don't touch it during the session we trade", and
+# flatness expresses "don't touch it while we hold risk".
 window_safe_at() {
-  local epoch="$1" dow hour
-  dow="$(fmt_epoch "$epoch" %u)"    # 1=Mon .. 7=Sun
-  hour="$(fmt_epoch "$epoch" %H)"   # 00..23
+  local epoch="$1" dow hour minute mins
+  dow="$(fmt_epoch "$epoch" %u)"     # 1=Mon .. 7=Sun
+  hour="$(fmt_epoch "$epoch" %H)"    # 00..23
+  minute="$(fmt_epoch "$epoch" %M)"  # 00..59
   # Guard against an unparseable epoch → treat as UNSAFE (fail-closed).
-  [[ "$dow" =~ ^[1-7]$ && "$hour" =~ ^[0-9]{2}$ ]] || return 1
-  hour=$((10#$hour))
-  # Weekend: Fri>=16:00, all Sat, Sun<17:00.
-  if { [ "$dow" -eq 5 ] && [ "$hour" -ge 16 ]; } \
-     || [ "$dow" -eq 6 ] \
-     || { [ "$dow" -eq 7 ] && [ "$hour" -lt 17 ]; }; then
+  [[ "$dow" =~ ^[1-7]$ && "$hour" =~ ^[0-9]{2}$ && "$minute" =~ ^[0-9]{2}$ ]] || return 1
+  # Saturday and Sunday carry no NY session at all.
+  if [ "$dow" -ge 6 ]; then
     return 0
   fi
-  # Daily CME maintenance break 16:00–16:59 CT, Mon–Thu.
-  if [ "$dow" -ge 1 ] && [ "$dow" -le 4 ] && [ "$hour" -eq 16 ]; then
-    return 0
+  mins=$(( 10#$hour * 60 + 10#$minute ))
+  # NY RTH expressed in CT: 08:30 (510) inclusive → 15:00 (900) exclusive.
+  if [ "$mins" -ge 510 ] && [ "$mins" -lt 900 ]; then
+    return 1
   fi
-  return 1
+  return 0
 }
 
 window_ok() { window_safe_at "$(now_epoch)"; }

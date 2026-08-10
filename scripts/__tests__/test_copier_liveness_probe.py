@@ -12,6 +12,7 @@ runs depless (SQLAlchemy + CrossTrade are lazy-imported inside the DB helpers).
 Run:  python3 scripts/__tests__/test_copier_liveness_probe.py
       (also pytest-collectable)
 """
+import ast
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -38,7 +39,7 @@ def _restore_module_globals():
         setattr(m, n, fn)
 
 
-_FAKE_MODULES = ("src.database.connection", "src.live._alert_dedup")
+_FAKE_MODULES = ("src.database.connection", "src.live._alert_dedup", "src.live.session")
 
 try:
     import pytest  # noqa: E402
@@ -58,6 +59,11 @@ except ImportError:  # depless standalone run — the __main__ loop restores ins
 
 MAX_LAG = 600.0  # 10 minutes in seconds
 NOW = datetime(2026, 6, 17, 20, 0, 0, tzinfo=timezone.utc)
+
+# Pinned instants for the CME Globex market gate in run()/_emit(). Mirrors
+# test_overnight_follower_heartbeat.py so both suites for this module agree.
+WEEKDAY_OPEN = datetime(2026, 6, 16, 20, 0, 0, tzinfo=timezone.utc)    # Tue 16:00 ET
+WEEKEND_CLOSED = datetime(2026, 6, 13, 20, 0, 0, tzinfo=timezone.utc)  # Sat 16:00 ET
 
 
 def _t(mins_ago: float) -> datetime:
@@ -208,12 +214,14 @@ class _FakeDB:
     def __exit__(self, *a): return False
 
 
-def _install_fakes(seats, check_fn, fire_sequence, ct_fetch=None):
+def _install_fakes(seats, check_fn, fire_sequence, ct_fetch=None, open_subjects=(),
+                   market_open: bool = True):
     import types
     fake_conn = types.ModuleType("src.database.connection")
     fake_conn.get_db = lambda: _FakeDB()
     fake_dedup = types.ModuleType("src.live._alert_dedup")
     calls = []
+    acknowledge_calls = []
     fseq = list(fire_sequence)
     def _classify(alert_type, subject, window):
         calls.append((alert_type, subject, window))
@@ -226,10 +234,16 @@ def _install_fakes(seats, check_fn, fire_sequence, ct_fetch=None):
         return raw
     fake_dedup.classify_fire_sync = _classify
     fake_dedup.record_fire_sync = lambda *a, **kw: None
-    fake_dedup.list_open_subjects_sync = lambda *a, **kw: []
-    fake_dedup.acknowledge_sync = lambda *a, **kw: None
+    fake_dedup.list_open_subjects_sync = lambda *a, **kw: list(open_subjects)
+    fake_dedup.acknowledge_sync = lambda *a, **kw: acknowledge_calls.append(a)
+    # Preserve the established (calls, fetch_calls) return contract while exposing
+    # clear-sweep writes for the market-closed liveness assertion below.
+    _install_fakes.acknowledge_calls = acknowledge_calls
+    fake_session = types.ModuleType("src.live.session")
+    fake_session.cme_globex_open = lambda et: market_open
     sys.modules["src.database.connection"] = fake_conn
     sys.modules["src.live._alert_dedup"] = fake_dedup
+    sys.modules["src.live.session"] = fake_session
     m.load_funded_seats = lambda db, sid: seats
     m.check_seat = check_fn
     m._master_has_open_position = lambda db, sid: False   # default: master flat (no DB hit)
@@ -255,7 +269,8 @@ def test_isc13_ct_probe_off_never_fetches_and_e1_only():
     sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
     sv.per_follower = [m.FollowerVerdict("APEX", status="ok", master_net=0, follower_net=0)]
     calls, fetch_calls = _install_fakes([_seat()], lambda *a, **k: sv, [], ct_fetch=None)
-    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False)  # ct_probe defaults False
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                        now_utc=WEEKDAY_OPEN)  # ct_probe defaults False
     assert rc == 0 and payload["ok"] == 1 and payload["ct_probe"] is False
     assert fetch_calls == []   # never called
 
@@ -266,7 +281,8 @@ def test_isc10_one_fetch_for_all_accounts():
     sv_ok = m.SeatVerdict(strategy_id=0, sim_account="x", followers=[])
     sv_ok.per_follower = [m.FollowerVerdict("x", status="ok")]
     _, fetch_calls = _install_fakes(seats, lambda *a, **k: sv_ok, [], ct_fetch={})
-    m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False, ct_probe=True)
+    m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False, ct_probe=True,
+          now_utc=WEEKDAY_OPEN)
     assert len(fetch_calls) == 1
     assert fetch_calls[0] == sorted(["SimCT-Apex3", "APEX", "SimCT-Apex-2", "PAAPEX"])
 
@@ -278,7 +294,8 @@ def test_isc3_run_surfaces_position_divergent():
     calls, fetch_calls = _install_fakes([_seat()], _REAL_CHECK_SEAT, [True], ct_fetch=ct)
     # Patch only the FILLS fetch so check_seat runs for real with no in-window fills.
     m.fetch_seat_fills = lambda db, seat, now, lb: ([], {"APEX": []})
-    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False, ct_probe=True)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False, ct_probe=True,
+                        now_utc=WEEKDAY_OPEN)
     assert rc == 0 and payload["findings"] == 1
     surf = payload["surfaced"][0]
     assert surf["type"] == "POSITION_DIVERGENT" and surf["root"] == "MNQ"
@@ -297,7 +314,8 @@ def test_isc6_ac3_copier_unreachable_pages_and_e1_still_runs():
         return sv
     calls, fetch_calls = _install_fakes([_seat()], _check, [True],
                                         ct_fetch=RuntimeError("CT 503"))
-    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False, ct_probe=True)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False, ct_probe=True,
+                        now_utc=WEEKDAY_OPEN)
     assert rc == 0                                  # fail-closed page, NOT crash
     assert payload["findings"] == 1
     assert payload["surfaced"][0]["type"] == "COPIER_UNREACHABLE"
@@ -305,12 +323,37 @@ def test_isc6_ac3_copier_unreachable_pages_and_e1_still_runs():
     assert calls and calls[0][1] == "0:all:-:COPIER_UNREACHABLE"
 
 
+def test_isc6_copier_unreachable_is_log_only_when_market_closed():
+    """ISC#6/AC#3: a closed-market Copier outage remains open but does not page.
+    The observed subject must survive the clear sweep, while E1 still runs."""
+    sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
+    sv.per_follower = [m.FollowerVerdict("APEX", status="ok")]
+    e1_ran = {"n": 0}
+    subject = "0:all:-:COPIER_UNREACHABLE"
+
+    def _check(db, seat, now, lb, lag, ct_positions=None):
+        e1_ran["n"] += 1
+        assert ct_positions is None
+        return sv
+
+    calls, _ = _install_fakes([_seat()], _check, [True],
+                              ct_fetch=RuntimeError("CT 503"), open_subjects=[subject],
+                              market_open=False)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False,
+                        ct_probe=True, now_utc=WEEKEND_CLOSED)
+    assert rc == 0 and payload["findings"] == 0
+    assert payload["cleared"] == [] and _install_fakes.acknowledge_calls == []
+    assert e1_ran["n"] == 1
+    assert calls == []  # market-closed liveness branch returns before classification
+
+
 def test_isc12_dry_run_reads_ct_but_no_dedup_write():
     """--dry-run still queries CT (read-only) but writes no dedup row."""
     ct = {"SimCT-Apex3": [_pos("SimCT-Apex3", 1)], "APEX": []}
     calls, fetch_calls = _install_fakes([_seat()], _REAL_CHECK_SEAT, [], ct_fetch=ct)
     m.fetch_seat_fills = lambda db, seat, now, lb: ([], {"APEX": []})
-    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=True, ct_probe=True)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=True, ct_probe=True,
+                        now_utc=WEEKDAY_OPEN)
     assert payload["findings"] == 1 and fetch_calls == [["APEX", "SimCT-Apex3"]]
     assert calls == []   # dry-run wrote no dedup row
 
@@ -351,7 +394,8 @@ def test_dry_run_with_ct_failure_pages_but_no_dedup():
     sv.per_follower = [m.FollowerVerdict("APEX", status="ok")]
     calls, fetch_calls = _install_fakes([_seat()], lambda *a, **k: sv, [],
                                         ct_fetch=RuntimeError("CT down"))
-    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=True, ct_probe=True)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=True, ct_probe=True,
+                        now_utc=WEEKDAY_OPEN)
     assert rc == 0 and payload["findings"] == 1
     assert payload["surfaced"][0]["type"] == "COPIER_UNREACHABLE"
     assert calls == []   # dry-run wrote no dedup row even for the liveness alarm
@@ -404,6 +448,33 @@ def test_master_flat_and_ct_empty_is_clean():
     ct = {"SimCT-Apex3": [], "APEX": []}
     sv = _REAL_CHECK_SEAT(None, seat, NOW, 60, MAX_LAG, ct_positions=ct)
     assert not [v for v in sv.per_follower if v.follower == "(master)"]
+
+
+def test_cme_globex_open_real_calendar_at_pinned_instants():
+    """The market gate is FAKED in the run() tests above; assert the REAL calendar
+    function still agrees with the two pinned instants, so the fake can't drift."""
+    from zoneinfo import ZoneInfo
+    sys.modules.pop("src.live.session", None)
+    from src.live.session import cme_globex_open
+    assert cme_globex_open(WEEKDAY_OPEN.astimezone(ZoneInfo("America/New_York")))
+    assert not cme_globex_open(WEEKEND_CLOSED.astimezone(ZoneInfo("America/New_York")))
+
+
+def test_every_run_call_in_this_suite_pins_the_clock():
+    """Regression guard for #1480: an `m.run(...)` call without an explicit
+    `now_utc=` reads the real wall clock, so the CME-Globex market gate in `_emit()`
+    makes the test pass on weekdays and fail on weekends. Parse this file's own AST
+    and require every `m.run(...)` call to pass `now_utc`."""
+    with open(__file__, encoding="utf-8") as source:
+        tree = ast.parse(source.read(), filename=__file__)
+    missing = [node.lineno for node in ast.walk(tree)
+               if isinstance(node, ast.Call)
+               and isinstance(node.func, ast.Attribute)
+               and node.func.attr == "run"
+               and isinstance(node.func.value, ast.Name)
+               and node.func.value.id == "m"
+               and not any(keyword.arg == "now_utc" for keyword in node.keywords)]
+    assert not missing, f"m.run() calls without now_utc= at lines: {missing}"
 
 
 # --------------------------------------------------------------------------- #

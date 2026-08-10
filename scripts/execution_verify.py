@@ -71,6 +71,11 @@ DEFAULT_T1_RATE_THRESHOLD = 0.90
 # the most-recent min_matched pairs loaded over a 90-DAY staleness window, which spans multiple
 # regimes almost surely, so requiring 2 is reachable for genuinely-faithful seats. Regime is
 # still RECORDED truthfully (real bars, see verify_seat); --min-regimes can override per-run.
+# #1095 correction: "reachable almost surely" was FALSE while the classifier used absolute
+# std cutoffs — 100% of ZF/ZB/MYM sessions labelled low_vol over 120 days, so 2 regimes was
+# unreachable for those roots at ANY window length. Fixed by the per-instrument percentile
+# calibration below (REGIME_LOW_VOL_PCTL / REGIME_HIGH_VOL_PCTL). This seat-level floor is a
+# DIAGNOSTIC since #1174; the live consumer of regime breadth is archetype_verify's pooled gate.
 DEFAULT_MIN_REGIMES = 2
 # PRD §13 tunable
 DEFAULT_MIN_SESSIONS = 3
@@ -231,12 +236,101 @@ BRACKET_FLIP_RESULT_KEYS = (
     "bracket_flip_unclassifiable_pairs",
     "bracket_flip_candidate_pairs",
     "bracket_flip_excluded",
+    # #1523: the wider bracket-OUTCOME divergence population (flips are a subset). Same
+    # two-projection hazard as the flip keys above, so they live in the same tuple.
+    "bracket_divergent_count",
+    "bracket_divergent_rate",
+    "bracket_divergent_live_leg_only",
+    "bracket_divergence_excluded",
+    # #1525: the per-direction basis diagnostics. Same two-projection hazard, same tuple.
+    "per_direction_basis_active",
+    "per_direction_basis_mixed_sessions",
+    "per_direction_basis_groups_used",
+    "per_direction_basis_fallback_groups",
+    "per_direction_basis_max_split_ticks",
 )
+
+# #1525: minimum pairs a single direction must contribute inside one session before that
+# direction may carry its OWN basis median. This is NOT hygiene — it closes a fail-OPEN hole.
+# `basis` is the band CENTRE, so a direction group of size 1 sets the centre to that pair's own
+# entry diff and its scored delta becomes exactly 0.0 by construction: the pair defines the
+# reference it is then measured against and passes the band unconditionally. Measured on the
+# production bench (1,094 scored pairs, 2026-08-09) the ENTIRE headline improvement #1525
+# reported came from groups of size 1-2; at floor >= 3 the centre gain disappears into the
+# degrees-of-freedom null (see scripts/score_basis_split_null.py). Below the floor the group
+# falls back to the session-wide basis — the deployed behaviour, i.e. fail-closed.
+DEFAULT_PER_DIRECTION_BASIS_MIN_PAIRS = 3
 
 # regime classifier thresholds (PRD §13 tunables)
 REGIME_HIGH_VOL_RET_STD = 0.0015   # std of 1m simple returns above this => high_vol
 REGIME_LOW_VOL_RET_STD  = 0.0004   # below this => low_vol
 REGIME_TREND_NET_MOVE_FRAC = 0.005 # |net move|/first_price above this => trend, else chop
+# #1095: the absolute std cutoffs above are instrument-scale dependent — measured 1m return-std
+# p50 spans 5.6e-5 (ZF) to 8.5e-4 (CL), a ~14x range, so a single absolute cutoff pins whole
+# instruments into ONE bucket forever and makes the pooled `regimes >= 2` certification gate
+# unsatisfiable for them. When a per-instrument baseline is available the classifier calibrates
+# against that instrument's own trailing session-std distribution instead. Percentile split
+# mirrors the established relative-baseline pattern in scripts/edge_validate.py.
+REGIME_LOW_VOL_PCTL = 33              # session std at/below the instrument's p33 => low_vol
+REGIME_HIGH_VOL_PCTL = 90             # session std at/above the instrument's p90 => high_vol
+# Keep percentile tunables as ints so Python and TypeScript version fingerprints stringify alike.
+REGIME_BASELINE_MIN_SESSIONS = 20     # fewer baseline sessions than this => fall back to absolutes
+# Deliberately matches the capacity-snapshot / allocator 90-day window and the 90-day evidence
+# staleness window in DEFAULT_MIN_REGIMES above, so certifier and allocator derive the same
+# cutoffs. A caller-overridden allocator window remains a known residual divergence.
+REGIME_BASELINE_DAYS = 90             # trailing calendar-day window used to build the baseline
+
+# #1517: every label classify_session_regime can emit. The set is closed — an unknown literal
+# is a producer bug, not new evidence, so the codec below drops it rather than letting it
+# inflate a pooled union. `low_vol` doubles as the degradation label (classify_session_regime
+# returns it on absent/short/unparseable bars), which is why a degraded seat can only ever
+# contribute ONE union member and degradation cannot manufacture regime diversity.
+REGIME_LABELS = ("chop", "high_vol", "low_vol", "trend")
+
+
+def encode_regime_labels(labels) -> Optional[str]:
+    """Canonicalize a regime-label set into the persisted `regime_buckets_seen` text form.
+
+    Encoding is a sorted, deduplicated, comma-joined list of REGIME_LABELS members
+    ("chop,low_vol"). Returns None for an empty/absent/all-unknown input so a seat that
+    produced no classifiable session persists SQL NULL rather than an empty string that a
+    consumer could mistake for "zero regimes measured, authoritative".
+
+    Why text and not jsonb (#1517): the value is a <=4-member closed set that every consumer
+    unions in Python — no jsonb operator or index is needed. The repo's Postgres write pattern
+    is `CAST(:x AS jsonb)`, but that expression evaluates to the INTEGER 0 under SQLite
+    (verified: `SELECT CAST('["a"]' AS jsonb)` -> 0, because `jsonb` carries NUMERIC affinity),
+    and archetype_verify._insert_shadow_rows is exercised by a hermetic in-memory SQLite
+    DB-path test. Dialect-sniffing was explicitly rejected in archetype_verify._load_lifetime_evidence
+    (Session.bind can raise, and the raise is swallowed into a silent evidence-disabling WARN),
+    so one dialect-identical `text` column beats two code paths.
+    """
+    try:
+        allowed = set(REGIME_LABELS)
+        seen = {str(label) for label in (labels or []) if str(label) in allowed}
+        return ",".join(sorted(seen)) if seen else None
+    except Exception:
+        return None
+
+
+def decode_regime_labels(encoded) -> set:
+    """Parse the persisted `regime_buckets_seen` text form back into a label set.
+
+    Tolerant by construction: unknown members, whitespace, empty segments and non-string
+    input all degrade to "contributes nothing", never to an exception. A seat with no
+    persisted labels therefore contributes zero union members, which is what keeps the
+    #1517 union from loosening the gate retroactively for pre-migration evidence.
+    Also accepts an already-decoded list/tuple/set so callers can pass either form.
+    """
+    try:
+        if encoded is None:
+            return set()
+        allowed = set(REGIME_LABELS)
+        if isinstance(encoded, (list, tuple, set, frozenset)):
+            return {str(item).strip() for item in encoded if str(item).strip() in allowed}
+        return {part.strip() for part in str(encoded).split(",") if part.strip() in allowed}
+    except Exception:
+        return set()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -538,7 +632,26 @@ def classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timi
         return "DEFER"
 
 
-def classify_session_regime(session_bars) -> str:
+def session_return_std(closes) -> float | None:
+    """Population std of 1m simple returns for one session. None when uncomputable."""
+    try:
+        finite_closes = [float(c) for c in closes if _is_finite_number(c)]
+        if len(finite_closes) < 2:
+            return None
+        rets = [
+            (finite_closes[i] - finite_closes[i - 1]) / finite_closes[i - 1]
+            for i in range(1, len(finite_closes)) if finite_closes[i - 1] != 0
+        ]
+        if not rets:
+            return None
+        mean = sum(rets) / len(rets)
+        var = sum((r - mean) ** 2 for r in rets) / len(rets)
+        return math.sqrt(var) if var >= 0 else None
+    except Exception:
+        return None
+
+
+def classify_session_regime(session_bars, baseline_stds=None) -> str:
     """
     Classify a session as trend, chop, high_vol, or low_vol.
 
@@ -555,22 +668,30 @@ def classify_session_regime(session_bars) -> str:
         if len(closes) < 2:
             return "low_vol"
 
-        rets = []
-        for i in range(1, len(closes)):
-            prev = closes[i - 1]
-            if prev != 0:
-                rets.append((closes[i] - prev) / prev)
-        if not rets:
+        std = session_return_std(closes)
+        if std is None:
             return "low_vol"
 
-        mean = sum(rets) / len(rets)
-        var = sum((r - mean) ** 2 for r in rets) / len(rets)
-        std = math.sqrt(var) if var >= 0 else 0.0
         net_move_frac = abs(closes[-1] - closes[0]) / closes[0] if closes[0] else 0.0
+        baseline = []
+        try:
+            baseline = [float(value) for value in baseline_stds
+                        if _is_finite_number(value) and float(value) > 0]
+        except Exception:
+            baseline = []
+        if len(baseline) >= REGIME_BASELINE_MIN_SESSIONS:
+            low_cut = _percentile(baseline, REGIME_LOW_VOL_PCTL)
+            high_cut = _percentile(baseline, REGIME_HIGH_VOL_PCTL)
+            if high_cut <= low_cut:
+                low_cut = REGIME_LOW_VOL_RET_STD
+                high_cut = REGIME_HIGH_VOL_RET_STD
+        else:
+            low_cut = REGIME_LOW_VOL_RET_STD
+            high_cut = REGIME_HIGH_VOL_RET_STD
 
-        if std >= REGIME_HIGH_VOL_RET_STD:
+        if std >= high_cut:
             return "high_vol"
-        elif std <= REGIME_LOW_VOL_RET_STD:
+        elif std <= low_cut:
             return "low_vol"
         elif net_move_frac >= REGIME_TREND_NET_MOVE_FRAC:
             return "trend"
@@ -578,6 +699,35 @@ def classify_session_regime(session_bars) -> str:
             return "chop"
     except Exception:
         return "low_vol"
+
+
+def regime_classification_is_measured(session_bars) -> bool:
+    """True when classify_session_regime MEASURED a regime rather than degrading to `low_vol`.
+
+    #1517: classify_session_regime returns the literal `low_vol` on absent, too-short, or
+    unparseable bars — indistinguishable from a genuinely quiet session. That is harmless
+    for the seat-level COUNT (a degraded seat still reports 1), but it is NOT harmless for
+    the pooled UNION: a seat whose parquet bars failed to load would donate `low_vol` as the
+    second regime next to another seat's real `high_vol`, and the archetype would certify on
+    "we could not read one seat's bars" as its regime diversity.
+
+    So the union is fed only by MEASURED labels. The count keeps every classification, which
+    preserves the max() floor and therefore monotonicity — this filter can only ever withhold
+    breadth, never invent it.
+
+    Mirrors classify_session_regime's own degradation preconditions and reuses the same two
+    primitives so the pair cannot drift apart on a threshold change. The paired test asserts
+    over a bar-shape corpus that `not measured` always implies the classifier degraded.
+    """
+    try:
+        if not session_bars or len(session_bars) < 2:
+            return False
+        closes = [float(c) for c in session_bars if _is_finite_number(c)]
+        if len(closes) < 2:
+            return False
+        return session_return_std(closes) is not None
+    except Exception:
+        return False
 
 
 def _median(values):
@@ -614,6 +764,24 @@ def _pair_parts(pair):
     if isinstance(pair, dict):
         return pair.get("bt_trade"), pair.get("live_trade")
     return pair[0], pair[1]
+
+
+def _bt_direction_key(bt_trade):
+    """#1525: 'L'/'S' for the BACKTEST side's direction, or None when it cannot be read.
+
+    Mirrors the `_bt_dir` predicate in the scoring loop exactly, so a pair can never be
+    GROUPED under one direction and then SCORED as the other.
+
+    Returns None rather than raising. `_pair_parts` yields None for a dict pair missing its
+    `bt_trade` key and arbitrary objects for the 2-tuple shape the engine test-suite still
+    passes; on the deployed path such a pair reaches `classify_trade_tier`, which catches and
+    DEFERs it. A basis lookup runs BEFORE that, so an unguarded `.get` here would turn a
+    deferred seat into a crashed run.
+    """
+    try:
+        return "L" if bt_trade.get("action") in ("Buy", "Long") else "S"
+    except Exception:
+        return None
 
 
 def _pair_sort_epoch(pair):
@@ -792,14 +960,61 @@ def classify_bracket_flip(bt_entry, bt_exit, live_entry, live_exit, bt_dir, tick
     by the price band, so filtering on it would make the gate score only pairs that already
     passed it (#1248's circular-filter gotcha).
 
+    #1523 — `flip` is only the both-legs-resolved CORNER of the class this function describes.
+    The docstring above defines case 2 as "live and backtest resolving opposite legs of the same
+    bracket", but the predicate requires BOTH sides in {TP, SL}. A pair where live resolved its
+    stop and the backtest resolved neither bracket leg is the same kind of event — the two sides
+    exited on different triggers — and it is by far the larger population. Measured over the whole
+    production bench (1,094 scored pairs, 2026-08-09):
+
+        bt_leg/live_leg    n     median exit delta (ticks)   sign
+        TP/TP            427                  -0.00          10% negative
+        SL/SL            109                  -1.00          85% negative
+        OTHER/OTHER      132                  +0.19          49% negative
+        OTHER/SL         293                  -5.95         100% negative
+        OTHER/TP          29                -424.28         100% negative
+        TP/SL             25                +153.00           0% negative  <- flip
+        SL/TP              5                -125.90         100% negative  <- flip
+
+    The asymmetry that matters is WHICH SIDE pinned the leg. With the anchored exit model the
+    exit delta reduces to `bt_move - live_move`, so:
+
+    * **live pinned a leg** (`OTHER/SL`, `OTHER/TP`, and both flip shapes) — `live_move` is a
+      CONSTANT (`-sl_ticks` / `+tp_ticks`), so the delta's sign is decided entirely by which side
+      of that constant the BACKTEST's own move landed. It carries no information about the live
+      fill. Production is 293/293 and 29/29 with `bt_move < live_move`, and the per-seat spreads
+      say why: live stop exits cluster on the exact stop distance (seat 787: -15.00..-14.30) while
+      the backtest's exit on the SAME trades always overshoots it (-19.70..-15.50). That is the
+      backtest's stop-fill model being pessimistic, not the live fill diverging from its own
+      bracket — and the ±2-tick leg tolerance is the only thing sorting one continuous phenomenon
+      into `SL/SL` (small overshoot, scored near 0) and `OTHER/SL` (larger overshoot, scored as
+      "favourable drift").
+    * **the backtest pinned a leg and live did not** (`TP/OTHER`, `SL/OTHER`) — now `bt_move` is
+      the constant and the delta measures where the LIVE exit landed relative to the modeled
+      bracket. That IS fill quality, and it is exactly how an adverse stop fill more than a tick
+      or two beyond the stop presents. These stay scored, and their measured distributions agree:
+      median -3.00t / +0.31t, 52% / 47% negative — symmetric, unlike the 100%-negative rows above.
+
+    So `divergent` is deliberately NOT "the legs differ"; it is "the LIVE side pinned a bracket leg
+    and the backtest resolved a different one". `flip` is the corner of that where the backtest
+    pinned the opposite leg, and keeps its exact prior meaning so the flip rate/skew metrics and
+    the #1248 exclusion lever are unchanged.
+
+    This is why every one of the fleet's median-gate breaches is FAVOURABLE (#1523: 20 of 20) —
+    the same-leg populations, which do measure fill price against the same event, sit at a median
+    of 0.00 ticks.
+
     Returns a dict:
       classifiable — both bracket offsets and all four prices were usable
       flip         — classifiable AND the two sides resolved different legs, both in {TP, SL}
+      divergent    — classifiable AND live_leg in {TP, SL} AND bt_leg != live_leg. A superset of
+                     `flip`. False when the live side did not pin a leg, because then the delta
+                     still measures the live exit against a fixed reference.
       bt_leg / live_leg — "TP" | "SL" | "OTHER" | None
       direction    — "bt_tp_live_sl" | "bt_sl_live_tp" | None (only set on a flip)
     """
-    miss = {"classifiable": False, "flip": False, "bt_leg": None, "live_leg": None,
-            "direction": None}
+    miss = {"classifiable": False, "flip": False, "divergent": False, "bt_leg": None,
+            "live_leg": None, "direction": None}
     if sl_ticks is None or tp_ticks is None:
         return miss
     if not (_is_finite_number(tick_size) and float(tick_size) > 0.0):
@@ -814,11 +1029,16 @@ def classify_bracket_flip(bt_entry, bt_exit, live_entry, live_exit, bt_dir, tick
     bt_leg = _bracket_leg(bt_move, sl_ticks, tp_ticks, tol_ticks)
     live_leg = _bracket_leg(live_move, sl_ticks, tp_ticks, tol_ticks)
     flip = (bt_leg != live_leg) and bt_leg in ("TP", "SL") and live_leg in ("TP", "SL")
+    # #1523: the LIVE side pinned a bracket leg and the backtest resolved a different one, so
+    # live_move is a constant and the delta only reports where the BACKTEST landed. `TP/OTHER`
+    # and `SL/OTHER` are deliberately NOT divergent — there the backtest is the constant and the
+    # delta is a genuine measurement of the live exit (an adverse stop fill lands exactly here).
+    divergent = live_leg in ("TP", "SL") and bt_leg != live_leg
     direction = None
     if flip:
         direction = "bt_tp_live_sl" if bt_leg == "TP" else "bt_sl_live_tp"
-    return {"classifiable": True, "flip": flip, "bt_leg": bt_leg, "live_leg": live_leg,
-            "direction": direction}
+    return {"classifiable": True, "flip": flip, "divergent": divergent, "bt_leg": bt_leg,
+            "live_leg": live_leg, "direction": direction}
 
 
 def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_intersected,
@@ -829,7 +1049,12 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                       dump_pairs=False, seat_id=None, evidence_based=True,
                       sl_ticks=None, tp_ticks=None,
                       bracket_flip_exclusion=False,
+                      bracket_divergence_exclusion=False,
                       bracket_flip_tol_ticks=DEFAULT_BRACKET_FLIP_TOL_TICKS,
+                      # #1525: derive the per-session fill-delta `basis` separately for the long
+                      # and the short pairs of a direction-MIXED session. Off by default.
+                      per_direction_basis=False,
+                      per_direction_basis_min_pairs=DEFAULT_PER_DIRECTION_BASIS_MIN_PAIRS,
                       *, physical_lag_secs=None,
                       # #1323 step 2: judge tier TIMING against the measured physical envelope
                       # instead of the bar-wide pairing window. False is the one-flag rollback.
@@ -876,6 +1101,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     # trades are mostly unverifiable (the verdict on the scorable minority would be a biased sample).
     matched_unscorable = 0
     regimes_seen = set()
+    # #1517: the subset of regimes_seen that was actually MEASURED from loadable bars, as
+    # opposed to classify_session_regime's `low_vol` degradation fallback. Only this set is
+    # persisted as the seat's label identities and unioned at the archetype layer.
+    regimes_measured = set()
     sessions_seen = set()
     # #736: realized P&L over the scored matched set, accumulated per-contract (price-delta x
     # direction, size-normalized). Deps #472/#473 are CLOSED, so the prior "pnl_gap intentionally
@@ -916,7 +1145,28 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     # therefore fine" (#1248 AC 8): a fleet-wide jump here means the geometry source regressed,
     # which would make the whole exclusion a silent no-op (the #533 dead-gate class).
     bracket_flip_unclassifiable_pairs = 0
+    # #1523: the wider bracket-OUTCOME divergence population — flips PLUS the pairs where only one
+    # side pinned a bracket leg. Counted unconditionally on both exclusion paths (same discipline
+    # as the flip counters) so one nightly run measures the class whether or not it is excluded.
+    bracket_divergent_count = 0
+    bracket_divergent_live_leg_only = 0
     _bracket_exclusion_active = bool(bracket_flip_exclusion)
+    _divergence_exclusion_active = bool(bracket_divergence_exclusion)
+    # #1525: per-direction basis accounting. Measured on BOTH paths (the split is always
+    # computed; only whether it is USED is flag-gated), same discipline as the #1248/#1523
+    # flip counters — one nightly cycle then compares the two paths off these keys alone.
+    _per_direction_basis_active = bool(per_direction_basis)
+    try:
+        _per_direction_min_pairs = int(per_direction_basis_min_pairs)
+    except Exception:
+        _per_direction_min_pairs = DEFAULT_PER_DIRECTION_BASIS_MIN_PAIRS
+    # A floor below 2 would re-open the singleton self-fitting hole the constant documents, so
+    # it is clamped here rather than trusted from the caller.
+    _per_direction_min_pairs = max(2, _per_direction_min_pairs)
+    per_direction_basis_mixed_sessions = 0
+    per_direction_basis_groups_used = 0
+    per_direction_basis_fallback_groups = 0
+    per_direction_basis_max_split_ticks = None
     # #1247: initialized before _result() closes over the exit evidence provenance below.
     n_exit_bracket = 0
     n_exit_flatten = 0
@@ -989,12 +1239,25 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
         bracket_flip_direction_skew = (
             (max(bracket_flip_bt_tp_live_sl, bracket_flip_bt_sl_live_tp) / bracket_flip_count)
             if bracket_flip_count > 0 else None)
+        # #1523: same stable denominator as the flip rate, so flip rate and divergence rate are
+        # directly comparable on one line and neither moves when an exclusion path removes pairs.
+        bracket_divergent_rate = (
+            (bracket_divergent_count / n_bracket_candidate_pairs)
+            if n_bracket_candidate_pairs > 0 else None)
         return {
             "t0": t0, "t1": t1, "t2": t2, "matched": matched,
             "unmatched_bt": unmatched_bt_total, "unmatched_live": unmatched_live_total,
             "matched_unscorable": matched_unscorable,
             "coverage": coverage,
             "regimes": len(regimes_seen), "sessions": len(sessions_seen),
+            # #1517: persist the label IDENTITIES alongside the cardinality. `regimes` alone
+            # cannot be unioned across seats — archetype_verify could only max() it, which made
+            # the pooled `regimes >= 2` gate mathematically identical to the seat-level gate
+            # #1174 demoted. The label set is what makes a true cross-seat union possible.
+            # MEASURED labels only: a degradation-derived `low_vol` must never become another
+            # seat's second regime. len(labels) <= regimes by construction, so the max() floor
+            # in pool_archetype_evidence keeps the correction monotone.
+            "regime_labels": encode_regime_labels(regimes_measured),
             "roll_intersected": bool(roll_intersected),
             "pnl_gap": pnl_gap, "live_pnl": live_pnl, "bt_pnl": bt_pnl,
             "median_entry_fill_delta_ticks": median_entry_fill_delta_ticks,
@@ -1040,6 +1303,19 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             "bracket_flip_unclassifiable_pairs": bracket_flip_unclassifiable_pairs,
             "bracket_flip_candidate_pairs": n_bracket_candidate_pairs,
             "bracket_flip_excluded": _bracket_exclusion_active,
+            # #1523: the wider divergence class (flips ⊆ divergent). Same both-paths discipline.
+            "bracket_divergent_count": bracket_divergent_count,
+            "bracket_divergent_rate": bracket_divergent_rate,
+            "bracket_divergent_live_leg_only": bracket_divergent_live_leg_only,
+            "bracket_divergence_excluded": _divergence_exclusion_active,
+            # #1525: per-direction basis diagnostics. `mixed_sessions` and `max_split_ticks`
+            # are measured on both paths; `groups_used`/`fallback_groups` only move when the
+            # flag is active (with it off every group is, by definition, a fallback-to-deployed).
+            "per_direction_basis_active": _per_direction_basis_active,
+            "per_direction_basis_mixed_sessions": per_direction_basis_mixed_sessions,
+            "per_direction_basis_groups_used": per_direction_basis_groups_used,
+            "per_direction_basis_fallback_groups": per_direction_basis_fallback_groups,
+            "per_direction_basis_max_split_ticks": per_direction_basis_max_split_ticks,
             "error_defer": error_defer,
         }
 
@@ -1143,17 +1419,70 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     for session_index, session in enumerate(sessions):
         pairs = session.get("pairs") or []
         diffs = []
+        # #1525: the same entry diffs, additionally bucketed by the BACKTEST direction of the
+        # pair. Long and short entry slippage enters `diffs` with opposite PRICE signs (a long
+        # pays up, a short receives down), so in a direction-mixed session the session-wide
+        # median is pulled by the direction mixture rather than by the market-frame offset the
+        # basis exists to recover. Bucketed unconditionally so the diagnostics below measure the
+        # split whether or not it is used. Keyed off the SAME predicate the scoring loop's
+        # `_bt_dir` uses, so a pair can never be grouped under one direction and scored as the
+        # other.
+        diffs_by_dir = {"L": [], "S": []}
         for pair in pairs:
             bt_trade, live_trade = _pair_parts(pair)
             try:
-                diffs.append(float(live_trade.get("entry_price")) - float(bt_trade.get("entry_price")))
+                _diff = float(live_trade.get("entry_price")) - float(bt_trade.get("entry_price"))
             except Exception:
-                pass
-        basis = _median(diffs) if diffs else 0.0
+                continue
+            diffs.append(_diff)
+            _dir_key = _bt_direction_key(bt_trade)
+            if _dir_key is not None:
+                diffs_by_dir[_dir_key].append(_diff)
+        # The deployed session-wide value. Held under its own name because `basis` is rebound
+        # per pair below — reusing one name would make the fallback read the PREVIOUS pair's
+        # basis instead of the session's.
+        session_basis = _median(diffs) if diffs else 0.0
+
+        # Per-direction basis applies to direction-MIXED sessions only. In a single-direction
+        # session that direction's diffs ARE the session's diffs, so its median is the
+        # session-wide median by construction — restricting to mixed sessions keeps the
+        # single-direction path byte-identical rather than merely numerically equal, and keeps
+        # the counters below meaningful.
+        _session_is_mixed = bool(diffs_by_dir["L"] and diffs_by_dir["S"])
+        _basis_by_dir = {}
+        # Provenance, tracked explicitly rather than inferred from `basis != session_basis`: a
+        # direction whose own median happens to EQUAL the session-wide one still used the
+        # directional branch, and a value comparison would report it as `session` and hide that.
+        _dir_basis_used = set()
+        if _session_is_mixed:
+            per_direction_basis_mixed_sessions += 1
+            _split = abs(_median(diffs_by_dir["L"]) - _median(diffs_by_dir["S"]))
+            if _is_finite_number(tick_size) and float(tick_size) > 0.0:
+                _split_ticks = _split / float(tick_size)
+                if (per_direction_basis_max_split_ticks is None
+                        or _split_ticks > per_direction_basis_max_split_ticks):
+                    per_direction_basis_max_split_ticks = _split_ticks
+            for _d, _dd in diffs_by_dir.items():
+                if _per_direction_basis_active and len(_dd) >= _per_direction_min_pairs:
+                    _basis_by_dir[_d] = _median(_dd)
+                    _dir_basis_used.add(_d)
+                    per_direction_basis_groups_used += 1
+                else:
+                    # Fail-closed: below the floor (or with the flag off) the group keeps the
+                    # deployed session-wide basis. A too-small group must never get its own
+                    # centre — see DEFAULT_PER_DIRECTION_BASIS_MIN_PAIRS.
+                    _basis_by_dir[_d] = session_basis
+                    per_direction_basis_fallback_groups += 1
 
         for item in selected_by_session.get(session_index, []):
             pair = item["pair"]
             bt_trade, live_trade = _pair_parts(pair)
+            # The basis this pair is actually scored against. Equal to `session_basis` on every
+            # path except an active-flag, mixed-session, above-floor direction group — and on
+            # an unreadable direction, which falls back rather than raising (the pair is about
+            # to DEFER inside classify_trade_tier anyway).
+            _pair_dir_key = _bt_direction_key(bt_trade)
+            basis = _basis_by_dir.get(_pair_dir_key, session_basis)
             tier = classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs,
                                        expected_lag_secs=expected_lag_secs,
                                        timing_lag_secs=tier_timing_lag_secs)
@@ -1224,6 +1553,14 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             bracket_flip_bt_tp_live_sl += 1
                         else:
                             bracket_flip_bt_sl_live_tp += 1
+                    # #1523: the wider class, counted independently of the flip branch above so a
+                    # flip increments BOTH (flips ⊆ divergent) and the two rates stay comparable.
+                    # `live_leg_only` is the non-flip remainder — the backtest resolved no bracket
+                    # leg at all — which is the one-directional-by-construction population.
+                    if _flip["classifiable"] and _flip["divergent"]:
+                        bracket_divergent_count += 1
+                        if not _flip["flip"]:
+                            bracket_divergent_live_leg_only += 1
                     # A flip is a bracket-OUTCOME divergence, not a fill-price divergence: the
                     # exit "slippage" it manufactures is mechanically tp_ticks + sl_ticks
                     # regardless of how good the fills were. Drop it from the fill-delta
@@ -1231,7 +1568,12 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                     # consistent with the mixture the gate reads) and keep it as its own metric.
                     # It stays in `matched`, in the tier counts and in the realized-P&L sums —
                     # it IS a real matched trade; it just is not evidence about fill quality.
-                    _flip_pair_excluded = bool(_flip["flip"] and _bracket_exclusion_active)
+                    # #1523 extends the SAME removal to the wider divergence class behind its own
+                    # independent flag, so the #1248 lever's meaning is unchanged and the two can
+                    # be measured separately. Neither is on by default.
+                    _flip_pair_excluded = bool(
+                        (_flip["flip"] and _bracket_exclusion_active)
+                        or (_flip["divergent"] and _divergence_exclusion_active))
                     if _flip_pair_excluded:
                         _skip_deltas = True
                     else:
@@ -1299,12 +1641,23 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                             f"bt_leg={_flip['bt_leg']} lv_leg={_flip['live_leg']} "
                             f"flip={'1' if _flip['flip'] else '0'} "
                             f"flip_excluded={'1' if _flip_pair_excluded else '0'} "
+                            # #1523: appended after the established fields so the dump's field
+                            # ORDER is unchanged for anything parsing it positionally.
+                            f"divergent={'1' if _flip['divergent'] else '0'} "
 
                             f"bt_t={_d_bt_t} lv_t={_d_lv_t} "
                             f"dt_s={'None' if _d_dt is None else format(_d_dt, '.1f')} "
                             # #1339: appended so the established dump field order is unchanged.
                             f"late_entry={'1' if _late_entry else '0'} "
-                            f"entry_lateness_s={'None' if _entry_lateness is None else format(_entry_lateness, '+.1f')}"
+                            f"entry_lateness_s={'None' if _entry_lateness is None else format(_entry_lateness, '+.1f')} "
+                            # #1525: which basis the `basis=` field above actually carries, so a
+                            # dump can be re-scored without re-deriving the session grouping.
+                            # Reads the PROVENANCE set, not `basis != session_basis` — the two
+                            # disagree exactly when a direction's own median coincides with the
+                            # session's, which is the case a value comparison would misreport.
+                            # Appended last, so the established field ORDER is unchanged.
+                            f"basis_src={'dir' if _pair_dir_key in _dir_basis_used else 'session'} "
+                            f"session_basis={float(session_basis):.6g}"
                         )
             if tier == "T0":
                 t0 += 1
@@ -1335,7 +1688,14 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                     return _result(error_defer=True)
 
         if selected_by_session.get(session_index):
-            regimes_seen.add(classify_session_regime(session.get("session_bars") or []))
+            session_bars = session.get("session_bars") or []
+            session_regime = classify_session_regime(session_bars, session.get("regime_baseline"))
+            regimes_seen.add(session_regime)
+            # #1517: only a MEASURED classification may donate a member to the pooled union.
+            # A degraded `low_vol` still counts toward regime_buckets_covered (unchanged
+            # behaviour) but must not become another seat's second regime.
+            if regime_classification_is_measured(session_bars):
+                regimes_measured.add(session_regime)
             if session_date is not None:
                 sessions_seen.add(session_date)
 
@@ -1392,7 +1752,14 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                              # DEFERS rather than skips so insufficient evidence never certifies.
                              # Kept at the very end for positional-caller compatibility.
                              fill_delta_median_min_matched=(
-                                 DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED)) -> (str, str):
+                                 DEFAULT_FILL_DELTA_MEDIAN_MIN_MATCHED),
+                             # #1523: the wider bracket-outcome divergence diagnostics. Reported
+                             # in every fill-delta verdict string; they gate nothing. Kept at the
+                             # very end so every positional caller stays byte-compatible.
+                             bracket_divergent_count=0,
+                             bracket_divergent_rate=None,
+                             bracket_divergent_live_leg_only=0,
+                             bracket_divergence_excluded=False) -> (str, str):
     """
     Convert accumulated fidelity counts into a fail-safe execution_status verdict.
 
@@ -1516,6 +1883,18 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
             if int(bracket_flip_unclassifiable_pairs) > 0:
                 parts.append(f"unclassifiable {int(bracket_flip_unclassifiable_pairs)}")
             parts.append("excluded" if bracket_flip_excluded else "not excluded")
+            # #1523: the flip count alone understates the bracket-outcome population by ~10x on
+            # this fleet (30 flips vs 352 divergent pairs), and it is the wider class that
+            # explains why every median breach is favourable. A reader triaging a breach needs
+            # both numbers in the same sentence, so this is appended to EVERY fill-delta verdict
+            # string — including the verified one — exactly like the flip summary above.
+            div = [f"bracket_divergent {int(bracket_divergent_count)}"]
+            if bracket_divergent_rate is not None:
+                div.append(f"rate {float(bracket_divergent_rate):.3f}")
+            if int(bracket_divergent_count) > 0:
+                div.append(f"live_leg_only {int(bracket_divergent_live_leg_only)}")
+            div.append("excluded" if bracket_divergence_excluded else "not excluded")
+            parts.append("; ".join(div))
             return "; ".join(parts)
 
         def _direction_word(value):
@@ -1730,7 +2109,8 @@ def _epoch_seconds(ts) -> Optional[float]:
 
 
 def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt, unmatched_live,
-             regimes, pnl_gap, fail_reason, dry_run, evidence_entry_model=None):
+             regimes, pnl_gap, fail_reason, dry_run, evidence_entry_model=None,
+             regime_labels=None):
     if dry_run or db is None:
         return
     if current_status == "grandfathered":
@@ -1774,7 +2154,11 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt
         text(
             "UPDATE live_strategies SET execution_status=:s, t0_count=:t0, "
             "t1_count=:t1, t2_count=:t2, matched_trades=:m, unmatched_bt=:ubt, unmatched_live=:ulive, "
-            "regime_buckets_covered=:r, pnl_gap=:pg, fail_reason=:fr, "
+            # #1517: regime_buckets_seen is written UNCONDITIONALLY alongside regime_buckets_covered,
+            # from the same recomputed set, so the two can never disagree. Preserving stale labels
+            # when the recomputed set is empty would let a seat's union exceed its own count — a
+            # phantom regime the evidence no longer supports.
+            "regime_buckets_covered=:r, regime_buckets_seen=:rls, pnl_gap=:pg, fail_reason=:fr, "
             "execution_verified_at=:va, "
             "evidence_entry_model=CASE WHEN :eem IS NULL THEN evidence_entry_model ELSE :eem END "
             "WHERE id=:sid"
@@ -1789,6 +2173,7 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt
             "ubt": unmatched_bt,
             "ulive": unmatched_live,
             "r": regimes,
+            "rls": encode_regime_labels(decode_regime_labels(regime_labels)),
             "pg": pnl_gap,
             "fr": fail_reason,
             "va": verified_at,
@@ -2062,6 +2447,9 @@ def _defer_result(db, seat, args, reason, is_error_defer=False):
         "unmatched_live": 0,
         "coverage": 0.0,
         "regimes": 0,
+        # #1517: an explicit None (not an absent key) so a deferred run CLEARS any stale
+        # persisted labels in lockstep with regimes=0 — the two must never disagree.
+        "regime_labels": None,
         "pnl_gap": 0.0,
         "is_error_defer": is_error_defer,
     }
@@ -2083,6 +2471,9 @@ def _defer_result_dict(seat, reason, is_error_defer=False):
         "unmatched_live": 0,
         "coverage": 0.0,
         "regimes": 0,
+        # #1517: an explicit None (not an absent key) so a deferred run CLEARS any stale
+        # persisted labels in lockstep with regimes=0 — the two must never disagree.
+        "regime_labels": None,
         "pnl_gap": 0.0,
         "is_error_defer": is_error_defer,
     }
@@ -2107,7 +2498,8 @@ def persist_seat_result(db, result, args) -> None:
                  result.get("regimes", 0),
                  result.get("pnl_gap", 0.0),
                  result["reason"], args.dry_run,
-                 result.get("evidence_entry_model"))
+                 result.get("evidence_entry_model"),
+                 result.get("regime_labels"))
         return
 
     _persist(
@@ -2116,6 +2508,7 @@ def persist_seat_result(db, result, args) -> None:
         result["regimes"], result["pnl_gap"],
         result["reason"], args.dry_run,
         result.get("evidence_entry_model"),
+        result.get("regime_labels"),
     )
 
 
@@ -2197,6 +2590,90 @@ def _load_session_closes(instrument_id, session_dates, keying_session=None):
               f"— regime degrades to low_vol")
         return {}
     return out
+
+
+_REGIME_BASELINE_CACHE = {}
+
+
+def _load_regime_baseline_stds(instrument_id, window_days=REGIME_BASELINE_DAYS,
+                               min_bars_per_session=120, keying_session=None):
+    """Per-session 1m return-stds for `instrument_id` over a trailing window (#1095).
+
+    Returns [] on ANY failure so classify_session_regime falls back to the absolute thresholds.
+
+    Memoized per (symbol, window, floor, session key) for the life of the process: a nightly run scores
+    O(100) seats and the bench concentrates on a handful of roots, so without the cache this
+    would re-load and re-group the same multi-year frame once per seat. A [] result is cached
+    too — a symbol whose frame is missing stays missing for the run, and re-probing it would
+    just re-print the same WARN per seat.
+    """
+    try:
+        symbol = str(instrument_id).split(".")[0]
+    except Exception:
+        return []
+    try:
+        session_identity = (
+            getattr(keying_session, "name", None),
+            getattr(keying_session, "start_time", None),
+            getattr(keying_session, "end_time", None),
+        ) if keying_session is not None else None
+        hash(session_identity)
+    except Exception:
+        # Cache-key derivation is advisory only; never let an odd session object break calibration.
+        session_identity = None
+    try:
+        cache_key = (symbol, window_days, min_bars_per_session, session_identity)
+        if cache_key in _REGIME_BASELINE_CACHE:
+            return _REGIME_BASELINE_CACHE[cache_key]
+        baseline = _compute_regime_baseline_stds(symbol, window_days, min_bars_per_session, keying_session)
+        _REGIME_BASELINE_CACHE[cache_key] = baseline
+        return baseline
+    except Exception:
+        return []
+
+
+def _compute_regime_baseline_stds(symbol, window_days, min_bars_per_session, keying_session=None):
+    """Uncached baseline computation — see _load_regime_baseline_stds. Never raises."""
+    try:
+        from src.data.loader import DataLoader
+        import pandas as pd
+        df = DataLoader().get_data(symbol)
+        if df is None or getattr(df, "empty", True) or "Close" not in df.columns:
+            print(f"WARN: execution_verify regime baseline unavailable for {symbol} "
+                  f"(no data or missing Close column) — using absolute thresholds")
+            return []
+        idx = df.index
+        try:
+            if getattr(idx, "tz", None) is not None:
+                idx = idx.tz_convert("UTC").tz_localize(None)
+        except (TypeError, AttributeError):
+            pass
+        cutoff = idx.max() - timedelta(days=window_days)
+        sub = df.loc[idx >= cutoff].copy()
+        sub["_utc_date"] = idx[idx >= cutoff].date
+        # #1095: baseline and scored bars must partition the same bar stream, or a wrap
+        # session's percentile cutoffs come from a different partition than the labels they gate.
+        wrap = keying_session is not None and keying_session.start_time > keying_session.end_time
+        if wrap:
+            from src.live.session import session_date as _session_date_key
+            sub["_session_date"] = [
+                _session_date_key(ts, keying_session)
+                for ts in pd.DatetimeIndex(sub.index).to_pydatetime()
+            ]
+        else:
+            sub["_session_date"] = sub["_utc_date"]
+        baseline = []
+        for _, group in sub.groupby("_session_date"):
+            if len(group) < min_bars_per_session:
+                continue
+            std = session_return_std(group["Close"].to_numpy())
+            if std is not None:
+                baseline.append(std)
+        return baseline
+    except Exception as exc:
+        print(f"WARN: execution_verify regime baseline load failed for {symbol}: {exc} "
+              f"— using absolute thresholds")
+        return []
 
 
 def _params_from_seat(seat):
@@ -2492,6 +2969,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # issue #507: load real 1m closes per session so classify_session_regime is truthful
         # (was hardcoded [] -> always low_vol -> regimes always 1). Fail-safe: {} on any failure.
         regime_closes_by_day = _load_session_closes(instrument_id, session_dates, keying_session)
+        regime_baseline = _load_regime_baseline_stds(instrument_id, keying_session=keying_session)
         sessions = []
         for session_date in session_dates:
             bt_entries_day = bt_by_day.get(session_date, [])
@@ -2529,6 +3007,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
                 "live_trades_full": live_trades_day,
                 # Real bars (#507); empty list -> degenerate low_vol (fail-safe, never crashes).
                 "session_bars": regime_closes_by_day.get(session_date, []),
+                "regime_baseline": regime_baseline,
                 "pairs": pairs,
                 "unmatched_bt": unmatched_bt_count,
                 "unmatched_live": len(unmapped_live),
@@ -2576,6 +3055,12 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             sl_ticks=_bracket_sl_ticks,
             tp_ticks=_bracket_tp_ticks,
             bracket_flip_exclusion=bool(getattr(args, "bracket_flip_exclusion", False)),
+            bracket_divergence_exclusion=bool(
+                getattr(args, "bracket_divergence_exclusion", False)),
+            per_direction_basis=bool(getattr(args, "per_direction_basis", False)),
+            per_direction_basis_min_pairs=int(getattr(
+                args, "per_direction_basis_min_pairs",
+                DEFAULT_PER_DIRECTION_BASIS_MIN_PAIRS)),
             bracket_flip_tol_ticks=float(getattr(
                 args, "bracket_flip_tol_ticks", DEFAULT_BRACKET_FLIP_TOL_TICKS)),
         )
@@ -2630,6 +3115,11 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             bracket_flip_asymmetry_min_flips=getattr(
                 args, "bracket_flip_asymmetry_min_flips",
                 DEFAULT_BRACKET_FLIP_ASYMMETRY_MIN_FLIPS),
+            # #1523: wider bracket-outcome divergence diagnostics (report-only).
+            bracket_divergent_count=acc.get("bracket_divergent_count", 0),
+            bracket_divergent_rate=acc.get("bracket_divergent_rate"),
+            bracket_divergent_live_leg_only=acc.get("bracket_divergent_live_leg_only", 0),
+            bracket_divergence_excluded=acc.get("bracket_divergence_excluded", False),
         )
         return {
             "id": sid,
@@ -2651,6 +3141,12 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             "matched_unscorable": acc.get("matched_unscorable", 0),
             "coverage": acc["coverage"],
             "regimes": acc["regimes"],
+            # #1517: MUST travel with `regimes`. compute_seat_verdict rebuilds the result dict
+            # key-by-key rather than splatting `acc`, so omitting this here silently makes the
+            # whole label pipeline a no-op — persist_seat_result would read None and write NULL
+            # on every run while regime_buckets_covered kept updating. The paired assertion is
+            # test_compute_seat_verdict_carries_regime_labels_out_of_the_accumulator.
+            "regime_labels": acc.get("regime_labels"),
             "pnl_gap": acc["pnl_gap"],
             # #736 diagnostics (not persisted — no columns): per-contract realized live/BT net
             # P&L over the scored set. Surfaced so the dry-run verdict distribution shows WHY a
@@ -3491,6 +3987,57 @@ def _parse_args(argv=None):
                              "every flip regardless of fill quality. Off by default: the flip "
                              "counts are recorded on both paths so one nightly cycle can compare "
                              "them before this becomes the default.")
+    # #1523: the same removal for the WIDER bracket-outcome class the flip predicate misses —
+    # pairs where one side pinned a bracket leg and the other resolved something else. Its own
+    # flag, so --bracket-flip-exclusion keeps its exact #1248 meaning and the two counterfactuals
+    # can be scored independently against #1256's labeled corpus. OFF by default for the same
+    # money-path reason: this is a fidelity gate's matching behaviour, and #1246's standing
+    # guardrail is to judge a gate change by FP/FN against the labeled set, never by how many
+    # seats graduated. The counts ride into every reason string on both paths regardless.
+    parser.add_argument("--bracket-divergence-exclusion", action="store_true",
+                        help="#1523: EXCLUDE the wider bracket-OUTCOME divergence class (the LIVE "
+                             "side pinned a bracket leg and the backtest resolved a different "
+                             "one) from the fill-delta accumulators. A superset of "
+                             "--bracket-flip-exclusion. On the production bench these are 352 of "
+                             "1094 scored pairs against 30 flips, and the 322 non-flip ones are "
+                             "one-directional BY CONSTRUCTION: once live pins a leg the anchored "
+                             "delta reduces to bt_move - live_move, so the sign is decided by "
+                             "which side of that constant the backtest landed, not by fill "
+                             "quality (production: 322/322 with bt_move < live_move). Pairs where "
+                             "the BACKTEST pinned the leg and live did not are NOT excluded — "
+                             "there the delta does measure the live exit, and that is where an "
+                             "adverse stop fill presents. Off by default — judge it by FP/FN "
+                             "against #1256's labeled corpus first.")
+    # #1525: per-direction fill-delta basis. OFF by default, and unlike #1248/#1523 this one is
+    # off on a MEASURED REFUTATION of its own headline, not merely for want of calibration.
+    # #1525 reported a 43% cut in the median |entry delta| of direction-mixed sessions. Scored
+    # against a size-matched RANDOM 2-way split of the same sessions (the degrees-of-freedom
+    # null — fitting two medians instead of one shrinks residuals no matter what the split
+    # means), the direction split is indistinguishable from chance on the CENTRE at every floor:
+    # p = 0.46 / 0.22 / 0.92 / 0.93 at floors 1 / 2 / 3 / 5, and at floors >= 3 it is WORSE than
+    # the null. The whole reported centre gain came from direction groups of size 1-2, which are
+    # the self-fitting case the floor now forbids. What DOES survive the null is the TAIL:
+    # p95 |entry delta| 128.55t observed vs a 141.75t null mean at floor 3 (p = 0.004, deployed
+    # 139.01t). So the mechanism is real but ~3x smaller than filed and lives somewhere the
+    # median gate never looks. Reproduce with scripts/score_basis_split_null.py; full numbers in
+    # docs/forward-testing/1525-basis-split-null-model.md.
+    parser.add_argument("--per-direction-basis", action="store_true",
+                        help="#1525: derive the per-session fill-delta basis SEPARATELY for the "
+                             "long and the short pairs of a direction-mixed session. Off by "
+                             "default: the centre improvement this was filed for does not beat a "
+                             "size-matched random split of the same sessions (p=0.92 at the "
+                             "default floor) — it is a degrees-of-freedom artifact. Only the p95 "
+                             "TAIL effect survives the null (p=0.004). Judge it by FP/FN against "
+                             "#1256's labeled corpus before making it the default.")
+    parser.add_argument("--per-direction-basis-min-pairs", type=int,
+                        default=DEFAULT_PER_DIRECTION_BASIS_MIN_PAIRS,
+                        dest="per_direction_basis_min_pairs",
+                        help="#1525: minimum pairs one direction must contribute inside a session "
+                             "before it may carry its own basis. Below the floor that direction "
+                             "keeps the session-wide basis (fail-closed). A group of 1 would set "
+                             "the band centre to its own entry diff and score a delta of exactly "
+                             "0 — clamped to a minimum of 2 regardless of what is passed. "
+                             f"Default {DEFAULT_PER_DIRECTION_BASIS_MIN_PAIRS}.")
     parser.add_argument("--bracket-flip-tol-ticks", type=float,
                         default=DEFAULT_BRACKET_FLIP_TOL_TICKS,
                         help="#1248: tolerance (ticks) when matching a realized move to a "
@@ -4098,6 +4645,14 @@ def main(argv=None):
                         f"/sl_tp={result.get('bracket_flip_bt_sl_live_tp')}"
                         f"|unclass={result.get('bracket_flip_unclassifiable_pairs')}"
                         f"|excl={result.get('bracket_flip_excluded')} "
+                        # #1523: the wider divergence class on the same fleet line, so a nightly
+                        # log read shows flips and divergence side by side.
+                        f"divergent={result.get('bracket_divergent_count')}"
+                        f"|live_leg={result.get('bracket_divergent_live_leg_only')}"
+                        # Distinct key from the flip summary's `excl=` above — two tokens named
+                        # `excl=` on one line would make a log grep ambiguous about which lever
+                        # it just read.
+                        f"|div_excl={result.get('bracket_divergence_excluded')} "
                         f"regimes={result['regimes']} reason={result['reason']}"
                     )
             finally:

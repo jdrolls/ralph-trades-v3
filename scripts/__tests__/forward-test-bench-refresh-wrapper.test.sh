@@ -33,7 +33,27 @@ printf '\n' >> "$BUN_LOG"
 case "$1" in
   */reconcile_sim_accounts.ts) exit "${RECONCILE_RC:-0}" ;;
   */refresh_bench.ts) exit "${REFRESH_RC:-0}" ;;
-  */evidence_velocity_allocator.ts) exit "${ALLOCATOR_RC:-0}" ;;
+  */evidence_velocity_controller_mode.ts)
+    # #1242 resolver stub: emits the same strict env allowlist the real resolver does.
+    printf '%s\n' "${CTRL_ENV_OVERRIDE:-$(cat <<ENV
+EVIDENCE_VELOCITY_MODE=${CTRL_MODE:-observe}
+EVIDENCE_VELOCITY_APPLY=${CTRL_APPLY:-0}
+EVIDENCE_VELOCITY_MAX_APPLY=${CTRL_MAX_APPLY:-0}
+EVIDENCE_VELOCITY_ARMED_STAGE=${CTRL_STAGE:-2}
+EVIDENCE_VELOCITY_DEGRADED=${CTRL_DEGRADED:-0}
+EVIDENCE_VELOCITY_REASONS=${CTRL_REASONS:-observe_only_stage_armed}
+ENV
+)}"
+    exit "${CTRL_RC:-0}"
+    ;;
+  */evidence_velocity_allocator.ts)
+    printf '{"plan_id":1,"plan_hash":"%s","plan":{},"outcomes":[]}\n' \
+      "${PLAN_HASH:-1111111111111111111111111111111111111111111111111111111111111111}"
+    for arg in "$@"; do
+      if [ "$arg" = '--apply' ]; then exit "${APPLY_RC:-0}"; fi
+    done
+    exit "${ALLOCATOR_RC:-0}"
+    ;;
   *) echo "unexpected bun script: $1" >&2; exit 97 ;;
 esac
 EOF
@@ -69,6 +89,12 @@ case "$1" in
     exit "${VALIDATE_RC:-0}"
     ;;
   -)
+    # Two inline extractors share the `-` entry point: the catalog snapshot hash
+    # and (#1242) the recorded plan hash. Dispatch on the artifact it was handed.
+    if [ -n "${2:-}" ] && grep -q '"plan_hash"' "$2" 2>/dev/null; then
+      sed -n 's/.*"plan_hash":"\([0-9a-f]*\)".*/\1/p' "$2" | head -1
+      exit "${PLAN_HASH_RC:-0}"
+    fi
     printf '%s\n' 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
     exit "${HASH_RC:-0}"
     ;;
@@ -89,6 +115,9 @@ run_case() {
     BUN_BIN="$STUB/bun" DATABASE_URL='postgres://stub/no-network' \
     TELEGRAM_BOT_TOKEN='token' TELEGRAM_CHAT_ID='chat' \
     REFRESH_RC="$1" ALLOCATOR_RC="$2" EXPORT_RC="$3" SNAPSHOT_RC="$4" VALIDATE_RC="$5" HASH_RC="$6" RECONCILE_RC=0 REGIME_CAPACITY_SNAPSHOT_RC="${REGIME_CAPACITY_SNAPSHOT_RC:-0}" \
+    CTRL_MODE="${CTRL_MODE:-observe}" CTRL_APPLY="${CTRL_APPLY:-0}" CTRL_MAX_APPLY="${CTRL_MAX_APPLY:-0}" \
+    CTRL_STAGE="${CTRL_STAGE:-2}" CTRL_DEGRADED="${CTRL_DEGRADED:-0}" CTRL_REASONS="${CTRL_REASONS:-observe_only_stage_armed}" \
+    CTRL_RC="${CTRL_RC:-0}" CTRL_ENV_OVERRIDE="${CTRL_ENV_OVERRIDE:-}" APPLY_RC="${APPLY_RC:-0}" PLAN_HASH_RC="${PLAN_HASH_RC:-0}" \
     PATH="$STUB:$PATH" bash "$PROJECT/scripts/forward-test-bench-refresh-wrapper.sh"
 }
 
@@ -240,5 +269,118 @@ set -e
 [ "$RC" -eq 127 ] || die "Case5 — missing bun should exit 127 (got $RC)"
 grep -Fq 'bun not found' "$WORK/curl.log" || die "Case5 — missing bun Telegram missing"
 ok "Case5 — missing bun fails loud without a real invocation"
+
+
+# ─── #1242 activation-gated controller ──────────────────────────────────────
+# The seeded posture is unchanged (Case1 above proves observe-only + no --apply).
+# These cases prove the armed posture actually drives bounded campaign progress,
+# and that every path off the happy one falls back to observe rather than writing.
+
+# An armed bounded-write stage records ONCE in the armed mode and applies that
+# exact plan. Recording an observe plan first would pin the UNIQUE plan_hash row
+# to mode='observe' and make every subsequent apply refuse as "not write-fresh".
+set +e
+CTRL_MODE=bounded_write CTRL_APPLY=1 CTRL_MAX_APPLY=3 CTRL_STAGE=3 CTRL_REASONS='armed_stage:3' \
+    run_case 0 0 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 0 ] || die "Case6 — armed bounded-write run should exit 0 (got $RC)"
+! grep -Fq -- '--mode observe' "$WORK/bun.log" || die "Case6 — armed run must not also record an observe plan"
+grep -Fq -- '--mode bounded_write' "$WORK/bun.log" || die "Case6 — armed run must record in bounded_write mode"
+grep -Fq -- '--apply' "$WORK/bun.log" || die "Case6 — armed run must apply the recorded plan"
+grep -Fq -- '--confirm' "$WORK/bun.log" || die "Case6 — apply must be explicitly confirmed"
+grep -Fq -- '--plan-hash 1111111111111111111111111111111111111111111111111111111111111111' "$WORK/bun.log" \
+    || die "Case6 — apply must pin the exact recorded plan hash"
+grep -Fq -- '--max-apply 3' "$WORK/bun.log" || die "Case6 — bounded apply must carry its seat-change budget"
+RECORD_LINE="$(grep -n 'evidence_velocity_allocator.ts' "$WORK/bun.log" | head -1 | cut -d: -f1)"
+APPLY_LINE="$(grep -n -- '--apply' "$WORK/bun.log" | head -1 | cut -d: -f1)"
+RESOLVER_LINE="$(line_for 'evidence_velocity_controller_mode.ts')"
+[ -n "$RESOLVER_LINE" ] || die "Case6 — controller-mode resolver was not consulted"
+[ "$RESOLVER_LINE" -lt "$RECORD_LINE" ] || die "Case6 — mode must be resolved before the allocator runs"
+[ "$RECORD_LINE" -lt "$APPLY_LINE" ] || die "Case6 — the plan must be recorded before it is applied"
+AS_OF_COUNT="$(grep -o -- '--input-as-of [^ ]*' "$WORK/bun.log" | sort -u | wc -l | tr -d ' ')"
+[ "$AS_OF_COUNT" -eq 1 ] || die "Case6 — record and apply must share one deterministic input-as-of (got $AS_OF_COUNT)"
+grep -Fq 'bounded_write apply completed' "$WORK/curl.log" || die "Case6 — successful apply must be reported"
+ok "Case6 — an armed bounded-write stage records once and applies that exact plan"
+
+# Stage 4 widens the write scope to campaign at the database's own daily breaker.
+set +e
+CTRL_MODE=campaign CTRL_APPLY=1 CTRL_MAX_APPLY=10 CTRL_STAGE=4 CTRL_REASONS='armed_stage:4' \
+    run_case 0 0 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 0 ] || die "Case6b — armed campaign run should exit 0 (got $RC)"
+grep -Fq -- '--mode campaign' "$WORK/bun.log" || die "Case6b — armed stage 4 must record in campaign mode"
+grep -Fq -- '--max-apply 10' "$WORK/bun.log" || die "Case6b — campaign apply must carry the full budget"
+ok "Case6b — stage 4 drives campaign writes at the database seat-change ceiling"
+
+# A failed write is the most actionable signal the run can produce.
+set +e
+CTRL_MODE=bounded_write CTRL_APPLY=1 CTRL_MAX_APPLY=3 CTRL_STAGE=3 APPLY_RC=52 \
+    run_case 0 0 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 52 ] || die "Case7 — a failed apply must fail the service (got $RC)"
+grep -Fq 'bounded_write APPLY FAILED' "$WORK/curl.log" || die "Case7 — failed apply Telegram missing"
+ok "Case7 — a failed campaign apply fails the service loudly"
+
+# A write failure outranks the deferred coverage-gap exit it would otherwise mask.
+set +e
+CTRL_MODE=bounded_write CTRL_APPLY=1 CTRL_MAX_APPLY=3 CTRL_STAGE=3 APPLY_RC=52 \
+    run_case 7 0 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 52 ] || die "Case7b — apply failure must outrank the deferred coverage gap (got $RC)"
+ok "Case7b — a failed write is not masked by a deferred coverage-gap exit"
+
+# An unreadable recorded hash must stop before the write, not guess at one.
+set +e
+CTRL_MODE=bounded_write CTRL_APPLY=1 CTRL_MAX_APPLY=3 CTRL_STAGE=3 PLAN_HASH_RC=53 \
+    run_case 0 0 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 53 ] || die "Case7c — an unreadable plan hash must fail the service (got $RC)"
+! grep -Fq -- '--apply' "$WORK/bun.log" || die "Case7c — apply ran without a verified plan hash"
+grep -Fq 'recorded plan hash unreadable' "$WORK/curl.log" || die "Case7c — unreadable-hash Telegram missing"
+ok "Case7c — an unreadable recorded hash blocks the write instead of guessing"
+
+# Every degraded resolver path falls back to the observe-only posture, loudly,
+# without blocking the nightly evidence record.
+for degradation in resolver_exit unparsable inconsistent; do
+    unset CTRL_ENV_OVERRIDE
+    ctrl_rc=0
+    case "$degradation" in
+      resolver_exit) ctrl_rc=9 ;;
+      unparsable) CTRL_ENV_OVERRIDE='EVIDENCE_VELOCITY_MODE=bounded_write
+EVIDENCE_VELOCITY_APPLY=1
+EVIDENCE_VELOCITY_SURPRISE=1' ;;
+      inconsistent) CTRL_ENV_OVERRIDE='EVIDENCE_VELOCITY_MODE=observe
+EVIDENCE_VELOCITY_APPLY=1
+EVIDENCE_VELOCITY_MAX_APPLY=0
+EVIDENCE_VELOCITY_ARMED_STAGE=3
+EVIDENCE_VELOCITY_DEGRADED=0
+EVIDENCE_VELOCITY_REASONS=armed_stage:3' ;;
+    esac
+    set +e
+    CTRL_RC="$ctrl_rc" CTRL_ENV_OVERRIDE="${CTRL_ENV_OVERRIDE:-}" run_case 0 0 0 0 0 0 >/dev/null 2>&1
+    RC=$?
+    set -e
+    [ "$RC" -eq 0 ] || die "Case8/$degradation — a degraded resolver must not block the observe record (got $RC)"
+    grep -Fq -- '--mode observe' "$WORK/bun.log" || die "Case8/$degradation — observe plan was not recorded"
+    ! grep -Fq -- '--apply' "$WORK/bun.log" || die "Case8/$degradation — a degraded resolver must never authorise a write"
+    grep -Fq 'controller mode DEGRADED to observe' "$WORK/curl.log" || die "Case8/$degradation — degradation Telegram missing"
+    unset CTRL_ENV_OVERRIDE
+done
+ok "Case8 — resolver failure, unparsable output, and inconsistent decisions all fall back to observe"
+
+# A guard refusal already means enabled seat state is untrustworthy: the resolver
+# must be told, so it can refuse to promote off observe.
+set +e
+CTRL_MODE=bounded_write CTRL_APPLY=1 CTRL_MAX_APPLY=3 CTRL_STAGE=3 run_case 8 0 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+grep -Fq 'evidence_velocity_controller_mode.ts --bench-refresh-degraded' "$WORK/bun.log" \
+    || die "Case9 — resolver was not told the bench refresh degraded"
+ok "Case9 — a degraded bench refresh reaches the controller-mode decision"
 
 echo "═══ stub harness PASSED ($PASS checks) ═══"

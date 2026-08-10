@@ -373,6 +373,13 @@ def _compute_real_balance_stale(
 # settings.ralph_firm_floor_snapshot_max_age_seconds at call time.
 NT_SNAPSHOT_STALENESS_SECONDS = 900.0
 
+# #1437: how long an armed stale-tick entry gate may act on the last completed
+# detector evaluation. `_check_stale_ticks` runs once per recovery cycle (~60s in
+# production), so five missed cycles expire the verdict and the gate fails OPEN.
+# Without this, a wedged recovery loop would freeze the last suspect set forever
+# and silently phantom-disable every seat on those contracts.
+_STALE_TICK_EVAL_MAX_AGE_S = 300.0
+
 
 def _compute_snapshot_stale(
     snapshot_received_at: Optional[datetime],
@@ -1321,6 +1328,16 @@ class StrategyExecutor:
         # before paging, while preserving _stale_tick_suspect_roots immediately
         # for future observe-only gating/inspection.
         self._stale_tick_suspect_counts: dict[str, int] = {}
+        # #1437 arming guard: the ENTRY GATE blocks on the CONTRACT, so its
+        # persistence must be counted per contract too. Counting only roots (as
+        # #571's alert guard does) would let a single-probe blip block a live
+        # entry — the safety property #1437's body assumed was already in force.
+        self._stale_tick_suspect_contract_counts: dict[str, int] = {}
+        # #1437: when the last COMPLETED detector evaluation ran. The armed gate
+        # refuses to act on a verdict older than _STALE_TICK_EVAL_MAX_AGE_S.
+        self._stale_tick_last_eval_utc: Optional[datetime] = None
+        # #1437: last gate-scope value we warned about (typo diagnostic, once each).
+        self._stale_tick_scope_warned_for: Optional[str] = None
 
         # V4.1.28 (issue #102): Follower-divergence alert dedup keyed by
         # (strategy_id, follower_account); 5-min window matches sim mismatch.
@@ -1336,13 +1353,20 @@ class StrategyExecutor:
 
         # Issue #1432: consecutive FIRED divergence alerts per (strategy_id, follower).
         self._follower_divergence_streak: dict[tuple[int, str], int] = {}
+        # Issue #1432: monotonic time of each pair's most recent fired alert.
+        self._follower_divergence_streak_ts: dict[tuple[int, str], float] = {}
         # Issue #1432: strategy_id -> human-readable halt reason. Presence == new entries
         # are halted for that seat. Cleared on the divergence resolve transition.
         self._copy_leg_halted: dict[int, str] = {}
+        # Issue #1432: monotonic time of a seat's most recent fired divergence.
+        self._copy_leg_halt_last_divergence: dict[int, float] = {}
         # Issue #1432: did the last _check_follower_divergence complete a real read?
         # `[]` from that detector means "no divergence" OR "CT read failed"; only a
         # successful read may disarm the copy-leg halt.
         self._last_follower_check_ok: bool = False
+        # Issue #1432: sim net from the last clean CT follower read. A zero net
+        # is non-informative: matching flats do not prove the copy leg is alive.
+        self._last_follower_check_sim_net: Optional[int] = None
 
         # V4.1.41 (issue #252 H3): Per-export-tick buffer for the
         # bar-export-short rollup. Filled by `_export_daily_bars_per_instrument`
@@ -2550,7 +2574,9 @@ class StrategyExecutor:
         saved_failures = dict(self._consecutive_failures)
         saved_pauses = dict(self._failure_pause_until)
         saved_follower_divergence_streak = dict(self._follower_divergence_streak)
+        saved_follower_divergence_streak_ts = dict(self._follower_divergence_streak_ts)
         saved_copy_leg_halted = dict(self._copy_leg_halted)
+        saved_copy_leg_halt_last_divergence = dict(self._copy_leg_halt_last_divergence)
         old_instruments = {s.instrument_id for s in self.strategies}
 
         # Rebuild strategy list from DB
@@ -2585,9 +2611,41 @@ class StrategyExecutor:
         for key, streak in saved_follower_divergence_streak.items():
             if key[0] in new_strategy_map:
                 self._follower_divergence_streak[key] = streak
+        for key, timestamp in saved_follower_divergence_streak_ts.items():
+            if key[0] in new_strategy_map:
+                self._follower_divergence_streak_ts[key] = timestamp
         for sid, reason in saved_copy_leg_halted.items():
             if sid in new_strategy_map:
                 self._copy_leg_halted[sid] = reason
+        for sid, timestamp in saved_copy_leg_halt_last_divergence.items():
+            if sid in new_strategy_map:
+                self._copy_leg_halt_last_divergence[sid] = timestamp
+        # Issue #1432: evict copy-leg state for seats that vanished from the reload,
+        # so a removed strategy cannot leave a latent halt or retained alert
+        # timestamp behind. PRUNE, never rebuild-from-snapshot: `load_strategies()`
+        # above is an await, and a concurrent follower-divergence task can arm a
+        # halt inside that window. Replacing the live dicts with the pre-await
+        # snapshot would silently discard that halt and re-open the entry gate.
+        self._follower_divergence_streak = {
+            key: streak
+            for key, streak in self._follower_divergence_streak.items()
+            if key[0] in new_strategy_map
+        }
+        self._follower_divergence_streak_ts = {
+            key: timestamp
+            for key, timestamp in self._follower_divergence_streak_ts.items()
+            if key[0] in new_strategy_map
+        }
+        self._copy_leg_halted = {
+            sid: reason
+            for sid, reason in self._copy_leg_halted.items()
+            if sid in new_strategy_map
+        }
+        self._copy_leg_halt_last_divergence = {
+            sid: timestamp
+            for sid, timestamp in self._copy_leg_halt_last_divergence.items()
+            if sid in new_strategy_map
+        }
 
         # Update IBKR instrument subscriptions
         new_instruments = {s.instrument_id for s in self.strategies}
@@ -2664,17 +2722,86 @@ class StrategyExecutor:
             )
             return ""
 
-    def _stale_tick_entry_block(self, strategy: "LiveStrategy") -> Optional[str]:
-        """Default-OFF #904 pre-entry gate for proven stale NT tick clocks.
+    def _warn_unmatched_stale_tick_scope(self, settings) -> None:
+        """Surface a stale-tick gate scope that names roots no live seat trades.
 
-        Missing heartbeat / unresolved contract remains UNKNOWN and does not gate.
-        When a contract can be resolved, block only that exact currently-suspect
-        NT contract; do not root-gate on roll days where another contract of the
-        same root is live.
+        A typo (`GCC` for `GC`) silently narrows the ARMED gate to nothing, and
+        the only other symptom would be an entry that quietly is not blocked.
+        Warn once per distinct scope value, never more (this runs every cycle).
+        """
+        try:
+            if not bool(getattr(settings, "ralph_stale_tick_entry_gate_enabled", False)):
+                return
+            scope_raw = str(getattr(settings, "ralph_stale_tick_entry_gate_roots", "") or "")
+            if getattr(self, "_stale_tick_scope_warned_for", None) == scope_raw:
+                return
+            tokens = [p.strip() for p in scope_raw.replace(";", ",").split(",") if p.strip()]
+            if not tokens or "*" in tokens:
+                self._stale_tick_scope_warned_for = scope_raw
+                return
+            from src.live.stale_tick_detector import normalize_root
+            seat_roots = {
+                normalize_root(getattr(s, "live_instrument_id", None) or s.instrument_id)
+                for s in (self.strategies or [])
+            }
+            unmatched = sorted({normalize_root(t) for t in tokens} - seat_roots)
+            if unmatched:
+                log.warning(
+                    "stale_tick_entry_gate_scope_unmatched: roots=%s in "
+                    "ralph_stale_tick_entry_gate_roots=%r match no enabled seat — those "
+                    "roots are NOT gated (check for a typo)",
+                    unmatched, scope_raw,
+                )
+            self._stale_tick_scope_warned_for = scope_raw
+        except Exception as exc:  # noqa: BLE001 — a diagnostic must never break detection
+            log.debug("stale_tick_scope_warn_failed: %s", exc)
+
+    def _clear_stale_tick_suspects(self) -> None:
+        """Drop every standing stale-tick suspect and invalidate the eval clock.
+
+        #1437 fail-open: an armed gate must never block an entry on evidence the
+        current cycle could not re-confirm. Every ``_check_stale_ticks`` path that
+        returns without completing an evaluation calls this.
+        """
+        self._stale_tick_suspect_roots = set()
+        self._stale_tick_suspect_contracts = set()
+        self._stale_tick_suspect_counts = {}
+        self._stale_tick_suspect_contract_counts = {}
+        self._stale_tick_last_eval_utc = None
+
+    def _stale_tick_entry_block(self, strategy: "LiveStrategy") -> Optional[str]:
+        """ARMED (#1437) pre-entry gate for proven stale NT tick clocks (#904).
+
+        Five independent conditions must ALL hold before a new entry is blocked:
+
+          1. ``ralph_stale_tick_entry_gate_enabled`` (default True since #1437).
+          2. The seat's traded NT contract RESOLVES. Missing heartbeat or an
+             unresolved contract stays UNKNOWN and never gates — no root
+             fallback, because a root-only block can phantom-disable the traded
+             contract on a roll day when a sibling contract is the real suspect.
+          3. That exact contract is currently ``stale_tick_suspect`` AND has been
+             for ``ralph_stale_tick_persistence_probes`` consecutive probes. #571
+             applied persistence to the ALERT only; an armed gate needs it too,
+             or a single-probe blip can block a live entry.
+          4. The suspect set comes from a RECENT evaluation
+             (``_STALE_TICK_EVAL_MAX_AGE_S``). If ``_check_stale_ticks`` stopped
+             running, the last verdict expires instead of gating forever.
+          5. The contract's root is in ``ralph_stale_tick_entry_gate_roots``
+             (default ``GC,MGC``). An out-of-scope root stays observe-only and
+             logs ``stale_tick_entry_gate_would_block`` — the per-ENTRY would-be
+             block rate #1437 asks for, which a per-probe alarm count cannot give.
+
+        Exits and flattens are never gated: this is called only from the entry
+        path, which ``generate_signal`` already restricts to flat seats.
         """
         try:
             from src.config import get_settings
-            enabled = bool(getattr(get_settings(), "ralph_stale_tick_entry_gate_enabled", False))
+            settings = get_settings()
+            enabled = bool(getattr(settings, "ralph_stale_tick_entry_gate_enabled", False))
+            scope_raw = getattr(settings, "ralph_stale_tick_entry_gate_roots", "GC,MGC")
+            persistence_probes = max(
+                1, int(getattr(settings, "ralph_stale_tick_persistence_probes", 2))
+            )
         except Exception as exc:  # noqa: BLE001 — config read failure must not phantom-disable
             log.warning(
                 "stale_tick_entry_gate_config_failed: strategy_id=%d err=%s — entry gate skipped",
@@ -2685,22 +2812,65 @@ class StrategyExecutor:
             return None
 
         contract = self._nt_contract_key_for_strategy(strategy)
-        if contract:
-            if contract not in self._stale_tick_suspect_contracts:
-                return None
-            log.warning(
-                "stale_tick_entry_gate_block: strategy_id=%d instrument=%s nt_contract=%s — stale_tick_suspect active",
-                strategy.id,
-                strategy.live_instrument_id or strategy.instrument_id,
-                contract,
-            )
-            return "stale_tick_suspect"
+        if not contract:
+            # Contract resolution failed or produced no key -> UNKNOWN, never gate.
+            return None
+        if contract not in self._stale_tick_suspect_contracts:
+            return None
 
-        # Contract resolution failed or produced no key. UNKNOWN must not gate:
-        # no root fallback, because a root-only block can phantom-disable the
-        # traded contract on roll days when another contract of the same root is
-        # the actual suspect.
-        return None
+        # (3) Persistence — the suspect must survive N consecutive probes.
+        contract_counts = getattr(self, "_stale_tick_suspect_contract_counts", None) or {}
+        probes_seen = int(contract_counts.get(contract, 0))
+        if probes_seen < persistence_probes:
+            log.info(
+                "stale_tick_entry_gate_probe_pending: strategy_id=%d nt_contract=%s probes=%d/%d "
+                "— entry allowed until the suspect persists",
+                strategy.id, contract, probes_seen, persistence_probes,
+            )
+            return None
+
+        # (4) Evaluation freshness — a verdict nobody re-confirmed expires.
+        last_eval = getattr(self, "_stale_tick_last_eval_utc", None)
+        eval_age = None if last_eval is None else (
+            datetime.now(timezone.utc) - last_eval
+        ).total_seconds()
+        if eval_age is None or eval_age > _STALE_TICK_EVAL_MAX_AGE_S:
+            log.warning(
+                "stale_tick_entry_gate_eval_stale: strategy_id=%d nt_contract=%s eval_age=%s "
+                "max=%.0fs — entry ALLOWED (no fresh detector verdict to gate on)",
+                strategy.id, contract,
+                "never" if eval_age is None else "%.0fs" % eval_age,
+                _STALE_TICK_EVAL_MAX_AGE_S,
+            )
+            return None
+
+        # (5) Scope — metals-first arming; every other root stays observe-only.
+        #     `*` is a TOKEN, not a substring: "GC,*oops" must not silently go
+        #     fleet-wide (cross-vendor review finding on PR #1536).
+        from src.live.stale_tick_detector import normalize_root
+        scope_tokens = [
+            part.strip()
+            for part in str(scope_raw or "").replace(";", ",").split(",")
+            if part.strip()
+        ]
+        scope = {normalize_root(part) for part in scope_tokens}
+        fleet_wide = (not scope_tokens) or ("*" in scope_tokens)
+        root = normalize_root(contract)
+        instrument = strategy.live_instrument_id or strategy.instrument_id
+        if not fleet_wide and root not in scope:
+            log.warning(
+                "stale_tick_entry_gate_would_block: strategy_id=%d instrument=%s nt_contract=%s "
+                "root=%s probes=%d — observe-only (root outside gate scope %s); entry ALLOWED",
+                strategy.id, instrument, contract, root, probes_seen, sorted(scope),
+            )
+            return None
+
+        log.warning(
+            "stale_tick_entry_gate_block: strategy_id=%d instrument=%s nt_contract=%s probes=%d "
+            "— stale_tick_suspect active",
+            strategy.id, instrument, contract, probes_seen,
+        )
+        return "stale_tick_suspect"
 
     def _live_only_entry_block(
         self,
@@ -5084,6 +5254,7 @@ class StrategyExecutor:
         first_read = await _read_nets()
         if first_read is None:
             self._last_follower_check_ok = False  # CT read failed; never disarm a halt.
+            self._last_follower_check_sim_net = None
             return []
         sim_pos, first_followers = first_read
 
@@ -5092,6 +5263,7 @@ class StrategyExecutor:
         ]
         if not candidates:
             self._last_follower_check_ok = True  # Clean CT read confirmed no divergence.
+            self._last_follower_check_sim_net = sim_pos
             return []
 
         # Anti-flap: reconfirm divergent followers after a short sleep. Re-read
@@ -5103,6 +5275,7 @@ class StrategyExecutor:
             # Couldn't reconfirm — be conservative, do not report. Next
             # poll cycle will try again.
             self._last_follower_check_ok = False  # Reconfirm CT read failed; keep any halt armed.
+            self._last_follower_check_sim_net = None
             return []
         sim_pos, second_followers = second_read
 
@@ -5112,6 +5285,7 @@ class StrategyExecutor:
             if second_pos != sim_pos:
                 divergences.append((acct, sim_pos, second_pos))
         self._last_follower_check_ok = True  # Both CT reads completed successfully.
+        self._last_follower_check_sim_net = sim_pos
         return divergences
 
     def _ensure_copy_leg_halt_state(self) -> None:
@@ -5120,8 +5294,14 @@ class StrategyExecutor:
         # test_executor_alert_dedup_wiring's __new__-constructed executors.
         if not hasattr(self, "_follower_divergence_streak"):
             self._follower_divergence_streak = {}
+        if not hasattr(self, "_follower_divergence_streak_ts"):
+            self._follower_divergence_streak_ts = {}
         if not hasattr(self, "_copy_leg_halted"):
             self._copy_leg_halted = {}
+        if not hasattr(self, "_copy_leg_halt_last_divergence"):
+            self._copy_leg_halt_last_divergence = {}
+        if not hasattr(self, "_last_follower_check_sim_net"):
+            self._last_follower_check_sim_net = None
 
     async def _handle_follower_divergences(
         self,
@@ -5161,6 +5341,7 @@ class StrategyExecutor:
 
         from src.config import get_settings
         from src.live._alert_dedup import should_fire
+        import time
         self._ensure_copy_leg_halt_state()
         settings = get_settings()
         instrument = strategy.live_instrument_id or strategy.instrument_id
@@ -5182,8 +5363,21 @@ class StrategyExecutor:
             # suppressed by the 30-min Postgres dedup window. A persistent dead
             # copy leg then halts fresh source entries without touching exits.
             key = (strategy.id, follower)
+            now = time.monotonic()
+            ttl_minutes = getattr(
+                settings, "ralph_follower_divergence_streak_ttl_minutes", 180
+            )
+            prior = self._follower_divergence_streak_ts.get(key)
+            if (
+                ttl_minutes > 0
+                and prior is not None
+                and now - prior > ttl_minutes * 60
+            ):
+                self._follower_divergence_streak.pop(key, None)
             streak = self._follower_divergence_streak.get(key, 0) + 1
             self._follower_divergence_streak[key] = streak
+            self._follower_divergence_streak_ts[key] = now
+            self._copy_leg_halt_last_divergence[strategy.id] = now
             halt_streak = getattr(settings, "ralph_follower_divergence_halt_streak", 3)
             if (
                 halt_streak > 0
@@ -6637,28 +6831,52 @@ class StrategyExecutor:
             log.warning("telegram_instrument_dark_failed: %s", str(e))
 
     async def _check_stale_ticks(self) -> None:
-        """#571 Ask #2 — observe-only stale-tick PREVENTION (NT data-health).
+        """Fail-open wrapper around the stale-tick evaluation (#1437).
+
+        ANY unexpected failure means this cycle produced no verdict, so the
+        standing suspect set is dropped before the error propagates to the
+        recovery loop's `stale_tick_check_error` log. Without this, an exception
+        raised before the inner guards (e.g. a settings read/convert failure)
+        would leave the armed gate blocking entries on the previous cycle's
+        evidence for up to `_STALE_TICK_EVAL_MAX_AGE_S`.
+        """
+        try:
+            await self._check_stale_ticks_impl()
+        except Exception:
+            self._clear_stale_tick_suspects()
+            raise
+
+    async def _check_stale_ticks_impl(self) -> None:
+        """#571 Ask #2 — stale-tick PREVENTION (NT data-health).
 
         Compare the NT sim-master's per-instrument market-data liveness clock
         (nt_tick_heartbeats.last_tick_utc, exported by RalphTickHeartbeatExporter)
         against the executor's OWN live IBKR bar freshness. When NT's tick clock
         for an instrument is frozen (older than the threshold) WHILE the IBKR feed
         for it is proven-live, the NT feed is suspect and any fill it produces may
-        be stale (the 2026-06-10/06-11 GC incident class). Fire an observe-only
-        alarm — this does NOT gate or disable anything (entry-gating is a deferred
-        follow-up per #571). The pure decision lives in stale_tick_detector so it
-        unit-tests without the executor stack.
+        be stale (the 2026-06-10/06-11 GC incident class). Fires the alarm and, since
+        #1437, publishes the suspect set the ARMED entry gate reads. The pure
+        decision lives in stale_tick_detector so it unit-tests without the
+        executor stack.
 
         FAIL-SAFE (ISC-4): a MISSING NT heartbeat is UNKNOWN, never stale — an
         empty heartbeat table (before the NT addon is deployed) yields ZERO
         alarms. Only a heartbeat that EXISTS and is old, with a proven-fresh IBKR
         reference, alarms.
+
+        FAIL-OPEN (#1437): every path that returns WITHOUT a completed evaluation
+        first clears the suspect set. Once the gate is armed, a suspect set left
+        standing by a DB error / disabled detector / empty seat list would keep
+        blocking entries from evidence nobody re-confirmed — the phantom-disable
+        class (#476/#550). No fresh evaluation means no gating, never stale gating.
         """
         from src.config import get_settings
         settings = get_settings()
         if not getattr(settings, "ralph_stale_tick_detection_enabled", True):
+            self._clear_stale_tick_suspects()
             return
         if not self.strategies:
+            self._clear_stale_tick_suspects()
             return
 
         nt_threshold = float(getattr(settings, "ralph_stale_tick_nt_threshold_seconds", 60.0))
@@ -6667,6 +6885,7 @@ class StrategyExecutor:
             1,
             int(getattr(settings, "ralph_stale_tick_persistence_probes", 2)),
         )
+        self._warn_unmatched_stale_tick_scope(settings)
 
         # 1) IBKR reference freshness per live-seat instrument (executor's own feed).
         #    Only instruments with a ready feed contribute — an un-ready seat has no
@@ -6700,6 +6919,7 @@ class StrategyExecutor:
             ibkr_last_bar_utc[detector_key] = ts
 
         if not ibkr_last_bar_utc:
+            self._clear_stale_tick_suspects()
             return
 
         # 2) Latest NT heartbeat per instrument (bounded to a recent window so the
@@ -6722,8 +6942,11 @@ class StrategyExecutor:
                 nt_last_tick_utc[row.instrument] = row.last_tick_utc
         except Exception as e:
             # No heartbeat data (table absent / empty / query error) → nothing to
-            # attribute. Fail-safe silence: never fabricate a stale finding.
+            # attribute. Fail-safe silence: never fabricate a stale finding, and
+            # (#1437) drop any standing suspect so the armed gate cannot keep
+            # blocking entries off evidence this cycle could not re-confirm.
             log.debug("stale_tick_heartbeat_query_failed: %s", str(e))
+            self._clear_stale_tick_suspects()
             return
 
         # 3) Pure detection.
@@ -6738,10 +6961,10 @@ class StrategyExecutor:
             instrument_nt_contracts=instrument_nt_contracts,
         )
         if not findings:
-            # Clear any prior suspect set — the feed recovered.
-            self._stale_tick_suspect_roots = set()
-            self._stale_tick_suspect_contracts = set()
-            self._stale_tick_suspect_counts = {}
+            # Clear any prior suspect set — the feed recovered. This IS a completed
+            # evaluation, so re-stamp the freshness clock the armed gate reads.
+            self._clear_stale_tick_suspects()
+            self._stale_tick_last_eval_utc = datetime.now(timezone.utc)
             return
 
         # Expose suspect roots/contracts for the default-OFF #904 entry gate.
@@ -6766,6 +6989,24 @@ class StrategyExecutor:
             self._stale_tick_suspect_counts[root] = (
                 self._stale_tick_suspect_counts.get(root, 0) + 1
             )
+
+        # #1437: the ARMED entry gate blocks per CONTRACT, so persistence is
+        # counted per contract as well. A contract that clears (fresh tick, or a
+        # roll onto a live month) resets to zero, exactly like the root counter.
+        if not hasattr(self, "_stale_tick_suspect_contract_counts"):
+            self._stale_tick_suspect_contract_counts = {}
+        current_contracts = set(self._stale_tick_suspect_contracts)
+        for contract in list(self._stale_tick_suspect_contract_counts):
+            if contract not in current_contracts:
+                self._stale_tick_suspect_contract_counts.pop(contract, None)
+        for contract in current_contracts:
+            self._stale_tick_suspect_contract_counts[contract] = (
+                self._stale_tick_suspect_contract_counts.get(contract, 0) + 1
+            )
+
+        # Completed evaluation — the armed gate may act on this suspect set until
+        # it goes stale (_STALE_TICK_EVAL_MAX_AGE_S).
+        self._stale_tick_last_eval_utc = datetime.now(timezone.utc)
 
         from src.live._alert_dedup import should_fire
 
@@ -10373,10 +10614,19 @@ class StrategyExecutor:
                 for key, streak in self._follower_divergence_streak.items()
                 if key[0] != strategy.id
             }
+            self._follower_divergence_streak_ts = {
+                key: timestamp
+                for key, timestamp in self._follower_divergence_streak_ts.items()
+                if key[0] != strategy.id
+            }
             self._copy_leg_halted.pop(strategy.id, None)
+            self._copy_leg_halt_last_divergence.pop(strategy.id, None)
             return
 
         divergences = await self._check_follower_divergence(strategy)
+        sim_net = getattr(self, "_last_follower_check_sim_net", None)
+        read_ok = getattr(self, "_last_follower_check_ok", False)
+        informative = read_ok and sim_net not in (None, 0)
         # The set of follower accounts currently divergent for this strategy.
         now_divergent_followers = {follower for follower, _, _ in divergences}
 
@@ -10405,26 +10655,63 @@ class StrategyExecutor:
                 )
                 await acknowledge("follower_divergence", subject_id)
                 self._follower_divergence_active.discard((strategy.id, follower))
-                self._follower_divergence_streak.pop((strategy.id, follower), None)
+                if informative:
+                    self._follower_divergence_streak.pop((strategy.id, follower), None)
+                    self._follower_divergence_streak_ts.pop((strategy.id, follower), None)
 
         # Issue #1432: an unread/failed CT poll must not disarm the halt; the
-        # next successful poll will clear it if the divergence is genuinely gone.
+        # next successful, informative poll will clear it if the divergence is
+        # genuinely gone. A matching flat read proves nothing about the copy leg.
         # The pre-existing acknowledge(...) dedup-reset path above has the same
         # blind spot, but changing it alters #783/#252 dedup behavior and is
         # deliberately out of scope here. A multi-follower seat remains halted
         # until ALL followers are clear.
+        clear_reason: Optional[str] = None
         if (
             not now_divergent_followers
-            and getattr(self, "_last_follower_check_ok", False)
+            and read_ok
             and strategy.id in self._copy_leg_halted
         ):
+            import time
+
+            try:
+                from src.config import get_settings
+                settings = get_settings()
+                clear_minutes = getattr(
+                    settings, "ralph_follower_divergence_halt_clear_minutes", 60
+                )
+            except Exception:
+                # The import itself must sit inside the guard: a config-module
+                # failure here would otherwise propagate out of a clean-read
+                # clear path that previously imported nothing, aborting the whole
+                # per-strategy tracking pass instead of falling back.
+                clear_minutes = 60
+            now_mono = time.monotonic()
+            # An armed halt ALWAYS gets a timestamp when it arms, and reload
+            # prunes the two together — but if the pair is ever out of sync, the
+            # dwell must still be able to elapse. Backfill once (starting the
+            # dwell now) rather than defaulting inline, which would re-anchor to
+            # "now" on every poll and wedge the seat halted forever.
+            if strategy.id not in self._copy_leg_halt_last_divergence:
+                self._copy_leg_halt_last_divergence[strategy.id] = now_mono
+            dwell_elapsed = (
+                clear_minutes > 0
+                and now_mono - self._copy_leg_halt_last_divergence[strategy.id]
+                >= clear_minutes * 60
+            )
+            if informative:
+                clear_reason = "divergence_resolved"
+            elif dwell_elapsed:
+                clear_reason = "divergence_quiet_dwell"
+
+        if clear_reason is not None:
             reason = self._copy_leg_halted.pop(strategy.id)
             resolved_follower_accounts = ",".join(sorted(resolved_followers)) or reason
             instrument = strategy.live_instrument_id or strategy.instrument_id
             log.warning(
-                "copy_leg_halt_cleared: strategy_id=%d instrument=%s prior=%s "
+                "copy_leg_halt_cleared: strategy_id=%d instrument=%s prior=%s reason=%s "
                 "— new entries re-enabled",
-                strategy.id, instrument, reason,
+                strategy.id, instrument, reason, clear_reason,
             )
             self._record_rejection_event(
                 event_type="follower_divergence_halt",
@@ -10432,7 +10719,7 @@ class StrategyExecutor:
                 sim_account=strategy.broker_account_name,
                 follower_account=resolved_follower_accounts,
                 instrument=instrument,
-                reason="divergence_resolved",
+                reason=clear_reason,
                 action_taken="halt_cleared",
             )
             asyncio.ensure_future(

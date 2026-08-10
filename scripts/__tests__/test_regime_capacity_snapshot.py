@@ -9,8 +9,10 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
-from execution_verify import (REGIME_HIGH_VOL_RET_STD, REGIME_LOW_VOL_RET_STD,
-                              REGIME_TREND_NET_MOVE_FRAC, classify_session_regime)
+from execution_verify import (REGIME_BASELINE_MIN_SESSIONS, REGIME_HIGH_VOL_PCTL,
+                              REGIME_HIGH_VOL_RET_STD, REGIME_LOW_VOL_PCTL,
+                              REGIME_LOW_VOL_RET_STD, REGIME_TREND_NET_MOVE_FRAC,
+                              classify_session_regime, session_return_std)
 _spec = importlib.util.spec_from_file_location("_regime_capacity_snapshot", SCRIPTS / "regime_capacity_snapshot.py")
 assert _spec is not None and _spec.loader is not None
 _snapshot = importlib.util.module_from_spec(_spec)
@@ -43,16 +45,38 @@ def test_classify_sessions_matches_certifier_for_each_regime():
         "chop": [100, 100.1, 100, 100.1, 100],
     }
     grouped = {name: {"closes": closes, "bars": 120} for name, closes in examples.items()}
+    baseline = [std for std in (session_return_std(closes) for closes in examples.values()) if std is not None]
     results = classify_sessions("ES.v.0", grouped)
-    assert [item["regime"] for item in results] == [classify_session_regime(closes) for closes in examples.values()]
+    assert [item["regime"] for item in results] == [classify_session_regime(closes, baseline)
+                                                    for closes in examples.values()]
 
 
 def test_build_snapshot_has_certifier_fingerprint():
     snapshot = build_snapshot(sessions=[], instruments=["ES.v.0"], errors=[], window_days=90,
                               min_bars_per_session=120, generated_at="2026-08-09T13:00:00.000Z")
-    assert snapshot["version"] == f"{SCHEMA_VERSION}:{REGIME_HIGH_VOL_RET_STD}:{REGIME_LOW_VOL_RET_STD}:{REGIME_TREND_NET_MOVE_FRAC}:120"
+    assert snapshot["version"] == (f"{SCHEMA_VERSION}:{REGIME_HIGH_VOL_RET_STD}:{REGIME_LOW_VOL_RET_STD}:"
+                                   f"{REGIME_TREND_NET_MOVE_FRAC}:{REGIME_LOW_VOL_PCTL}:"
+                                   f"{REGIME_HIGH_VOL_PCTL}:{REGIME_BASELINE_MIN_SESSIONS}:120")
     assert snapshot["thresholds"]["high_vol_ret_std"] == REGIME_HIGH_VOL_RET_STD
+    assert snapshot["thresholds"]["low_vol_pctl"] == REGIME_LOW_VOL_PCTL
+    assert snapshot["thresholds"]["high_vol_pctl"] == REGIME_HIGH_VOL_PCTL
+    assert snapshot["thresholds"]["baseline_min_sessions"] == REGIME_BASELINE_MIN_SESSIONS
     assert snapshot["generated_at"].endswith("Z")
+
+
+def test_classify_sessions_splits_low_scale_instrument_by_own_baseline():
+    def closes_for_std(amplitude):
+        closes = [100.0]
+        for index in range(8):
+            closes.append(closes[-1] * (1 + (amplitude if index % 2 == 0 else -amplitude)))
+        return closes
+
+    grouped = {f"2026-07-{day:02d}": {"closes": closes_for_std(0.00002 + day * 0.000006), "bars": 120}
+               for day in range(1, 41)}
+    absolute = {classify_session_regime(group["closes"]) for group in grouped.values()}
+    relative = {item["regime"] for item in classify_sessions("ZF.v.0", grouped)}
+    assert absolute == {"low_vol"}
+    assert len(relative) >= 2
 
 
 def test_measure_many_instruments_is_per_instrument_fail_open():

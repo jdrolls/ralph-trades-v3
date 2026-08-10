@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   capacityFromSessions,
+  classifyCapacitySessions,
   classifySessionRegime,
+  recalibrateCapacitySessions,
+  sessionReturnStd,
   isRegimeReachable,
   regimeCapacityVerdict,
   loadRegimeCapacityCached,
@@ -15,6 +18,9 @@ import {
   REGIME_HIGH_VOL_RET_STD,
   REGIME_LOW_VOL_RET_STD,
   REGIME_TREND_NET_MOVE_FRAC,
+  REGIME_LOW_VOL_PCTL,
+  REGIME_HIGH_VOL_PCTL,
+  REGIME_BASELINE_MIN_SESSIONS,
   REGIME_CAPACITY_SNAPSHOT_VERSION,
   REGIME_CAPACITY_SNAPSHOT_MAX_AGE_MS,
   loadRegimeCapacitySnapshot,
@@ -38,7 +44,11 @@ function snapshot(sessions: unknown[], overrides: Record<string, unknown> = {}) 
   return {
     version: REGIME_CAPACITY_SNAPSHOT_VERSION, source: 'dataloader', session_keying: 'utc_date',
     generated_at: '2026-08-03T00:00:00.000Z', window_days: 90, min_bars_per_session: 120,
-    thresholds: { high_vol_ret_std: REGIME_HIGH_VOL_RET_STD, low_vol_ret_std: REGIME_LOW_VOL_RET_STD, trend_net_move_frac: REGIME_TREND_NET_MOVE_FRAC },
+    thresholds: {
+      high_vol_ret_std: REGIME_HIGH_VOL_RET_STD, low_vol_ret_std: REGIME_LOW_VOL_RET_STD,
+      trend_net_move_frac: REGIME_TREND_NET_MOVE_FRAC, low_vol_pctl: REGIME_LOW_VOL_PCTL,
+      high_vol_pctl: REGIME_HIGH_VOL_PCTL, baseline_min_sessions: REGIME_BASELINE_MIN_SESSIONS,
+    },
     instruments: ['ES.v.0', 'CL.v.0'], errors: [], sessions, ...overrides,
   };
 }
@@ -65,14 +75,81 @@ describe('classifySessionRegime — execution_verify parity', () => {
     expect(classifySessionRegime(treasuryLike)).toBe('low_vol');
     expect(classifySessionRegime(trend)).toBe('trend');
   });
+
+  test('short and degenerate baselines fall back to absolute cutoffs', () => {
+    const highVol = [100, 100.2, 99.8];
+    expect(classifySessionRegime(highVol, Array(REGIME_BASELINE_MIN_SESSIONS - 1).fill(0.00001))).toBe('high_vol');
+    expect(classifySessionRegime(highVol, Array(REGIME_BASELINE_MIN_SESSIONS).fill(0.00001))).toBe('high_vol');
+  });
+
+  test('treats a NaN variance as uncomputable, while retaining finite stds', () => {
+    expect(sessionReturnStd([100, 101, 100.5])).toBeFinite();
+    const nanVariance = [1e308, -1e308, 1e308];
+    expect(sessionReturnStd(nanVariance)).toBeUndefined();
+    expect(classifySessionRegime(nanVariance)).toBe('low_vol');
+  });
+});
+
+function closesForStd(amplitude: number): number[] {
+  const closes = [100];
+  for (let index = 1; index < REGIME_CAPACITY_MIN_BARS_PER_SESSION; index += 1) {
+    closes.push(closes[index - 1] * (1 + (index % 2 === 0 ? -amplitude : amplitude)));
+  }
+  return closes;
+}
+
+describe('classifyCapacitySessions — #1095 instrument-relative calibration', () => {
+  test('splits a treasury-shaped instrument that absolute cutoffs pin to low_vol', () => {
+    const rows = Array.from({ length: REGIME_BASELINE_MIN_SESSIONS }, (_, index) => session(
+      'ZF.v.0', `session-${index}`, closesForStd(0.00002 + index * 0.000006),
+    ));
+    expect(new Set(rows.map((row) => classifySessionRegime(row.closes as number[]))).size).toBe(1);
+    expect(new Set(classifyCapacitySessions(rows, false).map((item) => item.regime)).size).toBeGreaterThanOrEqual(2);
+  });
+
+  test('derives each instrument baseline independently', () => {
+    const rows = [
+      ...Array.from({ length: REGIME_BASELINE_MIN_SESSIONS }, (_, index) => session(
+        'ZF.v.0', `low-${index}`, closesForStd(0.00002 + index * 0.000006),
+      )),
+      ...Array.from({ length: REGIME_BASELINE_MIN_SESSIONS }, (_, index) => session(
+        'CL.v.0', `high-${index}`, closesForStd(0.003 + index * 0.0002),
+      )),
+    ];
+    const lowScaleRegimes = classifyCapacitySessions(rows, false)
+      .filter((item) => item.instrumentId === 'ZF.v.0').map((item) => item.regime);
+    expect(new Set(lowScaleRegimes).size).toBeGreaterThanOrEqual(2);
+  });
+
+  test('recalibration reproduces a single-pass classification', () => {
+    const rows = Array.from({ length: REGIME_BASELINE_MIN_SESSIONS + 5 }, (_, index) => session(
+      'ZF.v.0', `session-${index}`, closesForStd(0.00002 + index * 0.000006),
+    ));
+    const classified = classifyCapacitySessions(rows, false);
+    expect(recalibrateCapacitySessions(classified).map((item) => item.regime))
+      .toEqual(classified.map((item) => item.regime));
+  });
+
+  test('recalibration closes the one-session incremental absolute-cutoff hazard', () => {
+    const rows = Array.from({ length: REGIME_BASELINE_MIN_SESSIONS + 5 }, (_, index) => session(
+      'ZF.v.0', `session-${index}`, closesForStd(0.00002 + index * 0.000006),
+    ));
+    const singlePass = classifyCapacitySessions(rows, false);
+    const target = rows[rows.length - 1];
+    const freshSingle = classifyCapacitySessions([target], false)[0];
+    const merged = singlePass.map((item) => item.sessionDate === freshSingle.sessionDate ? freshSingle : item);
+    expect(freshSingle.regime).toBe('low_vol');
+    expect(recalibrateCapacitySessions(merged).find((item) => item.sessionDate === freshSingle.sessionDate)?.regime)
+      .toBe(singlePass.find((item) => item.sessionDate === freshSingle.sessionDate)?.regime);
+  });
 });
 
 describe('capacityFromSessions', () => {
   test('reproduces the allocator capacity shape', () => {
     expect(capacityFromSessions([
-      { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol', bars: 120 },
-      { instrumentId: 'ES.v.0', sessionDate: '2026-08-02', regime: 'trend', bars: 120 },
-      { instrumentId: 'ES.v.0', sessionDate: '2026-08-03', regime: 'low_vol', bars: 120 },
+      { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol', bars: 120, std: 0, netMoveFrac: 0 },
+      { instrumentId: 'ES.v.0', sessionDate: '2026-08-02', regime: 'trend', bars: 120, std: 0, netMoveFrac: 0.01 },
+      { instrumentId: 'ES.v.0', sessionDate: '2026-08-03', regime: 'low_vol', bars: 120, std: 0, netMoveFrac: 0 },
     ]).get('ES.v.0')).toEqual({
       sessions: 3,
       distinctRegimes: 2,
@@ -115,7 +192,7 @@ describe('loadRegimeCapacityCached', () => {
     await writeFile(snapshotPath, JSON.stringify(snapshot([{ instrument_id: 'ES.v.0', session_date: '2026-08-02', regime: 'trend', bars: 120 }])));
     const sql = (() => { throw new Error('SQL must not run for usable snapshot'); }) as unknown as TaggedSql;
     try {
-      expect(await loadRegimeCapacityCached(sql, { snapshotPath, now: () => Date.parse('2026-08-03T00:00:00.000Z') })).toEqual(capacityFromSessions([{ instrumentId: 'ES.v.0', sessionDate: '2026-08-02', regime: 'trend', bars: 120 }]));
+      expect(await loadRegimeCapacityCached(sql, { snapshotPath, now: () => Date.parse('2026-08-03T00:00:00.000Z') })).toEqual(capacityFromSessions([{ instrumentId: 'ES.v.0', sessionDate: '2026-08-02', regime: 'trend', bars: 120, std: 0, netMoveFrac: 0 }]));
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
@@ -160,7 +237,7 @@ describe('loadRegimeCapacityCached', () => {
   });
 
   test('snapshot version matches the Python certifier constants', () => {
-    const result = Bun.spawnSync(['python3', '-c', "import sys; sys.path.insert(0, 'scripts'); from execution_verify import REGIME_HIGH_VOL_RET_STD as h, REGIME_LOW_VOL_RET_STD as l, REGIME_TREND_NET_MOVE_FRAC as t; print(f'1:{h}:{l}:{t}:120')"]);
+    const result = Bun.spawnSync(['python3', '-c', "import sys; sys.path.insert(0, 'scripts'); from execution_verify import REGIME_HIGH_VOL_RET_STD as h, REGIME_LOW_VOL_RET_STD as l, REGIME_TREND_NET_MOVE_FRAC as t, REGIME_LOW_VOL_PCTL as lp, REGIME_HIGH_VOL_PCTL as hp, REGIME_BASELINE_MIN_SESSIONS as b; print(f'2:{h}:{l}:{t}:{lp}:{hp}:{b}:120')"]);
     expect(result.exitCode).toBe(0);
     expect(new TextDecoder().decode(result.stdout).trim()).toBe(REGIME_CAPACITY_SNAPSHOT_VERSION);
     expect(REGIME_CAPACITY_SNAPSHOT_MAX_AGE_MS).toBe(604800000);
@@ -168,7 +245,7 @@ describe('loadRegimeCapacityCached', () => {
   test('uses cached sessions without querying closes when no session is dirty', async () => {
     const directory = await tempDirectory();
     const cachePath = join(directory, 'capacity.json');
-    const cached = { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol' as const, bars: 120 };
+    const cached = { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol' as const, bars: 120, std: 0, netMoveFrac: 0 };
     await writeFile(cachePath, JSON.stringify({
       version: REGIME_CAPACITY_CACHE_VERSION,
       watermark: '2026-08-02T00:00:00.000Z',
@@ -201,7 +278,7 @@ describe('loadRegimeCapacityCached', () => {
       watermark: '2026-08-02T00:00:00.000Z',
       windowDays: 90,
       scope: null,
-      sessions: [{ instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol', bars: 120 }],
+      sessions: [{ instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol', bars: 120, std: 0, netMoveFrac: 0 }],
     }));
     const sql = (async (strings: TemplateStringsArray) => {
       const source = strings.join('?');
@@ -228,7 +305,7 @@ describe('loadRegimeCapacityCached', () => {
       watermark: '2026-08-02T00:00:00.000Z',
       windowDays: 90,
       scope: null,
-      sessions: [{ instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol', bars: 120 }],
+      sessions: [{ instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol', bars: 120, std: 0, netMoveFrac: 0 }],
     }));
     const sql = (async (strings: TemplateStringsArray) => {
       const source = strings.join('?');
@@ -248,14 +325,14 @@ describe('loadRegimeCapacityCached', () => {
   test('prunes sessions before the window without pruning future sessions', async () => {
     const directory = await tempDirectory();
     const cachePath = join(directory, 'capacity.json');
-    const future = { instrumentId: 'NQ.v.0', sessionDate: '2026-08-10', regime: 'trend' as const, bars: 120 };
+    const future = { instrumentId: 'NQ.v.0', sessionDate: '2026-08-10', regime: 'trend' as const, bars: 120, std: 0.001, netMoveFrac: 0.01 };
     await writeFile(cachePath, JSON.stringify({
       version: REGIME_CAPACITY_CACHE_VERSION,
       watermark: '2026-08-02T00:00:00.000Z',
       windowDays: 10,
       scope: null,
       sessions: [
-        { instrumentId: 'ES.v.0', sessionDate: '2026-07-01', regime: 'low_vol', bars: 120 },
+        { instrumentId: 'ES.v.0', sessionDate: '2026-07-01', regime: 'low_vol', bars: 120, std: 0, netMoveFrac: 0 },
         future,
       ],
     }));
@@ -292,6 +369,9 @@ describe('loadRegimeCapacityCached', () => {
       expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_HIGH_VOL_RET_STD));
       expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_LOW_VOL_RET_STD));
       expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_TREND_NET_MOVE_FRAC));
+      expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_LOW_VOL_PCTL));
+      expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_HIGH_VOL_PCTL));
+      expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_BASELINE_MIN_SESSIONS));
       expect(REGIME_CAPACITY_CACHE_VERSION).toContain(String(REGIME_CAPACITY_MIN_BARS_PER_SESSION));
     } finally {
       await rm(directory, { recursive: true, force: true });
@@ -314,6 +394,24 @@ describe('loadRegimeCapacityCached', () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+
+  test.each([
+    ['missing measures', { std: undefined, netMoveFrac: undefined }],
+    ['non-finite std', { std: 1e999, netMoveFrac: 0 }],
+  ])('rejects cached sessions with %s and fully recomputes', async (_name, measures) => {
+    const directory = await tempDirectory(); const cachePath = join(directory, 'capacity.json'); const warnings: string[] = [];
+    const cached = { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol', bars: 120, ...measures };
+    const cache = { version: REGIME_CAPACITY_CACHE_VERSION, watermark: '2026-08-02T00:00:00.000Z', windowDays: 90, scope: null, sessions: [cached] };
+    await writeFile(cachePath, _name === 'non-finite std'
+      ? JSON.stringify(cache).replace('"std":null', '"std":1e999')
+      : JSON.stringify(cache));
+    const sql = (async (strings: TemplateStringsArray) => strings.join('?').includes('SELECT now()')
+      ? [{ now: new Date('2026-08-03T00:00:00.000Z') }] : [session('ES.v.0', '2026-08-01')]) as unknown as TaggedSql;
+    try {
+      expect((await loadRegimeCapacityCached(sql, { cachePath, onCacheWarning: (warning) => warnings.push(warning) })).get('ES.v.0')?.sessions).toBe(1);
+      expect(warnings.some((warning) => warning.includes('invalid cache shape'))).toBe(true);
+    } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
   test('warns on cache writes that cannot succeed but returns recomputed capacity', async () => {
@@ -342,7 +440,7 @@ describe('loadRegimeCapacityCached', () => {
     const cachePath = join(directory, 'capacity.json');
     await writeFile(cachePath, JSON.stringify({
       version: REGIME_CAPACITY_CACHE_VERSION, watermark: '2026-08-02T00:00:00.000Z', windowDays: 90, scope: ['ES.v.0'],
-      sessions: [ { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol', bars: 120 } ],
+      sessions: [ { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol', bars: 120, std: 0, netMoveFrac: 0 } ],
     }));
     const warnings: string[] = [];
     const calls: string[] = [];
@@ -361,8 +459,8 @@ describe('loadRegimeCapacityCached', () => {
   test('a covering restricted scope serves a subset from cache', async () => {
     const directory = await tempDirectory(); const cachePath = join(directory, 'capacity.json');
     const sessions = [
-      { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol' as const, bars: 120 },
-      { instrumentId: 'CL.v.0', sessionDate: '2026-08-01', regime: 'trend' as const, bars: 120 },
+      { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol' as const, bars: 120, std: 0, netMoveFrac: 0 },
+      { instrumentId: 'CL.v.0', sessionDate: '2026-08-01', regime: 'trend' as const, bars: 120, std: 0.001, netMoveFrac: 0.01 },
     ];
     await writeFile(cachePath, JSON.stringify({ version: REGIME_CAPACITY_CACHE_VERSION, watermark: '2026-08-02T00:00:00.000Z', windowDays: 90, scope: ['CL.v.0', 'ES.v.0'], sessions }));
     const calls: string[] = [];
@@ -375,7 +473,7 @@ describe('loadRegimeCapacityCached', () => {
 
   test('an unrestricted cache serves a restricted request', async () => {
     const directory = await tempDirectory(); const cachePath = join(directory, 'capacity.json');
-    const cached = { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol' as const, bars: 120 };
+    const cached = { instrumentId: 'ES.v.0', sessionDate: '2026-08-01', regime: 'low_vol' as const, bars: 120, std: 0, netMoveFrac: 0 };
     await writeFile(cachePath, JSON.stringify({ version: REGIME_CAPACITY_CACHE_VERSION, watermark: '2026-08-02T00:00:00.000Z', windowDays: 90, scope: null, sessions: [cached] }));
     const calls: string[] = [];
     const sql = (async (strings: TemplateStringsArray) => { const source = strings.join('?'); calls.push(source); return source.includes('SELECT now()') ? [{ now: new Date('2026-08-03T00:00:00.000Z') }] : []; }) as unknown as TaggedSql;
