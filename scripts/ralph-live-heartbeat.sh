@@ -89,6 +89,21 @@ CROSSTRADE_STATE_DIR="${RALPH_CROSSTRADE_HEARTBEAT_STATE_DIR:-$ENGINE_DIR/state/
 CROSSTRADE_FAILURE_FILE="$CROSSTRADE_STATE_DIR/consecutive_failures"
 CROSSTRADE_ALERTED_FILE="$CROSSTRADE_STATE_DIR/alerted"
 
+# Executor-watchdog pager throttle (issue #1567, surfaced by epic #1309's
+# alert_fires ledger).  The CrossTrade pager above has owned per-condition
+# dedup since #977 — "a two-minute watchdog cannot repeatedly page an ongoing
+# disconnect" — but the executor path below, which pages at CRITICAL, had none.
+# On 2026-08-07 a real 8h34m ralph-live crash-loop therefore delivered 233
+# identical CRITICAL Telegrams, one per timer tick.
+#
+# Posture is deliberately fail-OPEN (epic #1309's design note: a dropped alert
+# hides a real failure).  We suppress only a REPEAT of a condition already paged
+# inside the cooldown; a first occurrence, a condition CHANGE, an undeliverable
+# page, an unusable clock, and any state-persistence failure all still page.
+PAGER_STATE_DIR="${RALPH_LIVE_HEARTBEAT_PAGER_STATE_DIR:-$ENGINE_DIR/state/ralph-live-heartbeat-pager}"
+PAGER_LEDGER="$PAGER_STATE_DIR/last_page_epochs"
+PAGE_COOLDOWN_SEC="${RALPH_LIVE_HEARTBEAT_PAGE_COOLDOWN_SEC:-1800}"
+
 # Telegram credentials (best-effort — if absent, run silently)
 TELEGRAM_BOT_TOKEN=""
 TELEGRAM_CHAT_ID=""
@@ -99,17 +114,74 @@ if [[ -f "$ENV_FILE" ]]; then
     CROSSTRADE_SECRET_KEY=$(grep '^CROSSTRADE_SECRET_KEY=' "$ENV_FILE" | cut -d= -f2- || true)
 fi
 
+# Returns 0 (page) / 1 (suppress this repeat).  EVERY failure path returns 0:
+# an unreadable clock, an uncreatable state dir, a corrupt ledger, or a clock
+# that moved backwards must all page rather than silently swallow an alert.
+should_page() {
+    local key="$1" now last cooldown
+    cooldown="$PAGE_COOLDOWN_SEC"
+    [[ "$cooldown" =~ ^[0-9]+$ ]] || return 0
+    now=$(date +%s 2>/dev/null) || return 0
+    [[ "$now" =~ ^[0-9]+$ ]] || return 0
+    (umask 077; mkdir -p "$PAGER_STATE_DIR") 2>/dev/null || return 0
+    [[ -f "$PAGER_LEDGER" ]] || return 0
+    last=$(awk -F'\t' -v k="$key" '$1 == k { v = $2 } END { printf "%d", v + 0 }' \
+        "$PAGER_LEDGER" 2>/dev/null) || return 0
+    [[ "$last" =~ ^[0-9]+$ ]] || return 0
+    # last > now means the clock moved backwards — treat the entry as unusable.
+    if [[ "$last" -gt 0 && "$now" -ge "$last" && $((now - last)) -lt "$cooldown" ]]; then
+        log "page suppressed: condition '$key' already paged $((now - last))s ago (cooldown ${cooldown}s)"
+        return 1
+    fi
+    return 0
+}
+
+# Record a DELIVERED page so its repeats are throttled.  Never called for a page
+# that failed to send, so the next watchdog tick retries it — the same rule the
+# CrossTrade pager above is already tested for.
+record_page() {
+    local key="$1" now tmp
+    now=$(date +%s 2>/dev/null) || return 0
+    [[ "$now" =~ ^[0-9]+$ ]] || return 0
+    (umask 077; mkdir -p "$PAGER_STATE_DIR") 2>/dev/null || return 0
+    tmp="${PAGER_LEDGER}.$$"
+    if (umask 077
+        { [[ -f "$PAGER_LEDGER" ]] && awk -F'\t' -v k="$key" '$1 != k' "$PAGER_LEDGER"
+          printf '%s\t%s\n' "$key" "$now"; } > "$tmp") 2>/dev/null; then
+        mv -f "$tmp" "$PAGER_LEDGER" 2>/dev/null || {
+            rm -f "$tmp" 2>/dev/null
+            log "page ledger not persisted for '$key' — next occurrence will page again"
+        }
+    else
+        rm -f "$tmp" 2>/dev/null
+        log "page ledger not written for '$key' — next occurrence will page again"
+    fi
+}
+
+# $1 is a stable CONDITION key, not the message: the messages embed varying ages
+# ("heartbeat 372s old"), so hashing the text would dedup nothing.  Keying on the
+# condition is what makes a state change (restarted -> restart FAILED) page
+# immediately while a stuck condition throttles.
 send_telegram() {
-    local msg="$1"
+    local key="$1" msg="$2" rc=0
     if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
         return 0
     fi
+    should_page "$key" || return 0
     TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
         "$SCRIPT_DIR/notify.sh" \
         --type ralph_live_heartbeat_alert --subject ralph_live --severity CRITICAL \
         --source scripts/ralph-live-heartbeat.sh --message "$msg" \
         --parse-mode HTML --timeout 15 --silent-on-missing-creds \
-        > /dev/null 2>&1 || true
+        > /dev/null 2>&1 || rc=$?
+    # Delivery failures stay best-effort for the CALLER (still return 0), but they
+    # must not consume the dedup slot — an undelivered page was never seen.
+    if [[ "$rc" -eq 0 ]]; then
+        record_page "$key"
+    else
+        log "page delivery failed for '$key' (exit=$rc) — dedup state not consumed, will retry"
+    fi
+    return 0
 }
 
 # The existing watchdog notifications deliberately remain best-effort: their
@@ -267,15 +339,15 @@ if [[ "$LIVE_ACTIVE" != "active" ]]; then
     if in_market_session; then
         echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] ralph-live ${LIVE_ACTIVE}/${LIVE_FAILED} during market session — restarting"
         if systemctl restart ralph-live 2>&1; then
-            send_telegram "⚠️ <b>ralph-live restarted</b>%0Aprior state: ${LIVE_ACTIVE}/${LIVE_FAILED}%0Asource: heartbeat watchdog (issue #203 safety net)"
+            send_telegram "inactive-restarted" "⚠️ <b>ralph-live restarted</b>%0Aprior state: ${LIVE_ACTIVE}/${LIVE_FAILED}%0Asource: heartbeat watchdog (issue #203 safety net)"
             exit 0
         else
-            send_telegram "🚨 <b>ralph-live restart FAILED</b>%0Astate: ${LIVE_ACTIVE}/${LIVE_FAILED}%0Aneeds manual intervention"
+            send_telegram "inactive-restart-failed" "🚨 <b>ralph-live restart FAILED</b>%0Astate: ${LIVE_ACTIVE}/${LIVE_FAILED}%0Aneeds manual intervention"
             exit 1
         fi
     else
         # Out of session — alert only.  Could be intentional weekend stop.
-        send_telegram "ℹ️ ralph-live ${LIVE_ACTIVE} outside market hours — not auto-restarting (watchdog out of session)"
+        send_telegram "inactive-out-of-session" "ℹ️ ralph-live ${LIVE_ACTIVE} outside market hours — not auto-restarting (watchdog out of session)"
         exit 0
     fi
 fi
@@ -313,9 +385,9 @@ if [[ -z "$LAST_HEARTBEAT" ]]; then
     if in_market_session; then
         echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] ralph-live active but NO heartbeat in last 10 min — restarting"
         if systemctl restart ralph-live 2>&1; then
-            send_telegram "⚠️ <b>ralph-live restarted</b>%0Areason: no heartbeat in 10 min%0Asource: heartbeat watchdog (issue #203 safety net)"
+            send_telegram "no-heartbeat-restarted" "⚠️ <b>ralph-live restarted</b>%0Areason: no heartbeat in 10 min%0Asource: heartbeat watchdog (issue #203 safety net)"
         else
-            send_telegram "🚨 <b>ralph-live restart FAILED</b>%0Areason: no heartbeat, restart command failed"
+            send_telegram "no-heartbeat-restart-failed" "🚨 <b>ralph-live restart FAILED</b>%0Areason: no heartbeat, restart command failed"
         fi
         exit 0
     else
@@ -351,9 +423,9 @@ if [[ "$HEARTBEAT_AGE" -gt 300 ]]; then
     if in_market_session; then
         echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] ralph-live heartbeat ${HEARTBEAT_AGE}s old (>5min) — restarting"
         if systemctl restart ralph-live 2>&1; then
-            send_telegram "⚠️ <b>ralph-live restarted</b>%0Areason: heartbeat ${HEARTBEAT_AGE}s old%0Asource: heartbeat watchdog (issue #203 safety net)"
+            send_telegram "stale-heartbeat-restarted" "⚠️ <b>ralph-live restarted</b>%0Areason: heartbeat ${HEARTBEAT_AGE}s old%0Asource: heartbeat watchdog (issue #203 safety net)"
         else
-            send_telegram "🚨 <b>ralph-live restart FAILED</b>%0Areason: stale heartbeat, restart command failed"
+            send_telegram "stale-heartbeat-restart-failed" "🚨 <b>ralph-live restart FAILED</b>%0Areason: stale heartbeat, restart command failed"
         fi
     else
         log "stale heartbeat outside market session — no action"
