@@ -38,8 +38,14 @@ version_false_parity deployed content differs BUT the deployed `ADDON_VERSION`
                      Reported as its own finding so a stale version string reads
                      as a second, distinct failure rather than being folded into
                      the first (issue #1534 acceptance criterion 2).
-version_unreadable   deployed file carries no `ADDON_VERSION` constant, so the
-                     one designed drift signal cannot be read at all.
+version_unreadable   reported ALONGSIDE a content_drift when the deployed file
+                     carries no `ADDON_VERSION` constant, so the drifted file
+                     cannot even name what it claims to be. Deliberately not
+                     raised on its own: a file that matches `origin/main` byte
+                     for byte is in parity by definition, and a missing constant
+                     there is a property of the merged source, not drift on the
+                     box. Flagging it would make this detector fire on a
+                     correctly-deployed file, which is how detectors get muted.
 missing_on_box       tracked in the repo, absent from the AddOns directory.
 untracked_on_box     present on the box, tracked nowhere in the repo.
 

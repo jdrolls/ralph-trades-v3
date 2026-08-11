@@ -44,12 +44,27 @@ if [[ -f "$ENV_FILE" ]]; then
     TELEGRAM_CHAT_ID=$(grep '^TELEGRAM_CHAT_ID=' "$ENV_FILE" | cut -d= -f2- || true)
 fi
 
+# A delivery failure must not take down the job — that is the house rule for
+# every notify caller, and a Telegram outage crashing the drift check would be
+# strictly worse than a missed message. But "must not crash" is not "must leave
+# no trace": swallowed silently, a broken notifier turns this job into the very
+# thing it was built to replace — a check that runs, finds drift, and says
+# nothing. So the exit status is captured and a failure is written to the log
+# AND to stderr, which the systemd unit routes to the journal.
 send_telegram() {
     local msg="$1" alert_type="${2:-nt_addon_parity}" severity="${3:-WARNING}"
+    local notify_rc=0
     TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
         "$SCRIPT_DIR/notify.sh" --type "$alert_type" --subject nt_addon_parity --severity "$severity" \
         --source "scripts/nt-addon-parity-wrapper.sh" --message "$msg" \
-        --parse-mode HTML --timeout 15 --silent-on-missing-creds > /dev/null 2>&1 || true
+        --parse-mode HTML --timeout 15 --silent-on-missing-creds > /dev/null 2>&1 || notify_rc=$?
+    if [[ "$notify_rc" -ne 0 ]]; then
+        local line
+        line="$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: notify.sh exited ${notify_rc} for ${alert_type} (${severity}) — the alert was NOT delivered; nt-windows drift state was computed but never announced"
+        echo "$line" >> "$LOG_FILE"
+        echo "$line" >&2
+    fi
+    return 0
 }
 
 html_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }

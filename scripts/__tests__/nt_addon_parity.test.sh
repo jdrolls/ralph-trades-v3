@@ -321,6 +321,29 @@ fi
 # Restore the reachable origin so any case added after this one is unaffected.
 git -C "$TREE" remote set-url origin "$ORIGIN"
 
+# ── 11. a FAILING notifier must not crash the job, but must not be silent ────
+# The house rule is that a Telegram outage never takes down the job that alerts
+# — but swallowed without a trace, a broken notifier turns this into a check
+# that runs, finds drift, and says nothing: the exact thing #1534 replaces.
+cp "$TREE/scripts/notify.sh" "$SCRATCH/notify-ok.sh"
+cat > "$TREE/scripts/notify.sh" <<'STUB'
+#!/bin/bash
+exit 7
+STUB
+chmod +x "$TREE/scripts/notify.sh"
+wrapper_run --deployed-dir "$BOX_DRIFT" --ref HEAD; RC=$?
+if [[ "$RC" -eq 1 ]]; then
+    pass "wrapper: a failing notifier does not crash the run (drift exit preserved)"
+else
+    fail "wrapper: a failing notifier changed the run's exit (rc=$RC, expected 1)"
+fi
+if grep -q 'notify.sh exited 7' "$SCRATCH/wrapper.log"; then
+    pass "wrapper: an undelivered alert is recorded loudly instead of vanishing"
+else
+    fail "wrapper: notifier failure left no trace in the log: $(tail -3 "$SCRATCH/wrapper.log")"
+fi
+cp "$SCRATCH/notify-ok.sh" "$TREE/scripts/notify.sh"
+
 echo ""
 echo "  passed: $PASS   failed: $FAIL"
 [[ "$FAIL" -eq 0 ]]
