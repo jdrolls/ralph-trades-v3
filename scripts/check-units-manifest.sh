@@ -119,20 +119,51 @@ if [[ -d "$UNITS_SYSTEMD_DIR" ]]; then
         [[ -n "$unit_path" ]] || continue
         unit_basename="$(basename "$unit_path")"
         line_number=0
+        logical=""
+        logical_start=0
+        folding=0
         while IFS= read -r line || [[ -n "$line" ]]; do
             line_number=$((line_number + 1))
-            [[ "$line" =~ ^[[:space:]]*# ]] && continue
-            [[ "$line" =~ ^[[:space:]]*OnCalendar[[:space:]]*= ]] || continue
-            spec="${line#*=}"
-            # Reproduce the unit-file lexer's normalization, and ONLY it, so the
-            # gate is neither looser nor stricter than the loader. Probed against
-            # ralph-live's systemd 259: the loader strips a trailing CR and trims
-            # whitespace around both the key and the value (`OnCalendar = daily`
-            # and `OnCalendar=  daily  ` both schedule), but it does NOT unquote
-            # and does NOT honour inline comments — `OnCalendar="daily"`,
-            # `OnCalendar='daily'` and `OnCalendar=daily # note` are all rejected
-            # by systemd itself, so this gate must reject them too.
-            spec="${spec%$'\r'}"
+            raw="${line%$'\r'}"
+
+            # Fold `\` line continuations exactly the way the unit-file lexer
+            # does, because a folded assignment is ONE logical line to systemd
+            # and validating the first physical fragment alone would reject a
+            # unit that schedules perfectly. Rule pinned by five probes against
+            # ralph-live's systemd 259 (`systemd-analyze --user verify` on real
+            # units): drop the trailing backslash, drop the whitespace before
+            # it, drop the continuation's leading whitespace, and join with
+            # EXACTLY one space. The mid-token probe is what proves the inserted
+            # space is real — `...0/15\` + `:00 UTC` folds to `...0/15 :00 UTC`,
+            # which systemd then rejects. Approximating this matters: multiple
+            # spaces are tolerated between weekday and date but NOT between date
+            # and time, so a sloppy join invents failures of its own.
+            if [[ "$folding" -eq 1 ]]; then
+                raw="${raw#"${raw%%[![:space:]]*}"}"
+                logical+=" $raw"
+            else
+                logical_start=$line_number
+                logical="$raw"
+            fi
+            if [[ "$logical" == *\\ ]]; then
+                logical="${logical%\\}"
+                logical="${logical%"${logical##*[![:space:]]}"}"
+                folding=1
+                continue
+            fi
+            folding=0
+
+            [[ "$logical" =~ ^[[:space:]]*# ]] && continue
+            [[ "$logical" =~ ^[[:space:]]*OnCalendar[[:space:]]*= ]] || continue
+            spec="${logical#*=}"
+            # Reproduce the rest of the lexer's normalization, and ONLY it, so
+            # the gate is neither looser nor stricter than the loader. Same
+            # probes: the loader trims whitespace around both the key and the
+            # value (`OnCalendar = daily` and `OnCalendar=  daily  ` both
+            # schedule), but it does NOT unquote and does NOT honour inline
+            # comments — `OnCalendar="daily"`, `OnCalendar='daily'` and
+            # `OnCalendar=daily # note` are all rejected by systemd itself, so
+            # this gate must reject them too.
             spec="${spec#"${spec%%[![:space:]]*}"}"
             spec="${spec%"${spec##*[![:space:]]}"}"
             # `OnCalendar=` with an empty value is systemd's documented reset of
@@ -144,7 +175,7 @@ if [[ -d "$UNITS_SYSTEMD_DIR" ]]; then
                 # calendar_spec_from_string() the timer loader uses, so a spec
                 # this accepts is a spec the unit will actually schedule on.
                 if ! parse_error="$("$SYSTEMD_ANALYZE_BIN" calendar "$spec" 2>&1 >/dev/null)"; then
-                    fail "UNPARSEABLE OnCalendar: $unit_basename line $line_number: $spec — ${parse_error:-systemd rejected the specification}. systemd IGNORES an unparseable line and keeps loading the unit, so this never surfaces at runtime; verify the replacement with: systemd-analyze calendar '<spec>'"
+                    fail "UNPARSEABLE OnCalendar: $unit_basename line $logical_start: $spec — ${parse_error:-systemd rejected the specification}. systemd IGNORES an unparseable line and keeps loading the unit, so this never surfaces at runtime; verify the replacement with: systemd-analyze calendar '<spec>'"
                 fi
             else
                 # No systemd on this host (the macOS primary). Authoritative
@@ -156,7 +187,7 @@ if [[ -d "$UNITS_SYSTEMD_DIR" ]]; then
                 # silently here would reproduce the exact failure being fixed.
                 calendar_unvalidated=$((calendar_unvalidated + 1))
                 if [[ "$spec" == *"*/"* ]]; then
-                    fail "CRON REPETITION SYNTAX IN OnCalendar: $unit_basename line $line_number: $spec — systemd needs a repetition BASE (0/15), not cron's */15, and silently ignores the line otherwise"
+                    fail "CRON REPETITION SYNTAX IN OnCalendar: $unit_basename line $logical_start: $spec — systemd needs a repetition BASE (0/15), not cron's */15, and silently ignores the line otherwise"
                 fi
             fi
         done < "$unit_path"

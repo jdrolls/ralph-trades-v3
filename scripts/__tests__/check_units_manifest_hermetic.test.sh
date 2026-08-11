@@ -337,6 +337,48 @@ else
     ok "C24a-g skipped — no systemd-analyze on this host"
 fi
 
+# C24h-l: `\` line continuations. A folded assignment is ONE logical line to
+# systemd, so validating the first physical fragment alone would reject a unit
+# that schedules perfectly. Every expectation was probed against ralph-live's
+# systemd 259 with `systemd-analyze --user verify` on a real unit (round-2
+# cross-vendor review of PR #1573).
+if [[ "$HAVE_SYSTEMD_ANALYZE" -eq 1 ]]; then
+    fold_case() {  # fold_case <label> <expected-rc> <printf-body>
+        make_fixture
+        printf "[Timer]\n$3\n" > "$FIXTURE/scripts/systemd/fold.timer"
+        add_manifest_row "fold.timer" "live" "fixture continuation probe"
+        run_check
+        [[ "$CHECK_RC" -eq "$2" ]] || die "$1 expected rc=$2 got $CHECK_RC: $CHECK_OUT"
+    }
+
+    fold_case "C24h break after weekday, continuation indented" 0 \
+        'OnCalendar=Mon..Fri \\\n  *-*-* 14..21:0/15:00 UTC'
+    fold_case "C24i break after weekday with no trailing space" 0 \
+        'OnCalendar=Mon..Fri\\\n  *-*-* 14..21:0/15:00 UTC'
+    fold_case "C24j break after date, continuation indented" 0 \
+        'OnCalendar=Mon..Fri *-*-* \\\n  14..21:0/15:00 UTC'
+    fold_case "C24k break after date, continuation flush left" 0 \
+        'OnCalendar=Mon..Fri *-*-*\\\n14..21:0/15:00 UTC'
+    ok "C24h-k folded OnCalendar continuations -> exit 0 (the loader schedules them)"
+
+    # The mid-token break is the case that proves the join inserts exactly ONE
+    # space rather than concatenating: systemd folds this to `...0/15 :00 UTC`
+    # and rejects it, so the gate must reject it too. A concatenating fold would
+    # produce the valid `...0/15:00 UTC` and wrongly pass.
+    fold_case "C24l mid-token continuation" 1 \
+        'OnCalendar=Mon..Fri *-*-* 14..21:0/15\\\n:00 UTC'
+    grep -Fq '0/15 :00 UTC' <<< "$CHECK_OUT" \
+        || die "C24l fold did not insert the single joining space: $CHECK_OUT"
+    ok "C24l mid-token continuation -> non-zero, folded to '0/15 :00 UTC' (single-space join)"
+
+    # A continuation must not launder cron syntax either.
+    fold_case "C24m folded cron spec" 1 \
+        'OnCalendar=Mon..Fri \\\n  *-*-* 14:*/15:00 UTC'
+    ok "C24m folded cron */15 -> non-zero"
+else
+    ok "C24h-m skipped — no systemd-analyze on this host"
+fi
+
 # C24: the real repo's own timers all parse — the regression lock for #1572.
 REAL_RC=0
 REAL_OUT="$(bash "$TARGET" 2>&1)" || REAL_RC=$?
