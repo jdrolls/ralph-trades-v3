@@ -451,6 +451,7 @@ def test_the_unbound_name_guard_catches_the_shape_it_was_written_for(tmp_path):
     sample = tmp_path / "sample.py"
     sample.write_text(
         "import logging\n"
+        "from src.live._alert_audit import record_fire\n"
         "SEVERITY = 'WARNING'\n"
         "def flush(self, pending):\n"
         "    if not pending:\n"
@@ -484,7 +485,7 @@ def test_the_unbound_name_guard_catches_the_shape_it_was_written_for(tmp_path):
 
     # The early-return read is caught; the legitimate one below it is not, and
     # neither `str`/`len` (builtins) nor `SEVERITY`/`logging` (module level) trip.
-    assert flagged == [(5, "subject_id")]
+    assert flagged == [(6, "subject_id")]
 
 
 def test_the_coverage_guard_would_catch_an_unaudited_shared_transport_caller(tmp_path):
