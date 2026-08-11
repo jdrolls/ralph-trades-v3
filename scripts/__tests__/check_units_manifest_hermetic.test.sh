@@ -42,6 +42,19 @@ run_check() {
         UNIT_SCAN_ROOT="$FIXTURE" bash "$TARGET" 2>&1)" || CHECK_RC=$?
 }
 
+# Forces the no-systemd fallback branch of the OnCalendar gate (#1572) so the
+# macOS-primary path is covered on a Linux runner too.
+run_check_without_systemd() {
+    CHECK_RC=0
+    CHECK_OUT="$(UNITS_SYSTEMD_DIR="$FIXTURE/scripts/systemd" \
+        UNITS_MANIFEST_FILE="$FIXTURE/scripts/systemd/UNITS_MANIFEST.tsv" \
+        UNIT_SCAN_ROOT="$FIXTURE" SYSTEMD_ANALYZE_BIN="$WORK/absent-systemd-analyze" \
+        bash "$TARGET" 2>&1)" || CHECK_RC=$?
+}
+
+HAVE_SYSTEMD_ANALYZE=0
+command -v systemd-analyze >/dev/null 2>&1 && HAVE_SYSTEMD_ANALYZE=1
+
 # C1: a paired service needs only its timer row and a clean fixture passes.
 make_fixture
 run_check
@@ -188,5 +201,97 @@ add_manifest_row "sys-deep.service" "system:live" "fixture legitimate deep path"
 run_check
 [[ "$CHECK_RC" -eq 0 ]] || die "C15 legitimate deep path expected 0 got $CHECK_RC: $CHECK_OUT"
 ok "C15 system:live deep path under HOME -> exit 0"
+
+# --- OnCalendar parse gate (issue #1572) -------------------------------------
+# systemd IGNORES an unparseable OnCalendar= and keeps loading the unit, so the
+# schedule silently vanishes while every runtime health signal stays green. The
+# only place it is visible is merge time.
+
+write_timer() {  # write_timer <basename> <line>...
+    local name="$1"; shift
+    { printf '%s\n' '[Timer]'; printf '%s\n' "$@"; } > "$FIXTURE/scripts/systemd/$name"
+    add_manifest_row "$name" "live" "fixture calendar probe"
+}
+
+# C16: the exact spec #1572 shipped — cron's `*/15` where systemd needs `0/15`.
+make_fixture
+write_timer "cron-repeat.timer" 'OnCalendar=Mon..Fri *-*-* 14,15,16,17,18,19,20,21:*/15:00 UTC' \
+    'OnCalendar=*-*-* 23:30:00 UTC'
+run_check
+[[ "$CHECK_RC" -ne 0 ]] || die "C16 cron */15 spec expected non-zero: $CHECK_OUT"
+grep -Fq 'cron-repeat.timer' <<< "$CHECK_OUT" || die "C16 violation omitted unit name: $CHECK_OUT"
+grep -Fq '*/15' <<< "$CHECK_OUT" || die "C16 violation omitted the offending spec: $CHECK_OUT"
+ok "C16 cron */15 OnCalendar -> non-zero + unit + spec"
+
+# C17: a second VALID line must not launder the broken one. This is precisely
+# what kept #1572 invisible — NEXT/LAST were populated by the 23:30 line.
+grep -Fq '23:30' <<< "$CHECK_OUT" && die "C17 valid sibling line was wrongly flagged: $CHECK_OUT"
+ok "C17 valid sibling OnCalendar line not flagged alongside the broken one"
+
+# C18: the corrected spec, and the other repetition/range shapes in use, pass.
+make_fixture
+write_timer "good-calendar.timer" 'OnCalendar=Mon..Fri *-*-* 14..21:0/15:00 UTC' \
+    'OnCalendar=*-*-* 23:30:00 UTC' \
+    'OnCalendar=*:0/15' \
+    'OnCalendar=daily' \
+    'OnCalendar=Mon..Fri *-*-* 13:30/5:00 UTC'
+run_check
+[[ "$CHECK_RC" -eq 0 ]] || die "C18 valid calendar specs expected 0 got $CHECK_RC: $CHECK_OUT"
+ok "C18 valid OnCalendar specs (0/15, ranges, shorthand) -> exit 0"
+
+# C19: `OnCalendar=` with an empty value is systemd's documented reset of every
+# earlier entry, not a broken schedule.
+make_fixture
+write_timer "reset-calendar.timer" 'OnCalendar=' 'OnCalendar=*-*-* 05:00:00 UTC'
+run_check
+[[ "$CHECK_RC" -eq 0 ]] || die "C19 empty OnCalendar reset expected 0 got $CHECK_RC: $CHECK_OUT"
+ok "C19 empty OnCalendar= reset directive -> exit 0"
+
+# C20: a commented-out bad spec is unit history, not configuration.
+make_fixture
+write_timer "commented-calendar.timer" '# OnCalendar=Mon..Fri *-*-* 14:*/15:00 UTC' \
+    'OnCalendar=*-*-* 06:00:00 UTC'
+run_check
+[[ "$CHECK_RC" -eq 0 ]] || die "C20 commented bad spec expected 0 got $CHECK_RC: $CHECK_OUT"
+ok "C20 commented-out bad OnCalendar -> exit 0"
+
+# C21: the gate parses with systemd, it does not pattern-match. A spec that is
+# invalid for a reason `*/N` screening cannot see must still be rejected — this
+# is what separates a real parse from a lookalike regex.
+if [[ "$HAVE_SYSTEMD_ANALYZE" -eq 1 ]]; then
+    make_fixture
+    write_timer "bogus-weekday.timer" 'OnCalendar=Frizzday *-*-* 12:00:00 UTC'
+    run_check
+    [[ "$CHECK_RC" -ne 0 ]] || die "C21 bogus weekday expected non-zero: $CHECK_OUT"
+    grep -Fq 'bogus-weekday.timer' <<< "$CHECK_OUT" || die "C21 violation omitted unit: $CHECK_OUT"
+    ok "C21 non-cron-shaped invalid spec -> non-zero (real parse, not a regex)"
+else
+    ok "C21 skipped — no systemd-analyze on this host"
+fi
+
+# C22: without systemd-analyze the gate still catches the cron class AND says
+# out loud that the rest went unvalidated. Silently passing here would reproduce
+# the exact invisibility #1572 was about.
+make_fixture
+write_timer "cron-repeat.timer" 'OnCalendar=Mon..Fri *-*-* 14:*/15:00 UTC'
+run_check_without_systemd
+[[ "$CHECK_RC" -ne 0 ]] || die "C22 fallback cron */15 expected non-zero: $CHECK_OUT"
+grep -Fq 'cron-repeat.timer' <<< "$CHECK_OUT" || die "C22 fallback omitted unit: $CHECK_OUT"
+grep -Fq '0/15' <<< "$CHECK_OUT" || die "C22 fallback omitted the repetition-base remediation: $CHECK_OUT"
+ok "C22 no-systemd fallback still rejects cron */N"
+
+make_fixture
+write_timer "good-calendar.timer" 'OnCalendar=Mon..Fri *-*-* 14..21:0/15:00 UTC'
+run_check_without_systemd
+[[ "$CHECK_RC" -eq 0 ]] || die "C23 fallback valid spec expected 0 got $CHECK_RC: $CHECK_OUT"
+grep -Fq 'NOT AUTHORITATIVELY PARSED' <<< "$CHECK_OUT" \
+    || die "C23 fallback passed without announcing degraded coverage: $CHECK_OUT"
+ok "C23 no-systemd fallback passes but announces degraded coverage"
+
+# C24: the real repo's own timers all parse — the regression lock for #1572.
+REAL_RC=0
+REAL_OUT="$(bash "$TARGET" 2>&1)" || REAL_RC=$?
+[[ "$REAL_RC" -eq 0 ]] || die "C24 real scripts/systemd/ failed the checker: $REAL_OUT"
+ok "C24 every OnCalendar in scripts/systemd/ parses"
 
 echo "check_units_manifest_hermetic: PASS=$PASS FAIL=0"

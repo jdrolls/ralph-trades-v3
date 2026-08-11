@@ -99,6 +99,59 @@ if [[ -d "$UNITS_SYSTEMD_DIR" ]]; then
     done < <(find "$UNITS_SYSTEMD_DIR" -type f \( -name '*.service' -o -name '*.timer' \) -print)
 fi
 
+# Every OnCalendar= must PARSE. An unparseable calendar line is not fatal to
+# systemd: it logs "Failed to parse calendar specification, ignoring" and keeps
+# loading the unit. Nothing at runtime reports the loss — is-enabled stays
+# enabled, and if the unit carries a second valid line, list-timers still shows a
+# populated NEXT and a recent LAST, so even the dark-timer detector reads green.
+# ralph-fill-parity-check.timer carried cron's `*/15` (systemd wants a repetition
+# BASE, `0/15`) and its every-15-min RTH cadence never fired once; only the 23:30
+# catch ran, and it was found by accident (issue #1572). Merge time is the only
+# place this class is visible, so it fails here.
+#
+# SYSTEMD_ANALYZE_BIN is the parser seam: auto-detected, overridable for hosts
+# that keep it off PATH and for the hermetic suite's fallback-path case.
+SYSTEMD_ANALYZE_BIN="${SYSTEMD_ANALYZE_BIN:-$(command -v systemd-analyze 2>/dev/null || true)}"
+calendar_unvalidated=0
+
+if [[ -d "$UNITS_SYSTEMD_DIR" ]]; then
+    while IFS= read -r unit_path; do
+        [[ -n "$unit_path" ]] || continue
+        unit_basename="$(basename "$unit_path")"
+        line_number=0
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line_number=$((line_number + 1))
+            [[ "$line" =~ ^[[:space:]]*# ]] && continue
+            [[ "$line" =~ ^[[:space:]]*OnCalendar[[:space:]]*= ]] || continue
+            spec="${line#*=}"
+            # `OnCalendar=` with an empty value is systemd's documented reset of
+            # every earlier entry, not a broken schedule.
+            [[ -z "${spec//[[:space:]]/}" ]] && continue
+
+            if [[ -n "$SYSTEMD_ANALYZE_BIN" && -x "$SYSTEMD_ANALYZE_BIN" ]]; then
+                # The authoritative parse: systemd-analyze calendar runs the same
+                # calendar_spec_from_string() the timer loader uses, so a spec
+                # this accepts is a spec the unit will actually schedule on.
+                if ! parse_error="$("$SYSTEMD_ANALYZE_BIN" calendar "$spec" 2>&1 >/dev/null)"; then
+                    fail "UNPARSEABLE OnCalendar: $unit_basename line $line_number: $spec — ${parse_error:-systemd rejected the specification}. systemd IGNORES an unparseable line and keeps loading the unit, so this never surfaces at runtime; verify the replacement with: systemd-analyze calendar '<spec>'"
+                fi
+            else
+                # No systemd on this host (the macOS primary). Authoritative
+                # parsing is impossible, so catch the class that put this check
+                # here — cron's `*/N`, which systemd rejects in EVERY field
+                # (probed against systemd 255 and ralph-live's 259) and which no
+                # valid spec contains —
+                # and say out loud below that the rest went unvalidated. Passing
+                # silently here would reproduce the exact failure being fixed.
+                calendar_unvalidated=$((calendar_unvalidated + 1))
+                if [[ "$spec" == *"*/"* ]]; then
+                    fail "CRON REPETITION SYNTAX IN OnCalendar: $unit_basename line $line_number: $spec — systemd needs a repetition BASE (0/15), not cron's */15, and silently ignores the line otherwise"
+                fi
+            fi
+        done < "$unit_path"
+    done < <(find "$UNITS_SYSTEMD_DIR" -type f -name '*.timer' -print)
+fi
+
 # IN-PLANE is the UNION of two dirs on purpose. `UNITS_SYSTEMD_DIR` is a fixture
 # seam that sibling suites (e.g. health_check_unit_drift.test.sh) point at a temp
 # tree while leaving `UNIT_SCAN_ROOT` on the real repo. Keying the location check
@@ -193,6 +246,14 @@ if [[ -d "$UNITS_SYSTEMD_DIR" && -f "$UNITS_MANIFEST_FILE" ]]; then
 else
     timer_count=0
     manifest_rows=0
+fi
+
+# Announce degraded calendar coverage on BOTH the pass and fail paths. A silent
+# skip is the failure mode this whole block exists to stop (#1572).
+if [[ "$calendar_unvalidated" -gt 0 ]]; then
+    printf '⚠ OnCalendar NOT AUTHORITATIVELY PARSED: %s spec(s) — systemd-analyze is unavailable on this host, so only cron-`*/N` syntax was screened.\n' \
+        "$calendar_unvalidated" >&2
+    printf '  → Re-run on a systemd host (ssh ralph-live) before merging a timer change, or set SYSTEMD_ANALYZE_BIN to its path.\n' >&2
 fi
 
 if [[ -n "$violations" ]]; then

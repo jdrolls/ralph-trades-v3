@@ -18,8 +18,16 @@ Description=Ralph fill-parity check timer — every 15 min during RTH + nightly 
 #
 # Persistent=true so a missed run (boot lag, package update) fires on
 # next resume rather than silently skipping.
+#
+# Issue #1572: the intraday line was written as `14,...,21:*/15:00`, which is
+# CRON repetition syntax. systemd wants a repetition BASE (`0/15`, not `*/15`)
+# and rejects the whole line — then IGNORES it and keeps loading the unit. With
+# the 23:30 line still valid, every health signal stayed green (is-enabled
+# enabled, populated NEXT, recent LAST) while the intraday cadence never fired
+# once. scripts/check-units-manifest.sh now parses every OnCalendar= at merge
+# time so this class fails loudly instead of being found by accident.
 
-OnCalendar=Mon..Fri *-*-* 14,15,16,17,18,19,20,21:*/15:00 UTC
+OnCalendar=Mon..Fri *-*-* 14..21:0/15:00 UTC
 OnCalendar=*-*-* 23:30:00 UTC
 
 Persistent=true
