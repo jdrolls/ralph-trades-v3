@@ -31,11 +31,9 @@ PYTHON_BIN="${NT_ADDON_PARITY_PYTHON:-python3}"
 
 mkdir -p "$(dirname "$LOG_FILE")"
 
+# The lock is TESTED below, after send_telegram exists — losing it means the
+# comparison did not happen, which has to page rather than exit 0 quietly.
 exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is running (lock: $LOCK_FILE)" >> "$LOG_FILE"
-    exit 0
-fi
 
 TELEGRAM_BOT_TOKEN=""
 TELEGRAM_CHAT_ID=""
@@ -68,6 +66,35 @@ send_telegram() {
 }
 
 html_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+# notify.sh is invoked with --silent-on-missing-creds, which EXITS 0 when a
+# credential is absent (scripts/notify.sh: `[[ $SILENT_ON_MISSING_CREDS == 1 ]]
+# && exit 0`). That keeps stub harnesses and credential-less dev boxes quiet,
+# but on a production box it means every page this job raises would be dropped
+# with a success status — undetectable by the delivery check in send_telegram,
+# because there was no failure to detect. Say so once, up front, where it is
+# still true whether or not drift is later found.
+if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
+    CREDS_LINE="$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID missing from ${ENV_FILE} — notify.sh will drop every alert this run raises and still exit 0; drift found below will NOT reach a phone"
+    echo "$CREDS_LINE" >> "$LOG_FILE"
+    echo "$CREDS_LINE" >&2
+fi
+
+# Losing the lock is NOT a successful run. A stuck or orphaned instance holding
+# it would make every subsequent daily run exit 0 in silence — a green timer
+# that never compared anything, which is precisely the shape #1534 exists to
+# end. Overlap is near-impossible by construction (daily cadence, 180s internal
+# timeout, 600s TimeoutStartSec), so contention means something is wedged.
+if ! flock -n 9; then
+    LOCK_MSG="$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance holds ${LOCK_FILE} — this run compared nothing"
+    echo "$LOCK_MSG" >> "$LOG_FILE"
+    echo "$LOCK_MSG" >&2
+    send_telegram "⚠️ <b>NT Addon Parity (#1534): DID NOT RUN</b>
+Another instance still holds <code>${LOCK_FILE}</code> on $(hostname), so nt-windows was never compared. A daily job should never overlap itself — suspect a wedged or orphaned run.
+Deployed NinjaScript state is UNKNOWN, not proven clean.
+Time: $(date -u '+%Y-%m-%dT%H:%M:%SZ')" nt_addon_parity_lock_contention WARNING
+    exit 2
+fi
 
 START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 echo "$START_TS Starting NT addon parity check (host=$NT_HOST ref=$REF timeout=${RUN_TIMEOUT}s)..." >> "$LOG_FILE"

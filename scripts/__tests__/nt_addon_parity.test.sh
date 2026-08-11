@@ -344,6 +344,43 @@ else
 fi
 cp "$SCRATCH/notify-ok.sh" "$TREE/scripts/notify.sh"
 
+# ── 12. losing the lock is NOT a successful run ─────────────────────────────
+# A wedged or orphaned instance holding the lock would otherwise make every
+# later daily run exit 0 in silence: a green timer that compared nothing.
+HELD_LOCK="$SCRATCH/held.lock"
+( exec 8>"$HELD_LOCK"; flock -n 8 && sleep 25 ) &
+HOLDER=$!
+sleep 1
+: > "$NOTIFY_LOG"
+NT_ADDON_PARITY_LOG="$SCRATCH/wrapper.log" \
+NT_ADDON_PARITY_LOCK="$HELD_LOCK" \
+NT_ADDON_PARITY_REF=HEAD \
+    bash "$TREE/scripts/nt-addon-parity-wrapper.sh" --deployed-dir "$BOX_PARITY" --ref HEAD \
+    > "$SCRATCH/wrapper.out" 2>&1
+RC=$?
+kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null || true
+if [[ "$RC" -ne 0 ]] && [[ -s "$NOTIFY_LOG" ]]; then
+    pass "wrapper: lock contention pages that nothing was compared, instead of exiting 0"
+else
+    fail "wrapper: SILENT SKIP on lock contention (rc=$RC, notify=$(cat "$NOTIFY_LOG"))"
+fi
+
+# ── 13. absent credentials cannot silently swallow every page ───────────────
+# notify.sh --silent-on-missing-creds EXITS 0 when a credential is absent, so
+# the delivery check in send_telegram sees success and every alert vanishes.
+: > "$NOTIFY_LOG"
+NT_ADDON_PARITY_LOG="$SCRATCH/creds.log" \
+NT_ADDON_PARITY_LOCK="$SCRATCH/creds.lock" \
+NT_ADDON_PARITY_REF=HEAD \
+    bash "$TREE/scripts/nt-addon-parity-wrapper.sh" --deployed-dir "$BOX_DRIFT" --ref HEAD \
+    > "$SCRATCH/creds.out" 2>&1 || true
+# $TREE has no engine/.env at all, so both credentials are empty.
+if grep -q 'TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID missing' "$SCRATCH/creds.log"; then
+    pass "wrapper: missing credentials are announced up front, not discovered by silence"
+else
+    fail "wrapper: absent credentials left no trace: $(tail -3 "$SCRATCH/creds.log")"
+fi
+
 echo ""
 echo "  passed: $PASS   failed: $FAIL"
 [[ "$FAIL" -eq 0 ]]
