@@ -375,8 +375,51 @@ if [[ "$HAVE_SYSTEMD_ANALYZE" -eq 1 ]]; then
     fold_case "C24m folded cron spec" 1 \
         'OnCalendar=Mon..Fri \\\n  *-*-* 14:*/15:00 UTC'
     ok "C24m folded cron */15 -> non-zero"
+
+    # C24n: a continuation still pending at EOF is PARSED by the loader, not
+    # dropped. This is the bypass case: without the post-loop parse the gate's
+    # own fold state machine swallows exactly the defect it exists to catch.
+    # Probed: a unit ending `OnCalendar=Frizzday \` makes systemd report
+    # "Failed to parse calendar specification, ignoring: Frizzday".
+    fold_case "C24n continuation pending at EOF" 1 \
+        'OnCalendar=Frizzday \\'
+    grep -Fq 'Frizzday' <<< "$CHECK_OUT" || die "C24n omitted the folded spec: $CHECK_OUT"
+    ok "C24n continuation pending at EOF -> non-zero (no silent bypass)"
+
+    # C24o: only an ODD number of trailing backslashes continues the line. An
+    # even count is an escaped literal backslash that stays in the value, so
+    # `OnCalendar=daily \\` is a DEAD schedule (loader spec: `daily \\`), not a
+    # fold of the following line.
+    fold_case "C24o even trailing backslashes" 1 \
+        'OnCalendar=daily \\\\\n*-*-* 05:00:00'
+    ok "C24o even trailing backslashes -> non-zero (escape, not continuation)"
+
+    # C24p: three backslashes IS a continuation, and exactly one is consumed —
+    # the loader folds this to `daily \\ *-*-* 05:00:00` and rejects it. A fold
+    # that stripped all trailing backslashes would yield the valid
+    # `daily *-*-* 05:00:00` and wrongly pass.
+    fold_case "C24p odd(3) trailing backslashes" 1 \
+        'OnCalendar=daily \\\\\\\n*-*-* 05:00:00'
+    grep -Fq 'daily \\ *-*-* 05:00:00' <<< "$CHECK_OUT" \
+        || die "C24p consumed the wrong number of backslashes: $CHECK_OUT"
+    ok "C24p odd(3) backslashes -> folds consuming exactly one"
+
+    # C24q: the loader DISCARDS comment lines while a continuation is pending
+    # and resumes folding on the next non-comment line. Appending the comment
+    # text into the value would reject a unit that schedules fine.
+    fold_case "C24q hash comment inside a continuation" 0 \
+        'OnCalendar=Mon..Fri \\\n# interposed comment\n  *-*-* 14..21:0/15:00 UTC'
+    fold_case "C24r semicolon comment inside a continuation" 0 \
+        'OnCalendar=Mon..Fri \\\n; interposed comment\n  *-*-* 14..21:0/15:00 UTC'
+    ok "C24q-r comments inside a pending continuation -> exit 0 (loader discards them)"
+
+    # C24s: `;` is a comment prefix too, so a `; OnCalendar=<broken>` line is
+    # not a schedule and must not be flagged.
+    fold_case "C24s semicolon-commented bad spec" 0 \
+        '; OnCalendar=Mon..Fri *-*-* 14:*/15:00 UTC\nOnCalendar=daily'
+    ok "C24s semicolon-commented bad spec -> exit 0 (loader ignores it)"
 else
-    ok "C24h-m skipped — no systemd-analyze on this host"
+    ok "C24h-s skipped — no systemd-analyze on this host"
 fi
 
 # C24: the real repo's own timers all parse — the regression lock for #1572.
