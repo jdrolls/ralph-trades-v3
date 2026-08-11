@@ -528,7 +528,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                               "rows_scored": coverage["scored"],
                               "unmapped_seat_rows": coverage["unmapped_seat_rows"],
                               "unscaled_symbol_rows": coverage["unscaled_symbol_rows"],
-                              "unmapped_acknowledged": bool(truncated)},
+                              "unmapped_acknowledged": bool(truncated
+                                                            and args.allow_unmapped)},
                              indent=2, sort_keys=True))
             return 0
         if truncated:
