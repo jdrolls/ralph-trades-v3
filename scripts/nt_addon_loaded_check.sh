@@ -186,6 +186,15 @@ DLL_MTIME="$(field DLL_MTIME)"
 [[ -n "$DLL_MTIME" ]] || die "probe payload missing DLL_MTIME"
 grep -q '^NTPROC|' <<<"$PROBE" || die "probe payload missing NTPROC"
 
+# Timestamps reach (( )) below. Bash arithmetic recursively evaluates the VALUE
+# of a variable, so an unvalidated field is command execution — `a[$(...)]` runs.
+# The payload is normally our own probe, but --from-probe takes an arbitrary
+# file, so treat every numeric field as untrusted and reject it here.
+[[ "$CS_SHA" == "MISSING" || "$CS_SHA" =~ ^[0-9a-f]{64}$ ]] \
+  || die "probe payload CS_SHA is not a sha256 or MISSING"
+[[ "$DLL_MTIME" == "MISSING" || "$DLL_MTIME" =~ ^[0-9]+$ ]] \
+  || die "probe payload DLL_MTIME is not an integer or MISSING"
+
 # ---------------------------------------------------------------- assertions
 A1=fail A2=fail A3=fail
 declare -a REASONS=()
@@ -224,7 +233,7 @@ elif grep -qx 'NTPROC|none' <<<"$PROBE"; then
 else
   stale=()
   while IFS='|' read -r _ pid start; do
-    [[ -n "${start:-}" ]] || die "malformed NTPROC row for pid ${pid:-?}"
+    [[ "${start:-}" =~ ^[0-9]+$ ]] || die "malformed NTPROC row for pid ${pid:-?}: start='${start:-}' is not an integer"
     if (( start <= DLL_MTIME )); then
       stale+=("pid $pid started $(( (DLL_MTIME - start) / 60 ))m before its own DLL")
     fi

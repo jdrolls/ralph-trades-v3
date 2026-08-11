@@ -208,6 +208,31 @@ bash "$CHECK" --from-probe "$T/rebased.probe" >/dev/null 2>&1
 [[ $? -eq 1 ]] && ok "a foreign build does not pass against the real repo file" \
                || bad "foreign build wrongly accepted against the real repo file"
 
+# --- 15. probe fields must not reach bash arithmetic unvalidated -------------
+# (( x )) recursively evaluates x's VALUE, so an array subscript in a numeric
+# field is command execution. --from-probe accepts an arbitrary file, so every
+# numeric field is untrusted. Each case must exit 2 AND leave no side effect.
+#
+# The subscript names PATH deliberately. An unbound name (`a[$(...)]`) is aborted
+# by `set -u` before the substitution runs, so it would make this test pass for
+# the wrong reason; a BOUND name gets no such protection. Verified against the
+# pre-guard build, which both wrote the canary and returned "VERDICT: loaded".
+inject_case() {                       # inject_case <name> <sed-expr>
+  local name="$1" expr="$2" canary="$T/pwned-$1"
+  mk_probe "$GOOD_SHA" 1786200000 1786200600 "${ALL_MARKERS[@]}" \
+    | sed "$expr" >"$T/inj-$name.probe"
+  bash "$CHECK" --from-probe "$T/inj-$name.probe" >/dev/null 2>&1
+  local rc=$?
+  [[ $rc -eq 2 ]] && ok "injection via $name exits 2" || bad "injection via $name exit $rc (want 2)"
+  [[ ! -e "$canary" ]] && ok "injection via $name executed nothing" || bad "injection via $name EXECUTED — canary written"
+}
+inject_case NTPROC   "s#^NTPROC|896|.*#NTPROC|896|PATH[\$(touch $T/pwned-NTPROC)]#"
+inject_case DLLMTIME "s#^DLL_MTIME|.*#DLL_MTIME|PATH[\$(touch $T/pwned-DLLMTIME)]#"
+
+mk_probe "not-a-sha" 1786200000 1786200600 "${ALL_MARKERS[@]}" >"$T/badsha.probe"
+run_case badsha "$T/badsha.probe"
+[[ $RC -eq 2 ]] && ok "non-sha256 CS_SHA exits 2" || bad "non-sha256 CS_SHA exit $RC (want 2)"
+
 echo
 echo "  passed=$PASS failed=$FAIL"
 [[ $FAIL -eq 0 ]] || exit 1
