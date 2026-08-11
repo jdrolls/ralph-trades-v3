@@ -184,6 +184,22 @@ Pass condition: exits 0 and prints `ALL_TESTS_PASS`. The harness stubs `curl`, `
 
 Run them together. The weekly audit gives you context; the continuous check gives you latency.
 
+## nt-windows is covered by a separate check, not by this one (issue #1534)
+
+This script compares the Mac, ralph-live and ralph-discovery. **`nt-windows` is not a participant and cannot be one** — it is a Windows box with no repo checkout, and its NinjaScript reaches production by being copied into `%USERPROFILE%\Documents\NinjaTrader 8\bin\Custom\AddOns` and recompiled inside NinjaTrader, not by `git pull`. `services/nt-webhook/RalphFillsExporter.cs` is in the canonical set above, so this check proves the **repo-side** copy is consistent across the three git hosts; it says nothing about what is loaded on the NT box. That blind spot let the deployed addon sit three merged commits stale for three months while every signal here stayed green (#1360).
+
+| | `check-deploy-parity.sh` | `nt_addon_parity.py` |
+|---|---|---|
+| Hosts | Mac ↔ ralph-live ↔ ralph-discovery | ralph-live → nt-windows |
+| Runs on | Mac, launchctl, every 30 min | ralph-live, `ralph-nt-addon-parity.timer`, daily 11:30 UTC |
+| Compares | canonical file hashes + `HEAD == origin/main` + clean tree | deployed `AddOns\*.cs` vs `services/nt-webhook/*.cs` at `origin/main` |
+| Remediation | auto-heal `git pull --ff-only` where safe | **manual only** — an NT recompile needs a restart, therefore a market-closed window and a human (#1360) |
+| Alert | Telegram, exception-only | `scripts/notify.sh` at WARNING, naming each drifted file and its deployed `ADDON_VERSION` |
+
+Do not try to fold nt-windows into this script's host loop, and do not add auto-deploy to the NT check. Details and the two limits worth remembering (the `ADDON_VERSION` string is GUI-only *and* is not bumped by hand-patching; a source hash cannot see what the running NT process actually loaded) are in `docs/GOTCHAS.md` #116.
+
+**There is a third checker, and it answers a different question.** `scripts/nt_addon_parity.py` compares *source* — it proves the `.cs` on the box matches `origin/main`, for every tracked addon, on a schedule. It cannot see whether that source was ever recompiled or loaded. `scripts/nt_addon_loaded_check.sh` (#1360) can: it reads the compiled `NinjaTrader.Custom.dll` and the running NT process start times, but only for `RalphFillsExporter.cs` and only when a human runs it. Use the parity timer to learn *that* the box drifted; use the loaded check, per `docs/NT_ADDON_DEPLOY.md`, to learn *which deploy step* was skipped.
+
 ## Operating model note (cross-reference)
 
 **As of issue #743, the operating model is git-only: both ralph-live and ralph-discovery deploy via `git pull --ff-only origin main` (SSH remote), and Syncthing is no longer in the ralph code path.** An older 2026-05-16 PAI memory entry said "dora deploys via Syncthing, not git" — that described the pre-#743 reality (and the #290 `.stignore` saga, where the engine subtree was silently excluded and Syncthing masqueraded as a working deploy path). That whole class of failure is gone: code reaches the VPS boxes only through a committed git ref. This parity check's **git-state assertion** (each box's `HEAD == origin/main`, clean tree) is now the load-bearing, authoritative alarm; the per-file content hashes are retained as cheap defense-in-depth.

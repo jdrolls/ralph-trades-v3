@@ -117,4 +117,21 @@ ssh ralph-live "ssh nt-windows 'powershell -NoProfile -EncodedCommand $B64'"
 ```
 
 `RalphTickHeartbeatExporter.cs` is deployed the same way and is **also drifted** (box 20,410
-bytes @ 2026-07-13 vs repo 17,851) — tracked under #1534, not covered by this checker.
+bytes @ 2026-07-13 vs repo 17,851). This checker does not cover it — `scripts/nt_addon_parity.py`
+does (#1534).
+
+## The scheduled sibling — `nt_addon_parity.py` (#1534)
+
+This checker is **on-demand and single-file**: you run it at each deploy step, and it answers
+"is the merged `RalphFillsExporter` actually *loaded* in the running process?" across all three
+deploy steps. It does not run on a schedule, so it cannot notice drift that appears between
+deploys.
+
+`scripts/nt_addon_parity.py` is the **scheduled and multi-file** half, running daily on ralph-live
+at 11:30 UTC via `ralph-nt-addon-parity.timer`. It hashes **every** `AddOns\*.cs` against
+`services/nt-webhook/*.cs` at `origin/main` and alerts at WARNING through `scripts/notify.sh`,
+naming each drifted file and its deployed `ADDON_VERSION`. It is source-parity only — it does not
+read the compiled DLL or the running process, which is what A2/A3 above are for.
+
+Reach for the parity check to learn *that* something drifted; reach for this one to learn *which
+deploy step* was missed. Both are read-only.
