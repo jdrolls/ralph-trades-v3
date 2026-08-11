@@ -85,30 +85,61 @@ instrument labels produce. On the evidence the bench has today, "the fill-delta 
 property of the instrument" is not distinguishable from "a handful of seats are bad, and they
 happen to be on NQ and MNQ."
 
-### A methodological warning worth keeping
+### A methodological warning worth keeping — now enforced
 
 The first run of this analysis used a seat→instrument map truncated to 80 rows, which silently
 dropped 483 of the 1,003 pairs — and reported **p = 0.0020** on the identical statistic. The
 truncation removed 7 of NQ's 11 seats and most of MNQ's pairs, leaving the surviving seats
 looking far more homogeneous within instrument than they are. A partial mapping does not weaken
-this measurement toward null; it can manufacture significance outright. The tool therefore
-counts and prints `unmapped=` on every run, and a run with a non-zero count should not be quoted.
+this measurement toward null; it can manufacture significance outright.
+
+The tool counted and printed `unmapped=` on every run from the start — and then emitted a fully
+quotable verdict and exit 0 anyway. Visibility was the design intent; enforcement was not, and
+the section below shows this document's own reproduction walking through the gap. Since #1577
+both scored modes **refuse** a truncated population with exit 2 unless `--allow-unmapped`
+acknowledges it, and the acknowledgement is stamped into the JSON as `unmapped_acknowledged`
+so a quoted artifact carries it rather than a terminal nobody re-reads. `score` refuses on
+unmapped dump pairs and, when a `--scale` is supplied at all, on a measured instrument missing
+from it — that omission silently narrows the 23x strictness ratio below. Omitting `--scale`
+entirely is not truncation: no strictness claim is made then.
 
 ## #1246's guardrail says the same thing from the other side
 
-Scored against #1256's labeled corpus (1,160 labeled pairs), replacing the absolute 32t threshold
-with a per-instrument one at `k x ticks-per-minute`:
+Scored against #1256's labeled corpus (1,160 labeled pairs, **0 unscored** — see the correction
+below), replacing the absolute 32t threshold with a per-instrument one at `k x ticks-per-minute`:
 
 | k | FRAME_OFFSET newly passing | GENUINE_SLIPPAGE newly passing | FRAME_OFFSET newly breaching | GENUINE_SLIPPAGE newly breaching |
 |---|---:|---:|---:|---:|
-| 1.0 | 11 | **10** | 59 | 82 |
-| 2.0 | 64 | **40** | 26 | 38 |
+| 1.0 | 12 | **13** | 65 | 97 |
+| 2.0 | 65 | **48** | 31 | 47 |
 
 Neither setting is clean. At `k=1.0` normalization makes the gate stricter almost everywhere and
-adds 59 FRAME_OFFSET breaches — frame offsets are exactly what a fill-*quality* gate should not
-fire on. At `k=2.0` it corrects 64 FRAME_OFFSET breaches but **stops catching 40 GENUINE_SLIPPAGE
+adds 65 FRAME_OFFSET breaches — frame offsets are exactly what a fill-*quality* gate should not
+fire on. At `k=2.0` it corrects 65 FRAME_OFFSET breaches but **stops catching 48 GENUINE_SLIPPAGE
 pairs** — real slippage the deployed gate catches today. Per #1246 the judgement is FP/FN, never
 a graduation count, and on that basis neither variant earns a default flip.
+
+### Correction (#1577): this table was first published on 987 of the 1,160 rows
+
+The reproduction below originally built its seat map with `WHERE ls.role='bench'`. #1256's corpus
+was captured on 2026-07-27 and names 42 seats, **12 of which are no longer bench seats** — so 173
+of its 1,160 rows (147 of them GENUINE_SLIPPAGE, 18% of that label) had no instrument and were
+counted as `unscored` rather than scored. The tool printed that column and exited 0, and the
+header printed the *loaded* count of 1,160 beside counts computed on 987.
+
+The truncation moved the number in the direction that flatters the change under test — the
+detections normalization loses are exactly the rows it could not evaluate:
+
+| k | seat map | scored | FRAME_OFFSET +pass | **GENUINE_SLIPPAGE +pass** | FRAME_OFFSET +breach | GENUINE_SLIPPAGE +breach |
+|---|---|---:|---:|---:|---:|---:|
+| 1.0 | `role='bench'` (as first published) | 987 | 11 | 10 | 59 | 82 |
+| 1.0 | complete | 1,160 | 12 | **13** | 65 | 97 |
+| 2.0 | `role='bench'` (as first published) | 987 | 64 | 40 | 26 | 38 |
+| 2.0 | complete | 1,160 | 65 | **48** | 31 | 47 |
+
+**The verdict does not change and gets stronger:** `k=2.0` loses 48 real slippage detections, not
+40 — 20% more collateral than reported. Nothing here bears on decisions 1–4; it makes the case
+against a default flip larger, and `execution_verify.py` remains untouched.
 
 ## What does stand
 
@@ -133,10 +164,11 @@ cd ~/live/ralph-trades-v3/engine
 .venv/bin/python3 ../scripts/execution_verify.py --dry-run --include-failed \
     --cross-seat-fills --dump-pairs --workers 8 > /tmp/pairs.log
 
-# seat -> instrument for EVERY bench seat (a truncated map invalidates the run; see above)
+# seat -> instrument for EVERY seat, NOT just today's bench (a truncated map is refused with
+# exit 2 since #1577, and the corpus below names seats that have since left the bench)
 psql -c "SELECT ls.id, i.symbol, i.tick_size FROM live_strategies ls
-           JOIN winners w ON ls.winner_id=w.id JOIN instruments i ON w.instrument_id=i.id
-          WHERE ls.role='bench'" -t -A -F',' > /tmp/seats.csv
+           JOIN winners w ON ls.winner_id=w.id JOIN instruments i ON w.instrument_id=i.id" \
+     -t -A -F',' > /tmp/seats.csv
 
 .venv/bin/python3 ../scripts/score_fill_delta_instrument_null.py measure-scale \
     --seat-instrument /tmp/seats.csv \
