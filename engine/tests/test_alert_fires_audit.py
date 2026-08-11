@@ -25,6 +25,7 @@ import builtins
 import contextlib
 import hashlib
 import pathlib
+import re
 
 import pytest
 
@@ -275,6 +276,89 @@ async def test_audited_send_records_a_failed_send_as_undelivered(monkeypatch):
 
     assert result is False
     assert capture.rows[0]["delivered"] is False
+
+
+class _FakeSession:
+    """Records what `_insert` actually hands to SQLAlchemy."""
+
+    def __init__(self, sink: list[tuple[str, dict]]):
+        self._sink = sink
+
+    async def execute(self, statement, params):
+        self._sink.append((str(statement), params))
+
+
+class _FakeDb:
+    def __init__(self, sink: list[tuple[str, dict]]):
+        self._sink = sink
+
+    async def __aenter__(self):
+        return _FakeSession(self._sink)
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
+def _patch_connection(monkeypatch, sink):
+    import sys
+    import types
+
+    module = types.ModuleType("src.database.connection")
+    module.get_async_db = lambda: _FakeDb(sink)
+    monkeypatch.setitem(sys.modules, "src.database.connection", module)
+
+
+@pytest.mark.asyncio
+async def test_insert_binds_every_column_of_the_real_statement(monkeypatch):
+    """Exercise the REAL `_insert` body — the other tests replace it wholesale.
+
+    Without this the production SQL string is never executed by any test, which is
+    exactly the plumbing-correct-but-payload-broken shape a mocked writer hides.
+    """
+    sink: list[tuple[str, dict]] = []
+    _patch_connection(monkeypatch, sink)
+
+    row = {
+        "alert_type": "naked_bracket",
+        "subject_id": "56:ES.v.0",
+        "severity": "CRITICAL",
+        "delivery_action": "immediate",
+        "delivered": True,
+        "source": _alert_audit.SOURCE_EXECUTOR,
+        "message_hash": "abc",
+        "payload": '{"k": 1}',
+    }
+    await _alert_audit._insert(row)
+
+    assert len(sink) == 1
+    statement, params = sink[0]
+    assert params == row
+    assert "INSERT INTO alert_fires" in statement
+    # Every bind in the statement must be supplied, and every supplied key used.
+    binds = set(re.findall(r":(\w+)", statement))
+    assert binds == set(row), f"bind/param mismatch: {binds ^ set(row)}"
+    assert "CAST(:payload AS jsonb)" in statement
+
+
+def test_write_gate_rebinds_when_the_event_loop_is_replaced(monkeypatch):
+    """A long-lived process that swaps loops must not lose the ledger forever."""
+    sink: list[tuple[str, dict]] = []
+    _patch_connection(monkeypatch, sink)
+    monkeypatch.setattr(_alert_audit, "_write_gate", None)
+    monkeypatch.setattr(_alert_audit, "_write_gate_loop", None)
+
+    row = {
+        "alert_type": "t", "subject_id": "s", "severity": "CRITICAL",
+        "delivery_action": "immediate", "delivered": False,
+        "source": _alert_audit.SOURCE_EXECUTOR, "message_hash": None, "payload": None,
+    }
+
+    asyncio.run(_alert_audit._insert(dict(row)))
+    first_gate = _alert_audit._write_gate
+    asyncio.run(_alert_audit._insert(dict(row)))
+
+    assert len(sink) == 2, "second loop's write was lost — the gate did not rebind"
+    assert _alert_audit._write_gate is not first_gate
 
 
 # ---------------------------------------------------------------------------

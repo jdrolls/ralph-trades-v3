@@ -77,14 +77,24 @@ _WRITE_TIMEOUT_SECONDS = 5.0
 _pending: set[asyncio.Task] = set()
 
 #: Serialises audit writes so they consume at most one pooled connection at a time.
-#: Created lazily because the executor builds its loop after import.
+#: Created lazily because the executor builds its loop after import, and re-created
+#: if the loop is ever replaced: an asyncio primitive binds to the loop that first
+#: awaits it, so a stale one raises on every subsequent acquire. That failure is
+#: caught and logged, but it would silently kill the ledger for the rest of the
+#: process's life, so rebind instead.
 _write_gate: asyncio.Semaphore | None = None
+_write_gate_loop: asyncio.AbstractEventLoop | None = None
 
 
 def _gate() -> asyncio.Semaphore:
-    global _write_gate
-    if _write_gate is None:
+    global _write_gate, _write_gate_loop
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:  # pragma: no cover — _insert only runs on a loop
+        running = None
+    if _write_gate is None or running is not _write_gate_loop:
         _write_gate = asyncio.Semaphore(1)
+        _write_gate_loop = running
     return _write_gate
 
 
