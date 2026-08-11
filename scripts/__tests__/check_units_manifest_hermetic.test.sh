@@ -288,6 +288,55 @@ grep -Fq 'NOT AUTHORITATIVELY PARSED' <<< "$CHECK_OUT" \
     || die "C23 fallback passed without announcing degraded coverage: $CHECK_OUT"
 ok "C23 no-systemd fallback passes but announces degraded coverage"
 
+# C24a-g: the gate must track the unit-file LEXER, not just the calendar parser —
+# neither looser nor stricter than the loader. Every expectation below was probed
+# against ralph-live's systemd 259 with `systemd-analyze --user verify` on a real
+# unit (cross-vendor review of PR #1573). The loader strips a trailing CR and
+# trims whitespace around key and value; it does NOT unquote and does NOT honour
+# inline comments.
+if [[ "$HAVE_SYSTEMD_ANALYZE" -eq 1 ]]; then
+    # Accepted by the loader → must NOT be flagged.
+    make_fixture
+    write_timer "lex-ws-value.timer" 'OnCalendar=  daily  '
+    run_check
+    [[ "$CHECK_RC" -eq 0 ]] || die "C24a padded value expected 0 got $CHECK_RC: $CHECK_OUT"
+    ok "C24a OnCalendar value padded with whitespace -> exit 0 (loader trims)"
+
+    make_fixture
+    write_timer "lex-ws-key.timer" 'OnCalendar = daily'
+    run_check
+    [[ "$CHECK_RC" -eq 0 ]] || die "C24b spaced assignment expected 0 got $CHECK_RC: $CHECK_OUT"
+    ok "C24b 'OnCalendar = daily' -> exit 0 (loader trims around =)"
+
+    make_fixture
+    printf '[Timer]\r\nOnCalendar=daily\r\n' > "$FIXTURE/scripts/systemd/lex-crlf.timer"
+    add_manifest_row "lex-crlf.timer" "live" "fixture CRLF probe"
+    run_check
+    [[ "$CHECK_RC" -eq 0 ]] || die "C24c CRLF unit expected 0 got $CHECK_RC: $CHECK_OUT"
+    ok "C24c CRLF line endings -> exit 0 (loader strips the CR)"
+
+    # Rejected by the loader → must BE flagged. systemd does not unquote
+    # OnCalendar, so a quoted value is a genuinely dead schedule.
+    for probe in 'OnCalendar="daily"' "OnCalendar='daily'" 'OnCalendar=daily # trailing comment'; do
+        make_fixture
+        write_timer "lex-reject.timer" "$probe"
+        run_check
+        [[ "$CHECK_RC" -ne 0 ]] || die "C24d-f loader-rejected shape [$probe] expected non-zero: $CHECK_OUT"
+        grep -Fq 'lex-reject.timer' <<< "$CHECK_OUT" || die "C24d-f omitted unit for [$probe]: $CHECK_OUT"
+    done
+    ok "C24d-f quoted and inline-comment values -> non-zero (systemd rejects them too)"
+
+    # A padded value must still be REJECTED when the trimmed spec is bad — the
+    # normalization must not become a way to launder a broken spec.
+    make_fixture
+    write_timer "lex-padded-bad.timer" 'OnCalendar=  Mon..Fri *-*-* 14:*/15:00 UTC  '
+    run_check
+    [[ "$CHECK_RC" -ne 0 ]] || die "C24g padded cron spec expected non-zero: $CHECK_OUT"
+    ok "C24g trimming does not launder a broken spec -> non-zero"
+else
+    ok "C24a-g skipped — no systemd-analyze on this host"
+fi
+
 # C24: the real repo's own timers all parse — the regression lock for #1572.
 REAL_RC=0
 REAL_OUT="$(bash "$TARGET" 2>&1)" || REAL_RC=$?

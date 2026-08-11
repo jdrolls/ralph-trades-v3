@@ -124,9 +124,20 @@ if [[ -d "$UNITS_SYSTEMD_DIR" ]]; then
             [[ "$line" =~ ^[[:space:]]*# ]] && continue
             [[ "$line" =~ ^[[:space:]]*OnCalendar[[:space:]]*= ]] || continue
             spec="${line#*=}"
+            # Reproduce the unit-file lexer's normalization, and ONLY it, so the
+            # gate is neither looser nor stricter than the loader. Probed against
+            # ralph-live's systemd 259: the loader strips a trailing CR and trims
+            # whitespace around both the key and the value (`OnCalendar = daily`
+            # and `OnCalendar=  daily  ` both schedule), but it does NOT unquote
+            # and does NOT honour inline comments — `OnCalendar="daily"`,
+            # `OnCalendar='daily'` and `OnCalendar=daily # note` are all rejected
+            # by systemd itself, so this gate must reject them too.
+            spec="${spec%$'\r'}"
+            spec="${spec#"${spec%%[![:space:]]*}"}"
+            spec="${spec%"${spec##*[![:space:]]}"}"
             # `OnCalendar=` with an empty value is systemd's documented reset of
             # every earlier entry, not a broken schedule.
-            [[ -z "${spec//[[:space:]]/}" ]] && continue
+            [[ -z "$spec" ]] && continue
 
             if [[ -n "$SYSTEMD_ANALYZE_BIN" && -x "$SYSTEMD_ANALYZE_BIN" ]]; then
                 # The authoritative parse: systemd-analyze calendar runs the same
