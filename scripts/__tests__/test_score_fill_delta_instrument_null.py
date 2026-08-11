@@ -280,17 +280,161 @@ def test_score_mode_end_to_end_over_a_synthetic_dump(tmp_path):
 
 def test_score_mode_counts_unmapped_pairs_rather_than_dropping_them_silently(tmp_path):
     seats = _write(tmp_path, "seats.csv", "seat,symbol,tick_size\n1,NQ,0.25\n")
-    lines = ["PAIR seat=1 sess=2026-08-01 tier=T2 dir=L basis=0 bt_e=100 lv_e=110 "
-             "d_e=+40.0000 d_x=+0.0000 bt_t=1 lv_t=2 dt_s=1.0",
-             "PAIR seat=77 sess=2026-08-01 tier=T2 dir=L basis=0 bt_e=100 lv_e=110 "
-             "d_e=+40.0000 d_x=+0.0000 bt_t=1 lv_t=2 dt_s=1.0"]
-    dump = _write(tmp_path, "dump.log", "\n".join(lines) + "\n")
+    dump = _write(tmp_path, "dump.log", _partly_mapped_dump())
     out = subprocess.run(
         [sys.executable, TOOL, "score", dump, "--seat-instrument", seats,
-         "--draws", "10", "--json"], capture_output=True, text=True, check=True)
+         "--draws", "10", "--json", "--allow-unmapped"],
+        capture_output=True, text=True, check=True)
     report = json.loads(out.stdout)
     assert report["pairs"] == 1
     assert report["unmapped_pairs"] == 1
+    # The acknowledgement travels with the artifact, not only with the terminal that produced it.
+    assert report["unmapped_acknowledged"] is True
+
+
+# ------------------------------------------------- population adequacy (#1552)
+#
+# The tool's founding method note — "a partial mapping did not merely weaken the measurement,
+# it manufactured significance" — was enforced by prose only. These tests are the enforcement.
+
+def _partly_mapped_dump():
+    return "\n".join(
+        f"PAIR seat={seat} sess=2026-08-01 tier=T2 dir=L basis=0 bt_e=100 lv_e=110 "
+        f"d_e=+40.0000 d_x=+0.0000 bt_t=1 lv_t=2 dt_s=1.0"
+        for seat in (1, 77)) + "\n"
+
+
+def test_score_refuses_a_quotable_verdict_when_the_seat_map_is_partial(tmp_path):
+    seats = _write(tmp_path, "seats.csv", "seat,symbol,tick_size\n1,NQ,0.25\n")
+    dump = _write(tmp_path, "dump.log", _partly_mapped_dump())
+    out = subprocess.run([sys.executable, TOOL, "score", dump, "--seat-instrument", seats,
+                          "--draws", "10", "--json"], capture_output=True, text=True)
+    assert out.returncode == 2, "a partial population must not exit 0 (or 1) with a verdict"
+    assert "refusing truncated population" in out.stderr
+    assert out.stdout == "", "nothing quotable may reach stdout on a refusal"
+
+
+def test_score_refuses_when_a_measured_instrument_is_missing_from_the_scale(tmp_path):
+    """A partial --scale silently narrows the strictness ratio this issue quotes as 23x."""
+    seats = _write(tmp_path, "seats.csv", """
+        seat,symbol,tick_size
+        1,NQ,0.25
+        2,ES,0.25
+    """)
+    scale = _write(tmp_path, "scale.csv", "symbol,ticks_per_minute\nNQ,46\n")
+    lines = [f"PAIR seat={seat} sess=2026-08-01 tier=T1 dir=L basis=0 bt_e=100 lv_e=100.25 "
+             f"d_e=+1.0000 d_x=+0.0000 bt_t=1 lv_t=2 dt_s=1.0"
+             for seat in (1, 2) for _ in range(20)]
+    dump = _write(tmp_path, "dump.log", "\n".join(lines) + "\n")
+    args = [sys.executable, TOOL, "score", dump, "--seat-instrument", seats, "--draws", "10",
+            "--json"]
+    out = subprocess.run(args + ["--scale", scale], capture_output=True, text=True)
+    assert out.returncode == 2
+    assert "ES" in out.stderr
+
+    # Omitting --scale entirely is NOT truncation: no strictness claim is made, so no refusal.
+    clean = subprocess.run(args, capture_output=True, text=True, check=True)
+    assert json.loads(clean.stdout)["strictness"]["ratio"] is None
+
+
+def test_corpus_refuses_when_labeled_rows_cannot_be_mapped_or_scaled(tmp_path):
+    """#1246's guardrail is the gate a threshold flip must clear — it may not score a subset."""
+    rows = [_row(1, "GENUINE_SLIPPAGE", -60.0), _row(999, "GENUINE_SLIPPAGE", -60.0)]
+    corpus = _corpus(tmp_path, rows)
+    seats = _write(tmp_path, "seats.csv", "seat,symbol,tick_size\n1,NQ,0.25\n")
+    scale = _write(tmp_path, "scale.csv", "symbol,ticks_per_minute\nNQ,46\n")
+    args = [sys.executable, TOOL, "corpus", corpus, "--seat-instrument", seats,
+            "--scale", scale, "--multiple", "1.5", "--json"]
+
+    out = subprocess.run(args, capture_output=True, text=True)
+    assert out.returncode == 2
+    assert "1 with no seat mapping" in out.stderr
+    assert out.stdout == ""
+
+    ack = subprocess.run(args + ["--allow-unmapped"], capture_output=True, text=True, check=True)
+    report = json.loads(ack.stdout)
+    assert report["rows_loaded"] == 2 and report["rows_scored"] == 1
+    assert report["unmapped_acknowledged"] is True
+    # The lost-detection count the operator would quote is on 1 of 2 rows, and says so.
+    assert report["labels"]["GENUINE_SLIPPAGE"]["newly_passing"] == 1
+
+
+def test_corpus_refusal_distinguishes_an_unmapped_seat_from_an_unscaled_symbol(tmp_path):
+    """The two truncations are fixed differently — a wider seat CSV vs a wider measure-scale."""
+    corpus = _corpus(tmp_path, [_row(1, "GENUINE_SLIPPAGE", -60.0),
+                                _row(2, "GENUINE_SLIPPAGE", -60.0),
+                                _row(999, "FRAME_OFFSET", -60.0)])
+    seats = _write(tmp_path, "seats.csv", """
+        seat,symbol,tick_size
+        1,NQ,0.25
+        2,ES,0.25
+    """)
+    scale = _write(tmp_path, "scale.csv", "symbol,ticks_per_minute\nNQ,46\n")
+    out = subprocess.run([sys.executable, TOOL, "corpus", corpus, "--seat-instrument", seats,
+                          "--scale", scale], capture_output=True, text=True)
+    assert out.returncode == 2
+    assert "1 with no seat mapping" in out.stderr
+    assert "1 whose symbol has no ticks-per-minute" in out.stderr
+
+
+def test_corpus_coverage_agrees_with_the_per_label_unscored_counts(tmp_path):
+    """The gate and the report must not be able to disagree about what was scored."""
+    rows = [_row(1, "GENUINE_SLIPPAGE", -60.0), _row(2, "FRAME_OFFSET", -60.0),
+            _row(999, "BRACKET_FLIP", -60.0)]
+    loaded = mod.load_corpus_rows(_corpus(tmp_path, rows))
+    seat_instrument, scale = {"1": "NQ", "2": "ES"}, {"NQ": 46.0}
+    coverage = mod.corpus_coverage(loaded, seat_instrument, scale)
+    report = mod.score_corpus(loaded, seat_instrument, scale, 32.0, multiple=1.0)
+    assert coverage == {"loaded": 3, "scored": 1,
+                        "unmapped_seat_rows": 1, "unscaled_symbol_rows": 1}
+    assert sum(c["unscored"] for c in report.values()) == coverage["loaded"] - coverage["scored"]
+
+
+def test_a_complete_run_is_untouched_by_the_gate(tmp_path):
+    """Inertness: with nothing truncated the gate must not alter a single published number."""
+    seats = _write(tmp_path, "seats.csv", """
+        seat,symbol,tick_size
+        1,NQ,0.25
+        2,ES,0.25
+    """)
+    scale = _write(tmp_path, "scale.csv", "symbol,ticks_per_minute\nNQ,46\nES,6\n")
+    lines = [f"PAIR seat={seat} sess=2026-08-01 tier=T1 dir=L basis=0 bt_e=100 lv_e=100.25 "
+             f"d_e=+1.0000 d_x=+0.0000 bt_t=1 lv_t=2 dt_s=1.0"
+             for seat in (1, 2) for _ in range(20)]
+    dump = _write(tmp_path, "dump.log", "\n".join(lines) + "\n")
+    out = subprocess.run(
+        [sys.executable, TOOL, "score", dump, "--seat-instrument", seats, "--scale", scale,
+         "--draws", "50", "--json"], capture_output=True, text=True, check=True)
+    report = json.loads(out.stdout)
+    assert report["unmapped_pairs"] == 0
+    assert report["unscaled_measured_instruments"] == []
+    assert report["unmapped_acknowledged"] is False
+    assert report["strictness"]["ratio"] == pytest.approx(46.0 / 6.0)
+
+
+def test_seat_map_entries_with_no_pairs_cannot_change_the_verdict(tmp_path):
+    """Widening the seat map to cover a whole corpus must not perturb a dump-side result.
+
+    This is what makes the documented reproduction's one-map fix safe: the null, the stats and
+    the strictness all iterate over the seats the DUMP produced, never over the CSV.
+    """
+    scale = _write(tmp_path, "scale.csv", "symbol,ticks_per_minute\nNQ,46\nES,6\n")
+    lines = [f"PAIR seat={seat} sess=2026-08-01 tier=T1 dir=L basis=0 bt_e=100 lv_e=100.25 "
+             f"d_e=+1.0000 d_x=+0.0000 bt_t=1 lv_t=2 dt_s=1.0"
+             for seat in (1, 2) for _ in range(20)]
+    dump = _write(tmp_path, "dump.log", "\n".join(lines) + "\n")
+
+    def run(name, csv_text):
+        path = _write(tmp_path, name, csv_text)
+        out = subprocess.run(
+            [sys.executable, TOOL, "score", dump, "--seat-instrument", path, "--scale", scale,
+             "--draws", "50", "--json"], capture_output=True, text=True, check=True)
+        return out.stdout
+
+    narrow = run("narrow.csv", "seat,symbol,tick_size\n1,NQ,0.25\n2,ES,0.25\n")
+    wide = run("wide.csv", "seat,symbol,tick_size\n1,NQ,0.25\n2,ES,0.25\n"
+                           "301,NQ,0.25\n302,GC,0.1\n303,NG,0.001\n")
+    assert narrow == wide, "extra unused seat rows changed the verdict"
 
 
 def test_score_mode_exits_non_zero_when_nothing_maps(tmp_path):

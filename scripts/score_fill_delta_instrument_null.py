@@ -39,6 +39,37 @@ Modes
     # 3. #1246's guardrail: what a normalized threshold does to #1256's labeled corpus
     score_fill_delta_instrument_null.py corpus corpus.jsonl --seat-instrument seats.csv \
         --scale scale.csv
+
+Population adequacy
+-------------------
+This tool's own founding method note reads: *a partial mapping does not merely weaken the
+measurement — it manufactured significance*. The first `score` run of this analysis used a
+seat map truncated to 80 rows, silently dropped 483 of 1,003 pairs, and reported p = 0.0020
+on a statistic that scores 0.157 on the full population. The tool counted and printed
+`unmapped=` from the start, and then emitted a fully quotable verdict and exit 0 anyway:
+visibility was the design intent, enforcement was never added.
+
+Both scored modes could be walked through that gap, and `corpus` — #1246's guardrail, the one
+gate standing between a fill-delta threshold change and a slippage-laundering flip — was
+being walked through it by this tool's own documented reproduction. A `role='bench'` seat map
+does not cover a corpus captured weeks earlier, so 173 of #1256's 1,160 labeled rows (147 of
+them GENUINE_SLIPPAGE) went unscored, and the published `k=2.0` collateral count of 40 lost
+detections was really 48. Truncation understated the harm of the change under test.
+
+So both modes now REFUSE a truncated population (exit 2) unless `--allow-unmapped` says out
+loud that the numbers are not the fleet, and the acknowledgement is stamped into the JSON
+(`unmapped_acknowledged`) so a quoted artifact carries it rather than a terminal the operator
+may not have read. `score` refuses on unmapped dump pairs and — when a `--scale` is supplied
+at all — on a measured instrument missing from it, because that silently narrows the
+strictness ratio this issue's headline quotes. Omitting `--scale` entirely is not truncation:
+no strictness claim is made.
+
+Exit status
+-----------
+0  the report was produced.
+2  usage or input error — including a refused truncated population (see above).
+
+Refs #1095, #1552, #1574, #1246, #1256, #835, #1174.
 """
 
 from __future__ import annotations
@@ -297,6 +328,25 @@ def load_corpus_rows(path: str) -> list[dict[str, Any]]:
     return rows
 
 
+def corpus_coverage(rows: list[dict[str, Any]], seat_instrument: dict[str, str],
+                    scale: dict[str, float]) -> dict[str, int]:
+    """How much of a labeled corpus the normalized threshold can actually be evaluated on.
+
+    Split by cause, because the two truncations are fixed differently: an unmapped seat needs a
+    wider seat CSV (a corpus captured weeks ago names seats that are no longer `role='bench'`),
+    an unscaled symbol needs a wider `measure-scale` run.
+    """
+    unmapped = unscaled = 0
+    for row in rows:
+        symbol = seat_instrument.get(row["seat"])
+        if not symbol:
+            unmapped += 1
+        elif not scale.get(symbol):
+            unscaled += 1
+    return {"loaded": len(rows), "scored": len(rows) - unmapped - unscaled,
+            "unmapped_seat_rows": unmapped, "unscaled_symbol_rows": unscaled}
+
+
 def score_corpus(rows: list[dict[str, Any]], seat_instrument: dict[str, str],
                  scale: dict[str, float], threshold_ticks: float,
                  multiple: float) -> dict[str, Any]:
@@ -336,6 +386,22 @@ def score_corpus(rows: list[dict[str, Any]], seat_instrument: dict[str, str],
 # --------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------
+
+def _refuse_truncated_population(what: str, detail: str) -> int:
+    """Refuse a quotable CLI verdict computed on part of the population (#1552).
+
+    Exit 2 is deliberate and matches the sibling tool from #1574: a refusal must not be
+    confusable with a report the caller can quote.
+    """
+    print(f"refusing truncated population: {what}. {detail} "
+          f"Pass --allow-unmapped to acknowledge the truncated population.", file=sys.stderr)
+    return 2
+
+
+def _warn_truncated(what: str) -> None:
+    print(f"WARNING: population is truncated by {what}; these numbers are not the fleet.",
+          file=sys.stderr)
+
 
 def _dump_groups(dump_path: str, seat_instrument: dict[str, str]
                  ) -> tuple[dict[str, list[float]], dict[str, float], int]:
@@ -381,7 +447,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_scale.add_argument("--lookback-bars", type=int, default=90 * 24 * 60,
                          help="trailing 1m bars to measure (default ~90 days).")
 
-    p_score = sub.add_parser("score", parents=[common], help="score a --dump-pairs capture.")
+    # #1552: reporting a partial population as though it were the fleet is what manufactured
+    # this analysis's first p = 0.0020. The override is explicit so a truncated run cannot be
+    # quoted without acknowledging the truncation. Only the two SCORED modes carry it —
+    # `measure-scale` derives an input, it does not emit a verdict.
+    scored = argparse.ArgumentParser(add_help=False)
+    scored.add_argument("--allow-unmapped", action="store_true",
+                        help="proceed even though part of the population could not be mapped or "
+                             "scaled, acknowledging that the scored population is NOT the fleet "
+                             "and the numbers must be quoted with that caveat. Refused by "
+                             "default.")
+
+    p_score = sub.add_parser("score", parents=[common, scored],
+                             help="score a --dump-pairs capture.")
     p_score.add_argument("dump")
     p_score.add_argument("--scale", help="CSV `symbol,ticks_per_minute` from measure-scale.")
     p_score.add_argument("--draws", type=int, default=2000, help="permutation draws.")
@@ -390,7 +468,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                          choices=("tail_rate", "median", "p95"),
                          help="which per-instrument statistic the null tests the spread of.")
 
-    p_corpus = sub.add_parser("corpus", parents=[common],
+    p_corpus = sub.add_parser("corpus", parents=[common, scored],
                               help="#1246 FP/FN read against #1256's labeled corpus.")
     p_corpus.add_argument("corpus")
     p_corpus.add_argument("--scale", required=True)
@@ -434,15 +512,33 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not rows:
             print(f"no usable labeled rows in {args.corpus}", file=sys.stderr)
             return 2
-        report = score_corpus(rows, seat_instrument, scale, args.threshold_ticks, args.multiple)
+        coverage = corpus_coverage(rows, seat_instrument, scale)
+        truncated = coverage["loaded"] - coverage["scored"]
+        if truncated and not args.allow_unmapped:
+            return _refuse_truncated_population(
+                f"{truncated} of {coverage['loaded']} labeled rows cannot be scored "
+                f"({coverage['unmapped_seat_rows']} with no seat mapping, "
+                f"{coverage['unscaled_symbol_rows']} whose symbol has no ticks-per-minute)",
+                "Every breach->pass and pass->breach count below would be computed on the "
+                "remainder, which understates the detections the normalized threshold loses.")
+        labels = score_corpus(rows, seat_instrument, scale, args.threshold_ticks, args.multiple)
         if args.json:
-            print(json.dumps(report, indent=2, sort_keys=True))
+            print(json.dumps({"labels": labels,
+                              "rows_loaded": coverage["loaded"],
+                              "rows_scored": coverage["scored"],
+                              "unmapped_seat_rows": coverage["unmapped_seat_rows"],
+                              "unscaled_symbol_rows": coverage["unscaled_symbol_rows"],
+                              "unmapped_acknowledged": bool(truncated)},
+                             indent=2, sort_keys=True))
             return 0
+        if truncated:
+            _warn_truncated("labeled rows that cannot be mapped or scaled")
         print(f"labeled-corpus FP/FN — absolute {args.threshold_ticks:g}t vs normalized "
-              f"{args.multiple:g}x ticks-per-minute, {len(rows)} labeled pairs")
+              f"{args.multiple:g}x ticks-per-minute, {coverage['loaded']} loaded / "
+              f"{coverage['scored']} scored labeled pairs")
         print(f"{'label':<24}{'n':>6}{'abs':>6}{'norm':>6}{'+breach':>9}{'+pass':>7}{'unscored':>10}")
-        for label in sorted(report):
-            c = report[label]
+        for label in sorted(labels):
+            c = labels[label]
             print(f"{label:<24}{c['n']:>6}{c['abs_breach']:>6}{c['norm_breach']:>6}"
                   f"{c['newly_breaching']:>9}{c['newly_passing']:>7}{c['unscored']:>10}")
         return 0
@@ -451,6 +547,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not seat_deltas:
         print(f"no mapped PAIR rows in {args.dump}", file=sys.stderr)
         return 2
+    if unmapped and not args.allow_unmapped:
+        return _refuse_truncated_population(
+            f"{unmapped} dump pairs have no seat mapping; "
+            f"{sum(len(v) for v in seat_deltas.values())} would be scored",
+            "A partial seat map does not weaken this null toward no-finding — the run that "
+            "dropped 483 of 1,003 pairs reported p = 0.0020 against 0.157 on the full "
+            "population.")
 
     groups: dict[str, list[float]] = defaultdict(list)
     seats_per: dict[str, set[str]] = defaultdict(set)
@@ -459,6 +562,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         groups[symbol].extend(deltas)
         seats_per[symbol].add(seat)
     stats = group_stats(groups, args.threshold_ticks)
+    # A partial --scale narrows the strictness ratio silently: `strictness` skips any instrument
+    # it has no ticks-per-minute for, so the max/min this issue quotes as 23x would be taken over
+    # whichever instruments happened to survive the measure-scale run. Omitting --scale entirely
+    # is not truncation — no strictness claim is made then.
+    unscaled = sorted(name for name, row in stats.items()
+                      if row["n"] >= args.min_pairs and name not in scale)
+    if scale and unscaled and not args.allow_unmapped:
+        return _refuse_truncated_population(
+            f"{len(unscaled)} measured instrument(s) have no ticks-per-minute in --scale "
+            f"({', '.join(unscaled)})",
+            "The strictness ratio would be the spread over the instruments that happen to be "
+            "in the scale CSV, not over the fleet.")
     null = seat_permutation_null(seat_deltas, seat_instrument, args.threshold_ticks,
                                  args.statistic, args.min_pairs, args.draws, args.seed)
     strict = strictness(stats, scale, args.threshold_ticks, args.min_pairs)
@@ -466,6 +581,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     report = {
         "pairs": sum(len(v) for v in seat_deltas.values()),
         "unmapped_pairs": unmapped,
+        "unscaled_measured_instruments": unscaled,
+        "unmapped_acknowledged": bool((unmapped or unscaled) and args.allow_unmapped),
         "threshold_ticks": args.threshold_ticks,
         "min_pairs": args.min_pairs,
         "instruments": {
@@ -481,6 +598,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(json.dumps(report, indent=2, sort_keys=True, default=float))
         return 0
 
+    if unmapped or unscaled:
+        _warn_truncated("unmapped pairs or unscaled measured instruments")
     print(f"pairs={report['pairs']} unmapped={unmapped} threshold={args.threshold_ticks:g}t "
           f"min_pairs={args.min_pairs}")
     print(f"{'inst':<6}{'n':>6}{'seats':>6}{'t/min':>9}{'med|de|':>9}{'p95|de|':>9}"
