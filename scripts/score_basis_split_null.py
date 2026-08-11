@@ -210,12 +210,17 @@ def load_corpus(path: str) -> list[dict[str, Any]]:
                 continue
             row = json.loads(line)
             inputs = row.get("inputs") or {}
+            timing = row.get("timing") or {}
             try:
                 rows.append({
                     "seat": row["seat_id"],
                     "sess": row["session_date"],
                     "label": row["label"],
                     "dir": row["direction"],
+                    # Optional on purpose: a basis SPLIT never reads the clock, so a corpus row
+                    # with no timing must not be dropped here. `score_basis_drift_null` does
+                    # read it, and drops (and counts) the rows that lack it itself.
+                    "bt_t": timing.get("bt_t"),
                     "bt_dir": 1.0 if row.get("bt_dir") == 1 else -1.0,
                     "bt_e": float(inputs["bt_e"]),
                     "lv_e": float(inputs["lv_e"]),
