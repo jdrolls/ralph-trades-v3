@@ -116,8 +116,17 @@ fi
 # this issue's own failure mode — a green signal asserting a state nobody
 # verified — reintroduced one layer up. So the refresh outcome is recorded and,
 # below, an unrefreshed baseline is never allowed to report clean.
+#
+# The refspec is written out in full rather than relying on `fetch origin main`.
+# That short form does update refs/remotes/origin/main in practice — verified
+# here (git 2.54) and on ralph-live, where it moved the ref 36a9b53 → 3cbf406
+# during this change's own testing — but only as an *opportunistic* update that
+# depends on remote.origin.fetch being configured. A remote wired by hand
+# without that refspec would update FETCH_HEAD alone and leave origin/main
+# exactly as stale as a failed fetch, with FETCH_OK=1 papering over it. Naming
+# the destination ref costs nothing and removes the dependency.
 FETCH_OK=1
-if ! git -C "$REPO_DIR" fetch origin main -q 2>> "$LOG_FILE"; then
+if ! git -C "$REPO_DIR" fetch origin +refs/heads/main:refs/remotes/origin/main -q 2>> "$LOG_FILE"; then
     FETCH_OK=0
     echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: git fetch origin main failed — the comparison baseline could not be refreshed" >> "$LOG_FILE"
 fi

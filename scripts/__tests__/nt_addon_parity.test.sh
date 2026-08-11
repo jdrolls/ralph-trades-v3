@@ -344,6 +344,21 @@ else
 fi
 cp "$SCRATCH/notify-ok.sh" "$TREE/scripts/notify.sh"
 
+# ── 11b. a SUCCESSFUL fetch must actually move the comparison baseline ──────
+# The stale-baseline case above covers a fetch that FAILS. This is its mirror:
+# a fetch that succeeds must leave origin/main on real main, so a box matching
+# yesterday's main is caught. If the wrapper's refspec ever stopped updating
+# the remote-tracking ref (updating only FETCH_HEAD), the run would report
+# parity with FETCH_OK=1 — no failed fetch to notice, and no alert.
+# $ORIGIN is currently AHEAD of the box content in $BOX_PARITY (advanced in the
+# stale-baseline case), and the reachable origin has been restored.
+wrapper_run --deployed-dir "$BOX_PARITY" --ref origin/main; RC=$?
+if [[ "$RC" -eq 1 ]] && grep -q 'v2026-08-09-alpha-merged' "$NOTIFY_LOG"; then
+    pass "wrapper: a successful fetch refreshes the baseline — drift vs the NEW main is caught"
+else
+    fail "wrapper: baseline was not refreshed by a successful fetch (rc=$RC, notify=$(cat "$NOTIFY_LOG"))"
+fi
+
 # ── 12. losing the lock is NOT a successful run ─────────────────────────────
 # A wedged or orphaned instance holding the lock would otherwise make every
 # later daily run exit 0 in silence: a green timer that compared nothing.
