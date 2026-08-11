@@ -88,7 +88,27 @@ def _severity_text(severity: Severity | str) -> str:
 
 
 def _load_telegram_environment() -> None:
-    """Mirror the dispatcher dotenv fallback without replacing exported values."""
+    """Mirror the dispatcher dotenv fallback without replacing exported values.
+
+    Never under pytest (issue #1549). This fallback is what turns a test into a
+    real notification: a test that patches only the *module attribute* its own
+    caller reads (``patch.object(etm, "TELEGRAM_BOT_TOKEN", "xxx")``) leaves
+    ``os.environ`` empty, and ``setdefault`` then loads the box's production bot
+    token straight out of ``engine/.env`` — verified on ralph-discovery, where a
+    bare shell exports no credentials and this call yields a live 46-character
+    token. The alert then reaches a phone while the ``alert_fires`` row is
+    correctly refused by the #1335 DB guard, which is half of the telegram=0
+    accounting #1549 was filed on.
+
+    A test that genuinely wants credentials still sets them itself — ``setdefault``
+    already preserves anything exported, including ``monkeypatch.setenv``. The
+    escape hatch is for a suite that deliberately exercises the dotenv fallback.
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST") and (
+        os.environ.get("RALPH_NOTIFY_ALLOW_PYTEST_DOTENV") != "1"
+    ):
+        log.debug("dotenv credential fallback skipped: running under pytest")
+        return
     load_dotenv(ENGINE_DIR / ".env")
     load_dotenv(REPO_ROOT / ".env")
 

@@ -3,6 +3,9 @@
 This module deliberately imports no ``src`` code: several application modules create
 SQLAlchemy engines at import time, so the guard and optional test database must exist
 before pytest imports a test module.
+
+It also keeps the Buzz alert sink inert, mirroring ``scripts/__tests__/conftest.py``
+(issue #1549).
 """
 
 from __future__ import annotations
@@ -17,6 +20,8 @@ import time
 import uuid
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+
+import pytest
 
 
 _DEFAULT_HOST = "localhost"
@@ -332,6 +337,25 @@ _PSYCOPG_EXTENSIONS: Any
 _install_connection_guards()
 if os.environ.get("RALPH_TEST_PG") == "docker":
     _provision_docker_postgres()
+
+
+@pytest.fixture(autouse=True)
+def _keep_buzz_alert_sink_inert(monkeypatch):
+    """Keep the Buzz alert sink from publishing to #ralph-alerts (issue #1549).
+
+    ``notify()`` invokes ``scripts/buzz_alert.sh`` as a real subprocess, so a test
+    that reaches the chokepoint publishes a real message to the live channel on
+    any box with a provisioned config — which is how this suite put 38 fixture-date
+    alerts (dated 2026-05-19 / 2026-07-08) into the human-read channel from
+    ralph-discovery in one 96h window. ``scripts/__tests__/conftest.py`` carries the
+    same fixture; the sink itself also refuses to publish under
+    ``PYTEST_CURRENT_TEST``, which is the guard that closes the class for any test
+    directory that forgets this one.
+
+    /dev/null is a character device, so the sink's ``[ -f "$ENV_FILE" ]`` guard
+    fails and it returns before reading stdin.
+    """
+    monkeypatch.setenv("RALPH_BUZZ_ALERT_ENV", "/dev/null")
 
 
 def pytest_report_header() -> str:

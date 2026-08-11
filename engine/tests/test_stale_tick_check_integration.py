@@ -618,3 +618,81 @@ def test_gate_scope_naming_no_live_seat_warns_once(caplog):
              mock.patch.object(ex, "_notify_stale_tick_suspect", mock.AsyncMock()):
             asyncio.run(ex._check_stale_ticks())
     assert "stale_tick_entry_gate_scope_unmatched" not in caplog.text
+
+
+# ── #1537: freeze-mode plumbing through the executor ────────────────────────
+
+def _window_row(instrument, last_tick_utc, *, now, tick_count, min_lag_s, wall_s=585.0):
+    """A heartbeat row carrying the #1537 window-aggregate columns."""
+    return SimpleNamespace(
+        instrument=instrument,
+        last_tick_utc=last_tick_utc,
+        first_last_tick_utc=last_tick_utc - timedelta(seconds=wall_s),
+        first_received_at=now - timedelta(seconds=wall_s),
+        last_received_at=now,
+        tick_count=tick_count,
+        samples=40,
+        min_lag_s=min_lag_s,
+    )
+
+
+def test_stale_finding_survives_a_row_without_the_window_columns():
+    # The window is diagnostic. A row shape that lacks its columns must degrade
+    # that instrument to mode=unknown, NOT raise into the heartbeat-query except
+    # — which clears the suspect set and silently unarms the gate fleet-wide.
+    now = datetime.now(timezone.utc)
+    ex = _make_executor(
+        [SimpleNamespace(instrument_id="GC.v.0")],
+        {"GC.v.0": now - timedelta(seconds=5)},
+    )
+    rows = [_row("GC 06-26", now - timedelta(seconds=300))]
+    _run(ex, rows)
+    assert ex._stale_tick_suspect_roots == {"GC"}
+
+
+def test_executor_labels_the_delayed_feed_shape_end_to_end():
+    # The 2026-07-23/24 shape: clock advancing 1:1, ticks flowing, never within
+    # 60s of real time. Two probes so the finding reaches the notify payload.
+    now = datetime.now(timezone.utc)
+    ex = _make_executor(
+        [SimpleNamespace(instrument_id="ES.v.0")],
+        {"ES.v.0": now - timedelta(seconds=5)},
+    )
+    rows = [
+        _window_row(
+            "ES 06-26", now - timedelta(seconds=600),
+            now=now, tick_count=2370, min_lag_s=598.0,
+        )
+    ]
+    _run(ex, rows)
+    notify, _ = _run(ex, rows)
+    assert notify.await_count == 1
+    findings = notify.await_args[0][0]
+    assert [f.mode for f in findings] == ["delayed"]
+
+
+def test_executor_labels_a_dead_contract_frozen_not_delayed():
+    # GC AUG26 after the 2026-08-06 roll: still published, zero prints, clock
+    # pinned hours back. Must read FROZEN — the roll is the runbook, not the feed.
+    now = datetime.now(timezone.utc)
+    ex = _make_executor(
+        [SimpleNamespace(instrument_id="GC.v.0")],
+        {"GC.v.0": now - timedelta(seconds=5)},
+    )
+    frozen_at = now - timedelta(seconds=61_345)
+    rows = [
+        SimpleNamespace(
+            instrument="GC 06-26",
+            last_tick_utc=frozen_at,
+            first_last_tick_utc=frozen_at,
+            first_received_at=now - timedelta(seconds=585),
+            last_received_at=now,
+            tick_count=0,
+            samples=40,
+            min_lag_s=60_760.0,
+        )
+    ]
+    _run(ex, rows)
+    notify, _ = _run(ex, rows)
+    findings = notify.await_args[0][0]
+    assert [f.mode for f in findings] == ["frozen"]

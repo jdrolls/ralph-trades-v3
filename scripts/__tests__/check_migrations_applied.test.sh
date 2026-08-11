@@ -20,7 +20,7 @@ trap 'rm -rf "$FIXTURE"' EXIT
 
 setup_fixture() {
     rm -rf "$FIXTURE"
-    mkdir -p "$FIXTURE/scripts/migrations"
+    mkdir -p "$FIXTURE/scripts/migrations" "$FIXTURE/engine/migrations"
     cat > "$FIXTURE/scripts/migrate_2026-07-12_inherited_bench_demotion.sql" <<'SQL'
 CREATE OR REPLACE FUNCTION demote_inherited_bench_strategy() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
 CREATE FUNCTION healthy_helper() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;
@@ -33,7 +33,15 @@ SQL
 run_check() {
     local live_command="$1"
     local migrations_glob="${2:-$FIXTURE/scripts/migrate_*.sql}"
-    if OUTPUT="$(REPO_ROOT="$FIXTURE" MIGRATIONS_GLOB="$migrations_glob" LEDGER="$FIXTURE/scripts/migrations/DEFERRED_MIGRATIONS.tsv" RALPH_LIVE_FUNCTIONS_CMD="$live_command" bash "$SCRIPT" 2>&1)"; then
+    local objects_command="${3:-__unset__}"
+    local undeclared_ledger="${4:-$FIXTURE/scripts/migrations/UNDECLARED_LIVE_OBJECTS.tsv}"
+    if [[ "$objects_command" == "__unset__" ]]; then
+        if OUTPUT="$(REPO_ROOT="$FIXTURE" MIGRATIONS_GLOB="$migrations_glob" LEDGER="$FIXTURE/scripts/migrations/DEFERRED_MIGRATIONS.tsv" UNDECLARED_LEDGER="$undeclared_ledger" RALPH_LIVE_FUNCTIONS_CMD="$live_command" bash "$SCRIPT" 2>&1)"; then
+            STATUS=0
+        else
+            STATUS=$?
+        fi
+    elif OUTPUT="$(REPO_ROOT="$FIXTURE" MIGRATIONS_GLOB="$migrations_glob" LEDGER="$FIXTURE/scripts/migrations/DEFERRED_MIGRATIONS.tsv" UNDECLARED_LEDGER="$undeclared_ledger" RALPH_LIVE_FUNCTIONS_CMD="$live_command" RALPH_LIVE_OBJECTS_CMD="$objects_command" bash "$SCRIPT" 2>&1)"; then
         STATUS=0
     else
         STATUS=$?
@@ -44,6 +52,10 @@ setup_fixture
 run_check "cat $FIXTURE/live-functions.txt"
 [[ "$STATUS" == "0" ]] || die "green baseline expected exit 0; got $STATUS: $OUTPUT"
 ok "green baseline finds every declared function"
+
+[[ "$OUTPUT" == *"undeclared-object audit: skipped (RALPH_LIVE_FUNCTIONS_CMD overridden without RALPH_LIVE_OBJECTS_CMD)"* ]] \
+    || die "stubbed forward command must skip inverse audit without changing exit: $OUTPUT"
+ok "stubbed forward command skips inverse audit hermetically"
 
 setup_fixture
 printf 'healthy_helper\n' > "$FIXTURE/live-functions.txt"
@@ -406,6 +418,118 @@ printf 'unrelated_live_function\n' > "$FIXTURE/live-functions.txt"
 run_check "cat $FIXTURE/live-functions.txt"
 [[ "$STATUS" == "1" && "$OUTPUT" == *"MISSING IN PROD: real_function"* && "$OUTPUT" != *"commented_out"* ]] || die "only the real declaration must be checked when absent: $OUTPUT"
 ok "real declaration plus commented-out declaration extracts only the real one"
+
+setup_fixture
+printf 'function|rogue_function\n' > "$FIXTURE/live-objects.txt"
+run_check "cat $FIXTURE/live-functions.txt" "${FIXTURE}/scripts/migrate_*.sql" "cat $FIXTURE/live-objects.txt"
+[[ "$STATUS" == "0" && "$OUTPUT" == *"⚠ UNDECLARED ON MAIN: function rogue_function"* && "$OUTPUT" == *"UNDECLARED-AUDIT: 1 undeclared, 0 acknowledged, 0 stale"* ]] || die "undeclared function must warn but remain green: $OUTPUT"
+ok "undeclared live function is warning-tier only"
+
+setup_fixture
+printf 'table|rogue_table\n' > "$FIXTURE/live-objects.txt"
+run_check "cat $FIXTURE/live-functions.txt" "${FIXTURE}/scripts/migrate_*.sql" "cat $FIXTURE/live-objects.txt"
+[[ "$STATUS" == "0" && "$OUTPUT" == *"⚠ UNDECLARED ON MAIN: table rogue_table"* ]] || die "undeclared table must warn but remain green: $OUTPUT"
+ok "undeclared live table is warning-tier only"
+
+setup_fixture
+printf 'CREATE TABLE engine_declared_table (id int);\n' > "$FIXTURE/engine/migrations/x.sql"
+printf 'table|engine_declared_table\n' > "$FIXTURE/live-objects.txt"
+run_check "cat $FIXTURE/live-functions.txt" "${FIXTURE}/scripts/migrate_*.sql" "cat $FIXTURE/live-objects.txt"
+[[ "$STATUS" == "0" && "$OUTPUT" != *"UNDECLARED ON MAIN: table engine_declared_table"* ]] || die "non-migrate SQL declaration must suppress warning: $OUTPUT"
+ok "repo-wide SQL corpus includes engine migrations"
+
+setup_fixture
+printf 'CREATE OR REPLACE FUNCTION\n  split_declared() RETURNS void AS $$ SELECT; $$ LANGUAGE sql;\n' > "$FIXTURE/engine/migrations/x.sql"
+printf 'function|split_declared\n' > "$FIXTURE/live-objects.txt"
+run_check "cat $FIXTURE/live-functions.txt" "${FIXTURE}/scripts/migrate_*.sql" "cat $FIXTURE/live-objects.txt"
+[[ "$STATUS" == "0" && "$OUTPUT" != *"UNDECLARED ON MAIN: function split_declared"* ]] || die "joined split declaration must suppress warning: $OUTPUT"
+ok "repo-wide SQL corpus joins split declarations"
+
+setup_fixture
+printf '%s\n' '-- CREATE TABLE commented_only (id int);' > "$FIXTURE/engine/migrations/x.sql"
+printf 'table|commented_only\n' > "$FIXTURE/live-objects.txt"
+run_check "cat $FIXTURE/live-functions.txt" "${FIXTURE}/scripts/migrate_*.sql" "cat $FIXTURE/live-objects.txt"
+[[ "$STATUS" == "0" && "$OUTPUT" == *"UNDECLARED ON MAIN: table commented_only"* ]] || die "comment-only declaration must not suppress warning: $OUTPUT"
+ok "comments are stripped from repo-wide declaration corpus"
+
+setup_fixture
+printf 'table|ack_table\n' > "$FIXTURE/live-objects.txt"
+printf 'table\tack_table\t#1564\tdeliberate fixture\n' > "$FIXTURE/allowlist.tsv"
+run_check "cat $FIXTURE/live-functions.txt" "${FIXTURE}/scripts/migrate_*.sql" "cat $FIXTURE/live-objects.txt" "$FIXTURE/allowlist.tsv"
+[[ "$STATUS" == "0" && "$OUTPUT" == *"undeclared (acknowledged): table ack_table — #1564"* && "$OUTPUT" == *"UNDECLARED-AUDIT: 0 undeclared, 1 acknowledged, 0 stale"* ]] || die "allowlisted residue must acknowledge: $OUTPUT"
+ok "acknowledgment ledger suppresses a known divergence"
+
+setup_fixture
+printf 'table\tstale_missing\t#1564\tfixture\n' > "$FIXTURE/allowlist.tsv"
+printf 'function|demote_inherited_bench_strategy\n' > "$FIXTURE/live-objects.txt"
+run_check "cat $FIXTURE/live-functions.txt" "${FIXTURE}/scripts/migrate_*.sql" "cat $FIXTURE/live-objects.txt" "$FIXTURE/allowlist.tsv"
+[[ "$STATUS" == "0" && "$OUTPUT" == *"STALE ALLOWLIST ROW: table stale_missing — object is not live"* ]] || die "non-live allowlist row must be stale warning: $OUTPUT"
+ok "non-live acknowledgment is stale but non-fatal"
+
+setup_fixture
+printf 'function\tdemote_inherited_bench_strategy\t#1564\tfixture\n' > "$FIXTURE/allowlist.tsv"
+printf 'function|demote_inherited_bench_strategy\n' > "$FIXTURE/live-objects.txt"
+run_check "cat $FIXTURE/live-functions.txt" "${FIXTURE}/scripts/migrate_*.sql" "cat $FIXTURE/live-objects.txt" "$FIXTURE/allowlist.tsv"
+[[ "$STATUS" == "0" && "$OUTPUT" == *"STALE ALLOWLIST ROW: function demote_inherited_bench_strategy — object is now declared in the repo"* ]] || die "declared allowlist row must be stale warning: $OUTPUT"
+ok "declared acknowledgment is stale but non-fatal"
+
+setup_fixture
+printf 'table\tbad\t#1564\n' > "$FIXTURE/allowlist.tsv"
+printf 'table|bad\n' > "$FIXTURE/live-objects.txt"
+run_check "cat $FIXTURE/live-functions.txt" "${FIXTURE}/scripts/migrate_*.sql" "cat $FIXTURE/live-objects.txt" "$FIXTURE/allowlist.tsv"
+[[ "$STATUS" == "2" && "$OUTPUT" == *"malformed undeclared-object ledger row"* ]] || die "malformed allowlist must fail closed: $OUTPUT"
+ok "malformed acknowledgment ledger fails closed"
+
+setup_fixture
+printf 'index\tbad\t#1564\tfixture\n' > "$FIXTURE/allowlist.tsv"
+printf 'table|bad\n' > "$FIXTURE/live-objects.txt"
+run_check "cat $FIXTURE/live-functions.txt" "${FIXTURE}/scripts/migrate_*.sql" "cat $FIXTURE/live-objects.txt" "$FIXTURE/allowlist.tsv"
+[[ "$STATUS" == "2" && "$OUTPUT" == *"invalid undeclared-object ledger kind"* ]] || die "invalid allowlist kind must fail closed: $OUTPUT"
+ok "invalid acknowledgment kind fails closed"
+
+setup_fixture
+printf 'table|no_ledger_table\n' > "$FIXTURE/live-objects.txt"
+run_check "cat $FIXTURE/live-functions.txt" "${FIXTURE}/scripts/migrate_*.sql" "cat $FIXTURE/live-objects.txt" "$FIXTURE/missing-allowlist.tsv"
+[[ "$STATUS" == "0" && "$OUTPUT" == *"UNDECLARED ON MAIN: table no_ledger_table"* ]] || die "absent allowlist must remain non-fatal: $OUTPUT"
+ok "absent acknowledgment ledger is treated as empty"
+
+setup_fixture
+run_check "cat $FIXTURE/live-functions.txt" "${FIXTURE}/scripts/migrate_*.sql" "false"
+[[ "$STATUS" == "0" && "$OUTPUT" == *"undeclared-object audit: skipped (live object query failed)"* ]] || die "failed object query must not change green exit: $OUTPUT"
+ok "failed inverse query is warning-tier only"
+
+# Static guard for the default SQL branch: the hermetic harness never executes it.
+grep -Fq "deptype='e'" "$SCRIPT" && grep -Fq 'pg_depend' "$SCRIPT" \
+    || die "default inverse query must exclude extension-owned objects via pg_depend"
+ok "default inverse query statically excludes extension-owned objects"
+
+if [[ "$(id -u)" -eq 0 ]]; then
+    echo "  ↷ skipped (root) unreadable corpus SQL is warning-tier only"
+else
+    setup_fixture
+    printf 'CREATE TABLE skipped_unreadable_table (id int);\n' > "$FIXTURE/engine/migrations/unreadable.sql"
+    printf 'function|healthy_helper\n' > "$FIXTURE/live-objects.txt"
+    chmod 000 "$FIXTURE/engine/migrations/unreadable.sql"
+    run_check "cat $FIXTURE/live-functions.txt" "${FIXTURE}/scripts/migrate_*.sql" "cat $FIXTURE/live-objects.txt"
+    chmod 600 "$FIXTURE/engine/migrations/unreadable.sql"
+    [[ "$STATUS" == "0" && "$OUTPUT" == *"undeclared-object audit: skipped unreadable SQL file $FIXTURE/engine/migrations/unreadable.sql (warning-tier false positives possible)"* && "$OUTPUT" == *"UNDECLARED-AUDIT:"* ]] \
+        || die "unreadable corpus SQL must remain warning-tier with a summary: $OUTPUT"
+    ok "unreadable corpus SQL is warning-tier only"
+fi
+
+if [[ "$(id -u)" -eq 0 ]]; then
+    echo "  ↷ skipped (root) unreadable corpus directory remains visible"
+else
+    setup_fixture
+    mkdir -p "$FIXTURE/engine/state/unreadable-directory"
+    printf 'function|healthy_helper\n' > "$FIXTURE/live-objects.txt"
+    chmod 000 "$FIXTURE/engine/state/unreadable-directory"
+    run_check "cat $FIXTURE/live-functions.txt" "${FIXTURE}/scripts/migrate_*.sql" "cat $FIXTURE/live-objects.txt"
+    chmod 700 "$FIXTURE/engine/state/unreadable-directory"
+    [[ "$STATUS" == "0" && "$OUTPUT" == *"undeclared-object audit: 1 path(s) unreadable during the declaration scan — a missed declaration can only produce a false UNDECLARED warning, never hide a missing function"* ]] \
+        || die "unreadable corpus directory must remain visible and warning-tier: $OUTPUT"
+    ok "unreadable corpus directory remains visible"
+fi
 
 if [[ "$(id -u)" -eq 0 ]]; then
     echo "  ↷ skipped (root) unreadable migration fails closed"

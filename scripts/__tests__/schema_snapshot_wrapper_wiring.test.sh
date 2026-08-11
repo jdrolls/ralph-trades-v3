@@ -37,14 +37,27 @@ cat > "$STUB_DIR/bun" <<'EOF'
 exit "${STUB_BUN_EXIT:?}"
 EOF
 
+cat > "$STUB_DIR/notify-python" <<'EOF'
+#!/usr/bin/env bash
+{
+    printf 'notify-python'
+    for argument in "$@"; do
+        printf '\t%s' "$argument"
+    done
+    printf '\n'
+} >> "${CURL_LOG:?}"
+exit 0
+EOF
+
 cat > "$STUB_DIR/check-migrations" <<'EOF'
 #!/usr/bin/env bash
+printf '%s\n' "${STUB_MIGRATIONS_OUTPUT:-}"
 exit "${STUB_MIGRATIONS_EXIT:?}"
 EOF
 
 # The wrapper executes BUN_BIN and curl directly, so the isolated stubs must
 # be executable.
-chmod +x "$STUB_DIR/curl" "$STUB_DIR/bun" "$STUB_DIR/check-migrations"
+chmod +x "$STUB_DIR/curl" "$STUB_DIR/bun" "$STUB_DIR/notify-python" "$STUB_DIR/check-migrations"
 
 export PATH="$STUB_DIR:$PATH"
 export CURL_LOG
@@ -52,6 +65,7 @@ export TELEGRAM_BOT_TOKEN=stub
 export TELEGRAM_CHAT_ID=stub
 export BUN_BIN="$STUB_DIR/bun"
 export MIGRATIONS_CHECK="$STUB_DIR/check-migrations"
+export RALPH_NOTIFY_PYTHON="$STUB_DIR/notify-python"
 
 run_case() {
     local label="$1"
@@ -102,6 +116,42 @@ run_case 'case-4 drift exit 1 does not invent a migrations alert' 0 1 1 no no
 run_case 'case-5 anti-masking discriminator: both exit 1 retains migrations alert' 1 1 1 yes no
 run_case 'case-6 drift tier 3 alerts and preserves its exit code' 0 3 3 no yes
 run_case 'case-7 anti-masking discriminator: drift tier 3 wins while migrations alert fires' 1 3 3 yes yes
+
+run_audit_case() {
+    local label="$1"
+    local audit_output="$2"
+    local expect_alert="$3"
+    local captured_output
+    local rc=0
+
+    : > "$CURL_LOG"
+    export STUB_MIGRATIONS_EXIT=0
+    export STUB_BUN_EXIT=0
+    export STUB_MIGRATIONS_OUTPUT="$audit_output"
+    RC=0
+    captured_output="$(bash "$WRAPPER" 2>&1)" || RC=$?
+    rc="$RC"
+    [[ "$rc" == "0" ]] || die "$label: expected wrapper exit 0, got $rc"
+    if [[ "$expect_alert" == yes ]]; then
+        grep -Fq 'schema_snapshot_undeclared_objects' "$CURL_LOG" \
+            || die "$label: expected undeclared-object Telegram type"
+        grep -Fq -- $'--severity\tWARNING' "$CURL_LOG" \
+            || die "$label: expected WARNING severity"
+    else
+        ! grep -Fq 'schema_snapshot_undeclared_objects' "$CURL_LOG" \
+            || die "$label: unexpected undeclared-object Telegram"
+    fi
+    ! grep -Fq 'check_migrations_applied FAILED' "$CURL_LOG" \
+        || die "$label: green checker must not send hard-failure Telegram"
+    [[ "$captured_output" == *"JOURNAL-MARKER"* ]] \
+        || die "$label: checker stdout must remain journal-visible: $captured_output"
+    ok "$label"
+}
+
+run_audit_case 'audit-1 undeclared objects send a WARNING Telegram' $'JOURNAL-MARKER\n⚠ UNDECLARED ON MAIN: table foo\nUNDECLARED-AUDIT: 1 undeclared, 0 acknowledged, 0 stale' yes
+run_audit_case 'audit-2 clean inverse audit sends no Telegram' $'JOURNAL-MARKER\nUNDECLARED-AUDIT: 0 undeclared, 0 acknowledged, 0 stale' no
+run_audit_case 'audit-3 stale allowlist sends a WARNING Telegram' $'JOURNAL-MARKER\n⚠ STALE ALLOWLIST ROW: table foo — object is not live\nUNDECLARED-AUDIT: 0 undeclared, 1 acknowledged, 1 stale' yes
+run_audit_case 'audit-4 skipped inverse audit changes nothing' 'JOURNAL-MARKER' no
 
 # The trailing EXIT_CODE case must only leave through finish(), so a future
 # branch cannot restore the clean-drift/migrations-failure masking bug.

@@ -44,6 +44,62 @@ from datetime import datetime, timezone
 from typing import Mapping, Optional
 
 
+# ── Stale-tick MODE (issue #1537) ──────────────────────────────────────────
+# A `stale_tick_suspect` says "NT's clock is behind"; it does NOT say WHY, and
+# the two live causes need opposite operator responses:
+#
+#   FROZEN  — the clock is not advancing at all. Either the feed died, or (the
+#             2026-07-30 → 08-05 gold case) the contract we are BOUND to stopped
+#             printing trades because it entered its delivery period. GC AUG26's
+#             prints collapsed 72,668/session (07-22) → 392 (07-31) → 30 (08-04)
+#             while IBKR's continuous `GC.v.0` reference stayed live; the roll to
+#             GC DEC26 on 2026-08-06 restored it to a 1-3s clock immediately.
+#   DELAYED — the clock IS advancing 1:1 with wall time, just at a fixed offset
+#             behind it, and it NEVER catches up. On 2026-07-23 NT restarted at
+#             12:11:30Z and came back logging "Instrument with delayed data has
+#             been detected" for 24 instruments at 12:13:19Z; every root's clock
+#             then sat 600s ± 2s behind for two full sessions while ticks kept
+#             flowing. This is NT's delayed-data fallback, fleet-wide.
+#   INTERMITTENT — the feed is live and current, but this contract is thin
+#             enough that a single gap between prints crossed the threshold. The
+#             clock advances AND returns to real time inside the window. PL
+#             OCT26, QM SEP26 and the CBOT treasuries do this 20-70 minutes a
+#             session on a perfectly healthy day; it is a liquidity property of
+#             the contract, not a fault of the feed.
+#
+# FROZEN and DELAYED are both genuine stale-fill hazards — a 10-minute-delayed
+# feed drives the NT sim engine off 10-minute-old prices just as surely as a dead
+# one. The mode is DIAGNOSTIC ONLY and changes no gating decision. It exists so
+# the next occurrence names itself in one log line instead of costing a 10-day
+# investigation into feed entitlements that were never the problem.
+FREEZE_MODE_FROZEN = "frozen"
+FREEZE_MODE_DELAYED = "delayed"
+FREEZE_MODE_INTERMITTENT = "intermittent"
+FREEZE_MODE_UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class HeartbeatWindow:
+    """One instrument's heartbeat rows aggregated over a recent window.
+
+    Built by the executor from the same `nt_tick_heartbeats` scan the detector
+    already runs, so classification costs no extra query. `tick_count` is the
+    exporter's per-heartbeat Last-tick counter summed across the window.
+    """
+
+    first_received_utc: Optional[datetime]
+    last_received_utc: Optional[datetime]
+    first_last_tick_utc: Optional[datetime]
+    last_last_tick_utc: Optional[datetime]
+    tick_count: int
+    samples: int
+    # Smallest `received_at - last_tick_utc` seen in the window: how close the
+    # clock ever got to real time. A delayed feed never gets close (it sat at
+    # 598-616s for two sessions); a thin contract that merely gapped recovers to
+    # ~1s the moment it prints again. This is what separates the two.
+    min_lag_s: Optional[float] = None
+
+
 @dataclass(frozen=True)
 class StaleTickFinding:
     """One instrument whose NT tick clock is frozen while IBKR is live."""
@@ -53,6 +109,7 @@ class StaleTickFinding:
     nt_last_tick_age_s: float   # age of the NT master's last tick (seconds)
     ibkr_bar_age_s: float       # age of the executor's IBKR reference bar (seconds)
     nt_contract: Optional[str] = None  # canonical NT contract, e.g. "GC 08-26"
+    mode: str = FREEZE_MODE_UNKNOWN    # #1537: frozen | delayed | unknown
 
 
 def normalize_root(symbol: Optional[str]) -> str:
@@ -185,6 +242,109 @@ def _lookup_nt_tick_for_contract(
     return freshest
 
 
+def _lookup_window(
+    windows: Optional[Mapping[str, "HeartbeatWindow"]],
+    *,
+    contract: str,
+    root: str,
+) -> Optional["HeartbeatWindow"]:
+    """Find the heartbeat window matching a finding, mirroring the tick lookup.
+
+    Matches by canonical contract when one is known (the entry-gate path), else
+    by root, keeping the FRESHEST candidate exactly as `_lookup_nt_tick` does so
+    the window and the age it explains describe the same heartbeat key.
+    """
+    if not windows:
+        return None
+    canonical = canonical_nt_contract(contract) if contract else ""
+    best: Optional[HeartbeatWindow] = None
+    best_ts: Optional[datetime] = None
+    for key, window in windows.items():
+        if canonical:
+            if canonical_nt_contract(key) != canonical:
+                continue
+        elif normalize_root(key) != root:
+            continue
+        ts = _to_aware_utc(window.last_last_tick_utc) if window else None
+        if best is None or (ts is not None and (best_ts is None or ts > best_ts)):
+            best, best_ts = window, ts
+    return best
+
+
+def classify_stale_mode(
+    window: Optional[HeartbeatWindow],
+    *,
+    stale_threshold_s: float = 60.0,
+    min_samples: int = 4,
+    min_advance_ratio: float = 0.75,
+    max_advance_ratio: float = 1.25,
+    min_tick_rate_per_min: float = 1.0,
+) -> str:
+    """Name WHY an instrument's NT clock is behind.
+
+    Two questions, asked in order, separate the three live shapes:
+
+      1. **Does the clock advance?** ``advance_ratio`` is how far
+         ``last_tick_utc`` moved divided by how much wall time passed. A live
+         feed — delayed or not — tracks real time, so its ratio sits on 1.0. A
+         frozen clock does not move: 0.0. ``tick rate`` guards the degenerate
+         case where a nearly-dead contract prints twice far apart and fakes a
+         high ratio: measured on the money-path DB over 2026-07-20 → 08-10, the
+         07-23/24 delayed feed ran 237 ticks/min on ES and 12/min on the thinnest
+         instrument (PL OCT26), while GC AUG26 inside its delivery period ran
+         0.08/min. A 1/min floor sits two orders of magnitude clear of both.
+      2. **Does it ever catch up?** ``min_lag_s`` is the closest the clock got to
+         real time in the window. NT's delayed feed never got closer than ~598s
+         across two entire sessions. A thin contract that merely gapped snaps
+         back to ~1s on its next print — live feed, illiquid contract.
+
+    So: not advancing → FROZEN. Advancing and never within the threshold →
+    DELAYED. Advancing and it recovered → INTERMITTENT.
+
+    Returns ``FREEZE_MODE_UNKNOWN`` whenever the window cannot support a verdict
+    (too few samples, no elapsed wall time, missing timestamps). UNKNOWN is the
+    fail-safe: this value is diagnostic only and never gates, so an unclassified
+    finding is still a full-strength suspect — it just does not claim a cause.
+    """
+    if window is None or window.samples < min_samples:
+        return FREEZE_MODE_UNKNOWN
+
+    first_recv = _to_aware_utc(window.first_received_utc)
+    last_recv = _to_aware_utc(window.last_received_utc)
+    first_tick = _to_aware_utc(window.first_last_tick_utc)
+    last_tick = _to_aware_utc(window.last_last_tick_utc)
+    if first_recv is None or last_recv is None or first_tick is None or last_tick is None:
+        return FREEZE_MODE_UNKNOWN
+
+    wall_s = (last_recv - first_recv).total_seconds()
+    if wall_s <= 0:
+        return FREEZE_MODE_UNKNOWN
+
+    advance_s = (last_tick - first_tick).total_seconds()
+    ticks = max(0, int(window.tick_count or 0))
+    if advance_s <= 0 and ticks <= 0:
+        return FREEZE_MODE_FROZEN
+
+    ratio = advance_s / wall_s
+    tick_rate_per_min = ticks / (wall_s / 60.0)
+    advancing = (
+        min_advance_ratio <= ratio <= max_advance_ratio
+        and tick_rate_per_min >= min_tick_rate_per_min
+    )
+    if not advancing:
+        return FREEZE_MODE_FROZEN
+
+    # The clock is live. Did it ever get back to real time inside the window?
+    # An absent min_lag_s cannot answer that, so fall back to UNKNOWN rather
+    # than guessing DELAYED — mislabelling a healthy thin contract as a feed
+    # outage is the failure this mode exists to prevent.
+    if window.min_lag_s is None:
+        return FREEZE_MODE_UNKNOWN
+    if float(window.min_lag_s) > stale_threshold_s:
+        return FREEZE_MODE_DELAYED
+    return FREEZE_MODE_INTERMITTENT
+
+
 def detect_stale_ticks(
     *,
     now_utc: datetime,
@@ -193,6 +353,7 @@ def detect_stale_ticks(
     nt_stale_threshold_s: float,
     ibkr_fresh_max_age_s: float,
     instrument_nt_contracts: Optional[Mapping[str, str]] = None,
+    nt_heartbeat_windows: Optional[Mapping[str, HeartbeatWindow]] = None,
 ) -> list[StaleTickFinding]:
     """Return the instruments whose NT tick clock is frozen while IBKR is live.
 
@@ -213,6 +374,11 @@ def detect_stale_ticks(
             traded contract (``ROOT MM-YY`` / ``ROOT MONYY``). When present for an
             instrument, the NT lookup is per-contract instead of root-freshest so
             a live back month cannot mask the traded/front contract on roll days.
+        nt_heartbeat_windows: optional heartbeat-key -> `HeartbeatWindow` over the
+            recent scan window, used to label each finding's `mode` (#1537). Keys
+            are matched the same way the tick lookup matches — by contract when a
+            contract is known, else by root. Absent/unmatched → `mode` stays
+            UNKNOWN; classification never suppresses or creates a finding.
 
     Fail-safe (ISC-4): emits nothing for a missing NT heartbeat or an
     unproven-fresh IBKR reference. Only a heartbeat that EXISTS and is old, with a
@@ -252,6 +418,12 @@ def detect_stale_ticks(
                     nt_last_tick_age_s=nt_age,
                     ibkr_bar_age_s=ibkr_age,
                     nt_contract=nt_contract or None,
+                    mode=classify_stale_mode(
+                        _lookup_window(
+                            nt_heartbeat_windows, contract=nt_contract, root=root
+                        ),
+                        stale_threshold_s=nt_stale_threshold_s,
+                    ),
                 )
             )
     return findings

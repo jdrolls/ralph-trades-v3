@@ -6924,22 +6924,60 @@ class StrategyExecutor:
 
         # 2) Latest NT heartbeat per instrument (bounded to a recent window so the
         #    scan stays cheap and a long-dead heartbeat can't masquerade as live).
+        from src.live.stale_tick_detector import HeartbeatWindow, detect_stale_ticks
+
         nt_last_tick_utc: dict[str, Optional[datetime]] = {}
+        nt_heartbeat_windows: dict[str, HeartbeatWindow] = {}
         try:
             from sqlalchemy import text  # local import, per this file's DB-method convention
             with get_db() as db:
+                # One aggregate over the SAME 10-minute window that already
+                # feeds the freshest-tick lookup. MAX(last_tick_utc) is the
+                # value the detector ages; the MIN/MAX pairs and tick sum are
+                # what `classify_stale_mode` needs to say WHY a clock is behind
+                # (#1537) — a clock advancing 1:1 behind a fixed offset is a
+                # DELAYED feed, not a frozen one. No extra round-trip.
                 rows = db.execute(
                     text(
                         """
-                        SELECT DISTINCT ON (instrument) instrument, last_tick_utc
+                        SELECT instrument,
+                               MAX(last_tick_utc)  AS last_tick_utc,
+                               MIN(last_tick_utc)  AS first_last_tick_utc,
+                               MIN(received_at)    AS first_received_at,
+                               MAX(received_at)    AS last_received_at,
+                               COALESCE(SUM(tick_count), 0) AS tick_count,
+                               COUNT(*)            AS samples,
+                               MIN(EXTRACT(EPOCH FROM (received_at - last_tick_utc)))
+                                                   AS min_lag_s
                         FROM nt_tick_heartbeats
                         WHERE received_at > NOW() - INTERVAL '10 minutes'
-                        ORDER BY instrument, last_tick_utc DESC
+                        GROUP BY instrument
                         """
                     )
                 ).fetchall()
             for row in rows:
                 nt_last_tick_utc[row.instrument] = row.last_tick_utc
+                # The window is DIAGNOSTIC (#1537) and must never be able to cost
+                # us a finding: read every window column defensively so a row
+                # shape that lacks them degrades that instrument to mode=unknown
+                # instead of raising into the except below — which would clear the
+                # suspect set and silently unarm the gate for the whole fleet.
+                try:
+                    min_lag_raw = getattr(row, "min_lag_s", None)
+                    nt_heartbeat_windows[row.instrument] = HeartbeatWindow(
+                        first_received_utc=getattr(row, "first_received_at", None),
+                        last_received_utc=getattr(row, "last_received_at", None),
+                        first_last_tick_utc=getattr(row, "first_last_tick_utc", None),
+                        last_last_tick_utc=row.last_tick_utc,
+                        tick_count=int(getattr(row, "tick_count", 0) or 0),
+                        samples=int(getattr(row, "samples", 0) or 0),
+                        min_lag_s=None if min_lag_raw is None else float(min_lag_raw),
+                    )
+                except Exception as e:  # noqa: BLE001 — diagnostic only, never fatal
+                    log.debug(
+                        "stale_tick_window_build_failed: instrument=%s err=%s",
+                        row.instrument, str(e),
+                    )
         except Exception as e:
             # No heartbeat data (table absent / empty / query error) → nothing to
             # attribute. Fail-safe silence: never fabricate a stale finding, and
@@ -6950,8 +6988,6 @@ class StrategyExecutor:
             return
 
         # 3) Pure detection.
-        from src.live.stale_tick_detector import detect_stale_ticks
-
         findings = detect_stale_ticks(
             now_utc=datetime.now(timezone.utc),
             ibkr_last_bar_utc=ibkr_last_bar_utc,
@@ -6959,6 +6995,7 @@ class StrategyExecutor:
             nt_stale_threshold_s=nt_threshold,
             ibkr_fresh_max_age_s=ibkr_fresh_max,
             instrument_nt_contracts=instrument_nt_contracts,
+            nt_heartbeat_windows=nt_heartbeat_windows,
         )
         if not findings:
             # Clear any prior suspect set — the feed recovered. This IS a completed
@@ -7013,9 +7050,9 @@ class StrategyExecutor:
         for f in findings:
             log.warning(
                 "stale_tick_suspect: root=%s instrument=%s nt_contract=%s nt_last_tick_age=%.0fs "
-                "ibkr_bar_age=%.0fs threshold=%.0fs",
+                "ibkr_bar_age=%.0fs threshold=%.0fs mode=%s",
                 f.root, f.instrument_id, f.nt_contract or "unknown",
-                f.nt_last_tick_age_s, f.ibkr_bar_age_s, nt_threshold,
+                f.nt_last_tick_age_s, f.ibkr_bar_age_s, nt_threshold, f.mode,
             )
 
         eligible_roots = sorted(
@@ -7068,14 +7105,22 @@ class StrategyExecutor:
         lines = "\n".join(
             f"- {f.root}: NT tick {f.nt_last_tick_age_s:.0f}s ago "
             f"(threshold {nt_threshold_s:.0f}s); IBKR {f.instrument_id} live "
-            f"({f.ibkr_bar_age_s:.0f}s old)"
+            f"({f.ibkr_bar_age_s:.0f}s old) [{f.mode}]"
             for f in findings
         )
+        # #1537: `mode` tells the operator which runbook to open. `delayed` = NT
+        # is on its delayed-data fallback (check the connection / "Instrument with
+        # delayed data" in the NT log) — restart-induced and fleet-wide. `frozen`
+        # = that contract is not printing at all; the usual cause is a stale
+        # contract binding (we are still on a contract that entered its delivery
+        # period), so check the roll before you check the feed.
         msg = (
             f"🚨 <b>Ralph Stale-Tick Suspect: {roots}</b>\n\n"
             f"{lines}\n"
             f"NT market-data feed may be FROZEN — fills on these roots risk "
-            f"being stale. Check the NT chart / data subscription on nt-windows.\n"
+            f"being stale. mode=frozen → check the contract roll first (a "
+            f"delivery-period contract stops printing); mode=delayed → NT is on "
+            f"delayed data, check the connection on nt-windows.\n"
             f"(observe-only — no auto-disable; #571)"
         )
         url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -12372,6 +12417,90 @@ class StrategyExecutor:
 
         log.info("warmup_complete: strategies_with_simulated_positions=%d", warmed_up)
 
+    def _active_canary_lease(
+        self, account: str, symbol_root: str,
+    ) -> Optional[dict]:
+        """Return the copy-path canary's ownership lease for this exact seat (#1538).
+
+        The scheduled canary (#1268) intentionally opens a synthetic position on a
+        sim master. To this reconciler that is indistinguishable from an orphan,
+        so on 2026-08-10 it flattened a canary GC hold 53s in — mirroring the
+        close onto a funded follower — and paged a mismatch against strategy 913,
+        a seat that had not traded. `copy_path_canary_leases` is the shared
+        ownership protocol the two components lacked.
+
+        EVERY uncertain path returns None, which restores the pre-#1538 orphan
+        behaviour exactly:
+
+          * no row, a released row, or an expired row — nothing to defer to;
+          * a different account or a different symbol root — a lease is never
+            wildcard and never account-wide;
+          * a malformed row (wrong types, blank run_id, missing expiry);
+          * ANY database error, including the table not existing on a box where
+            the migration has not been applied yet.
+
+        Expiry is evaluated against the DATABASE clock (`NOW()` selected
+        alongside the row), not this process's clock, so a skewed executor host
+        can neither extend nor curtail a lease.
+        """
+        if not account or not symbol_root:
+            return None
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                row = db.execute(text("""
+                    SELECT run_id, account, symbol_root, expires_at, NOW() AS db_now
+                      FROM copy_path_canary_leases
+                     WHERE account = :account
+                       AND symbol_root = :symbol
+                       AND released_at IS NULL
+                     ORDER BY expires_at DESC
+                     LIMIT 1
+                """), {"account": account, "symbol": symbol_root.upper()}).fetchone()
+        except Exception as e:
+            log.warning(
+                "canary_lease_lookup_failed: account=%s symbol=%s error=%s "
+                "— treating as UNLEASED (orphan handling proceeds)",
+                account, symbol_root, str(e),
+            )
+            return None
+
+        if row is None:
+            return None
+        mapping = getattr(row, "_mapping", None)
+        if mapping is None:
+            return None
+        run_id = mapping.get("run_id")
+        lease_account = mapping.get("account")
+        lease_symbol = mapping.get("symbol_root")
+        expires_at = mapping.get("expires_at")
+        db_now = mapping.get("db_now")
+        if (
+            not isinstance(run_id, str) or not run_id
+            or not isinstance(expires_at, datetime) or not isinstance(db_now, datetime)
+            # Re-assert the key in Python. The WHERE clause already filtered, but
+            # a lease is an authorization to skip flattening a real money-path
+            # position — it gets checked on both sides of the wire.
+            or lease_account != account
+            or not isinstance(lease_symbol, str)
+            or lease_symbol.upper() != symbol_root.upper()
+        ):
+            log.warning(
+                "canary_lease_malformed: account=%s symbol=%s row=%r "
+                "— treating as UNLEASED (orphan handling proceeds)",
+                account, symbol_root, dict(mapping),
+            )
+            return None
+        if expires_at <= db_now:
+            log.info(
+                "canary_lease_expired: account=%s symbol=%s run_id=%s expired_at=%s "
+                "— orphan handling proceeds",
+                account, symbol_root, run_id, expires_at.isoformat(),
+            )
+            return None
+        return {"run_id": run_id, "expires_at": expires_at}
+
     async def _reconcile_positions(self) -> None:
         """Reconcile DB position state with actual NinjaTrader positions.
 
@@ -12421,6 +12550,31 @@ class StrategyExecutor:
                 "reconcile_mismatch: strategy_id=%d account=%s db_pos=%d nt_pos=%d nt_price=%.2f",
                 strategy.id, strategy.broker_account_name, db_pos, nt_pos, nt_price,
             )
+
+            # #1538: the copy-path canary (#1268) holds an intentional synthetic
+            # position that looks exactly like an orphan from here. Defer ONLY on
+            # the orphan direction (db flat, broker open) and ONLY for an exact,
+            # unreleased, unexpired lease on this account + symbol root; every
+            # other state fails closed through _active_canary_lease(). Deferring
+            # also suppresses the page, because attributing a canary hold to this
+            # strategy is what made the 2026-08-10 alert misleading — it named
+            # strategy 913 for a trade 913 never placed.
+            if db_pos == 0 and nt_pos != 0:
+                canary_lease = self._active_canary_lease(
+                    strategy.broker_account_name, base_symbol,
+                )
+                if canary_lease is not None:
+                    log.warning(
+                        "reconcile_canary_lease_deferred: strategy_id=%d account=%s "
+                        "symbol=%s nt_pos=%d canary_run_id=%s lease_expires_at=%s "
+                        "— intentional copy-path-canary hold, NOT an orphan; "
+                        "flatten and mismatch page both deferred until the lease "
+                        "is released or expires",
+                        strategy.id, strategy.broker_account_name, base_symbol,
+                        nt_pos, canary_lease["run_id"],
+                        canary_lease["expires_at"].isoformat(),
+                    )
+                    continue
             # Issue #783: the dominant false positive is the benign DB-close lag —
             # a fast exit fill leaves the broker flat (nt_pos==0) while the DB
             # current_position hasn't been closed yet. PAGE-suppress (keep the

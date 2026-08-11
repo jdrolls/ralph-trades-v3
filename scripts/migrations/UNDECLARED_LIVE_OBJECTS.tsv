@@ -1,0 +1,7 @@
+# Deliberate acknowledgments for prod-vs-main divergences detected by #1564.
+# Tab-separated columns: kind, name, reference, note. kind is function, table,
+# or view. Each row must carry an issue/PR reference; stale rows trip a warning
+# so accepted divergences cannot silently outlive their reason.
+# Keep zero data rows by default: do not pre-acknowledge
+# campaign_activation_drill_runs or campaign_activation_drill_runs_immutable —
+# surfacing those objects is the point of issue #1564.

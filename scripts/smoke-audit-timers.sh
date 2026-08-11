@@ -42,6 +42,10 @@
 #   bash scripts/smoke-audit-timers.sh <discovery|live> --list-expected
 #       prints one pure-query record per timer: <timer-name><TAB><CLASS>, where
 #       CLASS is SAFE, HEAVY, or DENY
+#   bash scripts/smoke-audit-timers.sh --resolve-box
+#       prints the resolved box (discovery|live) and exits 0; exits 2 when the
+#       ladder cannot resolve one. Pure query, no side effects — this is the
+#       single box-identity resolver other on-box producers must call.
 #   (box auto-detected from hostname when omitted)
 #
 # EXIT: 0 = every audited timer wired + last-exit 0 (and fresh runs 0 under
@@ -59,6 +63,7 @@ DO_RUN=0
 INCLUDE_HEAVY=0
 DO_TELEGRAM=0
 LIST_EXPECTED=0
+RESOLVE_BOX=0
 for a in "$@"; do
     case "$a" in
         discovery|ralph-discovery) BOX="discovery" ;;
@@ -67,8 +72,11 @@ for a in "$@"; do
         --include-heavy)           INCLUDE_HEAVY=1 ;;
         --telegram)                DO_TELEGRAM=1 ;;
         --list-expected)           LIST_EXPECTED=1 ;;
+        --resolve-box)             RESOLVE_BOX=1 ;;
         -h|--help)
-            sed -n '2,52p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            # Derive the header block's extent instead of hardcoding a line range:
+            # the old '2,52p' silently truncated --help the moment the header grew.
+            awk '/^# ={10,}$/ {d++; if (d==2) exit} d>=1' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         *) echo "ERROR: unknown argument '$a'" >&2; exit 2 ;;
     esac
@@ -132,6 +140,16 @@ if [ -z "$BOX" ]; then
     fi
 fi
 
+# --resolve-box: publish the ladder above as the ONE box-identity resolver on a
+# Ralph box, so a second caller (scripts/campaign_reverse_checks.py's #1100
+# scheduler-enablement check) reuses it instead of reimplementing the asymmetric
+# web-before-engine topology test. A reimplementation is how gotcha #115 happened:
+# a resolver that passes every offline test and disagrees with production.
+if [ "$RESOLVE_BOX" -eq 1 ]; then
+    printf '%s\n' "$BOX"
+    exit 0
+fi
+
 # ---- per-box classification -------------------------------------------------
 # SAFE: idempotent batch/report/reconcile — no IBKR gateway, no order placement,
 #       no engine pause. Safe to force-run fresh. Order placement on ralph-live is
@@ -173,6 +191,7 @@ else # live
         ralph-payout-eligibility # (#1224) read-only eligibility computation off the money-path DB + notify chokepoint; no orders, IBKR gateway, or engine pause
         ralph-account-snapshot-liveness # (#1055) read-only NT account-snapshot liveness pager
         ralph-sl-floor-recheck # (#1460) idempotent winner sl_floor_status reconcile off the local DB + notify chokepoint; no orders, IBKR gateway, or engine pause
+        ralph-buzz-parity-canary # (#1539) read-only alert_fires aggregate + Buzz channel read; no orders, IBKR gateway, or engine pause
         ralph-timer-smoke-audit # (#1421) THIS audit — see the discovery block for the bounded-recursion note
     )
     DENY_UNIT=(  ralph-eval-threshold-monitor   ralph-daily-ibkr-backfill        ralph-sunday-ibkr-backfill      ralph-link-roundtrip ralph-archetype-verify )

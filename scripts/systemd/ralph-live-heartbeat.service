@@ -10,9 +10,22 @@ Type=oneshot
 # Service runs as root via system-level timer; the script itself only
 # escalates when triggering systemctl restart.
 User=root
-WorkingDirectory=%h/live/ralph-trades-v3
-ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/ralph-live-heartbeat.sh
+# Absolute /home/ubuntu paths, NOT %h: this is a SYSTEM-scope unit (installed by
+# hand into /etc/systemd/system on ralph-live) and the system manager expands %h
+# to /root regardless of User=. The repo copy carried %h while the installed copy
+# had been hand-edited to /home/ubuntu — reconciled here so the two match and the
+# manifest's system:live assertion can be checked hermetically (#1539).
+WorkingDirectory=/home/ubuntu/live/ralph-trades-v3
+ExecStart=/bin/bash /home/ubuntu/live/ralph-trades-v3/scripts/ralph-live-heartbeat.sh
 TimeoutStartSec=60
+
+# This unit runs as root, whose HOME (/root) has no Buzz alert config on
+# ralph-live. That made the Buzz sink's absent-config no-op silently swallow
+# every alert this watchdog fired — 235 in five days (#1539). The host-level
+# /etc/ralph/buzz-alerts.env fallback now closes that, and this flag makes a
+# FUTURE provisioning gap loud instead of silent on the single largest alert
+# source on the money-path box.
+Environment=RALPH_BUZZ_ALERT_REQUIRED=1
 
 # Logging
 StandardOutput=journal
