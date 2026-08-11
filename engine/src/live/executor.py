@@ -7496,10 +7496,20 @@ class StrategyExecutor:
         self._bar_export_short_pending = {}
 
         if not pending:
-            record_fire(
-                "bar_export_short_rollup", "-", severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
-            )
+            # Nothing was buffered this tick, so no alert FIRED — an empty flush is
+            # not a suppressed alert and must not appear in the ledger (#1315).
             return
+
+        # Sorted root symbols → stable combined-list signature. The list
+        # of affected instruments IS the key — same set next tick is the
+        # same dedup row (suppressed within window); different set is a
+        # different row (re-fires).
+        #
+        # #1315: computed BEFORE the creds check so every audit row below can key on
+        # it. Pure computation with no dedup side effect, so the #231 M2 doctrine
+        # below is untouched.
+        roots = sorted(inst.split(".")[0] for inst in pending.keys())
+        subject_id = ",".join(roots)
 
         from src.config import get_settings
         settings = get_settings()
@@ -7515,13 +7525,6 @@ class StrategyExecutor:
             )
             return
 
-        # Sorted root symbols → stable combined-list signature. The list
-        # of affected instruments IS the key — same set next tick is the
-        # same dedup row (suppressed within window); different set is a
-        # different row (re-fires).
-        roots = sorted(inst.split(".")[0] for inst in pending.keys())
-        subject_id = ",".join(roots)
-
         from src.live._alert_dedup import should_fire
         if not await should_fire(
             "bar_export_short_rollup", subject_id, window_minutes=60
@@ -7532,7 +7535,7 @@ class StrategyExecutor:
                 subject_id,
             )
             record_fire(
-                "bar_export_short_rollup", instrument, severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+                "bar_export_short_rollup", subject_id, severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
             )
             return
 

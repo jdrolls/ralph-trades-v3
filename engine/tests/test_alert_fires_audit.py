@@ -342,6 +342,102 @@ def test_every_telegram_sender_records_an_alert_fire(path):
     )
 
 
+def _names_bound_before(fn: ast.AST) -> dict[str, int]:
+    """First line at which each local name is bound inside `fn`."""
+    bound: dict[str, int] = {}
+    args = fn.args
+    for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
+        bound[arg.arg] = fn.lineno
+    for vararg in (args.vararg, args.kwarg):
+        if vararg is not None:
+            bound[vararg.arg] = fn.lineno
+
+    def _mark(target: ast.AST, lineno: int) -> None:
+        for node in ast.walk(target):
+            if isinstance(node, ast.Name):
+                bound[node.id] = min(bound.get(node.id, lineno), node.lineno)
+
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                _mark(target, node.lineno)
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            _mark(node.target, node.lineno)
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            _mark(node.target, getattr(node, "lineno", fn.lineno))
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            _mark(node.optional_vars, fn.lineno)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                name = (alias.asname or alias.name).split(".")[0]
+                bound[name] = min(bound.get(name, node.lineno), node.lineno)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.setdefault(node.name, node.lineno)
+    return bound
+
+
+def _module_level_names(tree: ast.Module) -> set[str]:
+    names = set(dir(__builtins__)) | {"self"}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update((a.asname or a.name).split(".")[0] for a in node.names)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                names.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
+    return names
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["src/live/executor.py", "src/live/risk.py"],
+)
+def test_no_audit_call_reads_a_name_bound_later_in_its_function(path):
+    """#1315 AC2/AC3: an audit row may not crash the alert path that writes it.
+
+    `record_fire` itself never raises — but an argument evaluated *before* the call
+    can. The first draft of wave 5 shipped two `record_fire`s in an early-return
+    branch that read locals only assigned further down
+    (`subject_id`, `instrument`): `UnboundLocalError` escaping
+    `_flush_bar_export_short_rollup` and taking the real alert with it. Only two of
+    those branches happened to have tests, so this guard covers the other ~30 by
+    construction.
+    """
+    tree = ast.parse(pathlib.Path(path).read_text())
+    module_names = _module_level_names(tree)
+
+    problems: list[str] = []
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        bound = _names_bound_before(fn)
+        for call in ast.walk(fn):
+            if not isinstance(call, ast.Call):
+                continue
+            called = (
+                call.func.id
+                if isinstance(call.func, ast.Name)
+                else getattr(call.func, "attr", "")
+            )
+            if called not in ("record_fire", "audited_send"):
+                continue
+            read = {
+                n.id
+                for n in ast.walk(call)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+            }
+            for name in sorted(read - module_names):
+                first = bound.get(name)
+                if first is None or first > call.lineno:
+                    problems.append(
+                        f"{path}:{call.lineno} {fn.name}(): audit call reads "
+                        f"'{name}', first bound at line {first}"
+                    )
+    assert not problems, "\n".join(problems)
+
+
 def test_the_coverage_guard_would_catch_an_unaudited_shared_transport_caller(tmp_path):
     """The guard's own regression test — a URL-free sender must still be caught.
 
