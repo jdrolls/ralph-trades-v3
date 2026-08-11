@@ -57,14 +57,39 @@ Modes
     scripts/score_basis_drift_null.py corpus \
         scripts/__fixtures__/fidelity_corpus/corpus_2026-07-27_43seat.jsonl --candidate local
 
+Population adequacy (#1574)
+---------------------------
+A pair with no usable `bt_t` cannot be scored by any arm of a time model, so it is dropped.
+Every mode reported that count from the start — and then emitted a fully quotable verdict
+anyway. Visibility was the design intent; enforcement was not, and both halves of this tool
+could be walked through the gap:
+
+  * `corpus` is #1246's guardrail, and it exits 0 when the collateral ratio falls below 1.0 —
+    the "this basis model is safe to enable" signal. On the 43-seat fixture `linear` scores
+    ratio 3.94 and is rejected. With `timing` absent from the GENUINE_SLIPPAGE and BRACKET_FLIP
+    rows, the same model scores ratio 0.20 and exits 0: the undated rows are exactly the
+    detections it would have been charged for, so losing them buys the model a pass on the one
+    gate standing between this epic and a slippage-laundering basis change.
+  * `score` amplifies rather than merely weakens. A capture with 480 of 504 pairs undated
+    printed "BEATS the time-shuffled null" at p = 0.0005 with a candidate p95 of 0.00t, against
+    5.68t on the same population fully dated.
+
+So every mode now REFUSES a truncated population (exit 2) unless `--allow-undated` says out
+loud that the numbers are not the fleet, and the acknowledgement is stamped into the JSON
+(`undated_acknowledged`) so a quoted artifact carries it rather than a terminal the operator
+may not have read. The gate is inert on the published runs — every reproduction in
+`docs/forward-testing/1574-basis-drift-null.md` had 0 undated, and all three candidates score
+bit-identically before and after.
+
 Exit status
 -----------
 0  `score`: the candidate beat the null at --alpha on at least one reported statistic.
    `corpus`: the model's collateral ratio is below 1.0.
 1  the candidate did not beat the null / churned more labeled pairs than it fixed.
-2  usage or input error.
+2  usage or input error — including a refused truncated population (see above). Deliberately
+   NOT 0 or 1: a refusal must not be confusable with either verdict.
 
-Refs #1095, #1552, #1526, #1525, #1543, #1524, #1246, #1256, #835, #1174.
+Refs #1095, #1574, #1552, #1526, #1525, #1543, #1524, #1246, #1256, #835, #1174.
 """
 
 from __future__ import annotations
@@ -531,12 +556,30 @@ def _add_model_args(parser: argparse.ArgumentParser) -> None:
                              f"Default {DEFAULT_LINEAR_MIN_PAIRS}.")
 
 
+def _add_undated_arg(parser: argparse.ArgumentParser) -> None:
+    # #1574: reporting a partial time population as though it were the fleet let a basis model
+    # launder real slippage detections and manufacture a null result. The override is explicit
+    # so an operator cannot quote a truncated run without acknowledging that limitation.
+    parser.add_argument("--allow-undated", action="store_true",
+                        help="score a truncated population with pairs lacking bt_t excluded.")
+
+
+def _refuse_undated_population(undated: int, dated: int, unit: str) -> int:
+    """Refuse a quotable CLI verdict whose time population is incomplete (#1574)."""
+    print(f"refusing truncated population: {undated} undated {unit}; {dated} dated {unit} "
+          f"would be scored. Pass --allow-undated to acknowledge the truncated population.",
+          file=sys.stderr)
+    return 2
+
+
 def _run_score(args: argparse.Namespace) -> int:
     try:
         rows, undated = load_dump(args.dump)
     except OSError as exc:
         print(f"cannot read {args.dump}: {exc}", file=sys.stderr)
         return 2
+    if undated and not args.allow_undated:
+        return _refuse_undated_population(undated, len(rows), "pairs")
     if not rows:
         print(f"no time-stamped PAIR lines in {args.dump} — was --dump-pairs passed?",
               file=sys.stderr)
@@ -589,6 +632,7 @@ def _run_score(args: argparse.Namespace) -> int:
         "sessions_scored": len(sessions),
         "pairs_scored": sum(len(v) for v in sessions.values()),
         "undated_pairs_excluded": undated,
+        "undated_acknowledged": bool(undated and args.allow_undated),
         "deployed": baseline,
         "candidate_stats": observed,
         "null_median_of_draws": {stat: _median(values) for stat, values in null.items()},
@@ -600,6 +644,9 @@ def _run_score(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(verdict, indent=2, sort_keys=True))
     else:
+        if undated:
+            print("WARNING: population is truncated by undated pairs; these numbers are not "
+                  "the fleet.", file=sys.stderr)
         print(f"basis-drift null model — candidate={args.candidate} params={params} "
               f"draws={args.draws}")
         print(f"  scored: {len(sessions)}/{all_sessions} sessions, "
@@ -632,12 +679,21 @@ def _run_corpus(args: argparse.Namespace) -> int:
     if not rows:
         print(f"no usable labeled rows in {args.corpus}", file=sys.stderr)
         return 2
+    undated = sum(pair_time(row) is None for row in rows)
+    if undated and not args.allow_undated:
+        return _refuse_undated_population(undated, len(rows) - undated, "labeled rows")
     report = score_corpus(rows, MODELS[args.candidate], _model_params(args))
+    report["rows_scored"] = len(rows) - undated
+    report["undated_acknowledged"] = bool(undated and args.allow_undated)
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
+        if undated:
+            print("WARNING: population is truncated by undated labeled rows; these numbers are "
+                  "not the fleet.", file=sys.stderr)
         print(f"labeled-corpus FP/FN — candidate={args.candidate} "
-              f"params={_model_params(args)}, {len(rows)} labeled pairs, "
+              f"params={_model_params(args)}, {len(rows)} loaded / {report['rows_scored']} "
+              f"scored labeled pairs, "
               f"undated={report['undated_rows']}")
         print(f"  {'label':<18} {'n':>5} {'median before->after':>24} "
               f"{'breach->pass':>13} {'pass->breach':>13}")
@@ -660,14 +716,21 @@ def _run_drift(args: argparse.Namespace) -> int:
     except OSError as exc:
         print(f"cannot read {args.dump}: {exc}", file=sys.stderr)
         return 2
+    if undated and not args.allow_undated:
+        return _refuse_undated_population(undated, len(rows), "pairs")
     if not rows:
         print(f"no time-stamped PAIR lines in {args.dump}", file=sys.stderr)
         return 2
     report = drift_report(group_sessions(rows), args.tail_ticks)
     if args.json:
-        print(json.dumps({"undated_pairs_excluded": undated, "seats": report},
+        print(json.dumps({"undated_pairs_excluded": undated,
+                          "undated_acknowledged": bool(undated and args.allow_undated),
+                          "seats": report},
                          indent=2, sort_keys=True))
         return 0
+    if undated:
+        print("WARNING: population is truncated by undated pairs; these numbers are not the "
+              "fleet.", file=sys.stderr)
     print(f"per-seat within-session frame drift (DESCRIPTIVE — not a controlled comparison; "
           f"use `score` for that).  undated={undated}")
     print(f"  {'seat':>6} {'sess':>5} {'pairs':>6} {'drift med':>10} {'drift p95':>10} "
@@ -692,6 +755,7 @@ def main(argv: list[str] | None = None) -> int:
     score = sub.add_parser("score", help="score a --dump-pairs capture against the null.")
     score.add_argument("dump", help="path to a --dump-pairs capture ('-' for stdin).")
     _add_model_args(score)
+    _add_undated_arg(score)
     score.add_argument("--draws", type=int, default=2000,
                        help="time-shuffle null draws. Default 2000.")
     score.add_argument("--alpha", type=float, default=0.05,
@@ -710,10 +774,12 @@ def main(argv: list[str] | None = None) -> int:
     corpus = sub.add_parser("corpus", help="#1246's FP/FN guardrail on #1256's labeled corpus.")
     corpus.add_argument("corpus", help="path to scripts/__fixtures__/fidelity_corpus/*.jsonl")
     _add_model_args(corpus)
+    _add_undated_arg(corpus)
     corpus.add_argument("--json", action="store_true", help="emit the verdict as JSON.")
 
     drift = sub.add_parser("drift", help="descriptive per-seat drift magnitude (no null).")
     drift.add_argument("dump", help="path to a --dump-pairs capture ('-' for stdin).")
+    _add_undated_arg(drift)
     drift.add_argument("--tail-ticks", type=float, default=DEFAULT_TAIL_TICKS,
                        help=f"tail-rate threshold in ticks. Default {DEFAULT_TAIL_TICKS}.")
     drift.add_argument("--json", action="store_true", help="emit the report as JSON.")

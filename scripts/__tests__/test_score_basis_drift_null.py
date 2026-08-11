@@ -204,12 +204,28 @@ def test_undated_pairs_are_excluded_from_every_arm_and_counted(tmp_path):
     lines.append(_pair("1", "2026-06-10", bt_t="None", bt_e=100.0, lv_e=180.0))
     path = _write(tmp_path, "mixed.log", lines)
     out = subprocess.run([sys.executable, TOOL, "score", path, "--candidate", "linear",
-                          "--draws", "20", "--json"], capture_output=True, text=True)
+                          "--draws", "20", "--allow-undated", "--json"],
+                         capture_output=True, text=True)
     verdict = json.loads(out.stdout)
     assert verdict["undated_pairs_excluded"] == 1
+    assert verdict["undated_acknowledged"] is True
     # The undated pair is a 80-tick outlier: if it had leaked into the deployed baseline but
     # not the candidate (or the reverse), the comparison would be between two populations.
     assert verdict["pairs_scored"] == 12
+
+
+def test_score_refuses_a_quotable_null_verdict_when_any_pair_is_undated(tmp_path):
+    # #1574: removing most timestamps can make a time-model result look stronger, so the CLI
+    # must refuse before it computes any null draws or emits a JSON artifact to quote.
+    lines = _drifting_session(n=12)
+    lines.append(_pair("1", "2026-06-10", bt_t="None", bt_e=100.0, lv_e=180.0))
+    path = _write(tmp_path, "undated.log", lines)
+    out = subprocess.run([sys.executable, TOOL, "score", path, "--candidate", "linear",
+                          "--draws", "5", "--json"], capture_output=True, text=True)
+    assert out.returncode == 2
+    assert out.stdout == ""
+    assert "1 undated pairs; 12 dated pairs would be scored" in out.stderr
+    assert "--allow-undated" in out.stderr
 
 
 def test_fitted_only_drops_sessions_the_model_leaves_alone(tmp_path):
@@ -341,6 +357,33 @@ def test_corpus_mode_reports_undated_rows_rather_than_scoring_them(tmp_path):
     assert sum(stats["n"] for stats in report["labels"].values()) == 6
 
 
+def test_corpus_refuses_undated_genuine_slippage_that_would_launder_the_guardrail(tmp_path):
+    # #1574's reproduced fail-open: the dated frame offsets give linear an apparently safe
+    # ratio, while the missing timestamps hide real GENUINE_SLIPPAGE detections from the only
+    # corpus gate deciding whether this basis model may be enabled.
+    rows = [_corpus_row("1", "2026-06-10", 1000.0 + 60 * i, "FRAME_OFFSET", 100.0,
+                        100.0 + 20.0 * i) for i in range(10)]
+    for _ in range(3):
+        slippage = _corpus_row("1", "2026-06-10", None, "GENUINE_SLIPPAGE", 100.0, 900.0)
+        del slippage["timing"]
+        rows.append(slippage)
+    path = _corpus(tmp_path, rows)
+    refused = subprocess.run([sys.executable, TOOL, "corpus", path, "--candidate", "linear",
+                              "--json"], capture_output=True, text=True)
+    assert refused.returncode == 2
+    assert refused.stdout == ""
+    assert "3 undated labeled rows; 10 dated labeled rows would be scored" in refused.stderr
+
+    acknowledged = subprocess.run([sys.executable, TOOL, "corpus", path, "--candidate",
+                                   "linear", "--allow-undated", "--json"],
+                                  capture_output=True, text=True)
+    report = json.loads(acknowledged.stdout)
+    assert acknowledged.returncode == 0
+    assert report["collateral_ratio"] == 0.0
+    assert report["undated_acknowledged"] is True
+    assert report["rows_scored"] == 10
+
+
 def test_shared_corpus_loader_still_accepts_rows_with_no_timing(tmp_path):
     # `score_basis_drift_null` needed `load_corpus` to carry bt_t. A split never reads the
     # clock, so making timing REQUIRED there would have silently shrunk the sibling tool's
@@ -375,3 +418,38 @@ def test_drift_report_is_read_only_and_needs_no_null(tmp_path):
     assert out.returncode == 0
     report = json.loads(out.stdout)
     assert report["seats"][0]["pairs"] == 12
+
+
+def test_drift_refuses_a_quotable_report_when_any_pair_is_undated(tmp_path):
+    lines = _drifting_session(n=12)
+    lines.append(_pair("1", "2026-06-10", bt_t="None", bt_e=100.0, lv_e=180.0))
+    path = _write(tmp_path, "undated.log", lines)
+    out = subprocess.run([sys.executable, TOOL, "drift", path, "--json"],
+                         capture_output=True, text=True)
+    assert out.returncode == 2
+    assert out.stdout == ""
+    assert "1 undated pairs; 12 dated pairs would be scored" in out.stderr
+
+
+def test_fully_dated_cli_runs_remain_eligible_and_acknowledge_no_truncation(tmp_path):
+    dump = _write(tmp_path, "dated.log", _drifting_session(n=12))
+    score = subprocess.run([sys.executable, TOOL, "score", dump, "--candidate", "linear",
+                            "--draws", "5", "--json"], capture_output=True, text=True)
+    score_report = json.loads(score.stdout)
+    assert score.returncode in (0, 1)
+    assert score_report["undated_acknowledged"] is False
+
+    corpus = _corpus(tmp_path, [_corpus_row("1", "2026-06-10", 1000.0, "FRAME_OFFSET",
+                                            100.0, 120.0)])
+    corpus_run = subprocess.run([sys.executable, TOOL, "corpus", corpus, "--json"],
+                                capture_output=True, text=True)
+    corpus_report = json.loads(corpus_run.stdout)
+    assert corpus_run.returncode in (0, 1)
+    assert corpus_report["undated_acknowledged"] is False
+    assert corpus_report["rows_scored"] == 1
+
+    drift = subprocess.run([sys.executable, TOOL, "drift", dump, "--json"],
+                           capture_output=True, text=True)
+    drift_report = json.loads(drift.stdout)
+    assert drift.returncode == 0
+    assert drift_report["undated_acknowledged"] is False
