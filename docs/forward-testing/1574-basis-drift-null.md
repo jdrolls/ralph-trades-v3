@@ -180,8 +180,9 @@ both columns are properties of the same seats. `score` is what tests the claim.
 
 - `scripts/score_basis_drift_null.py` — the control (`score`), #1246's guardrail (`corpus`), and
   the descriptive report (`drift`). Read-only; no DB, no pandas, no verdict writes.
-- `scripts/__tests__/test_score_basis_drift_null.py` — 22 tests, including a planted-drift
-  positive control and a scrambled-time negative control.
+- `scripts/__tests__/test_score_basis_drift_null.py` — 26 tests, including a planted-drift
+  positive control, a scrambled-time negative control, and the population-adequacy refusals
+  of §8c.
 - `scripts/score_basis_split_null.py` — `load_corpus` now carries the optional `timing.bt_t`, so
   the two tools share one corpus loader. Behaviour-neutral: byte-identical JSON on the production
   dump for both `--candidate direction` and `--candidate session_half`, and on the labeled corpus.
@@ -224,6 +225,37 @@ The fourth — that adding `bt_t` to the shared `load_corpus` would let the sibl
 `session_half` candidate split corpus rows by real timestamps — is refuted: the split tool's
 `--corpus` path returns before `CANDIDATES` is consulted, so `_session_half_labeler` never sees a
 corpus row. The differential in §7 shows byte-identical corpus JSON either way.
+
+## 8c. The gap the follow-up pass closed: a truncated population was quotable
+
+The original cut counted the pairs it could not time (`undated_pairs_excluded` in `score`,
+`undated_rows` in `corpus`) and printed the count on every run. It did not refuse. That is the
+#1552 partial-mapping failure mode, arriving in this tool's own instrument, and it reaches the
+guardrail — the half of the tool that decides whether a basis model may be enabled at all.
+
+Reproduced against the merged build (`9f57377`), same fixture, only `timing` removed from the
+labels that are *charged* as collateral:
+
+| corpus input | intended fixes | collateral | ratio | exit | reads as |
+|---|---:|---:|---:|---:|---|
+| 43-seat fixture, 0 undated | 18 | 71 | **3.94** | 1 | rejected — laundering |
+| same, `timing` stripped from GENUINE_SLIPPAGE + BRACKET_FLIP | 5 | 1 | **0.20** | **0** | **safe to enable** |
+
+The undated rows are precisely the detections the model would have been charged for, so dropping
+them buys `linear` a pass on #1246's guardrail. `score` fails the same way in the amplifying
+direction: 480 of 504 pairs undated printed *"BEATS the time-shuffled null — the frame really
+moves"* at p = 0.0005 with a candidate p95 of **0.00t**, against **5.68t** on the same population
+fully dated. Truncation did not weaken the measurement; it made it look stronger.
+
+All three modes now refuse a truncated population with **exit 2** unless `--allow-undated`
+acknowledges it, and the acknowledgement is stamped into the JSON as `undated_acknowledged` so a
+quoted artifact carries it. Exit 2 is deliberate: a refusal must not be confusable with 0
+("finding") or 1 ("no finding").
+
+**The gate is inert on every number in this document.** Pre/post differential on the merged
+build: all three candidates on the 43-seat corpus are unchanged (`linear` 3.94 / `local` 48.50 /
+`blocks` 2.70, exit 1 in each case), and every fully-dated `score` input returns bit-identical
+p-values, `pairs_scored` and `sessions_scored`. Test count 22 → 26.
 
 ## 9. Limits
 
