@@ -24,6 +24,15 @@ from src.database.connection import get_db
 from src.database.models import Winner, Instrument
 from src.live.feature_router import FeatureRouter, feature_enabled
 from src.live.risk import RiskManager, RiskLimits
+from src.live._alert_audit import (
+    ACTION_DROP,
+    ACTION_IMMEDIATE,
+    SEVERITY_CRITICAL,
+    SEVERITY_INFO,
+    SEVERITY_WARNING,
+    audited_send,
+    record_fire,
+)
 from src.live.session import (
     ET as _SESSION_ET,
     SessionConfig,
@@ -2535,15 +2544,24 @@ class StrategyExecutor:
         alert still fires during live trading hours, when a dark feed actually matters.
         """
         if not cme_globex_open(datetime.now(_SESSION_ET)):
+            record_fire(
+                "ensure_subscriptions_failing", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.live._alert_dedup import should_fire
         if not await should_fire("ensure_subscriptions_failing", instrument, window_minutes=60):
+            record_fire(
+                "ensure_subscriptions_failing", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "ensure_subscriptions_failing", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         root = instrument.split(".")[0]
         msg = (
@@ -2553,12 +2571,15 @@ class StrategyExecutor:
             f"instrument is dark and may stay dark until a <code>ralph-live</code> restart.\n"
             f"Check IBKR Gateway / historical-data pacing (Error 162) / line limit."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 resp = await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
             if resp.status_code != 200:
+                delivered = False
                 log.warning(
                     "telegram_ensure_subscriptions_failing_bad_status: "
                     "status=%d body=%.200s",
@@ -2566,6 +2587,9 @@ class StrategyExecutor:
                 )
         except Exception as e:
             log.warning("telegram_ensure_subscriptions_failing_failed: %s", str(e))
+        record_fire(
+            "ensure_subscriptions_failing", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _reload_strategies(self) -> None:
         """Reload strategies from DB while preserving in-flight state."""
@@ -4354,6 +4378,9 @@ class StrategyExecutor:
                 "trade_notification_deferred: strategy_id=%d mode=%s order_status=%s",
                 strategy.id, notify_mode, order_status,
             )
+            record_fire(
+                "trade", str(strategy.id), severity=SEVERITY_INFO, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
 
         # V4.1.40 (issue #239): Suppress entries for forward-testing rows.
@@ -4363,11 +4390,17 @@ class StrategyExecutor:
                 "telegram_suppressed_forward_test: alert=trade_entry strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
             )
+            record_fire(
+                "trade", str(strategy.id), severity=SEVERITY_INFO, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
 
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "trade", str(strategy.id), severity=SEVERITY_INFO, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
 
         instrument = strategy.live_instrument_id or strategy.instrument_id
@@ -4411,14 +4444,19 @@ class StrategyExecutor:
             f"TP: {tp_ticks} ticks | SL: {sl_ticks} ticks"
         )
 
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
 
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_notify_failed: %s", str(e))
+        record_fire(
+            "trade", str(strategy.id), severity=SEVERITY_INFO, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _notify_rejection_alert(self, strategy: LiveStrategy, instrument: str, count: int) -> None:
         """V4.1.18 (issue #102): Telegram alert on first entry-order rejection per day."""
@@ -4437,12 +4475,18 @@ class StrategyExecutor:
                 reason=f"daily_rejection_count={count}",
                 action_taken="alert_skipped_forward_test",
             )
+            record_fire(
+                "rejection", str(strategy.id), severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "rejection", str(strategy.id), severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
         msg = (
@@ -4452,13 +4496,18 @@ class StrategyExecutor:
             f"Rejections today: {count}\n"
             f"Check NinjaTrader \u2014 may be silent downstream rejection"
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_rejection_alert_failed: %s", str(e))
+        record_fire(
+            "rejection", str(strategy.id), severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
         # V4.1.28 (issue #102): persist for audit
         self._record_rejection_event(
             event_type="entry_rejection",
@@ -4535,12 +4584,18 @@ class StrategyExecutor:
                 "telegram_suppressed_forward_test: alert=sl_reject_flatten strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
             )
+            record_fire(
+                "sl_reject_flatten", str(strategy.id), severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "sl_reject_flatten", str(strategy.id), severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
         status_label = "SENT (verify in NT)" if flatten_ok else "FAILED — manual flatten required"
@@ -4554,13 +4609,18 @@ class StrategyExecutor:
             "Entry filled but SL leg rejected (stop-through-market). "
             "Verify position is flat in NinjaTrader."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_sl_reject_flatten_alert_failed: %s", str(e))
+        record_fire(
+            "sl_reject_flatten", str(strategy.id), severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     def _stamp_position_close_reason(
         self, strategy: "LiveStrategy", reason: str, pos_id: Optional[int] = None,
@@ -4762,12 +4822,18 @@ class StrategyExecutor:
                 "telegram_suppressed_forward_test: alert=naked_bracket strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
             )
+            record_fire(
+                "naked_bracket", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "naked_bracket", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
         headline = (
@@ -4785,13 +4851,18 @@ class StrategyExecutor:
             "Bracket entry filled but TP/SL never became Working orders. "
             "Confirm the position is flat/protected in NinjaTrader."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_naked_bracket_alert_failed: %s", str(e))
+        record_fire(
+            "naked_bracket", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _notify_basis_drift_boundary(
         self,
@@ -4809,12 +4880,18 @@ class StrategyExecutor:
                 "telegram_suppressed_forward_test: alert=basis_drift_boundary strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
             )
+            record_fire(
+                "basis_drift_boundary", str(strategy.id), severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "basis_drift_boundary", str(strategy.id), severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
         msg = (
@@ -4829,13 +4906,18 @@ class StrategyExecutor:
             "boundary, so the drawdown breaker may UNDER-report a real loss. "
             "Reconcile the position against the real traded-contract mark."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_basis_drift_boundary_alert_failed: %s", str(e))
+        record_fire(
+            "basis_drift_boundary", str(strategy.id), severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _notify_reconcile_mismatch(
         self,
@@ -4872,6 +4954,9 @@ class StrategyExecutor:
                 reason=f"db_pos={db_pos} nt_pos={nt_pos}",
                 action_taken="alert_skipped_forward_test",
             )
+            record_fire(
+                "reconcile_mismatch", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         # Issue #783: benign DB-close lag — keep the audit row, drop the page.
         if suppress_telegram:
@@ -4885,12 +4970,18 @@ class StrategyExecutor:
                 reason=f"db_pos={db_pos} nt_pos={nt_pos}",
                 action_taken="alert_suppressed_db_lag",
             )
+            record_fire(
+                "reconcile_mismatch", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "reconcile_mismatch", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
         side = "LONG" if nt_pos > 0 else ("SHORT" if nt_pos < 0 else "FLAT")
@@ -4903,13 +4994,18 @@ class StrategyExecutor:
             f"NinjaTrader: {nt_pos:+d} ({side})\n\n"
             "Reconcile will auto-correct. Check NT for silent rejection."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_reconcile_mismatch_alert_failed: %s", str(e))
+        record_fire(
+            "reconcile_mismatch", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
         # V4.1.28 (issue #102): persist for audit
         self._record_rejection_event(
             event_type="position_mismatch",
@@ -5143,6 +5239,9 @@ class StrategyExecutor:
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "follower_account_mismatch", "-", severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
 
         lines = [
@@ -5168,6 +5267,7 @@ class StrategyExecutor:
         )
         msg = "\n".join(lines)
 
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
@@ -5176,10 +5276,14 @@ class StrategyExecutor:
                     url,
                     json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
                 )
+                delivered = True
         except Exception as e:
             log.warning(
                 "telegram_follower_account_mismatch_alert_failed: %s", str(e)
             )
+        record_fire(
+            "follower_account_mismatch", "-", severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _check_follower_divergence(
         self, strategy: "LiveStrategy"
@@ -5755,6 +5859,9 @@ class StrategyExecutor:
                 reason="sim_vs_follower_disagreement",
                 action_taken="alert_skipped_forward_test",
             )
+            record_fire(
+                "follower_divergence", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL if sim_pos == 0 and follower_pos != 0 else SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
@@ -5771,6 +5878,9 @@ class StrategyExecutor:
                 follower_pos=follower_pos,
                 reason="sim_vs_follower_disagreement",
                 action_taken="alert_skipped_no_telegram",
+            )
+            record_fire(
+                "follower_divergence", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL if sim_pos == 0 and follower_pos != 0 else SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
             )
             return
 
@@ -5810,6 +5920,7 @@ class StrategyExecutor:
             f"Working orders: {observed}\n\n"
             f"{recommend}"
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
@@ -5818,8 +5929,12 @@ class StrategyExecutor:
                     url,
                     json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
                 )
+                delivered = True
         except Exception as e:
             log.warning("telegram_follower_divergence_alert_failed: %s", str(e))
+        record_fire(
+            "follower_divergence", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL if is_critical else SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
         self._record_rejection_event(
             event_type="follower_divergence",
             strategy_id=strategy.id,
@@ -5850,12 +5965,18 @@ class StrategyExecutor:
                 "telegram_suppressed_forward_test: alert=auto_flatten strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
             )
+            record_fire(
+                "auto_flatten", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "auto_flatten", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         instrument = strategy.live_instrument_id or strategy.instrument_id
         result_label = "SENT" if action == "ct_closeposition_sent" else action.upper()
@@ -5868,6 +5989,7 @@ class StrategyExecutor:
             f"Action: {result_label}\n\n"
             "Verify the follower account on broker UI — closeposition is fire-and-forget."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
@@ -5876,8 +5998,12 @@ class StrategyExecutor:
                     url,
                     json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
                 )
+                delivered = True
         except Exception as e:
             log.warning("telegram_auto_flatten_alert_failed: %s", str(e))
+        record_fire(
+            "auto_flatten", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _notify_copy_leg_halt(
         self,
@@ -5903,6 +6029,9 @@ class StrategyExecutor:
                 reason="consecutive_unresolved_divergence" if halted else "divergence_resolved",
                 action_taken="alert_skipped_forward_test",
             )
+            record_fire(
+                "copy_leg_halt", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL if halted else SEVERITY_INFO, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
 
         from src.config import get_settings
@@ -5918,6 +6047,9 @@ class StrategyExecutor:
                 instrument=instrument,
                 reason="consecutive_unresolved_divergence" if halted else "divergence_resolved",
                 action_taken="alert_skipped_no_telegram",
+            )
+            record_fire(
+                "copy_leg_halt", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL if halted else SEVERITY_INFO, delivery_action=ACTION_DROP, delivered=False,
             )
             return
 
@@ -5948,6 +6080,7 @@ class StrategyExecutor:
                 f"Instrument: {instrument}\n\n"
                 "The follower divergence resolved; new source entries are re-enabled."
             )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
@@ -5956,8 +6089,12 @@ class StrategyExecutor:
                     url,
                     json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
                 )
+                delivered = True
         except Exception as e:
             log.warning("telegram_copy_leg_halt_alert_failed: %s", str(e))
+        record_fire(
+            "copy_leg_halt", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL if halted else SEVERITY_INFO, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
         self._record_rejection_event(
             event_type="follower_divergence_halt",
             strategy_id=strategy.id,
@@ -5980,6 +6117,9 @@ class StrategyExecutor:
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "ibkr_stuck", "-", severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         minutes = int(age_seconds / 60)
         msg = (
@@ -5989,13 +6129,18 @@ class StrategyExecutor:
             f"Auto-recovery will trigger at 5 failures (~5 min).\n"
             f"No signals will be generated until the feed recovers."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_ibkr_stuck_alert_failed: %s", str(e))
+        record_fire(
+            "ibkr_stuck", "-", severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _notify_ibkr_recovered(self) -> None:
         """V4.1.10: Telegram notice when the IBKR feed reconnects after a stuck episode."""
@@ -6004,15 +6149,23 @@ class StrategyExecutor:
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "ibkr_recovered", "-", severity=SEVERITY_INFO, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         msg = "\u2705 <b>Ralph IBKR Feed Recovered</b>\n\nSignals resuming normally."
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_ibkr_recovered_failed: %s", str(e))
+        record_fire(
+            "ibkr_recovered", "-", severity=SEVERITY_INFO, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _check_ibkr_stuck_state(self) -> None:
         """Track one IBKR stuck episode and page only after recovery grace.
@@ -6267,12 +6420,18 @@ class StrategyExecutor:
         """
         from src.live._alert_dedup import should_fire
         if not await should_fire("instrument_dark_recovery_failing", instrument, window_minutes=60):
+            record_fire(
+                "instrument_dark_recovery_failing", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "instrument_dark_recovery_failing", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         root = instrument.split(".")[0]
         msg = (
@@ -6281,13 +6440,18 @@ class StrategyExecutor:
             f"The dark-instrument self-heal is not recovering the feed.\n"
             f"Manual intervention likely needed — check IBKR Gateway / line limit."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_dark_recovery_failing_failed: %s", str(e))
+        record_fire(
+            "instrument_dark_recovery_failing", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _recover_stale_instrument(self, instrument_id: str) -> bool:
         """PR #623: bounded resubscribe + escalation for a stale-bar instrument.
@@ -6523,15 +6687,24 @@ class StrategyExecutor:
         including the httpx 4xx/5xx status check (#620 review-gate finding — httpx does
         not raise on error responses, so a bad token/chat_id is otherwise swallowed)."""
         if not cme_globex_open(datetime.now(_SESSION_ET)):
+            record_fire(
+                "feed_wide_reconnect", "-", severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.live._alert_dedup import should_fire
         if not await should_fire("feed_wide_reconnect", "all", window_minutes=30):
+            record_fire(
+                "feed_wide_reconnect", "-", severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "feed_wide_reconnect", "-", severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         action = (
             "dropped IB connection — full re-subscribe in flight"
@@ -6546,6 +6719,7 @@ class StrategyExecutor:
             f"instruments: {', '.join(instruments)}\n\n"
             "If bars do not resume within ~2 min, restart ralph-live."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
@@ -6553,13 +6727,18 @@ class StrategyExecutor:
                 resp = await client.post(
                     url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}
                 )
+                delivered = True
                 if resp.status_code >= 400:
+                    delivered = False
                     log.warning(
                         "telegram_feed_wide_reconnect_http_%d: %s",
                         resp.status_code, resp.text[:200],
                     )
         except Exception as e:
             log.warning("telegram_feed_wide_reconnect_failed: %s", str(e))
+        record_fire(
+            "feed_wide_reconnect", "-", severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     def _on_critical_task_done(self, name: str, task: "asyncio.Task") -> None:
         """PR #623: done-callback for the heartbeat / feed-recovery tasks. A task
@@ -6592,12 +6771,18 @@ class StrategyExecutor:
         """PR #623: deduped page when a heartbeat/feed-recovery task has died."""
         from src.live._alert_dedup import should_fire
         if not await should_fire("critical_task_down", name, window_minutes=60):
+            record_fire(
+                "critical_task_down", name, severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "critical_task_down", name, severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         msg = (
             "🚨 <b>Ralph executor safety loop DOWN</b>\n\n"
@@ -6605,13 +6790,18 @@ class StrategyExecutor:
             f"error: {error}\n"
             f"Restart ralph-live — feed recovery / liveness is degraded."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_critical_task_down_failed: %s", str(e))
+        record_fire(
+            "critical_task_down", name, severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _notify_exit_attribution_collision(
         self, collisions: dict[tuple[str, str], list[int]]
@@ -6622,12 +6812,18 @@ class StrategyExecutor:
         from src.live._alert_dedup import should_fire
         key = ",".join(f"{a}:{b}" for a, b in sorted(collisions.keys()))
         if not await should_fire("exit_attribution_collision", key, window_minutes=360):
+            record_fire(
+                "exit_attribution_collision", key, severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "exit_attribution_collision", key, severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         lines = "\n".join(
             f"• <b>{a}</b> / {b}: seats {sorted(ids)}"
@@ -6644,13 +6840,18 @@ class StrategyExecutor:
             "reduced fidelity). Add position-scoped fill attribution before relying on "
             "broker exit fills on a shared account+instrument."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_exit_attribution_collision_failed: %s", str(e))
+        record_fire(
+            "exit_attribution_collision", key, severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _notify_flatten_cross_close_blocked(
         self, strategy: "LiveStrategy", ct_instrument: str, source: str
@@ -6663,12 +6864,18 @@ class StrategyExecutor:
         acct = (strategy.broker_account_name or "").strip().lower()
         base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
         if not await should_fire("flatten_cross_close_blocked", f"{acct}:{base}", window_minutes=360):
+            record_fire(
+                "flatten_cross_close_blocked", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "flatten_cross_close_blocked", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         msg = (
             "🚨 <b>Flatten refused — cross-close risk (#906)</b>\n\n"
@@ -6680,13 +6887,18 @@ class StrategyExecutor:
             "Diversification doctrine forbids two seats on one PA account+instrument — "
             "resolve the shared-account config, then flatten manually if needed."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_flatten_cross_close_blocked_failed: %s", str(e))
+        record_fire(
+            "flatten_cross_close_blocked", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _notify_post_session_flatten_stuck(
         self, strategy: "LiveStrategy", ct_instrument: str, consecutive_failures: int
@@ -6700,12 +6912,18 @@ class StrategyExecutor:
         acct = (strategy.broker_account_name or "").strip().lower()
         base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
         if not await should_fire("post_session_flatten_stuck", f"{acct}:{base}", window_minutes=30):
+            record_fire(
+                "post_session_flatten_stuck", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "post_session_flatten_stuck", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         msg = (
             "🚨 <b>Post-session flatten STUCK (#906)</b>\n\n"
@@ -6715,13 +6933,18 @@ class StrategyExecutor:
             "open outside RTH.\n\n"
             "Check CrossTrade/NinjaTrader connectivity and flatten manually if the position is live."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_post_session_flatten_stuck_failed: %s", str(e))
+        record_fire(
+            "post_session_flatten_stuck", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _notify_recovery_loop_stalled(self, age_seconds: float) -> None:
         """PR #623: deduped page when _feed_recovery_loop has stopped completing
@@ -6730,12 +6953,18 @@ class StrategyExecutor:
         paused — surface it so a wedged recovery loop isn't a log-only event."""
         from src.live._alert_dedup import should_fire
         if not await should_fire("recovery_loop_stalled", "feed_recovery", window_minutes=60):
+            record_fire(
+                "recovery_loop_stalled", "feed_recovery", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "recovery_loop_stalled", "feed_recovery", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         msg = (
             "🛠️ <b>Ralph feed-recovery loop STALLED</b>\n\n"
@@ -6743,13 +6972,18 @@ class StrategyExecutor:
             f"Liveness heartbeat is unaffected, but stale/dark-bar recovery is paused.\n"
             f"Check IBKR Gateway; consider restarting ralph-live."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_recovery_loop_stalled_failed: %s", str(e))
+        record_fire(
+            "recovery_loop_stalled", "feed_recovery", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _notify_stale_recovery_failing(self, instrument: str, consecutive: int) -> None:
         """PR #623: escalation Telegram when the V4.1.5 stale-bar resubscribe has
@@ -6767,15 +7001,24 @@ class StrategyExecutor:
         alert still fires during live trading hours, when a dark feed actually matters.
         """
         if not cme_globex_open(datetime.now(_SESSION_ET)):
+            record_fire(
+                "instrument_stale_recovery_failing", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.live._alert_dedup import should_fire
         if not await should_fire("instrument_stale_recovery_failing", instrument, window_minutes=60):
+            record_fire(
+                "instrument_stale_recovery_failing", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "instrument_stale_recovery_failing", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         root = instrument.split(".")[0]
         msg = (
@@ -6784,13 +7027,18 @@ class StrategyExecutor:
             f"Bars are stale and the auto-resubscribe is not recovering the feed.\n"
             f"Manual intervention likely needed — check IBKR Gateway / line limit."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_stale_recovery_failing_failed: %s", str(e))
+        record_fire(
+            "instrument_stale_recovery_failing", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _notify_instrument_dark(
         self, instrument: str, minutes_dark: int, strategy_names: list,
@@ -6807,12 +7055,18 @@ class StrategyExecutor:
         # _dark_watch_active keys) so a shared root (mini+micro, .v.0/.v.1 rolls)
         # cannot cross-suppress — code review #448 finding 2.
         if not await should_fire("instrument_dark", instrument, window_minutes=60):
+            record_fire(
+                "instrument_dark", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "instrument_dark", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         names = ", ".join(strategy_names[:6]) or "n/a"
         msg = (
@@ -6822,13 +7076,18 @@ class StrategyExecutor:
             f"Feed may be delivering duplicate bars or dropped the subscription.\n"
             f"These strategies are NOT trading their backtest edge. Check IBKR lines."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_instrument_dark_failed: %s", str(e))
+        record_fire(
+            "instrument_dark", instrument, severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _check_stale_ticks(self) -> None:
         """Fail-open wrapper around the stale-tick evaluation (#1437).
@@ -7098,6 +7357,9 @@ class StrategyExecutor:
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "stale_tick_suspect", "-", severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         findings = list(finding) if isinstance(finding, (list, tuple, set)) else [finding]
         findings = sorted(findings, key=lambda f: f.root)
@@ -7123,6 +7385,7 @@ class StrategyExecutor:
             f"delayed data, check the connection on nt-windows.\n"
             f"(observe-only — no auto-disable; #571)"
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
@@ -7130,8 +7393,12 @@ class StrategyExecutor:
                 await client.post(
                     url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}
                 )
+                delivered = True
         except Exception as e:
             log.warning("telegram_stale_tick_suspect_failed: %s", str(e))
+        record_fire(
+            "stale_tick_suspect", roots, severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _notify_bar_export_short(self, instrument: str, last_bar, gap_minutes: int) -> None:
         """V4.1.17: Telegram alert when daily bar export has a mid-session gap.
@@ -7163,6 +7430,9 @@ class StrategyExecutor:
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "bar_export_short", instrument, severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         msg = (
             f"⚠️ <b>Ralph Bar Export Short: {instrument.split('.')[0]}</b>\n\n"
@@ -7171,13 +7441,18 @@ class StrategyExecutor:
             f"Post-session audits will have a hole.\n"
             f"Check IBKR logs for subscription drop."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:
             log.warning("telegram_bar_export_short_failed: %s", str(e))
+        record_fire(
+            "bar_export_short", instrument, severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     def _buffer_bar_export_short(
         self, instrument: str, last_bar, gap_minutes: int
@@ -7221,6 +7496,9 @@ class StrategyExecutor:
         self._bar_export_short_pending = {}
 
         if not pending:
+            record_fire(
+                "bar_export_short_rollup", "-", severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
 
         from src.config import get_settings
@@ -7232,6 +7510,9 @@ class StrategyExecutor:
             # cannot send. The next real alert after creds appear would
             # otherwise be silently suppressed by the dedup row this
             # no-op wrote.
+            record_fire(
+                "bar_export_short_rollup", subject_id, severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
 
         # Sorted root symbols → stable combined-list signature. The list
@@ -7249,6 +7530,9 @@ class StrategyExecutor:
                 "bar_export_short_rollup_suppressed: instruments=%s "
                 "reason=dedup_window_active",
                 subject_id,
+            )
+            record_fire(
+                "bar_export_short_rollup", instrument, severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
             )
             return
 
@@ -7268,6 +7552,7 @@ class StrategyExecutor:
             + "\n\nPost-session audits will have a hole.\n"
             + "Check IBKR logs for subscription drop."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         import httpx
         try:
@@ -7276,12 +7561,16 @@ class StrategyExecutor:
                     url,
                     json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
                 )
+                delivered = True
         except (httpx.HTTPError, httpx.TimeoutException, OSError, asyncio.TimeoutError) as e:
             # Narrow except per PR #230 review CRITICAL #1 — programming
             # errors propagate. Transport-level failures are logged and
             # swallowed (alert IS the recovery signal; one missed Telegram
             # is preferable to crashing the export loop).
             log.warning("telegram_bar_export_short_rollup_failed: %s", str(e))
+        record_fire(
+            "bar_export_short_rollup", subject_id, severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _notify_flatten_failure(self, strategy: LiveStrategy, instrument: str) -> None:
         """V4.1.2: Telegram alert when session flatten fails after retries.
@@ -7341,7 +7630,12 @@ class StrategyExecutor:
             f"If auto-recovery fails you will receive ONE more message with next steps.\n"
             f"(See logs/flatten_retry.log for per-attempt forensic detail.)"
         )
-        if await self._send_telegram(msg):
+        delivered = await self._send_telegram(msg)
+        record_fire(
+            "orphan_quarantine", subject, severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
+        if delivered:
             await record_fired_once("orphan_quarantine", subject)
 
     async def _send_telegram(self, msg: str) -> bool:
@@ -7763,14 +8057,27 @@ class StrategyExecutor:
                                 strategy.id, real_eval_account_id,
                                 mark_rowcount, new_balance,
                             )
+                            mismatch_msg = (
+                                "<b>Ralph Eval Take Mark Mismatch</b>\n\n"
+                                f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
+                                f"Account: {strategy.broker_account_name}\n"
+                                f"Prop account id: {real_eval_account_id}\n"
+                                f"Rowcount: {mark_rowcount}\n"
+                                "Flatten is confirmed, but eval_passed was not marked."
+                            )
                             if _should_alert_for_strategy(strategy):
-                                await self._send_telegram(
-                                    "<b>Ralph Eval Take Mark Mismatch</b>\n\n"
-                                    f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
-                                    f"Account: {strategy.broker_account_name}\n"
-                                    f"Prop account id: {real_eval_account_id}\n"
-                                    f"Rowcount: {mark_rowcount}\n"
-                                    "Flatten is confirmed, but eval_passed was not marked."
+                                await audited_send(
+                                    self._send_telegram(mismatch_msg),
+                                    alert_type="eval_take_mark_mismatch",
+                                    subject_id=str(strategy.id),
+                                    severity=SEVERITY_CRITICAL,
+                                    message=mismatch_msg,
+                                )
+                            else:
+                                record_fire(
+                                    "eval_take_mark_mismatch", str(strategy.id),
+                                    severity=SEVERITY_CRITICAL,
+                                    delivery_action=ACTION_DROP, delivered=False,
                                 )
                             return
                         db.execute(
@@ -7782,14 +8089,27 @@ class StrategyExecutor:
                         "account_id=%d net_liq=%.2f error=%s",
                         strategy.id, real_eval_account_id, new_balance, str(exc),
                     )
+                    db_failure_msg = (
+                        "<b>Ralph Eval Take DB Failure</b>\n\n"
+                        f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
+                        f"Account: {strategy.broker_account_name}\n"
+                        f"Prop account id: {real_eval_account_id}\n"
+                        f"Net-liq estimate: ${new_balance:,.2f}\n"
+                        "Flatten is confirmed, but DB mark/disable rolled back."
+                    )
                     if _should_alert_for_strategy(strategy):
-                        await self._send_telegram(
-                            "<b>Ralph Eval Take DB Failure</b>\n\n"
-                            f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
-                            f"Account: {strategy.broker_account_name}\n"
-                            f"Prop account id: {real_eval_account_id}\n"
-                            f"Net-liq estimate: ${new_balance:,.2f}\n"
-                            "Flatten is confirmed, but DB mark/disable rolled back."
+                        await audited_send(
+                            self._send_telegram(db_failure_msg),
+                            alert_type="eval_take_db_failure",
+                            subject_id=str(strategy.id),
+                            severity=SEVERITY_CRITICAL,
+                            message=db_failure_msg,
+                        )
+                    else:
+                        record_fire(
+                            "eval_take_db_failure", str(strategy.id),
+                            severity=SEVERITY_CRITICAL,
+                            delivery_action=ACTION_DROP, delivered=False,
                         )
                     return
 
@@ -7798,15 +8118,28 @@ class StrategyExecutor:
                     "account_id=%d net_liq=%.2f target_balance=%.2f",
                     strategy.id, real_eval_account_id, new_balance, target_balance,
                 )
+                taken_msg = (
+                    "<b>Ralph Eval Profit Target Taken</b>\n\n"
+                    f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
+                    f"Account: {strategy.broker_account_name}\n"
+                    f"Prop account id: {real_eval_account_id}\n"
+                    f"Net-liq estimate: ${new_balance:,.2f}\n"
+                    f"Target+buffer: ${target_balance:,.2f}\n"
+                    "Position flattened, strategy disabled, eval marked passed."
+                )
                 if _should_alert_for_strategy(strategy):
-                    await self._send_telegram(
-                        "<b>Ralph Eval Profit Target Taken</b>\n\n"
-                        f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
-                        f"Account: {strategy.broker_account_name}\n"
-                        f"Prop account id: {real_eval_account_id}\n"
-                        f"Net-liq estimate: ${new_balance:,.2f}\n"
-                        f"Target+buffer: ${target_balance:,.2f}\n"
-                        "Position flattened, strategy disabled, eval marked passed."
+                    await audited_send(
+                        self._send_telegram(taken_msg),
+                        alert_type="eval_profit_target_taken",
+                        subject_id=str(strategy.id),
+                        severity=SEVERITY_INFO,
+                        message=taken_msg,
+                    )
+                else:
+                    record_fire(
+                        "eval_profit_target_taken", str(strategy.id),
+                        severity=SEVERITY_INFO,
+                        delivery_action=ACTION_DROP, delivered=False,
                     )
             else:
                 log.error(
@@ -8259,15 +8592,25 @@ class StrategyExecutor:
                     "telegram_suppressed_forward_test: alert=recovery_success strategy_id=%d account=%s",
                     strategy.id, strategy.broker_account_name,
                 )
+                record_fire(
+                    "orphan_recovery_success", self._orphan_alert_subject(strategy),
+                    severity=SEVERITY_INFO,
+                    delivery_action=ACTION_DROP, delivered=False,
+                )
             else:
-                await self._send_telegram(
-                    format_recovery_success_msg(
-                        strategy_name=strategy_name,
-                        strategy_id=strategy.id,
-                        instrument=ct_instrument,
-                        account=strategy.broker_account_name,
-                        method=recovery_method,
-                    )
+                success_msg = format_recovery_success_msg(
+                    strategy_name=strategy_name,
+                    strategy_id=strategy.id,
+                    instrument=ct_instrument,
+                    account=strategy.broker_account_name,
+                    method=recovery_method,
+                )
+                await audited_send(
+                    self._send_telegram(success_msg),
+                    alert_type="orphan_recovery_success",
+                    subject_id=self._orphan_alert_subject(strategy),
+                    severity=SEVERITY_INFO,
+                    message=success_msg,
                 )
             return
 
@@ -8300,8 +8643,7 @@ class StrategyExecutor:
                 strategy.id,
             )
             return
-        delivered = await self._send_telegram(
-            format_recovery_exhausted_msg(
+        msg = format_recovery_exhausted_msg(
                 strategy_name=strategy_name,
                 strategy_id=strategy.id,
                 instrument=ct_instrument,
@@ -8310,6 +8652,10 @@ class StrategyExecutor:
                 recovery_attempts=recovery_attempts,
                 last_detail=last_detail,
             )
+        delivered = await self._send_telegram(msg)
+        record_fire(
+            "orphan_recovery_exhausted", subject, severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
         )
         if delivered:
             await record_fired_once("orphan_recovery_exhausted", subject)
@@ -8600,7 +8946,13 @@ class StrategyExecutor:
             reason=reason,
         )
         try:
-            _task = asyncio.create_task(self._send_telegram(msg))
+            _task = asyncio.create_task(
+                audited_send(
+                    self._send_telegram(msg),
+                    alert_type="leftover_legs", subject_id=f"{strategy.id}:{instrument}",
+                    severity=SEVERITY_CRITICAL, message=msg,
+                )
+            )
             self._naked_bracket_tasks.add(_task)
             _task.add_done_callback(self._naked_bracket_tasks.discard)
         except RuntimeError as e:
@@ -9671,12 +10023,18 @@ class StrategyExecutor:
                 "telegram_suppressed_forward_test: alert=suspect_fill_booked strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
             )
+            record_fire(
+                "suspect_fill_booked", f"{strategy.id}:{instrument}", severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "suspect_fill_booked", f"{strategy.id}:{instrument}", severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
         msg = (
@@ -9689,13 +10047,18 @@ class StrategyExecutor:
             "corroboration. Booked + exit-managed (book-at-fill, #461) — verify the "
             "entry vs NinjaTrader and reconcile if the fill is wrong."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:  # noqa: BLE001 — alert emit must never break the booking path
             log.warning("telegram_suspect_fill_booked_alert_failed: %s", str(e))
+        record_fire(
+            "suspect_fill_booked", f"{strategy.id}:{instrument}", severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     async def _notify_grandfather_race(
         self, strategy: "LiveStrategy", instrument: str, price: float,
@@ -9719,6 +10082,9 @@ class StrategyExecutor:
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            record_fire(
+                "grandfather_race", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
         msg = (
@@ -9732,13 +10098,18 @@ class StrategyExecutor:
             "executor is not monitoring this seat. Reconcile: re-enable to manage, "
             "or flatten."
         )
+        delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                delivered = True
         except Exception as e:  # noqa: BLE001 — alert emit must never break the booking path
             log.warning("telegram_grandfather_race_alert_failed: %s", str(e))
+        record_fire(
+            "grandfather_race", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
 
     def _update_order_status(self, order_db_id: int, status: str) -> None:
         """Update a live_order status (e.g., Failed, Cancelled)."""
@@ -12801,6 +13172,9 @@ class StrategyExecutor:
                 "alert_dedup_probe_import_failed: error=%s — skipping migration probe",
                 str(e),
             )
+            record_fire(
+                "alert_dedup_migration_missing", "-", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
 
         sql = text("SELECT 1 FROM alert_dedup LIMIT 1")
@@ -12809,6 +13183,9 @@ class StrategyExecutor:
             async with get_async_db() as db:
                 await db.execute(sql)
             log.info("alert_dedup_probe_ok: alert_dedup table exists")
+            record_fire(
+                "alert_dedup_migration_missing", "-", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
             return
         except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
             # Narrow except per PR #230 review CRITICAL #1 — mirrors the
@@ -12833,6 +13210,9 @@ class StrategyExecutor:
                     "alert_dedup_probe_inconclusive: error=%s — "
                     "migration status unknown, dedup helper will fail-OPEN",
                     str(e),
+                )
+                record_fire(
+                    "alert_dedup_migration_missing", "-", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
                 )
                 return
 
@@ -12866,8 +13246,14 @@ class StrategyExecutor:
                 log.warning(
                     "alert_dedup_probe_creds_check_failed: %s", str(cfg_e)
                 )
+                record_fire(
+                    "alert_dedup_migration_missing", "-", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+                )
                 return
             if not token or not chat_id:
+                record_fire(
+                    "alert_dedup_migration_missing", "-", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+                )
                 return
 
             msg = (
@@ -12880,6 +13266,7 @@ class StrategyExecutor:
                 "Apply <code>scripts/migrate_v4-1-38_alert_dedup.sql</code> "
                 "and restart <code>ralph-live</code>."
             )
+            delivered = False
             url = f"https://api.telegram.org/bot{token}/sendMessage"
             try:
                 import httpx
@@ -12888,11 +13275,15 @@ class StrategyExecutor:
                         url,
                         json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
                     )
+                    delivered = True
             except (httpx.HTTPError, httpx.TimeoutException, OSError, asyncio.TimeoutError) as tg_e:
                 # Narrow except per PR #230 review — transport-level only.
                 log.warning(
                     "alert_dedup_probe_telegram_failed: %s", str(tg_e)
                 )
+            record_fire(
+                "alert_dedup_migration_missing", "-", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+            )
 
     async def run(self) -> None:
         """Main execution loop."""
