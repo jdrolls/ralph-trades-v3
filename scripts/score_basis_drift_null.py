@@ -561,7 +561,9 @@ def _add_undated_arg(parser: argparse.ArgumentParser) -> None:
     # launder real slippage detections and manufacture a null result. The override is explicit
     # so an operator cannot quote a truncated run without acknowledging that limitation.
     parser.add_argument("--allow-undated", action="store_true",
-                        help="score a truncated population with pairs lacking bt_t excluded.")
+                        help="proceed even though rows lacking bt_t were dropped, acknowledging "
+                             "that the scored population is NOT the fleet and the numbers must "
+                             "be quoted with that caveat. Refused by default.")
 
 
 def _refuse_undated_population(undated: int, dated: int, unit: str) -> int:
