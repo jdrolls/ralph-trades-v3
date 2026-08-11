@@ -66,11 +66,22 @@ fi
 
 # Refresh the comparison baseline. The check asserts the box matches what was
 # MERGED, so a stale origin/main would quietly compare against yesterday's tip.
-# A fetch failure is not fatal on its own — the checker's own ref resolution
-# below turns an unresolvable ref into a loud operational failure.
+#
+# A fetch failure is NOT recoverable by falling through to the local ref. The
+# checker's own ref resolution only catches an *unresolvable* ref; a stale
+# remote-tracking ref resolves perfectly, so the comparison silently runs
+# against an old baseline and a box that matches THAT reports parity. That is
+# this issue's own failure mode — a green signal asserting a state nobody
+# verified — reintroduced one layer up. So the refresh outcome is recorded and,
+# below, an unrefreshed baseline is never allowed to report clean.
+FETCH_OK=1
 if ! git -C "$REPO_DIR" fetch origin main -q 2>> "$LOG_FILE"; then
-    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') WARN: git fetch origin main failed — comparing against the local ref" >> "$LOG_FILE"
+    FETCH_OK=0
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: git fetch origin main failed — the comparison baseline could not be refreshed" >> "$LOG_FILE"
 fi
+# Record which commit the run actually compared against, so a stale baseline is
+# auditable after the fact instead of being inferred from the absence of a fetch.
+BASELINE_SHA="$(git -C "$REPO_DIR" rev-parse --short "$REF" 2>/dev/null || echo unresolved)"
 
 RUN_OUT="$(mktemp)"
 RAN=0
@@ -94,14 +105,24 @@ if [[ "$EXIT_CODE" -eq 1 && -n "$DRIFT_LINES" ]]; then
     # ADDON_VERSION — the version string is unreadable outside the NT GUI, so
     # this alert is the only machine-readable place it appears.
     send_telegram "⚠️ <b>NT Addon Parity (#1534): DRIFT</b>
-Deployed NinjaScript on ${NT_HOST} does not match ${REF}.
+Deployed NinjaScript on ${NT_HOST} does not match ${REF} (${BASELINE_SHA}).
 <b>${SUMMARY}</b>
 <pre>$(html_escape "$DRIFT_LINES")</pre>
 Remediation is manual: recompile in NinjaTrader during a market-closed window (#1360).
 Time: ${END_TS} · Host: $(hostname)" nt_addon_parity_drift WARNING
     echo "$END_TS NT addon parity DRIFT. ${SUMMARY}" >> "$LOG_FILE"
+elif [[ "$EXIT_CODE" -eq 0 && "$FETCH_OK" -eq 0 ]]; then
+    # Apparent parity against a baseline we could not refresh is not parity — it
+    # is an unverified claim. Report it as an operational failure, never as OK.
+    send_telegram "⚠️ <b>NT Addon Parity (#1534): BASELINE NOT REFRESHED</b>
+The deployed NinjaScript on ${NT_HOST} matched <code>${REF}</code> (${BASELINE_SHA}), but <b>git fetch origin main failed</b>, so that ref may be stale and this apparent parity is UNVERIFIED — not proven clean.
+<b>${SUMMARY}</b>
+Fix the fetch (ssh deploy key / network) and re-run; until then treat nt-windows deploy state as UNKNOWN.
+Time: ${END_TS} · Host: $(hostname)" nt_addon_parity_stale_baseline WARNING
+    echo "$END_TS NT addon parity UNVERIFIED (fetch failed, baseline ${BASELINE_SHA}). ${SUMMARY}" >> "$LOG_FILE"
+    EXIT_CODE=2
 elif [[ "$EXIT_CODE" -eq 0 ]]; then
-    echo "$END_TS NT addon parity OK. ${SUMMARY}" >> "$LOG_FILE"
+    echo "$END_TS NT addon parity OK against ${REF} (${BASELINE_SHA}). ${SUMMARY}" >> "$LOG_FILE"
 else
     LOG_TAIL="$(html_escape "$(tail -n 20 "$RUN_OUT" 2>/dev/null || echo '(unable to read run output)')")"
     if [[ "$EXIT_CODE" -eq 124 ]]; then

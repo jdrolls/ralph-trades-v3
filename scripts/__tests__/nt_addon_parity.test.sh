@@ -66,6 +66,21 @@ git -C "$TREE" config user.email "harness@example.com"
 git -C "$TREE" config user.name "harness"
 git -C "$TREE" add -A
 git -C "$TREE" commit -qm "scratch addons"
+git -C "$TREE" branch -M main
+
+# A REACHABLE origin, so the wrapper's `git fetch origin main` actually succeeds.
+# Without one every wrapper case below would exercise the fetch-FAILURE path while
+# claiming to test the normal one — which is exactly how the stale-baseline
+# silent-pass survived review the first time.
+ORIGIN="$SCRATCH/origin.git"
+git init -q --bare "$ORIGIN"
+# Point the bare HEAD at main; `git init --bare` may default to master, and a
+# clone of a bare repo whose HEAD names a missing branch checks out NOTHING —
+# which would make the origin-advance below a silent no-op.
+git -C "$ORIGIN" symbolic-ref HEAD refs/heads/main
+git -C "$TREE" remote add origin "$ORIGIN"
+git -C "$TREE" push -q origin main
+git -C "$TREE" fetch origin main -q
 
 # notify.sh stub — records every delivery so "sent nothing" is checkable.
 NOTIFY_LOG="$SCRATCH/notify.log"
@@ -244,6 +259,67 @@ if grep -q 'EXIT_CODE=\$?' "$WRAPPER"; then
 else
     fail "wrapper: no captured-exit pattern — set -e would abort before the alert"
 fi
+
+# ── 10. a baseline that could not be refreshed may NEVER report parity ───────
+# The wrapper compares the box against `origin/main`. A FAILED `git fetch` does
+# not make that ref unresolvable — it makes it STALE, and a stale ref resolves
+# perfectly. So a box matching last week's main would exit 0 and stay silent
+# while being genuinely behind: this issue's own failure mode (a green signal
+# nobody verified), one layer up. Reproduce it exactly: move origin ahead, leave
+# the local remote-tracking ref behind, break the fetch, and deploy the STALE
+# content to the box.
+#
+# Control first: the same in-parity state with a WORKING fetch must still be
+# silent, so the assertion below is about the stale baseline and not about
+# `--ref origin/main` merely being stricter than `--ref HEAD`.
+wrapper_run --deployed-dir "$BOX_PARITY" --ref origin/main; RC=$?
+if [[ "$RC" -eq 0 ]] && [[ ! -s "$NOTIFY_LOG" ]]; then
+    pass "wrapper: in-parity against a FRESHLY FETCHED origin/main is silent (control)"
+else
+    fail "wrapper: control run alerted or failed (rc=$RC, notify=$(cat "$NOTIFY_LOG"))"
+fi
+
+# Advance origin without letting $TREE see it, then break the fetch.
+CLONE="$SCRATCH/advancer"
+git clone -q --branch main "$ORIGIN" "$CLONE"
+git -C "$CLONE" config user.email "harness@example.com"
+git -C "$CLONE" config user.name "harness"
+sed -i 's/v2026-08-01-alpha/v2026-08-09-alpha-merged/' "$CLONE/services/nt-webhook/AlphaExporter.cs"
+git -C "$CLONE" commit -qam "advance main past the box"
+git -C "$CLONE" push -q origin main
+git -C "$TREE" remote set-url origin "$SCRATCH/does-not-exist.git"
+
+# The setup is the whole test — assert it actually took. A no-op advance (empty
+# clone, failed push) would leave the local ref equal to real main and the case
+# below would pass for the wrong reason.
+STALE_REF="$(git -C "$TREE" rev-parse origin/main)"
+TRUE_MAIN="$(git -C "$ORIGIN" rev-parse main)"
+if [[ "$STALE_REF" != "$TRUE_MAIN" ]]; then
+    pass "setup: origin advanced to ${TRUE_MAIN:0:8} while the local ref is stale at ${STALE_REF:0:8}"
+else
+    fail "setup: origin never advanced (both at ${STALE_REF:0:8}) — the stale-baseline case would be vacuous"
+fi
+if ! git -C "$TREE" fetch origin main -q 2>/dev/null; then
+    pass "setup: the fetch is genuinely broken, so the wrapper cannot refresh the baseline"
+else
+    fail "setup: fetch still succeeds — the wrapper would refresh and the case would be vacuous"
+fi
+
+# $BOX_PARITY still holds the OLD content — it matches $TREE's stale
+# origin/main exactly, and does NOT match what is really on main now.
+wrapper_run --deployed-dir "$BOX_PARITY" --ref origin/main; RC=$?
+if [[ "$RC" -ne 0 ]] && [[ -s "$NOTIFY_LOG" ]]; then
+    pass "wrapper: an unrefreshable baseline never reports parity — it pages instead"
+else
+    fail "wrapper: SILENT PASS against a stale baseline (rc=$RC, notify=$(cat "$NOTIFY_LOG"))"
+fi
+if grep -q -- '--severity WARNING' "$NOTIFY_LOG" && grep -qi 'NOT REFRESHED\|UNVERIFIED' "$NOTIFY_LOG"; then
+    pass "wrapper: the stale-baseline page is WARNING and says the parity is UNVERIFIED"
+else
+    fail "wrapper: stale-baseline alert is wrong severity or wording: $(cat "$NOTIFY_LOG")"
+fi
+# Restore the reachable origin so any case added after this one is unaffected.
+git -C "$TREE" remote set-url origin "$ORIGIN"
 
 echo ""
 echo "  passed: $PASS   failed: $FAIL"
