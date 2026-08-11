@@ -34,6 +34,8 @@ respect** — whether time means anything:
   * same sessions, same pairs, same raw entry diffs;
   * same model, same window/floor, same fail-closed fallback to the session-wide median;
   * same number of fitted parameters;
+  * the same scored population, selected on session SIZE alone so the permutation cannot
+    change which sessions enter the comparison;
   * the pairs' positions IN TIME are permuted within the session.
 
 A drift model that cannot beat that null has not shown the frame moves. It has shown that
@@ -327,21 +329,42 @@ def group_sessions(rows: Iterable[dict[str, Any]]) -> dict[Any, list[dict[str, A
     return dict(sessions)
 
 
+def _eligible(candidate: str, pairs: list[dict[str, Any]], params: dict[str, Any]) -> bool:
+    """Can this model fit more than one centre to this session — on SIZE alone?
+
+    Eligibility must be **arrangement-independent**: it decides which sessions enter the
+    comparison, and the timestamp permutation must not be able to change that set. Asking
+    "does the fitted output differ from the session median?" is the obvious test and the wrong
+    one — it consults the observed time structure, so the candidate arm would be selected on
+    the very thing under test while the null arm inherits a population chosen for it. Every
+    predicate below reads only counts and the number of distinct timestamps, both of which a
+    permutation preserves exactly.
+    """
+    count = len(pairs)
+    if candidate == "local":
+        return count > max(MIN_LOCAL_WINDOW, int(params.get("window", DEFAULT_LOCAL_WINDOW)))
+    if candidate == "blocks":
+        # Two full blocks, or the partition IS the session and both arms score it identically.
+        return count >= 2 * max(MIN_BLOCK_SIZE, int(params.get("block_size",
+                                                               DEFAULT_BLOCK_SIZE)))
+    if candidate == "linear":
+        return (count >= max(3, int(params.get("min_pairs", DEFAULT_LINEAR_MIN_PAIRS)))
+                and len({p["_t"] for p in pairs}) >= 2)
+    return True
+
+
 def fitted_sessions(sessions: dict[Any, list[dict[str, Any]]],
-                    model: Callable[..., list[float]],
+                    candidate: str,
                     params: dict[str, Any]) -> dict[Any, list[dict[str, Any]]]:
-    """Only the sessions the model actually fits differently from the deployed median.
+    """Only the sessions the model can fit more than one centre to.
 
     A session the model leaves whole is scored identically by both arms and only dilutes the
-    comparison toward "no difference" — which would flatter the candidate's p-value in the
-    opposite direction from the one that matters, but flatter it either way.
+    comparison toward "no difference". Selection happens ONCE, before any draw, so candidate,
+    null and deployed baseline all score one population — and by `_eligible` it is a population
+    the permutation cannot change.
     """
-    kept = {}
-    for key, pairs in sessions.items():
-        ordered = order_session(pairs)
-        if model(ordered, **params) != basis_session_wide(ordered):
-            kept[key] = pairs
-    return kept
+    return {key: pairs for key, pairs in sessions.items()
+            if _eligible(candidate, pairs, params)}
 
 
 def session_drift_ticks(ordered: list[dict[str, Any]]) -> Optional[float]:
@@ -465,9 +488,15 @@ def score_corpus(rows: list[dict[str, Any]],
             **crossings[label],
         }
     intended = summary.get("FRAME_OFFSET", {}).get("breach_to_pass", 0)
+    # Every crossing that is not the intended correction counts against the model, INCLUDING
+    # `FRAME_OFFSET pass->breach`. The sibling `score_basis_split_null.score_corpus` omits that
+    # term; omitting it lets a model manufacture new frame-offset breaches, land one intended
+    # fix and report a collateral ratio of 0.0. This tool is deliberately stricter — a
+    # divergence in the fail-closed direction only.
     collateral = sum(summary.get(label, {}).get(direction, 0)
                      for label in ("GENUINE_SLIPPAGE", "BRACKET_FLIP")
                      for direction in ("breach_to_pass", "pass_to_breach"))
+    collateral += summary.get("FRAME_OFFSET", {}).get("pass_to_breach", 0)
     return {
         "labels": summary,
         "undated_rows": undated,
@@ -518,7 +547,7 @@ def _run_score(args: argparse.Namespace) -> int:
     sessions = group_sessions(rows)
     all_sessions = len(sessions)
     if args.fitted_only:
-        sessions = fitted_sessions(sessions, model, params)
+        sessions = fitted_sessions(sessions, args.candidate, params)
         if not sessions:
             print(f"candidate '{args.candidate}' fits no session in this dump", file=sys.stderr)
             return 2
@@ -534,15 +563,27 @@ def _run_score(args: argparse.Namespace) -> int:
 
     # One-sided: how often does a TIME-BLIND fit of the same model do at least as well as the
     # candidate? Lower is better for all three statistics.
-    pvalues = {stat: sum(1 for v in null[stat] if v <= observed[stat]) / len(null[stat])
+    #
+    # The +1 in both terms is the standard Monte-Carlo permutation correction (Phipson &
+    # Smyth): the observed arrangement is itself one draw from the permutation distribution, so
+    # p = 0 is not attainable and reporting it overstates the evidence. It also bounds the
+    # smallest reportable p at 1/(draws+1), which is the honest resolution of the run.
+    pvalues = {stat: (1 + sum(1 for v in null[stat] if v <= observed[stat])) / (1 + args.draws)
                for stat in null}
-    beats = {stat: pvalues[stat] < args.alpha for stat in pvalues}
+    # Three statistics are tested per run, so the per-statistic threshold is Bonferroni-
+    # corrected. Without it, "beats the null on ANY of three" inflates the family-wise error
+    # rate above the stated alpha — which for a tool whose entire job is to stop this epic
+    # believing free wins would be the exact failure it exists to prevent.
+    per_stat_alpha = args.alpha / len(pvalues)
+    beats = {stat: pvalues[stat] < per_stat_alpha for stat in pvalues}
 
     verdict = {
         "candidate": args.candidate,
         "params": params,
         "draws": args.draws,
         "alpha": args.alpha,
+        "per_statistic_alpha_bonferroni": per_stat_alpha,
+        "statistics_tested": sorted(pvalues),
         "tail_ticks": args.tail_ticks,
         "sessions_in_dump": all_sessions,
         "sessions_scored": len(sessions),
@@ -572,7 +613,8 @@ def _run_score(args: argparse.Namespace) -> int:
             print(f"  {name:<26}{stats['median']:>9.2f}t{stats['p95']:>11.2f}t"
                   f"{stats['tail_rate'] * 100:>13.1f}%")
         print(f"  {'permutation p':<26}{pvalues['median']:>10.4f}{pvalues['p95']:>12.4f}"
-              f"{pvalues['tail_rate']:>14.4f}   (alpha={args.alpha})")
+              f"{pvalues['tail_rate']:>14.4f}   (alpha={args.alpha}, Bonferroni per-statistic "
+              f"{per_stat_alpha:.4f} over {len(pvalues)} statistics)")
         for stat in ("median", "p95", "tail_rate"):
             print(f"  {stat:>9}: " + ("BEATS the time-shuffled null — the frame really moves"
                                       if beats[stat] else

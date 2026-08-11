@@ -222,6 +222,44 @@ def test_fitted_only_drops_sessions_the_model_leaves_alone(tmp_path):
     assert verdict["sessions_scored"] == 1
 
 
+def test_session_selection_cannot_be_changed_by_the_permutation():
+    """The scored population must be a function of session SIZE, not of the time structure.
+
+    Selecting on "does the fit differ from the session median?" would choose the candidate's
+    population using the very thing under test, and hand the null a population picked for it.
+    """
+    sessions = {}
+    for index in range(8):
+        rows = _rows(_drifting_session(seat=str(index), n=6 + index, slope=index))
+        sessions[(str(index), "s")] = rows
+    for candidate, params in (("linear", {"min_pairs": 5}),
+                              ("blocks", {"block_size": 3}),
+                              ("local", {"window": 4})):
+        chosen = set(fitted := mod.fitted_sessions(sessions, candidate, params))
+        # Scramble every session's timestamps and re-select: the set must be identical.
+        scrambled = {}
+        rng = random.Random(5)
+        for key, pairs in sessions.items():
+            stamps = [p["_t"] for p in pairs]
+            rng.shuffle(stamps)
+            scrambled[key] = [dict(p, _t=t) for p, t in zip(pairs, stamps)]
+        assert set(mod.fitted_sessions(scrambled, candidate, params)) == chosen, candidate
+        assert fitted, candidate
+
+
+def test_p_value_cannot_report_zero_and_is_bonferroni_corrected(tmp_path):
+    # A permutation p of exactly 0 overstates the evidence: the observed arrangement is itself
+    # one draw. The floor is 1/(draws+1), and three statistics are tested per run.
+    path = _write(tmp_path, "d.log", sum((_drifting_session(seat=str(s), n=14, slope=3.0)
+                                          for s in range(6)), []))
+    out = subprocess.run([sys.executable, TOOL, "score", path, "--candidate", "linear",
+                          "--draws", "100", "--json"], capture_output=True, text=True)
+    verdict = json.loads(out.stdout)
+    assert min(verdict["p"].values()) >= 1 / 101
+    assert verdict["per_statistic_alpha_bonferroni"] == pytest.approx(0.05 / 3)
+    assert verdict["statistics_tested"] == ["median", "p95", "tail_rate"]
+
+
 def test_empty_or_untimed_input_is_a_usage_error_not_a_verdict(tmp_path):
     path = _write(tmp_path, "empty.log", ["SUMMARY total=0"])
     out = subprocess.run([sys.executable, TOOL, "score", path, "--draws", "5"],
@@ -266,6 +304,29 @@ def test_corpus_mode_counts_lost_slippage_detections(tmp_path):
     assert report["labels"]["FRAME_OFFSET"]["breach_to_pass"] > 0
     assert report["labels"]["GENUINE_SLIPPAGE"]["breach_to_pass"] == 1
     assert report["collateral_label_crossings"] >= 1
+
+
+def test_corpus_mode_charges_newly_manufactured_frame_offset_breaches(tmp_path):
+    """A model that CREATES frame-offset breaches must be charged for them.
+
+    The sibling split tool counts only `FRAME_OFFSET breach->pass` as intended and ignores
+    `FRAME_OFFSET pass->breach` entirely, so a model could manufacture new breaches on the very
+    label it exists to fix, land one intended correction and report a collateral ratio of 0.0.
+    """
+    rows = []
+    # Nine clean, on-frame pairs and one true frame offset the model can correct...
+    for i in range(9):
+        rows.append(_corpus_row("1", "2026-06-10", 1000.0 + 60 * i, "FRAME_OFFSET",
+                                100.0, 100.0))
+    rows.append(_corpus_row("1", "2026-06-10", 1000.0 + 60 * 9, "FRAME_OFFSET",
+                            100.0, 100.0 + 40.0))
+    report = mod.score_corpus(rows_with_time := mod.load_corpus(_corpus(tmp_path, rows)),
+                              mod.basis_local, {"window": 2})
+    labels = report["labels"]["FRAME_OFFSET"]
+    manufactured = labels["pass_to_breach"]
+    assert manufactured > 0, "fixture did not manufacture a breach; test is vacuous"
+    assert report["collateral_label_crossings"] >= manufactured
+    assert len(rows_with_time) == 10
 
 
 def test_corpus_mode_reports_undated_rows_rather_than_scoring_them(tmp_path):

@@ -54,8 +54,15 @@ timestamps are reassigned among them. Candidate and null therefore share the ses
 the raw diffs, the model, the window/floor, the fail-closed fallback to the session-wide median,
 and the number of fitted parameters. The only difference is whether time means anything.
 
+The scored population is selected on **session size alone** (`_eligible`) — never on whether the
+fitted output differs from the session median, which would choose the candidate's population
+using the very structure under test and hand the null a population picked for it. A permutation
+preserves counts and distinct-timestamp counts exactly, so it cannot change the set.
+
 Three statistics are reported on every run — median |d_e|, p95 |d_e|, and the tail rate above 32
-ticks — and none is selected after seeing its p-value.
+ticks — none is selected after seeing its p-value, and the per-statistic threshold is
+Bonferroni-corrected across the three (α = 0.0167). p-values carry the standard +1 permutation
+correction, so the smallest reportable p is 1/(draws+1) rather than 0.
 
 ## 3. Reproduction
 
@@ -88,34 +95,35 @@ the deployed baseline is recomputed on that same subset, so all three arms score
 
 | candidate | sessions | pairs | deployed p95 | candidate p95 | null p95 (median draw) | p |
 |---|---:|---:|---:|---:|---:|---:|
-| `linear` | 90 | 633 | 149.28t | **111.70t** | 145.55t | **0.0000** |
-| `blocks` | 55 | 444 | 168.84t | 139.23t | 164.63t | **0.0025** |
-| `local` | 90 | 633 | 149.28t | 150.75t | 172.11t | **0.0030** |
+| `linear` | 90 | 633 | 149.28t | **111.70t** | 145.55t | **0.0005** |
+| `blocks` | 13 | 166 | 283.42t | 139.23t | 211.70t | **0.0060** |
+| `local` | 90 | 633 | 149.28t | 150.75t | 172.11t | **0.0035** |
 
-The centre and the tail *rate* are indistinguishable from the null everywhere:
+All three clear the Bonferroni-corrected threshold (0.0167). The centre and the tail *rate* are
+indistinguishable from the null everywhere:
 
 | candidate | median p | tail-rate p |
 |---|---:|---:|
-| `linear` | 0.1075 | 0.2610 |
-| `blocks` | 0.9970 | 0.9695 |
-| `local` | 0.4800 | 0.3430 |
+| `linear` | 0.1079 | 0.2614 |
+| `blocks` | 0.9720 | 0.8856 |
+| `local` | 0.4803 | 0.3433 |
 
-Parameter sweep (6 configurations × 3 statistics = 18 tests; Bonferroni α = 0.0028):
+Parameter sweep, 2,000 draws each:
 
-| configuration | sessions | pairs | p95 p |
-|---|---:|---:|---:|
-| `linear --linear-min-pairs 5` | 90 | 633 | 0.0000 |
-| `blocks --block-size 5` | 55 | 444 | 0.0025 |
-| `local --window 4` | 90 | 633 | 0.0030 |
-| `local --window 8` | 17 | 202 | 0.0265 |
-| `linear --linear-min-pairs 8` | 20 | 226 | 0.1780 |
-| `blocks --block-size 8` | 16 | 192 | 0.5170 |
+| configuration | sessions | pairs | p95 p | verdict |
+|---|---:|---:|---:|---|
+| `linear --linear-min-pairs 5` | 90 | 633 | 0.0005 | beats null |
+| `local --window 4` | 90 | 633 | 0.0035 | beats null |
+| `blocks --block-size 5` | 13 | 166 | 0.0060 | beats null |
+| `local --window 8` | 17 | 202 | 0.0270 | not at α/3 |
+| `blocks --block-size 8` | 2 | 38 | 0.1204 | uninformative (2 sessions) |
+| `linear --linear-min-pairs 8` | 20 | 226 | 0.1784 | not significant |
 
-`linear` and `blocks` at their default settings clear Bonferroni; `local` misses it by 0.0002.
-The stricter settings do not reproduce the finding — but they also score a **3× smaller and
-different** population (only sessions with ≥ 8 pairs), so the loss of significance is confounded
-with the loss of power and is not evidence against the effect. The honest statement is that the
-finding holds on the widest scored population and cannot be resolved on the narrow one.
+The stricter settings do not reproduce the finding — but they also score a **3–45× smaller and
+different** population, so the loss of significance is confounded with the loss of power and is
+not evidence against the effect. `blocks --block-size 8` needs 16 pairs in a session and finds
+two such sessions on the whole fleet; it measures nothing either way. The honest statement is
+that the finding holds on the widest scored population and cannot be resolved on the narrow ones.
 
 Session spans rule out the obvious rival: the p50 fitted session spans 4.5 h and the longest
 9.3 h. **Nothing here is a cross-day or contract-roll artifact** — it is movement inside a
@@ -127,11 +135,15 @@ failed its null.)
 #1246's standing rule: judge a gate change by FP/FN against #1256's labeled corpus, never by how
 many seats graduate. 1,160 labeled pairs, 0 undated.
 
-| candidate | FRAME_OFFSET breach→pass (intended) | **GENUINE_SLIPPAGE breach→pass (lost detections)** | GENUINE_SLIPPAGE pass→breach (new FPs) | BRACKET_FLIP moved | collateral ratio |
-|---|---:|---:|---:|---:|---:|
-| `blocks` | 10 | 8 | 15 | 4 | **2.70** |
-| `linear` | 18 | **23** | 40 | 7 | **3.89** |
-| `local` | 2 | 4 | 82 | 10 | **48.00** |
+| candidate | FRAME_OFFSET breach→pass (intended) | **GENUINE_SLIPPAGE breach→pass (lost detections)** | GENUINE_SLIPPAGE pass→breach (new FPs) | BRACKET_FLIP moved | FRAME_OFFSET pass→breach (manufactured) | collateral ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| `blocks` | 10 | 8 | 15 | 4 | 0 | **2.70** |
+| `linear` | 18 | **23** | 40 | 7 | 1 | **3.94** |
+| `local` | 2 | 4 | 82 | 10 | 1 | **48.50** |
+
+The last column is charged as collateral here and is *not* in the sibling split tool — a model
+that manufactures new breaches on the very label it exists to fix must be paid for them. A
+divergence in the fail-closed direction only.
 
 Every model moves more pairs it must not touch than pairs it exists to fix. `linear` — the model
 that best survives the null — would stop catching **23 real slippage pairs** the deployed gate
@@ -168,7 +180,7 @@ both columns are properties of the same seats. `score` is what tests the claim.
 
 - `scripts/score_basis_drift_null.py` — the control (`score`), #1246's guardrail (`corpus`), and
   the descriptive report (`drift`). Read-only; no DB, no pandas, no verdict writes.
-- `scripts/__tests__/test_score_basis_drift_null.py` — 19 tests, including a planted-drift
+- `scripts/__tests__/test_score_basis_drift_null.py` — 22 tests, including a planted-drift
   positive control and a scrambled-time negative control.
 - `scripts/score_basis_split_null.py` — `load_corpus` now carries the optional `timing.bt_t`, so
   the two tools share one corpus loader. Behaviour-neutral: byte-identical JSON on the production
@@ -189,6 +201,29 @@ Both are now regression tests; both are the kind that produce a *publishable-loo
    interpolation, so on two values it returns the *smaller*. The per-seat drift report printed
    `drift med 32.4t / drift p95 0.7t` for a 2-session seat. It now withholds the p95 below 5
    fitted sessions rather than print a number that is not a tail.
+
+## 8b. What the cross-vendor review changed
+
+An independent GPT-5.6-Terra review of the diff returned four findings. Three were real and were
+fixed before merge; all three make the tool **harder** to get a finding out of, and the finding
+survived all three:
+
+1. **The scored population was selected using the observed time structure** — `fitted_sessions`
+   asked "does the fit differ from the session median?", which consults the very thing under
+   test. Selection is now `_eligible`: session size and distinct-timestamp count only, both
+   invariant under the permutation. This re-scoped `blocks` from 55 sessions to 13 (it now
+   requires two full blocks), and its p moved 0.0025 → 0.0060 — still significant.
+2. **The permutation p-value could report 0** — no +1 correction, so a run reported more evidence
+   than 2,000 draws can resolve. Now `(1 + k) / (1 + draws)`; `linear` moved 0.0000 → 0.0005.
+3. **Three statistics were each tested at α** — a family-wise error inflation, in the one tool
+   whose entire job is to stop this epic believing free wins. The per-statistic threshold is now
+   Bonferroni-corrected (0.0167) and reported in the verdict. `local --window 8` (p = 0.0270)
+   drops below the bar as a result.
+
+The fourth — that adding `bt_t` to the shared `load_corpus` would let the sibling tool's
+`session_half` candidate split corpus rows by real timestamps — is refuted: the split tool's
+`--corpus` path returns before `CANDIDATES` is consulted, so `_session_half_labeler` never sees a
+corpus row. The differential in §7 shows byte-identical corpus JSON either way.
 
 ## 9. Limits
 
