@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import builtins
 import contextlib
 import hashlib
 import pathlib
@@ -377,7 +378,10 @@ def _names_bound_before(fn: ast.AST) -> dict[str, int]:
 
 
 def _module_level_names(tree: ast.Module) -> set[str]:
-    names = set(dir(__builtins__)) | {"self"}
+    # `builtins` explicitly: inside an imported module `__builtins__` is a dict, so
+    # `dir(__builtins__)` yields dict methods and every real builtin reads as an
+    # unbound local — the guard then fails on `str`, `len`, `bool`, and friends.
+    names = set(dir(builtins)) | {"self"}
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names.update((a.asname or a.name).split(".")[0] for a in node.names)
@@ -436,6 +440,51 @@ def test_no_audit_call_reads_a_name_bound_later_in_its_function(path):
                         f"'{name}', first bound at line {first}"
                     )
     assert not problems, "\n".join(problems)
+
+
+def test_the_unbound_name_guard_catches_the_shape_it_was_written_for(tmp_path):
+    """Replays the exact #1315 defect: an early-return audit row reading a later local.
+
+    Also pins the false-positive side — builtins and module-level names must not
+    trip it, or the guard gets muted the first time someone hits the noise.
+    """
+    sample = tmp_path / "sample.py"
+    sample.write_text(
+        "import logging\n"
+        "SEVERITY = 'WARNING'\n"
+        "def flush(self, pending):\n"
+        "    if not pending:\n"
+        "        record_fire('x', subject_id, severity=SEVERITY,\n"
+        "                    delivery_action=str(len(pending)), delivered=False)\n"
+        "        return\n"
+        "    subject_id = ','.join(sorted(pending))\n"
+        "    record_fire('x', subject_id, severity=SEVERITY,\n"
+        "                delivery_action='immediate', delivered=True)\n"
+    )
+    tree = ast.parse(sample.read_text())
+    module_names = _module_level_names(tree)
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef))
+    bound = _names_bound_before(fn)
+
+    flagged = []
+    for call in ast.walk(fn):
+        if not isinstance(call, ast.Call) or getattr(call.func, "id", "") != "record_fire":
+            continue
+        for name in sorted(
+            {
+                n.id
+                for n in ast.walk(call)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+            }
+            - module_names
+        ):
+            first = bound.get(name)
+            if first is None or first > call.lineno:
+                flagged.append((call.lineno, name))
+
+    # The early-return read is caught; the legitimate one below it is not, and
+    # neither `str`/`len` (builtins) nor `SEVERITY`/`logging` (module level) trip.
+    assert flagged == [(5, "subject_id")]
 
 
 def test_the_coverage_guard_would_catch_an_unaudited_shared_transport_caller(tmp_path):
