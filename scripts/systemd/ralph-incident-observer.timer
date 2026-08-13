@@ -1,0 +1,15 @@
+# #1584 SHIPS INERT (UNITS_MANIFEST.tsv box=none). Activate only after the
+# schema migration has been applied and verified; see the paired service.
+[Unit]
+Description=Ralph monitoring-only incident observer, every 73 seconds (#1584)
+
+[Timer]
+# Off-boundary, near-one-minute cadence. Persistent=false deliberately avoids a
+# boot burst; checkpoint replay safely recovers rows on the next scheduled run.
+OnBootSec=73s
+OnUnitInactiveSec=73s
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
