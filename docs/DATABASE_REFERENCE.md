@@ -726,6 +726,22 @@ DROP TABLE IF EXISTS instruments_active_backup;
 
 **Key constraint:** UNIQUE(winner_id, sim_account_id) - one configuration per winner per account.
 
+### `eval_auto_transitions` - Automatic eval-take provenance (#1580)
+
+Durable workflow ledger for realtime protective eval flattens and settled-cash graduation.
+The executor creates `flattening`/`awaiting_settlement` rows before touching the broker;
+`eval_threshold_monitor.py` is the only writer allowed to move an account to
+`eval_passed`. The ledger records the exact NT snapshot and exact strategy IDs disabled
+by the pass, so a later below-target CashValue can be reconciled without enabling seats
+that were already disabled for another reason.
+
+States: `flattening`, `awaiting_settlement`, `released_below_target`, `passed`,
+`flatten_failed`, `reconciled_below_target`. Partial unique indexes permit only one
+pending attempt and one unreconciled automatic pass per account. Manual passes remain
+separate in `eval_manual_overrides` and are never automatically reversed.
+
+**Migration:** `scripts/migrate_2026-08-12_1580_eval_auto_transitions.sql`
+
 ### `live_orders` - Order history
 
 | Column | Type | Description |
