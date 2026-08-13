@@ -17,11 +17,8 @@ respecting the executor's actual instrument translation rules.
 from __future__ import annotations
 
 import importlib.util
-import io
-import sys
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import MagicMock
 
 
 def load_pma():
@@ -160,25 +157,25 @@ def test_strategy_execution_base_does_not_translate_nonpositive_micro_quantity()
         ) == "YM"
 
 
-def test_cross_check_nt_phantom_fill_uses_current_execution_instrument():
-    """A full YM strategy matches YM, while a fractional YM strategy matches MYM."""
+def test_cross_check_nt_phantom_fill_uses_persisted_execution_instrument():
+    """Historical order metadata wins over today's enabled-seat execution size."""
     m = load_pma()
     t = datetime(2026, 6, 10, 14, 0, 0)
 
     def order(sid, historical_base):
         return (sid, "Filled", None, t, "", "SimRalph-148", "YM.v.0", historical_base)
 
-    full_findings = m.cross_check_nt(
+    persisted_micro_findings = m.cross_check_nt(
         [_strat(32, "SimRalph-148", "YM.v.0", 1.0)],
-        [order(32, "MYM")], [], [_nt_exec("SimRalph-148", t, "YM 09-26")],
+        [order(32, "MYM")], [], [_nt_exec("SimRalph-148", t, "MYM 09-26")],
     )
-    assert not [f for f in full_findings if f["kind"] == "F_BUG_PHANTOM_DB_FILL"]
+    assert not [f for f in persisted_micro_findings if f["kind"] == "F_BUG_PHANTOM_DB_FILL"]
 
-    fractional_findings = m.cross_check_nt(
+    persisted_full_findings = m.cross_check_nt(
         [_strat(33, "SimRalph-148", "YM.v.0", 0.1)],
-        [order(33, "YM")], [], [_nt_exec("SimRalph-148", t, "MYM 09-26")],
+        [order(33, "YM")], [], [_nt_exec("SimRalph-148", t, "YM 09-26")],
     )
-    assert not [f for f in fractional_findings if f["kind"] == "F_BUG_PHANTOM_DB_FILL"]
+    assert not [f for f in persisted_full_findings if f["kind"] == "F_BUG_PHANTOM_DB_FILL"]
 
 
 def test_cross_check_nt_collision_does_not_suppress_race_miss():
@@ -220,51 +217,14 @@ class _FakeBrokerPosition:
         self.unrealized_pnl = 0.0
 
 
-def _mock_ct_positions(module, positions: list):
-    """Patch check_broker_orphans so it skips CrossTrade I/O and returns fake positions."""
-    import unittest.mock as mock
-
-    def patched_check_broker_orphans(strats):
-        """Inline version of check_broker_orphans with CT I/O replaced by fake positions."""
-        sid_by_acct_instr = {}
-        for s in strats:
-            sid, account = s[0], s[4]
-            key = (account, module.strategy_execution_base(s))
-            if key in sid_by_acct_instr and sid_by_acct_instr[key] != sid:
-                print(
-                    f"ALARM: effective-account collision — account={key[0]} "
-                    f"instrument={key[1]} maps to sids {sid_by_acct_instr[key]} AND {sid}; "
-                    f"orphan attribution is unreliable for this slot (#569)",
-                    flush=True,
-                )
-            sid_by_acct_instr[key] = sid
-
-        orphans = []
-        for p in positions:
-            instr_base = (p.instrument or "").split(" ")[0]
-            sid = sid_by_acct_instr.get((p.account_name, instr_base))
-            orphans.append({
-                "account": p.account_name,
-                "instrument": p.instrument,
-                "qty": p.net_pos,
-                "avg_price": p.avg_price,
-                "unrealized": p.unrealized_pnl,
-                "matched_strategy_id": sid,
-            })
-        return orphans
-
-    return patched_check_broker_orphans
-
-
 def test_broker_orphans_collision_prints_alarm(capsys):
     """ALARM is printed when two strats share the same (effective_account, base) key."""
     m = load_pma()
-    patched = _mock_ct_positions(m, [_FakeBrokerPosition("SimCT-Apex-1")])
     strats = [
         _strat(50, "SimCT-Apex-1", "NQ.v.0"),
         _strat(51, "SimCT-Apex-1", "NQ.v.0"),  # collision!
     ]
-    patched(strats)
+    m.check_broker_orphans(strats, positions=[_FakeBrokerPosition("SimCT-Apex-1")])
     captured = capsys.readouterr()
     assert "ALARM" in captured.out
     assert "effective-account collision" in captured.out
@@ -275,15 +235,14 @@ def test_broker_orphans_collision_prints_alarm(capsys):
 def test_broker_orphans_no_alarm_distinct_accounts(capsys):
     """No alarm when accounts are distinct — the common production case."""
     m = load_pma()
-    patched = _mock_ct_positions(m, [
-        _FakeBrokerPosition("SimCT-Apex-1"),
-        _FakeBrokerPosition("SimCT-Apex-2"),
-    ])
     strats = [
         _strat(60, "SimCT-Apex-1", "NQ.v.0"),
         _strat(61, "SimCT-Apex-2", "NQ.v.0"),
     ]
-    patched(strats)
+    m.check_broker_orphans(strats, positions=[
+        _FakeBrokerPosition("SimCT-Apex-1"),
+        _FakeBrokerPosition("SimCT-Apex-2"),
+    ])
     captured = capsys.readouterr()
     assert "ALARM" not in captured.out
 
@@ -291,11 +250,39 @@ def test_broker_orphans_no_alarm_distinct_accounts(capsys):
 def test_broker_orphans_no_alarm_same_account_diff_instrument(capsys):
     """No alarm when the same account runs different instruments."""
     m = load_pma()
-    patched = _mock_ct_positions(m, [])
     strats = [
         _strat(70, "SimCT-Apex-1", "NQ.v.0"),
         _strat(71, "SimCT-Apex-1", "ES.v.0"),
     ]
-    patched(strats)
+    m.check_broker_orphans(strats, positions=[])
     captured = capsys.readouterr()
     assert "ALARM" not in captured.out
+
+
+def test_broker_orphans_full_ym_and_explicit_mym_do_not_collide_or_cross_attribute(capsys):
+    """Production orphan checker keeps full YM and explicit MYM separate."""
+    m = load_pma()
+    strats = [
+        _strat(80, "SimRalph-148", "YM.v.0", 1.0),
+        _strat(81, "SimRalph-148", "MYM.v.0", 1.0),
+    ]
+    orphans = m.check_broker_orphans(strats, positions=[
+        _FakeBrokerPosition("SimRalph-148", "YM 09-26"),
+        _FakeBrokerPosition("SimRalph-148", "MYMU6"),
+    ])
+    assert [o["matched_strategy_id"] for o in orphans] == [80, 81]
+    assert "ALARM" not in capsys.readouterr().out
+
+
+def test_broker_orphans_fractional_ym_and_mym_report_true_collision(capsys):
+    """Production orphan checker alarms when fractional YM and MYM both route MYM."""
+    m = load_pma()
+    strats = [
+        _strat(82, "SimRalph-148", "YM.v.0", 0.1),
+        _strat(83, "SimRalph-148", "MYM.v.0", 1.0),
+    ]
+    orphans = m.check_broker_orphans(
+        strats, positions=[_FakeBrokerPosition("SimRalph-148", "MYM SEP26")]
+    )
+    assert orphans[0]["matched_strategy_id"] == 83
+    assert "effective-account collision" in capsys.readouterr().out

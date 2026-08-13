@@ -171,6 +171,54 @@ def test_race_fill_miss_invisible_under_raw_simname():
     assert _race_misses(findings) == []
 
 
+# ── Persisted historical contract attribution ───────────────────────────────
+
+def test_disabled_fractional_ym_persisted_mym_order_matches_nt_fill():
+    """A disabled historical micro order is not rewritten to today's YM config."""
+    m = load_post_market_audit_module()
+    t = datetime(2026, 6, 10, 14, 0, 0)
+    historical_order = (701, "Filled", None, t, "", "SimRalph-148", "MYM SEP26", "MYM")
+    findings = m.cross_check_nt(
+        strats=[],
+        orders=[historical_order],
+        positions=[],
+        nt_execs=[_nt_exec("SimRalph-148", t, instr="MYMU6")],
+    )
+    assert _phantoms(findings) == [], _phantoms(findings)
+
+
+def test_unmatched_persisted_mym_execution_attributes_historical_sid():
+    """RACE_FILL_MISS uses historical MYM metadata even after the seat is disabled."""
+    m = load_post_market_audit_module()
+    order_time = datetime(2026, 6, 10, 14, 0, 0)
+    exec_time = datetime(2026, 6, 10, 14, 2, 0)
+    historical_order = (702, "Rejected", None, order_time, "", "SimRalph-148", "MYM SEP26", "MYM")
+    findings = m.cross_check_nt(
+        strats=[],
+        orders=[historical_order],
+        positions=[],
+        nt_execs=[_nt_exec("SimRalph-148", exec_time, instr="MYM SEP26")],
+    )
+    misses = _race_misses(findings)
+    assert len(misses) == 1 and misses[0]["strategy_id"] == 702, misses
+
+
+def test_persisted_order_contract_wins_over_current_strategy_size():
+    """Changing a currently enabled YM seat cannot rewrite yesterday's MYM order."""
+    m = load_post_market_audit_module()
+    t = datetime(2026, 6, 10, 14, 0, 0)
+    # Today's full-size YM configuration differs from yesterday's persisted MYM order.
+    current_strat = _strat("SimRalph-148", sid=703, instr="YM.v.0")
+    historical_order = (703, "Filled", None, t, "", "SimRalph-148", "MYM SEP26", "MYM")
+    findings = m.cross_check_nt(
+        strats=[current_strat],
+        orders=[historical_order],
+        positions=[],
+        nt_execs=[_nt_exec("SimRalph-148", t, instr="MYM SEP26")],
+    )
+    assert _phantoms(findings) == [], _phantoms(findings)
+
+
 # ── Producer-side SQL fix (pins the actual change in CI) ─────────────────────
 
 def test_load_live_data_select_uses_coalesce_broker_account():
@@ -204,5 +252,14 @@ def test_load_live_data_select_positional_contract():
     ), "COALESCE effective-account moved off field [4] (must follow w.parameters::text) — #563"
     assert re.search(r"ls\.session_end,\s*ls\.trading_days,\s*sa\.role,\s*ls\.max_positions", src), \
         "sa.role no longer immediately before ls.max_positions — strats carve-out assumption broken"
-    assert "strats.append(tuple(r[:13]))" in src, \
+    assert "strats.append(tuple(r[:16]))" in src, \
         "strats tuple must retain role + max_positions for #895 position-window model"
+    for table_alias in ("lo", "lp"):
+        assert re.search(
+            rf"COALESCE\(NULLIF\(BTRIM\({table_alias}\.contract_symbol\), ''\), w\.instrument_id\) AS instrument_id",
+            src,
+        ), f"{table_alias}.contract_symbol must precede mutable winner instrument metadata"
+        assert re.search(
+            rf"SPLIT_PART\(COALESCE\(NULLIF\(BTRIM\({table_alias}\.contract_symbol\), ''\), w\.instrument_id\), ' ', 1\)",
+            src,
+        ), f"{table_alias}.contract_symbol root normalization moved or was removed"

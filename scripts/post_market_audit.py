@@ -84,7 +84,27 @@ def strategy_execution_base(strategy) -> str:
             mini_qty = 0
         if mini_qty > 0:
             execution_instrument = MINI_INSTRUMENT_MAP[instrument_id]
-    return str(execution_instrument).split(".")[0]
+    return _instrument_contract_root(execution_instrument)
+
+
+def _instrument_contract_root(value) -> str:
+    """Normalize persisted IDs and NinjaTrader contract strings to a root.
+
+    The executor stores the contract it actually submitted, which may be a
+    Ralph ID (``MYM.v.0``), a spaced NinjaTrader contract (``MYM SEP26`` or
+    ``YM 09-26``), or the compact NinjaTrader form (``MYMU6``).  Keep this
+    normalization at the audit boundary so historical routing remains stable
+    when a winner or live-strategy configuration is subsequently edited.
+    """
+    if value is None:
+        return ""
+    symbol = str(value).strip().split()[0] if str(value).strip() else ""
+    if not symbol:
+        return ""
+    symbol = symbol.split(".")[0].upper()
+    # Compact NT symbols append the one-letter futures month code and one or
+    # two year digits (MYMU6, MESZ26).  Spaced contracts were reduced above.
+    return re.sub(r"[FGHJKMNQUVXZ]\d{1,2}$", "", symbol)
 
 # Absolute upper bound on the COMPOUND-coincidence window (#683). The mapping /
 # timing tolerance scales as 3×base_tf, which is correct for PAIRING a drifted
@@ -586,8 +606,11 @@ def load_live_data(db, target_date):
                EXTRACT(EPOCH FROM (lp.closed_at - lp.opened_at)) as duration_secs,
                COALESCE(lp.entry_suspect, FALSE) AS entry_suspect,
                COALESCE(sa.broker_account_name, sa.name) AS effective_account,
-               w.instrument_id,
-               split_part(w.instrument_id, '.', 1) AS instrument_base
+               COALESCE(NULLIF(BTRIM(lp.contract_symbol), ''), w.instrument_id) AS instrument_id,
+               UPPER(REGEXP_REPLACE(
+                   SPLIT_PART(COALESCE(NULLIF(BTRIM(lp.contract_symbol), ''), w.instrument_id), ' ', 1),
+                   '(\\..*|[FGHJKMNQUVXZ][0-9]{1,2})$', '', 'i'
+               )) AS instrument_base
         FROM live_positions lp
         LEFT JOIN live_strategies ls ON lp.live_strategy_id = ls.id
         LEFT JOIN winners w ON ls.winner_id = w.id
@@ -599,8 +622,11 @@ def load_live_data(db, target_date):
     orders = db.execute(text("""
         SELECT lo.live_strategy_id, lo.status, lo.error_message, lo.created_at, lo.signal_reason,
                COALESCE(sa.broker_account_name, sa.name) AS effective_account,
-               w.instrument_id,
-               split_part(w.instrument_id, '.', 1) AS instrument_base
+               COALESCE(NULLIF(BTRIM(lo.contract_symbol), ''), w.instrument_id) AS instrument_id,
+               UPPER(REGEXP_REPLACE(
+                   SPLIT_PART(COALESCE(NULLIF(BTRIM(lo.contract_symbol), ''), w.instrument_id), ' ', 1),
+                   '(\\..*|[FGHJKMNQUVXZ][0-9]{1,2})$', '', 'i'
+               )) AS instrument_base
         FROM live_orders lo
         LEFT JOIN live_strategies ls ON lo.live_strategy_id = ls.id
         LEFT JOIN winners w ON ls.winner_id = w.id
@@ -2709,7 +2735,7 @@ def detect_contract_roll_days(target_date: date, instruments: list) -> list:
     return rolls
 
 
-def check_broker_orphans(strats) -> list:
+def check_broker_orphans(strats, positions=None) -> list:
     """V4.1.16: Live CrossTrade /positions check.
 
     Returns a list of dicts describing positions present at the broker but
@@ -2717,25 +2743,26 @@ def check_broker_orphans(strats) -> list:
     F-2 orphans (broker holds, Ralph thinks closed). The 2026-04-22 incident:
     4 such positions across SimRalph-2/8, SimCT-MFFU-1, SimCT-Lucid-1.
     """
-    try:
-        import asyncio
-        from src.crosstrade.client import CrossTradeClient
-        from src.crosstrade.trading import CrossTradeTrader
-        from src.crosstrade.auth import CrossTradeAuth
-        from dotenv import load_dotenv
-        load_dotenv()
-        client = CrossTradeClient(CrossTradeAuth())
-        trader = CrossTradeTrader(client)
+    if positions is None:
+        try:
+            import asyncio
+            from src.crosstrade.client import CrossTradeClient
+            from src.crosstrade.trading import CrossTradeTrader
+            from src.crosstrade.auth import CrossTradeAuth
+            from dotenv import load_dotenv
+            load_dotenv()
+            client = CrossTradeClient(CrossTradeAuth())
+            trader = CrossTradeTrader(client)
 
-        async def _fetch():
-            try:
-                return await trader.get_positions()
-            finally:
-                await client.close()
+            async def _fetch():
+                try:
+                    return await trader.get_positions()
+                finally:
+                    await client.close()
 
-        positions = asyncio.run(_fetch())
-    except Exception as e:
-        return [{"__error__": str(e)[:200]}]
+            positions = asyncio.run(_fetch())
+        except Exception as e:
+            return [{"__error__": str(e)[:200]}]
 
     # account+actual execution base → strategy id.
     # Alarm loudly if two strategies share the same (effective_account, base) key — the
@@ -2757,7 +2784,7 @@ def check_broker_orphans(strats) -> list:
 
     orphans = []
     for p in positions:
-        instr_base = (p.instrument or "").split(" ")[0]
+        instr_base = _instrument_contract_root(p.instrument)
         sid = sid_by_acct_instr.get((p.account_name, instr_base))
         orphans.append({
             "account": p.account_name,
@@ -2993,8 +3020,8 @@ def _activity_account_base(row, account_idx: int, instrument_idx: int, base_idx:
         except (IndexError, TypeError):
             instrument_id = None
         if instrument_id:
-            base = str(instrument_id).split(".")[0]
-    return account, base
+            base = instrument_id
+    return account, _instrument_contract_root(base)
 
 
 def _order_expected_side(order) -> str | None:
@@ -3073,7 +3100,7 @@ def cross_check_nt(strats, orders, positions, nt_execs, nt_csv_coverage_max_ts=N
     # Build NT exec index by (account, base_instrument) → list[ts]
     by_acct_instr = defaultdict(list)
     for e in nt_execs:
-        base = e["instrument"].split(" ")[0]
+        base = _instrument_contract_root(e["instrument"])
         by_acct_instr[(e["account"], base)].append(e)
 
     # sid → effective broker account (field [4] is already COALESCE(broker_account_name,
@@ -3145,7 +3172,10 @@ def cross_check_nt(strats, orders, positions, nt_execs, nt_csv_coverage_max_ts=N
             continue
         # Find strategy instrument
         strat = next((s for s in strats if s[0] == sid), None)
-        base = strategy_execution_base(strat) if strat else meta_base
+        # The order's contract symbol records what was actually submitted.
+        # A currently-enabled seat may have since changed contract size, so it
+        # must not rewrite this historical expected instrument.
+        base = meta_base or strategy_execution_base(strat)
         if not base:
             continue
         # Look for any NT exec on the actual execution instrument within ±30s.
