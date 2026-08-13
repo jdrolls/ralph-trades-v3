@@ -2,7 +2,7 @@
   "runtime_role": "ralph",
   "description": "Tables the ralph runtime role reads or writes. Checked by scripts/check_runtime_privileges.ts. Each runtime SQL path must declare its exact table privileges; do not list DELETE/TRUNCATE unless a reviewed runtime path requires them.",
   "required_table_privileges": [
-    { "table": "alert_fires", "privileges": ["SELECT"] },
+    { "table": "alert_fires", "privileges": ["SELECT", "INSERT"] },
     { "table": "incidents", "privileges": ["SELECT", "INSERT", "UPDATE"] },
     { "table": "alert_observations", "privileges": ["SELECT", "INSERT"] },
     { "table": "incident_intake_checkpoints", "privileges": ["SELECT", "INSERT", "UPDATE"] },

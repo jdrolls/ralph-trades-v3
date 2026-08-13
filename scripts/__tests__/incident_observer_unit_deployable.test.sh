@@ -63,7 +63,10 @@ grep -Fq 'sudo -n -u postgres psql -h 127.0.0.1 -d ralph -v ON_ERROR_STOP=1 -f s
 grep -Fq 'sudo -n -u postgres psql -h 127.0.0.1 -d ralph -v ON_ERROR_STOP=1 -f scripts/migrate_2026-08-13_incident_observer.sql' "$MIGRATION" || fail "migration must document its administrative postgres invocation"
 grep -q "current_user <> 'postgres'" "$MIGRATION" || fail "migration must reject the runtime role before DDL"
 grep -q "pg_has_role('ralph', 'postgres', 'MEMBER')" "$MIGRATION" || fail "migration must reject ralph membership in the owner role"
+grep -Fq 'GRANT SELECT, INSERT ON TABLE alert_fires TO ralph;' "$MIGRATION" || fail "migration must preserve notify writer and observer reader access"
+grep -Fq 'GRANT USAGE ON SEQUENCE alert_fires_id_seq TO ralph;' "$MIGRATION" || fail "migration must grant notify serial allocation without sequence read/update"
+grep -Fq '{ "table": "alert_fires", "privileges": ["SELECT", "INSERT"] }' "$REPO_ROOT/scripts/runtime_privilege_manifest.json" || fail "runtime manifest must declare alert_fires reader/writer access"
 grep -q 'systemctl --user daemon-reload && systemctl --user enable --now ralph-incident-observer.timer' "$SERVICE" || fail "service must provide explicit manual activation command"
-ok "timer remains inert pending owner-only schema-first manual activation"
+ok "timer remains inert pending owner-only schema-first activation and alert ledger grants"
 
 printf 'PASS\n'

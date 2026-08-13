@@ -219,7 +219,8 @@ CREATE TABLE IF NOT EXISTS incident_intake_runs (
 
 -- Runtime access is intentionally narrower than table ownership. The observer
 -- only projects monitoring evidence: it may not delete, truncate, or alter any
--- source or lifecycle table. UUID primary keys require no sequence grants.
+-- source or lifecycle table. Lifecycle UUID primary keys require no sequence
+-- grants; the existing alert_fires bigserial writer is granted separately.
 REVOKE ALL PRIVILEGES ON TABLE
   alert_fires,
   incidents,
@@ -233,7 +234,13 @@ REVOKE ALL PRIVILEGES ON TABLE
   incident_intake_runs
 FROM PUBLIC;
 
-GRANT SELECT ON TABLE alert_fires TO ralph;
+-- notify.write_alert_fire() appends to this source ledger while the observer
+-- reads it. Keep the runtime role append/read-only: bigint serial allocation
+-- needs sequence USAGE, but never sequence SELECT or UPDATE.
+REVOKE ALL PRIVILEGES ON TABLE alert_fires FROM ralph;
+REVOKE ALL PRIVILEGES ON SEQUENCE alert_fires_id_seq FROM PUBLIC, ralph;
+GRANT SELECT, INSERT ON TABLE alert_fires TO ralph;
+GRANT USAGE ON SEQUENCE alert_fires_id_seq TO ralph;
 GRANT SELECT, INSERT, UPDATE ON TABLE incidents TO ralph;
 GRANT SELECT, INSERT ON TABLE alert_observations TO ralph;
 GRANT SELECT, INSERT, UPDATE ON TABLE incident_intake_checkpoints TO ralph;

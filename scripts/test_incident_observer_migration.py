@@ -26,6 +26,7 @@ SCRIPTS = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS.parent
 MIGRATION = SCRIPTS / "migrate_2026-08-13_incident_observer.sql"
 OBSERVER = SCRIPTS / "incident_observer.py"
+PRIVILEGE_MANIFEST = SCRIPTS / "runtime_privilege_manifest.json"
 PUBLISHED_PORT = "55432"  # Explicit, owned test loopback port; never host 5432.
 
 
@@ -90,6 +91,60 @@ def observer_environment() -> dict[str, str]:
         "POSTGRES_PASSWORD": "",
         "POSTGRES_DB": "postgres",
     }
+
+
+def assert_alert_fires_manifest_contract() -> None:
+    """Keep the runtime checker aligned with notify's append/read SQL paths."""
+    try:
+        manifest = json.loads(PRIVILEGE_MANIFEST.read_text())
+        entries = manifest["required_table_privileges"]
+    except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise AssertionError(f"invalid runtime privilege manifest: {exc}") from exc
+    if not isinstance(entries, list):
+        raise AssertionError("runtime privilege manifest required_table_privileges must be a list")
+    alert_fires = [
+        entry for entry in entries
+        if isinstance(entry, dict) and entry.get("table") == "alert_fires"
+    ]
+    if alert_fires != [{"table": "alert_fires", "privileges": ["SELECT", "INSERT"]}]:
+        raise AssertionError(
+            "runtime privilege manifest must declare alert_fires SELECT and INSERT "
+            f"for notify writer plus observer reader, got {alert_fires!r}"
+        )
+
+
+def run_notify_writer() -> bool:
+    """Exercise notify.write_alert_fire via its real runtime DB environment."""
+    program = f"""
+import json
+import sys
+sys.path.insert(0, {str(SCRIPTS)!r})
+from notify import write_alert_fire
+written = write_alert_fire(
+    alert_type="incident_observer_privilege_probe",
+    subject_id="MNQ",
+    severity="CRITICAL",
+    delivery_action="immediate",
+    delivered=False,
+    source="incident-observer-privilege-probe",
+    message_hash="0" * 64,
+    payload={{"probe": "notify.write_alert_fire"}},
+)
+print(json.dumps({{"written": written}}))
+"""
+    result = subprocess.run(
+        [observer_python(), "-c", program], env=observer_environment(), text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    if result.returncode:
+        raise AssertionError(f"notify writer failed rc={result.returncode}: {result.stderr.strip()}")
+    try:
+        output = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"notify writer did not emit JSON: {result.stdout!r}") from exc
+    if output != {"written": True}:
+        raise AssertionError(f"notify writer reported failure: {output!r}; stderr={result.stderr.strip()}")
+    return True
 
 
 def run_observer() -> dict[str, int]:
@@ -233,10 +288,28 @@ def main() -> int:
         if target.stdout.strip() != "postgres|5432":
             raise AssertionError("refusing DDL: target is not the owned ephemeral postgres database")
 
+        assert_alert_fires_manifest_contract()
+
         role = psql(container, "CREATE ROLE ralph LOGIN;")
         if role.returncode:
             raise AssertionError(f"ralph role setup failed: {role.stderr.strip()}")
-        dependency = psql(container, "CREATE TABLE alert_fires (id bigint PRIMARY KEY, fired_at timestamptz NOT NULL, payload jsonb);")
+        # Match the production V5.3 ledger, including the serial sequence the
+        # notify writer advances, rather than using a three-column read proxy.
+        dependency = psql(
+            container,
+            "CREATE TABLE alert_fires ("
+            "id bigserial PRIMARY KEY, "
+            "alert_type text NOT NULL, "
+            "subject_id text NOT NULL, "
+            "severity text NOT NULL, "
+            "fired_at timestamptz NOT NULL DEFAULT now(), "
+            "delivery_action text NOT NULL, "
+            "delivered boolean NOT NULL, "
+            "source text NOT NULL, "
+            "message_hash text, "
+            "payload jsonb"
+            ");",
+        )
         if dependency.returncode:
             raise AssertionError(f"alert_fires setup failed: {dependency.stderr.strip()}")
         migration_sql = MIGRATION.read_text()
@@ -264,7 +337,7 @@ def main() -> int:
 
         assert_sql(
             container,
-            "SELECT has_table_privilege('ralph', 'alert_fires', 'SELECT') AND "
+            "SELECT has_table_privilege('ralph', 'alert_fires', 'SELECT,INSERT') AND "
             "has_table_privilege('ralph', 'incidents', 'SELECT,INSERT,UPDATE') AND "
             "has_table_privilege('ralph', 'alert_observations', 'SELECT,INSERT') AND "
             "has_table_privilege('ralph', 'incident_intake_checkpoints', 'SELECT,INSERT,UPDATE') AND "
@@ -272,6 +345,22 @@ def main() -> int:
             "has_table_privilege('ralph', 'consequential_actions', 'SELECT,INSERT') AND "
             "has_table_privilege('ralph', 'incident_verification_evidence', 'SELECT,INSERT') AND "
             "has_table_privilege('ralph', 'incident_intake_runs', 'INSERT');",
+            "t",
+        )
+        assert_sql(
+            container,
+            "SELECT NOT has_table_privilege('ralph', 'alert_fires', 'UPDATE') AND "
+            "NOT has_table_privilege('ralph', 'alert_fires', 'DELETE') AND "
+            "NOT has_table_privilege('ralph', 'alert_fires', 'TRUNCATE') AND "
+            "NOT has_table_privilege('ralph', 'alert_fires', 'REFERENCES') AND "
+            "NOT has_table_privilege('ralph', 'alert_fires', 'TRIGGER') AND "
+            "(SELECT relowner <> 'ralph'::regrole FROM pg_class WHERE oid = 'alert_fires'::regclass) AND "
+            "has_sequence_privilege('ralph', 'alert_fires_id_seq', 'USAGE') AND "
+            "NOT has_sequence_privilege('ralph', 'alert_fires_id_seq', 'SELECT') AND "
+            "NOT has_sequence_privilege('ralph', 'alert_fires_id_seq', 'UPDATE') AND "
+            "NOT has_sequence_privilege('public', 'alert_fires_id_seq', 'USAGE') AND "
+            "NOT has_sequence_privilege('public', 'alert_fires_id_seq', 'SELECT') AND "
+            "NOT has_sequence_privilege('public', 'alert_fires_id_seq', 'UPDATE');",
             "t",
         )
         assert_sql(
@@ -284,6 +373,30 @@ def main() -> int:
         )
         must_fail(container, "DELETE FROM incidents;", "ralph DELETE privilege", user="ralph")
         must_fail(container, "TRUNCATE incidents;", "ralph TRUNCATE privilege", user="ralph")
+
+        # Prove the production writer's INSERT/default-nextval path works as
+        # ralph, then reset only the owned fixture before deterministic replay.
+        print(f"[NOTIFY PYTHON] {observer_python()} via 127.0.0.1:{PUBLISHED_PORT}")
+        run_notify_writer()
+        assert_sql(
+            container,
+            "SELECT count(*) FROM alert_fires WHERE "
+            "id = 1 AND alert_type = 'incident_observer_privilege_probe' AND "
+            "subject_id = 'MNQ' AND severity = 'CRITICAL' AND fired_at IS NOT NULL AND "
+            "delivery_action = 'immediate' AND delivered = false AND "
+            "source = 'incident-observer-privilege-probe' AND "
+            "message_hash = repeat('0', 64) AND "
+            "payload = '{\"probe\": \"notify.write_alert_fire\"}'::jsonb;",
+            "1",
+        )
+        reset_probe = psql(
+            container,
+            "DELETE FROM alert_fires WHERE source = 'incident-observer-privilege-probe'; "
+            "ALTER SEQUENCE alert_fires_id_seq RESTART WITH 1;",
+        )
+        if reset_probe.returncode:
+            raise AssertionError(f"notify writer probe cleanup failed: {reset_probe.stderr.strip()}")
+        assert_sql(container, "SELECT count(*) FROM alert_fires;", "0")
 
         assert_sql(
             container,
@@ -367,10 +480,10 @@ def main() -> int:
         valid_json = json.dumps(valid)
         seed_sql = "\n".join(
             [
-                "INSERT INTO alert_fires (id, fired_at, payload) VALUES (1, now(), NULL);",
-                f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (2, now(), '{json.dumps(invalid)}'::jsonb);",
-                f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (3, now(), '{valid_json}'::jsonb);",
-                f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (4, now(), '{json.dumps(same_incident_second)}'::jsonb);",
+                "INSERT INTO alert_fires (id,alert_type,subject_id,severity,fired_at,delivery_action,delivered,source,payload) VALUES (1,'test','MNQ','CRITICAL',now(),'immediate',false,'incident-observer-test',NULL);",
+                f"INSERT INTO alert_fires (id,alert_type,subject_id,severity,fired_at,delivery_action,delivered,source,payload) VALUES (2,'test','MNQ','CRITICAL',now(),'immediate',false,'incident-observer-test','{json.dumps(invalid)}'::jsonb);",
+                f"INSERT INTO alert_fires (id,alert_type,subject_id,severity,fired_at,delivery_action,delivered,source,payload) VALUES (3,'test','MNQ','CRITICAL',now(),'immediate',false,'incident-observer-test','{valid_json}'::jsonb);",
+                f"INSERT INTO alert_fires (id,alert_type,subject_id,severity,fired_at,delivery_action,delivered,source,payload) VALUES (4,'test','MNQ','CRITICAL',now(),'immediate',false,'incident-observer-test','{json.dumps(same_incident_second)}'::jsonb);",
             ]
         )
         seeded = psql(container, seed_sql)
@@ -466,7 +579,7 @@ def main() -> int:
         if fail_trigger.returncode:
             raise AssertionError(f"failure trigger setup failed: {fail_trigger.stderr.strip()}")
         next_event = envelope("10000000-0000-4000-8000-000000000101", "archetype_verify_completed")
-        next_seed = psql(container, f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (5, now(), '{json.dumps(next_event)}'::jsonb);")
+        next_seed = psql(container, f"INSERT INTO alert_fires (id,alert_type,subject_id,severity,fired_at,delivery_action,delivered,source,payload) VALUES (5,'test','MNQ','CRITICAL',now(),'immediate',false,'incident-observer-test','{json.dumps(next_event)}'::jsonb);")
         if next_seed.returncode:
             raise AssertionError(f"concurrency seed failed: {next_seed.stderr.strip()}")
         failed_replay = subprocess.run([observer_python(), str(OBSERVER)], env=observer_environment(), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
@@ -511,9 +624,9 @@ def main() -> int:
             container,
             "\n".join(
                 [
-                    f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (6, now(), '{json.dumps(daily)}'::jsonb);",
-                    f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (7, now(), '{json.dumps(unknown_collision)}'::jsonb);",
-                    f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (8, now(), '{json.dumps(heartbeat_collision)}'::jsonb);",
+                    f"INSERT INTO alert_fires (id,alert_type,subject_id,severity,fired_at,delivery_action,delivered,source,payload) VALUES (6,'test','MNQ','CRITICAL',now(),'immediate',false,'incident-observer-test','{json.dumps(daily)}'::jsonb);",
+                    f"INSERT INTO alert_fires (id,alert_type,subject_id,severity,fired_at,delivery_action,delivered,source,payload) VALUES (7,'test','MNQ','CRITICAL',now(),'immediate',false,'incident-observer-test','{json.dumps(unknown_collision)}'::jsonb);",
+                    f"INSERT INTO alert_fires (id,alert_type,subject_id,severity,fired_at,delivery_action,delivered,source,payload) VALUES (8,'test','MNQ','CRITICAL',now(),'immediate',false,'incident-observer-test','{json.dumps(heartbeat_collision)}'::jsonb);",
                 ]
             ),
         )
@@ -553,8 +666,8 @@ def main() -> int:
         )
         duplicate_seed = psql(
             container,
-            "INSERT INTO alert_fires (id, fired_at, payload) VALUES "
-            f"(9, now(), '{json.dumps(duplicate_delivery)}'::jsonb);",
+            "INSERT INTO alert_fires (id,alert_type,subject_id,severity,fired_at,delivery_action,delivered,source,payload) VALUES "
+            f"(9,'test','MNQ','CRITICAL',now(),'immediate',false,'incident-observer-test','{json.dumps(duplicate_delivery)}'::jsonb);",
         )
         if duplicate_seed.returncode:
             raise AssertionError(f"duplicate-delivery seed failed: {duplicate_seed.stderr.strip()}")
@@ -595,8 +708,8 @@ def main() -> int:
             container,
             "\n".join(
                 [
-                    f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (10, now(), '{json.dumps(malformed_timestamp)}'::jsonb);",
-                    f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (11, now(), '{json.dumps(valid_after_poison)}'::jsonb);",
+                    f"INSERT INTO alert_fires (id,alert_type,subject_id,severity,fired_at,delivery_action,delivered,source,payload) VALUES (10,'test','MNQ','CRITICAL',now(),'immediate',false,'incident-observer-test','{json.dumps(malformed_timestamp)}'::jsonb);",
+                    f"INSERT INTO alert_fires (id,alert_type,subject_id,severity,fired_at,delivery_action,delivered,source,payload) VALUES (11,'test','MNQ','CRITICAL',now(),'immediate',false,'incident-observer-test','{json.dumps(valid_after_poison)}'::jsonb);",
                 ]
             ),
         )
