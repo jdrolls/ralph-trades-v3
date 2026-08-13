@@ -105,6 +105,14 @@ done
 
 [ -n "$SOURCE" ] || fail "--source is required"
 
+# Direct sink callers may supply a serialized envelope, so apply the same
+# credential-key redaction before either message-composition path can render it.
+if [ -n "$ENVELOPE" ]; then
+    ENVELOPE=$(printf '%s' "$ENVELOPE" | sed -E \
+        -e 's/("?(authorization|cookie|passwd|password|token|api[_-]?key|apikey|secret|bearer)"?[[:space:]]*:[[:space:]]*)"[^"]*"/\1"[redacted]"/gI') \
+        || fail "could not scrub alert envelope"
+fi
+
 # A test run must never publish to the production channel (issue #1549).
 #
 # notify() shells out to this sink as a REAL subprocess, so any pytest test that
