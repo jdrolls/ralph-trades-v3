@@ -33,6 +33,7 @@ import pandas as pd
 import pytz
 from sqlalchemy import bindparam, text
 
+from src.config import MINI_INSTRUMENT_MAP
 from src.database.connection import SyncSessionLocal
 import execution_fidelity_evidence as fidelity_evidence
 from single_frame_price_sanity import (
@@ -52,6 +53,72 @@ MT = pytz.timezone("America/Denver")  # Issue #312 — MT-local civil-day window
 RESAMPLE_AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
 TF_OFFSET = {"1m": "1min", "2m": "2min", "5m": "5min", "10m": "10min", "15m": "15min", "30m": "30min", "60m": "60min"}
 TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
+
+
+def strategy_execution_base(strategy) -> str:
+    """Return the broker instrument root this current strategy actually trades.
+
+    This positional-row helper mirrors executor hydration and dispatch.  The
+    executor hydrates ``float(row.contract_size or 1.0)``; therefore absent,
+    None, and falsy numeric sizes execute as one full contract.  Fractional
+    mapped instruments route to their micro only if their rounded micro
+    quantity is positive.  Every other path must have a positive ``int(size)``
+    dispatch quantity to own an audit slot.
+    """
+    try:
+        instrument_id = strategy[2]
+    except (IndexError, TypeError):
+        return ""
+    if not instrument_id:
+        return ""
+    try:
+        raw_contract_size = strategy[5]
+    except (IndexError, TypeError):
+        raw_contract_size = None
+    try:
+        contract_size = float(raw_contract_size or 1.0)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    if not math.isfinite(contract_size):
+        return ""
+
+    execution_instrument = instrument_id
+    if instrument_id in MINI_INSTRUMENT_MAP and contract_size < 1.0:
+        try:
+            mini_qty = int(round(contract_size * 10))
+        except (ValueError, OverflowError):
+            return ""
+        if mini_qty <= 0:
+            return ""
+        execution_instrument = MINI_INSTRUMENT_MAP[instrument_id]
+    else:
+        try:
+            dispatch_qty = int(contract_size)
+        except (ValueError, OverflowError):
+            return ""
+        if dispatch_qty <= 0:
+            return ""
+    return _instrument_contract_root(execution_instrument)
+
+
+def _instrument_contract_root(value) -> str:
+    """Normalize persisted IDs and NinjaTrader contract strings to a root.
+
+    The executor stores the contract it actually submitted, which may be a
+    Ralph ID (``MYM.v.0``), a spaced NinjaTrader contract (``MYM SEP26`` or
+    ``YM 09-26``), or the compact NinjaTrader form (``MYMU6``).  Keep this
+    normalization at the audit boundary so historical routing remains stable
+    when a winner or live-strategy configuration is subsequently edited.
+    """
+    if value is None:
+        return ""
+    symbol = str(value).strip().split()[0] if str(value).strip() else ""
+    if not symbol:
+        return ""
+    symbol = symbol.split(".")[0].upper()
+    # Compact NT symbols append the one-letter futures month code and one or
+    # two year digits (MYMU6, MESZ26).  Spaced contracts were reduced above.
+    return re.sub(r"[FGHJKMNQUVXZ]\d{1,2}$", "", symbol)
 
 # Absolute upper bound on the COMPOUND-coincidence window (#683). The mapping /
 # timing tolerance scales as 3×base_tf, which is correct for PAIRING a drifted
@@ -553,8 +620,11 @@ def load_live_data(db, target_date):
                EXTRACT(EPOCH FROM (lp.closed_at - lp.opened_at)) as duration_secs,
                COALESCE(lp.entry_suspect, FALSE) AS entry_suspect,
                COALESCE(sa.broker_account_name, sa.name) AS effective_account,
-               w.instrument_id,
-               split_part(w.instrument_id, '.', 1) AS instrument_base
+               COALESCE(NULLIF(BTRIM(lp.contract_symbol), ''), w.instrument_id) AS instrument_id,
+               UPPER(REGEXP_REPLACE(
+                   SPLIT_PART(COALESCE(NULLIF(BTRIM(lp.contract_symbol), ''), w.instrument_id), ' ', 1),
+                   '(\\..*|[FGHJKMNQUVXZ][0-9]{1,2})$', '', 'i'
+               )) AS instrument_base
         FROM live_positions lp
         LEFT JOIN live_strategies ls ON lp.live_strategy_id = ls.id
         LEFT JOIN winners w ON ls.winner_id = w.id
@@ -566,8 +636,11 @@ def load_live_data(db, target_date):
     orders = db.execute(text("""
         SELECT lo.live_strategy_id, lo.status, lo.error_message, lo.created_at, lo.signal_reason,
                COALESCE(sa.broker_account_name, sa.name) AS effective_account,
-               w.instrument_id,
-               split_part(w.instrument_id, '.', 1) AS instrument_base
+               COALESCE(NULLIF(BTRIM(lo.contract_symbol), ''), w.instrument_id) AS instrument_id,
+               UPPER(REGEXP_REPLACE(
+                   SPLIT_PART(COALESCE(NULLIF(BTRIM(lo.contract_symbol), ''), w.instrument_id), ' ', 1),
+                   '(\\..*|[FGHJKMNQUVXZ][0-9]{1,2})$', '', 'i'
+               )) AS instrument_base
         FROM live_orders lo
         LEFT JOIN live_strategies ls ON lo.live_strategy_id = ls.id
         LEFT JOIN winners w ON ls.winner_id = w.id
@@ -2676,7 +2749,7 @@ def detect_contract_roll_days(target_date: date, instruments: list) -> list:
     return rolls
 
 
-def check_broker_orphans(strats) -> list:
+def check_broker_orphans(strats, positions=None) -> list:
     """V4.1.16: Live CrossTrade /positions check.
 
     Returns a list of dicts describing positions present at the broker but
@@ -2684,48 +2757,50 @@ def check_broker_orphans(strats) -> list:
     F-2 orphans (broker holds, Ralph thinks closed). The 2026-04-22 incident:
     4 such positions across SimRalph-2/8, SimCT-MFFU-1, SimCT-Lucid-1.
     """
-    try:
-        import asyncio
-        from src.crosstrade.client import CrossTradeClient
-        from src.crosstrade.trading import CrossTradeTrader
-        from src.crosstrade.auth import CrossTradeAuth
-        from dotenv import load_dotenv
-        load_dotenv()
-        client = CrossTradeClient(CrossTradeAuth())
-        trader = CrossTradeTrader(client)
+    if positions is None:
+        try:
+            import asyncio
+            from src.crosstrade.client import CrossTradeClient
+            from src.crosstrade.trading import CrossTradeTrader
+            from src.crosstrade.auth import CrossTradeAuth
+            from dotenv import load_dotenv
+            load_dotenv()
+            client = CrossTradeClient(CrossTradeAuth())
+            trader = CrossTradeTrader(client)
 
-        async def _fetch():
-            try:
-                return await trader.get_positions()
-            finally:
-                await client.close()
+            async def _fetch():
+                try:
+                    return await trader.get_positions()
+                finally:
+                    await client.close()
 
-        positions = asyncio.run(_fetch())
-    except Exception as e:
-        return [{"__error__": str(e)[:200]}]
+            positions = asyncio.run(_fetch())
+        except Exception as e:
+            return [{"__error__": str(e)[:200]}]
 
-    # account+base → strategy id, plus mini equivalents (RTY → M2K when contract_size<1).
+    # account+actual execution base → strategy id.
     # Alarm loudly if two strategies share the same (effective_account, base) key — the
-    # collision surface is empty in prod today but a future duplicate broker_account_name
-    # row would silently cross-attribute or suppress orphan findings (issue #569).
+    # detector guards true duplicate execution slots: they silently
+    # cross-attribute or suppress orphan findings (issue #569).
     sid_by_acct_instr = {}
-    MINI = {"RTY": "M2K", "NQ": "MNQ", "ES": "MES", "YM": "MYM"}
     for s in strats:
-        sid, _stype, instr, _params, account = s[0], s[1], s[2], s[3], s[4]
-        base = instr.split(".")[0]
-        for key in [(account, base)] + ([(account, MINI[base])] if base in MINI else []):
-            if key in sid_by_acct_instr and sid_by_acct_instr[key] != sid:
-                print(
-                    f"ALARM: effective-account collision — account={key[0]} "
-                    f"instrument={key[1]} maps to sids {sid_by_acct_instr[key]} AND {sid}; "
-                    f"orphan attribution is unreliable for this slot (#569)",
-                    flush=True,
-                )
-            sid_by_acct_instr[key] = sid
+        sid, account = s[0], s[4]
+        base = strategy_execution_base(s)
+        if not base:
+            continue
+        key = (account, base)
+        if key in sid_by_acct_instr and sid_by_acct_instr[key] != sid:
+            print(
+                f"ALARM: effective-account collision — account={key[0]} "
+                f"instrument={key[1]} maps to sids {sid_by_acct_instr[key]} AND {sid}; "
+                f"orphan attribution is unreliable for this slot (#569)",
+                flush=True,
+            )
+        sid_by_acct_instr[key] = sid
 
     orphans = []
     for p in positions:
-        instr_base = (p.instrument or "").split(" ")[0]
+        instr_base = _instrument_contract_root(p.instrument)
         sid = sid_by_acct_instr.get((p.account_name, instr_base))
         orphans.append({
             "account": p.account_name,
@@ -2961,8 +3036,8 @@ def _activity_account_base(row, account_idx: int, instrument_idx: int, base_idx:
         except (IndexError, TypeError):
             instrument_id = None
         if instrument_id:
-            base = str(instrument_id).split(".")[0]
-    return account, base
+            base = instrument_id
+    return account, _instrument_contract_root(base)
 
 
 def _order_expected_side(order) -> str | None:
@@ -3033,20 +3108,15 @@ def cross_check_nt(strats, orders, positions, nt_execs, nt_csv_coverage_max_ts=N
     SIM_PREFIX = ("Sim",)
     FIRM_PREFIX = ("APEX", "MFFUEVFLX", "TDFYSL", "LTE", "BLX")
 
-    MINI = {"RTY": "M2K", "NQ": "MNQ", "ES": "MES", "YM": "MYM"}
-
-    def _account_base_keys(account, base):
+    def _account_base_key(account, base):
         if not account or not base:
-            return []
-        keys = [(account, base)]
-        if base in MINI:
-            keys.append((account, MINI[base]))
-        return keys
+            return None
+        return account, base
 
     # Build NT exec index by (account, base_instrument) → list[ts]
     by_acct_instr = defaultdict(list)
     for e in nt_execs:
-        base = e["instrument"].split(" ")[0]
+        base = _instrument_contract_root(e["instrument"])
         by_acct_instr[(e["account"], base)].append(e)
 
     # sid → effective broker account (field [4] is already COALESCE(broker_account_name,
@@ -3061,8 +3131,8 @@ def cross_check_nt(strats, orders, positions, nt_execs, nt_csv_coverage_max_ts=N
     # can fix the duplicate before mis-attribution occurs (issue #569).
     _acct_base_to_sids: dict[tuple, list] = defaultdict(list)
     for s in strats:
-        _sbase = s[2].split(".")[0]
-        for _key in _account_base_keys(s[4], _sbase):
+        _key = _account_base_key(s[4], strategy_execution_base(s))
+        if _key:
             _append_unique(_acct_base_to_sids, _key, s[0])
     for (_c_acct, _c_base), _c_sids in sorted(_acct_base_to_sids.items()):
         if len(_c_sids) > 1:
@@ -3089,11 +3159,13 @@ def cross_check_nt(strats, orders, positions, nt_execs, nt_csv_coverage_max_ts=N
             _append_unique(_activity_acct_base_to_sids, _key, _sid)
     for o in orders:
         _acct, _base = _activity_account_base(o, 5, 6, 7)
-        for _key in _account_base_keys(_acct, _base):
+        _key = _account_base_key(_acct, _base)
+        if _key:
             _append_unique(_activity_acct_base_to_sids, _key, o[0])
     for p in positions:
         _acct, _base = _activity_account_base(p, 8, 9, 10)
-        for _key in _account_base_keys(_acct, _base):
+        _key = _account_base_key(_acct, _base)
+        if _key:
             _append_unique(_activity_acct_base_to_sids, _key, p[0])
 
     coverage_cutoff = None
@@ -3116,14 +3188,14 @@ def cross_check_nt(strats, orders, positions, nt_execs, nt_csv_coverage_max_ts=N
             continue
         # Find strategy instrument
         strat = next((s for s in strats if s[0] == sid), None)
-        base = strat[2].split(".")[0] if strat else meta_base
+        # The order's contract symbol records what was actually submitted.
+        # A currently-enabled seat may have since changed contract size, so it
+        # must not rewrite this historical expected instrument.
+        base = meta_base or strategy_execution_base(strat)
         if not base:
             continue
-        # Look for any NT exec on (account, base) within ±30s of created_at
+        # Look for any NT exec on the actual execution instrument within ±30s.
         candidates = by_acct_instr.get((account, base), [])
-        # also try mini equivalents (M2K for RTY, MNQ for NQ, MES for ES, MYM for YM)
-        if base in MINI:
-            candidates = candidates + by_acct_instr.get((account, MINI[base]), [])
         expected_side = _order_expected_side(o)
         matched = any(
             abs((_ts_naive(c["ts_utc"]) - created_ts).total_seconds())
