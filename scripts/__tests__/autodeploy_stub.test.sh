@@ -92,6 +92,7 @@ resource
 # ── Case 2 (ISC-9): classification of synthetic path lists ──
 [ "$(printf 'dashboard/src/app/page.tsx\n' | classify_paths)" = "ralph-dashboard" ] || die "Case2 — dashboard"
 [ "$(printf 'api/src/routes/live.ts\n' | classify_paths)" = "ralph-api" ] || die "Case2 — api"
+[ "$(printf 'services/nt-webhook/server.py\n' | classify_paths)" = "ralph-nt-webhook" ] || die "Case2 — nt webhook"
 [ "$(printf 'engine/src/live/executor.py\n' | classify_paths)" = "ralph-live" ] || die "Case2 — engine live"
 [ "$(printf 'engine/src/crosstrade/client.py\n' | classify_paths)" = "ralph-live" ] || die "Case2 — crosstrade→live"
 [ "$(printf 'engine/src/tradovate/client.py\n' | classify_paths)" = "ralph-live" ] || die "Case2 — tradovate→live"

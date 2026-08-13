@@ -1300,6 +1300,7 @@ class StrategyExecutor:
         # dedicated entry gate — never share ownership with RiskManager's
         # emergency-disable set, or cleanup could clear an unrelated breaker.
         self._eval_pass_pending: set[int] = set()
+        self._eval_pending_sim_accounts: set[int] = set()
         self._eval_settlement_tasks: dict[int, "asyncio.Task[None]"] = {}
 
         # Consecutive failure tracking — pause strategy after 3 failures
@@ -3653,6 +3654,17 @@ class StrategyExecutor:
             strategy: "LiveStrategy" = pending["strategy"]
             signal: dict = pending["signal"]
             signal_bar_close_ts = pending["bar_close_ts"]
+
+            sim_account_id = getattr(strategy, "sim_account_id", None)
+            if sim_account_id in getattr(self, "_eval_pending_sim_accounts", set()):
+                self._pending_next_bar_entries.pop(strategy_id, None)
+                log.warning(
+                    "entry_deferred_dropped_eval_settlement_pending: strategy_id=%d "
+                    "sim_account_id=%s",
+                    strategy_id,
+                    sim_account_id,
+                )
+                continue
 
             # Timeout check first — if the next bar never printed, drop the
             # signal regardless of any subsequent bar that might arrive.
@@ -7554,8 +7566,12 @@ class StrategyExecutor:
         now: datetime,
         buffer: float,
     ) -> bool:
-        """Return True when an eval account's fresh live net-liq reaches target."""
-        if strategy.id in self._eval_pass_pending:
+        """Return True when fresh eval net-liq authorizes a protective flatten."""
+        if (
+            strategy.id in self._eval_pass_pending
+            or strategy.sim_account_id
+            in getattr(self, "_eval_pending_sim_accounts", set())
+        ):
             return False
 
         real_profit_target: Optional[float] = strategy.real_profit_target
@@ -7655,12 +7671,57 @@ class StrategyExecutor:
                 strategy.id, strategy.winner_id, detail["reason"], str(exc),
             )
 
+    def _set_eval_pending_gate(self, strategy: LiveStrategy) -> None:
+        self._eval_pass_pending.add(strategy.id)
+        if strategy.sim_account_id is not None:
+            self._eval_pending_sim_accounts.add(int(strategy.sim_account_id))
+        # A deferred next-bar signal was approved before the protective take;
+        # remove it now so it cannot bypass the account-level gate.
+        for strategy_id, pending in list(self._pending_next_bar_entries.items()):
+            pending_strategy = pending.get("strategy")
+            if (
+                pending_strategy is not None
+                and strategy.sim_account_id is not None
+                and pending_strategy.sim_account_id == strategy.sim_account_id
+            ):
+                self._pending_next_bar_entries.pop(strategy_id, None)
+
+    def _clear_eval_pending_gate(self, strategy: LiveStrategy) -> None:
+        self._eval_pass_pending.discard(strategy.id)
+        sim_account_id = strategy.sim_account_id
+        if sim_account_id is None:
+            return
+        # One durable transition is permitted per account. Clear the account
+        # gate only when no remaining pending transition protects this sim master.
+        from sqlalchemy import text
+        try:
+            with get_db() as db:
+                remaining = db.execute(
+                    text(
+                        """
+                        SELECT 1 FROM eval_auto_transitions
+                         WHERE sim_account_id = :sim_account_id
+                           AND state IN ('flattening', 'awaiting_settlement')
+                         LIMIT 1
+                        """
+                    ),
+                    {"sim_account_id": sim_account_id},
+                ).fetchone()
+            if remaining is None:
+                self._eval_pending_sim_accounts.discard(int(sim_account_id))
+        except Exception as exc:  # noqa: BLE001 — fail-closed, leave gate set
+            log.error(
+                "eval_pending_gate_clear_failed: sim_account_id=%s error=%s",
+                sim_account_id,
+                exc,
+            )
+
     def _read_eval_settlement_snapshot(
         self,
         account_name: Optional[str],
         *,
         after_snapshot_id: Optional[int],
-        after_received_at: datetime,
+        flatten_confirmed_at: datetime,
     ) -> Optional[tuple[int, float, datetime]]:
         """Return a newer settled CashValue for an eval protective take.
 
@@ -7678,11 +7739,12 @@ class StrategyExecutor:
                 row = db.execute(
                     text(
                         """
-                        SELECT id, cash_value, received_at
+                        SELECT id, cash_value, observed_at, received_at
                           FROM nt_account_snapshots
                          WHERE account_name = :account_name
                            AND cash_value IS NOT NULL
-                           AND received_at > :after_received_at
+                           AND observed_at > :flatten_confirmed_at
+                           AND received_at > :flatten_confirmed_at
                            AND (:after_snapshot_id IS NULL OR id > :after_snapshot_id)
                          ORDER BY id DESC
                          LIMIT 1
@@ -7690,11 +7752,11 @@ class StrategyExecutor:
                     ),
                     {
                         "account_name": account_name,
-                        "after_received_at": after_received_at,
+                        "flatten_confirmed_at": flatten_confirmed_at,
                         "after_snapshot_id": after_snapshot_id,
                     },
                 ).fetchone()
-            if row is None or row.received_at is None:
+            if row is None or row.received_at is None or row.observed_at is None:
                 return None
             return int(row.id), float(row.cash_value), row.received_at
         except Exception as exc:  # noqa: BLE001 — confirmation stays fail-closed
@@ -7710,7 +7772,7 @@ class StrategyExecutor:
         strategy: LiveStrategy,
         transition_id: int,
         pre_snapshot_id: Optional[int],
-        triggered_at: datetime,
+        flatten_confirmed_at: datetime,
         target_balance: float,
     ) -> None:
         tasks = getattr(self, "_eval_settlement_tasks", None)
@@ -7726,7 +7788,7 @@ class StrategyExecutor:
                 strategy,
                 transition_id,
                 pre_snapshot_id,
-                triggered_at,
+                flatten_confirmed_at,
                 target_balance,
             )
         )
@@ -7735,6 +7797,7 @@ class StrategyExecutor:
         def _discard(completed: "asyncio.Task[None]", sid: int = strategy.id) -> None:
             if self._eval_settlement_tasks.get(sid) is completed:
                 self._eval_settlement_tasks.pop(sid, None)
+            self._on_critical_task_done(f"eval_settlement:{transition_id}", completed)
 
         task.add_done_callback(_discard)
 
@@ -7743,7 +7806,7 @@ class StrategyExecutor:
         strategy: LiveStrategy,
         transition_id: int,
         pre_snapshot_id: Optional[int],
-        triggered_at: datetime,
+        flatten_confirmed_at: datetime,
         target_balance: float,
     ) -> None:
         """Keep entries blocked until post-flatten settled cash is authoritative."""
@@ -7754,10 +7817,10 @@ class StrategyExecutor:
             snapshot = self._read_eval_settlement_snapshot(
                 strategy.real_account_name,
                 after_snapshot_id=pre_snapshot_id,
-                after_received_at=triggered_at,
+                flatten_confirmed_at=flatten_confirmed_at,
             )
             if snapshot is None:
-                if not warned and (datetime.now(timezone.utc) - triggered_at).total_seconds() >= 180:
+                if not warned and (datetime.now(timezone.utc) - flatten_confirmed_at).total_seconds() >= 180:
                     warned = True
                     log.error(
                         "eval_settlement_snapshot_overdue: transition_id=%d strategy_id=%d account=%s",
@@ -7790,7 +7853,7 @@ class StrategyExecutor:
                             "cash_value": round(cash_value, 2),
                         },
                     )
-                self._eval_pass_pending.discard(strategy.id)
+                self._clear_eval_pending_gate(strategy)
                 log.warning(
                     "eval_profit_take_released_below_target: transition_id=%d "
                     "strategy_id=%d cash=%.2f target=%.2f",
@@ -7817,7 +7880,7 @@ class StrategyExecutor:
                     {"transition_id": transition_id},
                 ).fetchone()
             if state is not None and (state.state == "passed" or state.status != "eval"):
-                self._eval_pass_pending.discard(strategy.id)
+                self._clear_eval_pending_gate(strategy)
                 return
             log.warning(
                 "eval_profit_take_settled_target_reached: transition_id=%d "
@@ -7839,8 +7902,9 @@ class StrategyExecutor:
                 rows = db.execute(
                     text(
                         """
-                        SELECT id, state, trigger_strategy_id, pre_trigger_snapshot_id,
-                               triggered_at, target_balance
+                        SELECT id, state, sim_account_id, trigger_strategy_id,
+                               pre_trigger_snapshot_id, triggered_at,
+                               flatten_confirmed_at, target_balance
                           FROM eval_auto_transitions
                          WHERE state IN ('flattening', 'awaiting_settlement')
                          ORDER BY id
@@ -7851,6 +7915,11 @@ class StrategyExecutor:
             log.error("eval_transition_hydration_failed: %s", exc)
             return
 
+        self._eval_pending_sim_accounts.update(
+            int(row.sim_account_id)
+            for row in rows
+            if getattr(row, "sim_account_id", None) is not None
+        )
         for row in rows:
             strategy = strategy_by_id.get(int(row.trigger_strategy_id or 0))
             if strategy is None:
@@ -7860,26 +7929,31 @@ class StrategyExecutor:
                     row.trigger_strategy_id,
                 )
                 continue
-            self._eval_pass_pending.add(strategy.id)
+            self._set_eval_pending_gate(strategy)
             if row.state == "flattening" and strategy.current_position != 0:
                 ct_instrument = strategy.live_instrument_id or strategy.instrument_id
                 task = asyncio.create_task(self._take_eval_profit(strategy, ct_instrument))
                 self._eval_settlement_tasks[strategy.id] = task
 
                 def _discard_recovery(
-                    completed: "asyncio.Task[None]", sid: int = strategy.id
+                    completed: "asyncio.Task[None]", sid: int = strategy.id,
+                    transition_id: int = int(row.id),
                 ) -> None:
                     if self._eval_settlement_tasks.get(sid) is completed:
                         self._eval_settlement_tasks.pop(sid, None)
+                    self._on_critical_task_done(
+                        f"eval_flatten_recovery:{transition_id}", completed
+                    )
 
                 task.add_done_callback(_discard_recovery)
                 continue
             # If the broker/local position is already flat, the durable attempt
             # only needs settlement confirmation; promote stale flattening rows
             # to the same awaiting state before starting the observer.
+            flatten_confirmed_at = row.flatten_confirmed_at
             if row.state == "flattening":
                 with get_db() as db:
-                    db.execute(
+                    promoted = db.execute(
                         text(
                             """
                             UPDATE eval_auto_transitions
@@ -7887,15 +7961,24 @@ class StrategyExecutor:
                                    flatten_confirmed_at = COALESCE(flatten_confirmed_at, NOW()),
                                    updated_at = NOW()
                              WHERE id = :transition_id AND state = 'flattening'
+                         RETURNING flatten_confirmed_at
                             """
                         ),
                         {"transition_id": row.id},
-                    )
+                    ).fetchone()
+                if promoted is not None:
+                    flatten_confirmed_at = promoted.flatten_confirmed_at
+            if flatten_confirmed_at is None:
+                log.error(
+                    "eval_transition_hydration_missing_flatten_time: transition_id=%s",
+                    row.id,
+                )
+                continue
             self._start_eval_settlement_confirmation(
                 strategy,
                 int(row.id),
                 int(row.pre_trigger_snapshot_id) if row.pre_trigger_snapshot_id is not None else None,
-                row.triggered_at,
+                flatten_confirmed_at,
                 float(row.target_balance),
             )
 
@@ -7989,7 +8072,7 @@ class StrategyExecutor:
                     text(
                         """
                         SELECT id, state, pre_trigger_snapshot_id, triggered_at,
-                               target_balance
+                               flatten_confirmed_at, target_balance
                           FROM eval_auto_transitions
                          WHERE account_id = :account_id
                            AND state IN ('flattening', 'awaiting_settlement')
@@ -8006,14 +8089,20 @@ class StrategyExecutor:
                     real_eval_account_id,
                 )
                 return
-            self._eval_pass_pending.add(strategy.id)
+            self._set_eval_pending_gate(strategy)
             if existing.state == "awaiting_settlement":
+                if existing.flatten_confirmed_at is None:
+                    log.error(
+                        "eval_profit_take_pending_missing_flatten_time: transition_id=%s",
+                        existing.id,
+                    )
+                    return
                 self._start_eval_settlement_confirmation(
                     strategy,
                     int(existing.id),
                     int(existing.pre_trigger_snapshot_id)
                     if existing.pre_trigger_snapshot_id is not None else None,
-                    existing.triggered_at,
+                    existing.flatten_confirmed_at,
                     float(existing.target_balance),
                 )
                 return
@@ -8026,7 +8115,7 @@ class StrategyExecutor:
             canonical_target = float(existing.target_balance)
         else:
             transition_id = int(transition.id)
-        self._eval_pass_pending.add(strategy.id)
+        self._set_eval_pending_gate(strategy)
         log.warning(
             "eval_profit_take_triggered: transition_id=%d strategy_id=%d account_id=%d "
             "net_liq=%.2f target_balance=%.2f instrument=%s",
@@ -8062,7 +8151,7 @@ class StrategyExecutor:
                         ),
                         {"transition_id": transition_id},
                     )
-                self._eval_pass_pending.discard(strategy.id)
+                self._clear_eval_pending_gate(strategy)
                 log.error(
                     "eval_profit_take_flatten_failed: strategy_id=%d instrument=%s - ORPHANED POSITION",
                     strategy.id,
@@ -8072,31 +8161,49 @@ class StrategyExecutor:
                 await self._notify_flatten_failure(strategy, ct_instrument)
                 return
 
-            bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
-            exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-            if exit_price > 0:
-                self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
-            strategy.current_position = 0
-            strategy._last_entry_bar_time = None
-            self._save_strategy_state(strategy)
-
+            # Broker flatness is the safety boundary. Persist it before local
+            # bookkeeping so a bar/state-write failure cannot reopen the sim
+            # master without a settled-cash verdict.
             with get_db() as db:
-                db.execute(
+                promoted = db.execute(
                     text(
                         """
                         UPDATE eval_auto_transitions
                            SET state = 'awaiting_settlement',
                                flatten_confirmed_at = NOW(), updated_at = NOW()
                          WHERE id = :transition_id AND state = 'flattening'
+                     RETURNING flatten_confirmed_at
                         """
                     ),
                     {"transition_id": transition_id},
+                ).fetchone()
+            if promoted is None or promoted.flatten_confirmed_at is None:
+                raise RuntimeError(
+                    f"transition {transition_id} lost flattening ownership"
                 )
+
+            try:
+                bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+                if exit_price > 0:
+                    self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
+                strategy.current_position = 0
+                strategy._last_entry_bar_time = None
+                self._save_strategy_state(strategy)
+            except Exception as exc:  # noqa: BLE001 — broker is flat; keep gate closed
+                log.exception(
+                    "eval_profit_take_local_close_failed: transition_id=%d "
+                    "strategy_id=%d error=%s — awaiting settlement remains active",
+                    transition_id,
+                    strategy.id,
+                    exc,
+                )
+
             self._start_eval_settlement_confirmation(
                 strategy,
                 transition_id,
                 pre_snapshot_id,
-                triggered_at,
+                promoted.flatten_confirmed_at,
                 canonical_target,
             )
             log.warning(
@@ -8120,7 +8227,7 @@ class StrategyExecutor:
                 )
         except Exception as exc:  # noqa: BLE001 — persist failure, never fake a pass
             with get_db() as db:
-                db.execute(
+                failed = db.execute(
                     text(
                         """
                         UPDATE eval_auto_transitions
@@ -8131,7 +8238,16 @@ class StrategyExecutor:
                     ),
                     {"transition_id": transition_id, "reason": str(exc)[:1000]},
                 )
-            self._eval_pass_pending.discard(strategy.id)
+            if failed.rowcount == 1:
+                self._clear_eval_pending_gate(strategy)
+            else:
+                log.critical(
+                    "eval_profit_take_post_flatten_failure: transition_id=%d "
+                    "strategy_id=%d error=%s — durable settlement gate retained",
+                    transition_id,
+                    strategy.id,
+                    exc,
+                )
             raise
         finally:
             self._flatten_pending.discard(strategy.id)
@@ -13574,12 +13690,11 @@ class StrategyExecutor:
                 _eval_pass_buffer = get_settings().ralph_eval_pass_buffer
 
                 for strategy in self.strategies:
-                    # #516: real-time eval profit-target take. Fires BEFORE the
-                    # session/risk gates: when an EVAL account's live net-liq
-                    # crosses target+buffer and the balance is fresh, flatten
-                    # the open position to realize the win, then disable and
-                    # mark eval_passed. The eval_threshold_monitor cron remains
-                    # the settled-cash backstop.
+                    # #516/#1580: realtime protective take. A fresh buffered
+                    # net-liq may flatten the open position, but it never graduates
+                    # the eval. The account-scoped entry gate stays closed until a
+                    # newer post-flatten CashValue is below target (release) or the
+                    # settled-cash monitor atomically records the pass.
                     if strategy.current_position != 0 and self._eval_profit_target_reached(
                         strategy,
                         now=datetime.utcnow(),
@@ -13644,10 +13759,13 @@ class StrategyExecutor:
                         _dbg_session_blocked += 1
                         continue
 
-                    # #1580: a flat strategy whose protective eval take awaits
-                    # post-flatten CashValue must not re-enter. Position monitoring
-                    # happens above this point, so this is entry-only fail-closed.
-                    if strategy.id in self._eval_pass_pending:
+                    # #1580: an eval protective take is account-scoped. Every seat
+                    # on the sim master stays entry-blocked until post-flatten cash
+                    # reaches a terminal transition state.
+                    if (
+                        strategy.id in self._eval_pass_pending
+                        or strategy.sim_account_id in self._eval_pending_sim_accounts
+                    ):
                         _dbg_risk_blocked += 1
                         _dbg_risk_reasons[strategy.id] = "eval_settlement_pending"
                         continue

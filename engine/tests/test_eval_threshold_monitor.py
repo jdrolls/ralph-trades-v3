@@ -27,7 +27,7 @@ from __future__ import annotations
 import argparse
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -83,11 +83,29 @@ class _FakeSession:
         self,
         strategies: list[dict] | None = None,
         update_rowcount: int = 1,
+        transition_update_rowcount: int = 1,
         raise_on_disable: bool = False,
+        pending_transition_id: int | None = None,
+        sibling_accounts: list[SimpleNamespace] | None = None,
+        locked_strategies: list[SimpleNamespace] | None = None,
+        audit_rows: dict[int, SimpleNamespace] | None = None,
+        latest_snapshot: SimpleNamespace | None = None,
     ):
         self.strategies = strategies or []
         self.update_rowcount = update_rowcount
+        self.transition_update_rowcount = transition_update_rowcount
         self.raise_on_disable = raise_on_disable
+        self.pending_transition_id = pending_transition_id
+        self.sibling_accounts = sibling_accounts or []
+        self.locked_strategies = locked_strategies or []
+        self.audit_rows = audit_rows or {}
+        now = etm.dt.datetime.now(etm.dt.timezone.utc)
+        self.latest_snapshot = latest_snapshot or SimpleNamespace(
+            id=701,
+            cash_value=60000,
+            observed_at=now,
+            received_at=now,
+        )
         self.calls: list[str] = []  # SQL-text fragments for assertions
         self.committed = False
         self.rolled_back = False
@@ -107,6 +125,28 @@ class _FakeSession:
                     ]
 
             return _Result(self.strategies)
+        if "pg_advisory_xact_lock" in sql:
+            return SimpleNamespace(rowcount=1)
+        if "SELECT id, cash_value, observed_at, received_at" in sql:
+            return SimpleNamespace(fetchone=lambda: self.latest_snapshot)
+        if "SELECT id FROM prop_farm_accounts" in sql and "FOR UPDATE" in sql:
+            return SimpleNamespace(fetchall=lambda: self.sibling_accounts)
+        if "SELECT id, status" in sql and "FROM prop_farm_accounts" in sql:
+            return SimpleNamespace(fetchall=lambda: self.sibling_accounts)
+        if "SELECT id, sim_account_id, is_enabled" in sql:
+            return SimpleNamespace(fetchall=lambda: self.locked_strategies)
+        if "FROM live_strategies_audit" in sql:
+            strategy_id = int((params or {})["strategy_id"])
+            return SimpleNamespace(fetchone=lambda: self.audit_rows.get(strategy_id))
+        if "SELECT id FROM eval_auto_transitions" in sql and "FOR UPDATE" in sql:
+            pending = (
+                SimpleNamespace(id=self.pending_transition_id)
+                if self.pending_transition_id is not None
+                else None
+            )
+            return SimpleNamespace(fetchone=lambda: pending)
+        if "SELECT 1" in sql and "FROM eval_auto_transitions" in sql:
+            return SimpleNamespace(fetchone=lambda: None)
         if "UPDATE prop_farm_accounts" in sql:
             return SimpleNamespace(rowcount=self.update_rowcount)
         if "UPDATE live_strategies" in sql:
@@ -119,7 +159,7 @@ class _FakeSession:
         if "txid_current()" in sql:
             return SimpleNamespace(fetchone=lambda: SimpleNamespace(txid=555))
         if "UPDATE eval_auto_transitions" in sql:
-            return SimpleNamespace(rowcount=1)
+            return SimpleNamespace(rowcount=self.transition_update_rowcount)
         if "INSERT INTO eval_auto_transitions" in sql:
             return SimpleNamespace(fetchone=lambda: SimpleNamespace(id=91))
         return SimpleNamespace(rowcount=0)
@@ -195,17 +235,32 @@ def test_h1_no_trigger_raise_completes_normally():
 # #1580 — settled-cash graduation and automatic false-pass reconciliation
 # ---------------------------------------------------------------------------
 
-def test_1580_snapshot_after_transition_requires_newer_post_trigger_row():
+def test_1580_snapshot_after_transition_requires_post_flatten_source_and_receive_times():
+    triggered_at = etm.dt.datetime(
+        2026, 8, 12, 14, 0, tzinfo=etm.dt.timezone.utc
+    )
+    flatten_confirmed_at = triggered_at + etm.dt.timedelta(seconds=30)
+    settled_at = flatten_confirmed_at + etm.dt.timedelta(seconds=30)
     base = {
         "transition_id": 8,
         "snap_id": 101,
         "pre_trigger_snapshot_id": 100,
-        "snap_received_at": etm.dt.datetime(2026, 8, 12, 14, 1, tzinfo=etm.dt.timezone.utc),
-        "transition_triggered_at": etm.dt.datetime(2026, 8, 12, 14, 0, tzinfo=etm.dt.timezone.utc),
+        "snap_observed_at": settled_at,
+        "snap_received_at": settled_at,
+        "transition_triggered_at": triggered_at,
+        "transition_flatten_confirmed_at": flatten_confirmed_at,
     }
     assert etm.snapshot_is_after_transition(base) is True
     assert etm.snapshot_is_after_transition({**base, "snap_id": 100}) is False
-    assert etm.snapshot_is_after_transition({**base, "snap_received_at": base["transition_triggered_at"]}) is False
+    assert etm.snapshot_is_after_transition(
+        {**base, "snap_received_at": flatten_confirmed_at}
+    ) is False
+    assert etm.snapshot_is_after_transition(
+        {**base, "snap_observed_at": triggered_at}
+    ) is False
+    assert etm.snapshot_is_after_transition(
+        {**base, "transition_flatten_confirmed_at": None}
+    ) is False
     assert etm.snapshot_is_after_transition({"transition_id": None}) is True
 
 
@@ -222,6 +277,13 @@ def test_1580_pass_records_exact_settled_snapshot_and_disabled_ids():
         "sim_account_id": 7,
         "transition_id": 91,
         "snap_id": 701,
+        "pre_trigger_snapshot_id": 700,
+        "transition_triggered_at": etm.dt.datetime(
+            2026, 8, 12, 14, 0, tzinfo=etm.dt.timezone.utc
+        ),
+        "transition_flatten_confirmed_at": etm.dt.datetime(
+            2026, 8, 12, 14, 1, tzinfo=etm.dt.timezone.utc
+        ),
     }
     with patch.object(etm, "send_telegram", lambda *_: None):
         outcome = etm.handle_eval_pass(
@@ -233,6 +295,117 @@ def test_1580_pass_records_exact_settled_snapshot_and_disabled_ids():
     assert "SET status = 'eval_passed'" in sql
     assert "UPDATE eval_auto_transitions" in sql
     assert session.committed is True
+
+
+def test_1580_pass_refuses_transition_created_after_initial_query():
+    strategies = [{"id": 42, "is_enabled": True, "open_positions": 0}]
+    session = _FakeSession(strategies=strategies, pending_transition_id=92)
+    row = {
+        "id": 1,
+        "account_name": "APEX2573690000058",
+        "firm": "Apex",
+        "sim_account_id": 7,
+        "transition_id": None,
+        "snap_id": 701,
+    }
+
+    outcome = etm.handle_eval_pass(
+        session,
+        row,
+        etm.Decimal("53000.00"),
+        etm.Decimal("53000.00"),
+        trader=None,
+        args=_args(),
+    )
+
+    assert outcome == "deferred_broker_error"
+    assert session.rolled_back is True
+    assert session.committed is False
+
+
+def test_1580_pass_defers_when_locked_snapshot_falls_below_target():
+    strategies = [{"id": 42, "is_enabled": True, "open_positions": 0}]
+    session = _FakeSession(
+        strategies=strategies,
+        latest_snapshot=SimpleNamespace(
+            id=702,
+            cash_value=etm.Decimal("52808.50"),
+            observed_at=etm.dt.datetime.now(etm.dt.timezone.utc),
+            received_at=etm.dt.datetime.now(etm.dt.timezone.utc),
+        ),
+    )
+    row = {
+        "id": 1,
+        "account_name": "APEX2573690000058",
+        "firm": "Apex",
+        "sim_account_id": 7,
+        "transition_id": None,
+        "snap_id": 701,
+    }
+
+    outcome = etm.handle_eval_pass(
+        session,
+        row,
+        etm.Decimal("53050.00"),
+        etm.Decimal("53000.00"),
+        trader=None,
+        args=_args(),
+    )
+
+    assert outcome == "deferred_broker_error"
+    assert session.rolled_back is True
+    assert session.committed is False
+    assert any("pg_advisory_xact_lock" in sql for sql in session.calls)
+
+
+def test_1580_pass_rolls_back_when_transition_ownership_is_lost():
+    strategies = [{"id": 42, "is_enabled": True, "open_positions": 0}]
+    session = _FakeSession(
+        strategies=strategies, transition_update_rowcount=0
+    )
+    row = {
+        "id": 1,
+        "account_name": "APEX2573690000058",
+        "firm": "Apex",
+        "sim_account_id": 7,
+        "transition_id": 91,
+        "snap_id": 701,
+        "pre_trigger_snapshot_id": 700,
+        "transition_triggered_at": etm.dt.datetime(
+            2026, 8, 12, 14, 0, tzinfo=etm.dt.timezone.utc
+        ),
+        "transition_flatten_confirmed_at": etm.dt.datetime(
+            2026, 8, 12, 14, 1, tzinfo=etm.dt.timezone.utc
+        ),
+    }
+    sent = []
+    with patch.object(etm, "send_telegram", lambda msg, _: sent.append(msg)):
+        outcome = etm.handle_eval_pass(
+            session,
+            row,
+            etm.Decimal("53000.00"),
+            etm.Decimal("53000.00"),
+            trader=None,
+            args=_args(),
+        )
+
+    assert outcome == "deferred_broker_error"
+    assert session.rolled_back is True
+    assert session.committed is False
+    assert any("TRANSITION RACE" in message for message in sent)
+
+
+@pytest.mark.asyncio
+async def test_1580_broker_flat_check_rejects_degraded_position_reads():
+    trader = SimpleNamespace(get_positions=AsyncMock(return_value=[]))
+
+    flat, error = await etm.confirm_broker_flat(trader, "APEX2573690000058")
+
+    assert flat is True
+    assert error is None
+    trader.get_positions.assert_awaited_once_with(
+        account_name="APEX2573690000058", raise_on_degraded=True
+    )
 
 
 def test_1580_reconcile_refuses_manual_or_ambiguous_transition_shape():
@@ -250,11 +423,137 @@ def test_1580_reconcile_refuses_manual_or_ambiguous_transition_shape():
         "snap_cash_value": etm.Decimal("52808.50"),
         "snap_id": 702,
     }
+    sent = []
+    with patch.object(etm, "send_telegram", lambda msg, _: sent.append(msg)):
+        outcome = etm.reconcile_false_auto_pass(
+            session, row, trader=None, args=_args()
+        )
+    assert outcome == "reconcile_ambiguous"
+    assert session.committed is False
+    assert len(sent) == 1
+    assert "NEEDS OPERATOR" in sent[0]
+
+
+def _fresh_below_target_snapshot(snapshot_id: int = 702) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=snapshot_id,
+        cash_value=etm.Decimal("52808.50"),
+        observed_at=etm.dt.datetime.now(etm.dt.timezone.utc),
+        received_at=etm.dt.datetime.now(etm.dt.timezone.utc),
+    )
+
+
+def test_1580_reconcile_refuses_other_passed_account_on_same_sim_master():
+    session = _FakeSession(
+        strategies=[],
+        latest_snapshot=_fresh_below_target_snapshot(),
+        sibling_accounts=[
+            SimpleNamespace(id=1, status="eval_passed"),
+            SimpleNamespace(id=2, status="eval_passed"),
+        ],
+        locked_strategies=[
+            SimpleNamespace(id=42, sim_account_id=7, is_enabled=False)
+        ],
+        audit_rows={
+            42: SimpleNamespace(
+                txid=555, before_enabled=True, after_enabled=False
+            )
+        },
+    )
+    row = {
+        "id": 1,
+        "account_name": "APEX2573690000058",
+        "firm": "Apex",
+        "account_size": 50000,
+        "profit_target_amount": 3000,
+        "sim_account_id": 7,
+        "transition_id": 91,
+        "pass_txid": 555,
+        "disabled_strategy_ids": [42],
+        "snap_cash_value": etm.Decimal("52808.50"),
+        "snap_id": 702,
+    }
+
     outcome = etm.reconcile_false_auto_pass(
         session, row, trader=None, args=_args()
     )
+
     assert outcome == "reconcile_ambiguous"
+    assert session.rolled_back is True
     assert session.committed is False
+
+
+def test_1580_reconcile_refuses_strategy_reassigned_to_another_sim_master():
+    session = _FakeSession(
+        strategies=[],
+        latest_snapshot=_fresh_below_target_snapshot(),
+        sibling_accounts=[SimpleNamespace(id=1, status="eval_passed")],
+        locked_strategies=[
+            SimpleNamespace(id=42, sim_account_id=99, is_enabled=False)
+        ],
+        audit_rows={
+            42: SimpleNamespace(
+                txid=555, before_enabled=True, after_enabled=False
+            )
+        },
+    )
+    row = {
+        "id": 1,
+        "account_name": "APEX2573690000058",
+        "firm": "Apex",
+        "account_size": 50000,
+        "profit_target_amount": 3000,
+        "sim_account_id": 7,
+        "transition_id": 91,
+        "pass_txid": 555,
+        "disabled_strategy_ids": [42],
+        "snap_cash_value": etm.Decimal("52808.50"),
+        "snap_id": 702,
+    }
+
+    outcome = etm.reconcile_false_auto_pass(
+        session, row, trader=None, args=_args()
+    )
+
+    assert outcome == "reconcile_ambiguous"
+    assert session.rolled_back is True
+    assert session.committed is False
+
+
+def test_1580_reconcile_defers_when_locked_snapshot_has_recovered_to_target():
+    recovered = _fresh_below_target_snapshot(snapshot_id=703)
+    recovered.cash_value = etm.Decimal("53000.00")
+    session = _FakeSession(
+        strategies=[],
+        latest_snapshot=recovered,
+        audit_rows={
+            42: SimpleNamespace(
+                txid=555, before_enabled=True, after_enabled=False
+            )
+        },
+    )
+    row = {
+        "id": 1,
+        "account_name": "APEX2573690000058",
+        "firm": "Apex",
+        "account_size": 50000,
+        "profit_target_amount": 3000,
+        "sim_account_id": 7,
+        "transition_id": 91,
+        "pass_txid": 555,
+        "disabled_strategy_ids": [42],
+        "snap_cash_value": etm.Decimal("52808.50"),
+        "snap_id": 702,
+    }
+
+    outcome = etm.reconcile_false_auto_pass(
+        session, row, trader=None, args=_args()
+    )
+
+    assert outcome == "reconcile_deferred_open"
+    assert session.rolled_back is True
+    assert session.committed is False
+    assert any("pg_advisory_xact_lock" in sql for sql in session.calls)
 
 
 def test_1580_queries_exclude_manual_and_legacy_rows_from_auto_reconcile():

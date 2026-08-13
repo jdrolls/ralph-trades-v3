@@ -459,7 +459,7 @@ restart_ralph_live() {
 # the target service tokens (space-sep) / "docs-only" / "none". Pure (no git):
 # unit-testable with a synthetic file list.
 classify_paths() {
-  local want_dashboard=0 want_api=0 want_live=0 want_engine=0 want_sync=0 want_units=0 non_doc=0 seen=0
+  local want_dashboard=0 want_api=0 want_webhook=0 want_live=0 want_engine=0 want_sync=0 want_units=0 non_doc=0 seen=0
   local f
   while IFS= read -r f; do
     [ -z "$f" ] && continue
@@ -473,6 +473,8 @@ classify_paths() {
                    want_sync=1;      non_doc=1 ;;
       dashboard/*) want_dashboard=1; non_doc=1 ;;
       api/*)       want_api=1;       non_doc=1 ;;
+      services/nt-webhook/*)
+                   want_webhook=1;   non_doc=1 ;;
       engine/src/live/*|engine/src/crosstrade/*|engine/src/tradovate/*)
                    want_live=1;      non_doc=1 ;;
       engine/*)    want_engine=1;    non_doc=1 ;;
@@ -493,6 +495,7 @@ classify_paths() {
   local out=""
   [ "$want_dashboard" -eq 1 ] && out+=" ralph-dashboard"
   [ "$want_api" -eq 1 ]       && out+=" ralph-api"
+  [ "$want_webhook" -eq 1 ]   && out+=" ralph-nt-webhook"
   [ "$want_live" -eq 1 ]      && out+=" ralph-live"
   [ "$want_engine" -eq 1 ]    && out+=" ralph-engine"
   [ "$want_sync" -eq 1 ]      && out+=" code-sync"
@@ -983,6 +986,37 @@ deploy_web_service() {
   return 0
 }
 
+# deploy_nt_webhook — snapshot/fill ingestion on ralph-live. The stdlib server
+# is a persistent process, so code-sync without restart leaves stale handlers.
+deploy_nt_webhook() {
+  local service="ralph-nt-webhook" activation_sha ec=0
+  record_touched_service "$service"
+  PRIOR_SHA=""
+  if ! pull_and_assert "$LIVE_HOST"; then
+    [ -n "$PRIOR_SHA" ] && rollback_box "$LIVE_HOST" "$PRIOR_SHA"
+    return 1
+  fi
+  activation_sha="$(probe_remote_head "$LIVE_HOST")" || return 1
+  box_ssh "$LIVE_HOST" "systemctl --user restart $service" || ec=$?
+  if [ "$ec" -ne 0 ]; then
+    log "✗ [$service] restart failed — rolling back"
+    rollback_box "$LIVE_HOST" "$PRIOR_SHA"
+    return 1
+  fi
+  if ! verify_web_service "$LIVE_HOST" "$service" "localhost:8900/health"; then
+    log "✗ [$service] verification failed — rolling back + restarting prior"
+    rollback_box "$LIVE_HOST" "$PRIOR_SHA" || return 1
+    box_ssh "$LIVE_HOST" "systemctl --user restart $service" || return 1
+    return 1
+  fi
+  record_service_artifact_state "$service" "$LIVE_HOST" user restart "$activation_sha" || {
+    log "✗ [$service] could not record process-bound artifact state"
+    return 1
+  }
+  log "✓ [$service] restarted + verified"
+  return 0
+}
+
 # deploy_engine — discovery engine on ralph-discovery. Pull + SHA-assert, then
 # restart ralph-engine so new code loads promptly. Safe anytime post-dora-split
 # (discovery is on its own box — zero money-path impact; #1050). If
@@ -1108,6 +1142,9 @@ print_plan() {
       ralph-dashboard|ralph-api)
         log "  [$svc] would: box_git $LIVE_HOST fetch+pull --ff-only; assert HEAD==$MERGE_SHA;"
         log "         run_service_deploy $LIVE_HOST scripts/deploy-${svc#ralph-}.sh; verify is-active+health+journal" ;;
+      ralph-nt-webhook)
+        log "  [ralph-nt-webhook] would: box_git $LIVE_HOST fetch+pull --ff-only; assert HEAD==$MERGE_SHA;"
+        log "         restart user service; verify is-active + localhost:8900/health + journal" ;;
       ralph-engine)
         log "  [ralph-engine] would: box_git $DISCOVERY_HOST fetch+pull --ff-only; assert HEAD==$MERGE_SHA;"
         log "         restart ralph-engine (safe anytime post-dora-split; reconciler re-corrects if ever paused)" ;;
@@ -1141,6 +1178,7 @@ deploy_services() {
   for svc in $services; do
     case "$svc" in
       ralph-api|ralph-dashboard) deploy_web_service "$svc" || failed=1 ;;
+      ralph-nt-webhook)          deploy_nt_webhook          || failed=1 ;;
       ralph-engine)              deploy_engine       || failed=1 ;;
       ralph-live)                deploy_live         || failed=1 ;;
       code-sync)                 deploy_code_sync    || failed=1 ;;

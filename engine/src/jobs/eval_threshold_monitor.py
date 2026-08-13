@@ -91,7 +91,8 @@ ACCOUNTS_QUERY = text(
         snap.received_at     AS snap_received_at,
         transition.id        AS transition_id,
         transition.pre_trigger_snapshot_id,
-        transition.triggered_at AS transition_triggered_at
+        transition.triggered_at AS transition_triggered_at,
+        transition.flatten_confirmed_at AS transition_flatten_confirmed_at
     FROM prop_farm_accounts pfa
     LEFT JOIN LATERAL (
         SELECT id, cash_value, net_liquidation, observed_at, received_at
@@ -101,10 +102,10 @@ ACCOUNTS_QUERY = text(
          LIMIT 1
     ) snap ON TRUE
     LEFT JOIN LATERAL (
-        SELECT id, pre_trigger_snapshot_id, triggered_at
+        SELECT id, pre_trigger_snapshot_id, triggered_at, flatten_confirmed_at
           FROM eval_auto_transitions
          WHERE account_id = pfa.id
-           AND state = 'awaiting_settlement'
+           AND state IN ('flattening', 'awaiting_settlement')
          ORDER BY id DESC
          LIMIT 1
     ) transition ON TRUE
@@ -369,11 +370,23 @@ def snapshot_is_after_transition(row: dict) -> bool:
     pre_id = row.get("pre_trigger_snapshot_id")
     received_at = row.get("snap_received_at")
     triggered_at = row.get("transition_triggered_at")
-    if snap_id is None or received_at is None or triggered_at is None:
+    flatten_confirmed_at = row.get("transition_flatten_confirmed_at")
+    observed_at = row.get("snap_observed_at")
+    if (
+        snap_id is None
+        or received_at is None
+        or observed_at is None
+        or triggered_at is None
+        or flatten_confirmed_at is None
+    ):
         return False
     if pre_id is not None and int(snap_id) <= int(pre_id):
         return False
-    return received_at > triggered_at
+    return (
+        observed_at > flatten_confirmed_at
+        and received_at > flatten_confirmed_at
+        and received_at > triggered_at
+    )
 
 
 async def confirm_broker_flat(trader: CrossTradeTrader, account_name: str) -> tuple[bool, Optional[str]]:
@@ -384,7 +397,9 @@ async def confirm_broker_flat(trader: CrossTradeTrader, account_name: str) -> tu
     never assume flat on a CrossTrade error.
     """
     try:
-        positions = await trader.get_positions(account_name=account_name)
+        positions = await trader.get_positions(
+            account_name=account_name, raise_on_degraded=True
+        )
     except CrossTradeAPIError as e:
         return False, f"crosstrade_get_positions_failed: {e}"
     except Exception as e:
@@ -490,6 +505,65 @@ def handle_eval_pass(
     # --- Gates clear: flip status, disable strategies, fire flatten.
     disabled: list[int] = []
     if not args.dry_run:
+        # Serialize final cash truth with the NinjaTrader snapshot writer and
+        # re-read after the potentially slow broker-flat probe. The lock stays
+        # held through account, strategy, and ledger commit.
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:account_name))"),
+            {"account_name": account_name},
+        )
+        locked_snapshot = session.execute(
+            text(
+                """
+                SELECT id, cash_value, observed_at, received_at
+                  FROM nt_account_snapshots
+                 WHERE account_name = :account_name
+                 ORDER BY observed_at DESC, id DESC
+                 LIMIT 1
+                """
+            ),
+            {"account_name": account_name},
+        ).fetchone()
+        locked_fresh, _age = snapshot_is_fresh(
+            locked_snapshot.observed_at if locked_snapshot is not None else None,
+            dt.datetime.now(dt.timezone.utc),
+        )
+        locked_row = {
+            **row,
+            "snap_id": locked_snapshot.id if locked_snapshot is not None else None,
+            "snap_observed_at": (
+                locked_snapshot.observed_at if locked_snapshot is not None else None
+            ),
+            "snap_received_at": (
+                locked_snapshot.received_at if locked_snapshot is not None else None
+            ),
+        }
+        if (
+            locked_snapshot is None
+            or not locked_fresh
+            or to_decimal(locked_snapshot.cash_value) < target_balance
+            or not snapshot_is_after_transition(locked_row)
+        ):
+            session.rollback()
+            return "deferred_broker_error"
+        new_balance = to_decimal(locked_snapshot.cash_value)
+        row = locked_row
+
+        # Serialize automatic pass/reconcile/manual-pass ownership for every
+        # account sharing this sim master. Manual mark_eval_passed updates the
+        # same PFA row, so these row locks also serialize that operator path.
+        if sim_account is not None:
+            session.execute(
+                text(
+                    """
+                    SELECT id FROM prop_farm_accounts
+                     WHERE sim_account_id = :sim_account_id
+                     ORDER BY id
+                     FOR UPDATE
+                    """
+                ),
+                {"sim_account_id": sim_account},
+            ).fetchall()
         rowcount = session.execute(
             MARK_EVAL_PASSED_QUERY,
             {"account_id": account_id, "new_balance": new_balance},
@@ -525,6 +599,29 @@ def handle_eval_pass(
             pass_txid = session.execute(text("SELECT txid_current() AS txid")).fetchone().txid
             transition_id = row.get("transition_id")
             if transition_id is None:
+                # Re-read under the sim-master lock. A protective executor may
+                # have created a flattening transition after ACCOUNTS_QUERY.
+                pending = session.execute(
+                    text(
+                        """
+                        SELECT id FROM eval_auto_transitions
+                         WHERE account_id = :account_id
+                           AND state IN ('flattening', 'awaiting_settlement')
+                         ORDER BY id DESC LIMIT 1
+                         FOR UPDATE
+                        """
+                    ),
+                    {"account_id": account_id},
+                ).fetchone()
+                if pending is not None:
+                    session.rollback()
+                    log.error(
+                        "eval_pass_transition_appeared_mid_run: account_id=%s "
+                        "transition_id=%s — rolled back pass and disables",
+                        account_id,
+                        pending.id,
+                    )
+                    return "deferred_broker_error"
                 transition_id = session.execute(
                     text(
                         """
@@ -550,7 +647,7 @@ def handle_eval_pass(
                     },
                 ).fetchone().id
             else:
-                session.execute(
+                transition_result = session.execute(
                     text(
                         """
                         UPDATE eval_auto_transitions
@@ -571,6 +668,21 @@ def handle_eval_pass(
                         "pass_txid": pass_txid,
                     },
                 )
+                if transition_result.rowcount != 1:
+                    session.rollback()
+                    log.error(
+                        "eval_pass_transition_race: account_id=%s transition_id=%s "
+                        "rowcount=%s — rolled back pass and disables",
+                        account_id,
+                        transition_id,
+                        transition_result.rowcount,
+                    )
+                    send_telegram(
+                        f"🚨 EVAL PASS TRANSITION RACE — {account_name} was not "
+                        "graduated; account/strategy writes rolled back.",
+                        args.no_telegram,
+                    )
+                    return "deferred_broker_error"
             session.commit()
         except SQLAlchemyError as exc:
             # Issue #340 / H1: the BEFORE UPDATE trigger
@@ -707,13 +819,20 @@ def reconcile_false_auto_pass(
     disabled_ids = [int(v) for v in (row.get("disabled_strategy_ids") or [])]
     pass_txid = row.get("pass_txid")
     if not disabled_ids or pass_txid is None:
+        detail = (
+            f"missing pass provenance: disabled_ids={disabled_ids} "
+            f"pass_txid={pass_txid}"
+        )
         log.error(
-            "eval_false_pass_reconcile_ambiguous: account_id=%s transition_id=%s "
-            "disabled_ids=%s pass_txid=%s",
+            "eval_false_pass_reconcile_ambiguous: account_id=%s transition_id=%s %s",
             account_id,
             transition_id,
-            disabled_ids,
-            pass_txid,
+            detail,
+        )
+        send_telegram(
+            f"🚨 FALSE EVAL PASS NEEDS OPERATOR — {account_name}: {detail}. "
+            "No state changed.",
+            args.no_telegram,
         )
         return "reconcile_ambiguous"
 
@@ -736,6 +855,11 @@ def reconcile_false_auto_pass(
             "eval_false_pass_reconcile_shared_sim: account_id=%s sim_account_id=%s",
             account_id,
             sim_account_id,
+        )
+        send_telegram(
+            f"🚨 FALSE EVAL PASS NEEDS OPERATOR — {account_name}: another "
+            f"unreconciled pass shares sim account {sim_account_id}. No state changed.",
+            args.no_telegram,
         )
         return "reconcile_ambiguous"
 
@@ -769,6 +893,12 @@ def reconcile_false_auto_pass(
                 pass_txid,
                 audit,
             )
+            send_telegram(
+                f"🚨 FALSE EVAL PASS NEEDS OPERATOR — {account_name}: "
+                f"strategy {strategy_id} audit no longer matches pass tx {pass_txid}. "
+                "No state changed.",
+                args.no_telegram,
+            )
             return "reconcile_ambiguous"
 
     if args.dry_run:
@@ -783,6 +913,125 @@ def reconcile_false_auto_pass(
         return "reconciled"
 
     try:
+        # Serialize final cash truth with the NinjaTrader snapshot writer, then
+        # re-read under the lock. No newer snapshot can arrive until this
+        # transaction commits or rolls back.
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:account_name))"),
+            {"account_name": account_name},
+        )
+        latest_snapshot = session.execute(
+            text(
+                """
+                SELECT id, cash_value, observed_at, received_at
+                  FROM nt_account_snapshots
+                 WHERE account_name = :account_name
+                 ORDER BY observed_at DESC, id DESC
+                 LIMIT 1
+                """
+            ),
+            {"account_name": account_name},
+        ).fetchone()
+        final_fresh, _age = snapshot_is_fresh(
+            latest_snapshot.observed_at if latest_snapshot is not None else None,
+            dt.datetime.now(dt.timezone.utc),
+        )
+        if (
+            latest_snapshot is None
+            or not final_fresh
+            or to_decimal(latest_snapshot.cash_value) >= target_balance
+        ):
+            session.rollback()
+            return "reconcile_deferred_open"
+        cash_value = to_decimal(latest_snapshot.cash_value)
+
+        # Lock every sibling PFA before deciding whether this sim master may
+        # trade again. This serializes automatic and manual pass transitions.
+        sibling_accounts = session.execute(
+            text(
+                """
+                SELECT id, status
+                  FROM prop_farm_accounts
+                 WHERE sim_account_id = :sim_account_id
+                 ORDER BY id
+                 FOR UPDATE
+                """
+            ),
+            {"sim_account_id": sim_account_id},
+        ).fetchall()
+        protected_siblings = [
+            sibling.id
+            for sibling in sibling_accounts
+            if int(sibling.id) != account_id and sibling.status == "eval_passed"
+        ]
+        if protected_siblings:
+            session.rollback()
+            send_telegram(
+                f"🚨 FALSE EVAL PASS NEEDS OPERATOR — {account_name}: sim account "
+                f"{sim_account_id} still protects passed account(s) "
+                f"{protected_siblings}. No state changed.",
+                args.no_telegram,
+            )
+            return "reconcile_ambiguous"
+
+        locked_strategies = session.execute(
+            text(
+                """
+                SELECT id, sim_account_id, is_enabled
+                  FROM live_strategies
+                 WHERE id = ANY(:strategy_ids)
+                 ORDER BY id
+                 FOR UPDATE
+                """
+            ),
+            {"strategy_ids": disabled_ids},
+        ).fetchall()
+        locked_by_id = {int(strategy.id): strategy for strategy in locked_strategies}
+        if set(locked_by_id) != set(disabled_ids) or any(
+            strategy.sim_account_id != sim_account_id or strategy.is_enabled is not False
+            for strategy in locked_by_id.values()
+        ):
+            session.rollback()
+            send_telegram(
+                f"🚨 FALSE EVAL PASS NEEDS OPERATOR — {account_name}: strategy "
+                "identity/state changed before restore. No state changed.",
+                args.no_telegram,
+            )
+            return "reconcile_ambiguous"
+
+        # Locks above prevent a newer disable/reassignment from landing between
+        # provenance proof and the enabling writes. Re-read the latest audits
+        # inside the locked transaction rather than trusting the earlier snapshot.
+        for strategy_id in disabled_ids:
+            audit = session.execute(
+                text(
+                    """
+                    SELECT txid,
+                           (before_state->>'is_enabled')::boolean AS before_enabled,
+                           (after_state->>'is_enabled')::boolean AS after_enabled
+                      FROM live_strategies_audit
+                     WHERE row_id = :strategy_id
+                       AND changed_columns @> ARRAY['is_enabled']::text[]
+                     ORDER BY id DESC LIMIT 1
+                    """
+                ),
+                {"strategy_id": strategy_id},
+            ).fetchone()
+            if (
+                audit is None
+                or int(audit.txid) != int(pass_txid)
+                or audit.before_enabled is not True
+                or audit.after_enabled is not False
+            ):
+                session.rollback()
+                send_telegram(
+                    f"🚨 FALSE EVAL PASS NEEDS OPERATOR — {account_name}: "
+                    f"strategy {strategy_id} provenance changed before restore. "
+                    "No state changed.",
+                    args.no_telegram,
+                )
+                return "reconcile_ambiguous"
+
         account_result = session.execute(
             text(
                 """
@@ -822,7 +1071,7 @@ def reconcile_false_auto_pass(
                 )
             reenabled.append(strategy_id)
 
-        session.execute(
+        transition_result = session.execute(
             text(
                 """
                 UPDATE eval_auto_transitions
@@ -836,11 +1085,19 @@ def reconcile_false_auto_pass(
             ),
             {
                 "transition_id": transition_id,
-                "snapshot_id": row.get("snap_id"),
+                "snapshot_id": latest_snapshot.id,
                 "cash_value": cash_value,
                 "reenabled": reenabled,
             },
         )
+        if transition_result.rowcount != 1:
+            session.rollback()
+            send_telegram(
+                f"🚨 FALSE EVAL PASS RECONCILE RACE — {account_name}: ledger "
+                "ownership changed; account/strategy writes rolled back.",
+                args.no_telegram,
+            )
+            return "reconcile_ambiguous"
         session.commit()
     except SQLAlchemyError:
         session.rollback()
@@ -1092,6 +1349,8 @@ def run(args: argparse.Namespace) -> int:
                         session, row, trader, args
                     )
                     counters[outcome] = counters.get(outcome, 0) + 1
+                    if outcome == "reconcile_ambiguous":
+                        counters["errors"] += 1
             except Exception as exc:
                 counters["errors"] += 1
                 log.exception("eval_false_pass_reconcile_failed: %s", exc)

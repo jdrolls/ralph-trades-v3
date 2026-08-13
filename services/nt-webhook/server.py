@@ -139,6 +139,8 @@ def fill_insert_plan(payload):
 # update_prop_farm_balances.py LATERAL-joins on the latest row per
 # account_name. cash_value and net_liquidation are NOT NULL; the rest are
 # optional (NT may deliver them in separate AccountItem ticks).
+SNAPSHOT_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext(%s))"
+
 SNAPSHOT_INSERT_SQL = """
 INSERT INTO nt_account_snapshots
     (account_name, cash_value, net_liquidation, realized_pnl, unrealized_pnl, buying_power, observed_at)
@@ -344,6 +346,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with psycopg2.connect(DB_DSN) as conn:
                 with conn.cursor() as cur:
+                    # Serialize snapshot truth with money-path reconciliation.
+                    # The monitor takes the same account-keyed xact lock before
+                    # its final below-target re-read and state restoration.
+                    cur.execute(SNAPSHOT_LOCK_SQL, (payload["account"],))
                     cur.execute(
                         SNAPSHOT_INSERT_SQL,
                         (
