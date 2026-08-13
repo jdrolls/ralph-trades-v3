@@ -151,10 +151,12 @@ def _parse_object(raw: str | None, field: str) -> dict[str, Any] | None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build a Ralph v1 monitoring alert envelope")
-    parser.add_argument("--type", required=True, dest="alert_type")
-    parser.add_argument("--subject", required=True, dest="subject_id")
-    parser.add_argument("--severity", required=True)
-    parser.add_argument("--source", required=True)
+    parser.add_argument("--sanitize", action="store_true")
+    parser.add_argument("--envelope")
+    parser.add_argument("--type", dest="alert_type")
+    parser.add_argument("--subject", dest="subject_id")
+    parser.add_argument("--severity")
+    parser.add_argument("--source")
     parser.add_argument("--details")
     parser.add_argument("--event-id")
     parser.add_argument("--host")
@@ -164,6 +166,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dedup-key")
     args = parser.parse_args(argv)
     try:
+        if args.sanitize:
+            if not args.envelope:
+                parser.error("--sanitize requires --envelope")
+            print(serialize_alert_envelope(parse_alert_envelope(args.envelope)))
+            return 0
+        if not all((args.alert_type, args.subject_id, args.severity, args.source)):
+            parser.error("--type, --subject, --severity, and --source are required")
         envelope = build_alert_envelope(
             alert_type=args.alert_type,
             subject_id=args.subject_id,

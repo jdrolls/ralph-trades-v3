@@ -98,7 +98,7 @@ grep -Fq '…[truncated]' "$stdin_capture" && [[ "$(wc -m < "$stdin_capture")" -
 
 # The envelope can contain nested structured details. Ensure the body-truncation
 # recomposition path never publishes a credential-shaped detail value.
-secret_envelope='{"details":{"token":"LEAK_ME_123"},"alert_event_id":"00000000-0000-4000-8000-000000000001"}'
+secret_envelope='{"affected_scope":{"kind":"unknown"},"alert_event_id":"00000000-0000-4000-8000-000000000001","alert_type":"test","dedup_key":"test:raw-subject","details":{"token":"prefix\\\"LEAK_AFTER_ESCAPE_123"},"detected_at":"2026-08-13T21:00:00Z","host":"ralph-live","mode":"monitoring_only","remediation_class":"unknown","schema_version":1,"severity":"CRITICAL","source":"test","subject_id":"raw-subject"}'
 : > "$stdin_capture"
 (
     cd "$temp" || exit 1
@@ -106,10 +106,10 @@ secret_envelope='{"details":{"token":"LEAK_ME_123"},"alert_event_id":"00000000-0
         RALPH_BUZZ_ALERT_LOG="$log" BUZZ_ARGS="$args" BUZZ_STDIN="$stdin_capture" \
         /bin/sh "$ROOT/scripts/buzz_alert.sh" --source test --envelope "$secret_envelope" >/dev/null 2>&1
 ) || bad "long body envelope sink failed"
-if grep -Fq 'LEAK_ME_123' "$stdin_capture"; then
-    bad "long message recomposition leaked envelope secret"
+if grep -Fq 'LEAK_AFTER_ESCAPE_123' "$stdin_capture"; then
+    bad "long message recomposition leaked escaped envelope secret"
 else
-    ok "long message recomposition preserves envelope secret scrubbing"
+    ok "long message recomposition preserves escaped envelope secret scrubbing"
 fi
 
 absent_stdout="$temp/absent.stdout"

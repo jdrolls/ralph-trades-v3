@@ -105,12 +105,13 @@ done
 
 [ -n "$SOURCE" ] || fail "--source is required"
 
-# Direct sink callers may supply a serialized envelope, so apply the same
-# credential-key redaction before either message-composition path can render it.
+# Direct sink callers may supply serialized JSON. Route that through the canonical
+# Python parser/sanitizer: sed cannot safely redact escaped JSON strings.
 if [ -n "$ENVELOPE" ]; then
-    ENVELOPE=$(printf '%s' "$ENVELOPE" | sed -E \
-        -e 's/("?(authorization|cookie|passwd|password|token|api[_-]?key|apikey|secret|bearer)"?[[:space:]]*:[[:space:]]*)"[^"]*"/\1"[redacted]"/gI') \
-        || fail "could not scrub alert envelope"
+    ENVELOPE_PYTHON=${RALPH_ALERT_ENVELOPE_PYTHON:-python3}
+    ENVELOPE=$("$ENVELOPE_PYTHON" "$(dirname "$0")/alert_envelope.py" \
+        --sanitize --envelope "$ENVELOPE" 2>/dev/null) \
+        || fail "could not sanitize alert envelope"
 fi
 
 # A test run must never publish to the production channel (issue #1549).
