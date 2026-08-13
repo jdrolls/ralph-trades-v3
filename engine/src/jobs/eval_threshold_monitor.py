@@ -920,10 +920,9 @@ def run(args: argparse.Namespace) -> int:
                 return 1
 
             if not rows:
-                log.info("no_eval_accounts_found")
-                return 0
-
-            log.info("fetched_eval_accounts: count=%d", len(rows))
+                log.info("no_eval_accounts_found — continuing reconciliation scan")
+            else:
+                log.info("fetched_eval_accounts: count=%d", len(rows))
 
             for row in rows:
                 counters["checked"] += 1

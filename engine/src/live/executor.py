@@ -7718,7 +7718,8 @@ class StrategyExecutor:
             tasks = {}
             self._eval_settlement_tasks = tasks
         existing = tasks.get(strategy.id)
-        if existing is not None and not existing.done():
+        current = asyncio.current_task()
+        if existing is not None and not existing.done() and existing is not current:
             return
         task = asyncio.create_task(
             self._confirm_eval_settlement(
@@ -7730,9 +7731,12 @@ class StrategyExecutor:
             )
         )
         tasks[strategy.id] = task
-        task.add_done_callback(
-            lambda _task, sid=strategy.id: self._eval_settlement_tasks.pop(sid, None)
-        )
+
+        def _discard(completed: "asyncio.Task[None]", sid: int = strategy.id) -> None:
+            if self._eval_settlement_tasks.get(sid) is completed:
+                self._eval_settlement_tasks.pop(sid, None)
+
+        task.add_done_callback(_discard)
 
     async def _confirm_eval_settlement(
         self,
@@ -7861,9 +7865,14 @@ class StrategyExecutor:
                 ct_instrument = strategy.live_instrument_id or strategy.instrument_id
                 task = asyncio.create_task(self._take_eval_profit(strategy, ct_instrument))
                 self._eval_settlement_tasks[strategy.id] = task
-                task.add_done_callback(
-                    lambda _task, sid=strategy.id: self._eval_settlement_tasks.pop(sid, None)
-                )
+
+                def _discard_recovery(
+                    completed: "asyncio.Task[None]", sid: int = strategy.id
+                ) -> None:
+                    if self._eval_settlement_tasks.get(sid) is completed:
+                        self._eval_settlement_tasks.pop(sid, None)
+
+                task.add_done_callback(_discard_recovery)
                 continue
             # If the broker/local position is already flat, the durable attempt
             # only needs settlement confirmation; promote stale flattening rows
