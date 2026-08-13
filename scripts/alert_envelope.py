@@ -13,6 +13,17 @@ SCHEMA_VERSION = 1
 MONITORING_MODE = "monitoring_only"
 UNKNOWN_REMEDIATION_CLASS = "unknown"
 UNKNOWN_SCOPE = {"kind": "unknown"}
+SENSITIVE_KEY_PARTS = (
+    "authorization",
+    "cookie",
+    "passwd",
+    "password",
+    "token",
+    "api_key",
+    "apikey",
+    "secret",
+    "bearer",
+)
 
 REQUIRED_FIELDS = {
     "schema_version",
@@ -29,6 +40,21 @@ REQUIRED_FIELDS = {
     "mode",
     "details",
 }
+
+
+def _scrub_details(value: Any) -> Any:
+    if isinstance(value, dict):
+        scrubbed: dict[str, Any] = {}
+        for key, item in value.items():
+            normalized = str(key).lower().replace("-", "_")
+            if any(part in normalized for part in SENSITIVE_KEY_PARTS):
+                scrubbed[str(key)] = "[redacted]"
+            else:
+                scrubbed[str(key)] = _scrub_details(item)
+        return scrubbed
+    if isinstance(value, list):
+        return [_scrub_details(item) for item in value]
+    return value
 
 
 def build_alert_envelope(
@@ -59,7 +85,7 @@ def build_alert_envelope(
         "affected_scope": dict(affected_scope or UNKNOWN_SCOPE),
         "dedup_key": dedup_key or f"{alert_type}:{subject_id}",
         "mode": MONITORING_MODE,
-        "details": dict(details or {}),
+        "details": _scrub_details(dict(details or {})),
     }
     validate_alert_envelope(envelope)
     return envelope
@@ -96,9 +122,15 @@ def validate_alert_envelope(envelope: dict[str, Any]) -> None:
         raise ValueError("alert envelope details must be an object")
 
 
-def serialize_alert_envelope(envelope: dict[str, Any]) -> str:
+def sanitize_alert_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
     validate_alert_envelope(envelope)
-    return json.dumps(envelope, sort_keys=True, separators=(",", ":"))
+    sanitized = dict(envelope)
+    sanitized["details"] = _scrub_details(envelope["details"])
+    return sanitized
+
+
+def serialize_alert_envelope(envelope: dict[str, Any]) -> str:
+    return json.dumps(sanitize_alert_envelope(envelope), sort_keys=True, separators=(",", ":"))
 
 
 def parse_alert_envelope(raw: str) -> dict[str, Any]:

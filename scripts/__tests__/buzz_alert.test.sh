@@ -96,6 +96,22 @@ long_body="$(printf '%3600s' '' | tr ' ' x)"
 grep -Fq '…[truncated]' "$stdin_capture" && [[ "$(wc -m < "$stdin_capture")" -le 3500 ]] \
     && ok "message truncates with marker" || bad "message was not truncated within budget"
 
+# The envelope can contain nested structured details. Ensure the body-truncation
+# recomposition path never publishes a credential-shaped detail value.
+secret_envelope='{"details":{"token":"LEAK_ME_123"},"alert_event_id":"00000000-0000-4000-8000-000000000001"}'
+: > "$stdin_capture"
+(
+    cd "$temp" || exit 1
+    printf '%s' "$long_body" | RALPH_BUZZ_BIN=/bin/sh RALPH_BUZZ_ALERT_ENV="$env_file" \
+        RALPH_BUZZ_ALERT_LOG="$log" BUZZ_ARGS="$args" BUZZ_STDIN="$stdin_capture" \
+        /bin/sh "$ROOT/scripts/buzz_alert.sh" --source test --envelope "$secret_envelope" >/dev/null 2>&1
+) || bad "long body envelope sink failed"
+if grep -Fq 'LEAK_ME_123' "$stdin_capture"; then
+    bad "long message recomposition leaked envelope secret"
+else
+    ok "long message recomposition preserves envelope secret scrubbing"
+fi
+
 absent_stdout="$temp/absent.stdout"
 absent_stderr="$temp/absent.stderr"
 : > "$stdin_capture"

@@ -62,6 +62,26 @@ def test_round_trip_is_canonical_and_preserves_details():
     assert envelope["details"]["schema_version"] == 99
 
 
+def test_scrubs_sensitive_detail_keys_recursively():
+    envelope = build_alert_envelope(
+        alert_type="auth_failure",
+        subject_id="service",
+        severity="CRITICAL",
+        source="watchdog",
+        details={
+            "token": "top-secret",
+            "nested": {"API_KEY": "also-secret", "safe": "kept"},
+            "items": [{"password": "hidden"}],
+        },
+    )
+
+    assert envelope["details"] == {
+        "token": "[redacted]",
+        "nested": {"API_KEY": "[redacted]", "safe": "kept"},
+        "items": [{"password": "[redacted]"}],
+    }
+
+
 def test_rejects_action_capable_or_invalid_envelopes():
     envelope = build_alert_envelope(
         alert_type="close_failed",
