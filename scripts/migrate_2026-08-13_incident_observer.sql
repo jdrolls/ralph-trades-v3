@@ -1,0 +1,198 @@
+-- #1584: monitoring-only incident observer lifecycle.
+--
+-- This migration is additive. It intentionally does not modify alert_fires,
+-- alert_dedup, notification dispatch, or any executor/risk/order table.
+-- All activation-mode checks permit monitoring_only only; this schema records
+-- proposed routing and evidence, never grants authority to execute it.
+-- #1315 remains open: this additive projection is not a complete direct
+-- money-path coverage claim.
+
+CREATE TABLE IF NOT EXISTS incidents (
+  incident_id uuid PRIMARY KEY,
+  fingerprint text NOT NULL UNIQUE,
+  alert_type text NOT NULL,
+  classification text NOT NULL,
+  lifecycle_state text NOT NULL DEFAULT 'open',
+  activation_mode text NOT NULL DEFAULT 'monitoring_only',
+  hypothetical_route text NOT NULL,
+  sla_due_at timestamptz NOT NULL,
+  first_observed_at timestamptz NOT NULL,
+  last_observed_at timestamptz NOT NULL,
+  observation_count integer NOT NULL DEFAULT 0 CHECK (observation_count >= 0),
+  escalation_level text NOT NULL DEFAULT 'none',
+  github_issue_url text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT incidents_classification_check CHECK
+    (classification IN ('actionable', 'informational', 'self_healed', 'unknown')),
+  CONSTRAINT incidents_lifecycle_state_check CHECK
+    (lifecycle_state IN ('open', 'observing', 'resolved', 'closed')),
+  CONSTRAINT incidents_activation_mode_check CHECK
+    (activation_mode = 'monitoring_only'),
+  CONSTRAINT incidents_hypothetical_route_check CHECK
+    (hypothetical_route IN ('observe_only', 'investigate_data', 'investigate_liveness', 'review_operator')),
+  CONSTRAINT incidents_escalation_level_check CHECK
+    (escalation_level IN ('none', 'operator', 'github')),
+  CONSTRAINT incidents_github_link_check CHECK
+    (github_issue_url IS NULL OR github_issue_url ~ '^https://github\.com/[^/]+/[^/]+/issues/[0-9]+$')
+);
+
+CREATE INDEX IF NOT EXISTS incidents_open_sla_idx
+  ON incidents (sla_due_at, classification)
+  WHERE lifecycle_state IN ('open', 'observing');
+
+CREATE TABLE IF NOT EXISTS alert_observations (
+  observation_id uuid PRIMARY KEY,
+  incident_id uuid NOT NULL REFERENCES incidents(incident_id),
+  alert_fire_id bigint NOT NULL UNIQUE REFERENCES alert_fires(id),
+  alert_event_id uuid NOT NULL UNIQUE,
+  observed_at timestamptz NOT NULL,
+  envelope jsonb NOT NULL,
+  ingestion_mode text NOT NULL DEFAULT 'monitoring_only',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT alert_observations_ingestion_mode_check CHECK
+    (ingestion_mode = 'monitoring_only')
+);
+
+CREATE INDEX IF NOT EXISTS alert_observations_incident_time_idx
+  ON alert_observations (incident_id, observed_at DESC);
+
+-- Singleton replay cursor. A runner locks this row for its complete batch,
+-- projects every scanned row, then advances it in that SAME transaction.
+-- Thus legacy/invalid rows cannot stall replay, while a failed batch cannot
+-- skip any row; concurrent runners serialize and cannot regress the cursor.
+CREATE TABLE IF NOT EXISTS incident_intake_checkpoints (
+  checkpoint_name text PRIMARY KEY,
+  last_alert_fire_id bigint,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT incident_intake_checkpoints_name_check
+    CHECK (checkpoint_name = 'monitoring_only_alert_fires_v1')
+);
+
+CREATE TABLE IF NOT EXISTS incident_ownership_leases (
+  lease_id uuid PRIMARY KEY,
+  incident_id uuid NOT NULL REFERENCES incidents(incident_id),
+  owner_id text NOT NULL,
+  lease_state text NOT NULL DEFAULT 'active',
+  acquired_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL,
+  released_at timestamptz,
+  activation_mode text NOT NULL DEFAULT 'monitoring_only',
+  CONSTRAINT incident_ownership_leases_state_check CHECK
+    (lease_state IN ('active', 'released', 'expired')),
+  CONSTRAINT incident_ownership_leases_mode_check CHECK
+    (activation_mode = 'monitoring_only'),
+  CONSTRAINT incident_ownership_leases_time_check CHECK
+    (expires_at > acquired_at),
+  CONSTRAINT incident_ownership_leases_release_check CHECK
+    ((lease_state = 'active' AND released_at IS NULL) OR
+     (lease_state IN ('released', 'expired') AND released_at IS NOT NULL))
+);
+
+-- Expiration is made explicit by the lease claimant before acquiring a new
+-- lease; no trigger silently changes lease state. This index is the exclusive
+-- active-lease invariant even under concurrent claimers.
+CREATE UNIQUE INDEX IF NOT EXISTS incident_one_active_lease_idx
+  ON incident_ownership_leases (incident_id)
+  WHERE lease_state = 'active';
+
+CREATE TABLE IF NOT EXISTS remediation_attempts (
+  attempt_id uuid PRIMARY KEY,
+  incident_id uuid NOT NULL REFERENCES incidents(incident_id),
+  observation_id uuid NOT NULL REFERENCES alert_observations(observation_id),
+  route text NOT NULL,
+  attempt_state text NOT NULL DEFAULT 'proposed',
+  activation_mode text NOT NULL DEFAULT 'monitoring_only',
+  proposed_at timestamptz NOT NULL DEFAULT now(),
+  details jsonb NOT NULL DEFAULT '{}'::jsonb,
+  CONSTRAINT remediation_attempts_observation_unique UNIQUE (incident_id, observation_id),
+  CONSTRAINT remediation_attempts_route_check CHECK
+    (route IN ('observe_only', 'investigate_data', 'investigate_liveness', 'review_operator')),
+  CONSTRAINT remediation_attempts_state_check CHECK
+    (attempt_state IN ('proposed', 'suppressed', 'verified')),
+  CONSTRAINT remediation_attempts_mode_check CHECK
+    (activation_mode = 'monitoring_only')
+);
+
+CREATE TABLE IF NOT EXISTS consequential_actions (
+  action_id uuid PRIMARY KEY,
+  incident_id uuid NOT NULL REFERENCES incidents(incident_id),
+  idempotency_key text NOT NULL,
+  action_kind text NOT NULL,
+  action_state text NOT NULL DEFAULT 'recorded',
+  activation_mode text NOT NULL DEFAULT 'monitoring_only',
+  requested_at timestamptz NOT NULL DEFAULT now(),
+  details jsonb NOT NULL DEFAULT '{}'::jsonb,
+  CONSTRAINT consequential_actions_incident_key_unique UNIQUE (incident_id, idempotency_key),
+  CONSTRAINT consequential_actions_kind_check CHECK
+    (action_kind IN ('route_record')),
+  CONSTRAINT consequential_actions_state_check CHECK
+    (action_state IN ('recorded', 'cancelled')),
+  CONSTRAINT consequential_actions_mode_check CHECK
+    (activation_mode = 'monitoring_only')
+);
+
+CREATE TABLE IF NOT EXISTS incident_verification_evidence (
+  evidence_id uuid PRIMARY KEY,
+  incident_id uuid NOT NULL REFERENCES incidents(incident_id),
+  alert_event_id uuid NOT NULL,
+  evidence_kind text NOT NULL,
+  verification_state text NOT NULL,
+  activation_mode text NOT NULL DEFAULT 'monitoring_only',
+  evidence jsonb NOT NULL,
+  recorded_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT incident_verification_evidence_unique
+    UNIQUE (incident_id, alert_event_id, evidence_kind),
+  CONSTRAINT incident_verification_evidence_kind_check CHECK
+    (evidence_kind IN ('envelope_validation', 'replay_recovery')),
+  CONSTRAINT incident_verification_evidence_state_check CHECK
+    (verification_state IN ('recorded', 'verified', 'rejected')),
+  CONSTRAINT incident_verification_evidence_mode_check CHECK
+    (activation_mode = 'monitoring_only')
+);
+
+CREATE TABLE IF NOT EXISTS incident_escalations (
+  escalation_id uuid PRIMARY KEY,
+  incident_id uuid NOT NULL REFERENCES incidents(incident_id),
+  escalation_level text NOT NULL,
+  escalation_state text NOT NULL DEFAULT 'proposed',
+  github_issue_url text,
+  activation_mode text NOT NULL DEFAULT 'monitoring_only',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT incident_escalations_level_check CHECK
+    (escalation_level IN ('operator', 'github')),
+  CONSTRAINT incident_escalations_state_check CHECK
+    (escalation_state IN ('proposed', 'linked', 'dismissed')),
+  CONSTRAINT incident_escalations_mode_check CHECK
+    (activation_mode = 'monitoring_only'),
+  CONSTRAINT incident_escalations_github_link_check CHECK
+    (github_issue_url IS NULL OR github_issue_url ~ '^https://github\.com/[^/]+/[^/]+/issues/[0-9]+$'),
+  CONSTRAINT incident_escalations_linked_requires_url_check CHECK
+    (escalation_state <> 'linked' OR github_issue_url IS NOT NULL)
+);
+
+CREATE INDEX IF NOT EXISTS incident_escalations_incident_idx
+  ON incident_escalations (incident_id, created_at DESC);
+
+-- Counts make historical pre-envelope rows and malformed rows auditable without
+-- inventing scope or routing from their human-readable message text.
+CREATE TABLE IF NOT EXISTS incident_intake_runs (
+  intake_run_id uuid PRIMARY KEY,
+  started_at timestamptz NOT NULL,
+  completed_at timestamptz NOT NULL,
+  scanned_count integer NOT NULL CHECK (scanned_count >= 0),
+  accepted_count integer NOT NULL CHECK (accepted_count >= 0),
+  legacy_unprocessable_count integer NOT NULL CHECK (legacy_unprocessable_count >= 0),
+  invalid_envelope_count integer NOT NULL CHECK (invalid_envelope_count >= 0),
+  activation_mode text NOT NULL DEFAULT 'monitoring_only',
+  CONSTRAINT incident_intake_runs_mode_check CHECK (activation_mode = 'monitoring_only')
+);
+
+COMMENT ON TABLE incidents IS
+  '#1584 monitoring-only lifecycle projection of validated alert_fires envelopes; #1315 means this is not complete money-path coverage.';
+COMMENT ON TABLE alert_observations IS
+  '#1584 idempotent alert_fires intake keyed by both durable fire row and v1 alert_event_id.';
+COMMENT ON TABLE consequential_actions IS
+  '#1584 proposed route records only: no row authorizes an external or operational action.';
+COMMENT ON TABLE incident_intake_checkpoints IS
+  '#1584 singleton alert_fires replay cursor: only advances with its successfully committed intake batch; #1315 remains incomplete coverage.';

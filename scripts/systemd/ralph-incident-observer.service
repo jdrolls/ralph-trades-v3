@@ -1,0 +1,24 @@
+# #1584 monitoring-only incident projection. SHIPS INERT: the migration is not
+# part of the autodeploy unit rail, so that rail cannot safely establish schema
+# application before enablement. An operator must apply
+# scripts/migrate_2026-08-13_incident_observer.sql through the approved live
+# migration procedure, verify incident_intake_checkpoints exists, THEN run:
+#   systemctl --user daemon-reload && systemctl --user enable --now ralph-incident-observer.timer
+# Only after that reviewed activation may the manifest be changed from none to
+# live and ralph-incident-observer added to smoke-audit's live SAFE registry.
+[Unit]
+Description=Ralph monitoring-only incident observer (#1584, no actions)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+# flock makes overlapping manual/timer invocations fail loud rather than race;
+# the database checkpoint separately serializes concurrent observers.
+ExecStart=/usr/bin/flock -n %t/ralph-incident-observer.lock %h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/incident_observer.py --limit 500
+# Bounds the lock holder and DB work below the 73-second cadence.
+TimeoutStartSec=55
+
+[Install]
+WantedBy=default.target

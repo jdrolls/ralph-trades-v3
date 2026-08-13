@@ -1,0 +1,103 @@
+[
+  {
+    "name": "actionable_active_instrument_cache",
+    "classification": "actionable",
+    "alert_fire": {
+      "id": 2001,
+      "fired_at": "2026-08-13T21:00:00Z",
+      "payload": {
+        "schema_version": 1,
+        "alert_event_id": "10000000-0000-4000-8000-000000000001",
+        "alert_type": "active_instrument_cache_unhealthy",
+        "subject_id": "MNQ",
+        "severity": "CRITICAL",
+        "source": "live-executor",
+        "host": "ralph-live",
+        "detected_at": "2026-08-13T21:00:00Z",
+        "remediation_class": "data_staleness",
+        "affected_scope": {"kind": "instrument", "instrument": "MNQ"},
+        "dedup_key": "active_instrument_cache_unhealthy:MNQ",
+        "mode": "monitoring_only",
+        "details": {"age_seconds": 91}
+      }
+    }
+  },
+  {
+    "name": "informational_daily_digest",
+    "classification": "informational",
+    "alert_fire": {
+      "id": 2002,
+      "fired_at": "2026-08-13T22:00:00Z",
+      "payload": {
+        "schema_version": 1,
+        "alert_event_id": "10000000-0000-4000-8000-000000000002",
+        "alert_type": "daily_digest",
+        "subject_id": "ralph-live",
+        "severity": "INFO",
+        "source": "daily-digest",
+        "host": "ralph-live",
+        "detected_at": "2026-08-13T22:00:00Z",
+        "remediation_class": "informational",
+        "affected_scope": {"kind": "host", "host": "ralph-live"},
+        "dedup_key": "daily_digest:ralph-live:2026-08-13",
+        "mode": "monitoring_only",
+        "details": {"summary": "redacted fixture"}
+      }
+    }
+  },
+  {
+    "name": "self_healed_archetype_verify_completed",
+    "classification": "self_healed",
+    "alert_fire": {
+      "id": 2003,
+      "fired_at": "2026-08-13T22:05:00Z",
+      "payload": {
+        "schema_version": 1,
+        "alert_event_id": "10000000-0000-4000-8000-000000000003",
+        "alert_type": "archetype_verify_completed",
+        "subject_id": "ralph-live",
+        "severity": "INFO",
+        "source": "archetype-verify",
+        "host": "ralph-live",
+        "detected_at": "2026-08-13T22:05:00Z",
+        "remediation_class": "recovered",
+        "affected_scope": {"kind": "service", "service": "ralph-live"},
+        "dedup_key": "account_snapshot_liveness:ralph-live",
+        "mode": "monitoring_only",
+        "details": {"recovered": true}
+      }
+    }
+  },
+  {
+    "name": "unknown_new_type",
+    "classification": "unknown",
+    "alert_fire": {
+      "id": 2004,
+      "fired_at": "2026-08-13T22:10:00Z",
+      "payload": {
+        "schema_version": 1,
+        "alert_event_id": "10000000-0000-4000-8000-000000000004",
+        "alert_type": "future_monitor",
+        "subject_id": "scope-42",
+        "severity": "WARNING",
+        "source": "future-monitor",
+        "host": "ralph-live",
+        "detected_at": "2026-08-13T22:10:00Z",
+        "remediation_class": "unknown",
+        "affected_scope": {"kind": "unknown"},
+        "dedup_key": "future_monitor:scope-42",
+        "mode": "monitoring_only",
+        "details": {}
+      }
+    }
+  },
+  {
+    "name": "legacy_pre_envelope",
+    "classification": "legacy_unprocessable",
+    "alert_fire": {
+      "id": 1058,
+      "fired_at": "2026-08-12T22:10:00Z",
+      "payload": null
+    }
+  }
+]
