@@ -170,8 +170,8 @@ def test_strategy_execution_base_non_mini_requires_positive_dispatch_quantity():
     """Non-mini dispatch uses int(size), so sub-unit and negative sizes skip."""
     m = load_pma()
     for contract_size in (0.5, -0.1):
-        assert m.strategy_execution_base(_strat(35, "SimRalph-148", "GC.v.0", contract_size)) == ""
-    assert m.strategy_execution_base(_strat(35, "SimRalph-148", "GC.v.0", 1.0)) == "GC"
+        assert m.strategy_execution_base(_strat(35, "SimRalph-148", "SI.v.0", contract_size)) == ""
+    assert m.strategy_execution_base(_strat(35, "SimRalph-148", "SI.v.0", 1.0)) == "SI"
 
 
 def test_cross_check_nt_phantom_fill_uses_persisted_execution_instrument():
