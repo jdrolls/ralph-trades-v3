@@ -60,9 +60,10 @@ def strategy_execution_base(strategy) -> str:
 
     Keep this positional-row helper aligned with the live executor: an
     instrument in ``MINI_INSTRUMENT_MAP`` is routed to its micro contract only
-    when a fractional size rounds to a positive micro quantity. A full-size YM
-    slot and a separately configured MYM slot are therefore distinct routing
-    slots.
+    when a fractional size rounds to a positive micro quantity.  A fractional
+    size that cannot produce that quantity has no execution slot: the executor
+    logs ``invalid_mini_quantity`` and skips that strategy. A full-size YM slot
+    and a separately configured MYM slot are therefore distinct routing slots.
     """
     try:
         instrument_id = strategy[2]
@@ -70,19 +71,23 @@ def strategy_execution_base(strategy) -> str:
         return ""
     if not instrument_id:
         return ""
-    try:
-        contract_size = float(strategy[5])
-    except (IndexError, TypeError, ValueError):
-        contract_size = 1.0
     execution_instrument = instrument_id
-    if contract_size < 1.0 and instrument_id in MINI_INSTRUMENT_MAP:
+    if instrument_id in MINI_INSTRUMENT_MAP:
         try:
-            mini_qty = int(round(contract_size * 10))
-        except (ValueError, OverflowError):
-            # Malformed values are not an executor translation; retain the
-            # configured instrument as the safe audit fallback.
-            mini_qty = 0
-        if mini_qty > 0:
+            contract_size = float(strategy[5])
+        except (IndexError, TypeError, ValueError, OverflowError):
+            # A mapped full contract with an unreadable size cannot be routed
+            # faithfully. Do not let it claim the full-contract audit slot.
+            return ""
+        if not math.isfinite(contract_size):
+            return ""
+        if contract_size < 1.0:
+            try:
+                mini_qty = int(round(contract_size * 10))
+            except (ValueError, OverflowError):
+                return ""
+            if mini_qty <= 0:
+                return ""
             execution_instrument = MINI_INSTRUMENT_MAP[instrument_id]
     return _instrument_contract_root(execution_instrument)
 
@@ -2772,6 +2777,8 @@ def check_broker_orphans(strats, positions=None) -> list:
     for s in strats:
         sid, account = s[0], s[4]
         base = strategy_execution_base(s)
+        if not base:
+            continue
         key = (account, base)
         if key in sid_by_acct_instr and sid_by_acct_instr[key] != sid:
             print(

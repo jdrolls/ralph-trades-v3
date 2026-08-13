@@ -148,13 +148,13 @@ def test_cross_check_nt_fractional_full_and_micro_collide_on_micro():
     assert set(colls[0]["strategy_ids"]) == {30, 31}
 
 
-def test_strategy_execution_base_does_not_translate_nonpositive_micro_quantity():
-    """Tiny, zero, and negative YM sizes do not execute as MYM in the executor."""
+def test_strategy_execution_base_returns_no_slot_for_invalid_micro_quantity():
+    """Sizes the executor skips must not claim either YM or MYM audit slot."""
     m = load_pma()
-    for contract_size in (0.0, -0.1, 0.04, 0.05):
+    for contract_size in (0.0, -0.1, 0.04, 0.05, float("nan"), float("inf"), "bad"):
         assert m.strategy_execution_base(
             _strat(34, "SimRalph-148", "YM.v.0", contract_size)
-        ) == "YM"
+        ) == ""
 
 
 def test_cross_check_nt_phantom_fill_uses_persisted_execution_instrument():
@@ -286,3 +286,18 @@ def test_broker_orphans_fractional_ym_and_mym_report_true_collision(capsys):
     )
     assert orphans[0]["matched_strategy_id"] == 83
     assert "effective-account collision" in capsys.readouterr().out
+
+
+def test_invalid_ym_seat_neither_collides_nor_claims_full_ym_broker_position(capsys):
+    """A skipped fractional YM seat must not be routed as a full YM seat."""
+    m = load_pma()
+    strats = [
+        _strat(84, "SimRalph-148", "YM.v.0", 0.05),  # executor skips: 0 MYM
+        _strat(85, "SimRalph-148", "YM.v.0", 1.0),
+    ]
+    assert _collisions(m.cross_check_nt(strats, [], [], [])) == []
+    orphans = m.check_broker_orphans(
+        strats, positions=[_FakeBrokerPosition("SimRalph-148", "YM 09-26")]
+    )
+    assert orphans[0]["matched_strategy_id"] == 85
+    assert "ALARM" not in capsys.readouterr().out
