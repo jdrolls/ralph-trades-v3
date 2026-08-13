@@ -1789,15 +1789,14 @@ The 12:30 UTC weekday invocation runs additional gates that, on FAIL, write a CR
 | **Gate 4** | FAIL | No `*_<YYYYMMDD>.parquet` in `engine/data/daily_bars/` for prior business day **AND** prior session had `live_orders > 0` |
 | **Gate 4** | FAIL | No prior-day parquet **AND** prior session had zero `live_orders` **AND** a date-bounded prior-business-day `ralph-live` journal restart appears **AND** no newer daily-bars exist (silent-zombie signature) |
 | **Gate 4** | NOTE | No prior-day parquet, but newer daily-bars exist; historical silent day is already recorded and should not block today. |
-| **Gate 5** | always | At 22:00 UTC, ALWAYS invokes `post_market_audit.py --skip-nt-csv --date <today>` regardless of trade count — see "Post-market audit-trigger contract" below |
 | **Gate 8** | CRITICAL / WARN | An enabled strategy older than three days has no signal attempt in five days. Non-bench rows are CRITICAL; explicit `role='bench'` rows are WARN. See the cause-specific recovery contract below. |
 | **Gate 8** | FAIL | The database query fails; inability to measure signal liveness is not a clean result. |
 
 Override knobs (operator-initiated only):
-- `RALPH_INVOCATION_PHASE_OVERRIDE=pre_market|post_market|other` — force a specific phase regardless of clock (for tests; do not set in cron)
+- `RALPH_INVOCATION_PHASE_OVERRIDE=pre_market|post_market|other` — force a specific phase regardless of clock (for tests; do not set in production scheduling)
 - `RALPH_HEALTH_LOG=/path/to/log` — redirect the CRITICAL log
 - `RALPH_AUDIT_LOG=/path/to/jsonl` — redirect the audit-runs log
-- `RALPH_SKIP_POST_MARKET_AUDIT=1` — skip Gate 5 audit invocation (maintenance windows only)
+- `RALPH_SKIP_POST_MARKET_AUDIT=1` — skip the legacy in-script Gate 5 path during manual compatibility tests; the production audit is owned by `ralph-post-market-audit.timer`
 
 Simulation tests for the pre-market gates live at `scripts/test_live_trading_check.sh` and use a stub-harness PATH (psql, curl, docker, etc. are mocked) so the gate logic can be exercised without a database. Run with `bash scripts/test_live_trading_check.sh` — tests cover the FAIL paths for Gates 1 and 4, Gate 2's note-only behavior, the healthy-state path, and the `phase=other` no-fire path.
 
@@ -1843,22 +1842,36 @@ ssh ralph-live "systemctl --user status ralph-copy-path-canary.timer"
 ssh ralph-live "tail -50 ~/live/ralph-trades-v3/engine/copy_path_canary.log"
 ```
 
-#### Post-market audit-trigger contract (issues #202, #204)
+#### Post-market audit-trigger contract (issues #202, #204, #821, #1155)
 
-**The post-market audit fires Mon-Fri at 22:00 UTC unconditionally on market days, regardless of trade count.** This replaces the prior implicit short-circuit where a zero-trade day produced no audit row, no `audit-runs.jsonl` entry, and no forensic record (Friday 2026-05-08 incident).
+**Production owner:** the user-level `ralph-post-market-audit.timer` on
+`ralph-live`. It fires Mon–Fri at **15:05 America/Denver**, five minutes after
+the 15:00 MT / 17:00 ET final normal-session close, regardless of trade count.
+The timezone-qualified systemd calendar is DST-aware. The timer runs
+`ralph-post-market-audit.service` → `scripts/post-market-audit-standalone.sh` →
+`post-market-audit-wrapper.sh`, which writes the dated artifact, verdict file,
+and `logs/audit-runs.jsonl` row before sending the daily baseline notification.
 
-The contract is enforced in two places:
+`scripts/live-trading-check.sh` still contains the older 22:00 UTC Gate 5 path
+for compatibility and its stub tests, but no production cron or systemd unit
+invokes that path. Do not debug the production audit by chasing a nonexistent
+22:00 UTC cron.
 
-1. **Dora-side (primary)** — `scripts/live-trading-check.sh` Section 9 detects `INVOCATION_PHASE=post_market` and runs `post_market_audit.py --skip-nt-csv --date <today>` via the engine venv. Pass → `audit-runs.jsonl post_market cron pass` row. Fail → CRITICAL alert + `audit-runs.jsonl post_market cron fail` row.
+Verify the active schedule and latest run:
+```bash
+ssh ralph-live 'systemctl --user status ralph-post-market-audit.timer --no-pager'
+ssh ralph-live 'systemctl --user list-timers --all --no-pager | grep ralph-post-market-audit'
+ssh ralph-live 'journalctl --user -u ralph-post-market-audit.service --no-pager -n 100'
+```
 
-2. **Mac-side (defense-in-depth)** — `scripts/audit_reverse_check.sh` runs daily at 22:30 UTC (16:30 MDT during DST) via the DORA cron `ralph-audit-reverse-check`. It SSHes to dora, runs `audit_runs_today.sh post_market today`, and alerts via Pulse/Telegram if no `post_market` entry exists for today's UTC date. This catches the residual case where the dora-side cron itself fails (script edit broken, dora unreachable, etc.).
-
-Reading the audit log:
+Reading durable audit evidence:
 ```bash
 # Did the post-market audit run today?
 ssh ralph-live '~/live/ralph-trades-v3/scripts/audit_runs_today.sh post_market today'
 # Last 7 days of all check runs
 ssh ralph-live '~/live/ralph-trades-v3/scripts/audit_runs_today.sh all 7'
+# Inspect today's full artifact
+ssh ralph-live 'less ~/live/ralph-trades-v3/logs/post-market-audit/$(date -u +%F).log'
 ```
 
 The audit artifact's authoritative Category F/I verdict count is the anchored
@@ -1869,12 +1882,14 @@ inflated `cat_f` with those explanations (#1155). The wrapper prefers the
 anchored token and emits a warning before using its legacy fallback for older
 artifacts.
 
-If the Mac-side reverse-check fires, the runbook is:
-1. SSH to dora and run the helper manually — confirm the missing entry.
-2. Check `journalctl -u cron` (or equivalent) for the dora-side 22:00 UTC run.
-3. Check `/tmp/ralph-health.log` for any CRITICAL line at the 22:00 UTC mark.
-4. If none, the cron itself failed — restart cron / re-deploy `live-trading-check.sh`.
-5. Once recovered, manually re-run: `ssh ralph-live 'cd ~/live/ralph-trades-v3 && bash scripts/live-trading-check.sh'` with `INVOCATION_HOUR` close to 22 (or set `RALPH_INVOCATION_PHASE_OVERRIDE=post_market` for an out-of-window manual invocation).
+If today's audit is missing:
+1. Confirm the timer's `LAST`/`NEXT` values and the service's last exit status.
+2. Read the service journal for wrapper, DB, backtest, or timeout failures.
+3. Check `logs/post-market-audit/<date>.log`, `engine/post_market_audit_verdict.txt`,
+   and `logs/audit-runs.jsonl` to identify the first missing durable artifact.
+4. Confirm the repo is clean and at `origin/main`; deploy by git pull if code is stale.
+5. Re-run with `systemctl --user start ralph-post-market-audit.service` and verify
+   both an `AUDIT_VERDICT:` journal line and a same-date `audit-runs.jsonl` row.
 
 ### Forward-test bench coverage and capacity alarms (#1431, #1441, #1464)
 
