@@ -5,6 +5,7 @@
 SOURCE=""
 SEVERITY=""
 SUBJECT=""
+ENVELOPE=""
 HOME_DIR=${HOME:-}
 # Host-level config root. Overridable so the hermetic suites can exercise the
 # fallback without writing to a real /etc.
@@ -91,6 +92,11 @@ while [ "$#" -gt 0 ]; do
         --subject)
             [ "$#" -ge 2 ] || fail "--subject requires a value"
             SUBJECT=$2
+            shift 2
+            ;;
+        --envelope)
+            [ "$#" -ge 2 ] || fail "--envelope requires a value"
+            ENVELOPE=$2
             shift 2
             ;;
         *) fail "unknown argument" ;;
@@ -227,6 +233,9 @@ scrub < "$raw_file" > "$clean_file" 2>/dev/null || fail "could not scrub alert b
         printf '%s\n' "$SUBJECT"
     fi
     cat "$clean_file"
+    if [ -n "$ENVELOPE" ]; then
+        printf '\n\n`RALPH_ALERT_ENVELOPE_V1 %s`\n' "$ENVELOPE"
+    fi
 } > "$message_file" 2>/dev/null || fail "could not compose message"
 
 # Metadata is caller-provided too, so scrub the complete rendered message rather
@@ -234,8 +243,32 @@ scrub < "$raw_file" > "$clean_file" 2>/dev/null || fail "could not scrub alert b
 scrub < "$message_file" > "$message_file.scrubbed" 2>/dev/null || fail "could not scrub message"
 mv "$message_file.scrubbed" "$message_file" 2>/dev/null || fail "could not finalize scrubbed message"
 
-# Keep the marker inside Buzz's 3500-character budget. awk's character-aware
-# length/substr respects the current locale, unlike byte-oriented head -c.
+# Keep the envelope intact inside Buzz's 3500-character budget. Truncate the
+# human body before composition rather than slicing the machine-readable suffix.
+# An oversized envelope is a caller defect: publishing half an identity is worse
+# than failing this best-effort sink loudly.
+message_chars=$(wc -m < "$message_file" | tr -d ' ')
+if [ "$message_chars" -gt 3500 ] && [ -n "$ENVELOPE" ]; then
+    clean_chars=$(wc -m < "$clean_file" | tr -d ' ')
+    fixed_chars=$((message_chars - clean_chars))
+    body_limit=$((3500 - fixed_chars))
+    [ "$body_limit" -gt 100 ] || fail "alert envelope exceeds Buzz message budget"
+    awk -v limit="$body_limit" -v marker='\n…[truncated]' '{ text = text (NR == 1 ? "" : "\n") $0 } END { if (length(text) > limit) printf "%s", substr(text, 1, limit - length(marker)) marker; else printf "%s", text }' \
+        "$clean_file" > "$clean_file.truncated" 2>/dev/null || fail "could not truncate body"
+    mv "$clean_file.truncated" "$clean_file" 2>/dev/null || fail "could not finalize truncated body"
+    {
+        printf '**%s** · %s\n\n' "$LABEL" "$(hostname 2>/dev/null || printf unknown-host)"
+        if [ -n "$SEVERITY" ] && [ -n "$SUBJECT" ]; then
+            printf '**%s** · %s\n' "$SEVERITY" "$SUBJECT"
+        elif [ -n "$SEVERITY" ]; then
+            printf '**%s**\n' "$SEVERITY"
+        elif [ -n "$SUBJECT" ]; then
+            printf '%s\n' "$SUBJECT"
+        fi
+        cat "$clean_file"
+        printf '\n\n`RALPH_ALERT_ENVELOPE_V1 %s`\n' "$ENVELOPE"
+    } > "$message_file" 2>/dev/null || fail "could not recompose truncated message"
+fi
 awk -v limit=3500 -v marker='\n…[truncated]' '{ text = text (NR == 1 ? "" : "\n") $0 } END { if (length(text) > limit) printf "%s", substr(text, 1, limit - length(marker)) marker; else printf "%s", text }' \
     "$message_file" > "$message_file.truncated" 2>/dev/null || fail "could not truncate message"
 mv "$message_file.truncated" "$message_file" 2>/dev/null || fail "could not finalize message"

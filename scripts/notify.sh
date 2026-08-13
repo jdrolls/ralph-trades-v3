@@ -10,6 +10,7 @@ SEVERITY=""
 SOURCE=""
 MESSAGE=""
 PAYLOAD=""
+ENVELOPE=""
 PARSE_MODE="HTML"
 DISABLE_PREVIEW=""
 TIMEOUT=15
@@ -78,6 +79,42 @@ fi
 # newline; this exists for the callers written against the old contract.
 MESSAGE="${MESSAGE//%0A/$'\n'}"
 
+# Resolve the interpreter used for both envelope construction and the alert_fires
+# audit row. The writer imports psycopg2, which lives in the engine virtualenv on
+# the VPS boxes; developer machines and stub harnesses fall back to python3.
+resolve_notify_python() {
+    if [[ -n "${RALPH_NOTIFY_PYTHON:-}" ]]; then
+        printf '%s' "$RALPH_NOTIFY_PYTHON"
+        return 0
+    fi
+    local venv_python="$SCRIPT_DIR/../engine/.venv/bin/python"
+    if [[ -x "$venv_python" ]]; then
+        printf '%s' "$venv_python"
+        return 0
+    fi
+    command -v python3 >/dev/null 2>&1 || return 1
+    printf '%s' python3
+}
+
+# Build one canonical envelope before either sink runs. Shell callers historically
+# passed arbitrary payload JSON, so it is preserved under `details`; the canonical
+# metadata stays outside caller control. The same serialized object is handed to
+# Buzz and the alert_fires writer, preventing split correlation IDs.
+if envelope_python="$(resolve_notify_python)"; then
+    if [[ -n "$PAYLOAD" ]]; then
+        ENVELOPE="$("$envelope_python" "$SCRIPT_DIR/alert_envelope.py" \
+            --type "$TYPE" --subject "$SUBJECT" --severity "$SEVERITY" --source "$SOURCE" \
+            --details "$PAYLOAD" 2>/dev/null)" || ENVELOPE=""
+    else
+        ENVELOPE="$("$envelope_python" "$SCRIPT_DIR/alert_envelope.py" \
+            --type "$TYPE" --subject "$SUBJECT" --severity "$SEVERITY" --source "$SOURCE" \
+            2>/dev/null)" || ENVELOPE=""
+    fi
+fi
+# Delivery remains fail-open on developer machines and legacy stub harnesses where
+# Python is absent or deliberately fails. Production boxes have the engine venv;
+# an empty envelope there is surfaced by the alert_fires writer diagnostic below.
+
 # Telegram remains the primary transport. Buzz is an independently best-effort
 # durable sink, so neither an absent local config nor a sink failure may alter
 # Telegram's stdout, control flow, or exit status.
@@ -101,42 +138,19 @@ send_buzz() {
     [[ "$BUZZ_SENT" == 1 ]] && return 0
     BUZZ_SENT=1
     if [[ -f "$BUZZ_ALERT_BIN" ]]; then
-        printf '%s' "$MESSAGE" | /bin/sh "$BUZZ_ALERT_BIN" \
-            --source "$SOURCE" --severity "$SEVERITY" --subject "$SUBJECT" \
-            >/dev/null 2>&1 || true
+        if [[ -n "$ENVELOPE" ]]; then
+            printf '%s' "$MESSAGE" | /bin/sh "$BUZZ_ALERT_BIN" \
+                --source "$SOURCE" --severity "$SEVERITY" --subject "$SUBJECT" \
+                --envelope "$ENVELOPE" >/dev/null 2>&1 || true
+        else
+            printf '%s' "$MESSAGE" | /bin/sh "$BUZZ_ALERT_BIN" \
+                --source "$SOURCE" --severity "$SEVERITY" --subject "$SUBJECT" \
+                >/dev/null 2>&1 || true
+        fi
     fi
     return 0
 }
 trap send_buzz EXIT
-
-# Resolve the interpreter used for the alert_fires audit row.
-#
-# The row writer imports psycopg2, which lives ONLY in the engine virtualenv on
-# both VPS boxes — /usr/bin/python3 does not have it. Because log_delivery
-# discards its own output and is `|| true`-guarded (a log failure must never
-# suppress a delivery), a bare `python3` here fails completely silently: the
-# alert still sends, but alert_fires stays empty forever. That defeats the whole
-# point of #1310 and starves #1311/#1312 of their only input.
-#
-# Prefer the venv interpreter; fall back to python3 so dev machines and the stub
-# harnesses (which have no venv) keep working. RALPH_NOTIFY_PYTHON overrides,
-# matching the RALPH_NOTIFY_CURL / RALPH_GH_BIN seam convention.
-resolve_notify_python() {
-    if [[ -n "${RALPH_NOTIFY_PYTHON:-}" ]]; then
-        printf '%s' "$RALPH_NOTIFY_PYTHON"
-        return 0
-    fi
-    local venv_python="$SCRIPT_DIR/../engine/.venv/bin/python"
-    if [[ -x "$venv_python" ]]; then
-        printf '%s' "$venv_python"
-        return 0
-    fi
-    if command -v python3 >/dev/null 2>&1; then
-        printf '%s' python3
-        return 0
-    fi
-    return 1
-}
 
 # #1370 invariant: an audit-write failure must never suppress a delivery, and
 # must never be invisible either. Preserve delivery fail-open while surfacing
@@ -145,10 +159,17 @@ log_delivery() {
     local delivered="$1"
     local py rc=0
     if py="$(resolve_notify_python)"; then
-        printf '%s' "$MESSAGE" | "$py" "$SCRIPT_DIR/notify.py" --log-only --message-stdin \
-          --type "$TYPE" --subject "$SUBJECT" --severity "$SEVERITY" --source "$SOURCE" \
-          --delivered "$delivered" --delivery-action immediate \
-          ${PAYLOAD:+--payload "$PAYLOAD"} >/dev/null || rc=$?
+        if [[ -n "$ENVELOPE" ]]; then
+            printf '%s' "$MESSAGE" | "$py" "$SCRIPT_DIR/notify.py" --log-only --message-stdin \
+              --type "$TYPE" --subject "$SUBJECT" --severity "$SEVERITY" --source "$SOURCE" \
+              --delivered "$delivered" --delivery-action immediate \
+              --envelope "$ENVELOPE" >/dev/null || rc=$?
+        else
+            printf '%s' "$MESSAGE" | "$py" "$SCRIPT_DIR/notify.py" --log-only --message-stdin \
+              --type "$TYPE" --subject "$SUBJECT" --severity "$SEVERITY" --source "$SOURCE" \
+              --delivered "$delivered" --delivery-action immediate \
+              ${PAYLOAD:+--payload "$PAYLOAD"} >/dev/null || rc=$?
+        fi
         if [[ "$rc" -ne 0 ]]; then
             echo "notify.sh: alert_fires audit row NOT written (notify.py --log-only exit $rc) — Telegram delivery unaffected" >&2
         fi
