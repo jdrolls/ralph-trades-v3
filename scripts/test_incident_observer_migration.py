@@ -36,11 +36,11 @@ def docker(*args: str, input_text: str | None = None) -> subprocess.CompletedPro
     )
 
 
-def psql(container: str, sql: str) -> subprocess.CompletedProcess[str]:
+def psql(container: str, sql: str, *, user: str = "postgres") -> subprocess.CompletedProcess[str]:
     """Execute SQL only through docker exec against the ephemeral container."""
     return docker(
         "exec", "-i", container, "psql", "-X", "-tA", "-F", "|",
-        "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "postgres",
+        "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", user,
         "-d", "postgres", input_text=sql,
     )
 
@@ -54,8 +54,8 @@ def assert_sql(container: str, sql: str, expected: str) -> None:
         raise AssertionError(f"SQL output {actual!r}, expected {expected!r}; sql={sql!r}")
 
 
-def must_fail(container: str, sql: str, label: str) -> None:
-    result = psql(container, sql)
+def must_fail(container: str, sql: str, label: str, *, user: str = "postgres") -> None:
+    result = psql(container, sql, user=user)
     if result.returncode == 0:
         raise AssertionError(f"{label}: expected closed-set/unique rejection, got success")
 
@@ -86,7 +86,7 @@ def observer_environment() -> dict[str, str]:
     return os.environ | {
         "POSTGRES_HOST": "127.0.0.1",
         "POSTGRES_PORT": PUBLISHED_PORT,
-        "POSTGRES_USER": "postgres",
+        "POSTGRES_USER": "ralph",
         "POSTGRES_PASSWORD": "",
         "POSTGRES_DB": "postgres",
     }
@@ -105,7 +105,38 @@ def run_observer() -> dict[str, int]:
         raise AssertionError(f"observer did not emit JSON: {result.stdout!r}") from exc
 
 
-def envelope(event_id: str, alert_type: str = "active_instrument_cache_unhealthy") -> dict[str, object]:
+def run_immediate_intake(fire_id: int) -> dict[str, int]:
+    """Call the production immediate-intake seam on one persisted fire row."""
+    program = f"""
+import json
+import sys
+sys.path.insert(0, {str(SCRIPTS)!r})
+from incident_observer import MonitoringOnlyRunner, PostgresIncidentStore, _forbidden_adapters, _db_connect
+store = PostgresIncidentStore(_db_connect)
+fires = list(store.iter_alert_fires(after_id={fire_id - 1}, limit=1))
+if len(fires) != 1 or fires[0].fire_id != {fire_id}:
+    raise RuntimeError('persisted alert_fires row {fire_id} was not found')
+report = MonitoringOnlyRunner(_forbidden_adapters(store)).intake_immediately(fires[0])
+print(json.dumps(report.__dict__, sort_keys=True))
+"""
+    result = subprocess.run(
+        [observer_python(), "-c", program], env=observer_environment(), text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    if result.returncode:
+        raise AssertionError(f"immediate intake failed rc={result.returncode}: {result.stderr.strip()}")
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"immediate intake did not emit JSON: {result.stdout!r}") from exc
+
+
+def envelope(
+    event_id: str,
+    alert_type: str = "active_instrument_cache_unhealthy",
+    *,
+    detected_at: str = "2026-08-13T21:00:00Z",
+) -> dict[str, object]:
     return {
         "schema_version": 1,
         "alert_event_id": event_id,
@@ -114,7 +145,7 @@ def envelope(event_id: str, alert_type: str = "active_instrument_cache_unhealthy
         "severity": "CRITICAL",
         "source": "incident-observer-test",
         "host": "ralph-live",
-        "detected_at": "2026-08-13T21:00:00Z",
+        "detected_at": detected_at,
         "remediation_class": "data_staleness",
         "affected_scope": {"kind": "instrument", "instrument": "MNQ"},
         "dedup_key": "active_instrument_cache_unhealthy:MNQ",
@@ -159,13 +190,40 @@ def main() -> int:
         if target.stdout.strip() != "postgres|5432":
             raise AssertionError("refusing DDL: target is not the owned ephemeral postgres database")
 
+        role = psql(container, "CREATE ROLE ralph LOGIN;")
+        if role.returncode:
+            raise AssertionError(f"ralph role setup failed: {role.stderr.strip()}")
         dependency = psql(container, "CREATE TABLE alert_fires (id bigint PRIMARY KEY, fired_at timestamptz NOT NULL, payload jsonb);")
         if dependency.returncode:
             raise AssertionError(f"alert_fires setup failed: {dependency.stderr.strip()}")
-        for apply in (MIGRATION.read_text(), MIGRATION.read_text()):
+        migration_sql = MIGRATION.read_text()
+        for apply in (migration_sql, migration_sql):
             applied = psql(container, apply)
             if applied.returncode:
                 raise AssertionError(f"idempotent migration apply failed: {applied.stderr.strip()}")
+
+        assert_sql(
+            container,
+            "SELECT has_table_privilege('ralph', 'alert_fires', 'SELECT') AND "
+            "has_table_privilege('ralph', 'incidents', 'SELECT,INSERT,UPDATE') AND "
+            "has_table_privilege('ralph', 'alert_observations', 'SELECT,INSERT') AND "
+            "has_table_privilege('ralph', 'incident_intake_checkpoints', 'SELECT,INSERT,UPDATE') AND "
+            "has_table_privilege('ralph', 'remediation_attempts', 'SELECT,INSERT') AND "
+            "has_table_privilege('ralph', 'consequential_actions', 'SELECT,INSERT') AND "
+            "has_table_privilege('ralph', 'incident_verification_evidence', 'SELECT,INSERT') AND "
+            "has_table_privilege('ralph', 'incident_intake_runs', 'INSERT');",
+            "t",
+        )
+        assert_sql(
+            container,
+            "SELECT bool_and(NOT has_table_privilege('public', 'public.' || table_name, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')) "
+            "FROM unnest(ARRAY['alert_fires','incidents','alert_observations','incident_intake_checkpoints',"
+            "'incident_ownership_leases','remediation_attempts','consequential_actions','incident_verification_evidence',"
+            "'incident_escalations','incident_intake_runs']) AS table_name;",
+            "t",
+        )
+        must_fail(container, "DELETE FROM incidents;", "ralph DELETE privilege", user="ralph")
+        must_fail(container, "TRUNCATE incidents;", "ralph TRUNCATE privilege", user="ralph")
 
         assert_sql(
             container,
@@ -220,38 +278,111 @@ def main() -> int:
         must_fail(container, action.format(action="00000000-0000-4000-8000-000000000021"), "consequential action idempotency")
 
         # Seed only through docker exec after the target and closed-set probes.
+        # Rows 3 and 4 deliberately have distinct v1 event IDs but one type +
+        # dedup key, so the projection must coalesce their incident while keeping
+        # both durable observations and records.
         valid = envelope("10000000-0000-4000-8000-000000000100")
-        duplicate = dict(valid)
+        same_incident_second = envelope(
+            "10000000-0000-4000-8000-000000000104",
+            detected_at="2026-08-13T22:00:00Z",
+        )
         invalid = dict(valid)
         invalid["mode"] = "execute"
+        valid_json = json.dumps(valid)
         seed_sql = "\n".join(
             [
                 "INSERT INTO alert_fires (id, fired_at, payload) VALUES (1, now(), NULL);",
                 f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (2, now(), '{json.dumps(invalid)}'::jsonb);",
-                f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (3, now(), '{json.dumps(valid)}'::jsonb);",
-                f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (4, now(), '{json.dumps(duplicate)}'::jsonb);",
+                f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (3, now(), '{valid_json}'::jsonb);",
+                f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (4, now(), '{json.dumps(same_incident_second)}'::jsonb);",
             ]
         )
         seeded = psql(container, seed_sql)
         if seeded.returncode:
             raise AssertionError(f"observer seed failed: {seeded.stderr.strip()}")
 
+        # This is the production immediate-intake seam, called against a row
+        # already persisted in alert_fires. It must create exactly one complete
+        # monitoring-only projection and leave checkpoint ownership to replay.
         print(f"[OBSERVER PYTHON] {observer_python()} via 127.0.0.1:{PUBLISHED_PORT}")
+        if run_immediate_intake(3) != {"accepted_count": 1, "invalid_envelope_count": 0, "legacy_unprocessable_count": 0, "scanned_count": 1}:
+            raise AssertionError("production immediate intake did not accept its persisted row")
+        active_fingerprint = "v1:active_instrument_cache_unhealthy:active_instrument_cache_unhealthy:MNQ"
+        assert_sql(container, f"SELECT count(*) FROM incidents WHERE fingerprint='{active_fingerprint}';", "1")
+        assert_sql(
+            container,
+            f"SELECT (SELECT count(*) FROM alert_observations o JOIN incidents i ON i.incident_id=o.incident_id WHERE i.fingerprint='{active_fingerprint}') || '|' || "
+            f"(SELECT count(*) FROM remediation_attempts r JOIN incidents i ON i.incident_id=r.incident_id WHERE i.fingerprint='{active_fingerprint}') || '|' || "
+            f"(SELECT count(*) FROM consequential_actions a JOIN incidents i ON i.incident_id=a.incident_id WHERE i.fingerprint='{active_fingerprint}') || '|' || "
+            f"(SELECT count(*) FROM incident_verification_evidence e JOIN incidents i ON i.incident_id=e.incident_id WHERE i.fingerprint='{active_fingerprint}');",
+            "1|1|1|1",
+        )
+        assert_sql(container, "SELECT count(*) FROM incident_intake_checkpoints;", "0")
+
+        # Checkpoint recovery deliberately replays the immediate row. Its event
+        # identity is idempotent, then the distinct same-fingerprint event is
+        # persisted as the second observation and its related records.
         first_replay = run_observer()
         if first_replay != {"accepted_count": 2, "invalid_envelope_count": 1, "legacy_unprocessable_count": 1, "scanned_count": 4}:
             raise AssertionError(f"unexpected first replay report: {first_replay}")
-        assert_sql(container, "SELECT count(*) FROM incidents WHERE fingerprint LIKE 'v1:active_instrument_cache_unhealthy:%';", "1")
-        assert_sql(container, "SELECT count(*) FROM alert_observations;", "1")
-        assert_sql(container, "SELECT count(*) FROM consequential_actions WHERE idempotency_key='route:10000000-0000-4000-8000-000000000100';", "1")
-        assert_sql(container, "SELECT count(*) FROM incident_verification_evidence;", "1")
-        assert_sql(container, f"SELECT last_alert_fire_id FROM incident_intake_checkpoints WHERE checkpoint_name='{ 'monitoring_only_alert_fires_v1' }';", "4")
+        assert_sql(container, f"SELECT count(*) FROM incidents WHERE fingerprint='{active_fingerprint}';", "1")
+        assert_sql(
+            container,
+            f"SELECT observation_count || '|' || to_char(last_observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') || '|' || to_char(sla_due_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM incidents WHERE fingerprint='{active_fingerprint}';",
+            "2|2026-08-13T22:00:00Z|2026-08-13T21:15:00Z",
+        )
+        assert_sql(
+            container,
+            f"SELECT alert_event_id FROM alert_observations o JOIN incidents i ON i.incident_id=o.incident_id WHERE i.fingerprint='{active_fingerprint}' ORDER BY observed_at DESC LIMIT 1;",
+            "10000000-0000-4000-8000-000000000104",
+        )
+        assert_sql(
+            container,
+            f"SELECT (SELECT count(*) FROM alert_observations o JOIN incidents i ON i.incident_id=o.incident_id WHERE i.fingerprint='{active_fingerprint}') || '|' || "
+            f"(SELECT count(*) FROM remediation_attempts r JOIN incidents i ON i.incident_id=r.incident_id WHERE i.fingerprint='{active_fingerprint}') || '|' || "
+            f"(SELECT count(*) FROM consequential_actions a JOIN incidents i ON i.incident_id=a.incident_id WHERE i.fingerprint='{active_fingerprint}') || '|' || "
+            f"(SELECT count(*) FROM incident_verification_evidence e JOIN incidents i ON i.incident_id=e.incident_id WHERE i.fingerprint='{active_fingerprint}');",
+            "2|2|2|2",
+        )
+        assert_sql(container, "SELECT last_alert_fire_id FROM incident_intake_checkpoints WHERE checkpoint_name='monitoring_only_alert_fires_v1';", "4")
 
-        # A second default replay sees no rows; direct duplicate recovery cannot
-        # create a second observation/action because alert_event_id is idempotent.
         if run_observer() != {"accepted_count": 0, "invalid_envelope_count": 0, "legacy_unprocessable_count": 0, "scanned_count": 0}:
             raise AssertionError("checkpoint replay did not converge after advancement")
-        assert_sql(container, "SELECT count(*) FROM alert_observations;", "1")
-        assert_sql(container, "SELECT count(*) FROM consequential_actions WHERE idempotency_key='route:10000000-0000-4000-8000-000000000100';", "1")
+        assert_sql(container, f"SELECT count(*) FROM alert_observations o JOIN incidents i ON i.incident_id=o.incident_id WHERE i.fingerprint='{active_fingerprint}';", "2")
+
+        # Every child lifecycle table is closed to execute activation. These are
+        # independent real-Postgres constraint probes, not just migration text
+        # checks; consequential actions are additionally closed to route records.
+        must_fail(
+            container,
+            f"INSERT INTO alert_observations (observation_id,incident_id,alert_fire_id,alert_event_id,observed_at,envelope,ingestion_mode,activation_mode) VALUES ('00000000-0000-4000-8000-000000000030','{incident_id}',1,'10000000-0000-4000-8000-000000000130',now(),'{{}}'::jsonb,'monitoring_only','execute');",
+            "alert_observations execute activation",
+        )
+        must_fail(
+            container,
+            "INSERT INTO remediation_attempts (attempt_id,incident_id,observation_id,route,attempt_state,activation_mode) SELECT '00000000-0000-4000-8000-000000000031',incident_id,observation_id,'observe_only','proposed','execute' FROM alert_observations LIMIT 1;",
+            "remediation_attempts execute activation",
+        )
+        must_fail(
+            container,
+            f"INSERT INTO consequential_actions (action_id,incident_id,idempotency_key,action_kind,action_state,activation_mode) VALUES ('00000000-0000-4000-8000-000000000032','{incident_id}','route:execute-mode','route_record','recorded','execute');",
+            "consequential_actions execute activation",
+        )
+        must_fail(
+            container,
+            f"INSERT INTO incident_verification_evidence (evidence_id,incident_id,alert_event_id,evidence_kind,verification_state,activation_mode,evidence) VALUES ('00000000-0000-4000-8000-000000000033','{incident_id}','10000000-0000-4000-8000-000000000131','envelope_validation','verified','execute','{{}}'::jsonb);",
+            "incident_verification_evidence execute activation",
+        )
+        must_fail(
+            container,
+            f"INSERT INTO incident_escalations (escalation_id,incident_id,escalation_level,escalation_state,activation_mode) VALUES ('00000000-0000-4000-8000-000000000034','{incident_id}','operator','proposed','execute');",
+            "incident_escalations execute activation",
+        )
+        must_fail(
+            container,
+            f"INSERT INTO consequential_actions (action_id,incident_id,idempotency_key,action_kind,action_state,activation_mode) VALUES ('00000000-0000-4000-8000-000000000035','{incident_id}','route:invalid-kind','external_execute','recorded','monitoring_only');",
+            "consequential action kind",
+        )
 
         # A failed transaction must leave the cursor at 4. All failure/concurrency
         # fixture DDL is deliberately confined to the owned ephemeral container.
@@ -266,7 +397,7 @@ def main() -> int:
         if failed_replay.returncode == 0:
             raise AssertionError("forced ingestion failure unexpectedly committed")
         assert_sql(container, "SELECT last_alert_fire_id FROM incident_intake_checkpoints WHERE checkpoint_name='monitoring_only_alert_fires_v1';", "4")
-        assert_sql(container, "SELECT count(*) FROM alert_observations;", "1")
+        assert_sql(container, "SELECT count(*) FROM alert_observations;", "2")
 
         # Force enough overlap to prove the singleton checkpoint lock: only one
         # concurrent CLI process may scan the recovered durable row.
@@ -287,8 +418,56 @@ def main() -> int:
         if sum(report["scanned_count"] for report in concurrent_reports) != 1 or sum(report["accepted_count"] for report in concurrent_reports) != 1:
             raise AssertionError(f"checkpoint lock allowed duplicate concurrent scanning: {concurrent_reports}")
         assert_sql(container, "SELECT last_alert_fire_id FROM incident_intake_checkpoints WHERE checkpoint_name='monitoring_only_alert_fires_v1';", "5")
-        assert_sql(container, "SELECT count(*) FROM alert_observations;", "2")
-        print("[PASS] PostgreSQL migration, checkpoint replay, concurrency, legacy/invalid advancement, and idempotent observer ingestion verified")
+        assert_sql(container, "SELECT count(*) FROM alert_observations;", "3")
+
+        # Persisted classification/route/SLA values are asserted through the
+        # real DB path. The unknown producer also must not claim a genuine
+        # heartbeat fingerprint merely by reusing its dedup key.
+        daily = envelope("10000000-0000-4000-8000-000000000102", "daily_digest")
+        daily["dedup_key"] = "daily_digest:2026-08-13"
+        shared_dedup_key = "ralph_live_heartbeat_alert:ralph-live"
+        unknown_collision = envelope("10000000-0000-4000-8000-000000000103", "future_monitor")
+        unknown_collision["dedup_key"] = shared_dedup_key
+        heartbeat_collision = envelope("10000000-0000-4000-8000-000000000105", "ralph_live_heartbeat_alert")
+        heartbeat_collision["dedup_key"] = shared_dedup_key
+        heartbeat_collision["details"] = {"nested": {"token": "do-not-persist"}}
+        collision_seed = psql(
+            container,
+            "\n".join(
+                [
+                    f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (6, now(), '{json.dumps(daily)}'::jsonb);",
+                    f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (7, now(), '{json.dumps(unknown_collision)}'::jsonb);",
+                    f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (8, now(), '{json.dumps(heartbeat_collision)}'::jsonb);",
+                ]
+            ),
+        )
+        if collision_seed.returncode:
+            raise AssertionError(f"classification seed failed: {collision_seed.stderr.strip()}")
+        if run_observer() != {"accepted_count": 3, "invalid_envelope_count": 0, "legacy_unprocessable_count": 0, "scanned_count": 3}:
+            raise AssertionError("classification/cross-type dedup replay failed")
+        assert_sql(
+            container,
+            "SELECT string_agg(alert_type || ':' || classification || ':' || hypothetical_route || ':' || "
+            "((EXTRACT(EPOCH FROM sla_due_at - first_observed_at) / 60)::integer), ',' ORDER BY alert_type) FROM incidents "
+            "WHERE fingerprint IN ('v1:active_instrument_cache_unhealthy:active_instrument_cache_unhealthy:MNQ', "
+            "'v1:daily_digest:daily_digest:2026-08-13', "
+            "'v1:future_monitor:ralph_live_heartbeat_alert:ralph-live');",
+            "active_instrument_cache_unhealthy:actionable:investigate_data:15,daily_digest:informational:observe_only:240,future_monitor:unknown:review_operator:240",
+        )
+        assert_sql(
+            container,
+            "SELECT string_agg(alert_type || ':' || classification, ',' ORDER BY alert_type) FROM incidents "
+            "WHERE fingerprint IN ('v1:future_monitor:ralph_live_heartbeat_alert:ralph-live', "
+            "'v1:ralph_live_heartbeat_alert:ralph_live_heartbeat_alert:ralph-live');",
+            "future_monitor:unknown,ralph_live_heartbeat_alert:actionable",
+        )
+        assert_sql(
+            container,
+            "SELECT envelope #>> '{details,nested,token}' FROM alert_observations "
+            "WHERE alert_event_id='10000000-0000-4000-8000-000000000105';",
+            "[redacted]",
+        )
+        print("[PASS] PostgreSQL migration, ralph least-privilege replay, checkpoint recovery, and collision-safe sanitized ingestion verified")
         return EXIT_PASS
     except AssertionError as exc:
         print(f"[FAIL] {exc}")

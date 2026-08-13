@@ -13,6 +13,7 @@ from alert_envelope import (  # noqa: E402
     build_alert_envelope,
     parse_alert_envelope,
     serialize_alert_envelope,
+    validate_alert_envelope,
 )
 
 
@@ -80,6 +81,28 @@ def test_scrubs_sensitive_detail_keys_recursively():
         "nested": {"API_KEY": "[redacted]", "safe": "kept"},
         "items": [{"password": "[redacted]"}],
     }
+
+
+@pytest.mark.parametrize(
+    "detected_at",
+    [
+        "2026-08-13T21:00:00",
+        "2026-08-13 21:00:00Z",
+        "2026-08-13T21:00:00+0000",
+        "not-a-timestamp",
+    ],
+)
+def test_rejects_detected_at_without_canonical_iso8601_timezone(detected_at):
+    envelope = build_alert_envelope(
+        alert_type="stale_tick",
+        subject_id="MNQ",
+        severity="CRITICAL",
+        source="watchdog",
+    )
+    envelope["detected_at"] = detected_at
+
+    with pytest.raises(ValueError, match="ISO-8601 with a timezone"):
+        validate_alert_envelope(envelope)
 
 
 def test_rejects_action_capable_or_invalid_envelopes():

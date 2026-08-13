@@ -19,6 +19,7 @@ from incident_observer import (  # noqa: E402
     IntakeReport,
     MonitoringOnlyRunner,
     ScenarioAdapters,
+    _as_envelope,
     classify_alert,
 )
 
@@ -52,7 +53,12 @@ class MemoryIncidentStore:
             if payload.get("mode") != "monitoring_only":
                 invalid += 1
                 continue
-            self.ingest_envelope(fire, payload, classify_alert(payload["alert_type"]))
+            self.ingest_envelope(
+                fire,
+                payload,
+                classify_alert(payload["alert_type"]),
+                datetime.fromisoformat(payload["detected_at"].replace("Z", "+00:00")),
+            )
             accepted += 1
         report = IntakeReport(scanned, accepted, legacy, invalid)
         if fires:
@@ -60,8 +66,10 @@ class MemoryIncidentStore:
         self.record_intake_run(datetime.now(timezone.utc), datetime.now(timezone.utc), report)
         return report
 
-    def ingest_envelope(self, fire: AlertFire, envelope: dict[str, Any], decision: IntakeDecision) -> None:
-        fingerprint = f"v1:{envelope['dedup_key']}"
+    def ingest_envelope(
+        self, fire: AlertFire, envelope: dict[str, Any], decision: IntakeDecision, _occurred_at: datetime
+    ) -> None:
+        fingerprint = f"v1:{envelope['alert_type']}:{envelope['dedup_key']}"
         incident = self.incidents.setdefault(
             fingerprint,
             {"classification": decision.classification, "route": decision.route, "sla_minutes": decision.sla_minutes, "count": 0},
@@ -171,6 +179,48 @@ def test_legacy_and_invalid_rows_are_audited_without_scope_inference():
     assert store.incidents == {}
     assert store.observations == set()
     assert store.reports == [report]
+
+
+def test_invalid_detected_at_is_counted_and_does_not_stall_direct_replay():
+    fire = fixture_fires()[0]
+    invalid_timestamp = AlertFire(fire.fire_id, fire.fired_at, {**fire.payload, "detected_at": "not-a-timestamp"})
+    store = MemoryIncidentStore([invalid_timestamp])
+
+    report = MonitoringOnlyRunner(forbidden_adapters(store)).run(after_id=0)
+
+    assert report == IntakeReport(1, 0, 0, 1)
+    assert store.incidents == {}
+
+
+def test_observer_sanitizes_nested_secrets_before_ingestion():
+    envelope = dict(fixture_fires()[0].payload)
+    envelope["details"] = {"safe": "kept", "nested": {"token": "do-not-persist"}}
+
+    validated = _as_envelope(envelope)
+
+    assert validated is not None
+    assert validated.envelope["details"] == {"safe": "kept", "nested": {"token": "[redacted]"}}
+
+
+def test_cross_type_dedup_keys_have_distinct_incident_fingerprints():
+    known = fixture_fires()[0]
+    unknown_payload = {
+        **known.payload,
+        "alert_event_id": "10000000-0000-4000-8000-000000000099",
+        "alert_type": "future_monitor",
+    }
+    unknown = AlertFire(known.fire_id + 1, known.fired_at, unknown_payload)
+    store = MemoryIncidentStore([unknown, known])
+
+    report = MonitoringOnlyRunner(forbidden_adapters(store)).run(after_id=0)
+
+    assert report == IntakeReport(2, 2, 0, 0)
+    assert set(store.incidents) == {
+        "v1:active_instrument_cache_unhealthy:active_instrument_cache_unhealthy:MNQ",
+        "v1:future_monitor:active_instrument_cache_unhealthy:MNQ",
+    }
+    assert store.incidents["v1:active_instrument_cache_unhealthy:active_instrument_cache_unhealthy:MNQ"]["classification"] == "actionable"
+    assert store.incidents["v1:future_monitor:active_instrument_cache_unhealthy:MNQ"]["classification"] == "unknown"
 
 
 def test_classification_drives_hypothetical_route_and_sla_without_prose():

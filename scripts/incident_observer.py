@@ -22,7 +22,11 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from alert_envelope import MONITORING_MODE, SCHEMA_VERSION, validate_alert_envelope  # noqa: E402
+from alert_envelope import (  # noqa: E402
+    MONITORING_MODE,
+    SCHEMA_VERSION,
+    sanitize_and_parse_alert_envelope,
+)
 
 CHECKPOINT_NAME = "monitoring_only_alert_fires_v1"
 
@@ -34,6 +38,14 @@ class AlertFire:
     fire_id: int
     fired_at: datetime
     payload: Any
+
+
+@dataclass(frozen=True)
+class ValidatedEnvelope:
+    """Sanitized envelope plus its already-parsed occurrence timestamp."""
+
+    envelope: dict[str, Any]
+    occurred_at: datetime
 
 
 @dataclass(frozen=True)
@@ -58,7 +70,9 @@ class IncidentStore(Protocol):
 
     def replay_from_checkpoint(self, *, limit: int) -> IntakeReport: ...
 
-    def ingest_envelope(self, fire: AlertFire, envelope: dict[str, Any], decision: IntakeDecision) -> None: ...
+    def ingest_envelope(
+        self, fire: AlertFire, envelope: dict[str, Any], decision: IntakeDecision, occurred_at: datetime
+    ) -> None: ...
 
     def record_intake_run(self, started_at: datetime, completed_at: datetime, report: IntakeReport) -> None: ...
 
@@ -145,8 +159,8 @@ def classify_alert(alert_type: str) -> IntakeDecision:
     return DECISIONS.get(alert_type, UNKNOWN_DECISION)
 
 
-def _as_envelope(payload: Any) -> dict[str, Any] | None:
-    """Return only a validated v1 monitoring-only envelope, otherwise None."""
+def _as_envelope(payload: Any) -> ValidatedEnvelope | None:
+    """Return a sanitized, validated monitoring-only envelope, otherwise None."""
     if isinstance(payload, str):
         try:
             payload = json.loads(payload)
@@ -155,12 +169,16 @@ def _as_envelope(payload: Any) -> dict[str, Any] | None:
     if not isinstance(payload, dict):
         return None
     try:
-        validate_alert_envelope(payload)
-    except ValueError:
+        # Sanitization validates the complete canonical envelope before its
+        # details can reach the incident projection. Keep its parsed timestamp
+        # with the envelope so ingestion cannot introduce a replay-stalling
+        # timestamp parse after the validation boundary.
+        sanitized, occurred_at = sanitize_and_parse_alert_envelope(payload)
+    except (TypeError, ValueError, OverflowError):
         return None
-    if payload["schema_version"] != SCHEMA_VERSION or payload["mode"] != MONITORING_MODE:
+    if sanitized["schema_version"] != SCHEMA_VERSION or sanitized["mode"] != MONITORING_MODE:
         return None
-    return payload
+    return ValidatedEnvelope(sanitized, occurred_at)
 
 
 def is_legacy_pre_envelope(payload: Any) -> bool:
@@ -173,7 +191,10 @@ def is_legacy_pre_envelope(payload: Any) -> bool:
     return not isinstance(payload, dict) or "alert_event_id" not in payload
 
 
-def _report_for_fires(fires: Iterable[AlertFire], ingest: Callable[[AlertFire, dict[str, Any], IntakeDecision], None]) -> IntakeReport:
+def _report_for_fires(
+    fires: Iterable[AlertFire],
+    ingest: Callable[[AlertFire, dict[str, Any], IntakeDecision, datetime], None],
+) -> IntakeReport:
     """Validate and project fires without inferring anything from legacy prose."""
     scanned = accepted = legacy = invalid = 0
     for fire in fires:
@@ -185,7 +206,7 @@ def _report_for_fires(fires: Iterable[AlertFire], ingest: Callable[[AlertFire, d
             else:
                 invalid += 1
             continue
-        ingest(fire, envelope, classify_alert(envelope["alert_type"]))
+        ingest(fire, envelope.envelope, classify_alert(envelope.envelope["alert_type"]), envelope.occurred_at)
         accepted += 1
     return IntakeReport(scanned, accepted, legacy, invalid)
 
@@ -274,7 +295,12 @@ class PostgresIncidentStore:
                     (after_id, after_id, limit),
                 )
                 fires = [AlertFire(int(row[0]), row[1], row[2]) for row in cur.fetchall()]
-                report = _report_for_fires(fires, lambda fire, envelope, decision: self._ingest_envelope(cur, fire, envelope, decision))
+                report = _report_for_fires(
+                    fires,
+                    lambda fire, envelope, decision, occurred_at: self._ingest_envelope(
+                        cur, fire, envelope, decision, occurred_at
+                    ),
+                )
                 if fires:
                     # Every scanned row advances the cursor, including legacy
                     # and invalid rows. This executes in the same transaction as
@@ -287,16 +313,21 @@ class PostgresIncidentStore:
                 self._record_intake_run(cur, started_at, datetime.now(timezone.utc), report)
                 return report
 
-    def ingest_envelope(self, fire: AlertFire, envelope: dict[str, Any], decision: IntakeDecision) -> None:
+    def ingest_envelope(
+        self, fire: AlertFire, envelope: dict[str, Any], decision: IntakeDecision, occurred_at: datetime
+    ) -> None:
         with self._connection_factory() as conn:
             with conn.cursor() as cur:
-                self._ingest_envelope(cur, fire, envelope, decision)
+                self._ingest_envelope(cur, fire, envelope, decision, occurred_at)
 
-    def _ingest_envelope(self, cur: Any, fire: AlertFire, envelope: dict[str, Any], decision: IntakeDecision) -> None:
+    def _ingest_envelope(
+        self, cur: Any, fire: AlertFire, envelope: dict[str, Any], decision: IntakeDecision, occurred_at: datetime
+    ) -> None:
         event_id = uuid.UUID(envelope["alert_event_id"])
-        incident_id = uuid.uuid5(uuid.NAMESPACE_URL, f"ralph:incident:v1:{envelope['dedup_key']}")
+        incident_id = uuid.uuid5(
+            uuid.NAMESPACE_URL, f"ralph:incident:v1:{envelope['alert_type']}:{envelope['dedup_key']}"
+        )
         observation_id = uuid.uuid5(uuid.NAMESPACE_URL, f"ralph:observation:v1:{event_id}")
-        occurred_at = _parse_timestamp(envelope["detected_at"])
         sla_due_at = occurred_at + timedelta(minutes=decision.sla_minutes)
         envelope_json = json.dumps(envelope, sort_keys=True, separators=(",", ":"))
         evidence_json = json.dumps({"alert_fire_id": fire.fire_id, "validated_schema_version": SCHEMA_VERSION})
@@ -324,15 +355,23 @@ class PostgresIncidentStore:
                 updated_at = now()
             RETURNING incident_id
             """,
-            (str(incident_id), f"v1:{envelope['dedup_key']}", envelope["alert_type"], decision.classification,
-             decision.route, sla_due_at, occurred_at, occurred_at),
+            (
+                str(incident_id),
+                f"v1:{envelope['alert_type']}:{envelope['dedup_key']}",
+                envelope["alert_type"],
+                decision.classification,
+                decision.route,
+                sla_due_at,
+                occurred_at,
+                occurred_at,
+            ),
         )
         persisted_incident_id = cur.fetchone()[0]
         cur.execute(
             """
             INSERT INTO alert_observations (
-                observation_id, incident_id, alert_fire_id, alert_event_id, observed_at, envelope, ingestion_mode
-            ) VALUES (%s, %s, %s, %s, %s, %s::jsonb, 'monitoring_only')
+                observation_id, incident_id, alert_fire_id, alert_event_id, observed_at, envelope, ingestion_mode, activation_mode
+            ) VALUES (%s, %s, %s, %s, %s, %s::jsonb, 'monitoring_only', 'monitoring_only')
             ON CONFLICT (alert_event_id) DO NOTHING
             RETURNING observation_id
             """,
@@ -390,14 +429,6 @@ class PostgresIncidentStore:
             (str(uuid.uuid4()), started_at, completed_at, report.scanned_count, report.accepted_count,
              report.legacy_unprocessable_count, report.invalid_envelope_count),
         )
-
-
-def _parse_timestamp(raw: str) -> datetime:
-    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        raise ValueError("validated envelope detected_at must include a timezone")
-    return parsed.astimezone(timezone.utc)
-
 
 def _db_connect() -> Any:
     import psycopg2  # type: ignore

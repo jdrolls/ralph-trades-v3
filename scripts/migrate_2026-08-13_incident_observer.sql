@@ -49,9 +49,12 @@ CREATE TABLE IF NOT EXISTS alert_observations (
   observed_at timestamptz NOT NULL,
   envelope jsonb NOT NULL,
   ingestion_mode text NOT NULL DEFAULT 'monitoring_only',
+  activation_mode text NOT NULL DEFAULT 'monitoring_only',
   created_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT alert_observations_ingestion_mode_check CHECK
-    (ingestion_mode = 'monitoring_only')
+    (ingestion_mode = 'monitoring_only'),
+  CONSTRAINT alert_observations_activation_mode_check CHECK
+    (activation_mode = 'monitoring_only')
 );
 
 CREATE INDEX IF NOT EXISTS alert_observations_incident_time_idx
@@ -187,6 +190,32 @@ CREATE TABLE IF NOT EXISTS incident_intake_runs (
   activation_mode text NOT NULL DEFAULT 'monitoring_only',
   CONSTRAINT incident_intake_runs_mode_check CHECK (activation_mode = 'monitoring_only')
 );
+
+-- Runtime access is intentionally narrower than table ownership. The observer
+-- only projects monitoring evidence: it may not delete, truncate, or alter any
+-- source or lifecycle table. UUID primary keys require no sequence grants.
+REVOKE ALL PRIVILEGES ON TABLE
+  alert_fires,
+  incidents,
+  alert_observations,
+  incident_intake_checkpoints,
+  incident_ownership_leases,
+  remediation_attempts,
+  consequential_actions,
+  incident_verification_evidence,
+  incident_escalations,
+  incident_intake_runs
+FROM PUBLIC;
+
+GRANT SELECT ON TABLE alert_fires TO ralph;
+GRANT SELECT, INSERT, UPDATE ON TABLE incidents TO ralph;
+GRANT SELECT, INSERT ON TABLE alert_observations TO ralph;
+GRANT SELECT, INSERT, UPDATE ON TABLE incident_intake_checkpoints TO ralph;
+-- INSERT ... ON CONFLICT requires SELECT on the conflict-target columns.
+GRANT SELECT, INSERT ON TABLE remediation_attempts TO ralph;
+GRANT SELECT, INSERT ON TABLE consequential_actions TO ralph;
+GRANT SELECT, INSERT ON TABLE incident_verification_evidence TO ralph;
+GRANT INSERT ON TABLE incident_intake_runs TO ralph;
 
 COMMENT ON TABLE incidents IS
   '#1584 monitoring-only lifecycle projection of validated alert_fires envelopes; #1315 means this is not complete money-path coverage.';

@@ -9,6 +9,11 @@
 [Unit]
 Description=Ralph monitoring-only incident observer (#1584, no actions)
 After=network.target postgresql.service
+# The paired template pages through the approved notify.sh chokepoint only when
+# this observer fails. It has no failure hook of its own, so notification errors
+# cannot recurse; both units remain install-only/inert under manifest box=none.
+OnFailure=ralph-incident-observer-onfailure@%n.service
+OnFailureJobMode=replace
 
 [Service]
 Type=oneshot

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import socket
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -23,6 +24,10 @@ SENSITIVE_KEY_PARTS = (
     "apikey",
     "secret",
     "bearer",
+)
+
+ISO8601_WITH_TIMEZONE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
 )
 
 REQUIRED_FIELDS = {
@@ -91,7 +96,20 @@ def build_alert_envelope(
     return envelope
 
 
-def validate_alert_envelope(envelope: dict[str, Any]) -> None:
+def parse_alert_timestamp(raw: str) -> datetime:
+    """Parse the canonical detected_at representation as a UTC-aware datetime."""
+    if not ISO8601_WITH_TIMEZONE.fullmatch(raw):
+        raise ValueError("alert envelope detected_at must be ISO-8601 with a timezone")
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("alert envelope detected_at must be ISO-8601 with a timezone") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("alert envelope detected_at must be ISO-8601 with a timezone")
+    return parsed.astimezone(timezone.utc)
+
+
+def validate_alert_envelope(envelope: dict[str, Any]) -> datetime:
     """Reject malformed or action-capable envelopes at the notification boundary."""
     missing = REQUIRED_FIELDS - envelope.keys()
     if missing:
@@ -116,16 +134,25 @@ def validate_alert_envelope(envelope: dict[str, Any]) -> None:
         uuid.UUID(envelope["alert_event_id"])
     except (AttributeError, TypeError, ValueError) as exc:
         raise ValueError("alert envelope alert_event_id must be a UUID") from exc
+    detected_at = parse_alert_timestamp(envelope["detected_at"])
     if not isinstance(envelope["affected_scope"], dict) or not envelope["affected_scope"].get("kind"):
         raise ValueError("alert envelope affected_scope must be an object with kind")
     if not isinstance(envelope["details"], dict):
         raise ValueError("alert envelope details must be an object")
+    return detected_at
+
+
+def sanitize_and_parse_alert_envelope(envelope: dict[str, Any]) -> tuple[dict[str, Any], datetime]:
+    """Validate once, redact details, and retain the parsed occurrence time."""
+    detected_at = validate_alert_envelope(envelope)
+    sanitized = dict(envelope)
+    sanitized["details"] = _scrub_details(envelope["details"])
+    return sanitized, detected_at
 
 
 def sanitize_alert_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
-    validate_alert_envelope(envelope)
-    sanitized = dict(envelope)
-    sanitized["details"] = _scrub_details(envelope["details"])
+    """Return a validated envelope with recursive secret redaction applied."""
+    sanitized, _ = sanitize_and_parse_alert_envelope(envelope)
     return sanitized
 
 
