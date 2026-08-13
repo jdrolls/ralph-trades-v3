@@ -84,17 +84,30 @@ ACCOUNTS_QUERY = text(
         pfa.profit_target_amount,
         pfa.sim_account_id,
         pfa.status,
+        snap.id              AS snap_id,
         snap.cash_value      AS snap_cash_value,
         snap.net_liquidation AS snap_net_liquidation,
-        snap.observed_at     AS snap_observed_at
+        snap.observed_at     AS snap_observed_at,
+        snap.received_at     AS snap_received_at,
+        transition.id        AS transition_id,
+        transition.pre_trigger_snapshot_id,
+        transition.triggered_at AS transition_triggered_at
     FROM prop_farm_accounts pfa
     LEFT JOIN LATERAL (
-        SELECT cash_value, net_liquidation, observed_at
+        SELECT id, cash_value, net_liquidation, observed_at, received_at
           FROM nt_account_snapshots
          WHERE account_name = pfa.account_name
          ORDER BY observed_at DESC
          LIMIT 1
     ) snap ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT id, pre_trigger_snapshot_id, triggered_at
+          FROM eval_auto_transitions
+         WHERE account_id = pfa.id
+           AND state = 'awaiting_settlement'
+         ORDER BY id DESC
+         LIMIT 1
+    ) transition ON TRUE
     WHERE pfa.status = 'eval'
     ORDER BY pfa.id
     """
@@ -133,6 +146,58 @@ DISABLE_STRATEGY_QUERY = text(
        SET is_enabled = false,
            updated_at = NOW()
      WHERE id = :strategy_id
+       AND is_enabled = true
+    """
+)
+
+RECONCILE_CANDIDATES_QUERY = text(
+    """
+    SELECT pfa.id, pfa.account_name, pfa.firm, pfa.account_size,
+           pfa.profit_target_amount, pfa.sim_account_id, pfa.status,
+           transition.id AS transition_id, transition.pass_txid,
+           transition.disabled_strategy_ids,
+           snap.id AS snap_id, snap.cash_value AS snap_cash_value,
+           snap.observed_at AS snap_observed_at,
+           snap.received_at AS snap_received_at
+      FROM prop_farm_accounts pfa
+      JOIN LATERAL (
+          SELECT id, pass_txid, disabled_strategy_ids
+            FROM eval_auto_transitions
+           WHERE account_id = pfa.id AND state = 'passed'
+           ORDER BY id DESC LIMIT 1
+      ) transition ON TRUE
+      LEFT JOIN LATERAL (
+          SELECT id, cash_value, observed_at, received_at
+            FROM nt_account_snapshots
+           WHERE account_name = pfa.account_name
+           ORDER BY observed_at DESC LIMIT 1
+      ) snap ON TRUE
+     WHERE pfa.status = 'eval_passed'
+       AND NOT EXISTS (
+           SELECT 1 FROM eval_manual_overrides emo WHERE emo.account_id = pfa.id
+       )
+     ORDER BY pfa.id
+    """
+)
+
+LEGACY_FALSE_PASS_QUERY = text(
+    """
+    SELECT pfa.id, pfa.account_name, pfa.firm, pfa.account_size,
+           pfa.profit_target_amount, snap.cash_value, snap.observed_at
+      FROM prop_farm_accounts pfa
+      LEFT JOIN LATERAL (
+          SELECT cash_value, observed_at
+            FROM nt_account_snapshots
+           WHERE account_name = pfa.account_name
+           ORDER BY observed_at DESC LIMIT 1
+      ) snap ON TRUE
+     WHERE pfa.status = 'eval_passed'
+       AND NOT EXISTS (
+           SELECT 1 FROM eval_auto_transitions eat WHERE eat.account_id = pfa.id
+       )
+       AND NOT EXISTS (
+           SELECT 1 FROM eval_manual_overrides emo WHERE emo.account_id = pfa.id
+       )
     """
 )
 
@@ -295,6 +360,22 @@ def fetch_strategies_for_sim(session, sim_account_id: Optional[int]) -> list[dic
     return [dict(row._mapping) for row in result.fetchall()]
 
 
+def snapshot_is_after_transition(row: dict) -> bool:
+    """An executor protective take may only graduate from a newer snapshot."""
+    transition_id = row.get("transition_id")
+    if transition_id is None:
+        return True
+    snap_id = row.get("snap_id")
+    pre_id = row.get("pre_trigger_snapshot_id")
+    received_at = row.get("snap_received_at")
+    triggered_at = row.get("transition_triggered_at")
+    if snap_id is None or received_at is None or triggered_at is None:
+        return False
+    if pre_id is not None and int(snap_id) <= int(pre_id):
+        return False
+    return received_at > triggered_at
+
+
 async def confirm_broker_flat(trader: CrossTradeTrader, account_name: str) -> tuple[bool, Optional[str]]:
     """Confirm the broker has zero open positions for `account_name`.
 
@@ -389,13 +470,22 @@ def handle_eval_pass(
             )
             send_telegram(msg, args.no_telegram)
             return outcome
-    else:
+    elif args.no_crosstrade:
         log.info(
-            "[NO-CROSSTRADE-CHECK] #%s %s (%s): skipping broker-flat gate (--no-crosstrade or trader unavailable)",
+            "[NO-CROSSTRADE-CHECK] #%s %s (%s): explicit --no-crosstrade",
             account_id,
             account_name,
             firm,
         )
+    else:
+        log.error(
+            "[DEFER-NO-TRADER] #%s %s (%s): CrossTrade unavailable; "
+            "automatic pass fails closed",
+            account_id,
+            account_name,
+            firm,
+        )
+        return "deferred_broker_error"
 
     # --- Gates clear: flip status, disable strategies, fire flatten.
     disabled: list[int] = []
@@ -427,10 +517,60 @@ def handle_eval_pass(
         try:
             for s in strategies:
                 if s.get("is_enabled"):
-                    session.execute(
+                    result = session.execute(
                         DISABLE_STRATEGY_QUERY, {"strategy_id": s["id"]}
                     )
-                    disabled.append(int(s["id"]))
+                    if result.rowcount == 1:
+                        disabled.append(int(s["id"]))
+            pass_txid = session.execute(text("SELECT txid_current() AS txid")).fetchone().txid
+            transition_id = row.get("transition_id")
+            if transition_id is None:
+                transition_id = session.execute(
+                    text(
+                        """
+                        INSERT INTO eval_auto_transitions (
+                            account_id, sim_account_id, source, state,
+                            target_balance, settled_snapshot_id, settled_cash,
+                            disabled_strategy_ids, pass_txid, passed_at
+                        ) VALUES (
+                            :account_id, :sim_account_id, 'eval_threshold_monitor',
+                            'passed', :target_balance, :snapshot_id, :settled_cash,
+                            :disabled_ids, :pass_txid, NOW()
+                        ) RETURNING id
+                        """
+                    ),
+                    {
+                        "account_id": account_id,
+                        "sim_account_id": sim_account,
+                        "target_balance": target_balance,
+                        "snapshot_id": row.get("snap_id"),
+                        "settled_cash": new_balance,
+                        "disabled_ids": disabled,
+                        "pass_txid": pass_txid,
+                    },
+                ).fetchone().id
+            else:
+                session.execute(
+                    text(
+                        """
+                        UPDATE eval_auto_transitions
+                           SET state = 'passed', settled_snapshot_id = :snapshot_id,
+                               settled_cash = :settled_cash,
+                               disabled_strategy_ids = :disabled_ids,
+                               pass_txid = :pass_txid, passed_at = NOW(),
+                               updated_at = NOW()
+                         WHERE id = :transition_id
+                           AND state = 'awaiting_settlement'
+                        """
+                    ),
+                    {
+                        "transition_id": transition_id,
+                        "snapshot_id": row.get("snap_id"),
+                        "settled_cash": new_balance,
+                        "disabled_ids": disabled,
+                        "pass_txid": pass_txid,
+                    },
+                )
             session.commit()
         except SQLAlchemyError as exc:
             # Issue #340 / H1: the BEFORE UPDATE trigger
@@ -526,6 +666,204 @@ def handle_eval_pass(
     return "passed_no_strategies" if not disabled and sim_account is None else "passed"
 
 
+def reconcile_false_auto_pass(
+    session,
+    row: dict,
+    trader: Optional[CrossTradeTrader],
+    args: argparse.Namespace,
+) -> str:
+    """Reverse only a provenance-backed automatic pass proven below target."""
+    account_id = int(row["id"])
+    account_name = row["account_name"]
+    sim_account_id = row.get("sim_account_id")
+    transition_id = int(row["transition_id"])
+    target_balance = to_decimal(row["account_size"]) + to_decimal(
+        row["profit_target_amount"]
+    )
+    cash_value = to_decimal(row["snap_cash_value"])
+
+    strategies = fetch_strategies_for_sim(session, sim_account_id)
+    if any(int(s.get("open_positions") or 0) > 0 for s in strategies):
+        log.warning(
+            "[RECONCILE-DEFER-OPEN-SIM] account_id=%s transition_id=%s",
+            account_id,
+            transition_id,
+        )
+        return "reconcile_deferred_open"
+
+    if trader is not None and not args.no_crosstrade:
+        flat, err = asyncio.run(confirm_broker_flat(trader, account_name))
+        if not flat:
+            log.warning(
+                "[RECONCILE-DEFER-BROKER] account_id=%s transition_id=%s reason=%s",
+                account_id,
+                transition_id,
+                err,
+            )
+            return "reconcile_deferred_open"
+    elif not args.no_crosstrade:
+        return "reconcile_deferred_open"
+
+    disabled_ids = [int(v) for v in (row.get("disabled_strategy_ids") or [])]
+    pass_txid = row.get("pass_txid")
+    if not disabled_ids or pass_txid is None:
+        log.error(
+            "eval_false_pass_reconcile_ambiguous: account_id=%s transition_id=%s "
+            "disabled_ids=%s pass_txid=%s",
+            account_id,
+            transition_id,
+            disabled_ids,
+            pass_txid,
+        )
+        return "reconcile_ambiguous"
+
+    shared_pass = session.execute(
+        text(
+            """
+            SELECT 1
+              FROM eval_auto_transitions eat
+              JOIN prop_farm_accounts other ON other.id = eat.account_id
+             WHERE eat.state = 'passed'
+               AND eat.id <> :transition_id
+               AND other.sim_account_id = :sim_account_id
+             LIMIT 1
+            """
+        ),
+        {"transition_id": transition_id, "sim_account_id": sim_account_id},
+    ).fetchone()
+    if shared_pass is not None:
+        log.error(
+            "eval_false_pass_reconcile_shared_sim: account_id=%s sim_account_id=%s",
+            account_id,
+            sim_account_id,
+        )
+        return "reconcile_ambiguous"
+
+    for strategy_id in disabled_ids:
+        audit = session.execute(
+            text(
+                """
+                SELECT txid,
+                       (before_state->>'is_enabled')::boolean AS before_enabled,
+                       (after_state->>'is_enabled')::boolean AS after_enabled
+                  FROM live_strategies_audit
+                 WHERE row_id = :strategy_id
+                   AND changed_columns @> ARRAY['is_enabled']::text[]
+                 ORDER BY id DESC LIMIT 1
+                """
+            ),
+            {"strategy_id": strategy_id},
+        ).fetchone()
+        if (
+            audit is None
+            or int(audit.txid) != int(pass_txid)
+            or audit.before_enabled is not True
+            or audit.after_enabled is not False
+        ):
+            log.error(
+                "eval_false_pass_reconcile_audit_mismatch: account_id=%s "
+                "transition_id=%s strategy_id=%s pass_txid=%s audit=%s",
+                account_id,
+                transition_id,
+                strategy_id,
+                pass_txid,
+                audit,
+            )
+            return "reconcile_ambiguous"
+
+    if args.dry_run:
+        log.warning(
+            "[DRY-RECONCILE] account_id=%s transition_id=%s cash=%s target=%s ids=%s",
+            account_id,
+            transition_id,
+            cash_value,
+            target_balance,
+            disabled_ids,
+        )
+        return "reconciled"
+
+    try:
+        account_result = session.execute(
+            text(
+                """
+                UPDATE prop_farm_accounts
+                   SET status = 'eval', eval_pass_date = NULL,
+                       current_balance = :cash_value,
+                       balance_updated_at = NOW(), updated_at = NOW()
+                 WHERE id = :account_id AND status = 'eval_passed'
+                """
+            ),
+            {"account_id": account_id, "cash_value": cash_value},
+        )
+        if account_result.rowcount != 1:
+            session.rollback()
+            return "reconcile_ambiguous"
+
+        reenabled: list[int] = []
+        for strategy_id in disabled_ids:
+            result = session.execute(
+                text(
+                    """
+                    UPDATE live_strategies ls
+                       SET is_enabled = true, updated_at = NOW()
+                     WHERE ls.id = :strategy_id
+                       AND ls.is_enabled = false
+                       AND NOT EXISTS (
+                           SELECT 1 FROM live_positions lp
+                            WHERE lp.live_strategy_id = ls.id AND lp.closed_at IS NULL
+                       )
+                    """
+                ),
+                {"strategy_id": strategy_id},
+            )
+            if result.rowcount != 1:
+                raise SQLAlchemyError(
+                    f"strategy {strategy_id} was not safely re-enabled"
+                )
+            reenabled.append(strategy_id)
+
+        session.execute(
+            text(
+                """
+                UPDATE eval_auto_transitions
+                   SET state = 'reconciled_below_target',
+                       settled_snapshot_id = :snapshot_id,
+                       settled_cash = :cash_value,
+                       reenabled_strategy_ids = :reenabled,
+                       completed_at = NOW(), updated_at = NOW()
+                 WHERE id = :transition_id AND state = 'passed'
+                """
+            ),
+            {
+                "transition_id": transition_id,
+                "snapshot_id": row.get("snap_id"),
+                "cash_value": cash_value,
+                "reenabled": reenabled,
+            },
+        )
+        session.commit()
+    except SQLAlchemyError:
+        session.rollback()
+        raise
+
+    log.error(
+        "eval_false_pass_reconciled: account_id=%s transition_id=%s cash=%s "
+        "target=%s reenabled=%s",
+        account_id,
+        transition_id,
+        cash_value,
+        target_balance,
+        disabled_ids,
+    )
+    send_telegram(
+        f"🚨 FALSE EVAL PASS RECONCILED — {account_name} returned to eval.\n"
+        f"Settled cash: {format_money(cash_value)} below {format_money(target_balance)}.\n"
+        f"Strategies restored: {', '.join(str(v) for v in disabled_ids)}",
+        args.no_telegram,
+    )
+    return "reconciled"
+
+
 def run(args: argparse.Namespace) -> int:
     now_utc = dt.datetime.now(dt.timezone.utc)
     log.info(
@@ -544,8 +882,9 @@ def run(args: argparse.Namespace) -> int:
             ct_client = CrossTradeClient(ct_auth)
             trader = CrossTradeTrader(ct_client)
         except Exception as e:
-            log.warning(
-                "crosstrade_init_failed: %s — broker-flat gate will be skipped",
+            log.error(
+                "crosstrade_init_failed: %s — automatic pass/reconcile will defer "
+                "(fail-closed)",
                 e,
             )
             trader = None
@@ -561,6 +900,10 @@ def run(args: argparse.Namespace) -> int:
         "refused_open": 0,
         "deferred_broker_open": 0,
         "deferred_broker_error": 0,
+        "reconciled": 0,
+        "reconcile_deferred_open": 0,
+        "reconcile_ambiguous": 0,
+        "legacy_false_pass": 0,
         "errors": 0,
     }
 
@@ -676,6 +1019,19 @@ def run(args: argparse.Namespace) -> int:
                         target_amount
                     )
 
+                    if not snapshot_is_after_transition(row):
+                        counters["skipped_stale"] += 1
+                        log.info(
+                            "[SKIP-PRE-FLATTEN-SNAPSHOT] #%s %s transition_id=%s "
+                            "snapshot_id=%s pre_trigger_snapshot_id=%s",
+                            account_id,
+                            account_name,
+                            row.get("transition_id"),
+                            row.get("snap_id"),
+                            row.get("pre_trigger_snapshot_id"),
+                        )
+                        continue
+
                     if new_balance < target_balance:
                         counters["below_target"] += 1
                         log.info(
@@ -719,6 +1075,58 @@ def run(args: argparse.Namespace) -> int:
                         args.no_telegram,
                     )
                     continue
+
+            # #1580: only provenance-backed automatic passes are reversible.
+            try:
+                reconcile_rows = [
+                    dict(r._mapping)
+                    for r in session.execute(RECONCILE_CANDIDATES_QUERY).fetchall()
+                ]
+                for row in reconcile_rows:
+                    fresh, _age = snapshot_is_fresh(row.get("snap_observed_at"), now_utc)
+                    target = to_decimal(row["account_size"]) + to_decimal(
+                        row["profit_target_amount"]
+                    )
+                    if not fresh or to_decimal(row.get("snap_cash_value")) >= target:
+                        continue
+                    outcome = reconcile_false_auto_pass(
+                        session, row, trader, args
+                    )
+                    counters[outcome] = counters.get(outcome, 0) + 1
+            except Exception as exc:
+                counters["errors"] += 1
+                log.exception("eval_false_pass_reconcile_failed: %s", exc)
+                send_telegram(
+                    f"🚨 eval false-pass reconciliation FAILED: {exc}",
+                    args.no_telegram,
+                )
+
+            # Legacy automatic/manual provenance cannot be reconstructed safely.
+            try:
+                for raw in session.execute(LEGACY_FALSE_PASS_QUERY).fetchall():
+                    row = dict(raw._mapping)
+                    fresh, _age = snapshot_is_fresh(row.get("observed_at"), now_utc)
+                    target = to_decimal(row["account_size"]) + to_decimal(
+                        row["profit_target_amount"]
+                    )
+                    cash = to_decimal(row.get("cash_value"))
+                    if fresh and cash < target:
+                        counters["legacy_false_pass"] += 1
+                        log.error(
+                            "legacy_unproven_eval_pass: account_id=%s account=%s "
+                            "cash=%s target=%s — alert only",
+                            row["id"], row["account_name"], cash, target,
+                        )
+                        send_telegram(
+                            f"🚨 LEGACY UNPROVEN EVAL PASS — {row['account_name']} "
+                            f"settled cash {format_money(cash)} is below "
+                            f"{format_money(target)} and no automatic/manual provenance exists. "
+                            "No state changed; operator review required.",
+                            args.no_telegram,
+                        )
+            except Exception as exc:
+                counters["errors"] += 1
+                log.exception("legacy_eval_pass_scan_failed: %s", exc)
     except Exception as exc:
         log.exception("fatal_error: %s", exc)
         send_telegram(

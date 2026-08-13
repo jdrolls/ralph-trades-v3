@@ -116,6 +116,12 @@ class _FakeSession:
                     "— 1 open live_positions row(s) exist"
                 )
             return SimpleNamespace(rowcount=1)
+        if "txid_current()" in sql:
+            return SimpleNamespace(fetchone=lambda: SimpleNamespace(txid=555))
+        if "UPDATE eval_auto_transitions" in sql:
+            return SimpleNamespace(rowcount=1)
+        if "INSERT INTO eval_auto_transitions" in sql:
+            return SimpleNamespace(fetchone=lambda: SimpleNamespace(id=91))
         return SimpleNamespace(rowcount=0)
 
     def commit(self):
@@ -183,6 +189,83 @@ def test_h1_no_trigger_raise_completes_normally():
     assert outcome == "passed"
     assert session.committed is True
     assert session.rolled_back is False
+
+
+# ---------------------------------------------------------------------------
+# #1580 — settled-cash graduation and automatic false-pass reconciliation
+# ---------------------------------------------------------------------------
+
+def test_1580_snapshot_after_transition_requires_newer_post_trigger_row():
+    base = {
+        "transition_id": 8,
+        "snap_id": 101,
+        "pre_trigger_snapshot_id": 100,
+        "snap_received_at": etm.dt.datetime(2026, 8, 12, 14, 1, tzinfo=etm.dt.timezone.utc),
+        "transition_triggered_at": etm.dt.datetime(2026, 8, 12, 14, 0, tzinfo=etm.dt.timezone.utc),
+    }
+    assert etm.snapshot_is_after_transition(base) is True
+    assert etm.snapshot_is_after_transition({**base, "snap_id": 100}) is False
+    assert etm.snapshot_is_after_transition({**base, "snap_received_at": base["transition_triggered_at"]}) is False
+    assert etm.snapshot_is_after_transition({"transition_id": None}) is True
+
+
+def test_1580_pass_records_exact_settled_snapshot_and_disabled_ids():
+    strategies = [
+        {"id": 42, "is_enabled": True, "open_positions": 0},
+        {"id": 43, "is_enabled": False, "open_positions": 0},
+    ]
+    session = _FakeSession(strategies=strategies)
+    row = {
+        "id": 1,
+        "account_name": "APEX2573690000058",
+        "firm": "Apex",
+        "sim_account_id": 7,
+        "transition_id": 91,
+        "snap_id": 701,
+    }
+    with patch.object(etm, "send_telegram", lambda *_: None):
+        outcome = etm.handle_eval_pass(
+            session, row, etm.Decimal("53000.00"), etm.Decimal("53000.00"),
+            trader=None, args=_args(),
+        )
+    assert outcome == "passed"
+    sql = "\n".join(session.calls)
+    assert "SET status = 'eval_passed'" in sql
+    assert "UPDATE eval_auto_transitions" in sql
+    assert session.committed is True
+
+
+def test_1580_reconcile_refuses_manual_or_ambiguous_transition_shape():
+    session = _FakeSession(strategies=[])
+    row = {
+        "id": 1,
+        "account_name": "APEX2573690000058",
+        "firm": "Apex",
+        "account_size": 50000,
+        "profit_target_amount": 3000,
+        "sim_account_id": 7,
+        "transition_id": 91,
+        "pass_txid": None,
+        "disabled_strategy_ids": [],
+        "snap_cash_value": etm.Decimal("52808.50"),
+        "snap_id": 702,
+    }
+    outcome = etm.reconcile_false_auto_pass(
+        session, row, trader=None, args=_args()
+    )
+    assert outcome == "reconcile_ambiguous"
+    assert session.committed is False
+
+
+def test_1580_queries_exclude_manual_and_legacy_rows_from_auto_reconcile():
+    reconcile_sql = str(etm.RECONCILE_CANDIDATES_QUERY)
+    legacy_sql = str(etm.LEGACY_FALSE_PASS_QUERY)
+    assert "eval_auto_transitions" in reconcile_sql
+    assert "state = 'passed'" in reconcile_sql
+    assert "eval_manual_overrides" in reconcile_sql
+    assert "NOT EXISTS" in reconcile_sql
+    assert "eval_auto_transitions" in legacy_sql
+    assert "eval_manual_overrides" in legacy_sql
 
 
 # ---------------------------------------------------------------------------

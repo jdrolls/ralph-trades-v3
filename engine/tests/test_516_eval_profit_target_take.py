@@ -159,12 +159,22 @@ class _FakeBars:
         return _IL()
 
 
-def _mock_get_db(*, rowcount: int = 1, execute_error: Exception | None = None):
+def _mock_get_db(*, transition_id: int = 91, execute_error: Exception | None = None):
     db = MagicMock()
-    if execute_error is not None:
-        db.execute.side_effect = execute_error
-    else:
-        db.execute.return_value = MagicMock(rowcount=rowcount)
+
+    def _execute(stmt, params=None):
+        if execute_error is not None:
+            raise execute_error
+        sql = str(stmt)
+        if "FROM nt_account_snapshots" in sql and "SELECT id" in sql:
+            return MagicMock(fetchone=MagicMock(return_value=SimpleNamespace(id=700)))
+        if "INSERT INTO eval_auto_transitions" in sql:
+            return MagicMock(
+                fetchone=MagicMock(return_value=SimpleNamespace(id=transition_id))
+            )
+        return MagicMock(rowcount=1, fetchone=MagicMock(return_value=None))
+
+    db.execute.side_effect = _execute
     cm = MagicMock()
     cm.__enter__.return_value = db
     cm.__exit__.return_value = False
@@ -174,7 +184,9 @@ def _mock_get_db(*, rowcount: int = 1, execute_error: Exception | None = None):
 def _exe_full(*, broker: str = "tradovate", flatten_ok: bool = True) -> StrategyExecutor:
     exe = StrategyExecutor.__new__(StrategyExecutor)
     exe._eval_pass_pending = set()
+    exe._eval_settlement_tasks = {}
     exe._flatten_pending = set()
+    exe.running = True
     exe.broker = broker
     exe.risk = MagicMock()
     exe.trader = SimpleNamespace(flatten_position=AsyncMock())
@@ -204,67 +216,95 @@ def _strat_full() -> SimpleNamespace:
         real_account_size=50000.0,
         real_profit_target=3000.0,
         real_eval_account_id=70,
+        real_account_name="APEX2573690000058",
+        sim_account_id=7,
         _last_entry_bar_time=None,
     )
 
 
 @pytest.mark.asyncio
-async def test_take_happy_path_flattens_marks_and_disables() -> None:
+async def test_take_flattens_but_never_graduates_or_db_disables() -> None:
     exe = _exe_full(broker="tradovate")
     strat = _strat_full()
-    cm, db = _mock_get_db(rowcount=1)
+    cm, db = _mock_get_db()
+    exe._start_eval_settlement_confirmation = MagicMock()
     with patch("src.live.executor.get_db", return_value=cm), patch(
         "src.live.executor._should_alert_for_strategy", return_value=True
     ):
         await exe._take_eval_profit(strat, "GC")
     assert strat.id in exe._eval_pass_pending
-    exe.risk.disable_strategy.assert_called_once_with(1)
+    exe.risk.disable_strategy.assert_not_called()
     assert exe.trader.flatten_position.await_count == 1
     exe._close_position.assert_called_once()
     assert strat.current_position == 0
-    assert db.execute.call_count == 2  # mark eval_passed + disable strategy
-    exe._send_telegram.assert_awaited()  # success alert
-    assert strat.id not in exe._flatten_pending  # discarded in finally
+    sql = "\n".join(str(call.args[0]) for call in db.execute.call_args_list)
+    assert "SET status = 'eval_passed'" not in sql
+    assert "UPDATE live_strategies" not in sql
+    assert "current_balance" not in sql
+    assert "eval_pass_date" not in sql
+    assert "awaiting_settlement" in sql
+    exe._start_eval_settlement_confirmation.assert_called_once()
+    assert "awaiting a newer settled CashValue" in exe._send_telegram.await_args.args[0]
+    assert "marked passed" not in exe._send_telegram.await_args.args[0]
+    assert strat.id not in exe._flatten_pending
 
 
 @pytest.mark.asyncio
-async def test_take_flatten_failure_quarantines_and_never_marks() -> None:
+async def test_take_flatten_failure_quarantines_and_releases_eval_gate() -> None:
     exe = _exe_full(broker="crosstrade", flatten_ok=False)
     strat = _strat_full()
-    cm, db = _mock_get_db(rowcount=1)
+    cm, db = _mock_get_db()
     with patch("src.live.executor.get_db", return_value=cm), patch(
         "src.live.executor._should_alert_for_strategy", return_value=True
     ):
         await exe._take_eval_profit(strat, "GC")
     exe._quarantine_orphan.assert_called_once()
     exe._notify_flatten_failure.assert_awaited_once()
-    db.execute.assert_not_called()  # eval_passed NEVER marked on failed flatten
-    exe.risk.disable_strategy.assert_called_once_with(1)  # disabled before flatten
+    exe.risk.disable_strategy.assert_not_called()
+    assert strat.id not in exe._eval_pass_pending
+    sql = "\n".join(str(call.args[0]) for call in db.execute.call_args_list)
+    assert "flatten_failed" in sql
+    assert "eval_passed" not in sql
 
 
 @pytest.mark.asyncio
-async def test_take_rowcount_mismatch_alerts_and_skips_disable() -> None:
-    exe = _exe_full(broker="tradovate")
+async def test_incident_below_target_settlement_releases_without_pass() -> None:
+    exe = _exe_full()
     strat = _strat_full()
-    cm, db = _mock_get_db(rowcount=0)  # status no longer 'eval' (race) → 0 rows
-    with patch("src.live.executor.get_db", return_value=cm), patch(
-        "src.live.executor._should_alert_for_strategy", return_value=True
-    ):
-        await exe._take_eval_profit(strat, "GC")
-    assert db.execute.call_count == 1  # only the mark; disable skipped after mismatch
-    exe._send_telegram.assert_awaited()  # mismatch alert
+    strat.real_balance = 52186.60
+    strat.unrealized_pnl = 1170.00  # transient trigger net-liq 53356.60
+    exe._eval_pass_pending.add(strat.id)
+    exe.running = True
+    exe._read_eval_settlement_snapshot = MagicMock(
+        return_value=(701, 52808.50, NOW)
+    )
+    cm, db = _mock_get_db()
+    with patch("src.live.executor.get_db", return_value=cm):
+        await exe._confirm_eval_settlement(
+            strat, 91, 700, NOW - timedelta(seconds=60), 53000.00
+        )
+    assert strat.id not in exe._eval_pass_pending
+    sql = "\n".join(str(call.args[0]) for call in db.execute.call_args_list)
+    assert "released_below_target" in sql
+    assert "eval_passed" not in sql
+    assert "UPDATE live_strategies" not in sql
 
 
-@pytest.mark.asyncio
-async def test_take_db_error_alerts_and_returns_after_flatten() -> None:
-    from sqlalchemy.exc import SQLAlchemyError
-
-    exe = _exe_full(broker="tradovate")
-    strat = _strat_full()
-    cm, db = _mock_get_db(execute_error=SQLAlchemyError("boom"))
-    with patch("src.live.executor.get_db", return_value=cm), patch(
-        "src.live.executor._should_alert_for_strategy", return_value=True
-    ):
-        await exe._take_eval_profit(strat, "GC")
-    exe._send_telegram.assert_awaited()  # DB-failure alert fired
-    assert strat.current_position == 0  # flatten still happened before the DB step
+def test_settlement_snapshot_uses_exact_account_and_watermark() -> None:
+    exe = _exe_full()
+    cm, db = _mock_get_db()
+    db.execute.side_effect = None
+    db.execute.return_value = MagicMock(
+        fetchone=MagicMock(
+            return_value=SimpleNamespace(id=702, cash_value=53000.0, received_at=NOW)
+        )
+    )
+    with patch("src.live.executor.get_db", return_value=cm):
+        result = exe._read_eval_settlement_snapshot(
+            "APEX2573690000058", after_snapshot_id=700,
+            after_received_at=NOW - timedelta(seconds=60)
+        )
+    assert result == (702, 53000.0, NOW)
+    params = db.execute.call_args.args[1]
+    assert params["account_name"] == "APEX2573690000058"
+    assert params["after_snapshot_id"] == 700

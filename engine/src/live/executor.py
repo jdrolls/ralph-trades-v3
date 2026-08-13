@@ -1295,10 +1295,12 @@ class StrategyExecutor:
         # _update_position_prices. Cooldown keeps a stuck position to ~1 alert/hr.
         self._basis_drift_last_alert: dict[int, float] = {}
         self._basis_drift_tasks: set["asyncio.Task[None]"] = set()
-        # #516: strategies for which the real-time eval-take has already fired
-        # this process. Blocks re-flatten / double-mark on the next tick before
-        # the 60s hot-reload drops the now-disabled row.
+        # #516/#1580: strategies whose buffered net-liq triggered a protective
+        # flatten and are waiting for a newer settled NT CashValue.  This is a
+        # dedicated entry gate — never share ownership with RiskManager's
+        # emergency-disable set, or cleanup could clear an unrelated breaker.
         self._eval_pass_pending: set[int] = set()
+        self._eval_settlement_tasks: dict[int, "asyncio.Task[None]"] = {}
 
         # Consecutive failure tracking — pause strategy after 3 failures
         self._consecutive_failures: dict[int, int] = {}  # strategy_id -> failure count
@@ -7653,76 +7655,377 @@ class StrategyExecutor:
                 strategy.id, strategy.winner_id, detail["reason"], str(exc),
             )
 
+    def _read_eval_settlement_snapshot(
+        self,
+        account_name: Optional[str],
+        *,
+        after_snapshot_id: Optional[int],
+        after_received_at: datetime,
+    ) -> Optional[tuple[int, float, datetime]]:
+        """Return a newer settled CashValue for an eval protective take.
+
+        Unlike the entry-time firm-floor helper, this deliberately reads cash
+        only and bypasses the short cache: confirmation must prove a NEW broker
+        snapshot arrived after the flatten attempt, never recycle pre-flatten
+        net-liq or a cached row.
+        """
+        if not account_name:
+            return None
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                row = db.execute(
+                    text(
+                        """
+                        SELECT id, cash_value, received_at
+                          FROM nt_account_snapshots
+                         WHERE account_name = :account_name
+                           AND cash_value IS NOT NULL
+                           AND received_at > :after_received_at
+                           AND (:after_snapshot_id IS NULL OR id > :after_snapshot_id)
+                         ORDER BY id DESC
+                         LIMIT 1
+                        """
+                    ),
+                    {
+                        "account_name": account_name,
+                        "after_received_at": after_received_at,
+                        "after_snapshot_id": after_snapshot_id,
+                    },
+                ).fetchone()
+            if row is None or row.received_at is None:
+                return None
+            return int(row.id), float(row.cash_value), row.received_at
+        except Exception as exc:  # noqa: BLE001 — confirmation stays fail-closed
+            log.error(
+                "eval_settlement_snapshot_read_failed: account=%s error=%s",
+                account_name,
+                exc,
+            )
+            return None
+
+    def _start_eval_settlement_confirmation(
+        self,
+        strategy: LiveStrategy,
+        transition_id: int,
+        pre_snapshot_id: Optional[int],
+        triggered_at: datetime,
+        target_balance: float,
+    ) -> None:
+        tasks = getattr(self, "_eval_settlement_tasks", None)
+        if tasks is None:
+            tasks = {}
+            self._eval_settlement_tasks = tasks
+        existing = tasks.get(strategy.id)
+        if existing is not None and not existing.done():
+            return
+        task = asyncio.create_task(
+            self._confirm_eval_settlement(
+                strategy,
+                transition_id,
+                pre_snapshot_id,
+                triggered_at,
+                target_balance,
+            )
+        )
+        tasks[strategy.id] = task
+        task.add_done_callback(
+            lambda _task, sid=strategy.id: self._eval_settlement_tasks.pop(sid, None)
+        )
+
+    async def _confirm_eval_settlement(
+        self,
+        strategy: LiveStrategy,
+        transition_id: int,
+        pre_snapshot_id: Optional[int],
+        triggered_at: datetime,
+        target_balance: float,
+    ) -> None:
+        """Keep entries blocked until post-flatten settled cash is authoritative."""
+        from sqlalchemy import text
+
+        warned = False
+        while self.running and strategy.id in self._eval_pass_pending:
+            snapshot = self._read_eval_settlement_snapshot(
+                strategy.real_account_name,
+                after_snapshot_id=pre_snapshot_id,
+                after_received_at=triggered_at,
+            )
+            if snapshot is None:
+                if not warned and (datetime.now(timezone.utc) - triggered_at).total_seconds() >= 180:
+                    warned = True
+                    log.error(
+                        "eval_settlement_snapshot_overdue: transition_id=%d strategy_id=%d account=%s",
+                        transition_id,
+                        strategy.id,
+                        strategy.real_account_name,
+                    )
+                await asyncio.sleep(5)
+                continue
+
+            snapshot_id, cash_value, _received_at = snapshot
+            if cash_value < target_balance:
+                with get_db() as db:
+                    db.execute(
+                        text(
+                            """
+                            UPDATE eval_auto_transitions
+                               SET state = 'released_below_target',
+                                   settled_snapshot_id = :snapshot_id,
+                                   settled_cash = :cash_value,
+                                   completed_at = NOW(),
+                                   updated_at = NOW()
+                             WHERE id = :transition_id
+                               AND state = 'awaiting_settlement'
+                            """
+                        ),
+                        {
+                            "transition_id": transition_id,
+                            "snapshot_id": snapshot_id,
+                            "cash_value": round(cash_value, 2),
+                        },
+                    )
+                self._eval_pass_pending.discard(strategy.id)
+                log.warning(
+                    "eval_profit_take_released_below_target: transition_id=%d "
+                    "strategy_id=%d cash=%.2f target=%.2f",
+                    transition_id,
+                    strategy.id,
+                    cash_value,
+                    target_balance,
+                )
+                return
+
+            # The settled monitor owns the persistent pass. Keep polling until
+            # it changes status/ledger; returning here would drop the task while
+            # leaving only an in-memory set with no recovery observer.
+            with get_db() as db:
+                state = db.execute(
+                    text(
+                        """
+                        SELECT eat.state, pfa.status
+                          FROM eval_auto_transitions eat
+                          JOIN prop_farm_accounts pfa ON pfa.id = eat.account_id
+                         WHERE eat.id = :transition_id
+                        """
+                    ),
+                    {"transition_id": transition_id},
+                ).fetchone()
+            if state is not None and (state.state == "passed" or state.status != "eval"):
+                self._eval_pass_pending.discard(strategy.id)
+                return
+            log.warning(
+                "eval_profit_take_settled_target_reached: transition_id=%d "
+                "strategy_id=%d cash=%.2f target=%.2f — awaiting monitor graduation",
+                transition_id,
+                strategy.id,
+                cash_value,
+                target_balance,
+            )
+            await asyncio.sleep(5)
+
+    def _hydrate_eval_settlement_tasks_on_startup(self) -> None:
+        """Restore durable eval pending gates before the first entry tick."""
+        from sqlalchemy import text
+
+        strategy_by_id = {s.id: s for s in self.strategies}
+        try:
+            with get_db() as db:
+                rows = db.execute(
+                    text(
+                        """
+                        SELECT id, state, trigger_strategy_id, pre_trigger_snapshot_id,
+                               triggered_at, target_balance
+                          FROM eval_auto_transitions
+                         WHERE state IN ('flattening', 'awaiting_settlement')
+                         ORDER BY id
+                        """
+                    )
+                ).fetchall()
+        except Exception as exc:  # noqa: BLE001 — missing migration must be loud
+            log.error("eval_transition_hydration_failed: %s", exc)
+            return
+
+        for row in rows:
+            strategy = strategy_by_id.get(int(row.trigger_strategy_id or 0))
+            if strategy is None:
+                log.error(
+                    "eval_transition_hydration_strategy_missing: transition_id=%s strategy_id=%s",
+                    row.id,
+                    row.trigger_strategy_id,
+                )
+                continue
+            self._eval_pass_pending.add(strategy.id)
+            if row.state == "flattening" and strategy.current_position != 0:
+                ct_instrument = strategy.live_instrument_id or strategy.instrument_id
+                task = asyncio.create_task(self._take_eval_profit(strategy, ct_instrument))
+                self._eval_settlement_tasks[strategy.id] = task
+                task.add_done_callback(
+                    lambda _task, sid=strategy.id: self._eval_settlement_tasks.pop(sid, None)
+                )
+                continue
+            # If the broker/local position is already flat, the durable attempt
+            # only needs settlement confirmation; promote stale flattening rows
+            # to the same awaiting state before starting the observer.
+            if row.state == "flattening":
+                with get_db() as db:
+                    db.execute(
+                        text(
+                            """
+                            UPDATE eval_auto_transitions
+                               SET state = 'awaiting_settlement',
+                                   flatten_confirmed_at = COALESCE(flatten_confirmed_at, NOW()),
+                                   updated_at = NOW()
+                             WHERE id = :transition_id AND state = 'flattening'
+                            """
+                        ),
+                        {"transition_id": row.id},
+                    )
+            self._start_eval_settlement_confirmation(
+                strategy,
+                int(row.id),
+                int(row.pre_trigger_snapshot_id) if row.pre_trigger_snapshot_id is not None else None,
+                row.triggered_at,
+                float(row.target_balance),
+            )
+
     async def _take_eval_profit(
         self,
         strategy: LiveStrategy,
         ct_instrument: str,
     ) -> None:
-        """Flatten an eval winner, then mark eval_passed only after confirmed flat."""
-        self._eval_pass_pending.add(strategy.id)
-        self.risk.disable_strategy(strategy.id)
-
+        """Protect a reached eval target, then wait for broker-settled cash."""
         from sqlalchemy import text
-        from sqlalchemy.exc import SQLAlchemyError
         from src.config import get_settings
 
-        # Mirrors MARK_EVAL_PASSED_QUERY / DISABLE_STRATEGY_QUERY in
-        # src/jobs/eval_threshold_monitor.py. Kept local to avoid importing the
-        # cron module and its job/broker dependencies into executor import.
-        mark_eval_passed_query = text(
-            """
-            UPDATE prop_farm_accounts
-               SET status = 'eval_passed',
-                   eval_pass_date = CURRENT_DATE,
-                   current_balance = :new_balance,
-                   balance_updated_at = NOW(),
-                   high_water_mark = GREATEST(COALESCE(high_water_mark, 0), :new_balance),
-                   updated_at = NOW()
-             WHERE id = :account_id
-               AND status = 'eval'
-            """
-        )
-        disable_strategy_query = text(
-            """
-            UPDATE live_strategies
-               SET is_enabled = false,
-                   updated_at = NOW()
-             WHERE id = :strategy_id
-            """
-        )
-
-        settings = get_settings()
-        real_balance: Optional[float] = strategy.real_balance
-        unrealized_pnl: Optional[float] = strategy.unrealized_pnl
-        real_account_size: Optional[float] = strategy.real_account_size
-        real_profit_target: Optional[float] = strategy.real_profit_target
-        real_eval_account_id: Optional[int] = strategy.real_eval_account_id
+        real_balance = strategy.real_balance
+        unrealized_pnl = strategy.unrealized_pnl
+        real_account_size = strategy.real_account_size
+        real_profit_target = strategy.real_profit_target
+        real_eval_account_id = strategy.real_eval_account_id
+        real_account_name = strategy.real_account_name
         if (
             real_balance is None
             or unrealized_pnl is None
             or real_account_size is None
             or real_profit_target is None
             or real_eval_account_id is None
+            or not real_account_name
         ):
             log.error(
                 "eval_profit_take_missing_fields: strategy_id=%d account_id=%s "
-                "balance=%s unrealized=%s account_size=%s target=%s",
-                strategy.id, real_eval_account_id, real_balance, unrealized_pnl,
-                real_account_size, real_profit_target,
+                "account_name=%s balance=%s unrealized=%s account_size=%s target=%s",
+                strategy.id,
+                real_eval_account_id,
+                real_account_name,
+                real_balance,
+                unrealized_pnl,
+                real_account_size,
+                real_profit_target,
             )
             return
 
-        # Best available post-flatten balance estimate. The next
-        # update_prop_farm_balances run reconciles this to true settled cash.
-        new_balance = real_balance + unrealized_pnl
-        target_balance = (
-            real_account_size + real_profit_target + settings.ralph_eval_pass_buffer
-        )
+        settings = get_settings()
+        trigger_net_liq = real_balance + unrealized_pnl
+        canonical_target = real_account_size + real_profit_target
+        buffered_target = canonical_target + settings.ralph_eval_pass_buffer
+        triggered_at = datetime.now(timezone.utc)
 
+        with get_db() as db:
+            pre_snapshot = db.execute(
+                text(
+                    """
+                    SELECT id
+                      FROM nt_account_snapshots
+                     WHERE account_name = :account_name
+                     ORDER BY id DESC
+                     LIMIT 1
+                    """
+                ),
+                {"account_name": real_account_name},
+            ).fetchone()
+            transition = db.execute(
+                text(
+                    """
+                    INSERT INTO eval_auto_transitions (
+                        account_id, sim_account_id, trigger_strategy_id, source,
+                        state, trigger_net_liq, target_balance,
+                        pre_trigger_snapshot_id, triggered_at
+                    ) VALUES (
+                        :account_id, :sim_account_id, :strategy_id,
+                        'executor_protective_take', 'flattening', :trigger_net_liq,
+                        :target_balance, :pre_snapshot_id, :triggered_at
+                    )
+                    ON CONFLICT (account_id)
+                        WHERE state IN ('flattening', 'awaiting_settlement')
+                    DO NOTHING
+                    RETURNING id
+                    """
+                ),
+                {
+                    "account_id": real_eval_account_id,
+                    "sim_account_id": strategy.sim_account_id,
+                    "strategy_id": strategy.id,
+                    "trigger_net_liq": round(trigger_net_liq, 2),
+                    "target_balance": round(canonical_target, 2),
+                    "pre_snapshot_id": int(pre_snapshot.id) if pre_snapshot else None,
+                    "triggered_at": triggered_at,
+                },
+            ).fetchone()
+        pre_snapshot_id = int(pre_snapshot.id) if pre_snapshot else None
+        if transition is None:
+            with get_db() as db:
+                existing = db.execute(
+                    text(
+                        """
+                        SELECT id, state, pre_trigger_snapshot_id, triggered_at,
+                               target_balance
+                          FROM eval_auto_transitions
+                         WHERE account_id = :account_id
+                           AND state IN ('flattening', 'awaiting_settlement')
+                         ORDER BY id DESC LIMIT 1
+                        """
+                    ),
+                    {"account_id": real_eval_account_id},
+                ).fetchone()
+            if existing is None:
+                log.error(
+                    "eval_profit_take_transition_conflict_without_row: "
+                    "strategy_id=%d account_id=%d",
+                    strategy.id,
+                    real_eval_account_id,
+                )
+                return
+            self._eval_pass_pending.add(strategy.id)
+            if existing.state == "awaiting_settlement":
+                self._start_eval_settlement_confirmation(
+                    strategy,
+                    int(existing.id),
+                    int(existing.pre_trigger_snapshot_id)
+                    if existing.pre_trigger_snapshot_id is not None else None,
+                    existing.triggered_at,
+                    float(existing.target_balance),
+                )
+                return
+            transition_id = int(existing.id)
+            pre_snapshot_id = (
+                int(existing.pre_trigger_snapshot_id)
+                if existing.pre_trigger_snapshot_id is not None else None
+            )
+            triggered_at = existing.triggered_at
+            canonical_target = float(existing.target_balance)
+        else:
+            transition_id = int(transition.id)
+        self._eval_pass_pending.add(strategy.id)
         log.warning(
-            "eval_profit_take_triggered: strategy_id=%d account_id=%d "
+            "eval_profit_take_triggered: transition_id=%d strategy_id=%d account_id=%d "
             "net_liq=%.2f target_balance=%.2f instrument=%s",
-            strategy.id, real_eval_account_id, new_balance, target_balance,
+            transition_id,
+            strategy.id,
+            real_eval_account_id,
+            trigger_net_liq,
+            buffered_target,
             ct_instrument,
         )
 
@@ -7736,85 +8039,91 @@ class StrategyExecutor:
                 )
                 flatten_success = True
 
-            if flatten_success:
-                bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
-                exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                if exit_price > 0:
-                    self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
-                strategy.current_position = 0
-                strategy._last_entry_bar_time = None
-                self._save_strategy_state(strategy)
-
-                try:
-                    with get_db() as db:
-                        mark_result = db.execute(
-                            mark_eval_passed_query,
-                            {
-                                "account_id": real_eval_account_id,
-                                "new_balance": round(new_balance, 2),
-                            },
-                        )
-                        mark_rowcount = mark_result.rowcount
-                        if mark_rowcount != 1:
-                            log.error(
-                                "eval_profit_take_mark_rowcount_mismatch: "
-                                "strategy_id=%d account_id=%d rowcount=%s "
-                                "net_liq=%.2f",
-                                strategy.id, real_eval_account_id,
-                                mark_rowcount, new_balance,
-                            )
-                            if _should_alert_for_strategy(strategy):
-                                await self._send_telegram(
-                                    "<b>Ralph Eval Take Mark Mismatch</b>\n\n"
-                                    f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
-                                    f"Account: {strategy.broker_account_name}\n"
-                                    f"Prop account id: {real_eval_account_id}\n"
-                                    f"Rowcount: {mark_rowcount}\n"
-                                    "Flatten is confirmed, but eval_passed was not marked."
-                                )
-                            return
-                        db.execute(
-                            disable_strategy_query, {"strategy_id": strategy.id}
-                        )
-                except SQLAlchemyError as exc:
-                    log.error(
-                        "eval_profit_take_mark_failed: strategy_id=%d "
-                        "account_id=%d net_liq=%.2f error=%s",
-                        strategy.id, real_eval_account_id, new_balance, str(exc),
+            if not flatten_success:
+                with get_db() as db:
+                    db.execute(
+                        text(
+                            """
+                            UPDATE eval_auto_transitions
+                               SET state = 'flatten_failed',
+                                   failure_reason = 'broker_flatten_not_confirmed',
+                                   completed_at = NOW(), updated_at = NOW()
+                             WHERE id = :transition_id AND state = 'flattening'
+                            """
+                        ),
+                        {"transition_id": transition_id},
                     )
-                    if _should_alert_for_strategy(strategy):
-                        await self._send_telegram(
-                            "<b>Ralph Eval Take DB Failure</b>\n\n"
-                            f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
-                            f"Account: {strategy.broker_account_name}\n"
-                            f"Prop account id: {real_eval_account_id}\n"
-                            f"Net-liq estimate: ${new_balance:,.2f}\n"
-                            "Flatten is confirmed, but DB mark/disable rolled back."
-                        )
-                    return
-
-                log.warning(
-                    "eval_profit_take_marked_passed: strategy_id=%d "
-                    "account_id=%d net_liq=%.2f target_balance=%.2f",
-                    strategy.id, real_eval_account_id, new_balance, target_balance,
-                )
-                if _should_alert_for_strategy(strategy):
-                    await self._send_telegram(
-                        "<b>Ralph Eval Profit Target Taken</b>\n\n"
-                        f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
-                        f"Account: {strategy.broker_account_name}\n"
-                        f"Prop account id: {real_eval_account_id}\n"
-                        f"Net-liq estimate: ${new_balance:,.2f}\n"
-                        f"Target+buffer: ${target_balance:,.2f}\n"
-                        "Position flattened, strategy disabled, eval marked passed."
-                    )
-            else:
+                self._eval_pass_pending.discard(strategy.id)
                 log.error(
                     "eval_profit_take_flatten_failed: strategy_id=%d instrument=%s - ORPHANED POSITION",
-                    strategy.id, ct_instrument,
+                    strategy.id,
+                    ct_instrument,
                 )
                 self._quarantine_orphan(strategy, ct_instrument)
                 await self._notify_flatten_failure(strategy, ct_instrument)
+                return
+
+            bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+            exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+            if exit_price > 0:
+                self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
+            strategy.current_position = 0
+            strategy._last_entry_bar_time = None
+            self._save_strategy_state(strategy)
+
+            with get_db() as db:
+                db.execute(
+                    text(
+                        """
+                        UPDATE eval_auto_transitions
+                           SET state = 'awaiting_settlement',
+                               flatten_confirmed_at = NOW(), updated_at = NOW()
+                         WHERE id = :transition_id AND state = 'flattening'
+                        """
+                    ),
+                    {"transition_id": transition_id},
+                )
+            self._start_eval_settlement_confirmation(
+                strategy,
+                transition_id,
+                pre_snapshot_id,
+                triggered_at,
+                canonical_target,
+            )
+            log.warning(
+                "eval_profit_take_flattened_awaiting_settlement: transition_id=%d "
+                "strategy_id=%d account_id=%d net_liq=%.2f canonical_target=%.2f",
+                transition_id,
+                strategy.id,
+                real_eval_account_id,
+                trigger_net_liq,
+                canonical_target,
+            )
+            if _should_alert_for_strategy(strategy):
+                await self._send_telegram(
+                    "<b>Ralph Eval Protective Flatten</b>\n\n"
+                    f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
+                    f"Account: {real_account_name}\n"
+                    f"Prop account id: {real_eval_account_id}\n"
+                    f"Trigger net-liq estimate: ${trigger_net_liq:,.2f}\n"
+                    f"Canonical target: ${canonical_target:,.2f}\n"
+                    "Position flattened; awaiting a newer settled CashValue before graduation."
+                )
+        except Exception as exc:  # noqa: BLE001 — persist failure, never fake a pass
+            with get_db() as db:
+                db.execute(
+                    text(
+                        """
+                        UPDATE eval_auto_transitions
+                           SET state = 'flatten_failed', failure_reason = :reason,
+                               completed_at = NOW(), updated_at = NOW()
+                         WHERE id = :transition_id AND state = 'flattening'
+                        """
+                    ),
+                    {"transition_id": transition_id, "reason": str(exc)[:1000]},
+                )
+            self._eval_pass_pending.discard(strategy.id)
+            raise
         finally:
             self._flatten_pending.discard(strategy.id)
 
@@ -12927,6 +13236,9 @@ class StrategyExecutor:
         # an active orphan_quarantined_at flag, so auto-recovery resumes
         # instead of waiting permanently for the next quarantine event.
         self._hydrate_recovery_tasks_on_startup()
+        # #1580: restore protective-take pending gates from the durable ledger
+        # before the first strategy tick can evaluate a fresh entry.
+        self._hydrate_eval_settlement_tasks_on_startup()
 
         # V4.1.34 (issue #195): warn-loud if any prop_farm_accounts.account_name
         # in a loaded strategy's follower_accounts doesn't match a real
@@ -13321,6 +13633,14 @@ class StrategyExecutor:
                             finally:
                                 self._flatten_pending.discard(strategy.id)
                         _dbg_session_blocked += 1
+                        continue
+
+                    # #1580: a flat strategy whose protective eval take awaits
+                    # post-flatten CashValue must not re-enter. Position monitoring
+                    # happens above this point, so this is entry-only fail-closed.
+                    if strategy.id in self._eval_pass_pending:
+                        _dbg_risk_blocked += 1
+                        _dbg_risk_reasons[strategy.id] = "eval_settlement_pending"
                         continue
 
                     # V4.1.16: Orphan-quarantine gate. Tracked separately from
@@ -14275,6 +14595,8 @@ class StrategyExecutor:
             self._feed_recovery_task.cancel()
         if self._md_feed_task:
             self._md_feed_task.cancel()
+        for task in getattr(self, "_eval_settlement_tasks", {}).values():
+            task.cancel()
         if self.ct_client:
             await self.ct_client.close()
         await self.client.close()
