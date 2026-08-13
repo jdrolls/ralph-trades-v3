@@ -23,6 +23,11 @@ ENGINE_DIR = REPO_ROOT / "engine"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from alert_envelope import (  # noqa: E402
+    build_alert_envelope,
+    parse_alert_envelope,
+    serialize_alert_envelope,
+)
 from notification_policy import DeliveryAction, Severity, decide_delivery  # noqa: E402
 
 log = logging.getLogger("notify")
@@ -240,7 +245,14 @@ def _append_alert_fire(**row: Any) -> bool:
         return False
 
 
-def _send_buzz_alert(message: str, *, source: str, severity: str, subject: str) -> None:
+def _send_buzz_alert(
+    message: str,
+    *,
+    source: str,
+    severity: str,
+    subject: str,
+    envelope_json: str,
+) -> None:
     """Best-effort secondary delivery; no sink failure may affect Telegram."""
     try:
         result = subprocess.run(
@@ -253,6 +265,8 @@ def _send_buzz_alert(message: str, *, source: str, severity: str, subject: str) 
                 severity,
                 "--subject",
                 subject,
+                "--envelope",
+                envelope_json,
             ],
             input=message,
             text=True,
@@ -307,6 +321,14 @@ def notify(
             "reason": policy_decision.reason,
         }
 
+    severity_text = _severity_text(severity)
+    envelope = build_alert_envelope(
+        alert_type=alert_type,
+        subject_id=subject_id,
+        severity=severity_text,
+        source=source,
+        details=effective_payload,
+    )
     delivered = False
     # Preserve Telegram's existing dedup scope (immediate alerts only), while
     # retaining the result for Buzz so a suppressed alert cannot reach either
@@ -335,8 +357,9 @@ def notify(
             _send_buzz_alert(
                 message,
                 source=source,
-                severity=_severity_text(severity),
+                severity=severity_text,
                 subject=subject_id,
+                envelope_json=serialize_alert_envelope(envelope),
             )
         except Exception as exc:
             # Keep notify() fail-open even if this helper is replaced by a caller
@@ -346,12 +369,12 @@ def notify(
     _append_alert_fire(
         alert_type=alert_type,
         subject_id=subject_id,
-        severity=_severity_text(severity),
+        severity=severity_text,
         delivery_action=effective_action.value,
         delivered=delivered,
         source=source,
         message_hash=hashlib.sha256(message.encode()).hexdigest(),
-        payload=effective_payload,
+        payload=envelope,
     )
     return delivered
 
@@ -408,6 +431,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--disable-preview", action="store_true")
     parser.add_argument("--timeout", type=int, default=15)
     parser.add_argument("--payload", type=_parse_payload)
+    parser.add_argument("--envelope")
     parser.add_argument("--enforce-policy", action="store_true")
     parser.add_argument("--first-detection", action="store_true")
     parser.add_argument("--reminder", action="store_true")
@@ -425,6 +449,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.log_only:
         if args.delivered is None or args.delivery_action is None:
             parser.error("--log-only requires --delivered and --delivery-action")
+        if args.envelope:
+            try:
+                envelope = parse_alert_envelope(args.envelope)
+            except (json.JSONDecodeError, ValueError) as exc:
+                parser.error(str(exc))
+        else:
+            envelope = build_alert_envelope(
+                alert_type=args.alert_type,
+                subject_id=args.subject_id,
+                severity=args.severity,
+                source=args.source,
+                details=args.payload,
+            )
         written = _append_alert_fire(
             alert_type=args.alert_type,
             subject_id=args.subject_id,
@@ -433,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
             delivered=args.delivered,
             source=args.source,
             message_hash=hashlib.sha256(message.encode()).hexdigest(),
-            payload=args.payload,
+            payload=envelope,
         )
         # #1370: exit 3 means the audit row was not written.
         return 0 if written else 3
