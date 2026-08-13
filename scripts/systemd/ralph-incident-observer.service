@@ -1,8 +1,10 @@
 # #1584 monitoring-only incident projection. SHIPS INERT: the migration is not
 # part of the autodeploy unit rail, so that rail cannot safely establish schema
-# application before enablement. An operator must apply
-# scripts/migrate_2026-08-13_incident_observer.sql through the approved live
-# migration procedure, verify incident_intake_checkpoints exists, THEN run:
+# application before enablement. An operator must apply the migration as the
+# administrative PostgreSQL owner (never the runtime ralph role):
+#   cd "$HOME/live/ralph-trades-v3" && sudo -n -u postgres psql -h 127.0.0.1 -d ralph -v ON_ERROR_STOP=1 -f scripts/migrate_2026-08-13_incident_observer.sql
+# Verify incident_intake_checkpoints exists and lifecycle tables are owned by
+# postgres, THEN run:
 #   systemctl --user daemon-reload && systemctl --user enable --now ralph-incident-observer.timer
 # Only after that reviewed activation may the manifest be changed from none to
 # live and ralph-incident-observer added to smoke-audit's live SAFE registry.

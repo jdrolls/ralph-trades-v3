@@ -105,6 +105,49 @@ def run_observer() -> dict[str, int]:
         raise AssertionError(f"observer did not emit JSON: {result.stdout!r}") from exc
 
 
+def matching_intake_run_count(container: str, report: dict[str, int]) -> int:
+    """Count persisted run records whose audit counters equal a CLI report."""
+    fields = (
+        "scanned_count",
+        "accepted_count",
+        "legacy_unprocessable_count",
+        "invalid_envelope_count",
+    )
+    if set(report) != set(fields) or any(not isinstance(report[field], int) for field in fields):
+        raise AssertionError(f"observer emitted an invalid intake report shape: {report!r}")
+    sql = (
+        "SELECT count(*) FROM incident_intake_runs WHERE "
+        + " AND ".join(f"{field} = {report[field]}" for field in fields)
+        + ";"
+    )
+    result = psql(container, sql)
+    if result.returncode:
+        raise AssertionError(f"intake-run audit query failed: {result.stderr.strip()}")
+    try:
+        return int(result.stdout.strip())
+    except ValueError as exc:
+        raise AssertionError(f"intake-run audit query returned {result.stdout!r}") from exc
+
+
+def run_observer_and_assert_persisted_report(
+    container: str, expected: dict[str, int]
+) -> dict[str, int]:
+    """Run normal checkpoint intake and prove its exact audit counters persisted."""
+    matching_before = matching_intake_run_count(container, expected)
+    report = run_observer()
+    if report != expected:
+        raise AssertionError(f"unexpected observer report: {report}; expected {expected}")
+    matching_after = matching_intake_run_count(container, report)
+    # The report tuple is queried directly from Postgres rather than inferred
+    # from stdout alone; this run must add exactly one matching audit record.
+    if matching_after != matching_before + 1:
+        raise AssertionError(
+            "incident_intake_runs did not persist this run's exact counters: "
+            f"before={matching_before}, after={matching_after}, report={report}"
+        )
+    return report
+
+
 def run_immediate_intake(fire_id: int) -> dict[str, int]:
     """Call the production immediate-intake seam on one persisted fire row."""
     program = f"""
@@ -197,10 +240,27 @@ def main() -> int:
         if dependency.returncode:
             raise AssertionError(f"alert_fires setup failed: {dependency.stderr.strip()}")
         migration_sql = MIGRATION.read_text()
+
+        # The runtime role must be rejected before DDL; this probes the actual
+        # migration invocation instead of merely relying on its comments.
+        ralph_apply = psql(container, migration_sql, user="ralph")
+        if ralph_apply.returncode == 0:
+            raise AssertionError("runtime ralph unexpectedly applied the owner-only migration")
+        assert_sql(
+            container,
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' "
+            "AND table_name IN ('incidents','alert_observations','incident_intake_checkpoints',"
+            "'incident_ownership_leases','remediation_attempts','consequential_actions',"
+            "'incident_verification_evidence','incident_escalations','incident_intake_runs');",
+            "0",
+        )
+
+        # Only the administrative owner may apply the migration. Reapplying as
+        # postgres also proves the owner/non-membership checks are idempotent.
         for apply in (migration_sql, migration_sql):
-            applied = psql(container, apply)
+            applied = psql(container, apply, user="postgres")
             if applied.returncode:
-                raise AssertionError(f"idempotent migration apply failed: {applied.stderr.strip()}")
+                raise AssertionError(f"postgres idempotent migration apply failed: {applied.stderr.strip()}")
 
         assert_sql(
             container,
@@ -232,6 +292,22 @@ def main() -> int:
             "('incidents','alert_observations','incident_intake_checkpoints','incident_ownership_leases','remediation_attempts',"
             "'consequential_actions','incident_verification_evidence','incident_escalations','incident_intake_runs');",
             "alert_observations,consequential_actions,incident_escalations,incident_intake_checkpoints,incident_intake_runs,incident_ownership_leases,incident_verification_evidence,incidents,remediation_attempts",
+        )
+        assert_sql(
+            container,
+            "SELECT string_agg(c.relname || ':' || pg_get_userbyid(c.relowner), ',' ORDER BY c.relname) "
+            "FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname IN "
+            "('incidents','alert_observations','incident_intake_checkpoints','incident_ownership_leases',"
+            "'remediation_attempts','consequential_actions','incident_verification_evidence',"
+            "'incident_escalations','incident_intake_runs');",
+            "alert_observations:postgres,consequential_actions:postgres,incident_escalations:postgres,incident_intake_checkpoints:postgres,incident_intake_runs:postgres,incident_ownership_leases:postgres,incident_verification_evidence:postgres,incidents:postgres,remediation_attempts:postgres",
+        )
+        assert_sql(
+            container,
+            "SELECT NOT pg_has_role('ralph', 'postgres', 'MEMBER') "
+            "AND NOT pg_has_role('ralph', 'postgres', 'USAGE');",
+            "t",
         )
         constraints = psql(container, "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='incidents'::regclass AND contype='c' ORDER BY conname;")
         if constraints.returncode or "incidents_classification_check" not in constraints.stdout or "monitoring_only" not in constraints.stdout:
@@ -467,7 +543,76 @@ def main() -> int:
             "WHERE alert_event_id='10000000-0000-4000-8000-000000000105';",
             "[redacted]",
         )
-        print("[PASS] PostgreSQL migration, ralph least-privilege replay, checkpoint recovery, and collision-safe sanitized ingestion verified")
+
+        # A producer can redeliver a v1 event in a different durable fire row.
+        # Its newer occurrence must not update the existing incident before the
+        # event-identity guard rejects it, nor create any child lifecycle rows.
+        duplicate_delivery = envelope(
+            "10000000-0000-4000-8000-000000000104",
+            detected_at="2026-08-13T23:00:00Z",
+        )
+        duplicate_seed = psql(
+            container,
+            "INSERT INTO alert_fires (id, fired_at, payload) VALUES "
+            f"(9, now(), '{json.dumps(duplicate_delivery)}'::jsonb);",
+        )
+        if duplicate_seed.returncode:
+            raise AssertionError(f"duplicate-delivery seed failed: {duplicate_seed.stderr.strip()}")
+        duplicate_report = run_observer_and_assert_persisted_report(
+            container,
+            {"accepted_count": 1, "invalid_envelope_count": 0, "legacy_unprocessable_count": 0, "scanned_count": 1},
+        )
+        if duplicate_report["accepted_count"] != 1:
+            raise AssertionError("duplicate delivery was not scanned as a valid envelope")
+        assert_sql(container, "SELECT last_alert_fire_id FROM incident_intake_checkpoints WHERE checkpoint_name='monitoring_only_alert_fires_v1';", "9")
+        assert_sql(
+            container,
+            f"SELECT observation_count || '|' || to_char(last_observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') || '|' || to_char(sla_due_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM incidents WHERE fingerprint='{active_fingerprint}';",
+            "2|2026-08-13T22:00:00Z|2026-08-13T21:15:00Z",
+        )
+        assert_sql(
+            container,
+            f"SELECT (SELECT count(*) FROM alert_observations o JOIN incidents i ON i.incident_id=o.incident_id WHERE i.fingerprint='{active_fingerprint}') || '|' || "
+            f"(SELECT count(*) FROM remediation_attempts r JOIN incidents i ON i.incident_id=r.incident_id WHERE i.fingerprint='{active_fingerprint}') || '|' || "
+            f"(SELECT count(*) FROM consequential_actions a JOIN incidents i ON i.incident_id=a.incident_id WHERE i.fingerprint='{active_fingerprint}') || '|' || "
+            f"(SELECT count(*) FROM incident_verification_evidence e JOIN incidents i ON i.incident_id=e.incident_id WHERE i.fingerprint='{active_fingerprint}');",
+            "2|2|2|2",
+        )
+
+        # An invalid timestamp is an envelope error, not legacy prose. The
+        # normal checkpoint path must count and pass it, then persist a later
+        # valid row from the same batch without replay-stalling.
+        malformed_timestamp = envelope(
+            "10000000-0000-4000-8000-000000000106",
+            detected_at="not-a-timestamp",
+        )
+        valid_after_poison = envelope(
+            "10000000-0000-4000-8000-000000000107",
+            "account_snapshot_liveness",
+            detected_at="2026-08-13T23:05:00Z",
+        )
+        poison_seed = psql(
+            container,
+            "\n".join(
+                [
+                    f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (10, now(), '{json.dumps(malformed_timestamp)}'::jsonb);",
+                    f"INSERT INTO alert_fires (id, fired_at, payload) VALUES (11, now(), '{json.dumps(valid_after_poison)}'::jsonb);",
+                ]
+            ),
+        )
+        if poison_seed.returncode:
+            raise AssertionError(f"checkpoint-poison seed failed: {poison_seed.stderr.strip()}")
+        run_observer_and_assert_persisted_report(
+            container,
+            {"accepted_count": 1, "invalid_envelope_count": 1, "legacy_unprocessable_count": 0, "scanned_count": 2},
+        )
+        assert_sql(container, "SELECT last_alert_fire_id FROM incident_intake_checkpoints WHERE checkpoint_name='monitoring_only_alert_fires_v1';", "11")
+        assert_sql(
+            container,
+            "SELECT count(*) FROM alert_observations WHERE alert_event_id='10000000-0000-4000-8000-000000000107';",
+            "1",
+        )
+        print("[PASS] PostgreSQL migration, ralph least-privilege replay, duplicate-event idempotency, poison recovery, persisted run audits, and collision-safe sanitized ingestion verified")
         return EXIT_PASS
     except AssertionError as exc:
         print(f"[FAIL] {exc}")

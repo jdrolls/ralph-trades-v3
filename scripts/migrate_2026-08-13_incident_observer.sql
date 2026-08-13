@@ -1,11 +1,37 @@
 -- #1584: monitoring-only incident observer lifecycle.
 --
+-- OWNER-ONLY MIGRATION: run as the administrative PostgreSQL owner role
+-- ``postgres``, never as the runtime ``ralph`` role. From the checked-out
+-- repository, invoke:
+--   sudo -n -u postgres psql -h 127.0.0.1 -d ralph -v ON_ERROR_STOP=1 -f scripts/migrate_2026-08-13_incident_observer.sql
+-- The preflight below fails before any CREATE TABLE unless current_user is
+-- postgres, and rejects a role graph that would let ralph use that owner role.
 -- This migration is additive. It intentionally does not modify alert_fires,
 -- alert_dedup, notification dispatch, or any executor/risk/order table.
 -- All activation-mode checks permit monitoring_only only; this schema records
 -- proposed routing and evidence, never grants authority to execute it.
 -- #1315 remains open: this additive projection is not a complete direct
 -- money-path coverage claim.
+
+BEGIN;
+
+-- Do not let the runtime role create or own lifecycle objects. Restricting the
+-- migration to postgres also makes the expected owner deterministic.
+DO $$
+BEGIN
+  IF current_user <> 'postgres' THEN
+    RAISE EXCEPTION
+      'incident observer migration must run as owner role postgres, not current_user %',
+      current_user;
+  END IF;
+
+  IF pg_has_role('ralph', 'postgres', 'MEMBER')
+     OR pg_has_role('ralph', 'postgres', 'USAGE') THEN
+    RAISE EXCEPTION
+      'incident observer migration refuses postgres ownership because ralph can use postgres';
+  END IF;
+END
+$$;
 
 CREATE TABLE IF NOT EXISTS incidents (
   incident_id uuid PRIMARY KEY,
@@ -225,3 +251,45 @@ COMMENT ON TABLE consequential_actions IS
   '#1584 proposed route records only: no row authorizes an external or operational action.';
 COMMENT ON TABLE incident_intake_checkpoints IS
   '#1584 singleton alert_fires replay cursor: only advances with its successfully committed intake batch; #1315 remains incomplete coverage.';
+
+-- Fail closed if an existing object has a different owner, or if ralph can use
+-- the sole lifecycle owner. This also detects a prior accidental ralph-owned
+-- application rather than accepting it through CREATE TABLE IF NOT EXISTS.
+DO $$
+DECLARE
+  unexpected_owner_tables text[];
+BEGIN
+  SELECT array_agg(c.relname ORDER BY c.relname)
+    INTO unexpected_owner_tables
+  FROM pg_class AS c
+  JOIN pg_namespace AS n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public'
+    AND c.relkind = 'r'
+    AND c.relname = ANY (ARRAY[
+      'incidents',
+      'alert_observations',
+      'incident_intake_checkpoints',
+      'incident_ownership_leases',
+      'remediation_attempts',
+      'consequential_actions',
+      'incident_verification_evidence',
+      'incident_escalations',
+      'incident_intake_runs'
+    ])
+    AND c.relowner <> 'postgres'::regrole;
+
+  IF unexpected_owner_tables IS NOT NULL THEN
+    RAISE EXCEPTION
+      'incident observer lifecycle tables must be owned by postgres; unexpected owners on %',
+      array_to_string(unexpected_owner_tables, ', ');
+  END IF;
+
+  IF pg_has_role('ralph', 'postgres', 'MEMBER')
+     OR pg_has_role('ralph', 'postgres', 'USAGE') THEN
+    RAISE EXCEPTION
+      'incident observer lifecycle owner postgres must not be usable by ralph';
+  END IF;
+END
+$$;
+
+COMMIT;
