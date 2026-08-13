@@ -111,11 +111,19 @@ import json
 import sys
 sys.path.insert(0, {str(SCRIPTS)!r})
 from notify import db_connect
-with db_connect() as conn:
-    with conn.cursor() as cur:
-        cur.execute("SELECT current_database(), inet_server_port()")
-        database, server_port = cur.fetchone()
-print(json.dumps({{"database": database, "server_port": server_port}}))
+from incident_observer import _db_connect
+
+def target(connector):
+    with connector() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_database(), inet_server_port()")
+            database, server_port = cur.fetchone()
+    return {{"database": database, "server_port": server_port}}
+
+print(json.dumps({{
+    "notify.db_connect": target(db_connect),
+    "incident_observer._db_connect": target(_db_connect),
+}}, sort_keys=True))
 """
     result = subprocess.run(
         [observer_python(), "-c", program], env=environment, text=True,
@@ -126,14 +134,20 @@ print(json.dumps({{"database": database, "server_port": server_port}}))
             f"app-path target probe failed rc={result.returncode}: {result.stderr.strip()}"
         )
     try:
-        target = json.loads(result.stdout)
+        targets = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
         raise AssertionError(f"app-path target probe did not emit JSON: {result.stdout!r}") from exc
-    if target != {"database": "postgres", "server_port": 5432}:
-        raise AssertionError(f"app-path target mismatch: {target!r}")
+    expected_target = {"database": "postgres", "server_port": 5432}
+    expected_targets = {
+        "notify.db_connect": expected_target,
+        "incident_observer._db_connect": expected_target,
+    }
+    if targets != expected_targets:
+        raise AssertionError(f"app-path target mismatch: {targets!r}")
     print(
-        "[APP DB TARGET] host=127.0.0.1 configured_port=55432 "
-        "database=postgres server_port=5432"
+        "[APP DB TARGET] host=127.0.0.1 configured_port=55432 database=postgres; "
+        "notify.db_connect=database=postgres,server_port=5432; "
+        "incident_observer._db_connect=database=postgres,server_port=5432"
     )
     APP_PATH_TARGET_ASSERTED = True
 
