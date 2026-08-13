@@ -33,7 +33,7 @@ def load_pma():
 
 # ── Shared fixtures ───────────────────────────────────────────────────────────
 
-def _strat(sid: int, account: str, instr: str = "NQ.v.0", contract_size: float = 1.0):
+def _strat(sid: int, account: str, instr: str = "NQ.v.0", contract_size=1.0):
     """Minimal strats row consumed by cross_check_nt / check_broker_orphans.
 
     Positional contract: [0]=id, [1]=type, [2]=instrument, [3]=params, [4]=account,
@@ -148,13 +148,30 @@ def test_cross_check_nt_fractional_full_and_micro_collide_on_micro():
     assert set(colls[0]["strategy_ids"]) == {30, 31}
 
 
-def test_strategy_execution_base_returns_no_slot_for_invalid_micro_quantity():
-    """Sizes the executor skips must not claim either YM or MYM audit slot."""
+def test_strategy_execution_base_hydrates_falsy_sizes_to_full_instrument_slot():
+    """Executor's ``contract_size or 1.0`` makes zero/None full-size seats."""
     m = load_pma()
-    for contract_size in (0.0, -0.1, 0.04, 0.05, float("nan"), float("inf"), "bad"):
+    for contract_size in (0.0, None):
         assert m.strategy_execution_base(
             _strat(34, "SimRalph-148", "YM.v.0", contract_size)
-        ) == ""
+        ) == "YM"
+
+
+def test_strategy_execution_base_mini_dispatch_matches_executor():
+    """Mapped fractional seats own MYM only when the executor can dispatch one."""
+    m = load_pma()
+    for contract_size in (0.04, 0.05, -0.1, float("nan"), float("inf"), "bad"):
+        assert m.strategy_execution_base(_strat(34, "SimRalph-148", "YM.v.0", contract_size)) == ""
+    assert m.strategy_execution_base(_strat(34, "SimRalph-148", "YM.v.0", 0.1)) == "MYM"
+    assert m.strategy_execution_base(_strat(34, "SimRalph-148", "YM.v.0", 1.0)) == "YM"
+
+
+def test_strategy_execution_base_non_mini_requires_positive_dispatch_quantity():
+    """Non-mini dispatch uses int(size), so sub-unit and negative sizes skip."""
+    m = load_pma()
+    for contract_size in (0.5, -0.1):
+        assert m.strategy_execution_base(_strat(35, "SimRalph-148", "GC.v.0", contract_size)) == ""
+    assert m.strategy_execution_base(_strat(35, "SimRalph-148", "GC.v.0", 1.0)) == "GC"
 
 
 def test_cross_check_nt_phantom_fill_uses_persisted_execution_instrument():
@@ -301,3 +318,36 @@ def test_invalid_ym_seat_neither_collides_nor_claims_full_ym_broker_position(cap
     )
     assert orphans[0]["matched_strategy_id"] == 85
     assert "ALARM" not in capsys.readouterr().out
+
+
+def test_no_slot_seats_neither_collide_nor_claim_broker_positions(capsys):
+    """Skipped mapped and non-mini seats stay out of production collision/orphan maps."""
+    m = load_pma()
+    strats = [
+        _strat(86, "SimRalph-148", "YM.v.0", 0.05),
+        _strat(87, "SimRalph-148", "GC.v.0", 0.5),
+    ]
+    assert _collisions(m.cross_check_nt(strats, [], [], [])) == []
+    orphans = m.check_broker_orphans(strats, positions=[
+        _FakeBrokerPosition("SimRalph-148", "YM 09-26"),
+        _FakeBrokerPosition("SimRalph-148", "GC 08-26"),
+    ])
+    assert [orphan["matched_strategy_id"] for orphan in orphans] == [None, None]
+    assert "ALARM" not in capsys.readouterr().out
+
+
+def test_zero_ym_hydrates_full_and_collides_with_full_ym_broker_position(capsys):
+    """A zero YM size hydrates to one and therefore shares the full YM slot."""
+    m = load_pma()
+    strats = [
+        _strat(88, "SimRalph-148", "YM.v.0", 0.0),
+        _strat(89, "SimRalph-148", "YM.v.0", 1.0),
+    ]
+    colls = _collisions(m.cross_check_nt(strats, [], [], []))
+    assert len(colls) == 1
+    assert colls[0]["instrument"] == "YM"
+    orphans = m.check_broker_orphans(
+        strats, positions=[_FakeBrokerPosition("SimRalph-148", "YM 09-26")]
+    )
+    assert orphans[0]["matched_strategy_id"] == 89
+    assert "effective-account collision" in capsys.readouterr().out

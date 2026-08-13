@@ -58,12 +58,12 @@ TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m":
 def strategy_execution_base(strategy) -> str:
     """Return the broker instrument root this current strategy actually trades.
 
-    Keep this positional-row helper aligned with the live executor: an
-    instrument in ``MINI_INSTRUMENT_MAP`` is routed to its micro contract only
-    when a fractional size rounds to a positive micro quantity.  A fractional
-    size that cannot produce that quantity has no execution slot: the executor
-    logs ``invalid_mini_quantity`` and skips that strategy. A full-size YM slot
-    and a separately configured MYM slot are therefore distinct routing slots.
+    This positional-row helper mirrors executor hydration and dispatch.  The
+    executor hydrates ``float(row.contract_size or 1.0)``; therefore absent,
+    None, and falsy numeric sizes execute as one full contract.  Fractional
+    mapped instruments route to their micro only if their rounded micro
+    quantity is positive.  Every other path must have a positive ``int(size)``
+    dispatch quantity to own an audit slot.
     """
     try:
         instrument_id = strategy[2]
@@ -71,24 +71,33 @@ def strategy_execution_base(strategy) -> str:
         return ""
     if not instrument_id:
         return ""
+    try:
+        raw_contract_size = strategy[5]
+    except (IndexError, TypeError):
+        raw_contract_size = None
+    try:
+        contract_size = float(raw_contract_size or 1.0)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    if not math.isfinite(contract_size):
+        return ""
+
     execution_instrument = instrument_id
-    if instrument_id in MINI_INSTRUMENT_MAP:
+    if instrument_id in MINI_INSTRUMENT_MAP and contract_size < 1.0:
         try:
-            contract_size = float(strategy[5])
-        except (IndexError, TypeError, ValueError, OverflowError):
-            # A mapped full contract with an unreadable size cannot be routed
-            # faithfully. Do not let it claim the full-contract audit slot.
+            mini_qty = int(round(contract_size * 10))
+        except (ValueError, OverflowError):
             return ""
-        if not math.isfinite(contract_size):
+        if mini_qty <= 0:
             return ""
-        if contract_size < 1.0:
-            try:
-                mini_qty = int(round(contract_size * 10))
-            except (ValueError, OverflowError):
-                return ""
-            if mini_qty <= 0:
-                return ""
-            execution_instrument = MINI_INSTRUMENT_MAP[instrument_id]
+        execution_instrument = MINI_INSTRUMENT_MAP[instrument_id]
+    else:
+        try:
+            dispatch_qty = int(contract_size)
+        except (ValueError, OverflowError):
+            return ""
+        if dispatch_qty <= 0:
+            return ""
     return _instrument_contract_root(execution_instrument)
 
 
