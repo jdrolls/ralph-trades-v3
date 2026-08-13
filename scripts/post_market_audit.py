@@ -58,10 +58,11 @@ TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m":
 def strategy_execution_base(strategy) -> str:
     """Return the broker instrument root this current strategy actually trades.
 
-    Keep this positional-row helper aligned with the live executor: only a
-    fractional contract on an instrument in ``MINI_INSTRUMENT_MAP`` is routed to
-    its micro contract.  A full-size YM slot and a separately configured MYM
-    slot are therefore distinct routing slots.
+    Keep this positional-row helper aligned with the live executor: an
+    instrument in ``MINI_INSTRUMENT_MAP`` is routed to its micro contract only
+    when a fractional size rounds to a positive micro quantity. A full-size YM
+    slot and a separately configured MYM slot are therefore distinct routing
+    slots.
     """
     try:
         instrument_id = strategy[2]
@@ -73,11 +74,16 @@ def strategy_execution_base(strategy) -> str:
         contract_size = float(strategy[5])
     except (IndexError, TypeError, ValueError):
         contract_size = 1.0
-    execution_instrument = (
-        MINI_INSTRUMENT_MAP[instrument_id]
-        if contract_size < 1.0 and instrument_id in MINI_INSTRUMENT_MAP
-        else instrument_id
-    )
+    execution_instrument = instrument_id
+    if contract_size < 1.0 and instrument_id in MINI_INSTRUMENT_MAP:
+        try:
+            mini_qty = int(round(contract_size * 10))
+        except (ValueError, OverflowError):
+            # Malformed values are not an executor translation; retain the
+            # configured instrument as the safe audit fallback.
+            mini_qty = 0
+        if mini_qty > 0:
+            execution_instrument = MINI_INSTRUMENT_MAP[instrument_id]
     return str(execution_instrument).split(".")[0]
 
 # Absolute upper bound on the COMPOUND-coincidence window (#683). The mapping /
@@ -2733,8 +2739,8 @@ def check_broker_orphans(strats) -> list:
 
     # account+actual execution base → strategy id.
     # Alarm loudly if two strategies share the same (effective_account, base) key — the
-    # collision surface is empty in prod today but a future duplicate broker_account_name
-    # row would silently cross-attribute or suppress orphan findings (issue #569).
+    # detector guards true duplicate execution slots: they silently
+    # cross-attribute or suppress orphan findings (issue #569).
     sid_by_acct_instr = {}
     for s in strats:
         sid, account = s[0], s[4]

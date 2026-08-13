@@ -9,8 +9,9 @@ These tests assert the hardened behavior:
   - `check_broker_orphans`: prints ALARM and continues (still overwrites, but loud)
   - `cross_check_nt`: emits F_BUG_ACCOUNT_COLLISION finding for every colliding key
 
-The collision surface is empty in prod today (all broker_account_name values are
-distinct routing targets), so these are regression/hardening tests, not bug fixes.
+Live evidence produced a repeated false-positive finding. These regression tests
+ensure the detector continues to guard true duplicate execution slots while
+respecting the executor's actual instrument translation rules.
 """
 
 from __future__ import annotations
@@ -148,6 +149,15 @@ def test_cross_check_nt_fractional_full_and_micro_collide_on_micro():
     assert len(colls) == 1, colls
     assert colls[0]["instrument"] == "MYM"
     assert set(colls[0]["strategy_ids"]) == {30, 31}
+
+
+def test_strategy_execution_base_does_not_translate_nonpositive_micro_quantity():
+    """Tiny, zero, and negative YM sizes do not execute as MYM in the executor."""
+    m = load_pma()
+    for contract_size in (0.0, -0.1, 0.04, 0.05):
+        assert m.strategy_execution_base(
+            _strat(34, "SimRalph-148", "YM.v.0", contract_size)
+        ) == "YM"
 
 
 def test_cross_check_nt_phantom_fill_uses_current_execution_instrument():
