@@ -28,6 +28,7 @@ MIGRATION = SCRIPTS / "migrate_2026-08-13_incident_observer.sql"
 OBSERVER = SCRIPTS / "incident_observer.py"
 PRIVILEGE_MANIFEST = SCRIPTS / "runtime_privilege_manifest.json"
 PUBLISHED_PORT = "55432"  # Explicit, owned test loopback port; never host 5432.
+APP_PATH_TARGET_ASSERTED = False
 
 
 def docker(*args: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -93,6 +94,55 @@ def observer_environment() -> dict[str, str]:
     }
 
 
+def assert_app_path_target() -> None:
+    """Prove the real runtime DB connector reaches only the owned fixture."""
+    global APP_PATH_TARGET_ASSERTED
+    environment = observer_environment()
+    expected_environment = {
+        "POSTGRES_HOST": "127.0.0.1",
+        "POSTGRES_PORT": PUBLISHED_PORT,
+        "POSTGRES_DB": "postgres",
+    }
+    if {key: environment.get(key) for key in expected_environment} != expected_environment:
+        raise AssertionError("observer environment is not the owned loopback fixture")
+
+    program = f"""
+import json
+import sys
+sys.path.insert(0, {str(SCRIPTS)!r})
+from notify import db_connect
+with db_connect() as conn:
+    with conn.cursor() as cur:
+        cur.execute("SELECT current_database(), inet_server_port()")
+        database, server_port = cur.fetchone()
+print(json.dumps({{"database": database, "server_port": server_port}}))
+"""
+    result = subprocess.run(
+        [observer_python(), "-c", program], env=environment, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    if result.returncode:
+        raise AssertionError(
+            f"app-path target probe failed rc={result.returncode}: {result.stderr.strip()}"
+        )
+    try:
+        target = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"app-path target probe did not emit JSON: {result.stdout!r}") from exc
+    if target != {"database": "postgres", "server_port": 5432}:
+        raise AssertionError(f"app-path target mismatch: {target!r}")
+    print(
+        "[APP DB TARGET] host=127.0.0.1 configured_port=55432 "
+        "database=postgres server_port=5432"
+    )
+    APP_PATH_TARGET_ASSERTED = True
+
+
+def require_app_path_target() -> None:
+    if not APP_PATH_TARGET_ASSERTED:
+        raise AssertionError("app-path DB target must be asserted before Python DB writes")
+
+
 def assert_alert_fires_manifest_contract() -> None:
     """Keep the runtime checker aligned with notify's append/read SQL paths."""
     try:
@@ -115,6 +165,7 @@ def assert_alert_fires_manifest_contract() -> None:
 
 def run_notify_writer() -> bool:
     """Exercise notify.write_alert_fire via its real runtime DB environment."""
+    require_app_path_target()
     program = f"""
 import json
 import sys
@@ -148,6 +199,7 @@ print(json.dumps({{"written": written}}))
 
 
 def run_observer() -> dict[str, int]:
+    require_app_path_target()
     result = subprocess.run(
         [observer_python(), str(OBSERVER)], env=observer_environment(), text=True,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
@@ -205,6 +257,7 @@ def run_observer_and_assert_persisted_report(
 
 def run_immediate_intake(fire_id: int) -> dict[str, int]:
     """Call the production immediate-intake seam on one persisted fire row."""
+    require_app_path_target()
     program = f"""
 import json
 import sys
@@ -373,6 +426,10 @@ def main() -> int:
         )
         must_fail(container, "DELETE FROM incidents;", "ralph DELETE privilege", user="ralph")
         must_fail(container, "TRUNCATE incidents;", "ralph TRUNCATE privilege", user="ralph")
+
+        # Assert the production DB-API path before any Python writer or observer
+        # can mutate the fixture; keep the docker-exec target echo above too.
+        assert_app_path_target()
 
         # Prove the production writer's INSERT/default-nextval path works as
         # ralph, then reset only the owned fixture before deterministic replay.
