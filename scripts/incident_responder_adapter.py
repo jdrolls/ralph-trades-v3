@@ -119,7 +119,6 @@ def _canonical_scope(value: Any) -> tuple[tuple[str, str], ...] | None:
 def _intent_key(
     incident_id: str,
     proposal_key: str,
-    lease_id: str,
     remediation_class: str,
     scope: tuple[tuple[str, str], ...],
     ordinal: int,
@@ -131,7 +130,6 @@ def _intent_key(
         "affected_scope": list(scope),
         "authority_decision_idempotency_key": decision_key,
         "incident_id": incident_id,
-        "lease_id": lease_id,
         "ordinal": ordinal,
         "proposal_idempotency_key": proposal_key,
         "remediation_class": remediation_class,
@@ -192,7 +190,6 @@ def project_monitoring_intent(
         intent_idempotency_key=_intent_key(
             canonical_incident_id,
             proposal.idempotency_key,
-            canonical_lease_id,
             proposal.remediation_class.value,
             scope,
             step.ordinal,

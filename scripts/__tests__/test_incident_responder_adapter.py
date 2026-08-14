@@ -119,6 +119,48 @@ def test_identity_scope_binding_and_json_serialization_are_deterministic():
     assert json.loads(json.dumps(first.as_dict(), sort_keys=True)) == first.as_dict()
 
 
+def test_intent_idempotency_is_stable_across_lease_renewal_and_takeover():
+    incident_id, proposal = proposal_for(SCENARIOS[1])
+    first_step, distinct_step = proposal.steps[:2]
+    request, decision = authority_for(incident_id, proposal, first_step)
+    acquired_lease_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "adapter-acquired-lease"))
+    renewed_lease_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "adapter-renewed-lease"))
+
+    acquired = adapter.project_monitoring_intent(
+        lease_disposition=ClaimDisposition.ACQUIRED,
+        incident_id=incident_id,
+        lease_id=acquired_lease_id,
+        authority_request=request,
+        authority_decision=decision,
+    )
+    renewed = adapter.project_monitoring_intent(
+        lease_disposition=ClaimDisposition.RENEWED,
+        incident_id=incident_id,
+        lease_id=renewed_lease_id,
+        authority_request=request,
+        authority_decision=decision,
+    )
+
+    assert acquired is not None
+    assert renewed is not None
+    assert acquired.intent_idempotency_key == renewed.intent_idempotency_key
+    assert acquired.lease_id == acquired_lease_id
+    assert renewed.lease_id == renewed_lease_id
+    assert acquired.lease_id != renewed.lease_id
+
+    distinct_request, distinct_decision = authority_for(incident_id, proposal, distinct_step)
+    distinct = adapter.project_monitoring_intent(
+        lease_disposition=ClaimDisposition.ACQUIRED,
+        incident_id=incident_id,
+        lease_id=acquired_lease_id,
+        authority_request=distinct_request,
+        authority_decision=distinct_decision,
+    )
+
+    assert distinct is not None
+    assert distinct.intent_idempotency_key != acquired.intent_idempotency_key
+
+
 def test_no_intent_before_valid_lease_or_canonical_authority():
     incident_id, proposal = proposal_for(SCENARIOS[0])
     request, decision = authority_for(incident_id, proposal, proposal.steps[0])
