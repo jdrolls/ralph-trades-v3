@@ -379,6 +379,27 @@ def main() -> int:
         )
         if dependency.returncode:
             raise AssertionError(f"alert_fires setup failed: {dependency.stderr.strip()}")
+
+        # Production owns the shared alert ledger with the runtime role. Set
+        # both dependent relations to that state before any migration apply so
+        # this fixture cannot falsely pass REVOKE-only privilege checks.
+        production_ownership = psql(
+            container,
+            "ALTER TABLE public.alert_fires OWNER TO ralph; "
+            "ALTER SEQUENCE public.alert_fires_id_seq OWNER TO ralph;",
+        )
+        if production_ownership.returncode:
+            raise AssertionError(
+                "production-shaped alert_fires ownership setup failed: "
+                f"{production_ownership.stderr.strip()}"
+            )
+        assert_sql(
+            container,
+            "SELECT string_agg(c.relname || ':' || pg_get_userbyid(c.relowner), ',' ORDER BY c.relname) "
+            "FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relname IN ('alert_fires','alert_fires_id_seq');",
+            "alert_fires:ralph,alert_fires_id_seq:ralph",
+        )
         migration_sql = MIGRATION.read_text()
 
         # The runtime role must be rejected before DDL; this probes the actual
@@ -402,6 +423,13 @@ def main() -> int:
             if applied.returncode:
                 raise AssertionError(f"postgres idempotent migration apply failed: {applied.stderr.strip()}")
 
+        assert_sql(
+            container,
+            "SELECT string_agg(c.relname || ':' || pg_get_userbyid(c.relowner), ',' ORDER BY c.relname) "
+            "FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relname IN ('alert_fires','alert_fires_id_seq');",
+            "alert_fires:postgres,alert_fires_id_seq:postgres",
+        )
         assert_sql(
             container,
             "SELECT has_table_privilege('ralph', 'alert_fires', 'SELECT,INSERT') AND "
