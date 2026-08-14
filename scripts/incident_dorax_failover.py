@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Pure, monitoring-only DoraX escalation and lease-takeover contract."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import sha256
+from typing import Any, Callable
+import uuid
+
+from incident_responder import (
+    ACTIVATION_MODE,
+    LeaseCapability,
+    MonitoringOnlyResponderCoordinator,
+    ResponderCycleEvidence,
+    ResponderCycleRequest,
+    _proposal_identity,
+)
+
+DORAX_OWNER_ID = "dorax"
+ESCALATION_EVENT_VERSION = "dorax-escalation-v1"
+MAX_PUBKEY_LENGTH = 128
+_EVENT_FIELDS = frozenset({
+    "event_version",
+    "event_id",
+    "incident_id",
+    "author_pubkey",
+    "target_pubkey",
+    "proposal_idempotency_key",
+    "escalation_idempotency_key",
+})
+
+
+@dataclass(frozen=True)
+class DoraXEscalationRequest:
+    """Detached inputs for one exact, caller-authenticated escalation event."""
+
+    event: Any
+    proposal: Any
+    trusted_responder_pubkey: Any
+    trusted_dorax_pubkey: Any
+    ttl_seconds: Any
+
+
+@dataclass(frozen=True)
+class DoraXFailoverEvidence:
+    """Bounded JSON-compatible record of a non-executing takeover decision."""
+
+    activation_mode: str
+    owner_id: str
+    event_id: str | None
+    incident_id: str | None
+    proposal_idempotency_key: str | None
+    escalation_idempotency_key: str | None
+    authentication_succeeded: bool
+    mention_succeeded: bool
+    lease_disposition: str | None
+    lease_id: str | None
+    lease_expires_at: str | None
+    would_execute: bool
+    denial_reason: str | None
+    responder_cycle: ResponderCycleEvidence | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "activation_mode": self.activation_mode,
+            "owner_id": self.owner_id,
+            "event_id": self.event_id,
+            "incident_id": self.incident_id,
+            "proposal_idempotency_key": self.proposal_idempotency_key,
+            "escalation_idempotency_key": self.escalation_idempotency_key,
+            "authentication_succeeded": self.authentication_succeeded,
+            "mention_succeeded": self.mention_succeeded,
+            "lease_disposition": self.lease_disposition,
+            "lease_id": self.lease_id,
+            "lease_expires_at": self.lease_expires_at,
+            "would_execute": self.would_execute,
+            "denial_reason": self.denial_reason,
+            "responder_cycle": (
+                self.responder_cycle.as_dict() if self.responder_cycle is not None else None
+            ),
+        }
+
+
+def _canonical_uuid(value: Any) -> str | None:
+    if type(value) is not str:
+        return None
+    try:
+        return value if str(uuid.UUID(value)) == value else None
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _valid_pubkey(value: Any) -> bool:
+    """Accept only bounded, non-empty ASCII public-key identifiers."""
+    return (
+        type(value) is str
+        and 1 <= len(value) <= MAX_PUBKEY_LENGTH
+        and value.isascii()
+        and all(character.isalnum() or character in "._:-" for character in value)
+    )
+
+
+def derive_escalation_idempotency_key(
+    event_id: str,
+    incident_id: str,
+    proposal_idempotency_key: str,
+    author_pubkey: str,
+    target_pubkey: str,
+) -> str:
+    """Return the stable key for validated, canonical escalation fields."""
+    material = "\x1f".join((
+        ESCALATION_EVENT_VERSION,
+        DORAX_OWNER_ID,
+        event_id,
+        incident_id,
+        proposal_idempotency_key,
+        author_pubkey,
+        target_pubkey,
+    ))
+    return f"{ESCALATION_EVENT_VERSION}:{sha256(material.encode('ascii')).hexdigest()}"
+
+
+def _invalid_evidence(
+    reason: str,
+    *,
+    event_id: str | None = None,
+    incident_id: str | None = None,
+    proposal_key: str | None = None,
+    escalation_key: str | None = None,
+    authenticated: bool = False,
+    mentioned: bool = False,
+) -> DoraXFailoverEvidence:
+    return DoraXFailoverEvidence(
+        ACTIVATION_MODE, DORAX_OWNER_ID, event_id, incident_id, proposal_key,
+        escalation_key, authenticated, mentioned, None, None, None, False, reason, None,
+    )
+
+
+def _event_identity(event: Any) -> tuple[str, str, str, str, str, str] | None:
+    """Validate the sole versioned event schema without interpreting prose."""
+    if type(event) is not dict or frozenset(event) != _EVENT_FIELDS:
+        return None
+    if event["event_version"] != ESCALATION_EVENT_VERSION:
+        return None
+    event_id = _canonical_uuid(event["event_id"])
+    incident_id = _canonical_uuid(event["incident_id"])
+    proposal_key = event["proposal_idempotency_key"]
+    escalation_key = event["escalation_idempotency_key"]
+    author = event["author_pubkey"]
+    target = event["target_pubkey"]
+    if (
+        event_id is None
+        or incident_id is None
+        or type(proposal_key) is not str
+        or not proposal_key
+        or type(escalation_key) is not str
+        or not escalation_key
+        or not _valid_pubkey(author)
+        or not _valid_pubkey(target)
+    ):
+        return None
+    return event_id, incident_id, proposal_key, escalation_key, author, target
+
+
+class DoraXFailoverCoordinator:
+    """Validate a trusted exact escalation, then reuse responder lease coordination."""
+
+    def __init__(
+        self,
+        lease_capability: LeaseCapability,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ):
+        self._responder = MonitoringOnlyResponderCoordinator(lease_capability, clock=clock)
+
+    def coordinate(self, request: Any) -> DoraXFailoverEvidence:
+        """Return evidence only; invalid events never reach the lease capability."""
+        if not isinstance(request, DoraXEscalationRequest):
+            return _invalid_evidence("invalid_escalation_request")
+        event_identity = _event_identity(request.event)
+        if event_identity is None:
+            return _invalid_evidence("invalid_escalation_event")
+        event_id, incident_id, proposal_key, escalation_key, author, target = event_identity
+        if not _valid_pubkey(request.trusted_responder_pubkey) or not _valid_pubkey(request.trusted_dorax_pubkey):
+            return _invalid_evidence("invalid_trusted_identity", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key)
+        if request.trusted_responder_pubkey == request.trusted_dorax_pubkey:
+            return _invalid_evidence("equal_trusted_identities", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key)
+        authenticated = author == request.trusted_responder_pubkey
+        mentioned = target == request.trusted_dorax_pubkey
+        if not authenticated:
+            return _invalid_evidence("unauthenticated_author", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key, mentioned=mentioned)
+        if not mentioned:
+            return _invalid_evidence("invalid_dorax_mention", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key, authenticated=True)
+        proposal_identity = _proposal_identity(request.proposal)
+        if proposal_identity is None:
+            return _invalid_evidence("invalid_proposal", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key, authenticated=True, mentioned=True)
+        proposal_incident_id, canonical_proposal_key, _remediation_class = proposal_identity
+        if incident_id != proposal_incident_id:
+            return _invalid_evidence("incident_id_mismatch", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key, authenticated=True, mentioned=True)
+        if proposal_key != canonical_proposal_key:
+            return _invalid_evidence("proposal_idempotency_key_mismatch", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key, authenticated=True, mentioned=True)
+        expected_key = derive_escalation_idempotency_key(event_id, incident_id, proposal_key, author, target)
+        if escalation_key != expected_key:
+            return _invalid_evidence("escalation_idempotency_key_mismatch", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key, authenticated=True, mentioned=True)
+
+        cycle = self._responder.coordinate(ResponderCycleRequest(
+            request.proposal, DORAX_OWNER_ID, request.ttl_seconds,
+        ))
+        return DoraXFailoverEvidence(
+            ACTIVATION_MODE, DORAX_OWNER_ID, event_id, incident_id, proposal_key,
+            escalation_key, True, True, cycle.lease_disposition, cycle.lease_id,
+            cycle.lease_expires_at, False, cycle.denial_reason, cycle,
+        )
+
+
+def coordinate_dorax_failover(
+    lease_capability: LeaseCapability,
+    request: Any,
+    *,
+    clock: Callable[[], datetime] | None = None,
+) -> DoraXFailoverEvidence:
+    """Convenience entry point for one inert DoraX escalation decision."""
+    return DoraXFailoverCoordinator(lease_capability, clock=clock).coordinate(request)
