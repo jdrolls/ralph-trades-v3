@@ -4,6 +4,7 @@ import ast
 import stat
 import sys
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,7 @@ from incident_observer import AlertFire, IntakeReport  # noqa: E402
 AUTHOR = "a" * 64
 EVENT_ID = "b" * 64
 ALERT_EVENT_ID = "00000000-0000-4000-8000-000000000001"
+CHANNEL_ID = "9803fda3-a655-404e-a30a-1edd356c79c6"
 
 
 def payload():
@@ -44,7 +46,7 @@ def event(*, event_id=EVENT_ID, author=AUTHOR, created_at=1_000, content=None):
 
 
 def config() -> BuzzConsumerConfig:
-    return BuzzConsumerConfig("/bin/true", "https://relay.invalid", "ralph-alerts", "key", AUTHOR)
+    return BuzzConsumerConfig("/bin/true", "https://relay.invalid", CHANNEL_ID, "key", AUTHOR)
 
 
 def callbacks():
@@ -102,7 +104,7 @@ def test_config_requires_owner_only_dedicated_complete_contract(tmp_path, monkey
     environment = tmp_path / "responder.env"
     environment.write_text(
         f"RALPH_RESPONDER_BUZZ_BIN={binary}\nRALPH_RESPONDER_BUZZ_RELAY_URL=https://relay.invalid\n"
-        f"RALPH_RESPONDER_BUZZ_CHANNEL=ralph-alerts\nRALPH_RESPONDER_BUZZ_KEY_FILE={key}\n"
+        f"RALPH_RESPONDER_BUZZ_CHANNEL={CHANNEL_ID}\nRALPH_RESPONDER_BUZZ_KEY_FILE={key}\n"
         f"RALPH_RESPONDER_BUZZ_TRUSTED_AUTHOR={AUTHOR}\n"
     )
     environment.chmod(0o600)
@@ -112,7 +114,7 @@ def test_config_requires_owner_only_dedicated_complete_contract(tmp_path, monkey
     monkeypatch.setenv("BUZZ_TRACE_ID", "trace-only")
 
     loaded = load_responder_buzz_config()
-    assert loaded.channel == "ralph-alerts" and loaded.private_key == "private-key"
+    assert loaded.channel == CHANNEL_ID and loaded.private_key == "private-key"
 
     # The legacy alert-sink config and a process-level private key must never
     # be able to substitute for the responder-only contract.
@@ -124,6 +126,50 @@ def test_config_requires_owner_only_dedicated_complete_contract(tmp_path, monkey
     environment.chmod(0o644)
     with pytest.raises(BuzzConsumerConfigurationError, match="owner-only"):
         load_responder_buzz_config()
+
+
+@pytest.mark.parametrize("channel", ["ralph-alerts", "not-a-uuid", CHANNEL_ID.upper()])
+def test_config_rejects_noncanonical_or_invalid_channel_uuid(tmp_path, monkeypatch, channel):
+    clear_shared_buzz_environment(monkeypatch)
+    binary = tmp_path / "buzz"
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o700)
+    key = tmp_path / "key"
+    key.write_text("private-key\n")
+    key.chmod(0o600)
+    environment = tmp_path / "responder.env"
+    environment.write_text(
+        f"RALPH_RESPONDER_BUZZ_BIN={binary}\nRALPH_RESPONDER_BUZZ_RELAY_URL=https://relay.invalid\n"
+        f"RALPH_RESPONDER_BUZZ_CHANNEL={channel}\nRALPH_RESPONDER_BUZZ_KEY_FILE={key}\n"
+        f"RALPH_RESPONDER_BUZZ_TRUSTED_AUTHOR={AUTHOR}\n"
+    )
+    environment.chmod(0o600)
+    monkeypatch.setenv("RALPH_RESPONDER_BUZZ_ENV", str(environment))
+
+    with pytest.raises(BuzzConsumerConfigurationError, match="channel is invalid"):
+        load_responder_buzz_config()
+
+
+def test_page_passes_configured_uuid_as_cli_channel_argument(monkeypatch):
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        captured["kwargs"] = kwargs
+        return SimpleNamespace(returncode=0, stdout=b"[]")
+
+    monkeypatch.setattr(consumer.subprocess, "run", fake_run)
+
+    assert consumer._page(config(), since=100, before=200) == []
+    command = captured["command"]
+    channel_index = command.index("--channel")
+    assert command[channel_index + 1] == CHANNEL_ID
+    assert captured["kwargs"]["timeout"] == consumer.REQUEST_TIMEOUT_SECONDS
+    assert captured["kwargs"]["env"] == {
+        "PATH": "/usr/bin:/bin",
+        "BUZZ_RELAY_URL": "https://relay.invalid",
+        "BUZZ_PRIVATE_KEY": "key",
+    }
 
 
 def test_config_rejects_unknown_or_missing_config_keys(tmp_path, monkeypatch):

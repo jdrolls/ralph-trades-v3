@@ -12,6 +12,7 @@ import os
 import stat
 import subprocess
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -106,7 +107,7 @@ def _read_private_file(path: str, *, maximum: int) -> str:
 
 
 def load_responder_buzz_config(environ: Mapping[str, str] | None = None) -> BuzzConsumerConfig:
-    """Load only the dedicated env file and reject shared Buzz credentials."""
+    """Load dedicated credentials; its channel value must be a canonical lowercase UUID."""
     environment = os.environ if environ is None else environ
     if _SHARED_BUZZ_ENVIRONMENT.intersection(environment):
         raise BuzzConsumerConfigurationError("shared Buzz environment is forbidden")
@@ -134,14 +135,19 @@ def load_responder_buzz_config(environ: Mapping[str, str] | None = None) -> Buzz
     author = config["RALPH_RESPONDER_BUZZ_TRUSTED_AUTHOR"]
     if not os.path.isabs(buzz_bin) or not os.access(buzz_bin, os.X_OK):
         raise BuzzConsumerConfigurationError("responder Buzz binary is unavailable")
-    if config["RALPH_RESPONDER_BUZZ_CHANNEL"] != "ralph-alerts":
+    channel = config["RALPH_RESPONDER_BUZZ_CHANNEL"]
+    try:
+        parsed_channel = uuid.UUID(channel)
+    except ValueError as exc:
+        raise BuzzConsumerConfigurationError("responder Buzz channel is invalid") from exc
+    if str(parsed_channel) != channel:
         raise BuzzConsumerConfigurationError("responder Buzz channel is invalid")
     if len(author) != 64 or any(character not in "0123456789abcdef" for character in author):
         raise BuzzConsumerConfigurationError("responder Buzz trusted author is invalid")
     private_key = _read_private_file(key_file, maximum=16_384).strip()
     if not private_key:
         raise BuzzConsumerConfigurationError("responder Buzz key is empty")
-    return BuzzConsumerConfig(buzz_bin, config["RALPH_RESPONDER_BUZZ_RELAY_URL"], config["RALPH_RESPONDER_BUZZ_CHANNEL"], private_key, author)
+    return BuzzConsumerConfig(buzz_bin, config["RALPH_RESPONDER_BUZZ_RELAY_URL"], channel, private_key, author)
 
 
 def _page(config: BuzzConsumerConfig, *, since: int, before: int) -> list[dict[str, Any]]:
