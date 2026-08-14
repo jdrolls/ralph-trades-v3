@@ -379,7 +379,93 @@ def main() -> int:
         )
         if dependency.returncode:
             raise AssertionError(f"alert_fires setup failed: {dependency.stderr.strip()}")
+
         migration_sql = MIGRATION.read_text()
+
+        # A same-named but detached sequence must not satisfy the owner-only
+        # migration. The real id default remains attached to a different
+        # sequence, matching the drift that a name/type-only check misses.
+        detached_setup = psql(
+            container,
+            "ALTER SEQUENCE public.alert_fires_id_seq RENAME TO alert_fires_actual_id_seq; "
+            "CREATE SEQUENCE public.alert_fires_id_seq; "
+            "ALTER TABLE public.alert_fires OWNER TO ralph; "
+            "ALTER SEQUENCE public.alert_fires_actual_id_seq OWNER TO ralph; "
+            "ALTER SEQUENCE public.alert_fires_id_seq OWNER TO ralph;",
+        )
+        if detached_setup.returncode:
+            raise AssertionError(
+                "detached-sequence fixture setup failed: "
+                f"{detached_setup.stderr.strip()}"
+            )
+        assert_sql(
+            container,
+            "SELECT pg_get_serial_sequence('public.alert_fires', 'id');",
+            "public.alert_fires_actual_id_seq",
+        )
+        assert_sql(
+            container,
+            "SELECT string_agg(c.relname || ':' || pg_get_userbyid(c.relowner), ',' ORDER BY c.relname) "
+            "FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relname IN "
+            "('alert_fires','alert_fires_actual_id_seq','alert_fires_id_seq');",
+            "alert_fires:ralph,alert_fires_actual_id_seq:ralph,alert_fires_id_seq:ralph",
+        )
+        detached_apply = psql(container, migration_sql, user="postgres")
+        if detached_apply.returncode == 0:
+            raise AssertionError("detached alert_fires_id_seq unexpectedly applied the migration")
+        assert_sql(
+            container,
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' "
+            "AND table_name IN ('incidents','alert_observations','incident_intake_checkpoints',"
+            "'incident_ownership_leases','remediation_attempts','consequential_actions',"
+            "'incident_verification_evidence','incident_escalations','incident_intake_runs');",
+            "0",
+        )
+        assert_sql(
+            container,
+            "SELECT pg_get_serial_sequence('public.alert_fires', 'id') || '|' || owners "
+            "FROM (SELECT string_agg(c.relname || ':' || pg_get_userbyid(c.relowner), ',' ORDER BY c.relname) AS owners "
+            "FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relname IN "
+            "('alert_fires','alert_fires_actual_id_seq','alert_fires_id_seq')) AS ownership;",
+            "public.alert_fires_actual_id_seq|alert_fires:ralph,alert_fires_actual_id_seq:ralph,alert_fires_id_seq:ralph",
+        )
+
+        # Rebuild the positive production-shaped fixture after proving the
+        # failed transaction did not create lifecycle tables or mutate either
+        # protected relation. The owned ephemeral fixture is the only target.
+        reset_detached = psql(
+            container,
+            "DROP TABLE public.alert_fires; "
+            "DROP SEQUENCE public.alert_fires_id_seq; "
+            "CREATE TABLE alert_fires ("
+            "id bigserial PRIMARY KEY, "
+            "alert_type text NOT NULL, "
+            "subject_id text NOT NULL, "
+            "severity text NOT NULL, "
+            "fired_at timestamptz NOT NULL DEFAULT now(), "
+            "delivery_action text NOT NULL, "
+            "delivered boolean NOT NULL, "
+            "source text NOT NULL, "
+            "message_hash text, "
+            "payload jsonb"
+            "); "
+            "ALTER TABLE public.alert_fires OWNER TO ralph; "
+            "ALTER SEQUENCE public.alert_fires_id_seq OWNER TO ralph;",
+        )
+        if reset_detached.returncode:
+            raise AssertionError(
+                "positive alert_fires fixture rebuild failed: "
+                f"{reset_detached.stderr.strip()}"
+            )
+        assert_sql(
+            container,
+            "SELECT string_agg(c.relname || ':' || pg_get_userbyid(c.relowner), ',' ORDER BY c.relname) "
+            "FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relname IN ('alert_fires','alert_fires_id_seq');",
+            "alert_fires:ralph,alert_fires_id_seq:ralph",
+        )
 
         # The runtime role must be rejected before DDL; this probes the actual
         # migration invocation instead of merely relying on its comments.
@@ -402,6 +488,13 @@ def main() -> int:
             if applied.returncode:
                 raise AssertionError(f"postgres idempotent migration apply failed: {applied.stderr.strip()}")
 
+        assert_sql(
+            container,
+            "SELECT string_agg(c.relname || ':' || pg_get_userbyid(c.relowner), ',' ORDER BY c.relname) "
+            "FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relname IN ('alert_fires','alert_fires_id_seq');",
+            "alert_fires:postgres,alert_fires_id_seq:postgres",
+        )
         assert_sql(
             container,
             "SELECT has_table_privilege('ralph', 'alert_fires', 'SELECT,INSERT') AND "

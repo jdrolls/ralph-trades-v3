@@ -6,7 +6,7 @@
 --   sudo -n -u postgres psql -h 127.0.0.1 -d ralph -v ON_ERROR_STOP=1 -f scripts/migrate_2026-08-13_incident_observer.sql
 -- The preflight below fails before any CREATE TABLE unless current_user is
 -- postgres, and rejects a role graph that would let ralph use that owner role.
--- This migration is additive. It intentionally does not modify alert_fires,
+-- This migration is additive. It does not modify alert_fires data or columns,
 -- alert_dedup, notification dispatch, or any executor/risk/order table.
 -- All activation-mode checks permit monitoring_only only; this schema records
 -- proposed routing and evidence, never grants authority to execute it.
@@ -29,6 +29,107 @@ BEGIN
      OR pg_has_role('ralph', 'postgres', 'USAGE') THEN
     RAISE EXCEPTION
       'incident observer migration refuses postgres ownership because ralph can use postgres';
+  END IF;
+END
+$$;
+
+-- Fail closed before creating lifecycle objects or changing source-ledger
+-- ownership.  The source ID allocator must be the exact serial sequence named
+-- below, with both a default-expression dependency and its OWNED BY dependency
+-- pointing at public.alert_fires.id.  Catalog OIDs avoid search_path and
+-- deparsed-default ambiguity.
+DO $$
+DECLARE
+  alert_fires_oid oid;
+  id_attnum smallint;
+  expected_sequence_oid oid;
+BEGIN
+  SELECT c.oid
+    INTO alert_fires_oid
+  FROM pg_class AS c
+  JOIN pg_namespace AS n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public'
+    AND c.relname = 'alert_fires'
+    AND c.relkind = 'r';
+
+  IF alert_fires_oid IS NULL THEN
+    RAISE EXCEPTION 'alert_fires table is required for incident observer migration';
+  END IF;
+
+  SELECT a.attnum
+    INTO id_attnum
+  FROM pg_attribute AS a
+  WHERE a.attrelid = alert_fires_oid
+    AND a.attname = 'id'
+    AND a.attnum > 0
+    AND NOT a.attisdropped;
+
+  IF id_attnum IS NULL THEN
+    RAISE EXCEPTION 'alert_fires.id column is required for incident observer migration';
+  END IF;
+
+  SELECT c.oid
+    INTO expected_sequence_oid
+  FROM pg_class AS c
+  JOIN pg_namespace AS n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public'
+    AND c.relname = 'alert_fires_id_seq'
+    AND c.relkind = 'S';
+
+  IF expected_sequence_oid IS NULL THEN
+    RAISE EXCEPTION 'alert_fires_id_seq sequence is required for incident observer migration';
+  END IF;
+
+  -- pg_get_serial_sequence resolves the associated sequence through catalogs;
+  -- pg_depend on pg_attrdef independently proves that the column default uses
+  -- exactly that sequence rather than a decorative similarly named sequence.
+  IF pg_get_serial_sequence('public.alert_fires', 'id')::regclass
+       IS DISTINCT FROM expected_sequence_oid::regclass
+     OR NOT EXISTS (
+       SELECT 1
+       FROM pg_attrdef AS ad
+       JOIN pg_depend AS d
+         ON d.classid = 'pg_attrdef'::regclass
+        AND d.objid = ad.oid
+        AND d.objsubid = 0
+        AND d.refclassid = 'pg_class'::regclass
+        AND d.refobjid = expected_sequence_oid
+        AND d.deptype = 'n'
+       WHERE ad.adrelid = alert_fires_oid
+         AND ad.adnum = id_attnum
+     )
+     OR (
+       SELECT count(*)
+       FROM pg_attrdef AS ad
+       JOIN pg_depend AS d
+         ON d.classid = 'pg_attrdef'::regclass
+        AND d.objid = ad.oid
+        AND d.objsubid = 0
+        AND d.refclassid = 'pg_class'::regclass
+        AND d.deptype = 'n'
+       JOIN pg_class AS c
+         ON c.oid = d.refobjid
+        AND c.relkind = 'S'
+       WHERE ad.adrelid = alert_fires_oid
+         AND ad.adnum = id_attnum
+     ) <> 1 THEN
+    RAISE EXCEPTION
+      'alert_fires.id default must resolve to public.alert_fires_id_seq';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_depend AS d
+    WHERE d.classid = 'pg_class'::regclass
+      AND d.objid = expected_sequence_oid
+      AND d.objsubid = 0
+      AND d.refclassid = 'pg_class'::regclass
+      AND d.refobjid = alert_fires_oid
+      AND d.refobjsubid = id_attnum
+      AND d.deptype = 'a'
+  ) THEN
+    RAISE EXCEPTION
+      'alert_fires_id_seq must be OWNED BY public.alert_fires.id';
   END IF;
 END
 $$;
@@ -216,6 +317,39 @@ CREATE TABLE IF NOT EXISTS incident_intake_runs (
   activation_mode text NOT NULL DEFAULT 'monitoring_only',
   CONSTRAINT incident_intake_runs_mode_check CHECK (activation_mode = 'monitoring_only')
 );
+
+-- alert_fires is a shared runtime ledger, not a runtime-owned object. Transfer
+-- both relations before revoking and granting ralph's exact append/read rights.
+ALTER TABLE public.alert_fires OWNER TO postgres;
+ALTER SEQUENCE public.alert_fires_id_seq OWNER TO postgres;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_class AS c
+    JOIN pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'alert_fires'
+      AND c.relkind = 'r'
+      AND c.relowner = 'postgres'::regrole
+  ) THEN
+    RAISE EXCEPTION 'alert_fires table must be owned by postgres after migration';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_class AS c
+    JOIN pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'alert_fires_id_seq'
+      AND c.relkind = 'S'
+      AND c.relowner = 'postgres'::regrole
+  ) THEN
+    RAISE EXCEPTION 'alert_fires_id_seq sequence must be owned by postgres after migration';
+  END IF;
+END
+$$;
 
 -- Runtime access is intentionally narrower than table ownership. The observer
 -- only projects monitoring evidence: it may not delete, truncate, or alter any
