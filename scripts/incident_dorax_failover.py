@@ -20,6 +20,7 @@ from incident_responder import (
 DORAX_OWNER_ID = "dorax"
 ESCALATION_EVENT_VERSION = "dorax-escalation-v1"
 MAX_PUBKEY_LENGTH = 128
+MAX_IDEMPOTENCY_KEY_LENGTH = 256
 _EVENT_FIELDS = frozenset({
     "event_version",
     "event_id",
@@ -101,6 +102,16 @@ def _valid_pubkey(value: Any) -> bool:
     )
 
 
+def _valid_idempotency_key(value: Any) -> bool:
+    """Accept only bounded ASCII identifiers safe for evidence and hashing."""
+    return (
+        type(value) is str
+        and 1 <= len(value) <= MAX_IDEMPOTENCY_KEY_LENGTH
+        and value.isascii()
+        and all(character.isalnum() or character in "._:-" for character in value)
+    )
+
+
 def derive_escalation_idempotency_key(
     event_id: str,
     incident_id: str,
@@ -109,6 +120,8 @@ def derive_escalation_idempotency_key(
     target_pubkey: str,
 ) -> str:
     """Return the stable key for validated, canonical escalation fields."""
+    if not _valid_idempotency_key(proposal_idempotency_key):
+        raise ValueError("invalid_proposal_idempotency_key")
     material = "\x1f".join((
         ESCALATION_EVENT_VERSION,
         DORAX_OWNER_ID,
@@ -152,10 +165,8 @@ def _event_identity(event: Any) -> tuple[str, str, str, str, str, str] | None:
     if (
         event_id is None
         or incident_id is None
-        or type(proposal_key) is not str
-        or not proposal_key
-        or type(escalation_key) is not str
-        or not escalation_key
+        or not _valid_idempotency_key(proposal_key)
+        or not _valid_idempotency_key(escalation_key)
         or not _valid_pubkey(author)
         or not _valid_pubkey(target)
     ):

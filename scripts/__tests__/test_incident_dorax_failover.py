@@ -41,19 +41,19 @@ def proposal_for_event():
     return incident_id, result.proposal
 
 
-def valid_event(incident_id, proposal, **changes):
+def valid_event(proposal_incident_id, proposal, **changes):
     event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "dorax-failover-event"))
     author = changes.pop("author_pubkey", RESPONDER_PUBKEY)
     target = changes.pop("target_pubkey", DORAX_PUBKEY)
     event = {
         "event_version": ESCALATION_EVENT_VERSION,
         "event_id": event_id,
-        "incident_id": incident_id,
+        "incident_id": proposal_incident_id,
         "author_pubkey": author,
         "target_pubkey": target,
         "proposal_idempotency_key": proposal.idempotency_key,
         "escalation_idempotency_key": derive_escalation_idempotency_key(
-            event_id, incident_id, proposal.idempotency_key, author, target,
+            event_id, proposal_incident_id, proposal.idempotency_key, author, target,
         ),
     }
     event.update(changes)
@@ -197,6 +197,31 @@ def test_equal_or_malformed_trusted_identities_are_fail_closed_before_lease():
 
     assert equal.denial_reason == "equal_trusted_identities"
     assert malformed.denial_reason == "invalid_trusted_identity"
+    assert lease.calls == []
+
+
+@pytest.mark.parametrize("identifier, attacker_key", [
+    ("proposal_idempotency_key", ""),
+    ("proposal_idempotency_key", "x" * 257),
+    ("proposal_idempotency_key", "non-ascii-\u2603"),
+    ("proposal_idempotency_key", "unsafe/key"),
+    ("escalation_idempotency_key", ""),
+    ("escalation_idempotency_key", "x" * 257),
+    ("escalation_idempotency_key", "non-ascii-\u2603"),
+    ("escalation_idempotency_key", "unsafe/key"),
+])
+def test_invalid_idempotency_identifiers_are_not_echoed_or_leased(identifier, attacker_key):
+    incident_id, proposal = proposal_for_event()
+    lease = RecordingLeaseCapability()
+    event = valid_event(incident_id, proposal, **{identifier: attacker_key})
+
+    evidence = coordinate(lease, valid_request(event=event))
+
+    assert evidence.denial_reason == "invalid_escalation_event"
+    assert evidence.proposal_idempotency_key is None
+    assert evidence.escalation_idempotency_key is None
+    if attacker_key:
+        assert attacker_key not in json.dumps(evidence.as_dict())
     assert lease.calls == []
 
 
