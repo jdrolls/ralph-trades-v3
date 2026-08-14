@@ -5663,6 +5663,7 @@ CREATE TABLE public.nt_tick_heartbeats (
     last_tick_utc timestamp with time zone NOT NULL,
     tick_count bigint,
     source character varying(40),
+    provider character varying(40),
     raw_json jsonb,
     received_at timestamp with time zone DEFAULT now() NOT NULL
 );

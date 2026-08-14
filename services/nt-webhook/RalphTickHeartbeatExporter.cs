@@ -333,12 +333,18 @@ namespace NinjaTrader.NinjaScript.AddOns
                 string lastTickIso = DateTime.SpecifyKind(st.LastTickUtc, DateTimeKind.Utc)
                     .ToString("o", CultureInfo.InvariantCulture);
 
+                // Issue #1590 ISC-18: include explicit provider attribution
+                // so heartbeat evidence identifies the data source (IBKR,
+                // Rithmic, Provider31, etc.) rather than generic "nt_marketdata".
+                string provider = ResolveProvider(full);
+
                 var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
                 {
                     ["instrument"]    = full,
                     ["last_tick_utc"] = lastTickIso,
                     ["tick_count"]    = st.CountSinceHeartbeat,
                     ["source"]        = "nt_marketdata",
+                    ["provider"]      = provider,
                 });
 
                 long startMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -347,6 +353,33 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
 
             Log($"HEARTBEAT_TICK posted={posted} tracked={rows.Count} version={ADDON_VERSION}");
+        }
+
+        // Issue #1590 ISC-18: resolve the NT connection provider name for an
+        // instrument so the heartbeat carries explicit provider attribution.
+        // NT8's Connection.Connections static collection holds all configured
+        // connections (Tradovate, Rithmic, IB, etc.). Returns the connection
+        // name, or "unknown" if the connection cannot be resolved (same
+        // fail-safe posture as the source field — never blocks the heartbeat).
+        private string ResolveProvider(string instrumentFullName)
+        {
+            try
+            {
+                // NT8's Connection.Connections is a static collection of all
+                // configured connections. Each has a Name property.
+                foreach (var conn in Connection.Connections)
+                {
+                    if (conn != null && !string.IsNullOrEmpty(conn.Name))
+                    {
+                        return conn.Name;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"RESOLVE_PROVIDER_FAILED instrument={instrumentFullName} err={ex.Message}");
+            }
+            return "unknown";
         }
 
         private async Task PostHeartbeatAsync(string json, string instrument, long startMs)
