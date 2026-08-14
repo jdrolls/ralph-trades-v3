@@ -537,6 +537,7 @@ def test_recent_delayed_regime_is_not_masked_by_healthy_history():
     assert fake.insert_params["fixed_delay_observed_at"] is not None
     evidence = json.loads(fake.insert_params["predicate_evidence"])
     assert evidence["heartbeat_contracts"]["PL 10-26"]["classification"] == "delayed"
+    assert evidence["heartbeat_contracts"]["PL 10-26"]["window"]["samples"] == 4
     assert notify.await_count == 1
 
 

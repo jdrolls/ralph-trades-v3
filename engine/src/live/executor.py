@@ -3116,7 +3116,7 @@ class StrategyExecutor:
                         first_received_utc=min(received), last_received_utc=max(received),
                         first_last_tick_utc=min(ticks), last_last_tick_utc=max(ticks),
                         tick_count=tick_total,
-                        samples=len(well_formed), min_lag_s=min(lags),
+                        samples=len(current_regime), min_lag_s=min(lags),
                     )
                     windows.append((contract, window))
                     window_records.append((contract, window, provider, len(rows)))
