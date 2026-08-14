@@ -7,6 +7,8 @@ by a future adapter and only returns a hypothetical decision.
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
@@ -48,6 +50,7 @@ class DenialReason(str, Enum):
     STEP_IDENTITY_MISMATCH = "step_identity_mismatch"
     SCOPE_MISMATCH = "scope_mismatch"
     MALFORMED_COMPLETION_HISTORY = "malformed_completion_history"
+    PREREQUISITE_STEP_INCOMPLETE = "prerequisite_step_incomplete"
     DUPLICATE_DESTRUCTIVE_ACTION = "duplicate_destructive_action"
     WINDOWS_REBOOT_PROHIBITED = "windows_reboot_prohibited"
     NEW_EXPOSURE_PROHIBITED = "new_exposure_prohibited"
@@ -85,7 +88,7 @@ class ResponderActionRequest:
     action: Any
     requested_quantity: Any = None
     durable_intent: Any = None
-    completed_destructive_idempotency_keys: Any = ()
+    completed_step_idempotency_keys: Any = ()
     position_is_open: Any = False
 
     def __post_init__(self) -> None:
@@ -96,15 +99,15 @@ class ResponderActionRequest:
             "affected_scope",
             MappingProxyType(copied_scope) if copied_scope is not None else None,
         )
-        completed = self.completed_destructive_idempotency_keys
+        completed = self.completed_step_idempotency_keys
         if isinstance(completed, (str, bytes)):
             copied_completed: tuple[Any, ...] | None = None
         else:
             try:
                 copied_completed = tuple(copy.deepcopy(completed))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 copied_completed = None
-        object.__setattr__(self, "completed_destructive_idempotency_keys", copied_completed)
+        object.__setattr__(self, "completed_step_idempotency_keys", copied_completed)
 
 
 @dataclass(frozen=True)
@@ -135,19 +138,44 @@ _DESTRUCTIVE_STEP_KINDS = frozenset({
 })
 
 
+def _identity_value(value: Any) -> list[Any]:
+    """Represent identity inputs without serializing arbitrary caller objects."""
+    if value is None:
+        return ["none"]
+    if isinstance(value, bool):
+        return ["bool", value]
+    if isinstance(value, int):
+        return ["int", value]
+    if isinstance(value, str):
+        return ["str", value]
+    return ["invalid", type(value).__module__, type(value).__qualname__]
+
+
 def _decision_key(request: Any) -> str:
-    """Use only opaque identity strings; malformed inputs get one inert key."""
+    """Return a bounded deterministic action identity without completion history."""
     if not isinstance(request, ResponderActionRequest):
         return f"{DECISION_NAMESPACE}:invalid"
-    proposal_key = request.proposal_idempotency_key
-    step_key = request.step_idempotency_key
     action = request.action
     action_value = action.value if isinstance(action, AuthorityAction) else "invalid"
-    if not isinstance(proposal_key, str) or not proposal_key:
-        return f"{DECISION_NAMESPACE}:invalid"
-    if not isinstance(step_key, str) or not step_key:
-        return f"{DECISION_NAMESPACE}:invalid"
-    return f"{DECISION_NAMESPACE}:{proposal_key}:{step_key}:{action_value}"
+    intent = request.durable_intent
+    intent_identity: list[Any]
+    if isinstance(intent, RecordedDurableIntent):
+        intent_identity = [
+            "recorded_durable_intent",
+            _identity_value(intent.durable_intent_id),
+            _identity_value(intent.intended_quantity),
+        ]
+    else:
+        intent_identity = ["other", *_identity_value(intent)]
+    payload = {
+        "action": action_value,
+        "durable_intent": intent_identity,
+        "proposal_key": _identity_value(request.proposal_idempotency_key),
+        "requested_quantity": _identity_value(request.requested_quantity),
+        "step_key": _identity_value(request.step_idempotency_key),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"{DECISION_NAMESPACE}:{hashlib.sha256(encoded).hexdigest()}"
 
 
 def _denied(
@@ -232,8 +260,24 @@ def _valid_quantity(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, int) and value >= 0
 
 
-def _completion_history_is_valid(value: Any) -> bool:
-    return isinstance(value, tuple) and all(isinstance(key, str) and key for key in value)
+def _completion_history_is_valid(value: Any, proposal: RemediationProposal) -> bool:
+    """Accept each canonical step key at most once as detached completion evidence."""
+    if type(value) is not tuple or not all(type(key) is str and key for key in value):
+        return False
+    completed = frozenset(value)
+    canonical = frozenset(step.idempotency_key for step in proposal.steps)
+    return len(completed) == len(value) and completed <= canonical
+
+
+def _preceding_steps_are_complete(
+    proposal: RemediationProposal,
+    step: OrderedStep,
+    completed_step_keys: tuple[Any, ...],
+) -> bool:
+    """Require durable completion evidence for every earlier canonical step."""
+    selected_index = proposal.steps.index(step)
+    completed = frozenset(completed_step_keys)
+    return all(previous.idempotency_key in completed for previous in proposal.steps[:selected_index])
 
 
 def evaluate_responder_authority(request: Any) -> AuthorityDecision:
@@ -247,7 +291,7 @@ def evaluate_responder_authority(request: Any) -> AuthorityDecision:
     if isinstance(validated, DenialReason):
         return _denied(request, validated)
     proposal, step, scope, _incident_identity = validated
-    if not _completion_history_is_valid(request.completed_destructive_idempotency_keys):
+    if not _completion_history_is_valid(request.completed_step_idempotency_keys, proposal):
         return _denied(request, DenialReason.MALFORMED_COMPLETION_HISTORY, proposal.remediation_class, step.kind, scope)
     if not isinstance(request.position_is_open, bool):
         return _denied(request, DenialReason.INVALID_REQUEST, proposal.remediation_class, step.kind, scope)
@@ -274,8 +318,10 @@ def evaluate_responder_authority(request: Any) -> AuthorityDecision:
         request.action is AuthorityAction.RESTORE_INTENDED_EXPOSURE
         or step.kind in _DESTRUCTIVE_STEP_KINDS
     )
-    if destructive and step.idempotency_key in request.completed_destructive_idempotency_keys:
+    if destructive and step.idempotency_key in request.completed_step_idempotency_keys:
         return _denied(request, DenialReason.DUPLICATE_DESTRUCTIVE_ACTION, proposal.remediation_class, step.kind, scope)
+    if not _preceding_steps_are_complete(proposal, step, request.completed_step_idempotency_keys):
+        return _denied(request, DenialReason.PREREQUISITE_STEP_INCOMPLETE, proposal.remediation_class, step.kind, scope)
     if request.action is AuthorityAction.PROPOSED_STEP:
         if step.kind is StepKind.REUSE_EXISTING_RECOVERY:
             return _denied(request, DenialReason.INTENT_REQUIRED, proposal.remediation_class, step.kind, scope)

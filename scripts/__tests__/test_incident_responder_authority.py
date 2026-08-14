@@ -70,6 +70,10 @@ def request_for(
     )
 
 
+def preceding_step_keys(proposal, step):
+    return tuple(item.idempotency_key for item in proposal.steps[:proposal.steps.index(step)])
+
+
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_each_remediation_class_can_return_an_exact_scope_inert_decision(scenario):
     request = request_for(scenario)
@@ -91,6 +95,7 @@ def test_restore_exact_recorded_intent_within_quantity_is_representable_only_for
         action=AuthorityAction.RESTORE_INTENDED_EXPOSURE,
         requested_quantity=2,
         durable_intent=RecordedDurableIntent("intent-44", 2),
+        completed=(proposal_for(SCENARIOS[3]).steps[0].idempotency_key,),
     )
 
     decision = evaluate_responder_authority(request)
@@ -105,6 +110,7 @@ def test_recovery_step_cannot_bypass_durable_intent_checks_through_generic_actio
         SCENARIOS[3],
         step_kind=StepKind.REUSE_EXISTING_RECOVERY,
         action=AuthorityAction.PROPOSED_STEP,
+        completed=(proposal_for(SCENARIOS[3]).steps[0].idempotency_key,),
     ))
 
     assert decision.would_authorize is False
@@ -165,13 +171,98 @@ def test_completed_destructive_step_is_denied_as_duplicate():
         proposal.idempotency_key,
         containment.idempotency_key,
         AuthorityAction.PROPOSED_STEP,
-        completed_destructive_idempotency_keys=[containment.idempotency_key],
+        completed_step_idempotency_keys=[containment.idempotency_key],
     )
 
     decision = evaluate_responder_authority(request)
 
     assert decision.would_authorize is False
     assert decision.denial_reason is DenialReason.DUPLICATE_DESTRUCTIVE_ACTION
+
+
+@pytest.mark.parametrize(
+    ("scenario", "step_kind", "action", "requested_quantity", "durable_intent"),
+    [
+        (SCENARIOS[0], StepKind.NORMAL_LAUNCH, AuthorityAction.PROPOSED_STEP, None, None),
+        (SCENARIOS[1], StepKind.SCOPED_RESUME, AuthorityAction.PROPOSED_STEP, None, None),
+        (SCENARIOS[2], StepKind.BOUNDED_REPAIR, AuthorityAction.PROPOSED_STEP, None, None),
+        (
+            SCENARIOS[3],
+            StepKind.REUSE_EXISTING_RECOVERY,
+            AuthorityAction.RESTORE_INTENDED_EXPOSURE,
+            2,
+            RecordedDurableIntent("intent-44", 2),
+        ),
+    ],
+)
+def test_later_steps_require_all_preceding_canonical_completion_evidence(
+    scenario, step_kind, action, requested_quantity, durable_intent,
+):
+    proposal = proposal_for(scenario)
+    step = next(item for item in proposal.steps if item.kind is step_kind)
+    required = preceding_step_keys(proposal, step)
+
+    incomplete = evaluate_responder_authority(request_for(
+        scenario,
+        step_kind=step_kind,
+        action=action,
+        requested_quantity=requested_quantity,
+        durable_intent=durable_intent,
+    ))
+    missing_each_predecessor = [
+        evaluate_responder_authority(request_for(
+            scenario,
+            step_kind=step_kind,
+            action=action,
+            requested_quantity=requested_quantity,
+            durable_intent=durable_intent,
+            completed=tuple(key for key in required if key != missing),
+        ))
+        for missing in required
+    ]
+    complete = evaluate_responder_authority(request_for(
+        scenario,
+        step_kind=step_kind,
+        action=action,
+        requested_quantity=requested_quantity,
+        durable_intent=durable_intent,
+        completed=required,
+    ))
+
+    assert incomplete.would_authorize is False
+    assert incomplete.denial_reason is DenialReason.PREREQUISITE_STEP_INCOMPLETE
+    assert all(
+        decision.denial_reason is DenialReason.PREREQUISITE_STEP_INCOMPLETE
+        for decision in missing_each_predecessor
+    )
+    assert complete.would_authorize is True
+    assert complete.denial_reason is None
+    if scenario[1] == "stale_tick_recovery":
+        assert required == tuple(
+            item.idempotency_key for item in proposal.steps
+            if item.kind in {
+                StepKind.SCOPED_CONTAINMENT,
+                StepKind.FEED_RESTORATION,
+                StepKind.STABILITY_WINDOW,
+            }
+        )
+    if scenario[1] == "failed_order_close_recovery":
+        assert required == (proposal.steps[0].idempotency_key,)
+        assert proposal.steps[0].kind is StepKind.INSPECT_BROKER_TRUTH
+
+
+@pytest.mark.parametrize("completed", [
+    lambda proposal: (proposal.steps[0].idempotency_key, proposal.steps[0].idempotency_key),
+    lambda proposal: ("foreign-step-key",),
+])
+def test_duplicate_or_noncanonical_completion_history_is_malformed(completed):
+    proposal = proposal_for()
+    request = request_for(completed=completed(proposal))
+
+    decision = evaluate_responder_authority(request)
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is DenialReason.MALFORMED_COMPLETION_HISTORY
 
 
 @pytest.mark.parametrize(
@@ -193,10 +284,80 @@ def test_restore_requires_matching_durable_intent_and_never_increases_quantity(i
         action=AuthorityAction.RESTORE_INTENDED_EXPOSURE,
         requested_quantity=requested_quantity,
         durable_intent=intent,
+        completed=(proposal_for(SCENARIOS[3]).steps[0].idempotency_key,),
     ))
 
     assert decision.would_authorize is False
     assert decision.denial_reason is expected
+
+
+def test_restore_decision_identity_hashes_exact_quantity_bearing_intent_without_completion_history():
+    proposal = proposal_for(SCENARIOS[3])
+    broker_truth = (proposal.steps[0].idempotency_key,)
+    base = request_for(
+        SCENARIOS[3],
+        step_kind=StepKind.REUSE_EXISTING_RECOVERY,
+        action=AuthorityAction.RESTORE_INTENDED_EXPOSURE,
+        requested_quantity=2,
+        durable_intent=RecordedDurableIntent("intent-44", 2),
+        completed=broker_truth,
+    )
+    variants = (
+        request_for(
+            SCENARIOS[3], step_kind=StepKind.REUSE_EXISTING_RECOVERY,
+            action=AuthorityAction.RESTORE_INTENDED_EXPOSURE, requested_quantity=2,
+            durable_intent=RecordedDurableIntent("other-intent", 2), completed=broker_truth,
+        ),
+        request_for(
+            SCENARIOS[3], step_kind=StepKind.REUSE_EXISTING_RECOVERY,
+            action=AuthorityAction.RESTORE_INTENDED_EXPOSURE, requested_quantity=2,
+            durable_intent=RecordedDurableIntent("intent-44", 3), completed=broker_truth,
+        ),
+        request_for(
+            SCENARIOS[3], step_kind=StepKind.REUSE_EXISTING_RECOVERY,
+            action=AuthorityAction.RESTORE_INTENDED_EXPOSURE, requested_quantity=1,
+            durable_intent=RecordedDurableIntent("intent-44", 2), completed=broker_truth,
+        ),
+    )
+    completed_duplicate = request_for(
+        SCENARIOS[3],
+        step_kind=StepKind.REUSE_EXISTING_RECOVERY,
+        action=AuthorityAction.RESTORE_INTENDED_EXPOSURE,
+        requested_quantity=2,
+        durable_intent=RecordedDurableIntent("intent-44", 2),
+        completed=(*broker_truth, proposal.steps[1].idempotency_key),
+    )
+
+    base_decision = evaluate_responder_authority(base)
+    variant_keys = {evaluate_responder_authority(request).decision_idempotency_key for request in variants}
+    duplicate_decision = evaluate_responder_authority(completed_duplicate)
+
+    assert base_decision.decision_idempotency_key == evaluate_responder_authority(base).decision_idempotency_key
+    assert base_decision.decision_idempotency_key not in variant_keys
+    assert len(variant_keys) == len(variants)
+    assert duplicate_decision.denial_reason is DenialReason.DUPLICATE_DESTRUCTIVE_ACTION
+    assert duplicate_decision.decision_idempotency_key == base_decision.decision_idempotency_key
+
+
+def test_restore_decision_identity_is_bounded_when_durable_intent_id_is_long():
+    durable_intent_id = "intent-" + ("x" * 10_000)
+    scenario = (
+        "failed_order", "failed_order_close_recovery",
+        {"kind": "order", "account_id": "SIM101", "order_id": "order-44", "durable_intent_id": durable_intent_id},
+    )
+    proposal = proposal_for(scenario)
+    decision = evaluate_responder_authority(request_for(
+        scenario,
+        step_kind=StepKind.REUSE_EXISTING_RECOVERY,
+        action=AuthorityAction.RESTORE_INTENDED_EXPOSURE,
+        requested_quantity=2,
+        durable_intent=RecordedDurableIntent(durable_intent_id, 2),
+        completed=(proposal.steps[0].idempotency_key,),
+    ))
+
+    assert decision.would_authorize is True
+    assert durable_intent_id not in decision.decision_idempotency_key
+    assert len(decision.decision_idempotency_key) == len("ralph:responder-authority:v1:") + 64
 
 
 def test_restore_is_not_available_outside_the_exact_failed_order_target():
@@ -318,7 +479,7 @@ def test_constructor_detaches_nested_scope_and_completion_inputs_before_evaluati
     completed: list[str] = []
     request = ResponderActionRequest(
         proposal, proposal.steps[0], scope, proposal.idempotency_key, proposal.steps[0].idempotency_key,
-        AuthorityAction.PROPOSED_STEP, completed_destructive_idempotency_keys=completed,
+        AuthorityAction.PROPOSED_STEP, completed_step_idempotency_keys=completed,
     )
     scope["host"] = "caller-mutated"
     completed.append(proposal.steps[0].idempotency_key)
@@ -342,7 +503,7 @@ def test_production_module_has_only_inert_imports_and_no_operational_calls():
     source = MODULE.read_text()
     tree = ast.parse(source)
     allowed_modules = {
-        "__future__", "copy", "dataclasses", "enum", "types", "typing", "incident_remediation",
+        "__future__", "copy", "dataclasses", "enum", "hashlib", "json", "types", "typing", "incident_remediation",
     }
     forbidden_modules = {
         "subprocess", "socket", "os", "shutil", "pathlib", "requests", "http", "urllib", "paramiko",
