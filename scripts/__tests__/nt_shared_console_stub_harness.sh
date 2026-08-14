@@ -33,9 +33,9 @@ PATH="$work/bin:$PATH" STUB_IP=100.92.182.40 bash "$relay" --root "$root" --mode
 ! grep -q ALWAYS_USE_RELAY "$root/compose.yaml"
 if PATH="$work/bin:$PATH" DOCKER_FAIL=1 bash "$relay" --root "$work/fail" --mode direct >/dev/null 2>&1; then echo 'docker failure did not abort loud' >&2; exit 1; fi
 if command -v pwsh >/dev/null; then
- pwsh -NoProfile -Command "& '$win' -DryRun -ServerConfig encrypted-test -UnattendedPassword (ConvertTo-SecureString 'test' -AsPlainText -Force)" | grep -q DRY-RUN
- if pwsh -NoProfile -Command "& '$win' -DryRun -ServerConfig '' -UnattendedPassword (ConvertTo-SecureString 'test' -AsPlainText -Force)" >/dev/null 2>&1; then exit 1; fi
+ pwsh -NoProfile -Command "& '$win' -DryRun -ConsoleOperator ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -ServerConfig encrypted-test -UnattendedPassword (ConvertTo-SecureString 'test' -AsPlainText -Force)" | grep -q DRY-RUN
+ if pwsh -NoProfile -Command "& '$win' -DryRun -ConsoleOperator ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -ServerConfig '' -UnattendedPassword (ConvertTo-SecureString 'test' -AsPlainText -Force)" >/dev/null 2>&1; then exit 1; fi
 else
- grep -q -- '--silent-install' "$win"; grep -q -- '--config \$ServerConfig' "$win"; grep -q InteractiveToken "$win"; grep -q 'monitor --interval 0.1' "$win"; grep -q NoAutoRebootWithLoggedOnUsers "$win"; ! grep -q RelayKey "$win"; ! grep -Eqi 'Restart-Computer|shutdown.exe|Stop-Computer' "$win"
+ grep -q -- '\[string\]\$ConsoleOperator' "$win"; grep -q Resolve-ConsoleOperator "$win"; grep -q 'S-1-5-18' "$win"; grep -q 'New-ScheduledTaskTrigger -AtLogOn -User \$ConsoleOperatorIdentity.Account' "$win"; grep -q 'New-ScheduledTaskPrincipal -UserId \$ConsoleOperatorIdentity.Account -LogonType InteractiveToken' "$win"; ! grep -q 'Get-CimInstance Win32_ComputerSystem' "$win"; grep -q -- '--silent-install' "$win"; grep -q -- '--config \$ServerConfig' "$win"; grep -q InteractiveToken "$win"; grep -q 'monitor --interval 0.1' "$win"; grep -q NoAutoRebootWithLoggedOnUsers "$win"; ! grep -q RelayKey "$win"; ! grep -Eqi 'Restart-Computer|shutdown.exe|Stop-Computer' "$win"
 fi
 echo 'stub harness passed: dry/non-dry relay render, failure stubs, and PowerShell static seam caused no live actions'

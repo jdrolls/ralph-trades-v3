@@ -2,6 +2,7 @@
 param(
   [switch]$DryRun,
   [Parameter(Mandatory=$true)][string]$ServerConfig,
+  [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$ConsoleOperator,
   [SecureString]$UnattendedPassword,
   [string]$UnattendedPasswordFile = ""
 )
@@ -10,8 +11,21 @@ $Version='1.4.9'; $Url='https://github.com/rustdesk/rustdesk/releases/download/1
 $Sha256='eaedeb0088e687bf46f7c46a9c6ea5493ce51f3134dfd6acbedb47b5b9136274'; $Root=Join-Path $env:ProgramData 'RalphSharedConsole'
 function Invoke-Checked([scriptblock]$Action,[string]$What) { if($DryRun){ Write-Host "DRY-RUN: $What" } else { & $Action } }
 function Assert-ZeroPower([string]$Subgroup,[string]$Setting) { $out=& powercfg /query SCHEME_CURRENT $Subgroup $Setting | Out-String; if($out -notmatch 'Current AC Power Setting Index:\s+0x00000000' -or $out -notmatch 'Current DC Power Setting Index:\s+0x00000000'){ throw "power setting $Setting was not disabled for both AC/DC" } }
+function Resolve-ConsoleOperator([string]$Operator) {
+  if([string]::IsNullOrWhiteSpace($Operator)){ throw 'ConsoleOperator is required' }
+  try {
+    $requested=[System.Security.Principal.NTAccount]::new($Operator.Trim())
+    $sid=$requested.Translate([System.Security.Principal.SecurityIdentifier])
+    $account=$sid.Translate([System.Security.Principal.NTAccount]).Value
+  } catch { throw "ConsoleOperator '$Operator' does not resolve to a Windows account" }
+  $serviceSids=@('S-1-5-18','S-1-5-19','S-1-5-20')
+  if($serviceSids -contains $sid.Value -or $sid.Value -like 'S-1-5-80-*' -or $account -match '^(NT AUTHORITY|NT SERVICE|BUILTIN)\\'){ throw "ConsoleOperator '$account' is a service or built-in identity" }
+  [PSCustomObject]@{ Account=$account; Sid=$sid.Value }
+}
 if([string]::IsNullOrWhiteSpace($ServerConfig)){ throw 'encrypted ServerConfig is required and is never printed' }
 if(($null -eq $UnattendedPassword) -eq [string]::IsNullOrWhiteSpace($UnattendedPasswordFile)){ throw 'provide exactly one permanent unattended password SecureString or protected file' }
+$ConsoleOperatorIdentity=Resolve-ConsoleOperator $ConsoleOperator
+if($DryRun){ Write-Host "DRY-RUN: validated ConsoleOperator '$($ConsoleOperatorIdentity.Account)' (SID $($ConsoleOperatorIdentity.Sid)); logon trigger and InteractiveToken principal will bind to this operator" } else { Write-Host "Validated ConsoleOperator '$($ConsoleOperatorIdentity.Account)' (SID $($ConsoleOperatorIdentity.Sid)) for the physical-console lease monitor" }
 Invoke-Checked { New-Item -ItemType Directory -Force -Path $Root, "$Root\recordings" | Out-Null; icacls $Root /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' | Out-Null } 'create restrictive ProgramData recording and lease directories'
 $Installer=Join-Path $env:TEMP "rustdesk-$Version.exe"; $RustDeskExe=Join-Path ${env:ProgramFiles} 'RustDesk\RustDesk.exe'
 Invoke-Checked {
@@ -30,13 +44,12 @@ Invoke-Checked { powercfg /change monitor-timeout-ac 0; powercfg /change monitor
 Invoke-Checked { New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -Force | Out-Null; Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -Name NoAutoRebootWithLoggedOnUsers -Type DWord -Value 1; if((Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -Name NoAutoRebootWithLoggedOnUsers) -ne 1){ throw 'NoAutoRebootWithLoggedOnUsers verification failed' }; if((Get-ItemPropertyValue -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections) -ne 0){ throw 'RDP break-glass is not enabled' } } 'disable logged-on automatic update reboot while preserving enabled RDP'
 $Lease=Join-Path $PSScriptRoot 'nt_ui_lease.py'
 Invoke-Checked {
-  $user=(Get-CimInstance Win32_ComputerSystem).UserName; if([string]::IsNullOrWhiteSpace($user)){ throw 'no interactive operator is logged on for console-session monitor' }
   $action=New-ScheduledTaskAction -Execute 'python.exe' -Argument "`"$Lease`" --root `"$Root`" monitor --interval 0.1"
-  $trigger=New-ScheduledTaskTrigger -AtLogOn -User $user
-  $principal=New-ScheduledTaskPrincipal -UserId $user -LogonType InteractiveToken -RunLevel Highest
+  $trigger=New-ScheduledTaskTrigger -AtLogOn -User $ConsoleOperatorIdentity.Account
+  $principal=New-ScheduledTaskPrincipal -UserId $ConsoleOperatorIdentity.Account -LogonType InteractiveToken -RunLevel Highest
   $settings=New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
   Register-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
   $task=Get-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'
-  if($task.Principal.LogonType -ne 'InteractiveToken' -or $task.Principal.UserId -ne $user -or $task.Actions.Arguments -notmatch 'monitor --interval 0.1'){ throw 'lease monitor is not interactive console scoped' }
-} 'install logon-started interactive-token continuous UI monitor in the Computer Use console session'
+  if($task.Principal.LogonType -ne 'InteractiveToken' -or $task.Principal.UserId -ne $ConsoleOperatorIdentity.Account -or $task.Actions.Arguments -notmatch 'monitor --interval 0.1'){ throw 'lease monitor is not interactive console scoped' }
+} "install logon-started InteractiveToken continuous UI monitor for validated physical-console operator '$($ConsoleOperatorIdentity.Account)'"
 Write-Host 'Completed without rebooting, restarting NinjaTrader, or disabling RDP.'
