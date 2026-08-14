@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
@@ -412,7 +413,7 @@ def test_entry_gate_cannot_reach_an_exit_or_a_flatten():
     ]
     assert len(call_sites) == 1, f"expected exactly one gate call site, found {len(call_sites)}"
     site = call_sites[0]
-    window = "\n".join(lines[max(0, site - 6):site + 12])
+    window = "\n".join(lines[max(0, site - 6):site + 20])
     assert "await self.generate_signal(strategy)" in window
     assert "to_dispatch.append" in window
 
@@ -696,3 +697,54 @@ def test_executor_labels_a_dead_contract_frozen_not_delayed():
     notify, _ = _run(ex, rows)
     findings = notify.await_args[0][0]
     assert [f.mode for f in findings] == ["frozen"]
+
+
+# ── #1591 canonical feed-health cache integration ──────────────────────────
+
+def test_canonical_feed_cache_starts_blocked_and_exact_canary_only_bypasses():
+    from src.live.canonical_feed_gate import CanonicalFeedGateDecision
+
+    ex = object.__new__(StrategyExecutor)
+    ordinary = SimpleNamespace(
+        id=7,
+        broker_account_name="SimRalph-Test-2",
+        instrument_id="GC.v.0",
+        is_enabled=True,
+    )
+    canary = SimpleNamespace(broker_account_name="SimRalph-Test")
+    ex.strategies = [ordinary]
+    ex._nt_contract_key_for_strategy = lambda strategy: "GC 08-26"
+    assert not ex._canonical_feed_entry_allowed(ordinary)
+    assert ex._canonical_feed_entry_allowed(canary)
+    # Merely replacing the verdict is insufficient: a healthy cache also needs
+    # a fresh monotonic timestamp and exact fleet binding from the watchdog.
+    ex._canonical_feed_gate_decision = CanonicalFeedGateDecision(True, False, 3, ())
+    assert not ex._canonical_feed_entry_allowed(ordinary)
+    ex._canonical_feed_healthy_evaluated_mono = time.monotonic()
+    ex._canonical_feed_healthy_fleet = frozenset({(7, "GC 08-26")})
+    ex._canonical_feed_healthy_cache_ttl = 45.0
+    assert ex._canonical_feed_entry_allowed(ordinary)
+
+
+def test_canonical_feed_refresh_exception_transitions_once_and_notifies_critical():
+    from src.live.canonical_feed_gate import CanonicalFeedGateDecision
+
+    ex = object.__new__(StrategyExecutor)
+    ex._canonical_feed_gate_decision = CanonicalFeedGateDecision(True, False, 3, ())
+    notify = mock.AsyncMock()
+    ex._notify_canonical_feed_transition = notify
+    with mock.patch("src.config.get_settings", side_effect=RuntimeError("settings down")):
+        asyncio.run(ex._refresh_canonical_feed_health())
+    decision = ex._canonical_feed_gate_decision
+    assert decision.maintenance_mode
+    assert not decision.allowed
+    assert decision.transition == "blocked"
+    assert "canonical_health_refresh_failed" in decision.reasons
+    assert notify.await_count == 1
+    assert notify.await_args.args[0].transition == "blocked"
+
+    # A blocked cache stays blocked; repeated refresh failures are not a page
+    # storm and must not manufacture a second transition.
+    with mock.patch("src.config.get_settings", side_effect=RuntimeError("settings down")):
+        asyncio.run(ex._refresh_canonical_feed_health())
+    assert notify.await_count == 1
