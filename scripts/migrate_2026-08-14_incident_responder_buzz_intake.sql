@@ -57,6 +57,10 @@ BEGIN
           ('public.incidents'::regclass, 'ralph_responder_incidents_select'::name, 'r'::"char", 'true'::text, ''::text),
           ('public.incidents'::regclass, 'ralph_responder_incidents_lock_only'::name, 'w'::"char", 'true'::text, 'false'::text),
           ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_select'::name, 'r'::"char", 'true'::text, ''::text),
+          ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_insert'::name, 'a'::"char", ''::text, '((owner_id = ANY (ARRAY[''ralph-responder''::text, ''dorax''::text])) AND (activation_mode = ''monitoring_only''::text))'::text),
+          ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_update'::name, 'w'::"char", 'true'::text, '((owner_id = ANY (ARRAY[''ralph-responder''::text, ''dorax''::text])) AND (activation_mode = ''monitoring_only''::text))'::text),
+          -- Permit only the deployed #1584 predecessor so this dependent
+          -- migration can reconcile it; all other policy drift still fails.
           ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_insert'::name, 'a'::"char", ''::text, '((owner_id = ''ralph-responder''::text) AND (activation_mode = ''monitoring_only''::text))'::text),
           ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_update'::name, 'w'::"char", 'true'::text, '((owner_id = ''ralph-responder''::text) AND (activation_mode = ''monitoring_only''::text))'::text),
           ('public.incidents'::regclass, 'ralph_responder_incidents_buzz_insert'::name, 'a'::"char", ''::text, '(activation_mode = ''monitoring_only''::text)'::text),
@@ -118,6 +122,39 @@ BEGIN
       )
   ) THEN
     RAISE EXCEPTION 'existing same-name responder Buzz policy does not match the exact contract';
+  END IF;
+END
+$$;
+
+-- Reconcile the sole approved legacy lease policies even when this dependent
+-- migration is the one reapplied in production.  We alter only responder-owned
+-- policies already admitted by the allowlist above; conflicting same-name
+-- policies for another role are left intact and fail closed below.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = 'public.incident_ownership_leases'::regclass AND polname = 'ralph_responder_leases_insert' AND polroles = ARRAY['ralph_responder'::regrole]::oid[]) THEN
+    ALTER POLICY ralph_responder_leases_insert ON public.incident_ownership_leases
+      WITH CHECK (owner_id IN ('ralph-responder', 'dorax') AND activation_mode = 'monitoring_only');
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = 'public.incident_ownership_leases'::regclass AND polname = 'ralph_responder_leases_update' AND polroles = ARRAY['ralph_responder'::regrole]::oid[]) THEN
+    ALTER POLICY ralph_responder_leases_update ON public.incident_ownership_leases
+      USING (true) WITH CHECK (owner_id IN ('ralph-responder', 'dorax') AND activation_mode = 'monitoring_only');
+  END IF;
+  IF EXISTS (
+    SELECT 1
+    FROM (VALUES
+      ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_insert'::name, 'a'::"char", ''::text, '((owner_id = ANY (ARRAY[''ralph-responder''::text, ''dorax''::text])) AND (activation_mode = ''monitoring_only''::text))'::text),
+      ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_update'::name, 'w'::"char", 'true'::text, '((owner_id = ANY (ARRAY[''ralph-responder''::text, ''dorax''::text])) AND (activation_mode = ''monitoring_only''::text))'::text)
+    ) AS expected(relid, policy_name, policy_command, using_expression, check_expression)
+    WHERE NOT EXISTS (
+      SELECT 1 FROM pg_policy p
+      WHERE (p.polrelid, p.polname, p.polcmd, p.polpermissive, p.polroles)
+          = (expected.relid, expected.policy_name, expected.policy_command, true, ARRAY['ralph_responder'::regrole]::oid[])
+        AND COALESCE(pg_get_expr(p.polqual, p.polrelid), '') = expected.using_expression
+        AND COALESCE(pg_get_expr(p.polwithcheck, p.polrelid), '') = expected.check_expression
+    )
+  ) THEN
+    RAISE EXCEPTION 'ralph_responder lease policies do not match the final two-owner monitoring-only contract';
   END IF;
 END
 $$;

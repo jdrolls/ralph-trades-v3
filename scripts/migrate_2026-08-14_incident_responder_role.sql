@@ -211,6 +211,10 @@ BEGIN
           ('public.incidents'::regclass, 'ralph_responder_incidents_select'::name, 'r'::"char", 'true'::text, ''::text),
           ('public.incidents'::regclass, 'ralph_responder_incidents_lock_only'::name, 'w'::"char", 'true'::text, 'false'::text),
           ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_select'::name, 'r'::"char", 'true'::text, ''::text),
+          ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_insert'::name, 'a'::"char", ''::text, '((owner_id = ANY (ARRAY[''ralph-responder''::text, ''dorax''::text])) AND (activation_mode = ''monitoring_only''::text))'::text),
+          ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_update'::name, 'w'::"char", 'true'::text, '((owner_id = ANY (ARRAY[''ralph-responder''::text, ''dorax''::text])) AND (activation_mode = ''monitoring_only''::text))'::text),
+          -- The deployed #1584 shape is the sole approved predecessor.  It is
+          -- accepted only here so this migration can upgrade it in place.
           ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_insert'::name, 'a'::"char", ''::text, '((owner_id = ''ralph-responder''::text) AND (activation_mode = ''monitoring_only''::text))'::text),
           ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_update'::name, 'w'::"char", 'true'::text, '((owner_id = ''ralph-responder''::text) AND (activation_mode = ''monitoring_only''::text))'::text)
         ) AS expected(relid, policy_name, policy_command, using_expression, check_expression)
@@ -343,11 +347,43 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = 'public.incident_ownership_leases'::regclass AND polname = 'ralph_responder_leases_select') THEN
     CREATE POLICY ralph_responder_leases_select ON public.incident_ownership_leases FOR SELECT TO ralph_responder USING (true);
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = 'public.incident_ownership_leases'::regclass AND polname = 'ralph_responder_leases_insert') THEN
-    CREATE POLICY ralph_responder_leases_insert ON public.incident_ownership_leases FOR INSERT TO ralph_responder WITH CHECK (owner_id = 'ralph-responder' AND activation_mode = 'monitoring_only');
+  -- Upgrade only the known exact #1584 predecessor.  The preceding policy
+  -- allowlist rejects any other responder-owned shape; a same-name policy for
+  -- another role remains untouched and causes CREATE POLICY to fail closed.
+  IF EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = 'public.incident_ownership_leases'::regclass AND polname = 'ralph_responder_leases_insert' AND polroles = ARRAY['ralph_responder'::regrole]::oid[]) THEN
+    ALTER POLICY ralph_responder_leases_insert ON public.incident_ownership_leases
+      WITH CHECK (owner_id IN ('ralph-responder', 'dorax') AND activation_mode = 'monitoring_only');
+  ELSE
+    CREATE POLICY ralph_responder_leases_insert ON public.incident_ownership_leases FOR INSERT TO ralph_responder WITH CHECK (owner_id IN ('ralph-responder', 'dorax') AND activation_mode = 'monitoring_only');
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = 'public.incident_ownership_leases'::regclass AND polname = 'ralph_responder_leases_update') THEN
-    CREATE POLICY ralph_responder_leases_update ON public.incident_ownership_leases FOR UPDATE TO ralph_responder USING (true) WITH CHECK (owner_id = 'ralph-responder' AND activation_mode = 'monitoring_only');
+  IF EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = 'public.incident_ownership_leases'::regclass AND polname = 'ralph_responder_leases_update' AND polroles = ARRAY['ralph_responder'::regrole]::oid[]) THEN
+    ALTER POLICY ralph_responder_leases_update ON public.incident_ownership_leases
+      USING (true) WITH CHECK (owner_id IN ('ralph-responder', 'dorax') AND activation_mode = 'monitoring_only');
+  ELSE
+    CREATE POLICY ralph_responder_leases_update ON public.incident_ownership_leases FOR UPDATE TO ralph_responder USING (true) WITH CHECK (owner_id IN ('ralph-responder', 'dorax') AND activation_mode = 'monitoring_only');
+  END IF;
+END
+$$;
+
+-- Re-assert the final shape after the only permitted legacy transition.  A
+-- repeat apply therefore cannot leave the one-owner predecessor installed.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM (VALUES
+      ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_insert'::name, 'a'::"char", ''::text, '((owner_id = ANY (ARRAY[''ralph-responder''::text, ''dorax''::text])) AND (activation_mode = ''monitoring_only''::text))'::text),
+      ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_update'::name, 'w'::"char", 'true'::text, '((owner_id = ANY (ARRAY[''ralph-responder''::text, ''dorax''::text])) AND (activation_mode = ''monitoring_only''::text))'::text)
+    ) AS expected(relid, policy_name, policy_command, using_expression, check_expression)
+    WHERE NOT EXISTS (
+      SELECT 1 FROM pg_policy p
+      WHERE (p.polrelid, p.polname, p.polcmd, p.polpermissive, p.polroles)
+          = (expected.relid, expected.policy_name, expected.policy_command, true, ARRAY['ralph_responder'::regrole]::oid[])
+        AND COALESCE(pg_get_expr(p.polqual, p.polrelid), '') = expected.using_expression
+        AND COALESCE(pg_get_expr(p.polwithcheck, p.polrelid), '') = expected.check_expression
+    )
+  ) THEN
+    RAISE EXCEPTION 'ralph_responder lease policies do not match the final two-owner monitoring-only contract';
   END IF;
 END
 $$;

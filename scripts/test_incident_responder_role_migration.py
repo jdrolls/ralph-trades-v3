@@ -108,28 +108,64 @@ def assert_sql(container: str, sql: str, expected: str) -> None:
         raise AssertionError(f"query mismatch: got={result.stdout!r} stderr={result.stderr!r} expected={expected!r}")
 
 
-def coordinator_probe(incident_id: str, password: str, port: int) -> None:
-    """Run acquire, renew, and release through the production coordinator."""
+def assert_final_lease_policies(container: str) -> None:
+    """Require exactly the two code-owned monitoring lease owners in RLS."""
+    assert_sql(
+        container,
+        """
+        WITH expected(relid, policy_name, policy_command, using_expression, check_expression) AS (
+          VALUES
+            ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_insert'::name, 'a'::"char", ''::text, '((owner_id = ANY (ARRAY[''ralph-responder''::text, ''dorax''::text])) AND (activation_mode = ''monitoring_only''::text))'::text),
+            ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_update'::name, 'w'::"char", 'true'::text, '((owner_id = ANY (ARRAY[''ralph-responder''::text, ''dorax''::text])) AND (activation_mode = ''monitoring_only''::text))'::text)
+        ), actual(relid, policy_name, policy_command, using_expression, check_expression) AS (
+          SELECT p.polrelid, p.polname, p.polcmd,
+                 COALESCE(pg_get_expr(p.polqual, p.polrelid), ''),
+                 COALESCE(pg_get_expr(p.polwithcheck, p.polrelid), '')
+          FROM pg_policy p
+          JOIN expected e ON (p.polrelid, p.polname) = (e.relid, e.policy_name)
+          WHERE p.polpermissive AND p.polroles = ARRAY['ralph_responder'::regrole]::oid[]
+        )
+        SELECT NOT EXISTS (
+          (SELECT * FROM expected EXCEPT SELECT * FROM actual)
+          UNION ALL
+          (SELECT * FROM actual EXCEPT SELECT * FROM expected)
+        );
+        """,
+        "t",
+    )
+
+
+def coordinator_probe(container: str, incident_id: str, password: str, port: int) -> None:
+    """Prove Ralph-to-DoraX takeover through the restricted production path."""
     target_name = str(SCRIPTS)
-    program = f"""
+
+    def claim(owner: str, expected: str) -> str:
+        program = f"""
 import sys
 sys.path.insert(0, {target_name!r})
 import psycopg2
 from incident_lease import IncidentLeaseCoordinator
-ndef = lambda: psycopg2.connect(host='127.0.0.1', port={port!r}, dbname='ralph', user='ralph_responder', password={password!r})
-c = IncidentLeaseCoordinator(ndef)
-a = c.acquire({incident_id!r}, 'ralph-responder', 30)
-assert a.disposition.value == 'acquired' and a.lease
-b = c.acquire({incident_id!r}, 'ralph-responder', 30)
-assert b.disposition.value == 'renewed' and b.lease and b.lease.lease_id == a.lease.lease_id
-r = c.release({incident_id!r}, str(a.lease.lease_id), 'ralph-responder')
-assert r.disposition.value == 'released'
-print('coordinator-ok')
+connect = lambda: psycopg2.connect(host='127.0.0.1', port={port!r}, dbname='ralph', user='ralph_responder', password={password!r})
+result = IncidentLeaseCoordinator(connect).acquire({incident_id!r}, {owner!r}, 30)
+assert result.disposition.value == {expected!r} and result.lease
+print(result.lease.lease_id)
 """
-    env = os.environ | {"PGPASSWORD": password}
-    result = subprocess.run([sys.executable, "-c", program], env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-    if result.returncode or result.stdout.strip() != "coordinator-ok":
-        raise AssertionError(f"real coordinator failed: {result.stderr.strip()} {result.stdout!r}")
+        # This production-path DML phase is preceded by the owned target probe.
+        target(container)
+        result = subprocess.run([sys.executable, "-c", program], env=os.environ | {"PGPASSWORD": password}, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if result.returncode:
+            raise AssertionError(f"{owner} lease claim failed: {result.stderr.strip()} {result.stdout!r}")
+        return result.stdout.strip()
+
+    ralph_lease_id = claim("ralph-responder", "acquired")
+    # Set the lease to PostgreSQL's exact wall-clock boundary.  ``write`` logs
+    # and verifies the owned target immediately before this fixture mutation.
+    write(container, f"UPDATE incident_ownership_leases SET expires_at=clock_timestamp() WHERE lease_id='{ralph_lease_id}';")
+    dorax_lease_id = claim("dorax", "acquired")
+    if dorax_lease_id == ralph_lease_id:
+        raise AssertionError("DoraX takeover reused Ralph's expired lease")
+    assert_sql(container, f"SELECT count(*) FROM incident_ownership_leases WHERE incident_id='{incident_id}' AND lease_state='active';", "1")
+    assert_sql(container, f"SELECT owner_id || '|' || lease_state FROM incident_ownership_leases WHERE lease_id='{ralph_lease_id}';", "ralph-responder|expired")
 
 
 def main() -> int:
@@ -199,10 +235,20 @@ def main() -> int:
         first = psql(container, migration, environment={"RALPH_RESPONDER_POSTGRES_PASSWORD": password})
         if first.returncode:
             raise AssertionError(f"migration apply failed: {first.stderr.strip()}")
+        assert_final_lease_policies(container)
+        # Reproduce only the deployed exact predecessor, then require the
+        # migration to reconcile it rather than accepting it indefinitely.
+        write(container, "ALTER POLICY ralph_responder_leases_insert ON incident_ownership_leases WITH CHECK (owner_id = 'ralph-responder' AND activation_mode = 'monitoring_only'); ALTER POLICY ralph_responder_leases_update ON incident_ownership_leases WITH CHECK (owner_id = 'ralph-responder' AND activation_mode = 'monitoring_only');")
+        target(container)
+        upgraded = psql(container, migration, environment={"RALPH_RESPONDER_POSTGRES_PASSWORD": password})
+        if upgraded.returncode:
+            raise AssertionError(f"legacy lease policy upgrade failed: {upgraded.stderr.strip()}")
+        assert_final_lease_policies(container)
         target(container)
         second = psql(container, migration, environment={"RALPH_RESPONDER_POSTGRES_PASSWORD": password})
         if second.returncode:
             raise AssertionError(f"idempotent migration apply failed: {second.stderr.strip()}")
+        assert_final_lease_policies(container)
 
         # The normal PostgreSQL PUBLIC EXECUTE default remains usable for an
         # invoker routine, while a PUBLIC-revoked definer routine cannot be
@@ -259,8 +305,26 @@ def main() -> int:
         must_fail(container, "TRUNCATE incident_ownership_leases;")
         must_fail(container, f"INSERT INTO incident_ownership_leases (lease_id,incident_id,owner_id,expires_at,activation_mode) VALUES ('20000000-0000-4000-8000-000000001584','{incident_id}','spoofed-owner',now()+interval '1 minute','monitoring_only');")
         must_fail(container, f"INSERT INTO incident_ownership_leases (lease_id,incident_id,owner_id,expires_at,activation_mode) VALUES ('30000000-0000-4000-8000-000000001584','{incident_id}','ralph-responder',now()+interval '1 minute','execute');")
+        coordinator_probe(container, incident_id, password, port)
+
+        # Only the documented one-owner predecessor may be reconciled.  Any
+        # other same-name lease predicate must abort a repeat apply unchanged.
+        write(container, "ALTER POLICY ralph_responder_leases_insert ON incident_ownership_leases WITH CHECK (owner_id = 'arbitrary-owner' AND activation_mode = 'monitoring_only');")
         target(container)
-        coordinator_probe(incident_id, password, port)
+        lease_policy_drift = psql(container, migration, environment={"RALPH_RESPONDER_POSTGRES_PASSWORD": password})
+        if lease_policy_drift.returncode == 0:
+            raise AssertionError("migration accepted arbitrary same-name lease policy drift")
+        write(container, "ALTER POLICY ralph_responder_leases_insert ON incident_ownership_leases WITH CHECK (owner_id IN ('ralph-responder', 'dorax') AND activation_mode = 'monitoring_only');")
+        assert_final_lease_policies(container)
+        # A same-name policy bound to another role must also fail, rather than
+        # being retargeted or overwritten during reconciliation.
+        write(container, "ALTER POLICY ralph_responder_leases_insert ON incident_ownership_leases TO ralph;")
+        target(container)
+        foreign_role_policy = psql(container, migration, environment={"RALPH_RESPONDER_POSTGRES_PASSWORD": password})
+        if foreign_role_policy.returncode == 0:
+            raise AssertionError("migration accepted a same-name lease policy for another role")
+        write(container, "ALTER POLICY ralph_responder_leases_insert ON incident_ownership_leases TO ralph_responder;")
+        assert_final_lease_policies(container)
 
         # A policy with an expected name but a permissive UPDATE check is a
         # real responder capability and must not be accepted on re-apply.
@@ -286,7 +350,7 @@ def main() -> int:
         drift = psql(container, migration, environment={"RALPH_RESPONDER_POSTGRES_PASSWORD": password})
         if drift.returncode == 0:
             raise AssertionError("migration accepted broad pre-existing responder drift")
-        print("[PASS] responder role attributes, exact privileges, row lock/mutation denial, RLS ownership, real lease coordinator, idempotency, and broad-drift rejection verified")
+        print("[PASS] responder role attributes, exact privileges, Ralph-to-DoraX exact-expiry takeover, single active lease, RLS ownership, idempotency, and drift rejection verified")
         return 0
     except AssertionError as exc:
         print(f"[FAIL] {exc}")
