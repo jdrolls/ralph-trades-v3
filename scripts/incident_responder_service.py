@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -297,15 +299,38 @@ def _print_payload(payload: dict[str, Any]) -> None:
 
 
 def _provider_available_from_environment() -> bool | None:
-    """Accept only an explicit provider health signal; absent is fail-closed evidence."""
-    import os
-
-    value = os.environ.get("RALPH_RESPONDER_PROVIDER_AVAILABLE")
-    if value == "1":
-        return True
-    if value == "0":
-        return False
-    return None
+    """Read one bounded owner-only host-local provider state; failure is unknown."""
+    path = os.environ.get("RALPH_RESPONDER_PROVIDER_STATE_FILE", "")
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return None
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) & 0o077
+        ):
+            return None
+        raw = os.read(descriptor, 65)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    if not raw or len(raw) > 64:
+        return None
+    try:
+        value = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None
+    return {
+        "available": True,
+        "unavailable": False,
+        "unknown": None,
+    }.get(value)
 
 
 def main(

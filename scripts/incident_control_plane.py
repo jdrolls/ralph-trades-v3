@@ -18,7 +18,12 @@ from typing import Any
 
 from incident_buzz_consumer import BuzzConsumerConfig, BuzzConsumerReport, _page
 from incident_containment_watchdog import WouldContainDecision, run as run_containment
-from incident_dorax_failover import DoraXEscalationRequest, DoraXFailoverEvidence, coordinate_dorax_failover
+from incident_dorax_failover import (
+    DORAX_OWNER_ID,
+    DoraXEscalationRequest,
+    DoraXFailoverEvidence,
+    coordinate_dorax_failover,
+)
 from incident_lease import IncidentLeaseCoordinator
 
 ACTIVATION_MODE = "monitoring_only"
@@ -28,6 +33,7 @@ _PAUSE = "RALPH_RESPONDER_PAUSE_V1"
 _RESUME = "RALPH_RESPONDER_RESUME_V1"
 _REQUIRED_CONFIG = frozenset({
     "RALPH_RESPONDER_PUBKEY",
+    "RALPH_ALERT_AUTHOR_PUBKEY",
     "RALPH_DORAX_PUBKEY",
     "RALPH_OWNER_PUBKEY",
     "RALPH_RESPONDER_HOST_KILL_SWITCH",
@@ -46,6 +52,7 @@ class ControlPlaneStateError(RuntimeError):
 @dataclass(frozen=True)
 class ControlPlaneConfig:
     responder_pubkey: str
+    alert_author_pubkey: str
     dorax_pubkey: str
     owner_pubkey: str
     host_kill_switch: str
@@ -94,7 +101,11 @@ class ControlPlaneEvidence:
                 "rejected_count": self.buzz.rejected_count,
                 "would_execute": False,
             },
-            "containment": [decision.as_evidence() for decision in self.containment],
+            "containment": {
+                "decisions": [decision.as_evidence() for decision in self.containment],
+                "projection": "deterministic_monitoring_only",
+                "would_execute": False,
+            },
             "pause": self.pause.as_dict(),
             "provider_available": self.provider_available,
             "provider_state": self.provider_state,
@@ -155,13 +166,16 @@ def load_control_plane_config(environ: Mapping[str, str] | None = None) -> Contr
     if set(values) != _REQUIRED_CONFIG:
         raise ControlPlaneConfigurationError("control-plane config is incomplete or over-permissive")
     responder = values["RALPH_RESPONDER_PUBKEY"]
+    alert_author = values["RALPH_ALERT_AUTHOR_PUBKEY"]
     dorax = values["RALPH_DORAX_PUBKEY"]
     owner = values["RALPH_OWNER_PUBKEY"]
-    if not all(_valid_pubkey(key) for key in (responder, dorax, owner)):
+    if not all(_valid_pubkey(key) for key in (responder, alert_author, dorax, owner)):
         raise ControlPlaneConfigurationError("control-plane public key is invalid")
-    if len({responder, dorax, owner}) != 3:
+    if len({responder, alert_author, dorax, owner}) != 4:
         raise ControlPlaneConfigurationError("control-plane identities must be distinct")
-    return ControlPlaneConfig(responder, dorax, owner, values["RALPH_RESPONDER_HOST_KILL_SWITCH"])
+    return ControlPlaneConfig(
+        responder, alert_author, dorax, owner, values["RALPH_RESPONDER_HOST_KILL_SWITCH"],
+    )
 
 
 def _host_pause(path: str) -> tuple[bool, str]:
@@ -227,12 +241,13 @@ class MonitoringControlPlane:
     ) -> DoraXFailoverEvidence:
         """Bind configured exact identities before the existing inert failover contract."""
         if type(request) is not DoraXEscalationRequest:
-            return coordinate_dorax_failover(IncidentLeaseCoordinator(self._connection_factory), request, clock=clock)
-        bound = DoraXEscalationRequest(
-            request.event, request.proposal, self._config.responder_pubkey,
-            self._config.dorax_pubkey, request.ttl_seconds,
-            request.expected_alert_thread_event_id,
-            request.completed_step_idempotency_keys, request.containment_evidence,
+            return DoraXFailoverEvidence(
+                ACTIVATION_MODE, DORAX_OWNER_ID, None, None, None, None, None,
+                False, False, None, None, None, False, "invalid_escalation_request", None,
+            )
+        bound = request.bind_trusted_identities(
+            self._config.responder_pubkey,
+            self._config.dorax_pubkey,
         )
         return coordinate_dorax_failover(IncidentLeaseCoordinator(self._connection_factory), bound, clock=clock)
 
@@ -248,8 +263,8 @@ class MonitoringControlPlane:
         now: Callable[[], float],
     ) -> ControlPlaneEvidence:
         """Keep intake/evidence/containment live even when paused or unavailable."""
-        if buzz_config.trusted_author != self._config.responder_pubkey:
-            raise ControlPlaneStateError("responder Buzz trust binding mismatch")
+        if buzz_config.trusted_author != self._config.alert_author_pubkey:
+            raise ControlPlaneStateError("alert-author Buzz trust binding mismatch")
         owner_paused, owner_state = read_owner_pause_state(buzz_config, self._config.owner_pubkey, now=now)
         host_paused, host_state = _host_pause(self._config.host_kill_switch)
         pause = PauseState(owner_paused, host_paused, owner_state, host_state)
@@ -260,7 +275,7 @@ class MonitoringControlPlane:
         cycles = tuple(run_responder(self._connection_factory, limit, ttl_seconds))
         provider_state = (
             "provider_available" if provider_available is True else
-            "provider_unavailable" if provider_available is False else "provider_state_missing"
+            "provider_unavailable" if provider_available is False else "provider_unknown"
         )
         return ControlPlaneEvidence(
             ACTIVATION_MODE, buzz, containment, pause, provider_available,

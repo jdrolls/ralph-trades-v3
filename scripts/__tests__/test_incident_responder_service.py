@@ -196,6 +196,29 @@ def test_cli_emits_bounded_monitoring_only_control_plane_journal_evidence(monkey
     assert json.loads(capsys.readouterr().out) == {"activation_mode": "monitoring_only", "would_execute": False}
 
 
+@pytest.mark.parametrize(
+    ("contents", "expected"),
+    (("available\n", True), ("unavailable\n", False), ("unknown\n", None), ("invalid\n", None)),
+)
+def test_provider_state_is_exact_bounded_owner_only_host_local_evidence(tmp_path, monkeypatch, contents, expected):
+    state = tmp_path / "provider-state"
+    state.write_text(contents)
+    state.chmod(0o600)
+    monkeypatch.setenv("RALPH_RESPONDER_PROVIDER_STATE_FILE", str(state))
+
+    assert service._provider_available_from_environment() is expected
+
+    state.chmod(0o644)
+    assert service._provider_available_from_environment() is None
+
+
+def test_provider_state_absence_is_unknown_without_a_hard_coded_outage(monkeypatch):
+    monkeypatch.delenv("RALPH_RESPONDER_PROVIDER_STATE_FILE", raising=False)
+    monkeypatch.setenv("RALPH_RESPONDER_PROVIDER_AVAILABLE", "0")
+
+    assert service._provider_available_from_environment() is None
+
+
 def test_cli_database_failure_never_becomes_an_empty_success(monkeypatch, capsys):
     class FailingControlPlane:
         def __init__(self, _factory, _config):
@@ -292,7 +315,7 @@ def test_runner_has_only_database_and_coordination_capabilities():
         elif isinstance(node, ast.ImportFrom):
             imports.add((node.module or "").split(".")[0])
     assert imports <= {
-        "__future__", "argparse", "json", "uuid", "dataclasses", "datetime", "typing", "os", "psycopg2",
+        "__future__", "argparse", "json", "uuid", "dataclasses", "datetime", "typing", "os", "stat", "psycopg2",
         "incident_buzz_consumer", "incident_buzz_intake", "incident_observer", "incident_lease", "incident_remediation", "incident_responder", "incident_control_plane",
     }
     forbidden = {

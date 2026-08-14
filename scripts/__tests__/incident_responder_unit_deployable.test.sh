@@ -58,7 +58,10 @@ fi
 grep -Fqx 'Environment=RALPH_RESPONDER_OWNER_ID=ralph-responder' "$SERVICE" || fail "service must declare exact responder identity"
 grep -Fqx 'Environment=RALPH_RESPONDER_BUZZ_ENV=%h/live/ralph-trades-v3/engine/.incident-responder-buzz.env' "$SERVICE" || fail "service must use the dedicated responder-only Buzz config"
 grep -Fqx 'Environment=RALPH_INCIDENT_CONTROL_ENV=%h/live/ralph-trades-v3/engine/.incident-control-plane.env' "$SERVICE" || fail "service must require the dedicated mode-0600 control-plane config"
-grep -Fqx 'Environment=RALPH_RESPONDER_PROVIDER_AVAILABLE=0' "$SERVICE" || fail "service must make provider outage an explicit monitoring-only state"
+grep -Fqx 'Environment=RALPH_RESPONDER_PROVIDER_STATE_FILE=%h/live/ralph-trades-v3/engine/.incident-responder-provider-state' "$SERVICE" || fail "service must read a host-local provider-state file each cycle"
+if grep -q '^Environment=RALPH_RESPONDER_PROVIDER_AVAILABLE=' "$SERVICE"; then
+    fail "service must not hard-code provider availability"
+fi
 grep -Fqx 'ExecStart=/usr/bin/flock -n %t/ralph-incident-responder.lock %h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/incident_responder_service.py --limit 100 --ttl-seconds 30' "$SERVICE" || fail "service must invoke only the bounded monitoring-only responder CLI"
 if grep -Eq '^ExecStart=.*--(apply|execute|live)([ =]|$)' "$SERVICE"; then
     fail "service must not request action-capable mode"

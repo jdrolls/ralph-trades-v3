@@ -12,8 +12,9 @@ from provision_incident_control_plane import main  # noqa: E402
 
 
 RESPONDER = "a" * 64
-DORAX = "b" * 64
-OWNER = "c" * 64
+ALERT_AUTHOR = "b" * 64
+DORAX = "c" * 64
+OWNER = "d" * 64
 
 
 def test_provisioner_derives_and_reports_only_public_keys(tmp_path, capsys):
@@ -31,11 +32,40 @@ def test_provisioner_derives_and_reports_only_public_keys(tmp_path, capsys):
     assert main([
         "--config", str(config), "--responder-key-file", str(key),
         "--derive-pubkey-command", f"{derive} --key-file {{key_file}}",
-        "--dorax-pubkey", DORAX, "--owner-pubkey", OWNER,
+        "--alert-author-pubkey", ALERT_AUTHOR, "--dorax-pubkey", DORAX, "--owner-pubkey", OWNER,
         "--host-kill-switch", str(switch),
     ]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload == {"dorax_pubkey": DORAX, "owner_pubkey": OWNER, "responder_pubkey": RESPONDER, "valid": True}
+    assert payload == {
+        "alert_author_pubkey": ALERT_AUTHOR,
+        "dorax_pubkey": DORAX,
+        "dorax_runtime_contract_check": {
+            "expected_active_state": "active",
+            "expected_execstart_argv": [
+                "--respond-to", "allowlist", "--respond-to-allowlist", RESPONDER,
+            ],
+            "live_verified": False,
+            "mention_required": True,
+            "original_thread_binding": {
+                "check": "ralph_pure_contract",
+                "systemd_surface": None,
+            },
+            "public_key_source": {
+                "expected_value": DORAX,
+                "field": "BUZZ_AGENT_PUBKEY",
+                "owner_only": True,
+                "path": "/var/lib/buzz-agents/dorax/agent.env",
+            },
+            "systemd_show_command": [
+                "/usr/bin/systemctl", "show", "buzz-agent-dorax.service",
+                "--property=ActiveState", "--property=ExecStart", "--value",
+            ],
+            "systemd_unit": "buzz-agent-dorax.service",
+        },
+        "owner_pubkey": OWNER,
+        "responder_pubkey": RESPONDER,
+        "valid": True,
+    }
     assert stat.S_IMODE(config.stat().st_mode) == 0o600
     assert "not-to-be-exposed" not in config.read_text()
 
@@ -52,7 +82,7 @@ def test_provisioner_rejects_insecure_key_without_reading_it(tmp_path, capsys):
     derive.chmod(0o700)
     assert main([
         "--config", str(tmp_path / "control.env"), "--responder-key-file", str(key),
-        "--derive-pubkey-command", str(derive), "--dorax-pubkey", DORAX,
+        "--derive-pubkey-command", str(derive), "--alert-author-pubkey", ALERT_AUTHOR, "--dorax-pubkey", DORAX,
         "--owner-pubkey", OWNER, "--host-kill-switch", str(tmp_path / "kill"),
     ]) == 2
     assert "private" not in capsys.readouterr().out
