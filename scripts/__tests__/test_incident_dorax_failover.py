@@ -25,8 +25,9 @@ from incident_remediation import RemediationRequest, dispatch_remediation  # noq
 MODULE = SCRIPTS / "incident_dorax_failover.py"
 NOW = datetime(2026, 8, 14, tzinfo=timezone.utc)
 EXPIRY = datetime(2026, 8, 15, tzinfo=timezone.utc)
-RESPONDER_PUBKEY = "ralph-responder-pubkey"
-DORAX_PUBKEY = "dorax-pubkey"
+RESPONDER_PUBKEY = "a" * 64
+DORAX_PUBKEY = "b" * 64
+ALERT_THREAD_EVENT_ID = "c" * 64
 
 
 def proposal_for_event():
@@ -43,17 +44,21 @@ def proposal_for_event():
 
 def valid_event(proposal_incident_id, proposal, **changes):
     event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "dorax-failover-event"))
-    author = changes.pop("author_pubkey", RESPONDER_PUBKEY)
-    target = changes.pop("target_pubkey", DORAX_PUBKEY)
     event = {
         "event_version": ESCALATION_EVENT_VERSION,
         "event_id": event_id,
         "incident_id": proposal_incident_id,
-        "author_pubkey": author,
-        "target_pubkey": target,
+        "alert_thread_event_id": ALERT_THREAD_EVENT_ID,
+        "author_pubkey": RESPONDER_PUBKEY,
+        "target_pubkey": DORAX_PUBKEY,
         "proposal_idempotency_key": proposal.idempotency_key,
         "escalation_idempotency_key": derive_escalation_idempotency_key(
-            event_id, proposal_incident_id, proposal.idempotency_key, author, target,
+            event_id,
+            proposal_incident_id,
+            ALERT_THREAD_EVENT_ID,
+            proposal.idempotency_key,
+            RESPONDER_PUBKEY,
+            DORAX_PUBKEY,
         ),
     }
     event.update(changes)
@@ -69,6 +74,8 @@ def valid_request(**changes):
         changes.pop("trusted_responder_pubkey", RESPONDER_PUBKEY),
         changes.pop("trusted_dorax_pubkey", DORAX_PUBKEY),
         changes.pop("ttl_seconds", 30),
+        changes.pop("expected_alert_thread_event_id", ALERT_THREAD_EVENT_ID),
+        changes.pop("completed_step_idempotency_keys", ()),
     )
 
 
@@ -158,8 +165,8 @@ def test_malformed_claim_evidence_and_lease_exception_fail_closed():
 
 
 @pytest.mark.parametrize("event_change, reason, auth, mention", [
-    ({"author_pubkey": "other-responder"}, "unauthenticated_author", False, True),
-    ({"target_pubkey": "other-dorax"}, "invalid_dorax_mention", True, False),
+    ({"author_pubkey": "d" * 64}, "unauthenticated_author", False, True),
+    ({"target_pubkey": "e" * 64}, "invalid_dorax_mention", True, False),
 ])
 def test_wrong_authenticated_identity_or_mention_is_denied_before_lease(event_change, reason, auth, mention):
     incident_id, proposal = proposal_for_event()
@@ -187,6 +194,43 @@ def test_missing_or_malformed_explicit_mention_is_denied_before_lease(mutate):
     evidence = coordinate(lease, valid_request(event=event))
 
     assert evidence.denial_reason == "invalid_escalation_event"
+    assert lease.calls == []
+
+
+@pytest.mark.parametrize("event_field", ["author_pubkey", "target_pubkey"])
+@pytest.mark.parametrize("bad_pubkey", [
+    "A" * 64,
+    "a" * 63,
+    "g" * 64,
+    "é" * 64,
+])
+def test_noncanonical_buzz_event_pubkeys_are_denied_before_lease(event_field, bad_pubkey):
+    incident_id, proposal = proposal_for_event()
+    lease = RecordingLeaseCapability()
+    evidence = coordinate(
+        lease,
+        valid_request(event=valid_event(incident_id, proposal, **{event_field: bad_pubkey})),
+    )
+
+    assert evidence.denial_reason == "invalid_escalation_event"
+    assert lease.calls == []
+
+
+@pytest.mark.parametrize("trusted_field", [
+    "trusted_responder_pubkey",
+    "trusted_dorax_pubkey",
+])
+@pytest.mark.parametrize("bad_pubkey", [
+    "A" * 64,
+    "a" * 63,
+    "g" * 64,
+    "é" * 64,
+])
+def test_noncanonical_trusted_buzz_pubkeys_are_denied_before_lease(trusted_field, bad_pubkey):
+    lease = RecordingLeaseCapability()
+    evidence = coordinate(lease, valid_request(**{trusted_field: bad_pubkey}))
+
+    assert evidence.denial_reason == "invalid_trusted_identity"
     assert lease.calls == []
 
 
@@ -228,6 +272,8 @@ def test_invalid_idempotency_identifiers_are_not_echoed_or_leased(identifier, at
 @pytest.mark.parametrize("mutate", [
     lambda event: event.update(event_version="dorax-escalation-v2"),
     lambda event: event.update(extra="no prose"),
+    lambda event: event.pop("alert_thread_event_id"),
+    lambda event: event.update(alert_thread_event_id="A" * 64),
     lambda event: event.pop("event_id"),
     lambda event: event.update(event_id="not-a-uuid"),
     lambda event: event.update(incident_id=str(uuid.uuid4()).upper()),
@@ -242,6 +288,44 @@ def test_closed_event_shape_and_canonical_uuid_requirements_fail_before_lease(mu
 
     assert evidence.denial_reason == "invalid_escalation_event"
     assert lease.calls == []
+
+
+@pytest.mark.parametrize("expected_thread", [
+    None,
+    "A" * 64,
+    "d" * 64,
+])
+def test_expected_alert_thread_identity_is_validated_and_bound_before_lease(expected_thread):
+    lease = RecordingLeaseCapability()
+    evidence = coordinate(
+        lease,
+        valid_request(expected_alert_thread_event_id=expected_thread),
+    )
+
+    expected_reason = (
+        "invalid_expected_alert_thread_event_id"
+        if expected_thread is None or expected_thread == "A" * 64
+        else "alert_thread_event_id_mismatch"
+    )
+    assert evidence.denial_reason == expected_reason
+    assert evidence.alert_thread_event_id == ALERT_THREAD_EVENT_ID
+    assert lease.calls == []
+
+
+def test_alert_thread_identity_changes_escalation_idempotency_key():
+    incident_id, proposal = proposal_for_event()
+    event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "dorax-failover-event"))
+
+    first = derive_escalation_idempotency_key(
+        event_id, incident_id, ALERT_THREAD_EVENT_ID, proposal.idempotency_key,
+        RESPONDER_PUBKEY, DORAX_PUBKEY,
+    )
+    second = derive_escalation_idempotency_key(
+        event_id, incident_id, "d" * 64, proposal.idempotency_key,
+        RESPONDER_PUBKEY, DORAX_PUBKEY,
+    )
+
+    assert first != second
 
 
 @pytest.mark.parametrize("event_change, reason", [
@@ -265,6 +349,60 @@ def test_invalid_ttl_never_invokes_lease_capability(ttl):
 
     assert evidence.denial_reason == "invalid_lease_request"
     assert lease.calls == []
+
+
+@pytest.mark.parametrize("history", [
+    None,
+    "not-a-sequence",
+    ("foreign-step-key",),
+])
+def test_malformed_or_unknown_completion_history_is_denied_before_lease(history):
+    lease = RecordingLeaseCapability()
+    evidence = coordinate(lease, valid_request(completed_step_idempotency_keys=history))
+
+    assert evidence.denial_reason == "invalid_completion_history"
+    assert lease.calls == []
+
+
+def test_duplicate_or_oversized_completion_history_is_denied_before_lease():
+    _incident_id, proposal = proposal_for_event()
+    key = proposal.steps[0].idempotency_key
+    oversized = tuple(step.idempotency_key for step in proposal.steps) + (key,)
+
+    for history in ((key, key), oversized):
+        lease = RecordingLeaseCapability()
+        evidence = coordinate(
+            lease,
+            valid_request(
+                proposal=proposal,
+                completed_step_idempotency_keys=history,
+            ),
+        )
+
+        assert evidence.denial_reason == "invalid_completion_history"
+        assert lease.calls == []
+
+
+def test_persisted_completed_step_history_reuses_authority_duplicate_denial():
+    _incident_id, proposal = proposal_for_event()
+    lease = RecordingLeaseCapability()
+    evidence = coordinate(
+        lease,
+        valid_request(
+            proposal=proposal,
+            completed_step_idempotency_keys=[proposal.steps[0].idempotency_key],
+        ),
+    )
+
+    assert lease.calls[0][1] == DORAX_OWNER_ID
+    assert evidence.responder_cycle is not None
+    completed_step, uncompleted_step = evidence.responder_cycle.steps[:2]
+    assert completed_step.denial_reason == "duplicate_destructive_action"
+    assert completed_step.would_authorize is False
+    assert completed_step.would_execute is False
+    assert uncompleted_step.denial_reason is None
+    assert uncompleted_step.would_authorize is True
+    assert uncompleted_step.would_execute is False
 
 
 def test_duplicate_event_has_stable_identity_and_same_lease_can_renew():
@@ -298,7 +436,7 @@ def test_evidence_is_immutable_bounded_and_json_serializable_without_event_prose
     assert "target_pubkey" not in rendered
     assert set(rendered) == {
         "activation_mode", "owner_id", "event_id", "incident_id",
-        "proposal_idempotency_key", "escalation_idempotency_key",
+        "alert_thread_event_id", "proposal_idempotency_key", "escalation_idempotency_key",
         "authentication_succeeded", "mention_succeeded", "lease_disposition",
         "lease_id", "lease_expires_at", "would_execute", "denial_reason",
         "responder_cycle",

@@ -19,17 +19,19 @@ from incident_responder import (
 
 DORAX_OWNER_ID = "dorax"
 ESCALATION_EVENT_VERSION = "dorax-escalation-v1"
-MAX_PUBKEY_LENGTH = 128
+BUZZ_IDENTITY_LENGTH = 64
 MAX_IDEMPOTENCY_KEY_LENGTH = 256
 _EVENT_FIELDS = frozenset({
     "event_version",
     "event_id",
     "incident_id",
+    "alert_thread_event_id",
     "author_pubkey",
     "target_pubkey",
     "proposal_idempotency_key",
     "escalation_idempotency_key",
 })
+_HEX_CHARACTERS = frozenset("0123456789abcdef")
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,17 @@ class DoraXEscalationRequest:
     trusted_responder_pubkey: Any
     trusted_dorax_pubkey: Any
     ttl_seconds: Any
+    expected_alert_thread_event_id: Any
+    completed_step_idempotency_keys: Any = ()
+
+    def __post_init__(self) -> None:
+        """Detach only the exact sequence types accepted as completion history."""
+        history = self.completed_step_idempotency_keys
+        object.__setattr__(
+            self,
+            "completed_step_idempotency_keys",
+            tuple(history) if type(history) in (tuple, list) else None,
+        )
 
 
 @dataclass(frozen=True)
@@ -51,6 +64,7 @@ class DoraXFailoverEvidence:
     owner_id: str
     event_id: str | None
     incident_id: str | None
+    alert_thread_event_id: str | None
     proposal_idempotency_key: str | None
     escalation_idempotency_key: str | None
     authentication_succeeded: bool
@@ -68,6 +82,7 @@ class DoraXFailoverEvidence:
             "owner_id": self.owner_id,
             "event_id": self.event_id,
             "incident_id": self.incident_id,
+            "alert_thread_event_id": self.alert_thread_event_id,
             "proposal_idempotency_key": self.proposal_idempotency_key,
             "escalation_idempotency_key": self.escalation_idempotency_key,
             "authentication_succeeded": self.authentication_succeeded,
@@ -92,13 +107,12 @@ def _canonical_uuid(value: Any) -> str | None:
         return None
 
 
-def _valid_pubkey(value: Any) -> bool:
-    """Accept only bounded, non-empty ASCII public-key identifiers."""
+def _valid_buzz_identity(value: Any) -> bool:
+    """Accept exactly the canonical lowercase hexadecimal Buzz identity shape."""
     return (
         type(value) is str
-        and 1 <= len(value) <= MAX_PUBKEY_LENGTH
-        and value.isascii()
-        and all(character.isalnum() or character in "._:-" for character in value)
+        and len(value) == BUZZ_IDENTITY_LENGTH
+        and all(character in _HEX_CHARACTERS for character in value)
     )
 
 
@@ -115,18 +129,30 @@ def _valid_idempotency_key(value: Any) -> bool:
 def derive_escalation_idempotency_key(
     event_id: str,
     incident_id: str,
+    alert_thread_event_id: str,
     proposal_idempotency_key: str,
     author_pubkey: str,
     target_pubkey: str,
 ) -> str:
     """Return the stable key for validated, canonical escalation fields."""
+    if _canonical_uuid(event_id) is None:
+        raise ValueError("invalid_event_id")
+    if _canonical_uuid(incident_id) is None:
+        raise ValueError("invalid_incident_id")
+    if not _valid_buzz_identity(alert_thread_event_id):
+        raise ValueError("invalid_alert_thread_event_id")
     if not _valid_idempotency_key(proposal_idempotency_key):
         raise ValueError("invalid_proposal_idempotency_key")
+    if not _valid_buzz_identity(author_pubkey):
+        raise ValueError("invalid_author_pubkey")
+    if not _valid_buzz_identity(target_pubkey):
+        raise ValueError("invalid_target_pubkey")
     material = "\x1f".join((
         ESCALATION_EVENT_VERSION,
         DORAX_OWNER_ID,
         event_id,
         incident_id,
+        alert_thread_event_id,
         proposal_idempotency_key,
         author_pubkey,
         target_pubkey,
@@ -139,18 +165,19 @@ def _invalid_evidence(
     *,
     event_id: str | None = None,
     incident_id: str | None = None,
+    alert_thread_event_id: str | None = None,
     proposal_key: str | None = None,
     escalation_key: str | None = None,
     authenticated: bool = False,
     mentioned: bool = False,
 ) -> DoraXFailoverEvidence:
     return DoraXFailoverEvidence(
-        ACTIVATION_MODE, DORAX_OWNER_ID, event_id, incident_id, proposal_key,
-        escalation_key, authenticated, mentioned, None, None, None, False, reason, None,
+        ACTIVATION_MODE, DORAX_OWNER_ID, event_id, incident_id, alert_thread_event_id,
+        proposal_key, escalation_key, authenticated, mentioned, None, None, None, False, reason, None,
     )
 
 
-def _event_identity(event: Any) -> tuple[str, str, str, str, str, str] | None:
+def _event_identity(event: Any) -> tuple[str, str, str, str, str, str, str] | None:
     """Validate the sole versioned event schema without interpreting prose."""
     if type(event) is not dict or frozenset(event) != _EVENT_FIELDS:
         return None
@@ -158,6 +185,7 @@ def _event_identity(event: Any) -> tuple[str, str, str, str, str, str] | None:
         return None
     event_id = _canonical_uuid(event["event_id"])
     incident_id = _canonical_uuid(event["incident_id"])
+    alert_thread_event_id = event["alert_thread_event_id"]
     proposal_key = event["proposal_idempotency_key"]
     escalation_key = event["escalation_idempotency_key"]
     author = event["author_pubkey"]
@@ -165,13 +193,27 @@ def _event_identity(event: Any) -> tuple[str, str, str, str, str, str] | None:
     if (
         event_id is None
         or incident_id is None
+        or not _valid_buzz_identity(alert_thread_event_id)
         or not _valid_idempotency_key(proposal_key)
         or not _valid_idempotency_key(escalation_key)
-        or not _valid_pubkey(author)
-        or not _valid_pubkey(target)
+        or not _valid_buzz_identity(author)
+        or not _valid_buzz_identity(target)
     ):
         return None
-    return event_id, incident_id, proposal_key, escalation_key, author, target
+    return event_id, incident_id, alert_thread_event_id, proposal_key, escalation_key, author, target
+
+
+def _valid_completion_history(value: Any, proposal: Any) -> bool:
+    """Require a bounded, duplicate-free subset of canonical proposal step keys."""
+    if type(value) is not tuple or not isinstance(proposal.steps, tuple):
+        return False
+    canonical_keys = tuple(step.idempotency_key for step in proposal.steps)
+    if len(value) > len(canonical_keys):
+        return False
+    return (
+        all(type(key) is str and key in canonical_keys for key in value)
+        and len(value) == len(set(value))
+    )
 
 
 class DoraXFailoverCoordinator:
@@ -192,36 +234,105 @@ class DoraXFailoverCoordinator:
         event_identity = _event_identity(request.event)
         if event_identity is None:
             return _invalid_evidence("invalid_escalation_event")
-        event_id, incident_id, proposal_key, escalation_key, author, target = event_identity
-        if not _valid_pubkey(request.trusted_responder_pubkey) or not _valid_pubkey(request.trusted_dorax_pubkey):
-            return _invalid_evidence("invalid_trusted_identity", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key)
+        (
+            event_id,
+            incident_id,
+            alert_thread_event_id,
+            proposal_key,
+            escalation_key,
+            author,
+            target,
+        ) = event_identity
+        evidence_identity = {
+            "event_id": event_id,
+            "incident_id": incident_id,
+            "alert_thread_event_id": alert_thread_event_id,
+            "proposal_key": proposal_key,
+            "escalation_key": escalation_key,
+        }
+        if (
+            not _valid_buzz_identity(request.trusted_responder_pubkey)
+            or not _valid_buzz_identity(request.trusted_dorax_pubkey)
+        ):
+            return _invalid_evidence("invalid_trusted_identity", **evidence_identity)
         if request.trusted_responder_pubkey == request.trusted_dorax_pubkey:
-            return _invalid_evidence("equal_trusted_identities", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key)
+            return _invalid_evidence("equal_trusted_identities", **evidence_identity)
         authenticated = author == request.trusted_responder_pubkey
         mentioned = target == request.trusted_dorax_pubkey
         if not authenticated:
-            return _invalid_evidence("unauthenticated_author", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key, mentioned=mentioned)
+            return _invalid_evidence(
+                "unauthenticated_author", **evidence_identity, mentioned=mentioned,
+            )
         if not mentioned:
-            return _invalid_evidence("invalid_dorax_mention", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key, authenticated=True)
+            return _invalid_evidence(
+                "invalid_dorax_mention", **evidence_identity, authenticated=True,
+            )
+        if not _valid_buzz_identity(request.expected_alert_thread_event_id):
+            return _invalid_evidence(
+                "invalid_expected_alert_thread_event_id", **evidence_identity,
+                authenticated=True, mentioned=True,
+            )
+        if alert_thread_event_id != request.expected_alert_thread_event_id:
+            return _invalid_evidence(
+                "alert_thread_event_id_mismatch", **evidence_identity,
+                authenticated=True, mentioned=True,
+            )
         proposal_identity = _proposal_identity(request.proposal)
         if proposal_identity is None:
-            return _invalid_evidence("invalid_proposal", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key, authenticated=True, mentioned=True)
+            return _invalid_evidence(
+                "invalid_proposal", **evidence_identity, authenticated=True, mentioned=True,
+            )
         proposal_incident_id, canonical_proposal_key, _remediation_class = proposal_identity
         if incident_id != proposal_incident_id:
-            return _invalid_evidence("incident_id_mismatch", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key, authenticated=True, mentioned=True)
+            return _invalid_evidence(
+                "incident_id_mismatch", **evidence_identity, authenticated=True, mentioned=True,
+            )
         if proposal_key != canonical_proposal_key:
-            return _invalid_evidence("proposal_idempotency_key_mismatch", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key, authenticated=True, mentioned=True)
-        expected_key = derive_escalation_idempotency_key(event_id, incident_id, proposal_key, author, target)
+            return _invalid_evidence(
+                "proposal_idempotency_key_mismatch", **evidence_identity,
+                authenticated=True, mentioned=True,
+            )
+        if not _valid_completion_history(request.completed_step_idempotency_keys, request.proposal):
+            return _invalid_evidence(
+                "invalid_completion_history", **evidence_identity,
+                authenticated=True, mentioned=True,
+            )
+        expected_key = derive_escalation_idempotency_key(
+            event_id,
+            incident_id,
+            alert_thread_event_id,
+            proposal_key,
+            author,
+            target,
+        )
         if escalation_key != expected_key:
-            return _invalid_evidence("escalation_idempotency_key_mismatch", event_id=event_id, incident_id=incident_id, proposal_key=proposal_key, escalation_key=escalation_key, authenticated=True, mentioned=True)
+            return _invalid_evidence(
+                "escalation_idempotency_key_mismatch", **evidence_identity,
+                authenticated=True, mentioned=True,
+            )
 
         cycle = self._responder.coordinate(ResponderCycleRequest(
-            request.proposal, DORAX_OWNER_ID, request.ttl_seconds,
+            request.proposal,
+            DORAX_OWNER_ID,
+            request.ttl_seconds,
+            completed_step_idempotency_keys=request.completed_step_idempotency_keys,
         ))
         return DoraXFailoverEvidence(
-            ACTIVATION_MODE, DORAX_OWNER_ID, event_id, incident_id, proposal_key,
-            escalation_key, True, True, cycle.lease_disposition, cycle.lease_id,
-            cycle.lease_expires_at, False, cycle.denial_reason, cycle,
+            ACTIVATION_MODE,
+            DORAX_OWNER_ID,
+            event_id,
+            incident_id,
+            alert_thread_event_id,
+            proposal_key,
+            escalation_key,
+            True,
+            True,
+            cycle.lease_disposition,
+            cycle.lease_id,
+            cycle.lease_expires_at,
+            False,
+            cycle.denial_reason,
+            cycle,
         )
 
 
