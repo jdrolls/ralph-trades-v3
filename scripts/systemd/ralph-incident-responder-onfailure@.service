@@ -1,0 +1,9 @@
+# #1584 notification only. This timer-less handler has no failure hook, so it
+# cannot recurse and calls the approved notification chokepoint only.
+[Unit]
+Description=Ralph incident responder failure notification for %I (#1584)
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=%h/live/ralph-trades-v3/scripts/notify.sh --type systemd_unit_failure --subject %I --severity WARNING --source systemd --message "Systemd unit %I failed: the incident responder remains monitoring-only and no remediation was executed."

@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+import ast
+import json
+import sys
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+
+import incident_responder_service as service  # noqa: E402
+from incident_lease import ClaimDisposition, ClaimResult, Lease  # noqa: E402
+from incident_remediation import RemediationRequest, dispatch_remediation  # noqa: E402
+
+MODULE = SCRIPTS / "incident_responder_service.py"
+SCENARIOS = (
+    ("ninjatrader_unhealthy", "ninjatrader_recovery", {"kind": "ninjatrader", "host": "nt-01"}),
+    ("stale_tick_detected", "stale_tick_recovery", {"kind": "contract", "contract": "MNQ 09-26", "feed": "primary"}),
+    ("copier_follower_unarmed", "copier_repair", {"kind": "copier", "copier_id": "sim-topology-a"}),
+    ("failed_order", "failed_order_close_recovery", {"kind": "order", "account_id": "SIM101", "order_id": "order-44", "durable_intent_id": "intent-44"}),
+)
+
+
+class Cursor:
+    def __init__(self, rows):
+        self.rows = rows
+        self.executed = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, sql, params):
+        self.executed.append((sql, params))
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+class Connection:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def cursor(self):
+        return self._cursor
+
+
+class Factory:
+    def __init__(self, rows):
+        self.cursor = Cursor(rows)
+
+    def __call__(self):
+        return Connection(self.cursor)
+
+
+class RecordingLeaseCoordinator:
+    calls = []
+
+    def __init__(self, _connection_factory):
+        pass
+
+    def acquire(self, incident_id, owner_id, ttl_seconds):
+        self.calls.append((incident_id, owner_id, ttl_seconds))
+        return ClaimResult(
+            ClaimDisposition.ACQUIRED,
+            Lease(uuid.uuid4(), uuid.UUID(incident_id), owner_id, datetime.now(timezone.utc) + timedelta(minutes=5)),
+        )
+
+
+def candidate_for(scenario=SCENARIOS[1], *, incident_id=None):
+    incident_id = incident_id or uuid.uuid4()
+    result = dispatch_remediation(RemediationRequest(str(incident_id), *scenario))
+    assert result.proposal is not None
+    return (str(incident_id), scenario[0], result.as_details()), result.proposal
+
+
+def patch_leases(monkeypatch):
+    RecordingLeaseCoordinator.calls = []
+    monkeypatch.setattr(service, "IncidentLeaseCoordinator", RecordingLeaseCoordinator)
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_run_reconstructs_every_canonical_class_before_acquiring_fixed_owner_lease(monkeypatch, scenario):
+    row, proposal = candidate_for(scenario)
+    factory = Factory([row])
+    patch_leases(monkeypatch)
+
+    evidence = service.run(factory, limit=1, ttl_seconds=30)
+
+    assert RecordingLeaseCoordinator.calls == [(row[0], "ralph-responder", 30)]
+    assert evidence[0].incident_id == row[0]
+    assert evidence[0].proposal_idempotency_key == proposal.idempotency_key
+    assert evidence[0].activation_mode == "monitoring_only"
+    assert evidence[0].would_execute is False
+    assert all(step.would_execute is False for step in evidence[0].steps)
+    sql, params = factory.cursor.executed[0]
+    assert sql.lstrip().startswith("SELECT")
+    assert params[1] == 1
+
+
+def test_invalid_persisted_shape_fails_before_any_lease_acquisition(monkeypatch):
+    row, _ = candidate_for()
+    bad_details = dict(row[2])
+    bad_details["proposal"] = dict(bad_details["proposal"])
+    bad_details["proposal"]["intention"] = "forged"
+    patch_leases(monkeypatch)
+
+    with pytest.raises(service.ResponderServiceShapeError):
+        service.run(Factory([(row[0], row[1], bad_details)]), limit=1)
+
+    assert RecordingLeaseCoordinator.calls == []
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda details: details.pop("proposal"),
+    lambda details: details.__setitem__("incident_id", str(uuid.uuid4())),
+    lambda details: details.__setitem__("contract_version", "old-contract"),
+])
+def test_malformed_mismatched_and_stale_evidence_fail_loud(monkeypatch, mutation):
+    row, _ = candidate_for()
+    details = json.loads(json.dumps(row[2]))
+    mutation(details)
+    patch_leases(monkeypatch)
+
+    with pytest.raises(service.ResponderServiceShapeError):
+        service.run(Factory([(row[0], row[1], details)]), limit=1)
+
+    assert RecordingLeaseCoordinator.calls == []
+
+
+@pytest.mark.parametrize("value", [0, -1, 10_001, True, "1"])
+def test_limit_validation_rejects_invalid_values(value):
+    with pytest.raises(ValueError):
+        service.validate_limit(value)
+
+
+@pytest.mark.parametrize("value", [0, 3601, True, "30"])
+def test_ttl_validation_rejects_invalid_values(value):
+    with pytest.raises(ValueError):
+        service.validate_ttl_seconds(value)
+
+
+def test_cli_emits_bounded_monitoring_only_journal_evidence(monkeypatch, capsys):
+    row, _ = candidate_for()
+    patch_leases(monkeypatch)
+
+    assert service.main(["--limit", "1", "--ttl-seconds", "30"], connection_factory=Factory([row])) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["activation_mode"] == "monitoring_only"
+    assert payload["would_execute"] is False
+    assert payload["count"] == 1
+    assert len(payload["cycles"]) == 1
+
+
+def test_cli_database_failure_never_becomes_an_empty_success(capsys):
+    def broken_factory():
+        raise OSError("unavailable")
+
+    assert service.main(["--limit", "1"], connection_factory=broken_factory) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "activation_mode": "monitoring_only",
+        "error": "database_failure",
+        "would_execute": False,
+    }
+
+
+def test_runner_has_only_database_and_coordination_capabilities():
+    source = MODULE.read_text()
+    tree = ast.parse(source)
+    imports = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imports.add((node.module or "").split(".")[0])
+    assert imports <= {
+        "__future__", "argparse", "json", "uuid", "dataclasses", "datetime", "typing",
+        "incident_containment_watchdog", "incident_lease", "incident_remediation", "incident_responder",
+    }
+    forbidden = {
+        "subprocess", "socket", "os", "shutil", "pathlib", "requests", "http", "urllib", "paramiko",
+        "ssh", "broker", "windows", "copier", "buzz", "github", "deploy", "openai",
+    }
+    assert not imports & forbidden
+    assert not any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id in {"exec", "eval", "compile", "open", "__import__"}
+        for node in ast.walk(tree)
+    )
+    upper = service.CANDIDATES_SQL.upper()
+    assert upper.lstrip().startswith("SELECT")
+    assert not any(token in upper for token in ("INSERT", "UPDATE", "DELETE", "ALTER", "DROP", "CREATE", "TRUNCATE"))

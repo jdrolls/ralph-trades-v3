@@ -1,0 +1,13 @@
+# #1584 discovery monitoring-only responder; no catch-up run after downtime.
+[Unit]
+Description=Ralph monitoring-only incident responder, every 11 seconds (#1584)
+
+[Timer]
+# The one-second accuracy bound keeps scheduled claim starts below 15 seconds.
+OnBootSec=11s
+OnUnitInactiveSec=11s
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
