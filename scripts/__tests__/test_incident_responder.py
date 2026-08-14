@@ -21,7 +21,7 @@ from incident_responder import (  # noqa: E402
     ResponderCycleRequest,
     coordinate_monitoring_cycle,
 )
-from incident_responder_authority import DenialReason  # noqa: E402
+from incident_responder_authority import DenialReason, RecordedDurableIntent  # noqa: E402
 
 MODULE = SCRIPTS / "incident_responder.py"
 SCENARIOS = (
@@ -37,6 +37,23 @@ def proposal_for(scenario):
     result = dispatch_remediation(RemediationRequest(incident_id, *scenario))
     assert result.proposal is not None
     return incident_id, result.proposal
+
+
+def recovery_evidence(proposal, *, intended_quantity=1, requested_quantity=1):
+    return {
+        "durable_intent": RecordedDurableIntent(
+            proposal.affected_scope.as_affected_scope()["durable_intent_id"],
+            intended_quantity,
+        ),
+        "requested_quantity": requested_quantity,
+    }
+
+
+CANONICAL_STEP_CASES = tuple(
+    (scenario, step.ordinal)
+    for scenario in SCENARIOS
+    for step in proposal_for(scenario)[1].steps
+)
 
 
 COORDINATOR_NOW = datetime(2026, 8, 12, tzinfo=timezone.utc)
@@ -108,6 +125,36 @@ def test_all_classes_record_authority_evidence_after_acquired_or_renewed_lease(s
     assert evidence.steps[0].would_authorize is True
     assert evidence.steps[0].would_execute is False
     assert evidence.steps[0].affected_scope == tuple(sorted(scenario[2].items()))
+    assert evidence.steps[0].adapter_intent is not None
+    assert evidence.steps[0].adapter_intent.would_execute is False
+    assert evidence.steps[0].adapter_intent.step_kind == proposal.steps[0].kind.value
+
+
+def test_canonical_step_cases_cover_all_thirteen_steps():
+    assert len(CANONICAL_STEP_CASES) == 13
+
+
+@pytest.mark.parametrize("scenario, ordinal", CANONICAL_STEP_CASES)
+def test_every_canonical_step_projects_an_inert_adapter_intent_with_valid_prerequisites(scenario, ordinal):
+    _, proposal = proposal_for(scenario)
+    step = proposal.steps[ordinal - 1]
+    completed = [item.idempotency_key for item in proposal.steps[:step.ordinal - 1]]
+    request = ResponderCycleRequest(
+        proposal=proposal,
+        owner_id="responder-1",
+        ttl_seconds=30,
+        selected_step_idempotency_keys=[step.idempotency_key],
+        completed_step_idempotency_keys=completed,
+        **(recovery_evidence(proposal) if step.kind is StepKind.REUSE_EXISTING_RECOVERY else {}),
+    )
+
+    evidence = coordinate_at_test_time(RecordingLeaseCapability(), request)
+
+    assert len(evidence.steps) == 1
+    assert evidence.steps[0].would_authorize is True
+    assert evidence.steps[0].denial_reason is None
+    assert evidence.steps[0].adapter_intent is not None
+    assert evidence.steps[0].adapter_intent.would_execute is False
 
 
 @pytest.mark.parametrize("disposition", [ClaimDisposition.BUSY, ClaimDisposition.INELIGIBLE])
@@ -141,11 +188,34 @@ def test_later_steps_are_canonically_ordered_and_require_completed_predecessors(
     ))
     complete = coordinate_at_test_time(RecordingLeaseCapability(), ResponderCycleRequest(
         proposal, "responder-1", 30, [step.idempotency_key], prior, False,
+        **(recovery_evidence(proposal) if step.kind is StepKind.REUSE_EXISTING_RECOVERY else {}),
     ))
 
     assert missing.steps[0].denial_reason == DenialReason.PREREQUISITE_STEP_INCOMPLETE.value
     assert complete.steps[0].would_authorize is True
     assert complete.steps[0].denial_reason is None
+
+
+def test_approved_projection_failure_fails_closed_without_projecting_later_steps(monkeypatch):
+    _, proposal = proposal_for(SCENARIOS[1])
+    projected_step_keys = []
+
+    def projection_failure(**kwargs):
+        projected_step_keys.append(kwargs["authority_request"].step_idempotency_key)
+        return None
+
+    monkeypatch.setattr("incident_responder.project_monitoring_intent", projection_failure)
+    evidence = coordinate_at_test_time(RecordingLeaseCapability(), ResponderCycleRequest(
+        proposal=proposal,
+        owner_id="responder-1",
+        ttl_seconds=30,
+        selected_step_idempotency_keys=[step.idempotency_key for step in proposal.steps],
+    ))
+
+    assert projected_step_keys == [proposal.steps[0].idempotency_key]
+    assert evidence.denial_reason == "adapter_projection_failure"
+    assert evidence.would_execute is False
+    assert evidence.steps == ()
 
 
 def test_authority_denials_and_duplicate_destructive_actions_propagate_unchanged():
@@ -165,6 +235,65 @@ def test_authority_denials_and_duplicate_destructive_actions_propagate_unchanged
     assert duplicate.steps[0].denial_reason == DenialReason.DUPLICATE_DESTRUCTIVE_ACTION.value
     assert not intent_missing.steps[0].would_authorize
     assert not duplicate.steps[0].would_authorize
+    assert intent_missing.steps[0].adapter_intent is None
+    assert duplicate.steps[0].adapter_intent is None
+
+
+@pytest.mark.parametrize("durable_intent, requested_quantity, expected", [
+    (None, None, DenialReason.INTENT_REQUIRED),
+    (object(), 1, DenialReason.INTENT_REQUIRED),
+    ("malformed", 1, DenialReason.INTENT_REQUIRED),
+    (RecordedDurableIntent("foreign-intent", 1), 1, DenialReason.INTENT_MISMATCH),
+    (RecordedDurableIntent("intent-44", "one"), 1, DenialReason.INVALID_QUANTITY),
+    (RecordedDurableIntent("intent-44", 1), 2, DenialReason.QUANTITY_INCREASE_PROHIBITED),
+])
+def test_reuse_existing_recovery_denies_missing_forged_cross_scope_malformed_and_excessive_evidence(
+    durable_intent,
+    requested_quantity,
+    expected,
+):
+    _, proposal = proposal_for(SCENARIOS[3])
+    reuse = next(step for step in proposal.steps if step.kind is StepKind.REUSE_EXISTING_RECOVERY)
+    prior = [step.idempotency_key for step in proposal.steps[:reuse.ordinal - 1]]
+
+    evidence = coordinate_at_test_time(RecordingLeaseCapability(), ResponderCycleRequest(
+        proposal=proposal,
+        owner_id="responder-1",
+        ttl_seconds=30,
+        selected_step_idempotency_keys=[reuse.idempotency_key],
+        completed_step_idempotency_keys=prior,
+        durable_intent=durable_intent,
+        requested_quantity=requested_quantity,
+    ))
+
+    assert evidence.steps[0].would_authorize is False
+    assert evidence.steps[0].denial_reason == expected.value
+    assert evidence.steps[0].adapter_intent is None
+
+
+def test_reuse_existing_recovery_detaches_durable_intent_after_request_construction():
+    _, proposal = proposal_for(SCENARIOS[3])
+    reuse = next(step for step in proposal.steps if step.kind is StepKind.REUSE_EXISTING_RECOVERY)
+    source_intent = recovery_evidence(proposal)["durable_intent"]
+    request = ResponderCycleRequest(
+        proposal=proposal,
+        owner_id="responder-1",
+        ttl_seconds=30,
+        selected_step_idempotency_keys=[reuse.idempotency_key],
+        completed_step_idempotency_keys=[step.idempotency_key for step in proposal.steps[:reuse.ordinal - 1]],
+        durable_intent=source_intent,
+        requested_quantity=1,
+    )
+    object.__setattr__(source_intent, "durable_intent_id", "forged-after-construction")
+    object.__setattr__(source_intent, "intended_quantity", 0)
+
+    evidence = coordinate_at_test_time(RecordingLeaseCapability(), request)
+
+    assert request.durable_intent is not source_intent
+    assert request.durable_intent == RecordedDurableIntent("intent-44", 1)
+    assert evidence.steps[0].would_authorize is True
+    assert evidence.steps[0].adapter_intent is not None
+    assert evidence.steps[0].adapter_intent.would_execute is False
 
 
 @pytest.mark.parametrize("mutate, expected, expected_calls", [
@@ -283,7 +412,7 @@ def test_production_module_has_no_operational_capability_or_cli_surface():
         elif isinstance(node, ast.ImportFrom):
             imports.add((node.module or "").split(".")[0])
     assert imports <= {
-        "__future__", "dataclasses", "datetime", "typing", "uuid", "incident_lease", "incident_remediation", "incident_responder_authority",
+        "__future__", "dataclasses", "datetime", "typing", "uuid", "incident_lease", "incident_remediation", "incident_responder_adapter", "incident_responder_authority",
     }
     forbidden = {
         "subprocess", "socket", "os", "shutil", "pathlib", "requests", "http", "urllib", "paramiko",
