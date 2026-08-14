@@ -85,7 +85,7 @@ def test_managed_listener_fails_closed_for_wildcards_foreign_owners_and_state_mi
         assert expected in managed
     assert "[int]$state.supervisor_pid -le 0" in managed
     # Supervisor's startup proof remains a direct child-PID listener check.
-    assert "Test-LocalListener -ExpectedOwningProcess $proc.Id" in supervisor
+    assert "Test-LocalListener -ExpectedOwningProcess $activeSshProcess.Id" in supervisor
 
 
 def test_auth_probe_waits_past_connect_timeout_and_proves_its_own_temp_listener():
@@ -133,7 +133,7 @@ def test_supervisor_writes_and_clears_a_managed_listener_state_record():
         assert field in write_state
     assert "status = 'stale'" in clear_state and "reason = $Reason" in clear_state
     assert "Clear-ManagedTunnelListener \"before_child_launch" in supervisor
-    assert "Write-ManagedTunnelListener $proc" in supervisor
+    assert "Write-ManagedTunnelListener $activeSshProcess" in supervisor
     assert "Clear-ManagedTunnelListener \"child_exit" in supervisor
     assert "Clear-ManagedTunnelListener \"child_not_ready_or_exited" in supervisor
     assert "Clear-ManagedTunnelListener 'supervisor_exit'" in supervisor
@@ -141,7 +141,7 @@ def test_supervisor_writes_and_clears_a_managed_listener_state_record():
     assert "Test-ManagedTunnelListener" in verify
 
 
-def test_task_snapshot_and_rollback_restore_prior_registration_or_remove_new_task():
+def test_task_snapshot_and_rollback_stops_replacement_before_restore_or_unregister():
     snapshot = function_body("Get-TunnelTaskSnapshot")
     restore = function_body("Restore-TunnelTask")
     install = function_body("Invoke-Install")
@@ -153,15 +153,19 @@ def test_task_snapshot_and_rollback_restore_prior_registration_or_remove_new_tas
     assert "Register-TunnelTask" in install
     assert "$replacementRegistered = $true" in install
     assert "Restore-TunnelTask $snapshot $replacementRegistered" in install
-    assert "Register-ScheduledTask -TaskName $TaskName -Xml $Snapshot.xml -Force" in restore
+    replacement_stop = restore.index("Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop")
+    restore_prior = restore.index("Register-ScheduledTask -TaskName $TaskName -Xml $Snapshot.xml -Force")
+    unregister_new = restore.index("Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false")
+    assert replacement_stop < restore_prior
+    assert replacement_stop < unregister_new
+    assert "TASK_ROLLBACK_STOPPED_REPLACEMENT" in restore
     assert "if ($Snapshot.was_running) { Start-ScheduledTask -TaskName $TaskName" in restore
-    assert "Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false" in restore
 
 
 def test_supervision_logs_a_defined_fail_closed_reason_when_ssh_exits_before_listener_probe():
     supervisor = function_body("Invoke-Supervise")
     assert "$listener = [pscustomobject]@{ up = $false; reason = 'ssh exited before listener was observed'; owner_pid = $null }" in supervisor
-    assert "$listener.reason = \"ssh exited before listener was observed (exit code $($proc.ExitCode))\"" in supervisor
+    assert "$listener.reason = \"ssh exited before listener was observed (exit code $($activeSshProcess.ExitCode))\"" in supervisor
     assert "listener_not_up reason=$($listener.reason)" in supervisor
 
 
@@ -210,6 +214,83 @@ def test_restricted_authorized_key_and_no_false_alert_claims_are_preserved():
 def test_tunnel_script_contains_no_embedded_credentials():
     for forbidden in ("BEGIN OPENSSH PRIVATE KEY", "BEGIN RSA PRIVATE KEY", "Authorization: Bearer"):
         assert forbidden not in _PS
+
+
+def test_private_key_acl_is_exactly_system_owned_and_hardened_after_admin_auth_probe():
+    acl = function_body("Assert-PrivateKeyAcl")
+    harden = function_body("Set-PrivateKeyAcl")
+    install = function_body("Invoke-Install")
+    verify = function_body("Invoke-Verify")
+    supervisor = function_body("Invoke-Supervise")
+    assert "GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $systemSid" in acl
+    assert "$acl.AreAccessRulesProtected" in acl
+    assert "$rules.Count -ne 2" in acl
+    for required in ("AccessControlType]::Allow", "FileSystemRights]::FullControl", "InheritanceFlags]::None", "PropagationFlags]::None", "-not $_.IsInherited"):
+        assert required in acl
+    assert "SID ${sid}:" in acl  # PowerShell 5.1 requires braces before a literal colon.
+    assert "$acl.SetOwner($system)" in harden
+    assert "$acl.SetAccessRuleProtection($true, $false)" in harden
+    assert "Set-Acl -LiteralPath $PrivateKeyPath -AclObject $acl -ErrorAction Stop" in harden
+    assert "Assert-PrivateKeyAcl" in harden
+    assert install.index("Test-SshAuthorization") < install.index("Set-PrivateKeyAcl") < install.index("Register-TunnelTask")
+    assert "Assert-PrivateKeyAcl" in verify
+    assert "private_key_acl_valid" in verify
+    assert "Assert-PrivateKeyAcl" in supervisor
+
+
+def test_atomic_state_replace_uses_non_null_unique_sibling_swap_backup_and_cleans_it():
+    atomic = function_body("Invoke-AtomicSameVolumeReplace")
+    state = function_body("Write-AtomicStateJson")
+    assert "swap-backup-" in atomic
+    assert "Join-Path $destinationDirectory" in atomic
+    assert "[System.IO.File]::Replace($Source, $Destination, $swapBackup)" in atomic
+    assert "Remove-Item -LiteralPath $swapBackup -Force -ErrorAction Stop" in atomic
+    assert "non-authoritative" in atomic
+    assert "$null)" not in atomic
+    assert re.search(r"\[System\.IO\.File\]::Replace\([^\n]*\$null", _PS) is None
+    assert "Invoke-AtomicSameVolumeReplace $temp $Destination" in state
+
+
+def test_supervisor_persists_a_pre_loop_or_ssh_launch_fatal_diagnostic_before_rethrow():
+    supervisor = function_body("Invoke-Supervise")
+    assert "$sshLaunchAttempted = $false" in supervisor
+    assert "$sshLaunchAttempted = $true" in supervisor
+    assert "SUPERVISE|FATAL phase=$phase" in supervisor
+    assert "-RequirePersistence" in supervisor
+    assert "throw $supervisorError" in supervisor
+
+
+def test_supervisor_runtime_exception_cleans_exact_child_before_fatal_log_and_rethrow():
+    supervisor = function_body("Invoke-Supervise")
+    assert "$activeSshProcess = $null" in supervisor
+    assert "$activeSshProcess = Start-Process -FilePath $ssh -ArgumentList $sshArgs -NoNewWindow -PassThru" in supervisor
+    assert "$activeSshProcess.Kill()" in supervisor
+    assert "$activeSshProcess.WaitForExit()" in supervisor
+    assert "SUPERVISE|EXCEPTIONAL_CHILD_CLEANUP pid=$exceptionalChildProcessId action=killed_waited" in supervisor
+    assert "Get-Process" not in supervisor
+    assert "Stop-Process" not in supervisor
+
+    exceptional_cleanup = supervisor.index("SUPERVISE|EXCEPTIONAL_CHILD_CLEANUP")
+    fatal_log_attempt = supervisor.index(
+        'Write-TunnelLog "SUPERVISE|FATAL phase=$phase err=$($supervisorError.Exception.Message)" -RequirePersistence'
+    )
+    rethrow = supervisor.index("throw $supervisorError")
+    final_state_cleanup = supervisor.index("Clear-ManagedTunnelListener 'supervisor_exit'")
+    exceptional_cleanup_block = supervisor[supervisor.rfind("if ($activeSshProcess) {", 0, fatal_log_attempt):fatal_log_attempt]
+    fatal_logging_failure_handler = supervisor[fatal_log_attempt:rethrow]
+
+    # Exact-child kill/wait and reference clearing finish before the required
+    # fatal diagnostic is attempted.
+    assert "$activeSshProcess.Kill()" in exceptional_cleanup_block
+    assert "$activeSshProcess.WaitForExit()" in exceptional_cleanup_block
+    assert "finally {\n                $activeSshProcess = $null\n            }" in exceptional_cleanup_block
+    assert exceptional_cleanup < fatal_log_attempt < rethrow < final_state_cleanup
+
+    # Persistence failure is reported directly to stderr, never through the
+    # terminating Write-Error path under the script-wide Stop preference.
+    assert "[Console]::Error.WriteLine(" in fatal_logging_failure_handler
+    assert "FATAL_DIAGNOSTIC_PERSISTENCE_FAILED" in fatal_logging_failure_handler
+    assert "Write-Error" not in fatal_logging_failure_handler
 
 
 def test_output_modes_use_script_exit_code_without_capturing_success_stream():

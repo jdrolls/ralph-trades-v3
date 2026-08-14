@@ -271,11 +271,22 @@ function Write-Atomic([string]$TempPath, [string]$Destination) {
     $tempDirectory = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($TempPath))
     $destinationDirectory = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($Destination))
     if (-not [string]::Equals($tempDirectory, $destinationDirectory, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw 'Atomic replacement requires the temp file to be on the same volume as Config.xml.'
+        throw 'Atomic replacement requires the temp and destination files to be on the same volume.'
     }
-    # File.Replace is an atomic same-volume replacement on NTFS. The separately
-    # created timestamped backup is retained as the operator rollback artifact.
-    [System.IO.File]::Replace($TempPath, $Destination, $null)
+    # Windows PowerShell 5.1 rejects File.Replace with a null backup argument.
+    # This unique sibling swap backup is not the durable operator backup and is
+    # never recorded in a manifest or trusted as rollback evidence.
+    $swapBackup = Join-Path $destinationDirectory (".$([System.IO.Path]::GetFileName($Destination)).swap-backup-$([guid]::NewGuid().ToString('N'))")
+    try {
+        [System.IO.File]::Replace($TempPath, $Destination, $swapBackup)
+    } catch {
+        throw "Atomic replacement failed; any '$swapBackup' left by an interrupted replace is non-authoritative: $($_.Exception.Message)"
+    }
+    try {
+        Remove-Item -LiteralPath $swapBackup -Force -ErrorAction Stop
+    } catch {
+        throw "Atomic replacement succeeded but cleanup failed for non-authoritative swap backup '$swapBackup': $($_.Exception.Message)"
+    }
 }
 
 function Write-AtomicJson([object]$Value, [string]$Destination) {
@@ -293,7 +304,7 @@ function Write-AtomicJson([object]$Value, [string]$Destination) {
         $writer.Dispose(); $writer = $null
         $stream.Dispose(); $stream = $null
         if (Test-Path -LiteralPath $Destination) {
-            [System.IO.File]::Replace($temp, $Destination, $null)
+            Write-Atomic $temp $Destination
         } else {
             [System.IO.File]::Move($temp, $Destination)
         }
