@@ -1177,6 +1177,16 @@ class StrategyExecutor:
         # is disabled, so startup/partial-migration ambiguity fails closed.
         self.feature_router = FeatureRouter({})
         self.broker = broker  # "crosstrade" or "tradovate"
+        # Issue #1590 ISC-17: IBKR is data-only and must NEVER be selectable
+        # as an order destination. This is defense-in-depth — the broker
+        # parameter only accepts "crosstrade" or "tradovate" today, but an
+        # explicit guard prevents a future regression from silently routing
+        # orders to IBKR.
+        if self.broker.lower() == "ibkr":
+            raise ValueError(
+                "IBKR is a data-only feed and cannot be used as an order "
+                "destination (issue #1590 ISC-17). Use 'crosstrade' or 'tradovate'."
+            )
         # #407: when True, same-tick signals dispatch concurrently (asyncio.gather)
         # instead of serially. The per-strategy risk/session/cooldown gating still
         # runs serially against tick-start state (unchanged) — only the broker
@@ -1209,8 +1219,12 @@ class StrategyExecutor:
         self.fetcher = TradovateDataFetcher(TradovateClient(TradovateAuth()))  # Kept for data jobs
 
         # V4.0.5: IBKR market data — replaces Tradovate WebSocket for live bar data
-        # IBKR provides data only; broker handles order execution
-        self.md_feed = IBKRFeed()
+        # IBKR provides data only; broker handles order execution.
+        # Issue #1590 ISC-12: use config-driven client ID so Ralph's IBKR
+        # connection is distinct from NinjaTrader's IBKR connection.
+        from src.config import get_settings as _get_ibkr_settings
+        _ibkr_settings = _get_ibkr_settings()
+        self.md_feed = IBKRFeed(client_id=_ibkr_settings.ralph_ibkr_client_id)
         self._md_feed_task: Optional[asyncio.Task] = None
         # PR #623: the liveness heartbeat and the feed-recovery work are split
         # into two independent tasks. They were ONE task (_watchdog_loop) until

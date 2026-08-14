@@ -42,8 +42,23 @@ def test_required_fields_pin():
 def test_insert_targets_nt_tick_heartbeats():
     sql = _server.HEARTBEAT_INSERT_SQL
     assert "nt_tick_heartbeats" in sql
-    for col in ("instrument", "last_tick_utc", "tick_count", "source", "raw_json"):
+    for col in ("instrument", "last_tick_utc", "tick_count", "source", "provider", "raw_json"):
         assert col in sql
+
+
+def test_insert_sql_includes_provider_column():
+    # Issue #1590 ISC-18: the INSERT must carry the provider column so
+    # heartbeat evidence identifies the data source (IBKR, Rithmic, etc.).
+    sql = _server.HEARTBEAT_INSERT_SQL
+    assert "provider" in sql
+
+
+def test_handler_extracts_provider():
+    # Issue #1590 ISC-18: the handler must extract the provider field from
+    # the payload (optional — backward compat with older addon versions).
+    import inspect
+    src = inspect.getsource(_server.Handler._handle_tick_heartbeat)
+    assert "provider" in src
 
 
 def test_handler_routes_tick_heartbeat():

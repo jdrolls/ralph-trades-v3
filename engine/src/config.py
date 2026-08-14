@@ -545,6 +545,12 @@ class Settings(BaseSettings):
     # weekend closure) and pages only if the condition persists this long.
     ralph_ibkr_stuck_recovery_threshold_seconds: int = Field(default=600)
 
+    # Issue #1590 ISC-12: Ralph's IBKR client ID must be distinct from
+    # NinjaTrader's IBKR connection so both can coexist on the same IB Gateway.
+    # Default 10 preserves existing behavior; NT would use a different value
+    # (e.g. 20). Configurable via RALPH_IBKR_CLIENT_ID env var.
+    ralph_ibkr_client_id: int = Field(default=10)
+
     # issue #448 Layer 2: kill-switch for the dark-instrument RECOVERY path
     # (advancing-bar resubscribe). When False, _check_dark_instruments still
     # DETECTS + Telegram-alerts dark instruments but never resubscribes — lets

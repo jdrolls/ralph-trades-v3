@@ -176,8 +176,8 @@ ORDER_REQUIRED_FIELDS = ("order_id", "account", "instrument", "order_state", "ti
 # DISTINCT ON (instrument) ORDER BY last_tick_utc DESC within a recent window.
 HEARTBEAT_INSERT_SQL = """
 INSERT INTO nt_tick_heartbeats
-    (instrument, last_tick_utc, tick_count, source, raw_json)
-VALUES (%s, %s, %s, %s, %s)
+    (instrument, last_tick_utc, tick_count, source, provider, raw_json)
+VALUES (%s, %s, %s, %s, %s, %s)
 RETURNING id
 """
 
@@ -482,6 +482,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         source = payload.get("source")
+        provider = payload.get("provider")
 
         try:
             with psycopg2.connect(DB_DSN) as conn:
@@ -493,6 +494,7 @@ class Handler(BaseHTTPRequestHandler):
                             payload["last_tick_utc"],
                             tick_count,
                             source,
+                            provider,
                             Json(payload),
                         ),
                     )
@@ -505,12 +507,13 @@ class Handler(BaseHTTPRequestHandler):
 
         inserted_id = row[0] if row is not None else None
         log.info(
-            "heartbeat_stored: id=%s instrument=%s last_tick_utc=%s tick_count=%s source=%s",
+            "heartbeat_stored: id=%s instrument=%s last_tick_utc=%s tick_count=%s source=%s provider=%s",
             inserted_id,
             payload["instrument"],
             payload["last_tick_utc"],
             tick_count,
             source,
+            provider,
         )
         self._send(200, {"status": "stored", "id": inserted_id})
 
