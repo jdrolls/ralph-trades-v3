@@ -8,6 +8,11 @@ from hashlib import sha256
 from typing import Any, Callable
 import uuid
 
+from incident_containment_watchdog import (
+    DECISION_NAMESPACE_QUALIFIER,
+    WouldContainDecision,
+)
+from incident_remediation import OrderedStep, StepKind
 from incident_responder import (
     ACTIVATION_MODE,
     LeaseCapability,
@@ -35,6 +40,60 @@ _HEX_CHARACTERS = frozenset("0123456789abcdef")
 
 
 @dataclass(frozen=True)
+class DoraXContainmentEvidence:
+    """Detached watchdog evidence required before a DoraX lease attempt."""
+
+    incident_id: str
+    remediation_class: str
+    affected_scope: tuple[tuple[str, str], ...]
+    proposal_idempotency_key: str
+    scoped_containment_step_idempotency_key: str | None
+    decision_id: str
+
+    @classmethod
+    def from_would_contain_decision(
+        cls, decision: Any,
+    ) -> DoraXContainmentEvidence | None:
+        """Detach only an exact canonical watchdog decision shape."""
+        if type(decision) is not WouldContainDecision:
+            return None
+        if type(decision.incident_id) is not uuid.UUID or type(decision.decision_id) is not uuid.UUID:
+            return None
+        if type(decision.remediation_class) is not str or not decision.remediation_class:
+            return None
+        if type(decision.proposal_idempotency_key) is not str or not decision.proposal_idempotency_key:
+            return None
+        scope = decision.affected_scope
+        if type(scope) is not dict or not all(
+            type(key) is str and type(value) is str for key, value in scope.items()
+        ):
+            return None
+        step = decision.scoped_containment_step
+        if step is None:
+            step_key = None
+        elif (
+            type(step) is OrderedStep
+            and step.kind is StepKind.SCOPED_CONTAINMENT
+            and type(step.idempotency_key) is str
+            and step.idempotency_key
+        ):
+            step_key = step.idempotency_key
+        else:
+            return None
+        return cls(
+            str(decision.incident_id),
+            decision.remediation_class,
+            tuple(sorted(scope.items())),
+            decision.proposal_idempotency_key,
+            step_key,
+            str(decision.decision_id),
+        )
+
+
+_MALFORMED_CONTAINMENT_EVIDENCE = object()
+
+
+@dataclass(frozen=True)
 class DoraXEscalationRequest:
     """Detached inputs for one exact, caller-authenticated escalation event."""
 
@@ -45,15 +104,24 @@ class DoraXEscalationRequest:
     ttl_seconds: Any
     expected_alert_thread_event_id: Any
     completed_step_idempotency_keys: Any = ()
+    containment_evidence: Any = None
 
     def __post_init__(self) -> None:
-        """Detach only the exact sequence types accepted as completion history."""
+        """Detach completion history and canonical watchdog containment evidence."""
         history = self.completed_step_idempotency_keys
         object.__setattr__(
             self,
             "completed_step_idempotency_keys",
             tuple(history) if type(history) in (tuple, list) else None,
         )
+        evidence = self.containment_evidence
+        if evidence is None:
+            detached_evidence = None
+        else:
+            detached_evidence = DoraXContainmentEvidence.from_would_contain_decision(evidence)
+            if detached_evidence is None:
+                detached_evidence = _MALFORMED_CONTAINMENT_EVIDENCE
+        object.__setattr__(self, "containment_evidence", detached_evidence)
 
 
 @dataclass(frozen=True)
@@ -216,6 +284,51 @@ def _valid_completion_history(value: Any, proposal: Any) -> bool:
     )
 
 
+def _containment_denial_reason(
+    evidence: Any,
+    proposal: Any,
+    incident_id: str,
+    remediation_class: str,
+    proposal_key: str,
+) -> str | None:
+    """Bind detached watchdog evidence to this exact canonical proposal."""
+    if evidence is None:
+        return "missing_containment_evidence"
+    if type(evidence) is not DoraXContainmentEvidence:
+        return "invalid_containment_evidence"
+    try:
+        proposal_scope = proposal.affected_scope.as_affected_scope()
+        canonical_scope = tuple(sorted(proposal_scope.items()))
+    except (AttributeError, TypeError, ValueError):
+        return "invalid_containment_evidence"
+    if evidence.incident_id != incident_id:
+        return "containment_incident_id_mismatch"
+    if evidence.remediation_class != remediation_class:
+        return "containment_remediation_class_mismatch"
+    if evidence.affected_scope != canonical_scope:
+        return "containment_affected_scope_mismatch"
+    if evidence.proposal_idempotency_key != proposal_key:
+        return "containment_proposal_idempotency_key_mismatch"
+    scoped_steps = tuple(
+        step for step in proposal.steps
+        if type(step) is OrderedStep and step.kind is StepKind.SCOPED_CONTAINMENT
+    )
+    if len(scoped_steps) != 1 or evidence.scoped_containment_step_idempotency_key is None:
+        return "containment_scoped_step_missing"
+    if evidence.scoped_containment_step_idempotency_key != scoped_steps[0].idempotency_key:
+        return "containment_scoped_step_idempotency_key_mismatch"
+    try:
+        expected_decision_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"{DECISION_NAMESPACE_QUALIFIER}:{incident_id}:{remediation_class}:{proposal_key}",
+        ))
+    except (AttributeError, TypeError, ValueError):
+        return "invalid_containment_evidence"
+    if evidence.decision_id != expected_decision_id:
+        return "containment_decision_id_mismatch"
+    return None
+
+
 class DoraXFailoverCoordinator:
     """Validate a trusted exact escalation, then reuse responder lease coordination."""
 
@@ -229,7 +342,7 @@ class DoraXFailoverCoordinator:
 
     def coordinate(self, request: Any) -> DoraXFailoverEvidence:
         """Return evidence only; invalid events never reach the lease capability."""
-        if not isinstance(request, DoraXEscalationRequest):
+        if type(request) is not DoraXEscalationRequest:
             return _invalid_evidence("invalid_escalation_request")
         event_identity = _event_identity(request.event)
         if event_identity is None:
@@ -291,6 +404,17 @@ class DoraXFailoverCoordinator:
             return _invalid_evidence(
                 "proposal_idempotency_key_mismatch", **evidence_identity,
                 authenticated=True, mentioned=True,
+            )
+        containment_reason = _containment_denial_reason(
+            request.containment_evidence,
+            request.proposal,
+            incident_id,
+            _remediation_class,
+            canonical_proposal_key,
+        )
+        if containment_reason is not None:
+            return _invalid_evidence(
+                containment_reason, **evidence_identity, authenticated=True, mentioned=True,
             )
         if not _valid_completion_history(request.completed_step_idempotency_keys, request.proposal):
             return _invalid_evidence(
