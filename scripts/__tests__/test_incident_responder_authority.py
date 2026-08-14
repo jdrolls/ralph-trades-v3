@@ -339,6 +339,43 @@ def test_restore_decision_identity_hashes_exact_quantity_bearing_intent_without_
     assert duplicate_decision.decision_idempotency_key == base_decision.decision_idempotency_key
 
 
+def test_huge_quantities_fail_closed_with_distinct_bounded_decision_keys():
+    proposal = proposal_for(SCENARIOS[3])
+    broker_truth = (proposal.steps[0].idempotency_key,)
+    huge_quantities = (10 ** 5000, (10 ** 5000) + 1)
+    quantity_increase_decisions = [
+        evaluate_responder_authority(request_for(
+            SCENARIOS[3],
+            step_kind=StepKind.REUSE_EXISTING_RECOVERY,
+            action=AuthorityAction.RESTORE_INTENDED_EXPOSURE,
+            requested_quantity=quantity,
+            durable_intent=RecordedDurableIntent("intent-44", 1),
+            completed=broker_truth,
+        ))
+        for quantity in huge_quantities
+    ]
+    invalid_quantity_decision = evaluate_responder_authority(request_for(
+        SCENARIOS[3],
+        step_kind=StepKind.REUSE_EXISTING_RECOVERY,
+        action=AuthorityAction.RESTORE_INTENDED_EXPOSURE,
+        requested_quantity=-(10 ** 5000),
+        durable_intent=RecordedDurableIntent("intent-44", 1),
+        completed=broker_truth,
+    ))
+
+    assert all(
+        decision.denial_reason is DenialReason.QUANTITY_INCREASE_PROHIBITED
+        for decision in quantity_increase_decisions
+    )
+    assert invalid_quantity_decision.denial_reason is DenialReason.INVALID_QUANTITY
+    decision_keys = {decision.decision_idempotency_key for decision in quantity_increase_decisions}
+    assert len(decision_keys) == len(huge_quantities)
+    assert all(
+        len(key) == len("ralph:responder-authority:v1:") + 64
+        for key in (*decision_keys, invalid_quantity_decision.decision_idempotency_key)
+    )
+
+
 def test_restore_decision_identity_is_bounded_when_durable_intent_id_is_long():
     durable_intent_id = "intent-" + ("x" * 10_000)
     scenario = (

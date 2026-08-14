@@ -138,6 +138,21 @@ _DESTRUCTIVE_STEP_KINDS = frozenset({
 })
 
 
+def _integer_identity(value: int) -> list[Any]:
+    """Return a bounded, exact-value-derived identity without decimal conversion."""
+    negative = value < 0
+    magnitude = -value if negative else value
+    bit_length = magnitude.bit_length()
+    byte_length = (bit_length + 7) // 8
+    magnitude_bytes = magnitude.to_bytes(byte_length, "big")
+    return [
+        "int",
+        "negative" if negative else "nonnegative",
+        bit_length,
+        hashlib.sha256(magnitude_bytes).hexdigest(),
+    ]
+
+
 def _identity_value(value: Any) -> list[Any]:
     """Represent identity inputs without serializing arbitrary caller objects."""
     if value is None:
@@ -145,7 +160,7 @@ def _identity_value(value: Any) -> list[Any]:
     if isinstance(value, bool):
         return ["bool", value]
     if isinstance(value, int):
-        return ["int", value]
+        return _integer_identity(value)
     if isinstance(value, str):
         return ["str", value]
     return ["invalid", type(value).__module__, type(value).__qualname__]
