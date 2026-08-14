@@ -50,10 +50,16 @@ $TunnelListenerStatePath = Join-Path $StateDirectory 'managed_tunnel_listener.js
 $TunnelTarget = "${RemoteUser}@${RemoteHost}"
 $MutexName = 'Global\RalphIbkrTunnelSupervisor'
 
-function Write-TunnelLog([string]$Message) {
+function Write-TunnelLog([string]$Message, [switch]$RequirePersistence) {
     $line = "{0} {1}" -f (Get-Date).ToString('o'), $Message
     Write-Output $line
-    try { Add-Content -LiteralPath $TunnelLogPath -Value $line -Encoding UTF8 } catch { }
+    try {
+        Add-Content -LiteralPath $TunnelLogPath -Value $line -Encoding UTF8 -ErrorAction Stop
+    } catch {
+        if ($RequirePersistence) {
+            throw "Cannot append required tunnel diagnostic to '$TunnelLogPath': $($_.Exception.Message)"
+        }
+    }
 }
 
 function Resolve-SshBinary {
@@ -78,6 +84,53 @@ function Assert-StateDirectory {
         Set-Acl -LiteralPath $StateDirectory -AclObject $acl
     } catch {
         throw "ACL hardening failed for private-key state directory '$StateDirectory': $($_.Exception.Message)"
+    }
+}
+
+function Assert-PrivateKeyAcl {
+    if (-not (Test-Path -LiteralPath $PrivateKeyPath -PathType Leaf)) {
+        throw "Dedicated private key is missing: $PrivateKeyPath"
+    }
+    $item = Get-Item -LiteralPath $PrivateKeyPath -Force -ErrorAction Stop
+    if ($item -isnot [System.IO.FileInfo] -or (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "Dedicated private key must be a non-reparse regular file: $PrivateKeyPath"
+    }
+    $systemSid = (New-Object System.Security.Principal.NTAccount('NT AUTHORITY\SYSTEM')).Translate([System.Security.Principal.SecurityIdentifier]).Value
+    $adminsSid = (New-Object System.Security.Principal.NTAccount('BUILTIN\Administrators')).Translate([System.Security.Principal.SecurityIdentifier]).Value
+    $acl = Get-Acl -LiteralPath $PrivateKeyPath -ErrorAction Stop
+    if (-not $acl.AreAccessRulesProtected) { throw "Dedicated private key ACL is not protected: $PrivateKeyPath" }
+    if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $systemSid) { throw "Dedicated private key owner must be NT AUTHORITY\SYSTEM: $PrivateKeyPath" }
+    $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+    if ($rules.Count -ne 2) { throw "Dedicated private key ACL must contain exactly two ACEs: $PrivateKeyPath" }
+    foreach ($sid in @($systemSid, $adminsSid)) {
+        $matching = @($rules | Where-Object {
+            $_.IdentityReference.Value -eq $sid -and
+            $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+            $_.FileSystemRights -eq [System.Security.AccessControl.FileSystemRights]::FullControl -and
+            $_.InheritanceFlags -eq [System.Security.AccessControl.InheritanceFlags]::None -and
+            $_.PropagationFlags -eq [System.Security.AccessControl.PropagationFlags]::None -and
+            -not $_.IsInherited
+        })
+        if ($matching.Count -ne 1) { throw "Dedicated private key ACL must grant exactly one explicit FullControl ACE to SID ${sid}: $PrivateKeyPath" }
+    }
+}
+
+function Set-PrivateKeyAcl {
+    # The Administrator authorization probe runs before this hardening step.
+    # Afterward SYSTEM owns the key and only SYSTEM plus Administrators can read it.
+    try {
+        $system = New-Object System.Security.Principal.NTAccount('NT AUTHORITY\SYSTEM')
+        $admins = New-Object System.Security.Principal.NTAccount('BUILTIN\Administrators')
+        $acl = New-Object System.Security.AccessControl.FileSecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.SetOwner($system)
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($system, 'FullControl', 'None', 'None', 'Allow')))
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($admins, 'FullControl', 'None', 'None', 'Allow')))
+        Set-Acl -LiteralPath $PrivateKeyPath -AclObject $acl -ErrorAction Stop
+        Assert-PrivateKeyAcl
+        Write-TunnelLog "KEY_ACL_HARDENED owner=SYSTEM aces=SYSTEM:FullControl,Administrators:FullControl"
+    } catch {
+        throw "Dedicated private key ACL hardening or validation failed for '$PrivateKeyPath': $($_.Exception.Message)"
     }
 }
 
@@ -201,6 +254,30 @@ function Get-TunnelSshArgs([string]$SshPath) {
     )
 }
 
+function Invoke-AtomicSameVolumeReplace([string]$Source, [string]$Destination) {
+    if (-not (Test-Path -LiteralPath $Source -PathType Leaf) -or -not (Test-Path -LiteralPath $Destination -PathType Leaf)) {
+        throw 'Atomic replacement requires an existing regular source and destination file.'
+    }
+    $sourceDirectory = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($Source))
+    $destinationDirectory = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($Destination))
+    if (-not [string]::Equals($sourceDirectory, $destinationDirectory, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Atomic replacement requires source and destination sibling files on the same volume.'
+    }
+    # File.Replace on Windows PowerShell 5.1 requires a non-null backup path.
+    # This non-authoritative, unique sibling is only a swap artifact, never a rollback record.
+    $swapBackup = Join-Path $destinationDirectory (".$([System.IO.Path]::GetFileName($Destination)).swap-backup-$([guid]::NewGuid().ToString('N'))")
+    try {
+        [System.IO.File]::Replace($Source, $Destination, $swapBackup)
+    } catch {
+        throw "Atomic replacement failed; any '$swapBackup' left by an interrupted replace is non-authoritative: $($_.Exception.Message)"
+    }
+    try {
+        Remove-Item -LiteralPath $swapBackup -Force -ErrorAction Stop
+    } catch {
+        throw "Atomic replacement succeeded but cleanup failed for non-authoritative swap backup '$swapBackup': $($_.Exception.Message)"
+    }
+}
+
 function Write-AtomicStateJson([object]$Value, [string]$Destination) {
     $temp = Join-Path $StateDirectory (".$([System.IO.Path]::GetFileName($Destination)).$([guid]::NewGuid().ToString('N')).tmp")
     $encoding = New-Object System.Text.UTF8Encoding($false)
@@ -213,7 +290,7 @@ function Write-AtomicStateJson([object]$Value, [string]$Destination) {
         $writer.Flush(); $stream.Flush($true)
         $writer.Dispose(); $writer = $null
         $stream.Dispose(); $stream = $null
-        if (Test-Path -LiteralPath $Destination) { [System.IO.File]::Replace($temp, $Destination, $null) } else { [System.IO.File]::Move($temp, $Destination) }
+        if (Test-Path -LiteralPath $Destination) { Invoke-AtomicSameVolumeReplace $temp $Destination } else { [System.IO.File]::Move($temp, $Destination) }
     } finally {
         if ($writer) { $writer.Dispose() }
         if ($stream) { $stream.Dispose() }
@@ -373,8 +450,13 @@ function Get-TunnelTaskSnapshot {
 
 function Restore-TunnelTask([object]$Snapshot, [bool]$ReplacementRegistered) {
     try {
+        # A failed listener proof can leave the newly registered SYSTEM task alive.
+        # Stop that replacement before either unregistering it or restoring prior XML.
+        if ($ReplacementRegistered) {
+            Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Out-Null
+            Write-TunnelLog "TASK_ROLLBACK_STOPPED_REPLACEMENT name=$TaskName"
+        }
         if ($Snapshot.exists) {
-            try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null } catch { }
             Register-ScheduledTask -TaskName $TaskName -Xml $Snapshot.xml -Force -ErrorAction Stop | Out-Null
             if ($Snapshot.was_running) { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop }
             Write-TunnelLog "TASK_ROLLBACK_RESTORED name=$TaskName was_running=$($Snapshot.was_running)"
@@ -409,6 +491,9 @@ function Invoke-Install {
         exit 2
     }
     Write-TunnelLog "AUTH_PROBE_OK user=$RemoteUser host=$RemoteHost"; Write-Output 'AUTH|authorized=True'
+    # Do not harden earlier: this bounded probe deliberately proves the elevated
+    # Administrator can use a newly generated key before SYSTEM takes ownership.
+    Set-PrivateKeyAcl
     $snapshot = Get-TunnelTaskSnapshot
     $replacementRegistered = $false
     try {
@@ -426,18 +511,19 @@ function Invoke-Install {
 }
 
 function Invoke-Verify {
-    $result = [ordered]@{ mode = 'verify'; task_name = $TaskName; state_directory = $StateDirectory; ssh_binary = ''; task_exists = $false; task_enabled = $false; last_task_result = $null; private_key_exists = (Test-Path -LiteralPath $PrivateKeyPath); ssh_config_valid = $false; ssh_config_reason = 'not checked'; known_hosts_entries = 0; listener_up = $false; listener_reason = 'not checked'; listener_owner_pid = $null; managed_listener_up = $false; managed_listener_reason = 'not checked'; authorized = $false; verdict = 'error' }
+    $result = [ordered]@{ mode = 'verify'; task_name = $TaskName; state_directory = $StateDirectory; ssh_binary = ''; task_exists = $false; task_enabled = $false; last_task_result = $null; private_key_exists = (Test-Path -LiteralPath $PrivateKeyPath); private_key_acl_valid = $false; private_key_acl_reason = 'not checked'; ssh_config_valid = $false; ssh_config_reason = 'not checked'; known_hosts_entries = 0; listener_up = $false; listener_reason = 'not checked'; listener_owner_pid = $null; managed_listener_up = $false; managed_listener_reason = 'not checked'; authorized = $false; verdict = 'error' }
     try { $result.ssh_binary = Resolve-SshBinary } catch { Write-Output 'VERIFY|ssh_binary=missing'; $script:ExitCode = 2; return }
     try { $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop; $result.task_exists = $true; $result.task_enabled = ($task.State -ne 'Disabled'); $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue; if ($info) { $result.last_task_result = $info.LastTaskResult } } catch { }
+    try { Assert-PrivateKeyAcl; $result.private_key_acl_valid = $true; $result.private_key_acl_reason = 'SYSTEM owner; exact SYSTEM and Administrators FullControl ACEs' } catch { $result.private_key_acl_reason = $_.Exception.Message }
     try { Assert-SshConfig; $result.ssh_config_valid = $true; $result.ssh_config_reason = 'zero-length regular file' } catch { $result.ssh_config_reason = $_.Exception.Message }
     if (Test-Path -LiteralPath $KnownHostsFile) { $result.known_hosts_entries = @(Get-Content -LiteralPath $KnownHostsFile | Where-Object { $_ -and -not $_.StartsWith('#') }).Count }
     $listener = Test-ManagedTunnelListener
     $result.listener_up = $listener.up; $result.listener_reason = $listener.reason; $result.listener_owner_pid = $listener.owner_pid
     $result.managed_listener_up = $listener.up; $result.managed_listener_reason = $listener.reason
-    if ($result.private_key_exists -and $result.ssh_config_valid) { $result.authorized = Test-SshAuthorization $result.ssh_binary }
-    $ok = ($result.task_exists -and $result.task_enabled -and $result.ssh_config_valid -and $result.managed_listener_up -and $result.known_hosts_entries -gt 0 -and $result.authorized)
+    if ($result.private_key_exists -and $result.private_key_acl_valid -and $result.ssh_config_valid) { $result.authorized = Test-SshAuthorization $result.ssh_binary }
+    $ok = ($result.task_exists -and $result.task_enabled -and $result.private_key_acl_valid -and $result.ssh_config_valid -and $result.managed_listener_up -and $result.known_hosts_entries -gt 0 -and $result.authorized)
     $result.verdict = if ($ok) { 'ok' } elseif ($result.task_exists -or $result.listener_up) { 'degraded' } else { 'error' }
-    if ($Json) { $result | ConvertTo-Json -Depth 5 } else { foreach ($key in @('task_name','task_exists','task_enabled','last_task_result','ssh_binary','private_key_exists','ssh_config_valid','ssh_config_reason','known_hosts_entries','listener_up','listener_reason','listener_owner_pid','managed_listener_up','managed_listener_reason','authorized','verdict')) { Write-Output "VERIFY|$key=$($result[$key])" } }
+    if ($Json) { $result | ConvertTo-Json -Depth 5 } else { foreach ($key in @('task_name','task_exists','task_enabled','last_task_result','ssh_binary','private_key_exists','private_key_acl_valid','private_key_acl_reason','ssh_config_valid','ssh_config_reason','known_hosts_entries','listener_up','listener_reason','listener_owner_pid','managed_listener_up','managed_listener_reason','authorized','verdict')) { Write-Output "VERIFY|$key=$($result[$key])" } }
     if ($result.verdict -eq 'ok') { $script:ExitCode = 0; return }
     if ($result.verdict -eq 'degraded') { $script:ExitCode = 1; return }
     $script:ExitCode = 2
@@ -497,43 +583,92 @@ function Invoke-Uninstall {
 }
 
 function Invoke-Supervise {
-    $mutex = New-Object System.Threading.Mutex($false, $MutexName)
+    $mutex = $null
     $ownsMutex = $false
+    $sshLaunchAttempted = $false
+    # This is the only process eligible for supervisor cleanup. It is assigned
+    # directly from Start-Process and cleared once that exact child has exited.
+    $activeSshProcess = $null
     try {
+        $mutex = New-Object System.Threading.Mutex($false, $MutexName)
         try { $ownsMutex = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $ownsMutex = $true; Write-TunnelLog 'SUPERVISE|abandoned mutex recovered after prior process termination' }
         if (-not $ownsMutex) { Write-TunnelLog 'SUPERVISE|another supervisor owns mutex; exiting'; $script:ExitCode = 0; return }
         Assert-SshConfig
+        Assert-PrivateKeyAcl
         $ssh = Resolve-SshBinary; $sshArgs = Get-TunnelSshArgs $ssh; $delay = $ReconnectDelaySeconds; $iteration = 0
         while ($true) {
             $iteration++; if ($MaxIterations -gt 0 -and $iteration -gt $MaxIterations) { break }
             Clear-ManagedTunnelListener "before_child_launch iteration=$iteration"
             Write-TunnelLog "SUPERVISE|iteration=$iteration starting_ssh delay=$delay"
-            $proc = Start-Process -FilePath $ssh -ArgumentList $sshArgs -NoNewWindow -PassThru
+            $sshLaunchAttempted = $true
+            $activeSshProcess = Start-Process -FilePath $ssh -ArgumentList $sshArgs -NoNewWindow -PassThru
             # The child can reject authentication and exit before the first listener probe.
             # Keep a defined fail-closed result for the backoff log in that case.
             $listener = [pscustomobject]@{ up = $false; reason = 'ssh exited before listener was observed'; owner_pid = $null }
             $up = $false; $deadline = (Get-Date).AddSeconds($ListenerWaitSeconds)
             while ((Get-Date) -lt $deadline) {
-                if ($proc.HasExited) { $listener.reason = "ssh exited before listener was observed (exit code $($proc.ExitCode))"; break }
-                $listener = Test-LocalListener -ExpectedOwningProcess $proc.Id
+                if ($activeSshProcess.HasExited) { $listener.reason = "ssh exited before listener was observed (exit code $($activeSshProcess.ExitCode))"; break }
+                $listener = Test-LocalListener -ExpectedOwningProcess $activeSshProcess.Id
                 if ($listener.up) { $up = $true; break }
                 Start-Sleep -Milliseconds 500
             }
             if ($up) {
                 # Persist state only after the exact child PID is proven to own the listener.
-                Write-ManagedTunnelListener $proc
-                Write-TunnelLog "SUPERVISE|iteration=$iteration listener_up owner_pid=$($proc.Id)"; $delay = $ReconnectDelaySeconds
-                $proc.WaitForExit(); Clear-ManagedTunnelListener "child_exit iteration=$iteration pid=$($proc.Id)"; Write-TunnelLog "SUPERVISE|iteration=$iteration ssh_exited code=$($proc.ExitCode)"
+                Write-ManagedTunnelListener $activeSshProcess
+                Write-TunnelLog "SUPERVISE|iteration=$iteration listener_up owner_pid=$($activeSshProcess.Id)"; $delay = $ReconnectDelaySeconds
+                $childProcessId = $activeSshProcess.Id
+                $activeSshProcess.WaitForExit()
+                $childExitCode = $activeSshProcess.ExitCode
+                $activeSshProcess = $null
+                Clear-ManagedTunnelListener "child_exit iteration=$iteration pid=$childProcessId"
+                Write-TunnelLog "SUPERVISE|iteration=$iteration ssh_exited code=$childExitCode"
             } else {
                 Write-TunnelLog "SUPERVISE|iteration=$iteration listener_not_up reason=$($listener.reason)"
-                if (-not $proc.HasExited) { try { $proc.Kill() } catch { }; $proc.WaitForExit() }
-                Clear-ManagedTunnelListener "child_not_ready_or_exited iteration=$iteration pid=$($proc.Id)"
+                $childProcessId = $activeSshProcess.Id
+                if (-not $activeSshProcess.HasExited) { $activeSshProcess.Kill(); $activeSshProcess.WaitForExit() }
+                $activeSshProcess = $null
+                Clear-ManagedTunnelListener "child_not_ready_or_exited iteration=$iteration pid=$childProcessId"
                 Start-Sleep -Seconds $delay; $delay = [Math]::Min($delay * 2, $ReconnectMaxDelaySeconds)
             }
         }
+    } catch {
+        $supervisorError = $_
+        $phase = if ($sshLaunchAttempted) { 'runtime' } else { 'pre_loop_or_ssh_launch' }
+        # Only the direct Start-Process child is eligible for exceptional cleanup.
+        # Complete that cleanup before any required logging can throw.
+        if ($activeSshProcess) {
+            $exceptionalChildProcessId = $activeSshProcess.Id
+            try {
+                if (-not $activeSshProcess.HasExited) {
+                    $activeSshProcess.Kill()
+                    $activeSshProcess.WaitForExit()
+                    Write-TunnelLog "SUPERVISE|EXCEPTIONAL_CHILD_CLEANUP pid=$exceptionalChildProcessId action=killed_waited"
+                } else {
+                    $activeSshProcess.WaitForExit()
+                    Write-TunnelLog "SUPERVISE|EXCEPTIONAL_CHILD_CLEANUP pid=$exceptionalChildProcessId action=already_exited"
+                }
+            } catch {
+                Write-TunnelLog "SUPERVISE|EXCEPTIONAL_CHILD_CLEANUP pid=$exceptionalChildProcessId action=failed err=$($_.Exception.Message)"
+            } finally {
+                $activeSshProcess = $null
+            }
+        }
+        try {
+            Write-TunnelLog "SUPERVISE|FATAL phase=$phase err=$($supervisorError.Exception.Message)" -RequirePersistence
+        } catch {
+            $fatalLogError = $_
+            # Console stderr is non-terminating and preserves the original supervisor error.
+            try {
+                [Console]::Error.WriteLine("SUPERVISE|FATAL_DIAGNOSTIC_PERSISTENCE_FAILED err=$($fatalLogError.Exception.Message)")
+            } catch {
+                # Stderr reporting is best effort; never mask the supervisor error.
+                $null = $_.Exception
+            }
+        }
+        throw $supervisorError
     } finally {
         if ($ownsMutex) { Clear-ManagedTunnelListener 'supervisor_exit'; $mutex.ReleaseMutex() }
-        $mutex.Dispose()
+        if ($mutex) { $mutex.Dispose() }
     }
     $script:ExitCode = 0
 }

@@ -121,9 +121,16 @@ def test_validation_compares_nonowned_digests_and_all_required_values():
 
 def test_apply_and_rollback_use_same_volume_atomic_replace_and_millisecond_names():
     atomic = _PS[_PS.index("function Write-Atomic"):_PS.index("function Read-BaselineFromManifest")]
-    assert "[System.IO.File]::Replace($TempPath, $Destination, $null)" in atomic
+    assert "[System.IO.File]::Replace($TempPath, $Destination, $swapBackup)" in atomic
+    assert "swap-backup-" in atomic
+    assert "Join-Path $destinationDirectory" in atomic
+    assert "Remove-Item -LiteralPath $swapBackup -Force -ErrorAction Stop" in atomic
+    assert "non-authoritative" in atomic
+    assert "$null)" not in atomic
+    assert re.search(r"\[System\.IO\.File\]::Replace\([^\n]*\$null", _PS) is None
     assert "Move-Item" not in atomic
     assert "same volume" in atomic
+    assert "Write-Atomic $temp $Destination" in atomic
     assert "yyyyMMdd-HHmmss-fff" in _PS
     assert 'Documents\\NinjaTrader 8\\Config.xml' in _PS
     assert "Rollback aborted" in _PS and "sha256_restored" in _PS

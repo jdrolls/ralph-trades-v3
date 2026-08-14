@@ -52,7 +52,7 @@ What it does, idempotently:
 | Step | Detail |
 |---|---|
 | State dir | `C:\ProgramData\Ralph\IbkrTunnel` — ACL-restricted to SYSTEM + Administrators; ACL failure aborts install |
-| Dedicated key | `ralph-ibkr-tunnel_ed25519` (ed25519, passphrase-less) — **never** your own key |
+| Dedicated key | `ralph-ibkr-tunnel_ed25519` (ed25519, passphrase-less) — **never** your own key. The initial elevated-Administrator authorization probe runs first; before task registration the key is hardened and validated as SYSTEM-owned, protected, with exactly SYSTEM FullControl and BUILTIN\Administrators FullControl ACEs. There are no per-user ACEs. |
 | known_hosts | `known_hosts` under the state dir; `StrictHostKeyChecking=yes` always. Populated from `-KnownHostsPath` if given, else one-time `ssh-keyscan` (TOFU). With `-HostKeyFingerprint`, every scanned, imported, and pre-existing line is revalidated and only exact `SHA256:...` matches are retained; zero matches abort. |
 | managed proof | The supervisor writes an atomic state record only after its exact ssh child owns the listener. Install/verify require that record, PID ownership, and the live `ssh.exe` command line to match the dedicated `-F`, `-i`, exact `-L 127.0.0.1:4001:127.0.0.1:4001`, and `ubuntu@ralph-live` contract; an unrelated ssh listener fails. |
 | ssh hardening | `BatchMode=yes`, `ExitOnForwardFailure=yes`, `ServerAliveInterval=30`, `ServerAliveCountMax=3`, `IdentitiesOnly=yes`, explicit `-F <empty ssh_config>` reset to a zero-length regular file during install and verified before supervise/auth ssh invocations |
@@ -108,7 +108,12 @@ Re-run install after authorizing:
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\ralph\scripts\ninjatrader-ibkr\Install-RalphIbkrTunnel.ps1 -Mode install
 ```
 
-Exit 0 + `AUTH|authorized=True` + `TASK_REGISTERED` lines mean the SYSTEM task is live and
+After the successful elevated-Administrator authorization probe, install hardens and validates the
+key ACL before it can register or start the SYSTEM task. An ACL owner/ACE mismatch aborts
+fail-closed. Administrators retain operator access only through BUILTIN\Administrators, so
+subsequent elevated Administrator verify/install probes remain supported without per-user key ACEs.
+
+Exit 0 + `AUTH|authorized=True` + `KEY_ACL_HARDENED` + `TASK_REGISTERED` lines mean the SYSTEM task is live and
 the listener should come up within `ListenerWaitSeconds` (default 20s).
 
 ## 3. Verify the tunnel
@@ -127,6 +132,8 @@ VERIFY|task_enabled=True
 VERIFY|last_task_result=0
 VERIFY|ssh_binary=C:\Windows\System32\OpenSSH\ssh.exe
 VERIFY|private_key_exists=True
+VERIFY|private_key_acl_valid=True
+VERIFY|private_key_acl_reason=SYSTEM owner; exact SYSTEM and Administrators FullControl ACEs
 VERIFY|ssh_config_valid=True
 VERIFY|ssh_config_reason=zero-length regular file
 VERIFY|known_hosts_entries=1
@@ -194,13 +201,17 @@ and sets **both** `PreferredRealtimeFutureConnection` and `PreferredFutureConnec
 
 Before `Config.xml` can change, the script atomically writes and flushes a recoverable apply
 manifest with `status=pending`, original/backup hashes and paths, baseline evidence, desired
-IB values, and preferences. The new document is written to a **same-volume sibling temp file**,
+IB values, and preferences. Existing manifest and baseline JSON updates use the same safe
+same-directory swap-backup replacement behavior described below. The new document is written to a **same-volume sibling temp file**,
 parsed + fully validated (exactly-one IBKR name and element type, provider, all IBOptions
 fields, both preferences, and every pre-existing connection's safe identity plus `OuterXml`
-SHA256 digest), then atomically replaced over `Config.xml` with `[System.IO.File]::Replace`.
-Only after post-swap validation does it atomically finalize that manifest to `status=complete`
-with the post-apply hash. A pending manifest is a valid rollback pair after a crash. The
-separately created millisecond-timestamped backup remains the rollback artifact. Output ends:
+SHA256 digest), then atomically replaced over `Config.xml` with `[System.IO.File]::Replace` using
+a unique same-directory non-null swap-backup path (required by Windows PowerShell 5.1). The swap
+backup is removed after a successful replacement; a crash-left `.swap-backup-<guid>` sibling is
+non-authoritative and is never manifest evidence or a rollback artifact. Only after post-swap
+validation does it atomically finalize that manifest to `status=complete` with the post-apply
+hash. A pending manifest is a valid rollback pair after a crash. The separately created
+millisecond-timestamped backup remains the rollback artifact. Output ends:
 
 ```text
 APPLY|status=complete
@@ -282,7 +293,9 @@ Tunnel uninstall (keeps keys unless `-RemoveState`):
 ## 7. Interruption / reconnect proof
 
 The supervisor (`-Mode supervise`, the SYSTEM task body) logs to
-`C:\ProgramData\Ralph\IbkrTunnel\tunnel.log`:
+`C:\ProgramData\Ralph\IbkrTunnel\tunnel.log`. A failure before the loop or ssh launch is
+appended as `SUPERVISE|FATAL phase=pre_loop_or_ssh_launch ...` before it exits, so inspect this
+log before diagnosing a missing listener:
 
 ```text
 2026-08-14T15:30:00.0000000Z SUPERVISE|iteration=7 starting_ssh delay=5
