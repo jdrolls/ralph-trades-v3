@@ -193,6 +193,20 @@ def test_observer_sanitizes_nested_secrets_before_ingestion():
     assert validated.envelope["details"] == {"safe": "kept", "nested": {"token": "[redacted]"}}
 
 
+def test_validated_envelope_is_detached_from_caller_owned_nested_scope_and_details():
+    envelope = dict(fixture_fires()[0].payload)
+    envelope["affected_scope"] = {"kind": "contract", "contract": "MNQ 09-26", "feed": "primary"}
+    envelope["details"] = {"nested": {"safe": "original"}}
+
+    validated = _as_envelope(envelope)
+    envelope["affected_scope"]["contract"] = "MUTATED"
+    envelope["details"]["nested"]["safe"] = "MUTATED"
+
+    assert validated is not None
+    assert validated.envelope["affected_scope"] == {"kind": "contract", "contract": "MNQ 09-26", "feed": "primary"}
+    assert validated.envelope["details"] == {"nested": {"safe": "original"}}
+
+
 def test_cross_type_dedup_keys_have_distinct_incident_fingerprints():
     known = fixture_fires()[0]
     unknown_payload = {

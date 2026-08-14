@@ -741,6 +741,13 @@ def main() -> int:
         )
         assert_sql(
             container,
+            "SELECT details #> '{proposal,affected_scope}' = "
+            "'{\"kind\":\"contract\",\"contract\":\"MNQ 09-26\",\"feed\":\"primary\"}'::jsonb "
+            "FROM remediation_attempts LIMIT 1;",
+            "t",
+        )
+        assert_sql(
+            container,
             f"SELECT count(*) FROM consequential_actions a JOIN incidents i ON i.incident_id=a.incident_id "
             f"WHERE i.fingerprint='{active_fingerprint}' AND a.action_kind='route_record' "
             "AND a.action_state='recorded' AND a.activation_mode='monitoring_only' "

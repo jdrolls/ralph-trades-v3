@@ -83,6 +83,13 @@ class PreparedIntake:
 
 @dataclass(frozen=True)
 class IntakeReport:
+    """Audit counters for intake.
+
+    ``accepted_count`` counts valid envelopes accepted into incident evidence,
+    regardless of whether their requested remediation is later proposed or
+    suppressed. Suppressed requests remain durable evidence by design.
+    """
+
     scanned_count: int = 0
     accepted_count: int = 0
     legacy_unprocessable_count: int = 0
@@ -204,11 +211,15 @@ def _as_envelope(payload: Any) -> ValidatedEnvelope | None:
         # with the envelope so ingestion cannot introduce a replay-stalling
         # timestamp parse after the validation boundary.
         sanitized, occurred_at = sanitize_and_parse_alert_envelope(payload)
-    except (TypeError, ValueError, OverflowError):
+        # A validated envelope is durable intake state, not a view of a
+        # caller-owned payload. Canonical JSON round-tripping also verifies it
+        # can safely become the JSONB evidence persisted by PreparedIntake.
+        detached = json.loads(json.dumps(sanitized, sort_keys=True, separators=(",", ":"), allow_nan=False))
+    except (TypeError, ValueError, OverflowError, json.JSONDecodeError):
         return None
-    if sanitized["schema_version"] != SCHEMA_VERSION or sanitized["mode"] != MONITORING_MODE:
+    if detached["schema_version"] != SCHEMA_VERSION or detached["mode"] != MONITORING_MODE:
         return None
-    return ValidatedEnvelope(sanitized, occurred_at)
+    return ValidatedEnvelope(detached, occurred_at)
 
 
 def calculate_incident_identity(envelope: dict[str, Any]) -> IncidentIdentity:
