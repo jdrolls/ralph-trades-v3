@@ -4,6 +4,7 @@ import ast
 import json
 import sys
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,6 +13,10 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
+from incident_containment_watchdog import (  # noqa: E402
+    DECISION_NAMESPACE_QUALIFIER,
+    WouldContainDecision,
+)
 from incident_dorax_failover import (  # noqa: E402
     DORAX_OWNER_ID,
     ESCALATION_EVENT_VERSION,
@@ -65,9 +70,35 @@ def valid_event(proposal_incident_id, proposal, **changes):
     return event
 
 
+def canonical_containment_decision(proposal, **changes):
+    incident_id = changes.pop("incident_id", proposal.idempotency_key.split(":", 1)[0])
+    remediation_class = changes.pop("remediation_class", proposal.remediation_class.value)
+    affected_scope = changes.pop("affected_scope", proposal.affected_scope.as_affected_scope())
+    proposal_key = changes.pop("proposal_idempotency_key", proposal.idempotency_key)
+    scoped_step = changes.pop("scoped_containment_step", proposal.steps[0])
+    decision_id = changes.pop("decision_id", uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        f"{DECISION_NAMESPACE_QUALIFIER}:{incident_id}:{remediation_class}:{proposal_key}",
+    ))
+    assert changes == {}
+    return WouldContainDecision(
+        uuid.UUID(incident_id),
+        remediation_class,
+        affected_scope,
+        proposal_key,
+        scoped_step,
+        NOW,
+        1.0,
+        decision_id,
+    )
+
+
 def valid_request(**changes):
     incident_id, proposal = proposal_for_event()
     event = changes.pop("event", valid_event(incident_id, proposal))
+    containment_evidence = changes.pop(
+        "containment_evidence", canonical_containment_decision(proposal),
+    )
     return DoraXEscalationRequest(
         event,
         changes.pop("proposal", proposal),
@@ -76,6 +107,7 @@ def valid_request(**changes):
         changes.pop("ttl_seconds", 30),
         changes.pop("expected_alert_thread_event_id", ALERT_THREAD_EVENT_ID),
         changes.pop("completed_step_idempotency_keys", ()),
+        containment_evidence,
     )
 
 
@@ -342,6 +374,120 @@ def test_event_incident_proposal_and_idempotency_key_mismatches_fail_before_leas
     assert lease.calls == []
 
 
+def test_subclassed_escalation_request_is_denied_before_containment_or_lease():
+    class NonCanonicalRequest(DoraXEscalationRequest):
+        pass
+
+    incident_id, proposal = proposal_for_event()
+    request = NonCanonicalRequest(
+        valid_event(incident_id, proposal), proposal, RESPONDER_PUBKEY, DORAX_PUBKEY,
+        30, ALERT_THREAD_EVENT_ID, (), canonical_containment_decision(proposal),
+    )
+    lease = RecordingLeaseCapability()
+
+    evidence = coordinate(lease, request)
+
+    assert evidence.denial_reason == "invalid_escalation_request"
+    assert lease.calls == []
+
+
+def test_omitted_or_malformed_containment_evidence_is_denied_without_leaking_or_leasing():
+    incident_id, proposal = proposal_for_event()
+    missing_request = DoraXEscalationRequest(
+        valid_event(incident_id, proposal), proposal, RESPONDER_PUBKEY, DORAX_PUBKEY,
+        30, ALERT_THREAD_EVENT_ID,
+    )
+    attacker_text = "untrusted containment evidence \u2603"
+    malformed_request = valid_request(containment_evidence={"attacker_text": attacker_text})
+
+    for request, reason in (
+        (missing_request, "missing_containment_evidence"),
+        (malformed_request, "invalid_containment_evidence"),
+    ):
+        lease = RecordingLeaseCapability()
+        evidence = coordinate(lease, request)
+
+        assert evidence.denial_reason == reason
+        assert attacker_text not in json.dumps(evidence.as_dict())
+        assert lease.calls == []
+
+
+@pytest.mark.parametrize(
+    ("decision_change", "reason"),
+    [
+        ({"incident_id": str(uuid.uuid4())}, "containment_incident_id_mismatch"),
+        ({"remediation_class": "copier_repair"}, "containment_remediation_class_mismatch"),
+        (
+            {"affected_scope": {"kind": "contract", "contract": "MNQ 09-26", "feed": "secondary"}},
+            "containment_affected_scope_mismatch",
+        ),
+        ({"proposal_idempotency_key": "foreign-proposal-key"}, "containment_proposal_idempotency_key_mismatch"),
+    ],
+)
+def test_containment_evidence_must_bind_to_the_exact_proposal_before_lease(decision_change, reason):
+    _incident_id, proposal = proposal_for_event()
+    lease = RecordingLeaseCapability()
+    evidence = coordinate(
+        lease,
+        valid_request(
+            proposal=proposal,
+            containment_evidence=canonical_containment_decision(proposal, **decision_change),
+        ),
+    )
+
+    assert evidence.denial_reason == reason
+    assert lease.calls == []
+
+
+def test_containment_evidence_requires_the_exact_scoped_step_and_canonical_decision_id():
+    _incident_id, proposal = proposal_for_event()
+    foreign_step = replace(proposal.steps[0], idempotency_key="foreign-scoped-step")
+    malformed_id = uuid.uuid4()
+    cases = (
+        (
+            canonical_containment_decision(proposal, scoped_containment_step=foreign_step),
+            "containment_scoped_step_idempotency_key_mismatch",
+        ),
+        (
+            canonical_containment_decision(proposal, decision_id=malformed_id),
+            "containment_decision_id_mismatch",
+        ),
+    )
+
+    for containment_evidence, reason in cases:
+        lease = RecordingLeaseCapability()
+        evidence = coordinate(
+            lease,
+            valid_request(proposal=proposal, containment_evidence=containment_evidence),
+        )
+
+        assert evidence.denial_reason == reason
+        assert lease.calls == []
+
+
+def test_canonical_containment_evidence_without_a_scoped_step_is_denied_before_lease():
+    incident_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "dorax-failover-no-scoped-step"))
+    result = dispatch_remediation(RemediationRequest(
+        incident_id,
+        "ninjatrader_unhealthy",
+        "ninjatrader_recovery",
+        {"kind": "ninjatrader", "host": "nt-01"},
+    ))
+    assert result.proposal is not None
+    proposal = result.proposal
+    lease = RecordingLeaseCapability()
+    request = DoraXEscalationRequest(
+        valid_event(incident_id, proposal), proposal, RESPONDER_PUBKEY, DORAX_PUBKEY,
+        30, ALERT_THREAD_EVENT_ID, (),
+        canonical_containment_decision(proposal, scoped_containment_step=None),
+    )
+
+    evidence = coordinate(lease, request)
+
+    assert evidence.denial_reason == "containment_scoped_step_missing"
+    assert lease.calls == []
+
+
 @pytest.mark.parametrize("ttl", [0, 3601, True, "30"])
 def test_invalid_ttl_never_invokes_lease_capability(ttl):
     lease = RecordingLeaseCapability()
@@ -453,7 +599,10 @@ def test_module_has_no_operational_or_connection_capability():
             imports.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imports.add((node.module or "").split(".")[0])
-    assert imports <= {"__future__", "dataclasses", "datetime", "hashlib", "typing", "uuid", "incident_responder"}
+    assert imports <= {
+        "__future__", "dataclasses", "datetime", "hashlib", "typing", "uuid",
+        "incident_containment_watchdog", "incident_remediation", "incident_responder",
+    }
     forbidden = {
         "asyncpg", "broker", "buzz", "copier", "github", "http", "os", "paramiko",
         "pathlib", "psycopg2", "requests", "socket", "sqlalchemy", "ssh", "subprocess",
