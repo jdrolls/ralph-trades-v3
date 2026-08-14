@@ -17,7 +17,7 @@ ralph-repeat-alert-killer.timer	none	ships inert by design (#1311); needs a revi
 ralph-critical-alert-promoter.timer	none	ships inert by design (#1312); defers to #1311's precedent, armed only after #1311's live week
 ralph-incident-observer.timer	live	#1584 monitoring-only, idempotent alert-ledger projection; schema verified before timer activation
 ralph-incident-observer-onfailure@.service	live	#1584 timer-less OnFailure notification handler for the live incident observer; installed but never independently enabled
-ralph-incident-responder.timer	discovery	#1584 monitoring-only responder owns incident_ownership_leases only; no remediation authority
+ralph-incident-responder.timer	discovery	#1614 monitoring-only responder/control plane: trusted intake, containment, leases; no remediation authority
 ralph-incident-responder-onfailure@.service	discovery	#1584 monitoring-only responder OnFailure handler; install-only, never independently enabled
 ralph-schema-snapshot-refresh.timer	live	weekly schema column+function drift detector and migration-applied assertion, Sun 04:00 UTC (#263, #1303)
 ralph-payout-eligibility.timer	live	daily payout-eligibility + PA activation SLA monitor off the money-path DB, Mon-Fri 14:00 UTC (#1224, #1225, #1227)
