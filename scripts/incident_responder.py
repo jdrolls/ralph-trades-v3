@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Pure monitoring-only coordination for one canonical remediation proposal.
 
-The coordinator records hypothetical authority decisions only.  Lease ownership is
-provided by an injected capability; this module has no execution entry point or
-operational adapter.
+The coordinator records hypothetical authority decisions only. Lease ownership is
+provided by an injected capability; it emits no operational execution adapter.
 """
 from __future__ import annotations
 
@@ -30,13 +29,16 @@ from incident_remediation import (
     StepKind,
     dispatch_remediation,
 )
+from incident_responder_adapter import AdapterIntent, project_monitoring_intent
 from incident_responder_authority import (
     AuthorityAction,
+    RecordedDurableIntent,
     ResponderActionRequest,
     evaluate_responder_authority,
 )
 
 ACTIVATION_MODE = "monitoring_only"
+_MALFORMED_DURABLE_INTENT = object()
 
 
 class LeaseCapability(Protocol):
@@ -48,7 +50,7 @@ class LeaseCapability(Protocol):
 
 @dataclass(frozen=True)
 class ResponderCycleRequest:
-    """Caller input detached from mutable step-selection collections."""
+    """Caller input detached from mutable step-selection and recovery evidence."""
 
     proposal: Any
     owner_id: Any
@@ -56,6 +58,8 @@ class ResponderCycleRequest:
     selected_step_idempotency_keys: Any = None
     completed_step_idempotency_keys: Any = ()
     position_is_open: Any = False
+    durable_intent: Any = None
+    requested_quantity: Any = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "selected_step_idempotency_keys", _detached_keys(
@@ -64,6 +68,7 @@ class ResponderCycleRequest:
         object.__setattr__(self, "completed_step_idempotency_keys", _detached_keys(
             self.completed_step_idempotency_keys, allow_none=False,
         ))
+        object.__setattr__(self, "durable_intent", _detached_durable_intent(self.durable_intent))
 
 
 @dataclass(frozen=True)
@@ -81,6 +86,7 @@ class StepCycleEvidence:
     would_execute: bool
     denial_reason: str | None
     affected_scope: tuple[tuple[str, str], ...] | None
+    adapter_intent: AdapterIntent | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -95,6 +101,7 @@ class StepCycleEvidence:
             "would_execute": self.would_execute,
             "denial_reason": self.denial_reason,
             "affected_scope": dict(self.affected_scope) if self.affected_scope is not None else None,
+            "adapter_intent": self.adapter_intent.as_dict() if self.adapter_intent is not None else None,
         }
 
 
@@ -135,6 +142,18 @@ def _detached_keys(value: Any, *, allow_none: bool) -> tuple[Any, ...] | None:
     if type(value) not in (tuple, list):
         return None
     return tuple(value)
+
+
+def _detached_durable_intent(value: Any) -> Any:
+    """Copy recorded intent evidence and replace unrecognized caller objects."""
+    if value is None:
+        return None
+    if not isinstance(value, RecordedDurableIntent):
+        return _MALFORMED_DURABLE_INTENT
+    try:
+        return RecordedDurableIntent(value.durable_intent_id, value.intended_quantity)
+    except (AttributeError, TypeError, ValueError):
+        return _MALFORMED_DURABLE_INTENT
 
 
 def _valid_owner_and_ttl(owner_id: Any, ttl_seconds: Any) -> bool:
@@ -361,16 +380,37 @@ class MonitoringOnlyResponderCoordinator:
         lease_disposition, lease_id, lease_expires_at = lease_identity
         evidence: list[StepCycleEvidence] = []
         for step in steps:
-            decision = evaluate_responder_authority(ResponderActionRequest(
+            is_reuse_existing_recovery = step.kind is StepKind.REUSE_EXISTING_RECOVERY
+            authority_request = ResponderActionRequest(
                 proposal=request.proposal,
                 step=step,
                 affected_scope=request.proposal.affected_scope.as_affected_scope(),
                 proposal_idempotency_key=request.proposal.idempotency_key,
                 step_idempotency_key=step.idempotency_key,
-                action=AuthorityAction.PROPOSED_STEP,
+                action=(
+                    AuthorityAction.RESTORE_INTENDED_EXPOSURE
+                    if is_reuse_existing_recovery
+                    else AuthorityAction.PROPOSED_STEP
+                ),
+                requested_quantity=(request.requested_quantity if is_reuse_existing_recovery else None),
+                durable_intent=(request.durable_intent if is_reuse_existing_recovery else None),
                 completed_step_idempotency_keys=request.completed_step_idempotency_keys,
                 position_is_open=request.position_is_open,
-            ))
+            )
+            decision = evaluate_responder_authority(authority_request)
+            adapter_intent = project_monitoring_intent(
+                lease_disposition=claim.disposition,
+                incident_id=incident_id,
+                lease_id=lease_id,
+                authority_request=authority_request,
+                authority_decision=decision,
+            )
+            if decision.would_authorize and adapter_intent is None:
+                return ResponderCycleEvidence(
+                    ACTIVATION_MODE, incident_id, proposal_key, remediation_class,
+                    lease_disposition, lease_id, lease_expires_at, False,
+                    "adapter_projection_failure", (),
+                )
             evidence.append(StepCycleEvidence(
                 incident_id=incident_id,
                 proposal_idempotency_key=proposal_key,
@@ -383,6 +423,7 @@ class MonitoringOnlyResponderCoordinator:
                 would_execute=False,
                 denial_reason=decision.denial_reason.value if decision.denial_reason is not None else None,
                 affected_scope=decision.affected_scope,
+                adapter_intent=adapter_intent,
             ))
         return ResponderCycleEvidence(
             ACTIVATION_MODE, incident_id, proposal_key, remediation_class,
