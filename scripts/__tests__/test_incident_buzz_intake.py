@@ -16,6 +16,7 @@ from alert_envelope import build_alert_envelope, serialize_alert_envelope  # noq
 from incident_buzz_intake import (  # noqa: E402
     MAX_CONTENT_BYTES,
     MAX_MARKER_BYTES,
+    BuzzIntakeContractError,
     BuzzIntakeEvidence,
     intake_trusted_buzz_event,
 )
@@ -157,19 +158,19 @@ def test_accepts_trusted_canonical_event_and_passes_exact_durable_object():
 
 
 @pytest.mark.parametrize("report", [None, object()], ids=["none", "wrong_type"])
-def test_non_report_immediate_intake_result_is_rejected_without_accepted_evidence(report: Any):
+def test_non_report_immediate_intake_result_raises_contract_error_without_accepted_evidence(report: Any):
     callbacks = Callbacks(fire())
 
-    result = intake_trusted_buzz_event(
-        event(marked(callbacks.row.payload)),
-        trusted_authors=(AUTHOR,),
-        lookup_fire=callbacks.lookup,
-        intake_immediately=lambda _fire: report,  # type: ignore[return-value]
-    )
+    with pytest.raises(BuzzIntakeContractError, match="immediate intake must return one successful IntakeReport"):
+        intake_trusted_buzz_event(
+            event(marked(callbacks.row.payload)),
+            trusted_authors=(AUTHOR,),
+            lookup_fire=callbacks.lookup,
+            intake_immediately=lambda _fire: report,  # type: ignore[return-value]
+        )
 
-    assert result.status == "rejected"
-    assert result.reason == "invalid_intake_report"
-    assert result.evidence is None
+    assert callbacks.lookup_ids == [ALERT_EVENT_ID]
+    assert callbacks.intakes == []
 
 
 @pytest.mark.parametrize(
@@ -183,19 +184,16 @@ def test_non_report_immediate_intake_result_is_rejected_without_accepted_evidenc
     ],
     ids=["non_integer_scanned", "scanned", "accepted", "legacy", "invalid"],
 )
-def test_wrong_immediate_intake_counters_are_rejected_without_accepted_evidence(report: IntakeReport):
+def test_wrong_immediate_intake_counters_raise_contract_error_without_accepted_evidence(report: IntakeReport):
     durable = fire()
 
-    result = intake_trusted_buzz_event(
-        event(marked(durable.payload)),
-        trusted_authors=(AUTHOR,),
-        lookup_fire=lambda _alert_event_id: durable,
-        intake_immediately=lambda _fire: report,
-    )
-
-    assert result.status == "rejected"
-    assert result.reason == "invalid_intake_report"
-    assert result.evidence is None
+    with pytest.raises(BuzzIntakeContractError, match="immediate intake must return one successful IntakeReport"):
+        intake_trusted_buzz_event(
+            event(marked(durable.payload)),
+            trusted_authors=(AUTHOR,),
+            lookup_fire=lambda _alert_event_id: durable,
+            intake_immediately=lambda _fire: report,
+        )
 
 
 def test_immediate_intake_exception_propagates_loudly():
@@ -294,6 +292,28 @@ def test_durable_correlation_failures_do_not_invoke_intake(row, content_payload,
     assert callbacks.intakes == []
 
 
+@pytest.mark.parametrize(
+    "row",
+    [
+        AlertFire(True, datetime(2026, 8, 13, tzinfo=timezone.utc), envelope()),
+        AlertFire(0, datetime(2026, 8, 13, tzinfo=timezone.utc), envelope()),
+        AlertFire(123, datetime(2026, 8, 13), envelope()),
+        AlertFire(123, "not a datetime", envelope()),  # type: ignore[arg-type]
+    ],
+    ids=["boolean_fire_id", "zero_fire_id", "naive_fired_at", "non_datetime_fired_at"],
+)
+def test_invalid_durable_metadata_does_not_invoke_intake(row: AlertFire):
+    callbacks = Callbacks(row)
+
+    result = deliver(event(marked(envelope())), callbacks)
+
+    assert result.status == "rejected"
+    assert result.reason == "invalid_durable_fire"
+    assert result.evidence is None
+    assert callbacks.lookup_ids == [ALERT_EVENT_ID]
+    assert callbacks.intakes == []
+
+
 def test_duplicate_delivery_converges_through_real_immediate_runner_without_advancing_checkpoint():
     durable = fire()
     store = ImmediateMemoryIncidentStore()
@@ -321,18 +341,20 @@ def test_duplicate_delivery_converges_through_real_immediate_runner_without_adva
     assert store.checkpoint is None
 
 
-def test_lookup_exception_is_rejected_without_intake():
+def test_lookup_exception_propagates_without_intake():
     callbacks = Callbacks(fire())
+    expected = RuntimeError("in-memory failure")
 
     def exploding_lookup(_alert_event_id: str) -> AlertFire:
-        raise RuntimeError("in-memory failure")
+        raise expected
 
-    result = intake_trusted_buzz_event(
-        event(marked(envelope())),
-        trusted_authors=(AUTHOR,),
-        lookup_fire=exploding_lookup,
-        intake_immediately=callbacks.intake,
-    )
+    with pytest.raises(RuntimeError) as raised:
+        intake_trusted_buzz_event(
+            event(marked(envelope())),
+            trusted_authors=(AUTHOR,),
+            lookup_fire=exploding_lookup,
+            intake_immediately=callbacks.intake,
+        )
 
-    assert result.reason == "lookup_failed"
+    assert raised.value is expected
     assert callbacks.intakes == []

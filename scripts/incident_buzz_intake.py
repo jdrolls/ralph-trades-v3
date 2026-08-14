@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from alert_envelope import sanitize_and_parse_alert_envelope, serialize_alert_envelope
@@ -39,6 +40,13 @@ class BuzzIntakeResult:
     evidence: BuzzIntakeEvidence | None = None
 
 
+class BuzzIntakeContractError(RuntimeError):
+    """The immediate-intake seam violated its exact one-fire contract."""
+
+    def __init__(self) -> None:
+        super().__init__("immediate intake must return one successful IntakeReport")
+
+
 DurableFireLookup = Callable[[str], AlertFire | None]
 ImmediateIntake = Callable[[AlertFire], IntakeReport]
 
@@ -56,6 +64,16 @@ def _is_successful_immediate_intake(report: Any) -> bool:
         and type(report.invalid_envelope_count) is int
         and report.invalid_envelope_count == 0
     )
+
+
+def _has_credible_durable_metadata(fire: AlertFire) -> bool:
+    """Validate the persisted-row identity before admitting it to intake."""
+    if type(fire.fire_id) is not int or fire.fire_id <= 0 or not isinstance(fire.fired_at, datetime):
+        return False
+    try:
+        return fire.fired_at.tzinfo is not None and fire.fired_at.utcoffset() is not None
+    except Exception:
+        return False
 
 
 def _rejected(reason: str) -> BuzzIntakeResult:
@@ -186,13 +204,10 @@ def intake_trusted_buzz_event(
         return _rejected("invalid_marker")
     buzz_canonical, buzz_envelope = marker
     alert_event_id = buzz_envelope["alert_event_id"]
-    try:
-        fire = lookup_fire(alert_event_id)
-    except Exception:
-        return _rejected("lookup_failed")
+    fire = lookup_fire(alert_event_id)
     if fire is None:
         return _rejected("missing_durable_fire")
-    if type(fire) is not AlertFire:
+    if type(fire) is not AlertFire or not _has_credible_durable_metadata(fire):
         return _rejected("invalid_durable_fire")
     durable_canonical = _canonical_durable_envelope(fire.payload)
     if durable_canonical is None:
@@ -207,7 +222,7 @@ def intake_trusted_buzz_event(
         return _rejected("durable_envelope_mismatch")
     intake_report = intake_immediately(fire)
     if not _is_successful_immediate_intake(intake_report):
-        return _rejected("invalid_intake_report")
+        raise BuzzIntakeContractError()
     return BuzzIntakeResult(
         status="accepted",
         reason="accepted",
