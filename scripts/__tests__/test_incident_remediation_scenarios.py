@@ -10,12 +10,13 @@ from typing import Any
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
+from alert_envelope import build_alert_envelope  # noqa: E402
 from incident_observer import (  # noqa: E402
     AlertFire,
     IncidentIdentity,
-    IntakeDecision,
     IntakeReport,
     MonitoringOnlyRunner,
+    PreparedIntake,
     ScenarioAdapters,
     _report_for_fires,
 )
@@ -39,11 +40,11 @@ class RecordingStore:
         self.record_intake_run(datetime.now(timezone.utc), datetime.now(timezone.utc), report)
         return report
 
-    def ingest_envelope(self, fire: AlertFire, envelope: dict[str, Any], decision: IntakeDecision, occurred_at: datetime, identity: IncidentIdentity, remediation: RemediationResult) -> None:
-        del fire, envelope, decision, occurred_at
-        if str(identity.event_id) not in self.seen_events:
-            self.seen_events.add(str(identity.event_id))
-            self.records.append((identity, remediation))
+    def ingest_envelope(self, intake: PreparedIntake) -> None:
+        event_id = str(intake.identity.event_id)
+        if event_id not in self.seen_events:
+            self.seen_events.add(event_id)
+            self.records.append((intake.identity, intake.remediation))
 
     def record_intake_run(self, started_at: datetime, completed_at: datetime, report: IntakeReport) -> None:
         del started_at, completed_at
@@ -70,25 +71,26 @@ def adapters(store: RecordingStore, operational: Any) -> ScenarioAdapters:
 
 
 def fires() -> list[AlertFire]:
-    result = []
-    for index, scenario in enumerate(SCENARIOS, start=1):
-        payload = {
-            "schema_version": 1,
-            "alert_event_id": scenario["event_id"],
-            "alert_type": "future_monitor",
-            "subject_id": "scenario",
-            "severity": "CRITICAL",
-            "source": "scenario-test",
-            "host": "test-host",
-            "detected_at": "2026-08-13T21:00:00Z",
-            "remediation_class": scenario["remediation_class"],
-            "affected_scope": scenario["scope"],
-            "dedup_key": scenario["dedup_key"],
-            "mode": "monitoring_only",
-            "details": scenario.get("details", {}),
-        }
-        result.append(AlertFire(index, datetime.now(timezone.utc), payload))
-    return result
+    return [
+        AlertFire(
+            index,
+            datetime.now(timezone.utc),
+            build_alert_envelope(
+                alert_event_id=scenario["event_id"],
+                alert_type="future_monitor",
+                subject_id="scenario",
+                severity="CRITICAL",
+                source="scenario-test",
+                host="test-host",
+                detected_at="2026-08-13T21:00:00Z",
+                remediation_class=scenario["remediation_class"],
+                affected_scope=scenario["scope"],
+                dedup_key=scenario["dedup_key"],
+                details=scenario.get("details", {}),
+            ),
+        )
+        for index, scenario in enumerate(SCENARIOS, start=1)
+    ]
 
 
 def test_scenario_corpus_dispatches_only_exact_classes_without_operational_access():

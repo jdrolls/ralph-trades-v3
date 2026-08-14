@@ -70,6 +70,18 @@ class IncidentIdentity:
 
 
 @dataclass(frozen=True)
+class PreparedIntake:
+    """Validated monitoring-only state passed to the incident store."""
+
+    fire: AlertFire
+    envelope: dict[str, Any]
+    decision: IntakeDecision
+    occurred_at: datetime
+    identity: IncidentIdentity
+    remediation: RemediationResult
+
+
+@dataclass(frozen=True)
 class IntakeReport:
     scanned_count: int = 0
     accepted_count: int = 0
@@ -84,15 +96,7 @@ class IncidentStore(Protocol):
 
     def replay_from_checkpoint(self, *, limit: int) -> IntakeReport: ...
 
-    def ingest_envelope(
-        self,
-        fire: AlertFire,
-        envelope: dict[str, Any],
-        decision: IntakeDecision,
-        occurred_at: datetime,
-        identity: IncidentIdentity,
-        remediation: RemediationResult,
-    ) -> None: ...
+    def ingest_envelope(self, intake: PreparedIntake) -> None: ...
 
     def record_intake_run(self, started_at: datetime, completed_at: datetime, report: IntakeReport) -> None: ...
 
@@ -225,7 +229,7 @@ def is_legacy_pre_envelope(payload: Any) -> bool:
 
 def _report_for_fires(
     fires: Iterable[AlertFire],
-    ingest: Callable[[AlertFire, dict[str, Any], IntakeDecision, datetime, IncidentIdentity, RemediationResult], None],
+    ingest: Callable[[PreparedIntake], None],
 ) -> IntakeReport:
     """Validate and project fires without inferring anything from legacy prose."""
     scanned = accepted = legacy = invalid = 0
@@ -247,12 +251,14 @@ def _report_for_fires(
             )
         )
         ingest(
-            fire,
-            envelope.envelope,
-            classify_alert(envelope.envelope["alert_type"]),
-            envelope.occurred_at,
-            identity,
-            remediation,
+            PreparedIntake(
+                fire=fire,
+                envelope=envelope.envelope,
+                decision=classify_alert(envelope.envelope["alert_type"]),
+                occurred_at=envelope.occurred_at,
+                identity=identity,
+                remediation=remediation,
+            )
         )
         accepted += 1
     return IntakeReport(scanned, accepted, legacy, invalid)
@@ -344,9 +350,7 @@ class PostgresIncidentStore:
                 fires = [AlertFire(int(row[0]), row[1], row[2]) for row in cur.fetchall()]
                 report = _report_for_fires(
                     fires,
-                    lambda fire, envelope, decision, occurred_at, identity, remediation: self._ingest_envelope(
-                        cur, fire, envelope, decision, occurred_at, identity, remediation
-                    ),
+                    lambda intake: self._ingest_envelope(cur, intake),
                 )
                 if fires:
                     # Every scanned row advances the cursor, including legacy
@@ -360,29 +364,18 @@ class PostgresIncidentStore:
                 self._record_intake_run(cur, started_at, datetime.now(timezone.utc), report)
                 return report
 
-    def ingest_envelope(
-        self,
-        fire: AlertFire,
-        envelope: dict[str, Any],
-        decision: IntakeDecision,
-        occurred_at: datetime,
-        identity: IncidentIdentity,
-        remediation: RemediationResult,
-    ) -> None:
+    def ingest_envelope(self, intake: PreparedIntake) -> None:
         with self._connection_factory() as conn:
             with conn.cursor() as cur:
-                self._ingest_envelope(cur, fire, envelope, decision, occurred_at, identity, remediation)
+                self._ingest_envelope(cur, intake)
 
-    def _ingest_envelope(
-        self,
-        cur: Any,
-        fire: AlertFire,
-        envelope: dict[str, Any],
-        decision: IntakeDecision,
-        occurred_at: datetime,
-        identity: IncidentIdentity,
-        remediation: RemediationResult,
-    ) -> None:
+    def _ingest_envelope(self, cur: Any, intake: PreparedIntake) -> None:
+        fire = intake.fire
+        envelope = intake.envelope
+        decision = intake.decision
+        occurred_at = intake.occurred_at
+        identity = intake.identity
+        remediation = intake.remediation
         event_id = identity.event_id
         incident_id = identity.incident_id
         observation_id = identity.observation_id

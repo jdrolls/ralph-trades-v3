@@ -18,6 +18,7 @@ from incident_observer import (  # noqa: E402
     IntakeDecision,
     IntakeReport,
     MonitoringOnlyRunner,
+    PreparedIntake,
     ScenarioAdapters,
     _as_envelope,
     _report_for_fires,
@@ -51,20 +52,24 @@ class MemoryIncidentStore:
         self.record_intake_run(datetime.now(timezone.utc), datetime.now(timezone.utc), report)
         return report
 
-    def ingest_envelope(
-        self, fire: AlertFire, envelope: dict[str, Any], decision: IntakeDecision, _occurred_at: datetime, _identity: Any, remediation: Any
-    ) -> None:
+    def ingest_envelope(self, intake: PreparedIntake) -> None:
+        envelope = intake.envelope
         fingerprint = f"v1:{envelope['alert_type']}:{envelope['dedup_key']}"
         incident = self.incidents.setdefault(
             fingerprint,
-            {"classification": decision.classification, "route": decision.route, "sla_minutes": decision.sla_minutes, "count": 0},
+            {
+                "classification": intake.decision.classification,
+                "route": intake.decision.route,
+                "sla_minutes": intake.decision.sla_minutes,
+                "count": 0,
+            },
         )
         event_id = envelope["alert_event_id"]
         if event_id in self.observations:
             return
         self.observations.add(event_id)
         incident["count"] += 1
-        self.remediations.append(remediation)
+        self.remediations.append(intake.remediation)
         self.actions.add((fingerprint, f"route:{event_id}"))
 
     def record_intake_run(self, _started_at: datetime, _completed_at: datetime, report: IntakeReport) -> None:
