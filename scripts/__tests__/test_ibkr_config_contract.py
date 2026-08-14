@@ -1,0 +1,130 @@
+"""Linux-runnable contracts for NT 8.1.8.1 Config.xml repair."""
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+_PS1 = Path(__file__).parents[1] / "ninjatrader-ibkr" / "Set-RalphIbkrConfig.ps1"
+_PS = _PS1.read_text(encoding="utf-8")
+
+
+def test_source_is_ascii_for_windows_powershell_51():
+    source = _PS1.read_text(encoding="utf-8")
+    assert source.isascii()
+
+
+LIVE_SHAPE = """<?xml version="1.0" encoding="utf-8"?>
+<NinjaTrader>
+  <ConnectOptions>
+    <TradovateOptions><CanManageOrders>true</CanManageOrders><ConnectOnStartup>true</ConnectOnStartup><Name>Apex Tradovate</Name><Provider>Provider31</Provider><User>apex-user</User><Password>not-a-baseline-secret</Password></TradovateOptions>
+    <NinjaTraderRithmicOptions><ConnectOnStartup>true</ConnectOnStartup><Name>Bulenox - Rithmic</Name><Provider>Provider19</Provider><AccessToken>not-a-baseline-token</AccessToken></NinjaTraderRithmicOptions>
+    <TradovateOptions><ConnectOnStartup>true</ConnectOnStartup><Name>Goat Tradovate</Name><Provider>Provider31</Provider></TradovateOptions>
+    <TradovateOptions><ConnectOnStartup>true</ConnectOnStartup><Name>Lucid Tradovate</Name><Provider>Provider31</Provider></TradovateOptions>
+    <TradovateOptions><ConnectOnStartup>true</ConnectOnStartup><Name>MFFU Tradovate</Name><Provider>Provider31</Provider></TradovateOptions>
+    <TradovateOptions><ConnectOnStartup>true</ConnectOnStartup><Name>Tradify Tradovate</Name><Provider>Provider31</Provider></TradovateOptions>
+    <KinetickOptions><ConnectOnStartup>false</ConnectOnStartup><Name>Kinetick</Name><Provider>Provider4</Provider><MdAccessToken>not-a-baseline-md-token</MdAccessToken></KinetickOptions>
+    <PlaybackOptions><ConnectOnStartup>false</ConnectOnStartup><Name>Playback</Name><Provider>Playback</Provider></PlaybackOptions>
+    <SimulatorOptions><ConnectOnStartup>false</ConnectOnStartup><Name>Simulation</Name><Provider>Simulation</Provider></SimulatorOptions>
+  </ConnectOptions>
+  <MarketDataOptions><MarketDataOptions>
+    <PreferredRealtimeFutureConnection>Provider31</PreferredRealtimeFutureConnection>
+    <PreferredFutureConnection>Unknown</PreferredFutureConnection>
+  </MarketDataOptions></MarketDataOptions>
+</NinjaTrader>"""
+
+
+def direct_options(xml: str) -> list[ET.Element]:
+    root = ET.fromstring(xml)
+    assert root.tag == "NinjaTrader"
+    options = root.find("ConnectOptions")
+    assert options is not None
+    return list(options)
+
+
+def option_identity(option: ET.Element) -> tuple[str, str, str, str]:
+    return (option.tag, option.findtext("Name", ""), option.findtext("Provider", ""), option.findtext("ConnectOnStartup", ""))
+
+
+def test_live_fixture_is_observed_nine_element_direct_nt_shape():
+    options = direct_options(LIVE_SHAPE)
+    assert len(options) == 9
+    assert {option.tag for option in options} == {"TradovateOptions", "NinjaTraderRithmicOptions", "KinetickOptions", "PlaybackOptions", "SimulatorOptions"}
+    assert "SimOptions" not in LIVE_SHAPE and "CQG" not in LIVE_SHAPE and "Continuum" not in LIVE_SHAPE
+    prop = {(name, provider) for _, name, provider, startup in map(option_identity, options) if startup == "true"}
+    assert prop == {("Apex Tradovate", "Provider31"), ("Bulenox - Rithmic", "Provider19"), ("Goat Tradovate", "Provider31"), ("Lucid Tradovate", "Provider31"), ("MFFU Tradovate", "Provider31"), ("Tradify Tradovate", "Provider31")}
+
+
+def test_baseline_has_safe_fields_and_digest_not_raw_credential_bearing_xml():
+    for credential_value in ("not-a-baseline-secret", "not-a-baseline-token", "not-a-baseline-md-token"):
+        assert credential_value in LIVE_SHAPE
+        assert credential_value not in _PS
+    assert "function Get-OuterXmlSha256" in _PS
+    assert "[System.Text.Encoding]::UTF8.GetBytes($Option.OuterXml)" in _PS
+    assert "outer_xml_sha256" in _PS
+    assert "connection_content_contract" in _PS
+    assert "baseline_contains_no_connection_values = $true" in _PS
+    assert "outer_xml = $Option.OuterXml" not in _PS
+    assert "outer_xml = $entry.outer_xml" not in _PS
+    assert "$entry.outer_xml_sha256" in _PS
+    for safe_field in ("element_name", "name", "provider", "connect_on_startup"):
+        assert safe_field in _PS
+
+
+def test_script_pins_live_root_direct_options_and_nested_preferences():
+    assert "SelectSingleNode('/NinjaTrader')" in _PS
+    assert "DocumentElement.Name -ne 'NinjaTrader'" in _PS
+    assert "SelectSingleNode('/NinjaTrader/ConnectOptions')" in _PS
+    assert "SelectSingleNode('/NinjaTrader/MarketDataOptions/MarketDataOptions')" in _PS
+    assert "ChildNodes | Where-Object { $_ -is [System.Xml.XmlElement] }" in _PS
+    assert "/Configuration" not in _PS and "SelectSingleNode('Connections')" not in _PS
+
+
+def test_ibkr_name_conflicts_and_duplicates_fail_closed_before_mutation():
+    conflict = _PS[_PS.index("function Get-IbkrNamedOptions"):_PS.index("function Get-Baseline")]
+    assert "(Get-ChildText $_ 'Name') -eq $IbkrConnectionName" in conflict
+    assert "$named.Count -gt 1" in conflict
+    assert "$named[0].Name -ne 'IBOptions'" in conflict
+    set_connection = _PS[_PS.index("function Set-IbkrConnection"):_PS.index("function Assert-ValidatedConfig")]
+    assert "Get-IbkrNamedOptions $options" in set_connection
+    assert set_connection.index("Get-IbkrNamedOptions") < set_connection.index("Get-IbOptionsElement")
+
+
+def test_iboptions_contract_derives_live_dll_from_programfiles_and_uses_porttws_not_port():
+    assert '$NinjaTraderCoreDll = "$env:ProgramFiles\\NinjaTrader 8\\bin\\NinjaTrader.Core.dll"' in _PS
+    assert "C:\\Program Files\\NinjaTrader 8\\bin\\NinjaTrader.Core.dll" not in _PS
+    assert "$opts.PortTws = $IbkrPortTws" in _PS and "'PortTws'" in _PS
+    assert re.search(r"\$opts\.Port\s*=", _PS) is None
+    for literal in ("$opts.Name", "$opts.Provider", "$opts.Host", "$opts.ClientId", "$opts.CanManageOrders", "$opts.CheckForMarketData", "$opts.ConnectOnStartup"):
+        assert literal in _PS
+
+
+def test_validation_compares_nonowned_digests_and_all_required_values():
+    assert "Get-OuterXmlSha256 $current" in _PS
+    assert "digest-preserved" in _PS
+    assert "baselineConnections" in _PS and "currentConnections" in _PS
+    for marker in ("expected exactly one direct <IBOptions>", "IBOptions PortTws must be", "IBOptions Provider must be InteractiveBrokers", "IBOptions CanManageOrders must be false"):
+        assert marker in _PS
+    assert "foreach ($preference in @('PreferredRealtimeFutureConnection', 'PreferredFutureConnection'))" in _PS
+    assert 'throw "Validation failed: $preference must be $IbkrProvider."' in _PS
+
+
+def test_apply_and_rollback_use_same_volume_atomic_replace_and_millisecond_names():
+    atomic = _PS[_PS.index("function Write-Atomic"):_PS.index("function Read-BaselineFromManifest")]
+    assert "[System.IO.File]::Replace($TempPath, $Destination, $null)" in atomic
+    assert "Move-Item" not in atomic
+    assert "same volume" in atomic
+    assert "yyyyMMdd-HHmmss-fff" in _PS
+    assert 'Documents\\NinjaTrader 8\\Config.xml' in _PS
+    assert "Rollback aborted" in _PS and "sha256_restored" in _PS
+
+
+def test_verify_stream_output_is_not_captured_by_exit_and_keeps_documented_codes():
+    verify = _PS[_PS.index("function Invoke-Verify"):_PS.index("function Invoke-Rollback")]
+    assert "exit (Invoke-Verify)" not in _PS
+    assert "$script:ExitCode = 0" in _PS
+    assert "return 0" not in verify and "return 1" not in verify and "return 2" not in verify
+    for code in ("2", "1", "0"):
+        assert f"$script:ExitCode = {code}" in verify
+    assert re.search(r"'verify'\s*\{\s*Invoke-Verify;\s*exit \$script:ExitCode\s*\}", _PS)
+    assert re.search(r"catch \{\s*Write-Error \$_\s*if \(\$Mode -eq 'verify'\) \{ exit 2 \}\s*exit 1\s*\}", _PS)
