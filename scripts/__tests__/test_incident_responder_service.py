@@ -178,26 +178,36 @@ def test_ttl_validation_rejects_invalid_values(value):
         service.validate_ttl_seconds(value)
 
 
-def test_cli_emits_bounded_monitoring_only_journal_evidence(monkeypatch, capsys):
-    row, _ = candidate_for()
-    patch_leases(monkeypatch)
-    monkeypatch.setattr(service, "consume_buzz", lambda _factory: service.BuzzConsumerReport())
+def test_cli_emits_bounded_monitoring_only_control_plane_journal_evidence(monkeypatch, capsys):
+    class FakeControlPlane:
+        def __init__(self, _factory, _config):
+            pass
 
-    assert service.main(["--limit", "1", "--ttl-seconds", "30"], connection_factory=Factory([row])) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["activation_mode"] == "monitoring_only"
-    assert payload["would_execute"] is False
-    assert payload["count"] == 1
-    assert payload["buzz"] == {"accepted_count": 0, "events_seen": 0, "pages": 0, "rejected_count": 0, "would_execute": False}
-    assert len(payload["cycles"]) == 1
+        def run(self, **kwargs):
+            assert kwargs["provider_available"] is None
+            return object()
+
+    monkeypatch.setattr(service, "load_control_plane_config", lambda: object())
+    monkeypatch.setattr(service, "load_responder_buzz_config", lambda: object())
+    monkeypatch.setattr(service, "MonitoringControlPlane", FakeControlPlane)
+    monkeypatch.setattr(service, "render_evidence", lambda _evidence: '{"activation_mode":"monitoring_only","would_execute":false}')
+
+    assert service.main(["--limit", "1", "--ttl-seconds", "30"], connection_factory=Factory([])) == 0
+    assert json.loads(capsys.readouterr().out) == {"activation_mode": "monitoring_only", "would_execute": False}
 
 
 def test_cli_database_failure_never_becomes_an_empty_success(monkeypatch, capsys):
-    def broken_factory():
-        raise OSError("unavailable")
+    class FailingControlPlane:
+        def __init__(self, _factory, _config):
+            pass
 
-    monkeypatch.setattr(service, "consume_buzz", lambda _factory: service.BuzzConsumerReport())
-    assert service.main(["--limit", "1"], connection_factory=broken_factory) == 1
+        def run(self, **_kwargs):
+            raise OSError("unavailable")
+
+    monkeypatch.setattr(service, "load_control_plane_config", lambda: object())
+    monkeypatch.setattr(service, "load_responder_buzz_config", lambda: object())
+    monkeypatch.setattr(service, "MonitoringControlPlane", FailingControlPlane)
+    assert service.main(["--limit", "1"], connection_factory=lambda: object()) == 1
     assert json.loads(capsys.readouterr().out) == {
         "activation_mode": "monitoring_only",
         "error": "database_failure",
@@ -283,7 +293,7 @@ def test_runner_has_only_database_and_coordination_capabilities():
             imports.add((node.module or "").split(".")[0])
     assert imports <= {
         "__future__", "argparse", "json", "uuid", "dataclasses", "datetime", "typing", "os", "psycopg2",
-        "incident_buzz_consumer", "incident_buzz_intake", "incident_observer", "incident_lease", "incident_remediation", "incident_responder",
+        "incident_buzz_consumer", "incident_buzz_intake", "incident_observer", "incident_lease", "incident_remediation", "incident_responder", "incident_control_plane",
     }
     forbidden = {
         "subprocess", "socket", "shutil", "pathlib", "requests", "http", "urllib", "paramiko",

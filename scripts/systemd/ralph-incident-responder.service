@@ -1,4 +1,4 @@
-# #1584 active discovery monitoring-only, credential-verified responder; no remediation is executed.
+# #1614 active discovery monitoring-only control plane; no remediation is executed.
 [Unit]
 Description=Ralph monitoring-only incident responder (#1584, no actions)
 After=network.target postgresql.service
@@ -11,6 +11,9 @@ WorkingDirectory=%h/live/ralph-trades-v3/engine
 EnvironmentFile=%h/live/ralph-trades-v3/engine/.incident-responder.env
 Environment=RALPH_RESPONDER_OWNER_ID=ralph-responder
 Environment=RALPH_RESPONDER_BUZZ_ENV=%h/live/ralph-trades-v3/engine/.incident-responder-buzz.env
+Environment=RALPH_INCIDENT_CONTROL_ENV=%h/live/ralph-trades-v3/engine/.incident-control-plane.env
+# Provider health is evidence only: 0 keeps deterministic containment live without any action.
+Environment=RALPH_RESPONDER_PROVIDER_AVAILABLE=0
 ExecStart=/usr/bin/flock -n %t/ralph-incident-responder.lock %h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/incident_responder_service.py --limit 100 --ttl-seconds 30
 TimeoutStartSec=55
 

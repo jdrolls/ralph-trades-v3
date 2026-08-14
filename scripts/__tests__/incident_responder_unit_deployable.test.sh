@@ -10,6 +10,8 @@ FAILURE_HANDLER="$SYSTEMD_DIR/ralph-incident-responder-onfailure@.service"
 MANIFEST="$SYSTEMD_DIR/UNITS_MANIFEST.tsv"
 SMOKE_AUDIT="$REPO_ROOT/scripts/smoke-audit-timers.sh"
 CONSUMER="$REPO_ROOT/scripts/incident_buzz_consumer.py"
+CONTROL_PLANE="$REPO_ROOT/scripts/incident_control_plane.py"
+PROVISIONER="$REPO_ROOT/scripts/provision_incident_control_plane.py"
 ROLE_MIGRATION="$REPO_ROOT/scripts/migrate_2026-08-14_incident_responder_role.sql"
 ROLE_INTEGRATION_TEST="$REPO_ROOT/scripts/test_incident_responder_role_migration.py"
 BUZZ_MIGRATION="$REPO_ROOT/scripts/migrate_2026-08-14_incident_responder_buzz_intake.sql"
@@ -18,18 +20,18 @@ BUZZ_INTEGRATION_TEST="$REPO_ROOT/scripts/test_incident_responder_buzz_intake_mi
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 ok() { printf '  ✓ %s\n' "$*"; }
 
-[[ -f "$SERVICE" && -f "$TIMER" && -f "$FAILURE_HANDLER" && -f "$CONSUMER" ]] || fail "responder units and Buzz consumer must live in the deploy plane"
-grep -Fqx '# #1584 active discovery monitoring-only, credential-verified responder; no remediation is executed.' "$SERVICE" || fail "service comment must identify the active discovery monitoring-only credential-verified responder"
+[[ -f "$SERVICE" && -f "$TIMER" && -f "$FAILURE_HANDLER" && -f "$CONSUMER" && -f "$CONTROL_PLANE" && -f "$PROVISIONER" ]] || fail "responder units, control plane, provisioning helper, and Buzz consumer must live in the deploy plane"
+grep -Fqx '# #1614 active discovery monitoring-only control plane; no remediation is executed.' "$SERVICE" || fail "service comment must identify the active discovery monitoring-only control plane"
 grep -Fqx "# #1584 active discovery responder's install-only, non-recursive failure handler; notification-only with no remediation." "$FAILURE_HANDLER" || fail "failure handler comment must identify the active discovery install-only non-recursive handler"
 [[ "$(stat -c '%a' "$REPO_ROOT/scripts/incident_responder_service.py")" == "755" ]] || fail "runner must be executable (0755)"
 [[ "$(stat -c '%a' "$CONSUMER")" == "755" ]] || fail "Buzz consumer must be executable (0755)"
 [[ "$(stat -c '%a' "$0")" == "755" ]] || fail "deploy harness must be executable (0755)"
 [[ "$(stat -c '%a' "$SMOKE_AUDIT")" == "755" ]] || fail "smoke audit must remain executable (0755)"
 [[ -f "$ROLE_MIGRATION" && -f "$ROLE_INTEGRATION_TEST" && -f "$BUZZ_MIGRATION" && -f "$BUZZ_INTEGRATION_TEST" ]] || fail "responder migrations and owned integration tests are required"
-for non_executable in "$SERVICE" "$TIMER" "$FAILURE_HANDLER" "$MANIFEST" "$REPO_ROOT/scripts/__tests__/test_incident_responder_service.py" "$REPO_ROOT/scripts/__tests__/test_incident_buzz_consumer.py" "$ROLE_MIGRATION" "$ROLE_INTEGRATION_TEST" "$BUZZ_MIGRATION" "$BUZZ_INTEGRATION_TEST"; do
+for non_executable in "$SERVICE" "$TIMER" "$FAILURE_HANDLER" "$MANIFEST" "$CONTROL_PLANE" "$PROVISIONER" "$REPO_ROOT/scripts/__tests__/test_incident_responder_service.py" "$REPO_ROOT/scripts/__tests__/test_incident_buzz_consumer.py" "$REPO_ROOT/scripts/__tests__/test_incident_control_plane.py" "$REPO_ROOT/scripts/__tests__/test_incident_control_plane_provision.py" "$ROLE_MIGRATION" "$ROLE_INTEGRATION_TEST" "$BUZZ_MIGRATION" "$BUZZ_INTEGRATION_TEST"; do
     [[ "$(stat -c '%a' "$non_executable")" == "644" ]] || fail "$(basename "$non_executable") must be non-executable (0644)"
 done
-timer_reason='#1584 monitoring-only responder owns incident_ownership_leases only; no remediation authority'
+timer_reason='#1614 monitoring-only responder/control plane: trusted intake, containment, leases; no remediation authority'
 handler_reason='#1584 monitoring-only responder OnFailure handler; install-only, never independently enabled'
 expected_timer=$'ralph-incident-responder.timer\tdiscovery\t'
 expected_handler=$'ralph-incident-responder-onfailure@.service\tdiscovery\t'
@@ -55,6 +57,8 @@ if grep -q 'engine/.env' "$SERVICE"; then
 fi
 grep -Fqx 'Environment=RALPH_RESPONDER_OWNER_ID=ralph-responder' "$SERVICE" || fail "service must declare exact responder identity"
 grep -Fqx 'Environment=RALPH_RESPONDER_BUZZ_ENV=%h/live/ralph-trades-v3/engine/.incident-responder-buzz.env' "$SERVICE" || fail "service must use the dedicated responder-only Buzz config"
+grep -Fqx 'Environment=RALPH_INCIDENT_CONTROL_ENV=%h/live/ralph-trades-v3/engine/.incident-control-plane.env' "$SERVICE" || fail "service must require the dedicated mode-0600 control-plane config"
+grep -Fqx 'Environment=RALPH_RESPONDER_PROVIDER_AVAILABLE=0' "$SERVICE" || fail "service must make provider outage an explicit monitoring-only state"
 grep -Fqx 'ExecStart=/usr/bin/flock -n %t/ralph-incident-responder.lock %h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/incident_responder_service.py --limit 100 --ttl-seconds 30' "$SERVICE" || fail "service must invoke only the bounded monitoring-only responder CLI"
 if grep -Eq '^ExecStart=.*--(apply|execute|live)([ =]|$)' "$SERVICE"; then
     fail "service must not request action-capable mode"

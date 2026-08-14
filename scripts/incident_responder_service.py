@@ -19,6 +19,13 @@ from incident_buzz_consumer import (
     consume_trusted_buzz,
     load_responder_buzz_config,
 )
+from incident_control_plane import (
+    ControlPlaneConfigurationError,
+    ControlPlaneStateError,
+    MonitoringControlPlane,
+    load_control_plane_config,
+    render_evidence,
+)
 from incident_lease import (
     MAX_TTL_SECONDS,
     MIN_TTL_SECONDS,
@@ -289,6 +296,18 @@ def _print_payload(payload: dict[str, Any]) -> None:
     print(encoded)
 
 
+def _provider_available_from_environment() -> bool | None:
+    """Accept only an explicit provider health signal; absent is fail-closed evidence."""
+    import os
+
+    value = os.environ.get("RALPH_RESPONDER_PROVIDER_AVAILABLE")
+    if value == "1":
+        return True
+    if value == "0":
+        return False
+    return None
+
+
 def main(
     argv: list[str] | None = None, *, connection_factory: Callable[[], Any] | None = None
 ) -> int:
@@ -300,11 +319,20 @@ def main(
         limit = int(args.limit)
         ttl_seconds = int(args.ttl_seconds)
         factory = connection_factory if connection_factory is not None else _responder_db_connect
-        buzz = consume_buzz(factory)
-        evidence = run(factory, limit, ttl_seconds)
-        _print_payload(_evidence_payload(evidence, buzz))
+        control_config = load_control_plane_config()
+        buzz_config = load_responder_buzz_config()
+        evidence = MonitoringControlPlane(factory, control_config).run(
+            buzz_config=buzz_config,
+            consume_buzz=consume_buzz,
+            run_responder=run,
+            limit=limit,
+            ttl_seconds=ttl_seconds,
+            provider_available=_provider_available_from_environment(),
+            now=lambda: datetime.now(timezone.utc).timestamp(),
+        )
+        print(render_evidence(evidence))
         return 0
-    except ResponderServiceShapeError:
+    except (ResponderServiceShapeError, ControlPlaneConfigurationError, ControlPlaneStateError):
         print(json.dumps({"activation_mode": ACTIVATION_MODE, "error": "shape_failure", "would_execute": False}, sort_keys=True))
         return 2
     except ValueError:
