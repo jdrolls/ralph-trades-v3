@@ -1160,6 +1160,15 @@ class LiveStrategy:
 
 
 class StrategyExecutor:
+    # #1591: no entry may rely on an unrefreshed health verdict.
+    from src.live.canonical_feed_gate import CanonicalFeedGateDecision as _CanonicalFeedGateDecision
+    _canonical_feed_gate_decision = _CanonicalFeedGateDecision(
+        allowed=False,
+        maintenance_mode=True,
+        healthy_streak=0,
+        reasons=("canonical_health_not_refreshed",),
+    )
+    del _CanonicalFeedGateDecision
     """Main live trading execution loop."""
 
     def __init__(
@@ -1172,6 +1181,22 @@ class StrategyExecutor:
     ):
         self.tick_interval = tick_interval_ms / 1000.0
         self.running = False
+        from src.live.canonical_feed_gate import CanonicalFeedGateDecision
+        self._canonical_feed_gate_decision = CanonicalFeedGateDecision(
+            allowed=False,
+            maintenance_mode=True,
+            healthy_streak=0,
+            reasons=("canonical_health_not_refreshed",),
+        )
+        # #1591 (review repair): a cached HEALTHY verdict is honored at entry
+        # read time only while bound to (a) a monotonic evaluation timestamp
+        # within the startup-cached TTL and (b) the exact enabled fleet set of
+        # (live_strategy_id, canonical NT contract) it was evaluated against.
+        # Both start empty -> every healthy verdict fails closed until the
+        # watchdog stamps them.
+        self._canonical_feed_healthy_evaluated_mono = None
+        self._canonical_feed_healthy_fleet = None
+        self._canonical_feed_healthy_cache_ttl = None
         self.strategies: list[LiveStrategy] = []
         # #1097: empty until a DB snapshot is loaded. Empty means every feature
         # is disabled, so startup/partial-migration ambiguity fails closed.
@@ -2786,6 +2811,534 @@ class StrategyExecutor:
         self._stale_tick_suspect_contract_counts = {}
         self._stale_tick_last_eval_utc = None
 
+    def _canonical_feed_gate_decision_for_read(self):
+        """Return the cached #1591 verdict, defaulting to a blocked decision."""
+        from src.live.canonical_feed_gate import CanonicalFeedGateDecision
+
+        decision = getattr(self, "_canonical_feed_gate_decision", None)
+        if isinstance(decision, CanonicalFeedGateDecision):
+            return decision
+        return CanonicalFeedGateDecision(
+            allowed=False,
+            maintenance_mode=True,
+            healthy_streak=0,
+            reasons=("canonical_health_not_refreshed",),
+        )
+
+    def _canonical_feed_enabled_seats(self):
+        """Exact enabled fleet as (live_strategy_id, canonical NT contract, IBKR instrument).
+
+        Shared by the watchdog refresh (evidence construction) and the entry
+        read path (healthy-cache fleet binding) so both derive the fleet
+        identically.  Raises on ANY underivable enabled seat — both callers
+        fail closed on a raise (#1591).
+        """
+        from src.live.stale_tick_detector import canonical_nt_contract
+
+        seats = []
+        for strategy in getattr(self, "strategies", ()) or ():
+            if not getattr(strategy, "is_enabled", True):
+                continue
+            contract = canonical_nt_contract(self._nt_contract_key_for_strategy(strategy))
+            if not contract:
+                raise ValueError("enabled strategy has no exact NT contract")
+            strategy_id = getattr(strategy, "id", None)
+            if not isinstance(strategy_id, int) or isinstance(strategy_id, bool):
+                raise ValueError("enabled strategy has no integer live strategy id")
+            instrument = getattr(strategy, "instrument_id", None)
+            if not isinstance(instrument, str) or not instrument:
+                raise ValueError("enabled strategy has no Ralph IBKR instrument")
+            seats.append((strategy_id, contract, instrument))
+        return tuple(seats)
+
+    def _canonical_feed_healthy_cache_ttl_seconds(self) -> float:
+        """Startup-cached healthy-verdict TTL (validated positive; default 45s).
+
+        The health watchdog evaluates on the 30s loop cadence, so the 45s
+        default tolerates exactly one missed refresh before a cached healthy
+        verdict expires and entries fail closed.  A missing/invalid/nonpositive
+        configured value falls back to the safe default — never to "unbounded".
+        """
+        cached = getattr(self, "_canonical_feed_healthy_cache_ttl", None)
+        if cached is None:
+            ttl = 45.0
+            try:
+                from src.config import get_settings
+                candidate = float(get_settings().ralph_canonical_feed_healthy_cache_ttl_seconds)
+                if candidate > 0:
+                    ttl = candidate
+                else:
+                    log.error(
+                        "canonical_feed_healthy_cache_ttl_invalid: value=%s — using safe default %.1fs",
+                        candidate, ttl,
+                    )
+            except Exception as exc:  # noqa: BLE001 — config failure must fail safe, not crash an entry read
+                log.error(
+                    "canonical_feed_healthy_cache_ttl_unavailable: %s — using safe default %.1fs",
+                    exc, ttl,
+                )
+            self._canonical_feed_healthy_cache_ttl = ttl
+            cached = ttl
+        if isinstance(cached, bool) or not isinstance(cached, (int, float)) or cached <= 0:
+            return 45.0
+        return float(cached)
+
+    def _canonical_feed_healthy_cache_valid(self) -> bool:
+        """Fail-closed validity check for a cached HEALTHY #1591 verdict.
+
+        Local state + monotonic clock only — no DB/network I/O in the entry
+        path.  Returns False (block) when the healthy metadata is missing or
+        malformed, the verdict is older than the TTL, or the executor's current
+        enabled fleet set differs from the set evaluated: a hot-loaded or
+        changed seat blocks the WHOLE fleet, not just itself.
+        """
+        try:
+            evaluated_mono = getattr(self, "_canonical_feed_healthy_evaluated_mono", None)
+            fleet = getattr(self, "_canonical_feed_healthy_fleet", None)
+            if isinstance(evaluated_mono, bool) or not isinstance(evaluated_mono, (int, float)):
+                return False  # missing/malformed evaluation timestamp
+            if not isinstance(fleet, frozenset):
+                return False  # missing/malformed fleet binding
+            age_s = _time_mod.monotonic() - evaluated_mono
+            if not (0.0 <= age_s <= self._canonical_feed_healthy_cache_ttl_seconds()):
+                return False  # stale (or clock-insane) healthy verdict
+            current = frozenset(
+                (strategy_id, contract)
+                for strategy_id, contract, _instrument in self._canonical_feed_enabled_seats()
+            )
+            return current == fleet
+        except Exception as exc:  # noqa: BLE001 — a fleet-derivation raise blocks everything
+            log.warning("canonical_feed_healthy_cache_check_failed: %s", exc)
+            return False
+
+    def _canonical_feed_entry_allowed(self, strategy) -> bool:
+        """Read the watchdog-populated #1591 decision without entry-path I/O.
+
+        A HEALTHY cached verdict is honored only while fresh (monotonic TTL)
+        and bound to the exact enabled fleet it was evaluated against.  A
+        stale, malformed, or fleet-mismatched healthy cache is converted to a
+        blocked maintenance decision — fail closed for normal seats.  The exact
+        SimRalph-Test canary exception is unchanged: it applies only to a
+        maintenance-latched decision, never to a fresh healthy verdict.
+        """
+        from src.live.canonical_feed_gate import CanonicalFeedGateDecision, entry_allowed
+
+        decision = self._canonical_feed_gate_decision_for_read()
+        cache_valid = self._canonical_feed_healthy_cache_valid() if decision.allowed else False
+        if cache_valid:
+            try:
+                from src.live.stale_tick_detector import canonical_nt_contract
+
+                strategy_id = getattr(strategy, "id", None)
+                contract = canonical_nt_contract(self._nt_contract_key_for_strategy(strategy))
+                cache_valid = (
+                    isinstance(strategy_id, int)
+                    and not isinstance(strategy_id, bool)
+                    and bool(contract)
+                    and (strategy_id, contract) in self._canonical_feed_healthy_fleet
+                )
+            except Exception as exc:  # noqa: BLE001 — an unbound dispatch candidate must fail closed
+                log.warning(
+                    "canonical_feed_strategy_binding_check_failed: strategy_id=%s error=%s",
+                    getattr(strategy, "id", None), exc,
+                )
+                cache_valid = False
+        if decision.allowed and not cache_valid:
+            log.warning(
+                "canonical_feed_healthy_cache_invalid: strategy_id=%s — treating cached healthy verdict as blocked",
+                getattr(strategy, "id", None),
+            )
+            decision = CanonicalFeedGateDecision(
+                allowed=False,
+                maintenance_mode=True,
+                healthy_streak=0,
+                reasons=("canonical_health_cache_invalid",),
+            )
+        account_name = getattr(strategy, "broker_account_name", None)
+        if account_name is None:
+            account_name = getattr(strategy, "sim_master_account_name", None)
+        return entry_allowed(
+            decision,
+            account_name=account_name,
+        )
+
+    def _record_canonical_feed_risk_block(self, strategy) -> None:
+        """Log the cached block reason; the run loop owns risk counters."""
+        decision = self._canonical_feed_gate_decision_for_read()
+        log.warning(
+            "canonical_feed_entry_block: strategy_id=%s reasons=%s maintenance_mode=%s",
+            getattr(strategy, "id", None),
+            ",".join(decision.reasons),
+            decision.maintenance_mode,
+        )
+
+    async def _refresh_canonical_feed_health(self) -> None:
+        """Refresh #1591 fleet evidence once per watchdog pass, fail closed."""
+        import inspect
+        import json
+        from datetime import datetime, timezone
+
+        from sqlalchemy import text
+        from src.config import get_settings
+        from src.live.canonical_feed_gate import (
+            CanonicalFeedEvidence,
+            CanonicalFeedGateConfig,
+            CanonicalFeedGateDecision,
+            CanonicalFeedHealthState,
+            ContractCertification,
+            evaluate_canonical_feed_gate,
+        )
+        from src.live.stale_tick_detector import (
+            HeartbeatWindow,
+            canonical_nt_contract,
+            classify_stale_mode,
+        )
+
+        blocked = CanonicalFeedGateDecision(
+            allowed=False,
+            maintenance_mode=True,
+            healthy_streak=0,
+            reasons=("canonical_health_refresh_failed",),
+        )
+        try:
+            settings = get_settings()
+            config = CanonicalFeedGateConfig(
+                ibkr_reference_max_age_seconds=settings.ralph_canonical_feed_ibkr_reference_max_age_seconds,
+                nt_heartbeat_max_age_seconds=settings.ralph_canonical_feed_nt_heartbeat_max_age_seconds,
+                nt_tick_max_age_seconds=settings.ralph_canonical_feed_nt_tick_max_age_seconds,
+                certification_max_age_seconds=settings.ralph_canonical_feed_certification_max_age_seconds,
+                rearm_healthy_cycles=settings.ralph_canonical_feed_rearm_healthy_cycles,
+            )
+            seat_rows = self._canonical_feed_enabled_seats()
+            seats = [(strategy_id, contract) for strategy_id, contract, _ in seat_rows]
+            instruments = [instrument for _, _, instrument in seat_rows]
+
+            # Feed I/O belongs here, never in the individual new-entry loop.
+            ibkr_bars = {}
+            for instrument in sorted(set(instruments)):
+                bars = self.md_feed.get_bars(instrument, limit=1, include_in_progress=True)
+                if inspect.isawaitable(bars):
+                    bars = await bars
+                if bars is None or getattr(bars, "empty", True):
+                    raise ValueError(f"no IBKR reference bar for {instrument}")
+                bar_at = bars.index[-1]
+                ibkr_bars[instrument] = bar_at.to_pydatetime() if hasattr(bar_at, "to_pydatetime") else bar_at
+
+            now = datetime.now(timezone.utc)
+            with get_db() as db:
+                state_row = db.execute(
+                    text("SELECT maintenance_mode, healthy_streak FROM canonical_feed_health_state WHERE singleton = TRUE")
+                ).mappings().first()
+                if state_row is None:
+                    state = CanonicalFeedHealthState(maintenance_mode=True, healthy_streak=0)
+                else:
+                    maintenance_mode = state_row["maintenance_mode"]
+                    healthy_streak = state_row["healthy_streak"]
+                    if type(maintenance_mode) is not bool or type(healthy_streak) is not int or healthy_streak < 0:
+                        raise ValueError("malformed canonical feed health state")
+                    state = CanonicalFeedHealthState(maintenance_mode, healthy_streak)
+                heartbeat_rows = db.execute(
+                    text(
+                        """
+                        SELECT instrument, last_tick_utc, tick_count, provider, received_at
+                        FROM nt_tick_heartbeats
+                        WHERE received_at >= NOW() - INTERVAL '5 minutes'
+                        ORDER BY instrument, received_at
+                        """
+                    )
+                ).fetchall()
+                certification_rows = db.execute(
+                    text(
+                        """
+                        SELECT DISTINCT ON (live_strategy_id, contract_symbol)
+                               live_strategy_id, contract_symbol, status, certified_at
+                        FROM canonical_contract_certifications
+                        WHERE live_strategy_id = ANY(:strategy_ids)
+                        ORDER BY live_strategy_id, contract_symbol, certified_at DESC, id DESC
+                        """
+                    ),
+                    {"strategy_ids": [strategy_id for strategy_id, _ in seats]},
+                ).fetchall()
+
+                by_contract = {contract: [] for _, contract in seats}
+                for row in heartbeat_rows:
+                    contract = canonical_nt_contract(getattr(row, "instrument", None))
+                    if contract in by_contract:
+                        by_contract[contract].append(row)
+                # #1591 (review repair): a THIN exact contract may have no
+                # heartbeat rows at all while remaining tradable — its #1592
+                # exact-contract certification is the authoritative seat proof,
+                # and another contract's explicit-IBKR heartbeat window proves
+                # fleet feed health.  Missing rows must therefore NOT raise.
+                # Windows are built only from available well-formed rows for
+                # expected contracts; the pure evaluator requires at least one
+                # valid window and blocks on any classified delayed window.
+                windows = []
+                window_records = []  # (contract, HeartbeatWindow, provider, raw_row_count)
+                heartbeat_ats = []
+                tick_ats = []
+                providers = []
+                for contract, rows in by_contract.items():
+                    well_formed = []
+                    for row in rows:
+                        received_at = getattr(row, "received_at", None)
+                        last_tick_at = getattr(row, "last_tick_utc", None)
+                        if received_at is None or last_tick_at is None:
+                            continue  # malformed row: excluded from evidence, never fatal
+                        try:
+                            lag_s = (received_at - last_tick_at).total_seconds()
+                        except Exception:  # noqa: BLE001 — mixed naive/aware or non-datetime: malformed
+                            continue
+                        well_formed.append((received_at, last_tick_at, lag_s, getattr(row, "tick_count", 0), row))
+                    if not well_formed:
+                        continue  # no usable rows for this (possibly thin) contract
+                    # Classify the CURRENT regime, not the entire five-minute
+                    # query history. Keeping healthy-era rows after a delayed-feed
+                    # transition makes min_lag_s look current and can mask a fixed
+                    # offset for nearly five minutes. Four heartbeats are the
+                    # classifier's minimum sample size and represent roughly one
+                    # minute at the exporter's 15-second cadence.
+                    well_formed.sort(key=lambda item: item[0])
+                    current_regime = well_formed[-4:]
+                    try:
+                        tick_total = sum(max(0, int(item[3] or 0)) for item in current_regime)
+                    except (TypeError, ValueError):
+                        continue  # malformed tick counts: no window from bad data
+                    received = [item[0] for item in current_regime]
+                    ticks = [item[1] for item in current_regime]
+                    lags = [item[2] for item in current_regime]
+                    latest = current_regime[-1]
+                    provider = getattr(latest[4], "provider", None)
+                    providers.append(provider)
+                    heartbeat_ats.append(latest[0])
+                    tick_ats.append(max(ticks))
+                    window = HeartbeatWindow(
+                        first_received_utc=min(received), last_received_utc=max(received),
+                        first_last_tick_utc=min(ticks), last_last_tick_utc=max(ticks),
+                        tick_count=tick_total,
+                        samples=len(well_formed), min_lag_s=min(lags),
+                    )
+                    windows.append((contract, window))
+                    window_records.append((contract, window, provider, len(rows)))
+                certifications = tuple(
+                    ContractCertification(
+                        live_strategy_id=int(getattr(row, "live_strategy_id")),
+                        contract=str(getattr(row, "contract_symbol")),
+                        status=str(getattr(row, "status")),
+                        certified_at=getattr(row, "certified_at"),
+                    )
+                    for row in certification_rows
+                )
+                # Freshness predicates use the FRESHEST available heartbeat and
+                # Last tick, not the minimum across contracts: a thin certified
+                # contract's legitimately old Last tick must not stale out a
+                # fleet whose feed health is proven by another contract's
+                # explicit-IBKR window (#1592 certification carries the seat).
+                evidence = CanonicalFeedEvidence(
+                    ralph_ibkr_bar_at=min(ibkr_bars.values()) if len(ibkr_bars) == len(set(instruments)) else None,
+                    nt_heartbeat_at=max(heartbeat_ats) if heartbeat_ats else None,
+                    nt_provider="IBKR" if providers and all(provider == "IBKR" for provider in providers) else None,
+                    nt_last_tick_at=max(tick_ats) if tick_ats else None,
+                    nt_heartbeat_windows=tuple(windows),
+                    enabled_seats=tuple(seats),
+                    certifications=certifications,
+                )
+                decision = evaluate_canonical_feed_gate(
+                    now_utc=now, evidence=evidence, state=state, config=config
+                )
+                # #1591 (review repair): durable evidence must be ACCURATE.
+                # certification_observed_at is the latest ACTUAL certification
+                # timestamp observed (NULL when no certificate row exists) —
+                # never NOW()-on-empty.  fixed_delay_observed_at is set only
+                # when this evaluation positively observed delayed evidence.
+                certified_ats = []
+                for cert in certifications:
+                    certified_at = cert.certified_at
+                    if isinstance(certified_at, datetime):
+                        certified_ats.append(
+                            certified_at if certified_at.tzinfo is not None
+                            else certified_at.replace(tzinfo=timezone.utc)
+                        )
+                certification_observed_at = max(certified_ats) if certified_ats else None
+                fixed_delay_observed_at = now if "nt_heartbeat_delayed" in decision.reasons else None
+
+                def _iso(value):
+                    return value.isoformat() if isinstance(value, datetime) else None
+
+                predicate_evidence = {
+                    "enabled_seats": [[strategy_id, contract] for strategy_id, contract in seats],
+                    "heartbeat_contracts": {
+                        contract: {
+                            "provider": provider,
+                            "raw_rows": raw_rows,
+                            "window": {
+                                "samples": window.samples,
+                                "tick_count": window.tick_count,
+                                "first_received_utc": _iso(window.first_received_utc),
+                                "last_received_utc": _iso(window.last_received_utc),
+                                "first_last_tick_utc": _iso(window.first_last_tick_utc),
+                                "last_last_tick_utc": _iso(window.last_last_tick_utc),
+                                "min_lag_s": window.min_lag_s,
+                            },
+                            "classification": classify_stale_mode(
+                                window, stale_threshold_s=config.nt_tick_max_age_seconds
+                            ),
+                        }
+                        for contract, window, provider, raw_rows in window_records
+                    },
+                    # Expected contracts with no usable heartbeat rows (thin,
+                    # certification-carried seats) — auditable, not an error.
+                    "contracts_without_heartbeat_rows": sorted(
+                        contract for contract in by_contract
+                        if all(record[0] != contract for record in window_records)
+                    ),
+                    "certifications": {
+                        f"{cert.live_strategy_id}:{cert.contract}": {
+                            "status": cert.status,
+                            "certified_at": _iso(cert.certified_at),
+                        }
+                        for cert in certifications
+                    },
+                }
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO canonical_feed_health_state
+                          (singleton, maintenance_mode, healthy_streak, last_blocked_at,
+                           last_recovered_at, last_transition, ralph_ibkr_reference_at,
+                           nt_heartbeat_at, nt_last_tick_at, fixed_delay_observed_at,
+                           certification_observed_at, reasons, predicate_evidence,
+                           evaluated_at, updated_at)
+                        VALUES
+                          (TRUE, :maintenance_mode, :healthy_streak,
+                           CASE WHEN :transition = 'blocked' THEN NOW() END,
+                           CASE WHEN :transition = 'recovered' THEN NOW() END,
+                           :transition, :ralph_ibkr_reference_at, :nt_heartbeat_at,
+                           :nt_last_tick_at, :fixed_delay_observed_at,
+                           :certification_observed_at, CAST(:reasons AS jsonb),
+                           CAST(:predicate_evidence AS jsonb), NOW(), NOW())
+                        ON CONFLICT (singleton) DO UPDATE SET
+                          maintenance_mode = EXCLUDED.maintenance_mode,
+                          healthy_streak = EXCLUDED.healthy_streak,
+                          last_blocked_at = CASE WHEN :transition = 'blocked' THEN NOW()
+                                                 ELSE canonical_feed_health_state.last_blocked_at END,
+                          last_recovered_at = CASE WHEN :transition = 'recovered' THEN NOW()
+                                                   ELSE canonical_feed_health_state.last_recovered_at END,
+                          last_transition = COALESCE(:transition, canonical_feed_health_state.last_transition),
+                          ralph_ibkr_reference_at = EXCLUDED.ralph_ibkr_reference_at,
+                          nt_heartbeat_at = EXCLUDED.nt_heartbeat_at,
+                          nt_last_tick_at = EXCLUDED.nt_last_tick_at,
+                          fixed_delay_observed_at = EXCLUDED.fixed_delay_observed_at,
+                          certification_observed_at = EXCLUDED.certification_observed_at,
+                          reasons = EXCLUDED.reasons,
+                          predicate_evidence = EXCLUDED.predicate_evidence,
+                          evaluated_at = EXCLUDED.evaluated_at,
+                          updated_at = NOW()
+                        """
+                    ),
+                    {
+                        "maintenance_mode": decision.maintenance_mode,
+                        "healthy_streak": decision.healthy_streak,
+                        "transition": decision.transition,
+                        "ralph_ibkr_reference_at": evidence.ralph_ibkr_bar_at,
+                        "nt_heartbeat_at": evidence.nt_heartbeat_at,
+                        "nt_last_tick_at": evidence.nt_last_tick_at,
+                        "fixed_delay_observed_at": fixed_delay_observed_at,
+                        "certification_observed_at": certification_observed_at,
+                        "reasons": json.dumps(list(decision.reasons)),
+                        "predicate_evidence": json.dumps(predicate_evidence),
+                    },
+                )
+                db.commit()
+            self._canonical_feed_gate_decision = decision
+            # Bind a HEALTHY verdict to a monotonic evaluation timestamp and the
+            # exact enabled fleet set it was evaluated against; anything else
+            # clears the binding so the entry read path fails closed (#1591).
+            if decision.allowed:
+                self._canonical_feed_healthy_evaluated_mono = _time_mod.monotonic()
+                self._canonical_feed_healthy_fleet = frozenset(seats)
+            else:
+                self._canonical_feed_healthy_evaluated_mono = None
+                self._canonical_feed_healthy_fleet = None
+            if decision.transition is not None:
+                try:
+                    await self._notify_canonical_feed_transition(decision)
+                except Exception:
+                    # Notification transport/audit failure must not rewrite a
+                    # successfully persisted health verdict into a contradictory
+                    # state. Keep the safety decision and retry visibility on the
+                    # next actual transition.
+                    log.exception(
+                        "canonical_feed_health_transition_notification_failed: transition=%s",
+                        decision.transition,
+                    )
+        except Exception:
+            # Refresh failure invalidates the healthy cache immediately: the
+            # next entry read must NOT honor a verdict whose freshness/fleet
+            # binding can no longer be trusted.
+            self._canonical_feed_healthy_evaluated_mono = None
+            self._canonical_feed_healthy_fleet = None
+            previous = self._canonical_feed_gate_decision_for_read()
+            if previous.allowed or not previous.maintenance_mode:
+                blocked = CanonicalFeedGateDecision(
+                    allowed=False,
+                    maintenance_mode=True,
+                    healthy_streak=0,
+                    reasons=blocked.reasons,
+                    transition="blocked",
+                )
+            self._canonical_feed_gate_decision = blocked
+            log.exception(
+                "canonical_feed_health_refresh_failed: cache forced blocked; "
+                "durable persistence may be unavailable"
+            )
+            if blocked.transition == "blocked":
+                try:
+                    await self._notify_canonical_feed_transition(blocked)
+                except Exception:
+                    log.exception(
+                        "canonical_feed_health_refresh_failure_notification_failed"
+                    )
+
+    async def _notify_canonical_feed_transition(self, decision) -> None:
+        """Emit one transition alert through the audited notification chokepoint."""
+        import asyncio
+        from pathlib import Path
+        import sys
+
+        scripts_dir = Path(__file__).resolve().parents[3] / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        from notify import notify
+
+        blocked = decision.transition == "blocked"
+        severity = "CRITICAL" if blocked else "WARNING"
+        # #1591 (review repair): blocked and recovered transitions use DISTINCT
+        # stable dedup subjects. Sharing one key let a recovery WARNING's
+        # 60-minute dedup window suppress a later CRITICAL block (and vice
+        # versa). The alert_type, severities, source, 60-minute per-transition
+        # dedup, and the scripts/notify.py::notify chokepoint are unchanged.
+        subject = "ralph_new_entries:blocked" if blocked else "ralph_new_entries:recovered"
+        message = (
+            "Canonical IBKR feed health blocked Ralph new entries: "
+            + ", ".join(decision.reasons)
+            if blocked
+            else "Canonical IBKR feed health recovered; Ralph new entries rearmed."
+        )
+        await asyncio.to_thread(
+            notify,
+            "canonical_feed_health",
+            subject,
+            severity,
+            message,
+            source="engine/src/live/executor.py",
+            dedup_minutes=60,
+            payload={
+                "transition": decision.transition,
+                "reasons": list(decision.reasons),
+            },
+        )
+
     def _stale_tick_entry_block(self, strategy: "LiveStrategy") -> Optional[str]:
         """ARMED (#1437) pre-entry gate for proven stale NT tick clocks (#904).
 
@@ -3821,6 +4374,25 @@ class StrategyExecutor:
         if self._in_cme_maintenance_halt():
             log.info(
                 "cme_maintenance_halt_entry_suppressed: strategy_id=%d mode=%s action=%s",
+                strategy.id, mode, signal.get("action", "<unknown>"),
+            )
+            return
+
+        # #1591 (review repair): dispatch-time canonical-feed gate. A
+        # next_bar_open signal can pass the run-loop gate, queue, then dispatch
+        # AFTER health has transitioned to blocked. _send_order_now is the
+        # single entry-only broker chokepoint — both 'signal_close' and
+        # 'next_bar_open' dispatch through it — so the cached fail-closed
+        # verdict is re-checked HERE, before any broker/order work. On block,
+        # log the cached reason and return; the deferred pending entry was
+        # already popped by _process_pending_next_bar_entries, so returning
+        # drops it. Exits, cancels, flattening, protective orders,
+        # reconciliation, and position monitoring never call this method, so
+        # this gate cannot touch them.
+        if not self._canonical_feed_entry_allowed(strategy):
+            self._record_canonical_feed_risk_block(strategy)
+            log.warning(
+                "canonical_feed_entry_block_at_dispatch: strategy_id=%d mode=%s action=%s",
                 strategy.id, mode, signal.get("action", "<unknown>"),
             )
             return
@@ -14009,6 +14581,11 @@ class StrategyExecutor:
                             _dbg_risk_blocked += 1
                             _dbg_risk_reasons[strategy.id] = "stale_tick_suspect"
                             continue
+                        if not self._canonical_feed_entry_allowed(strategy):
+                            _dbg_risk_blocked += 1
+                            _dbg_risk_reasons[strategy.id] = "canonical_feed_unproven"
+                            self._record_canonical_feed_risk_block(strategy)
+                            continue
                         _dbg_signal_found += 1
                         # #407: defer dispatch — collect now, fire together below.
                         to_dispatch.append((strategy, trade_signal))
@@ -14681,6 +15258,10 @@ class StrategyExecutor:
                     await self._check_stale_ticks()
                 except Exception as e:
                     log.error("stale_tick_check_error: %s", str(e))
+                try:
+                    await self._refresh_canonical_feed_health()
+                except Exception as e:
+                    log.error("canonical_feed_health_watchdog_failed: %s", str(e))
 
                 # V4.1.10: Stuck-reconnect detection and alerting.
                 # The IBKRFeed's own self-healing (auto-restart gateway at 5

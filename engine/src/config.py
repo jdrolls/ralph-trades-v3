@@ -551,6 +551,21 @@ class Settings(BaseSettings):
     # (e.g. 20). Configurable via RALPH_IBKR_CLIENT_ID env var.
     ralph_ibkr_client_id: int = Field(default=10)
 
+    # #1591: canonical IBKR health is a fail-closed NEW-ENTRY predicate. The
+    # executor persists the maintenance latch and must observe this many wholly
+    # healthy SimRalph-Test canary cycles before normal entries can rearm.
+    ralph_canonical_feed_ibkr_reference_max_age_seconds: float = Field(default=60.0)
+    ralph_canonical_feed_nt_heartbeat_max_age_seconds: float = Field(default=60.0)
+    ralph_canonical_feed_nt_tick_max_age_seconds: float = Field(default=60.0)
+    ralph_canonical_feed_certification_max_age_seconds: float = Field(default=300.0)
+    ralph_canonical_feed_rearm_healthy_cycles: int = Field(default=3)
+    # #1591 (review repair): a cached HEALTHY verdict is honored at entry read
+    # time only while it is this fresh on a monotonic clock. The health
+    # watchdog evaluates on the 30s loop cadence, so the 45s default tolerates
+    # exactly one missed refresh before new entries fail closed. Must be
+    # positive; the executor caches the validated value at startup.
+    ralph_canonical_feed_healthy_cache_ttl_seconds: float = Field(default=45.0, gt=0)
+
     # issue #448 Layer 2: kill-switch for the dark-instrument RECOVERY path
     # (advancing-bar resubscribe). When False, _check_dark_instruments still
     # DETECTS + Telegram-alerts dark instruments but never resubscribes — lets
