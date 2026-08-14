@@ -217,6 +217,11 @@ def test_cross_type_dedup_keys_have_distinct_incident_fingerprints():
 def test_classification_drives_hypothetical_route_and_sla_without_prose():
     assert classify_alert("active_instrument_cache_unhealthy") == IntakeDecision("actionable", "investigate_data", 15)
     assert classify_alert("account_snapshot_liveness") == IntakeDecision("actionable", "investigate_liveness", 15)
+    assert classify_alert("ninjatrader_unhealthy") == IntakeDecision("actionable", "investigate_liveness", 1.5)
+    assert classify_alert("stale_tick_detected") == IntakeDecision("actionable", "investigate_data", 1)
+    assert classify_alert("copier_follower_unarmed") == IntakeDecision("actionable", "investigate_liveness", 0.5)
+    assert classify_alert("failed_order") == IntakeDecision("actionable", "investigate_liveness", 0.5)
+    assert classify_alert("failed_close") == IntakeDecision("actionable", "investigate_liveness", 0.25)
     assert classify_alert("daily_digest") == IntakeDecision("informational", "observe_only", 240)
     assert classify_alert("archetype_verify_completed") == IntakeDecision("self_healed", "observe_only", 60)
     assert classify_alert("a prose-only future alert") == IntakeDecision("unknown", "review_operator", 240)

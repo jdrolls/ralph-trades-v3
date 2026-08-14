@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
@@ -20,7 +22,13 @@ from incident_observer import (  # noqa: E402
     ScenarioAdapters,
     _report_for_fires,
 )
-from incident_remediation import RemediationResult  # noqa: E402
+from incident_remediation import (  # noqa: E402
+    ALLOWED_REMEDIATION_BY_ALERT_TYPE,
+    Disposition,
+    RemediationRequest,
+    RemediationResult,
+    dispatch_remediation,
+)
 
 SCENARIOS = json.loads((SCRIPTS / "fixtures" / "incident_remediation_scenarios.json").read_text())
 
@@ -77,7 +85,7 @@ def fires() -> list[AlertFire]:
             datetime.now(timezone.utc),
             build_alert_envelope(
                 alert_event_id=scenario["event_id"],
-                alert_type="future_monitor",
+                alert_type=scenario["alert_type"],
                 subject_id="scenario",
                 severity="CRITICAL",
                 source="scenario-test",
@@ -93,28 +101,82 @@ def fires() -> list[AlertFire]:
     ]
 
 
-def test_scenario_corpus_dispatches_only_exact_classes_without_operational_access():
+def test_scenario_corpus_dispatches_only_authorized_pairs_without_operational_access():
     store = RecordingStore(fires())
     report = MonitoringOnlyRunner(adapters(store, ExplodingOperationalAdapter())).run(after_id=0)
 
     assert report == IntakeReport(scanned_count=8, accepted_count=8)
     assert len(store.records) == 7  # duplicate delivery has the same v1 event identity
-    by_class = {result.source_remediation_class: result for _, result in store.records}
+    proposed_by_class = {
+        result.source_remediation_class: result
+        for _, result in store.records
+        if result.disposition is Disposition.PROPOSED
+    }
     for supported in ("ninjatrader_recovery", "stale_tick_recovery", "copier_repair", "failed_order_close_recovery"):
-        assert by_class[supported].attempt_state == "proposed"
-        assert by_class[supported].proposal is not None
-    assert by_class["restart_everything_now"].attempt_state == "suppressed"
-    assert by_class["restart_everything_now"].proposal is None
+        assert proposed_by_class[supported].proposal is not None
+    mismatch = next(result for _, result in store.records if result.suppression_reason == "alert_type_remediation_mismatch")
+    assert mismatch.source_remediation_class == "failed_order_close_recovery"
+    assert mismatch.proposal is None
     invalid = next(result for _, result in store.records if result.suppression_reason == "invalid_class_specific_scope")
     assert invalid.attempt_state == "suppressed"
-    ninja = by_class["ninjatrader_recovery"].proposal
-    stale = by_class["stale_tick_recovery"].proposal
-    copier = by_class["copier_repair"].proposal
-    close = by_class["failed_order_close_recovery"].proposal
+    ninja = proposed_by_class["ninjatrader_recovery"].proposal
+    stale = proposed_by_class["stale_tick_recovery"].proposal
+    copier = proposed_by_class["copier_repair"].proposal
+    close = proposed_by_class["failed_order_close_recovery"].proposal
     assert ninja is not None and "Windows reboot prohibited" in ninja.safety_constraints
     assert stale is not None and "restart alone cannot prove feed recovery" in stale.safety_constraints
     assert copier is not None and "never invoke a potentially real-follower canary" in copier.safety_constraints
     assert close is not None and "blind resend prohibited" in close.safety_constraints
+
+
+@pytest.mark.parametrize(
+    ("alert_type", "remediation_class", "scope"),
+    [
+        ("ninjatrader_unhealthy", "ninjatrader_recovery", {"kind": "ninjatrader", "host": "nt-01"}),
+        ("stale_tick_detected", "stale_tick_recovery", {"kind": "contract", "contract": "MNQ 09-26", "feed": "primary"}),
+        ("copier_follower_unarmed", "copier_repair", {"kind": "copier", "copier_id": "sim-topology-a"}),
+        ("failed_order", "failed_order_close_recovery", {"kind": "order", "account_id": "SIM101", "order_id": "order-44", "durable_intent_id": "intent-44"}),
+        ("failed_close", "failed_order_close_recovery", {"kind": "order", "account_id": "SIM101", "order_id": "order-44", "durable_intent_id": "intent-44"}),
+    ],
+)
+def test_every_canonical_alert_type_class_pair_proposes(alert_type: str, remediation_class: str, scope: dict[str, str]):
+    result = dispatch_remediation(RemediationRequest("incident-1", alert_type, remediation_class, scope))
+
+    assert ALLOWED_REMEDIATION_BY_ALERT_TYPE[alert_type].value == remediation_class
+    assert result.disposition is Disposition.PROPOSED
+    assert result.proposal is not None
+
+
+@pytest.mark.parametrize("alert_type, remediation_class", [
+    ("daily_digest", "failed_order_close_recovery"),
+    ("unknown_alert_type", "failed_order_close_recovery"),
+    ("stale_tick_detected", "copier_repair"),
+])
+def test_known_class_with_daily_unknown_or_cross_class_alert_type_is_suppressed(alert_type: str, remediation_class: str):
+    valid_order_scope = {"kind": "order", "account_id": "SIM101", "order_id": "order-44", "durable_intent_id": "intent-44"}
+    result = dispatch_remediation(RemediationRequest("incident-1", alert_type, remediation_class, valid_order_scope))
+
+    assert result.disposition is Disposition.SUPPRESSED
+    assert result.proposal is None
+    assert result.suppression_reason == "alert_type_remediation_mismatch"
+
+
+def test_invalid_scope_is_suppressed_only_after_authorized_pair():
+    result = dispatch_remediation(
+        RemediationRequest("incident-1", "stale_tick_detected", "stale_tick_recovery", {"kind": "contract", "contract": "MNQ 09-26"})
+    )
+
+    assert result.disposition is Disposition.SUPPRESSED
+    assert result.suppression_reason == "invalid_class_specific_scope"
+
+
+def test_unsupported_class_stays_distinct_from_authorization_mismatch():
+    result = dispatch_remediation(
+        RemediationRequest("incident-1", "daily_digest", "restart_everything_now", {"kind": "unknown"})
+    )
+
+    assert result.disposition is Disposition.SUPPRESSED
+    assert result.suppression_reason == "unsupported_remediation_class"
 
 
 def test_repeated_observations_share_incident_scoped_proposal_and_step_keys_with_empty_operational_ledger():

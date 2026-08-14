@@ -298,7 +298,7 @@ print(json.dumps(report.__dict__, sort_keys=True))
 
 def envelope(
     event_id: str,
-    alert_type: str = "active_instrument_cache_unhealthy",
+    alert_type: str = "stale_tick_detected",
     *,
     detected_at: str = "2026-08-13T21:00:00Z",
 ) -> dict[str, object]:
@@ -313,7 +313,7 @@ def envelope(
         "detected_at": detected_at,
         "remediation_class": "stale_tick_recovery",
         "affected_scope": {"kind": "contract", "contract": "MNQ 09-26", "feed": "primary"},
-        "dedup_key": "active_instrument_cache_unhealthy:MNQ",
+        "dedup_key": f"{alert_type}:MNQ",
         "mode": "monitoring_only",
         "details": {"age_seconds": 91},
     }
@@ -721,7 +721,7 @@ def main() -> int:
         print(f"[OBSERVER PYTHON] {observer_python()} via 127.0.0.1:{PUBLISHED_PORT}")
         if run_immediate_intake(3) != {"accepted_count": 1, "invalid_envelope_count": 0, "legacy_unprocessable_count": 0, "scanned_count": 1}:
             raise AssertionError("production immediate intake did not accept its persisted row")
-        active_fingerprint = "v1:active_instrument_cache_unhealthy:active_instrument_cache_unhealthy:MNQ"
+        active_fingerprint = "v1:stale_tick_detected:stale_tick_detected:MNQ"
         assert_sql(container, f"SELECT count(*) FROM incidents WHERE fingerprint='{active_fingerprint}';", "1")
         assert_sql(
             container,
@@ -758,7 +758,7 @@ def main() -> int:
         assert_sql(
             container,
             f"SELECT observation_count || '|' || to_char(last_observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') || '|' || to_char(sla_due_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM incidents WHERE fingerprint='{active_fingerprint}';",
-            "2|2026-08-13T22:00:00Z|2026-08-13T21:15:00Z",
+            "2|2026-08-13T22:00:00Z|2026-08-13T21:01:00Z",
         )
         assert_sql(
             container,
@@ -866,8 +866,17 @@ def main() -> int:
         # Persisted classification/route/SLA values are asserted through the
         # real DB path. The unknown producer also must not claim a genuine
         # heartbeat fingerprint merely by reusing its dedup key.
+        # A valid failed-close scope carried by an informational daily digest
+        # must persist as suppressed: producers do not own remediation authority.
         daily = envelope("10000000-0000-4000-8000-000000000102", "daily_digest")
         daily["dedup_key"] = "daily_digest:2026-08-13"
+        daily["remediation_class"] = "failed_order_close_recovery"
+        daily["affected_scope"] = {
+            "kind": "order",
+            "account_id": "SIM101",
+            "order_id": "order-102",
+            "durable_intent_id": "intent-102",
+        }
         shared_dedup_key = "ralph_live_heartbeat_alert:ralph-live"
         unknown_collision = envelope("10000000-0000-4000-8000-000000000103", "future_monitor")
         unknown_collision["dedup_key"] = shared_dedup_key
@@ -894,10 +903,10 @@ def main() -> int:
             container,
             "SELECT string_agg(alert_type || ':' || classification || ':' || hypothetical_route || ':' || "
             "((EXTRACT(EPOCH FROM sla_due_at - first_observed_at) / 60)::integer), ',' ORDER BY alert_type) FROM incidents "
-            "WHERE fingerprint IN ('v1:active_instrument_cache_unhealthy:active_instrument_cache_unhealthy:MNQ', "
+            "WHERE fingerprint IN ('v1:stale_tick_detected:stale_tick_detected:MNQ', "
             "'v1:daily_digest:daily_digest:2026-08-13', "
             "'v1:future_monitor:ralph_live_heartbeat_alert:ralph-live');",
-            "active_instrument_cache_unhealthy:actionable:investigate_data:15,daily_digest:informational:observe_only:240,future_monitor:unknown:review_operator:240",
+            "daily_digest:informational:observe_only:240,future_monitor:unknown:review_operator:240,stale_tick_detected:actionable:investigate_data:1",
         )
         assert_sql(
             container,
@@ -918,6 +927,13 @@ def main() -> int:
             "(details->>'suppression_reason') FROM remediation_attempts r JOIN alert_observations o "
             "ON o.observation_id=r.observation_id WHERE o.alert_event_id='10000000-0000-4000-8000-000000000103';",
             "suppressed|restart_everything_now|unsupported_remediation_class",
+        )
+        assert_sql(
+            container,
+            "SELECT attempt_state || '|' || (details->>'source_remediation_class') || '|' || "
+            "(details->>'suppression_reason') FROM remediation_attempts r JOIN alert_observations o "
+            "ON o.observation_id=r.observation_id WHERE o.alert_event_id='10000000-0000-4000-8000-000000000102';",
+            "suppressed|failed_order_close_recovery|alert_type_remediation_mismatch",
         )
 
         # A producer can redeliver a v1 event in a different durable fire row.
@@ -944,7 +960,7 @@ def main() -> int:
         assert_sql(
             container,
             f"SELECT observation_count || '|' || to_char(last_observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') || '|' || to_char(sla_due_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM incidents WHERE fingerprint='{active_fingerprint}';",
-            "2|2026-08-13T22:00:00Z|2026-08-13T21:15:00Z",
+            "2|2026-08-13T22:00:00Z|2026-08-13T21:01:00Z",
         )
         assert_sql(
             container,

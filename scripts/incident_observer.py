@@ -57,7 +57,7 @@ class ValidatedEnvelope:
 class IntakeDecision:
     classification: str
     route: str
-    sla_minutes: int
+    sla_minutes: float
 
 
 @dataclass(frozen=True)
@@ -170,6 +170,12 @@ DECISIONS: dict[str, IntakeDecision] = {
     "dark_follower_liveness": IntakeDecision("actionable", "investigate_liveness", 30),
     "dark_follower_liveness_critical": IntakeDecision("actionable", "investigate_liveness", 15),
     "ralph_live_heartbeat_alert": IntakeDecision("actionable", "investigate_liveness", 15),
+    # Dedicated remediation-capable alert types and their monitoring SLAs.
+    "ninjatrader_unhealthy": IntakeDecision("actionable", "investigate_liveness", 1.5),
+    "stale_tick_detected": IntakeDecision("actionable", "investigate_data", 1),
+    "copier_follower_unarmed": IntakeDecision("actionable", "investigate_liveness", 0.5),
+    "failed_order": IntakeDecision("actionable", "investigate_liveness", 0.5),
+    "failed_close": IntakeDecision("actionable", "investigate_liveness", 0.25),
     "daily_digest": IntakeDecision("informational", "observe_only", 240),
     # Historical alert_fires success producer; it is a machine type, not an
     # invented interpretation of human prose.
@@ -246,6 +252,7 @@ def _report_for_fires(
         remediation = dispatch_remediation(
             RemediationRequest(
                 incident_id=str(identity.incident_id),
+                alert_type=envelope.envelope["alert_type"],
                 remediation_class=envelope.envelope["remediation_class"],
                 affected_scope=envelope.envelope["affected_scope"],
             )

@@ -20,6 +20,18 @@ class RemediationClass(str, Enum):
     FAILED_ORDER_CLOSE_RECOVERY = "failed_order_close_recovery"
 
 
+# Remediation authority is code-owned: producers cannot grant it through
+# envelope prose, severity, details, or a scope that happens to look valid.
+# Keep this matrix exact and deliberately limited to dedicated alert types.
+ALLOWED_REMEDIATION_BY_ALERT_TYPE: dict[str, RemediationClass] = {
+    "ninjatrader_unhealthy": RemediationClass.NINJATRADER_RECOVERY,
+    "stale_tick_detected": RemediationClass.STALE_TICK_RECOVERY,
+    "copier_follower_unarmed": RemediationClass.COPIER_REPAIR,
+    "failed_order": RemediationClass.FAILED_ORDER_CLOSE_RECOVERY,
+    "failed_close": RemediationClass.FAILED_ORDER_CLOSE_RECOVERY,
+}
+
+
 class Disposition(str, Enum):
     PROPOSED = "proposed"
     SUPPRESSED = "suppressed"
@@ -44,6 +56,7 @@ class StepKind(str, Enum):
 @dataclass(frozen=True)
 class RemediationRequest:
     incident_id: str
+    alert_type: str
     remediation_class: str
     affected_scope: dict[str, Any]
 
@@ -179,11 +192,13 @@ def _proposal(request: RemediationRequest, remediation_class: RemediationClass) 
 
 
 def dispatch_remediation(request: RemediationRequest) -> RemediationResult:
-    """Dispatch only an exact validated class and fail closed for invalid scope."""
+    """Authorize an exact type/class pair before validating its class-specific scope."""
     try:
         remediation_class = RemediationClass(request.remediation_class)
     except ValueError:
         return RemediationResult(CONTRACT_VERSION, request.remediation_class, request.incident_id, Disposition.SUPPRESSED, None, "unsupported_remediation_class")
+    if ALLOWED_REMEDIATION_BY_ALERT_TYPE.get(request.alert_type) is not remediation_class:
+        return RemediationResult(CONTRACT_VERSION, request.remediation_class, request.incident_id, Disposition.SUPPRESSED, None, "alert_type_remediation_mismatch")
     if not _valid_scope(remediation_class, request.affected_scope):
         return RemediationResult(CONTRACT_VERSION, request.remediation_class, request.incident_id, Disposition.SUPPRESSED, None, "invalid_class_specific_scope")
     return RemediationResult(CONTRACT_VERSION, request.remediation_class, request.incident_id, Disposition.PROPOSED, _proposal(request, remediation_class), None)
