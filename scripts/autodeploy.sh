@@ -58,6 +58,9 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOCAL_REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
 # ---- Configuration ---------------------------------------------------------
 # Tilde is intentionally NOT expanded locally — it must reach the remote box
 # unexpanded so $HOME resolves there (same as check-deploy-parity.sh's REPO_DORA).
@@ -739,7 +742,7 @@ install_and_verify_systemd_unit() {
   case "$enable_mode" in
     none) ;;
     now)
-      remote+="; [ -f \"\$repo_timer\" ] && [ -f \"\$installed_timer\" ] || exit 1; systemctl --user enable --now \"\$unit.timer\" || exit 1; [ \"\$(systemctl --user is-enabled \"\$unit.timer\")\" = enabled ] || exit 1; [ \"\$(systemctl --user is-active \"\$unit.timer\")\" = active ] || exit 1"
+      remote+="; [ -f \"\$repo_timer\" ] && [ -f \"\$installed_timer\" ] || exit 1; if [ \"\$unit\" = ralph-incident-observer ]; then if [ -f \"\$repo/engine/.env\" ]; then set -a; . \"\$repo/engine/.env\" || exit 1; set +a; fi; \"\$repo/engine/.venv/bin/python\" \"\$repo/scripts/incident_observer_preflight.py\" || exit 1; fi; systemctl --user enable --now \"\$unit.timer\" || exit 1; [ \"\$(systemctl --user is-enabled \"\$unit.timer\")\" = enabled ] || exit 1; [ \"\$(systemctl --user is-active \"\$unit.timer\")\" = active ] || exit 1"
       ;;
     schedule)
       remote+="; [ -f \"\$repo_timer\" ] && [ -f \"\$installed_timer\" ] || exit 1; systemctl --user enable \"\$unit.timer\" || exit 1; [ \"\$(systemctl --user is-enabled \"\$unit.timer\")\" = enabled ] || exit 1"
@@ -769,7 +772,7 @@ install_and_verify_systemd_unit() {
 # are installed by hand with sudo at system scope. Unknown units install on both
 # boxes but are intentionally not enabled, so an omitted manifest row remains a fail-closed deploy error.
 deploy_systemd_units() {
-  local units live_timers discovery_timers ec=0 unit file name processed="" class enable_mode nw units_failed=0 manifest_box live_listed discovery_listed
+  local units live_timers discovery_timers ec=0 unit file name processed="" class enable_mode nw units_failed=0 manifest_box live_listed discovery_listed has_timer
   units="$(changed_unit_files "$MERGE_SHA")" || ec=$?
   if [ "$ec" -ne 0 ]; then log "✗ [systemd-units] cannot derive changed unit files"; return 1; fi
   [ -n "$units" ] || { log "= [systemd-units] no changed timer/service files"; return 0; }
@@ -791,12 +794,43 @@ deploy_systemd_units() {
     live_listed=0; discovery_listed=0
     timer_list_contains "$name" "$live_timers" && live_listed=1
     timer_list_contains "$name" "$discovery_timers" && discovery_listed=1
+    has_timer=0
+    [ -f "$LOCAL_REPO_ROOT/scripts/systemd/$name.timer" ] && has_timer=1
 
     if [ -z "$manifest_box" ]; then
       log "✗ [systemd-units] $name not registered in scripts/systemd/UNITS_MANIFEST.tsv (no owning box) — installed but NOT enabled; add a manifest row + redeploy"
       install_and_verify_systemd_unit "$LIVE_HOST" "$name" none || return 1
       install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" none || return 1
       units_failed=1
+      continue
+    fi
+
+    # A manifest-owned timer-less service is install-only on its owning user
+    # manager. Smoke-audit classifies timers, so requiring SAFE/HEAVY/DENY for an
+    # OnFailure= handler would make the deploy rail reject a valid service before
+    # its sibling timer can activate. A service with a sibling timer is processed
+    # under the timer's shared basename and still follows the timer path below.
+    if [ "$has_timer" -eq 0 ] && [ "$file" = "$name.service" ]; then
+      if [ "$live_listed" -eq 1 ] || [ "$discovery_listed" -eq 1 ]; then
+        log "✗ [systemd-units] timer-less service ownership contradiction: $name is classified by smoke-audit"
+        return 1
+      fi
+      case "$manifest_box" in
+        live) install_and_verify_systemd_unit "$LIVE_HOST" "$name" none || return 1 ;;
+        discovery) install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" none || return 1 ;;
+        both)
+          install_and_verify_systemd_unit "$LIVE_HOST" "$name" none || return 1
+          install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" none || return 1
+          ;;
+        none)
+          install_and_verify_systemd_unit "$LIVE_HOST" "$name" none || return 1
+          install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" none || return 1
+          ;;
+        system:live|system:discovery)
+          log "= [systemd-units] $name is manifest $manifest_box — SYSTEM-scope unit lives in /etc/systemd/system and is installed by hand with sudo; the user-unit rail skips it (#1421)"
+          ;;
+        *) log "✗ [systemd-units] $name has invalid manifest box: $manifest_box"; return 1 ;;
+      esac
       continue
     fi
 

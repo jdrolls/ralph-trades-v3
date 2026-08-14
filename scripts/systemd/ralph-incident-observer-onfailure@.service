@@ -1,5 +1,5 @@
-# #1584 failure notification for the inert monitoring-only observer. This unit
-# is only started by ralph-incident-observer.service's OnFailure= hook; it has
+# #1584 failure notification for the monitoring-only observer. This unit
+# is installed on live but only started by ralph-incident-observer.service's OnFailure= hook; it has
 # no [Install] section and deliberately has no OnFailure= of its own.
 [Unit]
 Description=Ralph incident observer failure notification for %I (#1584)

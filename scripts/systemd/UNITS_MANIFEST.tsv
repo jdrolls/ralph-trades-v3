@@ -15,8 +15,8 @@ ralph-sunday-ibkr-backfill.timer	live	365-day full-universe cache re-baseline, S
 ralph-copy-path-canary.timer	none	ships inert by design (#1268); armed manually only
 ralph-repeat-alert-killer.timer	none	ships inert by design (#1311); needs a reviewed dry-run against >=7d of real alert_fires before arming
 ralph-critical-alert-promoter.timer	none	ships inert by design (#1312); defers to #1311's precedent, armed only after #1311's live week
-ralph-incident-observer.timer	none	#1584 schema migration is not ordered by autodeploy; install inert and manually activate on ralph-live only after approved migration verification (then register SAFE)
-ralph-incident-observer-onfailure@.service	none	#1584 timer-less OnFailure notification handler; inert with the observer and only invoked for an activated observer failure
+ralph-incident-observer.timer	live	#1584 monitoring-only, idempotent alert-ledger projection; schema verified before timer activation
+ralph-incident-observer-onfailure@.service	live	#1584 timer-less OnFailure notification handler for the live incident observer; installed but never independently enabled
 ralph-schema-snapshot-refresh.timer	live	weekly schema column+function drift detector and migration-applied assertion, Sun 04:00 UTC (#263, #1303)
 ralph-payout-eligibility.timer	live	daily payout-eligibility + PA activation SLA monitor off the money-path DB, Mon-Fri 14:00 UTC (#1224, #1225, #1227)
 ralph-archetype-verify.timer	live	FT-pipeline archetype-inheritance producer, Mon-Fri 23:55 UTC, enabled on ralph-live (#524, #1099)

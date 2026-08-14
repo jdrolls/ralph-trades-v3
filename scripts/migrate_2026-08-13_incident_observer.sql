@@ -3,7 +3,7 @@
 -- OWNER-ONLY MIGRATION: run as the administrative PostgreSQL owner role
 -- ``postgres``, never as the runtime ``ralph`` role. From the checked-out
 -- repository, invoke:
---   sudo -n -u postgres psql -h 127.0.0.1 -d ralph -v ON_ERROR_STOP=1 -f scripts/migrate_2026-08-13_incident_observer.sql
+--   sudo -n -u postgres psql -d ralph -v ON_ERROR_STOP=1 -f scripts/migrate_2026-08-13_incident_observer.sql
 -- The preflight below fails before any CREATE TABLE unless current_user is
 -- postgres, and rejects a role graph that would let ralph use that owner role.
 -- This migration is additive. It does not modify alert_fires data or columns,
