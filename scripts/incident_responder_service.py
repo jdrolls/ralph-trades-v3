@@ -19,7 +19,6 @@ from incident_lease import (
     MIN_TTL_SECONDS,
     IncidentLeaseCoordinator,
 )
-from incident_containment_watchdog import _db_connect as runtime_db_connect
 from incident_remediation import Disposition, RemediationRequest, RemediationProposal, dispatch_remediation
 from incident_responder import MonitoringOnlyResponderCoordinator, ResponderCycleEvidence, ResponderCycleRequest
 
@@ -36,6 +35,18 @@ _SUPPORTED_REMEDIATION_CLASSES = (
     "copier_repair",
     "failed_order_close_recovery",
 )
+_RESPONDER_DATABASE_ENVIRONMENT = (
+    "RALPH_RESPONDER_POSTGRES_HOST",
+    "RALPH_RESPONDER_POSTGRES_PORT",
+    "RALPH_RESPONDER_POSTGRES_USER",
+    "RALPH_RESPONDER_POSTGRES_PASSWORD",
+    "RALPH_RESPONDER_POSTGRES_DB",
+)
+
+
+class ResponderDatabaseConfigurationError(ValueError):
+    """Responder database identity is missing or does not meet its contract."""
+
 
 # This is the runner's sole constructed database statement. The lateral query
 # makes the persisted latest monitoring-only attempt authoritative, while the
@@ -126,6 +137,29 @@ def _canonical_json(value: Any) -> str:
         return json.dumps(value, allow_nan=False, separators=(",", ":"), sort_keys=True)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ResponderServiceShapeError("details must be JSON-compatible") from exc
+
+
+def _responder_db_connect() -> Any:
+    """Connect only with the separately attributable responder identity."""
+    import os
+    import psycopg2
+
+    values = {name: os.environ.get(name) for name in _RESPONDER_DATABASE_ENVIRONMENT}
+    if any(value is None or not value.strip() for value in values.values()):
+        raise ResponderDatabaseConfigurationError("responder database environment is incomplete")
+    if (
+        values["RALPH_RESPONDER_POSTGRES_USER"] != "ralph_responder"
+        or values["RALPH_RESPONDER_POSTGRES_DB"] != "ralph"
+        or values["RALPH_RESPONDER_POSTGRES_PORT"] != "5432"
+    ):
+        raise ResponderDatabaseConfigurationError("responder database identity is invalid")
+    return psycopg2.connect(
+        host=values["RALPH_RESPONDER_POSTGRES_HOST"],
+        port=values["RALPH_RESPONDER_POSTGRES_PORT"],
+        user=values["RALPH_RESPONDER_POSTGRES_USER"],
+        password=values["RALPH_RESPONDER_POSTGRES_PASSWORD"],
+        dbname=values["RALPH_RESPONDER_POSTGRES_DB"],
+    )
 
 
 def collect_candidates(connection_factory: Callable[[], Any], limit: int) -> list[Candidate]:
@@ -224,7 +258,7 @@ def main(
         limit = int(args.limit)
         ttl_seconds = int(args.ttl_seconds)
         evidence = run(
-            connection_factory if connection_factory is not None else runtime_db_connect,
+            connection_factory if connection_factory is not None else _responder_db_connect,
             limit,
             ttl_seconds,
         )

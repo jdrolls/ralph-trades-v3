@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #1584 — hermetic deploy-plane guard for the discovery monitoring-only responder.
+# #1584 — hermetic deploy-plane guard for the inert monitoring-only responder.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -20,15 +20,19 @@ ok() { printf '  ✓ %s\n' "$*"; }
 for non_executable in "$SERVICE" "$TIMER" "$FAILURE_HANDLER" "$MANIFEST" "$REPO_ROOT/scripts/__tests__/test_incident_responder_service.py"; do
     [[ "$(stat -c '%a' "$non_executable")" == "644" ]] || fail "$(basename "$non_executable") must be non-executable (0644)"
 done
-grep -q '^ralph-incident-responder.timer'$'\t''discovery'$'\t' "$MANIFEST" || fail "manifest must assign responder timer to discovery"
-grep -q '^ralph-incident-responder-onfailure@.service'$'\t''discovery'$'\t' "$MANIFEST" || fail "manifest must assign timer-less failure handler to discovery"
-ok "manifest owns responder units on discovery"
+inert_reason='responder service stays inert until distinct ralph_responder role/secret and exact least-privilege lease grants are applied and live-verified'
+expected_timer=$'ralph-incident-responder.timer\tnone\t#1584 '
+expected_handler=$'ralph-incident-responder-onfailure@.service\tnone\t#1584 '
+grep -Fqx "${expected_timer}${inert_reason}" "$MANIFEST" || fail "manifest must keep responder timer inert"
+grep -Fqx "${expected_handler}${inert_reason}" "$MANIFEST" || fail "manifest must keep timer-less failure handler inert"
+ok "manifest keeps responder units inert pending distinct credentials and grants"
 
-bash "$SMOKE_AUDIT" discovery --list-expected | grep -qx $'ralph-incident-responder\tSAFE' || fail "responder must be discovery SAFE"
-if bash "$SMOKE_AUDIT" live --list-expected | grep -q $'^ralph-incident-responder\t'; then
-    fail "responder must be absent from live expected set"
-fi
-ok "responder is discovery SAFE and absent from live"
+for box in discovery live; do
+    if bash "$SMOKE_AUDIT" "$box" --list-expected | grep -q $'^ralph-incident-responder\t'; then
+        fail "responder must be absent from $box expected set"
+    fi
+done
+ok "responder is absent from discovery and live expected sets"
 
 for unit in "$SERVICE" "$TIMER" "$FAILURE_HANDLER"; do
     if grep -nE '/home/(ubuntu|administrator)|/root/live/ralph-trades-v3' "$unit"; then
@@ -36,7 +40,10 @@ for unit in "$SERVICE" "$TIMER" "$FAILURE_HANDLER"; do
     fi
 done
 grep -q '^WorkingDirectory=%h/live/ralph-trades-v3/engine$' "$SERVICE" || fail "service must use %h working directory"
-grep -q '^EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env$' "$SERVICE" || fail "service must load engine environment"
+grep -q '^EnvironmentFile=%h/live/ralph-trades-v3/engine/.incident-responder.env$' "$SERVICE" || fail "service must require responder-only environment"
+if grep -q 'engine/.env' "$SERVICE"; then
+    fail "service must not load shared engine environment"
+fi
 grep -q '^Environment=RALPH_RESPONDER_OWNER_ID=ralph-responder$' "$SERVICE" || fail "service must declare exact responder identity"
 grep -q '^ExecStart=/usr/bin/flock -n %t/ralph-incident-responder.lock ' "$SERVICE" || fail "service must use nonblocking flock"
 grep -Fq '%h/live/ralph-trades-v3/engine/.venv/bin/python' "$SERVICE" || fail "service must use engine virtualenv"

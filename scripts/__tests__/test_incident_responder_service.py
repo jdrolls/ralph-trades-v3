@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import json
 import sys
+import types
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,6 +24,31 @@ SCENARIOS = (
     ("copier_follower_unarmed", "copier_repair", {"kind": "copier", "copier_id": "sim-topology-a"}),
     ("failed_order", "failed_order_close_recovery", {"kind": "order", "account_id": "SIM101", "order_id": "order-44", "durable_intent_id": "intent-44"}),
 )
+RESPONDER_ENV = {
+    "RALPH_RESPONDER_POSTGRES_HOST": "responder-db.example",
+    "RALPH_RESPONDER_POSTGRES_PORT": "5432",
+    "RALPH_RESPONDER_POSTGRES_USER": "ralph_responder",
+    "RALPH_RESPONDER_POSTGRES_PASSWORD": "responder-secret",
+    "RALPH_RESPONDER_POSTGRES_DB": "ralph",
+}
+
+
+def set_responder_env(monkeypatch, values=RESPONDER_ENV):
+    for name in service._RESPONDER_DATABASE_ENVIRONMENT:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+
+
+def stub_psycopg2(monkeypatch):
+    calls = []
+
+    def connect(**kwargs):
+        calls.append(kwargs)
+        return object()
+
+    monkeypatch.setitem(sys.modules, "psycopg2", types.SimpleNamespace(connect=connect))
+    return calls
 
 
 class Cursor:
@@ -176,6 +202,73 @@ def test_cli_database_failure_never_becomes_an_empty_success(capsys):
     }
 
 
+@pytest.mark.parametrize(
+    "changes",
+    (
+        {},
+        {"RALPH_RESPONDER_POSTGRES_PASSWORD": ""},
+        {"RALPH_RESPONDER_POSTGRES_HOST": "  "},
+        {"RALPH_RESPONDER_POSTGRES_USER": "ralph"},
+        {"RALPH_RESPONDER_POSTGRES_DB": "other"},
+        {"RALPH_RESPONDER_POSTGRES_PORT": "5433"},
+    ),
+    ids=("missing", "blank", "whitespace", "shared-user", "wrong-db", "wrong-port"),
+)
+def test_responder_connector_rejects_invalid_environment_before_connect(monkeypatch, changes):
+    values = dict(RESPONDER_ENV)
+    values.update(changes)
+    if not changes:
+        values.pop("RALPH_RESPONDER_POSTGRES_HOST")
+    set_responder_env(monkeypatch, values)
+    calls = stub_psycopg2(monkeypatch)
+
+    with pytest.raises(service.ResponderDatabaseConfigurationError):
+        service._responder_db_connect()
+
+    assert calls == []
+
+
+@pytest.mark.parametrize("missing_name", service._RESPONDER_DATABASE_ENVIRONMENT)
+def test_responder_connector_rejects_every_missing_required_variable(monkeypatch, missing_name):
+    values = dict(RESPONDER_ENV)
+    values.pop(missing_name)
+    set_responder_env(monkeypatch, values)
+    calls = stub_psycopg2(monkeypatch)
+
+    with pytest.raises(service.ResponderDatabaseConfigurationError):
+        service._responder_db_connect()
+
+    assert calls == []
+
+
+def test_responder_connector_does_not_default_to_shared_port(monkeypatch):
+    values = dict(RESPONDER_ENV)
+    values.pop("RALPH_RESPONDER_POSTGRES_PORT")
+    set_responder_env(monkeypatch, values)
+    monkeypatch.setenv("POSTGRES_PORT", "5432")
+    calls = stub_psycopg2(monkeypatch)
+
+    with pytest.raises(service.ResponderDatabaseConfigurationError):
+        service._responder_db_connect()
+
+    assert calls == []
+
+
+def test_responder_connector_uses_only_exact_responder_environment(monkeypatch):
+    set_responder_env(monkeypatch)
+    calls = stub_psycopg2(monkeypatch)
+
+    service._responder_db_connect()
+
+    assert calls == [{
+        "host": RESPONDER_ENV["RALPH_RESPONDER_POSTGRES_HOST"],
+        "port": RESPONDER_ENV["RALPH_RESPONDER_POSTGRES_PORT"],
+        "user": RESPONDER_ENV["RALPH_RESPONDER_POSTGRES_USER"],
+        "password": RESPONDER_ENV["RALPH_RESPONDER_POSTGRES_PASSWORD"],
+        "dbname": RESPONDER_ENV["RALPH_RESPONDER_POSTGRES_DB"],
+    }]
+
+
 def test_runner_has_only_database_and_coordination_capabilities():
     source = MODULE.read_text()
     tree = ast.parse(source)
@@ -186,14 +279,21 @@ def test_runner_has_only_database_and_coordination_capabilities():
         elif isinstance(node, ast.ImportFrom):
             imports.add((node.module or "").split(".")[0])
     assert imports <= {
-        "__future__", "argparse", "json", "uuid", "dataclasses", "datetime", "typing",
-        "incident_containment_watchdog", "incident_lease", "incident_remediation", "incident_responder",
+        "__future__", "argparse", "json", "uuid", "dataclasses", "datetime", "typing", "os", "psycopg2",
+        "incident_lease", "incident_remediation", "incident_responder",
     }
     forbidden = {
-        "subprocess", "socket", "os", "shutil", "pathlib", "requests", "http", "urllib", "paramiko",
+        "subprocess", "socket", "shutil", "pathlib", "requests", "http", "urllib", "paramiko",
         "ssh", "broker", "windows", "copier", "buzz", "github", "deploy", "openai",
     }
     assert not imports & forbidden
+    assert "incident_containment_watchdog" not in source
+    assert set(service._RESPONDER_DATABASE_ENVIRONMENT) == set(RESPONDER_ENV)
+    string_literals = {
+        node.value for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    assert not any(value.startswith("POSTGRES_") for value in string_literals)
     assert not any(
         isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
         and node.func.id in {"exec", "eval", "compile", "open", "__import__"}

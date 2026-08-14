@@ -1,5 +1,5 @@
-# #1584 monitoring-only responder on ralph-discovery. This unit records only
-# canonical proposal, lease, and authority evidence; it cannot execute a remedy.
+# #1584 inert monitoring-only responder. This unit records only canonical
+# proposal, lease, and authority evidence; it cannot execute a remedy.
 [Unit]
 Description=Ralph monitoring-only incident responder (#1584, no actions)
 After=network.target postgresql.service
@@ -9,7 +9,7 @@ OnFailureJobMode=replace
 [Service]
 Type=oneshot
 WorkingDirectory=%h/live/ralph-trades-v3/engine
-EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.incident-responder.env
 Environment=RALPH_RESPONDER_OWNER_ID=ralph-responder
 ExecStart=/usr/bin/flock -n %t/ralph-incident-responder.lock %h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/incident_responder_service.py --limit 100 --ttl-seconds 30
 TimeoutStartSec=55
