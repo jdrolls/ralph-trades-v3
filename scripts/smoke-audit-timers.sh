@@ -168,6 +168,7 @@ if [ "$BOX" = "discovery" ]; then
         ralph-health-check ralph-winner-refresh
         ralph-campaign-reverse-checks # (#1100, scheduled by #1421) read-only campaign + account evidence reader; appends only its own receipt
         ralph-funnel-freshness-watchdog # (#883) read-only per-stage funnel freshness pager
+        ralph-incident-responder # (#1584) bounded monitoring-only lease writes; no broker, order, service-control, UI, copier, GitHub, deploy, or remediation action
         ralph-timer-smoke-audit # (#1421) THIS audit. Bounded recursion, not eliminated: a run
                                 # cannot observe its OWN disablement, so it is registered on BOTH
                                 # boxes and each box's run names the other's dark audit.

@@ -1,4 +1,4 @@
-# #1584 inert monitoring-only responder. This unit records only canonical
+# #1584 active discovery monitoring-only responder. This unit records only canonical
 # proposal, lease, and authority evidence; it cannot execute a remedy.
 [Unit]
 Description=Ralph monitoring-only incident responder (#1584, no actions)

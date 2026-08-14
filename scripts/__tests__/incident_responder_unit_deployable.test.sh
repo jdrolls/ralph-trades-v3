@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #1584 — hermetic deploy-plane guard for the inert monitoring-only responder.
+# #1584 — hermetic deploy-plane guard for the active discovery monitoring-only responder.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -16,6 +16,7 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 ok() { printf '  ✓ %s\n' "$*"; }
 
 [[ -f "$SERVICE" && -f "$TIMER" && -f "$FAILURE_HANDLER" ]] || fail "responder units must live in the deploy plane"
+grep -Fqx '# #1584 active discovery monitoring-only responder. This unit records only canonical' "$SERVICE" || fail "service comment must identify the active discovery monitoring-only responder"
 [[ "$(stat -c '%a' "$REPO_ROOT/scripts/incident_responder_service.py")" == "755" ]] || fail "runner must be executable (0755)"
 [[ "$(stat -c '%a' "$0")" == "755" ]] || fail "deploy harness must be executable (0755)"
 [[ "$(stat -c '%a' "$SMOKE_AUDIT")" == "755" ]] || fail "smoke audit must remain executable (0755)"
@@ -23,34 +24,32 @@ ok() { printf '  ✓ %s\n' "$*"; }
 for non_executable in "$SERVICE" "$TIMER" "$FAILURE_HANDLER" "$MANIFEST" "$REPO_ROOT/scripts/__tests__/test_incident_responder_service.py" "$ROLE_MIGRATION" "$ROLE_INTEGRATION_TEST"; do
     [[ "$(stat -c '%a' "$non_executable")" == "644" ]] || fail "$(basename "$non_executable") must be non-executable (0644)"
 done
-inert_reason='responder service stays inert until distinct ralph_responder role/secret and exact least-privilege lease grants are applied and live-verified'
-expected_timer=$'ralph-incident-responder.timer\tnone\t#1584 '
-expected_handler=$'ralph-incident-responder-onfailure@.service\tnone\t#1584 '
-grep -Fqx "${expected_timer}${inert_reason}" "$MANIFEST" || fail "manifest must keep responder timer inert"
-grep -Fqx "${expected_handler}${inert_reason}" "$MANIFEST" || fail "manifest must keep timer-less failure handler inert"
-ok "manifest keeps responder units inert pending distinct credentials and grants"
+timer_reason='#1584 monitoring-only responder owns incident_ownership_leases only; no remediation authority'
+handler_reason='#1584 monitoring-only responder OnFailure handler; install-only, never independently enabled'
+expected_timer=$'ralph-incident-responder.timer\tdiscovery\t'
+expected_handler=$'ralph-incident-responder-onfailure@.service\tdiscovery\t'
+grep -Fqx "${expected_timer}${timer_reason}" "$MANIFEST" || fail "manifest must assign the monitoring-only responder timer to discovery"
+grep -Fqx "${expected_handler}${handler_reason}" "$MANIFEST" || fail "manifest must assign the install-only responder failure handler to discovery"
+ok "manifest assigns responder units to discovery with monitoring-only ownership"
 
-for box in discovery live; do
-    if bash "$SMOKE_AUDIT" "$box" --list-expected | grep -q $'^ralph-incident-responder\t'; then
-        fail "responder must be absent from $box expected set"
-    fi
-done
-ok "responder is absent from discovery and live expected sets"
+bash "$SMOKE_AUDIT" discovery --list-expected | grep -Fqx $'ralph-incident-responder\tSAFE' || fail "responder must be a discovery SAFE timer"
+if bash "$SMOKE_AUDIT" live --list-expected | grep -q $'^ralph-incident-responder\t'; then
+    fail "responder must be absent from the live expected set"
+fi
+ok "responder is discovery SAFE and absent from live expected timers"
 
 for unit in "$SERVICE" "$TIMER" "$FAILURE_HANDLER"; do
     if grep -nE '/home/(ubuntu|administrator)|/root/live/ralph-trades-v3' "$unit"; then
         fail "$(basename "$unit") has a hard-coded home"
     fi
 done
-grep -q '^WorkingDirectory=%h/live/ralph-trades-v3/engine$' "$SERVICE" || fail "service must use %h working directory"
-grep -q '^EnvironmentFile=%h/live/ralph-trades-v3/engine/.incident-responder.env$' "$SERVICE" || fail "service must require responder-only environment"
+grep -Fqx 'WorkingDirectory=%h/live/ralph-trades-v3/engine' "$SERVICE" || fail "service must use %h working directory"
+grep -Fqx 'EnvironmentFile=%h/live/ralph-trades-v3/engine/.incident-responder.env' "$SERVICE" || fail "service must require the distinct responder-only environment"
 if grep -q 'engine/.env' "$SERVICE"; then
     fail "service must not load shared engine environment"
 fi
-grep -q '^Environment=RALPH_RESPONDER_OWNER_ID=ralph-responder$' "$SERVICE" || fail "service must declare exact responder identity"
-grep -q '^ExecStart=/usr/bin/flock -n %t/ralph-incident-responder.lock ' "$SERVICE" || fail "service must use nonblocking flock"
-grep -Fq '%h/live/ralph-trades-v3/engine/.venv/bin/python' "$SERVICE" || fail "service must use engine virtualenv"
-grep -Fq '%h/live/ralph-trades-v3/scripts/incident_responder_service.py --limit 100 --ttl-seconds 30' "$SERVICE" || fail "service must invoke only bounded responder CLI"
+grep -Fqx 'Environment=RALPH_RESPONDER_OWNER_ID=ralph-responder' "$SERVICE" || fail "service must declare exact responder identity"
+grep -Fqx 'ExecStart=/usr/bin/flock -n %t/ralph-incident-responder.lock %h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/incident_responder_service.py --limit 100 --ttl-seconds 30' "$SERVICE" || fail "service must invoke only the bounded monitoring-only responder CLI"
 if grep -Eq '^ExecStart=.*--(apply|execute|live)([ =]|$)' "$SERVICE"; then
     fail "service must not request action-capable mode"
 fi
