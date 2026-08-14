@@ -63,8 +63,11 @@ BEGIN
           ('public.incidents'::regclass, 'ralph_responder_incidents_buzz_update'::name, 'w'::"char", '(activation_mode = ''monitoring_only''::text)'::text, '(activation_mode = ''monitoring_only''::text)'::text),
           ('public.alert_observations'::regclass, 'ralph_responder_alert_observations_buzz'::name, '*'::"char", '(activation_mode = ''monitoring_only''::text)'::text, '((ingestion_mode = ''monitoring_only''::text) AND (activation_mode = ''monitoring_only''::text))'::text),
           ('public.remediation_attempts'::regclass, 'ralph_responder_remediation_attempts_buzz'::name, 'a'::"char", ''::text, '(activation_mode = ''monitoring_only''::text)'::text),
+          ('public.remediation_attempts'::regclass, 'ralph_responder_remediation_attempts_buzz_select'::name, 'r'::"char", '(activation_mode = ''monitoring_only''::text)'::text, ''::text),
           ('public.consequential_actions'::regclass, 'ralph_responder_consequential_actions_buzz'::name, 'a'::"char", ''::text, '((action_kind = ''route_record''::text) AND (action_state = ''recorded''::text) AND (activation_mode = ''monitoring_only''::text))'::text),
+          ('public.consequential_actions'::regclass, 'ralph_responder_consequential_actions_buzz_select'::name, 'r'::"char", '(activation_mode = ''monitoring_only''::text)'::text, ''::text),
           ('public.incident_verification_evidence'::regclass, 'ralph_responder_verification_buzz'::name, 'a'::"char", ''::text, '((evidence_kind = ''envelope_validation''::text) AND (verification_state = ''verified''::text) AND (activation_mode = ''monitoring_only''::text))'::text),
+          ('public.incident_verification_evidence'::regclass, 'ralph_responder_verification_buzz_select'::name, 'r'::"char", '(activation_mode = ''monitoring_only''::text)'::text, ''::text),
           ('public.incident_intake_runs'::regclass, 'ralph_responder_intake_runs_buzz'::name, 'a'::"char", ''::text, '(activation_mode = ''monitoring_only''::text)'::text)
         ) AS expected(relid, policy_name, policy_command, using_expression, check_expression)
         WHERE (p.polrelid, p.polname, p.polcmd, p.polpermissive, p.polroles)
@@ -87,8 +90,11 @@ BEGIN
       ('public.incidents'::regclass, 'ralph_responder_incidents_buzz_update'::name),
       ('public.alert_observations'::regclass, 'ralph_responder_alert_observations_buzz'::name),
       ('public.remediation_attempts'::regclass, 'ralph_responder_remediation_attempts_buzz'::name),
+      ('public.remediation_attempts'::regclass, 'ralph_responder_remediation_attempts_buzz_select'::name),
       ('public.consequential_actions'::regclass, 'ralph_responder_consequential_actions_buzz'::name),
+      ('public.consequential_actions'::regclass, 'ralph_responder_consequential_actions_buzz_select'::name),
       ('public.incident_verification_evidence'::regclass, 'ralph_responder_verification_buzz'::name),
+      ('public.incident_verification_evidence'::regclass, 'ralph_responder_verification_buzz_select'::name),
       ('public.incident_intake_runs'::regclass, 'ralph_responder_intake_runs_buzz'::name)
     )
       AND NOT EXISTS (
@@ -98,8 +104,11 @@ BEGIN
           ('public.incidents'::regclass, 'ralph_responder_incidents_buzz_update'::name, 'w'::"char", '(activation_mode = ''monitoring_only''::text)'::text, '(activation_mode = ''monitoring_only''::text)'::text),
           ('public.alert_observations'::regclass, 'ralph_responder_alert_observations_buzz'::name, '*'::"char", '(activation_mode = ''monitoring_only''::text)'::text, '((ingestion_mode = ''monitoring_only''::text) AND (activation_mode = ''monitoring_only''::text))'::text),
           ('public.remediation_attempts'::regclass, 'ralph_responder_remediation_attempts_buzz'::name, 'a'::"char", ''::text, '(activation_mode = ''monitoring_only''::text)'::text),
+          ('public.remediation_attempts'::regclass, 'ralph_responder_remediation_attempts_buzz_select'::name, 'r'::"char", '(activation_mode = ''monitoring_only''::text)'::text, ''::text),
           ('public.consequential_actions'::regclass, 'ralph_responder_consequential_actions_buzz'::name, 'a'::"char", ''::text, '((action_kind = ''route_record''::text) AND (action_state = ''recorded''::text) AND (activation_mode = ''monitoring_only''::text))'::text),
+          ('public.consequential_actions'::regclass, 'ralph_responder_consequential_actions_buzz_select'::name, 'r'::"char", '(activation_mode = ''monitoring_only''::text)'::text, ''::text),
           ('public.incident_verification_evidence'::regclass, 'ralph_responder_verification_buzz'::name, 'a'::"char", ''::text, '((evidence_kind = ''envelope_validation''::text) AND (verification_state = ''verified''::text) AND (activation_mode = ''monitoring_only''::text))'::text),
+          ('public.incident_verification_evidence'::regclass, 'ralph_responder_verification_buzz_select'::name, 'r'::"char", '(activation_mode = ''monitoring_only''::text)'::text, ''::text),
           ('public.incident_intake_runs'::regclass, 'ralph_responder_intake_runs_buzz'::name, 'a'::"char", ''::text, '(activation_mode = ''monitoring_only''::text)'::text)
         ) AS expected(relid, policy_name, policy_command, using_expression, check_expression)
         WHERE (p.polrelid, p.polname, p.polcmd, p.polpermissive, p.polroles)
@@ -151,11 +160,20 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='public.remediation_attempts'::regclass AND polname='ralph_responder_remediation_attempts_buzz') THEN
     CREATE POLICY ralph_responder_remediation_attempts_buzz ON public.remediation_attempts FOR INSERT TO ralph_responder WITH CHECK (activation_mode = 'monitoring_only');
   END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='public.remediation_attempts'::regclass AND polname='ralph_responder_remediation_attempts_buzz_select') THEN
+    CREATE POLICY ralph_responder_remediation_attempts_buzz_select ON public.remediation_attempts FOR SELECT TO ralph_responder USING (activation_mode = 'monitoring_only');
+  END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='public.consequential_actions'::regclass AND polname='ralph_responder_consequential_actions_buzz') THEN
     CREATE POLICY ralph_responder_consequential_actions_buzz ON public.consequential_actions FOR INSERT TO ralph_responder WITH CHECK (action_kind = 'route_record' AND action_state = 'recorded' AND activation_mode = 'monitoring_only');
   END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='public.consequential_actions'::regclass AND polname='ralph_responder_consequential_actions_buzz_select') THEN
+    CREATE POLICY ralph_responder_consequential_actions_buzz_select ON public.consequential_actions FOR SELECT TO ralph_responder USING (activation_mode = 'monitoring_only');
+  END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='public.incident_verification_evidence'::regclass AND polname='ralph_responder_verification_buzz') THEN
     CREATE POLICY ralph_responder_verification_buzz ON public.incident_verification_evidence FOR INSERT TO ralph_responder WITH CHECK (evidence_kind = 'envelope_validation' AND verification_state = 'verified' AND activation_mode = 'monitoring_only');
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='public.incident_verification_evidence'::regclass AND polname='ralph_responder_verification_buzz_select') THEN
+    CREATE POLICY ralph_responder_verification_buzz_select ON public.incident_verification_evidence FOR SELECT TO ralph_responder USING (activation_mode = 'monitoring_only');
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='public.incident_intake_runs'::regclass AND polname='ralph_responder_intake_runs_buzz') THEN
     CREATE POLICY ralph_responder_intake_runs_buzz ON public.incident_intake_runs FOR INSERT TO ralph_responder WITH CHECK (activation_mode = 'monitoring_only');
@@ -175,12 +193,15 @@ GRANT SELECT (incident_id, fingerprint, alert_type, classification, lifecycle_st
 GRANT SELECT (observation_id, incident_id, alert_fire_id, alert_event_id, activation_mode),
   INSERT (observation_id, incident_id, alert_fire_id, alert_event_id, observed_at, envelope, ingestion_mode, activation_mode)
   ON public.alert_observations TO ralph_responder;
-GRANT SELECT (attempt_id, incident_id, attempt_state, activation_mode, proposed_at, details),
+GRANT SELECT (attempt_id, incident_id, observation_id, attempt_state, activation_mode, proposed_at, details),
   INSERT (attempt_id, incident_id, observation_id, route, attempt_state, activation_mode, details)
   ON public.remediation_attempts TO ralph_responder;
-GRANT INSERT (action_id, incident_id, idempotency_key, action_kind, action_state, activation_mode, details)
+-- INSERT ... ON CONFLICT requires SELECT only on the conflict target.
+GRANT SELECT (incident_id, idempotency_key),
+  INSERT (action_id, incident_id, idempotency_key, action_kind, action_state, activation_mode, details)
   ON public.consequential_actions TO ralph_responder;
-GRANT INSERT (evidence_id, incident_id, alert_event_id, evidence_kind, verification_state, activation_mode, evidence)
+GRANT SELECT (incident_id, alert_event_id, evidence_kind),
+  INSERT (evidence_id, incident_id, alert_event_id, evidence_kind, verification_state, activation_mode, evidence)
   ON public.incident_verification_evidence TO ralph_responder;
 GRANT INSERT (intake_run_id, started_at, completed_at, scanned_count, accepted_count,
   legacy_unprocessable_count, invalid_envelope_count, activation_mode) ON public.incident_intake_runs TO ralph_responder;
