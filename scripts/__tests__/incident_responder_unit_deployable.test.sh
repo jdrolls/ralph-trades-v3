@@ -16,7 +16,8 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 ok() { printf '  ✓ %s\n' "$*"; }
 
 [[ -f "$SERVICE" && -f "$TIMER" && -f "$FAILURE_HANDLER" ]] || fail "responder units must live in the deploy plane"
-grep -Fqx '# #1584 active discovery monitoring-only responder. This unit records only canonical' "$SERVICE" || fail "service comment must identify the active discovery monitoring-only responder"
+grep -Fqx '# #1584 active discovery monitoring-only, credential-verified responder; no remediation is executed.' "$SERVICE" || fail "service comment must identify the active discovery monitoring-only credential-verified responder"
+grep -Fqx "# #1584 active discovery responder's install-only, non-recursive failure handler; notification-only with no remediation." "$FAILURE_HANDLER" || fail "failure handler comment must identify the active discovery install-only non-recursive handler"
 [[ "$(stat -c '%a' "$REPO_ROOT/scripts/incident_responder_service.py")" == "755" ]] || fail "runner must be executable (0755)"
 [[ "$(stat -c '%a' "$0")" == "755" ]] || fail "deploy harness must be executable (0755)"
 [[ "$(stat -c '%a' "$SMOKE_AUDIT")" == "755" ]] || fail "smoke audit must remain executable (0755)"

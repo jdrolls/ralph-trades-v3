@@ -1,5 +1,4 @@
-# #1584 notification only. This timer-less handler has no failure hook, so it
-# cannot recurse and calls the approved notification chokepoint only.
+# #1584 active discovery responder's install-only, non-recursive failure handler; notification-only with no remediation.
 [Unit]
 Description=Ralph incident responder failure notification for %I (#1584)
 
