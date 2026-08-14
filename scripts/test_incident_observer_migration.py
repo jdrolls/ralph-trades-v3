@@ -296,6 +296,41 @@ print(json.dumps(report.__dict__, sort_keys=True))
         raise AssertionError(f"immediate intake did not emit JSON: {result.stdout!r}") from exc
 
 
+def run_lease_api(action: str, incident_id: str, owner_id: str, *, ttl_seconds: int = 30, lease_id: str | None = None) -> dict[str, object]:
+    """Exercise the coordinator through the owned app DB target only."""
+    require_app_path_target()
+    lease_argument = repr(lease_id) if lease_id is not None else "None"
+    program = f"""
+import json
+import sys
+sys.path.insert(0, {str(SCRIPTS)!r})
+from incident_lease import IncidentLeaseCoordinator
+from incident_observer import _db_connect
+coordinator = IncidentLeaseCoordinator(_db_connect)
+if {action!r} == "claim":
+    result = coordinator.claim({incident_id!r}, {owner_id!r}, {ttl_seconds!r})
+else:
+    result = coordinator.release({incident_id!r}, {lease_argument}, {owner_id!r})
+print(json.dumps({{
+    "disposition": result.disposition.value,
+    "lease_id": str(result.lease.lease_id) if result.lease else None,
+}}, sort_keys=True))
+"""
+    result = subprocess.run(
+        [observer_python(), "-c", program], env=observer_environment(), text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    if result.returncode:
+        raise AssertionError(f"lease API {action} failed rc={result.returncode}: {result.stderr.strip()}")
+    try:
+        output = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"lease API did not emit JSON: {result.stdout!r}") from exc
+    if set(output) != {"disposition", "lease_id"}:
+        raise AssertionError(f"lease API emitted invalid result: {output!r}")
+    return output
+
+
 def envelope(
     event_id: str,
     alert_type: str = "stale_tick_detected",
@@ -586,6 +621,11 @@ def main() -> int:
         )
         must_fail(container, "DELETE FROM incidents;", "ralph DELETE privilege", user="ralph")
         must_fail(container, "TRUNCATE incidents;", "ralph TRUNCATE privilege", user="ralph")
+        # The production migration intentionally leaves leases inert. Grant the
+        # owned fixture's runtime role only for this coordinator app-path test.
+        lease_grant = psql(container, "GRANT SELECT, INSERT, UPDATE ON incident_ownership_leases TO ralph;")
+        if lease_grant.returncode:
+            raise AssertionError(f"lease fixture privilege grant failed: {lease_grant.stderr.strip()}")
 
         # Assert the production DB-API path before any Python writer or observer
         # can mutate the fixture; keep the docker-exec target echo above too.
@@ -1024,7 +1064,133 @@ def main() -> int:
             "AND conname='remediation_attempts_state_check';",
             "remediation_attempts_state_check",
         )
-        print("[PASS] PostgreSQL migration, monitoring-only remediation persistence, replay idempotency, and least-privilege constraints verified")
+
+        # Use the actual coordinator API against the already-proven owned app
+        # target. Distinct process claimers exercise the row-lock serialization.
+        lease_incident = psql(
+            container,
+            f"SELECT incident_id FROM incidents WHERE fingerprint='{active_fingerprint}';",
+        )
+        if lease_incident.returncode:
+            raise AssertionError(f"lease incident lookup failed: {lease_incident.stderr.strip()}")
+        lease_incident_id = lease_incident.stdout.strip()
+        if not lease_incident_id:
+            raise AssertionError("lease incident was not persisted by the observer")
+        claim_programs = []
+        for owner in ("responder-a", "responder-b"):
+            program = f"""
+import json
+import sys
+sys.path.insert(0, {str(SCRIPTS)!r})
+from incident_lease import IncidentLeaseCoordinator
+from incident_observer import _db_connect
+result = IncidentLeaseCoordinator(_db_connect).claim({lease_incident_id!r}, {owner!r}, 30)
+print(json.dumps({{"disposition": result.disposition.value, "lease_id": str(result.lease.lease_id) if result.lease else None}}))
+"""
+            claim_programs.append(subprocess.Popen(
+                [observer_python(), "-c", program], env=observer_environment(), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+        concurrent_claims = []
+        for process in claim_programs:
+            stdout, stderr = process.communicate(timeout=10)
+            if process.returncode:
+                raise AssertionError(f"concurrent lease claimer failed: {stderr.strip()}")
+            concurrent_claims.append(json.loads(stdout))
+        dispositions = sorted(str(result["disposition"]) for result in concurrent_claims)
+        if dispositions != ["acquired", "busy"]:
+            raise AssertionError(f"lease claimers did not serialize: {concurrent_claims!r}")
+        acquired = next(result for result in concurrent_claims if result["disposition"] == "acquired")
+        owner = "responder-a" if concurrent_claims[0] is acquired else "responder-b"
+        lease_id = str(acquired["lease_id"])
+        renewal_horizon = psql(
+            container,
+            "UPDATE incident_ownership_leases SET expires_at=now()+interval '5 minutes' "
+            f"WHERE lease_id='{lease_id}'; "
+            f"SELECT expires_at::text FROM incident_ownership_leases WHERE lease_id='{lease_id}';",
+        )
+        if renewal_horizon.returncode:
+            raise AssertionError(f"lease renewal horizon fixture setup failed: {renewal_horizon.stderr.strip()}")
+        requested_horizon = renewal_horizon.stdout.strip().splitlines()[-1]
+        for _ in range(3):
+            renewed = run_lease_api("claim", lease_incident_id, owner, ttl_seconds=30)
+            if renewed != {"disposition": "renewed", "lease_id": lease_id}:
+                raise AssertionError(f"same-owner renewal was not idempotent: {renewed!r}")
+            current_horizon = psql(
+                container,
+                f"SELECT expires_at::text FROM incident_ownership_leases WHERE lease_id='{lease_id}';",
+            )
+            if current_horizon.returncode or current_horizon.stdout.strip() != requested_horizon:
+                raise AssertionError(
+                    "same-owner renewal accumulated TTL beyond its requested horizon: "
+                    f"expected={requested_horizon!r}; actual={current_horizon.stdout.strip()!r}; "
+                    f"stderr={current_horizon.stderr.strip()!r}"
+                )
+        wrong_owner = run_lease_api("release", lease_incident_id, "other-owner", lease_id=lease_id)
+        if wrong_owner["disposition"] != "not_owner":
+            raise AssertionError(f"wrong owner released or hid an active lease: {wrong_owner!r}")
+        wrong_id = run_lease_api(
+            "release", lease_incident_id, owner,
+            lease_id="00000000-0000-4000-8000-000000000099",
+        )
+        if wrong_id["disposition"] != "not_found":
+            raise AssertionError(f"wrong lease id released a lease: {wrong_id!r}")
+        expire = psql(
+            container,
+            f"UPDATE incident_ownership_leases SET acquired_at=now()-interval '2 minutes', expires_at=now()-interval '1 second' WHERE lease_id='{lease_id}';",
+        )
+        if expire.returncode:
+            raise AssertionError(f"lease expiry fixture setup failed: {expire.stderr.strip()}")
+        takeover = run_lease_api("claim", lease_incident_id, "responder-c", ttl_seconds=30)
+        if takeover["disposition"] != "acquired" or takeover["lease_id"] == lease_id:
+            raise AssertionError(f"expired lease takeover was not a new claim: {takeover!r}")
+        assert_sql(
+            container,
+            f"SELECT lease_state || '|' || (released_at IS NOT NULL) FROM incident_ownership_leases WHERE lease_id='{lease_id}';",
+            "expired|true",
+        )
+        new_lease_id = str(takeover["lease_id"])
+        released = run_lease_api("release", lease_incident_id, "responder-c", lease_id=new_lease_id)
+        repeated_release = run_lease_api("release", lease_incident_id, "responder-c", lease_id=new_lease_id)
+        if released["disposition"] != "released" or repeated_release["disposition"] != "already_released":
+            raise AssertionError(f"matching lease release was not idempotent: {released!r}; {repeated_release!r}")
+
+        # The persisted incident already has valid proposed attempts. A later
+        # suppressed monitoring-only observation must supersede them for lease
+        # eligibility rather than letting a historical proposal authorize work.
+        newer_suppressed = psql(
+            container,
+            "INSERT INTO alert_fires (id,alert_type,subject_id,severity,fired_at,delivery_action,delivered,source,payload) VALUES "
+            "(12,'test','MNQ','CRITICAL',now(),'immediate',false,'incident-lease-regression',NULL); "
+            "INSERT INTO alert_observations "
+            "(observation_id,incident_id,alert_fire_id,alert_event_id,observed_at,envelope,ingestion_mode,activation_mode) VALUES "
+            "('00000000-0000-4000-8000-000000000040',"
+            f"'{lease_incident_id}',12,'00000000-0000-4000-8000-000000000041',now(),'{{}}'::jsonb,'monitoring_only','monitoring_only'); "
+            "INSERT INTO remediation_attempts "
+            "(attempt_id,incident_id,observation_id,route,attempt_state,activation_mode,proposed_at,details) VALUES "
+            "('00000000-0000-4000-8000-000000000042',"
+            f"'{lease_incident_id}','00000000-0000-4000-8000-000000000040','investigate_data','suppressed','monitoring_only',now()+interval '1 hour','{{\"suppression_reason\":\"regression_newer_attempt\"}}'::jsonb);",
+        )
+        if newer_suppressed.returncode:
+            raise AssertionError(f"newer suppressed remediation fixture failed: {newer_suppressed.stderr.strip()}")
+        assert_sql(
+            container,
+            f"SELECT attempt_state FROM remediation_attempts WHERE incident_id='{lease_incident_id}' "
+            "AND activation_mode='monitoring_only' ORDER BY proposed_at DESC, attempt_id DESC LIMIT 1;",
+            "suppressed",
+        )
+        superseded = run_lease_api("claim", lease_incident_id, "responder-d", ttl_seconds=30)
+        if superseded["disposition"] != "ineligible":
+            raise AssertionError(
+                "older proposed remediation attempt authorized a lease after a newer suppressed attempt: "
+                f"{superseded!r}"
+            )
+
+        ineligible = run_lease_api("claim", incident_id, "responder-d", ttl_seconds=30)
+        if ineligible["disposition"] != "ineligible":
+            raise AssertionError(f"incident without proposed remediation received a lease: {ineligible!r}")
+        assert_sql(container, f"SELECT count(*) FROM incident_ownership_leases WHERE incident_id='{incident_id}';", "0")
+        print("[PASS] PostgreSQL migration, monitoring-only remediation persistence, lease coordination, replay idempotency, and least-privilege constraints verified")
         return EXIT_PASS
     except AssertionError as exc:
         print(f"[FAIL] {exc}")
