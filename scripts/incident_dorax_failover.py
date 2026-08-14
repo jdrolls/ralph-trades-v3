@@ -123,6 +123,30 @@ class DoraXEscalationRequest:
                 detached_evidence = _MALFORMED_CONTAINMENT_EVIDENCE
         object.__setattr__(self, "containment_evidence", detached_evidence)
 
+    def bind_trusted_identities(
+        self, trusted_responder_pubkey: Any, trusted_dorax_pubkey: Any,
+    ) -> DoraXEscalationRequest:
+        """Bind configured identities without re-admitting detached containment input.
+
+        The source request has already converted raw watchdog evidence to either
+        a canonical ``DoraXContainmentEvidence`` shape or the private malformed
+        sentinel. Reconstructing it through ``__post_init__`` would reject the
+        canonical detached value. This narrow rebinding path carries only that
+        internally derived result; callers still cannot supply detached evidence
+        through the public constructor.
+        """
+        bound = DoraXEscalationRequest(
+            self.event,
+            self.proposal,
+            trusted_responder_pubkey,
+            trusted_dorax_pubkey,
+            self.ttl_seconds,
+            self.expected_alert_thread_event_id,
+            self.completed_step_idempotency_keys,
+        )
+        object.__setattr__(bound, "containment_evidence", self.containment_evidence)
+        return bound
+
 
 @dataclass(frozen=True)
 class DoraXFailoverEvidence:

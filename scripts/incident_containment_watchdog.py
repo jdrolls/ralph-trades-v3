@@ -99,6 +99,7 @@ class WouldContainDecision:
 
     def as_evidence(self) -> dict[str, Any]:
         return {
+            "activation_mode": "monitoring_only",
             "incident_id": str(self.incident_id),
             "remediation_class": self.remediation_class,
             "affected_scope": dict(self.affected_scope),
@@ -107,6 +108,7 @@ class WouldContainDecision:
             "sla_due_at": _datetime_to_evidence(self.sla_due_at),
             "overdue_seconds": self.overdue_seconds,
             "decision_id": str(self.decision_id),
+            "would_execute": False,
         }
 
 

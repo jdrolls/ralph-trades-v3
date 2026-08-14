@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -18,6 +20,13 @@ from incident_buzz_consumer import (
     BuzzConsumerReport,
     consume_trusted_buzz,
     load_responder_buzz_config,
+)
+from incident_control_plane import (
+    ControlPlaneConfigurationError,
+    ControlPlaneStateError,
+    MonitoringControlPlane,
+    load_control_plane_config,
+    render_evidence,
 )
 from incident_lease import (
     MAX_TTL_SECONDS,
@@ -289,6 +298,41 @@ def _print_payload(payload: dict[str, Any]) -> None:
     print(encoded)
 
 
+def _provider_available_from_environment() -> bool | None:
+    """Read one bounded owner-only host-local provider state; failure is unknown."""
+    path = os.environ.get("RALPH_RESPONDER_PROVIDER_STATE_FILE", "")
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return None
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) & 0o077
+        ):
+            return None
+        raw = os.read(descriptor, 65)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    if not raw or len(raw) > 64:
+        return None
+    try:
+        value = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None
+    return {
+        "available": True,
+        "unavailable": False,
+        "unknown": None,
+    }.get(value)
+
+
 def main(
     argv: list[str] | None = None, *, connection_factory: Callable[[], Any] | None = None
 ) -> int:
@@ -300,11 +344,20 @@ def main(
         limit = int(args.limit)
         ttl_seconds = int(args.ttl_seconds)
         factory = connection_factory if connection_factory is not None else _responder_db_connect
-        buzz = consume_buzz(factory)
-        evidence = run(factory, limit, ttl_seconds)
-        _print_payload(_evidence_payload(evidence, buzz))
+        control_config = load_control_plane_config()
+        buzz_config = load_responder_buzz_config()
+        evidence = MonitoringControlPlane(factory, control_config).run(
+            buzz_config=buzz_config,
+            consume_buzz=consume_buzz,
+            run_responder=run,
+            limit=limit,
+            ttl_seconds=ttl_seconds,
+            provider_available=_provider_available_from_environment(),
+            now=lambda: datetime.now(timezone.utc).timestamp(),
+        )
+        print(render_evidence(evidence))
         return 0
-    except ResponderServiceShapeError:
+    except (ResponderServiceShapeError, ControlPlaneConfigurationError, ControlPlaneStateError):
         print(json.dumps({"activation_mode": ACTIVATION_MODE, "error": "shape_failure", "would_execute": False}, sort_keys=True))
         return 2
     except ValueError:
