@@ -311,8 +311,8 @@ def envelope(
         "source": "incident-observer-test",
         "host": "ralph-live",
         "detected_at": detected_at,
-        "remediation_class": "data_staleness",
-        "affected_scope": {"kind": "instrument", "instrument": "MNQ"},
+        "remediation_class": "stale_tick_recovery",
+        "affected_scope": {"kind": "contract", "contract": "MNQ 09-26", "feed": "primary"},
         "dedup_key": "active_instrument_cache_unhealthy:MNQ",
         "mode": "monitoring_only",
         "details": {"age_seconds": 91},
@@ -732,6 +732,21 @@ def main() -> int:
             "1|1|1|1",
         )
         assert_sql(container, "SELECT count(*) FROM incident_intake_checkpoints;", "0")
+        assert_sql(
+            container,
+            "SELECT attempt_state || '|' || details->>'source_remediation_class' || '|' || "
+            "details->>'disposition' || '|' || (details #>> '{proposal,verification_requirements,0,name}') "
+            "FROM remediation_attempts LIMIT 1;",
+            "proposed|stale_tick_recovery|proposed|exact_contract_heartbeat",
+        )
+        assert_sql(
+            container,
+            f"SELECT count(*) FROM consequential_actions a JOIN incidents i ON i.incident_id=a.incident_id "
+            f"WHERE i.fingerprint='{active_fingerprint}' AND a.action_kind='route_record' "
+            "AND a.action_state='recorded' AND a.activation_mode='monitoring_only' "
+            "AND a.details->>'executed'='false';",
+            "1",
+        )
 
         # Checkpoint recovery deliberately replays the immediate row. Its event
         # identity is idempotent, then the distinct same-fingerprint event is
@@ -759,6 +774,20 @@ def main() -> int:
             "2|2|2|2",
         )
         assert_sql(container, "SELECT last_alert_fire_id FROM incident_intake_checkpoints WHERE checkpoint_name='monitoring_only_alert_fires_v1';", "4")
+        assert_sql(
+            container,
+            f"SELECT count(*) FROM remediation_attempts r JOIN incidents i ON i.incident_id=r.incident_id "
+            f"WHERE i.fingerprint='{active_fingerprint}' AND r.attempt_state='proposed' "
+            "AND r.details->>'source_remediation_class'='stale_tick_recovery';",
+            "2",
+        )
+        assert_sql(
+            container,
+            f"SELECT count(DISTINCT details #>> '{{proposal,idempotency_key}}') || '|' || "
+            f"count(DISTINCT details #> '{{proposal,steps}}') FROM remediation_attempts r "
+            f"JOIN incidents i ON i.incident_id=r.incident_id WHERE i.fingerprint='{active_fingerprint}';",
+            "1|1",
+        )
 
         if run_observer() != {"accepted_count": 0, "invalid_envelope_count": 0, "legacy_unprocessable_count": 0, "scanned_count": 0}:
             raise AssertionError("checkpoint replay did not converge after advancement")
@@ -842,6 +871,8 @@ def main() -> int:
         shared_dedup_key = "ralph_live_heartbeat_alert:ralph-live"
         unknown_collision = envelope("10000000-0000-4000-8000-000000000103", "future_monitor")
         unknown_collision["dedup_key"] = shared_dedup_key
+        unknown_collision["remediation_class"] = "restart_everything_now"
+        unknown_collision["affected_scope"] = {"kind": "unknown"}
         heartbeat_collision = envelope("10000000-0000-4000-8000-000000000105", "ralph_live_heartbeat_alert")
         heartbeat_collision["dedup_key"] = shared_dedup_key
         heartbeat_collision["details"] = {"nested": {"token": "do-not-persist"}}
@@ -880,6 +911,13 @@ def main() -> int:
             "SELECT envelope #>> '{details,nested,token}' FROM alert_observations "
             "WHERE alert_event_id='10000000-0000-4000-8000-000000000105';",
             "[redacted]",
+        )
+        assert_sql(
+            container,
+            "SELECT attempt_state || '|' || details->>'source_remediation_class' || '|' || "
+            "details->>'suppression_reason' FROM remediation_attempts r JOIN alert_observations o "
+            "ON o.observation_id=r.observation_id WHERE o.alert_event_id='10000000-0000-4000-8000-000000000103';",
+            "suppressed|restart_everything_now|unsupported_remediation_class",
         )
 
         # A producer can redeliver a v1 event in a different durable fire row.
@@ -950,7 +988,20 @@ def main() -> int:
             "SELECT count(*) FROM alert_observations WHERE alert_event_id='10000000-0000-4000-8000-000000000107';",
             "1",
         )
-        print("[PASS] PostgreSQL migration, ralph least-privilege replay, duplicate-event idempotency, poison recovery, persisted run audits, and collision-safe sanitized ingestion verified")
+        # The earlier lease was an owned-fixture constraint probe, not observer
+        # output. Remove it before proving the observer created no lease or escalation.
+        cleanup_lease = psql(container, "DELETE FROM incident_ownership_leases;")
+        if cleanup_lease.returncode:
+            raise AssertionError(f"owned lease probe cleanup failed: {cleanup_lease.stderr.strip()}")
+        assert_sql(container, "SELECT count(*) FROM incident_ownership_leases;", "0")
+        assert_sql(container, "SELECT count(*) FROM incident_escalations;", "0")
+        assert_sql(
+            container,
+            "SELECT conname FROM pg_constraint WHERE conrelid='remediation_attempts'::regclass "
+            "AND conname='remediation_attempts_state_check';",
+            "remediation_attempts_state_check",
+        )
+        print("[PASS] PostgreSQL migration, monitoring-only remediation persistence, replay idempotency, and least-privilege constraints verified")
         return EXIT_PASS
     except AssertionError as exc:
         print(f"[FAIL] {exc}")

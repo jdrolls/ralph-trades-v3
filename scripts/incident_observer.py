@@ -27,6 +27,11 @@ from alert_envelope import (  # noqa: E402
     SCHEMA_VERSION,
     sanitize_and_parse_alert_envelope,
 )
+from incident_remediation import (  # noqa: E402
+    RemediationRequest,
+    RemediationResult,
+    dispatch_remediation,
+)
 
 CHECKPOINT_NAME = "monitoring_only_alert_fires_v1"
 
@@ -56,6 +61,15 @@ class IntakeDecision:
 
 
 @dataclass(frozen=True)
+class IncidentIdentity:
+    """Canonical IDs shared by dispatch and persistence for one v1 envelope."""
+
+    incident_id: uuid.UUID
+    observation_id: uuid.UUID
+    event_id: uuid.UUID
+
+
+@dataclass(frozen=True)
 class IntakeReport:
     scanned_count: int = 0
     accepted_count: int = 0
@@ -71,7 +85,13 @@ class IncidentStore(Protocol):
     def replay_from_checkpoint(self, *, limit: int) -> IntakeReport: ...
 
     def ingest_envelope(
-        self, fire: AlertFire, envelope: dict[str, Any], decision: IntakeDecision, occurred_at: datetime
+        self,
+        fire: AlertFire,
+        envelope: dict[str, Any],
+        decision: IntakeDecision,
+        occurred_at: datetime,
+        identity: IncidentIdentity,
+        remediation: RemediationResult,
     ) -> None: ...
 
     def record_intake_run(self, started_at: datetime, completed_at: datetime, report: IntakeReport) -> None: ...
@@ -181,6 +201,18 @@ def _as_envelope(payload: Any) -> ValidatedEnvelope | None:
     return ValidatedEnvelope(sanitized, occurred_at)
 
 
+def calculate_incident_identity(envelope: dict[str, Any]) -> IncidentIdentity:
+    """Calculate the single identity source used by remediation and storage."""
+    event_id = uuid.UUID(envelope["alert_event_id"])
+    return IncidentIdentity(
+        incident_id=uuid.uuid5(
+            uuid.NAMESPACE_URL, f"ralph:incident:v1:{envelope['alert_type']}:{envelope['dedup_key']}"
+        ),
+        observation_id=uuid.uuid5(uuid.NAMESPACE_URL, f"ralph:observation:v1:{event_id}"),
+        event_id=event_id,
+    )
+
+
 def is_legacy_pre_envelope(payload: Any) -> bool:
     """A legacy row has no v1 event identity and is never parsed from prose."""
     if isinstance(payload, str):
@@ -193,7 +225,7 @@ def is_legacy_pre_envelope(payload: Any) -> bool:
 
 def _report_for_fires(
     fires: Iterable[AlertFire],
-    ingest: Callable[[AlertFire, dict[str, Any], IntakeDecision, datetime], None],
+    ingest: Callable[[AlertFire, dict[str, Any], IntakeDecision, datetime, IncidentIdentity, RemediationResult], None],
 ) -> IntakeReport:
     """Validate and project fires without inferring anything from legacy prose."""
     scanned = accepted = legacy = invalid = 0
@@ -206,7 +238,22 @@ def _report_for_fires(
             else:
                 invalid += 1
             continue
-        ingest(fire, envelope.envelope, classify_alert(envelope.envelope["alert_type"]), envelope.occurred_at)
+        identity = calculate_incident_identity(envelope.envelope)
+        remediation = dispatch_remediation(
+            RemediationRequest(
+                incident_id=str(identity.incident_id),
+                remediation_class=envelope.envelope["remediation_class"],
+                affected_scope=envelope.envelope["affected_scope"],
+            )
+        )
+        ingest(
+            fire,
+            envelope.envelope,
+            classify_alert(envelope.envelope["alert_type"]),
+            envelope.occurred_at,
+            identity,
+            remediation,
+        )
         accepted += 1
     return IntakeReport(scanned, accepted, legacy, invalid)
 
@@ -297,8 +344,8 @@ class PostgresIncidentStore:
                 fires = [AlertFire(int(row[0]), row[1], row[2]) for row in cur.fetchall()]
                 report = _report_for_fires(
                     fires,
-                    lambda fire, envelope, decision, occurred_at: self._ingest_envelope(
-                        cur, fire, envelope, decision, occurred_at
+                    lambda fire, envelope, decision, occurred_at, identity, remediation: self._ingest_envelope(
+                        cur, fire, envelope, decision, occurred_at, identity, remediation
                     ),
                 )
                 if fires:
@@ -314,20 +361,33 @@ class PostgresIncidentStore:
                 return report
 
     def ingest_envelope(
-        self, fire: AlertFire, envelope: dict[str, Any], decision: IntakeDecision, occurred_at: datetime
+        self,
+        fire: AlertFire,
+        envelope: dict[str, Any],
+        decision: IntakeDecision,
+        occurred_at: datetime,
+        identity: IncidentIdentity,
+        remediation: RemediationResult,
     ) -> None:
         with self._connection_factory() as conn:
             with conn.cursor() as cur:
-                self._ingest_envelope(cur, fire, envelope, decision, occurred_at)
+                self._ingest_envelope(cur, fire, envelope, decision, occurred_at, identity, remediation)
 
     def _ingest_envelope(
-        self, cur: Any, fire: AlertFire, envelope: dict[str, Any], decision: IntakeDecision, occurred_at: datetime
+        self,
+        cur: Any,
+        fire: AlertFire,
+        envelope: dict[str, Any],
+        decision: IntakeDecision,
+        occurred_at: datetime,
+        identity: IncidentIdentity,
+        remediation: RemediationResult,
     ) -> None:
-        event_id = uuid.UUID(envelope["alert_event_id"])
-        incident_id = uuid.uuid5(
-            uuid.NAMESPACE_URL, f"ralph:incident:v1:{envelope['alert_type']}:{envelope['dedup_key']}"
-        )
-        observation_id = uuid.uuid5(uuid.NAMESPACE_URL, f"ralph:observation:v1:{event_id}")
+        event_id = identity.event_id
+        incident_id = identity.incident_id
+        observation_id = identity.observation_id
+        if remediation.incident_id != str(incident_id):
+            raise RuntimeError("remediation result identity does not match envelope incident identity")
         sla_due_at = occurred_at + timedelta(minutes=decision.sla_minutes)
         envelope_json = json.dumps(envelope, sort_keys=True, separators=(",", ":"))
         evidence_json = json.dumps({"alert_fire_id": fire.fire_id, "validated_schema_version": SCHEMA_VERSION})
@@ -367,6 +427,8 @@ class PostgresIncidentStore:
             ),
         )
         persisted_incident_id = cur.fetchone()[0]
+        if str(persisted_incident_id) != str(incident_id):
+            raise RuntimeError("persisted incident identity does not match calculated incident identity")
         cur.execute(
             """
             INSERT INTO alert_observations (
@@ -385,11 +447,17 @@ class PostgresIncidentStore:
             """
             INSERT INTO remediation_attempts (
                 attempt_id, incident_id, observation_id, route, attempt_state, activation_mode, details
-            ) VALUES (%s, %s, %s, %s, 'proposed', 'monitoring_only', %s::jsonb)
+            ) VALUES (%s, %s, %s, %s, %s, 'monitoring_only', %s::jsonb)
             ON CONFLICT (incident_id, observation_id) DO NOTHING
             """,
-            (str(uuid.uuid5(uuid.NAMESPACE_URL, f"ralph:attempt:v1:{event_id}")), persisted_incident_id,
-             inserted[0], decision.route, json.dumps({"source_remediation_class": envelope["remediation_class"]})),
+            (
+                str(uuid.uuid5(uuid.NAMESPACE_URL, f"ralph:attempt:v1:{event_id}")),
+                persisted_incident_id,
+                inserted[0],
+                decision.route,
+                remediation.attempt_state,
+                json.dumps(remediation.as_details(), sort_keys=True, separators=(",", ":")),
+            ),
         )
         cur.execute(
             """
