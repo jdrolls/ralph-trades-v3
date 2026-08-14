@@ -18,8 +18,10 @@ from incident_observer import (  # noqa: E402
     IntakeDecision,
     IntakeReport,
     MonitoringOnlyRunner,
+    PreparedIntake,
     ScenarioAdapters,
     _as_envelope,
+    _report_for_fires,
     classify_alert,
 )
 
@@ -32,6 +34,7 @@ class MemoryIncidentStore:
     incidents: dict[str, dict[str, Any]] = field(default_factory=dict)
     observations: set[str] = field(default_factory=set)
     actions: set[tuple[str, str]] = field(default_factory=set)
+    remediations: list[Any] = field(default_factory=list)
     reports: list[IntakeReport] = field(default_factory=list)
     checkpoint: int | None = None
 
@@ -43,42 +46,30 @@ class MemoryIncidentStore:
 
     def replay_from_checkpoint(self, *, limit: int) -> IntakeReport:
         fires = list(self.iter_alert_fires(after_id=self.checkpoint, limit=limit))
-        scanned = accepted = legacy = invalid = 0
-        for fire in fires:
-            scanned += 1
-            payload = fire.payload
-            if not isinstance(payload, dict) or "alert_event_id" not in payload:
-                legacy += 1
-                continue
-            if payload.get("mode") != "monitoring_only":
-                invalid += 1
-                continue
-            self.ingest_envelope(
-                fire,
-                payload,
-                classify_alert(payload["alert_type"]),
-                datetime.fromisoformat(payload["detected_at"].replace("Z", "+00:00")),
-            )
-            accepted += 1
-        report = IntakeReport(scanned, accepted, legacy, invalid)
+        report = _report_for_fires(fires, self.ingest_envelope)
         if fires:
             self.checkpoint = fires[-1].fire_id
         self.record_intake_run(datetime.now(timezone.utc), datetime.now(timezone.utc), report)
         return report
 
-    def ingest_envelope(
-        self, fire: AlertFire, envelope: dict[str, Any], decision: IntakeDecision, _occurred_at: datetime
-    ) -> None:
+    def ingest_envelope(self, intake: PreparedIntake) -> None:
+        envelope = intake.envelope
         fingerprint = f"v1:{envelope['alert_type']}:{envelope['dedup_key']}"
         incident = self.incidents.setdefault(
             fingerprint,
-            {"classification": decision.classification, "route": decision.route, "sla_minutes": decision.sla_minutes, "count": 0},
+            {
+                "classification": intake.decision.classification,
+                "route": intake.decision.route,
+                "sla_minutes": intake.decision.sla_minutes,
+                "count": 0,
+            },
         )
         event_id = envelope["alert_event_id"]
         if event_id in self.observations:
             return
         self.observations.add(event_id)
         incident["count"] += 1
+        self.remediations.append(intake.remediation)
         self.actions.add((fingerprint, f"route:{event_id}"))
 
     def record_intake_run(self, _started_at: datetime, _completed_at: datetime, report: IntakeReport) -> None:
