@@ -108,6 +108,9 @@ def test_all_classes_record_authority_evidence_after_acquired_or_renewed_lease(s
     assert evidence.steps[0].would_authorize is True
     assert evidence.steps[0].would_execute is False
     assert evidence.steps[0].affected_scope == tuple(sorted(scenario[2].items()))
+    assert evidence.steps[0].adapter_intent is not None
+    assert evidence.steps[0].adapter_intent.would_execute is False
+    assert evidence.steps[0].adapter_intent.step_kind == proposal.steps[0].kind.value
 
 
 @pytest.mark.parametrize("disposition", [ClaimDisposition.BUSY, ClaimDisposition.INELIGIBLE])
@@ -165,6 +168,8 @@ def test_authority_denials_and_duplicate_destructive_actions_propagate_unchanged
     assert duplicate.steps[0].denial_reason == DenialReason.DUPLICATE_DESTRUCTIVE_ACTION.value
     assert not intent_missing.steps[0].would_authorize
     assert not duplicate.steps[0].would_authorize
+    assert intent_missing.steps[0].adapter_intent is None
+    assert duplicate.steps[0].adapter_intent is None
 
 
 @pytest.mark.parametrize("mutate, expected, expected_calls", [
@@ -283,7 +288,7 @@ def test_production_module_has_no_operational_capability_or_cli_surface():
         elif isinstance(node, ast.ImportFrom):
             imports.add((node.module or "").split(".")[0])
     assert imports <= {
-        "__future__", "dataclasses", "datetime", "typing", "uuid", "incident_lease", "incident_remediation", "incident_responder_authority",
+        "__future__", "dataclasses", "datetime", "typing", "uuid", "incident_lease", "incident_remediation", "incident_responder_adapter", "incident_responder_authority",
     }
     forbidden = {
         "subprocess", "socket", "os", "shutil", "pathlib", "requests", "http", "urllib", "paramiko",

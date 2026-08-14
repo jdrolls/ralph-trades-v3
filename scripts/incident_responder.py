@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Pure monitoring-only coordination for one canonical remediation proposal.
 
-The coordinator records hypothetical authority decisions only.  Lease ownership is
-provided by an injected capability; this module has no execution entry point or
-operational adapter.
+The coordinator records hypothetical authority decisions only. Lease ownership is
+provided by an injected capability; it emits no operational execution adapter.
 """
 from __future__ import annotations
 
@@ -30,6 +29,7 @@ from incident_remediation import (
     StepKind,
     dispatch_remediation,
 )
+from incident_responder_adapter import AdapterIntent, project_monitoring_intent
 from incident_responder_authority import (
     AuthorityAction,
     ResponderActionRequest,
@@ -81,6 +81,7 @@ class StepCycleEvidence:
     would_execute: bool
     denial_reason: str | None
     affected_scope: tuple[tuple[str, str], ...] | None
+    adapter_intent: AdapterIntent | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -95,6 +96,7 @@ class StepCycleEvidence:
             "would_execute": self.would_execute,
             "denial_reason": self.denial_reason,
             "affected_scope": dict(self.affected_scope) if self.affected_scope is not None else None,
+            "adapter_intent": self.adapter_intent.as_dict() if self.adapter_intent is not None else None,
         }
 
 
@@ -361,7 +363,7 @@ class MonitoringOnlyResponderCoordinator:
         lease_disposition, lease_id, lease_expires_at = lease_identity
         evidence: list[StepCycleEvidence] = []
         for step in steps:
-            decision = evaluate_responder_authority(ResponderActionRequest(
+            authority_request = ResponderActionRequest(
                 proposal=request.proposal,
                 step=step,
                 affected_scope=request.proposal.affected_scope.as_affected_scope(),
@@ -370,7 +372,15 @@ class MonitoringOnlyResponderCoordinator:
                 action=AuthorityAction.PROPOSED_STEP,
                 completed_step_idempotency_keys=request.completed_step_idempotency_keys,
                 position_is_open=request.position_is_open,
-            ))
+            )
+            decision = evaluate_responder_authority(authority_request)
+            adapter_intent = project_monitoring_intent(
+                lease_disposition=claim.disposition,
+                incident_id=incident_id,
+                lease_id=lease_id,
+                authority_request=authority_request,
+                authority_decision=decision,
+            )
             evidence.append(StepCycleEvidence(
                 incident_id=incident_id,
                 proposal_idempotency_key=proposal_key,
@@ -383,6 +393,7 @@ class MonitoringOnlyResponderCoordinator:
                 would_execute=False,
                 denial_reason=decision.denial_reason.value if decision.denial_reason is not None else None,
                 affected_scope=decision.affected_scope,
+                adapter_intent=adapter_intent,
             ))
         return ResponderCycleEvidence(
             ACTIVATION_MODE, incident_id, proposal_key, remediation_class,
