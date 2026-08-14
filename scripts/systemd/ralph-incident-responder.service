@@ -10,6 +10,7 @@ Type=oneshot
 WorkingDirectory=%h/live/ralph-trades-v3/engine
 EnvironmentFile=%h/live/ralph-trades-v3/engine/.incident-responder.env
 Environment=RALPH_RESPONDER_OWNER_ID=ralph-responder
+Environment=RALPH_RESPONDER_BUZZ_ENV=%h/live/ralph-trades-v3/engine/.incident-responder-buzz.env
 ExecStart=/usr/bin/flock -n %t/ralph-incident-responder.lock %h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/incident_responder_service.py --limit 100 --ttl-seconds 30
 TimeoutStartSec=55
 

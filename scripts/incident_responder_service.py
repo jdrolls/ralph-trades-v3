@@ -14,11 +14,17 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
+from incident_buzz_consumer import (
+    BuzzConsumerReport,
+    consume_trusted_buzz,
+    load_responder_buzz_config,
+)
 from incident_lease import (
     MAX_TTL_SECONDS,
     MIN_TTL_SECONDS,
     IncidentLeaseCoordinator,
 )
+from incident_observer import AlertFire, MonitoringOnlyRunner, PostgresIncidentStore, _forbidden_adapters
 from incident_remediation import Disposition, RemediationRequest, RemediationProposal, dispatch_remediation
 from incident_responder import MonitoringOnlyResponderCoordinator, ResponderCycleEvidence, ResponderCycleRequest
 
@@ -162,6 +168,35 @@ def _responder_db_connect() -> Any:
     )
 
 
+def lookup_durable_fire(connection_factory: Callable[[], Any], alert_event_id: str) -> AlertFire | None:
+    """Read exactly one pre-existing durable fire without accepting prose input."""
+    sql = "SELECT id, fired_at, payload FROM alert_fires WHERE payload->>'alert_event_id' = %s ORDER BY id ASC LIMIT 2"
+    with connection_factory() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, (alert_event_id,))
+            rows = cur.fetchall()
+    if len(rows) > 1:
+        raise ResponderServiceShapeError("durable alert event identity is ambiguous")
+    if not rows:
+        return None
+    row = tuple(rows[0])
+    if len(row) != 3 or type(row[0]) is not int:
+        raise ResponderServiceShapeError("durable alert fire has invalid shape")
+    return AlertFire(row[0], row[1], row[2])
+
+
+def consume_buzz(connection_factory: Callable[[], Any]) -> BuzzConsumerReport:
+    """Consume trusted Buzz through the existing immediate-intake seam only."""
+    config = load_responder_buzz_config()
+    store = PostgresIncidentStore(connection_factory)
+    runner = MonitoringOnlyRunner(_forbidden_adapters(store))
+    return consume_trusted_buzz(
+        config,
+        lookup_fire=lambda alert_event_id: lookup_durable_fire(connection_factory, alert_event_id),
+        intake_immediately=runner.intake_immediately,
+    )
+
+
 def collect_candidates(connection_factory: Callable[[], Any], limit: int) -> list[Candidate]:
     """Read the bounded latest-attempt candidate set without reshaping it."""
     with connection_factory() as conn:
@@ -201,9 +236,16 @@ def reconstruct_proposal(candidate: Candidate) -> RemediationProposal:
     return result.proposal
 
 
-def _evidence_payload(evidence: list[ResponderCycleEvidence]) -> dict[str, Any]:
+def _evidence_payload(evidence: list[ResponderCycleEvidence], buzz: BuzzConsumerReport) -> dict[str, Any]:
     return {
         "activation_mode": ACTIVATION_MODE,
+        "buzz": {
+            "accepted_count": buzz.accepted_count,
+            "events_seen": buzz.events_seen,
+            "pages": buzz.pages,
+            "rejected_count": buzz.rejected_count,
+            "would_execute": False,
+        },
         "count": len(evidence),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "would_execute": False,
@@ -257,12 +299,10 @@ def main(
     try:
         limit = int(args.limit)
         ttl_seconds = int(args.ttl_seconds)
-        evidence = run(
-            connection_factory if connection_factory is not None else _responder_db_connect,
-            limit,
-            ttl_seconds,
-        )
-        _print_payload(_evidence_payload(evidence))
+        factory = connection_factory if connection_factory is not None else _responder_db_connect
+        buzz = consume_buzz(factory)
+        evidence = run(factory, limit, ttl_seconds)
+        _print_payload(_evidence_payload(evidence, buzz))
         return 0
     except ResponderServiceShapeError:
         print(json.dumps({"activation_mode": ACTIVATION_MODE, "error": "shape_failure", "would_execute": False}, sort_keys=True))
