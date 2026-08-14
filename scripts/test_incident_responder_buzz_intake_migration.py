@@ -157,6 +157,33 @@ def assert_exact_responder_select_policies(container: str) -> None:
     )
 
 
+def assert_final_lease_policies(container: str) -> None:
+    """Require the final RLS shape, not merely a named policy."""
+    assert_sql(
+        container,
+        """
+        WITH expected(relid, policy_name, policy_command, using_expression, check_expression) AS (
+          VALUES
+            ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_insert'::name, 'a'::"char", ''::text, '((owner_id = ANY (ARRAY[''ralph-responder''::text, ''dorax''::text])) AND (activation_mode = ''monitoring_only''::text))'::text),
+            ('public.incident_ownership_leases'::regclass, 'ralph_responder_leases_update'::name, 'w'::"char", 'true'::text, '((owner_id = ANY (ARRAY[''ralph-responder''::text, ''dorax''::text])) AND (activation_mode = ''monitoring_only''::text))'::text)
+        ), actual(relid, policy_name, policy_command, using_expression, check_expression) AS (
+          SELECT p.polrelid, p.polname, p.polcmd,
+                 COALESCE(pg_get_expr(p.polqual, p.polrelid), ''),
+                 COALESCE(pg_get_expr(p.polwithcheck, p.polrelid), '')
+          FROM pg_policy p
+          JOIN expected e ON (p.polrelid, p.polname) = (e.relid, e.policy_name)
+          WHERE p.polpermissive AND p.polroles = ARRAY['ralph_responder'::regrole]::oid[]
+        )
+        SELECT NOT EXISTS (
+          (SELECT * FROM expected EXCEPT SELECT * FROM actual)
+          UNION ALL
+          (SELECT * FROM actual EXCEPT SELECT * FROM expected)
+        );
+        """,
+        "t",
+    )
+
+
 def responder_write(container: str, sql: str) -> None:
     """Execute a production-path DML statement as the restricted login role."""
     target(container)
@@ -209,10 +236,20 @@ def main() -> int:
         applied = psql(container, MIGRATION.read_text())
         if applied.returncode:
             raise AssertionError("Buzz intake migration failed: " + applied.stderr.strip())
+        assert_final_lease_policies(container)
+        # This migration independently reconciles the sole accepted #1584
+        # predecessor when it is reapplied after the role migration.
+        write(container, "ALTER POLICY ralph_responder_leases_insert ON incident_ownership_leases WITH CHECK (owner_id = 'ralph-responder' AND activation_mode = 'monitoring_only'); ALTER POLICY ralph_responder_leases_update ON incident_ownership_leases WITH CHECK (owner_id = 'ralph-responder' AND activation_mode = 'monitoring_only');")
+        target(container)
+        upgraded = psql(container, MIGRATION.read_text())
+        if upgraded.returncode:
+            raise AssertionError("Buzz intake migration did not upgrade legacy lease policies: " + upgraded.stderr.strip())
+        assert_final_lease_policies(container)
         target(container)
         reapplied = psql(container, MIGRATION.read_text())
         if reapplied.returncode:
             raise AssertionError("Buzz intake migration was not idempotent: " + reapplied.stderr.strip())
+        assert_final_lease_policies(container)
         assert_exact_responder_select_policies(container)
         assert_sql(container, "SELECT has_column_privilege('ralph_responder','alert_fires','id','SELECT') AND has_column_privilege('ralph_responder','alert_fires','payload','SELECT') AND NOT has_table_privilege('ralph_responder','alert_fires','INSERT,UPDATE,DELETE,TRUNCATE') AND NOT has_table_privilege('ralph_responder','incidents','INSERT,UPDATE,DELETE,TRUNCATE') AND NOT has_table_privilege('ralph_responder','alert_observations','INSERT,UPDATE,DELETE,TRUNCATE');", "t")
         assert_exact_column_privileges(
