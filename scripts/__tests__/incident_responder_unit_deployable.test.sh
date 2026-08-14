@@ -9,6 +9,8 @@ TIMER="$SYSTEMD_DIR/ralph-incident-responder.timer"
 FAILURE_HANDLER="$SYSTEMD_DIR/ralph-incident-responder-onfailure@.service"
 MANIFEST="$SYSTEMD_DIR/UNITS_MANIFEST.tsv"
 SMOKE_AUDIT="$REPO_ROOT/scripts/smoke-audit-timers.sh"
+ROLE_MIGRATION="$REPO_ROOT/scripts/migrate_2026-08-14_incident_responder_role.sql"
+ROLE_INTEGRATION_TEST="$REPO_ROOT/scripts/test_incident_responder_role_migration.py"
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 ok() { printf '  ✓ %s\n' "$*"; }
@@ -17,7 +19,8 @@ ok() { printf '  ✓ %s\n' "$*"; }
 [[ "$(stat -c '%a' "$REPO_ROOT/scripts/incident_responder_service.py")" == "755" ]] || fail "runner must be executable (0755)"
 [[ "$(stat -c '%a' "$0")" == "755" ]] || fail "deploy harness must be executable (0755)"
 [[ "$(stat -c '%a' "$SMOKE_AUDIT")" == "755" ]] || fail "smoke audit must remain executable (0755)"
-for non_executable in "$SERVICE" "$TIMER" "$FAILURE_HANDLER" "$MANIFEST" "$REPO_ROOT/scripts/__tests__/test_incident_responder_service.py"; do
+[[ -f "$ROLE_MIGRATION" && -f "$ROLE_INTEGRATION_TEST" ]] || fail "responder role migration and owned integration test are required"
+for non_executable in "$SERVICE" "$TIMER" "$FAILURE_HANDLER" "$MANIFEST" "$REPO_ROOT/scripts/__tests__/test_incident_responder_service.py" "$ROLE_MIGRATION" "$ROLE_INTEGRATION_TEST"; do
     [[ "$(stat -c '%a' "$non_executable")" == "644" ]] || fail "$(basename "$non_executable") must be non-executable (0644)"
 done
 inert_reason='responder service stays inert until distinct ralph_responder role/secret and exact least-privilege lease grants are applied and live-verified'
