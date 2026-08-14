@@ -1,19 +1,19 @@
-# #1584 monitoring-only incident projection. SHIPS INERT: the migration is not
-# part of the autodeploy unit rail, so that rail cannot safely establish schema
-# application before enablement. An operator must apply the migration as the
-# administrative PostgreSQL owner (never the runtime ralph role):
-#   cd "$HOME/live/ralph-trades-v3" && sudo -n -u postgres psql -h 127.0.0.1 -d ralph -v ON_ERROR_STOP=1 -f scripts/migrate_2026-08-13_incident_observer.sql
+# #1584 monitoring-only incident projection. Schema application was verified
+# before this live timer activation. For a fresh, approved owner-only migration
+# application, use the verified peer-auth local socket invocation (never the
+# runtime ralph role):
+#   cd "$HOME/live/ralph-trades-v3" && sudo -n -u postgres psql -d ralph -v ON_ERROR_STOP=1 -f scripts/migrate_2026-08-13_incident_observer.sql
 # Verify incident_intake_checkpoints exists and lifecycle tables are owned by
-# postgres, THEN run:
+# postgres, THEN activate the deployed timer:
 #   systemctl --user daemon-reload && systemctl --user enable --now ralph-incident-observer.timer
-# Only after that reviewed activation may the manifest be changed from none to
-# live and ralph-incident-observer added to smoke-audit's live SAFE registry.
+# The observer is live-SAFE because it is only an idempotent monitoring-only
+# database projection; it never takes leases, escalates, or acts externally.
 [Unit]
 Description=Ralph monitoring-only incident observer (#1584, no actions)
 After=network.target postgresql.service
 # The paired template pages through the approved notify.sh chokepoint only when
 # this observer fails. It has no failure hook of its own, so notification errors
-# cannot recurse; both units remain install-only/inert under manifest box=none.
+# cannot recurse; the handler is installed on live but is never independently enabled.
 OnFailure=ralph-incident-observer-onfailure@%n.service
 OnFailureJobMode=replace
 
@@ -21,6 +21,9 @@ OnFailureJobMode=replace
 Type=oneshot
 WorkingDirectory=%h/live/ralph-trades-v3/engine
 EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+# This is an activation gate, not documentation: every timer/manual invocation
+# verifies the read-only schema and privilege contract before observer intake.
+ExecCondition=%h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/incident_observer_preflight.py
 # flock makes overlapping manual/timer invocations fail loud rather than race;
 # the database checkpoint separately serializes concurrent observers.
 ExecStart=/usr/bin/flock -n %t/ralph-incident-observer.lock %h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/incident_observer.py --limit 500
