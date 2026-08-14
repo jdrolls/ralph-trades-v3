@@ -166,7 +166,7 @@ def main() -> int:
         if created.returncode:
             raise AssertionError(f"CREATE DATABASE failed: {created.stderr.strip()}")
 
-        write(container, "CREATE ROLE ralph LOGIN; CREATE TABLE incidents (incident_id uuid PRIMARY KEY, alert_type text NOT NULL, classification text NOT NULL CONSTRAINT incidents_classification_check CHECK (classification IN ('actionable','informational','self_healed','unknown')), lifecycle_state text NOT NULL CONSTRAINT incidents_lifecycle_state_check CHECK (lifecycle_state IN ('open','observing','resolved','closed')), activation_mode text NOT NULL CONSTRAINT incidents_activation_mode_check CHECK (activation_mode = 'monitoring_only'), sla_due_at timestamptz NOT NULL); CREATE TABLE remediation_attempts (attempt_id uuid PRIMARY KEY, incident_id uuid NOT NULL REFERENCES incidents(incident_id), attempt_state text NOT NULL CONSTRAINT remediation_attempts_state_check CHECK (attempt_state IN ('proposed','suppressed','verified')), activation_mode text NOT NULL CONSTRAINT remediation_attempts_mode_check CHECK (activation_mode = 'monitoring_only'), proposed_at timestamptz NOT NULL DEFAULT now(), details jsonb NOT NULL); CREATE TABLE incident_ownership_leases (lease_id uuid PRIMARY KEY, incident_id uuid NOT NULL REFERENCES incidents(incident_id), owner_id text NOT NULL, lease_state text NOT NULL DEFAULT 'active' CONSTRAINT incident_ownership_leases_state_check CHECK (lease_state IN ('active','released','expired')), acquired_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, released_at timestamptz, activation_mode text NOT NULL CONSTRAINT incident_ownership_leases_mode_check CHECK (activation_mode = 'monitoring_only'), CONSTRAINT incident_ownership_leases_time_check CHECK (expires_at > acquired_at)); CREATE TABLE alert_fires (id integer); CREATE TABLE live_strategies (id integer); CREATE TABLE unrelated_secret (id integer); GRANT CONNECT ON DATABASE ralph TO ralph; GRANT USAGE ON SCHEMA public TO ralph; GRANT SELECT, INSERT, UPDATE ON incidents TO ralph; GRANT SELECT, INSERT ON remediation_attempts TO ralph; GRANT SELECT ON incident_ownership_leases TO ralph;")
+        write(container, "CREATE ROLE ralph LOGIN; CREATE FUNCTION responder_fixture_invoker() RETURNS integer LANGUAGE sql SECURITY INVOKER AS 'SELECT 1'; CREATE FUNCTION responder_fixture_definer() RETURNS integer LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'; REVOKE ALL ON FUNCTION responder_fixture_definer() FROM PUBLIC; CREATE TABLE incidents (incident_id uuid PRIMARY KEY, alert_type text NOT NULL, classification text NOT NULL CONSTRAINT incidents_classification_check CHECK (classification IN ('actionable','informational','self_healed','unknown')), lifecycle_state text NOT NULL CONSTRAINT incidents_lifecycle_state_check CHECK (lifecycle_state IN ('open','observing','resolved','closed')), activation_mode text NOT NULL CONSTRAINT incidents_activation_mode_check CHECK (activation_mode = 'monitoring_only'), sla_due_at timestamptz NOT NULL); CREATE TABLE remediation_attempts (attempt_id uuid PRIMARY KEY, incident_id uuid NOT NULL REFERENCES incidents(incident_id), attempt_state text NOT NULL CONSTRAINT remediation_attempts_state_check CHECK (attempt_state IN ('proposed','suppressed','verified')), activation_mode text NOT NULL CONSTRAINT remediation_attempts_mode_check CHECK (activation_mode = 'monitoring_only'), proposed_at timestamptz NOT NULL DEFAULT now(), details jsonb NOT NULL); CREATE TABLE incident_ownership_leases (lease_id uuid PRIMARY KEY, incident_id uuid NOT NULL REFERENCES incidents(incident_id), owner_id text NOT NULL, lease_state text NOT NULL DEFAULT 'active' CONSTRAINT incident_ownership_leases_state_check CHECK (lease_state IN ('active','released','expired')), acquired_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, released_at timestamptz, activation_mode text NOT NULL CONSTRAINT incident_ownership_leases_mode_check CHECK (activation_mode = 'monitoring_only'), CONSTRAINT incident_ownership_leases_time_check CHECK (expires_at > acquired_at)); CREATE TABLE alert_fires (id integer); CREATE TABLE live_strategies (id integer); CREATE TABLE unrelated_secret (id integer); GRANT CONNECT ON DATABASE ralph TO ralph; GRANT USAGE ON SCHEMA public TO ralph; GRANT SELECT, INSERT, UPDATE ON incidents TO ralph; GRANT SELECT, INSERT ON remediation_attempts TO ralph; GRANT SELECT ON incident_ownership_leases TO ralph;")
         migration = MIGRATION.read_text()
         # The preflight failures must occur before role creation or grants.
         target(container)
@@ -195,6 +195,7 @@ def main() -> int:
         if wrong_user.returncode == 0:
             raise AssertionError("migration accepted a non-owner current user")
         assert_sql(container, "SELECT count(*) FROM pg_roles WHERE rolname='ralph_responder';", "0")
+        target(container)
         first = psql(container, migration, environment={"RALPH_RESPONDER_POSTGRES_PASSWORD": password})
         if first.returncode:
             raise AssertionError(f"migration apply failed: {first.stderr.strip()}")
@@ -202,6 +203,17 @@ def main() -> int:
         second = psql(container, migration, environment={"RALPH_RESPONDER_POSTGRES_PASSWORD": password})
         if second.returncode:
             raise AssertionError(f"idempotent migration apply failed: {second.stderr.strip()}")
+
+        # The normal PostgreSQL PUBLIC EXECUTE default remains usable for an
+        # invoker routine, while a PUBLIC-revoked definer routine cannot be
+        # executed by the responder.
+        assert_sql(container, "SELECT p.proacl IS NULL AND NOT p.prosecdef AND has_function_privilege('ralph_responder', p.oid, 'EXECUTE') FROM pg_proc p WHERE p.oid = 'public.responder_fixture_invoker()'::regprocedure;", "t")
+        assert_sql(container, "SELECT p.prosecdef AND NOT has_function_privilege('ralph_responder', p.oid, 'EXECUTE') FROM pg_proc p WHERE p.oid = 'public.responder_fixture_definer()'::regprocedure;", "t")
+        target(container)
+        invoker = psql(container, "SELECT public.responder_fixture_invoker();", user="ralph_responder")
+        if invoker.returncode or invoker.stdout.strip() != "1":
+            raise AssertionError(f"default-PUBLIC invoker routine was not executable: {invoker.stderr.strip()}")
+        must_fail(container, "SELECT public.responder_fixture_definer();", expected_error="permission denied for function")
 
         assert_sql(container, "SELECT rolcanlogin AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolinherit AND NOT rolreplication AND NOT rolbypassrls FROM pg_roles WHERE rolname='ralph_responder';", "t")
         assert_sql(container, "SELECT has_database_privilege('ralph_responder','ralph','CONNECT') AND has_schema_privilege('ralph_responder','public','USAGE') AND NOT has_schema_privilege('ralph_responder','public','CREATE') AND has_column_privilege('ralph_responder','incidents','incident_id','SELECT,UPDATE') AND has_column_privilege('ralph_responder','incidents','alert_type','SELECT') AND has_column_privilege('ralph_responder','remediation_attempts','details','SELECT') AND has_column_privilege('ralph_responder','incident_ownership_leases','expires_at','SELECT,INSERT,UPDATE') AND has_column_privilege('ralph_responder','incident_ownership_leases','released_at','UPDATE') AND NOT has_column_privilege('ralph_responder','incident_ownership_leases','owner_id','UPDATE') AND NOT has_table_privilege('ralph_responder','incidents','SELECT,UPDATE') AND NOT has_table_privilege('ralph_responder','remediation_attempts','SELECT');", "t")
@@ -257,9 +269,18 @@ def main() -> int:
         policy_drift = psql(container, migration, environment={"RALPH_RESPONDER_POSTGRES_PASSWORD": password})
         if policy_drift.returncode == 0:
             raise AssertionError("migration accepted permissive responder policy drift")
-        # Restore the exact policy, then prove genuinely broader table drift
-        # also fails rather than being silently repaired.
+        # Restore the exact policy, then prove an effective SECURITY DEFINER
+        # grant is rejected before restoring it for the independent relation
+        # drift probe below.
         write(container, "ALTER POLICY ralph_responder_incidents_lock_only ON incidents WITH CHECK (false);")
+        write(container, "GRANT EXECUTE ON FUNCTION public.responder_fixture_definer() TO ralph_responder;")
+        target(container)
+        definer_drift = psql(container, migration, environment={"RALPH_RESPONDER_POSTGRES_PASSWORD": password})
+        if definer_drift.returncode == 0:
+            raise AssertionError("migration accepted effective SECURITY DEFINER responder drift")
+        write(container, "REVOKE EXECUTE ON FUNCTION public.responder_fixture_definer() FROM ralph_responder;")
+        # Prove genuinely broader table drift also fails rather than being
+        # silently repaired.
         write(container, "GRANT SELECT ON alert_fires TO ralph_responder;")
         target(container)
         drift = psql(container, migration, environment={"RALPH_RESPONDER_POSTGRES_PASSWORD": password})

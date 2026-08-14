@@ -224,9 +224,9 @@ BEGIN
   END IF;
 
   -- Check direct ACL entries rather than PUBLIC's normal pg_catalog/function
-  -- defaults: those defaults are not responder capabilities and revoking them
-  -- would change unrelated database users. Any responder-specific ACL outside
-  -- the three declared relations is configuration drift.
+  -- defaults: those defaults are not responder-specific capabilities and
+  -- revoking them would change unrelated database users. Any responder-specific
+  -- ACL outside the three declared relations is configuration drift.
   SELECT array_agg(n.nspname || '.' || c.relname ORDER BY n.nspname, c.relname)
     INTO unexpected_relations
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -278,11 +278,16 @@ BEGIN
     CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
     WHERE acl.grantee = 'ralph_responder'::regrole
   ) OR EXISTS (
-    -- Default PUBLIC EXECUTE on a public application function would also be
-    -- responder authority.  The coordinator calls no application functions.
+    -- PostgreSQL grants PUBLIC EXECUTE on ordinary SECURITY INVOKER routines
+    -- by default. That baseline is not responder-specific authority: calls
+    -- still run with the responder's table and sequence privileges. SECURITY
+    -- DEFINER execution, however, can exercise an owner's authority, so any
+    -- effective responder execution of one is unsafe (whether via PUBLIC or
+    -- another ACL path) and must fail before this migration broadens access.
     SELECT 1
     FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
     WHERE n.nspname = 'public'
+      AND p.prosecdef
       AND has_function_privilege('ralph_responder', p.oid, 'EXECUTE')
   ) OR EXISTS (
     SELECT 1 FROM pg_default_acl d
