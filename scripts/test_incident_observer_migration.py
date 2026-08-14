@@ -734,8 +734,8 @@ def main() -> int:
         assert_sql(container, "SELECT count(*) FROM incident_intake_checkpoints;", "0")
         assert_sql(
             container,
-            "SELECT attempt_state || '|' || details->>'source_remediation_class' || '|' || "
-            "details->>'disposition' || '|' || (details #>> '{proposal,verification_requirements,0,name}') "
+            "SELECT attempt_state || '|' || (details->>'source_remediation_class') || '|' || "
+            "(details->>'disposition') || '|' || (details #>> '{proposal,verification_requirements,0,name}') "
             "FROM remediation_attempts LIMIT 1;",
             "proposed|stale_tick_recovery|proposed|exact_contract_heartbeat",
         )
@@ -783,8 +783,8 @@ def main() -> int:
         )
         assert_sql(
             container,
-            f"SELECT count(DISTINCT details #>> '{{proposal,idempotency_key}}') || '|' || "
-            f"count(DISTINCT details #> '{{proposal,steps}}') FROM remediation_attempts r "
+            f"SELECT count(DISTINCT (details #>> '{{proposal,idempotency_key}}')) || '|' || "
+            f"count(DISTINCT (details #> '{{proposal,steps}}')) FROM remediation_attempts r "
             f"JOIN incidents i ON i.incident_id=r.incident_id WHERE i.fingerprint='{active_fingerprint}';",
             "1|1",
         )
@@ -914,8 +914,8 @@ def main() -> int:
         )
         assert_sql(
             container,
-            "SELECT attempt_state || '|' || details->>'source_remediation_class' || '|' || "
-            "details->>'suppression_reason' FROM remediation_attempts r JOIN alert_observations o "
+            "SELECT attempt_state || '|' || (details->>'source_remediation_class') || '|' || "
+            "(details->>'suppression_reason') FROM remediation_attempts r JOIN alert_observations o "
             "ON o.observation_id=r.observation_id WHERE o.alert_event_id='10000000-0000-4000-8000-000000000103';",
             "suppressed|restart_everything_now|unsupported_remediation_class",
         )
