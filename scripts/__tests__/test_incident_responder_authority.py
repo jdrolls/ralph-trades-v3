@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import ast
+import re
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+
+from incident_remediation import (  # noqa: E402
+    CONTRACT_VERSION,
+    RemediationRequest,
+    StepKind,
+    dispatch_remediation,
+)
+from incident_responder_authority import (  # noqa: E402
+    AuthorityAction,
+    DenialReason,
+    RecordedDurableIntent,
+    ResponderActionRequest,
+    evaluate_responder_authority,
+)
+
+MODULE = SCRIPTS / "incident_responder_authority.py"
+
+SCENARIOS = (
+    ("ninjatrader_unhealthy", "ninjatrader_recovery", {"kind": "ninjatrader", "host": "nt-01"}),
+    ("stale_tick_detected", "stale_tick_recovery", {"kind": "contract", "contract": "MNQ 09-26", "feed": "primary"}),
+    ("copier_follower_unarmed", "copier_repair", {"kind": "copier", "copier_id": "sim-topology-a"}),
+    ("failed_order", "failed_order_close_recovery", {"kind": "order", "account_id": "SIM101", "order_id": "order-44", "durable_intent_id": "intent-44"}),
+)
+
+
+def proposal_for(scenario=SCENARIOS[1]):
+    result = dispatch_remediation(RemediationRequest("incident-authority-1", *scenario))
+    assert result.proposal is not None
+    return result.proposal
+
+
+def request_for(
+    scenario=SCENARIOS[1],
+    *,
+    step_kind: StepKind | None = None,
+    action: object = AuthorityAction.PROPOSED_STEP,
+    scope: object | None = None,
+    proposal_key: object | None = None,
+    step_key: object | None = None,
+    requested_quantity: object = None,
+    durable_intent: object = None,
+    completed: object = (),
+    position_is_open: object = False,
+):
+    proposal = proposal_for(scenario)
+    step = next((item for item in proposal.steps if item.kind is step_kind), proposal.steps[0])
+    return ResponderActionRequest(
+        proposal,
+        step,
+        proposal.affected_scope.as_affected_scope() if scope is None else scope,  # type: ignore[arg-type]
+        proposal.idempotency_key if proposal_key is None else proposal_key,
+        step.idempotency_key if step_key is None else step_key,
+        action,
+        requested_quantity,
+        durable_intent,
+        completed,
+        position_is_open,
+    )
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_each_remediation_class_can_return_an_exact_scope_inert_decision(scenario):
+    request = request_for(scenario)
+
+    decision = evaluate_responder_authority(request)
+
+    assert decision.would_authorize is True
+    assert decision.denial_reason is None
+    assert decision.contract_version == CONTRACT_VERSION
+    assert decision.remediation_class.value == scenario[1]
+    assert dict(decision.affected_scope or ()) == scenario[2]
+    assert decision.decision_idempotency_key == evaluate_responder_authority(request).decision_idempotency_key
+
+
+def test_restore_exact_recorded_intent_within_quantity_is_representable_only_for_close_recovery():
+    request = request_for(
+        SCENARIOS[3],
+        step_kind=StepKind.REUSE_EXISTING_RECOVERY,
+        action=AuthorityAction.RESTORE_INTENDED_EXPOSURE,
+        requested_quantity=2,
+        durable_intent=RecordedDurableIntent("intent-44", 2),
+    )
+
+    decision = evaluate_responder_authority(request)
+
+    assert decision.would_authorize is True
+    assert decision.denial_reason is None
+    assert decision.step_kind is StepKind.REUSE_EXISTING_RECOVERY
+
+
+def test_recovery_step_cannot_bypass_durable_intent_checks_through_generic_action():
+    decision = evaluate_responder_authority(request_for(
+        SCENARIOS[3],
+        step_kind=StepKind.REUSE_EXISTING_RECOVERY,
+        action=AuthorityAction.PROPOSED_STEP,
+    ))
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is DenialReason.INTENT_REQUIRED
+
+
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [
+        (AuthorityAction.WINDOWS_REBOOT, DenialReason.WINDOWS_REBOOT_PROHIBITED),
+        (AuthorityAction.NEW_EXPOSURE, DenialReason.NEW_EXPOSURE_PROHIBITED),
+        (AuthorityAction.COMMERCIAL_TRANSACTION, DenialReason.COMMERCIAL_TRANSACTION_PROHIBITED),
+        (AuthorityAction.EXTERNAL_SUPPORT_SUBMISSION, DenialReason.EXTERNAL_SUPPORT_SUBMISSION_PROHIBITED),
+        (AuthorityAction.GLOBAL_DESTRUCTIVE, DenialReason.GLOBAL_DESTRUCTIVE_ACTION_PROHIBITED),
+    ],
+)
+def test_catastrophic_action_categories_are_always_denied(action, expected):
+    decision = evaluate_responder_authority(request_for(action=action))
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is expected
+
+
+def test_disabling_monitoring_for_an_open_position_is_denied():
+    decision = evaluate_responder_authority(
+        request_for(action=AuthorityAction.DISABLE_MONITORING, position_is_open=True)
+    )
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is DenialReason.OPEN_POSITION_MONITORING_REQUIRED
+
+
+def test_global_or_lookalike_scope_cannot_gain_destructive_authority():
+    proposal = proposal_for()
+    containment = next(step for step in proposal.steps if step.kind is StepKind.SCOPED_CONTAINMENT)
+    request = ResponderActionRequest(
+        proposal,
+        containment,
+        {"kind": "contract", "contract": "MNQ 09-26", "feed": "primary", "all": "true"},
+        proposal.idempotency_key,
+        containment.idempotency_key,
+        AuthorityAction.PROPOSED_STEP,
+    )
+
+    decision = evaluate_responder_authority(request)
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is DenialReason.SCOPE_MISMATCH
+
+
+def test_completed_destructive_step_is_denied_as_duplicate():
+    proposal = proposal_for()
+    containment = next(step for step in proposal.steps if step.kind is StepKind.SCOPED_CONTAINMENT)
+    request = ResponderActionRequest(
+        proposal,
+        containment,
+        proposal.affected_scope.as_affected_scope(),
+        proposal.idempotency_key,
+        containment.idempotency_key,
+        AuthorityAction.PROPOSED_STEP,
+        completed_destructive_idempotency_keys=[containment.idempotency_key],
+    )
+
+    decision = evaluate_responder_authority(request)
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is DenialReason.DUPLICATE_DESTRUCTIVE_ACTION
+
+
+@pytest.mark.parametrize(
+    ("intent", "requested_quantity", "expected"),
+    [
+        (None, 1, DenialReason.INTENT_REQUIRED),
+        (RecordedDurableIntent("other", 2), 1, DenialReason.INTENT_MISMATCH),
+        (RecordedDurableIntent("intent-44", -1), 1, DenialReason.INVALID_QUANTITY),
+        (RecordedDurableIntent("intent-44", True), 1, DenialReason.INVALID_QUANTITY),
+        (RecordedDurableIntent("intent-44", 2), -1, DenialReason.INVALID_QUANTITY),
+        (RecordedDurableIntent("intent-44", 2), True, DenialReason.INVALID_QUANTITY),
+        (RecordedDurableIntent("intent-44", 2), 3, DenialReason.QUANTITY_INCREASE_PROHIBITED),
+    ],
+)
+def test_restore_requires_matching_durable_intent_and_never_increases_quantity(intent, requested_quantity, expected):
+    decision = evaluate_responder_authority(request_for(
+        SCENARIOS[3],
+        step_kind=StepKind.REUSE_EXISTING_RECOVERY,
+        action=AuthorityAction.RESTORE_INTENDED_EXPOSURE,
+        requested_quantity=requested_quantity,
+        durable_intent=intent,
+    ))
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is expected
+
+
+def test_restore_is_not_available_outside_the_exact_failed_order_target():
+    decision = evaluate_responder_authority(request_for(
+        action=AuthorityAction.RESTORE_INTENDED_EXPOSURE,
+        requested_quantity=1,
+        durable_intent=RecordedDurableIntent("intent-44", 1),
+    ))
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is DenialReason.INTENT_REQUIRED
+
+
+@pytest.mark.parametrize("field, value, expected", [
+    ("proposal_idempotency_key", "not-the-proposal", DenialReason.PROPOSAL_IDENTITY_MISMATCH),
+    ("step_idempotency_key", "not-the-step", DenialReason.STEP_IDENTITY_MISMATCH),
+    ("action", "restart_everything", DenialReason.UNKNOWN_ACTION),
+])
+def test_identity_and_unknown_action_mismatches_fail_closed(field, value, expected):
+    request = request_for()
+    object.__setattr__(request, field, value)
+
+    decision = evaluate_responder_authority(request)
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is expected
+
+
+def test_step_from_another_proposal_cannot_be_substituted():
+    request = request_for()
+    foreign = proposal_for(("stale_tick_detected", "stale_tick_recovery", {"kind": "contract", "contract": "MES 09-26", "feed": "primary"}))
+    object.__setattr__(request, "step", foreign.steps[0])
+    object.__setattr__(request, "step_idempotency_key", foreign.steps[0].idempotency_key)
+
+    decision = evaluate_responder_authority(request)
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is DenialReason.STEP_IDENTITY_MISMATCH
+
+
+@pytest.mark.parametrize(
+    "forge",
+    [
+        lambda proposal: replace(proposal, intention="weakened proposal intention"),
+        lambda proposal: replace(proposal, prerequisites=("weakened prerequisite",)),
+        lambda proposal: replace(proposal, safety_constraints=("weakened proposal safety",)),
+        lambda proposal: replace(
+            proposal,
+            verification_requirements=(
+                replace(proposal.verification_requirements[0], requirement="weakened verification"),
+                *proposal.verification_requirements[1:],
+            ),
+        ),
+        lambda proposal: replace(
+            proposal,
+            steps=(
+                replace(proposal.steps[0], intention="weakened step intention"),
+                *proposal.steps[1:],
+            ),
+        ),
+        lambda proposal: replace(
+            proposal,
+            steps=(
+                replace(proposal.steps[0], safety_constraints=("weakened step safety",)),
+                *proposal.steps[1:],
+            ),
+        ),
+    ],
+    ids=(
+        "proposal_intention",
+        "proposal_prerequisites",
+        "proposal_safety",
+        "verification_requirement",
+        "step_intention",
+        "step_safety",
+    ),
+)
+def test_forged_canonical_identity_proposal_content_is_denied(forge):
+    forged_proposal = forge(proposal_for())
+    forged_step = forged_proposal.steps[0]
+    request = ResponderActionRequest(
+        forged_proposal,
+        forged_step,
+        forged_proposal.affected_scope.as_affected_scope(),
+        forged_proposal.idempotency_key,
+        forged_step.idempotency_key,
+        AuthorityAction.PROPOSED_STEP,
+    )
+
+    decision = evaluate_responder_authority(request)
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is DenialReason.INVALID_PROPOSAL
+
+
+def test_malformed_proposal_shape_and_completion_history_fail_closed():
+    proposal = proposal_for()
+    malformed = replace(proposal, steps=(proposal.steps[0],))
+    malformed_request = ResponderActionRequest(
+        malformed, malformed.steps[0], malformed.affected_scope.as_affected_scope(),
+        malformed.idempotency_key, malformed.steps[0].idempotency_key, AuthorityAction.PROPOSED_STEP,
+    )
+    malformed_target = replace(proposal, affected_scope="not-a-target")
+    malformed_target_request = ResponderActionRequest(
+        malformed_target, proposal.steps[0], {}, malformed_target.idempotency_key,
+        proposal.steps[0].idempotency_key, AuthorityAction.PROPOSED_STEP,
+    )
+    history_request = request_for(completed="already-complete")
+
+    assert evaluate_responder_authority(malformed_request).denial_reason is DenialReason.INVALID_PROPOSAL
+    assert evaluate_responder_authority(malformed_target_request).denial_reason is DenialReason.INVALID_PROPOSAL
+    assert evaluate_responder_authority(history_request).denial_reason is DenialReason.MALFORMED_COMPLETION_HISTORY
+    assert evaluate_responder_authority(object()).denial_reason is DenialReason.INVALID_REQUEST
+
+
+def test_constructor_detaches_nested_scope_and_completion_inputs_before_evaluation():
+    proposal = proposal_for()
+    scope = proposal.affected_scope.as_affected_scope()
+    completed: list[str] = []
+    request = ResponderActionRequest(
+        proposal, proposal.steps[0], scope, proposal.idempotency_key, proposal.steps[0].idempotency_key,
+        AuthorityAction.PROPOSED_STEP, completed_destructive_idempotency_keys=completed,
+    )
+    scope["host"] = "caller-mutated"
+    completed.append(proposal.steps[0].idempotency_key)
+
+    decision = evaluate_responder_authority(request)
+
+    assert decision.would_authorize is True
+    assert dict(decision.affected_scope or ()) == {"kind": "contract", "contract": "MNQ 09-26", "feed": "primary"}
+
+
+def test_decision_and_request_are_immutable():
+    decision = evaluate_responder_authority(request_for())
+    with pytest.raises(Exception):
+        decision.would_authorize = False  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        request_for().affected_scope["kind"] = "mutated"  # type: ignore[index]
+
+
+# Static capability proof: this production file is a pure decision contract.
+def test_production_module_has_only_inert_imports_and_no_operational_calls():
+    source = MODULE.read_text()
+    tree = ast.parse(source)
+    allowed_modules = {
+        "__future__", "copy", "dataclasses", "enum", "types", "typing", "incident_remediation",
+    }
+    forbidden_modules = {
+        "subprocess", "socket", "os", "shutil", "pathlib", "requests", "http", "urllib", "paramiko",
+        "psycopg2", "sqlalchemy", "asyncpg", "boto3", "ssh", "broker", "github",
+    }
+    imports: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imports.add((node.module or "").split(".")[0])
+    assert imports <= allowed_modules
+    assert not imports & forbidden_modules
+    assert not any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"exec", "eval", "compile", "open", "__import__"}
+        for node in ast.walk(tree)
+    )
+
+
+def test_production_module_contains_no_database_or_command_authority_tokens():
+    source = MODULE.read_text()
+    forbidden = re.compile(
+        r"\b(SELECT|INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|TRUNCATE|GRANT|REVOKE|MERGE|EXECUTE|SUBPROCESS|SHELL|SSH)\b",
+        re.IGNORECASE,
+    )
+    assert forbidden.findall(source) == []
+    assert "__main__" not in source
+    assert "def main(" not in source

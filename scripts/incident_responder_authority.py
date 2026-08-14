@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Pure, inert authority decisions for canonical remediation proposal steps.
+
+This contract is deliberately not an adapter.  It evaluates evidence supplied
+by a future adapter and only returns a hypothetical decision.
+"""
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+from enum import Enum
+from types import MappingProxyType
+from typing import Any, Mapping
+
+from incident_remediation import (
+    CONTRACT_VERSION,
+    OrderedStep,
+    RemediationClass,
+    RemediationProposal,
+    RemediationRequest,
+    StepKind,
+    dispatch_remediation,
+)
+
+DECISION_NAMESPACE = "ralph:responder-authority:v1"
+
+
+class AuthorityAction(str, Enum):
+    """The closed set of action representations this inert contract recognizes."""
+
+    PROPOSED_STEP = "proposed_step"
+    WINDOWS_REBOOT = "windows_reboot"
+    NEW_EXPOSURE = "new_exposure"
+    RESTORE_INTENDED_EXPOSURE = "restore_intended_exposure"
+    COMMERCIAL_TRANSACTION = "commercial_transaction"
+    EXTERNAL_SUPPORT_SUBMISSION = "external_support_submission"
+    GLOBAL_DESTRUCTIVE = "global_destructive"
+    DISABLE_MONITORING = "disable_monitoring"
+
+
+class DenialReason(str, Enum):
+    """Stable machine-readable reasons for every denied decision."""
+
+    INVALID_REQUEST = "invalid_request"
+    INVALID_PROPOSAL = "invalid_proposal"
+    INVALID_STEP = "invalid_step"
+    PROPOSAL_IDENTITY_MISMATCH = "proposal_identity_mismatch"
+    STEP_IDENTITY_MISMATCH = "step_identity_mismatch"
+    SCOPE_MISMATCH = "scope_mismatch"
+    MALFORMED_COMPLETION_HISTORY = "malformed_completion_history"
+    DUPLICATE_DESTRUCTIVE_ACTION = "duplicate_destructive_action"
+    WINDOWS_REBOOT_PROHIBITED = "windows_reboot_prohibited"
+    NEW_EXPOSURE_PROHIBITED = "new_exposure_prohibited"
+    INTENT_REQUIRED = "intent_required"
+    RESTORE_STEP_MISMATCH = "restore_step_mismatch"
+    INTENT_MISMATCH = "intent_mismatch"
+    INVALID_QUANTITY = "invalid_quantity"
+    QUANTITY_INCREASE_PROHIBITED = "quantity_increase_prohibited"
+    QUANTITY_NOT_APPLICABLE = "quantity_not_applicable"
+    COMMERCIAL_TRANSACTION_PROHIBITED = "commercial_transaction_prohibited"
+    EXTERNAL_SUPPORT_SUBMISSION_PROHIBITED = "external_support_submission_prohibited"
+    GLOBAL_DESTRUCTIVE_ACTION_PROHIBITED = "global_destructive_action_prohibited"
+    OPEN_POSITION_MONITORING_REQUIRED = "open_position_monitoring_required"
+    MONITORING_DISABLE_PROHIBITED = "monitoring_disable_prohibited"
+    UNKNOWN_ACTION = "unknown_action"
+
+
+@dataclass(frozen=True)
+class RecordedDurableIntent:
+    """The exact, already-recorded Ralph intent offered for a close recovery."""
+
+    durable_intent_id: str
+    intended_quantity: int
+
+
+@dataclass(frozen=True)
+class ResponderActionRequest:
+    """Caller evidence for one proposed step; nested caller data is detached."""
+
+    proposal: Any
+    step: Any
+    affected_scope: Mapping[str, Any]
+    proposal_idempotency_key: Any
+    step_idempotency_key: Any
+    action: Any
+    requested_quantity: Any = None
+    durable_intent: Any = None
+    completed_destructive_idempotency_keys: Any = ()
+    position_is_open: Any = False
+
+    def __post_init__(self) -> None:
+        scope = self.affected_scope
+        copied_scope = copy.deepcopy(dict(scope)) if isinstance(scope, Mapping) else None
+        object.__setattr__(
+            self,
+            "affected_scope",
+            MappingProxyType(copied_scope) if copied_scope is not None else None,
+        )
+        completed = self.completed_destructive_idempotency_keys
+        if isinstance(completed, (str, bytes)):
+            copied_completed: tuple[Any, ...] | None = None
+        else:
+            try:
+                copied_completed = tuple(copy.deepcopy(completed))
+            except (TypeError, ValueError):
+                copied_completed = None
+        object.__setattr__(self, "completed_destructive_idempotency_keys", copied_completed)
+
+
+@dataclass(frozen=True)
+class AuthorityDecision:
+    """An immutable, non-executing answer to one authority request."""
+
+    contract_version: str
+    decision_idempotency_key: str
+    would_authorize: bool
+    denial_reason: DenialReason | None
+    remediation_class: RemediationClass | None
+    step_kind: StepKind | None
+    affected_scope: tuple[tuple[str, str], ...] | None
+
+
+_REPRESENTATIVE_ALERT_TYPES: Mapping[RemediationClass, str] = MappingProxyType({
+    RemediationClass.NINJATRADER_RECOVERY: "ninjatrader_unhealthy",
+    RemediationClass.STALE_TICK_RECOVERY: "stale_tick_detected",
+    RemediationClass.COPIER_REPAIR: "copier_follower_unarmed",
+    RemediationClass.FAILED_ORDER_CLOSE_RECOVERY: "failed_order",
+})
+
+_DESTRUCTIVE_STEP_KINDS = frozenset({
+    StepKind.VISIBLE_CLOSE,
+    StepKind.BOUNDED_FORCED_TERMINATION,
+    StepKind.SCOPED_CONTAINMENT,
+    StepKind.BOUNDED_REPAIR,
+})
+
+
+def _decision_key(request: Any) -> str:
+    """Use only opaque identity strings; malformed inputs get one inert key."""
+    if not isinstance(request, ResponderActionRequest):
+        return f"{DECISION_NAMESPACE}:invalid"
+    proposal_key = request.proposal_idempotency_key
+    step_key = request.step_idempotency_key
+    action = request.action
+    action_value = action.value if isinstance(action, AuthorityAction) else "invalid"
+    if not isinstance(proposal_key, str) or not proposal_key:
+        return f"{DECISION_NAMESPACE}:invalid"
+    if not isinstance(step_key, str) or not step_key:
+        return f"{DECISION_NAMESPACE}:invalid"
+    return f"{DECISION_NAMESPACE}:{proposal_key}:{step_key}:{action_value}"
+
+
+def _denied(
+    request: Any,
+    reason: DenialReason,
+    remediation_class: RemediationClass | None = None,
+    step_kind: StepKind | None = None,
+    scope: tuple[tuple[str, str], ...] | None = None,
+) -> AuthorityDecision:
+    return AuthorityDecision(
+        CONTRACT_VERSION,
+        _decision_key(request),
+        False,
+        reason,
+        remediation_class,
+        step_kind,
+        scope,
+    )
+
+
+def _proposal_incident_identity(proposal: RemediationProposal) -> str | None:
+    """Recover the opaque incident identity from the proposal-key suffix."""
+    suffix = (
+        f":{CONTRACT_VERSION}:{proposal.remediation_class.value}:"
+        f"{proposal.affected_scope.digest}:0:proposal"
+    )
+    key = proposal.idempotency_key
+    if not isinstance(key, str) or not key.endswith(suffix):
+        return None
+    incident_identity = key[:-len(suffix)]
+    return incident_identity or None
+
+
+def _canonical_proposal(proposal: RemediationProposal, incident_identity: str) -> RemediationProposal | None:
+    """Regenerate the exact public-dispatch proposal for the recovered identity."""
+    scope = proposal.affected_scope.as_affected_scope()
+    result = dispatch_remediation(RemediationRequest(
+        incident_identity,
+        _REPRESENTATIVE_ALERT_TYPES[proposal.remediation_class],
+        proposal.remediation_class.value,
+        scope,
+    ))
+    return result.proposal
+
+
+def _validate_proposal(request: ResponderActionRequest) -> tuple[
+    RemediationProposal, OrderedStep, tuple[tuple[str, str], ...], str
+] | DenialReason:
+    proposal = request.proposal
+    if not isinstance(proposal, RemediationProposal):
+        return DenialReason.INVALID_PROPOSAL
+    if proposal.contract_version != CONTRACT_VERSION:
+        return DenialReason.INVALID_PROPOSAL
+    if not isinstance(proposal.remediation_class, RemediationClass):
+        return DenialReason.INVALID_PROPOSAL
+    if not isinstance(proposal.affected_scope.as_affected_scope(), dict):
+        return DenialReason.INVALID_PROPOSAL
+    incident_identity = _proposal_incident_identity(proposal)
+    if incident_identity is None:
+        return DenialReason.INVALID_PROPOSAL
+    canonical_proposal = _canonical_proposal(proposal, incident_identity)
+    if canonical_proposal is None or proposal != canonical_proposal:
+        return DenialReason.INVALID_PROPOSAL
+    if request.proposal_idempotency_key != proposal.idempotency_key:
+        return DenialReason.PROPOSAL_IDENTITY_MISMATCH
+    if not isinstance(request.step, OrderedStep):
+        return DenialReason.INVALID_STEP
+    matching_steps = [step for step in proposal.steps if step.idempotency_key == request.step.idempotency_key]
+    if len(matching_steps) != 1 or request.step != matching_steps[0]:
+        return DenialReason.STEP_IDENTITY_MISMATCH
+    step = matching_steps[0]
+    if request.step_idempotency_key != step.idempotency_key:
+        return DenialReason.STEP_IDENTITY_MISMATCH
+    canonical_scope = proposal.affected_scope.as_affected_scope()
+    if not isinstance(request.affected_scope, Mapping) or dict(request.affected_scope) != canonical_scope:
+        return DenialReason.SCOPE_MISMATCH
+    scope = tuple(sorted(canonical_scope.items()))
+    return proposal, step, scope, incident_identity
+
+
+def _valid_quantity(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
+
+
+def _completion_history_is_valid(value: Any) -> bool:
+    return isinstance(value, tuple) and all(isinstance(key, str) and key for key in value)
+
+
+def evaluate_responder_authority(request: Any) -> AuthorityDecision:
+    """Return a deterministic hypothetical decision without performing an action."""
+    if not isinstance(request, ResponderActionRequest):
+        return _denied(request, DenialReason.INVALID_REQUEST)
+    try:
+        validated = _validate_proposal(request)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return _denied(request, DenialReason.INVALID_PROPOSAL)
+    if isinstance(validated, DenialReason):
+        return _denied(request, validated)
+    proposal, step, scope, _incident_identity = validated
+    if not _completion_history_is_valid(request.completed_destructive_idempotency_keys):
+        return _denied(request, DenialReason.MALFORMED_COMPLETION_HISTORY, proposal.remediation_class, step.kind, scope)
+    if not isinstance(request.position_is_open, bool):
+        return _denied(request, DenialReason.INVALID_REQUEST, proposal.remediation_class, step.kind, scope)
+    if not isinstance(request.action, AuthorityAction):
+        return _denied(request, DenialReason.UNKNOWN_ACTION, proposal.remediation_class, step.kind, scope)
+    if request.action is AuthorityAction.WINDOWS_REBOOT:
+        return _denied(request, DenialReason.WINDOWS_REBOOT_PROHIBITED, proposal.remediation_class, step.kind, scope)
+    if request.action is AuthorityAction.NEW_EXPOSURE:
+        return _denied(request, DenialReason.NEW_EXPOSURE_PROHIBITED, proposal.remediation_class, step.kind, scope)
+    if request.action is AuthorityAction.COMMERCIAL_TRANSACTION:
+        return _denied(request, DenialReason.COMMERCIAL_TRANSACTION_PROHIBITED, proposal.remediation_class, step.kind, scope)
+    if request.action is AuthorityAction.EXTERNAL_SUPPORT_SUBMISSION:
+        return _denied(request, DenialReason.EXTERNAL_SUPPORT_SUBMISSION_PROHIBITED, proposal.remediation_class, step.kind, scope)
+    if request.action is AuthorityAction.GLOBAL_DESTRUCTIVE:
+        return _denied(request, DenialReason.GLOBAL_DESTRUCTIVE_ACTION_PROHIBITED, proposal.remediation_class, step.kind, scope)
+    if request.action is AuthorityAction.DISABLE_MONITORING:
+        reason = (
+            DenialReason.OPEN_POSITION_MONITORING_REQUIRED
+            if request.position_is_open
+            else DenialReason.MONITORING_DISABLE_PROHIBITED
+        )
+        return _denied(request, reason, proposal.remediation_class, step.kind, scope)
+    destructive = (
+        request.action is AuthorityAction.RESTORE_INTENDED_EXPOSURE
+        or step.kind in _DESTRUCTIVE_STEP_KINDS
+    )
+    if destructive and step.idempotency_key in request.completed_destructive_idempotency_keys:
+        return _denied(request, DenialReason.DUPLICATE_DESTRUCTIVE_ACTION, proposal.remediation_class, step.kind, scope)
+    if request.action is AuthorityAction.PROPOSED_STEP:
+        if step.kind is StepKind.REUSE_EXISTING_RECOVERY:
+            return _denied(request, DenialReason.INTENT_REQUIRED, proposal.remediation_class, step.kind, scope)
+        if request.requested_quantity is not None or request.durable_intent is not None:
+            return _denied(request, DenialReason.QUANTITY_NOT_APPLICABLE, proposal.remediation_class, step.kind, scope)
+        return AuthorityDecision(CONTRACT_VERSION, _decision_key(request), True, None, proposal.remediation_class, step.kind, scope)
+    if request.action is AuthorityAction.RESTORE_INTENDED_EXPOSURE:
+        intent = request.durable_intent
+        if proposal.remediation_class is not RemediationClass.FAILED_ORDER_CLOSE_RECOVERY:
+            return _denied(request, DenialReason.INTENT_REQUIRED, proposal.remediation_class, step.kind, scope)
+        if step.kind is not StepKind.REUSE_EXISTING_RECOVERY:
+            return _denied(request, DenialReason.RESTORE_STEP_MISMATCH, proposal.remediation_class, step.kind, scope)
+        if not isinstance(intent, RecordedDurableIntent):
+            return _denied(request, DenialReason.INTENT_REQUIRED, proposal.remediation_class, step.kind, scope)
+        target_intent_id = proposal.affected_scope.as_affected_scope().get("durable_intent_id")
+        if intent.durable_intent_id != target_intent_id:
+            return _denied(request, DenialReason.INTENT_MISMATCH, proposal.remediation_class, step.kind, scope)
+        if not _valid_quantity(intent.intended_quantity) or not _valid_quantity(request.requested_quantity):
+            return _denied(request, DenialReason.INVALID_QUANTITY, proposal.remediation_class, step.kind, scope)
+        if request.requested_quantity > intent.intended_quantity:
+            return _denied(request, DenialReason.QUANTITY_INCREASE_PROHIBITED, proposal.remediation_class, step.kind, scope)
+        return AuthorityDecision(CONTRACT_VERSION, _decision_key(request), True, None, proposal.remediation_class, step.kind, scope)
+    return _denied(request, DenialReason.UNKNOWN_ACTION, proposal.remediation_class, step.kind, scope)
