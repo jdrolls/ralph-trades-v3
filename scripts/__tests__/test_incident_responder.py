@@ -196,6 +196,28 @@ def test_later_steps_are_canonically_ordered_and_require_completed_predecessors(
     assert complete.steps[0].denial_reason is None
 
 
+def test_approved_projection_failure_fails_closed_without_projecting_later_steps(monkeypatch):
+    _, proposal = proposal_for(SCENARIOS[1])
+    projected_step_keys = []
+
+    def projection_failure(**kwargs):
+        projected_step_keys.append(kwargs["authority_request"].step_idempotency_key)
+        return None
+
+    monkeypatch.setattr("incident_responder.project_monitoring_intent", projection_failure)
+    evidence = coordinate_at_test_time(RecordingLeaseCapability(), ResponderCycleRequest(
+        proposal=proposal,
+        owner_id="responder-1",
+        ttl_seconds=30,
+        selected_step_idempotency_keys=[step.idempotency_key for step in proposal.steps],
+    ))
+
+    assert projected_step_keys == [proposal.steps[0].idempotency_key]
+    assert evidence.denial_reason == "adapter_projection_failure"
+    assert evidence.would_execute is False
+    assert evidence.steps == ()
+
+
 def test_authority_denials_and_duplicate_destructive_actions_propagate_unchanged():
     _, close_proposal = proposal_for(SCENARIOS[3])
     reuse = next(step for step in close_proposal.steps if step.kind is StepKind.REUSE_EXISTING_RECOVERY)

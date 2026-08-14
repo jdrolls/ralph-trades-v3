@@ -405,6 +405,12 @@ class MonitoringOnlyResponderCoordinator:
                 authority_request=authority_request,
                 authority_decision=decision,
             )
+            if decision.would_authorize and adapter_intent is None:
+                return ResponderCycleEvidence(
+                    ACTIVATION_MODE, incident_id, proposal_key, remediation_class,
+                    lease_disposition, lease_id, lease_expires_at, False,
+                    "adapter_projection_failure", (),
+                )
             evidence.append(StepCycleEvidence(
                 incident_id=incident_id,
                 proposal_idempotency_key=proposal_key,
