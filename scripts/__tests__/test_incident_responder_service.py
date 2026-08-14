@@ -181,19 +181,22 @@ def test_ttl_validation_rejects_invalid_values(value):
 def test_cli_emits_bounded_monitoring_only_journal_evidence(monkeypatch, capsys):
     row, _ = candidate_for()
     patch_leases(monkeypatch)
+    monkeypatch.setattr(service, "consume_buzz", lambda _factory: service.BuzzConsumerReport())
 
     assert service.main(["--limit", "1", "--ttl-seconds", "30"], connection_factory=Factory([row])) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["activation_mode"] == "monitoring_only"
     assert payload["would_execute"] is False
     assert payload["count"] == 1
+    assert payload["buzz"] == {"accepted_count": 0, "events_seen": 0, "pages": 0, "rejected_count": 0, "would_execute": False}
     assert len(payload["cycles"]) == 1
 
 
-def test_cli_database_failure_never_becomes_an_empty_success(capsys):
+def test_cli_database_failure_never_becomes_an_empty_success(monkeypatch, capsys):
     def broken_factory():
         raise OSError("unavailable")
 
+    monkeypatch.setattr(service, "consume_buzz", lambda _factory: service.BuzzConsumerReport())
     assert service.main(["--limit", "1"], connection_factory=broken_factory) == 1
     assert json.loads(capsys.readouterr().out) == {
         "activation_mode": "monitoring_only",
@@ -280,7 +283,7 @@ def test_runner_has_only_database_and_coordination_capabilities():
             imports.add((node.module or "").split(".")[0])
     assert imports <= {
         "__future__", "argparse", "json", "uuid", "dataclasses", "datetime", "typing", "os", "psycopg2",
-        "incident_lease", "incident_remediation", "incident_responder",
+        "incident_buzz_consumer", "incident_buzz_intake", "incident_observer", "incident_lease", "incident_remediation", "incident_responder",
     }
     forbidden = {
         "subprocess", "socket", "shutil", "pathlib", "requests", "http", "urllib", "paramiko",
