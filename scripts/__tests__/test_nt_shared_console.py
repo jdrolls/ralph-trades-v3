@@ -56,6 +56,12 @@ def test_takeover_rdp_recovery_and_probe_failure_latches(tmp_path):
  s.acquire();p.fail=True
  with pytest.raises(LeaseError):s.status()
  assert s._read()["state"]==HUMAN_OWNED
+def test_recorder_requires_valid_compiled_secret_detectors(tmp_path):
+ lease=store(tmp_path/"lease",Probe())
+ for patterns in ((),"token=",[""],["   "],[r"("],["token=",None],None):
+  with pytest.raises(RecordingError):ComputerUseRecorder(tmp_path/str(len(str(patterns))),lease,Capture(),patterns)
+ recorder=ComputerUseRecorder(tmp_path/"valid",lease,Capture(),[r"token=abc"])
+ assert len(recorder.patterns)==1 and recorder.patterns[0].search("TOKEN=ABC")
 def test_capture_negative_start_health_empty_and_assert_safe(tmp_path):
  lease=store(tmp_path/"none",Probe())
  with pytest.raises(RecordingError):ComputerUseRecorder(tmp_path/"x",lease,Capture()).start("i","s")

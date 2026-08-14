@@ -15,6 +15,18 @@ def _sha(path):
     with open(path,"rb") as source:
         for block in iter(lambda:source.read(1024*1024),b""): digest.update(block)
     return digest.hexdigest()
+def _compile_secret_patterns(secret_patterns):
+    if isinstance(secret_patterns,(str,bytes)): raise RecordingError("secret detectors must be a nonempty iterable of strings")
+    try: patterns=tuple(secret_patterns)
+    except TypeError as exc: raise RecordingError("secret detectors must be a nonempty iterable of strings") from exc
+    if not patterns: raise RecordingError("at least one secret detector is required")
+    compiled=[]
+    for pattern in patterns:
+        if not isinstance(pattern,str): raise RecordingError("secret detectors must be strings")
+        if not pattern.strip(): raise RecordingError("secret detectors must not be blank")
+        try: compiled.append(re.compile(pattern,re.IGNORECASE))
+        except re.error as exc: raise RecordingError("secret detector regex is invalid") from exc
+    return tuple(compiled)
 class ComputerUseRecorder:
     """Capture backend ``start(path)`` returns a handle with ``is_alive`` and ``stop``.
 
@@ -22,7 +34,8 @@ class ComputerUseRecorder:
     heartbeat interval. This controller cannot stop callers that bypass that contract.
     """
     def __init__(self, root, lease, capture_backend, secret_patterns=(), clock=time.time):
-        self.root,self.lease,self.capture_backend=pathlib.Path(root),lease,capture_backend; self.patterns=tuple(secret_patterns); self.clock=clock
+        self.patterns=_compile_secret_patterns(secret_patterns)
+        self.root,self.lease,self.capture_backend=pathlib.Path(root),lease,capture_backend; self.clock=clock
         self.root.mkdir(parents=True,exist_ok=True)
         if self.root.is_symlink() or not self.root.is_dir(): raise RecordingError("evidence root must be a real directory")
         self.recordings=self.root/"recordings"; self.recordings.mkdir(exist_ok=True)
@@ -94,7 +107,7 @@ class ComputerUseRecorder:
                     if path.is_symlink() or not path.is_file(): artifacts_ok=False; continue
                     try: text=path.read_text(encoding="utf-8",errors="replace")
                     except OSError: artifacts_ok=False; continue
-                    if any(re.search(pattern,text,re.IGNORECASE) for pattern in self.patterns): artifacts_ok=False
+                    if any(pattern.search(text) for pattern in self.patterns): artifacts_ok=False
         clean=capture_ok and stop_ok and file_ok and artifacts_ok
         evidence={key:value for key,value in session.items() if key not in ("recording","handle")}
         evidence.update(finalized_at=_utc(self.clock()),recording_sha256=_sha(recording) if file_ok else None,scrub_verdict="clean" if clean else "not_clean",scrub_coverage_supplied=coverage_ok,artifact_count=count,capture_verified=capture_ok,recording_nonempty=file_ok)
