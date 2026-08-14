@@ -6,7 +6,7 @@
 --   sudo -n -u postgres psql -h 127.0.0.1 -d ralph -v ON_ERROR_STOP=1 -f scripts/migrate_2026-08-13_incident_observer.sql
 -- The preflight below fails before any CREATE TABLE unless current_user is
 -- postgres, and rejects a role graph that would let ralph use that owner role.
--- This migration is additive. It intentionally does not modify alert_fires,
+-- This migration is additive. It does not modify alert_fires data or columns,
 -- alert_dedup, notification dispatch, or any executor/risk/order table.
 -- All activation-mode checks permit monitoring_only only; this schema records
 -- proposed routing and evidence, never grants authority to execute it.
@@ -216,6 +216,68 @@ CREATE TABLE IF NOT EXISTS incident_intake_runs (
   activation_mode text NOT NULL DEFAULT 'monitoring_only',
   CONSTRAINT incident_intake_runs_mode_check CHECK (activation_mode = 'monitoring_only')
 );
+
+-- Fail closed before changing source-ledger ownership: the owner-only migration
+-- must never silently continue if the production ledger or its serial sequence
+-- is absent or has been replaced with a different relation type.
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_class AS c
+    JOIN pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'alert_fires'
+      AND c.relkind = 'r'
+  ) THEN
+    RAISE EXCEPTION 'alert_fires table is required for incident observer migration';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_class AS c
+    JOIN pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'alert_fires_id_seq'
+      AND c.relkind = 'S'
+  ) THEN
+    RAISE EXCEPTION 'alert_fires_id_seq sequence is required for incident observer migration';
+  END IF;
+END
+$$;
+
+-- alert_fires is a shared runtime ledger, not a runtime-owned object. Transfer
+-- both relations before revoking and granting ralph's exact append/read rights.
+ALTER TABLE public.alert_fires OWNER TO postgres;
+ALTER SEQUENCE public.alert_fires_id_seq OWNER TO postgres;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_class AS c
+    JOIN pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'alert_fires'
+      AND c.relkind = 'r'
+      AND c.relowner = 'postgres'::regrole
+  ) THEN
+    RAISE EXCEPTION 'alert_fires table must be owned by postgres after migration';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_class AS c
+    JOIN pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'alert_fires_id_seq'
+      AND c.relkind = 'S'
+      AND c.relowner = 'postgres'::regrole
+  ) THEN
+    RAISE EXCEPTION 'alert_fires_id_seq sequence must be owned by postgres after migration';
+  END IF;
+END
+$$;
 
 -- Runtime access is intentionally narrower than table ownership. The observer
 -- only projects monitoring evidence: it may not delete, truncate, or alter any
