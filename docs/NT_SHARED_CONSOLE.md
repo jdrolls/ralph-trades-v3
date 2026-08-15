@@ -13,7 +13,7 @@ bash scripts/ninjatrader-console/Install-RalphRustDeskRelay.sh --dry-run --mode 
 bash scripts/ninjatrader-console/Install-RalphRustDeskRelay.sh --mode direct
 ```
 
-It persists key data at `/opt/ralph-rustdesk-relay/data`, publishes TCP 21115–21117 and UDP 21116 only on `100.92.182.40`, verifies running containers and exact Tailscale-bound listeners, then prints only `id_ed25519.pub`. Retrieve only that public file with `docker compose -f /opt/ralph-rustdesk-relay/compose.yaml exec -T hbbs cat /root/id_ed25519.pub`; never copy `id_ed25519`.
+It persists key data at `/opt/ralph-rustdesk-relay/data`, publishes TCP 21115–21117 and UDP 21116 only on `100.92.182.40`, verifies running containers and exact Tailscale-bound listeners, then prints only `id_ed25519.pub`. Retrieve only that public file with `sudo -n cat /opt/ralph-rustdesk-relay/data/id_ed25519.pub`; never copy `id_ed25519`.
 
 On Windows, run PowerShell as Administrator. `ServerConfig` is the sole encrypted RustDesk server/key configuration source. Supply exactly one permanent unattended-password source; do not put values in history. A protected file and command arguments can be exposed to local administrators: prefer `SecureString` and rotate after any exposure. Service/ID verification does not prove relay linkage; direct and relay GUI drills do.
 
@@ -66,7 +66,7 @@ Human takeover is authenticated keyboard or mouse input through a macOS or iPhon
 
 Evidence checklist: UTC start/end, incident/session ID, host, lease generation, recording SHA-256, evidence HMAC, capture/scrub verdict and coverage, plus direct/forced-relay GUI proof. Recordings and evidence retain at least 90 days. Pruning is nonrecursive within exact evidence and `recordings/` roots, does not follow links, and preserves files exactly at the cutoff.
 
-Current blockers: `/opt/ralph-rustdesk-relay/compose.yaml` is absent on `ralph-live`; the Windows VPS is Tailscale-online at `100.70.48.95` but this runner has no Windows SSH authentication; encrypted RustDesk server configuration, unattended password, and live device-drill access are unavailable. Therefore no macOS/iPhone visibility, forced-relay, Windows installation, session-transfer, RDP-recovery, or recording drill is claimed as passed.
+Current blockers: `ralph-live` has Compose v2 and a provisioned, healthy Tailscale-only relay; forced-relay mode was exercised and direct mode restored. Windows SSH works through the documented `ralph-live` → `nt-windows` jump route, and the exact installer target-host dry-run for `NINJATRADER-JDR\Administrator` resolved SID `S-1-5-21-973052549-841589505-625096330-500` without changes. RustDesk remains absent on Windows, and encrypted server configuration and unattended-password secrets remain unavailable; no macOS/iPhone GUI, Windows install, `tscon`, human-input, RDP-recovery, or recording drill is claimed.
 
 ## Rollback
 
