@@ -85,6 +85,30 @@ def test_runbook_stages_reviewed_artifacts_without_windows_github_access_and_pro
  assert "do not run `tscon` yet" in normalized and "until every existing pre-transfer gate" in normalized
  assert "secret values in command history, documentation examples, github, or output" in normalized
 
+def test_windows_installer_reconciles_partial_vps_power_before_registering_task():
+ root=pathlib.Path(__file__).parents[2]
+ script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
+ assert "function Invoke-PowerCfg([string[]]$PowerCfgArguments,[string]$What)" in script
+ assert "& powercfg @PowerCfgArguments 2>&1\n  $exitCode=$LASTEXITCODE\n  if($exitCode -ne 0){ throw \"powercfg $What failed with exit code $exitCode; correct the active Windows power scheme and retry\" }" in script
+ commands=(
+  ("/setacvalueindex","SUB_VIDEO","VIDEOIDLE","AC display"),
+  ("/setdcvalueindex","SUB_VIDEO","VIDEOIDLE","DC display"),
+  ("/setacvalueindex","SUB_SLEEP","STANDBYIDLE","AC standby"),
+  ("/setdcvalueindex","SUB_SLEEP","STANDBYIDLE","DC standby"),
+ )
+ for operation,subgroup,setting,label in commands:
+  assert f"Invoke-PowerCfg @('{operation}','SCHEME_CURRENT','{subgroup}','{setting}','0') 'set active-scheme {label} timeout'" in script
+ assert "Invoke-PowerCfg @('/hibernate','off') 'disable hibernate'" in script
+ assert "Invoke-PowerCfg @('/setactive','SCHEME_CURRENT') 'refresh the active scheme'" in script
+ assert "Assert-ZeroPower 'SUB_VIDEO' 'VIDEOIDLE'" in script
+ assert "Assert-ZeroPower 'SUB_SLEEP' 'STANDBYIDLE'" in script
+ assert "if(!(Test-Path $RustDeskExe) -or $null -eq $RustDeskService)" in script
+ assert "RustDesk is already installed; reconciling its configuration and service." in script
+ power_start=script.index("Invoke-PowerCfg @('/setacvalueindex','SCHEME_CURRENT','SUB_VIDEO','VIDEOIDLE','0')")
+ task_start=script.index("Register-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'")
+ assert power_start < task_start
+ assert "/change" not in script
+
 def test_recorder_requires_valid_compiled_secret_detectors(tmp_path):
  lease=store(tmp_path/"lease",Probe())
  for patterns in ((),"token=",[""],["   "],[r"("],["token=",None],None):

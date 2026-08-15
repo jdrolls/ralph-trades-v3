@@ -37,7 +37,7 @@ finally {
 }
 ```
 
-After the real installation returns, **stop**. Keep the RDP session active. Report only non-secret service status, RustDesk ID, and installer completion evidence. Do not run `tscon` yet: it remains forbidden until every existing pre-transfer gate in the guarded handoff section passes.
+After the real installation returns, **stop**. Keep the RDP session active. If a real attempt fails before completion, leave RDP active and repeat the same RDP-local prompted command; it re-prompts for both secrets, preserves an installed RustDesk service, and reconciles the power and lease-task postconditions. Report only non-secret service status, RustDesk ID, scheduled-task presence, and installer completion evidence. Do not run `tscon` yet: it remains forbidden until every existing pre-transfer gate in the guarded handoff section passes.
 
 `ConsoleOperator` must be `NINJATRADER-JDR\Administrator`, not a service, SYSTEM, LOCAL SERVICE, NETWORK SERVICE, or built-in identity. Installation resolves the account to a SID before making changes and fails closed if resolution or identity validation fails. Dry-run performs that read-only validation and prints the exact validated account/SID that its logon trigger and `InteractiveToken` principal would bind; it does not create the task.
 
