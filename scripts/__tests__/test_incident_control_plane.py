@@ -28,6 +28,7 @@ RESPONDER = "a" * 64
 ALERT_AUTHOR = "b" * 64
 DORAX = "c" * 64
 OWNER = "d" * 64
+CHANNEL = "9803fda3-a655-404e-a30a-1edd356c79c6"
 
 
 def write_private(path: Path, content: str) -> None:
@@ -74,19 +75,68 @@ def test_control_config_rejects_each_conflated_identity(tmp_path, duplicate):
         plane.load_control_plane_config({"RALPH_INCIDENT_CONTROL_ENV": str(path)})
 
 
-def test_owner_pause_state_accepts_only_exact_owner_kind9_and_latest_resume():
-    event = lambda identifier, author, created, content: {
+def _owner_pause_event(identifier, author, created, content, tags=None):
+    return {
         "id": identifier, "pubkey": author, "created_at": created, "kind": 9,
-        "tags": [], "content": content,
+        "tags": [["h", CHANNEL]] if tags is None else tags, "content": content,
     }
+
+
+def test_owner_pause_state_accepts_exact_channel_tag_and_latest_resume():
     paused, state = plane.owner_pause_state([
-        event("d" * 64, "e" * 64, 10, "RALPH_RESPONDER_RESUME_V1"),
-        event("f" * 64, OWNER, 11, "RALPH_RESPONDER_PAUSE_V1"),
-        event("1" * 64, OWNER, 12, "RALPH_RESPONDER_RESUME_V1"),
-    ], OWNER)
+        _owner_pause_event("d" * 64, "e" * 64, 10, "RALPH_RESPONDER_RESUME_V1"),
+        _owner_pause_event("f" * 64, OWNER, 11, "RALPH_RESPONDER_PAUSE_V1"),
+        _owner_pause_event("1" * 64, OWNER, 12, "RALPH_RESPONDER_RESUME_V1"),
+    ], OWNER, CHANNEL)
+
     assert (paused, state) == (False, "owner_resumed")
-    assert plane.owner_pause_state([], OWNER) == (True, "owner_pause_state_missing")
-    assert plane.owner_pause_state([event("f" * 64, OWNER, 1, "RALPH_RESPONDER_PAUSE_V1") | {"extra": True}], OWNER) == (True, "owner_pause_state_missing")
+
+
+@pytest.mark.parametrize("tags", [
+    [],
+    [["h", "123e4567-e89b-12d3-a456-426614174000"]],
+    [["x", CHANNEL]],
+    [["h", CHANNEL, "extra"]],
+    [["h", CHANNEL], ["x", "extra"]],
+    [["h"]],
+    ["h", CHANNEL],
+])
+def test_owner_pause_state_rejects_noncanonical_tag_shapes(tags):
+    event = _owner_pause_event("f" * 64, OWNER, 1, "RALPH_RESPONDER_PAUSE_V1", tags)
+
+    assert plane.owner_pause_state([event], OWNER, CHANNEL) == (True, "owner_pause_state_missing")
+
+
+@pytest.mark.parametrize("event_change", [
+    {"pubkey": RESPONDER},
+    {"kind": 1},
+    {"content": "unexpected"},
+    {"created_at": True},
+])
+def test_owner_pause_state_rejects_wrong_command_fields(event_change):
+    event = _owner_pause_event("f" * 64, OWNER, 1, "RALPH_RESPONDER_PAUSE_V1") | event_change
+
+    assert plane.owner_pause_state([event], OWNER, CHANNEL) == (True, "owner_pause_state_missing")
+
+
+def test_owner_pause_state_rejects_invalid_channel_and_malformed_event_shape():
+    event = _owner_pause_event("f" * 64, OWNER, 1, "RALPH_RESPONDER_PAUSE_V1")
+
+    assert plane.owner_pause_state([event], OWNER, CHANNEL.upper()) == (True, "owner_pause_state_unavailable")
+    assert plane.owner_pause_state([], OWNER, CHANNEL) == (True, "owner_pause_state_missing")
+    assert plane.owner_pause_state([event | {"extra": True}], OWNER, CHANNEL) == (True, "owner_pause_state_missing")
+
+
+def test_read_owner_pause_state_uses_configured_channel_and_rejects_invalid_channel(monkeypatch):
+    config = BuzzConsumerConfig("/bin/true", "relay", CHANNEL, "private", ALERT_AUTHOR)
+    event = _owner_pause_event("f" * 64, OWNER, 1, "RALPH_RESPONDER_PAUSE_V1")
+    monkeypatch.setattr(plane, "_page", lambda *_args, **_kwargs: [event])
+
+    assert plane.read_owner_pause_state(config, OWNER, now=lambda: 1_000) == (True, "owner_paused")
+
+    invalid_config = BuzzConsumerConfig("/bin/true", "relay", "invalid-channel", "private", ALERT_AUTHOR)
+    monkeypatch.setattr(plane, "_page", lambda *_args, **_kwargs: pytest.fail("page must not run"))
+    assert plane.read_owner_pause_state(invalid_config, OWNER, now=lambda: 1_000) == (True, "owner_pause_state_unavailable")
 
 
 def test_runtime_keeps_intake_containment_and_evidence_live_during_provider_outage_and_both_pauses(tmp_path, monkeypatch):
@@ -197,7 +247,9 @@ def test_control_plane_binds_dorax_responder_mention_thread_containment_expiry_a
             ))
 
     monkeypatch.setattr(plane, "IncidentLeaseCoordinator", RecordingCoordinator)
-    evidence = plane.MonitoringControlPlane(lambda: object(), config).coordinate_dorax(_dorax_request())
+    evidence = plane.MonitoringControlPlane(lambda: object(), config).coordinate_dorax(
+        _dorax_request(), clock=lambda: datetime(2026, 8, 14, tzinfo=timezone.utc),
+    )
 
     assert calls == [(evidence.incident_id, "dorax", 30)]
     assert evidence.authentication_succeeded is True and evidence.mention_succeeded is True
