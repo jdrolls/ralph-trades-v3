@@ -15,12 +15,29 @@ bash scripts/ninjatrader-console/Install-RalphRustDeskRelay.sh --mode direct
 
 It persists key data at `/opt/ralph-rustdesk-relay/data`, publishes TCP 21115–21117 and UDP 21116 only on `100.92.182.40`, verifies running containers and exact Tailscale-bound listeners, then prints only `id_ed25519.pub`. Retrieve only that public file with `sudo -n cat /opt/ralph-rustdesk-relay/data/id_ed25519.pub`; never copy `id_ed25519`.
 
-On Windows, run PowerShell as Administrator. `ServerConfig` is the sole encrypted RustDesk server/key configuration source. Supply exactly one permanent unattended-password source; do not put values in history. A protected file and command arguments can be exposed to local administrators: prefer `SecureString` and rotate after any exposure. Service/ID verification does not prove relay linkage; direct and relay GUI drills do.
+## Reviewed Windows artifact staging and installation
+
+**Never fetch these private reviewed artifacts from `raw.githubusercontent.com` (or any raw GitHub URL), and never place a GitHub credential on Windows.** An authenticated coordinator must stage the reviewed `Install-RalphSharedConsole.ps1`, `nt_ui_lease.py`, and `record_computer_use.py` through `ralph-live` to `nt-windows` at `%USERPROFILE%\RalphSharedConsole`. Before execution, the coordinator verifies SHA-256 equality for each artifact at the source, jump host, and Windows destination. This avoids both unauthenticated raw-GitHub fetches and a Windows GitHub credential; do not substitute another transfer path without review.
+
+On Windows, use an elevated PowerShell window **inside the active break-glass RDP session** and run only from `%USERPROFILE%\RalphSharedConsole`. `ServerConfig` is the sole encrypted RustDesk server/key configuration source. Supply exactly one permanent unattended-password source; do not put values in history. A protected file and command arguments can be exposed to local administrators: prefer `SecureString` and rotate after any exposure. Service/ID verification does not prove relay linkage; direct and relay GUI drills do.
+
+Use prompts and variables rather than literal values. Do not put secret values in command history, documentation examples, GitHub, or output. The `finally` block removes both variables whether dry-run or installation succeeds or fails:
 
 ```powershell
-.\Install-RalphSharedConsole.ps1 -DryRun -ConsoleOperator 'NINJATRADER-JDR\Administrator' -ServerConfig '<encrypted config>' -UnattendedPassword (Read-Host -AsSecureString)
-.\Install-RalphSharedConsole.ps1 -ConsoleOperator 'NINJATRADER-JDR\Administrator' -ServerConfig '<encrypted config>' -UnattendedPassword (Read-Host -AsSecureString)
+Set-Location "$env:USERPROFILE\RalphSharedConsole"
+$ServerConfig = Read-Host 'Paste encrypted ServerConfig'
+$UnattendedPassword = Read-Host -AsSecureString 'Enter unattended password'
+try {
+    .\Install-RalphSharedConsole.ps1 -DryRun -ConsoleOperator 'NINJATRADER-JDR\Administrator' -ServerConfig $ServerConfig -UnattendedPassword $UnattendedPassword
+    .\Install-RalphSharedConsole.ps1 -ConsoleOperator 'NINJATRADER-JDR\Administrator' -ServerConfig $ServerConfig -UnattendedPassword $UnattendedPassword
+}
+finally {
+    Remove-Variable -Name ServerConfig -ErrorAction SilentlyContinue
+    Remove-Variable -Name UnattendedPassword -ErrorAction SilentlyContinue
+}
 ```
+
+After the real installation returns, **stop**. Keep the RDP session active. Report only non-secret service status, RustDesk ID, and installer completion evidence. Do not run `tscon` yet: it remains forbidden until every existing pre-transfer gate in the guarded handoff section passes.
 
 `ConsoleOperator` must be `NINJATRADER-JDR\Administrator`, not a service, SYSTEM, LOCAL SERVICE, NETWORK SERVICE, or built-in identity. Installation resolves the account to a SID before making changes and fails closed if resolution or identity validation fails. Dry-run performs that read-only validation and prints the exact validated account/SID that its logon trigger and `InteractiveToken` principal would bind; it does not create the task.
 
@@ -66,7 +83,7 @@ Human takeover is authenticated keyboard or mouse input through a macOS or iPhon
 
 Evidence checklist: UTC start/end, incident/session ID, host, lease generation, recording SHA-256, evidence HMAC, capture/scrub verdict and coverage, plus direct/forced-relay GUI proof. Recordings and evidence retain at least 90 days. Pruning is nonrecursive within exact evidence and `recordings/` roots, does not follow links, and preserves files exactly at the cutoff.
 
-Current blockers: `ralph-live` has Compose v2 and a provisioned, healthy Tailscale-only relay; forced-relay mode was exercised and direct mode restored. Windows SSH works through the documented `ralph-live` → `nt-windows` jump route, and the exact installer target-host dry-run for `NINJATRADER-JDR\Administrator` resolved SID `S-1-5-21-973052549-841589505-625096330-500` without changes. RustDesk remains absent on Windows, and encrypted server configuration and unattended-password secrets remain unavailable; no macOS/iPhone GUI, Windows install, `tscon`, human-input, RDP-recovery, or recording drill is claimed.
+Current state: `ralph-live` has Compose v2 and a provisioned, healthy Tailscale-only relay; forced-relay mode was exercised and direct mode restored. The authenticated coordinator staged the three reviewed Windows artifacts through the documented `ralph-live` → `nt-windows` route, and SHA-256 equality at source, jump host, and Windows was verified for this run. Windows SSH works through that jump route, and the exact installer target-host dry-run for `NINJATRADER-JDR\Administrator` resolved SID `S-1-5-21-973052549-841589505-625096330-500` without changes. Secure prompt entry, Windows installation, and all macOS/iPhone GUI, `tscon`, human-input, RDP-recovery, and recording drills remain unverified; no live install or GUI drill is claimed.
 
 ## Rollback
 

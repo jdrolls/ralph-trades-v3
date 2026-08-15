@@ -69,6 +69,22 @@ def test_vps_virtual_console_topology_is_explicit_and_has_no_legacy_wording():
  assert "wtsgetactiveconsolesessionid" in text and "monitor_session" in text
  assert "physical" + "-console" not in text and "physical" + " console" not in text
 
+def test_runbook_stages_reviewed_artifacts_without_windows_github_access_and_prompts_for_secrets():
+ root=pathlib.Path(__file__).parents[2]
+ text=(root/"docs/NT_SHARED_CONSOLE.md").read_text(encoding="utf-8")
+ normalized=" ".join(text.lower().split())
+ assert "never fetch these private reviewed artifacts from `raw.githubusercontent.com`" in normalized
+ assert "never place a github credential on windows" in normalized
+ for artifact in ("install-ralphsharedconsole.ps1","nt_ui_lease.py","record_computer_use.py"): assert artifact in normalized
+ assert "through `ralph-live` to `nt-windows`" in normalized
+ assert "sha-256 equality for each artifact at the source, jump host, and windows destination" in normalized
+ assert "$serverconfig = read-host" in normalized and "$unattendedpassword = read-host -assecurestring" in normalized
+ assert normalized.count("-serverconfig $serverconfig -unattendedpassword $unattendedpassword")==2
+ assert "finally" in normalized and "remove-variable -name serverconfig" in normalized and "remove-variable -name unattendedpassword" in normalized
+ assert "after the real installation returns, **stop**. keep the rdp session active." in normalized
+ assert "do not run `tscon` yet" in normalized and "until every existing pre-transfer gate" in normalized
+ assert "secret values in command history, documentation examples, github, or output" in normalized
+
 def test_recorder_requires_valid_compiled_secret_detectors(tmp_path):
  lease=store(tmp_path/"lease",Probe())
  for patterns in ((),"token=",[""],["   "],[r"("],["token=",None],None):
