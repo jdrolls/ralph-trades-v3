@@ -12,6 +12,7 @@ import json
 import os
 import stat
 from collections.abc import Callable, Mapping, Sequence
+from uuid import UUID
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -191,9 +192,23 @@ def _host_pause(path: str) -> tuple[bool, str]:
     return True, "host_kill_switch_invalid"
 
 
-def owner_pause_state(events: Sequence[Any] | None, owner_pubkey: str) -> tuple[bool, str]:
+def _valid_channel(value: Any) -> bool:
+    if type(value) is not str:
+        return False
+    try:
+        return str(UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def owner_pause_state(events: Sequence[Any] | None, owner_pubkey: str, channel: str) -> tuple[bool, str]:
     """Select the latest exact owner kind-9 pause/resume command, fail closed."""
-    if not _valid_pubkey(owner_pubkey) or type(events) not in (tuple, list) or len(events) > MAX_PAUSE_EVENTS:
+    if (
+        not _valid_pubkey(owner_pubkey)
+        or not _valid_channel(channel)
+        or type(events) not in (tuple, list)
+        or len(events) > MAX_PAUSE_EVENTS
+    ):
         return True, "owner_pause_state_unavailable"
     selected: tuple[int, str, str] | None = None
     for event in events:
@@ -205,7 +220,11 @@ def owner_pause_state(events: Sequence[Any] | None, owner_pubkey: str) -> tuple[
         if (
             not _valid_pubkey(event_id) or author != owner_pubkey
             or type(created_at) is not int or isinstance(created_at, bool)
-            or kind != 9 or type(tags) is not list or tags != [] or content not in (_PAUSE, _RESUME)
+            or kind != 9
+            or type(tags) is not list or len(tags) != 1
+            or type(tags[0]) is not list or len(tags[0]) != 2
+            or tags[0][0] != "h" or tags[0][1] != channel
+            or content not in (_PAUSE, _RESUME)
         ):
             continue
         candidate = (created_at, event_id, content)
@@ -218,12 +237,14 @@ def owner_pause_state(events: Sequence[Any] | None, owner_pubkey: str) -> tuple[
 
 def read_owner_pause_state(config: BuzzConsumerConfig, owner_pubkey: str, *, now: Callable[[], float]) -> tuple[bool, str]:
     """Read one bounded Buzz page; unavailable transport pauses model work only."""
+    if not _valid_channel(config.channel):
+        return True, "owner_pause_state_unavailable"
     end = int(now())
     try:
         events = _page(config, since=end - 120, before=end + 1)
     except Exception:
         return True, "owner_pause_state_unavailable"
-    return owner_pause_state(events, owner_pubkey)
+    return owner_pause_state(events, owner_pubkey, config.channel)
 
 
 class MonitoringControlPlane:
