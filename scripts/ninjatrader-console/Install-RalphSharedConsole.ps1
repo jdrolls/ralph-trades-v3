@@ -17,6 +17,19 @@ function Invoke-PowerCfg([string[]]$PowerCfgArguments,[string]$What) {
   return ($out | Out-String)
 }
 function Assert-ZeroPower([string]$Subgroup,[string]$Setting) { $out=Invoke-PowerCfg @('/query','SCHEME_CURRENT',$Subgroup,$Setting) "verify $Setting"; if($out -notmatch 'Current AC Power Setting Index:\s+0x00000000' -or $out -notmatch 'Current DC Power Setting Index:\s+0x00000000'){ throw "power setting $Setting was not disabled for both AC/DC" } }
+function Get-RustDeskReadyId([string]$Executable,[int]$TimeoutSeconds=60,[int]$PollSeconds=2) {
+  $deadline=(Get-Date).AddSeconds($TimeoutSeconds); $lastExitCode=$null
+  while($true){
+    $id=((& $Executable --get-id 2>&1)|Out-String).Trim(); $lastExitCode=$LASTEXITCODE
+    if($lastExitCode -eq 0 -and $id -match '^\d{6,20}$'){ return $id }
+    if((Get-Date) -ge $deadline){ break }
+    Start-Sleep -Seconds $PollSeconds
+  }
+  $service=Get-Service -Name RustDesk -ErrorAction SilentlyContinue
+  $serviceState=if($null -eq $service){ 'not found' }else{ $service.Status }
+  $processCount=@(Get-Process -Name RustDesk -ErrorAction SilentlyContinue).Count
+  throw "RustDesk ID readiness timed out after $TimeoutSeconds seconds; service state: $serviceState; RustDesk process count: $processCount; last --get-id exit code: $lastExitCode"
+}
 function Resolve-ConsoleOperator([string]$Operator) {
   if([string]::IsNullOrWhiteSpace($Operator)){ throw 'ConsoleOperator is required' }
   try {
@@ -59,9 +72,7 @@ Invoke-Checked {
   $RustDeskService=Get-Service -Name RustDesk -ErrorAction Stop
   if($RustDeskService.Status -ne 'Running'){ Start-Service RustDesk }
   if((Get-Service RustDesk).Status -ne 'Running'){ throw 'RustDesk service is not running' }
-  $id=& $RustDeskExe --get-id
-  $exitCode=$LASTEXITCODE
-  if($exitCode -ne 0 -or [string]::IsNullOrWhiteSpace(($id|Out-String))){ throw 'RustDesk ID verification failed' }
+  $RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe
 } 'install or reconcile RustDesk, import encrypted config, and verify service/ID'
 Invoke-Checked {
   Invoke-PowerCfg @('/setacvalueindex','SCHEME_CURRENT','SUB_VIDEO','VIDEOIDLE','0') 'set active-scheme AC display timeout'

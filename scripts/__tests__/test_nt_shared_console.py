@@ -109,6 +109,27 @@ def test_windows_installer_reconciles_partial_vps_power_before_registering_task(
  assert power_start < task_start
  assert "/change" not in script
 
+def test_windows_installer_polls_rustdesk_id_readiness_before_power_reconciliation():
+ root=pathlib.Path(__file__).parents[2]
+ script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
+ start=script.index("function Get-RustDeskReadyId")
+ readiness=script[start:script.index("function Resolve-ConsoleOperator",start)]
+ assert "[int]$TimeoutSeconds=60,[int]$PollSeconds=2" in readiness
+ assert "$deadline=(Get-Date).AddSeconds($TimeoutSeconds)" in readiness
+ assert "while($true)" in readiness and "Start-Sleep -Seconds $PollSeconds" in readiness
+ assert "$id=((& $Executable --get-id 2>&1)|Out-String).Trim()" in readiness
+ assert "$lastExitCode=$LASTEXITCODE" in readiness
+ assert "$lastExitCode -eq 0 -and $id -match '^\\d{6,20}$'" in readiness
+ assert "return $id" in readiness
+ assert "if((Get-Date) -ge $deadline){ break }" in readiness
+ assert "Get-Service -Name RustDesk -ErrorAction SilentlyContinue" in readiness
+ assert "@(Get-Process -Name RustDesk -ErrorAction SilentlyContinue).Count" in readiness
+ assert "RustDesk ID readiness timed out" in readiness
+ assert "service state: $serviceState; RustDesk process count: $processCount" in readiness
+ ready_call=script.index("$RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe")
+ power_start=script.index("Invoke-PowerCfg @('/setacvalueindex','SCHEME_CURRENT','SUB_VIDEO','VIDEOIDLE','0')")
+ assert ready_call < power_start
+
 def test_recorder_requires_valid_compiled_secret_detectors(tmp_path):
  lease=store(tmp_path/"lease",Probe())
  for patterns in ((),"token=",[""],["   "],[r"("],["token=",None],None):
