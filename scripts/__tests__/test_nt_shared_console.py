@@ -1,0 +1,104 @@
+import hashlib,hmac,json,math,os,pathlib,sys,threading,time
+import pytest
+sys.path.insert(0,str(pathlib.Path(__file__).parents[1]/"ninjatrader-console"))
+from nt_ui_lease import LeaseStore,LeaseError,FREE,AGENT_OWNED,HUMAN_OWNED
+from record_computer_use import ComputerUseRecorder,RecordingError,RETENTION_DAYS
+class Probe:
+ def __init__(self): self.human=self.rdp=False; self.ready=True; self.monitor_in_active_console=True; self.fail=False
+ def human_input_fresh(self):
+  if self.fail: raise RuntimeError("probe")
+  return self.human
+ def rdp_active(self):
+  if self.fail: raise RuntimeError("probe")
+  return self.rdp
+ def console_ready(self): return self.ready and self.monitor_in_active_console
+class Handle:
+ def __init__(self,alive=True): self.alive=alive; self.stopped=False
+ def is_alive(self): return self.alive
+ def stop(self): self.stopped=True; self.alive=False
+class Capture:
+ def __init__(self,create=True,alive=True,payload=b"capture"): self.create,self.alive,self.payload,self.calls=create,alive,payload,[]
+ def start(self,path):
+  self.calls.append("start")
+  if self.create:path.write_bytes(self.payload)
+  return Handle(self.alive)
+def store(path,p=None,clock=None): return LeaseStore(path,p or Probe(),stale_seconds=10,clock=clock or time.time)
+def active(tmp,c=None):
+ p=Probe(); lease=store(tmp/"lease",p); lease.acquire(); return ComputerUseRecorder(tmp/"evidence",lease,c or Capture(),[r"token=",r"password"],clock=lambda:1000),lease,p
+def artifacts(tmp,bad=False):
+ tmp.mkdir(parents=True,exist_ok=True); out={}
+ for key in ("metadata","logs","ocr_text"):
+  f=tmp/key; f.write_text("password=secret" if bad and key=="logs" else "safe"); out[key]=[f]
+ return out
+def test_transitions_concurrent_stale_malformed_and_validation(tmp_path):
+ now=[100.]; p=Probe(); s=store(tmp_path,p,lambda:now[0]); assert s.status()["state"]==FREE; a=s.acquire("agent.1")
+ with pytest.raises(LeaseError):s.acquire("bad owner!")
+ with pytest.raises(LeaseError):s.heartbeat(True)
+ assert s.heartbeat(a["generation"])["state"]==AGENT_OWNED; now[0]+=11; assert s.status()["state"]==HUMAN_OWNED
+ s.path.write_text(json.dumps({"state":FREE,"generation":False,"updated_at":1,"rdp_latched":False,"owner":None}))
+ with pytest.raises(LeaseError):s.status()
+ for stamp in (float("nan"),float("inf"),True):
+  q=store(tmp_path/str(len(str(stamp))),Probe(),lambda:100); q.path.parent.mkdir(exist_ok=True); q.path.write_text(json.dumps({"state":FREE,"generation":0,"updated_at":stamp,"rdp_latched":False,"owner":None}))
+  with pytest.raises(LeaseError):q.status()
+ q=store(tmp_path/"clock",Probe(),lambda:1); q.path.parent.mkdir(exist_ok=True); q.path.write_text(json.dumps({"state":FREE,"generation":0,"updated_at":2,"rdp_latched":False,"owner":None}))
+ with pytest.raises(LeaseError):q.status()
+ p=Probe(); s=store(tmp_path/"race",p); gate=threading.Barrier(3); results=[]
+ def get():
+  gate.wait()
+  try:results.append(s.acquire()["state"])
+  except LeaseError:results.append("denied")
+ ts=[threading.Thread(target=get) for _ in range(2)]; [t.start() for t in ts];gate.wait();[t.join() for t in ts];assert sorted(results)==["AGENT_OWNED","denied"]
+def test_takeover_rdp_recovery_and_probe_failure_latches(tmp_path):
+ p=Probe(); s=store(tmp_path,p); s.acquire(); p.human=True; assert s.status()["state"]==HUMAN_OWNED
+ p.human=False;p.rdp=True
+ with pytest.raises(LeaseError):s.recover_ready()
+ assert s._read()["state"]==HUMAN_OWNED and s._read()["rdp_latched"]
+ p.rdp=False;p.monitor_in_active_console=False
+ with pytest.raises(LeaseError):s.recover_ready()
+ p.monitor_in_active_console=True; assert s.recover_ready()["state"]==FREE
+ s.acquire();p.fail=True
+ with pytest.raises(LeaseError):s.status()
+ assert s._read()["state"]==HUMAN_OWNED
+def test_vps_virtual_console_topology_is_explicit_and_has_no_legacy_wording():
+ root=pathlib.Path(__file__).parents[2]
+ artifacts=[root/"docs/NT_SHARED_CONSOLE.md",root/"scripts/ninjatrader-console/nt_ui_lease.py",root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1"]
+ text="\n".join(path.read_text(encoding="utf-8") for path in artifacts).lower()
+ assert "vps virtual-console" in text and "ninjatrader-jdr\\administrator" in text
+ assert "tscon.exe <authenticated-session-id> /dest:console" in text
+ assert "macos or iphone rustdesk client" in text
+ assert "wtsgetactiveconsolesessionid" in text and "monitor_session" in text
+ assert "physical" + "-console" not in text and "physical" + " console" not in text
+
+def test_recorder_requires_valid_compiled_secret_detectors(tmp_path):
+ lease=store(tmp_path/"lease",Probe())
+ for patterns in ((),"token=",[""],["   "],[r"("],["token=",None],None):
+  with pytest.raises(RecordingError):ComputerUseRecorder(tmp_path/str(len(str(patterns))),lease,Capture(),patterns)
+ recorder=ComputerUseRecorder(tmp_path/"valid",lease,Capture(),[r"token=abc"])
+ assert len(recorder.patterns)==1 and recorder.patterns[0].search("TOKEN=ABC")
+def test_capture_negative_start_health_empty_and_assert_safe(tmp_path):
+ lease=store(tmp_path/"none",Probe())
+ with pytest.raises(RecordingError):ComputerUseRecorder(tmp_path/"x",lease,Capture()).start("i","s")
+ for c in (Capture(False),Capture(alive=False)):
+  r,_,_=active(tmp_path/str(id(c)),c)
+  with pytest.raises(RecordingError):r.start("i","s")
+ r,_,_=active(tmp_path/"empty",Capture(payload=b"")); session=r.start("i","s")
+ with pytest.raises(RecordingError):r.finalize(session,artifacts(tmp_path/"empty"),True)
+ r,lease,p=active(tmp_path/"safe"); session=r.start("i","s"); assert r.assert_safe(session)["state"]==AGENT_OWNED
+ p.human=True
+ with pytest.raises(RecordingError):r.assert_safe(session)
+ r,lease,_=active(tmp_path/"generation");session=r.start("i","s"); lease.release(session["lease_generation"]); lease.acquire()
+ with pytest.raises(RecordingError):r.assert_safe(session)
+ r,_,_=active(tmp_path/"dead");session=r.start("i","s");session["handle"].alive=False
+ with pytest.raises(RecordingError):r.assert_safe(session)
+def test_recording_scrub_evidence_and_retention_recordings(tmp_path):
+ r,_,_=active(tmp_path); session=r.start("incident","session"); assert r.capture_backend.calls==["start"]
+ clean=r.finalize(session,artifacts(tmp_path),True); assert clean["scrub_verdict"]=="clean" and len(clean["recording_sha256"])==64
+ key=(r.root/"evidence-hmac.key").read_bytes(); changed=dict(clean); sig=changed.pop("evidence_hmac_sha256");changed["host"]="changed";assert not hmac.compare_digest(sig,hmac.new(key,json.dumps(changed,sort_keys=True,separators=(",",":")).encode(),hashlib.sha256).hexdigest())
+ r,_,_=active(tmp_path/"bad")
+ with pytest.raises(RecordingError) as error:r.finalize(r.start("i","bad"),artifacts(tmp_path/"bad",True),True)
+ assert error.value.evidence["scrub_verdict"]=="not_clean" and (r.root/"bad.evidence.json").exists()
+ r,_,_=active(tmp_path/"missing")
+ with pytest.raises(RecordingError):r.finalize(r.start("i","m"),{},False)
+ old=r.recordings/"old.capture";old.write_text("x");os.utime(old,(0,0)); boundary=r.recordings/"boundary.capture";boundary.write_text("x");os.utime(boundary,(1,1))
+ outside=tmp_path/"outside";outside.write_text("keep");link=r.recordings/"link";link.symlink_to(outside)
+ removed=r.prune(now=RETENTION_DAYS*86400+1);assert "recordings/old.capture" in removed and boundary.exists() and outside.exists() and link.exists()
