@@ -117,15 +117,24 @@ def test_windows_installer_polls_rustdesk_id_readiness_before_power_reconciliati
  assert "[int]$TimeoutSeconds=60,[int]$PollSeconds=2" in readiness
  assert "$deadline=(Get-Date).AddSeconds($TimeoutSeconds)" in readiness
  assert "while($true)" in readiness and "Start-Sleep -Seconds $PollSeconds" in readiness
- assert "$id=((& $Executable --get-id 2>&1)|Out-String).Trim()" in readiness
- assert "$lastExitCode=$LASTEXITCODE" in readiness
- assert "$lastExitCode -eq 0 -and $id -match '^\\d{6,20}$'" in readiness
+ assert "$id=((& $Executable --get-id 2>&1)|Out-String).Trim()" not in readiness
+ assert "$idOutput=& $Executable --get-id 2>&1" in readiness
+ assert "$idExitCode=$LASTEXITCODE" in readiness
+ assert not any(line.strip().lower().startswith("$lastexitcode=") for line in readiness.splitlines())
+ assert "$id=($idOutput|Out-String).Trim()" in readiness
+ assert "$idOutput=& $Executable --get-id 2>&1\n    $idExitCode=$LASTEXITCODE\n    $id=($idOutput|Out-String).Trim()" in readiness
+ native_call=readiness.index("$idOutput=& $Executable --get-id 2>&1")
+ exit_capture=readiness.index("$idExitCode=$LASTEXITCODE")
+ normalized_id=readiness.index("$id=($idOutput|Out-String).Trim()")
+ assert native_call < exit_capture < normalized_id
+ assert "$idExitCode -eq 0 -and $id -match '^\\d{6,20}$'" in readiness
  assert "return $id" in readiness
  assert "if((Get-Date) -ge $deadline){ break }" in readiness
  assert "Get-Service -Name RustDesk -ErrorAction SilentlyContinue" in readiness
  assert "@(Get-Process -Name RustDesk -ErrorAction SilentlyContinue).Count" in readiness
  assert "RustDesk ID readiness timed out" in readiness
  assert "service state: $serviceState; RustDesk process count: $processCount" in readiness
+ assert "last --get-id exit code: $idExitCode" in readiness
  ready_call=script.index("$RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe")
  power_start=script.index("Invoke-PowerCfg @('/setacvalueindex','SCHEME_CURRENT','SUB_VIDEO','VIDEOIDLE','0')")
  assert ready_call < power_start
