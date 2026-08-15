@@ -38,4 +38,8 @@ if command -v pwsh >/dev/null; then
 else
  grep -q -- '\[string\]\$ConsoleOperator' "$win"; grep -q Resolve-ConsoleOperator "$win"; grep -q 'S-1-5-18' "$win"; grep -q 'New-ScheduledTaskTrigger -AtLogOn -User \$ConsoleOperatorIdentity.Account' "$win"; grep -q 'New-ScheduledTaskPrincipal -UserId \$ConsoleOperatorIdentity.Account -LogonType InteractiveToken' "$win"; ! grep -q 'Get-CimInstance Win32_ComputerSystem' "$win"; grep -q -- '--silent-install' "$win"; grep -q -- '--config \$ServerConfig' "$win"; grep -q InteractiveToken "$win"; grep -q 'monitor --interval 0.1' "$win"; grep -q NoAutoRebootWithLoggedOnUsers "$win"; ! grep -q RelayKey "$win"; ! grep -Eqi 'Restart-Computer|shutdown.exe|Stop-Computer' "$win"
 fi
+lease="$repo/scripts/ninjatrader-console/nt_ui_lease.py"; runbook="$repo/docs/NT_SHARED_CONSOLE.md"
+grep -q 'VPS virtual-console' "$lease"; grep -q 'monitor_session' "$lease"; grep -q 'WTSGetActiveConsoleSessionId' "$lease"
+grep -q 'NINJATRADER-JDR\\Administrator' "$runbook"; grep -q 'tscon.exe <authenticated-session-id> /dest:console' "$runbook"; grep -q 'macOS or iPhone RustDesk client' "$runbook"
+for artifact in "$lease" "$win" "$runbook"; do ! grep -Eqi 'physical[-[:space:]]console' "$artifact"; done
 echo 'stub harness passed: dry/non-dry relay render, failure stubs, and PowerShell static seam caused no live actions'

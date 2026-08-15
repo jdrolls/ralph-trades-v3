@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed single-writer lease for the active physical NinjaTrader console."""
+"""Fail-closed single-writer lease for NinjaTrader in the active VPS virtual console."""
 import argparse
 import contextlib
 import ctypes
@@ -21,7 +21,7 @@ class ProbeError(RuntimeError): pass
 class LeaseError(RuntimeError): pass
 
 class WindowsProbe:
-    """Win32/WTS boundary; this must run in the active physical console session."""
+    """Win32/WTS boundary; this monitor must run in the active VPS virtual console session."""
     def human_input_fresh(self, seconds=2):
         if os.name != "nt": raise ProbeError("GetLastInputInfo is only available on Windows")
         class LASTINPUTINFO(ctypes.Structure):
@@ -56,13 +56,13 @@ class WindowsProbe:
         return False
 
     def console_ready(self):
-        """Prove console-session attachment, no active RDP, and visible Control Center."""
-        if os.name != "nt": raise ProbeError("console readiness probe is only available on Windows")
+        """Prove this monitor is in the active VPS virtual console, RDP is inactive, and Control Center shares that session."""
+        if os.name != "nt": raise ProbeError("virtual-console readiness probe is only available on Windows")
         kernel, user = ctypes.windll.kernel32, ctypes.windll.user32
         active = ctypes.c_uint(kernel.WTSGetActiveConsoleSessionId()).value
         if active == 0xFFFFFFFF: return False
-        current = ctypes.c_uint()
-        if not kernel.ProcessIdToSessionId(kernel.GetCurrentProcessId(), ctypes.byref(current)) or current.value != active:
+        monitor_session = ctypes.c_uint()
+        if not kernel.ProcessIdToSessionId(kernel.GetCurrentProcessId(), ctypes.byref(monitor_session)) or monitor_session.value != active:
             return False
         if self.rdp_active(): return False
         found = []
@@ -167,8 +167,8 @@ class LeaseStore:
             try:
                 if self.probe.rdp_active():
                     value.update(state=HUMAN_OWNED, owner=None, rdp_latched=True); self._write(value)
-                    raise LeaseError("RDP remains active or active physical console Control Center is not ready")
-                if not self.probe.console_ready(): raise LeaseError("RDP remains active or active physical console Control Center is not ready")
+                    raise LeaseError("RDP remains active or the active VPS virtual-console monitor/Control Center is not ready")
+                if not self.probe.console_ready(): raise LeaseError("RDP remains active or the active VPS virtual-console monitor/Control Center is not ready")
                 if self.probe.human_input_fresh(): raise LeaseError("fresh human input requires human ownership")
             except LeaseError: raise
             except Exception as exc: raise LeaseError("readiness probes failed") from exc

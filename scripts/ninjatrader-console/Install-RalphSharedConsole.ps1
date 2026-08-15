@@ -25,7 +25,7 @@ function Resolve-ConsoleOperator([string]$Operator) {
 if([string]::IsNullOrWhiteSpace($ServerConfig)){ throw 'encrypted ServerConfig is required and is never printed' }
 if(($null -eq $UnattendedPassword) -eq [string]::IsNullOrWhiteSpace($UnattendedPasswordFile)){ throw 'provide exactly one permanent unattended password SecureString or protected file' }
 $ConsoleOperatorIdentity=Resolve-ConsoleOperator $ConsoleOperator
-if($DryRun){ Write-Host "DRY-RUN: validated ConsoleOperator '$($ConsoleOperatorIdentity.Account)' (SID $($ConsoleOperatorIdentity.Sid)); logon trigger and InteractiveToken principal will bind to this operator" } else { Write-Host "Validated ConsoleOperator '$($ConsoleOperatorIdentity.Account)' (SID $($ConsoleOperatorIdentity.Sid)) for the physical-console lease monitor" }
+if($DryRun){ Write-Host "DRY-RUN: validated ConsoleOperator '$($ConsoleOperatorIdentity.Account)' (SID $($ConsoleOperatorIdentity.Sid)); logon trigger and InteractiveToken principal will bind to this operator's VPS virtual-console session" } else { Write-Host "Validated ConsoleOperator '$($ConsoleOperatorIdentity.Account)' (SID $($ConsoleOperatorIdentity.Sid)) for the VPS virtual-console lease monitor" }
 Invoke-Checked { New-Item -ItemType Directory -Force -Path $Root, "$Root\recordings" | Out-Null; icacls $Root /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' | Out-Null } 'create restrictive ProgramData recording and lease directories'
 $Installer=Join-Path $env:TEMP "rustdesk-$Version.exe"; $RustDeskExe=Join-Path ${env:ProgramFiles} 'RustDesk\RustDesk.exe'
 Invoke-Checked {
@@ -51,5 +51,5 @@ Invoke-Checked {
   Register-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
   $task=Get-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'
   if($task.Principal.LogonType -ne 'InteractiveToken' -or $task.Principal.UserId -ne $ConsoleOperatorIdentity.Account -or $task.Actions.Arguments -notmatch 'monitor --interval 0.1'){ throw 'lease monitor is not interactive console scoped' }
-} "install logon-started InteractiveToken continuous UI monitor for validated physical-console operator '$($ConsoleOperatorIdentity.Account)'"
+} "install logon-started InteractiveToken continuous UI monitor for validated VPS virtual-console operator '$($ConsoleOperatorIdentity.Account)'"
 Write-Host 'Completed without rebooting, restarting NinjaTrader, or disabling RDP.'

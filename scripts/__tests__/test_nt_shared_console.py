@@ -4,14 +4,14 @@ sys.path.insert(0,str(pathlib.Path(__file__).parents[1]/"ninjatrader-console"))
 from nt_ui_lease import LeaseStore,LeaseError,FREE,AGENT_OWNED,HUMAN_OWNED
 from record_computer_use import ComputerUseRecorder,RecordingError,RETENTION_DAYS
 class Probe:
- def __init__(self): self.human=self.rdp=self.ready=self.match=False; self.ready=True; self.match=True; self.fail=False
+ def __init__(self): self.human=self.rdp=False; self.ready=True; self.monitor_in_active_console=True; self.fail=False
  def human_input_fresh(self):
   if self.fail: raise RuntimeError("probe")
   return self.human
  def rdp_active(self):
   if self.fail: raise RuntimeError("probe")
   return self.rdp
- def console_ready(self): return self.ready and self.match
+ def console_ready(self): return self.ready and self.monitor_in_active_console
 class Handle:
  def __init__(self,alive=True): self.alive=alive; self.stopped=False
  def is_alive(self): return self.alive
@@ -49,13 +49,26 @@ def test_transitions_concurrent_stale_malformed_and_validation(tmp_path):
   except LeaseError:results.append("denied")
  ts=[threading.Thread(target=get) for _ in range(2)]; [t.start() for t in ts];gate.wait();[t.join() for t in ts];assert sorted(results)==["AGENT_OWNED","denied"]
 def test_takeover_rdp_recovery_and_probe_failure_latches(tmp_path):
- p=Probe(); s=store(tmp_path,p); a=s.acquire(); p.human=True; assert s.status()["state"]==HUMAN_OWNED
- p.human=False;s.rdp_suspend();p.match=False
+ p=Probe(); s=store(tmp_path,p); s.acquire(); p.human=True; assert s.status()["state"]==HUMAN_OWNED
+ p.human=False;p.rdp=True
  with pytest.raises(LeaseError):s.recover_ready()
- p.match=True; assert s.recover_ready()["state"]==FREE
+ assert s._read()["state"]==HUMAN_OWNED and s._read()["rdp_latched"]
+ p.rdp=False;p.monitor_in_active_console=False
+ with pytest.raises(LeaseError):s.recover_ready()
+ p.monitor_in_active_console=True; assert s.recover_ready()["state"]==FREE
  s.acquire();p.fail=True
  with pytest.raises(LeaseError):s.status()
  assert s._read()["state"]==HUMAN_OWNED
+def test_vps_virtual_console_topology_is_explicit_and_has_no_legacy_wording():
+ root=pathlib.Path(__file__).parents[2]
+ artifacts=[root/"docs/NT_SHARED_CONSOLE.md",root/"scripts/ninjatrader-console/nt_ui_lease.py",root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1"]
+ text="\n".join(path.read_text(encoding="utf-8") for path in artifacts).lower()
+ assert "vps virtual-console" in text and "ninjatrader-jdr\\administrator" in text
+ assert "tscon.exe <authenticated-session-id> /dest:console" in text
+ assert "macos or iphone rustdesk client" in text
+ assert "wtsgetactiveconsolesessionid" in text and "monitor_session" in text
+ assert "physical" + "-console" not in text and "physical" + " console" not in text
+
 def test_recorder_requires_valid_compiled_secret_detectors(tmp_path):
  lease=store(tmp_path/"lease",Probe())
  for patterns in ((),"token=",[""],["   "],[r"("],["token=",None],None):
