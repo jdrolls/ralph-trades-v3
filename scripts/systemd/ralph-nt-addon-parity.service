@@ -1,0 +1,20 @@
+# Operator-activated deploy step (ralph-live): copy unit, then enable its timer.
+# ralph-live is the only box that both reaches nt-windows over ssh and holds a
+# checkout to compare against, which is why the NinjaScript drift check lives
+# here and not on the Mac parity rail (#1534).
+[Unit]
+Description=Ralph NinjaScript deploy-drift check against nt-windows (#1534, read-only)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/nt-addon-parity-wrapper.sh
+# One ssh round-trip plus two git reads; the wrapper's own `timeout` cuts the
+# checker off at 180s, so this is only the outer backstop.
+TimeoutStartSec=600
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

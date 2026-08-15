@@ -1169,6 +1169,15 @@ class LiveStrategy:
 
 
 class StrategyExecutor:
+    # #1591: no entry may rely on an unrefreshed health verdict.
+    from src.live.canonical_feed_gate import CanonicalFeedGateDecision as _CanonicalFeedGateDecision
+    _canonical_feed_gate_decision = _CanonicalFeedGateDecision(
+        allowed=False,
+        maintenance_mode=True,
+        healthy_streak=0,
+        reasons=("canonical_health_not_refreshed",),
+    )
+    del _CanonicalFeedGateDecision
     """Main live trading execution loop."""
 
     def __init__(
@@ -1181,11 +1190,37 @@ class StrategyExecutor:
     ):
         self.tick_interval = tick_interval_ms / 1000.0
         self.running = False
+        from src.live.canonical_feed_gate import CanonicalFeedGateDecision
+        self._canonical_feed_gate_decision = CanonicalFeedGateDecision(
+            allowed=False,
+            maintenance_mode=True,
+            healthy_streak=0,
+            reasons=("canonical_health_not_refreshed",),
+        )
+        # #1591 (review repair): a cached HEALTHY verdict is honored at entry
+        # read time only while bound to (a) a monotonic evaluation timestamp
+        # within the startup-cached TTL and (b) the exact enabled fleet set of
+        # (live_strategy_id, canonical NT contract) it was evaluated against.
+        # Both start empty -> every healthy verdict fails closed until the
+        # watchdog stamps them.
+        self._canonical_feed_healthy_evaluated_mono = None
+        self._canonical_feed_healthy_fleet = None
+        self._canonical_feed_healthy_cache_ttl = None
         self.strategies: list[LiveStrategy] = []
         # #1097: empty until a DB snapshot is loaded. Empty means every feature
         # is disabled, so startup/partial-migration ambiguity fails closed.
         self.feature_router = FeatureRouter({})
         self.broker = broker  # "crosstrade" or "tradovate"
+        # Issue #1590 ISC-17: IBKR is data-only and must NEVER be selectable
+        # as an order destination. This is defense-in-depth — the broker
+        # parameter only accepts "crosstrade" or "tradovate" today, but an
+        # explicit guard prevents a future regression from silently routing
+        # orders to IBKR.
+        if self.broker.lower() == "ibkr":
+            raise ValueError(
+                "IBKR is a data-only feed and cannot be used as an order "
+                "destination (issue #1590 ISC-17). Use 'crosstrade' or 'tradovate'."
+            )
         # #407: when True, same-tick signals dispatch concurrently (asyncio.gather)
         # instead of serially. The per-strategy risk/session/cooldown gating still
         # runs serially against tick-start state (unchanged) — only the broker
@@ -1218,8 +1253,12 @@ class StrategyExecutor:
         self.fetcher = TradovateDataFetcher(TradovateClient(TradovateAuth()))  # Kept for data jobs
 
         # V4.0.5: IBKR market data — replaces Tradovate WebSocket for live bar data
-        # IBKR provides data only; broker handles order execution
-        self.md_feed = IBKRFeed()
+        # IBKR provides data only; broker handles order execution.
+        # Issue #1590 ISC-12: use config-driven client ID so Ralph's IBKR
+        # connection is distinct from NinjaTrader's IBKR connection.
+        from src.config import get_settings as _get_ibkr_settings
+        _ibkr_settings = _get_ibkr_settings()
+        self.md_feed = IBKRFeed(client_id=_ibkr_settings.ralph_ibkr_client_id)
         self._md_feed_task: Optional[asyncio.Task] = None
         # PR #623: the liveness heartbeat and the feed-recovery work are split
         # into two independent tasks. They were ONE task (_watchdog_loop) until
@@ -1304,10 +1343,13 @@ class StrategyExecutor:
         # _update_position_prices. Cooldown keeps a stuck position to ~1 alert/hr.
         self._basis_drift_last_alert: dict[int, float] = {}
         self._basis_drift_tasks: set["asyncio.Task[None]"] = set()
-        # #516: strategies for which the real-time eval-take has already fired
-        # this process. Blocks re-flatten / double-mark on the next tick before
-        # the 60s hot-reload drops the now-disabled row.
+        # #516/#1580: strategies whose buffered net-liq triggered a protective
+        # flatten and are waiting for a newer settled NT CashValue.  This is a
+        # dedicated entry gate — never share ownership with RiskManager's
+        # emergency-disable set, or cleanup could clear an unrelated breaker.
         self._eval_pass_pending: set[int] = set()
+        self._eval_pending_sim_accounts: set[int] = set()
+        self._eval_settlement_tasks: dict[int, "asyncio.Task[None]"] = {}
 
         # Consecutive failure tracking — pause strategy after 3 failures
         self._consecutive_failures: dict[int, int] = {}  # strategy_id -> failure count
@@ -2793,6 +2835,534 @@ class StrategyExecutor:
         self._stale_tick_suspect_contract_counts = {}
         self._stale_tick_last_eval_utc = None
 
+    def _canonical_feed_gate_decision_for_read(self):
+        """Return the cached #1591 verdict, defaulting to a blocked decision."""
+        from src.live.canonical_feed_gate import CanonicalFeedGateDecision
+
+        decision = getattr(self, "_canonical_feed_gate_decision", None)
+        if isinstance(decision, CanonicalFeedGateDecision):
+            return decision
+        return CanonicalFeedGateDecision(
+            allowed=False,
+            maintenance_mode=True,
+            healthy_streak=0,
+            reasons=("canonical_health_not_refreshed",),
+        )
+
+    def _canonical_feed_enabled_seats(self):
+        """Exact enabled fleet as (live_strategy_id, canonical NT contract, IBKR instrument).
+
+        Shared by the watchdog refresh (evidence construction) and the entry
+        read path (healthy-cache fleet binding) so both derive the fleet
+        identically.  Raises on ANY underivable enabled seat — both callers
+        fail closed on a raise (#1591).
+        """
+        from src.live.stale_tick_detector import canonical_nt_contract
+
+        seats = []
+        for strategy in getattr(self, "strategies", ()) or ():
+            if not getattr(strategy, "is_enabled", True):
+                continue
+            contract = canonical_nt_contract(self._nt_contract_key_for_strategy(strategy))
+            if not contract:
+                raise ValueError("enabled strategy has no exact NT contract")
+            strategy_id = getattr(strategy, "id", None)
+            if not isinstance(strategy_id, int) or isinstance(strategy_id, bool):
+                raise ValueError("enabled strategy has no integer live strategy id")
+            instrument = getattr(strategy, "instrument_id", None)
+            if not isinstance(instrument, str) or not instrument:
+                raise ValueError("enabled strategy has no Ralph IBKR instrument")
+            seats.append((strategy_id, contract, instrument))
+        return tuple(seats)
+
+    def _canonical_feed_healthy_cache_ttl_seconds(self) -> float:
+        """Startup-cached healthy-verdict TTL (validated positive; default 45s).
+
+        The health watchdog evaluates on the 30s loop cadence, so the 45s
+        default tolerates exactly one missed refresh before a cached healthy
+        verdict expires and entries fail closed.  A missing/invalid/nonpositive
+        configured value falls back to the safe default — never to "unbounded".
+        """
+        cached = getattr(self, "_canonical_feed_healthy_cache_ttl", None)
+        if cached is None:
+            ttl = 45.0
+            try:
+                from src.config import get_settings
+                candidate = float(get_settings().ralph_canonical_feed_healthy_cache_ttl_seconds)
+                if candidate > 0:
+                    ttl = candidate
+                else:
+                    log.error(
+                        "canonical_feed_healthy_cache_ttl_invalid: value=%s — using safe default %.1fs",
+                        candidate, ttl,
+                    )
+            except Exception as exc:  # noqa: BLE001 — config failure must fail safe, not crash an entry read
+                log.error(
+                    "canonical_feed_healthy_cache_ttl_unavailable: %s — using safe default %.1fs",
+                    exc, ttl,
+                )
+            self._canonical_feed_healthy_cache_ttl = ttl
+            cached = ttl
+        if isinstance(cached, bool) or not isinstance(cached, (int, float)) or cached <= 0:
+            return 45.0
+        return float(cached)
+
+    def _canonical_feed_healthy_cache_valid(self) -> bool:
+        """Fail-closed validity check for a cached HEALTHY #1591 verdict.
+
+        Local state + monotonic clock only — no DB/network I/O in the entry
+        path.  Returns False (block) when the healthy metadata is missing or
+        malformed, the verdict is older than the TTL, or the executor's current
+        enabled fleet set differs from the set evaluated: a hot-loaded or
+        changed seat blocks the WHOLE fleet, not just itself.
+        """
+        try:
+            evaluated_mono = getattr(self, "_canonical_feed_healthy_evaluated_mono", None)
+            fleet = getattr(self, "_canonical_feed_healthy_fleet", None)
+            if isinstance(evaluated_mono, bool) or not isinstance(evaluated_mono, (int, float)):
+                return False  # missing/malformed evaluation timestamp
+            if not isinstance(fleet, frozenset):
+                return False  # missing/malformed fleet binding
+            age_s = _time_mod.monotonic() - evaluated_mono
+            if not (0.0 <= age_s <= self._canonical_feed_healthy_cache_ttl_seconds()):
+                return False  # stale (or clock-insane) healthy verdict
+            current = frozenset(
+                (strategy_id, contract)
+                for strategy_id, contract, _instrument in self._canonical_feed_enabled_seats()
+            )
+            return current == fleet
+        except Exception as exc:  # noqa: BLE001 — a fleet-derivation raise blocks everything
+            log.warning("canonical_feed_healthy_cache_check_failed: %s", exc)
+            return False
+
+    def _canonical_feed_entry_allowed(self, strategy) -> bool:
+        """Read the watchdog-populated #1591 decision without entry-path I/O.
+
+        A HEALTHY cached verdict is honored only while fresh (monotonic TTL)
+        and bound to the exact enabled fleet it was evaluated against.  A
+        stale, malformed, or fleet-mismatched healthy cache is converted to a
+        blocked maintenance decision — fail closed for normal seats.  The exact
+        SimRalph-Test canary exception is unchanged: it applies only to a
+        maintenance-latched decision, never to a fresh healthy verdict.
+        """
+        from src.live.canonical_feed_gate import CanonicalFeedGateDecision, entry_allowed
+
+        decision = self._canonical_feed_gate_decision_for_read()
+        cache_valid = self._canonical_feed_healthy_cache_valid() if decision.allowed else False
+        if cache_valid:
+            try:
+                from src.live.stale_tick_detector import canonical_nt_contract
+
+                strategy_id = getattr(strategy, "id", None)
+                contract = canonical_nt_contract(self._nt_contract_key_for_strategy(strategy))
+                cache_valid = (
+                    isinstance(strategy_id, int)
+                    and not isinstance(strategy_id, bool)
+                    and bool(contract)
+                    and (strategy_id, contract) in self._canonical_feed_healthy_fleet
+                )
+            except Exception as exc:  # noqa: BLE001 — an unbound dispatch candidate must fail closed
+                log.warning(
+                    "canonical_feed_strategy_binding_check_failed: strategy_id=%s error=%s",
+                    getattr(strategy, "id", None), exc,
+                )
+                cache_valid = False
+        if decision.allowed and not cache_valid:
+            log.warning(
+                "canonical_feed_healthy_cache_invalid: strategy_id=%s — treating cached healthy verdict as blocked",
+                getattr(strategy, "id", None),
+            )
+            decision = CanonicalFeedGateDecision(
+                allowed=False,
+                maintenance_mode=True,
+                healthy_streak=0,
+                reasons=("canonical_health_cache_invalid",),
+            )
+        account_name = getattr(strategy, "broker_account_name", None)
+        if account_name is None:
+            account_name = getattr(strategy, "sim_master_account_name", None)
+        return entry_allowed(
+            decision,
+            account_name=account_name,
+        )
+
+    def _record_canonical_feed_risk_block(self, strategy) -> None:
+        """Log the cached block reason; the run loop owns risk counters."""
+        decision = self._canonical_feed_gate_decision_for_read()
+        log.warning(
+            "canonical_feed_entry_block: strategy_id=%s reasons=%s maintenance_mode=%s",
+            getattr(strategy, "id", None),
+            ",".join(decision.reasons),
+            decision.maintenance_mode,
+        )
+
+    async def _refresh_canonical_feed_health(self) -> None:
+        """Refresh #1591 fleet evidence once per watchdog pass, fail closed."""
+        import inspect
+        import json
+        from datetime import datetime, timezone
+
+        from sqlalchemy import text
+        from src.config import get_settings
+        from src.live.canonical_feed_gate import (
+            CanonicalFeedEvidence,
+            CanonicalFeedGateConfig,
+            CanonicalFeedGateDecision,
+            CanonicalFeedHealthState,
+            ContractCertification,
+            evaluate_canonical_feed_gate,
+        )
+        from src.live.stale_tick_detector import (
+            HeartbeatWindow,
+            canonical_nt_contract,
+            classify_stale_mode,
+        )
+
+        blocked = CanonicalFeedGateDecision(
+            allowed=False,
+            maintenance_mode=True,
+            healthy_streak=0,
+            reasons=("canonical_health_refresh_failed",),
+        )
+        try:
+            settings = get_settings()
+            config = CanonicalFeedGateConfig(
+                ibkr_reference_max_age_seconds=settings.ralph_canonical_feed_ibkr_reference_max_age_seconds,
+                nt_heartbeat_max_age_seconds=settings.ralph_canonical_feed_nt_heartbeat_max_age_seconds,
+                nt_tick_max_age_seconds=settings.ralph_canonical_feed_nt_tick_max_age_seconds,
+                certification_max_age_seconds=settings.ralph_canonical_feed_certification_max_age_seconds,
+                rearm_healthy_cycles=settings.ralph_canonical_feed_rearm_healthy_cycles,
+            )
+            seat_rows = self._canonical_feed_enabled_seats()
+            seats = [(strategy_id, contract) for strategy_id, contract, _ in seat_rows]
+            instruments = [instrument for _, _, instrument in seat_rows]
+
+            # Feed I/O belongs here, never in the individual new-entry loop.
+            ibkr_bars = {}
+            for instrument in sorted(set(instruments)):
+                bars = self.md_feed.get_bars(instrument, limit=1, include_in_progress=True)
+                if inspect.isawaitable(bars):
+                    bars = await bars
+                if bars is None or getattr(bars, "empty", True):
+                    raise ValueError(f"no IBKR reference bar for {instrument}")
+                bar_at = bars.index[-1]
+                ibkr_bars[instrument] = bar_at.to_pydatetime() if hasattr(bar_at, "to_pydatetime") else bar_at
+
+            now = datetime.now(timezone.utc)
+            with get_db() as db:
+                state_row = db.execute(
+                    text("SELECT maintenance_mode, healthy_streak FROM canonical_feed_health_state WHERE singleton = TRUE")
+                ).mappings().first()
+                if state_row is None:
+                    state = CanonicalFeedHealthState(maintenance_mode=True, healthy_streak=0)
+                else:
+                    maintenance_mode = state_row["maintenance_mode"]
+                    healthy_streak = state_row["healthy_streak"]
+                    if type(maintenance_mode) is not bool or type(healthy_streak) is not int or healthy_streak < 0:
+                        raise ValueError("malformed canonical feed health state")
+                    state = CanonicalFeedHealthState(maintenance_mode, healthy_streak)
+                heartbeat_rows = db.execute(
+                    text(
+                        """
+                        SELECT instrument, last_tick_utc, tick_count, provider, received_at
+                        FROM nt_tick_heartbeats
+                        WHERE received_at >= NOW() - INTERVAL '5 minutes'
+                        ORDER BY instrument, received_at
+                        """
+                    )
+                ).fetchall()
+                certification_rows = db.execute(
+                    text(
+                        """
+                        SELECT DISTINCT ON (live_strategy_id, contract_symbol)
+                               live_strategy_id, contract_symbol, status, certified_at
+                        FROM canonical_contract_certifications
+                        WHERE live_strategy_id = ANY(:strategy_ids)
+                        ORDER BY live_strategy_id, contract_symbol, certified_at DESC, id DESC
+                        """
+                    ),
+                    {"strategy_ids": [strategy_id for strategy_id, _ in seats]},
+                ).fetchall()
+
+                by_contract = {contract: [] for _, contract in seats}
+                for row in heartbeat_rows:
+                    contract = canonical_nt_contract(getattr(row, "instrument", None))
+                    if contract in by_contract:
+                        by_contract[contract].append(row)
+                # #1591 (review repair): a THIN exact contract may have no
+                # heartbeat rows at all while remaining tradable — its #1592
+                # exact-contract certification is the authoritative seat proof,
+                # and another contract's explicit-IBKR heartbeat window proves
+                # fleet feed health.  Missing rows must therefore NOT raise.
+                # Windows are built only from available well-formed rows for
+                # expected contracts; the pure evaluator requires at least one
+                # valid window and blocks on any classified delayed window.
+                windows = []
+                window_records = []  # (contract, HeartbeatWindow, provider, raw_row_count)
+                heartbeat_ats = []
+                tick_ats = []
+                providers = []
+                for contract, rows in by_contract.items():
+                    well_formed = []
+                    for row in rows:
+                        received_at = getattr(row, "received_at", None)
+                        last_tick_at = getattr(row, "last_tick_utc", None)
+                        if received_at is None or last_tick_at is None:
+                            continue  # malformed row: excluded from evidence, never fatal
+                        try:
+                            lag_s = (received_at - last_tick_at).total_seconds()
+                        except Exception:  # noqa: BLE001 — mixed naive/aware or non-datetime: malformed
+                            continue
+                        well_formed.append((received_at, last_tick_at, lag_s, getattr(row, "tick_count", 0), row))
+                    if not well_formed:
+                        continue  # no usable rows for this (possibly thin) contract
+                    # Classify the CURRENT regime, not the entire five-minute
+                    # query history. Keeping healthy-era rows after a delayed-feed
+                    # transition makes min_lag_s look current and can mask a fixed
+                    # offset for nearly five minutes. Four heartbeats are the
+                    # classifier's minimum sample size and represent roughly one
+                    # minute at the exporter's 15-second cadence.
+                    well_formed.sort(key=lambda item: item[0])
+                    current_regime = well_formed[-4:]
+                    try:
+                        tick_total = sum(max(0, int(item[3] or 0)) for item in current_regime)
+                    except (TypeError, ValueError):
+                        continue  # malformed tick counts: no window from bad data
+                    received = [item[0] for item in current_regime]
+                    ticks = [item[1] for item in current_regime]
+                    lags = [item[2] for item in current_regime]
+                    latest = current_regime[-1]
+                    provider = getattr(latest[4], "provider", None)
+                    providers.append(provider)
+                    heartbeat_ats.append(latest[0])
+                    tick_ats.append(max(ticks))
+                    window = HeartbeatWindow(
+                        first_received_utc=min(received), last_received_utc=max(received),
+                        first_last_tick_utc=min(ticks), last_last_tick_utc=max(ticks),
+                        tick_count=tick_total,
+                        samples=len(current_regime), min_lag_s=min(lags),
+                    )
+                    windows.append((contract, window))
+                    window_records.append((contract, window, provider, len(rows)))
+                certifications = tuple(
+                    ContractCertification(
+                        live_strategy_id=int(getattr(row, "live_strategy_id")),
+                        contract=str(getattr(row, "contract_symbol")),
+                        status=str(getattr(row, "status")),
+                        certified_at=getattr(row, "certified_at"),
+                    )
+                    for row in certification_rows
+                )
+                # Freshness predicates use the FRESHEST available heartbeat and
+                # Last tick, not the minimum across contracts: a thin certified
+                # contract's legitimately old Last tick must not stale out a
+                # fleet whose feed health is proven by another contract's
+                # explicit-IBKR window (#1592 certification carries the seat).
+                evidence = CanonicalFeedEvidence(
+                    ralph_ibkr_bar_at=min(ibkr_bars.values()) if len(ibkr_bars) == len(set(instruments)) else None,
+                    nt_heartbeat_at=max(heartbeat_ats) if heartbeat_ats else None,
+                    nt_provider="IBKR" if providers and all(provider == "IBKR" for provider in providers) else None,
+                    nt_last_tick_at=max(tick_ats) if tick_ats else None,
+                    nt_heartbeat_windows=tuple(windows),
+                    enabled_seats=tuple(seats),
+                    certifications=certifications,
+                )
+                decision = evaluate_canonical_feed_gate(
+                    now_utc=now, evidence=evidence, state=state, config=config
+                )
+                # #1591 (review repair): durable evidence must be ACCURATE.
+                # certification_observed_at is the latest ACTUAL certification
+                # timestamp observed (NULL when no certificate row exists) —
+                # never NOW()-on-empty.  fixed_delay_observed_at is set only
+                # when this evaluation positively observed delayed evidence.
+                certified_ats = []
+                for cert in certifications:
+                    certified_at = cert.certified_at
+                    if isinstance(certified_at, datetime):
+                        certified_ats.append(
+                            certified_at if certified_at.tzinfo is not None
+                            else certified_at.replace(tzinfo=timezone.utc)
+                        )
+                certification_observed_at = max(certified_ats) if certified_ats else None
+                fixed_delay_observed_at = now if "nt_heartbeat_delayed" in decision.reasons else None
+
+                def _iso(value):
+                    return value.isoformat() if isinstance(value, datetime) else None
+
+                predicate_evidence = {
+                    "enabled_seats": [[strategy_id, contract] for strategy_id, contract in seats],
+                    "heartbeat_contracts": {
+                        contract: {
+                            "provider": provider,
+                            "raw_rows": raw_rows,
+                            "window": {
+                                "samples": window.samples,
+                                "tick_count": window.tick_count,
+                                "first_received_utc": _iso(window.first_received_utc),
+                                "last_received_utc": _iso(window.last_received_utc),
+                                "first_last_tick_utc": _iso(window.first_last_tick_utc),
+                                "last_last_tick_utc": _iso(window.last_last_tick_utc),
+                                "min_lag_s": window.min_lag_s,
+                            },
+                            "classification": classify_stale_mode(
+                                window, stale_threshold_s=config.nt_tick_max_age_seconds
+                            ),
+                        }
+                        for contract, window, provider, raw_rows in window_records
+                    },
+                    # Expected contracts with no usable heartbeat rows (thin,
+                    # certification-carried seats) — auditable, not an error.
+                    "contracts_without_heartbeat_rows": sorted(
+                        contract for contract in by_contract
+                        if all(record[0] != contract for record in window_records)
+                    ),
+                    "certifications": {
+                        f"{cert.live_strategy_id}:{cert.contract}": {
+                            "status": cert.status,
+                            "certified_at": _iso(cert.certified_at),
+                        }
+                        for cert in certifications
+                    },
+                }
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO canonical_feed_health_state
+                          (singleton, maintenance_mode, healthy_streak, last_blocked_at,
+                           last_recovered_at, last_transition, ralph_ibkr_reference_at,
+                           nt_heartbeat_at, nt_last_tick_at, fixed_delay_observed_at,
+                           certification_observed_at, reasons, predicate_evidence,
+                           evaluated_at, updated_at)
+                        VALUES
+                          (TRUE, :maintenance_mode, :healthy_streak,
+                           CASE WHEN :transition = 'blocked' THEN NOW() END,
+                           CASE WHEN :transition = 'recovered' THEN NOW() END,
+                           :transition, :ralph_ibkr_reference_at, :nt_heartbeat_at,
+                           :nt_last_tick_at, :fixed_delay_observed_at,
+                           :certification_observed_at, CAST(:reasons AS jsonb),
+                           CAST(:predicate_evidence AS jsonb), NOW(), NOW())
+                        ON CONFLICT (singleton) DO UPDATE SET
+                          maintenance_mode = EXCLUDED.maintenance_mode,
+                          healthy_streak = EXCLUDED.healthy_streak,
+                          last_blocked_at = CASE WHEN :transition = 'blocked' THEN NOW()
+                                                 ELSE canonical_feed_health_state.last_blocked_at END,
+                          last_recovered_at = CASE WHEN :transition = 'recovered' THEN NOW()
+                                                   ELSE canonical_feed_health_state.last_recovered_at END,
+                          last_transition = COALESCE(:transition, canonical_feed_health_state.last_transition),
+                          ralph_ibkr_reference_at = EXCLUDED.ralph_ibkr_reference_at,
+                          nt_heartbeat_at = EXCLUDED.nt_heartbeat_at,
+                          nt_last_tick_at = EXCLUDED.nt_last_tick_at,
+                          fixed_delay_observed_at = EXCLUDED.fixed_delay_observed_at,
+                          certification_observed_at = EXCLUDED.certification_observed_at,
+                          reasons = EXCLUDED.reasons,
+                          predicate_evidence = EXCLUDED.predicate_evidence,
+                          evaluated_at = EXCLUDED.evaluated_at,
+                          updated_at = NOW()
+                        """
+                    ),
+                    {
+                        "maintenance_mode": decision.maintenance_mode,
+                        "healthy_streak": decision.healthy_streak,
+                        "transition": decision.transition,
+                        "ralph_ibkr_reference_at": evidence.ralph_ibkr_bar_at,
+                        "nt_heartbeat_at": evidence.nt_heartbeat_at,
+                        "nt_last_tick_at": evidence.nt_last_tick_at,
+                        "fixed_delay_observed_at": fixed_delay_observed_at,
+                        "certification_observed_at": certification_observed_at,
+                        "reasons": json.dumps(list(decision.reasons)),
+                        "predicate_evidence": json.dumps(predicate_evidence),
+                    },
+                )
+                db.commit()
+            self._canonical_feed_gate_decision = decision
+            # Bind a HEALTHY verdict to a monotonic evaluation timestamp and the
+            # exact enabled fleet set it was evaluated against; anything else
+            # clears the binding so the entry read path fails closed (#1591).
+            if decision.allowed:
+                self._canonical_feed_healthy_evaluated_mono = _time_mod.monotonic()
+                self._canonical_feed_healthy_fleet = frozenset(seats)
+            else:
+                self._canonical_feed_healthy_evaluated_mono = None
+                self._canonical_feed_healthy_fleet = None
+            if decision.transition is not None:
+                try:
+                    await self._notify_canonical_feed_transition(decision)
+                except Exception:
+                    # Notification transport/audit failure must not rewrite a
+                    # successfully persisted health verdict into a contradictory
+                    # state. Keep the safety decision and retry visibility on the
+                    # next actual transition.
+                    log.exception(
+                        "canonical_feed_health_transition_notification_failed: transition=%s",
+                        decision.transition,
+                    )
+        except Exception:
+            # Refresh failure invalidates the healthy cache immediately: the
+            # next entry read must NOT honor a verdict whose freshness/fleet
+            # binding can no longer be trusted.
+            self._canonical_feed_healthy_evaluated_mono = None
+            self._canonical_feed_healthy_fleet = None
+            previous = self._canonical_feed_gate_decision_for_read()
+            if previous.allowed or not previous.maintenance_mode:
+                blocked = CanonicalFeedGateDecision(
+                    allowed=False,
+                    maintenance_mode=True,
+                    healthy_streak=0,
+                    reasons=blocked.reasons,
+                    transition="blocked",
+                )
+            self._canonical_feed_gate_decision = blocked
+            log.exception(
+                "canonical_feed_health_refresh_failed: cache forced blocked; "
+                "durable persistence may be unavailable"
+            )
+            if blocked.transition == "blocked":
+                try:
+                    await self._notify_canonical_feed_transition(blocked)
+                except Exception:
+                    log.exception(
+                        "canonical_feed_health_refresh_failure_notification_failed"
+                    )
+
+    async def _notify_canonical_feed_transition(self, decision) -> None:
+        """Emit one transition alert through the audited notification chokepoint."""
+        import asyncio
+        from pathlib import Path
+        import sys
+
+        scripts_dir = Path(__file__).resolve().parents[3] / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        from notify import notify
+
+        blocked = decision.transition == "blocked"
+        severity = "CRITICAL" if blocked else "WARNING"
+        # #1591 (review repair): blocked and recovered transitions use DISTINCT
+        # stable dedup subjects. Sharing one key let a recovery WARNING's
+        # 60-minute dedup window suppress a later CRITICAL block (and vice
+        # versa). The alert_type, severities, source, 60-minute per-transition
+        # dedup, and the scripts/notify.py::notify chokepoint are unchanged.
+        subject = "ralph_new_entries:blocked" if blocked else "ralph_new_entries:recovered"
+        message = (
+            "Canonical IBKR feed health blocked Ralph new entries: "
+            + ", ".join(decision.reasons)
+            if blocked
+            else "Canonical IBKR feed health recovered; Ralph new entries rearmed."
+        )
+        await asyncio.to_thread(
+            notify,
+            "canonical_feed_health",
+            subject,
+            severity,
+            message,
+            source="engine/src/live/executor.py",
+            dedup_minutes=60,
+            payload={
+                "transition": decision.transition,
+                "reasons": list(decision.reasons),
+            },
+        )
+
     def _stale_tick_entry_block(self, strategy: "LiveStrategy") -> Optional[str]:
         """ARMED (#1437) pre-entry gate for proven stale NT tick clocks (#904).
 
@@ -3676,6 +4246,17 @@ class StrategyExecutor:
             signal: dict = pending["signal"]
             signal_bar_close_ts = pending["bar_close_ts"]
 
+            sim_account_id = getattr(strategy, "sim_account_id", None)
+            if sim_account_id in getattr(self, "_eval_pending_sim_accounts", set()):
+                self._pending_next_bar_entries.pop(strategy_id, None)
+                log.warning(
+                    "entry_deferred_dropped_eval_settlement_pending: strategy_id=%d "
+                    "sim_account_id=%s",
+                    strategy_id,
+                    sim_account_id,
+                )
+                continue
+
             # Timeout check first — if the next bar never printed, drop the
             # signal regardless of any subsequent bar that might arrive.
             if now_mono > pending["timeout_at_monotonic"]:
@@ -3817,6 +4398,25 @@ class StrategyExecutor:
         if self._in_cme_maintenance_halt():
             log.info(
                 "cme_maintenance_halt_entry_suppressed: strategy_id=%d mode=%s action=%s",
+                strategy.id, mode, signal.get("action", "<unknown>"),
+            )
+            return
+
+        # #1591 (review repair): dispatch-time canonical-feed gate. A
+        # next_bar_open signal can pass the run-loop gate, queue, then dispatch
+        # AFTER health has transitioned to blocked. _send_order_now is the
+        # single entry-only broker chokepoint — both 'signal_close' and
+        # 'next_bar_open' dispatch through it — so the cached fail-closed
+        # verdict is re-checked HERE, before any broker/order work. On block,
+        # log the cached reason and return; the deferred pending entry was
+        # already popped by _process_pending_next_bar_entries, so returning
+        # drops it. Exits, cancels, flattening, protective orders,
+        # reconciliation, and position monitoring never call this method, so
+        # this gate cannot touch them.
+        if not self._canonical_feed_entry_allowed(strategy):
+            self._record_canonical_feed_risk_block(strategy)
+            log.warning(
+                "canonical_feed_entry_block_at_dispatch: strategy_id=%d mode=%s action=%s",
                 strategy.id, mode, signal.get("action", "<unknown>"),
             )
             return
@@ -7849,8 +8449,12 @@ class StrategyExecutor:
         now: datetime,
         buffer: float,
     ) -> bool:
-        """Return True when an eval account's fresh live net-liq reaches target."""
-        if strategy.id in self._eval_pass_pending:
+        """Return True when fresh eval net-liq authorizes a protective flatten."""
+        if (
+            strategy.id in self._eval_pass_pending
+            or strategy.sim_account_id
+            in getattr(self, "_eval_pending_sim_accounts", set())
+        ):
             return False
 
         real_profit_target: Optional[float] = strategy.real_profit_target
@@ -7950,76 +8554,459 @@ class StrategyExecutor:
                 strategy.id, strategy.winner_id, detail["reason"], str(exc),
             )
 
+    def _set_eval_pending_gate(self, strategy: LiveStrategy) -> None:
+        self._eval_pass_pending.add(strategy.id)
+        if strategy.sim_account_id is not None:
+            self._eval_pending_sim_accounts.add(int(strategy.sim_account_id))
+        # A deferred next-bar signal was approved before the protective take;
+        # remove it now so it cannot bypass the account-level gate.
+        for strategy_id, pending in list(self._pending_next_bar_entries.items()):
+            pending_strategy = pending.get("strategy")
+            if (
+                pending_strategy is not None
+                and strategy.sim_account_id is not None
+                and pending_strategy.sim_account_id == strategy.sim_account_id
+            ):
+                self._pending_next_bar_entries.pop(strategy_id, None)
+
+    def _clear_eval_pending_gate(self, strategy: LiveStrategy) -> None:
+        self._eval_pass_pending.discard(strategy.id)
+        sim_account_id = strategy.sim_account_id
+        if sim_account_id is None:
+            return
+        # One durable transition is permitted per account. Clear the account
+        # gate only when no remaining pending transition protects this sim master.
+        from sqlalchemy import text
+        try:
+            with get_db() as db:
+                remaining = db.execute(
+                    text(
+                        """
+                        SELECT 1 FROM eval_auto_transitions
+                         WHERE sim_account_id = :sim_account_id
+                           AND state IN ('flattening', 'awaiting_settlement')
+                         LIMIT 1
+                        """
+                    ),
+                    {"sim_account_id": sim_account_id},
+                ).fetchone()
+            if remaining is None:
+                self._eval_pending_sim_accounts.discard(int(sim_account_id))
+        except Exception as exc:  # noqa: BLE001 — fail-closed, leave gate set
+            log.error(
+                "eval_pending_gate_clear_failed: sim_account_id=%s error=%s",
+                sim_account_id,
+                exc,
+            )
+
+    def _read_eval_settlement_snapshot(
+        self,
+        account_name: Optional[str],
+        *,
+        after_snapshot_id: Optional[int],
+        flatten_confirmed_at: datetime,
+    ) -> Optional[tuple[int, float, datetime]]:
+        """Return a newer settled CashValue for an eval protective take.
+
+        Unlike the entry-time firm-floor helper, this deliberately reads cash
+        only and bypasses the short cache: confirmation must prove a NEW broker
+        snapshot arrived after the flatten attempt, never recycle pre-flatten
+        net-liq or a cached row.
+        """
+        if not account_name:
+            return None
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                row = db.execute(
+                    text(
+                        """
+                        SELECT id, cash_value, observed_at, received_at
+                          FROM nt_account_snapshots
+                         WHERE account_name = :account_name
+                           AND cash_value IS NOT NULL
+                           AND observed_at > :flatten_confirmed_at
+                           AND received_at > :flatten_confirmed_at
+                           AND (:after_snapshot_id IS NULL OR id > :after_snapshot_id)
+                         ORDER BY id DESC
+                         LIMIT 1
+                        """
+                    ),
+                    {
+                        "account_name": account_name,
+                        "flatten_confirmed_at": flatten_confirmed_at,
+                        "after_snapshot_id": after_snapshot_id,
+                    },
+                ).fetchone()
+            if row is None or row.received_at is None or row.observed_at is None:
+                return None
+            return int(row.id), float(row.cash_value), row.received_at
+        except Exception as exc:  # noqa: BLE001 — confirmation stays fail-closed
+            log.error(
+                "eval_settlement_snapshot_read_failed: account=%s error=%s",
+                account_name,
+                exc,
+            )
+            return None
+
+    def _start_eval_settlement_confirmation(
+        self,
+        strategy: LiveStrategy,
+        transition_id: int,
+        pre_snapshot_id: Optional[int],
+        flatten_confirmed_at: datetime,
+        target_balance: float,
+    ) -> None:
+        tasks = getattr(self, "_eval_settlement_tasks", None)
+        if tasks is None:
+            tasks = {}
+            self._eval_settlement_tasks = tasks
+        existing = tasks.get(strategy.id)
+        current = asyncio.current_task()
+        if existing is not None and not existing.done() and existing is not current:
+            return
+        task = asyncio.create_task(
+            self._confirm_eval_settlement(
+                strategy,
+                transition_id,
+                pre_snapshot_id,
+                flatten_confirmed_at,
+                target_balance,
+            )
+        )
+        tasks[strategy.id] = task
+
+        def _discard(completed: "asyncio.Task[None]", sid: int = strategy.id) -> None:
+            if self._eval_settlement_tasks.get(sid) is completed:
+                self._eval_settlement_tasks.pop(sid, None)
+            self._on_critical_task_done(f"eval_settlement:{transition_id}", completed)
+
+        task.add_done_callback(_discard)
+
+    async def _confirm_eval_settlement(
+        self,
+        strategy: LiveStrategy,
+        transition_id: int,
+        pre_snapshot_id: Optional[int],
+        flatten_confirmed_at: datetime,
+        target_balance: float,
+    ) -> None:
+        """Keep entries blocked until post-flatten settled cash is authoritative."""
+        from sqlalchemy import text
+
+        warned = False
+        while self.running and strategy.id in self._eval_pass_pending:
+            snapshot = self._read_eval_settlement_snapshot(
+                strategy.real_account_name,
+                after_snapshot_id=pre_snapshot_id,
+                flatten_confirmed_at=flatten_confirmed_at,
+            )
+            if snapshot is None:
+                if not warned and (datetime.now(timezone.utc) - flatten_confirmed_at).total_seconds() >= 180:
+                    warned = True
+                    log.error(
+                        "eval_settlement_snapshot_overdue: transition_id=%d strategy_id=%d account=%s",
+                        transition_id,
+                        strategy.id,
+                        strategy.real_account_name,
+                    )
+                await asyncio.sleep(5)
+                continue
+
+            snapshot_id, cash_value, _received_at = snapshot
+            if cash_value < target_balance:
+                with get_db() as db:
+                    db.execute(
+                        text(
+                            """
+                            UPDATE eval_auto_transitions
+                               SET state = 'released_below_target',
+                                   settled_snapshot_id = :snapshot_id,
+                                   settled_cash = :cash_value,
+                                   completed_at = NOW(),
+                                   updated_at = NOW()
+                             WHERE id = :transition_id
+                               AND state = 'awaiting_settlement'
+                            """
+                        ),
+                        {
+                            "transition_id": transition_id,
+                            "snapshot_id": snapshot_id,
+                            "cash_value": round(cash_value, 2),
+                        },
+                    )
+                self._clear_eval_pending_gate(strategy)
+                log.warning(
+                    "eval_profit_take_released_below_target: transition_id=%d "
+                    "strategy_id=%d cash=%.2f target=%.2f",
+                    transition_id,
+                    strategy.id,
+                    cash_value,
+                    target_balance,
+                )
+                return
+
+            # The settled monitor owns the persistent pass. Keep polling until
+            # it changes status/ledger; returning here would drop the task while
+            # leaving only an in-memory set with no recovery observer.
+            with get_db() as db:
+                state = db.execute(
+                    text(
+                        """
+                        SELECT eat.state, pfa.status
+                          FROM eval_auto_transitions eat
+                          JOIN prop_farm_accounts pfa ON pfa.id = eat.account_id
+                         WHERE eat.id = :transition_id
+                        """
+                    ),
+                    {"transition_id": transition_id},
+                ).fetchone()
+            if state is not None and (state.state == "passed" or state.status != "eval"):
+                self._clear_eval_pending_gate(strategy)
+                return
+            log.warning(
+                "eval_profit_take_settled_target_reached: transition_id=%d "
+                "strategy_id=%d cash=%.2f target=%.2f — awaiting monitor graduation",
+                transition_id,
+                strategy.id,
+                cash_value,
+                target_balance,
+            )
+            await asyncio.sleep(5)
+
+    def _hydrate_eval_settlement_tasks_on_startup(self) -> None:
+        """Restore durable eval pending gates before the first entry tick."""
+        from sqlalchemy import text
+
+        strategy_by_id = {s.id: s for s in self.strategies}
+        try:
+            with get_db() as db:
+                rows = db.execute(
+                    text(
+                        """
+                        SELECT id, state, sim_account_id, trigger_strategy_id,
+                               pre_trigger_snapshot_id, triggered_at,
+                               flatten_confirmed_at, target_balance
+                          FROM eval_auto_transitions
+                         WHERE state IN ('flattening', 'awaiting_settlement')
+                         ORDER BY id
+                        """
+                    )
+                ).fetchall()
+        except Exception as exc:  # noqa: BLE001 — missing migration must be loud
+            log.error("eval_transition_hydration_failed: %s", exc)
+            return
+
+        self._eval_pending_sim_accounts.update(
+            int(row.sim_account_id)
+            for row in rows
+            if getattr(row, "sim_account_id", None) is not None
+        )
+        for row in rows:
+            strategy = strategy_by_id.get(int(row.trigger_strategy_id or 0))
+            if strategy is None:
+                log.error(
+                    "eval_transition_hydration_strategy_missing: transition_id=%s strategy_id=%s",
+                    row.id,
+                    row.trigger_strategy_id,
+                )
+                continue
+            self._set_eval_pending_gate(strategy)
+            if row.state == "flattening" and strategy.current_position != 0:
+                ct_instrument = strategy.live_instrument_id or strategy.instrument_id
+                task = asyncio.create_task(self._take_eval_profit(strategy, ct_instrument))
+                self._eval_settlement_tasks[strategy.id] = task
+
+                def _discard_recovery(
+                    completed: "asyncio.Task[None]", sid: int = strategy.id,
+                    transition_id: int = int(row.id),
+                ) -> None:
+                    if self._eval_settlement_tasks.get(sid) is completed:
+                        self._eval_settlement_tasks.pop(sid, None)
+                    self._on_critical_task_done(
+                        f"eval_flatten_recovery:{transition_id}", completed
+                    )
+
+                task.add_done_callback(_discard_recovery)
+                continue
+            # If the broker/local position is already flat, the durable attempt
+            # only needs settlement confirmation; promote stale flattening rows
+            # to the same awaiting state before starting the observer.
+            flatten_confirmed_at = row.flatten_confirmed_at
+            if row.state == "flattening":
+                with get_db() as db:
+                    promoted = db.execute(
+                        text(
+                            """
+                            UPDATE eval_auto_transitions
+                               SET state = 'awaiting_settlement',
+                                   flatten_confirmed_at = COALESCE(flatten_confirmed_at, NOW()),
+                                   updated_at = NOW()
+                             WHERE id = :transition_id AND state = 'flattening'
+                         RETURNING flatten_confirmed_at
+                            """
+                        ),
+                        {"transition_id": row.id},
+                    ).fetchone()
+                if promoted is not None:
+                    flatten_confirmed_at = promoted.flatten_confirmed_at
+            if flatten_confirmed_at is None:
+                log.error(
+                    "eval_transition_hydration_missing_flatten_time: transition_id=%s",
+                    row.id,
+                )
+                continue
+            self._start_eval_settlement_confirmation(
+                strategy,
+                int(row.id),
+                int(row.pre_trigger_snapshot_id) if row.pre_trigger_snapshot_id is not None else None,
+                flatten_confirmed_at,
+                float(row.target_balance),
+            )
+
     async def _take_eval_profit(
         self,
         strategy: LiveStrategy,
         ct_instrument: str,
     ) -> None:
-        """Flatten an eval winner, then mark eval_passed only after confirmed flat."""
-        self._eval_pass_pending.add(strategy.id)
-        self.risk.disable_strategy(strategy.id)
-
+        """Protect a reached eval target, then wait for broker-settled cash."""
         from sqlalchemy import text
-        from sqlalchemy.exc import SQLAlchemyError
         from src.config import get_settings
 
-        # Mirrors MARK_EVAL_PASSED_QUERY / DISABLE_STRATEGY_QUERY in
-        # src/jobs/eval_threshold_monitor.py. Kept local to avoid importing the
-        # cron module and its job/broker dependencies into executor import.
-        mark_eval_passed_query = text(
-            """
-            UPDATE prop_farm_accounts
-               SET status = 'eval_passed',
-                   eval_pass_date = CURRENT_DATE,
-                   current_balance = :new_balance,
-                   balance_updated_at = NOW(),
-                   high_water_mark = GREATEST(COALESCE(high_water_mark, 0), :new_balance),
-                   updated_at = NOW()
-             WHERE id = :account_id
-               AND status = 'eval'
-            """
-        )
-        disable_strategy_query = text(
-            """
-            UPDATE live_strategies
-               SET is_enabled = false,
-                   updated_at = NOW()
-             WHERE id = :strategy_id
-            """
-        )
-
-        settings = get_settings()
-        real_balance: Optional[float] = strategy.real_balance
-        unrealized_pnl: Optional[float] = strategy.unrealized_pnl
-        real_account_size: Optional[float] = strategy.real_account_size
-        real_profit_target: Optional[float] = strategy.real_profit_target
-        real_eval_account_id: Optional[int] = strategy.real_eval_account_id
+        real_balance = strategy.real_balance
+        unrealized_pnl = strategy.unrealized_pnl
+        real_account_size = strategy.real_account_size
+        real_profit_target = strategy.real_profit_target
+        real_eval_account_id = strategy.real_eval_account_id
+        real_account_name = strategy.real_account_name
         if (
             real_balance is None
             or unrealized_pnl is None
             or real_account_size is None
             or real_profit_target is None
             or real_eval_account_id is None
+            or not real_account_name
         ):
             log.error(
                 "eval_profit_take_missing_fields: strategy_id=%d account_id=%s "
-                "balance=%s unrealized=%s account_size=%s target=%s",
-                strategy.id, real_eval_account_id, real_balance, unrealized_pnl,
-                real_account_size, real_profit_target,
+                "account_name=%s balance=%s unrealized=%s account_size=%s target=%s",
+                strategy.id,
+                real_eval_account_id,
+                real_account_name,
+                real_balance,
+                unrealized_pnl,
+                real_account_size,
+                real_profit_target,
             )
             return
 
-        # Best available post-flatten balance estimate. The next
-        # update_prop_farm_balances run reconciles this to true settled cash.
-        new_balance = real_balance + unrealized_pnl
-        target_balance = (
-            real_account_size + real_profit_target + settings.ralph_eval_pass_buffer
-        )
+        settings = get_settings()
+        trigger_net_liq = real_balance + unrealized_pnl
+        canonical_target = real_account_size + real_profit_target
+        buffered_target = canonical_target + settings.ralph_eval_pass_buffer
+        triggered_at = datetime.now(timezone.utc)
 
+        with get_db() as db:
+            pre_snapshot = db.execute(
+                text(
+                    """
+                    SELECT id
+                      FROM nt_account_snapshots
+                     WHERE account_name = :account_name
+                     ORDER BY id DESC
+                     LIMIT 1
+                    """
+                ),
+                {"account_name": real_account_name},
+            ).fetchone()
+            transition = db.execute(
+                text(
+                    """
+                    INSERT INTO eval_auto_transitions (
+                        account_id, sim_account_id, trigger_strategy_id, source,
+                        state, trigger_net_liq, target_balance,
+                        pre_trigger_snapshot_id, triggered_at
+                    ) VALUES (
+                        :account_id, :sim_account_id, :strategy_id,
+                        'executor_protective_take', 'flattening', :trigger_net_liq,
+                        :target_balance, :pre_snapshot_id, :triggered_at
+                    )
+                    ON CONFLICT (account_id)
+                        WHERE state IN ('flattening', 'awaiting_settlement')
+                    DO NOTHING
+                    RETURNING id
+                    """
+                ),
+                {
+                    "account_id": real_eval_account_id,
+                    "sim_account_id": strategy.sim_account_id,
+                    "strategy_id": strategy.id,
+                    "trigger_net_liq": round(trigger_net_liq, 2),
+                    "target_balance": round(canonical_target, 2),
+                    "pre_snapshot_id": int(pre_snapshot.id) if pre_snapshot else None,
+                    "triggered_at": triggered_at,
+                },
+            ).fetchone()
+        pre_snapshot_id = int(pre_snapshot.id) if pre_snapshot else None
+        if transition is None:
+            with get_db() as db:
+                existing = db.execute(
+                    text(
+                        """
+                        SELECT id, state, pre_trigger_snapshot_id, triggered_at,
+                               flatten_confirmed_at, target_balance
+                          FROM eval_auto_transitions
+                         WHERE account_id = :account_id
+                           AND state IN ('flattening', 'awaiting_settlement')
+                         ORDER BY id DESC LIMIT 1
+                        """
+                    ),
+                    {"account_id": real_eval_account_id},
+                ).fetchone()
+            if existing is None:
+                log.error(
+                    "eval_profit_take_transition_conflict_without_row: "
+                    "strategy_id=%d account_id=%d",
+                    strategy.id,
+                    real_eval_account_id,
+                )
+                return
+            self._set_eval_pending_gate(strategy)
+            if existing.state == "awaiting_settlement":
+                if existing.flatten_confirmed_at is None:
+                    log.error(
+                        "eval_profit_take_pending_missing_flatten_time: transition_id=%s",
+                        existing.id,
+                    )
+                    return
+                self._start_eval_settlement_confirmation(
+                    strategy,
+                    int(existing.id),
+                    int(existing.pre_trigger_snapshot_id)
+                    if existing.pre_trigger_snapshot_id is not None else None,
+                    existing.flatten_confirmed_at,
+                    float(existing.target_balance),
+                )
+                return
+            transition_id = int(existing.id)
+            pre_snapshot_id = (
+                int(existing.pre_trigger_snapshot_id)
+                if existing.pre_trigger_snapshot_id is not None else None
+            )
+            triggered_at = existing.triggered_at
+            canonical_target = float(existing.target_balance)
+        else:
+            transition_id = int(transition.id)
+        self._set_eval_pending_gate(strategy)
         log.warning(
-            "eval_profit_take_triggered: strategy_id=%d account_id=%d "
+            "eval_profit_take_triggered: transition_id=%d strategy_id=%d account_id=%d "
             "net_liq=%.2f target_balance=%.2f instrument=%s",
-            strategy.id, real_eval_account_id, new_balance, target_balance,
+            transition_id,
+            strategy.id,
+            real_eval_account_id,
+            trigger_net_liq,
+            buffered_target,
             ct_instrument,
         )
 
@@ -8033,7 +9020,52 @@ class StrategyExecutor:
                 )
                 flatten_success = True
 
-            if flatten_success:
+            if not flatten_success:
+                with get_db() as db:
+                    db.execute(
+                        text(
+                            """
+                            UPDATE eval_auto_transitions
+                               SET state = 'flatten_failed',
+                                   failure_reason = 'broker_flatten_not_confirmed',
+                                   completed_at = NOW(), updated_at = NOW()
+                             WHERE id = :transition_id AND state = 'flattening'
+                            """
+                        ),
+                        {"transition_id": transition_id},
+                    )
+                self._clear_eval_pending_gate(strategy)
+                log.error(
+                    "eval_profit_take_flatten_failed: strategy_id=%d instrument=%s - ORPHANED POSITION",
+                    strategy.id,
+                    ct_instrument,
+                )
+                self._quarantine_orphan(strategy, ct_instrument)
+                await self._notify_flatten_failure(strategy, ct_instrument)
+                return
+
+            # Broker flatness is the safety boundary. Persist it before local
+            # bookkeeping so a bar/state-write failure cannot reopen the sim
+            # master without a settled-cash verdict.
+            with get_db() as db:
+                promoted = db.execute(
+                    text(
+                        """
+                        UPDATE eval_auto_transitions
+                           SET state = 'awaiting_settlement',
+                               flatten_confirmed_at = NOW(), updated_at = NOW()
+                         WHERE id = :transition_id AND state = 'flattening'
+                     RETURNING flatten_confirmed_at
+                        """
+                    ),
+                    {"transition_id": transition_id},
+                ).fetchone()
+            if promoted is None or promoted.flatten_confirmed_at is None:
+                raise RuntimeError(
+                    f"transition {transition_id} lost flattening ownership"
+                )
+
+            try:
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
                 if exit_price > 0:
@@ -8042,115 +9074,76 @@ class StrategyExecutor:
                 strategy._last_entry_bar_time = None
                 self._save_strategy_state(strategy)
 
-                try:
-                    with get_db() as db:
-                        mark_result = db.execute(
-                            mark_eval_passed_query,
-                            {
-                                "account_id": real_eval_account_id,
-                                "new_balance": round(new_balance, 2),
-                            },
-                        )
-                        mark_rowcount = mark_result.rowcount
-                        if mark_rowcount != 1:
-                            log.error(
-                                "eval_profit_take_mark_rowcount_mismatch: "
-                                "strategy_id=%d account_id=%d rowcount=%s "
-                                "net_liq=%.2f",
-                                strategy.id, real_eval_account_id,
-                                mark_rowcount, new_balance,
-                            )
-                            mismatch_msg = (
-                                "<b>Ralph Eval Take Mark Mismatch</b>\n\n"
-                                f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
-                                f"Account: {strategy.broker_account_name}\n"
-                                f"Prop account id: {real_eval_account_id}\n"
-                                f"Rowcount: {mark_rowcount}\n"
-                                "Flatten is confirmed, but eval_passed was not marked."
-                            )
-                            if _should_alert_for_strategy(strategy):
-                                await audited_send(
-                                    self._send_telegram(mismatch_msg),
-                                    alert_type="eval_take_mark_mismatch",
-                                    subject_id=str(strategy.id),
-                                    severity=SEVERITY_CRITICAL,
-                                    message=mismatch_msg,
-                                )
-                            else:
-                                record_fire(
-                                    "eval_take_mark_mismatch", str(strategy.id),
-                                    severity=SEVERITY_CRITICAL,
-                                    delivery_action=ACTION_DROP, delivered=False,
-                                )
-                            return
-                        db.execute(
-                            disable_strategy_query, {"strategy_id": strategy.id}
-                        )
-                except SQLAlchemyError as exc:
-                    log.error(
-                        "eval_profit_take_mark_failed: strategy_id=%d "
-                        "account_id=%d net_liq=%.2f error=%s",
-                        strategy.id, real_eval_account_id, new_balance, str(exc),
-                    )
-                    db_failure_msg = (
-                        "<b>Ralph Eval Take DB Failure</b>\n\n"
-                        f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
-                        f"Account: {strategy.broker_account_name}\n"
-                        f"Prop account id: {real_eval_account_id}\n"
-                        f"Net-liq estimate: ${new_balance:,.2f}\n"
-                        "Flatten is confirmed, but DB mark/disable rolled back."
-                    )
-                    if _should_alert_for_strategy(strategy):
-                        await audited_send(
-                            self._send_telegram(db_failure_msg),
-                            alert_type="eval_take_db_failure",
-                            subject_id=str(strategy.id),
-                            severity=SEVERITY_CRITICAL,
-                            message=db_failure_msg,
-                        )
-                    else:
-                        record_fire(
-                            "eval_take_db_failure", str(strategy.id),
-                            severity=SEVERITY_CRITICAL,
-                            delivery_action=ACTION_DROP, delivered=False,
-                        )
-                    return
+            except Exception as exc:  # noqa: BLE001 — broker is flat; keep gate closed
+                log.exception(
+                    "eval_profit_take_local_close_failed: transition_id=%d "
+                    "strategy_id=%d error=%s — awaiting settlement remains active",
+                    transition_id,
+                    strategy.id,
+                    exc,
+                )
 
-                log.warning(
-                    "eval_profit_take_marked_passed: strategy_id=%d "
-                    "account_id=%d net_liq=%.2f target_balance=%.2f",
-                    strategy.id, real_eval_account_id, new_balance, target_balance,
-                )
-                taken_msg = (
-                    "<b>Ralph Eval Profit Target Taken</b>\n\n"
-                    f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
-                    f"Account: {strategy.broker_account_name}\n"
-                    f"Prop account id: {real_eval_account_id}\n"
-                    f"Net-liq estimate: ${new_balance:,.2f}\n"
-                    f"Target+buffer: ${target_balance:,.2f}\n"
-                    "Position flattened, strategy disabled, eval marked passed."
-                )
-                if _should_alert_for_strategy(strategy):
-                    await audited_send(
-                        self._send_telegram(taken_msg),
-                        alert_type="eval_profit_target_taken",
-                        subject_id=str(strategy.id),
-                        severity=SEVERITY_INFO,
-                        message=taken_msg,
-                    )
-                else:
-                    record_fire(
-                        "eval_profit_target_taken", str(strategy.id),
-                        severity=SEVERITY_INFO,
-                        delivery_action=ACTION_DROP, delivered=False,
-                    )
+            self._start_eval_settlement_confirmation(
+                strategy,
+                transition_id,
+                pre_snapshot_id,
+                promoted.flatten_confirmed_at,
+                canonical_target,
+            )
+            log.warning(
+                "eval_profit_take_flattened_awaiting_settlement: transition_id=%d "
+                "strategy_id=%d account_id=%d net_liq=%.2f canonical_target=%.2f",
+                transition_id,
+                strategy.id,
+                real_eval_account_id,
+                trigger_net_liq,
+                canonical_target,
+            )
+            eval_protective_flatten_msg = (
+                "<b>Ralph Eval Protective Flatten</b>\n\n"
+                f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
+                f"Account: {real_account_name}\n"
+                f"Prop account id: {real_eval_account_id}\n"
+                f"Trigger net-liq estimate: ${trigger_net_liq:,.2f}\n"
+                f"Canonical target: ${canonical_target:,.2f}\n"
+                "Position flattened; awaiting a newer settled CashValue before graduation."
+            )
+            if _should_alert_for_strategy(strategy):
+                eval_protective_delivered = await self._send_telegram(eval_protective_flatten_msg)
             else:
-                log.error(
-                    "eval_profit_take_flatten_failed: strategy_id=%d instrument=%s - ORPHANED POSITION",
-                    strategy.id, ct_instrument,
+                eval_protective_delivered = False
+            record_fire(
+                "eval_protective_flatten", str(strategy.id),
+                severity=SEVERITY_WARNING,
+                delivery_action=ACTION_IMMEDIATE,
+                delivered=eval_protective_delivered,
+                message=eval_protective_flatten_msg,
+            )
+        except Exception as exc:  # noqa: BLE001 — persist failure, never fake a pass
+            with get_db() as db:
+                failed = db.execute(
+                    text(
+                        """
+                        UPDATE eval_auto_transitions
+                           SET state = 'flatten_failed', failure_reason = :reason,
+                               completed_at = NOW(), updated_at = NOW()
+                         WHERE id = :transition_id AND state = 'flattening'
+                        """
+                    ),
+                    {"transition_id": transition_id, "reason": str(exc)[:1000]},
                 )
-                self._quarantine_orphan(strategy, ct_instrument)
-                await self._notify_flatten_failure(strategy, ct_instrument)
+            if failed.rowcount == 1:
+                self._clear_eval_pending_gate(strategy)
+
+            else:
+                log.critical(
+                    "eval_profit_take_post_flatten_failure: transition_id=%d "
+                    "strategy_id=%d error=%s — durable settlement gate retained",
+                    transition_id,
+                    strategy.id,
+                    exc,
+                )
+            raise
         finally:
             self._flatten_pending.discard(strategy.id)
 
@@ -13321,6 +14314,9 @@ class StrategyExecutor:
         # an active orphan_quarantined_at flag, so auto-recovery resumes
         # instead of waiting permanently for the next quarantine event.
         self._hydrate_recovery_tasks_on_startup()
+        # #1580: restore protective-take pending gates from the durable ledger
+        # before the first strategy tick can evaluate a fresh entry.
+        self._hydrate_eval_settlement_tasks_on_startup()
 
         # V4.1.34 (issue #195): warn-loud if any prop_farm_accounts.account_name
         # in a loaded strategy's follower_accounts doesn't match a real
@@ -13647,12 +14643,11 @@ class StrategyExecutor:
                 _eval_pass_buffer = get_settings().ralph_eval_pass_buffer
 
                 for strategy in self.strategies:
-                    # #516: real-time eval profit-target take. Fires BEFORE the
-                    # session/risk gates: when an EVAL account's live net-liq
-                    # crosses target+buffer and the balance is fresh, flatten
-                    # the open position to realize the win, then disable and
-                    # mark eval_passed. The eval_threshold_monitor cron remains
-                    # the settled-cash backstop.
+                    # #516/#1580: realtime protective take. A fresh buffered
+                    # net-liq may flatten the open position, but it never graduates
+                    # the eval. The account-scoped entry gate stays closed until a
+                    # newer post-flatten CashValue is below target (release) or the
+                    # settled-cash monitor atomically records the pass.
                     if strategy.current_position != 0 and self._eval_profit_target_reached(
                         strategy,
                         now=datetime.utcnow(),
@@ -13715,6 +14710,17 @@ class StrategyExecutor:
                             finally:
                                 self._flatten_pending.discard(strategy.id)
                         _dbg_session_blocked += 1
+                        continue
+
+                    # #1580: an eval protective take is account-scoped. Every seat
+                    # on the sim master stays entry-blocked until post-flatten cash
+                    # reaches a terminal transition state.
+                    if (
+                        strategy.id in self._eval_pass_pending
+                        or strategy.sim_account_id in self._eval_pending_sim_accounts
+                    ):
+                        _dbg_risk_blocked += 1
+                        _dbg_risk_reasons[strategy.id] = "eval_settlement_pending"
                         continue
 
                     # V4.1.16: Orphan-quarantine gate. Tracked separately from
@@ -13941,6 +14947,11 @@ class StrategyExecutor:
                         if _stale_tick_block == "stale_tick_suspect":
                             _dbg_risk_blocked += 1
                             _dbg_risk_reasons[strategy.id] = "stale_tick_suspect"
+                            continue
+                        if not self._canonical_feed_entry_allowed(strategy):
+                            _dbg_risk_blocked += 1
+                            _dbg_risk_reasons[strategy.id] = "canonical_feed_unproven"
+                            self._record_canonical_feed_risk_block(strategy)
                             continue
                         _dbg_signal_found += 1
                         # #407: defer dispatch — collect now, fire together below.
@@ -14614,6 +15625,10 @@ class StrategyExecutor:
                     await self._check_stale_ticks()
                 except Exception as e:
                     log.error("stale_tick_check_error: %s", str(e))
+                try:
+                    await self._refresh_canonical_feed_health()
+                except Exception as e:
+                    log.error("canonical_feed_health_watchdog_failed: %s", str(e))
 
                 # V4.1.10: Stuck-reconnect detection and alerting.
                 # The IBKRFeed's own self-healing (auto-restart gateway at 5
@@ -14669,6 +15684,8 @@ class StrategyExecutor:
             self._feed_recovery_task.cancel()
         if self._md_feed_task:
             self._md_feed_task.cancel()
+        for task in getattr(self, "_eval_settlement_tasks", {}).values():
+            task.cancel()
         if self.ct_client:
             await self.ct_client.close()
         await self.client.close()

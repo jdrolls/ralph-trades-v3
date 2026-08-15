@@ -42,8 +42,23 @@ def test_required_fields_pin():
 def test_insert_targets_nt_tick_heartbeats():
     sql = _server.HEARTBEAT_INSERT_SQL
     assert "nt_tick_heartbeats" in sql
-    for col in ("instrument", "last_tick_utc", "tick_count", "source", "raw_json"):
+    for col in ("instrument", "last_tick_utc", "tick_count", "source", "provider", "raw_json"):
         assert col in sql
+
+
+def test_insert_sql_includes_provider_column():
+    # Issue #1590 ISC-18: the INSERT must carry the provider column so
+    # heartbeat evidence identifies the data source (IBKR, Rithmic, etc.).
+    sql = _server.HEARTBEAT_INSERT_SQL
+    assert "provider" in sql
+
+
+def test_handler_extracts_provider():
+    # Issue #1590 ISC-18: the handler must extract the provider field from
+    # the payload (optional — backward compat with older addon versions).
+    import inspect
+    src = inspect.getsource(_server.Handler._handle_tick_heartbeat)
+    assert "provider" in src
 
 
 def test_handler_routes_tick_heartbeat():
@@ -53,3 +68,197 @@ def test_handler_routes_tick_heartbeat():
     src = inspect.getsource(_server.Handler.do_POST)
     assert "/tick_heartbeat" in src
     assert "_handle_tick_heartbeat" in src
+
+
+# ── Issue #1590 ISC-18: C# ResolveProvider source-contract tests ──────────
+
+_CS_PATH = Path(__file__).resolve().parents[2] / "services" / "nt-webhook" / "RalphTickHeartbeatExporter.cs"
+if not _CS_PATH.exists():
+    pytest.skip("RalphTickHeartbeatExporter.cs not present", allow_module_level=True)
+
+_CS = _CS_PATH.read_text()
+
+
+def test_restart_safe_subscriptions_coexist_with_provider_owner_attribution():
+    # Issue #1590 must retain the deployed restart protections: fixed startup
+    # seeds and per-account order/position snapshots. These checks live next to
+    # provider-owner attribution so a future attribution-only replacement cannot
+    # silently remove the liveness protections.
+    expected_seeds = (
+        "ES SEP26", "GC DEC26", "HG SEP26", "M2K SEP26",
+        "MCL SEP26", "MGC DEC26", "MNQ SEP26", "MYM SEP26",
+        "NG SEP26", "NQ SEP26", "PL OCT26", "RTY SEP26",
+        "SI SEP26", "UB SEP26", "YM SEP26", "ZB SEP26",
+    )
+    seed_start = _CS.index("private static readonly string[] SEED_INSTRUMENTS")
+    seed_end = _CS.index("private HttpClient", seed_start)
+    seeds = _CS[seed_start:seed_end]
+    actual_seeds = tuple(
+        line.strip().strip('",')
+        for line in seeds.splitlines()
+        if line.strip().startswith('"')
+    )
+    assert actual_seeds == expected_seeds
+    for retired_seed in ("GC AUG26", "MGC AUG26", "MES SEP26"):
+        assert retired_seed not in actual_seeds
+
+    active_start = _CS.index("else if (State == State.Active)")
+    active_end = _CS.index("else if (State == State.Terminated)", active_start)
+    active = _CS[active_start:active_end]
+    assert "foreach (Account acct in Account.All)" in active
+    assert "TrySubscribeAccount(acct);" in active
+    assert "DiscoverExistingAccountInstruments(acct);" in active
+
+    status_start = _CS.index("private void OnAccountStatusUpdate")
+    status_end = _CS.index("private void DiscoverExistingAccountInstruments", status_start)
+    status = _CS[status_start:status_end]
+    assert "TrySubscribeAccount(e.Account);" in status
+    assert "DiscoverExistingAccountInstruments(e.Account);" in status
+
+    snapshot_start = _CS.index("private void DiscoverExistingAccountInstruments")
+    snapshot_end = _CS.index("private void TrySubscribeAccount", snapshot_start)
+    snapshot = _CS[snapshot_start:snapshot_end]
+    assert "lock (acct.Orders)" in snapshot
+    assert "foreach (Order order in acct.Orders)" in snapshot
+    assert "TrySubscribeInstrument(order.Instrument);" in snapshot
+    assert "ACCOUNT_ORDER_SNAPSHOT_FAILED" in snapshot
+    assert "lock (acct.Positions)" in snapshot
+    assert "foreach (Position position in acct.Positions)" in snapshot
+    assert "TrySubscribeInstrument(position.Instrument);" in snapshot
+    assert "ACCOUNT_POSITION_SNAPSHOT_FAILED" in snapshot
+    assert snapshot.count("catch (Exception ex)") == 2
+    assert "orderInstrumentCount > 0 || positionInstrumentCount > 0" in snapshot
+    assert "ACCOUNT_SNAPSHOT_DISCOVERED" in snapshot
+
+    # The restart protections and #1590's owner-attribution payload must ship
+    # together rather than replacing one another.
+    assert "string provider = ResolveProvider(full);" in _CS
+    assert '["provider"]      = provider' in _CS
+    assert "GetMarketDataStreams" in _CS
+    assert "conn.Options.Provider" in _CS
+
+
+def test_resolve_provider_uses_reflection_for_market_data_streams():
+    # The new ResolveProvider must use reflection to inspect the non-public
+    # per-connection MarketDataStreams dictionary (NT 8.1.8.1), never the
+    # first connection name. The old naive implementation returned conn.Name.
+    assert "GetMarketDataStreams" in _CS
+    assert "MarketDataStreams" in _CS
+    assert "BindingFlags.NonPublic" in _CS
+    assert "Connection.Connections" in _CS
+    assert "conn.Options.Provider" in _CS
+    # The old first-connection fallback is gone.
+    assert "conn.Name" not in _CS.split("ProviderLabel")[0] if "ProviderLabel" in _CS else True
+
+
+def test_resolve_provider_uses_provider_enum_not_connection_name():
+    # Attribution must use Connection.Options.Provider (the provider enum),
+    # never the connection Name (a connection named "IBKR" configured for a
+    # different provider must NOT report IBKR).
+    assert "conn.Options.Provider" in _CS
+    assert "ProviderLabel" in _CS
+    assert "Provider.InteractiveBrokers" in _CS
+
+
+def test_ibkr_is_exact_string_for_interactive_brokers():
+    # ProviderLabel must return the exact string "IBKR" for
+    # Provider.InteractiveBrokers, and provider.ToString() for others.
+    assert "IBKR" in _CS
+    assert "Provider.InteractiveBrokers" in _CS
+    # The return line of ProviderLabel is: return provider == Provider.InteractiveBrokers ? "IBKR" : provider.ToString();
+    assert "? \"IBKR\" :" in _CS or '? "IBKR" :' in _CS
+
+
+def test_resolve_provider_returns_unknown_on_reflection_failure():
+    # When reflection fails (missing field, malformed dictionary, or exception)
+    # the method must return "unknown".
+    assert 'return "unknown"' in _CS
+    assert "RESOLVE_PROVIDER_REFLECTION_FAILED" in _CS
+    assert "RESOLVE_PROVIDER_FAILED" in _CS
+
+
+def test_resolve_provider_returns_unknown_on_ambiguity():
+    # When multiple providers own the same instrument, return "unknown" and
+    # log the ambiguity.
+    assert "RESOLVE_PROVIDER_AMBIGUOUS" in _CS
+    assert "owners.Count > 1" in _CS or "owners.Count -gt 1" in _CS
+
+
+def test_resolve_provider_returns_unknown_on_unattributed():
+    # When no connection owns the instrument's market-data stream, return
+    # "unknown" and log.
+    assert "RESOLVE_PROVIDER_UNATTRIBUTED" in _CS
+    assert "owners.Count == 0" in _CS or "owners.Count -eq 0" in _CS or "no connection owns" in _CS
+
+
+def test_resolve_provider_uses_instrument_full_name_matching():
+    # The stream owner check must match exact Instrument.FullName.
+    assert "IsInstrumentMatch" in _CS
+    assert "inst.FullName" in _CS or "innerInst.FullName" in _CS
+    assert "instrumentFullName" in _CS
+
+
+def test_resolve_provider_checks_key_and_value_in_dictionary_entry():
+    # ConnectionOwnsInstrument must check both the Key and Value of each
+    # dictionary entry (defensive against different NT build shapes).
+    assert "entryType.GetProperty" in _CS
+    assert "KeyValuePair" in _CS
+    assert "IsInstrumentMatch(key" in _CS
+    assert "IsInstrumentMatch(value" in _CS
+
+
+def test_resolve_provider_no_first_connection_fallback():
+    # The old naive ResolveProvider returned the first connection name. The
+    # new one must NOT have a fallback to first-connected-connection-name.
+    # Ensure no iteration body returns conn.Name.
+    assert "conn.Name" not in _CS.split("ConnectionOwnsInstrument")[0]
+
+
+def test_resolve_provider_logs_all_failure_cases():
+    # Unattributed, ambiguous, and reflection-failure cases must all produce
+    # distinct log messages for operator grep-ability.
+    assert "RESOLVE_PROVIDER_UNATTRIBUTED" in _CS
+    assert "RESOLVE_PROVIDER_AMBIGUOUS" in _CS
+    assert "RESOLVE_PROVIDER_REFLECTION_FAILED" in _CS
+    assert "RESOLVE_PROVIDER_FAILED" in _CS
+
+
+def test_addon_version_bumped():
+    # Must be bumped for the new code.
+    assert "v2026-08-14-issue1590" in _CS
+
+
+def test_key_value_pair_enumeration_uses_reflection():
+    # The dictionary enumeration must use typeof(KeyValuePair<,>)
+    # generic type definition for safe reflection.
+    assert "typeof(KeyValuePair<,>)" in _CS
+    assert "GetGenericTypeDefinition" in _CS
+
+
+def test_reflection_shape_errors_fail_closed_even_when_another_owner_matches():
+    # A missing/invalid MarketDataStreams member on any candidate connection
+    # makes the whole attribution unknown rather than trusting a partial scan.
+    assert "TryGetMarketDataStreams" in _CS
+    assert "reflectionError = true" in _CS
+    assert "if (reflectionFailed)" in _CS
+    assert "RESOLVE_PROVIDER_REFLECTION_FAILED" in _CS
+
+
+def test_every_eligible_heartbeat_schedules_a_post_without_backpressure_drops():
+    # Every row with a liveness clock must schedule PostHeartbeatAsync. The
+    # bounded current fleet and HttpClient timeout bound each request; dropping
+    # rows based on transient in-flight posts deterministically starves rows
+    # later in the dictionary iteration order.
+    fire_start = _CS.index("private void FireHeartbeats()")
+    fire_end = _CS.index("private string ResolveProvider", fire_start)
+    fire = _CS[fire_start:fire_end]
+
+    assert "if (st.LastTickUtc == DateTime.MinValue)" in fire
+    assert "Task.Run(async () =>" in fire
+    assert "await PostHeartbeatAsync(payload, full, startMs).ConfigureAwait(false);" in fire
+    assert "posted++;" in fire
+    assert "SemaphoreSlim" not in _CS
+    assert "_postSlots" not in _CS
+    assert "HEARTBEAT_DROPPED_BACKPRESSURE" not in _CS
+    assert "using (var content = new StringContent" in _CS
+    assert "using (var response = await _http.PostAsync" in _CS

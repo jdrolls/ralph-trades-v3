@@ -5654,6 +5654,55 @@ ALTER SEQUENCE public.nt_rejection_events_id_seq OWNED BY public.nt_rejection_ev
 
 
 --
+-- Name: canonical_feed_health_state; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.canonical_feed_health_state (
+    singleton boolean DEFAULT true NOT NULL,
+    maintenance_mode boolean DEFAULT true NOT NULL,
+    healthy_streak integer DEFAULT 0 NOT NULL,
+    last_blocked_at timestamp with time zone,
+    last_recovered_at timestamp with time zone,
+    last_transition text,
+    ralph_ibkr_reference_at timestamp with time zone,
+    nt_heartbeat_at timestamp with time zone,
+    nt_last_tick_at timestamp with time zone,
+    fixed_delay_observed_at timestamp with time zone,
+    certification_observed_at timestamp with time zone,
+    reasons jsonb DEFAULT '[]'::jsonb NOT NULL,
+    predicate_evidence jsonb DEFAULT '{}'::jsonb NOT NULL,
+    evaluated_at timestamp with time zone,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT canonical_feed_health_state_pkey PRIMARY KEY (singleton),
+    CONSTRAINT canonical_feed_health_state_singleton_check CHECK (singleton),
+    CONSTRAINT canonical_feed_health_state_healthy_streak_check CHECK (healthy_streak >= 0),
+    CONSTRAINT canonical_feed_health_state_transition_check CHECK ((last_transition IS NULL) OR (last_transition = ANY (ARRAY['blocked'::text, 'recovered'::text]))),
+    CONSTRAINT canonical_feed_health_state_reasons_check CHECK (jsonb_typeof(reasons) = 'array'::text),
+    CONSTRAINT canonical_feed_health_state_evidence_check CHECK (jsonb_typeof(predicate_evidence) = 'object'::text)
+);
+
+-- Name: canonical_contract_certifications; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.canonical_contract_certifications (
+    id bigint NOT NULL,
+    live_strategy_id integer NOT NULL,
+    contract_symbol text NOT NULL,
+    status text NOT NULL,
+    certified_at timestamp with time zone NOT NULL,
+    evidence jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT canonical_contract_certifications_pkey PRIMARY KEY (id),
+    CONSTRAINT canonical_contract_certifications_contract_check CHECK (btrim(contract_symbol) <> ''::text),
+    CONSTRAINT canonical_contract_certifications_status_check CHECK (status = ANY (ARRAY['pass'::text, 'fail'::text])),
+    CONSTRAINT canonical_contract_certifications_evidence_check CHECK (jsonb_typeof(evidence) = 'object'::text)
+);
+
+CREATE SEQUENCE public.canonical_contract_certifications_id_seq START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1;
+ALTER SEQUENCE public.canonical_contract_certifications_id_seq OWNED BY public.canonical_contract_certifications.id;
+ALTER TABLE ONLY public.canonical_contract_certifications ALTER COLUMN id SET DEFAULT nextval('public.canonical_contract_certifications_id_seq'::regclass);
+CREATE INDEX idx_canonical_contract_certifications_latest ON public.canonical_contract_certifications USING btree (live_strategy_id, contract_symbol, certified_at DESC, id DESC);
+
 -- Name: nt_tick_heartbeats; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5663,6 +5712,7 @@ CREATE TABLE public.nt_tick_heartbeats (
     last_tick_utc timestamp with time zone NOT NULL,
     tick_count bigint,
     source character varying(40),
+    provider character varying(40),
     raw_json jsonb,
     received_at timestamp with time zone DEFAULT now() NOT NULL
 );

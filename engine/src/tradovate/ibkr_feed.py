@@ -50,6 +50,9 @@ MAX_BARS_PER_INSTRUMENT = 5000
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 4001
 DEFAULT_CLIENT_ID = 10  # Avoid conflict with other IB connections
+# Issue #1590 ISC-12: DEFAULT_CLIENT_ID=10 is Ralph's client ID.
+# NinjaTrader's IBKR connection should use a distinct client ID (e.g. 20)
+# so both can connect to the same IB Gateway simultaneously.
 
 # Reconnect backoff
 INITIAL_RECONNECT_DELAY = 2.0

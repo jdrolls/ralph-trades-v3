@@ -58,6 +58,9 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOCAL_REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
 # ---- Configuration ---------------------------------------------------------
 # Tilde is intentionally NOT expanded locally — it must reach the remote box
 # unexpanded so $HOME resolves there (same as check-deploy-parity.sh's REPO_DORA).
@@ -459,7 +462,7 @@ restart_ralph_live() {
 # the target service tokens (space-sep) / "docs-only" / "none". Pure (no git):
 # unit-testable with a synthetic file list.
 classify_paths() {
-  local want_dashboard=0 want_api=0 want_live=0 want_engine=0 want_sync=0 want_units=0 non_doc=0 seen=0
+  local want_dashboard=0 want_api=0 want_webhook=0 want_live=0 want_engine=0 want_sync=0 want_units=0 non_doc=0 seen=0
   local f
   while IFS= read -r f; do
     [ -z "$f" ] && continue
@@ -473,6 +476,8 @@ classify_paths() {
                    want_sync=1;      non_doc=1 ;;
       dashboard/*) want_dashboard=1; non_doc=1 ;;
       api/*)       want_api=1;       non_doc=1 ;;
+      services/nt-webhook/*)
+                   want_webhook=1;   non_doc=1 ;;
       engine/src/live/*|engine/src/crosstrade/*|engine/src/tradovate/*)
                    want_live=1;      non_doc=1 ;;
       engine/*)    want_engine=1;    non_doc=1 ;;
@@ -493,6 +498,7 @@ classify_paths() {
   local out=""
   [ "$want_dashboard" -eq 1 ] && out+=" ralph-dashboard"
   [ "$want_api" -eq 1 ]       && out+=" ralph-api"
+  [ "$want_webhook" -eq 1 ]   && out+=" ralph-nt-webhook"
   [ "$want_live" -eq 1 ]      && out+=" ralph-live"
   [ "$want_engine" -eq 1 ]    && out+=" ralph-engine"
   [ "$want_sync" -eq 1 ]      && out+=" code-sync"
@@ -736,7 +742,7 @@ install_and_verify_systemd_unit() {
   case "$enable_mode" in
     none) ;;
     now)
-      remote+="; [ -f \"\$repo_timer\" ] && [ -f \"\$installed_timer\" ] || exit 1; systemctl --user enable --now \"\$unit.timer\" || exit 1; [ \"\$(systemctl --user is-enabled \"\$unit.timer\")\" = enabled ] || exit 1; [ \"\$(systemctl --user is-active \"\$unit.timer\")\" = active ] || exit 1"
+      remote+="; [ -f \"\$repo_timer\" ] && [ -f \"\$installed_timer\" ] || exit 1; if [ \"\$unit\" = ralph-incident-observer ]; then if [ -f \"\$repo/engine/.env\" ]; then set -a; . \"\$repo/engine/.env\" || exit 1; set +a; fi; \"\$repo/engine/.venv/bin/python\" \"\$repo/scripts/incident_observer_preflight.py\" || exit 1; fi; systemctl --user enable --now \"\$unit.timer\" || exit 1; [ \"\$(systemctl --user is-enabled \"\$unit.timer\")\" = enabled ] || exit 1; [ \"\$(systemctl --user is-active \"\$unit.timer\")\" = active ] || exit 1"
       ;;
     schedule)
       remote+="; [ -f \"\$repo_timer\" ] && [ -f \"\$installed_timer\" ] || exit 1; systemctl --user enable \"\$unit.timer\" || exit 1; [ \"\$(systemctl --user is-enabled \"\$unit.timer\")\" = enabled ] || exit 1"
@@ -766,7 +772,7 @@ install_and_verify_systemd_unit() {
 # are installed by hand with sudo at system scope. Unknown units install on both
 # boxes but are intentionally not enabled, so an omitted manifest row remains a fail-closed deploy error.
 deploy_systemd_units() {
-  local units live_timers discovery_timers ec=0 unit file name processed="" class enable_mode nw units_failed=0 manifest_box live_listed discovery_listed
+  local units live_timers discovery_timers ec=0 unit file name processed="" class enable_mode nw units_failed=0 manifest_box live_listed discovery_listed has_timer
   units="$(changed_unit_files "$MERGE_SHA")" || ec=$?
   if [ "$ec" -ne 0 ]; then log "✗ [systemd-units] cannot derive changed unit files"; return 1; fi
   [ -n "$units" ] || { log "= [systemd-units] no changed timer/service files"; return 0; }
@@ -788,12 +794,43 @@ deploy_systemd_units() {
     live_listed=0; discovery_listed=0
     timer_list_contains "$name" "$live_timers" && live_listed=1
     timer_list_contains "$name" "$discovery_timers" && discovery_listed=1
+    has_timer=0
+    [ -f "$LOCAL_REPO_ROOT/scripts/systemd/$name.timer" ] && has_timer=1
 
     if [ -z "$manifest_box" ]; then
       log "✗ [systemd-units] $name not registered in scripts/systemd/UNITS_MANIFEST.tsv (no owning box) — installed but NOT enabled; add a manifest row + redeploy"
       install_and_verify_systemd_unit "$LIVE_HOST" "$name" none || return 1
       install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" none || return 1
       units_failed=1
+      continue
+    fi
+
+    # A manifest-owned timer-less service is install-only on its owning user
+    # manager. Smoke-audit classifies timers, so requiring SAFE/HEAVY/DENY for an
+    # OnFailure= handler would make the deploy rail reject a valid service before
+    # its sibling timer can activate. A service with a sibling timer is processed
+    # under the timer's shared basename and still follows the timer path below.
+    if [ "$has_timer" -eq 0 ] && [ "$file" = "$name.service" ]; then
+      if [ "$live_listed" -eq 1 ] || [ "$discovery_listed" -eq 1 ]; then
+        log "✗ [systemd-units] timer-less service ownership contradiction: $name is classified by smoke-audit"
+        return 1
+      fi
+      case "$manifest_box" in
+        live) install_and_verify_systemd_unit "$LIVE_HOST" "$name" none || return 1 ;;
+        discovery) install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" none || return 1 ;;
+        both)
+          install_and_verify_systemd_unit "$LIVE_HOST" "$name" none || return 1
+          install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" none || return 1
+          ;;
+        none)
+          install_and_verify_systemd_unit "$LIVE_HOST" "$name" none || return 1
+          install_and_verify_systemd_unit "$DISCOVERY_HOST" "$name" none || return 1
+          ;;
+        system:live|system:discovery)
+          log "= [systemd-units] $name is manifest $manifest_box — SYSTEM-scope unit lives in /etc/systemd/system and is installed by hand with sudo; the user-unit rail skips it (#1421)"
+          ;;
+        *) log "✗ [systemd-units] $name has invalid manifest box: $manifest_box"; return 1 ;;
+      esac
       continue
     fi
 
@@ -983,6 +1020,37 @@ deploy_web_service() {
   return 0
 }
 
+# deploy_nt_webhook — snapshot/fill ingestion on ralph-live. The stdlib server
+# is a persistent process, so code-sync without restart leaves stale handlers.
+deploy_nt_webhook() {
+  local service="ralph-nt-webhook" activation_sha ec=0
+  record_touched_service "$service"
+  PRIOR_SHA=""
+  if ! pull_and_assert "$LIVE_HOST"; then
+    [ -n "$PRIOR_SHA" ] && rollback_box "$LIVE_HOST" "$PRIOR_SHA"
+    return 1
+  fi
+  activation_sha="$(probe_remote_head "$LIVE_HOST")" || return 1
+  box_ssh "$LIVE_HOST" "systemctl --user restart $service" || ec=$?
+  if [ "$ec" -ne 0 ]; then
+    log "✗ [$service] restart failed — rolling back"
+    rollback_box "$LIVE_HOST" "$PRIOR_SHA"
+    return 1
+  fi
+  if ! verify_web_service "$LIVE_HOST" "$service" "localhost:8900/health"; then
+    log "✗ [$service] verification failed — rolling back + restarting prior"
+    rollback_box "$LIVE_HOST" "$PRIOR_SHA" || return 1
+    box_ssh "$LIVE_HOST" "systemctl --user restart $service" || return 1
+    return 1
+  fi
+  record_service_artifact_state "$service" "$LIVE_HOST" user restart "$activation_sha" || {
+    log "✗ [$service] could not record process-bound artifact state"
+    return 1
+  }
+  log "✓ [$service] restarted + verified"
+  return 0
+}
+
 # deploy_engine — discovery engine on ralph-discovery. Pull + SHA-assert, then
 # restart ralph-engine so new code loads promptly. Safe anytime post-dora-split
 # (discovery is on its own box — zero money-path impact; #1050). If
@@ -1108,6 +1176,9 @@ print_plan() {
       ralph-dashboard|ralph-api)
         log "  [$svc] would: box_git $LIVE_HOST fetch+pull --ff-only; assert HEAD==$MERGE_SHA;"
         log "         run_service_deploy $LIVE_HOST scripts/deploy-${svc#ralph-}.sh; verify is-active+health+journal" ;;
+      ralph-nt-webhook)
+        log "  [ralph-nt-webhook] would: box_git $LIVE_HOST fetch+pull --ff-only; assert HEAD==$MERGE_SHA;"
+        log "         restart user service; verify is-active + localhost:8900/health + journal" ;;
       ralph-engine)
         log "  [ralph-engine] would: box_git $DISCOVERY_HOST fetch+pull --ff-only; assert HEAD==$MERGE_SHA;"
         log "         restart ralph-engine (safe anytime post-dora-split; reconciler re-corrects if ever paused)" ;;
@@ -1141,6 +1212,7 @@ deploy_services() {
   for svc in $services; do
     case "$svc" in
       ralph-api|ralph-dashboard) deploy_web_service "$svc" || failed=1 ;;
+      ralph-nt-webhook)          deploy_nt_webhook          || failed=1 ;;
       ralph-engine)              deploy_engine       || failed=1 ;;
       ralph-live)                deploy_live         || failed=1 ;;
       code-sync)                 deploy_code_sync    || failed=1 ;;

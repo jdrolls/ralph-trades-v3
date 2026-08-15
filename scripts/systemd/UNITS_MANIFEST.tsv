@@ -15,6 +15,10 @@ ralph-sunday-ibkr-backfill.timer	live	365-day full-universe cache re-baseline, S
 ralph-copy-path-canary.timer	none	ships inert by design (#1268); armed manually only
 ralph-repeat-alert-killer.timer	none	ships inert by design (#1311); needs a reviewed dry-run against >=7d of real alert_fires before arming
 ralph-critical-alert-promoter.timer	none	ships inert by design (#1312); defers to #1311's precedent, armed only after #1311's live week
+ralph-incident-observer.timer	live	#1584 monitoring-only, idempotent alert-ledger projection; schema verified before timer activation
+ralph-incident-observer-onfailure@.service	live	#1584 timer-less OnFailure notification handler for the live incident observer; installed but never independently enabled
+ralph-incident-responder.timer	discovery	#1614 monitoring-only responder/control plane: trusted intake, containment, leases; no remediation authority
+ralph-incident-responder-onfailure@.service	discovery	#1584 monitoring-only responder OnFailure handler; install-only, never independently enabled
 ralph-schema-snapshot-refresh.timer	live	weekly schema column+function drift detector and migration-applied assertion, Sun 04:00 UTC (#263, #1303)
 ralph-payout-eligibility.timer	live	daily payout-eligibility + PA activation SLA monitor off the money-path DB, Mon-Fri 14:00 UTC (#1224, #1225, #1227)
 ralph-archetype-verify.timer	live	FT-pipeline archetype-inheritance producer, Mon-Fri 23:55 UTC, enabled on ralph-live (#524, #1099)
@@ -26,6 +30,7 @@ ralph-db-backup.timer	live	daily pg_dump of the small money-path tables, enabled
 ralph-account-snapshot-liveness.timer	live	NT account-snapshot liveness pager, enabled on ralph-live (#1055)
 ralph-dark-follower-liveness.timer	live	connected dark-follower copier liveness pager, enabled on ralph-live (#1057)
 ralph-copier-coverage-reconcile.timer	live	hourly copier-tab coverage + firm-policy reconcile against CopyTrading.xml on nt-windows (#1380)
+ralph-nt-addon-parity.timer	live	daily read-only NinjaScript deploy-drift check of nt-windows AddOns against origin/main, 11:30 UTC (#1534)
 ralph-copy-trade-silent.timer	live	daily zero-fill copy-trade follower watchdog, 12:45 UTC (#327, scheduled by #1380)
 ralph-overnight-follower-heartbeat.timer	live	P3-E overnight follower-propagation heartbeat pager, enabled on ralph-live (#645)
 ralph-ft-funnel.timer	discovery	daily FT funnel surface; ran on ralph-discovery through 2026-07-23 then went dark with the timer disabled (#489)

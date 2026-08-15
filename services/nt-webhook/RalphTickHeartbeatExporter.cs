@@ -64,8 +64,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION = "v2026-07-04-issue571-tickheartbeat";
-        // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from ralph-live .env
+        private const string ADDON_VERSION = "v2026-08-14-issue1590-ibkr-provider-owner";
+        // Set locally to RALPH_NT_WEBHOOK_TOKEN before deploying this AddOn.
         private const string AUTH_TOKEN       = "REPLACE_WITH_RALPH_NT_WEBHOOK_TOKEN";
         private const string HEARTBEAT_PRIMARY  = "http://ralph-live:8900/tick_heartbeat";
         private const string HEARTBEAT_FALLBACK = "http://100.92.182.40:8900/tick_heartbeat";
@@ -74,11 +74,28 @@ namespace NinjaTrader.NinjaScript.AddOns
         // Heartbeat push cadence — POST every tracked instrument's latest tick time.
         private static readonly TimeSpan HEARTBEAT_INTERVAL = TimeSpan.FromSeconds(15);
 
-        // Optional early-subscribe list of instrument FullNames (e.g. "GC 08-26").
-        // Empty by default — discovery from Execution/Order events covers the
-        // instruments Ralph trades as soon as their first order is placed. Fill this
-        // only if you want a heartbeat BEFORE the first order of a session.
-        private static readonly string[] SEED_INSTRUMENTS = new string[] { };
+        // Restart-safe early-subscribe list of instrument FullNames. This preserves
+        // liveness coverage after a clean NT restart, before a new order event can
+        // rediscover the account's active instruments.
+        private static readonly string[] SEED_INSTRUMENTS = new string[]
+        {
+            "ES SEP26",
+            "GC DEC26",
+            "HG SEP26",
+            "M2K SEP26",
+            "MCL SEP26",
+            "MGC DEC26",
+            "MNQ SEP26",
+            "MYM SEP26",
+            "NG SEP26",
+            "NQ SEP26",
+            "PL OCT26",
+            "RTY SEP26",
+            "SI SEP26",
+            "UB SEP26",
+            "YM SEP26",
+            "ZB SEP26",
+        };
 
         private HttpClient _http;
         private readonly HashSet<Account> _subscribed = new HashSet<Account>();
@@ -134,7 +151,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                 lock (Account.All)
                 {
                     foreach (Account acct in Account.All)
+                    {
                         TrySubscribeAccount(acct);
+                        DiscoverExistingAccountInstruments(acct);
+                    }
                 }
                 // Early-subscribe any seed instruments.
                 foreach (string full in SEED_INSTRUMENTS)
@@ -176,6 +196,58 @@ namespace NinjaTrader.NinjaScript.AddOns
         private void OnAccountStatusUpdate(object sender, AccountStatusEventArgs e)
         {
             TrySubscribeAccount(e.Account);
+            DiscoverExistingAccountInstruments(e.Account);
+        }
+
+        // On startup or account reconnect, existing orders and positions may already
+        // be present before this AddOn can receive a new OrderUpdate/ExecutionUpdate.
+        // Subscribe their instruments from independent snapshots so one unavailable
+        // collection cannot prevent the other from restoring liveness coverage.
+        private void DiscoverExistingAccountInstruments(Account acct)
+        {
+            if (acct == null) return;
+
+            int orderInstrumentCount = 0;
+            int positionInstrumentCount = 0;
+
+            try
+            {
+                lock (acct.Orders)
+                {
+                    foreach (Order order in acct.Orders)
+                    {
+                        if (order?.Instrument == null) continue;
+                        TrySubscribeInstrument(order.Instrument);
+                        orderInstrumentCount++;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"ACCOUNT_ORDER_SNAPSHOT_FAILED account={acct.Name} err={ex.Message}");
+            }
+
+            try
+            {
+                lock (acct.Positions)
+                {
+                    foreach (Position position in acct.Positions)
+                    {
+                        if (position?.Instrument == null) continue;
+                        TrySubscribeInstrument(position.Instrument);
+                        positionInstrumentCount++;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"ACCOUNT_POSITION_SNAPSHOT_FAILED account={acct.Name} err={ex.Message}");
+            }
+
+            if (orderInstrumentCount > 0 || positionInstrumentCount > 0)
+            {
+                Log($"ACCOUNT_SNAPSHOT_DISCOVERED account={acct.Name} orders={orderInstrumentCount} positions={positionInstrumentCount}");
+            }
         }
 
         private void TrySubscribeAccount(Account acct)
@@ -333,20 +405,230 @@ namespace NinjaTrader.NinjaScript.AddOns
                 string lastTickIso = DateTime.SpecifyKind(st.LastTickUtc, DateTimeKind.Utc)
                     .ToString("o", CultureInfo.InvariantCulture);
 
+                // Issue #1590 ISC-18: include explicit provider attribution
+                // so heartbeat evidence identifies the data source (IBKR,
+                // Rithmic, Provider31, etc.) rather than generic "nt_marketdata".
+                string provider = ResolveProvider(full);
+
                 var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
                 {
                     ["instrument"]    = full,
                     ["last_tick_utc"] = lastTickIso,
                     ["tick_count"]    = st.CountSinceHeartbeat,
                     ["source"]        = "nt_marketdata",
+                    ["provider"]      = provider,
                 });
 
                 long startMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                Task.Run(async () => await PostHeartbeatAsync(payload, full, startMs).ConfigureAwait(false));
+                Task.Run(async () =>
+                {
+                    await PostHeartbeatAsync(payload, full, startMs).ConfigureAwait(false);
+                });
                 posted++;
             }
 
             Log($"HEARTBEAT_TICK posted={posted} tracked={rows.Count} version={ADDON_VERSION}");
+        }
+
+        // Issue #1590 ISC-18: resolve the NT connection provider that actually OWNS
+        // the instrument's market-data stream so heartbeat evidence identifies the
+        // data source (IBKR, Rithmic, Provider31, ...) rather than the first
+        // configured connection name. NT 8.1.8.1 keeps a non-public per-connection
+        // Dictionary of market-data streams; we inspect it with narrowly scoped
+        // reflection and match the exact Instrument.FullName. Returns "unknown" when
+        // the owner is absent, ambiguous (multiple providers), the instrument is
+        // null/empty, or the reflection fails — never an inference from config
+        // preference or connection-green state alone.
+        private string ResolveProvider(string instrumentFullName)
+        {
+            if (string.IsNullOrWhiteSpace(instrumentFullName))
+                return "unknown";
+
+            HashSet<string> owners = null;
+            bool reflectionFailed = false;
+            try
+            {
+                owners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                // Connection.Connections is a static List<Connection> of all
+                // configured connections (IB, Rithmic, Tradovate, etc.).
+                foreach (Connection conn in Connection.Connections)
+                {
+                    if (conn == null) continue;
+
+                    bool malformed = false;
+                    if (ConnectionOwnsInstrument(conn, instrumentFullName, ref malformed))
+                    {
+                        // Attribute by provider enum, never by connection name.
+                        // A connection named "IBKR" that is configured for another
+                        // provider must NOT report IBKR.
+                        string provider = ProviderLabel(conn.Options.Provider);
+                        if (!string.IsNullOrEmpty(provider))
+                            owners.Add(provider);
+                    }
+                    if (malformed)
+                        reflectionFailed = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"RESOLVE_PROVIDER_FAILED instrument={instrumentFullName} err={ex.Message}");
+                return "unknown";
+            }
+
+            if (reflectionFailed)
+            {
+                Log($"RESOLVE_PROVIDER_REFLECTION_FAILED instrument={instrumentFullName} — provider=unknown");
+                return "unknown";
+            }
+            if (owners == null || owners.Count == 0)
+            {
+                Log($"RESOLVE_PROVIDER_UNATTRIBUTED instrument={instrumentFullName} — no connection owns this market-data stream; provider=unknown");
+                return "unknown";
+            }
+            if (owners.Count > 1)
+            {
+                Log($"RESOLVE_PROVIDER_AMBIGUOUS instrument={instrumentFullName} owners=[{string.Join(",", owners)}] — provider=unknown");
+                return "unknown";
+            }
+            foreach (string owner in owners)
+                return owner;
+            return "unknown";
+        }
+
+        // Canonical attribution: NT's InteractiveBrokers provider is reported as
+        // the exact string "IBKR" (the executor's IBKRFeed/health gates match on
+        // this string). Any other unique provider is reported by its enum name
+        // (e.g. "Rithmic", "Provider31") so downstream evidence stays provider-exact.
+        private static string ProviderLabel(Provider provider)
+        {
+            return provider == Provider.InteractiveBrokers ? "IBKR" : provider.ToString();
+        }
+
+        // Narrowly scoped reflection: instance member named exactly
+        // "MarketDataStreams" (non-public per-connection dictionary on NT 8.1.8.1).
+        // Property first, then field; never walks arbitrary members. A null value
+        // is a valid empty stream collection. A missing member or failed getter is
+        // a reflection error, which makes attribution fail closed.
+        private static bool TryGetMarketDataStreams(Connection conn, out object streams)
+        {
+            streams = null;
+            const System.Reflection.BindingFlags flags =
+                System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic |
+                System.Reflection.BindingFlags.Public;
+
+            try
+            {
+                System.Reflection.PropertyInfo pi = conn.GetType().GetProperty("MarketDataStreams", flags);
+                if (pi != null && pi.GetIndexParameters().Length == 0)
+                {
+                    streams = pi.GetValue(conn, null);
+                    return true;
+                }
+
+                System.Reflection.FieldInfo fi = conn.GetType().GetField("MarketDataStreams", flags);
+                if (fi != null)
+                {
+                    streams = fi.GetValue(conn);
+                    return true;
+                }
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+
+            return false;
+        }
+
+        // Returns true when this connection's non-public MarketDataStreams
+        // dictionary contains a stream whose instrument matches the exact
+        // FullName. Sets reflectionError=true when the member is missing, has an
+        // unexpected shape, or any reflection operation fails so the caller
+        // returns "unknown" rather than making a partial attribution.
+        private static bool ConnectionOwnsInstrument(Connection conn, string instrumentFullName, ref bool reflectionError)
+        {
+            try
+            {
+                object streams;
+                if (!TryGetMarketDataStreams(conn, out streams))
+                {
+                    reflectionError = true;
+                    return false;
+                }
+                if (streams == null)
+                    return false; // a present-but-empty stream collection
+
+                var enumerable = streams as System.Collections.IEnumerable;
+                if (enumerable == null)
+                {
+                    reflectionError = true;
+                    return false;
+                }
+
+                foreach (object entry in enumerable)
+                {
+                    // Dictionary entries enumerate as KeyValuePair<,>; the KEY
+                    // carries the Instrument on NT 8.1.x. We check both the key
+                    // and the value so a build that changes the dictionary shape
+                    // still attributes correctly instead of returning unknown.
+                    System.Type entryType = entry == null ? null : entry.GetType();
+                    if (entryType == null || !entryType.IsGenericType ||
+                        entryType.GetGenericTypeDefinition() != typeof(KeyValuePair<,>))
+                    {
+                        reflectionError = true;
+                        return false;
+                    }
+
+                    object key = entryType.GetProperty("Key").GetValue(entry, null);
+                    object value = entryType.GetProperty("Value").GetValue(entry, null);
+                    if (IsInstrumentMatch(key, instrumentFullName, ref reflectionError) ||
+                        IsInstrumentMatch(value, instrumentFullName, ref reflectionError))
+                        return true;
+                    if (reflectionError)
+                        return false;
+                }
+
+                return false;
+            }
+            catch (Exception)
+            {
+                reflectionError = true;
+                return false;
+            }
+        }
+
+        // Checks whether a candidate object (key or value from the stream
+        // dictionary) carries an Instrument matching the given FullName.
+        // Handles: Instrument directly, string key, and a wrapper value that
+        // exposes an Instrument property.
+        private static bool IsInstrumentMatch(object candidate, string instrumentFullName, ref bool reflectionError)
+        {
+            if (candidate == null) return false;
+
+            if (candidate is Instrument inst)
+                return string.Equals(inst.FullName, instrumentFullName, StringComparison.Ordinal);
+
+            string s = candidate as string;
+            if (s != null)
+                return string.Equals(s, instrumentFullName, StringComparison.Ordinal);
+
+            // The stream value may be a wrapper object exposing an Instrument property.
+            try
+            {
+                System.Reflection.PropertyInfo pi = candidate.GetType().GetProperty("Instrument");
+                if (pi == null)
+                    return false;
+                object inner = pi.GetValue(candidate, null);
+                if (inner is Instrument innerInst)
+                    return string.Equals(innerInst.FullName, instrumentFullName, StringComparison.Ordinal);
+                return false;
+            }
+            catch (Exception)
+            {
+                reflectionError = true;
+                return false;
+            }
         }
 
         private async Task PostHeartbeatAsync(string json, string instrument, long startMs)
@@ -354,10 +636,12 @@ namespace NinjaTrader.NinjaScript.AddOns
             string url = HEARTBEAT_PRIMARY;
             try
             {
-                var content  = new StringContent(json, Encoding.UTF8, "application/json");
-                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
-                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
-                Log($"HEARTBEAT_POSTED instrument={instrument} status={(int)response.StatusCode} latency={ms}ms url={url}");
+                using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
+                using (var response = await _http.PostAsync(url, content).ConfigureAwait(false))
+                {
+                    long ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
+                    Log($"HEARTBEAT_POSTED instrument={instrument} status={(int)response.StatusCode} latency={ms}ms url={url}");
+                }
                 return;
             }
             catch (Exception ex)
@@ -368,10 +652,12 @@ namespace NinjaTrader.NinjaScript.AddOns
             url = HEARTBEAT_FALLBACK;
             try
             {
-                var content  = new StringContent(json, Encoding.UTF8, "application/json");
-                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
-                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
-                Log($"HEARTBEAT_POSTED(fallback) instrument={instrument} status={(int)response.StatusCode} latency={ms}ms url={url}");
+                using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
+                using (var response = await _http.PostAsync(url, content).ConfigureAwait(false))
+                {
+                    long ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
+                    Log($"HEARTBEAT_POSTED(fallback) instrument={instrument} status={(int)response.StatusCode} latency={ms}ms url={url}");
+                }
             }
             catch (Exception ex)
             {

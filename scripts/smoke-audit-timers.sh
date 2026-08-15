@@ -168,6 +168,7 @@ if [ "$BOX" = "discovery" ]; then
         ralph-health-check ralph-winner-refresh
         ralph-campaign-reverse-checks # (#1100, scheduled by #1421) read-only campaign + account evidence reader; appends only its own receipt
         ralph-funnel-freshness-watchdog # (#883) read-only per-stage funnel freshness pager
+        ralph-incident-responder # (#1584) bounded monitoring-only lease writes; no broker, order, service-control, UI, copier, GitHub, deploy, or remediation action
         ralph-timer-smoke-audit # (#1421) THIS audit. Bounded recursion, not eliminated: a run
                                 # cannot observe its OWN disablement, so it is registered on BOTH
                                 # boxes and each box's run names the other's dark audit.
@@ -183,6 +184,7 @@ else # live
         ralph-overnight-follower-heartbeat ralph-prop-farm-balance
         ralph-daily-digest ralph-dark-follower-liveness
         ralph-copier-coverage-reconcile # (#1380) read-only copier XML + money-path policy coverage reconcile
+        ralph-nt-addon-parity # (#1534) read-only NinjaScript source hash + git ref read over ssh; never writes to nt-windows, places no orders, pauses no engine
         ralph-copy-trade-silent # (#1380) read-only zero-fill copy-trade follower watchdog
         ralph-winner-reeval ralph-live-eval ralph-canary-live-strategies
         ralph-post-market-audit # (#821) money-path post-market audit, co-located on ralph-live
@@ -191,6 +193,7 @@ else # live
         ralph-account-snapshot-liveness # (#1055) read-only NT account-snapshot liveness pager
         ralph-sl-floor-recheck # (#1460) idempotent winner sl_floor_status reconcile off the local DB + notify chokepoint; no orders, IBKR gateway, or engine pause
         ralph-buzz-parity-canary # (#1539) read-only alert_fires aggregate + Buzz channel read; no orders, IBKR gateway, or engine pause
+        ralph-incident-observer # (#1584) monitoring-only, idempotent alert_fires-to-lifecycle DB projection; no broker, orders, services, UI, leases, or escalations
         ralph-timer-smoke-audit # (#1421) THIS audit — see the discovery block for the bounded-recursion note
     )
     DENY_UNIT=(  ralph-eval-threshold-monitor   ralph-daily-ibkr-backfill        ralph-sunday-ibkr-backfill      ralph-link-roundtrip ralph-archetype-verify )

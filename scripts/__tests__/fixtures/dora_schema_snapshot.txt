@@ -480,6 +480,27 @@ edge_appeal_overturn_rate|kill_switch_threshold|numeric
 edge_appeal_overturn_rate|kill_switch_tripped|boolean
 edge_appeal_overturn_rate|last_appeal_at|timestamp without time zone
 edge_appeal_overturn_rate|overturn_rate|numeric
+eval_auto_transitions|account_id|integer
+eval_auto_transitions|completed_at|timestamp with time zone
+eval_auto_transitions|created_at|timestamp with time zone
+eval_auto_transitions|disabled_strategy_ids|ARRAY
+eval_auto_transitions|failure_reason|text
+eval_auto_transitions|flatten_confirmed_at|timestamp with time zone
+eval_auto_transitions|id|bigint
+eval_auto_transitions|pass_txid|bigint
+eval_auto_transitions|passed_at|timestamp with time zone
+eval_auto_transitions|pre_trigger_snapshot_id|bigint
+eval_auto_transitions|reenabled_strategy_ids|ARRAY
+eval_auto_transitions|settled_cash|numeric
+eval_auto_transitions|settled_snapshot_id|bigint
+eval_auto_transitions|sim_account_id|integer
+eval_auto_transitions|source|text
+eval_auto_transitions|state|text
+eval_auto_transitions|target_balance|numeric
+eval_auto_transitions|trigger_net_liq|numeric
+eval_auto_transitions|trigger_strategy_id|integer
+eval_auto_transitions|triggered_at|timestamp with time zone
+eval_auto_transitions|updated_at|timestamp with time zone
 eval_manual_overrides|account_id|integer
 eval_manual_overrides|created_at|timestamp with time zone
 eval_manual_overrides|eval_pass_date|date

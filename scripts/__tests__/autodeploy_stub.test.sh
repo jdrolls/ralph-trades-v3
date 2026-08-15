@@ -92,6 +92,7 @@ resource
 # ── Case 2 (ISC-9): classification of synthetic path lists ──
 [ "$(printf 'dashboard/src/app/page.tsx\n' | classify_paths)" = "ralph-dashboard" ] || die "Case2 — dashboard"
 [ "$(printf 'api/src/routes/live.ts\n' | classify_paths)" = "ralph-api" ] || die "Case2 — api"
+[ "$(printf 'services/nt-webhook/server.py\n' | classify_paths)" = "ralph-nt-webhook" ] || die "Case2 — nt webhook"
 [ "$(printf 'engine/src/live/executor.py\n' | classify_paths)" = "ralph-live" ] || die "Case2 — engine live"
 [ "$(printf 'engine/src/crosstrade/client.py\n' | classify_paths)" = "ralph-live" ] || die "Case2 — crosstrade→live"
 [ "$(printf 'engine/src/tradovate/client.py\n' | classify_paths)" = "ralph-live" ] || die "Case2 — tradovate→live"
@@ -693,6 +694,89 @@ printf '%b' "$UNIT_CALLS" | grep -Fq "$LIVE_HOST|repo=~/live/ralph-trades-v3; un
 printf '%b' "$UNIT_CALLS" | grep -Fq "$DISCOVERY_HOST|repo=~/live/ralph-trades-v3; unit=live-only" \
   && die "Case15g — live unit must not install on discovery"
 ok "Case15g (#1421) — manifest live installs only on live"
+
+# A live-owned timer-less OnFailure handler installs without a smoke-audit timer
+# class, while its sibling observer timer still follows SAFE enable --now. This
+# is the exact #1584 three-file activation set, not a synthetic timer proxy.
+resource
+SAVED_REPO_ROOT="$REPO_ROOT"
+unset REPO_ROOT
+MERGE_SHA="units-sha"; UNIT_CALLS=""
+changed_unit_files() {
+  printf '%s\n' \
+    scripts/systemd/ralph-incident-observer-onfailure@.service \
+    scripts/systemd/ralph-incident-observer.service \
+    scripts/systemd/ralph-incident-observer.timer
+}
+manifest_box_for() {
+  case "$1" in
+    ralph-incident-observer-onfailure@|ralph-incident-observer) echo live ;;
+    *) die "Case15g2 — unexpected manifest lookup: $1" ;;
+  esac
+}
+list_expected_timers() {
+  case "$1" in
+    live) printf '%s\n' $'ralph-incident-observer\tSAFE' ;;
+    discovery) : ;;
+    *) die "Case15g2 — unexpected class box: $1" ;;
+  esac
+}
+box_ssh() { UNIT_CALLS+="$1|$2\n"; return 0; }
+deploy_systemd_units || die "Case15g2 — observer activation set must deploy"
+HANDLER_CALL="$(printf '%b' "$UNIT_CALLS" | grep -F "$LIVE_HOST|repo=~/live/ralph-trades-v3; unit=ralph-incident-observer-onfailure@")"
+OBSERVER_CALL="$(printf '%b' "$UNIT_CALLS" | grep -F "$LIVE_HOST|repo=~/live/ralph-trades-v3; unit=ralph-incident-observer")"
+[ -n "$HANDLER_CALL" ] || die "Case15g2 — timer-less failure handler not installed on live"
+printf '%s\n' "$HANDLER_CALL" | grep -Fq 'systemctl --user enable' \
+  && die "Case15g2 — timer-less failure handler must never be enabled"
+[ -n "$OBSERVER_CALL" ] || die "Case15g2 — observer timer/service not installed on live"
+printf '%s\n' "$OBSERVER_CALL" | grep -Fq 'systemctl --user enable --now "$unit.timer"' \
+  || die "Case15g2 — live SAFE observer timer must enable --now"
+printf '%b' "$UNIT_CALLS" | grep -Fq "$DISCOVERY_HOST|" \
+  && die "Case15g2 — observer activation set must not target discovery"
+case "$OBSERVER_CALL" in
+  *'incident_observer_preflight.py'*'systemctl --user enable --now "$unit.timer"'*) ;;
+  *) die "Case15g2 — exact preflight must run before observer enable --now" ;;
+esac
+ok "Case15g2 (#1588) — timer-less handler installs only; exact preflight runs before live SAFE observer timer enables now"
+REPO_ROOT="$SAVED_REPO_ROOT"
+
+# A failed preflight is a hard activation stop: no enable call and no discovery
+# call are allowed. The handler was installed first and remains install-only.
+resource
+MERGE_SHA="units-sha"; UNIT_CALLS=""
+changed_unit_files() {
+  printf '%s\n' scripts/systemd/ralph-incident-observer-onfailure@.service scripts/systemd/ralph-incident-observer.service scripts/systemd/ralph-incident-observer.timer
+}
+manifest_box_for() {
+  case "$1" in
+    ralph-incident-observer-onfailure@|ralph-incident-observer) echo live ;;
+    *) die "Case15g2b — unexpected manifest lookup: $1" ;;
+  esac
+}
+list_expected_timers() {
+  case "$1" in
+    live) printf '%s\n' $'ralph-incident-observer\tSAFE' ;;
+    discovery) : ;;
+    *) die "Case15g2b — unexpected class box: $1" ;;
+  esac
+}
+box_ssh() {
+  UNIT_CALLS+="$1|$2\n"
+  case "$2" in *incident_observer_preflight.py*) return 19 ;; esac
+  return 0
+}
+DRC=0; deploy_systemd_units > "$WORK/case15g2b.out" || DRC=$?
+[ "$DRC" -ne 0 ] || die "Case15g2b — failed preflight must fail deployment"
+FAILED_OBSERVER_CALL="$(printf '%b' "$UNIT_CALLS" | grep -F 'unit=ralph-incident-observer' | grep -v 'onfailure@' || true)"
+[ -n "$FAILED_OBSERVER_CALL" ] || die "Case15g2b — observer preflight was not attempted"
+printf '%s\n' "$FAILED_OBSERVER_CALL" | grep -Fq 'systemctl --user enable --now "\$unit.timer"' \
+  && die "Case15g2b — failed preflight must make zero enable calls"
+printf '%b' "$UNIT_CALLS" | grep -Fq "$DISCOVERY_HOST|" \
+  && die "Case15g2b — failed preflight must make zero discovery calls"
+HANDLER_FAILED_CALL="$(printf '%b' "$UNIT_CALLS" | grep -F 'unit=ralph-incident-observer-onfailure@' || true)"
+printf '%s\n' "$HANDLER_FAILED_CALL" | grep -Fq 'systemctl --user enable' \
+  && die "Case15g2b — handler must remain install-only when preflight fails"
+ok "Case15g2b (#1588) — failed preflight aborts before enable with zero discovery calls"
 
 # A dual-box unit obtains its class independently on each host; safe live work
 # can start now while disruptive discovery work is only scheduled.

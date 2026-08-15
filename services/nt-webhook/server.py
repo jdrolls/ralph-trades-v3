@@ -139,6 +139,8 @@ def fill_insert_plan(payload):
 # update_prop_farm_balances.py LATERAL-joins on the latest row per
 # account_name. cash_value and net_liquidation are NOT NULL; the rest are
 # optional (NT may deliver them in separate AccountItem ticks).
+SNAPSHOT_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext(%s))"
+
 SNAPSHOT_INSERT_SQL = """
 INSERT INTO nt_account_snapshots
     (account_name, cash_value, net_liquidation, realized_pnl, unrealized_pnl, buying_power, observed_at)
@@ -174,8 +176,8 @@ ORDER_REQUIRED_FIELDS = ("order_id", "account", "instrument", "order_state", "ti
 # DISTINCT ON (instrument) ORDER BY last_tick_utc DESC within a recent window.
 HEARTBEAT_INSERT_SQL = """
 INSERT INTO nt_tick_heartbeats
-    (instrument, last_tick_utc, tick_count, source, raw_json)
-VALUES (%s, %s, %s, %s, %s)
+    (instrument, last_tick_utc, tick_count, source, provider, raw_json)
+VALUES (%s, %s, %s, %s, %s, %s)
 RETURNING id
 """
 
@@ -344,6 +346,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with psycopg2.connect(DB_DSN) as conn:
                 with conn.cursor() as cur:
+                    # Serialize snapshot truth with money-path reconciliation.
+                    # The monitor takes the same account-keyed xact lock before
+                    # its final below-target re-read and state restoration.
+                    cur.execute(SNAPSHOT_LOCK_SQL, (payload["account"],))
                     cur.execute(
                         SNAPSHOT_INSERT_SQL,
                         (
@@ -476,6 +482,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         source = payload.get("source")
+        provider = payload.get("provider")
 
         try:
             with psycopg2.connect(DB_DSN) as conn:
@@ -487,6 +494,7 @@ class Handler(BaseHTTPRequestHandler):
                             payload["last_tick_utc"],
                             tick_count,
                             source,
+                            provider,
                             Json(payload),
                         ),
                     )
@@ -499,12 +507,13 @@ class Handler(BaseHTTPRequestHandler):
 
         inserted_id = row[0] if row is not None else None
         log.info(
-            "heartbeat_stored: id=%s instrument=%s last_tick_utc=%s tick_count=%s source=%s",
+            "heartbeat_stored: id=%s instrument=%s last_tick_utc=%s tick_count=%s source=%s provider=%s",
             inserted_id,
             payload["instrument"],
             payload["last_tick_utc"],
             tick_count,
             source,
+            provider,
         )
         self._send(200, {"status": "stored", "id": inserted_id})
 

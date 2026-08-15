@@ -60,6 +60,33 @@ def test_exactly_one_row_per_call(monkeypatch):
     assert [row["delivery_action"] for row in rows] == ["immediate", "immediate", "drop", "immediate"]
 
 
+def test_buzz_and_alert_fires_share_the_same_envelope(monkeypatch):
+    rows = []
+    buzz_calls = []
+    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: rows.append(kwargs))
+    monkeypatch.setattr(notify_module, "send_telegram", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        notify_module,
+        "_send_buzz_alert",
+        lambda message, **kwargs: buzz_calls.append((message, kwargs)),
+    )
+
+    notify_module.notify(
+        "copier_gap",
+        "seat-1",
+        "CRITICAL",
+        "body",
+        source="watchdog",
+        payload={"follower": "A1"},
+    )
+
+    assert len(rows) == 1
+    assert len(buzz_calls) == 1
+    buzz_envelope = notify_module.parse_alert_envelope(buzz_calls[0][1]["envelope_json"])
+    assert rows[0]["payload"] == buzz_envelope
+    assert rows[0]["payload"]["details"]["follower"] == "A1"
+
+
 def test_advisory_policy_does_not_suppress(monkeypatch):
     rows = []
     monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: rows.append(kwargs))
@@ -67,7 +94,7 @@ def test_advisory_policy_does_not_suppress(monkeypatch):
 
     assert notify_module.notify("info", "subject", "INFO", "body", source="test") is True
     assert rows[0]["delivery_action"] == "immediate"
-    assert rows[0]["payload"]["policy_advice"]["action"] == "batch"
+    assert rows[0]["payload"]["details"]["policy_advice"]["action"] == "batch"
 
 
 def test_message_text_is_unmodified(monkeypatch):
@@ -91,7 +118,15 @@ def test_buzz_sink_respects_delivery_and_dry_run_boundaries(monkeypatch):
     )
 
     assert notify_module.notify("normal", "subject", "CRITICAL", "body", source="test") is True
-    assert buzz_calls == [("body", {"source": "test", "severity": "CRITICAL", "subject": "subject"})]
+    assert len(buzz_calls) == 1
+    buzz_message, buzz_kwargs = buzz_calls[0]
+    assert buzz_message == "body"
+    assert buzz_kwargs["source"] == "test"
+    assert buzz_kwargs["severity"] == "CRITICAL"
+    assert buzz_kwargs["subject"] == "subject"
+    envelope = notify_module.parse_alert_envelope(buzz_kwargs["envelope_json"])
+    assert envelope["alert_type"] == "normal"
+    assert envelope["mode"] == "monitoring_only"
 
     buzz_calls.clear()
     assert notify_module.notify("dry", "subject", "CRITICAL", "body", source="test", dry_run=True) is False
@@ -105,7 +140,10 @@ def test_buzz_sink_respects_delivery_and_dry_run_boundaries(monkeypatch):
     assert notify_module.notify(
         "batch", "subject", "INFO", "body", source="test", enforce_policy=True, decision=batch
     ) is False
-    assert buzz_calls == [("body", {"source": "test", "severity": "INFO", "subject": "subject"})]
+    assert len(buzz_calls) == 1
+    assert buzz_calls[0][0] == "body"
+    assert buzz_calls[0][1]["severity"] == "INFO"
+    assert notify_module.parse_alert_envelope(buzz_calls[0][1]["envelope_json"])["alert_type"] == "batch"
 
 
 def test_buzz_sink_failures_do_not_change_notify_return(monkeypatch):

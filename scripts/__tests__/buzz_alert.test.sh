@@ -29,6 +29,7 @@ printf '%s\n' "$0" "$@" > "$BUZZ_ARGS"
 cat > "$BUZZ_STDIN"
 EOF
 
+envelope='{"affected_scope":{"kind":"unknown"},"alert_event_id":"00000000-0000-4000-8000-000000000001","alert_type":"test","dedup_key":"test:raw-subject","details":{},"detected_at":"2026-08-13T21:00:00Z","host":"ralph-live","mode":"monitoring_only","remediation_class":"unknown","schema_version":1,"severity":"CRITICAL","source":"malformed-source","subject_id":"raw-subject"}'
 body="$(cat <<'EOF'
 authorization: Bearer secret-value
 token = another-secret
@@ -47,7 +48,7 @@ rc=0
     printf '%s\n' "$body" | RALPH_BUZZ_BIN=/bin/sh RALPH_BUZZ_ALERT_ENV="$env_file" \
         RALPH_BUZZ_ALERT_LOG="$log" BUZZ_ARGS="$args" BUZZ_STDIN="$stdin_capture" \
         /bin/sh "$ROOT/scripts/buzz_alert.sh" --source malformed-source --severity CRITICAL \
-        --subject 'raw subject' >/dev/null 2>&1
+        --subject 'raw subject' --envelope "$envelope" >/dev/null 2>&1
 ) || rc=$?
 [[ "$rc" -eq 0 ]] && ok "configured sink succeeds" || bad "configured sink rc=$rc"
 grep -Fxq 'messages' "$args" && grep -Fxq 'send' "$args" && grep -Fxq -- '--content' "$args" \
@@ -70,6 +71,10 @@ if grep -Eq 'secret-value|another-secret|bot12345:|aaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 else
     ok "scrubbed body reaches buzz stdin"
 fi
+grep -Fq 'RALPH_ALERT_ENVELOPE_V1' "$stdin_capture" \
+    && grep -Fq '00000000-0000-4000-8000-000000000001' "$stdin_capture" \
+    && ok "machine-readable envelope reaches Buzz intact" \
+    || bad "machine-readable envelope missing from Buzz message"
 
 # Environment variables are conventionally UPPERCASE, so a case-sensitive
 # alternation passed TELEGRAM_BOT_TOKEN= and PGPASSWORD= straight through to
@@ -90,6 +95,22 @@ long_body="$(printf '%3600s' '' | tr ' ' x)"
 ) || bad "long body sink failed"
 grep -Fq '…[truncated]' "$stdin_capture" && [[ "$(wc -m < "$stdin_capture")" -le 3500 ]] \
     && ok "message truncates with marker" || bad "message was not truncated within budget"
+
+# The envelope can contain nested structured details. Ensure the body-truncation
+# recomposition path never publishes a credential-shaped detail value.
+secret_envelope='{"affected_scope":{"kind":"unknown"},"alert_event_id":"00000000-0000-4000-8000-000000000001","alert_type":"test","dedup_key":"test:raw-subject","details":{"token":"prefix\\\"LEAK_AFTER_ESCAPE_123"},"detected_at":"2026-08-13T21:00:00Z","host":"ralph-live","mode":"monitoring_only","remediation_class":"unknown","schema_version":1,"severity":"CRITICAL","source":"test","subject_id":"raw-subject"}'
+: > "$stdin_capture"
+(
+    cd "$temp" || exit 1
+    printf '%s' "$long_body" | RALPH_BUZZ_BIN=/bin/sh RALPH_BUZZ_ALERT_ENV="$env_file" \
+        RALPH_BUZZ_ALERT_LOG="$log" BUZZ_ARGS="$args" BUZZ_STDIN="$stdin_capture" \
+        /bin/sh "$ROOT/scripts/buzz_alert.sh" --source test --envelope "$secret_envelope" >/dev/null 2>&1
+) || bad "long body envelope sink failed"
+if grep -Fq 'LEAK_AFTER_ESCAPE_123' "$stdin_capture"; then
+    bad "long message recomposition leaked escaped envelope secret"
+else
+    ok "long message recomposition preserves escaped envelope secret scrubbing"
+fi
 
 absent_stdout="$temp/absent.stdout"
 absent_stderr="$temp/absent.stderr"

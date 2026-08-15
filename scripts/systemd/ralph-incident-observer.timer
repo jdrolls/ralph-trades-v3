@@ -1,0 +1,15 @@
+# #1584 live monitoring-only timer. Schema migration and ownership were verified
+# before activation; see the paired service for the peer-auth migration command.
+[Unit]
+Description=Ralph monitoring-only incident observer, every 73 seconds (#1584)
+
+[Timer]
+# Off-boundary, near-one-minute cadence. Persistent=false deliberately avoids a
+# boot burst; checkpoint replay safely recovers rows on the next scheduled run.
+OnBootSec=73s
+OnUnitInactiveSec=73s
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
