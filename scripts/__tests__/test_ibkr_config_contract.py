@@ -1,6 +1,7 @@
 """Linux-runnable contracts for NT 8.1.8.1 Config.xml repair."""
 from __future__ import annotations
 
+import json
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -12,6 +13,31 @@ _PS = _PS1.read_text(encoding="utf-8")
 def test_source_is_ascii_for_windows_powershell_51():
     source = _PS1.read_text(encoding="utf-8")
     assert source.isascii()
+
+
+def test_utf8_json_contract_preserves_unicode_connection_names_at_every_read_site():
+    connection_name = "Kinetick \u2014 End Of Day (Free)"
+    manifest = {"status": "complete", "baseline": {"connections": [{"name": connection_name}]}}
+    # ConvertTo-Json emits Unicode characters, and Write-AtomicJson writes its
+    # output as BOM-less UTF-8. The same byte sequence must decode losslessly.
+    written = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+    assert written.startswith(b'{"status"')
+    assert connection_name.encode("utf-8") in written
+    assert json.loads(written.decode("utf-8"))["baseline"]["connections"][0]["name"] == connection_name
+
+    writer = _PS[_PS.index("function Write-AtomicJson"):_PS.index("function Read-JsonUtf8")]
+    reader = _PS[_PS.index("function Read-JsonUtf8"):_PS.index("function Read-BaselineFromManifest")]
+    baseline_reader = _PS[_PS.index("function Read-BaselineFromManifest"):_PS.index("function Invoke-Apply")]
+    rollback = _PS[_PS.index("function Invoke-Rollback"):_PS.index("\ntry {", _PS.index("function Invoke-Rollback"))]
+    assert "System.Text.UTF8Encoding($false)" in writer
+    assert "System.Text.UTF8Encoding($false, $true)" in reader
+    assert "[System.IO.File]::ReadAllBytes($Path)" in reader
+    assert "$json | ConvertFrom-Json" in reader
+    assert "Get-Content" not in _PS
+    assert "Read-JsonUtf8 $Path" in baseline_reader
+    assert "Read-JsonUtf8 $manifest.baseline_json" in baseline_reader
+    assert "Read-JsonUtf8 $ManifestPath" in rollback
+    assert _PS.count("ConvertFrom-Json") == 1
 
 
 LIVE_SHAPE = """<?xml version="1.0" encoding="utf-8"?>
