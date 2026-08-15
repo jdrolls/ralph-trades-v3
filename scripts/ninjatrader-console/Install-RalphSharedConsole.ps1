@@ -129,12 +129,21 @@ Invoke-Checked {
 Invoke-Checked { New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -Force | Out-Null; Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -Name NoAutoRebootWithLoggedOnUsers -Type DWord -Value 1; if((Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -Name NoAutoRebootWithLoggedOnUsers) -ne 1){ throw 'NoAutoRebootWithLoggedOnUsers verification failed' }; if((Get-ItemPropertyValue -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections) -ne 0){ throw 'RDP break-glass is not enabled' } } 'disable logged-on automatic update reboot while preserving enabled RDP'
 $Lease=Join-Path $PSScriptRoot 'nt_ui_lease.py'
 Invoke-Checked {
-  $action=New-ScheduledTaskAction -Execute 'python.exe' -Argument "`"$Lease`" --root `"$Root`" monitor --interval 0.1"
+  $expectedArguments="`"$Lease`" --root `"$Root`" monitor --interval 0.1"
+  $action=New-ScheduledTaskAction -Execute 'python.exe' -Argument $expectedArguments
   $trigger=New-ScheduledTaskTrigger -AtLogOn -User $ConsoleOperatorIdentity.Account
   $principal=New-ScheduledTaskPrincipal -UserId $ConsoleOperatorIdentity.Account -LogonType Interactive -RunLevel Highest
   $settings=New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
   Register-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
   $task=Get-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'
-  if($task.Principal.LogonType -ne 'Interactive' -or $task.Principal.UserId -ne $ConsoleOperatorIdentity.Account -or $task.Actions.Arguments -notmatch 'monitor --interval 0.1'){ throw 'lease monitor is not interactive console scoped' }
+  $taskXml=[xml](Export-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor')
+  $taskNamespaces=[System.Xml.XmlNamespaceManager]::new($taskXml.NameTable)
+  $taskNamespaces.AddNamespace('task',$taskXml.DocumentElement.NamespaceURI)
+  $principalNodes=$taskXml.SelectNodes('/task:Task/task:Principals/task:Principal',$taskNamespaces)
+  $triggerNodes=$taskXml.SelectNodes('/task:Task/task:Triggers/*',$taskNamespaces)
+  $logonTriggerNodes=$taskXml.SelectNodes('/task:Task/task:Triggers/task:LogonTrigger',$taskNamespaces)
+  $actionNodes=$taskXml.SelectNodes('/task:Task/task:Actions/*',$taskNamespaces)
+  $execNodes=$taskXml.SelectNodes('/task:Task/task:Actions/task:Exec',$taskNamespaces)
+  if($principalNodes.Count -ne 1 -or $principalNodes[0].SelectSingleNode('task:UserId',$taskNamespaces).InnerText -ne $ConsoleOperatorIdentity.Sid -or $principalNodes[0].SelectSingleNode('task:LogonType',$taskNamespaces).InnerText -ne 'InteractiveToken' -or $principalNodes[0].SelectSingleNode('task:RunLevel',$taskNamespaces).InnerText -ne 'HighestAvailable' -or $triggerNodes.Count -ne 1 -or $logonTriggerNodes.Count -ne 1 -or $logonTriggerNodes[0].SelectSingleNode('task:UserId',$taskNamespaces).InnerText -ne $ConsoleOperatorIdentity.Account -or $actionNodes.Count -ne 1 -or $execNodes.Count -ne 1 -or $execNodes[0].SelectSingleNode('task:Command',$taskNamespaces).InnerText -ne 'python.exe' -or $execNodes[0].SelectSingleNode('task:Arguments',$taskNamespaces).InnerText -ne $expectedArguments){ throw 'lease monitor is not interactive console scoped' }
 } "install logon-started Interactive continuous UI monitor for validated VPS virtual-console operator '$($ConsoleOperatorIdentity.Account)'"
 Write-Host 'Completed without rebooting, restarting NinjaTrader, or disabling RDP.'

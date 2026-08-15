@@ -1,4 +1,4 @@
-import hashlib,hmac,json,math,os,pathlib,sys,threading,time
+import hashlib,hmac,json,math,os,pathlib,sys,threading,time,xml.etree.ElementTree as ET
 import pytest
 sys.path.insert(0,str(pathlib.Path(__file__).parents[1]/"ninjatrader-console"))
 from nt_ui_lease import LeaseStore,LeaseError,FREE,AGENT_OWNED,HUMAN_OWNED
@@ -109,13 +109,28 @@ def test_windows_installer_reconciles_partial_vps_power_before_registering_task(
  assert power_start < task_start
  assert "/change" not in script
 
-def test_windows_installer_uses_windows_server_compatible_interactive_task_principal():
+def test_windows_installer_accepts_and_verifies_canonical_windows_server_interactive_task_xml():
  root=pathlib.Path(__file__).parents[2]
  script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
- assert "InteractiveToken" not in script
+ sid="S-1-5-21-973052549-841589505-625096330-500"; account="NINJATRADER-JDR\\Administrator"
+ observed=ET.fromstring(f'''<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Principals><Principal><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Triggers><LogonTrigger><UserId>{account}</UserId></LogonTrigger></Triggers><Actions><Exec><Command>python.exe</Command><Arguments>"C:\\ProgramData\\RalphSharedConsole\\nt_ui_lease.py" --root "C:\\ProgramData\\RalphSharedConsole" monitor --interval 0.1</Arguments></Exec></Actions></Task>''')
+ ns={"task":"http://schemas.microsoft.com/windows/2004/02/mit/task"}
+ principal=observed.find("task:Principals/task:Principal",ns); trigger=observed.find("task:Triggers/task:LogonTrigger",ns); action=observed.find("task:Actions/task:Exec",ns)
+ assert principal.findtext("task:UserId",namespaces=ns)==sid
+ assert principal.findtext("task:LogonType",namespaces=ns)=="InteractiveToken"
+ assert principal.findtext("task:RunLevel",namespaces=ns)=="HighestAvailable"
+ assert trigger.findtext("task:UserId",namespaces=ns)==account
+ assert action.findtext("task:Command",namespaces=ns)=="python.exe" and action.findtext("task:Arguments",namespaces=ns).endswith("monitor --interval 0.1")
  assert "$principal=New-ScheduledTaskPrincipal -UserId $ConsoleOperatorIdentity.Account -LogonType Interactive -RunLevel Highest" in script
  assert "$trigger=New-ScheduledTaskTrigger -AtLogOn -User $ConsoleOperatorIdentity.Account" in script
- assert "if($task.Principal.LogonType -ne 'Interactive' -or $task.Principal.UserId -ne $ConsoleOperatorIdentity.Account -or $task.Actions.Arguments -notmatch 'monitor --interval 0.1')" in script
+ assert "$taskXml=[xml](Export-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor')" in script
+ assert "$task.Principal.UserId" not in script
+ assert "$principalNodes[0].SelectSingleNode('task:UserId',$taskNamespaces).InnerText -ne $ConsoleOperatorIdentity.Sid" in script
+ assert "$principalNodes[0].SelectSingleNode('task:LogonType',$taskNamespaces).InnerText -ne 'InteractiveToken'" in script
+ assert "$principalNodes[0].SelectSingleNode('task:RunLevel',$taskNamespaces).InnerText -ne 'HighestAvailable'" in script
+ assert "$logonTriggerNodes[0].SelectSingleNode('task:UserId',$taskNamespaces).InnerText -ne $ConsoleOperatorIdentity.Account" in script
+ assert "$execNodes[0].SelectSingleNode('task:Command',$taskNamespaces).InnerText -ne 'python.exe'" in script
+ assert "$execNodes[0].SelectSingleNode('task:Arguments',$taskNamespaces).InnerText -ne $expectedArguments" in script
 
 def test_windows_installer_polls_rustdesk_id_readiness_before_power_reconciliation():
  root=pathlib.Path(__file__).parents[2]
