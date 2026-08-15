@@ -18,11 +18,50 @@ function Invoke-PowerCfg([string[]]$PowerCfgArguments,[string]$What) {
 }
 function Assert-ZeroPower([string]$Subgroup,[string]$Setting) { $out=Invoke-PowerCfg @('/query','SCHEME_CURRENT',$Subgroup,$Setting) "verify $Setting"; if($out -notmatch 'Current AC Power Setting Index:\s+0x00000000' -or $out -notmatch 'Current DC Power Setting Index:\s+0x00000000'){ throw "power setting $Setting was not disabled for both AC/DC" } }
 function Get-RustDeskReadyId([string]$Executable,[int]$TimeoutSeconds=60,[int]$PollSeconds=2) {
-  $deadline=(Get-Date).AddSeconds($TimeoutSeconds); $idExitCode=$null
+  if($TimeoutSeconds -le 0 -or $PollSeconds -le 0 -or $TimeoutSeconds -gt 2147483 -or $PollSeconds -gt 2147483){ throw 'RustDesk ID readiness timeout and poll interval must be between 1 and 2147483 seconds' }
+  $deadline=(Get-Date).AddSeconds($TimeoutSeconds); $idExitCode=$null; $idAttemptFailure=$null
   while($true){
-    $idOutput=& $Executable --get-id 2>&1
-    $idExitCode=$LASTEXITCODE
-    $id=($idOutput|Out-String).Trim()
+    try {
+      $remainingMilliseconds=[int][Math]::Max(0,[Math]::Floor(($deadline-(Get-Date)).TotalMilliseconds))
+      if($remainingMilliseconds -le 0){ break }
+      $id=''; $idExitCode=$null; $idAttemptFailure=$null
+      $startInfo=[System.Diagnostics.ProcessStartInfo]::new()
+      $startInfo.FileName=$Executable
+      $startInfo.Arguments='--get-id'
+      $startInfo.UseShellExecute=$false
+      $startInfo.RedirectStandardOutput=$true
+      $startInfo.RedirectStandardError=$true
+      $startInfo.CreateNoWindow=$true
+      $process=[System.Diagnostics.Process]::new(); $processStarted=$false
+      try {
+        $process.StartInfo=$startInfo
+        if(-not $process.Start()){ throw [System.InvalidOperationException]::new('RustDesk --get-id process did not start') }
+        $processStarted=$true
+        $stdoutTask=$process.StandardOutput.ReadToEndAsync()
+        $stderrTask=$process.StandardError.ReadToEndAsync()
+        $attemptMilliseconds=[int][Math]::Min([double]$remainingMilliseconds,[double]$PollSeconds*1000)
+        $exited=$process.WaitForExit($attemptMilliseconds)
+        if(-not $exited){
+          $idAttemptFailure='ProcessWaitTimeout'
+          try { $process.Kill() } catch { $idAttemptFailure="ProcessKill$($_.Exception.GetType().Name)" }
+          $remainingMilliseconds=[int][Math]::Max(0,[Math]::Floor(($deadline-(Get-Date)).TotalMilliseconds))
+          if($remainingMilliseconds -gt 0){ $exited=$process.WaitForExit([int][Math]::Min([double]$remainingMilliseconds,[double]$PollSeconds*1000)) }
+        }
+        if($exited){
+          $id=$stdoutTask.GetAwaiter().GetResult().Trim()
+          $null=$stderrTask.GetAwaiter().GetResult()
+          $idExitCode=$process.ExitCode
+        }
+      } finally {
+        if($processStarted -and -not $process.HasExited){
+          try { $process.Kill() } catch { $idAttemptFailure="ProcessDispose$($_.Exception.GetType().Name)" }
+        }
+        $process.Dispose()
+      }
+    } catch {
+      $id=''
+      $idAttemptFailure=$_.Exception.GetType().Name
+    }
     if($idExitCode -eq 0 -and $id -match '^\d{6,20}$'){ return $id }
     if((Get-Date) -ge $deadline){ break }
     Start-Sleep -Seconds $PollSeconds
@@ -30,7 +69,7 @@ function Get-RustDeskReadyId([string]$Executable,[int]$TimeoutSeconds=60,[int]$P
   $service=Get-Service -Name RustDesk -ErrorAction SilentlyContinue
   $serviceState=if($null -eq $service){ 'not found' }else{ $service.Status }
   $processCount=@(Get-Process -Name RustDesk -ErrorAction SilentlyContinue).Count
-  throw "RustDesk ID readiness timed out after $TimeoutSeconds seconds; service state: $serviceState; RustDesk process count: $processCount; last --get-id exit code: $idExitCode"
+  throw "RustDesk ID readiness timed out after $TimeoutSeconds seconds; service state: $serviceState; RustDesk process count: $processCount; last --get-id exit code: $idExitCode; last --get-id attempt failure: $idAttemptFailure"
 }
 function Resolve-ConsoleOperator([string]$Operator) {
   if([string]::IsNullOrWhiteSpace($Operator)){ throw 'ConsoleOperator is required' }

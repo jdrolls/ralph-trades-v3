@@ -117,16 +117,26 @@ def test_windows_installer_polls_rustdesk_id_readiness_before_power_reconciliati
  assert "[int]$TimeoutSeconds=60,[int]$PollSeconds=2" in readiness
  assert "$deadline=(Get-Date).AddSeconds($TimeoutSeconds)" in readiness
  assert "while($true)" in readiness and "Start-Sleep -Seconds $PollSeconds" in readiness
- assert "$id=((& $Executable --get-id 2>&1)|Out-String).Trim()" not in readiness
- assert "$idOutput=& $Executable --get-id 2>&1" in readiness
- assert "$idExitCode=$LASTEXITCODE" in readiness
- assert not any(line.strip().lower().startswith("$lastexitcode=") for line in readiness.splitlines())
- assert "$id=($idOutput|Out-String).Trim()" in readiness
- assert "$idOutput=& $Executable --get-id 2>&1\n    $idExitCode=$LASTEXITCODE\n    $id=($idOutput|Out-String).Trim()" in readiness
- native_call=readiness.index("$idOutput=& $Executable --get-id 2>&1")
- exit_capture=readiness.index("$idExitCode=$LASTEXITCODE")
- normalized_id=readiness.index("$id=($idOutput|Out-String).Trim()")
- assert native_call < exit_capture < normalized_id
+ assert "& $Executable --get-id" not in readiness
+ assert "$LASTEXITCODE" not in readiness
+ for setting in (
+  "$startInfo.FileName=$Executable",
+  "$startInfo.Arguments='--get-id'",
+  "$startInfo.UseShellExecute=$false",
+  "$startInfo.RedirectStandardOutput=$true",
+  "$startInfo.RedirectStandardError=$true",
+  "$startInfo.CreateNoWindow=$true",
+ ):
+  assert setting in readiness
+ assert "[System.Diagnostics.ProcessStartInfo]::new()" in readiness
+ assert "[System.Diagnostics.Process]::new()" in readiness
+ assert "$process.Start()" in readiness
+ assert "$process.StandardOutput.ReadToEndAsync()" in readiness
+ assert "$process.StandardError.ReadToEndAsync()" in readiness
+ assert "$process.WaitForExit($attemptMilliseconds)" in readiness
+ assert "$idExitCode=$process.ExitCode" in readiness
+ assert "$process.Dispose()" in readiness
+ assert "finally" in readiness
  assert "$idExitCode -eq 0 -and $id -match '^\\d{6,20}$'" in readiness
  assert "return $id" in readiness
  assert "if((Get-Date) -ge $deadline){ break }" in readiness
@@ -135,6 +145,7 @@ def test_windows_installer_polls_rustdesk_id_readiness_before_power_reconciliati
  assert "RustDesk ID readiness timed out" in readiness
  assert "service state: $serviceState; RustDesk process count: $processCount" in readiness
  assert "last --get-id exit code: $idExitCode" in readiness
+ assert "last --get-id attempt failure: $idAttemptFailure" in readiness
  ready_call=script.index("$RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe")
  power_start=script.index("Invoke-PowerCfg @('/setacvalueindex','SCHEME_CURRENT','SUB_VIDEO','VIDEOIDLE','0')")
  assert ready_call < power_start
