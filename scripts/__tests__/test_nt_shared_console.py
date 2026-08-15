@@ -109,6 +109,14 @@ def test_windows_installer_reconciles_partial_vps_power_before_registering_task(
  assert power_start < task_start
  assert "/change" not in script
 
+def test_windows_installer_uses_windows_server_compatible_interactive_task_principal():
+ root=pathlib.Path(__file__).parents[2]
+ script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
+ assert "InteractiveToken" not in script
+ assert "$principal=New-ScheduledTaskPrincipal -UserId $ConsoleOperatorIdentity.Account -LogonType Interactive -RunLevel Highest" in script
+ assert "$trigger=New-ScheduledTaskTrigger -AtLogOn -User $ConsoleOperatorIdentity.Account" in script
+ assert "if($task.Principal.LogonType -ne 'Interactive' -or $task.Principal.UserId -ne $ConsoleOperatorIdentity.Account -or $task.Actions.Arguments -notmatch 'monitor --interval 0.1')" in script
+
 def test_windows_installer_polls_rustdesk_id_readiness_before_power_reconciliation():
  root=pathlib.Path(__file__).parents[2]
  script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
