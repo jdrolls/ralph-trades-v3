@@ -1,4 +1,4 @@
-import hashlib,hmac,json,math,os,pathlib,sys,threading,time,xml.etree.ElementTree as ET
+import hashlib,hmac,json,math,os,pathlib,re,sys,threading,time,xml.etree.ElementTree as ET
 import pytest
 sys.path.insert(0,str(pathlib.Path(__file__).parents[1]/"ninjatrader-console"))
 from nt_ui_lease import LeaseStore,LeaseError,FREE,AGENT_OWNED,HUMAN_OWNED
@@ -172,6 +172,85 @@ def test_windows_installer_polls_rustdesk_id_readiness_before_power_reconciliati
  ready_call=script.index("$RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe")
  power_start=script.index("Invoke-PowerCfg @('/setacvalueindex','SCHEME_CURRENT','SUB_VIDEO','VIDEOIDLE','0')")
  assert ready_call < power_start
+
+def test_windows_installer_enrolls_localservice_application_config_from_operator_profile_with_atomic_rollback():
+ root=pathlib.Path(__file__).parents[2]
+ script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
+ assert '$profileKey="HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\$($ConsoleOperatorIdentity.Sid)"' in script
+ assert "Get-ItemPropertyValue -LiteralPath $profileKey -Name ProfileImagePath -ErrorAction Stop" in script
+ assert "$operatorRustDeskConfig=Join-Path $operatorProfilePath 'AppData\\Roaming\\RustDesk\\config\\RustDesk2.toml'" in script
+ assert "Get-NonReparseRegularFile -Path $operatorRustDeskConfig -Description 'ConsoleOperator RustDesk configuration'" in script
+ assert "item.Length -le 0" in script and "[System.IO.FileAttributes]::ReparsePoint" in script
+ assert "$localServiceConfigDirectory=Join-Path $env:WINDIR 'ServiceProfiles\\LocalService\\AppData\\Roaming\\RustDesk\\config'" in script
+ assert "$localServiceRustDeskConfig=Join-Path $localServiceConfigDirectory 'RustDesk2.toml'" in script
+ assert "$serviceConfig=@(& sc.exe qc RustDesk 2>&1)" in script
+ assert "$serviceIdentity=$serviceIdentityMatch.Groups[1].Value.Trim()" in script
+ assert "$serviceIdentity -notin @('LocalSystem','NT AUTHORITY\\SYSTEM')" in script
+ assert "RustDesk service identity must be LocalSystem (NT AUTHORITY\\SYSTEM)" in script
+ assert "RustDesk service identity must be NT AUTHORITY\\LocalService" not in script
+ assert "ServiceProfiles\\SystemProfile\\AppData\\Roaming\\RustDesk\\config" not in script
+ assert "Wait-RustDeskServiceState -ExpectedState 'Stopped'" in script
+ assert "[System.IO.File]::Replace($stagePath,$localServiceRustDeskConfig,$null)" in script
+ assert "[System.IO.File]::Move($stagePath,$localServiceRustDeskConfig)" in script
+ assert "Assert-RustDeskPrivateRelayConfig -Path $localServiceRustDeskConfig" in script
+ assert "rs-ny\\.rustdesk\\.com" in script
+ assert "Restore-RustDeskConfig -RollbackPath $rollbackPath -ExpectedHash $priorConfigHash" in script
+ assert "RustDesk remains stopped and RDP is unchanged" in script
+ assert "New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\LocalService'" not in script
+ assert "Register-ScheduledTask -TaskName 'RustDesk" not in script
+ assert "$configCommandOutput=@(& $RustDeskExe --config $ServerConfig 2>&1)" in script
+ assert "$passwordCommandOutput=@(& $RustDeskExe --password $plain 2>&1)" in script
+ import_config=script.index("& $RustDeskExe --config $ServerConfig")
+ set_password=script.index("& $RustDeskExe --password $plain")
+ source_validation=script.index("Get-NonReparseRegularFile -Path $operatorRustDeskConfig")
+ stop=script.index("Stop-Service -Name RustDesk -ErrorAction Stop",source_validation)
+ stage_and_hashes=script.index("Copy-Item -LiteralPath $operatorRustDeskConfig -Destination $stagePath")
+ atomic_replace=script.index("[System.IO.File]::Replace($stagePath,$localServiceRustDeskConfig,$null)")
+ final_hash=script.index("$finalConfigHash=Get-RequiredFileHash")
+ relay_validation=script.index("Assert-RustDeskPrivateRelayConfig -Path $localServiceRustDeskConfig")
+ start=script.index("Start-Service -Name RustDesk -ErrorAction Stop", relay_validation)
+ ready=script.index("$RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe")
+ assert import_config < set_password < source_validation < stop < stage_and_hashes < atomic_replace < final_hash < relay_validation < start < ready
+ acl=script[script.index("function Set-RustDeskLocalServiceAcl"):script.index("function Restore-RustDeskConfig")]
+ assert "SetAccessRuleProtection($true,$false)" in acl and "RemoveAccessRuleAll" in acl
+ for sid in ("S-1-5-18","S-1-5-32-544","S-1-5-19"): assert f"'{sid}'" in acl
+ for line in script.splitlines():
+  if "Write-Host" in line or "Write-Output" in line:
+   assert "ServerConfig" not in line and "$plain" not in line and "Hash" not in line and "password" not in line.lower()
+ runbook=(root/"docs/NT_SHARED_CONSOLE.md").read_text(encoding="utf-8").lower()
+ assert "installation-readiness" in runbook and "installer exit `0` or a rustdesk id alone are not proof" in runbook
+ assert "rustdesk windows service must run as **localsystem**" in runbook
+ assert "%windir%\\serviceprofiles\\localservice\\appdata\\roaming\\rustdesk\\config\\rustdesk2.toml" in runbook
+ assert "localservice does not own the windows service" in runbook
+ assert "successful macos direct connection and then a successful forced-relay connection" in runbook
+ assert "same recorded windows session" in runbook
+def test_windows_installer_rolls_back_after_id_readiness_failure_and_validates_reviewed_relay_only():
+ root=pathlib.Path(__file__).parents[2]
+ script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
+ assert "$enrollmentSucceeded=$false" in script
+ ready=script.index("$RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe")
+ enrolled=script.index("$enrollmentSucceeded=$true",ready)
+ assert ready < enrolled
+ rollback=script.index("if(-not $enrollmentSucceeded -and $serviceWasStopped)")
+ assert rollback > enrolled
+ rollback_block=script[rollback:script.index("  } finally",rollback)]
+ assert "Stop-RustDeskServiceForRollback" in rollback_block
+ assert "Restore-RustDeskConfig -RollbackPath $rollbackPath -ExpectedHash $priorConfigHash" in rollback_block
+ assert rollback_block.index("Stop-RustDeskServiceForRollback") < rollback_block.index("Restore-RustDeskConfig -RollbackPath $rollbackPath -ExpectedHash $priorConfigHash")
+ assert "Start-Service -Name RustDesk -ErrorAction Stop" in rollback_block
+ assert "Wait-RustDeskServiceState -ExpectedState 'Running'" in rollback_block
+ assert "no hash-verified prior RustDesk LocalService configuration is available" in rollback_block
+ assert "RustDesk remains stopped and RDP is unchanged" in rollback_block
+ assert "$serviceStopped=$false" not in script
+ assert "function Get-RustDeskConfigEndpoint([string]$Config,[string]$Setting)" in script
+ assert "$PrivateRelayHost='100.92.182.40'" in script
+ assert "Get-RustDeskConfigEndpoint -Config $config -Setting 'custom-rendezvous-server'" in script
+ assert "Get-RustDeskConfigEndpoint -Config $config -Setting 'relay-server'" in script
+ assert "does not target the reviewed private relay" in script
+ reviewed_endpoint=re.compile(r"^100\.92\.182\.40(?::(?:[1-9]\d{0,3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5]))?$")
+ assert reviewed_endpoint.fullmatch("100.92.182.40:65535")
+ assert not reviewed_endpoint.fullmatch("203.0.113.7")  # arbitrary public host
+ assert not reviewed_endpoint.fullmatch("100.92.182.41")  # wrong private host
 
 def test_recorder_requires_valid_compiled_secret_detectors(tmp_path):
  lease=store(tmp_path/"lease",Probe())

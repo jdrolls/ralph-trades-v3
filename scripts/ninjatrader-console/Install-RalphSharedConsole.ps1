@@ -71,6 +71,82 @@ function Get-RustDeskReadyId([string]$Executable,[int]$TimeoutSeconds=60,[int]$P
   $processCount=@(Get-Process -Name RustDesk -ErrorAction SilentlyContinue).Count
   throw "RustDesk ID readiness timed out after $TimeoutSeconds seconds; service state: $serviceState; RustDesk process count: $processCount; last --get-id exit code: $idExitCode; last --get-id attempt failure: $idAttemptFailure"
 }
+function Wait-RustDeskServiceState([string]$ExpectedState,[int]$TimeoutSeconds=60,[int]$PollSeconds=1) {
+  if($TimeoutSeconds -le 0 -or $PollSeconds -le 0){ throw 'RustDesk service wait timeout and poll interval must be positive' }
+  $deadline=(Get-Date).AddSeconds($TimeoutSeconds)
+  do {
+    $service=Get-Service -Name RustDesk -ErrorAction Stop
+    if($service.Status.ToString() -eq $ExpectedState){ return }
+    if((Get-Date) -ge $deadline){ break }
+    Start-Sleep -Seconds $PollSeconds
+  } while($true)
+  throw "RustDesk service did not reach $ExpectedState within $TimeoutSeconds seconds"
+}
+function Stop-RustDeskServiceForRollback {
+  $service=Get-Service -Name RustDesk -ErrorAction Stop
+  if($service.Status.ToString() -ne 'Stopped'){
+    Stop-Service -Name RustDesk -ErrorAction Stop
+  }
+  Wait-RustDeskServiceState -ExpectedState 'Stopped'
+}
+function Get-NonReparseRegularFile([string]$Path,[string]$Description) {
+  if(-not (Test-Path -LiteralPath $Path -PathType Leaf)){ throw "$Description is missing or is not a regular file" }
+  $item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+  if($item -isnot [System.IO.FileInfo] -or $item.Length -le 0 -or (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)){ throw "$Description must be a nonempty regular file and not a reparse point" }
+  return $item
+}
+function Get-RequiredFileHash([string]$Path,[string]$Description) {
+  $null=Get-NonReparseRegularFile -Path $Path -Description $Description
+  return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+}
+function Assert-NonReparseDirectory([string]$Path,[string]$Description) {
+  $item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+  if($item -isnot [System.IO.DirectoryInfo] -or (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)){ throw "$Description must be a directory and not a reparse point" }
+}
+function Get-RustDeskConfigEndpoint([string]$Config,[string]$Setting) {
+  $settingPattern=[regex]::Escape($Setting)
+  $assignmentCount=[regex]::Matches($Config,"(?im)^\s*$settingPattern\s*=").Count
+  $pattern='(?im)^\s*' + $settingPattern + '\s*=\s*["'']\s*([^"''\r\n]+?)\s*["'']\s*(?:#.*)?$'
+  $matches=[regex]::Matches($Config,$pattern)
+  if($assignmentCount -ne 1 -or $matches.Count -ne 1){ throw "RustDesk LocalService configuration must contain exactly one valid $Setting setting" }
+  return $matches[0].Groups[1].Value.Trim()
+}
+function Assert-RustDeskPrivateRelayConfig([string]$Path) {
+  $config=[System.IO.File]::ReadAllText($Path)
+  if([string]::IsNullOrWhiteSpace($config)){ throw 'RustDesk LocalService configuration is empty' }
+  if($config -match '(?i)rs-ny\.rustdesk\.com'){ throw 'RustDesk LocalService configuration references a public relay' }
+  $PrivateRelayHost='100.92.182.40'
+  $validPort='(?:[1-9]\d{0,3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])'
+  $privateRelayEndpoint="^$([regex]::Escape($PrivateRelayHost))(?::$validPort)?$"
+  $rendezvousServer=Get-RustDeskConfigEndpoint -Config $config -Setting 'custom-rendezvous-server'
+  $relayServer=Get-RustDeskConfigEndpoint -Config $config -Setting 'relay-server'
+  if($rendezvousServer -notmatch $privateRelayEndpoint -or $relayServer -notmatch $privateRelayEndpoint){ throw 'RustDesk LocalService configuration does not target the reviewed private relay' }
+}
+function Set-RustDeskLocalServiceAcl([string]$Path,[bool]$IsDirectory) {
+  $acl=Get-Acl -LiteralPath $Path -ErrorAction Stop
+  $acl.SetAccessRuleProtection($true,$false)
+  foreach($rule in @($acl.Access)){ $null=$acl.RemoveAccessRuleAll($rule) }
+  $inheritance=if($IsDirectory){ [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' }else{ [System.Security.AccessControl.InheritanceFlags]::None }
+  foreach($identity in @('S-1-5-18','S-1-5-32-544','S-1-5-19')){
+    $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($identity,[System.Security.AccessControl.FileSystemRights]::FullControl,$inheritance,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow)
+    $acl.AddAccessRule($rule)
+  }
+  Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+}
+function Restore-RustDeskConfig([string]$RollbackPath,[string]$ExpectedHash,[string]$DestinationPath,[string]$DestinationDirectory) {
+  if((Get-RequiredFileHash -Path $RollbackPath -Description 'RustDesk rollback configuration') -ne $ExpectedHash){ throw 'RustDesk rollback configuration hash verification failed' }
+  $restoreStage=Join-Path $DestinationDirectory ('.RustDesk2.toml.restore-' + [guid]::NewGuid().ToString('N'))
+  try {
+    Copy-Item -LiteralPath $RollbackPath -Destination $restoreStage -ErrorAction Stop
+    Set-RustDeskLocalServiceAcl -Path $restoreStage -IsDirectory $false
+    if((Get-RequiredFileHash -Path $restoreStage -Description 'RustDesk rollback staging configuration') -ne $ExpectedHash){ throw 'RustDesk rollback staging hash verification failed' }
+    if(Test-Path -LiteralPath $DestinationPath){ [System.IO.File]::Replace($restoreStage,$DestinationPath,$null) }else{ [System.IO.File]::Move($restoreStage,$DestinationPath) }
+    Set-RustDeskLocalServiceAcl -Path $DestinationPath -IsDirectory $false
+    if((Get-RequiredFileHash -Path $DestinationPath -Description 'restored RustDesk configuration') -ne $ExpectedHash){ throw 'RustDesk restored configuration hash verification failed' }
+  } finally {
+    if(Test-Path -LiteralPath $restoreStage){ Remove-Item -LiteralPath $restoreStage -Force -ErrorAction SilentlyContinue }
+  }
+}
 function Resolve-ConsoleOperator([string]$Operator) {
   if([string]::IsNullOrWhiteSpace($Operator)){ throw 'ConsoleOperator is required' }
   try {
@@ -97,23 +173,97 @@ Invoke-Checked {
     if($installerProcess.ExitCode -ne 0){ throw "RustDesk installer failed with exit code $($installerProcess.ExitCode)" }
   } else { Write-Host 'RustDesk is already installed; reconciling its configuration and service.' }
   if(!(Test-Path $RustDeskExe)){ throw 'RustDesk executable was not installed' }
-  & $RustDeskExe --config $ServerConfig
+  $configCommandOutput=@(& $RustDeskExe --config $ServerConfig 2>&1)
   $exitCode=$LASTEXITCODE
+  $configCommandOutput=$null
   if($exitCode -ne 0){ throw "RustDesk encrypted ServerConfig import failed with exit code $exitCode" }
   $plain=if($UnattendedPasswordFile){ Get-Content -LiteralPath $UnattendedPasswordFile -Raw -ErrorAction Stop }else{ [System.Net.NetworkCredential]::new('', $UnattendedPassword).Password }
   try {
     if([string]::IsNullOrWhiteSpace($plain)){ throw 'unattended password is empty' }
-    & $RustDeskExe --password $plain
+    $passwordCommandOutput=@(& $RustDeskExe --password $plain 2>&1)
     $exitCode=$LASTEXITCODE
+    $passwordCommandOutput=$null
     if($exitCode -ne 0){ throw "RustDesk password configuration failed with exit code $exitCode" }
-  } finally { $plain=$null }
+  } finally { $plain=$null; $passwordCommandOutput=$null }
+  $profileKey="HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($ConsoleOperatorIdentity.Sid)"
+  $operatorProfilePath=Get-ItemPropertyValue -LiteralPath $profileKey -Name ProfileImagePath -ErrorAction Stop
+  if([string]::IsNullOrWhiteSpace($operatorProfilePath)){ throw 'ConsoleOperator profile path is empty' }
+  $operatorProfilePath=[Environment]::ExpandEnvironmentVariables($operatorProfilePath)
+  $operatorRustDeskConfig=Join-Path $operatorProfilePath 'AppData\Roaming\RustDesk\config\RustDesk2.toml'
+  $null=Get-NonReparseRegularFile -Path $operatorRustDeskConfig -Description 'ConsoleOperator RustDesk configuration'
+  $localServiceConfigDirectory=Join-Path $env:WINDIR 'ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config'
+  $localServiceRustDeskConfig=Join-Path $localServiceConfigDirectory 'RustDesk2.toml'
+  $serviceConfig=@(& sc.exe qc RustDesk 2>&1)
+  if($LASTEXITCODE -ne 0){ throw "RustDesk service configuration query failed with exit code $LASTEXITCODE" }
+  $serviceIdentityLine=@($serviceConfig | Where-Object { $_ -match '^\s*SERVICE_START_NAME\s*:' }) | Select-Object -First 1
+  $serviceIdentityMatch=$null
+  if($null -ne $serviceIdentityLine){
+    $serviceIdentityMatch=[regex]::Match([string]$serviceIdentityLine,'^\s*SERVICE_START_NAME\s*:\s*(.+?)\s*$')
+  }
+  if($null -eq $serviceIdentityMatch -or -not $serviceIdentityMatch.Success){ throw 'RustDesk service identity is missing from sc.exe qc output' }
+  $serviceIdentity=$serviceIdentityMatch.Groups[1].Value.Trim()
+  if($serviceIdentity -notin @('LocalSystem','NT AUTHORITY\SYSTEM')){ throw 'RustDesk service identity must be LocalSystem (NT AUTHORITY\SYSTEM)' }
   & sc.exe config RustDesk start= auto
   $exitCode=$LASTEXITCODE
   if($exitCode -ne 0){ throw "RustDesk service automatic-start configuration failed with exit code $exitCode" }
-  $RustDeskService=Get-Service -Name RustDesk -ErrorAction Stop
-  if($RustDeskService.Status -ne 'Running'){ Start-Service RustDesk }
-  if((Get-Service RustDesk).Status -ne 'Running'){ throw 'RustDesk service is not running' }
-  $RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe
+  $serviceWasStopped=$false; $enrollmentSucceeded=$false; $hadPriorConfig=$false; $rollbackPath=$null; $priorConfigHash=$null; $stagePath=$null
+  try {
+    Stop-Service -Name RustDesk -ErrorAction Stop
+    Wait-RustDeskServiceState -ExpectedState 'Stopped'
+    $serviceWasStopped=$true
+    New-Item -ItemType Directory -Path $localServiceConfigDirectory -Force -ErrorAction Stop | Out-Null
+    Assert-NonReparseDirectory -Path $localServiceConfigDirectory -Description 'RustDesk LocalService configuration directory'
+    Set-RustDeskLocalServiceAcl -Path $localServiceConfigDirectory -IsDirectory $true
+    if(Test-Path -LiteralPath $localServiceRustDeskConfig){
+      $priorConfigHash=Get-RequiredFileHash -Path $localServiceRustDeskConfig -Description 'existing RustDesk LocalService configuration'
+      $hadPriorConfig=$true
+      $rollbackPath=Join-Path $localServiceConfigDirectory ('.RustDesk2.toml.rollback-' + [guid]::NewGuid().ToString('N'))
+      Copy-Item -LiteralPath $localServiceRustDeskConfig -Destination $rollbackPath -ErrorAction Stop
+      Set-RustDeskLocalServiceAcl -Path $rollbackPath -IsDirectory $false
+      if((Get-RequiredFileHash -Path $rollbackPath -Description 'RustDesk rollback configuration') -ne $priorConfigHash){ throw 'RustDesk rollback configuration hash verification failed' }
+    }
+    $stagePath=Join-Path $localServiceConfigDirectory ('.RustDesk2.toml.stage-' + [guid]::NewGuid().ToString('N'))
+    Copy-Item -LiteralPath $operatorRustDeskConfig -Destination $stagePath -ErrorAction Stop
+    Set-RustDeskLocalServiceAcl -Path $stagePath -IsDirectory $false
+    $sourceConfigHash=Get-RequiredFileHash -Path $operatorRustDeskConfig -Description 'ConsoleOperator RustDesk configuration'
+    $stageConfigHash=Get-RequiredFileHash -Path $stagePath -Description 'RustDesk staging configuration'
+    if($sourceConfigHash -ne $stageConfigHash){ throw 'RustDesk staging configuration hash verification failed' }
+    if($hadPriorConfig){ [System.IO.File]::Replace($stagePath,$localServiceRustDeskConfig,$null) }else{ [System.IO.File]::Move($stagePath,$localServiceRustDeskConfig) }
+    Set-RustDeskLocalServiceAcl -Path $localServiceConfigDirectory -IsDirectory $true
+    Set-RustDeskLocalServiceAcl -Path $localServiceRustDeskConfig -IsDirectory $false
+    $finalConfigHash=Get-RequiredFileHash -Path $localServiceRustDeskConfig -Description 'RustDesk LocalService configuration'
+    if($finalConfigHash -ne $sourceConfigHash){ throw 'RustDesk LocalService configuration hash verification failed' }
+    Assert-RustDeskPrivateRelayConfig -Path $localServiceRustDeskConfig
+    Start-Service -Name RustDesk -ErrorAction Stop
+    Wait-RustDeskServiceState -ExpectedState 'Running'
+    $RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe
+    $enrollmentSucceeded=$true
+  } catch {
+    $enrollmentFailure=$_.Exception
+    if(-not $enrollmentSucceeded -and $serviceWasStopped){
+      $restored=$false; $rollbackFailure=$null
+      try {
+        Stop-RustDeskServiceForRollback
+        if(-not $hadPriorConfig -or $null -eq $rollbackPath -or $null -eq $priorConfigHash){ throw 'no hash-verified prior RustDesk LocalService configuration is available' }
+        Restore-RustDeskConfig -RollbackPath $rollbackPath -ExpectedHash $priorConfigHash -DestinationPath $localServiceRustDeskConfig -DestinationDirectory $localServiceConfigDirectory
+        Start-Service -Name RustDesk -ErrorAction Stop
+        Wait-RustDeskServiceState -ExpectedState 'Running'
+        $restored=$true
+      } catch {
+        $rollbackFailure=$_.Exception
+        try {
+          Stop-RustDeskServiceForRollback
+        } catch {
+          throw "RustDesk enrollment failed and safe rollback could not be proven; RustDesk could not be confirmed stopped and RDP is unchanged: $($enrollmentFailure.Message); rollback failure: $($rollbackFailure.Message); stop failure: $($_.Exception.Message)"
+        }
+      }
+      if(-not $restored){ throw "RustDesk enrollment failed after the service stopped and no hash-verified prior configuration could be restored; RustDesk remains stopped and RDP is unchanged: $($enrollmentFailure.Message); rollback failure: $($rollbackFailure.Message)" }
+    }
+    throw $enrollmentFailure
+  } finally {
+    if($null -ne $stagePath -and (Test-Path -LiteralPath $stagePath)){ Remove-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue }
+    if($null -ne $rollbackPath -and (Test-Path -LiteralPath $rollbackPath)){ Remove-Item -LiteralPath $rollbackPath -Force -ErrorAction SilentlyContinue }
+  }
 } 'install or reconcile RustDesk, import encrypted config, and verify service/ID'
 Invoke-Checked {
   Invoke-PowerCfg @('/setacvalueindex','SCHEME_CURRENT','SUB_VIDEO','VIDEOIDLE','0') 'set active-scheme AC display timeout'
