@@ -15,7 +15,8 @@ esac
 EOF
 chmod +x "$work/bin/docker"
 for command in ssh systemctl poweroff reboot shutdown; do printf '#!/bin/sh\necho UNEXPECTED-%s >&2; exit 99\n' "$command" >"$work/bin/$command"; chmod +x "$work/bin/$command"; done
-PATH="$work/bin:$PATH" bash "$relay" --dry-run --image "$digest" --mode direct | grep -q DRY-RUN
+PATH="$work/bin:$PATH" bash "$relay" --dry-run --image "$digest" --mode direct >"$work/relay-dry-run.out"
+grep -q DRY-RUN "$work/relay-dry-run.out"
 if PATH="$work/bin:$PATH" bash "$relay" --dry-run --image bad >/dev/null 2>&1; then exit 1; fi
 root="$work/relay"; mkdir -p "$root/data"; printf 'public-key-only\n' >"$root/data/id_ed25519.pub"; docker_log="$work/docker.log"
 PATH="$work/bin:$PATH" DOCKER_LOG="$docker_log" STUB_IP=100.92.182.40 bash "$relay" --root "$root" --mode direct >"$work/direct.out"
