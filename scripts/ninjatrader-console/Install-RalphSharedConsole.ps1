@@ -89,6 +89,9 @@ function Stop-RustDeskServiceForRollback {
   }
   Wait-RustDeskServiceState -ExpectedState 'Stopped'
 }
+function New-RustDeskEnrollmentFailure([string]$Stage,[string]$ExceptionType,[string]$RecoveryDisposition) {
+  return [System.InvalidOperationException]::new("RustDesk enrollment failure stage=$Stage exceptionType=$ExceptionType recovery=$RecoveryDisposition")
+}
 function Get-NonReparseRegularFile([string]$Path,[string]$Description) {
   if(-not (Test-Path -LiteralPath $Path -PathType Leaf)){ throw "$Description is missing or is not a regular file" }
   $item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
@@ -206,63 +209,115 @@ Invoke-Checked {
   & sc.exe config RustDesk start= auto
   $exitCode=$LASTEXITCODE
   if($exitCode -ne 0){ throw "RustDesk service automatic-start configuration failed with exit code $exitCode" }
-  $serviceWasStopped=$false; $enrollmentSucceeded=$false; $hadPriorConfig=$false; $rollbackPath=$null; $priorConfigHash=$null; $stagePath=$null
+  $serviceWasStopped=$false; $hadPriorConfig=$false; $replacementAttempted=$false; $preserveRollbackSnapshot=$false; $rollbackPath=$null; $priorConfigHash=$null; $stagePath=$null; $failureStage='ServiceStop'
   try {
     Stop-Service -Name RustDesk -ErrorAction Stop
     Wait-RustDeskServiceState -ExpectedState 'Stopped'
     $serviceWasStopped=$true
+    $failureStage='ConfigDirectoryCreate'
     New-Item -ItemType Directory -Path $localServiceConfigDirectory -Force -ErrorAction Stop | Out-Null
+    $failureStage='ConfigDirectoryAssert'
     Assert-NonReparseDirectory -Path $localServiceConfigDirectory -Description 'RustDesk LocalService configuration directory'
+    $failureStage='ConfigDirectoryAcl'
     Set-RustDeskLocalServiceAcl -Path $localServiceConfigDirectory -IsDirectory $true
+    $failureStage='OriginalConfigPresenceCheck'
     if(Test-Path -LiteralPath $localServiceRustDeskConfig){
+      $failureStage='OriginalConfigHash'
       $priorConfigHash=Get-RequiredFileHash -Path $localServiceRustDeskConfig -Description 'existing RustDesk LocalService configuration'
       $hadPriorConfig=$true
+      $failureStage='RollbackSnapshotCreate'
       $rollbackPath=Join-Path $localServiceConfigDirectory ('.RustDesk2.toml.rollback-' + [guid]::NewGuid().ToString('N'))
       Copy-Item -LiteralPath $localServiceRustDeskConfig -Destination $rollbackPath -ErrorAction Stop
+      $failureStage='RollbackSnapshotAcl'
       Set-RustDeskLocalServiceAcl -Path $rollbackPath -IsDirectory $false
+      $failureStage='RollbackSnapshotHash'
       if((Get-RequiredFileHash -Path $rollbackPath -Description 'RustDesk rollback configuration') -ne $priorConfigHash){ throw 'RustDesk rollback configuration hash verification failed' }
     }
+    $failureStage='StagePathCreate'
     $stagePath=Join-Path $localServiceConfigDirectory ('.RustDesk2.toml.stage-' + [guid]::NewGuid().ToString('N'))
+    $failureStage='StageCopy'
     Copy-Item -LiteralPath $operatorRustDeskConfig -Destination $stagePath -ErrorAction Stop
+    $failureStage='StageAcl'
     Set-RustDeskLocalServiceAcl -Path $stagePath -IsDirectory $false
+    $failureStage='SourceConfigHash'
     $sourceConfigHash=Get-RequiredFileHash -Path $operatorRustDeskConfig -Description 'ConsoleOperator RustDesk configuration'
+    $failureStage='StageConfigHash'
     $stageConfigHash=Get-RequiredFileHash -Path $stagePath -Description 'RustDesk staging configuration'
+    $failureStage='StageHashCompare'
     if($sourceConfigHash -ne $stageConfigHash){ throw 'RustDesk staging configuration hash verification failed' }
-    if($hadPriorConfig){ [System.IO.File]::Replace($stagePath,$localServiceRustDeskConfig,$null) }else{ [System.IO.File]::Move($stagePath,$localServiceRustDeskConfig) }
+    $failureStage='ReplacementAttempt'
+    if($hadPriorConfig){
+      $replacementAttempted=$true
+      [System.IO.File]::Replace($stagePath,$localServiceRustDeskConfig,$null)
+    }else{
+      $replacementAttempted=$true
+      [System.IO.File]::Move($stagePath,$localServiceRustDeskConfig)
+    }
+    $failureStage='FinalDirectoryAcl'
     Set-RustDeskLocalServiceAcl -Path $localServiceConfigDirectory -IsDirectory $true
+    $failureStage='FinalFileAcl'
     Set-RustDeskLocalServiceAcl -Path $localServiceRustDeskConfig -IsDirectory $false
+    $failureStage='FinalConfigHash'
     $finalConfigHash=Get-RequiredFileHash -Path $localServiceRustDeskConfig -Description 'RustDesk LocalService configuration'
     if($finalConfigHash -ne $sourceConfigHash){ throw 'RustDesk LocalService configuration hash verification failed' }
+    $failureStage='RelayValidation'
     Assert-RustDeskPrivateRelayConfig -Path $localServiceRustDeskConfig
+    $failureStage='ServiceStart'
     Start-Service -Name RustDesk -ErrorAction Stop
     Wait-RustDeskServiceState -ExpectedState 'Running'
+    $failureStage='IdReadiness'
     $RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe
-    $enrollmentSucceeded=$true
   } catch {
-    $enrollmentFailure=$_.Exception
-    if(-not $enrollmentSucceeded -and $serviceWasStopped){
-      $restored=$false; $rollbackFailure=$null
+    $failureExceptionType='UnknownException'
+    if($null -ne $_ -and $null -ne $_.Exception){
+      $failureExceptionType=$_.Exception.GetType().Name
+    }
+    if($serviceWasStopped){
+      if(-not $replacementAttempted){
+        try {
+          Start-Service -Name RustDesk -ErrorAction Stop
+          Wait-RustDeskServiceState -ExpectedState 'Running'
+        } catch {
+          $unchangedStopConfirmed=$false
+          try {
+            Stop-RustDeskServiceForRollback
+            $unchangedStopConfirmed=$true
+          } catch {
+            $unchangedStopConfirmed=$false
+          }
+          if($unchangedStopConfirmed){ throw (New-RustDeskEnrollmentFailure -Stage $failureStage -ExceptionType $failureExceptionType -RecoveryDisposition 'UnchangedConfigurationCouldNotBeRestoredToServiceStopped') }
+          throw (New-RustDeskEnrollmentFailure -Stage $failureStage -ExceptionType $failureExceptionType -RecoveryDisposition 'UnchangedConfigurationCouldNotBeRestoredToServiceStopUnconfirmed')
+        }
+        throw (New-RustDeskEnrollmentFailure -Stage $failureStage -ExceptionType $failureExceptionType -RecoveryDisposition 'UnchangedConfigurationServiceRunning')
+      }
+      $restored=$false; $rollbackRestored=$false; $rollbackStopped=$false
       try {
         Stop-RustDeskServiceForRollback
+        $rollbackStopped=$true
         if(-not $hadPriorConfig -or $null -eq $rollbackPath -or $null -eq $priorConfigHash){ throw 'no hash-verified prior RustDesk LocalService configuration is available' }
         Restore-RustDeskConfig -RollbackPath $rollbackPath -ExpectedHash $priorConfigHash -DestinationPath $localServiceRustDeskConfig -DestinationDirectory $localServiceConfigDirectory
+        $rollbackRestored=$true
         Start-Service -Name RustDesk -ErrorAction Stop
         Wait-RustDeskServiceState -ExpectedState 'Running'
         $restored=$true
       } catch {
-        $rollbackFailure=$_.Exception
         try {
           Stop-RustDeskServiceForRollback
+          $rollbackStopped=$true
         } catch {
-          throw "RustDesk enrollment failed and safe rollback could not be proven; RustDesk could not be confirmed stopped and RDP is unchanged: $($enrollmentFailure.Message); rollback failure: $($rollbackFailure.Message); stop failure: $($_.Exception.Message)"
+          $rollbackStopped=$false
         }
       }
-      if(-not $restored){ throw "RustDesk enrollment failed after the service stopped and no hash-verified prior configuration could be restored; RustDesk remains stopped and RDP is unchanged: $($enrollmentFailure.Message); rollback failure: $($rollbackFailure.Message)" }
+      $preserveRollbackSnapshot=$replacementAttempted -and -not $rollbackRestored
+      if($restored){ throw (New-RustDeskEnrollmentFailure -Stage $failureStage -ExceptionType $failureExceptionType -RecoveryDisposition 'VerifiedRollbackServiceRunning') }
+      if($rollbackRestored -and $rollbackStopped){ throw (New-RustDeskEnrollmentFailure -Stage $failureStage -ExceptionType $failureExceptionType -RecoveryDisposition 'VerifiedRollbackServiceStopped') }
+      if($rollbackStopped){ throw (New-RustDeskEnrollmentFailure -Stage $failureStage -ExceptionType $failureExceptionType -RecoveryDisposition 'VerifiedRollbackUnavailableServiceStopped') }
+      throw (New-RustDeskEnrollmentFailure -Stage $failureStage -ExceptionType $failureExceptionType -RecoveryDisposition 'VerifiedRollbackUnavailableServiceStopUnconfirmed')
     }
-    throw $enrollmentFailure
+    throw (New-RustDeskEnrollmentFailure -Stage $failureStage -ExceptionType $failureExceptionType -RecoveryDisposition 'ServiceStopUnconfirmedNoConfigurationRecovery')
   } finally {
     if($null -ne $stagePath -and (Test-Path -LiteralPath $stagePath)){ Remove-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue }
-    if($null -ne $rollbackPath -and (Test-Path -LiteralPath $rollbackPath)){ Remove-Item -LiteralPath $rollbackPath -Force -ErrorAction SilentlyContinue }
+    if(-not $preserveRollbackSnapshot -and $null -ne $rollbackPath -and (Test-Path -LiteralPath $rollbackPath)){ Remove-Item -LiteralPath $rollbackPath -Force -ErrorAction SilentlyContinue }
   }
 } 'install or reconcile RustDesk, import encrypted config, and verify service/ID'
 Invoke-Checked {

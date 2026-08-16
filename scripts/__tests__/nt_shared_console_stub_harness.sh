@@ -36,7 +36,20 @@ PATH="$work/bin:$PATH" DOCKER_LOG="$docker_log" STUB_IP=100.92.182.40 bash "$rel
 ! grep -q ALWAYS_USE_RELAY "$root/compose.yaml"
 if PATH="$work/bin:$PATH" DOCKER_FAIL=1 bash "$relay" --root "$work/fail" --mode direct >/dev/null 2>&1; then echo 'docker failure did not abort loud' >&2; exit 1; fi
 if command -v pwsh >/dev/null; then
- pwsh -NoProfile -Command "& '$win' -DryRun -ConsoleOperator ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -ServerConfig encrypted-test -UnattendedPassword (ConvertTo-SecureString 'test' -AsPlainText -Force)" | grep -q DRY-RUN
+ python3 - "$win" "$work/assert-enrollment-failure.ps1" <<'PY'
+import sys
+source,target=sys.argv[1:]
+text=open(source,encoding='utf-8').read()
+helper=text[text.index('function New-RustDeskEnrollmentFailure'):text.index('function Get-NonReparseRegularFile')]
+with open(target,'w',encoding='utf-8') as output:
+ output.write(helper)
+ output.write("$failure=New-RustDeskEnrollmentFailure -Stage 'Stage' -ExceptionType 'Exception' -RecoveryDisposition 'Recovery'\n")
+ output.write("if($failure -isnot [System.InvalidOperationException]){ exit 1 }\n")
+ output.write("if($failure.Message -cne 'RustDesk enrollment failure stage=Stage exceptionType=Exception recovery=Recovery'){ exit 1 }\n")
+PY
+ pwsh -NoProfile -NonInteractive -File "$work/assert-enrollment-failure.ps1"
+ pwsh -NoProfile -Command "& '$win' -DryRun -ConsoleOperator ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -ServerConfig encrypted-test -UnattendedPassword (ConvertTo-SecureString 'test' -AsPlainText -Force)" >"$work/shared-console-dry-run.out"
+ grep -q DRY-RUN "$work/shared-console-dry-run.out"
  if pwsh -NoProfile -Command "& '$win' -DryRun -ConsoleOperator ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -ServerConfig '' -UnattendedPassword (ConvertTo-SecureString 'test' -AsPlainText -Force)" >/dev/null 2>&1; then exit 1; fi
 else
  grep -q -- '\[string\]\$ConsoleOperator' "$win"; grep -q Resolve-ConsoleOperator "$win"; grep -q 'S-1-5-18' "$win"; grep -q 'New-ScheduledTaskTrigger -AtLogOn -User \$ConsoleOperatorIdentity.Account' "$win"; grep -q 'New-ScheduledTaskPrincipal -UserId \$ConsoleOperatorIdentity.Account -LogonType Interactive' "$win"; grep -q "Export-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'" "$win"; grep -q "task:LogonType.*InteractiveToken" "$win"; ! grep -q 'task.Principal.UserId' "$win"; ! grep -q 'Get-CimInstance Win32_ComputerSystem' "$win"; grep -q -- '--silent-install' "$win"; grep -q -- '--config \$ServerConfig' "$win"; grep -q 'monitor --interval 0.1' "$win"; grep -q NoAutoRebootWithLoggedOnUsers "$win"; ! grep -q RelayKey "$win"; ! grep -Eqi 'Restart-Computer|shutdown.exe|Stop-Computer' "$win"
@@ -59,15 +72,39 @@ grep -Fq "\$PrivateRelayHost='100.92.182.40'" "$win"
 grep -Fq "Get-RustDeskConfigEndpoint -Config \$config -Setting 'custom-rendezvous-server'" "$win"
 grep -Fq "Get-RustDeskConfigEndpoint -Config \$config -Setting 'relay-server'" "$win"
 grep -Fq 'does not target the reviewed private relay' "$win"
-grep -Fq '$enrollmentSucceeded=$false' "$win"
 grep -Fq '$RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe' "$win"
-grep -Fq '$enrollmentSucceeded=$true' "$win"
-grep -Fq 'if(-not $enrollmentSucceeded -and $serviceWasStopped)' "$win"
+grep -Fq 'if($serviceWasStopped){' "$win"
 grep -Fq 'Stop-RustDeskServiceForRollback' "$win"
 grep -Fq 'Restore-RustDeskConfig -RollbackPath $rollbackPath -ExpectedHash $priorConfigHash' "$win"
 grep -Fq 'SetAccessRuleProtection($true,$false)' "$win"
 ! grep -Eq "New-ScheduledTask(Principal|Action|Trigger).*LocalService|Register-ScheduledTask.*LocalService" "$win"
 ! grep -E "Write-(Host|Output).*\$(ServerConfig|plain)|Write-(Host|Output).*Hash" "$win"
+# Static recovery seam: pre-replacement failures restart only the unchanged config; post-replacement failures require verified rollback.
+python3 - "$win" <<'PY'
+import re,sys
+text=open(sys.argv[1],encoding='utf-8').read()
+start=text.index('$serviceWasStopped=$false'); transaction=text[start:text.index('  } finally',start)]
+assert '$replacementAttempted=$false' in transaction
+assert '$preserveRollbackSnapshot=$false' in transaction
+replacement=transaction[transaction.index("$failureStage='ReplacementAttempt'"):transaction.index("$failureStage='FinalDirectoryAcl'")]
+assert re.search(r'\$replacementAttempted=\$true\s*\n\s*\[System\.IO\.File\]::Replace\(\$stagePath,\$localServiceRustDeskConfig,\$null\)',replacement)
+assert re.search(r'\$replacementAttempted=\$true\s*\n\s*\[System\.IO\.File\]::Move\(\$stagePath,\$localServiceRustDeskConfig\)',replacement)
+pre=transaction[transaction.index('if(-not $replacementAttempted)'):transaction.index('$restored=$false')]
+assert "Start-Service -Name RustDesk -ErrorAction Stop" in pre
+assert "Wait-RustDeskServiceState -ExpectedState 'Running'" in pre
+assert 'Restore-RustDeskConfig' not in pre
+post=transaction[transaction.index('$restored=$false'):]
+assert "if(-not $hadPriorConfig -or $null -eq $rollbackPath -or $null -eq $priorConfigHash)" in post
+assert 'Restore-RustDeskConfig -RollbackPath $rollbackPath -ExpectedHash $priorConfigHash' in post
+assert '$preserveRollbackSnapshot=$replacementAttempted -and -not $rollbackRestored' in post
+finally_block=text[text.index('  } finally',start):text.index("  }\n} 'install or reconcile RustDesk",start)]
+assert 'if(-not $preserveRollbackSnapshot -and $null -ne $rollbackPath' in finally_block
+helper=text[text.index('function New-RustDeskEnrollmentFailure'):text.index('function Get-NonReparseRegularFile')]
+assert '[System.InvalidOperationException]::new' in helper and 'RuntimeException' not in helper
+assert "$failureExceptionType='UnknownException'" in transaction
+assert 'if($null -ne $_ -and $null -ne $_.Exception){' in transaction
+assert '.Message' not in transaction and '.Message' not in helper and 'throw $enrollmentFailure' not in transaction
+PY
 lease="$repo/scripts/ninjatrader-console/nt_ui_lease.py"; runbook="$repo/docs/NT_SHARED_CONSOLE.md"
 grep -q 'VPS virtual-console' "$lease"; grep -q 'monitor_session' "$lease"; grep -q 'WTSGetActiveConsoleSessionId' "$lease"
 grep -q 'NINJATRADER-JDR\\Administrator' "$runbook"; grep -q 'tscon.exe <authenticated-session-id> /dest:console' "$runbook"; grep -q 'macOS or iPhone RustDesk client' "$runbook"

@@ -195,7 +195,7 @@ def test_windows_installer_enrolls_localservice_application_config_from_operator
  assert "Assert-RustDeskPrivateRelayConfig -Path $localServiceRustDeskConfig" in script
  assert "rs-ny\\.rustdesk\\.com" in script
  assert "Restore-RustDeskConfig -RollbackPath $rollbackPath -ExpectedHash $priorConfigHash" in script
- assert "RustDesk remains stopped and RDP is unchanged" in script
+ assert "VerifiedRollbackUnavailableServiceStopped" in script
  assert "New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\LocalService'" not in script
  assert "Register-ScheduledTask -TaskName 'RustDesk" not in script
  assert "$configCommandOutput=@(& $RustDeskExe --config $ServerConfig 2>&1)" in script
@@ -227,12 +227,9 @@ def test_windows_installer_enrolls_localservice_application_config_from_operator
 def test_windows_installer_rolls_back_after_id_readiness_failure_and_validates_reviewed_relay_only():
  root=pathlib.Path(__file__).parents[2]
  script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
- assert "$enrollmentSucceeded=$false" in script
  ready=script.index("$RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe")
- enrolled=script.index("$enrollmentSucceeded=$true",ready)
- assert ready < enrolled
- rollback=script.index("if(-not $enrollmentSucceeded -and $serviceWasStopped)")
- assert rollback > enrolled
+ rollback=script.index("$restored=$false",ready)
+ assert ready < rollback
  rollback_block=script[rollback:script.index("  } finally",rollback)]
  assert "Stop-RustDeskServiceForRollback" in rollback_block
  assert "Restore-RustDeskConfig -RollbackPath $rollbackPath -ExpectedHash $priorConfigHash" in rollback_block
@@ -240,7 +237,7 @@ def test_windows_installer_rolls_back_after_id_readiness_failure_and_validates_r
  assert "Start-Service -Name RustDesk -ErrorAction Stop" in rollback_block
  assert "Wait-RustDeskServiceState -ExpectedState 'Running'" in rollback_block
  assert "no hash-verified prior RustDesk LocalService configuration is available" in rollback_block
- assert "RustDesk remains stopped and RDP is unchanged" in rollback_block
+ assert "VerifiedRollbackUnavailableServiceStopped" in rollback_block
  assert "$serviceStopped=$false" not in script
  assert "function Get-RustDeskConfigEndpoint([string]$Config,[string]$Setting)" in script
  assert "$PrivateRelayHost='100.92.182.40'" in script
@@ -251,6 +248,47 @@ def test_windows_installer_rolls_back_after_id_readiness_failure_and_validates_r
  assert reviewed_endpoint.fullmatch("100.92.182.40:65535")
  assert not reviewed_endpoint.fullmatch("203.0.113.7")  # arbitrary public host
  assert not reviewed_endpoint.fullmatch("100.92.182.41")  # wrong private host
+
+def test_windows_installer_safely_recovers_pre_and_post_replacement_failures_without_leaking_diagnostics():
+ root=pathlib.Path(__file__).parents[2]
+ script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
+ transaction=script[script.index("$serviceWasStopped=$false"):script.index("  } finally",script.index("$serviceWasStopped=$false"))]
+ expected_stages={
+  "ServiceStop","ConfigDirectoryCreate","ConfigDirectoryAssert","ConfigDirectoryAcl","OriginalConfigPresenceCheck",
+  "OriginalConfigHash","RollbackSnapshotCreate","RollbackSnapshotAcl","RollbackSnapshotHash",
+  "StagePathCreate","StageCopy","StageAcl","SourceConfigHash","StageConfigHash","StageHashCompare",
+  "ReplacementAttempt","FinalDirectoryAcl","FinalFileAcl","FinalConfigHash","RelayValidation","ServiceStart","IdReadiness",
+ }
+ assert set(re.findall(r"\$failureStage='([A-Za-z]+)'",transaction))==expected_stages
+ assert "$replacementAttempted=$false" in transaction
+ assert "$preserveRollbackSnapshot=$false" in transaction
+ replacement=transaction[transaction.index("$failureStage='ReplacementAttempt'"):transaction.index("$failureStage='FinalDirectoryAcl'")]
+ assert re.search(r"\$replacementAttempted=\$true\s*\n\s*\[System\.IO\.File\]::Replace\(\$stagePath,\$localServiceRustDeskConfig,\$null\)",replacement)
+ assert re.search(r"\$replacementAttempted=\$true\s*\n\s*\[System\.IO\.File\]::Move\(\$stagePath,\$localServiceRustDeskConfig\)",replacement)
+ pre_replacement=transaction[transaction.index("if(-not $replacementAttempted)"):transaction.index("$restored=$false")]
+ assert "Start-Service -Name RustDesk -ErrorAction Stop" in pre_replacement
+ assert "Wait-RustDeskServiceState -ExpectedState 'Running'" in pre_replacement
+ assert "Restore-RustDeskConfig" not in pre_replacement
+ assert "UnchangedConfigurationServiceRunning" in pre_replacement
+ assert "UnchangedConfigurationCouldNotBeRestoredToServiceStopped" in pre_replacement
+ post_replacement=transaction[transaction.index("$restored=$false"):]
+ assert "Stop-RustDeskServiceForRollback" in post_replacement
+ assert "if(-not $hadPriorConfig -or $null -eq $rollbackPath -or $null -eq $priorConfigHash)" in post_replacement
+ assert "Restore-RustDeskConfig -RollbackPath $rollbackPath -ExpectedHash $priorConfigHash" in post_replacement
+ assert "VerifiedRollbackServiceRunning" in post_replacement
+ assert "$preserveRollbackSnapshot=$replacementAttempted -and -not $rollbackRestored" in post_replacement
+ finally_block=script[script.index("  } finally",script.index("$serviceWasStopped=$false")):script.index("  }\n} 'install or reconcile RustDesk",script.index("$serviceWasStopped=$false"))]
+ assert "if(-not $preserveRollbackSnapshot -and $null -ne $rollbackPath" in finally_block
+ helper=script[script.index("function New-RustDeskEnrollmentFailure"):script.index("function Get-NonReparseRegularFile")]
+ assert "[System.InvalidOperationException]::new" in helper
+ assert "RuntimeException" not in helper
+ assert '"RustDesk enrollment failure stage=$Stage exceptionType=$ExceptionType recovery=$RecoveryDisposition"' in helper
+ assert "$failureExceptionType='UnknownException'" in transaction
+ assert "if($null -ne $_ -and $null -ne $_.Exception){" in transaction
+ assert ".Message" not in transaction and ".Message" not in helper
+ assert "throw $enrollmentFailure" not in transaction
+ runbook=(root/"docs/NT_SHARED_CONSOLE.md").read_text(encoding="utf-8")
+ assert "controlled failure stage, exception type, and recovery disposition" in runbook
 
 def test_recorder_requires_valid_compiled_secret_detectors(tmp_path):
  lease=store(tmp_path/"lease",Probe())
