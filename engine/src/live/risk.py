@@ -12,11 +12,20 @@ Risk management exists to:
 - Emergency shutoff on catastrophic drawdown
 """
 
+import asyncio
 import logging
 import threading
 import time
 from dataclasses import dataclass
 from typing import Optional
+
+from src.live._alert_audit import (
+    ACTION_DROP,
+    ACTION_IMMEDIATE,
+    SEVERITY_CRITICAL,
+    SOURCE_RISK,
+    record_fire,
+)
 
 log = logging.getLogger(__name__)
 
@@ -38,7 +47,11 @@ MAX_DRAWDOWN_CIRCUIT_BREAKER_REASON = "max_drawdown_circuit_breaker"
 FIRM_FLOOR_FALLBACK_WORST_CASE_DOLLARS = 500.0
 
 
-def _post_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float) -> None:
+def _post_unloaded_persistent_telegram(
+    strategy_id: int,
+    unmeasurable_for: float,
+    loop: "asyncio.AbstractEventLoop | None" = None,
+) -> None:
     """#576 ask 3: synchronous body of the persistent unloaded-balance Telegram
     escalation. Follows the engine's existing sync send_telegram pattern
     (engine/src/jobs/eval_threshold_monitor.py / scripts/update_prop_farm_balances.py):
@@ -47,7 +60,13 @@ def _post_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float
     failures log at 🚨 ERROR (one-shot page, no retry — a lost page must clear the
     monitor-grep threshold, SFH review).
     Token/chat come from pydantic settings — os.environ is NOT populated from .env in
-    this process (see __init__ note on ralph_live_backtest_faithful)."""
+    this process (see __init__ note on ralph_live_backtest_faithful).
+
+    #1315: `loop` is the executor's event loop, captured by the caller while it was
+    still ON that loop. This body runs on a daemon thread where
+    `asyncio.get_running_loop()` raises, so without it every `record_fire` here
+    would degrade to a logged no-op and the risk manager would stay an audit blind
+    spot — the exact gap wave 5 exists to close."""
     try:
         import requests
         from src.config import get_settings
@@ -57,6 +76,11 @@ def _post_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float
         chat_id = getattr(settings, "telegram_chat_id", "")
         if not token or not chat_id:
             log.info("telegram_skipped: telegram_bot_token/telegram_chat_id not configured")
+            record_fire(
+                "unloaded_persistent", str(strategy_id), severity=SEVERITY_CRITICAL,
+                delivery_action=ACTION_DROP, delivered=False, source=SOURCE_RISK,
+                loop=loop,
+            )
             return
         msg = (
             f"\U0001f6a8 Ralph risk gate: strategy_id={strategy_id} real account balance "
@@ -80,11 +104,25 @@ def _post_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float
                 str(getattr(resp, "text", ""))[:200],
                 strategy_id,
             )
+        record_fire(
+            "unloaded_persistent", str(strategy_id), severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE,
+            delivered=getattr(resp, "status_code", None) == 200,
+            source=SOURCE_RISK, message=msg, loop=loop,
+        )
     except Exception as exc:
         log.error(
             "🚨 telegram_send_exception: %s — persistent unloaded-balance page LOST for strategy_id=%d",
             exc, strategy_id,
         )
+        try:
+            record_fire(
+                "unloaded_persistent", str(strategy_id), severity=SEVERITY_CRITICAL,
+                delivery_action=ACTION_IMMEDIATE, delivered=False, source=SOURCE_RISK,
+                loop=loop,
+            )
+        except Exception:
+            pass
 
 
 def _send_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float) -> None:
@@ -92,11 +130,23 @@ def _send_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float
     executor's event loop, so a blocking 10s HTTP call would stall every strategy's
     tick — the POST runs on a daemon thread instead. One-shot per seat per gap
     (gated by _unloaded_balance_escalated at the call site), so thread volume is
-    bounded. Never raises."""
+    bounded. Never raises.
+
+    #1315: the executor's loop is captured HERE, on the loop thread, and handed to
+    the worker. The worker cannot discover it itself — `get_running_loop()` raises
+    off-loop — and a `None` loop makes every `alert_fires` row from this path a
+    silent no-op. Capture failure is not fatal: the page still sends, only its
+    ledger row is skipped."""
     try:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # can_trade() called from sync test/CLI context — no loop to schedule
+            # the audit row onto. The Telegram page below is unaffected.
+            loop = None
         threading.Thread(
             target=_post_unloaded_persistent_telegram,
-            args=(strategy_id, unmeasurable_for),
+            args=(strategy_id, unmeasurable_for, loop),
             name=f"tg-unloaded-{strategy_id}",
             daemon=True,
         ).start()

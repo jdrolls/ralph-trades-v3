@@ -315,14 +315,29 @@ function Write-AtomicJson([object]$Value, [string]$Destination) {
     }
 }
 
+function Read-JsonUtf8([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "JSON file not found: $Path"
+    }
+    # Write-AtomicJson deliberately writes UTF-8 without a BOM. Windows
+    # PowerShell 5.1 otherwise decodes such files using the active ANSI codepage.
+    $encoding = New-Object System.Text.UTF8Encoding($false, $true)
+    try {
+        $json = $encoding.GetString([System.IO.File]::ReadAllBytes($Path))
+        return ($json | ConvertFrom-Json)
+    } catch {
+        throw "Failed to read UTF-8 JSON file '$Path': $($_.Exception.Message)"
+    }
+}
+
 function Read-BaselineFromManifest([string]$Path) {
-    $manifest = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    $manifest = Read-JsonUtf8 $Path
     if ([string]$manifest.status -notin @('pending', 'complete')) {
         throw "Manifest status '$($manifest.status)' is not recoverable."
     }
     if ($manifest.baseline) { return $manifest.baseline }
     if ($manifest.baseline_json -and (Test-Path -LiteralPath $manifest.baseline_json)) {
-        return Get-Content -LiteralPath $manifest.baseline_json -Raw | ConvertFrom-Json
+        return Read-JsonUtf8 $manifest.baseline_json
     }
     throw 'Manifest has no readable baseline evidence; cannot verify preservation.'
 }
@@ -428,7 +443,7 @@ function Invoke-Rollback {
     Assert-NinjaTraderStopped
     if (-not $ManifestPath -or -not $BackupPath) { throw 'rollback requires -ManifestPath and -BackupPath.' }
     if (-not (Test-Path -LiteralPath $ManifestPath) -or -not (Test-Path -LiteralPath $BackupPath)) { throw 'Rollback manifest or backup was not found.' }
-    $manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+    $manifest = Read-JsonUtf8 $ManifestPath
     $baseline = Read-BaselineFromManifest $ManifestPath
     $backupSha = (Get-FileHash -LiteralPath $BackupPath -Algorithm SHA256).Hash.ToLower()
     if ($backupSha -ne [string]$manifest.backup_sha256 -or $backupSha -ne [string]$baseline.config_sha256) {

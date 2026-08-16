@@ -47,11 +47,16 @@ for attempt in {1..10}; do
   if [[ $running == *hbbs* && $running == *hbbr* ]]; then
     ports_ok=1
     for query in 'hbbs 21115' 'hbbs 21116' 'hbbs 21116/udp' 'hbbr 21117'; do
-      read -r service port <<<"$query"; endpoint=$(compose port "$service" "$port" 2>/dev/null || true)
+      read -r service port <<<"$query"
+      if [[ $port == */udp ]]; then
+        endpoint=$(compose port --protocol udp "$service" "${port%/udp}" 2>/dev/null || true)
+      else
+        endpoint=$(compose port "$service" "$port" 2>/dev/null || true)
+      fi
       [[ $endpoint == "$TAILSCALE_IP":* ]] || ports_ok=0
     done
-    if ((ports_ok)); then
-      public_key=$(compose exec -T hbbs sh -c 'test -s /root/id_ed25519.pub && cat /root/id_ed25519.pub' 2>/dev/null || true)
+    if ((ports_ok)) && [[ -s $ROOT/data/id_ed25519.pub ]]; then
+      public_key=$(<"$ROOT/data/id_ed25519.pub")
       if [[ -n $public_key ]]; then echo 'RustDesk public key (only public material):'; printf '%s\n' "$public_key"; echo "Relay mode is $MODE. Restore direct: bash $0 --mode direct"; exit 0; fi
     fi
   fi

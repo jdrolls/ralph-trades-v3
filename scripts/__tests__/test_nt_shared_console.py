@@ -1,17 +1,17 @@
-import hashlib,hmac,json,math,os,pathlib,sys,threading,time
+import hashlib,hmac,json,math,os,pathlib,sys,threading,time,xml.etree.ElementTree as ET
 import pytest
 sys.path.insert(0,str(pathlib.Path(__file__).parents[1]/"ninjatrader-console"))
 from nt_ui_lease import LeaseStore,LeaseError,FREE,AGENT_OWNED,HUMAN_OWNED
 from record_computer_use import ComputerUseRecorder,RecordingError,RETENTION_DAYS
 class Probe:
- def __init__(self): self.human=self.rdp=self.ready=self.match=False; self.ready=True; self.match=True; self.fail=False
+ def __init__(self): self.human=self.rdp=False; self.ready=True; self.monitor_in_active_console=True; self.fail=False
  def human_input_fresh(self):
   if self.fail: raise RuntimeError("probe")
   return self.human
  def rdp_active(self):
   if self.fail: raise RuntimeError("probe")
   return self.rdp
- def console_ready(self): return self.ready and self.match
+ def console_ready(self): return self.ready and self.monitor_in_active_console
 class Handle:
  def __init__(self,alive=True): self.alive=alive; self.stopped=False
  def is_alive(self): return self.alive
@@ -49,13 +49,130 @@ def test_transitions_concurrent_stale_malformed_and_validation(tmp_path):
   except LeaseError:results.append("denied")
  ts=[threading.Thread(target=get) for _ in range(2)]; [t.start() for t in ts];gate.wait();[t.join() for t in ts];assert sorted(results)==["AGENT_OWNED","denied"]
 def test_takeover_rdp_recovery_and_probe_failure_latches(tmp_path):
- p=Probe(); s=store(tmp_path,p); a=s.acquire(); p.human=True; assert s.status()["state"]==HUMAN_OWNED
- p.human=False;s.rdp_suspend();p.match=False
+ p=Probe(); s=store(tmp_path,p); s.acquire(); p.human=True; assert s.status()["state"]==HUMAN_OWNED
+ p.human=False;p.rdp=True
  with pytest.raises(LeaseError):s.recover_ready()
- p.match=True; assert s.recover_ready()["state"]==FREE
+ assert s._read()["state"]==HUMAN_OWNED and s._read()["rdp_latched"]
+ p.rdp=False;p.monitor_in_active_console=False
+ with pytest.raises(LeaseError):s.recover_ready()
+ p.monitor_in_active_console=True; assert s.recover_ready()["state"]==FREE
  s.acquire();p.fail=True
  with pytest.raises(LeaseError):s.status()
  assert s._read()["state"]==HUMAN_OWNED
+def test_vps_virtual_console_topology_is_explicit_and_has_no_legacy_wording():
+ root=pathlib.Path(__file__).parents[2]
+ artifacts=[root/"docs/NT_SHARED_CONSOLE.md",root/"scripts/ninjatrader-console/nt_ui_lease.py",root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1"]
+ text="\n".join(path.read_text(encoding="utf-8") for path in artifacts).lower()
+ assert "vps virtual-console" in text and "ninjatrader-jdr\\administrator" in text
+ assert "tscon.exe <authenticated-session-id> /dest:console" in text
+ assert "macos or iphone rustdesk client" in text
+ assert "wtsgetactiveconsolesessionid" in text and "monitor_session" in text
+ assert "physical" + "-console" not in text and "physical" + " console" not in text
+
+def test_runbook_stages_reviewed_artifacts_without_windows_github_access_and_prompts_for_secrets():
+ root=pathlib.Path(__file__).parents[2]
+ text=(root/"docs/NT_SHARED_CONSOLE.md").read_text(encoding="utf-8")
+ normalized=" ".join(text.lower().split())
+ assert "never fetch these private reviewed artifacts from `raw.githubusercontent.com`" in normalized
+ assert "never place a github credential on windows" in normalized
+ for artifact in ("install-ralphsharedconsole.ps1","nt_ui_lease.py","record_computer_use.py"): assert artifact in normalized
+ assert "through `ralph-live` to `nt-windows`" in normalized
+ assert "sha-256 equality for each artifact at the source, jump host, and windows destination" in normalized
+ assert "$serverconfig = read-host" in normalized and "$unattendedpassword = read-host -assecurestring" in normalized
+ assert normalized.count("-serverconfig $serverconfig -unattendedpassword $unattendedpassword")==2
+ assert "finally" in normalized and "remove-variable -name serverconfig" in normalized and "remove-variable -name unattendedpassword" in normalized
+ assert "after the real installation returns, **stop**. keep the rdp session active." in normalized
+ assert "do not run `tscon` yet" in normalized and "until every existing pre-transfer gate" in normalized
+ assert "secret values in command history, documentation examples, github, or output" in normalized
+
+def test_windows_installer_reconciles_partial_vps_power_before_registering_task():
+ root=pathlib.Path(__file__).parents[2]
+ script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
+ assert "function Invoke-PowerCfg([string[]]$PowerCfgArguments,[string]$What)" in script
+ assert "& powercfg @PowerCfgArguments 2>&1\n  $exitCode=$LASTEXITCODE\n  if($exitCode -ne 0){ throw \"powercfg $What failed with exit code $exitCode; correct the active Windows power scheme and retry\" }" in script
+ commands=(
+  ("/setacvalueindex","SUB_VIDEO","VIDEOIDLE","AC display"),
+  ("/setdcvalueindex","SUB_VIDEO","VIDEOIDLE","DC display"),
+  ("/setacvalueindex","SUB_SLEEP","STANDBYIDLE","AC standby"),
+  ("/setdcvalueindex","SUB_SLEEP","STANDBYIDLE","DC standby"),
+ )
+ for operation,subgroup,setting,label in commands:
+  assert f"Invoke-PowerCfg @('{operation}','SCHEME_CURRENT','{subgroup}','{setting}','0') 'set active-scheme {label} timeout'" in script
+ assert "Invoke-PowerCfg @('/hibernate','off') 'disable hibernate'" in script
+ assert "Invoke-PowerCfg @('/setactive','SCHEME_CURRENT') 'refresh the active scheme'" in script
+ assert "Assert-ZeroPower 'SUB_VIDEO' 'VIDEOIDLE'" in script
+ assert "Assert-ZeroPower 'SUB_SLEEP' 'STANDBYIDLE'" in script
+ assert "if(!(Test-Path $RustDeskExe) -or $null -eq $RustDeskService)" in script
+ assert "RustDesk is already installed; reconciling its configuration and service." in script
+ power_start=script.index("Invoke-PowerCfg @('/setacvalueindex','SCHEME_CURRENT','SUB_VIDEO','VIDEOIDLE','0')")
+ task_start=script.index("Register-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'")
+ assert power_start < task_start
+ assert "/change" not in script
+
+def test_windows_installer_accepts_and_verifies_canonical_windows_server_interactive_task_xml():
+ root=pathlib.Path(__file__).parents[2]
+ script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
+ sid="S-1-5-21-973052549-841589505-625096330-500"; account="NINJATRADER-JDR\\Administrator"
+ observed=ET.fromstring(f'''<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Principals><Principal><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Triggers><LogonTrigger><UserId>{account}</UserId></LogonTrigger></Triggers><Actions><Exec><Command>python.exe</Command><Arguments>"C:\\ProgramData\\RalphSharedConsole\\nt_ui_lease.py" --root "C:\\ProgramData\\RalphSharedConsole" monitor --interval 0.1</Arguments></Exec></Actions></Task>''')
+ ns={"task":"http://schemas.microsoft.com/windows/2004/02/mit/task"}
+ principal=observed.find("task:Principals/task:Principal",ns); trigger=observed.find("task:Triggers/task:LogonTrigger",ns); action=observed.find("task:Actions/task:Exec",ns)
+ assert principal.findtext("task:UserId",namespaces=ns)==sid
+ assert principal.findtext("task:LogonType",namespaces=ns)=="InteractiveToken"
+ assert principal.findtext("task:RunLevel",namespaces=ns)=="HighestAvailable"
+ assert trigger.findtext("task:UserId",namespaces=ns)==account
+ assert action.findtext("task:Command",namespaces=ns)=="python.exe" and action.findtext("task:Arguments",namespaces=ns).endswith("monitor --interval 0.1")
+ assert "$principal=New-ScheduledTaskPrincipal -UserId $ConsoleOperatorIdentity.Account -LogonType Interactive -RunLevel Highest" in script
+ assert "$trigger=New-ScheduledTaskTrigger -AtLogOn -User $ConsoleOperatorIdentity.Account" in script
+ assert "$taskXml=[xml](Export-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor')" in script
+ assert "$task.Principal.UserId" not in script
+ assert "$principalNodes[0].SelectSingleNode('task:UserId',$taskNamespaces).InnerText -ne $ConsoleOperatorIdentity.Sid" in script
+ assert "$principalNodes[0].SelectSingleNode('task:LogonType',$taskNamespaces).InnerText -ne 'InteractiveToken'" in script
+ assert "$principalNodes[0].SelectSingleNode('task:RunLevel',$taskNamespaces).InnerText -ne 'HighestAvailable'" in script
+ assert "$logonTriggerNodes[0].SelectSingleNode('task:UserId',$taskNamespaces).InnerText -ne $ConsoleOperatorIdentity.Account" in script
+ assert "$execNodes[0].SelectSingleNode('task:Command',$taskNamespaces).InnerText -ne 'python.exe'" in script
+ assert "$execNodes[0].SelectSingleNode('task:Arguments',$taskNamespaces).InnerText -ne $expectedArguments" in script
+
+def test_windows_installer_polls_rustdesk_id_readiness_before_power_reconciliation():
+ root=pathlib.Path(__file__).parents[2]
+ script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
+ start=script.index("function Get-RustDeskReadyId")
+ readiness=script[start:script.index("function Resolve-ConsoleOperator",start)]
+ assert "[int]$TimeoutSeconds=60,[int]$PollSeconds=2" in readiness
+ assert "$deadline=(Get-Date).AddSeconds($TimeoutSeconds)" in readiness
+ assert "while($true)" in readiness and "Start-Sleep -Seconds $PollSeconds" in readiness
+ assert "& $Executable --get-id" not in readiness
+ assert "$LASTEXITCODE" not in readiness
+ for setting in (
+  "$startInfo.FileName=$Executable",
+  "$startInfo.Arguments='--get-id'",
+  "$startInfo.UseShellExecute=$false",
+  "$startInfo.RedirectStandardOutput=$true",
+  "$startInfo.RedirectStandardError=$true",
+  "$startInfo.CreateNoWindow=$true",
+ ):
+  assert setting in readiness
+ assert "[System.Diagnostics.ProcessStartInfo]::new()" in readiness
+ assert "[System.Diagnostics.Process]::new()" in readiness
+ assert "$process.Start()" in readiness
+ assert "$process.StandardOutput.ReadToEndAsync()" in readiness
+ assert "$process.StandardError.ReadToEndAsync()" in readiness
+ assert "$process.WaitForExit($attemptMilliseconds)" in readiness
+ assert "$idExitCode=$process.ExitCode" in readiness
+ assert "$process.Dispose()" in readiness
+ assert "finally" in readiness
+ assert "$idExitCode -eq 0 -and $id -match '^\\d{6,20}$'" in readiness
+ assert "return $id" in readiness
+ assert "if((Get-Date) -ge $deadline){ break }" in readiness
+ assert "Get-Service -Name RustDesk -ErrorAction SilentlyContinue" in readiness
+ assert "@(Get-Process -Name RustDesk -ErrorAction SilentlyContinue).Count" in readiness
+ assert "RustDesk ID readiness timed out" in readiness
+ assert "service state: $serviceState; RustDesk process count: $processCount" in readiness
+ assert "last --get-id exit code: $idExitCode" in readiness
+ assert "last --get-id attempt failure: $idAttemptFailure" in readiness
+ ready_call=script.index("$RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe")
+ power_start=script.index("Invoke-PowerCfg @('/setacvalueindex','SCHEME_CURRENT','SUB_VIDEO','VIDEOIDLE','0')")
+ assert ready_call < power_start
+
 def test_recorder_requires_valid_compiled_secret_detectors(tmp_path):
  lease=store(tmp_path/"lease",Probe())
  for patterns in ((),"token=",[""],["   "],[r"("],["token=",None],None):

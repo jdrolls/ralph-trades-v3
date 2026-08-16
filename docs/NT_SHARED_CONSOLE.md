@@ -1,6 +1,8 @@
 # Shared NinjaTrader Console Runbook
 
-This isolated control plane is not integrated with responder execution: no database, deploy, production-write, or reboot change is made. Existing reboot denial remains authoritative. A Tailscale ping is **not a GUI drill**; every unperformed drill remains **UNVERIFIED**.
+This isolated control plane is not integrated with responder execution: no database, deploy, production-write, reboot, or session transfer is made by it. Existing reboot denial remains authoritative. The Database Mart VPS has a persistent virtual `console` session and no independent KVM/noVNC console. The canonical operator is `NINJATRADER-JDR\Administrator`.
+
+A Tailscale ping is **not** a GUI drill. All unavailable device and session-transfer drills remain **UNVERIFIED**; do not infer them from service, ID, or network checks.
 
 ## Provisioning
 
@@ -11,29 +13,77 @@ bash scripts/ninjatrader-console/Install-RalphRustDeskRelay.sh --dry-run --mode 
 bash scripts/ninjatrader-console/Install-RalphRustDeskRelay.sh --mode direct
 ```
 
-It persists key data at `/opt/ralph-rustdesk-relay/data`, publishes TCP 21115–21117 and UDP 21116 only on `100.92.182.40`, verifies running containers and exact Tailscale-bound listeners, then prints only `id_ed25519.pub`. Retrieve only that public file with `docker compose -f /opt/ralph-rustdesk-relay/compose.yaml exec -T hbbs cat /root/id_ed25519.pub`; never copy `id_ed25519`.
+It persists key data at `/opt/ralph-rustdesk-relay/data`, publishes TCP 21115–21117 and UDP 21116 only on `100.92.182.40`, verifies running containers and exact Tailscale-bound listeners, then prints only `id_ed25519.pub`. Retrieve only that public file with `sudo -n cat /opt/ralph-rustdesk-relay/data/id_ed25519.pub`; never copy `id_ed25519`.
 
-On Windows, run PowerShell as Administrator. `ServerConfig` is the sole encrypted RustDesk server/key configuration source. Supply exactly one permanent unattended-password source; do not put values in history. A protected file and command arguments can be exposed to local administrators: prefer `SecureString` and rotate after any exposure. Service/ID verification does not prove relay linkage; direct and relay GUI drills do.
+## Reviewed Windows artifact staging and installation
+
+**Never fetch these private reviewed artifacts from `raw.githubusercontent.com` (or any raw GitHub URL), and never place a GitHub credential on Windows.** An authenticated coordinator must stage the reviewed `Install-RalphSharedConsole.ps1`, `nt_ui_lease.py`, and `record_computer_use.py` through `ralph-live` to `nt-windows` at `%USERPROFILE%\RalphSharedConsole`. Before execution, the coordinator verifies SHA-256 equality for each artifact at the source, jump host, and Windows destination. This avoids both unauthenticated raw-GitHub fetches and a Windows GitHub credential; do not substitute another transfer path without review.
+
+On Windows, use an elevated PowerShell window **inside the active break-glass RDP session** and run only from `%USERPROFILE%\RalphSharedConsole`. `ServerConfig` is the sole encrypted RustDesk server/key configuration source. Supply exactly one permanent unattended-password source; do not put values in history. A protected file and command arguments can be exposed to local administrators: prefer `SecureString` and rotate after any exposure. Service/ID verification does not prove relay linkage; direct and relay GUI drills do.
+
+Use prompts and variables rather than literal values. Do not put secret values in command history, documentation examples, GitHub, or output. The `finally` block removes both variables whether dry-run or installation succeeds or fails:
 
 ```powershell
-.\Install-RalphSharedConsole.ps1 -DryRun -ConsoleOperator 'DOMAIN\operator' -ServerConfig '<encrypted config>' -UnattendedPassword (Read-Host -AsSecureString)
-.\Install-RalphSharedConsole.ps1 -ConsoleOperator 'DOMAIN\operator' -ServerConfig '<encrypted config>' -UnattendedPassword (Read-Host -AsSecureString)
+Set-Location "$env:USERPROFILE\RalphSharedConsole"
+$ServerConfig = Read-Host 'Paste encrypted ServerConfig'
+$UnattendedPassword = Read-Host -AsSecureString 'Enter unattended password'
+try {
+    .\Install-RalphSharedConsole.ps1 -DryRun -ConsoleOperator 'NINJATRADER-JDR\Administrator' -ServerConfig $ServerConfig -UnattendedPassword $UnattendedPassword
+    .\Install-RalphSharedConsole.ps1 -ConsoleOperator 'NINJATRADER-JDR\Administrator' -ServerConfig $ServerConfig -UnattendedPassword $UnattendedPassword
+}
+finally {
+    Remove-Variable -Name ServerConfig -ErrorAction SilentlyContinue
+    Remove-Variable -Name UnattendedPassword -ErrorAction SilentlyContinue
+}
 ```
 
-`ConsoleOperator` is required even when no physical-console user is logged on (for example, while NinjaTrader is in an RDP session). It must be the intended physical-console user account, not a service, SYSTEM, LOCAL SERVICE, NETWORK SERVICE, or built-in identity. Installation resolves the account to a SID before making changes and fails closed if resolution or identity validation fails. Dry-run performs that read-only validation and prints the exact validated account/SID that its logon trigger and `InteractiveToken` principal would bind; it does not create the task.
+After the real installation returns, **stop**. Keep the RDP session active. If a real attempt fails before completion, leave RDP active and repeat the same RDP-local prompted command; it re-prompts for both secrets, preserves an installed RustDesk service, and reconciles the power and lease-task postconditions. Report only non-secret service status, RustDesk ID, scheduled-task presence, and installer completion evidence. Do not run `tscon` yet: it remains forbidden until every existing pre-transfer gate in the guarded handoff section passes.
 
-The installer hashes RustDesk 1.4.9 before documented `--silent-install`, imports `--config`, verifies service and nonempty ID, disables AC/DC display and system sleep plus hibernate, verifies update reboot policy and RDP, and never reboots/restarts NinjaTrader. The lease monitor starts at the validated operator's logon under `InteractiveToken`, continuously polls at 0.1s, and must run in the same physical console session as Computer Use; SYSTEM/session 0 cannot prove input or visible windows.
+`ConsoleOperator` must be `NINJATRADER-JDR\Administrator`, not a service, SYSTEM, LOCAL SERVICE, NETWORK SERVICE, or built-in identity. Installation resolves the account to a SID before making changes and fails closed if resolution or identity validation fails. Dry-run performs that read-only validation and prints the exact validated account/SID that its logon trigger and `InteractiveToken` principal would bind; it does not create the task.
+
+The installer hashes RustDesk 1.4.9 before documented `--silent-install`, imports `--config`, verifies service and nonempty ID, disables AC/DC display and system sleep plus hibernate, verifies update reboot policy and RDP, and never reboots/restarts NinjaTrader. The lease monitor starts at the validated operator's logon under `InteractiveToken`, continuously polls at 0.1s, and must run in the same active VPS virtual-console session as Computer Use; SYSTEM/session 0 cannot prove input or visible windows.
+
+## Guarded handoff to the persistent VPS virtual console
+
+**This is a manual, externally gated operation. Automation must never run `tscon`, restart Windows, or invoke provider restart.** A provider restart is last-resort human escalation only, never autonomous remediation.
+
+Before transferring an authenticated session, record evidence that all of these gates pass:
+
+1. Windows SSH works.
+2. RDP credentials for `NINJATRADER-JDR\Administrator` are confirmed.
+3. The RustDesk service is running and configured automatic, and `RustDesk.exe --get-id` returns a valid ID.
+4. A macOS RustDesk client has successfully reached the VPS and shown the expected session; this is a visibility gate, not merely a Tailscale check.
+5. NinjaTrader Control Center is visibly open in the authenticated Administrator session.
+
+From a break-glass RDP connection authenticated as that operator, use `query session` to identify the authenticated Administrator session ID. Transfer that *same* session to the VPS virtual console manually:
+
+```powershell
+# Replace the placeholder with the authenticated Administrator session ID.
+tscon.exe <authenticated-session-id> /dest:console
+# For the observed session ID 2, the command is:
+tscon.exe 2 /dest:console
+```
+
+Do not log out or create a second Administrator session. After the transfer, reconnect through RustDesk and prove continuity: `query session` must show the same authenticated `NINJATRADER-JDR\Administrator` session on `console`, no active `rdp-tcp` session remains, and the visible NinjaTrader Control Center is in that same session. Only then run `nt_ui_lease.py recover-ready` from that active virtual-console session. `recover-ready` fails closed unless the lease monitor itself is in the active console session, no RDP session is active, and a visible Control Center belongs to that exact session.
+
+## RDP break-glass recovery and human takeover
+
+RDP is break-glass and immediately suspends automation. Disconnecting RDP does not clear the latch. Preserve the authenticated Administrator session, manually transfer it back with `tscon.exe <authenticated-session-id> /dest:console`, reconnect through RustDesk, and repeat the same-session continuity proof above before running `recover-ready`. A console-session mismatch, PID-only check, or window-only check is insufficient.
+
+Human takeover is authenticated keyboard or mouse input through a macOS or iPhone RustDesk client connected to the VPS. While agent-owned, that input must immediately persist `HUMAN_OWNED` and deny acquisition. It does not require an attached device.
 
 ## Required drills and evidence
 
-1. **macOS direct:** retain relay `direct`; connect with RustDesk from macOS and prove the existing physical console has visible NinjaTrader Control Center, without a second session.
-2. **iPhone direct:** repeat that GUI proof from RustDesk iOS.
-3. **Forced relay:** run `bash scripts/ninjatrader-console/Install-RalphRustDeskRelay.sh --mode forced-relay`; it sets server-side `ALWAYS_USE_RELAY=Y`. Disable direct connectivity and prove macOS reaches the same console. Revert exactly with `bash scripts/ninjatrader-console/Install-RalphRustDeskRelay.sh --mode direct`, which reconciles compose without that environment setting.
-4. **Human takeover:** while agent-owned, move the physical mouse/press a key; monitor must immediately persist `HUMAN_OWNED` and deny acquisition.
-5. **RDP break-glass/recovery:** RDP suspends control. Disconnect does not clear the latch. In the physical console session, with no RDP and a visible Control Center, run `nt_ui_lease.py recover-ready`. Console session mismatch or a PID-only/window-only check is insufficient.
+1. **macOS direct:** retain relay `direct`; connect with RustDesk from macOS and prove the persistent VPS virtual console has visible NinjaTrader Control Center, without a second session.
+2. **iPhone direct:** repeat that GUI proof from authenticated RustDesk iOS input.
+3. **Forced relay:** run `bash scripts/ninjatrader-console/Install-RalphRustDeskRelay.sh --mode forced-relay`; it sets server-side `ALWAYS_USE_RELAY=Y`. Disable direct connectivity and prove macOS reaches the same virtual-console session. Revert exactly with `bash scripts/ninjatrader-console/Install-RalphRustDeskRelay.sh --mode direct`, which reconciles compose without that environment setting.
+4. **Human takeover:** while agent-owned, use authenticated macOS/iPhone RustDesk keyboard or mouse input; monitor must immediately persist `HUMAN_OWNED` and deny acquisition.
+5. **RDP break-glass/recovery:** prove the handoff procedure above, including same Administrator session continuity, inactive RDP, same-session Control Center, and successful `recover-ready`.
 6. **Recording scrub:** money-path automation requires an `AGENT_OWNED` lease and capture backend. It must call `assert_safe(session)` before every UI action and on a short heartbeat interval; bypassing this integration contract cannot be forcibly paused by this library. Capture starts and is alive before automation, and remains checked during it. Configure at least one nonblank string secret-detector regex; detector configuration is compiled once, case-insensitively, and construction fails closed for an empty set, blank/non-string detector, or malformed regex. Finalization requires nonempty metadata, logs, and extracted OCR/text coverage. Missing coverage or matching configured secret patterns raises and writes `not_clean` audit evidence when possible; secret values are never recorded in evidence.
 
 Evidence checklist: UTC start/end, incident/session ID, host, lease generation, recording SHA-256, evidence HMAC, capture/scrub verdict and coverage, plus direct/forced-relay GUI proof. Recordings and evidence retain at least 90 days. Pruning is nonrecursive within exact evidence and `recordings/` roots, does not follow links, and preserves files exactly at the cutoff.
+
+Current state: `ralph-live` has Compose v2 and a provisioned, healthy Tailscale-only relay; forced-relay mode was exercised and direct mode restored. The authenticated coordinator staged the three reviewed Windows artifacts through the documented `ralph-live` → `nt-windows` route, and SHA-256 equality at source, jump host, and Windows was verified for this run. Windows SSH works through that jump route, and the exact installer target-host dry-run for `NINJATRADER-JDR\Administrator` resolved SID `S-1-5-21-973052549-841589505-625096330-500` without changes. Secure prompt entry, Windows installation, and all macOS/iPhone GUI, `tscon`, human-input, RDP-recovery, and recording drills remain unverified; no live install or GUI drill is claimed.
 
 ## Rollback
 
