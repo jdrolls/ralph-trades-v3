@@ -45,6 +45,20 @@ The RustDesk Windows service must run as **LocalSystem** (`NT AUTHORITY\SYSTEM`;
 
 **Private-relay linkage is a separate GUI requirement.** Only a successful macOS direct connection and then a successful forced-relay connection, each to the same Windows session, prove it. Service state, config synchronization, hashes, installer exit code, and ID readiness are not substitutes for those two connection proofs.
 
+## Keyboard-fidelity recovery wrapper
+
+Use this procedure only after the exposed unattended-password entry has been separately identified for rotation. Before execution, mandatory SHA-256 parity of the committed installer and wrapper across Mac, jump, and Windows must be confirmed; the wrapper does not replace that three-hop provenance check. Do not print or record hashes. The recovery wrapper is a prompt-only handoff to the reviewed installer: it does not edit protected configuration, change a service account, control services/processes, transfer sessions, or operate relay modes.
+
+From the known **C:** elevated PowerShell context in the active break-glass RDP session, launch the short rooted Windows path exactly as follows. Do not paste secrets into the command line:
+
+```powershell
+& \Users\Administrator\RalphSharedConsole\Invoke-RalphSharedConsoleRecovery.ps1
+```
+
+The first line must be exactly `SAFE_RECOVERY_WRAPPER_READY`. At the ordinary acknowledgement prompt, type the literal non-secret value `READY`. The wrapper must then emit exactly `SAFE_RECOVERY_WRAPPER_INPUT_READY` before any direct Keychain typing. Only after that second marker, type the new replacement unattended password twice and the encrypted relay configuration directly from Keychain into their secure prompts. Never enter, reuse, or retain the exposed old password in this flow.
+
+Retain the new Keychain replacement-password entry only if the final marker is exactly `SAFE_RECOVERY_RESULT PASS`; then delete the exposed old Keychain entry. For `SAFE_RECOVERY_RESULT FAIL:InputReadinessNotConfirmed`, `SAFE_RECOVERY_RESULT FAIL:PasswordConfirmationMismatch`, any sanitized installer failure, or any other result, stop immediately. Do not retry by typing values at a normal prompt; rotate through a separate safe process.
+
 ## Guarded handoff to the persistent VPS virtual console
 
 **This is a manual, externally gated operation. Automation must never run `tscon`, restart Windows, or invoke provider restart.** A provider restart is last-resort human escalation only, never autonomous remediation.

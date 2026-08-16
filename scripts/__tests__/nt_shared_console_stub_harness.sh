@@ -110,4 +110,60 @@ grep -q 'VPS virtual-console' "$lease"; grep -q 'monitor_session' "$lease"; grep
 grep -q 'NINJATRADER-JDR\\Administrator' "$runbook"; grep -q 'tscon.exe <authenticated-session-id> /dest:console' "$runbook"; grep -q 'macOS or iPhone RustDesk client' "$runbook"
 grep -Fq 'must run as **LocalSystem**' "$runbook"; grep -Fq '%WINDIR%\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config\RustDesk2.toml' "$runbook"; grep -Fq 'LocalService does not own the Windows service' "$runbook"
 for artifact in "$lease" "$win" "$runbook"; do ! grep -Eqi 'physical[-[:space:]]console' "$artifact"; done
-echo 'stub harness passed: dry/non-dry relay render, failure stubs, and PowerShell static seam caused no live actions'
+# Static recovery-wrapper seam: no secret values or live controls are supplied to this check.
+recovery="$repo/scripts/ninjatrader-console/Invoke-RalphSharedConsoleRecovery.ps1"
+grep -Fxq "  Write-RecoveryMarker 'SAFE_RECOVERY_WRAPPER_READY'" "$recovery"
+grep -Fxq "    Write-RecoveryMarker 'SAFE_RECOVERY_WRAPPER_INPUT_READY'" "$recovery"
+grep -Fxq "    Write-RecoveryMarker 'SAFE_RECOVERY_RESULT FAIL:InputReadinessNotConfirmed'" "$recovery"
+grep -Fxq "      Write-RecoveryMarker 'SAFE_RECOVERY_RESULT FAIL:PasswordConfirmationMismatch'" "$recovery"
+grep -Fxq "        Write-RecoveryMarker 'SAFE_RECOVERY_RESULT PASS'" "$recovery"
+[ "$(grep -Fc 'Read-Host -AsSecureString' "$recovery")" -eq 3 ]
+[ "$(grep -Fc '& $installerPath -ConsoleOperator' "$recovery")" -eq 1 ]
+grep -Fq -- '-UnattendedPassword $installerPassword -ServerConfig $relayPlaintext *> $null' "$recovery"
+grep -Fq 'foreach($secureValue in @($replacementSecret, $confirmationSecret, $encryptedRelaySecret, $installerPassword))' "$recovery"
+grep -Fq '$secureValue.Dispose()' "$recovery"
+grep -Fq '[System.GC]::WaitForPendingFinalizers()' "$recovery"
+grep -Fq '$installerInvocationSucceeded = $?' "$recovery"
+grep -Fq '$installerExitCode = $LASTEXITCODE' "$recovery"
+grep -Fq "'SAFE_RECOVERY_RESULT FAIL:InstallerReturnedFailure'" "$recovery"
+! grep -Eqi 'tscon|restart-computer|stop-computer|shutdown|reboot|stop-service|start-service|restart-service|set-service|sc\.exe|set-itemproperty|register-scheduledtask|clipboard' "$recovery"
+grep -Fq '& \Users\Administrator\RalphSharedConsole\Invoke-RalphSharedConsoleRecovery.ps1' "$runbook"
+grep -Fq 'SAFE_RECOVERY_WRAPPER_INPUT_READY' "$runbook"
+grep -Fq 'delete the exposed old Keychain entry' "$runbook"
+grep -Fq 'mandatory SHA-256 parity of the committed installer and wrapper across Mac, jump, and Windows' "$runbook"
+if command -v pwsh >/dev/null; then
+ pwsh -NoProfile -NonInteractive -Command '$tokens=$null; $errors=$null; [void][System.Management.Automation.Language.Parser]::ParseFile($args[0],[ref]$tokens,[ref]$errors); if($errors.Count -ne 0){ exit 1 }' "$recovery"
+ recovery_work="$work/recovery-wrapper"; mkdir -p "$recovery_work"
+ cp "$recovery" "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1"
+ cat >"$recovery_work/Install-RalphSharedConsole.ps1" <<'EOF'
+param(
+  [string]$ConsoleOperator,
+  [System.Security.SecureString]$UnattendedPassword,
+  [string]$ServerConfig
+)
+exit 23
+EOF
+ set +e
+ printf '%s\n' READY new-password new-password config-placeholder | pwsh -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-failure.out" 2>&1
+ recovery_status=$?
+ set -e
+ if [ "$recovery_status" -eq 0 ]; then echo 'nonzero sibling installer did not fail wrapper' >&2; exit 1; fi
+ grep -Fxq 'SAFE_RECOVERY_RESULT FAIL:InstallerReturnedFailure' "$work/recovery-failure.out"
+ if grep -Fq 'SAFE_RECOVERY_RESULT PASS' "$work/recovery-failure.out"; then echo 'unexpected PASS marker from failed recovery fixture' >&2; exit 1; fi
+ cat >"$recovery_work/Install-RalphSharedConsole.ps1" <<'EOF'
+param(
+  [string]$ConsoleOperator,
+  [System.Security.SecureString]$UnattendedPassword,
+  [string]$ServerConfig
+)
+exit 0
+EOF
+ set +e
+ printf '%s\n' READY new-password new-password config-placeholder | pwsh -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-success.out" 2>&1
+ recovery_success_status=$?
+ set -e
+ if [ "$recovery_success_status" -ne 0 ]; then echo 'zero sibling installer did not complete wrapper successfully' >&2; exit 1; fi
+ grep -Fxq 'SAFE_RECOVERY_RESULT PASS' "$work/recovery-success.out"
+ if grep -Fq 'SAFE_RECOVERY_RESULT FAIL:' "$work/recovery-success.out"; then echo 'unexpected FAIL marker from successful recovery fixture' >&2; exit 1; fi
+fi
+echo 'stub harness passed: dry/non-dry relay render, failure stubs, and recovery static/behavioral seams caused no live actions'

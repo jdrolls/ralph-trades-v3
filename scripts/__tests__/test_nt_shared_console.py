@@ -290,6 +290,67 @@ def test_windows_installer_safely_recovers_pre_and_post_replacement_failures_wit
  runbook=(root/"docs/NT_SHARED_CONSOLE.md").read_text(encoding="utf-8")
  assert "controlled failure stage, exception type, and recovery disposition" in runbook
 
+def test_shared_console_recovery_wrapper_is_prompt_gated_sanitized_and_non_operational():
+ root=pathlib.Path(__file__).parents[2]
+ wrapper=root/'scripts/ninjatrader-console/Invoke-RalphSharedConsoleRecovery.ps1'
+ docs=root/'docs/NT_SHARED_CONSOLE.md'
+ text=wrapper.read_text(encoding='utf-8')
+ assert text.count("'SAFE_RECOVERY_WRAPPER_READY'")==1
+ assert text.count("'SAFE_RECOVERY_WRAPPER_INPUT_READY'")==1
+ assert text.count("'SAFE_RECOVERY_RESULT FAIL:InputReadinessNotConfirmed'")==1
+ assert text.count("'SAFE_RECOVERY_RESULT FAIL:PasswordConfirmationMismatch'")==1
+ assert text.count("'SAFE_RECOVERY_RESULT PASS'")==1
+ ready=text.index('SAFE_RECOVERY_WRAPPER_READY'); acknowledgement=text.index("Read-Host -Prompt 'Type READY")
+ input_ready=text.index('SAFE_RECOVERY_WRAPPER_INPUT_READY'); first_secret=text.index('Read-Host -AsSecureString')
+ assert ready < acknowledgement < input_ready < first_secret
+ assert text.count('Read-Host -AsSecureString')==3
+ assert "if($acknowledgement -cne 'READY')" in text
+ mismatch=text.index("if(-not [string]::Equals($replacementPlaintext, $confirmationPlaintext, [System.StringComparison]::Ordinal))")
+ invoke=text.index('& $installerPath -ConsoleOperator')
+ assert mismatch < invoke and text.count('& $installerPath -ConsoleOperator')==1
+ assert "-ConsoleOperator 'NINJATRADER-JDR\\Administrator'" in text
+ assert '-UnattendedPassword $installerPassword -ServerConfig $relayPlaintext *> $null' in text
+ installer_call=text.index('& $installerPath -ConsoleOperator')
+ invocation_result=text.index('$installerInvocationSucceeded = $?',installer_call)
+ installer_result=text.index('$installerExitCode = $LASTEXITCODE',invocation_result)
+ result_gate=text.index('if($installerInvocationSucceeded -and ($null -eq $installerExitCode -or $installerExitCode -eq 0))',installer_result)
+ assert installer_call < invocation_result < installer_result < result_gate
+ assert text.count('$installerInvocationSucceeded = $?')==1
+ assert text.count('$installerExitCode = $LASTEXITCODE')==1
+ assert "'SAFE_RECOVERY_RESULT FAIL:InstallerReturnedFailure'" in text
+ assert 'FAIL:InstallerReturnedFailure code=' not in text
+ assert 'FAIL:InstallerReturnedFailure path=' not in text
+ assert 'FAIL:InstallerReturnedFailure message=' not in text
+ assert "'^RustDesk enrollment failure stage=(?<stage>('" in text
+ assert 'ServiceStop|ConfigDirectoryCreate' in text and 'VerifiedRollbackServiceRunning' in text
+ assert 'exceptionType=(?<exceptionType>[A-Za-z][A-Za-z0-9_]{0,127})' in text
+ reviewed=re.compile(r'^RustDesk enrollment failure stage=(?:ServiceStop|ConfigDirectoryCreate) exceptionType=[A-Za-z][A-Za-z0-9_]{0,127} recovery=(?:UnchangedConfigurationServiceRunning|VerifiedRollbackServiceRunning)$')
+ assert reviewed.fullmatch('RustDesk enrollment failure stage=ServiceStop exceptionType=InvalidOperationException recovery=VerifiedRollbackServiceRunning')
+ assert not reviewed.fullmatch('RustDesk enrollment failure stage=Unexpected exceptionType=InvalidOperationException recovery=VerifiedRollbackServiceRunning')
+ assert not reviewed.fullmatch('RustDesk enrollment failure stage=ServiceStop exceptionType=InvalidOperationException recovery=VerifiedRollbackServiceRunning arbitrary-value')
+ assert 'Write-SanitizedInstallerFailure -Exception $_.Exception' in text
+ assert 'Write-RecoveryMarker ("SAFE_RECOVERY_RESULT FAIL:InstallerFailure exceptionType={0}" -f $safeType)' in text
+ assert 'Original arbitrary' not in text and 'Write-RecoveryMarker $message' not in text
+ for name in ('replacementPlaintext','confirmationPlaintext','relayPlaintext'):
+  assert text.count(f'${name} = $null')>=2
+ assert 'foreach($secureValue in @($replacementSecret, $confirmationSecret, $encryptedRelaySecret, $installerPassword))' in text
+ assert '$secureValue.Dispose()' in text
+ assert '[System.GC]::Collect()' in text and '[System.GC]::WaitForPendingFinalizers()' in text
+ for forbidden in ('tscon','restart-computer','stop-computer','shutdown','reboot','stop-service','start-service','restart-service','set-service','sc.exe','set-itemproperty','register-scheduledtask','rustdesk.exe','clipboard'):
+  assert forbidden not in text.lower()
+ runbook=docs.read_text(encoding='utf-8')
+ assert '& \\Users\\Administrator\\RalphSharedConsole\\Invoke-RalphSharedConsoleRecovery.ps1' in runbook
+ assert 'known **C:** elevated PowerShell context' in runbook
+ assert '`SAFE_RECOVERY_WRAPPER_READY`' in runbook and '`SAFE_RECOVERY_WRAPPER_INPUT_READY`' in runbook
+ assert 'literal non-secret value `READY`' in runbook
+ assert 'before any direct Keychain typing' in runbook
+ assert 'only if the final marker is exactly `SAFE_RECOVERY_RESULT PASS`' in runbook
+ assert 'mandatory SHA-256 parity of the committed installer and wrapper across Mac, jump, and Windows' in runbook
+ assert 'wrapper does not replace that three-hop provenance check' in runbook
+ assert 'Do not print or record hashes.' in runbook
+ assert 'delete the exposed old Keychain entry' in runbook
+ assert 'rotate through a separate safe process' in runbook
+
 def test_recorder_requires_valid_compiled_secret_detectors(tmp_path):
  lease=store(tmp_path/"lease",Probe())
  for patterns in ((),"token=",[""],["   "],[r"("],["token=",None],None):
