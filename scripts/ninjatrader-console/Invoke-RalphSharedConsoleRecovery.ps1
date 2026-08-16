@@ -7,6 +7,41 @@ function Write-RecoveryMarker([string]$Marker) {
   [Console]::Out.WriteLine($Marker)
 }
 
+function Get-UnicodeScalarLength([string]$Value,[int]$Index) {
+  if([char]::IsHighSurrogate($Value[$Index]) -and ($Index + 1) -lt $Value.Length -and [char]::IsLowSurrogate($Value[$Index + 1])) {
+    return 2
+  }
+  return 1
+}
+
+function Get-PreviousUnicodeScalarIndex([string]$Value,[int]$EndIndex) {
+  $index=$EndIndex - 1
+  if($index -gt 0 -and [char]::IsLowSurrogate($Value[$index]) -and [char]::IsHighSurrogate($Value[$index - 1])) {
+    return $index - 1
+  }
+  return $index
+}
+
+function Test-SurroundingReadinessCharacter([string]$Value,[int]$Index) {
+  if([char]::IsWhiteSpace($Value[$Index])) { return $true }
+  return [System.Globalization.CharUnicodeInfo]::GetUnicodeCategory($Value,$Index) -eq [System.Globalization.UnicodeCategory]::Format
+}
+
+function Trim-SurroundingReadinessArtifacts([string]$Acknowledgement) {
+  if($null -eq $Acknowledgement) { return $null }
+  $start=0
+  $end=$Acknowledgement.Length
+  while($start -lt $end -and (Test-SurroundingReadinessCharacter -Value $Acknowledgement -Index $start)) {
+    $start=$start + (Get-UnicodeScalarLength -Value $Acknowledgement -Index $start)
+  }
+  while($end -gt $start) {
+    $previousIndex=Get-PreviousUnicodeScalarIndex -Value $Acknowledgement -EndIndex $end
+    if(-not (Test-SurroundingReadinessCharacter -Value $Acknowledgement -Index $previousIndex)) { break }
+    $end=$previousIndex
+  }
+  return $Acknowledgement.Substring($start,$end - $start)
+}
+
 function ConvertTo-InMemoryPlaintext([System.Security.SecureString]$SecureValue) {
   $bstr = [System.IntPtr]::Zero
   try {
@@ -48,12 +83,14 @@ $replacementPlaintext = $null
 $confirmationPlaintext = $null
 $relayPlaintext = $null
 $acknowledgement = $null
+$trimmedAcknowledgement = $null
 $exitCode = 1
 
 try {
   Write-RecoveryMarker 'SAFE_RECOVERY_WRAPPER_READY'
   $acknowledgement = Read-Host -Prompt 'Type READY to confirm keyboard fidelity'
-  if($acknowledgement -cne 'READY') {
+  $trimmedAcknowledgement=Trim-SurroundingReadinessArtifacts -Acknowledgement $acknowledgement
+  if($trimmedAcknowledgement -cne 'READY') {
     Write-RecoveryMarker 'SAFE_RECOVERY_RESULT FAIL:InputReadinessNotConfirmed'
   } else {
     Write-RecoveryMarker 'SAFE_RECOVERY_WRAPPER_INPUT_READY'
@@ -92,6 +129,7 @@ try {
   $confirmationPlaintext = $null
   $relayPlaintext = $null
   $acknowledgement = $null
+  $trimmedAcknowledgement = $null
   foreach($secureValue in @($replacementSecret, $confirmationSecret, $encryptedRelaySecret, $installerPassword)) {
     if($null -ne $secureValue) { $secureValue.Dispose() }
   }

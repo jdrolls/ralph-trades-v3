@@ -304,7 +304,20 @@ def test_shared_console_recovery_wrapper_is_prompt_gated_sanitized_and_non_opera
  input_ready=text.index('SAFE_RECOVERY_WRAPPER_INPUT_READY'); first_secret=text.index('Read-Host -AsSecureString')
  assert ready < acknowledgement < input_ready < first_secret
  assert text.count('Read-Host -AsSecureString')==3
- assert "if($acknowledgement -cne 'READY')" in text
+ assert 'function Trim-SurroundingReadinessArtifacts([string]$Acknowledgement)' in text
+ assert 'Normalize-ReadinessAcknowledgement' not in text
+ assert 'NormalizationForm' not in text and '.Normalize(' not in text
+ assert 'function Get-UnicodeScalarLength([string]$Value,[int]$Index)' in text
+ assert 'function Get-PreviousUnicodeScalarIndex([string]$Value,[int]$EndIndex)' in text
+ assert '[char]::IsHighSurrogate($Value[$Index])' in text
+ assert '[char]::IsLowSurrogate($Value[$index])' in text
+ assert 'function Test-SurroundingReadinessCharacter([string]$Value,[int]$Index)' in text
+ assert '[char]::IsWhiteSpace($Value[$Index])' in text
+ assert '[System.Globalization.CharUnicodeInfo]::GetUnicodeCategory($Value,$Index) -eq [System.Globalization.UnicodeCategory]::Format' in text
+ assert '$trimmedAcknowledgement=Trim-SurroundingReadinessArtifacts -Acknowledgement $acknowledgement' in text
+ assert "if($trimmedAcknowledgement -cne 'READY')" in text
+ assert '.Trim(' not in text
+ assert 'Write-RecoveryMarker $acknowledgement' not in text and 'Write-RecoveryMarker $trimmedAcknowledgement' not in text
  mismatch=text.index("if(-not [string]::Equals($replacementPlaintext, $confirmationPlaintext, [System.StringComparison]::Ordinal))")
  invoke=text.index('& $installerPath -ConsoleOperator')
  assert mismatch < invoke and text.count('& $installerPath -ConsoleOperator')==1
@@ -342,7 +355,13 @@ def test_shared_console_recovery_wrapper_is_prompt_gated_sanitized_and_non_opera
  assert '& \\Users\\Administrator\\RalphSharedConsole\\Invoke-RalphSharedConsoleRecovery.ps1' in runbook
  assert 'known **C:** elevated PowerShell context' in runbook
  assert '`SAFE_RECOVERY_WRAPPER_READY`' in runbook and '`SAFE_RECOVERY_WRAPPER_INPUT_READY`' in runbook
- assert 'literal non-secret value `READY`' in runbook
+ assert 'visible literal non-secret value `READY`' in runbook
+ assert 'Unicode FormKC compatibility normalization' not in runbook
+ assert 'only surrounding Unicode whitespace or format-control characters' in runbook
+ assert 'exactly case-sensitive ASCII `READY`' in runbook
+ assert 'fullwidth, mixed compatibility-glyph, punctuation, extra-text, and internal-control inputs are rejected.' in runbook
+ assert 'compatible glyphs may normalize to `READY`' not in runbook
+ assert 'no secrets may be entered before that marker' in runbook
  assert 'before any direct Keychain typing' in runbook
  assert 'only if the final marker is exactly `SAFE_RECOVERY_RESULT PASS`' in runbook
  assert 'mandatory SHA-256 parity of the committed installer and wrapper across Mac, jump, and Windows' in runbook

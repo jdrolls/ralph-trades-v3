@@ -117,6 +117,21 @@ grep -Fxq "    Write-RecoveryMarker 'SAFE_RECOVERY_WRAPPER_INPUT_READY'" "$recov
 grep -Fxq "    Write-RecoveryMarker 'SAFE_RECOVERY_RESULT FAIL:InputReadinessNotConfirmed'" "$recovery"
 grep -Fxq "      Write-RecoveryMarker 'SAFE_RECOVERY_RESULT FAIL:PasswordConfirmationMismatch'" "$recovery"
 grep -Fxq "        Write-RecoveryMarker 'SAFE_RECOVERY_RESULT PASS'" "$recovery"
+grep -Fq 'function Trim-SurroundingReadinessArtifacts([string]$Acknowledgement)' "$recovery"
+! grep -Fq 'Normalize-ReadinessAcknowledgement' "$recovery"
+! grep -Fq 'NormalizationForm' "$recovery"
+! grep -Fq '.Normalize(' "$recovery"
+grep -Fq 'function Get-UnicodeScalarLength([string]$Value,[int]$Index)' "$recovery"
+grep -Fq 'function Get-PreviousUnicodeScalarIndex([string]$Value,[int]$EndIndex)' "$recovery"
+grep -Fq '[char]::IsHighSurrogate($Value[$Index])' "$recovery"
+grep -Fq '[char]::IsLowSurrogate($Value[$index])' "$recovery"
+grep -Fq 'function Test-SurroundingReadinessCharacter([string]$Value,[int]$Index)' "$recovery"
+grep -Fq '[char]::IsWhiteSpace($Value[$Index])' "$recovery"
+grep -Fq '[System.Globalization.CharUnicodeInfo]::GetUnicodeCategory($Value,$Index) -eq [System.Globalization.UnicodeCategory]::Format' "$recovery"
+grep -Fq '$trimmedAcknowledgement=Trim-SurroundingReadinessArtifacts -Acknowledgement $acknowledgement' "$recovery"
+grep -Fq "if(\$trimmedAcknowledgement -cne 'READY')" "$recovery"
+! grep -Fq "if(\$acknowledgement -cne 'READY')" "$recovery"
+! grep -Fq '.Trim(' "$recovery"
 [ "$(grep -Fc 'Read-Host -AsSecureString' "$recovery")" -eq 3 ]
 [ "$(grep -Fc '& $installerPath -ConsoleOperator' "$recovery")" -eq 1 ]
 grep -Fq -- '-UnattendedPassword $installerPassword -ServerConfig $relayPlaintext *> $null' "$recovery"
@@ -165,5 +180,107 @@ EOF
  if [ "$recovery_success_status" -ne 0 ]; then echo 'zero sibling installer did not complete wrapper successfully' >&2; exit 1; fi
  grep -Fxq 'SAFE_RECOVERY_RESULT PASS' "$work/recovery-success.out"
  if grep -Fq 'SAFE_RECOVERY_RESULT FAIL:' "$work/recovery-success.out"; then echo 'unexpected FAIL marker from successful recovery fixture' >&2; exit 1; fi
+ cat >"$recovery_work/Install-RalphSharedConsole.ps1" <<'EOF'
+param(
+  [string]$ConsoleOperator,
+  [System.Security.SecureString]$UnattendedPassword,
+  [string]$ServerConfig
+)
+[System.IO.File]::WriteAllText($env:RECOVERY_INSTALLER_LOG,'invoked')
+exit 0
+EOF
+ assert_stub_installer_invoked() {
+  local installer_log=$1 fixture_name=$2
+  if [ ! -f "$installer_log" ]; then echo "successful recovery fixture $fixture_name did not invoke the stub installer" >&2; exit 1; fi
+  if ! python3 -c 'import pathlib,sys; raise SystemExit(pathlib.Path(sys.argv[1]).read_bytes() != b"invoked")' "$installer_log"; then echo "successful recovery fixture $fixture_name wrote an unexpected installer stub log" >&2; exit 1; fi
+ }
+ for acknowledgement in $' \tREADY\t ' "$(PYTHONIOENCODING=UTF-8 PYTHONUTF8=1 python3 -c 'import sys; sys.stdout.write(chr(0x2003) + "READY" + chr(0x2003))')" "$(PYTHONIOENCODING=UTF-8 PYTHONUTF8=1 python3 -c 'import sys; sys.stdout.write(chr(0xFEFF) + chr(0x200B) + "READY" + chr(0x200C) + chr(0xFEFF))')" "$(PYTHONIOENCODING=UTF-8 PYTHONUTF8=1 python3 -c 'import sys; sys.stdout.write(chr(0xE0001) + "READY" + chr(0xE0001))')"; do
+  installer_log="$work/recovery-installer-invoked"
+  rm -f "$installer_log"
+  set +e
+  printf '%s\n' "$acknowledgement" fixture-replacement fixture-replacement fixture-relay | RECOVERY_INSTALLER_LOG="$installer_log" pwsh -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-normalized-success.out" 2>&1
+  recovery_normalized_success_status=$?
+  set -e
+  if [ "$recovery_normalized_success_status" -ne 0 ]; then echo 'normalized READY fixture did not complete successfully' >&2; exit 1; fi
+  grep -Fxq 'SAFE_RECOVERY_WRAPPER_INPUT_READY' "$work/recovery-normalized-success.out"
+  grep -Fxq 'SAFE_RECOVERY_RESULT PASS' "$work/recovery-normalized-success.out"
+  if grep -Fq 'SAFE_RECOVERY_RESULT FAIL:' "$work/recovery-normalized-success.out"; then echo 'unexpected FAIL marker from successful recovery fixture' >&2; exit 1; fi
+  assert_stub_installer_invoked "$installer_log" normalized-surrounding-controls
+ done
+ assert_single_input_readiness_failure() {
+  local output_path=$1 fixture_name=$2 marker_count result_count
+  if ! grep -Fxq 'SAFE_RECOVERY_RESULT FAIL:InputReadinessNotConfirmed' "$output_path"; then
+   echo "invalid READY fixture $fixture_name did not report input-readiness failure" >&2
+   exit 1
+  fi
+  if ! marker_count=$(python3 - "$output_path" <<'PY'
+import pathlib
+import sys
+
+print(pathlib.Path(sys.argv[1]).read_bytes().count(b'SAFE_RECOVERY_RESULT FAIL:'))
+PY
+  ); then
+   echo "invalid READY fixture $fixture_name output could not be counted" >&2
+   exit 1
+  fi
+  if [ "$marker_count" -ne 1 ]; then
+   echo "invalid READY fixture $fixture_name reported $marker_count recovery failure markers; expected exactly one" >&2
+   exit 1
+  fi
+  if ! result_count=$(python3 - "$output_path" <<'PY'
+import pathlib
+import sys
+
+print(pathlib.Path(sys.argv[1]).read_bytes().count(b'SAFE_RECOVERY_RESULT'))
+PY
+  ); then
+   echo "invalid READY fixture $fixture_name result markers could not be counted" >&2
+   exit 1
+  fi
+  if [ "$result_count" -ne 1 ]; then
+   echo "invalid READY fixture $fixture_name reported $result_count result markers; expected exactly one readiness failure" >&2
+   exit 1
+  fi
+ }
+ for fixture_name in fullwidth-ready mixed-fullwidth-ascii-ready whitespace-only punctuation junk wrong-case internal-space; do
+  case "$fixture_name" in
+   fullwidth-ready) acknowledgement=$(PYTHONIOENCODING=UTF-8 PYTHONUTF8=1 python3 -c 'import sys; sys.stdout.write("".join(chr(codepoint) for codepoint in (0xFF32, 0xFF25, 0xFF21, 0xFF24, 0xFF39)))') ;;
+   mixed-fullwidth-ascii-ready) acknowledgement=$(PYTHONIOENCODING=UTF-8 PYTHONUTF8=1 python3 -c 'import sys; sys.stdout.write(chr(0xFF32) + "EADY")') ;;
+   whitespace-only) acknowledgement=$' \t ' ;;
+   punctuation) acknowledgement='READY!' ;;
+   junk) acknowledgement='READY again' ;;
+   wrong-case) acknowledgement='ready' ;;
+   internal-space) acknowledgement='RE ADY' ;;
+  esac
+  installer_log="$work/recovery-installer-invoked-$fixture_name"
+  rm -f "$installer_log"
+  set +e
+  printf '%s\n' "$acknowledgement" | RECOVERY_INSTALLER_LOG="$installer_log" pwsh -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-normalized-failure.out" 2>&1
+  recovery_normalized_failure_status=$?
+  set -e
+  if [ "$recovery_normalized_failure_status" -eq 0 ]; then echo 'invalid READY fixture unexpectedly completed' >&2; exit 1; fi
+  assert_single_input_readiness_failure "$work/recovery-normalized-failure.out" "$fixture_name"
+  if grep -Eq 'SAFE_RECOVERY_WRAPPER_INPUT_READY|Enter NEW replacement|Confirm NEW replacement|Enter encrypted relay|SAFE_RECOVERY_RESULT PASS' "$work/recovery-normalized-failure.out"; then echo "invalid READY fixture $fixture_name reached a secret prompt or installer path" >&2; exit 1; fi
+  if [ -e "$installer_log" ]; then echo "invalid READY fixture $fixture_name invoked the installer stub" >&2; exit 1; fi
+ done
+ # Internal BMP and supplementary-plane format controls must not be trimmed into an acknowledgement.
+ for fixture_name in internal-zero-width-space internal-bom internal-supplementary-format-control; do
+  case "$fixture_name" in
+   internal-zero-width-space) acknowledgement=$(PYTHONIOENCODING=UTF-8 PYTHONUTF8=1 python3 -c 'import sys; sys.stdout.write("RE" + chr(0x200B) + "ADY")') ;;
+   internal-bom) acknowledgement=$(PYTHONIOENCODING=UTF-8 PYTHONUTF8=1 python3 -c 'import sys; sys.stdout.write("RE" + chr(0xFEFF) + "ADY")') ;;
+   internal-supplementary-format-control) acknowledgement=$(PYTHONIOENCODING=UTF-8 PYTHONUTF8=1 python3 -c 'import sys; sys.stdout.write("RE" + chr(0xE0001) + "ADY")') ;;
+  esac
+  installer_log="$work/recovery-installer-invoked-$fixture_name"
+  rm -f "$installer_log"
+  set +e
+  printf '%s\n' "$acknowledgement" | RECOVERY_INSTALLER_LOG="$installer_log" pwsh -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-normalized-failure-$fixture_name.out" 2>&1
+  recovery_normalized_failure_status=$?
+  set -e
+  if [ "$recovery_normalized_failure_status" -eq 0 ]; then echo "invalid READY fixture $fixture_name unexpectedly completed" >&2; exit 1; fi
+  assert_single_input_readiness_failure "$work/recovery-normalized-failure-$fixture_name.out" "$fixture_name"
+  if grep -Fxq 'SAFE_RECOVERY_WRAPPER_INPUT_READY' "$work/recovery-normalized-failure-$fixture_name.out"; then echo "invalid READY fixture $fixture_name reached input readiness" >&2; exit 1; fi
+  if grep -Eq 'Enter NEW replacement|Confirm NEW replacement|Enter encrypted relay|SAFE_RECOVERY_RESULT PASS' "$work/recovery-normalized-failure-$fixture_name.out"; then echo "invalid READY fixture $fixture_name reached a secret prompt or installer path" >&2; exit 1; fi
+  if [ -e "$installer_log" ]; then echo "invalid READY fixture $fixture_name invoked the installer stub" >&2; exit 1; fi
+ done
 fi
 echo 'stub harness passed: dry/non-dry relay render, failure stubs, and recovery static/behavioral seams caused no live actions'
