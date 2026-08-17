@@ -76,7 +76,13 @@ grep -Fq 'RustDesk service identity must be LocalSystem (NT AUTHORITY\SYSTEM)' "
 ! grep -Fq 'RustDesk service identity must be NT AUTHORITY\LocalService' "$win"
 ! grep -Fq 'ServiceProfiles\SystemProfile\AppData\Roaming\RustDesk\config' "$win"
 grep -Fq "Wait-RustDeskServiceState -ExpectedState 'Stopped'" "$win"
-grep -Fq '[System.IO.File]::Replace($stagePath,$localServiceRustDeskConfig,$null)' "$win"
+grep -Fq 'function Publish-RustDeskConfigAtomically([string]$StagePath,[string]$DestinationPath)' "$win"
+grep -Fq 'RalphSharedConsoleRustDeskPublishNative' "$win"
+grep -Fq 'MOVEFILE_REPLACE_EXISTING' "$win"
+grep -Fq 'MOVEFILE_WRITE_THROUGH' "$win"
+grep -Fq 'Publish-RustDeskConfigAtomically -StagePath $stagePath -DestinationPath $localServiceRustDeskConfig' "$win"
+grep -Fq 'Publish-RustDeskConfigAtomically -StagePath $restoreStage -DestinationPath $DestinationPath' "$win"
+! grep -Eq '\[System\.IO\.File\]::(Replace|Move)\(' "$win"
 grep -Fq 'Assert-RustDeskPrivateRelayConfig -Path $localServiceRustDeskConfig' "$win"
 grep -Fq 'rs-ny\.rustdesk\.com' "$win"
 grep -Fq 'function Get-RustDeskConfigEndpoint([string]$Config,[string]$Setting)' "$win"
@@ -105,8 +111,8 @@ start=text.index('$serviceWasStopped=$false'); transaction=text[start:text.index
 assert '$replacementAttempted=$false' in transaction
 assert '$preserveRollbackSnapshot=$false' in transaction
 replacement=transaction[transaction.index("$failureStage='ReplacementAttempt'"):transaction.index("$failureStage='FinalDirectoryAcl'")]
-assert re.search(r'\$replacementAttempted=\$true\s*\n\s*\[System\.IO\.File\]::Replace\(\$stagePath,\$localServiceRustDeskConfig,\$null\)',replacement)
-assert re.search(r'\$replacementAttempted=\$true\s*\n\s*\[System\.IO\.File\]::Move\(\$stagePath,\$localServiceRustDeskConfig\)',replacement)
+assert re.search(r'\$replacementAttempted=\$true\s*\n\s*Publish-RustDeskConfigAtomically -StagePath \$stagePath -DestinationPath \$localServiceRustDeskConfig',replacement)
+assert '[System.IO.File]::Replace(' not in text and '[System.IO.File]::Move(' not in text
 pre=transaction[transaction.index('if(-not $replacementAttempted)'):transaction.index('$restored=$false')]
 assert "Start-Service -Name RustDesk -ErrorAction Stop" in pre
 assert "Wait-RustDeskServiceState -ExpectedState 'Running'" in pre
@@ -154,7 +160,11 @@ service_start=recovery.index('& $ServiceAdapter.Start')
 assert stage_hash_check < publish < destination_hash_check < service_start
 assert 'fixture-rollback-A' in recovery_regression and 'fixture-attempted-replacement-B' in recovery_regression
 assert "$env:OS -eq 'Windows_NT'" in recovery_regression
-assert 'Publish-RecoveryAtomically -StagePath $nativeStage -DestinationPath $nativeDestination' in recovery_regression
+assert 'InstallerUsesLegacyFilePublication' in recovery_regression
+assert 'RestoreDoesNotUseAtomicPublisher' in recovery_regression
+assert 'PrimaryDoesNotMarkThenUseAtomicPublisher' in recovery_regression
+assert 'Publish-RustDeskConfigAtomically -StagePath $installerStage -DestinationPath $installerDestination' in recovery_regression
+assert 'InstallerPublishDidNotRemoveStage' in recovery_regression and 'InstallerPublishDestinationHashMismatch' in recovery_regression
 PY
 lease="$repo/scripts/ninjatrader-console/nt_ui_lease.py"; runbook="$repo/docs/NT_SHARED_CONSOLE.md"
 grep -q 'VPS virtual-console' "$lease"; grep -q 'monitor_session' "$lease"; grep -q 'WTSGetActiveConsoleSessionId' "$lease"

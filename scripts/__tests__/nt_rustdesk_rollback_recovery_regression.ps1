@@ -119,32 +119,46 @@ try {
   if($startFailure.FailureCode -cne 'ServiceStartUnavailable' -or -not $startFailure.SnapshotVerified -or -not $startFailure.DestinationVerified -or $startFailure.ServiceRunning -or -not $startFailure.ServiceStopped -or $script:state -cne 'Stopped'){ throw 'StartFailureDidNotEndVerifiedStopped' }
   if($script:startCalls -ne 1 -or $script:stopCalls -ne 1){ throw 'StartFailureDidNotStopOnce' }
 
-  # Native MoveFileEx behavior is exercised only on Windows; all transaction seams
-  # above remain portable and do not substitute for this platform probe.
+  $installerSource=[System.IO.File]::ReadAllText($InstallerPath)
+  $publisherStart=$installerSource.IndexOf('function Get-RustDeskPublishRegularFile')
+  $restoreStart=$installerSource.IndexOf('function Restore-RustDeskConfig')
+  $restoreEnd=$installerSource.IndexOf('function Resolve-ConsoleOperator')
+  $replacementStart=$installerSource.IndexOf("`$failureStage='ReplacementAttempt'")
+  $replacementEnd=$installerSource.IndexOf("`$failureStage='FinalDirectoryAcl'",$replacementStart)
+  if($publisherStart -lt 0 -or $restoreStart -le $publisherStart -or $restoreEnd -le $restoreStart -or $replacementStart -lt 0 -or $replacementEnd -le $replacementStart){ throw 'InstallerAtomicPublisherSeamMissing' }
+  if($installerSource -match '\[System\.IO\.File\]::(?:Replace|Move)\('){ throw 'InstallerUsesLegacyFilePublication' }
+  $restoreSource=$installerSource.Substring($restoreStart,$restoreEnd-$restoreStart)
+  $replacementSource=$installerSource.Substring($replacementStart,$replacementEnd-$replacementStart)
+  if($restoreSource -notmatch 'Publish-RustDeskConfigAtomically -StagePath \$restoreStage -DestinationPath \$DestinationPath'){ throw 'RestoreDoesNotUseAtomicPublisher' }
+  if($replacementSource -notmatch '\$replacementAttempted=\$true\s*\r?\n\s*Publish-RustDeskConfigAtomically -StagePath \$stagePath -DestinationPath \$localServiceRustDeskConfig'){ throw 'PrimaryDoesNotMarkThenUseAtomicPublisher' }
+  if($installerSource -notmatch 'RalphSharedConsoleRustDeskPublishNative' -or $installerSource -notmatch 'MoveFileEx' -or $installerSource -notmatch 'MOVEFILE_REPLACE_EXISTING' -or $installerSource -notmatch 'MOVEFILE_WRITE_THROUGH'){ throw 'InstallerDoesNotUseWriteThroughAtomicPublisher' }
+  if($recoverySource -notmatch 'RalphRustDeskRecoveryNative' -or $installerSource -match 'RalphRustDeskRecoveryNative'){ throw 'InstallerNativeTypeCollidesWithRecovery' }
+
+  # This invokes the installer helper itself on Windows PowerShell, rather than
+  # treating the recovery helper's native publish probe as a substitute.
   if($env:OS -eq 'Windows_NT'){
-    $nativeRoot=Join-Path ([System.IO.Path]::GetTempPath()) ('rustdesk-recovery-native-' + [guid]::NewGuid().ToString('N'))
+    $installerNativeRoot=Join-Path ([System.IO.Path]::GetTempPath()) ('rustdesk-installer-native-' + [guid]::NewGuid().ToString('N'))
     try {
-      New-Item -ItemType Directory -Path $nativeRoot -ErrorAction Stop | Out-Null
-      $nativeSource=Join-Path $nativeRoot 'source.toml'
-      $nativeStage=Join-Path $nativeRoot 'stage.toml'
-      $nativeDestination=Join-Path $nativeRoot 'destination.toml'
-      [System.IO.File]::WriteAllText($nativeSource,'native-source-A')
-      [System.IO.File]::WriteAllText($nativeStage,'native-source-A')
-      [System.IO.File]::WriteAllText($nativeDestination,'native-destination-B')
-      $nativeSourceHash=Get-RecoveryHash -Path $nativeSource
-      if((Get-RecoveryHash -Path $nativeDestination) -ceq $nativeSourceHash){ throw 'NativePublishFixtureWasNotDistinct' }
-      Publish-RecoveryAtomically -StagePath $nativeStage -DestinationPath $nativeDestination
-      if(Test-Path -LiteralPath $nativeStage -PathType Leaf){ throw 'NativePublishDidNotRemoveStage' }
-      if((Get-RecoveryHash -Path $nativeDestination) -cne $nativeSourceHash){ throw 'NativePublishDestinationHashMismatch' }
+      Invoke-Expression ($installerSource.Substring($publisherStart,$restoreStart-$publisherStart))
+      New-Item -ItemType Directory -Path $installerNativeRoot -ErrorAction Stop | Out-Null
+      $installerSourcePath=Join-Path $installerNativeRoot 'source.toml'
+      $installerStage=Join-Path $installerNativeRoot 'stage.toml'
+      $installerDestination=Join-Path $installerNativeRoot 'destination.toml'
+      [System.IO.File]::WriteAllText($installerSourcePath,'installer-source-A')
+      [System.IO.File]::WriteAllText($installerStage,'installer-source-A')
+      [System.IO.File]::WriteAllText($installerDestination,'installer-destination-B')
+      $installerSourceHash=(Get-FileHash -LiteralPath $installerSourcePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+      if((Get-FileHash -LiteralPath $installerDestination -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -ceq $installerSourceHash){ throw 'InstallerPublishFixtureWasNotDistinct' }
+      Publish-RustDeskConfigAtomically -StagePath $installerStage -DestinationPath $installerDestination
+      if(Test-Path -LiteralPath $installerStage -PathType Leaf){ throw 'InstallerPublishDidNotRemoveStage' }
+      if((Get-FileHash -LiteralPath $installerDestination -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $installerSourceHash){ throw 'InstallerPublishDestinationHashMismatch' }
     } finally {
-      if($null -ne $nativeRoot -and (Test-Path -LiteralPath $nativeRoot)){ Remove-Item -LiteralPath $nativeRoot -Recurse -Force -ErrorAction SilentlyContinue }
+      if($null -ne $installerNativeRoot -and (Test-Path -LiteralPath $installerNativeRoot)){ Remove-Item -LiteralPath $installerNativeRoot -Recurse -Force -ErrorAction SilentlyContinue }
     }
   } else {
-    [Console]::Out.WriteLine('SKIP: native MoveFileEx regression requires Windows_NT')
+    [Console]::Out.WriteLine('SKIP: installer MoveFileEx regression requires Windows_NT')
   }
 
-  $installerSource=[System.IO.File]::ReadAllText($InstallerPath)
-  if($installerSource.IndexOf('function Restore-RustDeskConfig') -lt 0 -or $installerSource.IndexOf('[System.IO.File]::Replace($restoreStage,$DestinationPath,$null)') -lt 0){ throw 'LegacyRestoreDoesNotUseFileReplace' }
   [Console]::Out.WriteLine('PASS: rollback recovery uses safe fixed diagnostics and verified service markers')
 } finally {
   if($null -ne $fixtureRoot -and (Test-Path -LiteralPath $fixtureRoot)){ Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue }

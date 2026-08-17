@@ -146,6 +146,58 @@ function Set-RustDeskLocalServiceAcl([string]$Path,[bool]$IsDirectory) {
   $acl=New-RustDeskLocalServiceAcl -ExistingAcl $existingAcl -IsDirectory $IsDirectory
   Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
 }
+function Get-RustDeskPublishRegularFile([string]$Path,[string]$Description) {
+  try {
+    $item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+  } catch {
+    throw "$Description must be a nonreparse regular file"
+  }
+  if($item -isnot [System.IO.FileInfo] -or $item.Length -le 0 -or (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)){ throw "$Description must be a nonreparse regular file" }
+  return $item
+}
+function Publish-RustDeskConfigAtomically([string]$StagePath,[string]$DestinationPath) {
+  # MoveFileEx replaces only a sibling destination. Keeping both names in one
+  # directory makes this a same-volume, write-through publication.
+  try {
+    $stageFullPath=[System.IO.Path]::GetFullPath($StagePath)
+    $destinationFullPath=[System.IO.Path]::GetFullPath($DestinationPath)
+    $stageDirectory=[System.IO.Path]::GetDirectoryName($stageFullPath)
+    $destinationDirectory=[System.IO.Path]::GetDirectoryName($destinationFullPath)
+  } catch {
+    throw 'RustDesk configuration publication paths are invalid'
+  }
+  if([string]::IsNullOrEmpty($stageDirectory) -or -not [string]::Equals($stageDirectory,$destinationDirectory,[System.StringComparison]::OrdinalIgnoreCase)){ throw 'RustDesk configuration publication requires same-directory paths' }
+  if([string]::Equals($stageFullPath,$destinationFullPath,[System.StringComparison]::OrdinalIgnoreCase)){ throw 'RustDesk configuration publication requires distinct stage and destination paths' }
+  $null=Get-RustDeskPublishRegularFile -Path $stageFullPath -Description 'RustDesk staging configuration'
+  try {
+    $destinationItem=Get-Item -LiteralPath $destinationFullPath -Force -ErrorAction Stop
+  } catch [System.Management.Automation.ItemNotFoundException] {
+    $destinationItem=$null
+  } catch {
+    throw 'RustDesk destination configuration cannot be inspected'
+  }
+  if($null -ne $destinationItem -and ($destinationItem -isnot [System.IO.FileInfo] -or (($destinationItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0))){ throw 'RustDesk destination configuration must be absent or a nonreparse regular file' }
+  try {
+    if($null -eq ('RalphSharedConsoleRustDeskPublishNative' -as [type])){
+      Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class RalphSharedConsoleRustDeskPublishNative {
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  [return: MarshalAs(UnmanagedType.Bool)]
+  public static extern bool MoveFileEx(string existingFileName, string newFileName, uint flags);
+}
+'@ -ErrorAction Stop
+    }
+    $MOVEFILE_REPLACE_EXISTING=[uint32]0x1
+    $MOVEFILE_WRITE_THROUGH=[uint32]0x8
+    $moveFlags=[uint32]($MOVEFILE_REPLACE_EXISTING -bor $MOVEFILE_WRITE_THROUGH)
+    $published=[RalphSharedConsoleRustDeskPublishNative]::MoveFileEx($stageFullPath,$destinationFullPath,$moveFlags)
+  } catch {
+    throw 'RustDesk configuration atomic publication failed'
+  }
+  if(-not $published){ throw 'RustDesk configuration atomic publication failed' }
+}
 function Restore-RustDeskConfig([string]$RollbackPath,[string]$ExpectedHash,[string]$DestinationPath,[string]$DestinationDirectory) {
   if((Get-RequiredFileHash -Path $RollbackPath -Description 'RustDesk rollback configuration') -ne $ExpectedHash){ throw 'RustDesk rollback configuration hash verification failed' }
   $restoreStage=Join-Path $DestinationDirectory ('.RustDesk2.toml.restore-' + [guid]::NewGuid().ToString('N'))
@@ -153,7 +205,7 @@ function Restore-RustDeskConfig([string]$RollbackPath,[string]$ExpectedHash,[str
     Copy-Item -LiteralPath $RollbackPath -Destination $restoreStage -ErrorAction Stop
     Set-RustDeskLocalServiceAcl -Path $restoreStage -IsDirectory $false
     if((Get-RequiredFileHash -Path $restoreStage -Description 'RustDesk rollback staging configuration') -ne $ExpectedHash){ throw 'RustDesk rollback staging hash verification failed' }
-    if(Test-Path -LiteralPath $DestinationPath){ [System.IO.File]::Replace($restoreStage,$DestinationPath,$null) }else{ [System.IO.File]::Move($restoreStage,$DestinationPath) }
+    Publish-RustDeskConfigAtomically -StagePath $restoreStage -DestinationPath $DestinationPath
     Set-RustDeskLocalServiceAcl -Path $DestinationPath -IsDirectory $false
     if((Get-RequiredFileHash -Path $DestinationPath -Description 'restored RustDesk configuration') -ne $ExpectedHash){ throw 'RustDesk restored configuration hash verification failed' }
   } finally {
@@ -256,13 +308,8 @@ Invoke-Checked {
     $failureStage='StageHashCompare'
     if($sourceConfigHash -ne $stageConfigHash){ throw 'RustDesk staging configuration hash verification failed' }
     $failureStage='ReplacementAttempt'
-    if($hadPriorConfig){
-      $replacementAttempted=$true
-      [System.IO.File]::Replace($stagePath,$localServiceRustDeskConfig,$null)
-    }else{
-      $replacementAttempted=$true
-      [System.IO.File]::Move($stagePath,$localServiceRustDeskConfig)
-    }
+    $replacementAttempted=$true
+    Publish-RustDeskConfigAtomically -StagePath $stagePath -DestinationPath $localServiceRustDeskConfig
     $failureStage='FinalDirectoryAcl'
     Set-RustDeskLocalServiceAcl -Path $localServiceConfigDirectory -IsDirectory $true
     $failureStage='FinalFileAcl'

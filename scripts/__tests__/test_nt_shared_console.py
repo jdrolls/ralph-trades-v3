@@ -190,8 +190,22 @@ def test_windows_installer_enrolls_localservice_application_config_from_operator
  assert "RustDesk service identity must be NT AUTHORITY\\LocalService" not in script
  assert "ServiceProfiles\\SystemProfile\\AppData\\Roaming\\RustDesk\\config" not in script
  assert "Wait-RustDeskServiceState -ExpectedState 'Stopped'" in script
- assert "[System.IO.File]::Replace($stagePath,$localServiceRustDeskConfig,$null)" in script
- assert "[System.IO.File]::Move($stagePath,$localServiceRustDeskConfig)" in script
+ assert "function Get-RustDeskPublishRegularFile([string]$Path,[string]$Description)" in script
+ assert "function Publish-RustDeskConfigAtomically([string]$StagePath,[string]$DestinationPath)" in script
+ publisher=script[script.index("function Get-RustDeskPublishRegularFile"):script.index("function Restore-RustDeskConfig")]
+ assert "$stageFullPath=[System.IO.Path]::GetFullPath($StagePath)" in publisher
+ assert "$destinationFullPath=[System.IO.Path]::GetFullPath($DestinationPath)" in publisher
+ assert "[string]::Equals($stageDirectory,$destinationDirectory,[System.StringComparison]::OrdinalIgnoreCase)" in publisher
+ assert "Get-RustDeskPublishRegularFile -Path $stageFullPath -Description 'RustDesk staging configuration'" in publisher
+ assert '$item.Length -le 0' in publisher
+ assert "$destinationItem=Get-Item -LiteralPath $destinationFullPath -Force -ErrorAction Stop" in publisher
+ assert "must be absent or a nonreparse regular file" in publisher
+ assert "RalphSharedConsoleRustDeskPublishNative" in publisher
+ assert "MoveFileEx" in publisher and "MOVEFILE_REPLACE_EXISTING" in publisher and "MOVEFILE_WRITE_THROUGH" in publisher
+ assert "Write-Host" not in publisher and "Write-Output" not in publisher and "Marshal.GetLastWin32Error" not in publisher and ".Message" not in publisher
+ assert "[System.IO.File]::Replace(" not in script and "[System.IO.File]::Move(" not in script
+ assert "Publish-RustDeskConfigAtomically -StagePath $stagePath -DestinationPath $localServiceRustDeskConfig" in script
+ assert "Publish-RustDeskConfigAtomically -StagePath $restoreStage -DestinationPath $DestinationPath" in script
  assert "Assert-RustDeskPrivateRelayConfig -Path $localServiceRustDeskConfig" in script
  assert "rs-ny\\.rustdesk\\.com" in script
  assert "Restore-RustDeskConfig -RollbackPath $rollbackPath -ExpectedHash $priorConfigHash" in script
@@ -205,12 +219,12 @@ def test_windows_installer_enrolls_localservice_application_config_from_operator
  source_validation=script.index("Get-NonReparseRegularFile -Path $operatorRustDeskConfig")
  stop=script.index("Stop-Service -Name RustDesk -ErrorAction Stop",source_validation)
  stage_and_hashes=script.index("Copy-Item -LiteralPath $operatorRustDeskConfig -Destination $stagePath")
- atomic_replace=script.index("[System.IO.File]::Replace($stagePath,$localServiceRustDeskConfig,$null)")
+ atomic_publish=script.index("Publish-RustDeskConfigAtomically -StagePath $stagePath -DestinationPath $localServiceRustDeskConfig")
  final_hash=script.index("$finalConfigHash=Get-RequiredFileHash")
  relay_validation=script.index("Assert-RustDeskPrivateRelayConfig -Path $localServiceRustDeskConfig")
  start=script.index("Start-Service -Name RustDesk -ErrorAction Stop", relay_validation)
  ready=script.index("$RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe")
- assert import_config < set_password < source_validation < stop < stage_and_hashes < atomic_replace < final_hash < relay_validation < start < ready
+ assert import_config < set_password < source_validation < stop < stage_and_hashes < atomic_publish < final_hash < relay_validation < start < ready
  acl=script[script.index("function New-RustDeskLocalServiceAcl"):script.index("function Restore-RustDeskConfig")]
  setter=acl[acl.index("function Set-RustDeskLocalServiceAcl") :]
  assert "$existingAcl=Get-Acl -LiteralPath $Path -ErrorAction Stop" in setter
@@ -314,8 +328,8 @@ def test_windows_installer_safely_recovers_pre_and_post_replacement_failures_wit
  assert "$replacementAttempted=$false" in transaction
  assert "$preserveRollbackSnapshot=$false" in transaction
  replacement=transaction[transaction.index("$failureStage='ReplacementAttempt'"):transaction.index("$failureStage='FinalDirectoryAcl'")]
- assert re.search(r"\$replacementAttempted=\$true\s*\n\s*\[System\.IO\.File\]::Replace\(\$stagePath,\$localServiceRustDeskConfig,\$null\)",replacement)
- assert re.search(r"\$replacementAttempted=\$true\s*\n\s*\[System\.IO\.File\]::Move\(\$stagePath,\$localServiceRustDeskConfig\)",replacement)
+ assert re.search(r"\$replacementAttempted=\$true\s*\n\s*Publish-RustDeskConfigAtomically -StagePath \$stagePath -DestinationPath \$localServiceRustDeskConfig",replacement)
+ assert "[System.IO.File]::Replace(" not in script and "[System.IO.File]::Move(" not in script
  pre_replacement=transaction[transaction.index("if(-not $replacementAttempted)"):transaction.index("$restored=$false")]
  assert "Start-Service -Name RustDesk -ErrorAction Stop" in pre_replacement
  assert "Wait-RustDeskServiceState -ExpectedState 'Running'" in pre_replacement
@@ -433,6 +447,9 @@ def test_rustdesk_rollback_recovery_is_nonsecret_fixed_target_and_has_a_windows_
  assert 'Get-RecoveryRegularFile' in recovery and 'Assert-RecoveryDirectory' in recovery
  assert '[System.IO.File]::Replace(' not in recovery
  assert 'Copy-Item -LiteralPath $snapshot.FullName -Destination $stagePath' in recovery
+ assert 'RalphRustDeskRecoveryNative' in recovery
+ assert 'RalphSharedConsoleRustDeskPublishNative' in installer
+ assert 'RalphRustDeskRecoveryNative' not in installer
  assert 'MoveFileEx' in recovery and 'MOVEFILE_REPLACE_EXISTING' in recovery and 'MOVEFILE_WRITE_THROUGH' in recovery
  assert 'Remove-Item -LiteralPath $destinationPath' not in recovery
  assert 'Move-Item -LiteralPath $stagePath -Destination $destinationPath' not in recovery
@@ -473,9 +490,11 @@ def test_rustdesk_rollback_recovery_is_nonsecret_fixed_target_and_has_a_windows_
  assert 'StartFailureDidNotEndVerifiedStopped' in regression
  assert 'StageHashMismatchWasNotRefused' in regression and 'DestinationHashMismatchWasNotRefused' in regression
  assert "$env:OS -eq 'Windows_NT'" in regression
- assert 'Publish-RecoveryAtomically -StagePath $nativeStage -DestinationPath $nativeDestination' in regression
- assert 'NativePublishDidNotRemoveStage' in regression and 'NativePublishDestinationHashMismatch' in regression
- assert 'LegacyRestoreDoesNotUseFileReplace' in regression
+ assert 'InstallerUsesLegacyFilePublication' in regression
+ assert 'RestoreDoesNotUseAtomicPublisher' in regression and 'PrimaryDoesNotMarkThenUseAtomicPublisher' in regression
+ assert 'Invoke-Expression ($installerSource.Substring($publisherStart,$restoreStart-$publisherStart))' in regression
+ assert 'Publish-RustDeskConfigAtomically -StagePath $installerStage -DestinationPath $installerDestination' in regression
+ assert 'InstallerPublishDidNotRemoveStage' in regression and 'InstallerPublishDestinationHashMismatch' in regression
  assert 'nt_rustdesk_rollback_recovery_regression.ps1' in harness
  assert harness.index('if command -v powershell.exe >/dev/null 2>&1; then') < harness.index('elif command -v powershell >/dev/null 2>&1; then') < harness.index('elif command -v pwsh >/dev/null 2>&1; then')
  assert installer.index('& $RustDeskExe --password $plain') < installer.index("$failureStage='ReplacementAttempt'")
