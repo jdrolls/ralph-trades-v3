@@ -150,6 +150,12 @@ recovery=(repo / 'scripts' / 'ninjatrader-console' / 'Invoke-RustDeskRollbackRec
 recovery_regression=(repo / 'scripts' / '__tests__' / 'nt_rustdesk_rollback_recovery_regression.ps1').read_text(encoding='utf-8')
 assert 'SnapshotAnchorMismatch' not in recovery
 assert 'function Assert-InstallerRollbackSnapshotProvenance([string]$Path)' in recovery
+assert '$maximumExceptions=16' in recovery
+assert '[object]::ReferenceEquals($seenException,$current)' in recovery
+assert '$current.InnerException' in recovery and '$current.ErrorRecord' in recovery
+assert recovery.index('$destination=Get-RecoveryRegularFile -Path $destinationPath') < recovery.index('$snapshot=Get-InstallerRollbackSnapshot -ConfigDirectory $ConfigDirectory')
+assert 'RuntimeWrappedSentinelWasNotClassified' in recovery_regression
+assert "'FAIL:UnsafeObject'" in recovery_regression and 'MissingDestinationMutatedBeforeAnchor' in recovery_regression
 assert 'AreAccessRulesProtected' in recovery and 'AreAccessRulesCanonical' in recovery
 assert "@('S-1-5-18','S-1-5-32-544','S-1-5-19')" in recovery
 assert '-AssertSnapshotProvenance $productionSnapshotProvenance' in recovery

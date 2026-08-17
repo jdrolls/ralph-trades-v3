@@ -21,6 +21,20 @@ try {
   foreach($failureCode in @('SnapshotProvenanceRejected','SnapshotUnavailable','UnsafeObject','ACLUnavailable','AtomicPublishUnavailable','RestoreVerificationFailed','ServiceStartUnavailable','ServiceNotStopped','InternalFailure')){
     if($recoverySource -notmatch [regex]::Escape($failureCode)){ throw 'RecoveryFailureWhitelistIncomplete' }
   }
+  if($recoverySource -notmatch '\$maximumExceptions=16' -or $recoverySource -notmatch '\[object\]::ReferenceEquals\(\$seenException,\$current\)' -or $recoverySource -notmatch '\$current\.ErrorRecord' -or $recoverySource -notmatch '\$current\.InnerException'){ throw 'RecoveryFailureUnwrapSafetyMissing' }
+  $directoryAssertionIndex=$recoverySource.IndexOf('$null=Assert-RecoveryDirectory -Path $ConfigDirectory')
+  $destinationValidationIndex=$recoverySource.IndexOf('$destination=Get-RecoveryRegularFile -Path $destinationPath')
+  $snapshotLookupIndex=$recoverySource.IndexOf('$snapshot=Get-InstallerRollbackSnapshot -ConfigDirectory $ConfigDirectory')
+  $provenanceIndex=$recoverySource.IndexOf('$snapshot=& $AssertSnapshotProvenance $snapshot.FullName')
+  $snapshotHashIndex=$recoverySource.IndexOf('$snapshotHash=Get-RecoveryHash -Path $snapshot.FullName')
+  if($directoryAssertionIndex -lt 0 -or $destinationValidationIndex -le $directoryAssertionIndex -or $snapshotLookupIndex -le $destinationValidationIndex -or $provenanceIndex -le $snapshotLookupIndex -or $snapshotHashIndex -le $provenanceIndex){ throw 'RecoveryDestinationValidationOrderingInvalid' }
+
+  # This uses the RuntimeException constructor available in Windows PowerShell
+  # 5.1 and verifies that a sentinel retained as InnerException is classified.
+  $runtimeWrappedSentinel=[RustDeskRecoverySentinelException]::new('UnsafeObject')
+  $runtimeWrapped=[System.Management.Automation.RuntimeException]::new('fixture-runtime-wrapper',$runtimeWrappedSentinel)
+  $runtimeWrappedRecord=[System.Management.Automation.ErrorRecord]::new($runtimeWrapped,'FixtureRuntimeWrapper',[System.Management.Automation.ErrorCategory]::NotSpecified,$null)
+  if((Get-RecoveryFailureCode -ErrorRecord $runtimeWrappedRecord) -cne 'UnsafeObject'){ throw 'RuntimeWrappedSentinelWasNotClassified' }
 
   $fixtureRoot=Join-Path ([System.IO.Path]::GetTempPath()) ('rustdesk-recovery-fixture-' + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $fixtureRoot -ErrorAction Stop | Out-Null
@@ -90,8 +104,9 @@ try {
 
   Reset-FixtureState; Remove-Item -LiteralPath $destination -Force -ErrorAction Stop
   $missing=Invoke-RustDeskRollbackRecoveryTransaction -ConfigDirectory $fixtureRoot -ServiceAdapter $adapter -AssertSnapshotProvenance $fixtureSnapshotProvenance -SetDirectoryAcl $fixtureDirectoryAcl -SetStageAcl $fixtureStageAcl -AtomicPublish $fixturePublisher
-  if($missing.FailureCode -cne 'UnsafeObject' -or $missing.SnapshotVerified -or $missing.DestinationVerified -or -not $missing.ServiceStopped){ throw 'MissingDestinationWasNotRefused' }
-  if($script:aclCalls -ne 0 -or $script:stageAclCalls -ne 0 -or $script:atomicCalls -ne 0 -or $script:startCalls -ne 0){ throw 'MissingDestinationMutatedBeforeAnchor' }
+  $missingMarker=if($missing.ServiceRunning -and $null -eq $missing.FailureCode){ 'PASS:Restored' }else{ 'FAIL:' + $missing.FailureCode }
+  if($missingMarker -cne 'FAIL:UnsafeObject' -or $missing.SnapshotVerified -or $missing.DestinationVerified -or $missing.ServiceRunning -or -not $missing.ServiceStopped){ throw 'MissingDestinationWasNotRefused' }
+  if($script:provenanceCalls -ne 0 -or $script:aclCalls -ne 0 -or $script:stageAclCalls -ne 0 -or $script:atomicCalls -ne 0 -or $script:startCalls -ne 0 -or $script:stopCalls -ne 1){ throw 'MissingDestinationMutatedBeforeAnchor' }
 
   # Stage ACL injection can corrupt the stage; hash verification refuses it before publication.
   Reset-FixtureState

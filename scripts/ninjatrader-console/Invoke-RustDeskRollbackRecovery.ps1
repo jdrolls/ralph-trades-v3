@@ -21,17 +21,52 @@ function Throw-RecoveryFailure([string]$FailureCode) {
 }
 
 function Get-RecoveryFailureCode([System.Management.Automation.ErrorRecord]$ErrorRecord) {
-  if($ErrorRecord.Exception -is [RustDeskRecoverySentinelException]){
-    switch($ErrorRecord.Exception.FailureCode){
-      'SnapshotProvenanceRejected' { return 'SnapshotProvenanceRejected' }
-      'SnapshotUnavailable' { return 'SnapshotUnavailable' }
-      'UnsafeObject' { return 'UnsafeObject' }
-      'ACLUnavailable' { return 'ACLUnavailable' }
-      'AtomicPublishUnavailable' { return 'AtomicPublishUnavailable' }
-      'RestoreVerificationFailed' { return 'RestoreVerificationFailed' }
-      'ServiceStartUnavailable' { return 'ServiceStartUnavailable' }
-      'ServiceNotStopped' { return 'ServiceNotStopped' }
-      default { return 'InternalFailure' }
+  if($null -eq $ErrorRecord -or $null -eq $ErrorRecord.Exception){ return 'InternalFailure' }
+
+  # Windows PowerShell can wrap a thrown sentinel in RuntimeException and retain
+  # it through either ErrorRecord.Exception or InnerException. Follow only those
+  # exception links, with identity-based cycle detection and a fixed bound.
+  $pending=[System.Collections.Generic.List[System.Exception]]::new()
+  $seen=[System.Collections.Generic.List[System.Exception]]::new()
+  [void]$pending.Add($ErrorRecord.Exception)
+  $maximumExceptions=16
+  while($pending.Count -gt 0 -and $seen.Count -lt $maximumExceptions){
+    $lastIndex=$pending.Count-1
+    $current=$pending[$lastIndex]
+    $pending.RemoveAt($lastIndex)
+    if($null -eq $current){ continue }
+
+    $alreadySeen=$false
+    foreach($seenException in $seen){
+      if([object]::ReferenceEquals($seenException,$current)){
+        $alreadySeen=$true
+        break
+      }
+    }
+    if($alreadySeen){ continue }
+    [void]$seen.Add($current)
+
+    if($current -is [RustDeskRecoverySentinelException]){
+      switch($current.FailureCode){
+        'SnapshotProvenanceRejected' { return 'SnapshotProvenanceRejected' }
+        'SnapshotUnavailable' { return 'SnapshotUnavailable' }
+        'UnsafeObject' { return 'UnsafeObject' }
+        'ACLUnavailable' { return 'ACLUnavailable' }
+        'AtomicPublishUnavailable' { return 'AtomicPublishUnavailable' }
+        'RestoreVerificationFailed' { return 'RestoreVerificationFailed' }
+        'ServiceStartUnavailable' { return 'ServiceStartUnavailable' }
+        'ServiceNotStopped' { return 'ServiceNotStopped' }
+        default { return 'InternalFailure' }
+      }
+    }
+
+    try { $innerException=$current.InnerException } catch { $innerException=$null }
+    if($null -ne $innerException){ [void]$pending.Add($innerException) }
+    if($current -is [System.Management.Automation.RuntimeException]){
+      try { $wrappedErrorRecord=$current.ErrorRecord } catch { $wrappedErrorRecord=$null }
+      if($null -ne $wrappedErrorRecord -and $null -ne $wrappedErrorRecord.Exception){
+        [void]$pending.Add($wrappedErrorRecord.Exception)
+      }
     }
   }
   return 'InternalFailure'
@@ -170,12 +205,14 @@ function Invoke-RustDeskRollbackRecoveryTransaction([string]$ConfigDirectory,[ps
 
   try {
     $null=Assert-RecoveryDirectory -Path $ConfigDirectory
+    # Refuse an absent or unsafe live destination before accepting a snapshot, so
+    # the failure marker cannot claim either file was verified.
+    $destination=Get-RecoveryRegularFile -Path $destinationPath
     $snapshot=Get-InstallerRollbackSnapshot -ConfigDirectory $ConfigDirectory
     try { $snapshot=& $AssertSnapshotProvenance $snapshot.FullName } catch { Throw-RecoveryFailure 'SnapshotProvenanceRejected' }
     if($snapshot -isnot [System.IO.FileInfo]){ Throw-RecoveryFailure 'SnapshotProvenanceRejected' }
     $snapshotHash=Get-RecoveryHash -Path $snapshot.FullName
     $snapshotVerified=$true
-    $destination=Get-RecoveryRegularFile -Path $destinationPath
 
     try { & $SetDirectoryAcl $ConfigDirectory } catch { Throw-RecoveryFailure 'ACLUnavailable' }
     Remove-StaleRecoveryStages -ConfigDirectory $ConfigDirectory

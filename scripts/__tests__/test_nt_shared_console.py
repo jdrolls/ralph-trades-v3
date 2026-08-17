@@ -477,6 +477,10 @@ def test_rustdesk_rollback_recovery_is_nonsecret_fixed_target_and_has_a_windows_
  assert '[scriptblock]$AssertSnapshotProvenance,[scriptblock]$SetDirectoryAcl,[scriptblock]$SetStageAcl,[scriptblock]$AtomicPublish' in recovery
  assert "FailureCode='ServiceNotStopped'" in recovery
  assert "'InternalFailure'" in recovery and 'Get-RecoveryFailureCode' in recovery
+ assert '$maximumExceptions=16' in recovery
+ assert '[object]::ReferenceEquals($seenException,$current)' in recovery
+ assert '$current.InnerException' in recovery and '$current.ErrorRecord' in recovery
+ assert recovery.index('$destination=Get-RecoveryRegularFile -Path $destinationPath') < recovery.index('$snapshot=Get-InstallerRollbackSnapshot -ConfigDirectory $ConfigDirectory')
  assert 'serviceStopped={4}' in recovery
  assert 'Set-RecoveryStageAcl' in recovery
  assert 'ancestor protection' not in recovery.lower()
@@ -487,6 +491,9 @@ def test_rustdesk_rollback_recovery_is_nonsecret_fixed_target_and_has_a_windows_
  assert 'ServiceStartedBeforeSnapshotDestinationEquality' in regression
  assert 'SnapshotProvenanceWasNotRefused' in regression and 'SnapshotProvenanceMutatedBeforeRejection' in regression
  assert 'MultiSnapshotWasNotRefused' in regression and 'ServiceNotStoppedHadSideEffect' in regression
+ assert 'RuntimeWrappedSentinelWasNotClassified' in regression
+ assert 'RecoveryFailureUnwrapSafetyMissing' in regression
+ assert "'FAIL:UnsafeObject'" in regression and 'MissingDestinationMutatedBeforeAnchor' in regression
  assert 'StartFailureDidNotEndVerifiedStopped' in regression
  assert 'StageHashMismatchWasNotRefused' in regression and 'DestinationHashMismatchWasNotRefused' in regression
  assert "$env:OS -eq 'Windows_NT'" in regression
