@@ -211,9 +211,21 @@ def test_windows_installer_enrolls_localservice_application_config_from_operator
  start=script.index("Start-Service -Name RustDesk -ErrorAction Stop", relay_validation)
  ready=script.index("$RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe")
  assert import_config < set_password < source_validation < stop < stage_and_hashes < atomic_replace < final_hash < relay_validation < start < ready
- acl=script[script.index("function Set-RustDeskLocalServiceAcl"):script.index("function Restore-RustDeskConfig")]
- assert "SetAccessRuleProtection($true,$false)" in acl and "RemoveAccessRuleAll" in acl
+ acl=script[script.index("function New-RustDeskLocalServiceAcl"):script.index("function Restore-RustDeskConfig")]
+ setter=acl[acl.index("function Set-RustDeskLocalServiceAcl") :]
+ assert "$existingAcl=Get-Acl -LiteralPath $Path -ErrorAction Stop" in setter
+ assert "New-RustDeskLocalServiceAcl -ExistingAcl $existingAcl -IsDirectory $IsDirectory" in setter
+ assert "SetAccessRuleProtection($true,$false)" not in setter and "RemoveAccessRuleAll" not in acl
+ assert "$owner=$ExistingAcl.GetOwner([System.Security.Principal.SecurityIdentifier])" in acl
+ assert "$acl.SetOwner($owner)" in acl
+ assert "$acl.SetAccessRuleProtection($true,$false)" in acl
+ assert "[System.Security.AccessControl.DirectorySecurity]::new()" in acl
+ assert "[System.Security.AccessControl.FileSecurity]::new()" in acl
+ assert "$inheritance=if($IsDirectory){ [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' }else{ [System.Security.AccessControl.InheritanceFlags]::None }" in acl
  for sid in ("S-1-5-18","S-1-5-32-544","S-1-5-19"): assert f"'{sid}'" in acl
+ password=script.index("& $RustDeskExe --password $plain")
+ directory_acl=script.index("$failureStage='ConfigDirectoryAcl'")
+ assert password < directory_acl
  for line in script.splitlines():
   if "Write-Host" in line or "Write-Output" in line:
    assert "ServerConfig" not in line and "$plain" not in line and "Hash" not in line and "password" not in line.lower()
@@ -224,6 +236,45 @@ def test_windows_installer_enrolls_localservice_application_config_from_operator
  assert "localservice does not own the windows service" in runbook
  assert "successful macos direct connection and then a successful forced-relay connection" in runbook
  assert "same recorded windows session" in runbook
+def test_windows_acl_regression_exercises_clean_builder_and_password_precedes_directory_acl():
+ root=pathlib.Path(__file__).parents[2]
+ script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
+ regression=(root/"scripts/__tests__/nt_shared_console_acl_regression.ps1").read_text(encoding="utf-8")
+ assert "function New-RustDeskLocalServiceAcl" in script
+ assert "function Set-RustDeskLocalServiceAcl" in script
+ assert "SetAccessRuleProtection($true,$false)" not in script[script.index("function Set-RustDeskLocalServiceAcl"):script.index("function Restore-RustDeskConfig")]
+ assert "RawAcl" in regression and "CommonAce" in regression and "AccessAllowed" in regression and "AccessDenied" in regression
+ assert "[System.Security.AccessControl.RawAcl]::new(2,3)" in regression
+ assert "[System.Security.AccessControl.AceFlags]::Inherited" in regression
+ assert "$rawAcl.InsertAce(0,$allow)" in regression and "$rawAcl.InsertAce(1,$deny)" in regression and "$rawAcl.InsertAce(2,$inheritedAllow)" in regression
+ assert "$legacyAcl.AreAccessRulesProtected" in regression and "test setup did not retain an inherited ACE" in regression
+ assert "$legacyAcl.SetAccessRuleProtection($true,$false)" in regression
+ assert "New-RustDeskLocalServiceAcl -ExistingAcl $legacyAcl -IsDirectory $true" in regression
+ assert "AreAccessRulesProtected" in regression and "AreAccessRulesCanonical" in regression
+ assert "'S-1-5-18','S-1-5-32-544','S-1-5-19'" in regression
+ assert "SKIP:" in regression and "PlatformNotSupportedException" in regression
+ assert script.index("& $RustDeskExe --password $plain") < script.index("$failureStage='ConfigDirectoryAcl'")
+
+def test_acl_harness_prioritizes_windows_powershell_and_derives_an_absolute_regression_path():
+ root=pathlib.Path(__file__).parents[2]
+ harness=(root/"scripts/__tests__/nt_shared_console_stub_harness.sh").read_text(encoding="utf-8")
+ windows_exe=harness.index("if command -v powershell.exe >/dev/null 2>&1; then")
+ windows_shell=harness.index("elif command -v powershell >/dev/null 2>&1; then")
+ pwsh=harness.index("elif command -v pwsh >/dev/null 2>&1; then")
+ assert windows_exe < windows_shell < pwsh
+ assert '"$powershell_runtime" -NoProfile -NonInteractive -File "$repo/scripts/__tests__/nt_shared_console_acl_regression.ps1" -InstallerPath "$win"' in harness
+ assert "if [ -n \"$powershell_runtime\" ]; then" in harness
+ assert "SKIP: no PowerShell runtime available; Windows ACL regression not executed" in harness
+ assert 'repo=$(cd "$(dirname "$0")/../.." && pwd)' in harness
+ assert 'python3 - "$win" "$repo" "$work/assert-enrollment-failure.ps1"' in harness
+ assert 'python3 - "$win" "$repo" <<\'PY\'' in harness
+ assert "repo=pathlib.Path(sys.argv[2])" in harness
+ assert "assert repo.is_absolute()" in harness
+ assert "regression_path=repo / 'scripts' / '__tests__' / 'nt_shared_console_acl_regression.ps1'" in harness
+ assert "assert regression_path.is_absolute()" in harness
+ assert "regression_path='scripts/__tests__/nt_shared_console_acl_regression.ps1'" not in harness
+
+
 def test_windows_installer_rolls_back_after_id_readiness_failure_and_validates_reviewed_relay_only():
  root=pathlib.Path(__file__).parents[2]
  script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")

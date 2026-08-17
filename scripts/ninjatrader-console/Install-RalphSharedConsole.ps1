@@ -125,15 +125,25 @@ function Assert-RustDeskPrivateRelayConfig([string]$Path) {
   $relayServer=Get-RustDeskConfigEndpoint -Config $config -Setting 'relay-server'
   if($rendezvousServer -notmatch $privateRelayEndpoint -or $relayServer -notmatch $privateRelayEndpoint){ throw 'RustDesk LocalService configuration does not target the reviewed private relay' }
 }
-function Set-RustDeskLocalServiceAcl([string]$Path,[bool]$IsDirectory) {
-  $acl=Get-Acl -LiteralPath $Path -ErrorAction Stop
+function New-RustDeskLocalServiceAcl([System.Security.AccessControl.FileSystemSecurity]$ExistingAcl,[bool]$IsDirectory) {
+  if($null -eq $ExistingAcl){ throw 'existing RustDesk ACL is required to preserve its owner' }
+  # Never remove inheritance from the existing DACL: .NET Framework rejects that
+  # mutation when an inherited DACL is non-canonical.  Start with an empty ACL instead.
+  $owner=$ExistingAcl.GetOwner([System.Security.Principal.SecurityIdentifier])
+  $acl=if($IsDirectory){ [System.Security.AccessControl.DirectorySecurity]::new() }else{ [System.Security.AccessControl.FileSecurity]::new() }
+  if($null -ne $owner){ $acl.SetOwner($owner) }
   $acl.SetAccessRuleProtection($true,$false)
-  foreach($rule in @($acl.Access)){ $null=$acl.RemoveAccessRuleAll($rule) }
   $inheritance=if($IsDirectory){ [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' }else{ [System.Security.AccessControl.InheritanceFlags]::None }
   foreach($identity in @('S-1-5-18','S-1-5-32-544','S-1-5-19')){
-    $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($identity,[System.Security.AccessControl.FileSystemRights]::FullControl,$inheritance,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow)
+    $sid=[System.Security.Principal.SecurityIdentifier]::new($identity)
+    $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($sid,[System.Security.AccessControl.FileSystemRights]::FullControl,$inheritance,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow)
     $acl.AddAccessRule($rule)
   }
+  return $acl
+}
+function Set-RustDeskLocalServiceAcl([string]$Path,[bool]$IsDirectory) {
+  $existingAcl=Get-Acl -LiteralPath $Path -ErrorAction Stop
+  $acl=New-RustDeskLocalServiceAcl -ExistingAcl $existingAcl -IsDirectory $IsDirectory
   Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
 }
 function Restore-RustDeskConfig([string]$RollbackPath,[string]$ExpectedHash,[string]$DestinationPath,[string]$DestinationDirectory) {

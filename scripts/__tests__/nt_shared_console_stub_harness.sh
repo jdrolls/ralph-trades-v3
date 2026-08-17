@@ -35,11 +35,21 @@ grep -q 'ALWAYS_USE_RELAY: "Y"' "$root/compose.yaml"
 PATH="$work/bin:$PATH" DOCKER_LOG="$docker_log" STUB_IP=100.92.182.40 bash "$relay" --root "$root" --mode direct >/dev/null
 ! grep -q ALWAYS_USE_RELAY "$root/compose.yaml"
 if PATH="$work/bin:$PATH" DOCKER_FAIL=1 bash "$relay" --root "$work/fail" --mode direct >/dev/null 2>&1; then echo 'docker failure did not abort loud' >&2; exit 1; fi
-if command -v pwsh >/dev/null; then
- python3 - "$win" "$work/assert-enrollment-failure.ps1" <<'PY'
+powershell_runtime=
+if command -v powershell.exe >/dev/null 2>&1; then
+ powershell_runtime=powershell.exe
+elif command -v powershell >/dev/null 2>&1; then
+ powershell_runtime=powershell
+elif command -v pwsh >/dev/null 2>&1; then
+ powershell_runtime=pwsh
+fi
+if [ -n "$powershell_runtime" ]; then
+ "$powershell_runtime" -NoProfile -NonInteractive -File "$repo/scripts/__tests__/nt_shared_console_acl_regression.ps1" -InstallerPath "$win"
+ python3 - "$win" "$repo" "$work/assert-enrollment-failure.ps1" <<'PY'
+import pathlib
 import sys
-source,target=sys.argv[1:]
-text=open(source,encoding='utf-8').read()
+source,repo,target=sys.argv[1:]
+text=pathlib.Path(source).read_text(encoding='utf-8')
 helper=text[text.index('function New-RustDeskEnrollmentFailure'):text.index('function Get-NonReparseRegularFile')]
 with open(target,'w',encoding='utf-8') as output:
  output.write(helper)
@@ -47,11 +57,12 @@ with open(target,'w',encoding='utf-8') as output:
  output.write("if($failure -isnot [System.InvalidOperationException]){ exit 1 }\n")
  output.write("if($failure.Message -cne 'RustDesk enrollment failure stage=Stage exceptionType=Exception recovery=Recovery'){ exit 1 }\n")
 PY
- pwsh -NoProfile -NonInteractive -File "$work/assert-enrollment-failure.ps1"
- pwsh -NoProfile -Command "& '$win' -DryRun -ConsoleOperator ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -ServerConfig encrypted-test -UnattendedPassword (ConvertTo-SecureString 'test' -AsPlainText -Force)" >"$work/shared-console-dry-run.out"
+ "$powershell_runtime" -NoProfile -NonInteractive -File "$work/assert-enrollment-failure.ps1"
+ "$powershell_runtime" -NoProfile -Command "& '$win' -DryRun -ConsoleOperator ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -ServerConfig encrypted-test -UnattendedPassword (ConvertTo-SecureString 'test' -AsPlainText -Force)" >"$work/shared-console-dry-run.out"
  grep -q DRY-RUN "$work/shared-console-dry-run.out"
- if pwsh -NoProfile -Command "& '$win' -DryRun -ConsoleOperator ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -ServerConfig '' -UnattendedPassword (ConvertTo-SecureString 'test' -AsPlainText -Force)" >/dev/null 2>&1; then exit 1; fi
+ if "$powershell_runtime" -NoProfile -Command "& '$win' -DryRun -ConsoleOperator ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -ServerConfig '' -UnattendedPassword (ConvertTo-SecureString 'test' -AsPlainText -Force)" >/dev/null 2>&1; then exit 1; fi
 else
+ printf '%s\n' 'SKIP: no PowerShell runtime available; Windows ACL regression not executed' >&2
  grep -q -- '\[string\]\$ConsoleOperator' "$win"; grep -q Resolve-ConsoleOperator "$win"; grep -q 'S-1-5-18' "$win"; grep -q 'New-ScheduledTaskTrigger -AtLogOn -User \$ConsoleOperatorIdentity.Account' "$win"; grep -q 'New-ScheduledTaskPrincipal -UserId \$ConsoleOperatorIdentity.Account -LogonType Interactive' "$win"; grep -q "Export-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'" "$win"; grep -q "task:LogonType.*InteractiveToken" "$win"; ! grep -q 'task.Principal.UserId' "$win"; ! grep -q 'Get-CimInstance Win32_ComputerSystem' "$win"; grep -q -- '--silent-install' "$win"; grep -q -- '--config \$ServerConfig' "$win"; grep -q 'monitor --interval 0.1' "$win"; grep -q NoAutoRebootWithLoggedOnUsers "$win"; ! grep -q RelayKey "$win"; ! grep -Eqi 'Restart-Computer|shutdown.exe|Stop-Computer' "$win"
 fi
 # Static seam: the LocalService application-config store is a file handoff, never a service identity or scheduled-task workaround.
@@ -76,13 +87,19 @@ grep -Fq '$RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe' "$win"
 grep -Fq 'if($serviceWasStopped){' "$win"
 grep -Fq 'Stop-RustDeskServiceForRollback' "$win"
 grep -Fq 'Restore-RustDeskConfig -RollbackPath $rollbackPath -ExpectedHash $priorConfigHash' "$win"
-grep -Fq 'SetAccessRuleProtection($true,$false)' "$win"
+grep -Fq 'function New-RustDeskLocalServiceAcl' "$win"
+grep -Fq '$owner=$ExistingAcl.GetOwner([System.Security.Principal.SecurityIdentifier])' "$win"
+grep -Fq 'New-RustDeskLocalServiceAcl -ExistingAcl $existingAcl -IsDirectory $IsDirectory' "$win"
 ! grep -Eq "New-ScheduledTask(Principal|Action|Trigger).*LocalService|Register-ScheduledTask.*LocalService" "$win"
 ! grep -E "Write-(Host|Output).*\$(ServerConfig|plain)|Write-(Host|Output).*Hash" "$win"
 # Static recovery seam: pre-replacement failures restart only the unchanged config; post-replacement failures require verified rollback.
-python3 - "$win" <<'PY'
-import re,sys
-text=open(sys.argv[1],encoding='utf-8').read()
+python3 - "$win" "$repo" <<'PY'
+import pathlib
+import re
+import sys
+text=pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')
+repo=pathlib.Path(sys.argv[2])
+assert repo.is_absolute()
 start=text.index('$serviceWasStopped=$false'); transaction=text[start:text.index('  } finally',start)]
 assert '$replacementAttempted=$false' in transaction
 assert '$preserveRollbackSnapshot=$false' in transaction
@@ -104,6 +121,24 @@ assert '[System.InvalidOperationException]::new' in helper and 'RuntimeException
 assert "$failureExceptionType='UnknownException'" in transaction
 assert 'if($null -ne $_ -and $null -ne $_.Exception){' in transaction
 assert '.Message' not in transaction and '.Message' not in helper and 'throw $enrollmentFailure' not in transaction
+acl=text[text.index('function New-RustDeskLocalServiceAcl'):text.index('function Restore-RustDeskConfig')]
+setter=acl[acl.index('function Set-RustDeskLocalServiceAcl'):]
+assert '$existingAcl=Get-Acl -LiteralPath $Path -ErrorAction Stop' in setter
+assert 'New-RustDeskLocalServiceAcl -ExistingAcl $existingAcl -IsDirectory $IsDirectory' in setter
+assert 'SetAccessRuleProtection($true,$false)' not in setter
+assert 'RemoveAccessRuleAll' not in acl
+assert '$owner=$ExistingAcl.GetOwner([System.Security.Principal.SecurityIdentifier])' in acl
+assert '$acl.SetOwner($owner)' in acl
+assert '$acl.SetAccessRuleProtection($true,$false)' in acl
+assert "$inheritance=if($IsDirectory){ [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' }else{ [System.Security.AccessControl.InheritanceFlags]::None }" in acl
+assert text.index('& $RustDeskExe --password $plain') < text.index("$failureStage='ConfigDirectoryAcl'")
+regression_path=repo / 'scripts' / '__tests__' / 'nt_shared_console_acl_regression.ps1'
+assert regression_path.is_absolute()
+regression=regression_path.read_text(encoding='utf-8')
+assert '$rawAcl.InsertAce(0,$allow)' in regression and '$rawAcl.InsertAce(1,$deny)' in regression
+assert '$legacyAcl.SetAccessRuleProtection($true,$false)' in regression
+assert 'New-RustDeskLocalServiceAcl -ExistingAcl $legacyAcl -IsDirectory $true' in regression
+assert 'AreAccessRulesProtected' in regression and 'AreAccessRulesCanonical' in regression
 PY
 lease="$repo/scripts/ninjatrader-console/nt_ui_lease.py"; runbook="$repo/docs/NT_SHARED_CONSOLE.md"
 grep -q 'VPS virtual-console' "$lease"; grep -q 'monitor_session' "$lease"; grep -q 'WTSGetActiveConsoleSessionId' "$lease"
@@ -146,8 +181,8 @@ grep -Fq '& \Users\Administrator\RalphSharedConsole\Invoke-RalphSharedConsoleRec
 grep -Fq 'SAFE_RECOVERY_WRAPPER_INPUT_READY' "$runbook"
 grep -Fq 'delete the exposed old Keychain entry' "$runbook"
 grep -Fq 'mandatory SHA-256 parity of the committed installer and wrapper across Mac, jump, and Windows' "$runbook"
-if command -v pwsh >/dev/null; then
- pwsh -NoProfile -NonInteractive -Command '$tokens=$null; $errors=$null; [void][System.Management.Automation.Language.Parser]::ParseFile($args[0],[ref]$tokens,[ref]$errors); if($errors.Count -ne 0){ exit 1 }' "$recovery"
+if [ -n "$powershell_runtime" ]; then
+ "$powershell_runtime" -NoProfile -NonInteractive -Command '$tokens=$null; $errors=$null; [void][System.Management.Automation.Language.Parser]::ParseFile($args[0],[ref]$tokens,[ref]$errors); if($errors.Count -ne 0){ exit 1 }' "$recovery"
  recovery_work="$work/recovery-wrapper"; mkdir -p "$recovery_work"
  cp "$recovery" "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1"
  cat >"$recovery_work/Install-RalphSharedConsole.ps1" <<'EOF'
@@ -159,7 +194,7 @@ param(
 exit 23
 EOF
  set +e
- printf '%s\n' READY new-password new-password config-placeholder | pwsh -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-failure.out" 2>&1
+ printf '%s\n' READY new-password new-password config-placeholder | "$powershell_runtime" -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-failure.out" 2>&1
  recovery_status=$?
  set -e
  if [ "$recovery_status" -eq 0 ]; then echo 'nonzero sibling installer did not fail wrapper' >&2; exit 1; fi
@@ -174,7 +209,7 @@ param(
 exit 0
 EOF
  set +e
- printf '%s\n' READY new-password new-password config-placeholder | pwsh -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-success.out" 2>&1
+ printf '%s\n' READY new-password new-password config-placeholder | "$powershell_runtime" -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-success.out" 2>&1
  recovery_success_status=$?
  set -e
  if [ "$recovery_success_status" -ne 0 ]; then echo 'zero sibling installer did not complete wrapper successfully' >&2; exit 1; fi
@@ -198,7 +233,7 @@ EOF
   installer_log="$work/recovery-installer-invoked"
   rm -f "$installer_log"
   set +e
-  printf '%s\n' "$acknowledgement" fixture-replacement fixture-replacement fixture-relay | RECOVERY_INSTALLER_LOG="$installer_log" pwsh -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-normalized-success.out" 2>&1
+  printf '%s\n' "$acknowledgement" fixture-replacement fixture-replacement fixture-relay | RECOVERY_INSTALLER_LOG="$installer_log" "$powershell_runtime" -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-normalized-success.out" 2>&1
   recovery_normalized_success_status=$?
   set -e
   if [ "$recovery_normalized_success_status" -ne 0 ]; then echo 'normalized READY fixture did not complete successfully' >&2; exit 1; fi
@@ -255,7 +290,7 @@ PY
   installer_log="$work/recovery-installer-invoked-$fixture_name"
   rm -f "$installer_log"
   set +e
-  printf '%s\n' "$acknowledgement" | RECOVERY_INSTALLER_LOG="$installer_log" pwsh -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-normalized-failure.out" 2>&1
+  printf '%s\n' "$acknowledgement" | RECOVERY_INSTALLER_LOG="$installer_log" "$powershell_runtime" -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-normalized-failure.out" 2>&1
   recovery_normalized_failure_status=$?
   set -e
   if [ "$recovery_normalized_failure_status" -eq 0 ]; then echo 'invalid READY fixture unexpectedly completed' >&2; exit 1; fi
@@ -273,7 +308,7 @@ PY
   installer_log="$work/recovery-installer-invoked-$fixture_name"
   rm -f "$installer_log"
   set +e
-  printf '%s\n' "$acknowledgement" | RECOVERY_INSTALLER_LOG="$installer_log" pwsh -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-normalized-failure-$fixture_name.out" 2>&1
+  printf '%s\n' "$acknowledgement" | RECOVERY_INSTALLER_LOG="$installer_log" "$powershell_runtime" -NoProfile -File "$recovery_work/Invoke-RalphSharedConsoleRecovery.ps1" >"$work/recovery-normalized-failure-$fixture_name.out" 2>&1
   recovery_normalized_failure_status=$?
   set -e
   if [ "$recovery_normalized_failure_status" -eq 0 ]; then echo "invalid READY fixture $fixture_name unexpectedly completed" >&2; exit 1; fi
