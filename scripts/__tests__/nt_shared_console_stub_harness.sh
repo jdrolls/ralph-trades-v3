@@ -45,6 +45,7 @@ elif command -v pwsh >/dev/null 2>&1; then
 fi
 if [ -n "$powershell_runtime" ]; then
  "$powershell_runtime" -NoProfile -NonInteractive -File "$repo/scripts/__tests__/nt_shared_console_acl_regression.ps1" -InstallerPath "$win"
+ "$powershell_runtime" -NoProfile -NonInteractive -File "$repo/scripts/__tests__/nt_rustdesk_rollback_recovery_regression.ps1" -RecoveryPath "$repo/scripts/ninjatrader-console/Invoke-RustDeskRollbackRecovery.ps1" -InstallerPath "$win"
  python3 - "$win" "$repo" "$work/assert-enrollment-failure.ps1" <<'PY'
 import pathlib
 import sys
@@ -139,6 +140,21 @@ assert '$rawAcl.InsertAce(0,$allow)' in regression and '$rawAcl.InsertAce(1,$den
 assert '$legacyAcl.SetAccessRuleProtection($true,$false)' in regression
 assert 'New-RustDeskLocalServiceAcl -ExistingAcl $legacyAcl -IsDirectory $true' in regression
 assert 'AreAccessRulesProtected' in regression and 'AreAccessRulesCanonical' in regression
+recovery=(repo / 'scripts' / 'ninjatrader-console' / 'Invoke-RustDeskRollbackRecovery.ps1').read_text(encoding='utf-8')
+recovery_regression=(repo / 'scripts' / '__tests__' / 'nt_rustdesk_rollback_recovery_regression.ps1').read_text(encoding='utf-8')
+assert 'SnapshotAnchorMismatch' not in recovery
+assert 'function Assert-InstallerRollbackSnapshotProvenance([string]$Path)' in recovery
+assert 'AreAccessRulesProtected' in recovery and 'AreAccessRulesCanonical' in recovery
+assert "@('S-1-5-18','S-1-5-32-544','S-1-5-19')" in recovery
+assert '-AssertSnapshotProvenance $productionSnapshotProvenance' in recovery
+stage_hash_check=recovery.index("if((Get-RecoveryHash -Path $stagePath) -cne $snapshotHash)")
+publish=recovery.index('& $AtomicPublish $stagePath $destinationPath')
+destination_hash_check=recovery.rindex("if((Get-RecoveryHash -Path $destinationPath) -cne $snapshotHash)")
+service_start=recovery.index('& $ServiceAdapter.Start')
+assert stage_hash_check < publish < destination_hash_check < service_start
+assert 'fixture-rollback-A' in recovery_regression and 'fixture-attempted-replacement-B' in recovery_regression
+assert "$env:OS -eq 'Windows_NT'" in recovery_regression
+assert 'Publish-RecoveryAtomically -StagePath $nativeStage -DestinationPath $nativeDestination' in recovery_regression
 PY
 lease="$repo/scripts/ninjatrader-console/nt_ui_lease.py"; runbook="$repo/docs/NT_SHARED_CONSOLE.md"
 grep -q 'VPS virtual-console' "$lease"; grep -q 'monitor_session' "$lease"; grep -q 'WTSGetActiveConsoleSessionId' "$lease"

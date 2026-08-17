@@ -421,6 +421,66 @@ def test_shared_console_recovery_wrapper_is_prompt_gated_sanitized_and_non_opera
  assert 'delete the exposed old Keychain entry' in runbook
  assert 'rotate through a separate safe process' in runbook
 
+def test_rustdesk_rollback_recovery_is_nonsecret_fixed_target_and_has_a_windows_fixture_regression():
+ root=pathlib.Path(__file__).parents[2]
+ recovery=(root/'scripts/ninjatrader-console/Invoke-RustDeskRollbackRecovery.ps1').read_text(encoding='utf-8')
+ regression=(root/'scripts/__tests__/nt_rustdesk_rollback_recovery_regression.ps1').read_text(encoding='utf-8')
+ harness=(root/'scripts/__tests__/nt_shared_console_stub_harness.sh').read_text(encoding='utf-8')
+ installer=(root/'scripts/ninjatrader-console/Install-RalphSharedConsole.ps1').read_text(encoding='utf-8')
+ assert 'param()' in recovery
+ assert "$configDirectory=Join-Path $env:WINDIR 'ServiceProfiles\\LocalService\\AppData\\Roaming\\RustDesk\\config'" in recovery
+ assert "'RustDesk2.toml'" in recovery and "'^\\.RustDesk2\\.toml\\.rollback-[0-9a-f]{32}$'" in recovery
+ assert 'Get-RecoveryRegularFile' in recovery and 'Assert-RecoveryDirectory' in recovery
+ assert '[System.IO.File]::Replace(' not in recovery
+ assert 'Copy-Item -LiteralPath $snapshot.FullName -Destination $stagePath' in recovery
+ assert 'MoveFileEx' in recovery and 'MOVEFILE_REPLACE_EXISTING' in recovery and 'MOVEFILE_WRITE_THROUGH' in recovery
+ assert 'Remove-Item -LiteralPath $destinationPath' not in recovery
+ assert 'Move-Item -LiteralPath $stagePath -Destination $destinationPath' not in recovery
+ assert 'SnapshotAnchorMismatch' not in recovery
+ assert 'function Assert-InstallerRollbackSnapshotProvenance([string]$Path)' in recovery
+ assert 'AreAccessRulesProtected' in recovery and 'AreAccessRulesCanonical' in recovery
+ assert "@('S-1-5-18','S-1-5-32-544','S-1-5-19')" in recovery
+ assert 'SnapshotProvenanceRejected' in recovery
+ assert '$productionSnapshotProvenance={ param($Path) Assert-InstallerRollbackSnapshotProvenance -Path $Path }' in recovery
+ assert '-AssertSnapshotProvenance $productionSnapshotProvenance' in recovery
+ assert '$snapshotVerified=$true' in recovery
+ assert recovery.index('$snapshotVerified=$true') < recovery.index('& $SetDirectoryAcl $ConfigDirectory')
+ stage_hash_check=recovery.index("if((Get-RecoveryHash -Path $stagePath) -cne $snapshotHash)")
+ publish=recovery.index('& $AtomicPublish $stagePath $destinationPath')
+ destination_hash_check=recovery.rindex("if((Get-RecoveryHash -Path $destinationPath) -cne $snapshotHash)")
+ service_start=recovery.index('& $ServiceAdapter.Start')
+ assert stage_hash_check < publish < destination_hash_check < service_start
+ assert 'Remove-StaleRecoveryStages' in recovery
+ assert "$entryStatus=& $ServiceAdapter.GetStatus" in recovery and "if($entryStatus -cne 'Stopped')" in recovery
+ assert '& $ServiceAdapter.Start' in recovery and "$startStatus=& $ServiceAdapter.GetStatus" in recovery and "$serviceRunning=($startStatus -ceq 'Running')" in recovery
+ assert "try { & $ServiceAdapter.Stop } catch { }" in recovery
+ assert '$stopAttemptFailed' not in recovery
+ assert '$finalStatus=& $ServiceAdapter.GetStatus' in recovery
+ assert 'snapshotHashVerified={1} destinationVerified={2} serviceRunning={3}' in recovery
+ assert '[scriptblock]$AssertSnapshotProvenance,[scriptblock]$SetDirectoryAcl,[scriptblock]$SetStageAcl,[scriptblock]$AtomicPublish' in recovery
+ assert "FailureCode='ServiceNotStopped'" in recovery
+ assert "'InternalFailure'" in recovery and 'Get-RecoveryFailureCode' in recovery
+ assert 'serviceStopped={4}' in recovery
+ assert 'Set-RecoveryStageAcl' in recovery
+ assert 'ancestor protection' not in recovery.lower()
+ for forbidden in ('ServerConfig','password','clipboard','session-transfer','reboot','logoff','trading'):
+  assert forbidden.lower() not in recovery.lower()
+ assert 'RecoveryUsesFileReplace' in regression and 'RecoveryCanExposeRawContent' in regression
+ assert 'fixture-rollback-A' in regression and 'fixture-attempted-replacement-B' in regression
+ assert 'ServiceStartedBeforeSnapshotDestinationEquality' in regression
+ assert 'SnapshotProvenanceWasNotRefused' in regression and 'SnapshotProvenanceMutatedBeforeRejection' in regression
+ assert 'MultiSnapshotWasNotRefused' in regression and 'ServiceNotStoppedHadSideEffect' in regression
+ assert 'StartFailureDidNotEndVerifiedStopped' in regression
+ assert 'StageHashMismatchWasNotRefused' in regression and 'DestinationHashMismatchWasNotRefused' in regression
+ assert "$env:OS -eq 'Windows_NT'" in regression
+ assert 'Publish-RecoveryAtomically -StagePath $nativeStage -DestinationPath $nativeDestination' in regression
+ assert 'NativePublishDidNotRemoveStage' in regression and 'NativePublishDestinationHashMismatch' in regression
+ assert 'LegacyRestoreDoesNotUseFileReplace' in regression
+ assert 'nt_rustdesk_rollback_recovery_regression.ps1' in harness
+ assert harness.index('if command -v powershell.exe >/dev/null 2>&1; then') < harness.index('elif command -v powershell >/dev/null 2>&1; then') < harness.index('elif command -v pwsh >/dev/null 2>&1; then')
+ assert installer.index('& $RustDeskExe --password $plain') < installer.index("$failureStage='ReplacementAttempt'")
+
+
 def test_recorder_requires_valid_compiled_secret_detectors(tmp_path):
  lease=store(tmp_path/"lease",Probe())
  for patterns in ((),"token=",[""],["   "],[r"("],["token=",None],None):
