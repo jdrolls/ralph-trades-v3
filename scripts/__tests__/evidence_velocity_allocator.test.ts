@@ -4,7 +4,7 @@ import { allocateTargets, applyCampaignActions, applySelectedCertifiedReleases, 
 const asOf = '2026-07-17T12:00:00.000Z';
 const evidence: ExecutionEvidence = { execution_status: 'execution_verified', t0_count: 0, expected_counterfactual_signal: true, signal_emitted: true, expected_gate_blocked: false, live_orders: 1, broker_fills: 1, nt_fills: 1, reconciled_fills: 1, matched: 1, unmatched_bt: 0, unmatched_live: 0, reason: null, fresh: true };
 const seat: Seat = { id: 1, winner_id: '00000000-0000-0000-0000-000000000001', sim_account_id: 'a1', target_id: 't1', archetype_key: 'NQ|x', fingerprint: 'fp1', enabled: true, has_open_position: false, certificate_current_exact: false, enrolled_at: '2026-07-10T00:00:00.000Z', matched_trades: 1, evidence };
-function target(id: string, extra: Partial<CatalogTarget> = {}): CatalogTarget { return { target_id: id, archetype_key: `key-${id}`, fingerprint: `fp-${id}`, candidate_supply: 4, edge_validated_supply: 4, lifecycle_status: 'candidate_backed', catalog_blockers: [], pooled_matched: 10, certification_threshold: 20, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, current_lanes: 0, low_frequency: false, certificate_current_exact: false, inherited_same_fingerprint: false, ...extra }; }
+function target(id: string, extra: Partial<CatalogTarget> = {}): CatalogTarget { return { target_id: id, archetype_key: `key-${id}`, fingerprint: `fp-${id}`, candidate_supply: 4, edge_validated_supply: 4, lifecycle_status: 'candidate_backed', catalog_blockers: [], pooled_matched: 10, certification_threshold: 20, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, current_lanes: 0, low_frequency: false, verifier_fresh: true, certificate_current_exact: false, inherited_same_fingerprint: false, ...extra }; }
 function candidate(targetId: string, n: number, extra: Partial<Candidate> = {}): Candidate { return { target_id: targetId, winner_id: `winner-${targetId}-${n}`, empirical_matched_velocity: n, projected_certification_days: 10 - n, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, low_frequency: false, legal: { data: true, edge: true, firm: true, instrument: true, session: true, roll: true, stop: true, enrollment: true }, ...extra }; }
 function accounts(n = 4): string[] { return Array.from({ length: n }, (_, i) => `account-${i + 1}`); }
 function currentSeats(n: number): Seat[] {
@@ -64,6 +64,10 @@ describe('#1099 evidence velocity planner', () => {
   test('#1099: future-dated producer and seat evidence fail closed rather than becoming zero-age', () => {
     const future = '2099-01-01T00:00:00.000Z';
     expect(seatEvidenceFresh(future, asOf, 26)).toBe(false);
+    // Exactly five minutes is tolerated for producer clock skew; one millisecond
+    // beyond it is not evidence from this allocator input horizon.
+    expect(seatEvidenceFresh('2026-07-17T12:05:00.000Z', asOf, 26)).toBe(true);
+    expect(seatEvidenceFresh('2026-07-17T12:05:00.001Z', asOf, 26)).toBe(false);
     expect(assessFreshness({ ...input().freshness, archetype_verifier_as_of: future, seat_evidence_as_of: future }, asOf))
       .toEqual({ fresh: false, blockers: ['archetype_verifier_stale', 'seat_evidence_stale'] });
     const plan = buildPlan(input({
@@ -72,6 +76,19 @@ describe('#1099 evidence velocity planner', () => {
     }));
     expect(plan.freshness.fresh).toBe(false);
     expect(plan.target_allocations[0]!.lanes.every((lane) => lane.winner_id === null)).toBe(true);
+  });
+  test('#1099: fresh producer recency does not bless a stale target verifier row', () => {
+    const plan = buildPlan(input({
+      targets: [target('stale', { verifier_fresh: false }), target('fresh')],
+      candidates: [candidate('stale', 1), candidate('fresh', 1)],
+      available_account_ids: accounts(8),
+    }));
+    expect(plan.freshness).toEqual({ fresh: true, blockers: [] });
+    const stale = plan.target_allocations.find((allocation) => allocation.target_id === 'stale')!;
+    const fresh = plan.target_allocations.find((allocation) => allocation.target_id === 'fresh')!;
+    expect(stale.blockers).toContain('blocked_data');
+    expect(stale.lanes.every((lane) => lane.winner_id === null)).toBe(true);
+    expect(fresh.lanes.some((lane) => lane.reason === 'selected')).toBe(true);
   });
   test('#1099: fresh producers isolate stale evidence to its individual seat', () => {
     const seats = [{ ...seat, id: 1, target_id: null, evidence: { ...evidence, fresh: true } },
