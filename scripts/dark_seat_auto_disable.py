@@ -91,6 +91,24 @@ def _to_aware_utc(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
+def _mirror_attribution_predicate(master_alias: str, mirror_alias: str) -> str:
+    """Return the strict, causal same-window mirror attribution predicate.
+
+    The caller supplies the completed session-window bounds. Exact side and quantity
+    equality prevents an opposite or differently-sized order in the same instrument
+    from making a dark real-money seat look healthy.
+    """
+    return "\n                   AND ".join((
+        f"{master_alias}.instrument = {mirror_alias}.instrument",
+        f"{master_alias}.side = {mirror_alias}.side",
+        f"{master_alias}.quantity = {mirror_alias}.quantity",
+        f"{master_alias}.nt_time <= {mirror_alias}.nt_time",
+        f"{mirror_alias}.nt_time <= {master_alias}.nt_time + :pair_window",
+        f"{master_alias}.nt_time >= :window_start",
+        f"{master_alias}.nt_time < :window_end",
+    ))
+
+
 def session_start_for(now_utc: datetime) -> datetime:
     """Return the latest 09:30 America/New_York boundary in UTC."""
     local_now = _to_aware_utc(now_utc).astimezone(_NEW_YORK)
@@ -232,9 +250,7 @@ def load_follower_histories(
                 SELECT 1 FROM nt_executions m
                  WHERE m.account = :master_name
                    AND {master_fill_predicate("m.classification")}
-                   AND m.instrument = ne.instrument
-                   AND m.nt_time BETWEEN ne.nt_time - :pair_window
-                                     AND ne.nt_time + :pair_window)) AS mirror_fills,
+                   AND {_mirror_attribution_predicate("m", "ne")}) AS mirror_fills,
           EXISTS(SELECT 1 FROM nt_account_snapshots nas
             WHERE nas.account_name = :account_name
               AND nas.received_at >= :window_start AND nas.received_at < :window_end) AS has_snapshot
@@ -337,12 +353,10 @@ def execute_actions(
         return [], skipped_open, skipped_money, True
     if not enabled or dry_run:
         return [], skipped_open, skipped_money, False
-    # #1377 defence-in-depth: re-assert the money-seat check INSIDE the UPDATE predicate,
-    # matching demote_live_strategy(). The seat_is_money_seat() classification above and this
-    # write are separate statements, so a prop account activated in between would otherwise
-    # let a now-money seat be disabled (cross-vendor audit TOCTOU finding). Re-evaluating
-    # here closes that window to the statement itself: an account that becomes money before
-    # this UPDATE's snapshot makes the predicate false and the row is skipped (rowcount 0).
+    # Re-assert both material guards INSIDE the UPDATE. The diagnostic prechecks and
+    # this write are separate statements: either a prop account can become money or a
+    # live position can open after the precheck. A zero-row update is the only safe
+    # outcome in either race; never disable first and hope a preceding SELECT was fresh.
     update = _text("""
         UPDATE live_strategies
            SET is_enabled = FALSE,
@@ -351,6 +365,11 @@ def execute_actions(
                updated_at = NOW()
          WHERE id = :id AND is_enabled = TRUE
            AND NOT is_money_seat(:id)
+           AND NOT EXISTS (
+               SELECT 1 FROM live_positions lp
+                WHERE lp.live_strategy_id = live_strategies.id
+                  AND lp.closed_at IS NULL
+           )
     """)
     disabled: list[SeatCandidate] = []
     for seat in actionable:

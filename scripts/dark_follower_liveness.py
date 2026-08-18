@@ -186,6 +186,44 @@ def whole_host_subject_id(account_names: Sequence[str]) -> str:
     return f"{_WHOLE_HOST_SUBJECT_PREFIX}:{','.join(sorted(account_names))}"
 
 
+def _session_date_sql(alias: str) -> str:
+    """Return the 09:30 ET session key for an ``nt_executions`` table alias."""
+    local_time = f"({alias}.nt_time AT TIME ZONE 'America/New_York')"
+    return (
+        "(CASE WHEN " + local_time + "::time >= TIME '09:30' "
+        "THEN " + local_time + "::date "
+        "ELSE (" + local_time + "::date - 1) END)"
+    )
+
+
+def _mirror_attribution_predicate(
+    master_alias: str, mirror_alias: str, *, session_start_param: Optional[str] = None,
+    session_end_param: Optional[str] = None,
+) -> str:
+    """Return the conservative master-to-follower fill attribution predicate.
+
+    A follower fill is explained only by the same session's earlier-or-simultaneous
+    master fill with the same instrument, side, and exact fill quantity.  The
+    explicit optional bounds make current-session and completed-window callers
+    refuse a near-boundary master row even when it is inside the lag window.
+    Exact quantity deliberately fails closed: partial fills are separately recorded
+    executions and must not let an unrelated same-symbol fill suppress an alarm.
+    """
+    clauses = [
+        f"{master_alias}.instrument = {mirror_alias}.instrument",
+        f"{master_alias}.side = {mirror_alias}.side",
+        f"{master_alias}.quantity = {mirror_alias}.quantity",
+        f"{master_alias}.nt_time <= {mirror_alias}.nt_time",
+        f"{mirror_alias}.nt_time <= {master_alias}.nt_time + :pair_window",
+        f"{_session_date_sql(master_alias)} = {_session_date_sql(mirror_alias)}",
+    ]
+    if session_start_param is not None:
+        clauses.append(f"{master_alias}.nt_time >= :{session_start_param}")
+    if session_end_param is not None:
+        clauses.append(f"{master_alias}.nt_time <= :{session_end_param}")
+    return "\n                        AND ".join(clauses)
+
+
 def session_start_for(now_utc: datetime) -> datetime:
     """Return the latest 09:30 America/New_York session boundary in UTC."""
     local_now = _to_aware_utc(now_utc).astimezone(_NEW_YORK)
@@ -397,6 +435,9 @@ def load_active_followers(
                WHERE ne.account = pfa.account_name
                  AND ne.classification = '{MIRROR_CLASSIFICATION}'
                  AND ne.nt_time >= :session_start
+                 -- Only settled mirrors belong in the denominator. A mirror newer
+                 -- than the lag cutoff is still waiting for its master attribution.
+                 AND ne.nt_time <= :settle_cutoff
           ) mirror_fills ON TRUE
           -- COVERAGE numerator: mirror fills paired with a COUNTED strategy master
           -- fill. Measured directly rather than derived, because a mirror of an
@@ -408,13 +449,12 @@ def load_active_followers(
                WHERE ne.account = pfa.account_name
                  AND ne.classification = '{MIRROR_CLASSIFICATION}'
                  AND ne.nt_time >= :session_start
+                 AND ne.nt_time <= :settle_cutoff
                  AND EXISTS (
                      SELECT 1 FROM nt_executions m
                       WHERE m.account = COALESCE(sa.broker_account_name, sa.name)
                         AND {master_fill_predicate("m.classification")}
-                        AND m.instrument = ne.instrument
-                        AND m.nt_time BETWEEN ne.nt_time - :pair_window
-                                          AND ne.nt_time + :pair_window
+                        AND {_mirror_attribution_predicate("m", "ne", session_start_param="session_start", session_end_param="settle_cutoff")}
                  )
           ) matched_mirror_fills ON TRUE
           -- ANOMALY bucket: mirror fills with NO master-account row of ANY class
@@ -427,12 +467,11 @@ def load_active_followers(
                WHERE ne.account = pfa.account_name
                  AND ne.classification = '{MIRROR_CLASSIFICATION}'
                  AND ne.nt_time >= :session_start
+                 AND ne.nt_time <= :settle_cutoff
                  AND NOT EXISTS (
                      SELECT 1 FROM nt_executions m
                       WHERE m.account = COALESCE(sa.broker_account_name, sa.name)
-                        AND m.instrument = ne.instrument
-                        AND m.nt_time BETWEEN ne.nt_time - :pair_window
-                                          AND ne.nt_time + :pair_window
+                        AND {_mirror_attribution_predicate("m", "ne", session_start_param="session_start")}
                  )
           ) unmatched_mirror_fills ON TRUE
          WHERE pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'payout_received')
@@ -536,9 +575,7 @@ def load_coverage_history(
                          SELECT 1 FROM nt_executions m
                           WHERE m.account = af.master_name
                             AND {master_fill_predicate("m.classification")}
-                            AND m.instrument = ne.instrument
-                            AND m.nt_time BETWEEN ne.nt_time - :pair_window
-                                              AND ne.nt_time + :pair_window
+                            AND {_mirror_attribution_predicate("m", "ne")}
                      )
                )::integer AS matched_fills,
                -- Anomaly bucket: no master-account row of ANY class nearby. The
@@ -549,9 +586,7 @@ def load_coverage_history(
                      AND NOT EXISTS (
                          SELECT 1 FROM nt_executions m
                           WHERE m.account = af.master_name
-                            AND m.instrument = ne.instrument
-                            AND m.nt_time BETWEEN ne.nt_time - :pair_window
-                                              AND ne.nt_time + :pair_window
+                            AND {_mirror_attribution_predicate("m", "ne")}
                      )
                )::integer AS unmatched_mirror_fills
           FROM active_followers af

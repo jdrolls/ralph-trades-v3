@@ -326,6 +326,25 @@ class DarkFollowerLivenessTests(unittest.TestCase):
             unmatched_lines[-2],
         )
 
+    def test_attribution_requires_causal_side_quantity_and_current_session(self) -> None:
+        """Same-symbol fills within 120s cannot be credited or suppressed by themselves."""
+        predicate = monitor._mirror_attribution_predicate(
+            "m", "ne", session_start_param="session_start", session_end_param="settle_cutoff",
+        )
+        self.assertIn("m.side = ne.side", predicate)
+        self.assertIn("m.quantity = ne.quantity", predicate)
+        self.assertIn("m.nt_time <= ne.nt_time", predicate)
+        self.assertIn("ne.nt_time <= m.nt_time + :pair_window", predicate)
+        self.assertIn("m.nt_time >= :session_start", predicate)
+        self.assertIn("m.nt_time < :settle_cutoff", predicate)
+
+    def test_history_attribution_rejects_cross_session_near_boundary_fills(self) -> None:
+        """The NY 09:30 boundary, not a symmetric lag window, defines a session."""
+        predicate = monitor._mirror_attribution_predicate("m", "ne")
+        self.assertIn("CASE WHEN (m.nt_time AT TIME ZONE 'America/New_York')::time >= TIME '09:30'", predicate)
+        self.assertIn("CASE WHEN (ne.nt_time AT TIME ZONE 'America/New_York')::time >= TIME '09:30'", predicate)
+        self.assertIn("= (CASE WHEN", predicate)
+
     def test_load_active_followers_rejects_impossible_unmatched_count(self) -> None:
         from unittest.mock import patch
 

@@ -43,10 +43,12 @@ class ActionDb:
 
     def __init__(
         self, *, open_seats: set[int] = set(), money_seats: set[int] = set(),
-        update_rowcounts: list[int] | None = None,
+        opens_after_precheck: set[int] = set(), update_rowcounts: list[int] | None = None,
     ) -> None:
         self.open_seats = open_seats
         self.money_seats = money_seats
+        self.opens_after_precheck = opens_after_precheck
+        self.prechecked: set[int] = set()
         self.update_rowcounts = list(update_rowcounts or [])
         self.calls: list[tuple[str, dict[str, object]]] = []
 
@@ -58,14 +60,18 @@ class ActionDb:
         # the most specific pattern first, or the UPDATE is misrouted to the classifier
         # branch and silently reports no rows disabled.
         if "UPDATE live_strategies" in sql:
-            # The real UPDATE re-checks the money guard itself; a money seat reaching here
-            # would match zero rows in Postgres. execute_actions() filters them out earlier,
-            # so this models the sim-seat path only.
-            if params["id"] in self.money_seats:
+            # The real predicate re-reads both guards at write time. This models a
+            # position opened after the diagnostic precheck but before the UPDATE.
+            if params["id"] in self.money_seats or params["id"] in self.open_seats:
                 return FakeResult(rowcount=0)
             return FakeResult(rowcount=self.update_rowcounts.pop(0))
         if "FROM live_positions" in sql:
-            return FakeResult([FakeRow(has_open_position=params["id"] in self.open_seats)])
+            seat_id = params["id"]
+            if seat_id in self.opens_after_precheck and seat_id not in self.prechecked:
+                self.prechecked.add(seat_id)
+                self.open_seats.add(seat_id)
+                return FakeResult([FakeRow(has_open_position=False)])
+            return FakeResult([FakeRow(has_open_position=seat_id in self.open_seats)])
         if "is_money_seat(" in sql:
             return FakeResult([FakeRow(is_money_seat=params["id"] in self.money_seats)])
         raise AssertionError(f"unexpected SQL: {sql}")
@@ -149,6 +155,21 @@ class CanaryExclusionTests(unittest.TestCase):
             timedelta(seconds=actuator._DEFAULT_PAIR_WINDOW_SECONDS), params["pair_window"],
         )
 
+    def test_mirror_pairing_rejects_opposite_or_differently_sized_fills(self) -> None:
+        """Same symbol alone must not make a real-money seat look healthy."""
+        db = HistoryDb()
+        windows = actuator.trailing_session_windows(
+            datetime(2026, 8, 7, 20, 0, tzinfo=timezone.utc), 1
+        )
+        actuator.load_follower_histories(db, None, windows)
+        sql = [call for call in db.calls if "master_fills" in call[0]][0][0]
+        mirror_clause = sql.split("AS master_fills", 1)[1].split("AS mirror_fills", 1)[0]
+        self.assertIn("m.side = ne.side", mirror_clause)
+        self.assertIn("m.quantity = ne.quantity", mirror_clause)
+        self.assertIn("m.nt_time <= ne.nt_time", mirror_clause)
+        self.assertIn("m.nt_time >= :window_start", mirror_clause)
+        self.assertIn("m.nt_time < :window_end", mirror_clause)
+
     def test_load_follower_histories_rejects_nonpositive_pair_window(self) -> None:
         with self.assertRaisesRegex(ValueError, "pair_window_seconds must be > 0"):
             actuator.load_follower_histories(
@@ -221,6 +242,23 @@ class DarkSeatAutoDisableTests(unittest.TestCase):
         self.assertEqual([], skipped_money)
         self.assertFalse(cap_exceeded)
         self.assertEqual([], db.updates)
+
+    def test_position_opening_between_precheck_and_update_refuses_disable(self) -> None:
+        """The UPDATE's own guard closes the demonstrated open-position race."""
+        db = ActionDb(opens_after_precheck={11}, update_rowcounts=[1])
+        disabled, skipped_open, skipped_money, cap_exceeded = actuator.execute_actions(
+            db, [self.seat()], enabled=True, dry_run=False, max_disables=5,
+        )
+        self.assertEqual([], disabled)
+        self.assertEqual([], skipped_open)  # It was flat when the diagnostic check ran.
+        self.assertEqual([], skipped_money)
+        self.assertFalse(cap_exceeded)
+        self.assertEqual(1, len(db.updates))
+        update_sql, _ = db.updates[0]
+        normalised = " ".join(update_sql.split())
+        self.assertIn("NOT EXISTS ( SELECT 1 FROM live_positions lp", normalised)
+        self.assertIn("lp.live_strategy_id = live_strategies.id", normalised)
+        self.assertIn("lp.closed_at IS NULL", normalised)
 
     def test_guarded_update_carries_the_money_seat_predicate(self) -> None:
         """#1377: the UPDATE must re-check the guard itself, not trust the pre-filter.
