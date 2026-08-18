@@ -30,15 +30,15 @@
 #        (C:/backtests, the exporter's own output) first, hop2 (the Syncthing-watched
 #        Documents copy) as fallback.
 #     2. Picks the chronologically latest matching export for that date.
-#     3. Copies it into ~/live/ninjatrader/backtests/ unless a byte-identical-size
-#        copy is already there.
-#     4. Verifies the landed size matches the remote size before publishing it.
+#     3. Copies it into ~/live/ninjatrader/backtests/ unless its size AND SHA-256
+#        match the authoritative Windows export.
+#     4. Verifies the landed size and SHA-256 before publishing it.
 #
 #   Exactly one machine verdict line is printed:
 #       NT_CSV_PULL=pulled|already-present|absent-upstream
 #
 #   FAILS LOUD (non-zero exit + a CRITICAL Telegram alert through the notify
-#   chokepoint) on an unreachable/garbled Windows probe, a failed copy, or a size
+#   chokepoint) on an unreachable/garbled Windows probe, a failed copy, or a size/hash
 #   mismatch.  An upstream export that simply does not exist yet (weekend, holiday,
 #   NT down) is NOT a failure: it exits 0 with `absent-upstream`, because the
 #   post-market audit already files its own audit-degraded issue for a genuine miss
@@ -84,14 +84,17 @@ send_telegram() {
   local text="$1"
   # The creds must be passed EXPLICITLY: sourcing the env file binds them in this
   # shell without exporting them, so notify.sh (a child process) would otherwise see
-  # nothing and silently no-op under --silent-on-missing-creds.
+  # nothing. Missing credentials remain a loud notifier failure below.
   # Severity is load-bearing: INFO/DIGEST map to BATCH and there is no batch drain
   # (gotchas #104-105), so a failure alert must be WARNING or above to reach a phone.
   if ! TELEGRAM_BOT_TOKEN="$TG_TOKEN" TELEGRAM_CHAT_ID="$TG_CHAT" \
     RALPH_NOTIFY_CURL="$CURL" "$SCRIPT_DIR/notify.sh" \
     --type nt_csv_pull_failed --subject nt_csv_pull --severity CRITICAL \
     --source scripts/pull_nt_csv_from_windows.sh --message "$text" \
-    --parse-mode none --timeout 10 --silent-on-missing-creds; then
+    --parse-mode none --timeout 10; then
+    # Missing credentials/configuration are themselves an alert-path failure. Never
+    # use --silent-on-missing-creds here: the journal marker is how the unit makes a
+    # pull failure with a dark notification channel observable.
     log "TELEGRAM_POST_FAILED"
   fi
 }
@@ -115,34 +118,40 @@ done
 mkdir -p "$LOCAL_DIR" || fail "cannot create local dir $LOCAL_DIR"
 
 # ── Windows listing ──────────────────────────────────────────────────────────────
-# Emits "<size><TAB><basename>" per Grid CSV, then the NTPULL_OK sentinel. A missing
-# directory is an ordinary empty listing (it identifies the hop, not a transport
-# failure); a probe that never reaches the sentinel is a transport failure and is
-# reported loudly rather than parsed as "no files" — the fail-open that would let a
-# broken SSH path masquerade as a quiet weekend.
+# Emits "<size><TAB><sha256><TAB><basename>" per Grid CSV, then the NTPULL_OK
+# sentinel. A missing directory is an ordinary empty listing (it identifies the hop,
+# not a transport failure). Enumeration/provider/ACL/hash failures terminate the
+# PowerShell probe before the sentinel, so they can never masquerade as a quiet day.
 ps_literal() { printf '%s' "${1//\'/\'\'}"; }
 
 list_windows_dir() {
   local dir="$1" raw command
   # [char]9 rather than a backtick-t escape: the command crosses bash quoting, ssh's
   # argv join, and PowerShell parsing, and a literal backtick survives none of those
-  # reliably.
-  command="\$ErrorActionPreference = 'SilentlyContinue'; \$dir = '$(ps_literal "$dir")'; if (Test-Path -LiteralPath \$dir -PathType Container) { Get-ChildItem -LiteralPath \$dir -File -Filter 'NinjaTrader Grid *.csv' | ForEach-Object { \$_.Length.ToString() + [char]9 + \$_.Name } }; 'NTPULL_OK'"
-  raw="$("$SSH" "$WINDOWS_HOST" "$command" 2>/dev/null)" || return 1
+  # reliably. ErrorActionPreference=Stop is load-bearing: NTPULL_OK is emitted only
+  # after Test-Path, enumeration, and every Get-FileHash operation complete.
+  command="\$ErrorActionPreference = 'Stop'; \$dir = '$(ps_literal "$dir")'; try { if (Test-Path -LiteralPath \$dir -PathType Container -ErrorAction Stop) { Get-ChildItem -LiteralPath \$dir -File -Filter 'NinjaTrader Grid *.csv' -ErrorAction Stop | ForEach-Object { \$hash = (Get-FileHash -LiteralPath \$_.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant(); \$_.Length.ToString() + [char]9 + \$hash + [char]9 + \$_.Name } }; 'NTPULL_OK' } catch { [Console]::Error.WriteLine('NTPULL_ERROR: ' + \$_.Exception.Message); exit 23 }"
+  # Preserve PowerShell/SSH stderr in the unit journal. The catch block names the
+  # actual provider, ACL, enumeration, or hash failure; suppressing it would collapse
+  # every probe defect into the generic caller error below.
+  raw="$("$SSH" "$WINDOWS_HOST" "$command")" || return 1
   printf '%s\n' "$raw" | tr -d '\r' | grep -q '^NTPULL_OK$' || return 1
   printf '%s\n' "$raw" | tr -d '\r' | grep -v '^NTPULL_OK$'
   return 0
 }
 
-# "<size><TAB><name>" → "<HHMM24><TAB><size><TAB><name>" for rows whose embedded date
-# equals AUDIT_DATE and whose suffix is a canonical NT export timestamp. Anything else
-# (CLIXML noise, ad-hoc filenames, other dates) is dropped.
+# "<size><TAB><sha256><TAB><name>" →
+# "<HHMM24><TAB><size><TAB><sha256><TAB><name>" for canonical exports on AUDIT_DATE.
 select_for_date() {
-  local line size name hour minute meridiem hour24
+  local line size remainder remote_hash name hour minute meridiem hour24
   while IFS= read -r line; do
     size="${line%%$'\t'*}"
-    name="${line#*$'\t'}"
+    remainder="${line#*$'\t'}"
+    remote_hash="${remainder%%$'\t'*}"
+    name="${remainder#*$'\t'}"
     [[ "$size" =~ ^[0-9]+$ ]] || continue
+    [[ "$remote_hash" =~ ^[a-fA-F0-9]{64}$ ]] || continue
+    remote_hash="$(printf '%s' "$remote_hash" | tr '[:upper:]' '[:lower:]')"
     [[ "$name" =~ ^NinjaTrader\ Grid\ ([0-9]{4}-[0-9]{2}-[0-9]{2})\ (0[1-9]|1[0-2])-([0-5][0-9])\ (AM|PM)\.csv$ ]] || continue
     [ "${BASH_REMATCH[1]}" = "$AUDIT_DATE" ] || continue
     hour="${BASH_REMATCH[2]}"; minute="${BASH_REMATCH[3]}"; meridiem="${BASH_REMATCH[4]}"
@@ -152,20 +161,34 @@ select_for_date() {
     elif [[ "$meridiem" == PM && "$hour24" -ne 12 ]]; then
       hour24=$((hour24 + 12))
     fi
-    printf '%02d%02d\t%s\t%s\n' "$hour24" "$((10#$minute))" "$size" "$name"
+    printf '%02d%02d\t%s\t%s\t%s\n' "$hour24" "$((10#$minute))" "$size" "$remote_hash" "$name"
   done
+}
+
+sha256_file() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | cut -d ' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | cut -d ' ' -f1
+  else
+    return 1
+  fi
 }
 
 CHOSEN_NAME=""
 CHOSEN_SIZE=""
+CHOSEN_HASH=""
 SOURCE_DIR=""
 for dir in "$HOP1_DIR" "$HOP2_DIR"; do
   listing="$(list_windows_dir "$dir")" || fail "Windows probe failed/unreachable for $WINDOWS_HOST:$dir"
-  # Latest canonical export for the date wins (matches nt_csv_hop_status.sh ordering).
-  match="$(printf '%s\n' "$listing" | select_for_date | LC_ALL=C sort -t $'\t' -k1,1n -k3,3 | tail -1)"
+  # Rows are time, size, hash, name. The latest export wins; malformed duplicate
+  # timestamps resolve deterministically by size, hash, then name.
+  match="$(printf '%s\n' "$listing" | select_for_date | LC_ALL=C sort -t $'\t' -k1,1n -k2,2n -k3,3 -k4,4 | tail -1)"
   if [ -n "$match" ]; then
     CHOSEN_SIZE="$(printf '%s' "$match" | cut -f2)"
-    CHOSEN_NAME="$(printf '%s' "$match" | cut -f3-)"
+    CHOSEN_HASH="$(printf '%s' "$match" | cut -f3)"
+    CHOSEN_NAME="$(printf '%s' "$match" | cut -f4-)"
     SOURCE_DIR="$dir"
     break
   fi
@@ -180,12 +203,18 @@ fi
 DEST="$LOCAL_DIR/$CHOSEN_NAME"
 if [ -f "$DEST" ]; then
   local_size="$(wc -c < "$DEST" | tr -d ' ')"
-  if [ "$local_size" = "$CHOSEN_SIZE" ]; then
-    log "already present: $CHOSEN_NAME ($CHOSEN_SIZE bytes) from $SOURCE_DIR"
-    echo "NT_CSV_PULL=already-present date=$AUDIT_DATE file=$CHOSEN_NAME bytes=$CHOSEN_SIZE"
+  local_hash="$(sha256_file "$DEST")" || fail "cannot compute SHA-256 for local copy $DEST"
+  if [ "$local_size" = "$CHOSEN_SIZE" ] && [ "$local_hash" = "$CHOSEN_HASH" ]; then
+    log "already present: $CHOSEN_NAME ($CHOSEN_SIZE bytes, sha256=$CHOSEN_HASH) from $SOURCE_DIR"
+    echo "NT_CSV_PULL=already-present date=$AUDIT_DATE file=$CHOSEN_NAME bytes=$CHOSEN_SIZE sha256=$CHOSEN_HASH"
     exit 0
   fi
-  log "local copy of $CHOSEN_NAME is $local_size bytes, remote is $CHOSEN_SIZE — re-pulling"
+  log "local copy mismatch for $CHOSEN_NAME (local bytes=$local_size sha256=$local_hash; remote bytes=$CHOSEN_SIZE sha256=$CHOSEN_HASH) — removing before re-pull"
+  # A mismatch against the authoritative Windows metadata means this is known-bad
+  # audit evidence. Remove it before SCP so a failed replacement cannot leave it
+  # available to a post-market audit.
+  rm -f -- "$DEST" || fail "cannot remove stale local copy $DEST"
+  [ ! -e "$DEST" ] || fail "stale local copy remains after removal: $DEST"
 fi
 
 # Land in a temp file first so a partial transfer can never be consumed as the day's
@@ -200,6 +229,11 @@ if [ "$pulled_size" != "$CHOSEN_SIZE" ]; then
   rm -f "$TMP"
   fail "size mismatch for $CHOSEN_NAME: pulled $pulled_size bytes, remote reported $CHOSEN_SIZE"
 fi
+pulled_hash="$(sha256_file "$TMP")" || { rm -f "$TMP"; fail "cannot compute SHA-256 for pulled $CHOSEN_NAME"; }
+if [ "$pulled_hash" != "$CHOSEN_HASH" ]; then
+  rm -f "$TMP"
+  fail "SHA-256 mismatch for $CHOSEN_NAME: pulled $pulled_hash, remote reported $CHOSEN_HASH"
+fi
 
 # scp carries the Windows ACL-derived mode across (observed: rw----r-x), which does
 # not match the 0644 the Mac bridge leaves. Normalise before publishing so the two
@@ -207,6 +241,6 @@ fi
 chmod 644 "$TMP" || log "WARN: could not chmod 644 $TMP"
 mv -f "$TMP" "$DEST" || { rm -f "$TMP"; fail "cannot publish $DEST"; }
 
-log "OK: pulled $CHOSEN_NAME ($CHOSEN_SIZE bytes) from ${WINDOWS_HOST}:${SOURCE_DIR} → $LOCAL_DIR"
-echo "NT_CSV_PULL=pulled date=$AUDIT_DATE file=$CHOSEN_NAME bytes=$CHOSEN_SIZE source=$SOURCE_DIR"
+log "OK: pulled $CHOSEN_NAME ($CHOSEN_SIZE bytes, sha256=$CHOSEN_HASH) from ${WINDOWS_HOST}:${SOURCE_DIR} → $LOCAL_DIR"
+echo "NT_CSV_PULL=pulled date=$AUDIT_DATE file=$CHOSEN_NAME bytes=$CHOSEN_SIZE sha256=$CHOSEN_HASH source=$SOURCE_DIR"
 exit 0
