@@ -2,13 +2,17 @@
 import postgres from 'postgres';
 import {
   CAMPAIGN_ACTIVATION_MODES, PLANNER_MODE_ACTIVATION, activationStateMap, armedStage, assertKnownActivationMode,
-  activationDisabledMessage, assertPlannerModeActivated, loadActivationStates, type ActivationState, type CampaignActivationMode,
+  activationDisabledMessage, assertPlannerModeActivated, loadActivationStates, withCampaignControllerPaused,
+  type ActivationState, type CampaignActivationMode,
 } from './campaign_activation_controls.ts';
 
 export const DRILL_MAX_AGE_DAYS = 90;
+export const DRILL_CANARY_MAX_AGE_HOURS = 26;
+const MAX_CLOCK_SKEW_MS = 5 * 60_000;
 export type DrillStepId = 'observe_only_baseline' | 'bounded_write_armed' | 'bounded_write_authority_granted' | 'canary_blast_radius_verified' | 'rolled_back_to_baseline' | 'bounded_write_authority_revoked';
 export type DrillStep = { id: DrillStepId; ok: boolean; reason: string; evidence: Record<string, unknown> };
 export type CapabilityProbe = { granted: boolean; error: string | null };
+export type CanaryValidation = { ok: boolean; reason: string; evidence: Record<string, unknown> };
 type TransitionReceipt = Record<string, unknown>;
 
 const STEP_IDS: readonly DrillStepId[] = ['observe_only_baseline', 'bounded_write_armed', 'bounded_write_authority_granted', 'canary_blast_radius_verified', 'rolled_back_to_baseline', 'bounded_write_authority_revoked'];
@@ -93,8 +97,41 @@ export function evaluateArmed(
   }
 }
 
+export function validateActualCanaryEvidence(receipt: Record<string, unknown> | null, now = new Date()): CanaryValidation {
+  if (!receipt) return { ok: false, reason: 'canary_receipt_missing', evidence: {} };
+  const runAt = typeof receipt.run_at === 'string' ? new Date(receipt.run_at) : null;
+  const ageHours = runAt && !Number.isNaN(runAt.getTime()) ? (now.getTime() - runAt.getTime()) / 3_600_000 : null;
+  const base = { reverse_check_id: receipt.id ?? null, run_at: receipt.run_at ?? null, status: receipt.status ?? null, age_hours: ageHours };
+  if (ageHours === null) return { ok: false, reason: 'canary_receipt_time_invalid', evidence: base };
+  if (runAt!.getTime() - now.getTime() > MAX_CLOCK_SKEW_MS) return { ok: false, reason: 'canary_receipt_in_future', evidence: base };
+  if (ageHours > DRILL_CANARY_MAX_AGE_HOURS) return { ok: false, reason: 'canary_receipt_stale', evidence: base };
+  if (receipt.status !== 'healthy') return { ok: false, reason: 'canary_reverse_check_not_healthy', evidence: base };
+  const checks = Array.isArray(receipt.checks) ? receipt.checks : [];
+  const matching = checks.filter((candidate) => candidate && typeof candidate === 'object'
+    && (candidate as Record<string, unknown>).id === 'canary_expected_commit_and_canary_first_verified');
+  if (matching.length !== 1) return { ok: false, reason: 'canary_check_missing_or_duplicated', evidence: { ...base, matching_checks: matching.length } };
+  const check = matching[0] as Record<string, unknown>;
+  const evidence = check.evidence && typeof check.evidence === 'object' && !Array.isArray(check.evidence)
+    ? check.evidence as Record<string, unknown> : null;
+  const subchecks = Array.isArray(evidence?.checks) ? evidence.checks : [];
+  const reasons = Array.isArray(evidence?.reasons) ? evidence.reasons : null;
+  const identityComplete = ['feature_name', 'expected_commit', 'affected_path'].every((key) => typeof evidence?.[key] === 'string' && String(evidence[key]).trim());
+  const subchecksPass = subchecks.length > 0 && subchecks.every((candidate) => candidate && typeof candidate === 'object'
+    && (candidate as Record<string, unknown>).ok === true);
+  const expectedCommit = typeof evidence?.expected_commit === 'string' ? evidence.expected_commit : '';
+  const actualPass = check.ok === true && check.blocking === true && evidence?.result === 'pass' && identityComplete
+    && /^[0-9a-f]{7,64}$/.test(expectedCommit) && subchecksPass && reasons?.length === 0;
+  const normalized = { ...base, check_id: check.id, check_ok: check.ok, result: evidence?.result ?? null,
+    feature_name: evidence?.feature_name ?? null, expected_commit: evidence?.expected_commit ?? null,
+    affected_path: evidence?.affected_path ?? null, checks: subchecks, reasons };
+  return actualPass
+    ? { ok: true, reason: 'ok', evidence: normalized }
+    : { ok: false, reason: 'canary_execution_not_proven', evidence: normalized };
+}
+
 export function evaluateCanaryBlastRadius(
-  baselineStates: readonly ActivationState[], armedStates: readonly ActivationState[], drilledMode: string, newTransitionCount: number, higherStageProbe: CapabilityProbe,
+  baselineStates: readonly ActivationState[], armedStates: readonly ActivationState[], drilledMode: string, newTransitionCount: number,
+  higherStageProbe: CapabilityProbe, actualCanary: CanaryValidation,
 ): DrillStep {
   let changedModes: string[] = [];
   try {
@@ -103,7 +140,9 @@ export function evaluateCanaryBlastRadius(
   } catch { changedModes = ['registry_incomplete']; }
   const higherPlannerMode = higherPlannerModeFor(drilledMode);
   const higherStageMode = higherPlannerMode?.activation_mode ?? null;
-  const evidence = { changed_modes: changedModes, transition_delta: newTransitionCount, higher_stage_probe: higherStageProbe, higher_stage_mode: higherStageMode };
+  const evidence = { changed_modes: changedModes, transition_delta: newTransitionCount, higher_stage_probe: higherStageProbe,
+    higher_stage_mode: higherStageMode, actual_canary: actualCanary.evidence };
+  if (!actualCanary.ok) return step('canary_blast_radius_verified', false, actualCanary.reason, evidence);
   if (changedModes.length !== 1) return step('canary_blast_radius_verified', false, 'unexpected_modes_changed', evidence);
   if (changedModes[0] !== drilledMode) return step('canary_blast_radius_verified', false, 'drilled_mode_unchanged', evidence);
   if (newTransitionCount !== 1) return step('canary_blast_radius_verified', false, 'unexpected_transition_count', evidence);
@@ -218,10 +257,10 @@ async function transitionRow(sql: postgres.Sql, id: number | null): Promise<Tran
   if (rows.length > 1) throw new Error('invalid activation transition lookup');
   return rows[0] ?? null;
 }
-async function latestCanaryEvidence(sql: postgres.Sql): Promise<Record<string, unknown>> {
-  const rows = await sql<Record<string, unknown>[]>`SELECT id,run_at::text,status FROM evidence_velocity_campaign_reverse_check_results ORDER BY run_at DESC,id DESC LIMIT 1`;
+async function latestCanaryEvidence(sql: postgres.Sql): Promise<Record<string, unknown> | null> {
+  const rows = await sql<Record<string, unknown>[]>`SELECT id,run_at::text,status,checks FROM evidence_velocity_campaign_reverse_check_results ORDER BY run_at DESC,id DESC LIMIT 1`;
   if (rows.length > 1 || (rows[0] !== undefined && (!rows[0] || typeof rows[0] !== 'object'))) throw new Error('invalid reverse-check receipt');
-  return { reverse_check: rows[0] ?? null };
+  return rows[0] ?? null;
 }
 /** Pages on WARNING (INFO/DIGEST map to a batch that is never drained — gotcha #104/#105),
  *  through the notify chokepoint resolved from THIS file's directory: a drill invoked from
@@ -233,86 +272,101 @@ async function pageUnreverted(outcome: ReturnType<typeof drillOutcome>, mode: st
   if (await notifier.exited !== 0) console.error('campaign_activation_drill: failed to page unreverted drill');
 }
 
+async function latestCommittedEnable(
+  sql: postgres.Sql, mode: CampaignActivationMode, actor: string, startedAt: Date,
+): Promise<TransitionReceipt> {
+  const rows = await sql<Record<string, unknown>[]>`SELECT id AS transition_id,mode,previous_enabled,new_enabled,changed,transitioned_at::text
+    FROM campaign_activation_transitions
+    WHERE mode=${mode} AND actor=${actor} AND previous_enabled=false AND new_enabled=true AND transitioned_at>=${startedAt.toISOString()}
+    ORDER BY id DESC LIMIT 2`;
+  if (rows.length !== 1 || positiveInteger(rows[0]?.transition_id) === null) {
+    throw new Error(`unable to identify exactly one committed enable transition for ${mode}`);
+  }
+  return rows[0];
+}
+
 async function run(sql: postgres.Sql): Promise<number> {
   const actor = requiredOption('--actor'); const reason = requiredOption('--reason');
   const mode = assertKnownActivationMode(option('--mode') ?? 'controller_bounded_write');
-  const baseline = await loadActivationStates(sql); const baselineStep = evaluateBaseline(baseline, mode);
   if (process.argv.includes('--dry-run')) {
+    const baseline = await loadActivationStates(sql); const baselineStep = evaluateBaseline(baseline, mode);
     process.stdout.write(JSON.stringify({ mode, dry_run: true, step: baselineStep, plan: STEP_IDS }, null, 2) + '\n');
     return baselineStep.ok ? 0 : 1;
   }
-  if (!baselineStep.ok) {
-    process.stdout.write(JSON.stringify({ step: baselineStep }, null, 2) + '\n');
-    console.error(`campaign_activation_drill: ${baselineStep.reason}`);
-    return 1;
-  }
-  const drilledStage = stageFor(mode)!; const steps: DrillStep[] = [baselineStep];
-  const startedAt = new Date(); let enableTransition: TransitionReceipt | null = null; let rollbackTransition: TransitionReceipt | null = null;
-  let canaryEvidence: Record<string, unknown> | null = null; let finalStates: ActivationState[] | null = null; let error: Error | null = null;
-  let rollbackStepCompleted = false;
-  try {
-    const countBefore = await transitionCount(sql);
-    enableTransition = await setActivationMode(sql, mode, true, actor, `activation drill: ${reason}`,
-      `DATABASE_URL="$DATABASE_URL" bun scripts/campaign_activation_drill.ts run --mode ${mode} --actor ${actor} --reason ${reason}`,
-      { drill: true, captured_at: startedAt.toISOString(), git_head: gitHead(), states_before: baseline }, null);
-    const armedStates = await loadActivationStates(sql); const countAfter = await transitionCount(sql);
-    steps.push(evaluateArmed(baseline, armedStates, mode, enableTransition));
-    const plannerMode = plannerModeFor(mode);
-    steps.push(evaluateAuthorityGranted(armedStates, mode, plannerMode === null ? { granted: false, error: null } : probeActivationCapability(armedStates, plannerMode)));
-    const higherPlannerMode = higherPlannerModeFor(mode);
-    steps.push(evaluateCanaryBlastRadius(baseline, armedStates, mode, countAfter - countBefore,
-      higherPlannerMode === null ? { granted: false, error: null } : probeActivationCapability(armedStates, higherPlannerMode.planner_mode)));
-    canaryEvidence = await latestCanaryEvidence(sql);
-    const enableId = positiveInteger(enableTransition.transition_id);
-    rollbackTransition = await setActivationMode(sql, mode, false, actor, `activation drill rollback: ${reason}`,
-      `restore activation transition ${enableId ?? 'unknown'} for ${mode}`, { drill: true, captured_at: new Date().toISOString(), git_head: gitHead() }, enableId);
-    finalStates = await loadActivationStates(sql);
-    steps.push(evaluateRollback(baseline, finalStates, await transitionRow(sql, positiveInteger(rollbackTransition.transition_id)), enableId));
-    rollbackStepCompleted = steps[steps.length - 1].ok;
-    steps.push(evaluateAuthorityRevoked(finalStates, mode, plannerMode === null ? { granted: false, error: null } : probeActivationCapability(finalStates, plannerMode), expectedRefusalMessage(mode)));
-  } catch (caught) {
-    error = caught instanceof Error ? caught : new Error(String(caught));
-  } finally {
-    // Retry ONLY while the drilled mode is genuinely still armed. A blind retry
-    // re-enters set_campaign_activation_mode's no-op branch, which returns a NULL
-    // transition_id — clobbering the real rollback receipt with proof of nothing.
-    if (enableTransition !== null && !rollbackStepCompleted) {
-      try {
-        const stillArmed = activationStateMap(await loadActivationStates(sql)).get(assertKnownActivationMode(mode)) === true;
-        if (stillArmed) {
-          const enableId = positiveInteger(enableTransition.transition_id);
-          rollbackTransition = await setActivationMode(sql, mode, false, actor, `activation drill finally rollback: ${reason}`,
-            `restore activation transition ${enableId ?? 'unknown'} for ${mode}`, { drill: true, captured_at: new Date().toISOString(), git_head: gitHead() }, enableId);
-        }
-      } catch (caught) { error ??= caught instanceof Error ? caught : new Error(String(caught)); }
+  return withCampaignControllerPaused(sql, actor, `activation drill: ${reason}`, async () => {
+    const baseline = await loadActivationStates(sql); const baselineStep = evaluateBaseline(baseline, mode);
+    if (!baselineStep.ok) {
+      process.stdout.write(JSON.stringify({ step: baselineStep }, null, 2) + '\n');
+      console.error(`campaign_activation_drill: ${baselineStep.reason}`);
+      return 1;
     }
-    try { finalStates = await loadActivationStates(sql); } catch (caught) { error ??= caught instanceof Error ? caught : new Error(String(caught)); }
-  }
-  backfillAbortedSteps(steps, error);
-  let reverted = false;
-  if (finalStates) {
-    try { reverted = JSON.stringify(modeMap(finalStates)) === JSON.stringify(modeMap(baseline)) && activationStateMap(finalStates).get(mode) === false; } catch { reverted = false; }
-  }
-  const outcome = drillOutcome(steps, reverted);
-  const receiptPayload = {
-    started_at: startedAt.toISOString(), actor, git_head: gitHead(), drilled_mode: mode, drilled_stage: drilledStage,
-    outcome: outcome.outcome, baseline_states: baseline, final_states: finalStates, steps,
-    enable_transition_id: positiveInteger(enableTransition?.transition_id), rollback_transition_id: positiveInteger(rollbackTransition?.transition_id),
-    canary_evidence: canaryEvidence, failure_reason: outcome.failure_reason,
-  };
-  const rows = await pageBeforePersistingReceipt(outcome, mode, receiptPayload, pageUnreverted, async () => {
-    const persisted = await sql<Record<string, unknown>[]>`INSERT INTO campaign_activation_drill_runs(
-      started_at,finished_at,actor,git_head,drilled_mode,drilled_stage,outcome,baseline_states,final_states,steps,
-      enable_transition_id,rollback_transition_id,canary_evidence,failure_reason
-    ) VALUES (${receiptPayload.started_at},now(),${receiptPayload.actor},${receiptPayload.git_head},${receiptPayload.drilled_mode},${receiptPayload.drilled_stage},${receiptPayload.outcome},${sql.json(receiptPayload.baseline_states)},
-      ${receiptPayload.final_states === null ? null : sql.json(receiptPayload.final_states)},${sql.json(receiptPayload.steps)},${receiptPayload.enable_transition_id},
-      ${receiptPayload.rollback_transition_id},${receiptPayload.canary_evidence === null ? null : sql.json(receiptPayload.canary_evidence)},${receiptPayload.failure_reason})
-    RETURNING *`;
-    if (persisted.length !== 1) throw new Error('invalid activation drill receipt');
-    return persisted;
+    const drilledStage = stageFor(mode)!; const steps: DrillStep[] = [baselineStep];
+    const startedAt = new Date(); let enableTransition: TransitionReceipt | null = null; let rollbackTransition: TransitionReceipt | null = null;
+    let canaryEvidence: Record<string, unknown> | null = null; let finalStates: ActivationState[] | null = null; let error: Error | null = null;
+    let rollbackStepCompleted = false;
+    try {
+      const countBefore = await transitionCount(sql);
+      enableTransition = await setActivationMode(sql, mode, true, actor, `activation drill: ${reason}`,
+        `DATABASE_URL="$DATABASE_URL" bun scripts/campaign_activation_controls.ts revoke --mode ${mode} --actor ${actor} --reason "recover activation drill"`,
+        { drill: true, captured_at: startedAt.toISOString(), git_head: gitHead(), states_before: baseline }, null);
+      const armedStates = await loadActivationStates(sql); const countAfter = await transitionCount(sql);
+      steps.push(evaluateArmed(baseline, armedStates, mode, enableTransition));
+      const plannerMode = plannerModeFor(mode);
+      steps.push(evaluateAuthorityGranted(armedStates, mode, plannerMode === null ? { granted: false, error: null } : probeActivationCapability(armedStates, plannerMode)));
+      canaryEvidence = await latestCanaryEvidence(sql);
+      const actualCanary = validateActualCanaryEvidence(canaryEvidence);
+      const higherPlannerMode = higherPlannerModeFor(mode);
+      steps.push(evaluateCanaryBlastRadius(baseline, armedStates, mode, countAfter - countBefore,
+        higherPlannerMode === null ? { granted: false, error: null } : probeActivationCapability(armedStates, higherPlannerMode.planner_mode), actualCanary));
+      const enableId = positiveInteger(enableTransition.transition_id);
+      rollbackTransition = await setActivationMode(sql, mode, false, actor, `activation drill rollback: ${reason}`,
+        `restore activation transition ${enableId ?? 'unknown'} for ${mode}`, { drill: true, captured_at: new Date().toISOString(), git_head: gitHead() }, enableId);
+      finalStates = await loadActivationStates(sql);
+      steps.push(evaluateRollback(baseline, finalStates, await transitionRow(sql, positiveInteger(rollbackTransition.transition_id)), enableId));
+      rollbackStepCompleted = steps[steps.length - 1].ok;
+      steps.push(evaluateAuthorityRevoked(finalStates, mode, plannerMode === null ? { granted: false, error: null } : probeActivationCapability(finalStates, plannerMode), expectedRefusalMessage(mode)));
+    } catch (caught) {
+      error = caught instanceof Error ? caught : new Error(String(caught));
+    } finally {
+      // Query authoritative state even when the enable call committed but its response
+      // was lost. A recovered transition id lets rollback remain linked and auditable.
+      if (!rollbackStepCompleted) {
+        try {
+          const stillArmed = activationStateMap(await loadActivationStates(sql)).get(mode) === true;
+          if (stillArmed) {
+            if (positiveInteger(enableTransition?.transition_id) === null) enableTransition = await latestCommittedEnable(sql, mode, actor, startedAt);
+            const enableId = positiveInteger(enableTransition?.transition_id);
+            rollbackTransition = await setActivationMode(sql, mode, false, actor, `activation drill finally rollback: ${reason}`,
+              `restore activation transition ${enableId ?? 'unknown'} for ${mode}`, { drill: true, captured_at: new Date().toISOString(), git_head: gitHead() }, enableId);
+          }
+        } catch (caught) { error ??= caught instanceof Error ? caught : new Error(String(caught)); }
+      }
+      try { finalStates = await loadActivationStates(sql); } catch (caught) { error ??= caught instanceof Error ? caught : new Error(String(caught)); }
+    }
+    backfillAbortedSteps(steps, error);
+    let reverted = false;
+    if (finalStates) {
+      try { reverted = JSON.stringify(modeMap(finalStates)) === JSON.stringify(modeMap(baseline)) && activationStateMap(finalStates).get(mode) === false; } catch { reverted = false; }
+    }
+    const outcome = drillOutcome(steps, reverted);
+    const receiptPayload = {
+      started_at: startedAt.toISOString(), actor, git_head: gitHead(), drilled_mode: mode, drilled_stage: drilledStage,
+      outcome: outcome.outcome, baseline_states: baseline, final_states: finalStates, steps,
+      enable_transition_id: positiveInteger(enableTransition?.transition_id), rollback_transition_id: positiveInteger(rollbackTransition?.transition_id),
+      canary_evidence: canaryEvidence, failure_reason: outcome.failure_reason,
+    };
+    const rows = await pageBeforePersistingReceipt(outcome, mode, receiptPayload, pageUnreverted, async () => {
+      const persisted = await sql<Record<string, unknown>[]>`SELECT * FROM record_campaign_activation_drill_run(
+        ${receiptPayload.started_at},${receiptPayload.actor},${receiptPayload.git_head},${receiptPayload.drilled_mode},${receiptPayload.drilled_stage},
+        ${receiptPayload.outcome},${sql.json(receiptPayload.baseline_states)},${receiptPayload.final_states === null ? null : sql.json(receiptPayload.final_states)},
+        ${sql.json(receiptPayload.steps)},${receiptPayload.enable_transition_id},${receiptPayload.rollback_transition_id},
+        ${receiptPayload.canary_evidence === null ? null : sql.json(receiptPayload.canary_evidence)},${receiptPayload.failure_reason})`;
+      if (persisted.length !== 1) throw new Error('invalid activation drill receipt');
+      return persisted;
+    });
+    process.stdout.write(JSON.stringify({ receipt: rows[0] }, null, 2) + '\n');
+    return outcome.outcome === 'passed' ? 0 : 1;
   });
-  process.stdout.write(JSON.stringify({ receipt: rows[0] }, null, 2) + '\n');
-  return outcome.outcome === 'passed' ? 0 : 1;
 }
 
 async function main(): Promise<void> {

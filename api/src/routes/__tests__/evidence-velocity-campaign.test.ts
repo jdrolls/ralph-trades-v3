@@ -67,13 +67,28 @@ function activationModes(armed = 2, extraEnabled: string[] = []) {
 const drillSteps = (overrides: Record<string, boolean> = {}) => [
   'observe_only_baseline', 'bounded_write_armed', 'bounded_write_authority_granted',
   'canary_blast_radius_verified', 'rolled_back_to_baseline', 'bounded_write_authority_revoked',
-].map((id) => ({ id, ok: overrides[id] ?? true, reason: 'ok', evidence: {} }));
+].map((id) => ({ id, ok: overrides[id] ?? true, reason: 'ok', evidence: { observed_step: id } }));
 const canaryCheck = (ok = true, extra: Record<string, unknown> = {}) => ({
   id: 'canary_expected_commit_and_canary_first_verified', blocking: true, ok,
   evidence: { result: ok ? 'pass' : 'fail', feature_name: 'exec-fidelity', expected_commit: 'abc1234def',
     affected_path: 'engine/src/live', checks: [{ id: 'running_service_exact_commit', ok }],
     reasons: ok ? [] : ['running_commit_mismatch'] },
   ...extra });
+function validDrillReceipt(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 1, actor: 'jdrolls', outcome: 'passed', drilled_mode: 'controller_bounded_write', drilled_stage: 3,
+    started_at: new Date(now.getTime() - 180_000).toISOString(), finished_at: now.toISOString(), steps: drillSteps(),
+    enable_transition_id: '7', rollback_transition_id: '8',
+    enable_transition_mode: 'controller_bounded_write', enable_previous_enabled: false, enable_new_enabled: true,
+    enable_transition_actor: 'jdrolls', enable_transitioned_at: new Date(now.getTime() - 120_000).toISOString(),
+    rollback_transition_mode: 'controller_bounded_write', rollback_previous_enabled: true, rollback_new_enabled: false,
+    rollback_transition_actor: 'jdrolls', rollback_transitioned_at: new Date(now.getTime() - 60_000).toISOString(),
+    rollback_rolled_back_from: '7', canary_evidence: {
+      id: 42, run_at: now.toISOString(), status: 'healthy', checks: [canaryCheck(true)],
+    },
+    ...overrides,
+  };
+}
 const canaryConfigRow = { id: 1, mode: 'observe', max_actions_per_run: 1, updated_at: now.toISOString(), updated_by: 'migration:#1097-slice-4' };
 // Every #1097 gate condition satisfied — the only fixture from which `available` may be true.
 function remediationGreen(overrides: Record<string, any> = {}) {
@@ -437,6 +452,9 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(queries[13]).toContain('FROM campaign_activation_modes');
     expect(queries[14]).toContain('FROM campaign_activation_transitions');
     expect(queries[15]).toContain('FROM campaign_activation_drill_runs');
+    expect(queries[15]).toContain('d.canary_evidence');
+    expect(queries[15]).toContain('LEFT JOIN campaign_activation_transitions enable_transition');
+    expect(queries[15]).toContain('LEFT JOIN campaign_activation_transitions rollback_transition');
     expect(queries[0]).toContain('FROM archetype_catalog_snapshots');
     expect(queries[1]).toContain('FROM archetype_catalog_targets');
     expect(queries[1]).toContain('t.candidate_supply,t.edge_validated_supply');
@@ -932,7 +950,7 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
 
   test('accepts a fresh passed drill that proves at least the armed stage', async () => {
     // PostgreSQL bigint values arrive as strings through this route.
-    const receipt = { id: 1, outcome: 'passed', drilled_stage: 3, finished_at: now.toISOString(), steps: drillSteps(), enable_transition_id: '7', rollback_transition_id: '8' };
+    const receipt = validDrillReceipt();
     const body = await campaign(healthyResponses({ activationDrill: [receipt] }));
     expect(body.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven')).toMatchObject({ ok: true,
       evidence: { reason: 'ok', proven_stage: 3, armed_stage: 2 } });
@@ -940,7 +958,7 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
   });
 
   test('fails closed for stale, unreverted, under-proven, and future drill receipts', async () => {
-    const passed = { id: 1, outcome: 'passed', drilled_stage: 3, finished_at: now.toISOString(), steps: drillSteps(), enable_transition_id: 7, rollback_transition_id: 8 };
+    const passed = validDrillReceipt({ enable_transition_id: 7, rollback_transition_id: 8, rollback_rolled_back_from: 7 });
     const stale = await campaign(healthyResponses({ activationDrill: [{ ...passed, finished_at: new Date(now.getTime() - 91 * 86_400_000).toISOString() }] }));
     expect(stale.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven')).toMatchObject({ ok: false, evidence: { reason: 'drill_receipt_stale' } });
     expect(stale.slo.stop_conditions).toContain('activation_reversibility_drill_proven');
@@ -948,7 +966,9 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
     const unreverted = await campaign(healthyResponses({ activationDrill: [{ id: 2, outcome: 'failed_unreverted', drilled_stage: 3, finished_at: now.toISOString() }, passed] }));
     expect(unreverted.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven')).toMatchObject({ ok: false, evidence: { reason: 'drill_unreverted' } });
 
-    const underProven = await campaign(healthyResponses({ activationModes: activationModes(2), activationDrill: [{ ...passed, drilled_stage: 1 }] }));
+    const underProvenReceipt = validDrillReceipt({ drilled_mode: 'controller_observe_only', drilled_stage: 2,
+      enable_transition_mode: 'controller_observe_only', rollback_transition_mode: 'controller_observe_only' });
+    const underProven = await campaign(healthyResponses({ activationModes: activationModes(3), activationDrill: [underProvenReceipt] }));
     expect(underProven.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven')).toMatchObject({ ok: false, evidence: { reason: 'drill_proof_below_armed_stage' } });
 
     const future = await campaign(healthyResponses({ activationDrill: [{ ...passed, finished_at: new Date(now.getTime() + 10 * 60_000).toISOString() }] }));
@@ -958,7 +978,7 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
   });
 
   test('requires the six successful capability-ledger claims from a passed drill receipt', async () => {
-    const base = { id: 1, outcome: 'passed', drilled_stage: 3, finished_at: now.toISOString() };
+    const base = { ...validDrillReceipt(), steps: undefined };
     const legacy = await campaign(healthyResponses({ activationDrill: [base] }));
     const legacyCheck = legacy.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven');
     expect(legacyCheck).toMatchObject({ ok: false, evidence: { reason: 'drill_proof_missing_capability_steps' } });
@@ -978,6 +998,27 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
       .toMatchObject({ ok: false, evidence: { reason: 'drill_proof_missing_capability_steps', unproven_steps: ['bounded_write_authority_revoked'] } });
   });
 
+  test('rejects forged mode, transition, step-evidence, and canary claims at the read boundary', async () => {
+    const modeStage = await campaign(healthyResponses({ activationDrill: [validDrillReceipt({ drilled_stage: 4 })] }));
+    expect(modeStage.activation_readiness.drill).toMatchObject({ ok: false, reason: 'drill_mode_stage_mismatch' });
+
+    const transition = await campaign(healthyResponses({ activationDrill: [validDrillReceipt({ rollback_rolled_back_from: '999' })] }));
+    expect(transition.activation_readiness.drill).toMatchObject({ ok: false, reason: 'drill_receipt_missing_transition_link' });
+    const historicalTransition = await campaign(healthyResponses({ activationDrill: [validDrillReceipt({
+      enable_transitioned_at: new Date(now.getTime() - 86_400_000).toISOString(),
+    })] }));
+    expect(historicalTransition.activation_readiness.drill).toMatchObject({ ok: false, reason: 'drill_receipt_missing_transition_link' });
+
+    const steps = drillSteps(); steps[0] = { ...steps[0], evidence: {} };
+    const emptyEvidence = await campaign(healthyResponses({ activationDrill: [validDrillReceipt({ steps })] }));
+    expect(emptyEvidence.activation_readiness.drill).toMatchObject({ ok: false, reason: 'drill_proof_missing_capability_steps' });
+
+    const canary = await campaign(healthyResponses({ activationDrill: [validDrillReceipt({
+      canary_evidence: { id: 42, run_at: now.toISOString(), status: 'healthy', checks: [canaryCheck(false)] },
+    })] }));
+    expect(canary.activation_readiness.drill).toMatchObject({ ok: false, reason: 'drill_canary_execution_unproven' });
+  });
+
   test.each([
     ['a null enable link', { enable_transition_id: null, rollback_transition_id: 8 }],
     ['equal links', { enable_transition_id: 7, rollback_transition_id: 7 }],
@@ -985,7 +1026,7 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
     ['a negative link', { enable_transition_id: -1, rollback_transition_id: 8 }],
     ['a non-numeric link', { enable_transition_id: 'abc', rollback_transition_id: 8 }],
   ])('blocks a passed receipt with %s', async (_label, links) => {
-    const receipt = { id: 1, outcome: 'passed', drilled_stage: 3, finished_at: now.toISOString(), steps: drillSteps(), ...links };
+    const receipt = validDrillReceipt(links);
     const body = await campaign(healthyResponses({ activationDrill: [receipt] }));
     expect(body.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven'))
       .toMatchObject({ ok: false, evidence: { reason: 'drill_receipt_missing_transition_link', ...links } });

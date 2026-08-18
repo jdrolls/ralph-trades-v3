@@ -132,11 +132,25 @@ router.get('/api/forward-test/campaign', async (c) => {
         FROM campaign_activation_modes ORDER BY stage`,
       sql`SELECT id,mode,previous_enabled,new_enabled,actor,reason,rollback_procedure,transitioned_at,rolled_back_from
         FROM campaign_activation_transitions ORDER BY transitioned_at DESC,id DESC LIMIT 50`,
-      // finished_at is cast to text so the projection reads an ISO-8601 UTC string, not
-      // the driver's locale-formatted Date — an evidence field must not depend on server locale.
-      sql`SELECT id,actor,git_head,drilled_mode,drilled_stage,outcome,finished_at::text,steps,
-        enable_transition_id,rollback_transition_id,failure_reason
-        FROM campaign_activation_drill_runs ORDER BY finished_at DESC NULLS LAST,id DESC LIMIT 1`,
+      // Join transition facts at the read boundary. A pair of numeric foreign keys is
+      // not proof that the rows enabled, then revoked, this exact drilled mode.
+      sql`SELECT d.id,d.started_at::text,d.actor,d.git_head,d.drilled_mode,d.drilled_stage,d.outcome,d.finished_at::text,d.steps,
+        d.enable_transition_id,d.rollback_transition_id,d.canary_evidence,d.failure_reason,
+        enable_transition.mode AS enable_transition_mode,
+        enable_transition.previous_enabled AS enable_previous_enabled,
+        enable_transition.new_enabled AS enable_new_enabled,
+        enable_transition.actor AS enable_transition_actor,
+        enable_transition.transitioned_at::text AS enable_transitioned_at,
+        rollback_transition.mode AS rollback_transition_mode,
+        rollback_transition.previous_enabled AS rollback_previous_enabled,
+        rollback_transition.new_enabled AS rollback_new_enabled,
+        rollback_transition.actor AS rollback_transition_actor,
+        rollback_transition.transitioned_at::text AS rollback_transitioned_at,
+        rollback_transition.rolled_back_from AS rollback_rolled_back_from
+        FROM campaign_activation_drill_runs d
+        LEFT JOIN campaign_activation_transitions enable_transition ON enable_transition.id=d.enable_transition_id
+        LEFT JOIN campaign_activation_transitions rollback_transition ON rollback_transition.id=d.rollback_transition_id
+        ORDER BY d.finished_at DESC NULLS LAST,d.id DESC LIMIT 1`,
     ]) as any[];
     return c.json(buildEvidenceVelocityCampaign({ snapshot, targets, fingerprint_history: history, plans, action_counts: actionCounts,
       daily_mutations: dailyMutations, producer_freshness: freshness, persisted_blockers: persistedBlockers,

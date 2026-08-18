@@ -3,7 +3,7 @@ import { CAMPAIGN_ACTIVATION_MODES, type ActivationState } from '../campaign_act
 import {
   backfillAbortedSteps, drillOutcome, evaluateArmed, evaluateAuthorityGranted, evaluateAuthorityRevoked, evaluateBaseline,
   evaluateCanaryBlastRadius, evaluateRollback, expectedRefusalMessage, probeActivationCapability, type DrillStep,
-  pageBeforePersistingReceipt,
+  pageBeforePersistingReceipt, validateActualCanaryEvidence,
 } from '../campaign_activation_drill.ts';
 
 function states(enabled: readonly string[] = ['catalog_report_only', 'controller_observe_only']): ActivationState[] {
@@ -19,6 +19,7 @@ const rollbackRow = { id: 11, mode: 'controller_bounded_write', previous_enabled
 // Exactly what set_campaign_activation_mode RETURNS TABLE(...) emits for the rollback call.
 const rollbackReceiptShape = { transition_id: 11, mode: 'controller_bounded_write', previous_enabled: true, new_enabled: false, changed: true };
 const higherRefused = { granted: false, error: expectedRefusalMessage('controller_full_campaign') };
+const actualCanary = { ok: true, reason: 'ok', evidence: { reverse_check_id: 42 } };
 const allOk: DrillStep[] = [
   { id: 'observe_only_baseline', ok: true, reason: 'ok', evidence: {} },
   { id: 'bounded_write_armed', ok: true, reason: 'ok', evidence: {} },
@@ -51,23 +52,49 @@ describe('#1100 campaign activation drill proof', () => {
 
   test('limits the canary to exactly the drilled mode and one transition', () => {
     const baseline = states(); const armed = states(['catalog_report_only', 'controller_observe_only', 'controller_bounded_write']);
-    expect(evaluateCanaryBlastRadius(baseline, [...armed.map((row) => row.mode === 'controller_full_campaign' ? { ...row, enabled: true } : row)], 'controller_bounded_write', 1, higherRefused))
+    expect(evaluateCanaryBlastRadius(baseline, [...armed.map((row) => row.mode === 'controller_full_campaign' ? { ...row, enabled: true } : row)], 'controller_bounded_write', 1, higherRefused, actualCanary))
       .toMatchObject({ ok: false, reason: 'unexpected_modes_changed', evidence: { changed_modes: ['controller_bounded_write', 'controller_full_campaign'] } });
-    expect(evaluateCanaryBlastRadius(baseline, states(['catalog_report_only', 'controller_observe_only', 'controller_full_campaign']), 'controller_bounded_write', 1, higherRefused))
+    expect(evaluateCanaryBlastRadius(baseline, states(['catalog_report_only', 'controller_observe_only', 'controller_full_campaign']), 'controller_bounded_write', 1, higherRefused, actualCanary))
       .toMatchObject({ ok: false, reason: 'drilled_mode_unchanged' });
-    for (const delta of [0, 2]) expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', delta, higherRefused))
+    for (const delta of [0, 2]) expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', delta, higherRefused, actualCanary))
       .toMatchObject({ ok: false, reason: 'unexpected_transition_count', evidence: { transition_delta: delta } });
-    expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', 1, { granted: true, error: null }))
+    expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', 1, { granted: true, error: null }, actualCanary))
       .toMatchObject({ ok: false, reason: 'canary_blast_radius_exceeded' });
-    expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', 1, { granted: false, error: 'missing activation mode controller_full_campaign' }))
+    expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', 1, { granted: false, error: 'missing activation mode controller_full_campaign' }, actualCanary))
       .toMatchObject({ ok: false, reason: 'higher_stage_refusal_misattributed' });
-    expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', 1, higherRefused)).toMatchObject({ ok: true, reason: 'ok' });
+    expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', 1, higherRefused,
+      { ok: false, reason: 'canary_execution_not_proven', evidence: {} }))
+      .toMatchObject({ ok: false, reason: 'canary_execution_not_proven' });
+    expect(evaluateCanaryBlastRadius(baseline, armed, 'controller_bounded_write', 1, higherRefused, actualCanary)).toMatchObject({ ok: true, reason: 'ok' });
+  });
+
+  test('accepts only fresh authoritative evidence that proves the actual canary execution', () => {
+    const now = new Date('2026-08-17T12:00:00.000Z');
+    const receipt = {
+      id: 42, run_at: '2026-08-17T11:00:00.000Z', status: 'healthy',
+      checks: [{
+        id: 'canary_expected_commit_and_canary_first_verified', ok: true, blocking: true,
+        evidence: {
+          result: 'pass', feature_name: 'bounded-controller', expected_commit: 'abcdef1', affected_path: 'scripts/evidence_velocity_allocator.ts',
+          checks: [{ id: 'deploy_commit_matches', ok: true }], reasons: [],
+        },
+      }],
+    };
+    expect(validateActualCanaryEvidence(receipt, now)).toMatchObject({ ok: true, reason: 'ok' });
+    expect(validateActualCanaryEvidence({ ...receipt, status: 'degraded' }, now))
+      .toMatchObject({ ok: false, reason: 'canary_reverse_check_not_healthy' });
+    expect(validateActualCanaryEvidence({ ...receipt, run_at: '2099-01-01T00:00:00.000Z' }, now))
+      .toMatchObject({ ok: false, reason: 'canary_receipt_in_future' });
+    expect(validateActualCanaryEvidence({ ...receipt, checks: [{ ...receipt.checks[0], blocking: false }] }, now))
+      .toMatchObject({ ok: false, reason: 'canary_execution_not_proven' });
+    expect(validateActualCanaryEvidence({ ...receipt, checks: [{ ...receipt.checks[0], evidence: { ...receipt.checks[0].evidence, expected_commit: 'not-a-commit' } }] }, now))
+      .toMatchObject({ ok: false, reason: 'canary_execution_not_proven' });
   });
 
   test('fails accurately when the drilled mode has no higher planner capability to probe', () => {
     const baseline = states(['catalog_report_only', 'controller_observe_only', 'controller_bounded_write']);
     const armed = states(['catalog_report_only', 'controller_observe_only', 'controller_bounded_write', 'controller_full_campaign']);
-    const result = evaluateCanaryBlastRadius(baseline, armed, 'controller_full_campaign', 1, { granted: false, error: null } as any);
+    const result = evaluateCanaryBlastRadius(baseline, armed, 'controller_full_campaign', 1, { granted: false, error: null } as any, actualCanary);
     expect(result).toMatchObject({ ok: false, reason: 'no_higher_stage_capability_probe' });
     expect(result.reason).not.toBe('higher_stage_refusal_misattributed');
   });
