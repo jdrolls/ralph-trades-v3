@@ -39,6 +39,7 @@ if _SCRIPT_DIR not in sys.path:
 # about the same tab.
 from copier_coverage_reconcile import (
     CopierTab,
+    _same_contract,
     normalize_account,
     parse_copier_tabs,
     symbol_root_from_copier_instrument,
@@ -258,8 +259,7 @@ def copier_route_status(
     if not matches:
         return ROUTE_NO_TAB, f"{detail}: no matching copier tab"
     if recent_contract and recent_contract.strip():
-        wanted = " ".join(recent_contract.split()).upper()
-        if not any(" ".join(tab.instrument.split()).upper() == wanted for tab in matches):
+        if not any(_same_contract(tab.instrument, recent_contract) for tab in matches):
             return ROUTE_NO_TAB, (
                 f"{detail}: copier tab is on {matches[0].instrument!r} but the master last "
                 f"traded {recent_contract!r} — contract-month drift, not a copier failure"

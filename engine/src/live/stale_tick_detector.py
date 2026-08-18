@@ -39,6 +39,7 @@ Design contract:
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Mapping, Optional
@@ -140,6 +141,8 @@ _MONTH_ABBR_TO_MM = {
     "MAY": "05", "JUN": "06", "JUL": "07", "AUG": "08",
     "SEP": "09", "OCT": "10", "NOV": "11", "DEC": "12",
 }
+_NUMERIC_MONTH_YEAR = re.compile(r"(?:[0-9]{2}-[0-9]{2}|[0-9]{4})")
+_NAMED_MONTH_YEAR = re.compile(r"[A-Z]{3}[0-9]{2}")
 
 
 def canonical_nt_contract(symbol: Optional[str]) -> str:
@@ -149,20 +152,24 @@ def canonical_nt_contract(symbol: Optional[str]) -> str:
     ``"SI SEP26"`` while CrossTrade resolves orders as ``"SI 09-26"``. A
     root-only join is acceptable for observe-only alarms, but a real entry gate
     must not let a fresh back-month tick mask a frozen traded/front contract (or
-    vice versa) on roll days. Empty / root-only inputs return ``""`` so callers
-    can fail-safe to UNKNOWN instead of fabricating a stale contract.
+    vice versa) on roll days. Empty, root-only, or malformed inputs return ``""``
+    so callers can fail-safe to UNKNOWN instead of fabricating a stale contract.
     """
     raw = (symbol or "").strip().upper()
     if not raw:
         return ""
     parts = raw.split()
-    if len(parts) < 2:
+    if len(parts) != 2:
         return ""
     root = normalize_root(parts[0])
-    month_year = parts[1].replace("-", "")
-    if len(month_year) == 4 and month_year[:2].isdigit() and month_year[2:].isdigit():
-        return f"{root} {month_year[:2]}-{month_year[2:]}"
-    if len(month_year) == 5 and month_year[:3] in _MONTH_ABBR_TO_MM and month_year[3:].isdigit():
+    month_year = parts[1]
+    if _NUMERIC_MONTH_YEAR.fullmatch(month_year):
+        numeric_month = month_year[:2]
+        numeric_year = month_year[-2:]
+        if not 1 <= int(numeric_month) <= 12:
+            return ""
+        return f"{root} {numeric_month}-{numeric_year}"
+    if _NAMED_MONTH_YEAR.fullmatch(month_year) and month_year[:3] in _MONTH_ABBR_TO_MM:
         return f"{root} {_MONTH_ABBR_TO_MM[month_year[:3]]}-{month_year[3:]}"
     return ""
 
