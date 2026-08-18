@@ -128,7 +128,7 @@ class UnmatchedMirrorFinding:
 
 @dataclass(frozen=True)
 class CoverageHistoryRow:
-    """One settled ET-date coverage aggregate for the read-only history report."""
+    """One settled 09:30 ET-session coverage aggregate for the history report."""
 
     account_name: str
     master_name: str
@@ -536,7 +536,12 @@ def load_coverage_history(
     account_name: Optional[str], days: int, now_utc: datetime,
     *, pair_window_seconds: int = _DEFAULT_PAIR_WINDOW_SECONDS,
 ) -> list[CoverageHistoryRow]:
-    """Read settled ET-date master/mirror totals without alert bookkeeping."""
+    """Read settled 09:30 ET-session master/mirror totals without bookkeeping.
+
+    Every date operation uses the same calendar session key as mirror attribution:
+    fills before 09:30 ET belong to the prior session.  In particular, a pre-09:30
+    report run must include the prior active session rather than a partial new day.
+    """
     from sqlalchemy import text
     from src.database.connection import get_db
 
@@ -545,8 +550,12 @@ def load_coverage_history(
     if pair_window_seconds <= 0:
         raise ValueError("pair_window_seconds must be > 0")
     account_clause = "AND pfa.account_name = :account_name" if account_name else ""
-    local_today = _to_aware_utc(now_utc).astimezone(_NEW_YORK).date()
-    first_date = local_today - timedelta(days=days - 1)
+    # Keep bounds, SELECT, and GROUP BY on the precise 09:30 ET key. Converting the
+    # session boundary back to New York yields the prior date before the new session
+    # opens and remains correct across DST changes.
+    session_key = _session_date_sql("ne")
+    last_date = session_start_for(now_utc).astimezone(_NEW_YORK).date()
+    first_date = last_date - timedelta(days=days - 1)
     query = text(f"""
         WITH active_followers AS (
             SELECT pfa.account_name,
@@ -559,7 +568,7 @@ def load_coverage_history(
         )
         SELECT af.account_name,
                af.master_name,
-               (ne.nt_time AT TIME ZONE 'America/New_York')::date AS session_date,
+               {session_key} AS session_date,
                COUNT(*) FILTER (
                    WHERE ne.account = af.master_name AND {master_fill_predicate()}
                )::integer AS master_fills,
@@ -594,10 +603,10 @@ def load_coverage_history(
                 (ne.account = af.master_name AND {master_fill_predicate()})
              OR (ne.account = af.account_name AND ne.classification = '{MIRROR_CLASSIFICATION}')
           )
-         WHERE (ne.nt_time AT TIME ZONE 'America/New_York')::date >= :first_date
-           AND (ne.nt_time AT TIME ZONE 'America/New_York')::date <= :last_date
+         WHERE {session_key} >= :first_date
+           AND {session_key} <= :last_date
          GROUP BY af.account_name, af.master_name,
-                  (ne.nt_time AT TIME ZONE 'America/New_York')::date
+                  {session_key}
          HAVING COUNT(*) FILTER (
              WHERE ne.account = af.master_name AND {master_fill_predicate()}
          ) > 0
@@ -609,7 +618,7 @@ def load_coverage_history(
     """)
     params: dict[str, object] = {
         "first_date": first_date,
-        "last_date": local_today,
+        "last_date": last_date,
         "pair_window": timedelta(seconds=pair_window_seconds),
     }
     if account_name:

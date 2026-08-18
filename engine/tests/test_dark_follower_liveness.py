@@ -336,7 +336,44 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         self.assertIn("m.nt_time <= ne.nt_time", predicate)
         self.assertIn("ne.nt_time <= m.nt_time + :pair_window", predicate)
         self.assertIn("m.nt_time >= :session_start", predicate)
-        self.assertIn("m.nt_time < :settle_cutoff", predicate)
+        self.assertIn("m.nt_time <= :settle_cutoff", predicate)
+
+    def test_active_attribution_counts_only_settled_mirrors(self) -> None:
+        from unittest.mock import patch
+
+        row = types.SimpleNamespace(_mapping={
+            "account_name": "PA-1", "firm": "Apex", "master_name": "SIM-1",
+            "received_at": self.now, "master_matched_fills": 1,
+            "own_mirror_fills": 1, "matched_mirror_fills": 1, "unmatched_mirror_fills": 0,
+        })
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        class FakeDb:
+            def __enter__(self) -> object:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def execute(self, query: object, params: dict[str, object]) -> object:
+                calls.append((str(query), params))
+                return types.SimpleNamespace(fetchall=lambda: [row])
+
+        sqlalchemy = types.ModuleType("sqlalchemy")
+        sqlalchemy.text = lambda query: query
+        connection = types.ModuleType("src.database.connection")
+        connection.get_db = lambda: FakeDb()
+        with patch.dict(sys.modules, {
+            "sqlalchemy": sqlalchemy,
+            "src.database.connection": connection,
+        }):
+            monitor.load_active_followers(None, 90, self.now, self.session_start)
+
+        self.assertEqual(1, len(calls))
+        sql, params = calls[0]
+        self.assertGreaterEqual(sql.count("ne.nt_time <= :settle_cutoff"), 4)
+        self.assertIn("m.nt_time <= :settle_cutoff", sql)
+        self.assertEqual(self.now - timedelta(seconds=300), params["settle_cutoff"])
 
     def test_history_attribution_rejects_cross_session_near_boundary_fills(self) -> None:
         """The NY 09:30 boundary, not a symmetric lag window, defines a session."""
@@ -344,6 +381,47 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         self.assertIn("CASE WHEN (m.nt_time AT TIME ZONE 'America/New_York')::time >= TIME '09:30'", predicate)
         self.assertIn("CASE WHEN (ne.nt_time AT TIME ZONE 'America/New_York')::time >= TIME '09:30'", predicate)
         self.assertIn("= (CASE WHEN", predicate)
+
+    def test_coverage_history_uses_0930_session_key_for_rows_and_bounds(self) -> None:
+        """A pre-open report addresses the prior 09:30 ET session consistently."""
+        from unittest.mock import patch
+
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        class FakeDb:
+            def __enter__(self) -> object:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def execute(self, query: object, params: dict[str, object]) -> object:
+                calls.append((str(query), params))
+                return types.SimpleNamespace(fetchall=lambda: [])
+
+        sqlalchemy = types.ModuleType("sqlalchemy")
+        sqlalchemy.text = lambda query: query
+        connection = types.ModuleType("src.database.connection")
+        connection.get_db = lambda: FakeDb()
+        # 09:29 EDT is before the 09:30 session boundary, so July 12 remains active.
+        pre_open = datetime(2026, 7, 13, 13, 29, tzinfo=timezone.utc)
+        with patch.dict(sys.modules, {
+            "sqlalchemy": sqlalchemy,
+            "src.database.connection": connection,
+        }):
+            self.assertEqual([], monitor.load_coverage_history(None, 14, pre_open))
+
+        self.assertEqual(1, len(calls))
+        sql, params = calls[0]
+        session_key = monitor._session_date_sql("ne")
+        self.assertIn(f"{session_key} AS session_date", sql)
+        self.assertIn(f"WHERE {session_key} >= :first_date", sql)
+        self.assertIn(f"AND {session_key} <= :last_date", sql)
+        self.assertIn(f"GROUP BY af.account_name, af.master_name,\n                  {session_key}", sql)
+        self.assertNotIn("(ne.nt_time AT TIME ZONE 'America/New_York')::date AS session_date", sql)
+        self.assertEqual(datetime(2026, 7, 12, tzinfo=timezone.utc).date(), params["last_date"])
+        self.assertEqual(datetime(2026, 6, 29, tzinfo=timezone.utc).date(), params["first_date"])
+        self.assertEqual(timedelta(seconds=120), params["pair_window"])
 
     def test_load_active_followers_rejects_impossible_unmatched_count(self) -> None:
         from unittest.mock import patch
@@ -472,7 +550,7 @@ class WholeHostDedupSubjectTests(unittest.TestCase):
         self.session_start = monitor.session_start_for(self.now)
 
     def follower(self, name: str, *, master: int = 3, mirror: int = 0) -> object:
-        return monitor.FollowerObservation(name, "Bulenox", "SimCT-Bulenox-2", True, master, mirror, 0)
+        return monitor.FollowerObservation(name, "Bulenox", "SimCT-Bulenox-2", True, master, mirror, 0, 0)
 
     def dark_subject(self, names: list[str]) -> str:
         result = monitor.evaluate_dark_followers(
@@ -543,7 +621,7 @@ class WholeHostDedupReplayTests(unittest.TestCase):
 
         self.now = when
         followers = [
-            monitor.FollowerObservation(name, "Bulenox", "SimCT-Bulenox-2", True, 3, 0, 0)
+            monitor.FollowerObservation(name, "Bulenox", "SimCT-Bulenox-2", True, 3, 0, 0, 0)
             for name in dark_accounts
         ]
         with patch.object(monitor, "load_active_followers", lambda *a, **k: followers), \
