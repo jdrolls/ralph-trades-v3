@@ -105,6 +105,28 @@ def test_exact_production_resolver_is_used_and_unsupported_root_fails_closed(mon
     assert "unsupported_root" in results[0].evidence["failure_reasons"]
 
 
+def test_load_quote_samples_skips_malformed_rows_and_returns_valid_samples(monkeypatch):
+    monkeypatch.setattr(_mod, "_canonical_contract", lambda instrument: instrument)
+    db = FakeDb([
+        Row(instrument="ES 09-26", provider="IBKR", received_at=NOW - timedelta(seconds=2), raw_json="not-json"),
+        Row(instrument="ES 09-26", provider="IBKR", received_at=NOW - timedelta(seconds=1), raw_json={
+            "bid": 5000.0, "ask": 5000.25, "bid_utc": NOW.isoformat(), "ask_utc": NOW.isoformat(),
+            "quote_count": 10, "quote_snapshot_ok": True,
+        }),
+        Row(instrument="NQ 09-26", provider="IBKR", received_at=NOW, raw_json={
+            "bid": 20000.0, "ask": 20000.25, "bid_utc": NOW.isoformat(), "ask_utc": NOW.isoformat(),
+            "quote_count": 11, "quote_snapshot_ok": True,
+        }),
+    ])
+
+    samples = _mod.load_quote_samples(db, now_utc=NOW)
+
+    assert [(sample.contract, sample.bid, sample.ask, sample.quote_count) for sample in samples] == [
+        ("ES 09-26", 5000.0, 5000.25, 10),
+        ("NQ 09-26", 20000.0, 20000.25, 11),
+    ]
+
+
 def test_liquid_contract_enforces_five_second_quote_age():
     result = _mod.certify_contract(
         contract="ES 09-26", root="ES", tick_size=0.25,
@@ -118,10 +140,6 @@ def test_thin_contract_allows_old_last_when_bid_ask_are_fresh():
     # Last-tick age is intentionally absent from the predicate: a thin NQ
     # contract may have an old Last while a current two-sided quote is valid.
     samples = _history(contract="NQ 09-26", lag=45)
-    result = _mod.certify_contract(
-        contract="NQ 09-26", root="NQ", tick_size=0.25,
-        samples=samples, ibkr_quote=_quote(20000.0, 20000.25), now_utc=NOW,
-    )
     # Align NT price to the IBKR quote while retaining its 45s quote age.
     samples = [
         _mod.QuoteSample(s.contract, s.provider, s.received_at, 20000.0, 20000.25,

@@ -217,31 +217,35 @@ def load_quote_samples(db: object, *, now_utc: datetime) -> list[QuoteSample]:
     """), {"since": since}).fetchall()
     samples: list[QuoteSample] = []
     for row in rows:
-        instrument = _row_value(row, "instrument")
-        provider = _row_value(row, "provider")
-        received_at = _utc(_row_value(row, "received_at"))
-        if not isinstance(instrument, str) or received_at is None:
-            raise RuntimeError("heartbeat query returned malformed instrument or received_at")
-        payload = _payload_from_row(row)
-        contract = _canonical_contract(instrument)
-        if not contract:
-            # Root-only/malformed telemetry cannot prove an exact contract.
+        try:
+            instrument = _row_value(row, "instrument")
+            provider = _row_value(row, "provider")
+            received_at = _utc(_row_value(row, "received_at"))
+            if not isinstance(instrument, str) or received_at is None:
+                raise RuntimeError("heartbeat query returned malformed instrument or received_at")
+            payload = _payload_from_row(row)
+            contract = _canonical_contract(instrument)
+            if not contract:
+                # Root-only/malformed telemetry cannot prove an exact contract.
+                continue
+            bid = payload.get("bid")
+            ask = payload.get("ask")
+            samples.append(QuoteSample(
+                contract=contract,
+                provider=provider if isinstance(provider, str) else "",
+                received_at=received_at,
+                bid=float(bid) if _finite_positive(bid) else None,
+                ask=float(ask) if _finite_positive(ask) else None,
+                bid_utc=_parse_utc(payload.get("bid_utc")),
+                ask_utc=_parse_utc(payload.get("ask_utc")),
+                quote_count=(int(payload.get("quote_count", 0))
+                             if isinstance(payload.get("quote_count", 0), int)
+                             and not isinstance(payload.get("quote_count", 0), bool) else 0),
+                quote_snapshot_ok=payload.get("quote_snapshot_ok") is True,
+            ))
+        except Exception:
+            # Bad telemetry cannot prove a quote; retain the fleet and fail affected seats closed.
             continue
-        bid = payload.get("bid")
-        ask = payload.get("ask")
-        samples.append(QuoteSample(
-            contract=contract,
-            provider=provider if isinstance(provider, str) else "",
-            received_at=received_at,
-            bid=float(bid) if _finite_positive(bid) else None,
-            ask=float(ask) if _finite_positive(ask) else None,
-            bid_utc=_parse_utc(payload.get("bid_utc")),
-            ask_utc=_parse_utc(payload.get("ask_utc")),
-            quote_count=(int(payload.get("quote_count", 0))
-                         if isinstance(payload.get("quote_count", 0), int)
-                         and not isinstance(payload.get("quote_count", 0), bool) else 0),
-            quote_snapshot_ok=payload.get("quote_snapshot_ok") is True,
-        ))
     return samples
 
 
@@ -328,6 +332,7 @@ def _clock_classification(samples: Sequence[QuoteSample], *, stale_threshold_s: 
     _ensure_engine_path()
     from src.live.stale_tick_detector import HeartbeatWindow, classify_stale_mode
     lags = [(sample.received_at - value).total_seconds() for sample, value in zip(recent, clock) if value]
+    # Last-tick-shaped HeartbeatWindow fields intentionally carry the two-sided quote clock/count for fixed-delay classification.
     window = HeartbeatWindow(
         first_received_utc=recent[0].received_at,
         last_received_utc=recent[-1].received_at,
