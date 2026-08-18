@@ -6,6 +6,7 @@ import argparse
 import importlib.util
 import json
 import os
+import sys
 from uuid import UUID
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21,6 +22,11 @@ _spec.loader.exec_module(catalog)
 # for a reviewed apply — the published catalog then stays put and the allocator
 # correctly reports catalog_stale.
 UNATTENDED_MAX_SHRINK_PCT = 10
+UNATTENDED_REFUSAL_EXIT = 9
+
+
+class UnattendedPublicationRefused(RuntimeError):
+    """The snapshot is valid but outside the scheduled publication envelope."""
 
 
 def evaluate_unattended_envelope(report: dict, current: dict | None) -> list[str]:
@@ -142,7 +148,7 @@ def _apply(
     expected_database: str,
     expected_current_hash: str,
     unattended: bool = False,
-) -> int:
+) -> tuple[int, bool]:
     from sqlalchemy import create_engine, text
 
     target_params = _target_params(report)
@@ -173,8 +179,7 @@ def _apply(
             # Identical content is a no-op, not a republication: the pointer already
             # names this exact snapshot, so writing again would only churn rows.
             if actual_current_hash == report["snapshot_hash"]:
-                print(f"catalog_snapshot_unchanged id={prior['id']} hash={actual_current_hash}")
-                return int(prior["id"])
+                return int(prior["id"]), False
             published = None if prior is None else {
                 **dict(prior),
                 "target_count": int(db.execute(text(
@@ -183,7 +188,7 @@ def _apply(
             }
             violations = evaluate_unattended_envelope(report, published)
             if violations:
-                raise RuntimeError(
+                raise UnattendedPublicationRefused(
                     "unattended publication envelope refused: " + ",".join(violations)
                 )
         snapshot_id = db.execute(text(
@@ -260,7 +265,7 @@ def _apply(
         _verify_persisted_targets(db, snapshot_id, target_params)
         db.execute(text("UPDATE archetype_catalog_snapshots SET is_current=false WHERE is_current=true AND id<>:id"), {"id": snapshot_id})
         db.execute(text("UPDATE archetype_catalog_snapshots SET is_current=true WHERE id=:id"), {"id": snapshot_id})
-    return snapshot_id
+    return snapshot_id, True
 
 
 def main(argv=None) -> int:
@@ -303,14 +308,19 @@ def main(argv=None) -> int:
         raise SystemExit("--confirm-hash must exactly match the validated snapshot hash")
     if args.unattended:
         print(f"publication_mode=unattended max_shrink_pct={UNATTENDED_MAX_SHRINK_PCT}")
-    snapshot_id = _apply(
-        report,
-        args.database_url,
-        expected_database=args.expect_database,
-        expected_current_hash=args.expect_current_hash,
-        unattended=args.unattended,
-    )
-    print(f"catalog_snapshot_applied id={snapshot_id} hash={report['snapshot_hash']}")
+    try:
+        snapshot_id, applied = _apply(
+            report,
+            args.database_url,
+            expected_database=args.expect_database,
+            expected_current_hash=args.expect_current_hash,
+            unattended=args.unattended,
+        )
+    except UnattendedPublicationRefused as exc:
+        print(str(exc), file=sys.stderr)
+        return UNATTENDED_REFUSAL_EXIT
+    outcome = "applied" if applied else "unchanged"
+    print(f"catalog_snapshot_{outcome} id={snapshot_id} hash={report['snapshot_hash']}")
     return 0
 
 

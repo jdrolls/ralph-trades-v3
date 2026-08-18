@@ -4,7 +4,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; C="ft1098_catalog_test_$$"; DB=ft1098; PW=ft1098; RUNTIME_ROLE=ralph; RUNTIME_PW=ft1108_runtime
 cleanup(){ docker rm -f "$C" >/dev/null 2>&1 || true; rm -f /tmp/ft1098-catalog-snapshot-$$.json /tmp/ft1098-catalog-export-$$.json /tmp/ft1098-catalog-export2-$$.json /tmp/ft1098-catalog-snapshot-export-$$.json /tmp/ft1099-unattended-src-$$.json /tmp/ft1099-unattended-snapshot-$$.json; }; trap cleanup EXIT
 docker run -d --name "$C" -p 127.0.0.1::5432 -e POSTGRES_PASSWORD="$PW" postgres:16 >/dev/null
-until docker exec "$C" pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done
+# The image briefly starts a temporary init server before the final postmaster.
+# pg_isready alone can latch that first server and race its shutdown, so wait for
+# the entrypoint's init-complete marker and then verify the final server responds.
+until docker logs "$C" 2>&1 | grep -Fq 'PostgreSQL init process complete; ready for start up.' \
+  && docker exec "$C" pg_isready -U postgres >/dev/null 2>&1; do
+  sleep 1
+done
 pa(){ docker exec -e PGPASSWORD="$PW" -i "$C" psql -U postgres -d postgres -v ON_ERROR_STOP=1 "$@"; }
 pa -c 'SELECT current_database(), inet_server_port();'
 [ "$(pa -tAq -c 'SELECT current_database()')" = postgres ] || { echo 'FAIL: refusing to create test DB outside disposable postgres database' >&2; exit 1; }
@@ -394,6 +400,7 @@ UNCHANGED_OUTPUT="$("$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT2"
   --expect-current-hash auto --confirm-hash "$HASH2")"
 printf '%s\n' "$UNCHANGED_OUTPUT" | grep -Fq 'publication_mode=unattended'
 printf '%s\n' "$UNCHANGED_OUTPUT" | grep -Fq "catalog_snapshot_unchanged"
+! printf '%s\n' "$UNCHANGED_OUTPUT" | grep -Fq "catalog_snapshot_applied"
 [ "$(current_hash)" = "$HASH2" ]
 [ "$(snapshot_rows)" = "$SNAPSHOTS_BEFORE" ]
 
@@ -410,7 +417,7 @@ SHRINK_OUTPUT="$("$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$UNATTENDED_SN
   --expect-current-hash auto --confirm-hash "$SHRUNK_HASH" 2>&1)"
 SHRINK_RC=$?
 set -e
-[ "$SHRINK_RC" -ne 0 ] || { echo 'FAIL: unattended publication accepted a collapsing catalog' >&2; exit 1; }
+[ "$SHRINK_RC" -eq 9 ] || { echo "FAIL: collapsing catalog should use typed refusal exit 9 (got $SHRINK_RC)" >&2; exit 1; }
 printf '%s\n' "$SHRINK_OUTPUT" | grep -Eq 'unattended publication envelope refused: .*(target_count_shrink|denominator_shrink)'
 [ "$(current_hash)" = "$HASH2" ]
 [ "$(snapshot_rows)" = "$SNAPSHOTS_BEFORE" ]
@@ -435,7 +442,7 @@ SCHEMA_MOVE_OUTPUT="$("$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$UNATTEND
   --expect-current-hash auto --confirm-hash "$GROWN_HASH" 2>&1)"
 SCHEMA_MOVE_RC=$?
 set -e
-[ "$SCHEMA_MOVE_RC" -ne 0 ] || { echo 'FAIL: unattended publication accepted a key schema version move' >&2; exit 1; }
+[ "$SCHEMA_MOVE_RC" -eq 9 ] || { echo "FAIL: schema move should use typed refusal exit 9 (got $SCHEMA_MOVE_RC)" >&2; exit 1; }
 printf '%s\n' "$SCHEMA_MOVE_OUTPUT" | grep -Fq 'unattended publication envelope refused: key_schema_version_changed'
 p -c "UPDATE archetype_catalog_snapshots SET key_schema_version='archetype-key/v1' WHERE is_current" >/dev/null
 [ "$(current_hash)" = "$HASH2" ]
