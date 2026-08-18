@@ -2,7 +2,7 @@
 # Disposable-only #1098 migration/sync check. Never uses host psql or port 5432.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; C="ft1098_catalog_test_$$"; DB=ft1098; PW=ft1098; RUNTIME_ROLE=ralph; RUNTIME_PW=ft1108_runtime
-cleanup(){ docker rm -f "$C" >/dev/null 2>&1 || true; rm -f /tmp/ft1098-catalog-snapshot-$$.json /tmp/ft1098-catalog-export-$$.json /tmp/ft1098-catalog-export2-$$.json /tmp/ft1098-catalog-snapshot-export-$$.json; }; trap cleanup EXIT
+cleanup(){ docker rm -f "$C" >/dev/null 2>&1 || true; rm -f /tmp/ft1098-catalog-snapshot-$$.json /tmp/ft1098-catalog-export-$$.json /tmp/ft1098-catalog-export2-$$.json /tmp/ft1098-catalog-snapshot-export-$$.json /tmp/ft1099-unattended-src-$$.json /tmp/ft1099-unattended-snapshot-$$.json; }; trap cleanup EXIT
 docker run -d --name "$C" -p 127.0.0.1::5432 -e POSTGRES_PASSWORD="$PW" postgres:16 >/dev/null
 until docker exec "$C" pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done
 pa(){ docker exec -e PGPASSWORD="$PW" -i "$C" psql -U postgres -d postgres -v ON_ERROR_STOP=1 "$@"; }
@@ -364,6 +364,98 @@ ACCOUNT_CHECKSUM_AFTER="$(p -tAq -c "$ACCOUNT_CHECKSUM_SQL")"
 [ "$SOURCE_CHECKSUM_BEFORE" = "$SOURCE_CHECKSUM_AFTER" ]
 [ "$SEAT_CHECKSUM_BEFORE" = "$SEAT_CHECKSUM_AFTER" ]
 [ "$ACCOUNT_CHECKSUM_BEFORE" = "$ACCOUNT_CHECKSUM_AFTER" ]
+
+# --- #1099: unattended nightly publication ----------------------------------
+# The scheduled wrapper publishes with no human reviewing the hash, so it runs
+# --unattended --expect-current-hash auto. These cases prove the envelope is the
+# thing that makes that safe: what it admits, what it refuses, and that a refusal
+# leaves the published pointer exactly where it was.
+current_hash() { p -tAq -c "SELECT snapshot_hash FROM archetype_catalog_snapshots WHERE is_current"; }
+snapshot_rows() { p -tAq -c "SELECT count(*) FROM archetype_catalog_snapshots"; }
+UNATTENDED_SRC="/tmp/ft1099-unattended-src-$$.json"
+UNATTENDED_SNAPSHOT="/tmp/ft1099-unattended-snapshot-$$.json"
+cleanup_unattended() { rm -f "$UNATTENDED_SRC" "$UNATTENDED_SNAPSHOT"; }
+[ "$(current_hash)" = "$HASH2" ] || { echo "FAIL: #1099 cases expect the exporter publication to be current" >&2; exit 1; }
+SNAPSHOTS_BEFORE="$(snapshot_rows)"
+
+# `auto` skips the operator's hash review, so it is refused without --unattended.
+set +e
+AUTO_WITHOUT_UNATTENDED="$("$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT2" \
+  --apply --database-url "$RUNTIME_DATABASE_URL" --expect-database "$DB" \
+  --expect-current-hash auto --confirm-hash "$HASH2" 2>&1)"
+AUTO_WITHOUT_UNATTENDED_RC=$?
+set -e
+[ "$AUTO_WITHOUT_UNATTENDED_RC" -ne 0 ] || { echo 'FAIL: --expect-current-hash auto was accepted without --unattended' >&2; exit 1; }
+printf '%s\n' "$AUTO_WITHOUT_UNATTENDED" | grep -Fq 'auto requires --unattended'
+
+# Unchanged content is a no-op: same pointer, no extra snapshot row.
+UNCHANGED_OUTPUT="$("$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT2" \
+  --apply --unattended --database-url "$RUNTIME_DATABASE_URL" --expect-database "$DB" \
+  --expect-current-hash auto --confirm-hash "$HASH2")"
+printf '%s\n' "$UNCHANGED_OUTPUT" | grep -Fq 'publication_mode=unattended'
+printf '%s\n' "$UNCHANGED_OUTPUT" | grep -Fq "catalog_snapshot_unchanged"
+[ "$(current_hash)" = "$HASH2" ]
+[ "$(snapshot_rows)" = "$SNAPSHOTS_BEFORE" ]
+
+# A collapsing catalog is refused, and the published pointer does not move.
+p -c "DELETE FROM instruments WHERE id='MNQ.v.0'" >/dev/null
+"$PY" "$ROOT/scripts/archetype_catalog_export.py" --database-url "$RUNTIME_DATABASE_URL" \
+  --expect-database "$DB" --output "$UNATTENDED_SRC" 2>/dev/null
+"$PY" "$ROOT/scripts/archetype_catalog_snapshot.py" --input "$UNATTENDED_SRC" --output "$UNATTENDED_SNAPSHOT"
+SHRUNK_HASH="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_hash"])' "$UNATTENDED_SNAPSHOT")"
+[ "$SHRUNK_HASH" != "$HASH2" ] || { echo 'FAIL: shrink fixture did not change catalog content' >&2; exit 1; }
+set +e
+SHRINK_OUTPUT="$("$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$UNATTENDED_SNAPSHOT" \
+  --apply --unattended --database-url "$RUNTIME_DATABASE_URL" --expect-database "$DB" \
+  --expect-current-hash auto --confirm-hash "$SHRUNK_HASH" 2>&1)"
+SHRINK_RC=$?
+set -e
+[ "$SHRINK_RC" -ne 0 ] || { echo 'FAIL: unattended publication accepted a collapsing catalog' >&2; exit 1; }
+printf '%s\n' "$SHRINK_OUTPUT" | grep -Eq 'unattended publication envelope refused: .*(target_count_shrink|denominator_shrink)'
+[ "$(current_hash)" = "$HASH2" ]
+[ "$(snapshot_rows)" = "$SNAPSHOTS_BEFORE" ]
+rm -f "$UNATTENDED_SRC" "$UNATTENDED_SNAPSHOT"
+
+# In-envelope drift is what the nightly run is for: it publishes, and the
+# allocator's catalog gate then matches the hash it just verified.
+p -c "INSERT INTO instruments VALUES ('MNQ.v.0', true, 5.0), ('GC.v.0', true, 10.0)" >/dev/null
+"$PY" "$ROOT/scripts/archetype_catalog_export.py" --database-url "$RUNTIME_DATABASE_URL" \
+  --expect-database "$DB" --output "$UNATTENDED_SRC" 2>/dev/null
+"$PY" "$ROOT/scripts/archetype_catalog_snapshot.py" --input "$UNATTENDED_SRC" --output "$UNATTENDED_SNAPSHOT"
+GROWN_HASH="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_hash"])' "$UNATTENDED_SNAPSHOT")"
+[ "$GROWN_HASH" != "$HASH2" ] || { echo 'FAIL: growth fixture did not change catalog content' >&2; exit 1; }
+
+# ...but a schema-version move is exactly the kind of change that needs a human,
+# even when the rest of the content drifted safely. (Identical content never
+# reaches the envelope: it short-circuits as an unchanged no-op above.)
+p -c "UPDATE archetype_catalog_snapshots SET key_schema_version='archetype-key/v0' WHERE is_current" >/dev/null
+set +e
+SCHEMA_MOVE_OUTPUT="$("$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$UNATTENDED_SNAPSHOT" \
+  --apply --unattended --database-url "$RUNTIME_DATABASE_URL" --expect-database "$DB" \
+  --expect-current-hash auto --confirm-hash "$GROWN_HASH" 2>&1)"
+SCHEMA_MOVE_RC=$?
+set -e
+[ "$SCHEMA_MOVE_RC" -ne 0 ] || { echo 'FAIL: unattended publication accepted a key schema version move' >&2; exit 1; }
+printf '%s\n' "$SCHEMA_MOVE_OUTPUT" | grep -Fq 'unattended publication envelope refused: key_schema_version_changed'
+p -c "UPDATE archetype_catalog_snapshots SET key_schema_version='archetype-key/v1' WHERE is_current" >/dev/null
+[ "$(current_hash)" = "$HASH2" ]
+[ "$(snapshot_rows)" = "$SNAPSHOTS_BEFORE" ]
+
+"$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$UNATTENDED_SNAPSHOT" \
+  --apply --unattended --database-url "$RUNTIME_DATABASE_URL" --expect-database "$DB" \
+  --expect-current-hash auto --confirm-hash "$GROWN_HASH" | grep -Fq "catalog_snapshot_applied"
+[ "$(current_hash)" = "$GROWN_HASH" ]
+[ "$(p -tAq -c "SELECT count(*) FROM archetype_catalog_snapshots WHERE is_current")" = 1 ]
+[ "$(p -tAq -c "SELECT count(*) FROM archetype_catalog_targets WHERE snapshot_id=(SELECT id FROM archetype_catalog_snapshots WHERE is_current)")" -gt 0 ]
+# Publication is catalog-only: no seat or account state moved under an unattended run.
+[ "$SEAT_CHECKSUM_BEFORE" = "$(p -tAq -c "$SEAT_CHECKSUM_SQL")" ]
+[ "$ACCOUNT_CHECKSUM_BEFORE" = "$(p -tAq -c "$ACCOUNT_CHECKSUM_SQL")" ]
+# Restore the exporter publication as current for the fixture lifecycle block below.
+"$PY" "$ROOT/scripts/archetype_catalog_sync.py" "$SNAPSHOT2" \
+  --apply --database-url "$RUNTIME_DATABASE_URL" --expect-database "$DB" \
+  --expect-current-hash "$GROWN_HASH" --confirm-hash "$HASH2" >/dev/null
+[ "$(current_hash)" = "$HASH2" ]
+cleanup_unattended
 
 rm -f "$EXPORT_SRC" "$EXPORT_SRC2" "$SNAPSHOT2"
 
