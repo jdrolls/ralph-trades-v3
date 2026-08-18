@@ -257,7 +257,7 @@ ok "Case3b — allocator failure is not masked by deferred guard refusal"
 # still runs — it will compare the verified hash against the unchanged published one and
 # report catalog_stale itself, which is what keeps the session out of the clean count.
 set +e
-PUBLISH_RC=47 run_case 0 0 0 0 0 0 >/dev/null 2>&1
+PUBLISH_RC=9 run_case 0 0 0 0 0 0 >/dev/null 2>&1
 RC=$?
 set -e
 [ "$RC" -eq 9 ] || die "Case6 — publication refusal should surface exit 9 (got $RC)"
@@ -266,9 +266,21 @@ grep -Fq 'catalog publication REFUSED' "$WORK/curl.log" || die "Case6 — public
 ! grep -Fq 'catalog content verification FAILED' "$WORK/curl.log" || die "Case6 — refusal must not be reported as a verification failure"
 ok "Case6 — refused publication is loud, non-fatal, and still records a plan"
 
+# Only the sync tool's typed exit 9 is an envelope refusal. A crash/DB/tooling
+# failure must preserve its real exit and stop before the allocator records a plan.
+set +e
+PUBLISH_RC=47 run_case 0 0 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 47 ] || die "Case6a — publication failure should preserve exit 47 (got $RC)"
+! grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case6a — allocator ran after an unknown publication failure"
+grep -Fq 'catalog publication FAILED' "$WORK/curl.log" || die "Case6a — publication failure Telegram missing"
+! grep -Fq 'catalog publication REFUSED' "$WORK/curl.log" || die "Case6a — generic failure mislabeled as envelope refusal"
+ok "Case6a — unknown publication failures preserve diagnostics and stop allocation"
+
 # Publication is the rare, shape-driven signal; the nightly guard refusal must not mask it.
 set +e
-PUBLISH_RC=47 run_case 8 0 0 0 0 0 >/dev/null 2>&1
+PUBLISH_RC=9 run_case 8 0 0 0 0 0 >/dev/null 2>&1
 RC=$?
 set -e
 [ "$RC" -eq 9 ] || die "Case6b — publication refusal should outrank the deferred guard refusal (got $RC)"
@@ -278,7 +290,7 @@ ok "Case6b — both deferred signals alert; publication refusal owns the exit co
 
 # An allocator failure is still the most actionable outcome and reports itself.
 set +e
-PUBLISH_RC=47 run_case 0 42 0 0 0 0 >/dev/null 2>&1
+PUBLISH_RC=9 run_case 0 42 0 0 0 0 >/dev/null 2>&1
 RC=$?
 set -e
 [ "$RC" -eq 42 ] || die "Case6c — allocator failure must outrank a refused publication (got $RC)"
