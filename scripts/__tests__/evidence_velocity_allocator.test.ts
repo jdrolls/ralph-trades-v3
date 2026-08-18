@@ -255,6 +255,17 @@ describe('#1099 evidence velocity planner', () => {
     // Guard the guard: a sweep that never exercised the blocked branch proves nothing.
     expect(everBlockedBefore).toBeGreaterThan(50);
   });
+  test('#1556: lane occupancy SQL excludes inactive and real-linked accounts exactly like capacity SQL', async () => {
+    const source = await Bun.file(new URL('../evidence_velocity_allocator.ts', import.meta.url)).text();
+    const compact = source.replace(/\s+/g, ' ');
+    expect(compact).toContain("JOIN sim_accounts csa ON csa.id=cls.sim_account_id AND csa.role='bench' AND csa.is_active=true");
+    expect(compact).toContain("cpfa.sim_account_id=cls.sim_account_id AND cpfa.status IN ('pa_active','funded')");
+    expect(compact).toContain("JOIN sim_accounts osa ON osa.id=ols.sim_account_id AND osa.role='bench' AND osa.is_active=true");
+    expect(compact).toContain("opfa.sim_account_id=ols.sim_account_id AND opfa.status IN ('pa_active','funded')");
+    expect(compact).toContain("nsa.role IS DISTINCT FROM 'bench' OR nsa.is_active IS DISTINCT FROM true");
+    expect(compact).toContain("npfa.sim_account_id=nls.sim_account_id AND npfa.status IN ('pa_active','funded')");
+  });
+
   test('#1555: a duplicated active enrollment freezes as derivation_mismatch, not a miscount', () => {
     // A (winner, sim_account) pair can carry two active forward_test_bench rows —
     // collapsing exactly that is what reconcile's collapse step is for. The seat query

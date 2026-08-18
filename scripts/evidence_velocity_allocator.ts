@@ -100,10 +100,10 @@ export type CatalogTarget = {
    * #1555 — THE definition of "a current lane for this exact target": an enabled
    * `role='bench'` `live_strategies` row, ON A `role='bench'` SIM ACCOUNT, whose
    * (winner_id, sim_account_id) pair carries an ACTIVE (`testing`|`graduated`)
-   * `forward_test_bench` enrollment. The active enrollment is what supplies the
-   * evidence epoch (`ftb.enrolled_at`), so a row without one bears no attributable
-   * evidence; and a seat on an account `availableAccounts` can never hand out is not
-   * this planner's lane at all.
+   * `forward_test_bench` enrollment, on an active account with no pa_active/funded
+   * link. The active enrollment supplies the evidence epoch (`ftb.enrolled_at`), so a
+   * row without one bears no attributable evidence; and a seat `availableAccounts`
+   * can never hand out is not this planner's lane at all.
    *
    * Where the two derivations are and are NOT symmetric — state it exactly, because the
    * whole point of #1555 is that an unstated asymmetry is what fired nightly:
@@ -130,10 +130,11 @@ export type CatalogTarget = {
    */
   occupancy_lanes: number;
   /**
-   * #1555 — enabled bench rows on this target whose sim account is NOT a bench account
-   * (or has no `sim_accounts` row at all). Excluded from both counts above because they
-   * are not this planner's lanes, and counted here so that exclusion can never be the
-   * reason a target looks healthy. Any non-zero value is a ledger divergence.
+   * #1555/#1556 — enabled bench rows on this target whose sim account is unavailable
+   * to the allocator: wrong/missing role, inactive, or linked to pa_active/funded money.
+   * Excluded from both counts above because they are not planner lanes, and counted here
+   * so that exclusion can never make a target look healthy. The legacy field name is
+   * retained for persisted-plan compatibility; any non-zero value is a divergence.
    */
   non_bench_occupancy_lanes: number;
   low_frequency: boolean;
@@ -896,10 +897,11 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
     -- Without it this side counted an enabled bench row with no active enrollment
     -- while the seat side dropped it, and allocateTargets froze the target on the
     -- resulting mismatch every night.
-    -- The sim_accounts.role='bench' scope is the SAME predicate availableAccounts uses
-    -- below. A seat the bench planner could never own is not a bench lane: production
-    -- carries one enabled role='bench' row on a copy_master account that feeds a live
-    -- Tradeify eval, and counting it as occupancy is what made that target look divergent.
+    -- The sim-account scope mirrors every account-eligibility predicate used by
+    -- availableAccounts below: role='bench', active, and no pa_active/funded link.
+    -- A seat the bench planner could never own is not a bench lane. Production carried
+    -- one enabled role='bench' row on a copy_master account feeding a live Tradeify eval;
+    -- inactive and money-linked seats are equally unavailable to the allocator.
     -- Enrollment eligibility is an EXISTS, never a JOIN: a (winner, sim_account) pair
     -- can carry MORE THAN ONE active forward_test_bench row (collapsing exactly those
     -- duplicates is what the refresh_bench.ts reconcile command is for), and a join would
@@ -913,34 +915,39 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
     -- count 1 vs 2 seat rows); this changes the label, not the outcome. Deduplicating
     -- the seat side is reconcile's job, not the planner's.
     COALESCE((SELECT count(*) FROM live_strategies cls JOIN winners cw ON cw.id=cls.winner_id
-      JOIN sim_accounts csa ON csa.id=cls.sim_account_id AND csa.role='bench'
+      JOIN sim_accounts csa ON csa.id=cls.sim_account_id AND csa.role='bench' AND csa.is_active=true
       JOIN archetype_verdicts cav ON cav.archetype_key=cls.archetype_key AND cav.key_schema_version=t.key_schema_version
         AND cav.execution_fingerprint=t.execution_fingerprint AND cav.fingerprint_schema_version=t.fingerprint_schema_version
       WHERE cls.role='bench' AND cls.is_enabled=true AND cls.archetype_key=t.archetype_key
         AND cw.strategy_type_id=t.strategy_type_id AND cw.instrument_id=t.instrument_id
+        AND NOT EXISTS(SELECT 1 FROM prop_farm_accounts cpfa WHERE cpfa.sim_account_id=cls.sim_account_id
+          AND cpfa.status IN ('pa_active','funded'))
         AND EXISTS(SELECT 1 FROM forward_test_bench cftb WHERE cftb.winner_id=cls.winner_id
           AND cftb.sim_account_id=cls.sim_account_id AND cftb.status IN ('testing','graduated'))),0)::int AS current_lanes,
     -- #1555: the identical population WITHOUT the enrollment filter. Keeping the
     -- pre-#1555 count as its own column is what stops the join above from silently
     -- erasing the orphaned-row detection the mismatch used to provide incidentally.
     COALESCE((SELECT count(*) FROM live_strategies ols JOIN winners ow ON ow.id=ols.winner_id
-      JOIN sim_accounts osa ON osa.id=ols.sim_account_id AND osa.role='bench'
+      JOIN sim_accounts osa ON osa.id=ols.sim_account_id AND osa.role='bench' AND osa.is_active=true
       JOIN archetype_verdicts oav ON oav.archetype_key=ols.archetype_key AND oav.key_schema_version=t.key_schema_version
         AND oav.execution_fingerprint=t.execution_fingerprint AND oav.fingerprint_schema_version=t.fingerprint_schema_version
       WHERE ols.role='bench' AND ols.is_enabled=true AND ols.archetype_key=t.archetype_key
-        AND ow.strategy_type_id=t.strategy_type_id AND ow.instrument_id=t.instrument_id),0)::int AS occupancy_lanes,
-    -- #1555: the population the two counts above EXCLUDE — enabled bench rows on a
-    -- sim account this planner can never own. Excluding them from the lane counts is
-    -- correct (they are not lanes), but they must not become invisible: without this
-    -- column the sim-account scope would silently unfreeze a target the pre-#1555 check
-    -- froze, which is precisely the "detector stops firing" failure #1555 forbids.
+        AND ow.strategy_type_id=t.strategy_type_id AND ow.instrument_id=t.instrument_id
+        AND NOT EXISTS(SELECT 1 FROM prop_farm_accounts opfa WHERE opfa.sim_account_id=ols.sim_account_id
+          AND opfa.status IN ('pa_active','funded'))),0)::int AS occupancy_lanes,
+    -- #1555/#1556: the population the two counts above EXCLUDE — enabled bench rows on
+    -- any sim account this planner can never own (wrong/missing role, inactive, or linked
+    -- to pa_active/funded money). Excluding them from lane counts is correct, but they
+    -- must remain visible so an unavailable account can never make a target look healthy.
     COALESCE((SELECT count(*) FROM live_strategies nls JOIN winners nw ON nw.id=nls.winner_id
       LEFT JOIN sim_accounts nsa ON nsa.id=nls.sim_account_id
       JOIN archetype_verdicts nav ON nav.archetype_key=nls.archetype_key AND nav.key_schema_version=t.key_schema_version
         AND nav.execution_fingerprint=t.execution_fingerprint AND nav.fingerprint_schema_version=t.fingerprint_schema_version
       WHERE nls.role='bench' AND nls.is_enabled=true AND nls.archetype_key=t.archetype_key
         AND nw.strategy_type_id=t.strategy_type_id AND nw.instrument_id=t.instrument_id
-        AND (nsa.role IS DISTINCT FROM 'bench')),0)::int AS non_bench_occupancy_lanes
+        AND (nsa.role IS DISTINCT FROM 'bench' OR nsa.is_active IS DISTINCT FROM true
+          OR EXISTS(SELECT 1 FROM prop_farm_accounts npfa WHERE npfa.sim_account_id=nls.sim_account_id
+            AND npfa.status IN ('pa_active','funded')))),0)::int AS non_bench_occupancy_lanes
     FROM archetype_catalog_targets t LEFT JOIN archetype_verdicts av ON av.archetype_key=t.archetype_key
       AND av.key_schema_version=t.key_schema_version AND av.execution_fingerprint=t.execution_fingerprint
       AND av.fingerprint_schema_version=t.fingerprint_schema_version
