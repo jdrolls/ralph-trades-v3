@@ -98,6 +98,8 @@ export type CatalogTarget = {
   near_certified_depth: number;
   current_lanes: number;
   low_frequency: boolean;
+  /** This target's own archetype-verifier row is within the producer freshness window. */
+  verifier_fresh: boolean;
   certificate_current_exact: boolean;
   inherited_same_fingerprint: boolean;
 };
@@ -172,14 +174,53 @@ export async function persistEvidenceVelocityPlan(
 }
 
 const HOUR_MS = 3_600_000;
+/** Small tolerance for producer clock skew; larger future evidence is untrustworthy. */
+const MAX_FUTURE_EVIDENCE_SKEW_MS = 5 * 60_000;
 const legalBlockers: Array<[keyof Candidate['legal'], Blocker]> = [
   ['data', 'blocked_data'], ['edge', 'edge_legality'], ['firm', 'firm_legality'], ['instrument', 'instrument_legality'], ['session', 'session_legality'],
   ['roll', 'roll_legality'], ['stop', 'stop_legality'], ['enrollment', 'enrollment_legality'],
 ];
 
 function ageHours(value: string | null, asOf: string): number | null {
-  if (!value || Number.isNaN(Date.parse(value)) || Number.isNaN(Date.parse(asOf))) return null;
-  return Math.max(0, (Date.parse(asOf) - Date.parse(value)) / HOUR_MS);
+  if (!value) return null;
+  const valueMs = Date.parse(value);
+  const asOfMs = Date.parse(asOf);
+  if (Number.isNaN(valueMs) || Number.isNaN(asOfMs) || valueMs > asOfMs + MAX_FUTURE_EVIDENCE_SKEW_MS) return null;
+  return Math.max(0, (asOfMs - valueMs) / HOUR_MS);
+}
+
+/**
+ * A time-series producer's recency is its MOST RECENT write, not the oldest member
+ * of the population it wrote about. A row the producer has nothing to say about yet
+ * (an unverified catalog target, a seat not rewritten today) is a per-row coverage
+ * fact and must never be reported as producer staleness — collapsing the population
+ * minimum to `null` pinned `archetype_verifier_stale`/`seat_evidence_stale` on every
+ * plan since 2026-07-16 and made the #1099 activation gate unsatisfiable (#1099).
+ *
+ * Fail-closed is preserved at both ends: no timestamps at all (producer never ran)
+ * and any unparseable timestamp both yield `null`, which `assessFreshness` treats as
+ * stale.
+ */
+export function producerAsOf(times: Array<string | null | undefined>): string | null {
+  let newest: string | null = null; let newestMs = Number.NEGATIVE_INFINITY;
+  for (const time of times) {
+    if (time === null || time === undefined || time === '') continue;
+    const timeMs = Date.parse(time);
+    if (Number.isNaN(timeMs)) return null;
+    if (timeMs > newestMs) { newest = time; newestMs = timeMs; }
+  }
+  return newest;
+}
+
+/**
+ * A seat's own evidence age. Previously every seat was hardcoded `fresh: true` and
+ * relied on the (broken) global gate, so once the global gate is measured correctly a
+ * seat with genuinely stale evidence would be diagnosed as if its evidence were current.
+ * This keeps that seat — and only that seat — fail-closed as `blocked_data` (#1099).
+ */
+export function seatEvidenceFresh(evidenceAsOf: string | null | undefined, inputAsOf: string, maxAgeHours: number): boolean {
+  const age = ageHours(evidenceAsOf ?? null, inputAsOf);
+  return age !== null && Number.isFinite(maxAgeHours) && maxAgeHours >= 0 && age <= maxAgeHours;
 }
 
 export function assessFreshness(input: FreshnessInput, inputAsOf: string): Freshness {
@@ -196,7 +237,8 @@ export function assessFreshness(input: FreshnessInput, inputAsOf: string): Fresh
     seat_evidence: input.seat_evidence_as_of,
   })) {
     const age = ageHours(timestamp, inputAsOf);
-    if (age === null || age > input.max_age_hours) blockers.push(`${name}_stale`);
+    // Fail closed: NaN or negative CLI windows previously made `age > max_age_hours` false.
+    if (age === null || !Number.isFinite(input.max_age_hours) || input.max_age_hours < 0 || age > input.max_age_hours) blockers.push(`${name}_stale`);
   }
   // This is producer integrity, not a timestamp gate: a refused retire rolls
   // back selected seats and leaves their enabled bench state untrustworthy.
@@ -348,6 +390,12 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
     for (const target of order) {
       const allocation = allocations.get(target.target_id)!;
       if (laneLedgerDivergent.has(target.target_id)) continue;
+      // Producer recency answers whether the verifier ran at all; each target must
+      // independently prove that its own verdict was written in that fresh run.
+      if (!target.verifier_fresh) {
+        if (lane === 1) allocation.blockers.push('blocked_data');
+        continue;
+      }
       if (target.certificate_current_exact || target.inherited_same_fingerprint) {
         if (lane === 1) allocation.blockers.push(target.inherited_same_fingerprint ? 'inherited_same_fingerprint' : 'certified_exact');
         continue;
@@ -389,7 +437,7 @@ export function allocateTargets(input: PlannerInput, freshness = assessFreshness
       if (capacity === 0) break;
       const allocation = allocations.get(target.target_id)!;
       if (laneLedgerDivergent.has(target.target_id) || !researchSweepTargets.has(target.target_id) || allocation.lanes.length >= 4 ||
-        target.certificate_current_exact || target.inherited_same_fingerprint || !freshness.fresh) continue;
+        !target.verifier_fresh || target.certificate_current_exact || target.inherited_same_fingerprint || !freshness.fresh) continue;
       const chosen = (byTarget.get(target.target_id) ?? [])
         .filter((candidate) => !usedWinners.has(candidate.winner_id) && candidateBlocker(candidate) === null)
         .sort(compareCandidates)[0];
@@ -801,18 +849,21 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
     const edgeMapped = mapped.filter((candidate) => candidate.legal.edge === true);
     const usableVelocity = Math.max(0, ...edgeMapped.map((candidate) => candidate.opportunity_rate));
     const knownLow = edgeMapped.some((candidate) => candidate.low_frequency);
+    const verifierFresh = seatEvidenceFresh(row.verifier_as_of, inputAsOf, maxAgeHours);
     return { target_id: row.target_id, archetype_key: row.archetype_key, fingerprint: row.fingerprint,
       candidate_supply: row.candidate_supply, edge_validated_supply: row.edge_validated_supply, lifecycle_status: row.lifecycle_status,
       catalog_blockers: row.blockers ?? [], pooled_matched: Number(row.pooled_matched ?? 0), certification_threshold: 20,
       opportunity_rate: usableVelocity, edge_health: row.candidate_supply > 0 ? edgeMapped.length / row.candidate_supply : 0,
-      execution_health: row.verifier_as_of && edgeMapped.some((candidate) => candidate.execution_health > 0) ? 1 : 0,
+      execution_health: verifierFresh && edgeMapped.some((candidate) => candidate.execution_health > 0) ? 1 : 0,
       near_certified_depth: Math.max(0, Number(row.verified_seats ?? 0)),
-      current_lanes: Number(row.current_lanes), low_frequency: knownLow,
-      certificate_current_exact: row.certificate_current_exact === true, inherited_same_fingerprint: row.inherited_same_fingerprint === true };
+      current_lanes: Number(row.current_lanes), low_frequency: knownLow, verifier_fresh: verifierFresh,
+      certificate_current_exact: row.certificate_current_exact === true && verifierFresh,
+      inherited_same_fingerprint: row.inherited_same_fingerprint === true };
   });
   const seatRows = await sql<any[]>`SELECT ls.id,ls.winner_id::text,ls.sim_account_id::text,ftb.firm,ct.target_id,ls.archetype_key,ct.execution_fingerprint AS fingerprint,ls.is_enabled AS enabled,
     true AS dedicated,false AS inherited_same_fingerprint,EXISTS(SELECT 1 FROM live_positions lp WHERE lp.live_strategy_id=ls.id AND lp.closed_at IS NULL) AS has_open_position,
-    (av.status='archetype_verified' AND av.lifecycle_status='certified') AS certificate_current_exact,ftb.enrolled_at::text,COALESCE(ls.matched_trades,0)::int matched_trades,
+    (av.status='archetype_verified' AND av.lifecycle_status='certified') AS certificate_current_exact,av.source_run_at::text AS verifier_as_of,
+    ftb.enrolled_at::text,COALESCE(ls.matched_trades,0)::int matched_trades,
     COALESCE(ls.execution_verified_at,ls.updated_at,ftb.enrolled_at)::text AS evidence_as_of,
     ls.execution_status,ls.t0_count::int,
     COALESCE(ls.last_signal_time >= ftb.enrolled_at,false) AS signal_emitted,
@@ -848,9 +899,19 @@ async function loadInput(sql: postgres.Sql, inputAsOf: string, maxAgeHours: numb
     ORDER BY sa.id`;
   const verifierTimes = targetRows.map((target) => target.verifier_as_of);
   const seatTimes = seatRows.map((seat) => seat.evidence_as_of);
-  const verifierAsOf = verifierTimes.some((value) => !value) ? null : [...verifierTimes].sort()[0] ?? null;
-  const seatAsOf = seatTimes.some((value) => !value) ? null : [...seatTimes].sort()[0] ?? null;
-  const seats: Seat[] = seatRows.map((row) => ({ ...row, evidence: { execution_status: row.execution_status, t0_count: row.t0_count, expected_counterfactual_signal: expectedCounterfactualSignal(row.matched, row.unmatched_bt), signal_emitted: row.signal_emitted, expected_gate_blocked: row.expected_gate_blocked, live_orders: row.live_orders, broker_fills: row.broker_fills, nt_fills: row.nt_fills, reconciled_fills: row.reconciled_fills, matched: row.matched, unmatched_bt: row.unmatched_bt, unmatched_live: row.unmatched_live, reason: row.fail_reason, fresh: true } }));
+  const verifierAsOf = producerAsOf(verifierTimes);
+  const seatAsOf = producerAsOf(seatTimes);
+  const seats: Seat[] = seatRows.map((row) => {
+    const verifierFresh = seatEvidenceFresh(row.verifier_as_of, inputAsOf, maxAgeHours);
+    return { ...row, certificate_current_exact: row.certificate_current_exact === true && verifierFresh,
+      evidence: { execution_status: row.execution_status, t0_count: row.t0_count,
+        expected_counterfactual_signal: expectedCounterfactualSignal(row.matched, row.unmatched_bt),
+        signal_emitted: row.signal_emitted, expected_gate_blocked: row.expected_gate_blocked,
+        live_orders: row.live_orders, broker_fills: row.broker_fills, nt_fills: row.nt_fills,
+        reconciled_fills: row.reconciled_fills, matched: row.matched, unmatched_bt: row.unmatched_bt,
+        unmatched_live: row.unmatched_live, reason: row.fail_reason,
+        fresh: verifierFresh && seatEvidenceFresh(row.evidence_as_of, inputAsOf, maxAgeHours) } };
+  });
   return { input_as_of: inputAsOf, freshness: { catalog_as_of: snapshots[0].created_at,
     persisted_catalog_hash: snapshots[0].snapshot_hash, catalog_content_hash: catalogContentHash,
     archetype_verifier_as_of: verifierAsOf, seat_evidence_as_of: seatAsOf,

@@ -1,10 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { allocateTargets, applyCampaignActions, applySelectedCertifiedReleases, assessFreshness, buildPlan, classifyEvidence, classifySeat, expectedCounterfactualSignal, persistEvidenceVelocityPlan, planHash, rollbackCampaignActions, validateExactTargets, type Action, type CampaignDispatchers, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
+import { allocateTargets, applyCampaignActions, applySelectedCertifiedReleases, assessFreshness, buildPlan, classifyEvidence, classifySeat, expectedCounterfactualSignal, persistEvidenceVelocityPlan, planHash, producerAsOf, rollbackCampaignActions, seatEvidenceFresh, validateExactTargets, type Action, type CampaignDispatchers, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
 
 const asOf = '2026-07-17T12:00:00.000Z';
 const evidence: ExecutionEvidence = { execution_status: 'execution_verified', t0_count: 0, expected_counterfactual_signal: true, signal_emitted: true, expected_gate_blocked: false, live_orders: 1, broker_fills: 1, nt_fills: 1, reconciled_fills: 1, matched: 1, unmatched_bt: 0, unmatched_live: 0, reason: null, fresh: true };
 const seat: Seat = { id: 1, winner_id: '00000000-0000-0000-0000-000000000001', sim_account_id: 'a1', target_id: 't1', archetype_key: 'NQ|x', fingerprint: 'fp1', enabled: true, has_open_position: false, certificate_current_exact: false, enrolled_at: '2026-07-10T00:00:00.000Z', matched_trades: 1, evidence };
-function target(id: string, extra: Partial<CatalogTarget> = {}): CatalogTarget { return { target_id: id, archetype_key: `key-${id}`, fingerprint: `fp-${id}`, candidate_supply: 4, edge_validated_supply: 4, lifecycle_status: 'candidate_backed', catalog_blockers: [], pooled_matched: 10, certification_threshold: 20, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, current_lanes: 0, low_frequency: false, certificate_current_exact: false, inherited_same_fingerprint: false, ...extra }; }
+function target(id: string, extra: Partial<CatalogTarget> = {}): CatalogTarget { return { target_id: id, archetype_key: `key-${id}`, fingerprint: `fp-${id}`, candidate_supply: 4, edge_validated_supply: 4, lifecycle_status: 'candidate_backed', catalog_blockers: [], pooled_matched: 10, certification_threshold: 20, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, current_lanes: 0, low_frequency: false, verifier_fresh: true, certificate_current_exact: false, inherited_same_fingerprint: false, ...extra }; }
 function candidate(targetId: string, n: number, extra: Partial<Candidate> = {}): Candidate { return { target_id: targetId, winner_id: `winner-${targetId}-${n}`, empirical_matched_velocity: n, projected_certification_days: 10 - n, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, low_frequency: false, legal: { data: true, edge: true, firm: true, instrument: true, session: true, roll: true, stop: true, enrollment: true }, ...extra }; }
 function accounts(n = 4): string[] { return Array.from({ length: n }, (_, i) => `account-${i + 1}`); }
 function currentSeats(n: number): Seat[] {
@@ -42,6 +42,67 @@ function exactRow(extra: Record<string, unknown> = {}) {
 }
 
 describe('#1099 evidence velocity planner', () => {
+  test('#1099: producer recency uses the latest valid write without mutating its source population', () => {
+    const times = ['2026-07-16T00:00:00.000Z', '2026-07-17T11:00:00.000Z', '2026-07-17T10:00:00.000Z'];
+    const original = [...times];
+    expect(producerAsOf(times)).toBe('2026-07-17T11:00:00.000Z');
+    expect(times).toEqual(original);
+    expect(producerAsOf(['2026-07-17T11:00:00.000Z', null, null, undefined, null])).toBe('2026-07-17T11:00:00.000Z');
+    expect(producerAsOf([])).toBeNull();
+    expect(producerAsOf([null, undefined, ''])).toBeNull();
+    expect(producerAsOf(['2026-07-17T11:00:00.000Z', 'not-a-date'])).toBeNull();
+  });
+  test('#1099: seat evidence freshness is individually fail-closed', () => {
+    expect(seatEvidenceFresh('2026-07-17T11:00:00.000Z', asOf, 2)).toBe(true);
+    expect(seatEvidenceFresh('2026-07-17T09:00:00.000Z', asOf, 2)).toBe(false);
+    expect(seatEvidenceFresh(null, asOf, 2)).toBe(false);
+    expect(seatEvidenceFresh('not-a-date', asOf, 2)).toBe(false);
+    expect(seatEvidenceFresh(asOf, 'not-a-date', 2)).toBe(false);
+    expect(seatEvidenceFresh(asOf, asOf, Number.POSITIVE_INFINITY)).toBe(false);
+    expect(seatEvidenceFresh(asOf, asOf, -1)).toBe(false);
+  });
+  test('#1099: future-dated producer and seat evidence fail closed rather than becoming zero-age', () => {
+    const future = '2099-01-01T00:00:00.000Z';
+    expect(seatEvidenceFresh(future, asOf, 26)).toBe(false);
+    // Exactly five minutes is tolerated for producer clock skew; one millisecond
+    // beyond it is not evidence from this allocator input horizon.
+    expect(seatEvidenceFresh('2026-07-17T12:05:00.000Z', asOf, 26)).toBe(true);
+    expect(seatEvidenceFresh('2026-07-17T12:05:00.001Z', asOf, 26)).toBe(false);
+    expect(assessFreshness({ ...input().freshness, archetype_verifier_as_of: future, seat_evidence_as_of: future }, asOf))
+      .toEqual({ fresh: false, blockers: ['archetype_verifier_stale', 'seat_evidence_stale'] });
+    const plan = buildPlan(input({
+      freshness: { ...input().freshness, archetype_verifier_as_of: future, seat_evidence_as_of: future },
+      seats: [],
+    }));
+    expect(plan.freshness.fresh).toBe(false);
+    expect(plan.target_allocations[0]!.lanes.every((lane) => lane.winner_id === null)).toBe(true);
+  });
+  test('#1099: fresh producer recency does not bless a stale target verifier row', () => {
+    const plan = buildPlan(input({
+      targets: [target('stale', { verifier_fresh: false }), target('fresh')],
+      candidates: [candidate('stale', 1), candidate('fresh', 1)],
+      available_account_ids: accounts(8),
+    }));
+    expect(plan.freshness).toEqual({ fresh: true, blockers: [] });
+    const stale = plan.target_allocations.find((allocation) => allocation.target_id === 'stale')!;
+    const fresh = plan.target_allocations.find((allocation) => allocation.target_id === 'fresh')!;
+    expect(stale.blockers).toContain('blocked_data');
+    expect(stale.lanes.every((lane) => lane.winner_id === null)).toBe(true);
+    expect(fresh.lanes.some((lane) => lane.reason === 'selected')).toBe(true);
+  });
+  test('#1099: fresh producers isolate stale evidence to its individual seat', () => {
+    const seats = [{ ...seat, id: 1, target_id: null, evidence: { ...evidence, fresh: true } },
+      { ...seat, id: 2, target_id: null, winner_id: '00000000-0000-0000-0000-000000000002', evidence: { ...evidence, fresh: false } }];
+    const plan = buildPlan(input({ seats }));
+    expect(plan.freshness).toEqual({ fresh: true, blockers: [] });
+    expect(plan.actions.find((action) => action.live_strategy_id === 1)).toMatchObject({ classification: 'healthy_accruing', disposition: 'keep' });
+    expect(plan.actions.find((action) => action.live_strategy_id === 2)).toMatchObject({ classification: 'blocked_data', disposition: 'blocked' });
+    const degraded = buildPlan(input({ seats, freshness: { ...input().freshness, bench_refresh_degraded: true } }));
+    expect(degraded.actions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ live_strategy_id: 1, classification: 'blocked_data', disposition: 'blocked' }),
+      expect.objectContaining({ live_strategy_id: 2, classification: 'blocked_data', disposition: 'blocked' }),
+    ]));
+  });
   test('classifies all eleven labels in definitive order despite unrelated optional nulls', () => {
     const cases: Array<[SeatClassification, Partial<ExecutionEvidence>]> = [
       ['blocked_data', { fresh: false }],
@@ -418,6 +479,15 @@ describe('#1099 evidence velocity planner', () => {
       campaignAction('bad-replace', 'replace_candidate'), campaignAction('later-release', 'release_certified'),
     ], dispatchers, { mode: 'campaign' })).rejects.toThrow('replace_candidate bad-replace not applied: stale: candidate evidence');
     expect(calls).toEqual(['replace:bad-replace']);
+  });
+  test('#1099: invalid freshness windows fail closed for every age-gated producer', () => {
+    const freshInput = input();
+    expect(assessFreshness({ ...freshInput.freshness, max_age_hours: Number.NaN }, asOf))
+      .toEqual({ fresh: false, blockers: ['archetype_verifier_stale', 'seat_evidence_stale'] });
+    expect(assessFreshness({ ...freshInput.freshness, max_age_hours: -1 }, asOf))
+      .toEqual({ fresh: false, blockers: ['archetype_verifier_stale', 'seat_evidence_stale'] });
+    expect(assessFreshness({ ...freshInput.freshness, max_age_hours: 26 }, asOf))
+      .toEqual({ fresh: true, blockers: [] });
   });
   test('rolls back supplied keys in order and accepts only explicit idempotency', async () => {
     const calls: string[] = [];
