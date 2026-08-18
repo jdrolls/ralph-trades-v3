@@ -64,7 +64,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION = "v2026-08-14-issue1590-ibkr-provider-owner";
+        private const string ADDON_VERSION = "v2026-08-17-issue1592-ibkr-quote-certification";
         // Set locally to RALPH_NT_WEBHOOK_TOKEN before deploying this AddOn.
         private const string AUTH_TOKEN       = "REPLACE_WITH_RALPH_NT_WEBHOOK_TOKEN";
         private const string HEARTBEAT_PRIMARY  = "http://ralph-live:8900/tick_heartbeat";
@@ -103,8 +103,16 @@ namespace NinjaTrader.NinjaScript.AddOns
         // Per-instrument (FullName) tick liveness state.
         private class TickState
         {
-            public DateTime LastTickUtc;   // the tick's OWN feed time (frozen-feed signal)
+            public DateTime LastTickUtc;   // the Last tick's OWN feed time (frozen-feed signal)
             public long CountSinceHeartbeat;
+
+            // Quote evidence is deliberately independent from Last. Thin contracts
+            // can have an old Last while their two-sided market remains current.
+            public double Bid;
+            public double Ask;
+            public DateTime BidUtc;
+            public DateTime AskUtc;
+            public long QuoteCountSinceHeartbeat;
         }
         private readonly Dictionary<string, TickState> _ticks =
             new Dictionary<string, TickState>(StringComparer.OrdinalIgnoreCase);
@@ -323,16 +331,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             try
             {
-                // Only trade ticks (Last) move the liveness clock. Bid/Ask churn can
-                // continue on a stale feed; a printed trade is the true liveness proof.
-                if (e.MarketDataType != MarketDataType.Last) return;
-
                 string full = e.Instrument?.FullName;
                 if (string.IsNullOrEmpty(full)) return;
 
-                // The tick's OWN feed time (NT clock = UTC, per RalphFillsExporter).
-                // Using the tick time (not arrival time) catches a feed that replays
-                // a stale tick — arrival advances but the tick time stays frozen.
+                // The event's OWN feed time (NT clock = UTC, per RalphFillsExporter).
+                // Using feed time rather than arrival time catches replayed stale data.
                 DateTime tickUtc = DateTime.SpecifyKind(e.Time, DateTimeKind.Utc);
 
                 lock (_tickLock)
@@ -342,10 +345,33 @@ namespace NinjaTrader.NinjaScript.AddOns
                         st = new TickState();
                         _ticks[full] = st;
                     }
-                    // Monotonic: never move the clock backward on an out-of-order tick.
-                    if (tickUtc > st.LastTickUtc)
-                        st.LastTickUtc = tickUtc;
-                    st.CountSinceHeartbeat += 1;
+
+                    // Last remains the sole liveness clock. Bid/Ask must never
+                    // advance it: quote churn can continue while trades are frozen.
+                    if (e.MarketDataType == MarketDataType.Last)
+                    {
+                        if (tickUtc > st.LastTickUtc)
+                            st.LastTickUtc = tickUtc;
+                        st.CountSinceHeartbeat += 1;
+                    }
+                    else if (e.MarketDataType == MarketDataType.Bid)
+                    {
+                        if (IsPositiveFinite(e.Price) && tickUtc >= st.BidUtc)
+                        {
+                            st.Bid = e.Price;
+                            st.BidUtc = tickUtc;
+                            st.QuoteCountSinceHeartbeat += 1;
+                        }
+                    }
+                    else if (e.MarketDataType == MarketDataType.Ask)
+                    {
+                        if (IsPositiveFinite(e.Price) && tickUtc >= st.AskUtc)
+                        {
+                            st.Ask = e.Price;
+                            st.AskUtc = tickUtc;
+                            st.QuoteCountSinceHeartbeat += 1;
+                        }
+                    }
                 }
             }
             catch (Exception ex)
@@ -356,6 +382,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
 
         // ── Heartbeat push (runs on timer thread) ─────────────────────────────
+
+        private static bool IsPositiveFinite(double value)
+        {
+            return value > 0.0 && !double.IsNaN(value) && !double.IsInfinity(value);
+        }
 
         private void SafeFireHeartbeats()
         {
@@ -376,10 +407,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                         kv.Key,
                         new TickState
                         {
-                            LastTickUtc          = kv.Value.LastTickUtc,
-                            CountSinceHeartbeat  = kv.Value.CountSinceHeartbeat,
+                            LastTickUtc           = kv.Value.LastTickUtc,
+                            CountSinceHeartbeat   = kv.Value.CountSinceHeartbeat,
+                            Bid                   = kv.Value.Bid,
+                            Ask                   = kv.Value.Ask,
+                            BidUtc                = kv.Value.BidUtc,
+                            AskUtc                = kv.Value.AskUtc,
+                            QuoteCountSinceHeartbeat = kv.Value.QuoteCountSinceHeartbeat,
                         }));
-                    kv.Value.CountSinceHeartbeat = 0;  // reset window count
+                    kv.Value.CountSinceHeartbeat = 0;       // reset Last window count
+                    kv.Value.QuoteCountSinceHeartbeat = 0;  // reset quote window count
                 }
             }
 
@@ -409,14 +446,30 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // so heartbeat evidence identifies the data source (IBKR,
                 // Rithmic, Provider31, etc.) rather than generic "nt_marketdata".
                 string provider = ResolveProvider(full);
+                bool quoteSnapshotOk =
+                    IsPositiveFinite(st.Bid) &&
+                    IsPositiveFinite(st.Ask) &&
+                    st.Bid <= st.Ask &&
+                    st.BidUtc != DateTime.MinValue &&
+                    st.AskUtc != DateTime.MinValue;
+                string bidIso = st.BidUtc == DateTime.MinValue ? null :
+                    DateTime.SpecifyKind(st.BidUtc, DateTimeKind.Utc).ToString("o", CultureInfo.InvariantCulture);
+                string askIso = st.AskUtc == DateTime.MinValue ? null :
+                    DateTime.SpecifyKind(st.AskUtc, DateTimeKind.Utc).ToString("o", CultureInfo.InvariantCulture);
 
                 var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
                 {
-                    ["instrument"]    = full,
-                    ["last_tick_utc"] = lastTickIso,
-                    ["tick_count"]    = st.CountSinceHeartbeat,
-                    ["source"]        = "nt_marketdata",
-                    ["provider"]      = provider,
+                    ["instrument"]       = full,
+                    ["last_tick_utc"]    = lastTickIso,
+                    ["tick_count"]       = st.CountSinceHeartbeat,
+                    ["bid"]              = IsPositiveFinite(st.Bid) ? (object)st.Bid : null,
+                    ["ask"]              = IsPositiveFinite(st.Ask) ? (object)st.Ask : null,
+                    ["bid_utc"]          = bidIso,
+                    ["ask_utc"]          = askIso,
+                    ["quote_count"]      = st.QuoteCountSinceHeartbeat,
+                    ["quote_snapshot_ok"] = quoteSnapshotOk,
+                    ["source"]           = "nt_marketdata",
+                    ["provider"]         = provider,
                 });
 
                 long startMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
