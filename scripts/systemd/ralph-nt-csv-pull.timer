@@ -1,0 +1,17 @@
+[Unit]
+Description=Ralph NT Grid CSV direct-pull timer (#1560) — land the day's Grid CSV on the audit host before the audit reads it
+
+[Timer]
+# The NT exporter writes the Grid CSV at ~14:05 MT (15:05 CT). The post-market audit
+# reads it at 15:05 MT, and the PostMarketCheck orchestrator rechecks ~16:00 MT.
+# 14:20 is the primary run; 14:50 covers a late export; 15:50 re-arms the layer for
+# the orchestrator recheck if the earlier runs found nothing upstream. Every run is
+# idempotent (already-present is a no-op), so the retries are free.
+# DST-aware via the America/Denver suffix (systemd >= 252).
+OnCalendar=Mon..Fri *-*-* 14:20:00 America/Denver
+OnCalendar=Mon..Fri *-*-* 14:50:00 America/Denver
+OnCalendar=Mon..Fri *-*-* 15:50:00 America/Denver
+Persistent=true
+
+[Install]
+WantedBy=timers.target

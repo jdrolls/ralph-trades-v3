@@ -1,9 +1,22 @@
-# NT Grid CSV Bridge (Mac → ralph-live)
+# NT Grid CSV Delivery (nt-windows → ralph-live)
 
 **Purpose:** deliver the daily NinjaTrader Grid CSV to the host where the post-market
 audit reads it, so the audit's **NT CSV cross-reference** (second attestation layer)
 can run. Fixes issue [#824](https://github.com/jdrolls/ralph-trades-v3/issues/824) and
 its daily recurrences (#861, #887).
+
+**There are two independent delivery paths to the same destination directory.** Both
+are idempotent; either one alone satisfies the audit.
+
+| Path | Runs on | Depends on | Unit |
+|---|---|---|---|
+| **A — direct pull** (#1560) | ralph-live | SSH to `nt-windows` only | `ralph-nt-csv-pull.timer`, Mon–Fri 14:20/14:50/15:50 MT |
+| **B — Mac bridge** (#824) | Mac | Syncthing (Windows→Mac) **and** the Mac being awake | launchd `com.ralph.nt-grid-rsync-to-dora` |
+
+Path B was the original and remained the only one until 2026-08-10. Every hop it
+depends on has failed in production at least once — see "Why path A exists" below.
+Path A is the one to reach for when diagnosing a missing CSV, because it has the
+shortest dependency chain.
 
 ## The pipeline
 
@@ -73,6 +86,56 @@ A launchd job `com.ralph.nt-grid-rsync-to-dora` already existed, but:
   a backstop if a watch event is missed. The job writes only to ralph-live, not the
   watched directory, so this does not create a feedback loop.
 
+## Why path A exists (the direct pull, issue #1560)
+
+Path B routes a money-path attestation layer through a laptop, and every hop in it has
+failed in production:
+
+| Date | Issue | Hop that failed |
+|---|---|---|
+| 2026-07-01 | #824 | bridge rsync'd to the stale pre-split `/home/administrator` path |
+| 2026-07-06 | #932 | launchd invoked the non-executable script (`Permission denied`, rc=126) |
+| 2026-07-10 | #976 | NinjaTrader itself was down (producer, not transport) |
+| 2026-08-04 | #1433 | Mac slept through the calendar run; CSV arrived 54s after it |
+| 2026-08-10 | #1560 | **Syncthing Windows→Mac stalled** — link CONNECTED, `needItems=2`, `needBytes=224267` two hours after the export; the Mac never received the CSV, so the bridge correctly shipped a set that did not contain it |
+
+The #1560 shape is the one that motivated path A: hops 1 and 2 were clean, the copy
+task exited 0, the launchd bridge fired on time at 14:30 MT and reported success — and
+the CSV still never reached the audit host, because the one hop nobody was watching
+had silently stopped moving bytes. No amount of hardening on the Mac side detects that
+from ralph-live.
+
+`scripts/pull_nt_csv_from_windows.sh` runs **on ralph-live** and fetches the day's CSV
+straight from the Windows host over the SSH access ralph-live already has (the same
+access `copier_coverage_reconcile.py` uses for `CopyTrading.xml`). It prefers hop1
+(`C:/backtests`, the exporter's own output) and falls back to hop2, so it depends on
+neither the copy task, nor Syncthing, nor the Mac.
+
+```bash
+# On ralph-live. Date defaults to today on the NT host's clock (America/Chicago).
+bash ~/live/ralph-trades-v3/scripts/pull_nt_csv_from_windows.sh [YYYY-MM-DD]
+# → exactly one verdict line:
+#   NT_CSV_PULL=pulled|already-present|absent-upstream
+```
+
+Contract:
+
+- **Idempotent** — a byte-identical local copy is a no-op (`already-present`, no SCP).
+- **`absent-upstream` is exit 0, not an alert.** A weekend, holiday, or dead NT means
+  there is genuinely nothing to pull; the post-market audit already files its own
+  audit-degraded issue for a real miss, and a second alert would just duplicate it.
+- **Fails loud** (exit 1 + CRITICAL Telegram through `notify.sh`) on an unreachable or
+  garbled Windows probe, a failed SCP, or a size mismatch. A probe that returns 0
+  without the `NTPULL_OK` sentinel is a transport failure, never a quiet "no files" —
+  that fail-open is exactly how a broken path masquerades as a quiet week.
+- **Verifies the effect**: the landed byte count must equal the size the Windows
+  listing reported, and the file is staged under a `.part` name so a racing audit can
+  never read a partial CSV.
+
+Harness: `bash scripts/__tests__/pull_nt_csv_from_windows.test.sh` (8 control-flow
+cases, no network) and `bash scripts/__tests__/nt_csv_pull_unit_deployable.test.sh`
+(manifest + smoke-audit ownership, so the timer cannot merge and sit dark).
+
 ### 2026-08-04 late-arrival incident
 
 The Mac slept through the normal schedule. launchd ran the deferred bridge at
@@ -81,7 +144,21 @@ single calendar run correctly shipped what existed, then never ran again that da
 the audit remained degraded until manual recovery roughly 13 hours later. `WatchPaths`
 removes this late-arrival race while the calendar trigger remains the safety floor.
 
-## Deploy (Mac)
+## Deploy path A (ralph-live)
+
+Autodeploy installs and enables the unit from `scripts/systemd/` once the manifest row
+exists. To do it by hand or to verify:
+
+```bash
+ssh ralph-live "cd ~/live/ralph-trades-v3 && git pull --ff-only origin main"
+ssh ralph-live "install -m 644 ~/live/ralph-trades-v3/scripts/systemd/ralph-nt-csv-pull.{service,timer} ~/.config/systemd/user/ \
+  && systemctl --user daemon-reload && systemctl --user enable --now ralph-nt-csv-pull.timer"
+ssh ralph-live "systemctl --user list-timers ralph-nt-csv-pull --all"
+# One-shot backfill for a date:
+ssh ralph-live "bash ~/live/ralph-trades-v3/scripts/pull_nt_csv_from_windows.sh 2026-08-10"
+```
+
+## Deploy path B (Mac)
 
 ```bash
 cd ~/live/ralph-trades-v3 && git pull --ff-only origin main
@@ -105,6 +182,12 @@ ssh dora "bash ~/live/ralph-trades-v3/scripts/run_nt_csv_recheck.sh $(date -u +%
 
 The CSV must cross these exact hops for a target date. The probe looks at the date
 embedded in `NinjaTrader Grid YYYY-MM-DD *.csv`; it never uses file mtimes.
+
+Hops 3 and 4 belong to **path B only**. Since #1560 a `hop3:syncthing-mac` or
+`hop4:ralph-live-bridge` verdict no longer implies the audit is degraded — check
+whether path A already landed the file on ralph-live before treating either as the
+cause. A `hop1`/`hop2` verdict still means no upstream export exists and neither path
+can deliver.
 
 1. `C:\backtests\` on `nt-windows` — `hop1:windows-export` means the NT exporter did not produce the day's Grid CSV.
 2. `%USERPROFILE%\Documents\backtests` on `nt-windows` — `hop2:windows-copy-task` means `CopyDailyNTGridCsv` did not copy it into Syncthing's watched folder.

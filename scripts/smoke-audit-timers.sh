@@ -186,6 +186,7 @@ else # live
         ralph-copier-coverage-reconcile # (#1380) read-only copier XML + money-path policy coverage reconcile
         ralph-nt-addon-parity # (#1534) read-only NinjaScript source hash + git ref read over ssh; never writes to nt-windows, places no orders, pauses no engine
         ralph-copy-trade-silent # (#1380) read-only zero-fill copy-trade follower watchdog
+        ralph-nt-csv-pull # (#1560) read-only nt-windows listing + one SCP into the audit's CSV dir; no orders, IBKR gateway, or engine pause
         ralph-winner-reeval ralph-live-eval ralph-canary-live-strategies
         ralph-post-market-audit # (#821) money-path post-market audit, co-located on ralph-live
         ralph-schema-snapshot-refresh # (#263, #1303) read-only psql aggregate + file diff + at most three Telegram POSTs; no orders, IBKR gateway, or engine pause

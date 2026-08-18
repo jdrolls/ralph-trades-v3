@@ -32,6 +32,7 @@ ralph-dark-follower-liveness.timer	live	connected dark-follower copier liveness 
 ralph-copier-coverage-reconcile.timer	live	hourly copier-tab coverage + firm-policy reconcile against CopyTrading.xml on nt-windows (#1380)
 ralph-nt-addon-parity.timer	live	daily read-only NinjaScript deploy-drift check of nt-windows AddOns against origin/main, 11:30 UTC (#1534)
 ralph-copy-trade-silent.timer	live	daily zero-fill copy-trade follower watchdog, 12:45 UTC (#327, scheduled by #1380)
+ralph-nt-csv-pull.timer	live	direct nt-windows→ralph-live Grid CSV pull for the audit's NT cross-reference, Mon-Fri 14:20/14:50/15:50 MT; second path independent of Syncthing and the Mac (#1560)
 ralph-overnight-follower-heartbeat.timer	live	P3-E overnight follower-propagation heartbeat pager, enabled on ralph-live (#645)
 ralph-ft-funnel.timer	discovery	daily FT funnel surface; ran on ralph-discovery through 2026-07-23 then went dark with the timer disabled (#489)
 ralph-campaign-reverse-checks.timer	discovery	daily independent campaign reverse checks incl. producer/controller freshness, 15:00 UTC (#1100)
