@@ -7,8 +7,9 @@
  * releases only, and campaign dispatches releases, replacements, and verified
  * repair-ledger records. Rollback is the inverse path for applied actions.
  */
+import { randomUUID } from 'node:crypto';
 import postgres from 'postgres';
-import { assertPlannerModeActivated, loadActivationStates } from './campaign_activation_controls.ts';
+import { acquireCampaignControllerRun, assertPlannerModeActivated, loadActivationStates, type CampaignControllerRunLease } from './campaign_activation_controls.ts';
 
 export const SEAT_CLASSIFICATIONS = [
   'no_counterfactual_signal', 'signal_not_emitted', 'expected_gate_block',
@@ -1103,6 +1104,7 @@ async function main(): Promise<void> {
   if (apply && mode === 'observe') throw new Error('--apply requires --mode bounded_write|campaign');
   const url = process.env.DATABASE_URL; if (!url) throw new Error('DATABASE_URL is required');
   const sql = postgres(url, { max: 1 });
+  let controllerLease: CampaignControllerRunLease | null = null;
   try {
     if (rollbackKeys.length) {
       let rollbackTx: postgres.TransactionSql | null = null;
@@ -1120,11 +1122,14 @@ async function main(): Promise<void> {
       process.stdout.write(JSON.stringify({ plan_id: existingPlanId, outcomes }, null, 2) + '\n');
       return;
     }
-    // #1240: the planner's write scope is one leg of the #1100 activation-control
-    // registry, so a mode is usable only while its stage is explicitly armed. The
-    // rollback path above is deliberately NOT gated — reversing an applied action
-    // must stay available after its stage has been disarmed. Missing registry rows
-    // throw rather than defaulting to armed; apply the migration before this code.
+    // #1240: a write run acquires its database lease BEFORE reading the registry.
+    // Activation pauses then either precede this run or wait/refuse while it is live;
+    // they cannot slip between the stage check and the first applied action.
+    if (apply) controllerLease = await acquireCampaignControllerRun(
+      sql, mode, `evidence_velocity_allocator:${inputAsOf}:${randomUUID()}`,
+    );
+    // The rollback path above is deliberately NOT gated — reducing authority and
+    // reversing applied actions must remain possible after a stage is disarmed.
     assertPlannerModeActivated(await loadActivationStates(sql), mode);
     const plan = buildPlan(await loadInput(sql, inputAsOf!, maxAgeHours, catalogContentHash, benchRefreshDegraded)); const hash = planHash(plan);
     // #1099: degrading a divergent target keeps the read-only plan flowing, but a
@@ -1138,6 +1143,7 @@ async function main(): Promise<void> {
     if (apply && expectedHash !== hash) throw new Error('--plan-hash does not match generated plan');
     let planId: number | null = null;
     if (record) planId = await sql.begin((tx) => persistEvidenceVelocityPlan(tx, hash, mode, plan));
+    if (apply && planId !== null) await controllerLease!.bindPlan(planId);
     const outcomes: CampaignOutcome[] = [];
     if (apply && planId !== null) outcomes.push(...await applyCampaignActions(
       plan.actions,
@@ -1162,6 +1168,9 @@ async function main(): Promise<void> {
       { mode, repairs, maxApply, fresh: plan.freshness.fresh },
     ));
     process.stdout.write(JSON.stringify({ plan_id: planId, plan_hash: hash, plan, outcomes }, null, 2) + '\n');
-  } finally { await sql.end({ timeout: 5 }); }
+  } finally {
+    try { if (controllerLease) await controllerLease.release(); }
+    finally { await sql.end({ timeout: 5 }); }
+  }
 }
 if (import.meta.main) main().catch((error: Error) => { console.error(`evidence_velocity_allocator: ${error.message}`); process.exit(1); });

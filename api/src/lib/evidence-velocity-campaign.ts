@@ -125,6 +125,8 @@ export function activationDrillProjection(input: CampaignInput, now: Date, armed
   if (outcome === 'failed_unreverted') return { present: true, outcome, finished_at, age_days: null, fresh: false, proven_stage: 0, ok: false, reason: 'drill_unreverted' };
   if (outcome !== 'passed') return { present: true, outcome, finished_at, age_days: null, fresh: false, proven_stage: 0, ok: false, reason: 'drill_last_run_failed' };
   const finished = asDate(finished_at);
+  const drilledMode = nullableString(receipt.drilled_mode);
+  const expectedStage = drilledMode === null ? 0 : CAMPAIGN_ACTIVATION_STAGES.indexOf(drilledMode as any) + 1;
   const proven_stage = Number.isInteger(Number(receipt.drilled_stage)) && Number(receipt.drilled_stage) >= 1 && Number(receipt.drilled_stage) <= 10
     ? Number(receipt.drilled_stage) : 0;
   if (!finished || proven_stage === 0) return { present: true, outcome, finished_at, age_days: null, fresh: false, proven_stage, ok: false, reason: 'drill_receipt_unparseable' };
@@ -133,24 +135,66 @@ export function activationDrillProjection(input: CampaignInput, now: Date, armed
     return { present: true, outcome, finished_at, age_days, fresh: false, proven_stage, ok: false, reason: 'drill_finished_at_in_future' };
   }
   if (age_days > DRILL_MAX_AGE_DAYS) return { present: true, outcome, finished_at, age_days, fresh: false, proven_stage, ok: false, reason: 'drill_receipt_stale' };
+  if (expectedStage === 0 || proven_stage !== expectedStage) {
+    return { present: true, outcome, finished_at, age_days, fresh: true, proven_stage, ok: false,
+      reason: 'drill_mode_stage_mismatch', drilled_mode: drilledMode, expected_stage: expectedStage };
+  }
   if (proven_stage < armedStage) return { present: true, outcome, finished_at, age_days, fresh: true, proven_stage, ok: false, reason: 'drill_proof_below_armed_stage' };
-  // Older receipts assert only registry reversibility; read the evidence ledger, never a producer-asserted version.
   const steps = receipt.steps;
-  // Covers absent, duplicated, and failed required steps.
-  const unproven_steps = !Array.isArray(steps) || steps.length === 0 ? [...REQUIRED_DRILL_STEP_IDS] : REQUIRED_DRILL_STEP_IDS.filter((id) => {
+  // A boolean authored by the producer is not proof. Every required step must be
+  // unique, successful, and carry a non-empty evidence object.
+  const unproven_steps: string[] = !Array.isArray(steps) ? [...REQUIRED_DRILL_STEP_IDS] : REQUIRED_DRILL_STEP_IDS.filter((id) => {
     const matching = steps.filter((entry: unknown) => record(entry)?.id === id);
-    return matching.length !== 1 || record(matching[0])?.ok !== true;
+    const evidence = record(record(matching[0])?.evidence);
+    return matching.length !== 1 || record(matching[0])?.ok !== true || !evidence || Object.keys(evidence).length === 0;
   }).sort();
+  if (Array.isArray(steps) && steps.length !== REQUIRED_DRILL_STEP_IDS.length && unproven_steps.length === 0) {
+    unproven_steps.push('unexpected_step_count');
+  }
   if (unproven_steps.length) return { present: true, outcome, finished_at, age_days, fresh: true, proven_stage, ok: false, reason: 'drill_proof_missing_capability_steps', unproven_steps };
-  // The DB CHECK already requires these links for a passed receipt; repeat it at the
-  // read boundary so malformed or legacy data cannot satisfy the blocking SLO.
+
   const enable_transition_id = receipt.enable_transition_id;
   const rollback_transition_id = receipt.rollback_transition_id;
   const enableId = positiveSafeInteger(enable_transition_id);
   const rollbackId = positiveSafeInteger(rollback_transition_id);
-  if (enableId === null || rollbackId === null || enableId === rollbackId) {
+  const startedAt = asDate(receipt.started_at);
+  const enableAt = asDate(receipt.enable_transitioned_at);
+  const rollbackAt = asDate(receipt.rollback_transitioned_at);
+  const transitionLinked = enableId !== null && rollbackId !== null && enableId !== rollbackId
+    && startedAt !== null && enableAt !== null && rollbackAt !== null
+    && enableAt.getTime() >= startedAt.getTime() && rollbackAt.getTime() >= enableAt.getTime()
+    && rollbackAt.getTime() <= finished.getTime()
+    && nullableString(receipt.enable_transition_mode) === drilledMode
+    && receipt.enable_previous_enabled === false && receipt.enable_new_enabled === true
+    && nullableString(receipt.enable_transition_actor) === nullableString(receipt.actor)
+    && nullableString(receipt.rollback_transition_mode) === drilledMode
+    && receipt.rollback_previous_enabled === true && receipt.rollback_new_enabled === false
+    && nullableString(receipt.rollback_transition_actor) === nullableString(receipt.actor)
+    && positiveSafeInteger(receipt.rollback_rolled_back_from) === enableId;
+  if (!transitionLinked) {
     return { present: true, outcome, finished_at, age_days, fresh: true, proven_stage, ok: false,
       reason: 'drill_receipt_missing_transition_link', enable_transition_id, rollback_transition_id };
+  }
+
+  const canary = record(receipt.canary_evidence);
+  const canaryRunAt = asDate(canary?.run_at);
+  const canaryAgeHours = canaryRunAt ? (now.getTime() - canaryRunAt.getTime()) / 3_600_000 : null;
+  const canaryChecks = Array.isArray(canary?.checks)
+    ? canary.checks.map(record).filter((entry) => entry?.id === 'canary_expected_commit_and_canary_first_verified') : [];
+  const canaryCheck = canaryChecks[0] ?? null;
+  const canaryProof = record(canaryCheck?.evidence);
+  const canarySubchecks = Array.isArray(canaryProof?.checks) ? canaryProof.checks.map(record) : [];
+  const canaryReasons = Array.isArray(canaryProof?.reasons) ? canaryProof.reasons : null;
+  const canaryProven = canary?.status === 'healthy' && canaryAgeHours !== null
+    && canaryAgeHours >= -(MAX_CLOCK_SKEW_MS / 3_600_000) && canaryAgeHours <= MAX_FRESHNESS_HOURS
+    && canaryChecks.length === 1 && canaryCheck?.ok === true && canaryCheck?.blocking === true
+    && canaryProof?.result === 'pass' && !!nullableString(canaryProof?.feature_name)?.trim()
+    && /^[0-9a-f]{7,64}$/.test(nullableString(canaryProof?.expected_commit) ?? '')
+    && !!nullableString(canaryProof?.affected_path)?.trim() && canarySubchecks.length > 0
+    && canarySubchecks.every((entry) => entry?.ok === true) && canaryReasons?.length === 0;
+  if (!canaryProven) {
+    return { present: true, outcome, finished_at, age_days, fresh: true, proven_stage, ok: false,
+      reason: 'drill_canary_execution_unproven', canary_evidence_id: canary?.id ?? null };
   }
   return { present: true, outcome, finished_at, age_days, fresh: true, proven_stage, ok: true, reason: 'ok' };
 }
