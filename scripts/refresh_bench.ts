@@ -886,6 +886,26 @@ export class RealAccountLinkError extends Error {
   }
 }
 
+export type BenchAccountEligibilityAnomaly = {
+  winner_id: string;
+  sim_account_id: number;
+  sim_account_role: string | null;
+  sim_account_active: boolean | null;
+  has_real_prop_link: boolean;
+};
+
+/** A planned bench disable lost account eligibility before the guarded writer ran. */
+export class BenchAccountEligibilityError extends Error {
+  constructor(public readonly anomalies: BenchAccountEligibilityAnomaly[]) {
+    super(
+      `bench disable refused: ${anomalies.map((row) =>
+        `winner=${row.winner_id} seat=${row.sim_account_id} role=${row.sim_account_role ?? '(missing)'} ` +
+        `active=${row.sim_account_active === true} real_link=${row.has_real_prop_link}`).join('; ')}`,
+    );
+    this.name = 'BenchAccountEligibilityError';
+  }
+}
+
 class LookAheadLeakageError extends Error {
   constructor(public readonly winnerId: string, public readonly backtestEnd: string) {
     super(`Winner ${winnerId} backtest_end ${backtestEnd} falls inside last-14-day training window; refusing to enroll.`);
@@ -1458,7 +1478,8 @@ async function makeClient(): Promise<Sql> {
  */
 export function pushRowError(summary: RefreshSummary, context: string, e: unknown): void {
   const err = e as Error;
-  if (err instanceof MassDisableGuardError || err instanceof RealAccountLinkError) {
+  if (err instanceof MassDisableGuardError || err instanceof RealAccountLinkError ||
+      err instanceof BenchAccountEligibilityError) {
     // Safety-guard refusal — no write executed; drives exit 8 / Telegram without
     // suppressing downstream read-only work.
     summary.guardRefusals.push(`${context}: ${err.message}`);
@@ -1652,7 +1673,7 @@ export function classifyPairOutcomes(
   return { disabledPairs, skipped };
 }
 
-async function disableBenchLiveStrategyPairs(
+export async function disableBenchLiveStrategyPairs(
   sql: Sql,
   pairs: BenchLiveStrategyPair[],
   opts: CliOptions,
@@ -1664,6 +1685,8 @@ async function disableBenchLiveStrategyPairs(
   const winnerIds = pairs.map((p) => p.winner_id);
   const simAccountIds = pairs.map((p) => p.sim_account_id);
 
+  // This read sizes the blast-radius guard and powers dry-run output. It is NOT the
+  // write authority: the UPDATE below repeats every predicate after locking account rows.
   const candidates = await sql<{ id: number; winner_id: string; sim_account_id: number }[]>`
     WITH pair_scope AS (
       SELECT *
@@ -1674,9 +1697,18 @@ async function disableBenchLiveStrategyPairs(
     JOIN pair_scope p
       ON p.winner_id = ls.winner_id
      AND p.sim_account_id = ls.sim_account_id
+    JOIN sim_accounts sa
+      ON sa.id = ls.sim_account_id
+     AND sa.role = 'bench'
+     AND sa.is_active = true
     WHERE ls.role = 'bench'
       AND ls.is_enabled = true
       AND ls.verification_pin = false
+      AND NOT EXISTS (
+            SELECT 1 FROM prop_farm_accounts pfa
+             WHERE pfa.sim_account_id = ls.sim_account_id
+               AND pfa.status IN ('pa_active','funded')
+          )
       AND NOT EXISTS (
             SELECT 1 FROM live_positions lp
              WHERE lp.live_strategy_id = ls.id
@@ -1684,7 +1716,9 @@ async function disableBenchLiveStrategyPairs(
           )
   `;
 
-  const withOpenPosition = await sql<{ winner_id: string; sim_account_id: number }[]>`
+  const openPositions = async (): Promise<Array<{ winner_id: string; sim_account_id: number }>> => sql<{
+    winner_id: string; sim_account_id: number;
+  }[]>`
     WITH pair_scope AS (
       SELECT *
       FROM unnest(${winnerIds}::uuid[], ${simAccountIds}::int[]) AS p(winner_id, sim_account_id)
@@ -1701,18 +1735,14 @@ async function disableBenchLiveStrategyPairs(
       AND lp.closed_at IS NULL
   `;
 
-  const eligibleKeys = new Set(candidates.map((c) => `${c.winner_id}:${c.sim_account_id}`));
-  const openPositionKeys = new Set(withOpenPosition.map((r) => `${r.winner_id}:${r.sim_account_id}`));
-  const { disabledPairs, skipped } = classifyPairOutcomes(pairs, eligibleKeys, openPositionKeys);
-
   const ids = candidates.map((c) => c.id);
   assertDisableCountWithinThreshold(ids.length, opts);
 
-  if (ids.length === 0) {
-    return { disabled: 0, disabledPairs: [], skipped };
-  }
-
   if (opts.dryRun) {
+    const withOpenPosition = await openPositions();
+    const eligibleKeys = new Set(candidates.map((c) => `${c.winner_id}:${c.sim_account_id}`));
+    const openPositionKeys = new Set(withOpenPosition.map((r) => `${r.winner_id}:${r.sim_account_id}`));
+    const { disabledPairs, skipped } = classifyPairOutcomes(pairs, eligibleKeys, openPositionKeys);
     emitDrySql(opts, 'DISABLE bench live_strategies (scoped role=bench + winner/seat pairs)', {
       pairs,
       live_strategy_ids: ids,
@@ -1722,15 +1752,93 @@ async function disableBenchLiveStrategyPairs(
     return { disabled: ids.length, disabledPairs, skipped };
   }
 
+  // All callers execute this helper inside the same transaction as their paired bench
+  // mutation. Lock both account owners: the sim-account lock serializes role/activity
+  // changes and (through the FK) new prop-account inserts; the prop-account lock prevents
+  // an existing eval row from becoming pa_active/funded between the check and UPDATE.
+  const lockedAccountIds = [...new Set(simAccountIds)].sort((a, b) => a - b);
   await sql`
-    UPDATE live_strategies
+    SELECT sa.id
+      FROM sim_accounts sa
+     WHERE sa.id IN ${sql(lockedAccountIds)}
+     ORDER BY sa.id
+     FOR UPDATE
+  `;
+  await sql`
+    SELECT pfa.id
+      FROM prop_farm_accounts pfa
+     WHERE pfa.sim_account_id IN ${sql(lockedAccountIds)}
+     ORDER BY pfa.id
+     FOR UPDATE
+  `;
+
+  const accountAnomalies = await sql<BenchAccountEligibilityAnomaly[]>`
+    WITH pair_scope AS (
+      SELECT *
+      FROM unnest(${winnerIds}::uuid[], ${simAccountIds}::int[]) AS p(winner_id, sim_account_id)
+    )
+    SELECT DISTINCT ls.winner_id,
+           ls.sim_account_id,
+           sa.role AS sim_account_role,
+           sa.is_active AS sim_account_active,
+           EXISTS (
+             SELECT 1 FROM prop_farm_accounts pfa
+              WHERE pfa.sim_account_id = ls.sim_account_id
+                AND pfa.status IN ('pa_active','funded')
+           ) AS has_real_prop_link
+      FROM live_strategies ls
+      JOIN pair_scope p
+        ON p.winner_id = ls.winner_id
+       AND p.sim_account_id = ls.sim_account_id
+      LEFT JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+     WHERE ls.role = 'bench'
+       AND ls.is_enabled = true
+       AND ls.verification_pin = false
+       AND (sa.role IS DISTINCT FROM 'bench'
+         OR sa.is_active IS DISTINCT FROM true
+         OR EXISTS (
+              SELECT 1 FROM prop_farm_accounts pfa
+               WHERE pfa.sim_account_id = ls.sim_account_id
+                 AND pfa.status IN ('pa_active','funded')
+            ))
+  `;
+  if (accountAnomalies.length > 0) throw new BenchAccountEligibilityError(accountAnomalies);
+
+  const updated = ids.length === 0 ? [] : await sql<{ winner_id: string; sim_account_id: number }[]>`
+    UPDATE live_strategies ls
        SET is_enabled = false,
            updated_at = now()
-     WHERE id IN ${sql(ids)}
-       AND role = 'bench'
-       AND verification_pin = false
+     WHERE ls.id IN ${sql(ids)}
+       AND ls.role = 'bench'
+       AND ls.is_enabled = true
+       AND ls.verification_pin = false
+       AND EXISTS (
+             SELECT 1 FROM sim_accounts sa
+              WHERE sa.id = ls.sim_account_id
+                AND sa.role = 'bench'
+                AND sa.is_active = true
+           )
+       AND NOT EXISTS (
+             SELECT 1 FROM prop_farm_accounts pfa
+              WHERE pfa.sim_account_id = ls.sim_account_id
+                AND pfa.status IN ('pa_active','funded')
+           )
+       AND NOT EXISTS (
+             SELECT 1 FROM live_positions lp
+              WHERE lp.live_strategy_id = ls.id
+                AND lp.closed_at IS NULL
+           )
+     RETURNING ls.winner_id, ls.sim_account_id
   `;
-  return { disabled: ids.length, disabledPairs, skipped };
+
+  // Classify from UPDATE RETURNING, never from the stale planning read. A row that
+  // becomes pinned/disabled/open between reads is reported as skipped, not falsely
+  // claimed as disabled.
+  const withOpenPosition = await openPositions();
+  const updatedKeys = new Set(updated.map((row) => `${row.winner_id}:${row.sim_account_id}`));
+  const openPositionKeys = new Set(withOpenPosition.map((row) => `${row.winner_id}:${row.sim_account_id}`));
+  const { disabledPairs, skipped } = classifyPairOutcomes(pairs, updatedKeys, openPositionKeys);
+  return { disabled: updated.length, disabledPairs, skipped };
 }
 
 /**
@@ -6268,6 +6376,17 @@ export interface ReconcileLsRow {
   role: string;
   is_enabled: boolean;
   verification_pin: boolean;
+  /**
+   * #1555 — `sim_accounts.role` for this row's seat. A `live_strategies.role='bench'`
+   * row can sit on an account that is NOT a bench account; production carries one on a
+   * `copy_master` that is the sole enabled signal source for a live Tradeify eval.
+   * Disabling it would silently cut that copy stream, so it is never a disable candidate.
+   */
+  sim_account_role: string | null;
+  /** `sim_accounts.is_active`; null when the account row is missing. */
+  sim_account_active: boolean | null;
+  /** True when a pa_active/funded prop account currently owns this sim account. */
+  has_real_prop_link: boolean;
 }
 
 export interface ReconcileCollapseRetire {
@@ -6288,6 +6407,13 @@ export interface ReconcilePlan {
   collapseRetires: ReconcileCollapseRetire[];
   survivorFirmsUpdates: ReconcileSurvivorFirmsUpdate[];
   lsDisablePairs: BenchLiveStrategyPair[];
+  /**
+   * #1555 — enabled `role='bench'` rows withheld from `lsDisablePairs` because their sim
+   * account is not a bench account. Reported, never disabled and never silently dropped:
+   * the row is a real anomaly someone must resolve deliberately, but this command is not
+   * allowed to guess that cutting a copy-master's only signal source is safe.
+   */
+  nonBenchAccountAnomalies: BenchAccountEligibilityAnomaly[];
 }
 
 function activePairKey(winnerId: string, simAccountId: number): string {
@@ -6355,16 +6481,51 @@ export function planReconcile(ftbRows: ReconcileFtbRow[], lsRows: ReconcileLsRow
   }
 
   const seenDisablePairs = new Set<string>();
+  const seenAnomalyPairs = new Set<string>();
   const lsDisablePairs: BenchLiveStrategyPair[] = [];
+  const nonBenchAccountAnomalies: BenchAccountEligibilityAnomaly[] = [];
   for (const row of lsRows) {
-    if (row.role !== 'bench' || row.is_enabled !== true || row.verification_pin === true) continue;
+    if (row.role !== 'bench' || row.is_enabled !== true) continue;
     const key = activePairKey(row.winner_id, row.sim_account_id);
+    // #1555: the non-bench check runs FIRST — ahead of the verification-pin skip and the
+    // active-enrollment check — because each of those is a reason not to DISABLE the row,
+    // and none of them is a reason not to MENTION it. A withheld row that appears in
+    // neither list is the silent skip this command forbids everywhere else. Fail closed
+    // on an unknown/absent role: only positively-confirmed bench seats are disabled.
+    if (row.sim_account_role !== 'bench' || row.sim_account_active !== true || row.has_real_prop_link !== false) {
+      if (!seenAnomalyPairs.has(key)) {
+        seenAnomalyPairs.add(key);
+        nonBenchAccountAnomalies.push({ winner_id: row.winner_id, sim_account_id: row.sim_account_id,
+          sim_account_role: row.sim_account_role ?? null, sim_account_active: row.sim_account_active ?? null,
+          has_real_prop_link: row.has_real_prop_link === true });
+      }
+      continue;
+    }
+    // Below here the row is on a confirmed bench account, and the ordering is exactly
+    // the pre-#1555 ordering so bench-seat behaviour is unchanged.
+    if (row.verification_pin === true) continue;
     if (activeAfterCollapse.has(key) || seenDisablePairs.has(key)) continue;
     seenDisablePairs.add(key);
     lsDisablePairs.push({ winner_id: row.winner_id, sim_account_id: row.sim_account_id });
   }
 
-  return { collapseRetires, survivorFirmsUpdates, lsDisablePairs };
+  return { collapseRetires, survivorFirmsUpdates, lsDisablePairs, nonBenchAccountAnomalies };
+}
+
+/**
+ * #1555/#1556 — surface every enabled `role='bench'` row on an account the planner
+ * cannot own. These are withheld from the disable plan, but are SYSTEMIC ledger/money
+ * anomalies: reconcile must exit non-zero rather than burying them in non-fatal rowErrors.
+ */
+export function reportNonBenchAccountAnomalies(plan: ReconcilePlan, summary: RefreshSummary): void {
+  for (const anomaly of plan.nonBenchAccountAnomalies) {
+    summary.errors.push(
+      `reconcile: NOT disabling winner=${anomaly.winner_id} seat=${anomaly.sim_account_id} — ` +
+      `account role='${anomaly.sim_account_role ?? '(missing)'}' active=${anomaly.sim_account_active === true} ` +
+      `real_link=${anomaly.has_real_prop_link}. A non-bench, inactive, or pa_active/funded-linked account ` +
+      `may be a live copy source; resolve the ownership anomaly deliberately (issues #1555/#1556).`
+    );
+  }
 }
 
 async function runReconcile(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
@@ -6383,15 +6544,26 @@ async function runReconcile(sql: Sql, opts: CliOptions, summary: RefreshSummary)
        ORDER BY winner_id, id
     `;
     const lsRows = await sql<ReconcileLsRow[]>`
-      SELECT winner_id,
-             sim_account_id,
-             role,
-             is_enabled,
-             verification_pin
-        FROM live_strategies
-       WHERE role = 'bench'
-         AND is_enabled = true
-       ORDER BY winner_id, sim_account_id
+      SELECT ls.winner_id,
+             ls.sim_account_id,
+             ls.role,
+             ls.is_enabled,
+             ls.verification_pin,
+             -- #1555/#1556: LEFT JOIN so a missing account yields NULL and fails closed;
+             -- account activity and real-money ownership are part of the same eligibility
+             -- predicate used by the allocator and the guarded disable writer.
+             sa.role AS sim_account_role,
+             sa.is_active AS sim_account_active,
+             EXISTS (
+               SELECT 1 FROM prop_farm_accounts pfa
+                WHERE pfa.sim_account_id = ls.sim_account_id
+                  AND pfa.status IN ('pa_active','funded')
+             ) AS has_real_prop_link
+        FROM live_strategies ls
+        LEFT JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+       WHERE ls.role = 'bench'
+         AND ls.is_enabled = true
+       ORDER BY ls.winner_id, ls.sim_account_id
     `;
     const plan = planReconcile(ftbRows, lsRows);
     const thresholdWarning =
@@ -6405,14 +6577,19 @@ async function runReconcile(sql: Sql, opts: CliOptions, summary: RefreshSummary)
           collapse_retires: plan.collapseRetires.length,
           survivor_firms_updates: plan.survivorFirmsUpdates.length,
           ls_disable_pairs: plan.lsDisablePairs.length,
+          non_bench_account_anomalies: plan.nonBenchAccountAnomalies.length,
         },
         threshold_warning: thresholdWarning,
         collapse_retires: plan.collapseRetires,
         survivor_firms_updates: plan.survivorFirmsUpdates,
         ls_disable_pairs: plan.lsDisablePairs,
+        non_bench_account_anomalies: plan.nonBenchAccountAnomalies,
       });
+      reportNonBenchAccountAnomalies(plan, summary);
       return;
     }
+    reportNonBenchAccountAnomalies(plan, summary);
+    if (plan.nonBenchAccountAnomalies.length > 0) return;
 
     assertDisableCountWithinThreshold(plan.lsDisablePairs.length, opts);
 

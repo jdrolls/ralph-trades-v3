@@ -1,10 +1,14 @@
 import { describe, expect, test } from 'bun:test';
-import { allocateTargets, applyCampaignActions, applySelectedCertifiedReleases, assessFreshness, buildPlan, classifyEvidence, classifySeat, expectedCounterfactualSignal, persistEvidenceVelocityPlan, planHash, producerAsOf, rollbackCampaignActions, seatEvidenceFresh, validateExactTargets, type Action, type CampaignDispatchers, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
+import { allocateTargets, applyCampaignActions, applySelectedCertifiedReleases, assessFreshness, buildPlan, classifyEvidence, classifySeat, exactLaneCount, expectedCounterfactualSignal, laneLedgerDivergence, persistEvidenceVelocityPlan, planHash, producerAsOf, rollbackCampaignActions, seatEvidenceFresh, validateExactTargets, type Action, type CampaignDispatchers, type Candidate, type CatalogTarget, type ExecutionEvidence, type PlannerInput, type ReleaseTransaction, type Seat, type SeatClassification } from '../evidence_velocity_allocator.ts';
 
 const asOf = '2026-07-17T12:00:00.000Z';
 const evidence: ExecutionEvidence = { execution_status: 'execution_verified', t0_count: 0, expected_counterfactual_signal: true, signal_emitted: true, expected_gate_blocked: false, live_orders: 1, broker_fills: 1, nt_fills: 1, reconciled_fills: 1, matched: 1, unmatched_bt: 0, unmatched_live: 0, reason: null, fresh: true };
 const seat: Seat = { id: 1, winner_id: '00000000-0000-0000-0000-000000000001', sim_account_id: 'a1', target_id: 't1', archetype_key: 'NQ|x', fingerprint: 'fp1', enabled: true, has_open_position: false, certificate_current_exact: false, enrolled_at: '2026-07-10T00:00:00.000Z', matched_trades: 1, evidence };
-function target(id: string, extra: Partial<CatalogTarget> = {}): CatalogTarget { return { target_id: id, archetype_key: `key-${id}`, fingerprint: `fp-${id}`, candidate_supply: 4, edge_validated_supply: 4, lifecycle_status: 'candidate_backed', catalog_blockers: [], pooled_matched: 10, certification_threshold: 20, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, current_lanes: 0, low_frequency: false, verifier_fresh: true, certificate_current_exact: false, inherited_same_fingerprint: false, ...extra }; }
+function target(id: string, extra: Partial<CatalogTarget> = {}): CatalogTarget { return { target_id: id, archetype_key: `key-${id}`, fingerprint: `fp-${id}`, candidate_supply: 4, edge_validated_supply: 4, lifecycle_status: 'candidate_backed', catalog_blockers: [], pooled_matched: 10, certification_threshold: 20, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, current_lanes: 0, low_frequency: false, verifier_fresh: true, certificate_current_exact: false, inherited_same_fingerprint: false,
+  // #1555: a healthy target has no un-enrolled bench row, so occupancy mirrors the
+  // enrolled lane count unless a case sets it explicitly to model an orphan.
+  occupancy_lanes: extra.occupancy_lanes ?? extra.current_lanes ?? 0,
+  non_bench_occupancy_lanes: extra.non_bench_occupancy_lanes ?? 0, ...extra }; }
 function candidate(targetId: string, n: number, extra: Partial<Candidate> = {}): Candidate { return { target_id: targetId, winner_id: `winner-${targetId}-${n}`, empirical_matched_velocity: n, projected_certification_days: 10 - n, opportunity_rate: 1, edge_health: 1, execution_health: 1, near_certified_depth: 0, low_frequency: false, legal: { data: true, edge: true, firm: true, instrument: true, session: true, roll: true, stop: true, enrollment: true }, ...extra }; }
 function accounts(n = 4): string[] { return Array.from({ length: n }, (_, i) => `account-${i + 1}`); }
 function currentSeats(n: number): Seat[] {
@@ -205,6 +209,143 @@ describe('#1099 evidence velocity planner', () => {
     })));
     expect(normal.lanes[0]).toMatchObject({ winner_id: 'winner-healthy-1', reason: 'selected' });
     expect(normal.lanes.some((lane) => lane.reason === 'selected')).toBe(true);
+  });
+  test('#1555: lane-ledger divergence names both shapes and never reports fewer than the pre-fix check', () => {
+    // Clause 1 — the two derivations disagree. Now a should-never-fire invariant guard.
+    expect(laneLedgerDivergence({ current_lanes: 1, occupancy_lanes: 1 }, 0)).toBe('derivation_mismatch');
+    // Clause 2 — an enabled bench row on this target carries no active enrollment.
+    expect(laneLedgerDivergence({ current_lanes: 0, occupancy_lanes: 1 }, 0)).toBe('enrollment_orphan');
+    expect(laneLedgerDivergence({ current_lanes: 2, occupancy_lanes: 3 }, 2)).toBe('enrollment_orphan');
+    // Occupancy counts a superset, so occupancy < current is impossible — fail closed.
+    expect(laneLedgerDivergence({ current_lanes: 2, occupancy_lanes: 1 }, 2)).toBe('enrollment_orphan');
+    // Clause 3 — an enabled bench row on a sim account this planner can never own.
+    // The lane counts exclude it, so WITHOUT this clause the sim-account scope would
+    // silently unfreeze a target the pre-#1555 check froze.
+    expect(laneLedgerDivergence({ current_lanes: 0, occupancy_lanes: 0, non_bench_occupancy_lanes: 1 }, 0)).toBe('non_bench_account');
+    // A missing/malformed count must never read as "healthy", for either column.
+    for (const bad of [undefined, null, Number.NaN, 1.5, '1']) {
+      expect(laneLedgerDivergence({ current_lanes: 0, occupancy_lanes: bad as unknown as number, non_bench_occupancy_lanes: 0 }, 0)).toBe('enrollment_orphan');
+      expect(laneLedgerDivergence({ current_lanes: 0, occupancy_lanes: 0, non_bench_occupancy_lanes: bad as unknown as number }, 0)).toBe('non_bench_account');
+    }
+    // Agreement across all counts is the only clean state.
+    expect(laneLedgerDivergence({ current_lanes: 0, occupancy_lanes: 0, non_bench_occupancy_lanes: 0 }, 0)).toBeNull();
+    expect(laneLedgerDivergence({ current_lanes: 3, occupancy_lanes: 3, non_bench_occupancy_lanes: 0 }, 3)).toBeNull();
+    // DIFFERENTIAL — the claim the whole fix rests on. The pre-#1555 catalog count was
+    // UNSCOPED, so it equals `occupancy + non_bench`; the old check blocked iff
+    // `seats !== occupancy + non_bench`. Sweep the full space, including the non-bench
+    // split the sim-account scope introduced, and assert every previously-blocked
+    // combination is still blocked. (An earlier revision swept only occupancy and
+    // missed exactly this: a lone row on a copy_master account went from frozen to
+    // clean — caught in cross-vendor review, not by the test.)
+    let everBlockedBefore = 0;
+    for (let seats = 0; seats <= 4; seats++) {
+      for (let occupancy = 0; occupancy <= 4; occupancy++) {
+        for (let nonBench = 0; nonBench <= 4; nonBench++) {
+          const preFixCatalogCount = occupancy + nonBench;
+          const blockedBefore = seats !== preFixCatalogCount;
+          if (blockedBefore) everBlockedBefore++;
+          for (let enrolled = 0; enrolled <= occupancy; enrolled++) {
+            const blockedAfter = laneLedgerDivergence(
+              { current_lanes: enrolled, occupancy_lanes: occupancy, non_bench_occupancy_lanes: nonBench }, seats) !== null;
+            if (blockedBefore) expect(blockedAfter).toBe(true);
+          }
+        }
+      }
+    }
+    // Guard the guard: a sweep that never exercised the blocked branch proves nothing.
+    expect(everBlockedBefore).toBeGreaterThan(50);
+  });
+  test('#1556: lane occupancy SQL excludes inactive and real-linked accounts exactly like capacity SQL', async () => {
+    const source = await Bun.file(new URL('../evidence_velocity_allocator.ts', import.meta.url)).text();
+    const compact = source.replace(/\s+/g, ' ');
+    expect(compact).toContain("JOIN sim_accounts csa ON csa.id=cls.sim_account_id AND csa.role='bench' AND csa.is_active=true");
+    expect(compact).toContain("cpfa.sim_account_id=cls.sim_account_id AND cpfa.status IN ('pa_active','funded')");
+    expect(compact).toContain("JOIN sim_accounts osa ON osa.id=ols.sim_account_id AND osa.role='bench' AND osa.is_active=true");
+    expect(compact).toContain("opfa.sim_account_id=ols.sim_account_id AND opfa.status IN ('pa_active','funded')");
+    expect(compact).toContain("nsa.role IS DISTINCT FROM 'bench' OR nsa.is_active IS DISTINCT FROM true");
+    expect(compact).toContain("npfa.sim_account_id=nls.sim_account_id AND npfa.status IN ('pa_active','funded')");
+  });
+
+  test('#1555: a duplicated active enrollment freezes as derivation_mismatch, not a miscount', () => {
+    // A (winner, sim_account) pair can carry two active forward_test_bench rows —
+    // collapsing exactly that is what reconcile's collapse step is for. The seat query
+    // emits one row per (seat, enrollment), so the pair yields TWO seats against ONE
+    // enrolled lane. EXISTS keeps current_lanes from multiplying to match, so the
+    // disagreement stays visible and carries the accurate label.
+    expect(laneLedgerDivergence({ current_lanes: 1, occupancy_lanes: 1, non_bench_occupancy_lanes: 0 }, 2))
+      .toBe('derivation_mismatch');
+    // And the superset property EXISTS actually buys: occupancy is never below current,
+    // so occupancy != current always means an un-enrolled row, never join cardinality.
+    expect(laneLedgerDivergence({ current_lanes: 2, occupancy_lanes: 1, non_bench_occupancy_lanes: 0 }, 2))
+      .toBe('enrollment_orphan');
+  });
+  test('#1555: a malformed lane count fails closed instead of coercing to a healthy zero', () => {
+    // Number(null) and Number('') are both 0 — a plain Number() in the row mapper would
+    // turn a malformed column into a clean-looking target before any check ran.
+    for (const bad of [null, undefined, '', '  ', 'x', Number.NaN, 1.5, -1, '-1', '1.5', {}, []]) {
+      expect(Number.isNaN(exactLaneCount(bad))).toBe(true);
+    }
+    // Exact non-negative integers survive, in the shapes a pg driver actually returns.
+    expect(exactLaneCount(0)).toBe(0);
+    expect(exactLaneCount(3)).toBe(3);
+    expect(exactLaneCount('7')).toBe(7);
+    expect(exactLaneCount(' 7 ')).toBe(7);
+    expect(exactLaneCount(2n)).toBe(2);
+    // And a NaN reaching the check is a divergence on every clause, never a pass.
+    expect(laneLedgerDivergence({ current_lanes: Number.NaN, occupancy_lanes: 0, non_bench_occupancy_lanes: 0 }, 0)).toBe('derivation_mismatch');
+    expect(laneLedgerDivergence({ current_lanes: 0, occupancy_lanes: Number.NaN, non_bench_occupancy_lanes: 0 }, 0)).toBe('enrollment_orphan');
+    expect(laneLedgerDivergence({ current_lanes: 0, occupancy_lanes: 0, non_bench_occupancy_lanes: Number.NaN }, 0)).toBe('non_bench_account');
+  });
+  test('#1555: a malformed count freezes its own target without reordering the others', () => {
+    const broken = target('broken', { current_lanes: Number.NaN, candidate_supply: 4, edge_validated_supply: 4 });
+    const healthy = target('healthy', { candidate_supply: 1, edge_validated_supply: 1 });
+    const allocations = allocateTargets(input({
+      targets: [broken, healthy],
+      candidates: [1, 2, 3, 4].map((n) => candidate('broken', n)).concat(candidate('healthy', 1)),
+      seats: [], available_account_ids: accounts(8),
+    }));
+    expect(allocations.find((row) => row.target_id === 'broken')!.blockers).toEqual(['lane_ledger_divergence']);
+    const normal = allocations.find((row) => row.target_id === 'healthy')!;
+    expect(normal.blockers).toEqual([]);
+    expect(Number.isFinite(normal.priority)).toBe(true);
+    expect(normal.lanes.some((lane) => lane.reason === 'selected')).toBe(true);
+  });
+  test('#1555: an enabled bench seat with no active enrollment freezes its target', () => {
+    // The production shape: live_strategies 407/629 are enabled bench rows the seat
+    // query drops (no testing/graduated forward_test_bench row), so the target has
+    // zero evidence-bearing lanes but one occupied bench account.
+    const orphaned = target('orphaned', { current_lanes: 0, occupancy_lanes: 1, candidate_supply: 4, edge_validated_supply: 4 });
+    const nonBench = target('non-bench', { current_lanes: 0, occupancy_lanes: 0, non_bench_occupancy_lanes: 1, candidate_supply: 4, edge_validated_supply: 4 });
+    const healthy = target('healthy', { candidate_supply: 1, edge_validated_supply: 1 });
+    const allocations = allocateTargets(input({
+      targets: [orphaned, nonBench, healthy],
+      candidates: [1, 2, 3, 4].map((n) => candidate('orphaned', n))
+        .concat([1, 2, 3, 4].map((n) => candidate('non-bench', n))).concat(candidate('healthy', 1)),
+      seats: [],
+      available_account_ids: accounts(8),
+    }));
+    for (const id of ['orphaned', 'non-bench']) {
+      const frozen = allocations.find((row) => row.target_id === id)!;
+      expect(frozen.blockers).toEqual(['lane_ledger_divergence']);
+      expect(frozen.lanes.every((lane) => lane.blocker === 'lane_ledger_divergence')).toBe(true);
+      expect(frozen.lanes.some((lane) => lane.reason === 'selected')).toBe(false);
+    }
+    // The freeze stays scoped to the offending targets.
+    expect(allocations.find((row) => row.target_id === 'healthy')!.blockers).toEqual([]);
+  });
+  test('#1555: a fully enrolled target is no longer frozen by the missing bench join', () => {
+    // Pre-#1555 the catalog side counted a seat the seat query also counted, so this
+    // agreed by luck; the regression that matters is that agreement is now by
+    // construction — enrolled seats, enrolled catalog count, equal occupancy.
+    const seated = { ...seat, target_id: 'enrolled' };
+    const allocations = allocateTargets(input({
+      targets: [target('enrolled', { current_lanes: 1, occupancy_lanes: 1, candidate_supply: 4, edge_validated_supply: 4 })],
+      candidates: [1, 2, 3, 4].map((n) => candidate('enrolled', n)),
+      seats: [seated],
+      available_account_ids: accounts(8),
+    }));
+    expect(allocations[0].blockers).not.toContain('lane_ledger_divergence');
+    expect(allocations[0].lanes[0]).toMatchObject({ reason: 'current_exact', winner_id: seated.winner_id });
   });
   test('makes capacity and target-specific machine-readable legality blockers explicit', () => {
     expect(allocateTargets(input({ candidates: [], targets: [target('t1', { candidate_supply: 0, edge_validated_supply: 0 })] }))[0].blockers).toContain('candidate_supply');
