@@ -324,7 +324,7 @@ To prove reconnect on demand:
 With NT restarted and the `IBKR` connection green:
 
 **A. The heartbeat now names the real owner.** The addon (`RalphTickHeartbeatExporter.cs`,
-`v2026-08-14-issue1590-ibkr-provider-owner`) resolves the provider from the connection
+`v2026-08-17-issue1592-ibkr-quote-certification`) resolves the provider from the connection
 that actually owns each instrument's `MarketDataStreams` dictionary (reflection over the
 non-public per-connection dictionary, exact `Instrument.FullName` match), not the first
 configured connection:
@@ -357,7 +357,45 @@ ssh ralph-live "ss -tnp | grep :4001"   # the gateway socket is the tunnel's far
 `ADDON_VERSION` and `RESOLVE_PROVIDER_*` markers are proven compiled + loaded
 (`docs/NT_ADDON_DEPLOY.md`).
 
-## 9. Files
+## 9. Exact-contract quote certification (#1592)
+
+After the Windows AddOn has been recompiled (NinjaScript Editor **F5**) and
+NinjaTrader restarted, run the data-only certification command from the engine
+working directory on ralph-live:
+
+```bash
+cd ~/live/ralph-trades-v3/engine
+.venv/bin/python3 ../scripts/certify_ibkr_quotes.py --json
+# diagnosis only: reads NT + IBKR but writes no certification rows
+.venv/bin/python3 ../scripts/certify_ibkr_quotes.py --dry-run --json
+```
+
+The command loads `engine/.env`, connects once to IB Gateway as
+`readonly=True`, and uses data-only client ID `61` by default. Override that
+reserved ID only when required with `RALPH_IBKR_CERT_CLIENT_ID` or
+`--client-id`; do not use the executor's `10` or NT's `60`. It resolves every
+enabled live **and bench** seat through the production NT contract resolver,
+then appends one `pass` or `fail` row per seat to
+`canonical_contract_certifications`. A shared contract has one comparison
+verdict but still receives one row for every enabled seat. Unsupported,
+missing, or unqualified contracts are persisted as `fail`, never omitted.
+
+`--json` emits an array of per-seat records with machine-readable `evidence`.
+The evidence includes the exact provider, NT bid/ask and per-side timestamps
+and age, IBKR bid/ask and snapshot timestamp/age, liquidity class, tick size,
+spread and basis in ticks with their per-root tolerances, fixed-delay
+classification, snapshot verdict, and `failure_reasons`.
+
+Exit codes: `0` all certifications passed; `1` at least one certification
+failed (the evidence identifies it); `2` operational/configuration failure.
+`--dry-run` never writes rows.
+
+This is an **observational** health surface. PR #1629 intentionally removed it
+from normal entry admission; do not interpret a `fail` certification as an
+instruction to block orders or alter risk behavior. Enforcement can only be
+re-armed by a separately reviewed policy change.
+
+## 10. Files
 
 | File | Purpose |
 |---|---|

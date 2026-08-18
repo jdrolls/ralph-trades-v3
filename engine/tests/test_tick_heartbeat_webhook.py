@@ -133,7 +133,7 @@ def test_restart_safe_subscriptions_coexist_with_provider_owner_attribution():
     # The restart protections and #1590's owner-attribution payload must ship
     # together rather than replacing one another.
     assert "string provider = ResolveProvider(full);" in _CS
-    assert '["provider"]      = provider' in _CS
+    assert '["provider"]' in _CS and '= provider' in _CS
     assert "GetMarketDataStreams" in _CS
     assert "conn.Options.Provider" in _CS
 
@@ -224,8 +224,45 @@ def test_resolve_provider_logs_all_failure_cases():
 
 
 def test_addon_version_bumped():
-    # Must be bumped for the new code.
-    assert "v2026-08-14-issue1590" in _CS
+    # Must be bumped for the #1592 quote-certification deployment.
+    assert "v2026-08-17-issue1592-ibkr-quote-certification" in _CS
+
+
+def test_addon_tracks_and_emits_quote_snapshot_evidence_without_changing_last_clock():
+    # #1592: Bid and Ask are independent timestamps/counters. They must not
+    # advance LastTickUtc, which remains the existing liveness clock.
+    state_start = _CS.index("private class TickState")
+    state_end = _CS.index("private readonly Dictionary", state_start)
+    state = _CS[state_start:state_end]
+    for field in ("Bid", "Ask", "BidUtc", "AskUtc", "QuoteCountSinceHeartbeat"):
+        assert field in state
+
+    handler_start = _CS.index("private void OnMarketData")
+    handler_end = _CS.index("// ── Heartbeat push", handler_start)
+    handler = _CS[handler_start:handler_end]
+    assert "MarketDataType.Last" in handler
+    assert "MarketDataType.Bid" in handler
+    assert "MarketDataType.Ask" in handler
+    assert "if (tickUtc > st.LastTickUtc)" in handler
+    assert "st.LastTickUtc = tickUtc;" in handler
+    # Assignment to the Last clock occurs only inside the Last branch.
+    assert handler.count("st.LastTickUtc = tickUtc;") == 1
+    assert "tickUtc >= st.BidUtc" in handler
+    assert "tickUtc >= st.AskUtc" in handler
+    assert "MD_HANDLER_FAILED" in handler
+
+    fire_start = _CS.index("private void FireHeartbeats()")
+    fire_end = _CS.index("private string ResolveProvider", fire_start)
+    fire = _CS[fire_start:fire_end]
+    for field in (
+        '["bid"]', '["ask"]', '["bid_utc"]', '["ask_utc"]',
+        '["quote_count"]', '["quote_snapshot_ok"]',
+        '["last_tick_utc"]', '["tick_count"]', '["provider"]',
+    ):
+        assert field in fire
+    assert "st.Bid <= st.Ask" in fire
+    assert "IsPositiveFinite(st.Bid)" in fire
+    assert "IsPositiveFinite(st.Ask)" in fire
 
 
 def test_key_value_pair_enumeration_uses_reflection():
