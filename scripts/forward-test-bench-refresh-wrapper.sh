@@ -290,9 +290,15 @@ CATALOG_PUBLISH_EXIT=0
     --expect-current-hash auto \
     --confirm-hash "${CATALOG_HASH}" \
     || CATALOG_PUBLISH_EXIT=$?
-if [ "${CATALOG_PUBLISH_EXIT}" -ne 0 ]; then
+if [ "${CATALOG_PUBLISH_EXIT}" -eq 9 ]; then
+    # Exit 9 is emitted only by the sync tool's typed unattended-envelope
+    # refusal. The snapshot is valid, but outside the shape a timer may publish.
     send_tg "🚨 catalog publication REFUSED (exit=${CATALOG_PUBLISH_EXIT}) — the published catalog stays at its prior snapshot, so the allocator will report catalog_stale and this session cannot count as a clean #1099 shadow session. Review and publish by hand per docs/prop-farming/18-ARCHETYPE-CATALOG.md. Investigate: journalctl --user -u forward-test-bench-refresh"
-    CATALOG_PUBLISH_EXIT=9
+elif [ "${CATALOG_PUBLISH_EXIT}" -ne 0 ]; then
+    # Any other exit is an execution failure, not an envelope decision. Preserve
+    # its exact code and stop before recording a plan against an unknown DB state.
+    send_tg "🚨 catalog publication FAILED (exit=${CATALOG_PUBLISH_EXIT}) — the publication tool crashed or could not reach/verify the database; allocator was not invoked. Investigate: journalctl --user -u forward-test-bench-refresh"
+    exit "${CATALOG_PUBLISH_EXIT}"
 fi
 
 # #1099: this is deliberately part of the existing 00:00 UTC bench-refresh
