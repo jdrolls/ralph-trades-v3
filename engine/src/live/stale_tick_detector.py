@@ -161,6 +161,8 @@ def canonical_nt_contract(symbol: Optional[str]) -> str:
     root = normalize_root(parts[0])
     month_year = parts[1].replace("-", "")
     if len(month_year) == 4 and month_year[:2].isdigit() and month_year[2:].isdigit():
+        if not 1 <= int(month_year[:2]) <= 12:
+            return ""
         return f"{root} {month_year[:2]}-{month_year[2:]}"
     if len(month_year) == 5 and month_year[:3] in _MONTH_ABBR_TO_MM and month_year[3:].isdigit():
         return f"{root} {_MONTH_ABBR_TO_MM[month_year[:3]]}-{month_year[3:]}"

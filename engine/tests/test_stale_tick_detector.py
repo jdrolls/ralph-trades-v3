@@ -89,12 +89,18 @@ def test_micro_and_full_stay_distinct():
         ("SI SEP26", "SI 09-26"),
         ("SI 09-26", "SI 09-26"),
         ("GC AUG26", "GC 08-26"),
+        ("MGC 00-26", ""),
+        ("MGC 13-26", ""),
         ("GC", ""),
         (None, ""),
     ],
 )
 def test_canonical_nt_contract(raw, expected):
     assert canonical_nt_contract(raw) == expected
+
+
+def test_canonical_nt_contract_equates_numeric_and_named_month_forms():
+    assert canonical_nt_contract("MGC 12-26") == canonical_nt_contract("MGC DEC26")
 
 
 # ── core stale detection ────────────────────────────────────────────────────

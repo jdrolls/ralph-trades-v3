@@ -110,6 +110,40 @@ def test_c3_is_independent_of_missing_tab() -> None:
     assert codes(result, "critical") == ["no_copier_tab", "firm_disallowed"]
 
 
+@pytest.mark.parametrize(
+    "recent_contract,expected_drift",
+    [
+        ("MGC 12-26", False),
+        ("MGC NOV26", True),
+        ("MGC 13-26", True),
+        ("MGC invalid", True),
+    ],
+)
+def test_contract_month_drift_uses_canonical_nt_contracts(
+    recent_contract: str, expected_drift: bool,
+) -> None:
+    result = evaluate(
+        [seat(instrument_id="MGC.v.0")],
+        [tab(instrument="MGC DEC26")],
+        [],
+        {"SimCT-Tradeify-2": recent_contract},
+    )
+
+    assert ("contract_month_drift" in codes(result, "warning")) is expected_drift
+
+
+@pytest.mark.parametrize("contract", ["MGC 00-26", "MGC 13-26"])
+def test_identical_invalid_numeric_contracts_retain_drift_warning(contract: str) -> None:
+    result = evaluate(
+        [seat(instrument_id="MGC.v.0")],
+        [tab(instrument=contract)],
+        [],
+        {"SimCT-Tradeify-2": contract},
+    )
+
+    assert "contract_month_drift" in codes(result, "warning")
+
+
 def test_warning_checks_cover_contract_drift_missing_eval_date_and_orphan_tab() -> None:
     result = evaluate(
         [seat(status="eval", eval_start_date=None)],
