@@ -25,6 +25,9 @@ from copier_fill_classes import master_fill_predicate
 _DEFAULT_SESSIONS = 2
 _DEFAULT_MIN_MASTER_FILLS = 1
 _DEFAULT_MAX_DISABLES = 5
+# Same master/mirror pairing window the #1057 pager uses; kept in sync deliberately
+# so the two copy-health surfaces cannot disagree about what "mirrored" means.
+_DEFAULT_PAIR_WINDOW_SECONDS = 120
 _NEW_YORK = ZoneInfo("America/New_York")
 
 # The #1268 copy-path canary places one mirror fill per morning on the follower.
@@ -86,6 +89,24 @@ class SeatCandidate:
 def _to_aware_utc(value: datetime) -> datetime:
     """Treat defensive naive database timestamps as UTC."""
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def _mirror_attribution_predicate(master_alias: str, mirror_alias: str) -> str:
+    """Return the strict, causal same-window mirror attribution predicate.
+
+    The caller supplies the completed session-window bounds. Exact side and quantity
+    equality prevents an opposite or differently-sized order in the same instrument
+    from making a dark real-money seat look healthy.
+    """
+    return "\n                   AND ".join((
+        f"{master_alias}.instrument = {mirror_alias}.instrument",
+        f"{master_alias}.side = {mirror_alias}.side",
+        f"{master_alias}.quantity = {mirror_alias}.quantity",
+        f"{master_alias}.nt_time <= {mirror_alias}.nt_time",
+        f"{mirror_alias}.nt_time <= {master_alias}.nt_time + :pair_window",
+        f"{master_alias}.nt_time >= :window_start",
+        f"{master_alias}.nt_time < :window_end",
+    ))
 
 
 def session_start_for(now_utc: datetime) -> datetime:
@@ -182,9 +203,12 @@ def _nonnegative_int(value: object, field: str) -> int:
 
 
 def load_follower_histories(
-    db: object, account_name: Optional[str], windows: tuple[SessionWindow, ...]
+    db: object, account_name: Optional[str], windows: tuple[SessionWindow, ...],
+    *, pair_window_seconds: int = _DEFAULT_PAIR_WINDOW_SECONDS,
 ) -> list[FollowerObservation]:
     """Load active mapped followers and bounded facts for every completed window."""
+    if pair_window_seconds <= 0:
+        raise ValueError("pair_window_seconds must be > 0")
     account_clause = "AND pfa.account_name = :account_name" if account_name else ""
     followers_query = _text(f"""
         SELECT pfa.account_name, COALESCE(pfa.firm, 'unknown') AS firm,
@@ -212,7 +236,21 @@ def load_follower_histories(
           (SELECT COUNT(*)::integer FROM nt_executions ne
             WHERE ne.account = :account_name AND ne.classification = 'mirror'
               AND UPPER(SPLIT_PART(ne.instrument, ' ', 1)) <> :canary_symbol
-              AND ne.nt_time >= :window_start AND ne.nt_time < :window_end) AS mirror_fills,
+              AND ne.nt_time >= :window_start AND ne.nt_time < :window_end
+              -- #1371: only a mirror paired with a COUNTED strategy master fill
+              -- proves the copier carried strategy work. Counting every mirror row
+              -- let the pre-market check's own test trade (master leg classified
+              -- pre_session_test, follower leg classified plain 'mirror') mark a
+              -- session HEALTHY and reset the dark streak for a seat that mirrored
+              -- none of the strategy's fills -- a fail-open in the one actuator
+              -- that protects a funded account. The canary_symbol exclusion above
+              -- is retained: it covers a canary that books its master leg in a
+              -- counted class, which this pairing check would otherwise accept.
+              AND EXISTS (
+                SELECT 1 FROM nt_executions m
+                 WHERE m.account = :master_name
+                   AND {master_fill_predicate("m.classification")}
+                   AND {_mirror_attribution_predicate("m", "ne")}) AS mirror_fills,
           EXISTS(SELECT 1 FROM nt_account_snapshots nas
             WHERE nas.account_name = :account_name
               AND nas.received_at >= :window_start AND nas.received_at < :window_end) AS has_snapshot
@@ -228,6 +266,7 @@ def load_follower_histories(
             result = db.execute(window_query, {
                 "master_name": master, "account_name": follower,
                 "canary_symbol": canary_symbol(),
+                "pair_window": timedelta(seconds=pair_window_seconds),
                 "window_start": window.start, "window_end": window.end,
             }).fetchone()
             if result is None:
@@ -314,12 +353,10 @@ def execute_actions(
         return [], skipped_open, skipped_money, True
     if not enabled or dry_run:
         return [], skipped_open, skipped_money, False
-    # #1377 defence-in-depth: re-assert the money-seat check INSIDE the UPDATE predicate,
-    # matching demote_live_strategy(). The seat_is_money_seat() classification above and this
-    # write are separate statements, so a prop account activated in between would otherwise
-    # let a now-money seat be disabled (cross-vendor audit TOCTOU finding). Re-evaluating
-    # here closes that window to the statement itself: an account that becomes money before
-    # this UPDATE's snapshot makes the predicate false and the row is skipped (rowcount 0).
+    # Re-assert both material guards INSIDE the UPDATE. The diagnostic prechecks and
+    # this write are separate statements: either a prop account can become money or a
+    # live position can open after the precheck. A zero-row update is the only safe
+    # outcome in either race; never disable first and hope a preceding SELECT was fresh.
     update = _text("""
         UPDATE live_strategies
            SET is_enabled = FALSE,
@@ -328,6 +365,11 @@ def execute_actions(
                updated_at = NOW()
          WHERE id = :id AND is_enabled = TRUE
            AND NOT is_money_seat(:id)
+           AND NOT EXISTS (
+               SELECT 1 FROM live_positions lp
+                WHERE lp.live_strategy_id = live_strategies.id
+                  AND lp.closed_at IS NULL
+           )
     """)
     disabled: list[SeatCandidate] = []
     for seat in actionable:

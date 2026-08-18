@@ -24,8 +24,22 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         self.session_start = monitor.session_start_for(self.now)
 
     def follower(self, name: str, *, fresh: bool = True, master: int = 2,
-                 mirror: int = 0, unmatched: int = 0) -> object:
-        return monitor.FollowerObservation(name, "Apex", "SIM-1", fresh, master, mirror, unmatched)
+                 mirror: int = 0, unmatched: int = 0,
+                 matched: int | None = None) -> object:
+        # `matched` defaults to the old two-bucket derivation so pre-#1371 cases keep
+        # their meaning; pass it explicitly to model the third bucket (a mirror paired
+        # only with an excluded-class master leg, e.g. the pre-session test).
+        resolved = mirror - unmatched if matched is None else matched
+        return monitor.FollowerObservation(
+            name, "Apex", "SIM-1", fresh, master, mirror, resolved, unmatched)
+
+    def history_row(self, name: str, master_fills: int, mirror: int,
+                    unmatched: int, *, matched: int | None = None,
+                    day: object = None, account_master: str = "SIM-1") -> object:
+        resolved = mirror - unmatched if matched is None else matched
+        return monitor.CoverageHistoryRow(
+            name, account_master, day or self.now.date(),
+            master_fills, mirror, resolved, unmatched)
 
     def test_isolated_dark_follower_has_one_per_follower_finding(self) -> None:
         result = monitor.evaluate_dark_followers(
@@ -125,7 +139,7 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         self.assertEqual(8, 9 - result.unmatched_findings[0].unmatched_mirror_fills)
         self.assertEqual("unmatched:PA-0731", result.unmatched_findings[0].subject_id)
         history_lines = monitor._coverage_history_lines([
-            monitor.CoverageHistoryRow("PA-0731", "SIM-1", self.now.date(), 8, 9, 1),
+            self.history_row("PA-0731", 8, 9, 1),
         ], 14)
         self.assertIn("matched_fills=8 unmatched=1 coverage=1.00", history_lines[0])
 
@@ -264,8 +278,8 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         from unittest.mock import patch
 
         rows = [
-            monitor.CoverageHistoryRow("PA-1", "SIM-1", self.now.date(), 8, 4, 0),
-            monitor.CoverageHistoryRow("PA-2", "SIM-2", self.now.date(), 0, 1, 1),
+            self.history_row("PA-1", 8, 4, 0),
+            self.history_row("PA-2", 0, 1, 1, account_master="SIM-2"),
         ]
         lines = monitor._coverage_history_lines(rows, 14)
         self.assertIn("coverage=0.50", lines[0])
@@ -288,7 +302,7 @@ class DarkFollowerLivenessTests(unittest.TestCase):
     def test_coverage_history_closure_verdict_requires_matched_work(self) -> None:
         dates = [self.now.date() - timedelta(days=offset) for offset in range(4, -1, -1)]
         passing = [
-            monitor.CoverageHistoryRow("PA-closure", "SIM-1", day, 8, 8, 0)
+            self.history_row("PA-closure", 8, 8, 0, day=day)
             for day in dates
         ]
         met_lines = monitor._coverage_history_lines(passing, 5)
@@ -297,7 +311,7 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         )
 
         no_work = list(passing)
-        no_work[2] = monitor.CoverageHistoryRow("PA-closure", "SIM-1", dates[2], 0, 0, 0)
+        no_work[2] = self.history_row("PA-closure", 0, 0, 0, day=dates[2])
         no_work_lines = monitor._coverage_history_lines(no_work, 5)
         self.assertIn(
             f"streak=2 floor=0.95 verdict=not-met first_failing_date={dates[2].isoformat()}",
@@ -305,12 +319,109 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         )
 
         unmatched = list(passing)
-        unmatched[2] = monitor.CoverageHistoryRow("PA-closure", "SIM-1", dates[2], 8, 8, 1)
+        unmatched[2] = self.history_row("PA-closure", 8, 8, 1, day=dates[2])
         unmatched_lines = monitor._coverage_history_lines(unmatched, 5)
         self.assertIn(
             f"streak=2 floor=0.95 verdict=not-met first_failing_date={dates[2].isoformat()}",
             unmatched_lines[-2],
         )
+
+    def test_attribution_requires_causal_side_quantity_and_current_session(self) -> None:
+        """Same-symbol fills within 120s cannot be credited or suppressed by themselves."""
+        predicate = monitor._mirror_attribution_predicate(
+            "m", "ne", session_start_param="session_start", session_end_param="settle_cutoff",
+        )
+        self.assertIn("m.side = ne.side", predicate)
+        self.assertIn("m.quantity = ne.quantity", predicate)
+        self.assertIn("m.nt_time <= ne.nt_time", predicate)
+        self.assertIn("ne.nt_time <= m.nt_time + :pair_window", predicate)
+        self.assertIn("m.nt_time >= :session_start", predicate)
+        self.assertIn("m.nt_time <= :settle_cutoff", predicate)
+
+    def test_active_attribution_counts_only_settled_mirrors(self) -> None:
+        from unittest.mock import patch
+
+        row = types.SimpleNamespace(_mapping={
+            "account_name": "PA-1", "firm": "Apex", "master_name": "SIM-1",
+            "received_at": self.now, "master_matched_fills": 1,
+            "own_mirror_fills": 1, "matched_mirror_fills": 1, "unmatched_mirror_fills": 0,
+        })
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        class FakeDb:
+            def __enter__(self) -> object:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def execute(self, query: object, params: dict[str, object]) -> object:
+                calls.append((str(query), params))
+                return types.SimpleNamespace(fetchall=lambda: [row])
+
+        sqlalchemy = types.ModuleType("sqlalchemy")
+        sqlalchemy.text = lambda query: query
+        connection = types.ModuleType("src.database.connection")
+        connection.get_db = lambda: FakeDb()
+        with patch.dict(sys.modules, {
+            "sqlalchemy": sqlalchemy,
+            "src.database.connection": connection,
+        }):
+            monitor.load_active_followers(None, 90, self.now, self.session_start)
+
+        self.assertEqual(1, len(calls))
+        sql, params = calls[0]
+        self.assertGreaterEqual(sql.count("ne.nt_time <= :settle_cutoff"), 4)
+        self.assertIn("m.nt_time <= :settle_cutoff", sql)
+        self.assertEqual(self.now - timedelta(seconds=300), params["settle_cutoff"])
+
+    def test_history_attribution_rejects_cross_session_near_boundary_fills(self) -> None:
+        """The NY 09:30 boundary, not a symmetric lag window, defines a session."""
+        predicate = monitor._mirror_attribution_predicate("m", "ne")
+        self.assertIn("CASE WHEN (m.nt_time AT TIME ZONE 'America/New_York')::time >= TIME '09:30'", predicate)
+        self.assertIn("CASE WHEN (ne.nt_time AT TIME ZONE 'America/New_York')::time >= TIME '09:30'", predicate)
+        self.assertIn("= (CASE WHEN", predicate)
+
+    def test_coverage_history_uses_0930_session_key_for_rows_and_bounds(self) -> None:
+        """A pre-open report addresses the prior 09:30 ET session consistently."""
+        from unittest.mock import patch
+
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        class FakeDb:
+            def __enter__(self) -> object:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def execute(self, query: object, params: dict[str, object]) -> object:
+                calls.append((str(query), params))
+                return types.SimpleNamespace(fetchall=lambda: [])
+
+        sqlalchemy = types.ModuleType("sqlalchemy")
+        sqlalchemy.text = lambda query: query
+        connection = types.ModuleType("src.database.connection")
+        connection.get_db = lambda: FakeDb()
+        # 09:29 EDT is before the 09:30 session boundary, so July 12 remains active.
+        pre_open = datetime(2026, 7, 13, 13, 29, tzinfo=timezone.utc)
+        with patch.dict(sys.modules, {
+            "sqlalchemy": sqlalchemy,
+            "src.database.connection": connection,
+        }):
+            self.assertEqual([], monitor.load_coverage_history(None, 14, pre_open))
+
+        self.assertEqual(1, len(calls))
+        sql, params = calls[0]
+        session_key = monitor._session_date_sql("ne")
+        self.assertIn(f"{session_key} AS session_date", sql)
+        self.assertIn(f"WHERE {session_key} >= :first_date", sql)
+        self.assertIn(f"AND {session_key} <= :last_date", sql)
+        self.assertIn(f"GROUP BY af.account_name, af.master_name,\n                  {session_key}", sql)
+        self.assertNotIn("(ne.nt_time AT TIME ZONE 'America/New_York')::date AS session_date", sql)
+        self.assertEqual(datetime(2026, 7, 12, tzinfo=timezone.utc).date(), params["last_date"])
+        self.assertEqual(datetime(2026, 6, 29, tzinfo=timezone.utc).date(), params["first_date"])
+        self.assertEqual(timedelta(seconds=120), params["pair_window"])
 
     def test_load_active_followers_rejects_impossible_unmatched_count(self) -> None:
         from unittest.mock import patch
@@ -318,7 +429,89 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         row = types.SimpleNamespace(_mapping={
             "account_name": "PA-1", "firm": "Apex", "master_name": "SIM-1",
             "received_at": self.now, "master_matched_fills": 8,
-            "own_mirror_fills": 1, "unmatched_mirror_fills": 2,
+            "own_mirror_fills": 1, "matched_mirror_fills": 0, "unmatched_mirror_fills": 2,
+        })
+
+        class FakeDb:
+            def __enter__(self) -> object:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def execute(self, query: object, params: object) -> object:
+                return types.SimpleNamespace(fetchall=lambda: [row])
+
+        sqlalchemy = types.ModuleType("sqlalchemy")
+        sqlalchemy.text = lambda query: query
+        connection = types.ModuleType("src.database.connection")
+        connection.get_db = lambda: FakeDb()
+        with patch.dict(sys.modules, {
+            "sqlalchemy": sqlalchemy,
+            "src.database.connection": connection,
+        }):
+            with self.assertRaisesRegex(RuntimeError, "unmatched fills above mirror fills"):
+                monitor.load_active_followers(
+                    None, 90, self.now, self.session_start, pair_window_seconds=120,
+                )
+
+    def test_pre_session_test_mirror_is_neither_coverage_nor_anomaly(self) -> None:
+        """The 2026-08-07 BX-M103090050562 session, as prod actually recorded it.
+
+        3 counted master fills went entirely unmirrored; the only 2 mirror fills are
+        the pre-market check's own GC test trade, whose master leg is classified
+        `pre_session_test`. Those two must not alarm as unattributed orders and must
+        not count as coverage.
+        """
+        result = self.evaluate([
+            self.follower("PA-0807", master=3, mirror=2, matched=0, unmatched=0),
+        ])
+        self.assertEqual(0, result.unmatched_mirror)
+        self.assertEqual((), result.unmatched_findings)
+        # Zero matched fills is a DARK seat, which is exactly the true story here.
+        self.assertTrue(result.whole_host)
+        line = monitor._coverage_history_lines(
+            [self.history_row("PA-0807", 3, 2, 0, matched=0)], 14)[0]
+        self.assertIn("mirror_fills=2 matched_fills=0 unmatched=0 coverage=0.00", line)
+
+    def test_canary_mirror_no_longer_breaks_an_otherwise_clean_closure_streak(self) -> None:
+        """The bar this umbrella closes on was unsatisfiable before #1371's fix.
+
+        A perfectly-covered session on a seat whose master runs a pre-session test
+        booked its canary mirrors as `unmatched`, and the streak requires
+        `unmatched == 0`. Five perfect sessions could never assemble a streak.
+        """
+        dates = [self.now.date() - timedelta(days=offset) for offset in range(4, -1, -1)]
+        # 8 master fills all mirrored, PLUS a 2-fill canary round trip: 10 mirror rows.
+        clean = [
+            self.history_row("PA-canary", 8, 10, 0, matched=8, day=day) for day in dates
+        ]
+        lines = monitor._coverage_history_lines(clean, 5)
+        self.assertIn("mirror_fills=10 matched_fills=8 unmatched=0 coverage=1.00", lines[0])
+        self.assertIn(
+            "required=5 streak=5 floor=0.95 verdict=met first_failing_date=none", lines[-2],
+        )
+
+    def test_genuinely_unattributed_mirror_fill_still_alarms(self) -> None:
+        """Narrowing guard: the 07-22 shape (15 mirror fills, zero master work) and
+        the 07-31 orphan must both still fire. Only the canary bucket was removed."""
+        orphan = self.evaluate([
+            self.follower("PA-0731", master=8, mirror=9, matched=8, unmatched=1),
+        ])
+        self.assertEqual(1, orphan.unmatched_mirror)
+        no_master_work = monitor.evaluate_dark_followers(
+            [self.follower("PA-0722", master=0, mirror=15, matched=0, unmatched=15)],
+            1, self.now, self.session_start,
+        )
+        self.assertEqual(1, no_master_work.unmatched_mirror)
+
+    def test_load_active_followers_rejects_overlapping_buckets(self) -> None:
+        from unittest.mock import patch
+
+        row = types.SimpleNamespace(_mapping={
+            "account_name": "PA-1", "firm": "Apex", "master_name": "SIM-1",
+            "received_at": self.now, "master_matched_fills": 8,
+            "own_mirror_fills": 4, "matched_mirror_fills": 3, "unmatched_mirror_fills": 2,
         })
 
         class FakeDb:
@@ -357,7 +550,7 @@ class WholeHostDedupSubjectTests(unittest.TestCase):
         self.session_start = monitor.session_start_for(self.now)
 
     def follower(self, name: str, *, master: int = 3, mirror: int = 0) -> object:
-        return monitor.FollowerObservation(name, "Bulenox", "SimCT-Bulenox-2", True, master, mirror, 0)
+        return monitor.FollowerObservation(name, "Bulenox", "SimCT-Bulenox-2", True, master, mirror, 0, 0)
 
     def dark_subject(self, names: list[str]) -> str:
         result = monitor.evaluate_dark_followers(
@@ -428,7 +621,7 @@ class WholeHostDedupReplayTests(unittest.TestCase):
 
         self.now = when
         followers = [
-            monitor.FollowerObservation(name, "Bulenox", "SimCT-Bulenox-2", True, 3, 0, 0)
+            monitor.FollowerObservation(name, "Bulenox", "SimCT-Bulenox-2", True, 3, 0, 0, 0)
             for name in dark_accounts
         ]
         with patch.object(monitor, "load_active_followers", lambda *a, **k: followers), \
