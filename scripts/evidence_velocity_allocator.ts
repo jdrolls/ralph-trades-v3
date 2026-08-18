@@ -172,14 +172,19 @@ export async function persistEvidenceVelocityPlan(
 }
 
 const HOUR_MS = 3_600_000;
+/** Small tolerance for producer clock skew; larger future evidence is untrustworthy. */
+const MAX_FUTURE_EVIDENCE_SKEW_MS = 5 * 60_000;
 const legalBlockers: Array<[keyof Candidate['legal'], Blocker]> = [
   ['data', 'blocked_data'], ['edge', 'edge_legality'], ['firm', 'firm_legality'], ['instrument', 'instrument_legality'], ['session', 'session_legality'],
   ['roll', 'roll_legality'], ['stop', 'stop_legality'], ['enrollment', 'enrollment_legality'],
 ];
 
 function ageHours(value: string | null, asOf: string): number | null {
-  if (!value || Number.isNaN(Date.parse(value)) || Number.isNaN(Date.parse(asOf))) return null;
-  return Math.max(0, (Date.parse(asOf) - Date.parse(value)) / HOUR_MS);
+  if (!value) return null;
+  const valueMs = Date.parse(value);
+  const asOfMs = Date.parse(asOf);
+  if (Number.isNaN(valueMs) || Number.isNaN(asOfMs) || valueMs > asOfMs + MAX_FUTURE_EVIDENCE_SKEW_MS) return null;
+  return Math.max(0, (asOfMs - valueMs) / HOUR_MS);
 }
 
 /**
