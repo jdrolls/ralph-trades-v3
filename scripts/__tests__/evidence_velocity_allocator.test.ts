@@ -61,6 +61,18 @@ describe('#1099 evidence velocity planner', () => {
     expect(seatEvidenceFresh(asOf, asOf, Number.POSITIVE_INFINITY)).toBe(false);
     expect(seatEvidenceFresh(asOf, asOf, -1)).toBe(false);
   });
+  test('#1099: future-dated producer and seat evidence fail closed rather than becoming zero-age', () => {
+    const future = '2099-01-01T00:00:00.000Z';
+    expect(seatEvidenceFresh(future, asOf, 26)).toBe(false);
+    expect(assessFreshness({ ...input().freshness, archetype_verifier_as_of: future, seat_evidence_as_of: future }, asOf))
+      .toEqual({ fresh: false, blockers: ['archetype_verifier_stale', 'seat_evidence_stale'] });
+    const plan = buildPlan(input({
+      freshness: { ...input().freshness, archetype_verifier_as_of: future, seat_evidence_as_of: future },
+      seats: [],
+    }));
+    expect(plan.freshness.fresh).toBe(false);
+    expect(plan.target_allocations[0]!.lanes.every((lane) => lane.winner_id === null)).toBe(true);
+  });
   test('#1099: fresh producers isolate stale evidence to its individual seat', () => {
     const seats = [{ ...seat, id: 1, target_id: null, evidence: { ...evidence, fresh: true } },
       { ...seat, id: 2, target_id: null, winner_id: '00000000-0000-0000-0000-000000000002', evidence: { ...evidence, fresh: false } }];
