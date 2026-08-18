@@ -509,7 +509,16 @@ def _ib_contracts(contracts: Iterable[str]) -> dict[str, object]:
         if mapping is None:
             continue
         symbol, exchange = mapping
-        built[contract] = Future(symbol=symbol, exchange=exchange, lastTradeDateOrContractMonth=expiry)
+        if root == "SI":
+            built[contract] = Future(
+                symbol=symbol,
+                exchange=exchange,
+                lastTradeDateOrContractMonth=expiry,
+                multiplier="5000",
+                tradingClass="SI",
+            )
+        else:
+            built[contract] = Future(symbol=symbol, exchange=exchange, lastTradeDateOrContractMonth=expiry)
     return built
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import sys
+import types
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -234,6 +235,41 @@ def test_poll_for_fresh_liquid_samples_reloads_until_the_current_quote_window_is
     ))
     assert len(loaded) == 2
     assert samples[-1].received_at == NOW
+
+
+def test_ib_contracts_disambiguates_si_without_changing_other_roots(monkeypatch):
+    calls = []
+
+    def fake_future(**kwargs):
+        calls.append(kwargs)
+        return kwargs
+
+    fake_ib_async = types.ModuleType("ib_async")
+    fake_ib_async.Future = fake_future
+    fake_feed = types.ModuleType("src.tradovate.ibkr_feed")
+    fake_feed.INSTRUMENT_MAP = {
+        "ES.v.0": ("ES", "CME"),
+        "SI.v.0": ("SI", "COMEX"),
+    }
+    monkeypatch.setitem(sys.modules, "ib_async", fake_ib_async)
+    monkeypatch.setitem(sys.modules, "src.tradovate.ibkr_feed", fake_feed)
+
+    contracts = _mod._ib_contracts(["SI 09-26", "ES 09-26"])
+    by_symbol = {contract["symbol"]: contract for contract in contracts.values()}
+
+    assert by_symbol["SI"] == {
+        "symbol": "SI",
+        "exchange": "COMEX",
+        "lastTradeDateOrContractMonth": "202609",
+        "multiplier": "5000",
+        "tradingClass": "SI",
+    }
+    assert by_symbol["ES"] == {
+        "symbol": "ES",
+        "exchange": "CME",
+        "lastTradeDateOrContractMonth": "202609",
+    }
+    assert len(calls) == 2
 
 
 def test_fetch_ibkr_quotes_contains_per_contract_exceptions_and_sets_connect_timeout():
