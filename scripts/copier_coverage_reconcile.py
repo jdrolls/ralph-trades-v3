@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
@@ -16,6 +15,14 @@ import xml.etree.ElementTree as ElementTree
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Mapping, Optional, Sequence
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_ENGINE_DIR = _REPO_ROOT / "engine"
+if str(_ENGINE_DIR) not in sys.path:
+    sys.path.insert(0, str(_ENGINE_DIR))
+
+from src.live.stale_tick_detector import canonical_nt_contract
 
 
 _ACCOUNT_ELEMENT = re.compile(r"^Account\d+$")
@@ -136,7 +143,9 @@ def _matching_tabs(seat: Seat, tabs: Sequence[CopierTab]) -> list[CopierTab]:
 
 
 def _same_contract(left: str, right: str) -> bool:
-    return " ".join(left.split()).upper() == " ".join(right.split()).upper()
+    left_canonical = canonical_nt_contract(left)
+    right_canonical = canonical_nt_contract(right)
+    return bool(left_canonical) and left_canonical == right_canonical
 
 
 def evaluate(
@@ -228,9 +237,6 @@ def _required_text(row: object, name: str) -> str:
 
 def load_db_state() -> tuple[list[Seat], list[FirmInstrumentPolicy], dict[str, str]]:
     """Read only the bounded reconciliation facts through the engine DB mechanism."""
-    engine_dir = os.path.join(os.path.dirname(__file__), "..", "engine")
-    if engine_dir not in sys.path:
-        sys.path.insert(0, engine_dir)
     from sqlalchemy import text
     from src.database.connection import get_db
 
