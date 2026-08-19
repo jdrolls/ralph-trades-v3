@@ -563,6 +563,10 @@ class LiveOrder(Base):
     # engine/migrations/v5.2.3_entry_timing_mode_per_fill.sql).
     entry_timing_mode: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
+    # v5.2.9 / issue #1583: immutable effective broker account captured when
+    # the order is created. NULL identifies a legacy pre-migration row.
+    effective_account: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
 
 class LivePosition(Base):
     """Active or historical position from live trading."""
@@ -587,6 +591,10 @@ class LivePosition(Base):
     opened_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     realized_pnl: Mapped[Optional[float]] = mapped_column(Numeric)
+
+    # v5.2.9 / issue #1583: immutable effective broker account captured when
+    # the position is created. NULL identifies a legacy pre-migration row.
+    effective_account: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
 
 class LiveFill(Base):

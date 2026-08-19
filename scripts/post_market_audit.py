@@ -619,7 +619,8 @@ def load_live_data(db, target_date):
                lp.opened_at, lp.closed_at,
                EXTRACT(EPOCH FROM (lp.closed_at - lp.opened_at)) as duration_secs,
                COALESCE(lp.entry_suspect, FALSE) AS entry_suspect,
-               COALESCE(sa.broker_account_name, sa.name) AS effective_account,
+               COALESCE(NULLIF(BTRIM(lp.effective_account), ''),
+                        sa.broker_account_name, sa.name) AS effective_account,
                COALESCE(NULLIF(BTRIM(lp.contract_symbol), ''), w.instrument_id) AS instrument_id,
                UPPER(REGEXP_REPLACE(
                    SPLIT_PART(COALESCE(NULLIF(BTRIM(lp.contract_symbol), ''), w.instrument_id), ' ', 1),
@@ -635,7 +636,8 @@ def load_live_data(db, target_date):
 
     orders = db.execute(text("""
         SELECT lo.live_strategy_id, lo.status, lo.error_message, lo.created_at, lo.signal_reason,
-               COALESCE(sa.broker_account_name, sa.name) AS effective_account,
+               COALESCE(NULLIF(BTRIM(lo.effective_account), ''),
+                        sa.broker_account_name, sa.name) AS effective_account,
                COALESCE(NULLIF(BTRIM(lo.contract_symbol), ''), w.instrument_id) AS instrument_id,
                UPPER(REGEXP_REPLACE(
                    SPLIT_PART(COALESCE(NULLIF(BTRIM(lo.contract_symbol), ''), w.instrument_id), ' ', 1),
@@ -3183,7 +3185,9 @@ def cross_check_nt(strats, orders, positions, nt_execs, nt_csv_coverage_max_ts=N
         if coverage_cutoff is not None and created_ts > coverage_cutoff:
             continue
         meta_account, meta_base = _activity_account_base(o, 5, 6, 7)
-        account = sid_account.get(sid) or meta_account
+        # Historical rows carry the immutable execution-time account. The
+        # strategy map is only a legacy fallback for pre-#1583 tuple shapes.
+        account = meta_account or sid_account.get(sid)
         if not account or not account.startswith(SIM_PREFIX):
             continue
         # Find strategy instrument
@@ -4258,7 +4262,8 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
     source_rows = db.execute(text("""
         SELECT DISTINCT
                ls.id AS live_strategy_id,
-               COALESCE(sa.broker_account_name, sa.name) AS source_account,
+               COALESCE(NULLIF(BTRIM(lp.effective_account), ''),
+                        sa.broker_account_name, sa.name) AS source_account,
                pfa.account_name AS mirror_account,
                w.instrument_id,
                lp.id AS position_id,

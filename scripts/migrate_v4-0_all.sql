@@ -132,7 +132,8 @@ CREATE TABLE IF NOT EXISTS live_orders (
 
     -- Metadata
     signal_reason TEXT,
-    error_message TEXT
+    error_message TEXT,
+    effective_account TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_live_orders_strategy ON live_orders(live_strategy_id);
@@ -156,7 +157,8 @@ CREATE TABLE IF NOT EXISTS live_positions (
 
     opened_at TIMESTAMP DEFAULT NOW(),
     closed_at TIMESTAMP,
-    realized_pnl DECIMAL
+    realized_pnl DECIMAL,
+    effective_account TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_live_positions_strategy ON live_positions(live_strategy_id);

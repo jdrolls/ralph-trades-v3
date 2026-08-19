@@ -179,3 +179,14 @@ def test_sell_quantity_is_negated_in_insert():
     insert = [(s, p) for s, p in fake.statements if "INSERT INTO live_positions" in s]
     assert insert, "expected an INSERT"
     assert insert[0][1]["qty"] == -2, "Sell must book a negative quantity"
+
+
+def test_position_insert_snapshots_effective_account():
+    ex = _executor()
+    fake = _FakeDB(is_enabled=True, existing_position=False)
+    with patch("src.live.executor.get_db", return_value=fake), \
+            patch("asyncio.ensure_future"):
+        ex._create_position(_strategy(), _order(), 4480.0)
+    insert = [(s, p) for s, p in fake.statements if "INSERT INTO live_positions" in s]
+    assert len(insert) == 1
+    assert insert[0][1]["effective_account"] == "SimCT-Apex-3"
