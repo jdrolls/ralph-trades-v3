@@ -2,9 +2,10 @@
 # audit_reverse_check.sh — Mac-side defense-in-depth check (issue #204).
 #
 # Run on weekday afternoons, around 22:30 UTC (16:30 MDT during DST). Asks
-# dora "did the post_market audit run today?" via audit_runs_today.sh. If the
-# answer is no, fires a Telegram notification so the silent-failure of the
-# dora-side cron does not also become the silent-failure of the alert.
+# ralph-live "did the forensic post_market consumer run today?" via
+# audit_runs_today.sh. The source=nightly-batch producer row is deliberately
+# insufficient: the consumer must leave its own source=cron row. If the answer
+# is no, fire an alert so consumer failure cannot hide behind a healthy producer.
 #
 # Why this exists: the 2026-05-08 incident chain was
 #   (1) live-trading-check.sh short-circuited on a zero-trade day,
@@ -29,8 +30,8 @@
 #   TELEGRAM_FALLBACK_CHAT chat id for fallback
 #
 # Exit codes:
-#   0 — post_market entry exists for today (no alert needed)
-#   1 — post_market entry MISSING for today; alert was sent (or attempted)
+#   0 — source=cron post_market entry exists for today (no alert needed)
+#   1 — source=cron post_market entry MISSING; alert was sent (or attempted)
 #   2 — bad arg / config error
 #   3 — could not reach dora at all (also alerted)
 
@@ -110,23 +111,23 @@ if [[ "$FORCE" == "1" ]]; then
     exit 0
 fi
 
-# Probe: ask dora "did post_market audit run today (UTC)?"
+# Probe: ask ralph-live "did the forensic consumer run today (UTC)?"
 # Use a tight timeout so this never hangs cron. -o BatchMode=yes prevents
 # password prompts; -o ConnectTimeout=10 caps round-trip to 10s.
 SSH_OUT=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$DORA_HOST" \
-    "bash $DORA_AUDIT_HELPER post_market today" 2>&1)
+    "bash $DORA_AUDIT_HELPER post_market today cron" 2>&1)
 SSH_RC=$?
 
 case "$SSH_RC" in
   0)
-    log "OK: post_market entry exists for today"
+    log "OK: source=cron post_market consumer entry exists for today"
     log "  ${SSH_OUT}"
     exit 0
     ;;
   1)
     # Helper exits 1 when no matching entry exists.
-    send_alert "Ralph: post-market audit DID NOT RUN today" \
-        "audit-runs.jsonl has no post_market entry for $(date -u +%F). Check dora cron + ralph-live status."
+    send_alert "Ralph: post-market forensic consumer DID NOT RUN today" \
+        "audit-runs.jsonl has no source=cron post_market entry for $(date -u +%F). The source=nightly-batch producer row does not satisfy this check; inspect the DORA post-market-audit cron."
     exit 1
     ;;
   255)
