@@ -91,7 +91,10 @@ DISCARDED_WITH_NT_FILL_QUERY = text(
       JOIN nt_executions ne   ON ne.matched_order_id = lo.id
                              -- Broker-side tables use COALESCE(broker_account_name, name); bare sa.name is structurally dead
                              -- when broker names differ (SimCT-Apex-3 vs SimCT-Apex3). Ref #1414 item 3.
-                             AND ne.account          = COALESCE(sa.broker_account_name, sa.name)
+                             AND ne.account          = COALESCE(
+                                 NULLIF(BTRIM(lo.effective_account), ''),
+                                 sa.broker_account_name, sa.name
+                             )
      WHERE lo.status = 'Discarded'
        AND lo.created_at >= NOW() - INTERVAL '1 day'
      ORDER BY lo.id

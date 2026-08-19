@@ -99,7 +99,14 @@ SELECT o.id, o.created_at, o.quantity AS order_quantity
   FROM live_orders o
   JOIN live_strategies ls ON ls.id = o.live_strategy_id
   JOIN sim_accounts   sa ON sa.id = ls.sim_account_id
- WHERE (LOWER(sa.name) = LOWER(%(account)s) OR LOWER(sa.broker_account_name) = LOWER(%(account)s))
+ WHERE (
+       (NULLIF(BTRIM(o.effective_account), '') IS NOT NULL
+        AND LOWER(BTRIM(o.effective_account)) = LOWER(%(account)s))
+       OR
+       (NULLIF(BTRIM(o.effective_account), '') IS NULL
+        AND (LOWER(sa.name) = LOWER(%(account)s)
+             OR LOWER(sa.broker_account_name) = LOWER(%(account)s)))
+   )
    AND o.contract_symbol LIKE %(instr_like)s
    AND o.action = %(action)s
    AND o.quantity >= %(quantity)s
@@ -137,7 +144,14 @@ SELECT p.id, p.opened_at, p.closed_at,
        WHERE matched_position_id IS NOT NULL
        GROUP BY matched_position_id
   ) agg ON agg.matched_position_id = p.id
- WHERE (LOWER(sa.name) = LOWER(%(account)s) OR LOWER(sa.broker_account_name) = LOWER(%(account)s))
+ WHERE (
+       (NULLIF(BTRIM(p.effective_account), '') IS NOT NULL
+        AND LOWER(BTRIM(p.effective_account)) = LOWER(%(account)s))
+       OR
+       (NULLIF(BTRIM(p.effective_account), '') IS NULL
+        AND (LOWER(sa.name) = LOWER(%(account)s)
+             OR LOWER(sa.broker_account_name) = LOWER(%(account)s)))
+   )
    AND p.contract_symbol LIKE %(instr_like)s
    AND p.opened_at <= ((%(nt_time)s AT TIME ZONE 'UTC') + make_interval(secs => %(window)s))
    AND (
@@ -162,7 +176,14 @@ SELECT p.id
   FROM live_positions p
   JOIN live_strategies ls ON ls.id = p.live_strategy_id
   JOIN sim_accounts   sa ON sa.id = ls.sim_account_id
- WHERE (LOWER(sa.name) = LOWER(%(account)s) OR LOWER(sa.broker_account_name) = LOWER(%(account)s))
+ WHERE (
+       (NULLIF(BTRIM(p.effective_account), '') IS NOT NULL
+        AND LOWER(BTRIM(p.effective_account)) = LOWER(%(account)s))
+       OR
+       (NULLIF(BTRIM(p.effective_account), '') IS NULL
+        AND (LOWER(sa.name) = LOWER(%(account)s)
+             OR LOWER(sa.broker_account_name) = LOWER(%(account)s)))
+   )
    AND (p.stop_order_id = %(order_id)s OR p.take_profit_order_id = %(order_id)s)
  LIMIT 1
 """

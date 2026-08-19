@@ -10319,9 +10319,9 @@ class StrategyExecutor:
                     INSERT INTO live_orders
                     (live_strategy_id, tradovate_order_id, contract_symbol,
                      action, order_type, quantity, status, signal_reason,
-                     error_message, entry_timing_mode)
+                     error_message, entry_timing_mode, effective_account)
                     VALUES (:sid, :oid, :sym, :act, :otype, :qty, :status,
-                            :reason, :err, :etm)
+                            :reason, :err, :etm, :effective_account)
                     RETURNING id
                 """),
                 {
@@ -10335,6 +10335,7 @@ class StrategyExecutor:
                     "reason": signal.get("reason", ""),
                     "err": error_msg[:500] if error_msg else None,
                     "etm": entry_timing_mode,
+                    "effective_account": strategy.broker_account_name or None,
                 },
             ).fetchone()
             return row[0] if row else None
@@ -11281,8 +11282,9 @@ class StrategyExecutor:
             db.execute(
                 text("""
                     INSERT INTO live_positions
-                    (live_strategy_id, contract_symbol, quantity, avg_entry_price, entry_v0_mark, opened_at)
-                    VALUES (:sid, :sym, :qty, :price, :ev0, NOW())
+                    (live_strategy_id, contract_symbol, quantity, avg_entry_price,
+                     entry_v0_mark, opened_at, effective_account)
+                    VALUES (:sid, :sym, :qty, :price, :ev0, NOW(), :effective_account)
                 """),
                 {
                     "sid": strategy.id,
@@ -11290,6 +11292,7 @@ class StrategyExecutor:
                     "qty": quantity,
                     "price": fill_price,
                     "ev0": entry_v0_mark,
+                    "effective_account": strategy.broker_account_name or None,
                 },
             )
 

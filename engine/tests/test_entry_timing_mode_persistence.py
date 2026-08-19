@@ -234,3 +234,8 @@ def test_record_order_insert_sql_includes_entry_timing_mode():
     )[0], (
         "INSERT INTO live_orders column list must include entry_timing_mode"
     )
+
+    insert = src.split("INSERT INTO live_orders", 1)[1].split("RETURNING id", 1)[0]
+    assert "effective_account" in insert
+    assert ":effective_account" in insert
+    assert '"effective_account": strategy.broker_account_name or None' in src
