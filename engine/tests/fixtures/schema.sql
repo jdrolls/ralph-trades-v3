@@ -5376,7 +5376,8 @@ CREATE TABLE public.live_orders (
     cancelled_at timestamp without time zone,
     signal_reason text,
     error_message text,
-    entry_timing_mode text
+    entry_timing_mode text,
+    effective_account text
 );
 
 
@@ -5425,7 +5426,8 @@ CREATE TABLE public.live_positions (
     closed_at timestamp without time zone,
     realized_pnl numeric,
     entry_v0_mark double precision,
-    entry_suspect boolean
+    entry_suspect boolean,
+    effective_account text
 );
 
 
@@ -9886,4 +9888,3 @@ ALTER TABLE ONLY public.winners
 --
 
 \unrestrict iy4hU27AhLR9Vg7qAgVuKoIww4c2kbf5H18btqfjfYrMf9hvtCNQPCQRmPR46Nn
-

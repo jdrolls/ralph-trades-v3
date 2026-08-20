@@ -263,3 +263,92 @@ def test_load_live_data_select_positional_contract():
             rf"SPLIT_PART\(COALESCE\(NULLIF\(BTRIM\({table_alias}\.contract_symbol\), ''\), w\.instrument_id\), ' ', 1\)",
             src,
         ), f"{table_alias}.contract_symbol root normalization moved or was removed"
+
+
+# ── Persisted effective-account attribution (issue #1583) ──────────────────
+
+def test_order_snapshot_wins_after_sim_account_reassignment():
+    """A SimA order remains SimA after its strategy's current account becomes SimB."""
+    m = load_post_market_audit_module()
+    t = datetime(2026, 6, 10, 14, 0, 0)
+    historical_order = (SID, "Filled", None, t, "", "SimA", "GC 06-26", "GC")
+    findings = m.cross_check_nt(
+        strats=[_strat("SimB")],
+        orders=[historical_order],
+        positions=[],
+        nt_execs=[_nt_exec("SimA", t)],
+    )
+    assert _phantoms(findings) == [], _phantoms(findings)
+
+
+def test_order_snapshot_does_not_follow_reassigned_current_account():
+    """A current SimB execution cannot satisfy a historical order routed to SimA."""
+    m = load_post_market_audit_module()
+    t = datetime(2026, 6, 10, 14, 0, 0)
+    historical_order = (SID, "Filled", None, t, "", "SimA", "GC 06-26", "GC")
+    findings = m.cross_check_nt(
+        strats=[_strat("SimB")],
+        orders=[historical_order],
+        positions=[],
+        nt_execs=[_nt_exec("SimB", t)],
+    )
+    phantoms = _phantoms(findings)
+    assert len(phantoms) == 1 and phantoms[0]["account"] == "SimA", phantoms
+
+
+def test_position_snapshot_attributes_race_after_sim_account_reassignment():
+    """Historical position activity maps an unmatched SimA fill to its original sid."""
+    m = load_post_market_audit_module()
+    opened = datetime(2026, 6, 10, 13, 55, 0)
+    exec_time = datetime(2026, 6, 10, 14, 2, 0)
+    historical_position = (
+        SID, 1, 4480.0, None, opened, None, None, False,
+        "SimA", "GC 06-26", "GC",
+    )
+    findings = m.cross_check_nt(
+        strats=[_strat("SimB")],
+        orders=[],
+        positions=[historical_position],
+        nt_execs=[_nt_exec("SimA", exec_time)],
+    )
+    misses = _race_misses(findings)
+    assert len(misses) == 1, misses
+    assert misses[0]["strategy_id"] == SID and misses[0]["account"] == "SimA"
+
+
+def test_historical_loaders_prefer_snapshot_with_legacy_fallback():
+    """SQL consumers use nonblank snapshots first and current mapping only for legacy rows."""
+    repo_root = Path(__file__).resolve().parents[2]
+    audit_src = (repo_root / "scripts" / "post_market_audit.py").read_text()
+    parity_src = (repo_root / "engine" / "src" / "jobs" / "fill_parity_check.py").read_text()
+    reconciler_src = (repo_root / "services" / "nt-webhook" / "reconciler.py").read_text()
+
+    for alias in ("lo", "lp"):
+        expected = f"NULLIF(BTRIM({alias}.effective_account), '')"
+        assert expected in audit_src
+    assert "NULLIF(BTRIM(lo.effective_account), '')" in parity_src
+    assert "NULLIF(BTRIM(o.effective_account), '')" in reconciler_src
+    assert reconciler_src.count("NULLIF(BTRIM(p.effective_account), '')") >= 4
+    assert reconciler_src.count("LOWER(sa.name) = LOWER(%(account)s)") >= 3
+
+
+def test_migration_marks_legacy_rows_without_nondeterministic_backfill():
+    """NULL is explicit legacy provenance; today's mapping is never frozen onto old rows."""
+    repo_root = Path(__file__).resolve().parents[2]
+    migration = (
+        repo_root / "engine" / "migrations" / "v5.2.9_persist_effective_account.sql"
+    ).read_text()
+    assert migration.count("ADD COLUMN IF NOT EXISTS effective_account TEXT") == 2
+    assert migration.count("NULL means legacy row") == 2
+    assert "UPDATE live_orders" not in migration
+    assert "UPDATE live_positions" not in migration
+
+
+def test_executor_writers_bind_effective_account_snapshot():
+    """Both production INSERTs bind the execution-time account value."""
+    repo_root = Path(__file__).resolve().parents[2]
+    src = (repo_root / "engine" / "src" / "live" / "executor.py").read_text()
+    order_insert = src.split("INSERT INTO live_orders", 1)[1].split("RETURNING id", 1)[0]
+    position_insert = src.split("INSERT INTO live_positions", 1)[1].split('"""', 1)[0]
+    assert "effective_account" in order_insert and ":effective_account" in order_insert
+    assert "effective_account" in position_insert and ":effective_account" in position_insert

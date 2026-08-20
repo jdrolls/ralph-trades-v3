@@ -273,88 +273,29 @@ def test_only_exact_simralph_canary_account_bypasses_maintenance():
     assert mod.entry_allowed(blocked, account_name="SimRalph-Test")
 
 
-def test_executor_cache_is_fail_closed_and_entry_gate_precedes_dispatch():
+def test_canonical_health_is_monitoring_only_and_watchdog_still_refreshes():
     source = (live_dir / "executor.py").read_text()
     assert 'reasons=("canonical_health_not_refreshed",)' in source
-    # Two read sites: the run-loop risk-counter gate and the mandatory
-    # dispatch-time gate inside _send_order_now (review repair #1).
-    assert source.count("self._canonical_feed_entry_allowed(strategy)") == 2
-    gate_at = source.index("self._canonical_feed_entry_allowed(strategy)")
-    append_at = source.index("to_dispatch.append", gate_at)
-    assert gate_at < append_at
-    dispatch_window = source[gate_at:append_at]
-    assert "_dbg_risk_blocked += 1" in dispatch_window
-    assert '_dbg_risk_reasons[strategy.id] = "canonical_feed_unproven"' in dispatch_window
-    assert "_record_canonical_feed_risk_block(strategy)" in dispatch_window
-    assert "continue" in dispatch_window
-
-
-def test_executor_gate_is_entry_only_and_watchdog_refreshes_after_stale_ticks():
-    source = (live_dir / "executor.py").read_text()
-    assert source.count("self._canonical_feed_entry_allowed(strategy)") == 2
+    assert source.count("self._canonical_feed_entry_allowed(strategy)") == 0
     stale = source.index("await self._check_stale_ticks()")
     refresh = source.index("await self._refresh_canonical_feed_health()")
     assert stale < refresh
-    # Separate guards prove a stale-detector exception cannot bypass the
-    # fail-closed canonical refresh.
-    between = source[stale:refresh]
-    assert "except Exception" in between
-    after_stale_guard = source[source.rfind("try:", 0, refresh):refresh]
-    assert "await self._check_stale_ticks()" not in after_stale_guard
-    flatten_start = source.index("def _flatten_with_verify")
-    flatten_end = source.find("\n    def ", flatten_start + 1)
-    flatten_source = source[flatten_start:None if flatten_end < 0 else flatten_end]
-    assert "_canonical_feed_entry_allowed" not in flatten_source
+    run_start = source.index("async def run")
+    append_at = source.index("to_dispatch.append((strategy, trade_signal))", run_start)
+    run_body = source[run_start:append_at]
+    assert "_stale_tick_entry_block(strategy)" in run_body
+    assert "_canonical_feed_entry_allowed(strategy)" not in run_body
+    dispatch_start = source.index("async def _send_order_now")
+    dispatch_end = source.find("\n    async def ", dispatch_start + 1)
+    dispatch_body = source[dispatch_start:None if dispatch_end < 0 else dispatch_end]
+    assert "canonical_feed_entry_block_at_dispatch" not in dispatch_body
+    assert "_record_canonical_feed_risk_block(strategy)" not in dispatch_body
 
 
 def test_executor_source_compiles():
     import py_compile
 
     py_compile.compile(str(live_dir / "executor.py"), doraise=True)
-
-
-def test_dispatch_time_gate_sits_at_send_order_now_entry_chokepoint():
-    """Review repair #1: deferred next_bar_open entries re-check at dispatch."""
-    source = (live_dir / "executor.py").read_text()
-    start = source.index("async def _send_order_now")
-    nxt = source.find("\n    async def ", start + 1)
-    body = source[start: None if nxt < 0 else nxt]
-    gate_at = body.index("self._canonical_feed_entry_allowed(strategy)")
-    # On block: log the cached reason and return (dropping the pending entry).
-    assert "canonical_feed_entry_block_at_dispatch" in body
-    assert "_record_canonical_feed_risk_block(strategy)" in body
-    # The gate precedes ANY broker/order work in the chokepoint.
-    assert gate_at < body.index("self._execute_crosstrade")
-    assert gate_at < body.index("self._execute_tradovate")
-    # Both dispatch modes funnel through this chokepoint.
-    assert 'await self._send_order_now(strategy, signal, mode="signal_close")' in source
-    assert 'mode="next_bar_open"' in source
-
-
-def test_gate_is_unreachable_from_exit_cancel_flatten_protect_reconcile_paths():
-    """The gate exists only as its definition + the two entry call sites."""
-    import re
-
-    source = (live_dir / "executor.py").read_text()
-    occurrences = [m.start() for m in re.finditer(r"_canonical_feed_entry_allowed", source)]
-    assert len(occurrences) == 3  # def + run-loop gate + _send_order_now gate
-    method_starts = [m.start() for m in re.finditer(r"\n    (?:async )?def ", source)]
-
-    def enclosing_method(pos):
-        start = max(s for s in method_starts if s < pos)
-        end = source.index("(", start)
-        return source[start:end].split("def ", 1)[1]
-
-    owners = {enclosing_method(pos) for pos in occurrences}
-    assert owners == {"_canonical_feed_entry_allowed"} or owners <= {
-        "_canonical_feed_entry_allowed", "_send_order_now", "run",
-    }
-    for exit_owner in (
-        "_flatten_with_verify", "_sl_reject_emergency_flatten",
-        "_reconcile_positions", "_reconcile_followers_after_master_flatten",
-        "_naked_bracket_response", "_handle_naked_bracket",
-    ):
-        assert exit_owner not in owners
 
 
 def test_refresh_is_fail_closed_and_transition_notifies_once_per_transition():

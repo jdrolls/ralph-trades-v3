@@ -3342,12 +3342,14 @@ class StrategyExecutor:
         # 60-minute dedup window suppress a later CRITICAL block (and vice
         # versa). The alert_type, severities, source, 60-minute per-transition
         # dedup, and the scripts/notify.py::notify chokepoint are unchanged.
-        subject = "ralph_new_entries:blocked" if blocked else "ralph_new_entries:recovered"
+        subject = "canonical_feed_health:unhealthy" if blocked else "canonical_feed_health:recovered"
         message = (
-            "Canonical IBKR feed health blocked Ralph new entries: "
+            "Canonical IBKR feed health is unhealthy. Health monitoring remains active; "
+            "normal Ralph entries continue through standard risk controls. Reasons: "
             + ", ".join(decision.reasons)
             if blocked
-            else "Canonical IBKR feed health recovered; Ralph new entries rearmed."
+            else "Canonical IBKR feed health recovered. Health monitoring remains active; "
+            "normal Ralph entries continue through standard risk controls."
         )
         await asyncio.to_thread(
             notify,
@@ -4398,25 +4400,6 @@ class StrategyExecutor:
         if self._in_cme_maintenance_halt():
             log.info(
                 "cme_maintenance_halt_entry_suppressed: strategy_id=%d mode=%s action=%s",
-                strategy.id, mode, signal.get("action", "<unknown>"),
-            )
-            return
-
-        # #1591 (review repair): dispatch-time canonical-feed gate. A
-        # next_bar_open signal can pass the run-loop gate, queue, then dispatch
-        # AFTER health has transitioned to blocked. _send_order_now is the
-        # single entry-only broker chokepoint — both 'signal_close' and
-        # 'next_bar_open' dispatch through it — so the cached fail-closed
-        # verdict is re-checked HERE, before any broker/order work. On block,
-        # log the cached reason and return; the deferred pending entry was
-        # already popped by _process_pending_next_bar_entries, so returning
-        # drops it. Exits, cancels, flattening, protective orders,
-        # reconciliation, and position monitoring never call this method, so
-        # this gate cannot touch them.
-        if not self._canonical_feed_entry_allowed(strategy):
-            self._record_canonical_feed_risk_block(strategy)
-            log.warning(
-                "canonical_feed_entry_block_at_dispatch: strategy_id=%d mode=%s action=%s",
                 strategy.id, mode, signal.get("action", "<unknown>"),
             )
             return
@@ -10336,9 +10319,9 @@ class StrategyExecutor:
                     INSERT INTO live_orders
                     (live_strategy_id, tradovate_order_id, contract_symbol,
                      action, order_type, quantity, status, signal_reason,
-                     error_message, entry_timing_mode)
+                     error_message, entry_timing_mode, effective_account)
                     VALUES (:sid, :oid, :sym, :act, :otype, :qty, :status,
-                            :reason, :err, :etm)
+                            :reason, :err, :etm, :effective_account)
                     RETURNING id
                 """),
                 {
@@ -10352,6 +10335,7 @@ class StrategyExecutor:
                     "reason": signal.get("reason", ""),
                     "err": error_msg[:500] if error_msg else None,
                     "etm": entry_timing_mode,
+                    "effective_account": strategy.broker_account_name or None,
                 },
             ).fetchone()
             return row[0] if row else None
@@ -11298,8 +11282,9 @@ class StrategyExecutor:
             db.execute(
                 text("""
                     INSERT INTO live_positions
-                    (live_strategy_id, contract_symbol, quantity, avg_entry_price, entry_v0_mark, opened_at)
-                    VALUES (:sid, :sym, :qty, :price, :ev0, NOW())
+                    (live_strategy_id, contract_symbol, quantity, avg_entry_price,
+                     entry_v0_mark, opened_at, effective_account)
+                    VALUES (:sid, :sym, :qty, :price, :ev0, NOW(), :effective_account)
                 """),
                 {
                     "sid": strategy.id,
@@ -11307,6 +11292,7 @@ class StrategyExecutor:
                     "qty": quantity,
                     "price": fill_price,
                     "ev0": entry_v0_mark,
+                    "effective_account": strategy.broker_account_name or None,
                 },
             )
 
@@ -14947,11 +14933,6 @@ class StrategyExecutor:
                         if _stale_tick_block == "stale_tick_suspect":
                             _dbg_risk_blocked += 1
                             _dbg_risk_reasons[strategy.id] = "stale_tick_suspect"
-                            continue
-                        if not self._canonical_feed_entry_allowed(strategy):
-                            _dbg_risk_blocked += 1
-                            _dbg_risk_reasons[strategy.id] = "canonical_feed_unproven"
-                            self._record_canonical_feed_risk_block(strategy)
                             continue
                         _dbg_signal_found += 1
                         # #407: defer dispatch — collect now, fire together below.

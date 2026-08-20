@@ -3,9 +3,9 @@
 The pure evaluator is covered by test_canonical_feed_gate.py; this file covers
 the orchestration seams the review repairs added in executor.py:
 
-  * the dispatch-time _send_order_now() gate (deferred next_bar_open bypass);
-  * the healthy-cache monotonic TTL + exact fleet binding (fail closed);
-  * refresh failure clearing the healthy binding and transitioning once;
+  * the absence of canonical entry gating in run() and _send_order_now();
+  * the recovery loop's continuing canonical-health refresh;
+  * refresh failure transitioning health monitoring once;
   * thin-contract evidence construction (certified seat, no heartbeat rows);
   * distinct blocked/recovered notification subjects and severities;
   * durable evidence timestamp accuracy (actual/NULL, never NOW()-on-empty).
@@ -197,77 +197,15 @@ def _run_refresh(ex, fake_db, settings=None):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("mode", ["signal_close", "next_bar_open"])
-def test_dispatch_gate_drops_entries_after_health_transition(mode):
-    """Both sync and deferred dispatch re-check the verdict at the chokepoint."""
+def test_canonical_health_does_not_short_circuit_dispatch(mode):
+    """An unhealthy canonical monitor does not suppress either entry mode."""
     ex = _make_executor([], {})
     _set_blocked(ex)
     strategy = _strategy(7, "GC.v.0", "GC 08-26")
-    # No "action" key: if the gate fails to return, signal["action"] raises.
-    asyncio.run(ex._send_order_now(strategy, {}, mode=mode))
-    ex._execute_crosstrade.assert_not_awaited()
-    ex._execute_tradovate.assert_not_awaited()
-
-
-def test_dispatch_gate_passes_when_healthy():
-    """Control: a healthy, fleet-bound verdict reaches broker/order work."""
-    strategy = _strategy(7, "GC.v.0", "GC 08-26")
-    ex = _make_executor([strategy], {})
-    _set_healthy(ex, [strategy])
-    with pytest.raises(KeyError):  # signal["action"] — past the gate
-        asyncio.run(ex._send_order_now(strategy, {}, mode="signal_close"))
-
-
-def test_dispatch_gate_rejects_strategy_not_in_bound_fleet():
-    """A removed strategy's queued entry cannot reuse the remaining fleet verdict."""
-    active = _strategy(7, "GC.v.0", "GC 08-26")
-    removed = _strategy(8, "PL.v.0", "PL 10-26")
-    ex = _make_executor([active], {})
-    _set_healthy(ex, [active])
-    asyncio.run(ex._send_order_now(
-        removed,
-        {"action": "Buy", "reason": "stale_pending_entry"},
-        mode="next_bar_open",
-    ))
-    ex._execute_crosstrade.assert_not_awaited()
-    ex._execute_tradovate.assert_not_awaited()
-
-
-def test_deferred_entry_queued_while_healthy_dropped_after_transition():
-    """End-to-end: queue under healthy, watchdog transitions, dispatch drops."""
-    now = datetime.now(timezone.utc)
-    gc = _strategy(7, "GC.v.0", "GC 08-26")
-    ex = _make_executor([gc], {"GC.v.0": now - timedelta(seconds=2)})
-    certs = [_cert_row(7, "GC 08-26", now - timedelta(seconds=5))]
-    healthy_db = _FakeDB(
-        state_row={"maintenance_mode": False, "healthy_streak": 3},
-        heartbeat_rows=_hb_rows("GC 08-26", now),
-        cert_rows=certs,
-    )
-    _run_refresh(ex, healthy_db)
-    assert ex._canonical_feed_gate_decision.allowed
-
-    # execute_signal queues a next_bar_open entry while healthy.
-    ex._pending_next_bar_entries = {7: {
-        "strategy": gc,
-        "signal": {"action": "Buy", "reason": "test_signal"},
-        "bar_close_ts": (now - timedelta(minutes=2)).isoformat(),
-        "timeout_at_monotonic": time.monotonic() + 300.0,
-        "timeout_seconds": 300.0,
-    }}
-
-    # Health transitions to blocked BEFORE the deferred dispatch fires.
-    broken_db = _FakeDB(
-        state_row={"maintenance_mode": False, "healthy_streak": 3},
-        heartbeat_rows=_hb_rows("GC 08-26", now, provider="Rithmic"),
-        cert_rows=certs,
-    )
-    notify = _run_refresh(ex, broken_db)
-    assert not ex._canonical_feed_gate_decision.allowed
-    assert ex._canonical_feed_gate_decision.transition == "blocked"
-    assert notify.await_count == 1
-
-    asyncio.run(ex._process_pending_next_bar_entries())
-    assert 7 not in ex._pending_next_bar_entries  # popped and dropped
+    # Missing live_quantity proves execution reached normal dispatch validation
+    # rather than returning from the former canonical gate.
+    with pytest.raises(AttributeError, match="live_quantity"):
+        asyncio.run(ex._send_order_now(strategy, {"action": "Buy"}, mode=mode))
     ex._execute_crosstrade.assert_not_awaited()
     ex._execute_tradovate.assert_not_awaited()
 
@@ -658,11 +596,16 @@ def test_transition_subjects_and_severities_are_distinct(order):
     with mock.patch.dict(sys.modules, {"notify": fake_module}):
         for name in order:
             asyncio.run(ex._notify_canonical_feed_transition(decisions[name]))
-    assert [c["subject"] for c in calls] == [f"ralph_new_entries:{name}" for name in order]
+    assert [c["subject"] for c in calls] == [
+        f"canonical_feed_health:{'unhealthy' if name == 'blocked' else 'recovered'}"
+        for name in order
+    ]
     expected_severity = {"blocked": "CRITICAL", "recovered": "WARNING"}
     for call, name in zip(calls, order):
         assert call["alert_type"] == "canonical_feed_health"
         assert call["severity"] == expected_severity[name]
+        assert "Health monitoring remains active" in call["message"]
+        assert "normal Ralph entries continue through standard risk controls" in call["message"]
         assert call["kwargs"]["source"] == "engine/src/live/executor.py"
         assert call["kwargs"]["dedup_minutes"] == 60
         assert call["kwargs"]["payload"]["transition"] == name

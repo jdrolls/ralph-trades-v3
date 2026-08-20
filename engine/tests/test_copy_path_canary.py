@@ -309,6 +309,40 @@ class CopierRouteTests(unittest.TestCase):
             self.assertEqual(canary.copier_route_status(tabs, master, follower, symbol)[0], expected)
         self.assertFalse(any(canary.symbol_root_from_copier_instrument(tab.instrument) == "MES" for tab in tabs))
 
+    def _mgc_tab(self, instrument: str = "MGC 12-26") -> list[object]:
+        return canary.parse_copier_tabs(f"""<Workspace>
+          <ApexCopierRootNode>
+            <Controls><account>SimCT-MGC-1</account><instrument>{instrument}</instrument></Controls>
+            <Account0><account>MGC-Follower</account><onoff>true</onoff></Account0>
+          </ApexCopierRootNode>
+        </Workspace>""")
+
+    def test_equivalent_contract_formats_arm_the_route(self) -> None:
+        status, _ = canary.copier_route_status(
+            self._mgc_tab(), "SimCT-MGC-1", "MGC-Follower", "MGC", "MGC DEC26",
+        )
+
+        self.assertEqual(status, canary.ROUTE_ARMED)
+
+    def test_different_or_root_only_contract_refuses_the_route(self) -> None:
+        for recent_contract in ("MGC FEB27", "MGC"):
+            with self.subTest(recent_contract=recent_contract):
+                status, _ = canary.copier_route_status(
+                    self._mgc_tab(), "SimCT-MGC-1", "MGC-Follower", "MGC", recent_contract,
+                )
+                self.assertEqual(status, canary.ROUTE_NO_TAB)
+
+    def test_identical_invalid_numeric_or_malformed_contract_refuses_the_route(self) -> None:
+        for contract in (
+            "MGC 00-26", "MGC 13-26", "MGC 1-226", "MGC 12--26", "MGC 12-2²",
+            "MGC ²²-26", "MGC 12-26 EXTRA",
+        ):
+            with self.subTest(contract=contract):
+                status, _ = canary.copier_route_status(
+                    self._mgc_tab(contract), "SimCT-MGC-1", "MGC-Follower", "MGC", contract,
+                )
+                self.assertEqual(status, canary.ROUTE_NO_TAB)
+
 
 class DeadlineTests(unittest.TestCase):
     def test_fits_when_early_enough(self) -> None:
@@ -743,6 +777,20 @@ class ReviewHardeningTests(unittest.TestCase):
             code, outcome = self._run(skip_route_check=True, dry_run=True, enabled=False)
         self.assertEqual(code, 0)
         self.assertEqual(outcome.verdict, canary.VERDICT_SKIP)
+
+    def test_contract_month_aliases_arm_but_month_drift_and_invalid_contracts_do_not(self) -> None:
+        tabs = canary.parse_copier_tabs(CopierRouteTests.XML)
+        route = (tabs, "SimCT-Bulenox-1", "BX-M103090070163", "MYM")
+
+        self.assertEqual(
+            canary.copier_route_status(*route, "MYM 09-26")[0],
+            canary.ROUTE_ARMED,
+        )
+        for observed in ("MYM DEC26", "MYM invalid"):
+            self.assertEqual(
+                canary.copier_route_status(*route, observed)[0],
+                canary.ROUTE_NO_TAB,
+            )
 
     def test_contract_month_drift_is_not_a_copier_failure(self) -> None:
         """A tab pinned to a rolled-off month routes nothing.

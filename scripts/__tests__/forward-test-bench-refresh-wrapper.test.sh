@@ -86,6 +86,10 @@ case "$1" in
     exit "${SNAPSHOT_RC:-0}"
     ;;
   */archetype_catalog_sync.py)
+    # The wrapper calls the sync twice: validation-only, then #1099 publication.
+    for arg in "$@"; do
+      if [ "$arg" = '--apply' ]; then exit "${PUBLISH_RC:-0}"; fi
+    done
     exit "${VALIDATE_RC:-0}"
     ;;
   -)
@@ -114,7 +118,7 @@ run_case() {
     BUN_LOG="$WORK/bun.log" CURL_LOG="$WORK/curl.log" \
     BUN_BIN="$STUB/bun" DATABASE_URL='postgres://stub/no-network' \
     TELEGRAM_BOT_TOKEN='token' TELEGRAM_CHAT_ID='chat' \
-    REFRESH_RC="$1" ALLOCATOR_RC="$2" EXPORT_RC="$3" SNAPSHOT_RC="$4" VALIDATE_RC="$5" HASH_RC="$6" RECONCILE_RC=0 REGIME_CAPACITY_SNAPSHOT_RC="${REGIME_CAPACITY_SNAPSHOT_RC:-0}" \
+    REFRESH_RC="$1" ALLOCATOR_RC="$2" EXPORT_RC="$3" SNAPSHOT_RC="$4" VALIDATE_RC="$5" HASH_RC="$6" RECONCILE_RC=0 REGIME_CAPACITY_SNAPSHOT_RC="${REGIME_CAPACITY_SNAPSHOT_RC:-0}" PUBLISH_RC="${PUBLISH_RC:-0}" \
     CTRL_MODE="${CTRL_MODE:-observe}" CTRL_APPLY="${CTRL_APPLY:-0}" CTRL_MAX_APPLY="${CTRL_MAX_APPLY:-0}" \
     CTRL_STAGE="${CTRL_STAGE:-2}" CTRL_DEGRADED="${CTRL_DEGRADED:-0}" CTRL_REASONS="${CTRL_REASONS:-observe_only_stage_armed}" \
     CTRL_RC="${CTRL_RC:-0}" CTRL_ENV_OVERRIDE="${CTRL_ENV_OVERRIDE:-}" APPLY_RC="${APPLY_RC:-0}" PLAN_HASH_RC="${PLAN_HASH_RC:-0}" \
@@ -122,6 +126,9 @@ run_case() {
 }
 
 line_for() { grep -n "$1" "$WORK/bun.log" | head -1 | cut -d: -f1; }
+# The sync is invoked twice; only the second carries --apply.
+publish_line() { grep -n 'archetype_catalog_sync.py' "$WORK/bun.log" | grep -F -- '--apply' | head -1 | cut -d: -f1; }
+allocator_args() { grep -F 'evidence_velocity_allocator.ts' "$WORK/bun.log" | head -1; }
 
 echo "═══ #1099/#1198 forward-test-bench-refresh wrapper stub harness ═══"
 
@@ -142,7 +149,14 @@ ALLOCATOR_LINE="$(line_for 'evidence_velocity_allocator.ts')"
 [ -n "$REGIME_CAPACITY_LINE" ] || die "Case1 — regime capacity snapshot was not called"
 [ -n "$EXPORT_LINE" ] && [ -n "$SNAPSHOT_LINE" ] && [ -n "$VALIDATE_LINE" ] && [ -n "$HASH_LINE" ] || die "Case1 — canonical catalog verification pipeline incomplete"
 [ -n "$ALLOCATOR_LINE" ] || die "Case1 — allocator was not called"
-[ "$REGIME_CAPACITY_LINE" -lt "$REFRESH_LINE" ] && [ "$REFRESH_LINE" -lt "$EXPORT_LINE" ] && [ "$EXPORT_LINE" -lt "$SNAPSHOT_LINE" ] && [ "$SNAPSHOT_LINE" -lt "$VALIDATE_LINE" ] && [ "$VALIDATE_LINE" -lt "$HASH_LINE" ] && [ "$HASH_LINE" -lt "$ALLOCATOR_LINE" ] || die "Case1 — regime-capacity snapshot, refresh, export, catalog snapshot, validation, hash, allocator ordering violated"
+PUBLISH_LINE="$(publish_line)"
+[ -n "$PUBLISH_LINE" ] || die "Case1 — catalog publication was not invoked"
+[ "$REGIME_CAPACITY_LINE" -lt "$REFRESH_LINE" ] && [ "$REFRESH_LINE" -lt "$EXPORT_LINE" ] && [ "$EXPORT_LINE" -lt "$SNAPSHOT_LINE" ] && [ "$SNAPSHOT_LINE" -lt "$VALIDATE_LINE" ] && [ "$VALIDATE_LINE" -lt "$HASH_LINE" ] && [ "$HASH_LINE" -lt "$PUBLISH_LINE" ] && [ "$PUBLISH_LINE" -lt "$ALLOCATOR_LINE" ] || die "Case1 — regime-capacity snapshot, refresh, export, catalog snapshot, validation, hash, publication, allocator ordering violated"
+# #1099: the plan must be built on the catalog this run just published.
+grep -F 'archetype_catalog_sync.py' "$WORK/bun.log" | grep -F -- '--apply' | grep -Fq -- '--unattended' || die "Case1 — publication must run under the unattended envelope"
+grep -F 'archetype_catalog_sync.py' "$WORK/bun.log" | grep -F -- '--apply' | grep -Fq -- '--expect-current-hash auto' || die "Case1 — publication must compare-and-swap inside the advisory lock"
+grep -F 'archetype_catalog_sync.py' "$WORK/bun.log" | grep -F -- '--apply' | grep -Fq -- '--confirm-hash sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' || die "Case1 — publication must confirm the exact verified hash"
+grep -F 'archetype_catalog_sync.py' "$WORK/bun.log" | grep -F -- '--apply' | grep -Fq -- '--expect-database ralph' || die "Case1 — publication must assert database identity"
 grep -Fq "$PROJECT/engine/.venv/bin/python" "$WORK/bun.log" || die "Case1 — catalog pipeline must use the engine venv Python"
 grep -Fq -- '--mode observe' "$WORK/bun.log" || die "Case1 — allocator must use observe mode"
 grep -Fq -- '--record' "$WORK/bun.log" || die "Case1 — allocator must persist its plan"
@@ -151,7 +165,9 @@ grep -Fq -- '--input-as-of' "$WORK/bun.log" || die "Case1 — allocator needs de
 grep -Fq -- '--max-age-hours 26' "$WORK/bun.log" || die "Case1 — allocator freshness window missing"
 ! grep -Fq -- '--bench-refresh-degraded' "$WORK/bun.log" || die "Case1 — healthy refresh must not degrade allocator freshness"
 grep -Fq 'BUN DATABASE_URL=postgres://stub/no-network' "$WORK/bun.log" || die "Case1 — allocator must inherit DATABASE_URL"
-! grep -Fq -- '--apply' "$WORK/bun.log" || die "Case1 — wrapper must never invoke --apply"
+# The catalog publication owns the only --apply in this wrapper; the allocator's
+# bounded-write apply stays unreachable from the scheduled run.
+! allocator_args | grep -Fq -- '--apply' || die "Case1 — wrapper must never invoke the allocator with --apply"
 [ ! -s "$WORK/curl.log" ] || die "Case1 — successful run must not add Telegram spam"
 ok "Case1 — canonical content verification precedes observe-only plan recording"
 
@@ -224,7 +240,7 @@ set -e
 grep -Fq 'archetype_catalog_sync.py' "$WORK/bun.log" || die "Case3 — verification was not invoked"
 grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case3 — allocator was not invoked"
 grep -Fq 'evidence-velocity-allocator FAILED' "$WORK/curl.log" || die "Case3 — allocator failure Telegram missing"
-! grep -Fq -- '--apply' "$WORK/bun.log" || die "Case3 — failure path must never invoke --apply"
+! allocator_args | grep -Fq -- '--apply' || die "Case3 — failure path must never invoke the allocator with --apply"
 ok "Case3 — allocator failure sends named Telegram and fails service"
 
 # Allocator failure remains more actionable than the deferred no-write guard signal.
@@ -236,6 +252,49 @@ set -e
 grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case3b — allocator was not invoked after guard refusal"
 grep -Fq 'evidence-velocity-allocator FAILED' "$WORK/curl.log" || die "Case3b — allocator failure Telegram missing"
 ok "Case3b — allocator failure is not masked by deferred guard refusal"
+
+# #1099: a refused publication leaves the published catalog where it was. The allocator
+# still runs — it will compare the verified hash against the unchanged published one and
+# report catalog_stale itself, which is what keeps the session out of the clean count.
+set +e
+PUBLISH_RC=9 run_case 0 0 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 9 ] || die "Case6 — publication refusal should surface exit 9 (got $RC)"
+grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case6 — allocator must still run after a refused publication"
+grep -Fq 'catalog publication REFUSED' "$WORK/curl.log" || die "Case6 — publication refusal Telegram missing"
+! grep -Fq 'catalog content verification FAILED' "$WORK/curl.log" || die "Case6 — refusal must not be reported as a verification failure"
+ok "Case6 — refused publication is loud, non-fatal, and still records a plan"
+
+# Only the sync tool's typed exit 9 is an envelope refusal. A crash/DB/tooling
+# failure must preserve its real exit and stop before the allocator records a plan.
+set +e
+PUBLISH_RC=47 run_case 0 0 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 47 ] || die "Case6a — publication failure should preserve exit 47 (got $RC)"
+! grep -Fq 'evidence_velocity_allocator.ts' "$WORK/bun.log" || die "Case6a — allocator ran after an unknown publication failure"
+grep -Fq 'catalog publication FAILED' "$WORK/curl.log" || die "Case6a — publication failure Telegram missing"
+! grep -Fq 'catalog publication REFUSED' "$WORK/curl.log" || die "Case6a — generic failure mislabeled as envelope refusal"
+ok "Case6a — unknown publication failures preserve diagnostics and stop allocation"
+
+# Publication is the rare, shape-driven signal; the nightly guard refusal must not mask it.
+set +e
+PUBLISH_RC=9 run_case 8 0 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 9 ] || die "Case6b — publication refusal should outrank the deferred guard refusal (got $RC)"
+grep -Fq 'SAFETY-GUARD REFUSAL' "$WORK/curl.log" || die "Case6b — guard refusal Telegram must still fire"
+grep -Fq 'catalog publication REFUSED' "$WORK/curl.log" || die "Case6b — publication refusal Telegram must still fire"
+ok "Case6b — both deferred signals alert; publication refusal owns the exit code"
+
+# An allocator failure is still the most actionable outcome and reports itself.
+set +e
+PUBLISH_RC=9 run_case 0 42 0 0 0 0 >/dev/null 2>&1
+RC=$?
+set -e
+[ "$RC" -eq 42 ] || die "Case6c — allocator failure must outrank a refused publication (got $RC)"
+ok "Case6c — allocator failure is not masked by a refused publication"
 
 # Every canonical verification stage is a hard gate; no stale plan may be recorded after it fails.
 for case_name in export snapshot validation hash; do
@@ -287,13 +346,14 @@ set -e
 [ "$RC" -eq 0 ] || die "Case6 — armed bounded-write run should exit 0 (got $RC)"
 ! grep -Fq -- '--mode observe' "$WORK/bun.log" || die "Case6 — armed run must not also record an observe plan"
 grep -Fq -- '--mode bounded_write' "$WORK/bun.log" || die "Case6 — armed run must record in bounded_write mode"
-grep -Fq -- '--apply' "$WORK/bun.log" || die "Case6 — armed run must apply the recorded plan"
+grep -F 'evidence_velocity_allocator.ts' "$WORK/bun.log" | grep -Fq -- '--apply' \
+    || die "Case6 — armed run must apply the recorded plan"
 grep -Fq -- '--confirm' "$WORK/bun.log" || die "Case6 — apply must be explicitly confirmed"
 grep -Fq -- '--plan-hash 1111111111111111111111111111111111111111111111111111111111111111' "$WORK/bun.log" \
     || die "Case6 — apply must pin the exact recorded plan hash"
 grep -Fq -- '--max-apply 3' "$WORK/bun.log" || die "Case6 — bounded apply must carry its seat-change budget"
 RECORD_LINE="$(grep -n 'evidence_velocity_allocator.ts' "$WORK/bun.log" | head -1 | cut -d: -f1)"
-APPLY_LINE="$(grep -n -- '--apply' "$WORK/bun.log" | head -1 | cut -d: -f1)"
+APPLY_LINE="$(grep -n 'evidence_velocity_allocator.ts' "$WORK/bun.log" | grep -F -- '--apply' | head -1 | cut -d: -f1)"
 RESOLVER_LINE="$(line_for 'evidence_velocity_controller_mode.ts')"
 [ -n "$RESOLVER_LINE" ] || die "Case6 — controller-mode resolver was not consulted"
 [ "$RESOLVER_LINE" -lt "$RECORD_LINE" ] || die "Case6 — mode must be resolved before the allocator runs"
@@ -340,7 +400,8 @@ CTRL_MODE=bounded_write CTRL_APPLY=1 CTRL_MAX_APPLY=3 CTRL_STAGE=3 PLAN_HASH_RC=
 RC=$?
 set -e
 [ "$RC" -eq 53 ] || die "Case7c — an unreadable plan hash must fail the service (got $RC)"
-! grep -Fq -- '--apply' "$WORK/bun.log" || die "Case7c — apply ran without a verified plan hash"
+! grep -F 'evidence_velocity_allocator.ts' "$WORK/bun.log" | grep -Fq -- '--apply' \
+    || die "Case7c — allocator apply ran without a verified plan hash"
 grep -Fq 'recorded plan hash unreadable' "$WORK/curl.log" || die "Case7c — unreadable-hash Telegram missing"
 ok "Case7c — an unreadable recorded hash blocks the write instead of guessing"
 
@@ -367,7 +428,8 @@ EVIDENCE_VELOCITY_REASONS=armed_stage:3' ;;
     set -e
     [ "$RC" -eq 0 ] || die "Case8/$degradation — a degraded resolver must not block the observe record (got $RC)"
     grep -Fq -- '--mode observe' "$WORK/bun.log" || die "Case8/$degradation — observe plan was not recorded"
-    ! grep -Fq -- '--apply' "$WORK/bun.log" || die "Case8/$degradation — a degraded resolver must never authorise a write"
+    ! grep -F 'evidence_velocity_allocator.ts' "$WORK/bun.log" | grep -Fq -- '--apply' \
+        || die "Case8/$degradation — a degraded resolver must never authorise an allocator write"
     grep -Fq 'controller mode DEGRADED to observe' "$WORK/curl.log" || die "Case8/$degradation — degradation Telegram missing"
     unset CTRL_ENV_OVERRIDE
 done

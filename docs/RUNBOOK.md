@@ -1847,16 +1847,20 @@ ssh ralph-live "tail -50 ~/live/ralph-trades-v3/engine/copy_path_canary.log"
 
 **The post-market audit fires Mon-Fri at 22:00 UTC unconditionally on market days, regardless of trade count.** This replaces the prior implicit short-circuit where a zero-trade day produced no audit row, no `audit-runs.jsonl` entry, and no forensic record (Friday 2026-05-08 incident).
 
-The contract is enforced in two places:
+The contract has three independent layers:
 
-1. **Dora-side (primary)** — `scripts/live-trading-check.sh` Section 9 detects `INVOCATION_PHASE=post_market` and runs `post_market_audit.py --skip-nt-csv --date <today>` via the engine venv. Pass → `audit-runs.jsonl post_market cron pass` row. Fail → CRITICAL alert + `audit-runs.jsonl post_market cron fail` row.
+1. **Ralph audit producer** — `scripts/live-trading-check.sh` Section 9 detects `INVOCATION_PHASE=post_market` and runs `post_market_audit.py --skip-nt-csv --date <today>` via the engine venv. A successful invocation writes a `post_market_reverse_check source=cron` row; it deliberately does not impersonate the forensic consumer.
 
-2. **Mac-side (defense-in-depth)** — `scripts/audit_reverse_check.sh` runs daily at 22:30 UTC (16:30 MDT during DST) via the DORA cron `ralph-audit-reverse-check`. It SSHes to dora, runs `audit_runs_today.sh post_market today`, and alerts via Pulse/Telegram if no `post_market` entry exists for today's UTC date. This catches the residual case where the dora-side cron itself fails (script edit broken, dora unreachable, etc.).
+2. **DORA forensic consumer** — the `post-market-audit` workflow consumes the audit artifact, performs the forensic/auto-filing steps, and writes the canonical `post_market source=cron` row.
+
+3. **Mac-side reverse check (defense-in-depth)** — `scripts/audit_reverse_check.sh` runs daily at 22:30 UTC (16:30 MDT during DST) via the DORA cron `ralph-audit-reverse-check`. It SSHes to ralph-live, runs `audit_runs_today.sh post_market today cron`, and alerts via Pulse/Telegram if no forensic-consumer `source=cron` entry exists for today's UTC date. Neither the producer's `source=nightly-batch` row nor the health check's `post_market_reverse_check` row satisfies this check (#1396), so a healthy producer can no longer mask a failed DORA consumer/auto-filer.
 
 Reading the audit log:
 ```bash
 # Did the post-market audit run today?
 ssh ralph-live '~/live/ralph-trades-v3/scripts/audit_runs_today.sh post_market today'
+# Forensic consumer only (the reverse-check contract):
+ssh ralph-live '~/live/ralph-trades-v3/scripts/audit_runs_today.sh post_market today cron'
 # Last 7 days of all check runs
 ssh ralph-live '~/live/ralph-trades-v3/scripts/audit_runs_today.sh all 7'
 ```

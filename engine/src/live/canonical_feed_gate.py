@@ -99,7 +99,7 @@ def _fresh(now: datetime, timestamp: Optional[datetime], max_age: float) -> bool
 
 def _canonical_provider(provider: Optional[str]) -> bool:
     # Exact match is intentional: aliases and generic connection labels are not
-    # broker attribution and must never rearm a real-money entry path.
+    # broker attribution and must never mark the canonical monitor healthy.
     return isinstance(provider, str) and provider == CANONICAL_PROVIDER
 
 
@@ -146,11 +146,11 @@ def _certifications_pass(
     certifications: Iterable[ContractCertification],
     max_age: float,
 ) -> bool:
-    """Exact fresh certification is MANDATORY for every enabled seat.
+    """Require exact fresh certification for every enabled seat's health result.
 
-    Missing, failed, malformed, or stale rows block the whole fleet.  Rows are
-    written only by the #1592 certification producer (itself blocked on the
-    #1590 deploy), so an empty table correctly keeps normal entries blocked.
+    Missing, failed, malformed, or stale rows mark the fleet monitor unhealthy.
+    Rows are written only by the #1592 certification producer (itself blocked on
+    the #1590 deploy), so an empty table correctly remains unproven.
     """
     if not isinstance(enabled_seats, tuple) or not isinstance(certifications, tuple):
         return False
@@ -204,11 +204,11 @@ def evaluate_canonical_feed_gate(
     if not _fresh(now, evidence.nt_last_tick_at, config.nt_tick_max_age_seconds):
         reasons.append("nt_tick_unproven")
     # Heartbeat windows prove the fleet-wide provider state, not the liquidity
-    # of every traded contract.  Exact-contract certifications below are the
+    # of every traded contract. Exact-contract certifications below are the
     # authoritative proof for a thin contract whose Last can legitimately be
-    # old.  We need one well-formed explicit-IBKR window capable of detecting
+    # old. We need one well-formed explicit-IBKR window capable of detecting
     # the fixed-delay signature, and any positively classified delayed window
-    # blocks the whole fleet.
+    # marks the fleet monitor unhealthy.
     windows: dict[str, HeartbeatWindow] = {}
     if not isinstance(evidence.nt_heartbeat_windows, tuple):
         reasons.append("nt_heartbeat_classification_unproven")
@@ -266,7 +266,7 @@ def evaluate_canonical_feed_gate(
 
 
 def may_bypass_maintenance_for_canary(account_name: Optional[str]) -> bool:
-    """Only the exact explicit canary account may bypass a maintenance latch."""
+    """Compatibility predicate for the exact explicit canary account."""
     return account_name == SIM_RALPH_TEST_TAG
 
 
@@ -276,10 +276,11 @@ def entry_allowed(
     account_name: Optional[str] = None,
     canary_tag: Optional[str] = None,
 ) -> bool:
-    """Apply the narrow maintenance exception after health has been evaluated.
+    """Return the legacy compatibility result after health is evaluated.
 
-    ``canary_tag`` is retained as a compatibility alias for the first pure slice;
-    executor callers must pass the strategy's real account name.
+    This helper does not make canonical health ordinary Ralph entry admission;
+    normal executor entries remain governed by their standard risk controls.
+    ``canary_tag`` is retained as a compatibility alias for the first pure slice.
     """
     candidate = account_name if account_name is not None else canary_tag
     return decision.allowed or (decision.maintenance_mode and may_bypass_maintenance_for_canary(candidate))

@@ -16,7 +16,7 @@
 # Usage:
 #   audit_runs_today.sh                          # legacy: all check_types, 1 day
 #   audit_runs_today.sh <days>                   # legacy: all check_types, N days
-#   audit_runs_today.sh <type> [days|today]      # filter by exact check_type
+#   audit_runs_today.sh <type> [days|today] [source] # exact check_type/source
 #
 # Accepted <type> values:
 #   all                          (every row)
@@ -30,6 +30,7 @@
 #   audit_runs_today.sh 3                        # all in last 3 days
 #   audit_runs_today.sh post_market              # post_market in last 1 day
 #   audit_runs_today.sh post_market today        # real post_market audit only, today UTC
+#   audit_runs_today.sh post_market today cron   # forensic consumer run only
 #   audit_runs_today.sh post_market_reverse_check today   # reverse-check only, today UTC
 #   audit_runs_today.sh all 7                    # all check_types in last 7 days
 #
@@ -43,9 +44,9 @@
 #   3 — jq missing
 #
 # The exit-code contract is the durable interface: a non-zero exit on
-# `audit_runs_today.sh post_market today` means "no post_market entry exists
-# for today" — that's the signal the Mac-side reverse-check cron alerts on
-# (defense-in-depth for issue #204).
+# `audit_runs_today.sh post_market today cron` means "no forensic consumer
+# entry exists for today" — unlike the broader query, a healthy
+# source=nightly-batch producer row cannot satisfy it (#1396).
 
 set -euo pipefail
 
@@ -53,6 +54,7 @@ LOG_FILE="${RALPH_AUDIT_LOG:-$HOME/live/ralph-trades-v3/logs/audit-runs.jsonl}"
 
 # Argument parsing — preserve backward compat: a single numeric arg is days_back.
 CHECK_TYPE="all"
+CHECK_SOURCE="all"
 DAYS_BACK="1"
 TODAY_ONLY="0"
 
@@ -70,6 +72,10 @@ case "${1:-}" in
           exit 2
         fi
         ;;
+    esac
+    case "${3:-}" in
+      ""|all) : ;;
+      *) CHECK_SOURCE="$3" ;;
     esac
     ;;
   --help|-h)
@@ -126,7 +132,7 @@ fi
 # The 11-char column is preserved so legacy parsers do not break; reverse-check
 # rows get a visually distinct token so operators can tell them apart from real
 # audit rows in mixed-listing output (e.g. `audit_runs_today.sh all today`).
-OUTPUT="$(jq -rs --argjson cutoff "$CUTOFF_EPOCH" --arg type "$CHECK_TYPE" '
+OUTPUT="$(jq -rs --argjson cutoff "$CUTOFF_EPOCH" --arg type "$CHECK_TYPE" --arg source "$CHECK_SOURCE" '
   def display_type(ct):
     if   ct == "post_market_reverse_check" then "POST_MKT_RVC"
     elif ct == "pre_market_reverse_check"  then "PRE_MKT_RVC "
@@ -134,6 +140,7 @@ OUTPUT="$(jq -rs --argjson cutoff "$CUTOFF_EPOCH" --arg type "$CHECK_TYPE" '
   map(select(
     (.completed_at | fromdateiso8601) >= $cutoff
     and ($type == "all" or .check_type == $type)
+    and ($source == "all" or .source == $source)
   ))
   | reverse
   | .[]
@@ -141,10 +148,12 @@ OUTPUT="$(jq -rs --argjson cutoff "$CUTOFF_EPOCH" --arg type "$CHECK_TYPE" '
 ' "$LOG_FILE")"
 
 if [ -z "$OUTPUT" ]; then
+  SOURCE_DESC=""
+  [[ "$CHECK_SOURCE" != "all" ]] && SOURCE_DESC=" source=${CHECK_SOURCE}"
   if [ "$TODAY_ONLY" = "1" ]; then
-    echo "audit_runs_today: no ${CHECK_TYPE} runs found for today (UTC) at $LOG_FILE" >&2
+    echo "audit_runs_today: no${SOURCE_DESC} ${CHECK_TYPE} runs found for today (UTC) at $LOG_FILE" >&2
   else
-    echo "audit_runs_today: no ${CHECK_TYPE} runs in the last ${DAYS_BACK} day(s) at $LOG_FILE" >&2
+    echo "audit_runs_today: no${SOURCE_DESC} ${CHECK_TYPE} runs in the last ${DAYS_BACK} day(s) at $LOG_FILE" >&2
   fi
   exit 1
 fi

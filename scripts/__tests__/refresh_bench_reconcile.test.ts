@@ -7,9 +7,13 @@
 
 import { describe, expect, test } from 'bun:test';
 import {
+  BenchAccountEligibilityError,
   classifyPairOutcomes,
+  disableBenchLiveStrategyPairs,
   filterRotateCandidates,
   planReconcile,
+  reportNonBenchAccountAnomalies,
+  resolveExitCode,
   type ReconcileFtbRow,
   type ReconcileLsRow,
 } from '../refresh_bench.ts';
@@ -35,7 +39,35 @@ function ls(overrides: Partial<ReconcileLsRow> & { winner_id: string; sim_accoun
     role: overrides.role ?? 'bench',
     is_enabled: overrides.is_enabled ?? true,
     verification_pin: overrides.verification_pin ?? false,
+    // #1555/#1556: seats are active, bench-owned, and paper-only unless a case says otherwise.
+    sim_account_role: overrides.sim_account_role === undefined ? 'bench' : overrides.sim_account_role,
+    sim_account_active: overrides.sim_account_active === undefined ? true : overrides.sim_account_active,
+    has_real_prop_link: overrides.has_real_prop_link ?? false,
   };
+}
+
+function anomaly(
+  winner_id: string,
+  sim_account_id: number,
+  sim_account_role: string | null,
+  sim_account_active: boolean | null = true,
+  has_real_prop_link = false,
+) {
+  return { winner_id, sim_account_id, sim_account_role, sim_account_active, has_real_prop_link };
+}
+
+function fakeSql(respond: (query: string) => unknown[]) {
+  const queries: string[] = [];
+  const sql = ((first: unknown, ...values: unknown[]) => {
+    if (Array.isArray(first) && Object.prototype.hasOwnProperty.call(first, 'raw')) {
+      const strings = first as unknown as TemplateStringsArray;
+      const query = strings.reduce((text, part, index) => text + part + (index < values.length ? ' ? ' : ''), '');
+      queries.push(query);
+      return Promise.resolve(respond(query));
+    }
+    return { values: first };
+  }) as any;
+  return { sql, queries };
 }
 
 function candidate(winnerId: string, score: number) {
@@ -124,6 +156,7 @@ describe('planReconcile', () => {
       collapseRetires: [],
       survivorFirmsUpdates: [],
       lsDisablePairs: [],
+      nonBenchAccountAnomalies: [],
     });
   });
 
@@ -225,6 +258,51 @@ describe('classifyPairOutcomes', () => {
   });
 });
 
+describe('#1556 guarded pair disable writer', () => {
+  const pair = { winner_id: '11111111-1111-4111-8111-111111111111', sim_account_id: 24 };
+  const opts = { dryRun: false, wipeBench: false, json: false } as any;
+
+  test('rechecks role/activity/real-money ownership in the UPDATE and reports UPDATE RETURNING truth', async () => {
+    const { sql, queries } = fakeSql((query) => {
+      if (query.includes('SELECT ls.id, ls.winner_id')) return [{ id: 407, ...pair }];
+      if (query.includes('AS has_real_prop_link')) return [];
+      if (query.includes('UPDATE live_strategies ls')) return []; // eligibility changed after the planning read
+      return [];
+    });
+
+    const result = await disableBenchLiveStrategyPairs(sql, [pair], opts);
+
+    expect(result).toEqual({ disabled: 0, disabledPairs: [], skipped: [{ ...pair, reason: 'not_eligible' }] });
+    const lockSql = queries.find((query) => query.includes('FROM sim_accounts sa') && query.includes('FOR UPDATE')) ?? '';
+    const propLockSql = queries.find((query) => query.includes('FROM prop_farm_accounts pfa') && query.includes('FOR UPDATE')) ?? '';
+    const updateSql = queries.find((query) => query.includes('UPDATE live_strategies ls')) ?? '';
+    expect(lockSql).toContain('FROM sim_accounts sa');
+    expect(propLockSql).toContain('ORDER BY pfa.id');
+    expect(updateSql).toContain("sa.role = 'bench'");
+    expect(updateSql).toContain('sa.is_active = true');
+    expect(updateSql).toContain('FROM prop_farm_accounts pfa');
+    expect(updateSql).toContain("pfa.status IN ('pa_active','funded')");
+    expect(updateSql).toContain('FROM live_positions lp');
+    expect(updateSql).toContain('RETURNING ls.winner_id, ls.sim_account_id');
+  });
+
+  test('aborts before UPDATE when a planned seat becomes copy-master, inactive, or money-linked', async () => {
+    for (const changed of [
+      anomaly(pair.winner_id, pair.sim_account_id, 'copy_master'),
+      anomaly(pair.winner_id, pair.sim_account_id, 'bench', false),
+      anomaly(pair.winner_id, pair.sim_account_id, 'bench', true, true),
+    ]) {
+      const { sql, queries } = fakeSql((query) => {
+        if (query.includes('SELECT ls.id, ls.winner_id')) return [{ id: 407, ...pair }];
+        if (query.includes('AS has_real_prop_link')) return [changed];
+        return [];
+      });
+      await expect(disableBenchLiveStrategyPairs(sql, [pair], opts)).rejects.toBeInstanceOf(BenchAccountEligibilityError);
+      expect(queries.some((query) => query.includes('UPDATE live_strategies ls'))).toBe(false);
+    }
+  });
+});
+
 describe('filterRotateCandidates', () => {
   test('removes the current winner and winners active on other firms before rotation picks top', () => {
     const result = filterRotateCandidates(
@@ -239,5 +317,133 @@ describe('filterRotateCandidates', () => {
     );
 
     expect(result.map((c) => c.winner_id)).toEqual(['FRESH_TOP', 'FRESH_NEXT']);
+  });
+});
+
+describe('#1555 reconcile never disables a seat on a non-bench sim account', () => {
+  test('withholds a copy_master seat from the disable plan and reports it instead', () => {
+    // The production shape: live_strategies 407 is role='bench' on SimCT-Tradeify-1,
+    // a copy_master that is the ONLY enabled signal source for a live Tradeify eval.
+    // Pre-#1555 planReconcile put it straight into lsDisablePairs.
+    const plan = planReconcile([], [
+      ls(anomaly('COPY_MASTER_ORPHAN', 24, 'copy_master')),
+      ls({ winner_id: 'REAL_BENCH_ORPHAN', sim_account_id: 138, sim_account_role: 'bench' }),
+    ]);
+    expect(plan.lsDisablePairs).toEqual([{ winner_id: 'REAL_BENCH_ORPHAN', sim_account_id: 138 }]);
+    expect(plan.nonBenchAccountAnomalies).toEqual([
+      anomaly('COPY_MASTER_ORPHAN', 24, 'copy_master'),
+    ]);
+  });
+
+  test('withholds inactive and pa_active/funded-linked bench seats as ownership anomalies', () => {
+    const plan = planReconcile([], [
+      ls({ winner_id: 'INACTIVE', sim_account_id: 25, sim_account_active: false }),
+      ls({ winner_id: 'MONEY_LINKED', sim_account_id: 26, has_real_prop_link: true }),
+    ]);
+    expect(plan.lsDisablePairs).toEqual([]);
+    expect(plan.nonBenchAccountAnomalies).toEqual([
+      anomaly('INACTIVE', 25, 'bench', false),
+      anomaly('MONEY_LINKED', 26, 'bench', true, true),
+    ]);
+  });
+
+  test('account-ownership anomalies are systemic and force a non-zero reconcile exit', () => {
+    const plan = planReconcile([], [
+      ls({ winner_id: 'COPY_MASTER', sim_account_id: 24, sim_account_role: 'copy_master' }),
+      ls({ winner_id: 'MONEY_LINKED', sim_account_id: 26, has_real_prop_link: true }),
+    ]);
+    const summary = { errors: [], rowErrors: [] } as any;
+    reportNonBenchAccountAnomalies(plan, summary);
+    expect(summary.rowErrors).toEqual([]);
+    expect(summary.errors).toHaveLength(2);
+    expect(resolveExitCode({ errors: summary.errors, guardRefusals: [], coverageGaps: [] })).toBe(5);
+  });
+
+  test('fails closed on an unknown or missing sim-account role', () => {
+    for (const role of [null, '', 'live', 'verification', 'copy_master']) {
+      const plan = planReconcile([], [ls({ winner_id: 'W', sim_account_id: 1, sim_account_role: role })]);
+      expect(plan.lsDisablePairs).toEqual([]);
+      expect(plan.nonBenchAccountAnomalies).toHaveLength(1);
+    }
+    // A row whose sim_account_role key is absent entirely (an older caller, or a query
+    // that forgot the join) must also fail closed rather than be disabled.
+    const bare = { winner_id: 'W', sim_account_id: 1, role: 'bench', is_enabled: true, verification_pin: false };
+    const plan = planReconcile([], [bare as unknown as ReconcileLsRow]);
+    expect(plan.lsDisablePairs).toEqual([]);
+    expect(plan.nonBenchAccountAnomalies).toEqual([anomaly('W', 1, null, null)]);
+  });
+
+  test('a withheld row is never silently dropped — it appears in exactly one of the two lists', () => {
+    const rows = [
+      ls({ winner_id: 'A', sim_account_id: 1, sim_account_role: 'bench' }),
+      ls({ winner_id: 'B', sim_account_id: 2, sim_account_role: 'copy_master' }),
+      ls({ winner_id: 'C', sim_account_id: 3, sim_account_role: null }),
+      ls({ winner_id: 'D', sim_account_id: 4, sim_account_role: 'bench' }),
+    ];
+    const plan = planReconcile([], rows);
+    const accounted = [...plan.lsDisablePairs, ...plan.nonBenchAccountAnomalies].map((p) => p.winner_id).sort();
+    expect(accounted).toEqual(['A', 'B', 'C', 'D']);
+    expect(plan.lsDisablePairs.map((p) => p.winner_id).sort()).toEqual(['A', 'D']);
+  });
+
+  test('an ENROLLED seat on a non-bench account is still reported, never disabled', () => {
+    // It was never a disable candidate (it has an active enrollment), but "not a
+    // disable candidate" must not mean "unmentioned" — the non-bench check runs before
+    // the active-enrollment check so this row cannot fall through both lists.
+    const plan = planReconcile(
+      [ftb({ id: 1, winner_id: 'ENROLLED', firm: 'tradeify', sim_account_id: 24, status: 'testing' })],
+      [ls(anomaly('ENROLLED', 24, 'copy_master'))],
+    );
+    expect(plan.lsDisablePairs).toEqual([]);
+    expect(plan.nonBenchAccountAnomalies).toEqual([
+      anomaly('ENROLLED', 24, 'copy_master'),
+    ]);
+  });
+
+  test('a verification-PINNED seat on a non-bench account is reported, and still never disabled', () => {
+    // The pin is a reason not to DISABLE, not a reason not to MENTION. Before the fix
+    // the pin skip ran ahead of the non-bench check and this row vanished from both lists.
+    const plan = planReconcile([], [
+      ls({ winner_id: 'PINNED_NON_BENCH', sim_account_id: 24, sim_account_role: 'copy_master', verification_pin: true }),
+      ls({ winner_id: 'PINNED_NULL_ROLE', sim_account_id: 25, sim_account_role: null, verification_pin: true }),
+    ]);
+    expect(plan.lsDisablePairs).toEqual([]);
+    expect(plan.nonBenchAccountAnomalies).toEqual([
+      anomaly('PINNED_NON_BENCH', 24, 'copy_master'),
+      anomaly('PINNED_NULL_ROLE', 25, null),
+    ]);
+  });
+
+  test('a verification-PINNED seat on a bench account stays silent, as before #1555', () => {
+    // The complement: pinned BENCH seats are intentional operator state, not anomalies.
+    const plan = planReconcile([], [ls({ winner_id: 'PINNED_BENCH', sim_account_id: 9, verification_pin: true })]);
+    expect(plan.lsDisablePairs).toEqual([]);
+    expect(plan.nonBenchAccountAnomalies).toEqual([]);
+  });
+
+  test('every withheld non-bench row lands in exactly one list, whatever else is true of it', () => {
+    // Sweep the reasons a row might be withheld from disable — pinned, enrolled, both,
+    // neither — and assert a non-bench row is reported in all four.
+    for (const pin of [false, true]) {
+      for (const enrolled of [false, true]) {
+        const ftbRows = enrolled
+          ? [ftb({ id: 1, winner_id: 'W', firm: 'tradeify', sim_account_id: 24, status: 'testing' })] : [];
+        const plan = planReconcile(ftbRows, [
+          ls({ winner_id: 'W', sim_account_id: 24, sim_account_role: 'copy_master', verification_pin: pin }),
+        ]);
+        expect(plan.lsDisablePairs).toEqual([]);
+        expect(plan.nonBenchAccountAnomalies).toHaveLength(1);
+      }
+    }
+  });
+
+  test('an enrolled seat on a BENCH account stays absent from both lists', () => {
+    // The healthy steady state: enrolled, on a bench account, nothing to say about it.
+    const plan = planReconcile(
+      [ftb({ id: 1, winner_id: 'ENROLLED', firm: 'apex', sim_account_id: 7, status: 'testing' })],
+      [ls({ winner_id: 'ENROLLED', sim_account_id: 7, sim_account_role: 'bench' })],
+    );
+    expect(plan.lsDisablePairs).toEqual([]);
+    expect(plan.nonBenchAccountAnomalies).toEqual([]);
   });
 });
