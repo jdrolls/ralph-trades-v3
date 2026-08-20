@@ -75,7 +75,8 @@ def test_runbook_stages_reviewed_artifacts_without_windows_github_access_and_pro
  normalized=" ".join(text.lower().split())
  assert "never fetch these private reviewed artifacts from `raw.githubusercontent.com`" in normalized
  assert "never place a github credential on windows" in normalized
- for artifact in ("install-ralphsharedconsole.ps1","nt_ui_lease.py","record_computer_use.py"): assert artifact in normalized
+ for artifact in ("install-ralphsharedconsole.ps1","invoke-ralphsharedconsolerecovery.ps1","nt_ui_lease.py","record_computer_use.py"): assert artifact in normalized
+ assert "four reviewed recovery artifacts" in normalized
  assert "through `ralph-live` to `nt-windows`" in normalized
  assert "sha-256 equality for each artifact at the source, jump host, and windows destination" in normalized
  assert "$serverconfig = read-host" in normalized and "$unattendedpassword = read-host -assecurestring" in normalized
@@ -84,6 +85,56 @@ def test_runbook_stages_reviewed_artifacts_without_windows_github_access_and_pro
  assert "after the real installation returns, **stop**. keep the rdp session active." in normalized
  assert "do not run `tscon` yet" in normalized and "until every existing pre-transfer gate" in normalized
  assert "secret values in command history, documentation examples, github, or output" in normalized
+
+def test_runbook_requires_privileged_macos_private_relay_preflight_and_connection_proof():
+ root=pathlib.Path(__file__).parents[2]
+ text=(root/"docs/NT_SHARED_CONSOLE.md").read_text(encoding="utf-8")
+ assert 'sudo "$RUSTDESK_BIN" --option custom-rendezvous-server "$RUSTDESK_RENDEZVOUS"' in text
+ assert 'sudo "$RUSTDESK_BIN" --option relay-server "$RUSTDESK_RELAY"' in text
+ assert 'sudo "$RUSTDESK_BIN" --option key "$RUSTDESK_PUBLIC_KEY"' in text
+ assert "A non-privileged `--option` invocation can misleadingly exit `0`" in text
+ assert "Installation and administrative privileges required!" in text
+ assert "exit status from `--option` alone is insufficient" in text
+ assert "Never display or read back the key value" in text
+ assert "close and reopen RustDesk, then perform the connection drill" in text
+ assert "sanitized client transport evidence" in text
+ for marker in ("`rendezvous server`","`relay_server`","`secure_connection ok`"): assert marker in text
+ assert "Sanitize peer IDs and endpoints in all retained evidence" in text
+ assert "sanitized readback" not in text
+ assert "rs-ny.rustdesk.com" in text
+
+def test_runbook_uses_client_side_normal_and_forced_relay_same_session_drills():
+ root=pathlib.Path(__file__).parents[2]
+ text=(root/"docs/NT_SHARED_CONSOLE.md").read_text(encoding="utf-8")
+ assert '"$RUSTDESK_BIN" --connect "$RUSTDESK_PEER_ID"' in text
+ assert '"$RUSTDESK_BIN" --connect "$RUSTDESK_PEER_ID" --relay' in text
+ required_drills=text[text.index("## Required drills and evidence"):text.index("## Rollback")]
+ assert "Select `RDP: Administrator (running)`" in required_drills
+ assert "never `Console`" in required_drills
+ assert "session ID 2" in required_drills
+ assert "NinjaTrader Control Center chrome" in required_drills
+ assert "Install-RalphRustDeskRelay.sh --mode forced-relay" not in required_drills
+ assert "do not mutate or restart the relay server for this drill" in required_drills
+
+def test_runbook_current_state_records_passed_1615_gates_and_unverified_followups():
+ root=pathlib.Path(__file__).parents[2]
+ text=(root/"docs/NT_SHARED_CONSOLE.md").read_text(encoding="utf-8")
+ current=text[text.index("Current state:"):text.index("## Rollback")]
+ for evidence in (
+  "Running, Automatic, and LocalSystem",
+  "SAFE_RECOVERY_RESULT PASS",
+  "four reviewed recovery artifacts",
+  "normal/default connection",
+  "RustDesk --connect <peer-id> --relay",
+  "RDP: Administrator (running)",
+  "session ID 2",
+  "exactly one responsive NinjaTrader process",
+  "passed #1615 transport gates",
+ ):
+  assert evidence in current
+ for remaining in ("iPhone direct (#1630)","human-takeover/lease behavior","RDP recovery (#1631)","recording/scrub drills (#1632)"):
+  assert remaining in current
+ assert "remain explicitly **UNVERIFIED**" in current
 
 def test_windows_installer_reconciles_partial_vps_power_before_registering_task():
  root=pathlib.Path(__file__).parents[2]
