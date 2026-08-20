@@ -525,6 +525,23 @@ def test_rustdesk_rollback_recovery_is_nonsecret_fixed_target_and_has_a_windows_
  assert "GetOwner([System.Security.Principal.SecurityIdentifier]).Value -cne $system.Value" in recovery
  assert "S-1-5-19" not in recovery
  assert 'SnapshotProvenanceRejected' in recovery
+ assert 'function Get-RecoveryDirectChildren([string]$Directory)' in recovery
+ assert 'function New-RecoveryHardenedAcl([bool]$IsDirectory)' in recovery
+ assert 'function Set-RecoveryConfigAcl([string]$Path)' in recovery
+ recovery_acl=recovery[recovery.index('function Get-RecoveryDirectChildren'):recovery.index('function Set-RecoveryStageAcl')]
+ assert 'Get-ChildItem -LiteralPath $Directory -Force -ErrorAction Stop' in recovery_acl
+ assert '-Recurse' not in recovery_acl
+ assert '$child -isnot [System.IO.FileInfo]' in recovery_acl and '[System.IO.FileAttributes]::ReparsePoint' in recovery_acl
+ assert '[System.Security.AccessControl.DirectorySecurity]::new()' in recovery_acl
+ assert '[System.Security.AccessControl.FileSecurity]::new()' in recovery_acl
+ assert '$acl.SetOwner($system)' in recovery_acl and '$acl.SetAccessRuleProtection($true,$false)' in recovery_acl
+ assert "@('S-1-5-18','S-1-5-32-544')" in recovery_acl
+ assert 'Set-Acl -LiteralPath $directory.FullName' in recovery_acl
+ assert 'Set-Acl -LiteralPath $current.FullName' in recovery_acl
+ assert '$productionDirectoryAcl={ param($Path) Set-RecoveryConfigAcl -Path $Path }' in recovery
+ assert 'RecoveryBoundaryAclDoesNotHaveExactlyTwoAces' in regression
+ assert 'RecoveryDirectDirectoryWasAccepted' in regression and 'RecoveryDirectReparseWasAccepted' in regression
+ assert "'RustDesk.toml'" in regression and 'unrelated-direct-config.toml' in regression
  assert '$productionSnapshotProvenance={ param($Path) Assert-InstallerRollbackSnapshotProvenance -Path $Path }' in recovery
  assert '-AssertSnapshotProvenance $productionSnapshotProvenance' in recovery
  assert '$snapshotVerified=$true' in recovery

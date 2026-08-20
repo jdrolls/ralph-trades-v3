@@ -162,6 +162,23 @@ assert 'AreAccessRulesProtected' in recovery and 'AreAccessRulesCanonical' in re
 assert "@('S-1-5-18','S-1-5-32-544')" in recovery
 assert 'GetOwner([System.Security.Principal.SecurityIdentifier]).Value -cne $system.Value' in recovery
 assert 'S-1-5-19' not in recovery
+assert 'function Get-RecoveryDirectChildren([string]$Directory)' in recovery
+assert 'function New-RecoveryHardenedAcl([bool]$IsDirectory)' in recovery
+assert 'function Set-RecoveryConfigAcl([string]$Path)' in recovery
+recovery_acl=recovery[recovery.index('function Get-RecoveryDirectChildren'):recovery.index('function Set-RecoveryStageAcl')]
+assert 'Get-ChildItem -LiteralPath $Directory -Force -ErrorAction Stop' in recovery_acl
+assert '-Recurse' not in recovery_acl
+assert '$child -isnot [System.IO.FileInfo]' in recovery_acl
+assert '[System.IO.FileAttributes]::ReparsePoint' in recovery_acl
+assert '[System.Security.AccessControl.DirectorySecurity]::new()' in recovery_acl
+assert '[System.Security.AccessControl.FileSecurity]::new()' in recovery_acl
+assert "@('S-1-5-18','S-1-5-32-544')" in recovery_acl
+assert 'Set-Acl -LiteralPath $directory.FullName' in recovery_acl
+assert 'Set-Acl -LiteralPath $current.FullName' in recovery_acl
+assert '$productionDirectoryAcl={ param($Path) Set-RecoveryConfigAcl -Path $Path }' in recovery
+assert 'RecoveryBoundaryAclDoesNotHaveExactlyTwoAces' in recovery_regression
+assert 'RecoveryDirectDirectoryWasAccepted' in recovery_regression
+assert 'RecoveryDirectReparseWasAccepted' in recovery_regression
 assert '-AssertSnapshotProvenance $productionSnapshotProvenance' in recovery
 stage_hash_check=recovery.index("if((Get-RecoveryHash -Path $stagePath) -cne $snapshotHash)")
 publish=recovery.index('& $AtomicPublish $stagePath $destinationPath')

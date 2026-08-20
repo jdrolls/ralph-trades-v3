@@ -124,17 +124,42 @@ function Assert-InstallerRollbackSnapshotProvenance([string]$Path) {
   return $snapshot
 }
 
-function Set-RecoveryDirectoryAcl([string]$Path) {
-  $acl=[System.Security.AccessControl.DirectorySecurity]::new()
+function Get-RecoveryDirectChildren([string]$Directory) {
+  $null=Assert-RecoveryDirectory -Path $Directory
+  try { $children=@(Get-ChildItem -LiteralPath $Directory -Force -ErrorAction Stop) } catch { Throw-RecoveryFailure 'UnsafeObject' }
+  foreach($child in $children){
+    if($child -isnot [System.IO.FileInfo] -or (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)){ Throw-RecoveryFailure 'UnsafeObject' }
+  }
+  return $children
+}
+
+function New-RecoveryHardenedAcl([bool]$IsDirectory) {
+  if($IsDirectory){ $acl=[System.Security.AccessControl.DirectorySecurity]::new() }else{ $acl=[System.Security.AccessControl.FileSecurity]::new() }
   $system=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
   $acl.SetOwner($system)
   $acl.SetAccessRuleProtection($true,$false)
+  $inheritance=if($IsDirectory){ [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' }else{ [System.Security.AccessControl.InheritanceFlags]::None }
   foreach($identity in @('S-1-5-18','S-1-5-32-544')){
     $sid=[System.Security.Principal.SecurityIdentifier]::new($identity)
-    $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($sid,[System.Security.AccessControl.FileSystemRights]::FullControl,[System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow)
+    $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($sid,[System.Security.AccessControl.FileSystemRights]::FullControl,$inheritance,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow)
     $acl.AddAccessRule($rule)
   }
-  Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+  return $acl
+}
+
+function Set-RecoveryConfigAcl([string]$Path) {
+  # Enumerate and validate the complete direct-child set before changing ACLs.
+  # Do not recurse: an explicit child DACL is required for every file boundary.
+  $directory=Assert-RecoveryDirectory -Path $Path
+  $children=@(Get-RecoveryDirectChildren -Directory $directory.FullName)
+  Set-Acl -LiteralPath $directory.FullName -AclObject (New-RecoveryHardenedAcl -IsDirectory $true) -ErrorAction Stop
+  foreach($child in $children){
+    # Re-check the object immediately before mutation so a replaced child cannot
+    # turn the bounded direct-file operation into a link or directory operation.
+    try { $current=Get-Item -LiteralPath $child.FullName -Force -ErrorAction Stop } catch { Throw-RecoveryFailure 'UnsafeObject' }
+    if($current -isnot [System.IO.FileInfo] -or (($current.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)){ Throw-RecoveryFailure 'UnsafeObject' }
+    Set-Acl -LiteralPath $current.FullName -AclObject (New-RecoveryHardenedAcl -IsDirectory $false) -ErrorAction Stop
+  }
 }
 
 function Set-RecoveryStageAcl([string]$StagePath,[string]$SnapshotPath) {
@@ -283,7 +308,7 @@ $serviceAdapter=[pscustomobject]@{
   }
 }
 $productionSnapshotProvenance={ param($Path) Assert-InstallerRollbackSnapshotProvenance -Path $Path }
-$productionDirectoryAcl={ param($Path) Set-RecoveryDirectoryAcl -Path $Path }
+$productionDirectoryAcl={ param($Path) Set-RecoveryConfigAcl -Path $Path }
 $productionStageAcl={ param($StagePath,$SnapshotPath) Set-RecoveryStageAcl -StagePath $StagePath -SnapshotPath $SnapshotPath }
 $productionAtomicPublish={ param($StagePath,$DestinationPath) Publish-RecoveryAtomically -StagePath $StagePath -DestinationPath $DestinationPath }
 $result=Invoke-RustDeskRollbackRecoveryTransaction -ConfigDirectory $configDirectory -ServiceAdapter $serviceAdapter -AssertSnapshotProvenance $productionSnapshotProvenance -SetDirectoryAcl $productionDirectoryAcl -SetStageAcl $productionStageAcl -AtomicPublish $productionAtomicPublish

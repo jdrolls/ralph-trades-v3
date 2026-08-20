@@ -69,6 +69,58 @@ try {
   $staleStage=Join-Path $fixtureRoot ('.RustDesk2.toml.recovery-stage-' + [guid]::NewGuid().ToString('N'))
   [System.IO.File]::WriteAllText($staleStage,'stale')
 
+  if($env:OS -eq 'Windows_NT'){
+    # Standalone recovery must close the whole direct-file boundary, not only
+    # the restored destination. This includes the legacy sibling and artifacts
+    # that are not part of the successful recovery publication.
+    $legacySibling=Join-Path $fixtureRoot 'RustDesk.toml'
+    $unrelatedConfig=Join-Path $fixtureRoot 'unrelated-direct-config.toml'
+    [System.IO.File]::WriteAllText($legacySibling,'legacy-sibling')
+    [System.IO.File]::WriteAllText($unrelatedConfig,'unrelated')
+
+    function Assert-FixtureRecoveryHardenedAcl([string]$Path,[bool]$IsDirectory) {
+      $acl=Get-Acl -LiteralPath $Path -ErrorAction Stop
+      $system=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+      if($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -cne $system.Value){ throw 'RecoveryBoundaryAclIsNotOwnedBySystem' }
+      if(-not $acl.AreAccessRulesProtected -or -not $acl.AreAccessRulesCanonical){ throw 'RecoveryBoundaryAclIsNotProtectedCanonical' }
+      $rules=@($acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]))
+      if($rules.Count -ne 2){ throw 'RecoveryBoundaryAclDoesNotHaveExactlyTwoAces' }
+      $observed=@{}
+      $expectedInheritance=if($IsDirectory){ [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' }else{ [System.Security.AccessControl.InheritanceFlags]::None }
+      foreach($rule in $rules){
+        if($rule.IsInherited -or $rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or $rule.FileSystemRights -ne [System.Security.AccessControl.FileSystemRights]::FullControl -or $rule.InheritanceFlags -ne $expectedInheritance -or $rule.PropagationFlags -ne [System.Security.AccessControl.PropagationFlags]::None -or $rule.IdentityReference -isnot [System.Security.Principal.SecurityIdentifier]){ throw 'RecoveryBoundaryAclRuleIsUnexpected' }
+        $observed[$rule.IdentityReference.Value]=$true
+      }
+      if($observed.Count -ne 2 -or -not $observed.ContainsKey('S-1-5-18') -or -not $observed.ContainsKey('S-1-5-32-544')){ throw 'RecoveryBoundaryAclPrincipalsAreUnexpected' }
+    }
+
+    Set-RecoveryConfigAcl -Path $fixtureRoot
+    Assert-FixtureRecoveryHardenedAcl -Path $fixtureRoot -IsDirectory $true
+    foreach($path in @($legacySibling,$destination,$snapshot,$staleStage,$unrelatedConfig)){ Assert-FixtureRecoveryHardenedAcl -Path $path -IsDirectory $false }
+
+    $unsafeDirectory=Join-Path $fixtureRoot 'unsafe-direct-directory'
+    New-Item -ItemType Directory -Path $unsafeDirectory -ErrorAction Stop | Out-Null
+    $unsafeDirectoryRejected=$false
+    try { $null=Get-RecoveryDirectChildren -Directory $fixtureRoot } catch [RustDeskRecoverySentinelException] { $unsafeDirectoryRejected=($_.Exception.FailureCode -ceq 'UnsafeObject') }
+    Remove-Item -LiteralPath $unsafeDirectory -Force -ErrorAction Stop
+    if(-not $unsafeDirectoryRejected){ throw 'RecoveryDirectDirectoryWasAccepted' }
+
+    $reparseTarget=Join-Path ([System.IO.Path]::GetTempPath()) ('rustdesk-recovery-reparse-target-' + [guid]::NewGuid().ToString('N'))
+    $unsafeReparse=Join-Path $fixtureRoot 'unsafe-direct-reparse'
+    try {
+      [System.IO.File]::WriteAllText($reparseTarget,'reparse-target')
+      New-Item -ItemType SymbolicLink -Path $unsafeReparse -Target $reparseTarget -ErrorAction Stop | Out-Null
+      $unsafeReparseRejected=$false
+      try { $null=Get-RecoveryDirectChildren -Directory $fixtureRoot } catch [RustDeskRecoverySentinelException] { $unsafeReparseRejected=($_.Exception.FailureCode -ceq 'UnsafeObject') }
+      if(-not $unsafeReparseRejected){ throw 'RecoveryDirectReparseWasAccepted' }
+    } finally {
+      if(Test-Path -LiteralPath $unsafeReparse){ Remove-Item -LiteralPath $unsafeReparse -Force -ErrorAction SilentlyContinue }
+      if(Test-Path -LiteralPath $reparseTarget){ Remove-Item -LiteralPath $reparseTarget -Force -ErrorAction SilentlyContinue }
+    }
+  } else {
+    [Console]::Out.WriteLine('SKIP: recovery ACL boundary fixture requires Windows_NT')
+  }
+
   $script:state='Stopped'; $script:provenanceCalls=0; $script:aclCalls=0; $script:stageAclCalls=0; $script:atomicCalls=0; $script:startCalls=0; $script:stopCalls=0; $script:startMode='normal'; $script:startSawSnapshotDestinationEquality=$false
   $adapter=[pscustomobject]@{
     GetStatus={ $script:state }

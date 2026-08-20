@@ -47,6 +47,8 @@ The RustDesk Windows service must run as **LocalSystem** (`NT AUTHORITY\SYSTEM`;
 
 ## LocalService-profile ACL repair
 
+The standalone RustDesk rollback-recovery helper enforces this same boundary before it publishes a recovery stage or starts the service: it rejects unsafe direct children and resets the fixed LocalService-profile directory and every direct regular file, including `RustDesk.toml`, `RustDesk2.toml`, and stale recovery artifacts, to the SYSTEM-owned two-principal ACL.
+
 The LocalService-profile RustDesk configuration is a privilege boundary: a service running as `LOCAL SERVICE` must not be able to alter files consumed by the `LocalSystem` RustDesk service. If ACL provenance is uncertain, use only the reviewed fixed-target repair from the known **C:** elevated PowerShell context; do not supply paths or configuration values:
 
 ```powershell
