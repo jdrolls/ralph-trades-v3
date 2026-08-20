@@ -94,9 +94,10 @@ grep -Fq '$RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe' "$win"
 grep -Fq 'if($serviceWasStopped){' "$win"
 grep -Fq 'Stop-RustDeskServiceForRollback' "$win"
 grep -Fq 'Restore-RustDeskConfig -RollbackPath $rollbackPath -ExpectedHash $priorConfigHash' "$win"
-grep -Fq 'function New-RustDeskLocalServiceAcl' "$win"
-grep -Fq '$owner=$ExistingAcl.GetOwner([System.Security.Principal.SecurityIdentifier])' "$win"
-grep -Fq 'New-RustDeskLocalServiceAcl -ExistingAcl $existingAcl -IsDirectory $IsDirectory' "$win"
+grep -Fq 'function New-RustDeskHardenedAcl' "$win"
+grep -Fq '$acl.SetOwner($system)' "$win"
+grep -Fq 'New-RustDeskHardenedAcl -IsDirectory $IsDirectory' "$win"
+! grep -Fq "@('S-1-5-18','S-1-5-32-544','S-1-5-19')" "$win"
 ! grep -Eq "New-ScheduledTask(Principal|Action|Trigger).*LocalService|Register-ScheduledTask.*LocalService" "$win"
 ! grep -E "Write-(Host|Output).*\$(ServerConfig|plain)|Write-(Host|Output).*Hash" "$win"
 # Static recovery seam: pre-replacement failures restart only the unchanged config; post-replacement failures require verified rollback.
@@ -128,24 +129,25 @@ assert '[System.InvalidOperationException]::new' in helper and 'RuntimeException
 assert "$failureExceptionType='UnknownException'" in transaction
 assert 'if($null -ne $_ -and $null -ne $_.Exception){' in transaction
 assert '.Message' not in transaction and '.Message' not in helper and 'throw $enrollmentFailure' not in transaction
-acl=text[text.index('function New-RustDeskLocalServiceAcl'):text.index('function Restore-RustDeskConfig')]
-setter=acl[acl.index('function Set-RustDeskLocalServiceAcl'):]
-assert '$existingAcl=Get-Acl -LiteralPath $Path -ErrorAction Stop' in setter
-assert 'New-RustDeskLocalServiceAcl -ExistingAcl $existingAcl -IsDirectory $IsDirectory' in setter
-assert 'SetAccessRuleProtection($true,$false)' not in setter
+acl=text[text.index('function New-RustDeskHardenedAcl'):text.index('function Get-RustDeskPublishRegularFile')]
+setter=acl[acl.index('function Set-RustDeskHardenedAcl'):]
+assert 'New-RustDeskHardenedAcl -IsDirectory $IsDirectory' in setter
+assert 'Get-Acl -LiteralPath $Path' not in setter
 assert 'RemoveAccessRuleAll' not in acl
-assert '$owner=$ExistingAcl.GetOwner([System.Security.Principal.SecurityIdentifier])' in acl
-assert '$acl.SetOwner($owner)' in acl
+assert "$system=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')" in acl
+assert '$acl.SetOwner($system)' in acl
 assert '$acl.SetAccessRuleProtection($true,$false)' in acl
+assert "@('S-1-5-18','S-1-5-32-544')" in acl
+assert 'S-1-5-19' not in acl
 assert "$inheritance=if($IsDirectory){ [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' }else{ [System.Security.AccessControl.InheritanceFlags]::None }" in acl
 assert text.index('& $RustDeskExe --password $plain') < text.index("$failureStage='ConfigDirectoryAcl'")
 regression_path=repo / 'scripts' / '__tests__' / 'nt_shared_console_acl_regression.ps1'
 assert regression_path.is_absolute()
 regression=regression_path.read_text(encoding='utf-8')
-assert '$rawAcl.InsertAce(0,$allow)' in regression and '$rawAcl.InsertAce(1,$deny)' in regression
-assert '$legacyAcl.SetAccessRuleProtection($true,$false)' in regression
-assert 'New-RustDeskLocalServiceAcl -ExistingAcl $legacyAcl -IsDirectory $true' in regression
+assert 'New-RustDeskHardenedAcl -IsDirectory $isDirectory' in regression
 assert 'AreAccessRulesProtected' in regression and 'AreAccessRulesCanonical' in regression
+assert 'replacement ACL has $($rules.Count) ACEs; expected exactly two' in regression
+assert 'replacement ACL is not owned by SYSTEM' in regression
 recovery=(repo / 'scripts' / 'ninjatrader-console' / 'Invoke-RustDeskRollbackRecovery.ps1').read_text(encoding='utf-8')
 recovery_regression=(repo / 'scripts' / '__tests__' / 'nt_rustdesk_rollback_recovery_regression.ps1').read_text(encoding='utf-8')
 assert 'SnapshotAnchorMismatch' not in recovery
@@ -157,7 +159,9 @@ assert recovery.index('$destination=Get-RecoveryRegularFile -Path $destinationPa
 assert 'RuntimeWrappedSentinelWasNotClassified' in recovery_regression
 assert "'FAIL:UnsafeObject'" in recovery_regression and 'MissingDestinationMutatedBeforeAnchor' in recovery_regression
 assert 'AreAccessRulesProtected' in recovery and 'AreAccessRulesCanonical' in recovery
-assert "@('S-1-5-18','S-1-5-32-544','S-1-5-19')" in recovery
+assert "@('S-1-5-18','S-1-5-32-544')" in recovery
+assert 'GetOwner([System.Security.Principal.SecurityIdentifier]).Value -cne $system.Value' in recovery
+assert 'S-1-5-19' not in recovery
 assert '-AssertSnapshotProvenance $productionSnapshotProvenance' in recovery
 stage_hash_check=recovery.index("if((Get-RecoveryHash -Path $stagePath) -cne $snapshotHash)")
 publish=recovery.index('& $AtomicPublish $stagePath $destinationPath')

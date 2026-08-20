@@ -36,6 +36,28 @@ try {
   $runtimeWrappedRecord=[System.Management.Automation.ErrorRecord]::new($runtimeWrapped,'FixtureRuntimeWrapper',[System.Management.Automation.ErrorCategory]::NotSpecified,$null)
   if((Get-RecoveryFailureCode -ErrorRecord $runtimeWrappedRecord) -cne 'UnsafeObject'){ throw 'RuntimeWrappedSentinelWasNotClassified' }
 
+  # Provenance must reject the historical three-principal ACL even when its
+  # owner is SYSTEM, and accept only the exact hardened two-principal contract.
+  $systemSid=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+  $administratorsSid=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+  $localServiceSid=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-19')
+  function New-FixtureSnapshotAcl([bool]$IncludeLocalService) {
+    $acl=[System.Security.AccessControl.FileSecurity]::new()
+    $acl.SetOwner($systemSid)
+    $acl.SetAccessRuleProtection($true,$false)
+    foreach($sid in @($systemSid,$administratorsSid)) {
+      $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid,[System.Security.AccessControl.FileSystemRights]::FullControl,[System.Security.AccessControl.InheritanceFlags]::None,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow))
+    }
+    if($IncludeLocalService) {
+      $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($localServiceSid,[System.Security.AccessControl.FileSystemRights]::FullControl,[System.Security.AccessControl.InheritanceFlags]::None,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow))
+    }
+    return $acl
+  }
+  Test-InstallerRollbackSnapshotAcl -Acl (New-FixtureSnapshotAcl -IncludeLocalService $false)
+  $legacySnapshotRejected=$false
+  try { Test-InstallerRollbackSnapshotAcl -Acl (New-FixtureSnapshotAcl -IncludeLocalService $true) } catch [RustDeskRecoverySentinelException] { $legacySnapshotRejected=($_.Exception.FailureCode -ceq 'SnapshotProvenanceRejected') }
+  if(-not $legacySnapshotRejected){ throw 'LegacyThreePrincipalSnapshotWasAccepted' }
+
   $fixtureRoot=Join-Path ([System.IO.Path]::GetTempPath()) ('rustdesk-recovery-fixture-' + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $fixtureRoot -ErrorAction Stop | Out-Null
   $destination=Join-Path $fixtureRoot 'RustDesk2.toml'

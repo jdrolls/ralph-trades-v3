@@ -125,26 +125,40 @@ function Assert-RustDeskPrivateRelayConfig([string]$Path) {
   $relayServer=Get-RustDeskConfigEndpoint -Config $config -Setting 'relay-server'
   if($rendezvousServer -notmatch $privateRelayEndpoint -or $relayServer -notmatch $privateRelayEndpoint){ throw 'RustDesk LocalService configuration does not target the reviewed private relay' }
 }
-function New-RustDeskLocalServiceAcl([System.Security.AccessControl.FileSystemSecurity]$ExistingAcl,[bool]$IsDirectory) {
-  if($null -eq $ExistingAcl){ throw 'existing RustDesk ACL is required to preserve its owner' }
-  # Never remove inheritance from the existing DACL: .NET Framework rejects that
-  # mutation when an inherited DACL is non-canonical.  Start with an empty ACL instead.
-  $owner=$ExistingAcl.GetOwner([System.Security.Principal.SecurityIdentifier])
+function New-RustDeskHardenedAcl([bool]$IsDirectory) {
+  # Build from an empty descriptor: legacy owners and ACEs are untrusted and
+  # must not survive into a LocalSystem-consumed configuration store.
   $acl=if($IsDirectory){ [System.Security.AccessControl.DirectorySecurity]::new() }else{ [System.Security.AccessControl.FileSecurity]::new() }
-  if($null -ne $owner){ $acl.SetOwner($owner) }
+  $system=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+  $acl.SetOwner($system)
   $acl.SetAccessRuleProtection($true,$false)
   $inheritance=if($IsDirectory){ [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' }else{ [System.Security.AccessControl.InheritanceFlags]::None }
-  foreach($identity in @('S-1-5-18','S-1-5-32-544','S-1-5-19')){
+  foreach($identity in @('S-1-5-18','S-1-5-32-544')){
     $sid=[System.Security.Principal.SecurityIdentifier]::new($identity)
     $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($sid,[System.Security.AccessControl.FileSystemRights]::FullControl,$inheritance,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow)
     $acl.AddAccessRule($rule)
   }
   return $acl
 }
-function Set-RustDeskLocalServiceAcl([string]$Path,[bool]$IsDirectory) {
-  $existingAcl=Get-Acl -LiteralPath $Path -ErrorAction Stop
-  $acl=New-RustDeskLocalServiceAcl -ExistingAcl $existingAcl -IsDirectory $IsDirectory
-  Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+function Set-RustDeskHardenedAcl([string]$Path,[bool]$IsDirectory) {
+  Set-Acl -LiteralPath $Path -AclObject (New-RustDeskHardenedAcl -IsDirectory $IsDirectory) -ErrorAction Stop
+}
+function Get-RustDeskConfigDirectChildren([string]$Directory) {
+  Assert-NonReparseDirectory -Path $Directory -Description 'RustDesk LocalService configuration directory'
+  $children=@(Get-ChildItem -LiteralPath $Directory -Force -ErrorAction Stop)
+  foreach($child in $children){
+    if($child -isnot [System.IO.FileInfo] -or (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)){ throw 'RustDesk LocalService configuration directory contains an unsafe direct child' }
+  }
+  return $children
+}
+function Set-RustDeskConfigChildrenAcl([string]$Directory) {
+  # Every direct regular file is hardened, including legacy RustDesk.toml,
+  # RustDesk2.toml, and stale installer stage or rollback artifacts.
+  foreach($child in (Get-RustDeskConfigDirectChildren -Directory $Directory)){
+    $file=Get-Item -LiteralPath $child.FullName -Force -ErrorAction Stop
+    if($file -isnot [System.IO.FileInfo] -or (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)){ throw 'RustDesk LocalService configuration directory contains an unsafe direct child' }
+    Set-RustDeskHardenedAcl -Path $file.FullName -IsDirectory $false
+  }
 }
 function Get-RustDeskPublishRegularFile([string]$Path,[string]$Description) {
   try {
@@ -203,10 +217,10 @@ function Restore-RustDeskConfig([string]$RollbackPath,[string]$ExpectedHash,[str
   $restoreStage=Join-Path $DestinationDirectory ('.RustDesk2.toml.restore-' + [guid]::NewGuid().ToString('N'))
   try {
     Copy-Item -LiteralPath $RollbackPath -Destination $restoreStage -ErrorAction Stop
-    Set-RustDeskLocalServiceAcl -Path $restoreStage -IsDirectory $false
+    Set-RustDeskHardenedAcl -Path $restoreStage -IsDirectory $false
     if((Get-RequiredFileHash -Path $restoreStage -Description 'RustDesk rollback staging configuration') -ne $ExpectedHash){ throw 'RustDesk rollback staging hash verification failed' }
     Publish-RustDeskConfigAtomically -StagePath $restoreStage -DestinationPath $DestinationPath
-    Set-RustDeskLocalServiceAcl -Path $DestinationPath -IsDirectory $false
+    Set-RustDeskHardenedAcl -Path $DestinationPath -IsDirectory $false
     if((Get-RequiredFileHash -Path $DestinationPath -Description 'restored RustDesk configuration') -ne $ExpectedHash){ throw 'RustDesk restored configuration hash verification failed' }
   } finally {
     if(Test-Path -LiteralPath $restoreStage){ Remove-Item -LiteralPath $restoreStage -Force -ErrorAction SilentlyContinue }
@@ -281,7 +295,9 @@ Invoke-Checked {
     $failureStage='ConfigDirectoryAssert'
     Assert-NonReparseDirectory -Path $localServiceConfigDirectory -Description 'RustDesk LocalService configuration directory'
     $failureStage='ConfigDirectoryAcl'
-    Set-RustDeskLocalServiceAcl -Path $localServiceConfigDirectory -IsDirectory $true
+    Set-RustDeskHardenedAcl -Path $localServiceConfigDirectory -IsDirectory $true
+    $failureStage='ConfigChildrenAcl'
+    Set-RustDeskConfigChildrenAcl -Directory $localServiceConfigDirectory
     $failureStage='OriginalConfigPresenceCheck'
     if(Test-Path -LiteralPath $localServiceRustDeskConfig){
       $failureStage='OriginalConfigHash'
@@ -291,7 +307,7 @@ Invoke-Checked {
       $rollbackPath=Join-Path $localServiceConfigDirectory ('.RustDesk2.toml.rollback-' + [guid]::NewGuid().ToString('N'))
       Copy-Item -LiteralPath $localServiceRustDeskConfig -Destination $rollbackPath -ErrorAction Stop
       $failureStage='RollbackSnapshotAcl'
-      Set-RustDeskLocalServiceAcl -Path $rollbackPath -IsDirectory $false
+      Set-RustDeskHardenedAcl -Path $rollbackPath -IsDirectory $false
       $failureStage='RollbackSnapshotHash'
       if((Get-RequiredFileHash -Path $rollbackPath -Description 'RustDesk rollback configuration') -ne $priorConfigHash){ throw 'RustDesk rollback configuration hash verification failed' }
     }
@@ -300,7 +316,7 @@ Invoke-Checked {
     $failureStage='StageCopy'
     Copy-Item -LiteralPath $operatorRustDeskConfig -Destination $stagePath -ErrorAction Stop
     $failureStage='StageAcl'
-    Set-RustDeskLocalServiceAcl -Path $stagePath -IsDirectory $false
+    Set-RustDeskHardenedAcl -Path $stagePath -IsDirectory $false
     $failureStage='SourceConfigHash'
     $sourceConfigHash=Get-RequiredFileHash -Path $operatorRustDeskConfig -Description 'ConsoleOperator RustDesk configuration'
     $failureStage='StageConfigHash'
@@ -311,9 +327,9 @@ Invoke-Checked {
     $replacementAttempted=$true
     Publish-RustDeskConfigAtomically -StagePath $stagePath -DestinationPath $localServiceRustDeskConfig
     $failureStage='FinalDirectoryAcl'
-    Set-RustDeskLocalServiceAcl -Path $localServiceConfigDirectory -IsDirectory $true
+    Set-RustDeskHardenedAcl -Path $localServiceConfigDirectory -IsDirectory $true
     $failureStage='FinalFileAcl'
-    Set-RustDeskLocalServiceAcl -Path $localServiceRustDeskConfig -IsDirectory $false
+    Set-RustDeskHardenedAcl -Path $localServiceRustDeskConfig -IsDirectory $false
     $failureStage='FinalConfigHash'
     $finalConfigHash=Get-RequiredFileHash -Path $localServiceRustDeskConfig -Description 'RustDesk LocalService configuration'
     if($finalConfigHash -ne $sourceConfigHash){ throw 'RustDesk LocalService configuration hash verification failed' }

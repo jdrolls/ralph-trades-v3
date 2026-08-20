@@ -241,6 +241,16 @@ def test_windows_installer_enrolls_localservice_application_config_from_operator
  assert "RustDesk service identity must be NT AUTHORITY\\LocalService" not in script
  assert "ServiceProfiles\\SystemProfile\\AppData\\Roaming\\RustDesk\\config" not in script
  assert "Wait-RustDeskServiceState -ExpectedState 'Stopped'" in script
+ assert "function Get-RustDeskConfigDirectChildren([string]$Directory)" in script
+ assert "function Set-RustDeskConfigChildrenAcl([string]$Directory)" in script
+ children=script[script.index("function Get-RustDeskConfigDirectChildren"):script.index("function Get-RustDeskPublishRegularFile")]
+ assert "Get-ChildItem -LiteralPath $Directory -Force -ErrorAction Stop" in children
+ assert "-Recurse" not in children
+ assert "$child -isnot [System.IO.FileInfo]" in children and "[System.IO.FileAttributes]::ReparsePoint" in children
+ assert "throw 'RustDesk LocalService configuration directory contains an unsafe direct child'" in children
+ assert "RustDesk.toml" in children and "RustDesk2.toml" in children
+ assert "foreach($child in (Get-RustDeskConfigDirectChildren -Directory $Directory))" in children
+ assert "Set-RustDeskHardenedAcl -Path $file.FullName -IsDirectory $false" in children
  assert "function Get-RustDeskPublishRegularFile([string]$Path,[string]$Description)" in script
  assert "function Publish-RustDeskConfigAtomically([string]$StagePath,[string]$DestinationPath)" in script
  publisher=script[script.index("function Get-RustDeskPublishRegularFile"):script.index("function Restore-RustDeskConfig")]
@@ -276,18 +286,21 @@ def test_windows_installer_enrolls_localservice_application_config_from_operator
  start=script.index("Start-Service -Name RustDesk -ErrorAction Stop", relay_validation)
  ready=script.index("$RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe")
  assert import_config < set_password < source_validation < stop < stage_and_hashes < atomic_publish < final_hash < relay_validation < start < ready
- acl=script[script.index("function New-RustDeskLocalServiceAcl"):script.index("function Restore-RustDeskConfig")]
- setter=acl[acl.index("function Set-RustDeskLocalServiceAcl") :]
- assert "$existingAcl=Get-Acl -LiteralPath $Path -ErrorAction Stop" in setter
- assert "New-RustDeskLocalServiceAcl -ExistingAcl $existingAcl -IsDirectory $IsDirectory" in setter
- assert "SetAccessRuleProtection($true,$false)" not in setter and "RemoveAccessRuleAll" not in acl
- assert "$owner=$ExistingAcl.GetOwner([System.Security.Principal.SecurityIdentifier])" in acl
- assert "$acl.SetOwner($owner)" in acl
+ config_directory_acl=script.index("$failureStage='ConfigDirectoryAcl'")
+ config_children_acl=script.index("$failureStage='ConfigChildrenAcl'")
+ direct_child_hardening=script.index("Set-RustDeskConfigChildrenAcl -Directory $localServiceConfigDirectory")
+ assert stop < config_directory_acl < config_children_acl < direct_child_hardening < stage_and_hashes < atomic_publish < start
+ acl=script[script.index("function New-RustDeskHardenedAcl"):script.index("function Get-RustDeskPublishRegularFile")]
+ setter=acl[acl.index("function Set-RustDeskHardenedAcl") :]
+ assert "New-RustDeskHardenedAcl -IsDirectory $IsDirectory" in setter
+ assert "Get-Acl -LiteralPath $Path" not in setter and "RemoveAccessRuleAll" not in acl
+ assert "$system=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')" in acl
+ assert "$acl.SetOwner($system)" in acl
  assert "$acl.SetAccessRuleProtection($true,$false)" in acl
  assert "[System.Security.AccessControl.DirectorySecurity]::new()" in acl
  assert "[System.Security.AccessControl.FileSecurity]::new()" in acl
  assert "$inheritance=if($IsDirectory){ [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' }else{ [System.Security.AccessControl.InheritanceFlags]::None }" in acl
- for sid in ("S-1-5-18","S-1-5-32-544","S-1-5-19"): assert f"'{sid}'" in acl
+ assert "@('S-1-5-18','S-1-5-32-544')" in acl and "S-1-5-19" not in acl
  password=script.index("& $RustDeskExe --password $plain")
  directory_acl=script.index("$failureStage='ConfigDirectoryAcl'")
  assert password < directory_acl
@@ -305,18 +318,19 @@ def test_windows_acl_regression_exercises_clean_builder_and_password_precedes_di
  root=pathlib.Path(__file__).parents[2]
  script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
  regression=(root/"scripts/__tests__/nt_shared_console_acl_regression.ps1").read_text(encoding="utf-8")
- assert "function New-RustDeskLocalServiceAcl" in script
- assert "function Set-RustDeskLocalServiceAcl" in script
- assert "SetAccessRuleProtection($true,$false)" not in script[script.index("function Set-RustDeskLocalServiceAcl"):script.index("function Restore-RustDeskConfig")]
- assert "RawAcl" in regression and "CommonAce" in regression and "AccessAllowed" in regression and "AccessDenied" in regression
- assert "[System.Security.AccessControl.RawAcl]::new(2,3)" in regression
- assert "[System.Security.AccessControl.AceFlags]::Inherited" in regression
- assert "$rawAcl.InsertAce(0,$allow)" in regression and "$rawAcl.InsertAce(1,$deny)" in regression and "$rawAcl.InsertAce(2,$inheritedAllow)" in regression
- assert "$legacyAcl.AreAccessRulesProtected" in regression and "test setup did not retain an inherited ACE" in regression
- assert "$legacyAcl.SetAccessRuleProtection($true,$false)" in regression
- assert "New-RustDeskLocalServiceAcl -ExistingAcl $legacyAcl -IsDirectory $true" in regression
+ assert "function New-RustDeskHardenedAcl" in script
+ assert "function Set-RustDeskHardenedAcl" in script
+ assert "Get-Acl -LiteralPath $Path" not in script[script.index("function Set-RustDeskHardenedAcl"):script.index("function Get-RustDeskPublishRegularFile")]
+ assert "New-RustDeskHardenedAcl -IsDirectory $isDirectory" in regression
+ assert "Get-RustDeskConfigDirectChildren -Directory $fixtureDirectory" in regression
+ assert "Set-RustDeskConfigChildrenAcl -Directory $fixtureDirectory" in regression
+ assert "'RustDesk.toml'" in regression and "'RustDesk2.toml'" in regression
+ assert "direct directory child was not rejected" in regression
+ assert "ReparsePoint" in regression
  assert "AreAccessRulesProtected" in regression and "AreAccessRulesCanonical" in regression
- assert "'S-1-5-18','S-1-5-32-544','S-1-5-19'" in regression
+ assert "replacement ACL has $($rules.Count) ACEs; expected exactly two" in regression
+ assert "replacement ACL is not owned by SYSTEM" in regression
+ assert "S-1-5-19" not in script[script.index("function New-RustDeskHardenedAcl"):script.index("function Get-RustDeskPublishRegularFile")]
  assert "SKIP:" in regression and "PlatformNotSupportedException" in regression
  assert script.index("& $RustDeskExe --password $plain") < script.index("$failureStage='ConfigDirectoryAcl'")
 
@@ -370,7 +384,7 @@ def test_windows_installer_safely_recovers_pre_and_post_replacement_failures_wit
  script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
  transaction=script[script.index("$serviceWasStopped=$false"):script.index("  } finally",script.index("$serviceWasStopped=$false"))]
  expected_stages={
-  "ServiceStop","ConfigDirectoryCreate","ConfigDirectoryAssert","ConfigDirectoryAcl","OriginalConfigPresenceCheck",
+  "ServiceStop","ConfigDirectoryCreate","ConfigDirectoryAssert","ConfigDirectoryAcl","ConfigChildrenAcl","OriginalConfigPresenceCheck",
   "OriginalConfigHash","RollbackSnapshotCreate","RollbackSnapshotAcl","RollbackSnapshotHash",
   "StagePathCreate","StageCopy","StageAcl","SourceConfigHash","StageConfigHash","StageHashCompare",
   "ReplacementAttempt","FinalDirectoryAcl","FinalFileAcl","FinalConfigHash","RelayValidation","ServiceStart","IdReadiness",
@@ -507,7 +521,9 @@ def test_rustdesk_rollback_recovery_is_nonsecret_fixed_target_and_has_a_windows_
  assert 'SnapshotAnchorMismatch' not in recovery
  assert 'function Assert-InstallerRollbackSnapshotProvenance([string]$Path)' in recovery
  assert 'AreAccessRulesProtected' in recovery and 'AreAccessRulesCanonical' in recovery
- assert "@('S-1-5-18','S-1-5-32-544','S-1-5-19')" in recovery
+ assert "@('S-1-5-18','S-1-5-32-544')" in recovery
+ assert "GetOwner([System.Security.Principal.SecurityIdentifier]).Value -cne $system.Value" in recovery
+ assert "S-1-5-19" not in recovery
  assert 'SnapshotProvenanceRejected' in recovery
  assert '$productionSnapshotProvenance={ param($Path) Assert-InstallerRollbackSnapshotProvenance -Path $Path }' in recovery
  assert '-AssertSnapshotProvenance $productionSnapshotProvenance' in recovery
@@ -556,6 +572,26 @@ def test_rustdesk_rollback_recovery_is_nonsecret_fixed_target_and_has_a_windows_
  assert 'nt_rustdesk_rollback_recovery_regression.ps1' in harness
  assert harness.index('if command -v powershell.exe >/dev/null 2>&1; then') < harness.index('elif command -v powershell >/dev/null 2>&1; then') < harness.index('elif command -v pwsh >/dev/null 2>&1; then')
  assert installer.index('& $RustDeskExe --password $plain') < installer.index("$failureStage='ReplacementAttempt'")
+
+
+def test_acl_repair_is_fixed_target_sanitized_and_fail_closed():
+ root=pathlib.Path(__file__).parents[2]
+ repair=(root/'scripts/ninjatrader-console/Repair-RalphSharedConsoleAcl.ps1').read_text(encoding='utf-8')
+ assert '[CmdletBinding()]\nparam()' in repair
+ assert "$configDirectory=Join-Path $env:WINDIR 'ServiceProfiles\\LocalService\\AppData\\Roaming\\RustDesk\\config'" in repair
+ assert "'RustDesk.toml'" in repair and "'RustDesk2.toml'" in repair
+ assert 'Assert-RepairElevatedAdministrator' in repair and 'Assert-RepairRustDeskLocalSystem' in repair
+ assert 'Get-CimInstance -ClassName Win32_Service' in repair
+ assert '$after.Status -cne $before.Status -or $after.ProcessId -ne $before.ProcessId' in repair
+ for forbidden in ('Get-Content','ReadAllText','Get-FileHash','Start-Service','Stop-Service','Restart-Service','Set-Service','Remove-Item -Recurse','ServerConfig','password'):
+  assert forbidden not in repair
+ assert "'S-1-5-19'" in repair and "if($sid -eq 'S-1-5-19'" in repair
+ assert "@('S-1-5-18','S-1-5-32-544')" in repair
+ assert 'AreAccessRulesProtected' in repair and 'AreAccessRulesCanonical' in repair
+ assert "Test-RecognizedStaleArtifact" in repair and "(?:stage|restore|rollback|recovery-stage)" in repair
+ assert 'Get-RepairDirectChildren' in repair and "throw 'UnsafeChild'" in repair
+ assert "SAFE_RUSTDESK_ACL_REPAIR PASS" in repair and "SAFE_RUSTDESK_ACL_REPAIR FAIL:{0}" in repair
+ assert 'Write-Host' not in repair and 'Write-Output' not in repair and '.Message' not in repair
 
 
 def test_recorder_requires_valid_compiled_secret_detectors(tmp_path):

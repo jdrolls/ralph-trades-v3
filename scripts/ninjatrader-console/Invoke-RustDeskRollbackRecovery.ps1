@@ -92,18 +92,12 @@ function Get-RecoveryHash([string]$Path) {
   return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
 }
 
-function Assert-InstallerRollbackSnapshotProvenance([string]$Path) {
-  # A legacy rollback snapshot has no persisted digest. Its exact installer name,
-  # regular-file shape, and restrictive DACL are its production provenance proof.
-  if([System.IO.Path]::GetFileName($Path) -cnotmatch '^\.RustDesk2\.toml\.rollback-[0-9a-f]{32}$'){ Throw-RecoveryFailure 'SnapshotProvenanceRejected' }
-  $snapshot=Get-RecoveryRegularFile -Path $Path
-  try {
-    $acl=Get-Acl -LiteralPath $snapshot.FullName -ErrorAction Stop
-    if(-not $acl.AreAccessRulesProtected -or -not $acl.AreAccessRulesCanonical){ Throw-RecoveryFailure 'SnapshotProvenanceRejected' }
-    $rules=@($acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]))
-  } catch [RustDeskRecoverySentinelException] { throw } catch { Throw-RecoveryFailure 'SnapshotProvenanceRejected' }
-
-  $expectedSids=@('S-1-5-18','S-1-5-32-544','S-1-5-19')
+function Test-InstallerRollbackSnapshotAcl([System.Security.AccessControl.FileSystemSecurity]$Acl) {
+  if($null -eq $Acl -or -not $Acl.AreAccessRulesProtected -or -not $Acl.AreAccessRulesCanonical){ Throw-RecoveryFailure 'SnapshotProvenanceRejected' }
+  $system=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+  if($Acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -cne $system.Value){ Throw-RecoveryFailure 'SnapshotProvenanceRejected' }
+  $rules=@($Acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]))
+  $expectedSids=@('S-1-5-18','S-1-5-32-544')
   if($rules.Count -ne $expectedSids.Count){ Throw-RecoveryFailure 'SnapshotProvenanceRejected' }
   $observedSids=@{}
   foreach($rule in $rules){
@@ -117,17 +111,25 @@ function Assert-InstallerRollbackSnapshotProvenance([string]$Path) {
     $observedSids[$sid]=$true
   }
   if($observedSids.Count -ne $expectedSids.Count){ Throw-RecoveryFailure 'SnapshotProvenanceRejected' }
+}
+
+function Assert-InstallerRollbackSnapshotProvenance([string]$Path) {
+  # A legacy rollback snapshot has no persisted digest. Its exact installer name,
+  # regular-file shape, owner, and hardened DACL are its production provenance proof.
+  if([System.IO.Path]::GetFileName($Path) -cnotmatch '^\.RustDesk2\.toml\.rollback-[0-9a-f]{32}$'){ Throw-RecoveryFailure 'SnapshotProvenanceRejected' }
+  $snapshot=Get-RecoveryRegularFile -Path $Path
+  try {
+    Test-InstallerRollbackSnapshotAcl -Acl (Get-Acl -LiteralPath $snapshot.FullName -ErrorAction Stop)
+  } catch [RustDeskRecoverySentinelException] { throw } catch { Throw-RecoveryFailure 'SnapshotProvenanceRejected' }
   return $snapshot
 }
 
 function Set-RecoveryDirectoryAcl([string]$Path) {
-  $existingAcl=Get-Acl -LiteralPath $Path -ErrorAction Stop
-  $owner=$existingAcl.GetOwner([System.Security.Principal.SecurityIdentifier])
-  if($null -eq $owner){ Throw-RecoveryFailure 'ACLUnavailable' }
   $acl=[System.Security.AccessControl.DirectorySecurity]::new()
-  $acl.SetOwner($owner)
+  $system=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+  $acl.SetOwner($system)
   $acl.SetAccessRuleProtection($true,$false)
-  foreach($identity in @('S-1-5-18','S-1-5-32-544','S-1-5-19')){
+  foreach($identity in @('S-1-5-18','S-1-5-32-544')){
     $sid=[System.Security.Principal.SecurityIdentifier]::new($identity)
     $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($sid,[System.Security.AccessControl.FileSystemRights]::FullControl,[System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow)
     $acl.AddAccessRule($rule)
