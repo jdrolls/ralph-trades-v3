@@ -1,6 +1,7 @@
-import hashlib,hmac,json,math,os,pathlib,re,sys,threading,time,xml.etree.ElementTree as ET
+import hashlib,hmac,json,math,os,pathlib,re,subprocess,sys,threading,time,xml.etree.ElementTree as ET
 import pytest
 sys.path.insert(0,str(pathlib.Path(__file__).parents[1]/"ninjatrader-console"))
+import nt_ui_lease
 from nt_ui_lease import LeaseStore,LeaseError,FREE,AGENT_OWNED,HUMAN_OWNED
 from record_computer_use import ComputerUseRecorder,RecordingError,RETENTION_DAYS
 class Probe:
@@ -59,6 +60,62 @@ def test_takeover_rdp_recovery_and_probe_failure_latches(tmp_path):
  s.acquire();p.fail=True
  with pytest.raises(LeaseError):s.status()
  assert s._read()["state"]==HUMAN_OWNED
+def test_release_probes_and_latches_takeover_before_freeing(tmp_path):
+ p=Probe(); s=store(tmp_path,p); generation=s.acquire()["generation"]
+ p.human=True
+ with pytest.raises(LeaseError): s.release(generation)
+ assert s._read()["state"]==HUMAN_OWNED
+ for takeover in ("rdp","failure"):
+  p=Probe(); s=store(tmp_path/takeover,p); generation=s.acquire()["generation"]
+  if takeover=="rdp": p.rdp=True
+  else: p.fail=True
+  with pytest.raises(LeaseError): s.release(generation)
+  assert s._read()["state"]==HUMAN_OWNED
+
+def test_windows_lock_seam_uses_one_non_append_byte(tmp_path,monkeypatch):
+ s=store(tmp_path,Probe()); observed=[]; real_open=os.open
+ def tracked_open(path,flags,mode):
+  observed.append(flags); return real_open(path,flags,mode)
+ monkeypatch.setattr(nt_ui_lease.os,"open",tracked_open)
+ with s._open_lock_file() as handle:
+  handle.seek(0); handle.write(b"0"); handle.flush()
+ assert observed and observed[0] & os.O_RDWR and observed[0] & os.O_CREAT and not observed[0] & os.O_APPEND
+ source=pathlib.Path(nt_ui_lease.__file__).read_text(encoding="utf-8")
+ assert "handle.seek(0); msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)" in source
+ assert "handle.seek(0); msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)" in source
+
+@pytest.mark.skipif(os.name != "nt",reason="Windows msvcrt process locking is required")
+def test_windows_lock_serializes_independent_processes(tmp_path):
+ root=tmp_path/"lease-root"; root.mkdir(); marker=tmp_path/"markers"; start=tmp_path/"start"
+ (root/"ui-lease.lock").write_bytes(b"0")
+ child="""
+import pathlib,sys,time
+sys.path.insert(0,sys.argv[1])
+from nt_ui_lease import LeaseStore
+root,marker,start=map(pathlib.Path,sys.argv[2:])
+deadline=time.monotonic()+5
+while not start.exists():
+ if time.monotonic() >= deadline: raise RuntimeError("start signal timed out")
+ time.sleep(0.01)
+with LeaseStore(root)._locked():
+ with marker.open("a",encoding="utf-8") as output:
+  output.write("start\\n"); output.flush()
+ time.sleep(0.25)
+ with marker.open("a",encoding="utf-8") as output:
+  output.write("end\\n"); output.flush()
+"""
+ module_directory=str(pathlib.Path(nt_ui_lease.__file__).parent)
+ processes=[subprocess.Popen([sys.executable,"-c",child,module_directory,str(root),str(marker),str(start)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) for _ in range(2)]
+ try:
+  time.sleep(0.1); start.write_text("go",encoding="utf-8")
+  results=[process.communicate(timeout=10) for process in processes]
+ except subprocess.TimeoutExpired:
+  for process in processes: process.kill()
+  for process in processes: process.communicate()
+  raise
+ assert all(process.returncode == 0 for process in processes),results
+ assert marker.read_text(encoding="utf-8").splitlines()==["start","end","start","end"]
+
 def test_vps_virtual_console_topology_is_explicit_and_has_no_legacy_wording():
  root=pathlib.Path(__file__).parents[2]
  artifacts=[root/"docs/NT_SHARED_CONSOLE.md",root/"scripts/ninjatrader-console/nt_ui_lease.py",root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1"]
@@ -242,7 +299,7 @@ def test_windows_installer_enrolls_localservice_application_config_from_operator
  assert "ServiceProfiles\\SystemProfile\\AppData\\Roaming\\RustDesk\\config" not in script
  assert "Wait-RustDeskServiceState -ExpectedState 'Stopped'" in script
  assert "function Get-RustDeskConfigDirectChildren([string]$Directory)" in script
- assert "function Set-RustDeskConfigChildrenAcl([string]$Directory)" in script
+ assert "function Set-RustDeskConfigChildrenAcl([string]$Directory,[string]$PreservedRollbackPath=$null)" in script
  children=script[script.index("function Get-RustDeskConfigDirectChildren"):script.index("function Get-RustDeskPublishRegularFile")]
  assert "Get-ChildItem -LiteralPath $Directory -Force -ErrorAction Stop" in children
  assert "-Recurse" not in children
@@ -320,8 +377,12 @@ def test_windows_acl_regression_exercises_clean_builder_and_password_precedes_di
  regression=(root/"scripts/__tests__/nt_shared_console_acl_regression.ps1").read_text(encoding="utf-8")
  assert "function New-RustDeskHardenedAcl" in script
  assert "function Set-RustDeskHardenedAcl" in script
+ assert "function Get-RustDeskRollbackSnapshotPreservation([bool]$RollbackSnapshotExistedBeforeInvocation,[bool]$ReplacementAttempted,[bool]$RollbackRestored,[bool]$EnrollmentSucceeded)" in script
  assert "Get-Acl -LiteralPath $Path" not in script[script.index("function Set-RustDeskHardenedAcl"):script.index("function Get-RustDeskPublishRegularFile")]
  assert "New-RustDeskHardenedAcl -IsDirectory $isDirectory" in regression
+ assert "Invoke-Expression ($source.Substring($preservationStart,$preservationEnd-$preservationStart))" in regression
+ for case in ("PreexistingPreReplacementFailure","NewSnapshotPreReplacementFailure","FullSuccessfulEnrollment","ReplacementFailureRollbackUnavailable"):
+  assert case in regression
  assert "Get-RustDeskConfigDirectChildren -Directory $fixtureDirectory" in regression
  assert "Set-RustDeskConfigChildrenAcl -Directory $fixtureDirectory" in regression
  assert "'RustDesk.toml'" in regression and "'RustDesk2.toml'" in regression
@@ -384,14 +445,19 @@ def test_windows_installer_safely_recovers_pre_and_post_replacement_failures_wit
  script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
  transaction=script[script.index("$serviceWasStopped=$false"):script.index("  } finally",script.index("$serviceWasStopped=$false"))]
  expected_stages={
-  "ServiceStop","ConfigDirectoryCreate","ConfigDirectoryAssert","ConfigDirectoryAcl","ConfigChildrenAcl","OriginalConfigPresenceCheck",
+  "ServiceStop","ConfigDirectoryCreate","ConfigDirectoryAssert","RollbackSnapshotDiscovery","RollbackSnapshotProvenance","ConfigDirectoryAcl","ConfigChildrenAcl","OriginalConfigPresenceCheck",
   "OriginalConfigHash","RollbackSnapshotCreate","RollbackSnapshotAcl","RollbackSnapshotHash",
   "StagePathCreate","StageCopy","StageAcl","SourceConfigHash","StageConfigHash","StageHashCompare",
   "ReplacementAttempt","FinalDirectoryAcl","FinalFileAcl","FinalConfigHash","RelayValidation","ServiceStart","IdReadiness",
  }
  assert set(re.findall(r"\$failureStage='([A-Za-z]+)'",transaction))==expected_stages
  assert "$replacementAttempted=$false" in transaction
- assert "$preserveRollbackSnapshot=$false" in transaction
+ assert "$rollbackRestored=$false" in transaction
+ assert "$rollbackSnapshotExistedBeforeInvocation=$false" in transaction
+ assert "$enrollmentSucceeded=$false" in transaction
+ assert "$rollbackSnapshotExistedBeforeInvocation=$true" in transaction
+ assert "$preserveRollbackSnapshot=$true" in transaction
+ assert "$enrollmentSucceeded=$true" in transaction
  replacement=transaction[transaction.index("$failureStage='ReplacementAttempt'"):transaction.index("$failureStage='FinalDirectoryAcl'")]
  assert re.search(r"\$replacementAttempted=\$true\s*\n\s*Publish-RustDeskConfigAtomically -StagePath \$stagePath -DestinationPath \$localServiceRustDeskConfig",replacement)
  assert "[System.IO.File]::Replace(" not in script and "[System.IO.File]::Move(" not in script
@@ -406,8 +472,8 @@ def test_windows_installer_safely_recovers_pre_and_post_replacement_failures_wit
  assert "if(-not $hadPriorConfig -or $null -eq $rollbackPath -or $null -eq $priorConfigHash)" in post_replacement
  assert "Restore-RustDeskConfig -RollbackPath $rollbackPath -ExpectedHash $priorConfigHash" in post_replacement
  assert "VerifiedRollbackServiceRunning" in post_replacement
- assert "$preserveRollbackSnapshot=$replacementAttempted -and -not $rollbackRestored" in post_replacement
  finally_block=script[script.index("  } finally",script.index("$serviceWasStopped=$false")):script.index("  }\n} 'install or reconcile RustDesk",script.index("$serviceWasStopped=$false"))]
+ assert "Get-RustDeskRollbackSnapshotPreservation -RollbackSnapshotExistedBeforeInvocation $rollbackSnapshotExistedBeforeInvocation -ReplacementAttempted $replacementAttempted -RollbackRestored $rollbackRestored -EnrollmentSucceeded $enrollmentSucceeded" in finally_block
  assert "if(-not $preserveRollbackSnapshot -and $null -ne $rollbackPath" in finally_block
  helper=script[script.index("function New-RustDeskEnrollmentFailure"):script.index("function Get-NonReparseRegularFile")]
  assert "[System.InvalidOperationException]::new" in helper
@@ -605,11 +671,38 @@ def test_acl_repair_is_fixed_target_sanitized_and_fail_closed():
  assert "'S-1-5-19'" in repair and "if($sid -eq 'S-1-5-19'" in repair
  assert "@('S-1-5-18','S-1-5-32-544')" in repair
  assert 'AreAccessRulesProtected' in repair and 'AreAccessRulesCanonical' in repair
- assert "Test-RecognizedStaleArtifact" in repair and "(?:stage|restore|rollback|recovery-stage)" in repair
+ assert "Test-RecognizedTransientArtifact" in repair and "(?:stage|restore|recovery-stage)" in repair
+ assert "Get-RepairRollbackSnapshots" in repair and "RollbackSnapshotAmbiguous" in repair and "RollbackSnapshotProvenanceRejected" in repair
+ assert "Test-RepairHardenedRollbackSnapshot" in repair and "if($null -ne $preservedRollbackPath" in repair
  assert 'Get-RepairDirectChildren' in repair and "throw 'UnsafeChild'" in repair
  assert "SAFE_RUSTDESK_ACL_REPAIR PASS" in repair and "SAFE_RUSTDESK_ACL_REPAIR FAIL:{0}" in repair
  assert 'Write-Host' not in repair and 'Write-Output' not in repair and '.Message' not in repair
 
+
+def test_installer_snapshot_identity_task_and_disposition_contracts_are_fail_closed():
+ root=pathlib.Path(__file__).parents[2]
+ installer=(root/'scripts/ninjatrader-console/Install-RalphSharedConsole.ps1').read_text(encoding='utf-8')
+ recovery=(root/'scripts/ninjatrader-console/Invoke-RalphSharedConsoleRecovery.ps1').read_text(encoding='utf-8')
+ standalone=(root/'scripts/ninjatrader-console/Invoke-RustDeskRollbackRecovery.ps1').read_text(encoding='utf-8')
+ assert "[System.Security.Principal.NTAccount]::new('NINJATRADER-JDR\\Administrator')" in installer
+ assert "$sid.Value -cne $canonicalSid.Value" in installer
+ assert "WindowsIdentity]::GetCurrent().User.Value" in installer
+ assert installer.index("$currentIdentity=") < installer.index("& $RustDeskExe --config $ServerConfig") < installer.index("& $RustDeskExe --password $plain")
+ assert "Get-RustDeskRollbackSnapshots -Directory $localServiceConfigDirectory" in installer
+ assert installer.index("$failureStage='RollbackSnapshotDiscovery'") < installer.index("$failureStage='ConfigDirectoryAcl'")
+ assert "Test-RustDeskHardenedFileAcl -Path $rollbackPath" in installer
+ assert "Set-RustDeskConfigChildrenAcl -Directory $localServiceConfigDirectory -PreservedRollbackPath $rollbackPath" in installer
+ assert "VerifiedRollbackServiceStopUnconfirmed" in installer
+ assert "Start-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'" in installer
+ assert "$monitorDeadline=(Get-Date).AddSeconds(30)" in installer and "$monitorTask.State.ToString() -eq 'Running'" in installer
+ assert "ServiceIdentityRejected" in standalone and "function Assert-RecoveryRustDeskLocalSystem" in standalone
+ assert standalone.index("Assert-RecoveryRustDeskLocalSystem") < standalone.index("Invoke-RustDeskRollbackRecoveryTransaction -ConfigDirectory $configDirectory")
+ stages=set(re.findall(r"\$failureStage='([A-Za-z]+)'",installer))
+ dispositions=set(re.findall(r"-RecoveryDisposition '([A-Za-z]+)'",installer))
+ stage_list=re.search(r"\$stages = '([^']+)'",recovery).group(1).split('|')
+ disposition_list=re.search(r"\$recoveries = '([^']+)'",recovery).group(1).split('|')
+ assert stages <= set(stage_list)
+ assert dispositions <= set(disposition_list)
 
 def test_recorder_requires_valid_compiled_secret_detectors(tmp_path):
  lease=store(tmp_path/"lease",Probe())

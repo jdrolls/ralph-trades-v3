@@ -92,6 +92,11 @@ function Stop-RustDeskServiceForRollback {
 function New-RustDeskEnrollmentFailure([string]$Stage,[string]$ExceptionType,[string]$RecoveryDisposition) {
   return [System.InvalidOperationException]::new("RustDesk enrollment failure stage=$Stage exceptionType=$ExceptionType recovery=$RecoveryDisposition")
 }
+function Get-RustDeskRollbackSnapshotPreservation([bool]$RollbackSnapshotExistedBeforeInvocation,[bool]$ReplacementAttempted,[bool]$RollbackRestored,[bool]$EnrollmentSucceeded) {
+  if($EnrollmentSucceeded){ return $false }
+  if($ReplacementAttempted){ return -not $RollbackRestored }
+  return $RollbackSnapshotExistedBeforeInvocation
+}
 function Get-NonReparseRegularFile([string]$Path,[string]$Description) {
   if(-not (Test-Path -LiteralPath $Path -PathType Leaf)){ throw "$Description is missing or is not a regular file" }
   $item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
@@ -151,10 +156,15 @@ function Get-RustDeskConfigDirectChildren([string]$Directory) {
   }
   return $children
 }
-function Set-RustDeskConfigChildrenAcl([string]$Directory) {
-  # Every direct regular file is hardened, including legacy RustDesk.toml,
-  # RustDesk2.toml, and stale installer stage or rollback artifacts.
+function Get-RustDeskRollbackSnapshots([string]$Directory) {
+  return @(Get-RustDeskConfigDirectChildren -Directory $Directory | Where-Object { $_.Name -cmatch '^\.RustDesk2\.toml\.rollback-[0-9a-f]{32}$' })
+}
+function Set-RustDeskConfigChildrenAcl([string]$Directory,[string]$PreservedRollbackPath=$null) {
+  # Every direct regular RustDesk.toml/RustDesk2.toml child is hardened.
+  # Validate rollback provenance before this operation. A recovery anchor must
+  # never be rewritten and then mistaken for installer-created material.
   foreach($child in (Get-RustDeskConfigDirectChildren -Directory $Directory)){
+    if($null -ne $PreservedRollbackPath -and [string]::Equals($child.FullName,$PreservedRollbackPath,[System.StringComparison]::OrdinalIgnoreCase)){ continue }
     $file=Get-Item -LiteralPath $child.FullName -Force -ErrorAction Stop
     if($file -isnot [System.IO.FileInfo] -or (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)){ throw 'RustDesk LocalService configuration directory contains an unsafe direct child' }
     Set-RustDeskHardenedAcl -Path $file.FullName -IsDirectory $false
@@ -212,6 +222,19 @@ public static class RalphSharedConsoleRustDeskPublishNative {
   }
   if(-not $published){ throw 'RustDesk configuration atomic publication failed' }
 }
+function Test-RustDeskHardenedFileAcl([string]$Path) {
+  $acl=Get-Acl -LiteralPath $Path -ErrorAction Stop
+  $system=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+  if($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -cne $system.Value -or -not $acl.AreAccessRulesProtected -or -not $acl.AreAccessRulesCanonical){ return $false }
+  $rules=@($acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]))
+  if($rules.Count -ne 2){ return $false }
+  $seen=@{}
+  foreach($rule in $rules){
+    if($rule.IsInherited -or $rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or $rule.FileSystemRights -ne [System.Security.AccessControl.FileSystemRights]::FullControl -or $rule.InheritanceFlags -ne [System.Security.AccessControl.InheritanceFlags]::None -or $rule.PropagationFlags -ne [System.Security.AccessControl.PropagationFlags]::None -or $rule.IdentityReference -isnot [System.Security.Principal.SecurityIdentifier] -or $rule.IdentityReference.Value -notin @('S-1-5-18','S-1-5-32-544') -or $seen.ContainsKey($rule.IdentityReference.Value)){ return $false }
+    $seen[$rule.IdentityReference.Value]=$true
+  }
+  return $seen.Count -eq 2
+}
 function Restore-RustDeskConfig([string]$RollbackPath,[string]$ExpectedHash,[string]$DestinationPath,[string]$DestinationDirectory) {
   if((Get-RequiredFileHash -Path $RollbackPath -Description 'RustDesk rollback configuration') -ne $ExpectedHash){ throw 'RustDesk rollback configuration hash verification failed' }
   $restoreStage=Join-Path $DestinationDirectory ('.RustDesk2.toml.restore-' + [guid]::NewGuid().ToString('N'))
@@ -229,13 +252,17 @@ function Restore-RustDeskConfig([string]$RollbackPath,[string]$ExpectedHash,[str
 function Resolve-ConsoleOperator([string]$Operator) {
   if([string]::IsNullOrWhiteSpace($Operator)){ throw 'ConsoleOperator is required' }
   try {
+    $canonicalRequested=[System.Security.Principal.NTAccount]::new('NINJATRADER-JDR\Administrator')
+    $canonicalSid=$canonicalRequested.Translate([System.Security.Principal.SecurityIdentifier])
+    $canonicalAccount=$canonicalSid.Translate([System.Security.Principal.NTAccount]).Value
     $requested=[System.Security.Principal.NTAccount]::new($Operator.Trim())
     $sid=$requested.Translate([System.Security.Principal.SecurityIdentifier])
     $account=$sid.Translate([System.Security.Principal.NTAccount]).Value
   } catch { throw "ConsoleOperator '$Operator' does not resolve to a Windows account" }
   $serviceSids=@('S-1-5-18','S-1-5-19','S-1-5-20')
   if($serviceSids -contains $sid.Value -or $sid.Value -like 'S-1-5-80-*' -or $account -match '^(NT AUTHORITY|NT SERVICE|BUILTIN)\\'){ throw "ConsoleOperator '$account' is a service or built-in identity" }
-  [PSCustomObject]@{ Account=$account; Sid=$sid.Value }
+  if($sid.Value -cne $canonicalSid.Value -or -not [string]::Equals($account,$canonicalAccount,[System.StringComparison]::OrdinalIgnoreCase)){ throw 'ConsoleOperator must be the canonical NINJATRADER-JDR\Administrator account' }
+  [PSCustomObject]@{ Account=$canonicalAccount; Sid=$canonicalSid.Value }
 }
 if([string]::IsNullOrWhiteSpace($ServerConfig)){ throw 'encrypted ServerConfig is required and is never printed' }
 if(($null -eq $UnattendedPassword) -eq [string]::IsNullOrWhiteSpace($UnattendedPasswordFile)){ throw 'provide exactly one permanent unattended password SecureString or protected file' }
@@ -252,6 +279,8 @@ Invoke-Checked {
     if($installerProcess.ExitCode -ne 0){ throw "RustDesk installer failed with exit code $($installerProcess.ExitCode)" }
   } else { Write-Host 'RustDesk is already installed; reconciling its configuration and service.' }
   if(!(Test-Path $RustDeskExe)){ throw 'RustDesk executable was not installed' }
+  $currentIdentity=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  if(-not [string]::Equals($currentIdentity,$ConsoleOperatorIdentity.Sid,[System.StringComparison]::OrdinalIgnoreCase)){ throw 'current installer identity must equal the canonical ConsoleOperator SID before RustDesk secret configuration' }
   $configCommandOutput=@(& $RustDeskExe --config $ServerConfig 2>&1)
   $exitCode=$LASTEXITCODE
   $configCommandOutput=$null
@@ -285,7 +314,7 @@ Invoke-Checked {
   & sc.exe config RustDesk start= auto
   $exitCode=$LASTEXITCODE
   if($exitCode -ne 0){ throw "RustDesk service automatic-start configuration failed with exit code $exitCode" }
-  $serviceWasStopped=$false; $hadPriorConfig=$false; $replacementAttempted=$false; $preserveRollbackSnapshot=$false; $rollbackPath=$null; $priorConfigHash=$null; $stagePath=$null; $failureStage='ServiceStop'
+  $serviceWasStopped=$false; $hadPriorConfig=$false; $replacementAttempted=$false; $rollbackRestored=$false; $rollbackSnapshotExistedBeforeInvocation=$false; $enrollmentSucceeded=$false; $preserveRollbackSnapshot=$false; $rollbackPath=$null; $priorConfigHash=$null; $stagePath=$null; $failureStage='ServiceStop'
   try {
     Stop-Service -Name RustDesk -ErrorAction Stop
     Wait-RustDeskServiceState -ExpectedState 'Stopped'
@@ -294,12 +323,28 @@ Invoke-Checked {
     New-Item -ItemType Directory -Path $localServiceConfigDirectory -Force -ErrorAction Stop | Out-Null
     $failureStage='ConfigDirectoryAssert'
     Assert-NonReparseDirectory -Path $localServiceConfigDirectory -Description 'RustDesk LocalService configuration directory'
+    # Snapshot discovery and provenance precede every ACL write.  In
+    # particular, never make an inherited/weak rollback file look trustworthy.
+    $failureStage='RollbackSnapshotDiscovery'
+    $rollbackSnapshots=Get-RustDeskRollbackSnapshots -Directory $localServiceConfigDirectory
+    if($rollbackSnapshots.Count -gt 1){ throw 'multiple anchored RustDesk rollback snapshots are unsafe' }
+    if($rollbackSnapshots.Count -eq 1){
+      $rollbackPath=$rollbackSnapshots[0].FullName
+      $failureStage='RollbackSnapshotProvenance'
+      $null=Get-NonReparseRegularFile -Path $rollbackPath -Description 'RustDesk rollback configuration'
+      if(-not (Test-RustDeskHardenedFileAcl -Path $rollbackPath)){ throw 'existing RustDesk rollback snapshot provenance is unsafe' }
+      $failureStage='RollbackSnapshotHash'
+      $priorConfigHash=Get-RequiredFileHash -Path $rollbackPath -Description 'RustDesk rollback configuration'
+      $hadPriorConfig=$true
+      $rollbackSnapshotExistedBeforeInvocation=$true
+      $preserveRollbackSnapshot=$true
+    }
     $failureStage='ConfigDirectoryAcl'
     Set-RustDeskHardenedAcl -Path $localServiceConfigDirectory -IsDirectory $true
     $failureStage='ConfigChildrenAcl'
-    Set-RustDeskConfigChildrenAcl -Directory $localServiceConfigDirectory
+    Set-RustDeskConfigChildrenAcl -Directory $localServiceConfigDirectory -PreservedRollbackPath $rollbackPath
     $failureStage='OriginalConfigPresenceCheck'
-    if(Test-Path -LiteralPath $localServiceRustDeskConfig){
+    if($null -eq $rollbackPath -and (Test-Path -LiteralPath $localServiceRustDeskConfig)){
       $failureStage='OriginalConfigHash'
       $priorConfigHash=Get-RequiredFileHash -Path $localServiceRustDeskConfig -Description 'existing RustDesk LocalService configuration'
       $hadPriorConfig=$true
@@ -340,6 +385,7 @@ Invoke-Checked {
     Wait-RustDeskServiceState -ExpectedState 'Running'
     $failureStage='IdReadiness'
     $RustDeskId=Get-RustDeskReadyId -Executable $RustDeskExe
+    $enrollmentSucceeded=$true
   } catch {
     $failureExceptionType='UnknownException'
     if($null -ne $_ -and $null -ne $_.Exception){
@@ -381,14 +427,18 @@ Invoke-Checked {
           $rollbackStopped=$false
         }
       }
+      # This post-replacement disposition is refined in finally to retain a
+      # validated anchor that was present before an earlier failed retry.
       $preserveRollbackSnapshot=$replacementAttempted -and -not $rollbackRestored
       if($restored){ throw (New-RustDeskEnrollmentFailure -Stage $failureStage -ExceptionType $failureExceptionType -RecoveryDisposition 'VerifiedRollbackServiceRunning') }
       if($rollbackRestored -and $rollbackStopped){ throw (New-RustDeskEnrollmentFailure -Stage $failureStage -ExceptionType $failureExceptionType -RecoveryDisposition 'VerifiedRollbackServiceStopped') }
+      if($rollbackRestored){ throw (New-RustDeskEnrollmentFailure -Stage $failureStage -ExceptionType $failureExceptionType -RecoveryDisposition 'VerifiedRollbackServiceStopUnconfirmed') }
       if($rollbackStopped){ throw (New-RustDeskEnrollmentFailure -Stage $failureStage -ExceptionType $failureExceptionType -RecoveryDisposition 'VerifiedRollbackUnavailableServiceStopped') }
       throw (New-RustDeskEnrollmentFailure -Stage $failureStage -ExceptionType $failureExceptionType -RecoveryDisposition 'VerifiedRollbackUnavailableServiceStopUnconfirmed')
     }
     throw (New-RustDeskEnrollmentFailure -Stage $failureStage -ExceptionType $failureExceptionType -RecoveryDisposition 'ServiceStopUnconfirmedNoConfigurationRecovery')
   } finally {
+    $preserveRollbackSnapshot=Get-RustDeskRollbackSnapshotPreservation -RollbackSnapshotExistedBeforeInvocation $rollbackSnapshotExistedBeforeInvocation -ReplacementAttempted $replacementAttempted -RollbackRestored $rollbackRestored -EnrollmentSucceeded $enrollmentSucceeded
     if($null -ne $stagePath -and (Test-Path -LiteralPath $stagePath)){ Remove-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue }
     if(-not $preserveRollbackSnapshot -and $null -ne $rollbackPath -and (Test-Path -LiteralPath $rollbackPath)){ Remove-Item -LiteralPath $rollbackPath -Force -ErrorAction SilentlyContinue }
   }
@@ -423,5 +473,13 @@ Invoke-Checked {
   $actionNodes=$taskXml.SelectNodes('/task:Task/task:Actions/*',$taskNamespaces)
   $execNodes=$taskXml.SelectNodes('/task:Task/task:Actions/task:Exec',$taskNamespaces)
   if($principalNodes.Count -ne 1 -or $principalNodes[0].SelectSingleNode('task:UserId',$taskNamespaces).InnerText -ne $ConsoleOperatorIdentity.Sid -or $principalNodes[0].SelectSingleNode('task:LogonType',$taskNamespaces).InnerText -ne 'InteractiveToken' -or $principalNodes[0].SelectSingleNode('task:RunLevel',$taskNamespaces).InnerText -ne 'HighestAvailable' -or $triggerNodes.Count -ne 1 -or $logonTriggerNodes.Count -ne 1 -or $logonTriggerNodes[0].SelectSingleNode('task:UserId',$taskNamespaces).InnerText -ne $ConsoleOperatorIdentity.Account -or $actionNodes.Count -ne 1 -or $execNodes.Count -ne 1 -or $execNodes[0].SelectSingleNode('task:Command',$taskNamespaces).InnerText -ne 'python.exe' -or $execNodes[0].SelectSingleNode('task:Arguments',$taskNamespaces).InnerText -ne $expectedArguments){ throw 'lease monitor is not interactive console scoped' }
-} "install logon-started Interactive continuous UI monitor for validated VPS virtual-console operator '$($ConsoleOperatorIdentity.Account)'"
+  Start-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor' -ErrorAction Stop
+  $monitorDeadline=(Get-Date).AddSeconds(30)
+  do {
+    $monitorTask=Get-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor' -ErrorAction Stop
+    if($monitorTask.State.ToString() -eq 'Running'){ break }
+    if((Get-Date) -ge $monitorDeadline){ throw 'lease monitor did not enter Running state for the current canonical Administrator session' }
+    Start-Sleep -Seconds 1
+  } while($true)
+} "install and start Interactive continuous UI monitor for validated VPS virtual-console operator '$($ConsoleOperatorIdentity.Account)'"
 Write-Host 'Completed without rebooting, restarting NinjaTrader, or disabling RDP.'

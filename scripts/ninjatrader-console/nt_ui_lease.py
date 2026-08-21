@@ -89,19 +89,30 @@ class LeaseStore:
     @staticmethod
     def _number(value): return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
+    def _open_lock_file(self):
+        """Open the stable lock byte without append semantics on Windows."""
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        return os.fdopen(fd, "r+b")
+
     @contextlib.contextmanager
     def _locked(self):
         self.root.mkdir(parents=True, exist_ok=True)
-        with open(self.lock_path, "a+b") as handle:
+        with self._open_lock_file() as handle:
             if os.name == "nt":
                 import msvcrt
-                handle.seek(0); handle.write(b"0"); handle.flush(); msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                # msvcrt.locking locks from the current file position.  The
+                # sentinel byte and both operations must therefore be offset 0.
+                handle.seek(0)
+                if handle.read(1) != b"0":
+                    handle.seek(0); handle.write(b"0"); handle.truncate(1); handle.flush()
+                handle.seek(0); msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
             else:
                 import fcntl
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try: yield
             finally:
-                if os.name == "nt": msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                if os.name == "nt":
+                    handle.seek(0); msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
                 else: fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     def _read(self):
@@ -155,7 +166,9 @@ class LeaseStore:
     def release(self, generation):
         if not isinstance(generation, int) or isinstance(generation, bool) or generation < 0: raise LeaseError("generation must be a non-negative integer")
         with self._locked():
-            value = self._read()
+            # A release must never overwrite a contemporaneous human/RDP
+            # takeover or a failed safety probe with FREE.
+            value = self._suspend_if_needed(self._read())
             if value["state"] != AGENT_OWNED or value["generation"] != generation: raise LeaseError("lease is not owned by this agent")
             value.update(state=FREE, owner=None); self._write(value); return value
     def rdp_suspend(self):

@@ -18,7 +18,13 @@ try {
   if($recoverySource -match 'Write-(Host|Output|Error)|\.Message'){ throw 'RecoveryCanExposeRawContent' }
   if($recoverySource -match 'ServerConfig|password|clipboard|session-transfer|reboot|logoff|trading'){ throw 'RecoveryContainsForbiddenInputOrOperation' }
   if($recoverySource -match 'ancestor protection|redirected ancestor'){ throw 'RecoveryOverclaimsAncestorReparseProtection' }
-  foreach($failureCode in @('SnapshotProvenanceRejected','SnapshotUnavailable','UnsafeObject','ACLUnavailable','AtomicPublishUnavailable','RestoreVerificationFailed','ServiceStartUnavailable','ServiceNotStopped','InternalFailure')){
+  # Standalone recovery rejects a non-LocalSystem service identity before the
+  # transaction seam is reachable; this fixture makes no ACL/file/service call.
+  $wrongIdentityRejected=$false
+  try { Assert-RecoveryRustDeskLocalSystem -QueryServiceConfiguration { 'SERVICE_START_NAME : LocalService' } } catch [RustDeskRecoverySentinelException] { $wrongIdentityRejected=($_.Exception.FailureCode -ceq 'ServiceIdentityRejected') }
+  if(-not $wrongIdentityRejected){ throw 'StandaloneWrongServiceIdentityWasAccepted' }
+  Assert-RecoveryRustDeskLocalSystem -QueryServiceConfiguration { 'SERVICE_START_NAME : NT AUTHORITY\SYSTEM' }
+  foreach($failureCode in @('ServiceIdentityRejected','SnapshotProvenanceRejected','SnapshotUnavailable','UnsafeObject','ACLUnavailable','AtomicPublishUnavailable','RestoreVerificationFailed','ServiceStartUnavailable','ServiceNotStopped','InternalFailure')){
     if($recoverySource -notmatch [regex]::Escape($failureCode)){ throw 'RecoveryFailureWhitelistIncomplete' }
   }
   if($recoverySource -notmatch '\$maximumExceptions=16' -or $recoverySource -notmatch '\[object\]::ReferenceEquals\(\$seenException,\$current\)' -or $recoverySource -notmatch '\$current\.ErrorRecord' -or $recoverySource -notmatch '\$current\.InnerException'){ throw 'RecoveryFailureUnwrapSafetyMissing' }

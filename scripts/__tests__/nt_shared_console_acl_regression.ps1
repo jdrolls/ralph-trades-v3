@@ -30,6 +30,28 @@ try {
   }
   if(-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) { throw "installer source is missing: $InstallerPath" }
   $source=[System.IO.File]::ReadAllText($InstallerPath)
+  $preservationStart=$source.IndexOf('function Get-RustDeskRollbackSnapshotPreservation')
+  $preservationEnd=$source.IndexOf('function Get-NonReparseRegularFile')
+  if($preservationStart -lt 0 -or $preservationEnd -le $preservationStart) { throw 'RollbackSnapshotPreservationPolicyMissing' }
+  Invoke-Expression ($source.Substring($preservationStart,$preservationEnd-$preservationStart))
+  $preservationCases=@(
+    [PSCustomObject]@{ Name='PreexistingPreReplacementFailure'; Existed=$true; ReplacementAttempted=$false; RollbackRestored=$false; EnrollmentSucceeded=$false; Expected=$true },
+    [PSCustomObject]@{ Name='NewSnapshotPreReplacementFailure'; Existed=$false; ReplacementAttempted=$false; RollbackRestored=$false; EnrollmentSucceeded=$false; Expected=$false },
+    [PSCustomObject]@{ Name='FullSuccessfulEnrollment'; Existed=$true; ReplacementAttempted=$true; RollbackRestored=$false; EnrollmentSucceeded=$true; Expected=$false },
+    [PSCustomObject]@{ Name='ReplacementFailureRollbackUnavailable'; Existed=$true; ReplacementAttempted=$true; RollbackRestored=$false; EnrollmentSucceeded=$false; Expected=$true }
+  )
+  foreach($case in $preservationCases) {
+    $actual=Get-RustDeskRollbackSnapshotPreservation -RollbackSnapshotExistedBeforeInvocation $case.Existed -ReplacementAttempted $case.ReplacementAttempted -RollbackRestored $case.RollbackRestored -EnrollmentSucceeded $case.EnrollmentSucceeded
+    if($actual -ne $case.Expected) { throw "RollbackSnapshotPreservationPolicyFailed:$($case.Name)" }
+  }
+  # Snapshot discovery is a pre-mutation boundary: a retry may reuse exactly
+  # one already-hardened anchor, never harden an existing weak file into proof.
+  $snapshotDiscovery=$source.IndexOf("`$failureStage='RollbackSnapshotDiscovery'")
+  $directoryAcl=$source.IndexOf("`$failureStage='ConfigDirectoryAcl'")
+  if($snapshotDiscovery -lt 0 -or $directoryAcl -le $snapshotDiscovery -or $source -notmatch 'Get-RustDeskRollbackSnapshots -Directory \$localServiceConfigDirectory' -or $source -notmatch 'Test-RustDeskHardenedFileAcl -Path \$rollbackPath' -or $source -notmatch 'Set-RustDeskConfigChildrenAcl -Directory \$localServiceConfigDirectory -PreservedRollbackPath \$rollbackPath'){ throw 'RollbackSnapshotProvenanceOrderingInvalid' }
+  if($source -notmatch 'if\(\$rollbackSnapshots\.Count -gt 1\)' -or $source -notmatch 'if\(\$null -eq \$rollbackPath -and \(Test-Path'){ throw 'RollbackSnapshotRetrySemanticsMissing' }
+  if($source -notmatch 'WindowsIdentity\]::GetCurrent\(\)\.User\.Value' -or $source.IndexOf('$currentIdentity=') -gt $source.IndexOf('& $RustDeskExe --config $ServerConfig')){ throw 'InstallerIdentityPreflightMissing' }
+  if($source -notmatch "Start-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'" -or $source -notmatch '\$monitorTask\.State\.ToString\(\) -eq ''Running'''){ throw 'CurrentSessionMonitorStartMissing' }
   $directoryStart=$source.IndexOf('function Assert-NonReparseDirectory')
   $directoryEnd=$source.IndexOf('function Get-RustDeskConfigEndpoint')
   $start=$source.IndexOf('function New-RustDeskHardenedAcl')

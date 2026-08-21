@@ -20,6 +20,16 @@ function Throw-RecoveryFailure([string]$FailureCode) {
   throw [RustDeskRecoverySentinelException]::new($FailureCode)
 }
 
+function Assert-RecoveryRustDeskLocalSystem([scriptblock]$QueryServiceConfiguration=$null) {
+  try {
+    $serviceConfiguration=if($null -eq $QueryServiceConfiguration){ @(& sc.exe qc RustDesk 2>&1) }else{ @(& $QueryServiceConfiguration) }
+    if($LASTEXITCODE -ne 0 -and $null -eq $QueryServiceConfiguration){ Throw-RecoveryFailure 'ServiceIdentityRejected' }
+    $identityLine=@($serviceConfiguration | Where-Object { $_ -match '^\s*SERVICE_START_NAME\s*:' }) | Select-Object -First 1
+    $identityMatch=if($null -eq $identityLine){ $null }else{ [regex]::Match([string]$identityLine,'^\s*SERVICE_START_NAME\s*:\s*(.+?)\s*$') }
+    if($null -eq $identityMatch -or -not $identityMatch.Success -or $identityMatch.Groups[1].Value.Trim() -notin @('LocalSystem','NT AUTHORITY\SYSTEM')){ Throw-RecoveryFailure 'ServiceIdentityRejected' }
+  } catch [RustDeskRecoverySentinelException] { throw } catch { Throw-RecoveryFailure 'ServiceIdentityRejected' }
+}
+
 function Get-RecoveryFailureCode([System.Management.Automation.ErrorRecord]$ErrorRecord) {
   if($null -eq $ErrorRecord -or $null -eq $ErrorRecord.Exception){ return 'InternalFailure' }
 
@@ -48,6 +58,7 @@ function Get-RecoveryFailureCode([System.Management.Automation.ErrorRecord]$Erro
 
     if($current -is [RustDeskRecoverySentinelException]){
       switch($current.FailureCode){
+        'ServiceIdentityRejected' { return 'ServiceIdentityRejected' }
         'SnapshotProvenanceRejected' { return 'SnapshotProvenanceRejected' }
         'SnapshotUnavailable' { return 'SnapshotUnavailable' }
         'UnsafeObject' { return 'UnsafeObject' }
@@ -311,7 +322,14 @@ $productionSnapshotProvenance={ param($Path) Assert-InstallerRollbackSnapshotPro
 $productionDirectoryAcl={ param($Path) Set-RecoveryConfigAcl -Path $Path }
 $productionStageAcl={ param($StagePath,$SnapshotPath) Set-RecoveryStageAcl -StagePath $StagePath -SnapshotPath $SnapshotPath }
 $productionAtomicPublish={ param($StagePath,$DestinationPath) Publish-RecoveryAtomically -StagePath $StagePath -DestinationPath $DestinationPath }
-$result=Invoke-RustDeskRollbackRecoveryTransaction -ConfigDirectory $configDirectory -ServiceAdapter $serviceAdapter -AssertSnapshotProvenance $productionSnapshotProvenance -SetDirectoryAcl $productionDirectoryAcl -SetStageAcl $productionStageAcl -AtomicPublish $productionAtomicPublish
+try {
+  # This preflight is deliberately outside the transaction: an identity failure
+  # has no ACL, file, or service mutation.
+  Assert-RecoveryRustDeskLocalSystem
+  $result=Invoke-RustDeskRollbackRecoveryTransaction -ConfigDirectory $configDirectory -ServiceAdapter $serviceAdapter -AssertSnapshotProvenance $productionSnapshotProvenance -SetDirectoryAcl $productionDirectoryAcl -SetStageAcl $productionStageAcl -AtomicPublish $productionAtomicPublish
+} catch {
+  $result=[pscustomobject]@{ SnapshotVerified=$false; DestinationVerified=$false; ServiceRunning=$false; ServiceStopped=$false; FailureCode=(Get-RecoveryFailureCode -ErrorRecord $_) }
+}
 $marker=if($result.ServiceRunning -and $null -eq $result.FailureCode){ 'PASS:Restored' }else{ 'FAIL:' + $result.FailureCode }
 Write-RustDeskRecoveryMarker -Marker $marker -SnapshotVerified $result.SnapshotVerified -DestinationVerified $result.DestinationVerified -ServiceRunning $result.ServiceRunning -ServiceStopped $result.ServiceStopped
 if($null -ne $result.FailureCode){ exit 1 }

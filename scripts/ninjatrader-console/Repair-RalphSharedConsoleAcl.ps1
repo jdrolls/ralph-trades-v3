@@ -45,8 +45,11 @@ function Get-RepairDirectChildren([string]$Directory) {
   return $children
 }
 
-function Test-RecognizedStaleArtifact([string]$Name) {
-  return $Name -cmatch '^\.RustDesk2\.toml\.(?:stage|restore|rollback|recovery-stage)-[0-9a-f]{32}$'
+function Test-RecognizedTransientArtifact([string]$Name) {
+  return $Name -cmatch '^\.RustDesk2\.toml\.(?:stage|restore|recovery-stage)-[0-9a-f]{32}$'
+}
+function Get-RepairRollbackSnapshots([object[]]$Children) {
+  return @($Children | Where-Object { $_.Name -cmatch '^\.RustDesk2\.toml\.rollback-[0-9a-f]{32}$' })
 }
 
 function New-RepairHardenedAcl([bool]$IsDirectory) {
@@ -84,6 +87,14 @@ function Assert-RepairExactAcl([string]$Path,[bool]$IsDirectory) {
   if($observed.Count -ne $expectedSids.Count){ throw 'AclVerificationFailed' }
 }
 
+function Test-RepairHardenedRollbackSnapshot([string]$Path) {
+  try {
+    $file=Get-RepairRegularFile -Path $Path
+    Assert-RepairExactAcl -Path $file.FullName -IsDirectory $false
+    return $true
+  } catch { return $false }
+}
+
 $repairStage='Administration'
 try {
   Assert-RepairElevatedAdministrator
@@ -99,16 +110,28 @@ try {
   $null=Get-RepairRegularFile -Path $primaryConfig
   $null=Get-RepairRegularFile -Path $secondaryConfig
   $children=Get-RepairDirectChildren -Directory $configDirectory
+  # Recovery material is a pre-mutation provenance boundary.  Do not repair a
+  # weak snapshot into apparent validity, and do not choose among multiples.
+  $repairStage='RollbackSnapshotDiscovery'
+  $rollbackSnapshots=Get-RepairRollbackSnapshots -Children $children
+  if($rollbackSnapshots.Count -gt 1){ throw 'RollbackSnapshotAmbiguous' }
+  $preservedRollbackPath=$null
+  if($rollbackSnapshots.Count -eq 1){
+    $repairStage='RollbackSnapshotProvenance'
+    if(-not (Test-RepairHardenedRollbackSnapshot -Path $rollbackSnapshots[0].FullName)){ throw 'RollbackSnapshotProvenanceRejected' }
+    $preservedRollbackPath=$rollbackSnapshots[0].FullName
+  }
   $repairStage='DirectoryAcl'
   Set-RepairHardenedAcl -Path $configDirectory -IsDirectory $true
   $repairStage='FileAcl'
   foreach($child in $children){
+    if($null -ne $preservedRollbackPath -and [string]::Equals($child.FullName,$preservedRollbackPath,[System.StringComparison]::OrdinalIgnoreCase)){ continue }
     $file=Get-RepairRegularFile -Path $child.FullName
     Set-RepairHardenedAcl -Path $file.FullName -IsDirectory $false
   }
   $repairStage='StaleCleanup'
   foreach($child in $children){
-    if(Test-RecognizedStaleArtifact -Name $child.Name){
+    if(Test-RecognizedTransientArtifact -Name $child.Name){
       $file=Get-RepairRegularFile -Path $child.FullName
       Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
     }
