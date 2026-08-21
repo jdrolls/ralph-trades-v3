@@ -52,6 +52,47 @@ try {
   if($source -notmatch 'if\(\$rollbackSnapshots\.Count -gt 1\)' -or $source -notmatch 'if\(\$null -eq \$rollbackPath -and \(Test-Path'){ throw 'RollbackSnapshotRetrySemanticsMissing' }
   if($source -notmatch 'WindowsIdentity\]::GetCurrent\(\)\.User\.Value' -or $source.IndexOf('$currentIdentity=') -gt $source.IndexOf('& $RustDeskExe --config $ServerConfig')){ throw 'InstallerIdentityPreflightMissing' }
   if($source -notmatch "Start-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'" -or $source -notmatch '\$monitorTask\.State\.ToString\(\) -eq ''Running'''){ throw 'CurrentSessionMonitorStartMissing' }
+  $pythonResolution=$source.IndexOf('function Resolve-ValidatedPythonApplication')
+  $pythonSelection=$source.IndexOf('$PythonExe=Resolve-ValidatedPythonApplication -ExpectedOperatorSid $ConsoleOperatorIdentity.Sid')
+  $taskAction=$source.IndexOf('$action=New-ScheduledTaskAction -Execute $PythonExe -Argument $expectedArguments')
+  $taskRegistration=$source.IndexOf("Register-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'")
+  if($pythonResolution -lt 0 -or $pythonSelection -lt $pythonResolution -or $taskAction -le $pythonSelection -or $taskRegistration -le $taskAction -or $source -notmatch 'Get-Command python\.exe -CommandType Application -All -ErrorAction Stop' -or $source -notmatch 'foreach\(\$application in \$applications\)' -or $source -notmatch 'Get-NonReparseRegularFile -Path \$absolutePath -Description ''resolved python\.exe application''' -or $source -match '\$applications\.Count -ne 1' -or $source -match "New-ScheduledTaskAction -Execute 'python\.exe'" -or $source -notmatch '\$execNodes\[0\]\.SelectSingleNode\(''task:Command'',\$taskNamespaces\)\.InnerText -ne \$PythonExe'){ throw 'ScheduledTaskPythonPinningContractInvalid' }
+  $fileValidatorStart=$source.IndexOf('function Get-NonReparseRegularFile')
+  $fileValidatorEnd=$source.IndexOf('function Get-RequiredFileHash')
+  $pythonResolverEnd=$source.IndexOf('if([string]::IsNullOrWhiteSpace($ServerConfig))',$pythonResolution)
+  if($fileValidatorStart -lt 0 -or $fileValidatorEnd -le $fileValidatorStart -or $pythonResolverEnd -le $pythonResolution){ throw 'PythonResolverRegressionSeamMissing' }
+  Invoke-Expression ($source.Substring($fileValidatorStart,$fileValidatorEnd-$fileValidatorStart))
+  Invoke-Expression ($source.Substring($pythonResolution,$pythonResolverEnd-$pythonResolution))
+  $pythonResolverFixture=Join-Path ([System.IO.Path]::GetTempPath()) ('ralph-python-resolver-' + [guid]::NewGuid().ToString('N'))
+  try {
+    [System.IO.Directory]::CreateDirectory($pythonResolverFixture) | Out-Null
+    $realPythonPath=Join-Path $pythonResolverFixture 'python-real.exe'
+    $secondPythonPath=Join-Path $pythonResolverFixture 'python-second.exe'
+    $aliasPythonPath=Join-Path $pythonResolverFixture 'python-windowsapps-alias.exe'
+    [System.IO.File]::WriteAllBytes($realPythonPath,[byte[]]@(1))
+    [System.IO.File]::WriteAllBytes($secondPythonPath,[byte[]]@(2))
+    [System.IO.File]::WriteAllBytes($aliasPythonPath,[byte[]]@())
+    $realPython=Get-Command -Name $realPythonPath -CommandType Application -ErrorAction Stop
+    $secondPython=Get-Command -Name $secondPythonPath -CommandType Application -ErrorAction Stop
+    $aliasPython=Get-Command -Name $aliasPythonPath -CommandType Application -ErrorAction Stop
+    $currentSid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $selectedPython=Resolve-ValidatedPythonApplication -ExpectedOperatorSid $currentSid -ApplicationCandidates @($realPython,$aliasPython)
+    if($selectedPython -cne $realPythonPath){ throw 'PythonResolverDidNotSelectOnlySafeCandidate' }
+    $ambiguousRejected=$false
+    try { $null=Resolve-ValidatedPythonApplication -ExpectedOperatorSid $currentSid -ApplicationCandidates @($realPython,$secondPython) } catch {
+      if($_.Exception.Message -cne 'python.exe application resolution is ambiguous after safe candidate validation'){ throw 'PythonResolverAmbiguousFailureWasNotSanitized' }
+      $ambiguousRejected=$true
+    }
+    if(-not $ambiguousRejected){ throw 'PythonResolverAcceptedMultipleSafeCandidates' }
+    $unavailableRejected=$false
+    try { $null=Resolve-ValidatedPythonApplication -ExpectedOperatorSid $currentSid -ApplicationCandidates @($aliasPython) } catch {
+      if($_.Exception.Message -cne 'python.exe application is unavailable after safe candidate validation'){ throw 'PythonResolverUnavailableFailureWasNotSanitized' }
+      $unavailableRejected=$true
+    }
+    if(-not $unavailableRejected){ throw 'PythonResolverAcceptedOnlyZeroLengthAlias' }
+  } finally {
+    if(Test-Path -LiteralPath $pythonResolverFixture){ Remove-Item -LiteralPath $pythonResolverFixture -Recurse -Force -ErrorAction SilentlyContinue }
+  }
   $directoryStart=$source.IndexOf('function Assert-NonReparseDirectory')
   $directoryEnd=$source.IndexOf('function Get-RustDeskConfigEndpoint')
   $start=$source.IndexOf('function New-RustDeskHardenedAcl')

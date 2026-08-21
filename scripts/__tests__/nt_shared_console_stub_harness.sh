@@ -2,7 +2,7 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd); relay="$repo/scripts/ninjatrader-console/Install-RalphRustDeskRelay.sh"; win="$repo/scripts/ninjatrader-console/Install-RalphSharedConsole.ps1"
 digest='docker.io/rustdesk/rustdesk-server:1.1.16@sha256:5c5d42feed1c85c54ffebaaf478dc2551e3efbab1b9ea97bc8bed5815f8c1d54'
-bash -n "$relay"; work=$(mktemp -d); trap 'rm -rf "$work"' EXIT; mkdir "$work/bin"
+bash -n "$relay"; work=$(mktemp -d "$repo/.nt-shared-console-harness.XXXXXX"); trap 'rm -rf "$work"' EXIT; mkdir "$work/bin"
 cat >"$work/bin/docker" <<'EOF'
 #!/bin/sh
 [ "${DOCKER_FAIL:-0}" = 1 ] && { echo docker-failure >&2; exit 71; }
@@ -64,7 +64,7 @@ PY
  if "$powershell_runtime" -NoProfile -Command "& '$win' -DryRun -ConsoleOperator ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -ServerConfig '' -UnattendedPassword (ConvertTo-SecureString 'test' -AsPlainText -Force)" >/dev/null 2>&1; then exit 1; fi
 else
  printf '%s\n' 'SKIP: no PowerShell runtime available; Windows ACL regression not executed' >&2
- grep -q -- '\[string\]\$ConsoleOperator' "$win"; grep -q Resolve-ConsoleOperator "$win"; grep -q 'S-1-5-18' "$win"; grep -q 'New-ScheduledTaskTrigger -AtLogOn -User \$ConsoleOperatorIdentity.Account' "$win"; grep -q 'New-ScheduledTaskPrincipal -UserId \$ConsoleOperatorIdentity.Account -LogonType Interactive' "$win"; grep -q "Export-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'" "$win"; grep -q "task:LogonType.*InteractiveToken" "$win"; ! grep -q 'task.Principal.UserId' "$win"; ! grep -q 'Get-CimInstance Win32_ComputerSystem' "$win"; grep -q -- '--silent-install' "$win"; grep -q -- '--config \$ServerConfig' "$win"; grep -q 'monitor --interval 0.1' "$win"; grep -q NoAutoRebootWithLoggedOnUsers "$win"; ! grep -q RelayKey "$win"; ! grep -Eqi 'Restart-Computer|shutdown.exe|Stop-Computer' "$win"
+ grep -q -- '\[string\]\$ConsoleOperator' "$win"; grep -q Resolve-ConsoleOperator "$win"; grep -q 'S-1-5-18' "$win"; grep -q 'New-ScheduledTaskTrigger -AtLogOn -User \$ConsoleOperatorIdentity.Account' "$win"; grep -q 'New-ScheduledTaskPrincipal -UserId \$ConsoleOperatorIdentity.Account -LogonType Interactive' "$win"; grep -q "Export-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'" "$win"; grep -q "task:LogonType.*InteractiveToken" "$win"; grep -Fq 'function Resolve-ValidatedPythonApplication' "$win"; grep -Fq 'Get-Command python.exe -CommandType Application -All -ErrorAction Stop' "$win"; grep -Fq '$PythonExe=Resolve-ValidatedPythonApplication -ExpectedOperatorSid $ConsoleOperatorIdentity.Sid' "$win"; grep -Fq '$action=New-ScheduledTaskAction -Execute $PythonExe -Argument $expectedArguments' "$win"; grep -Fq "task:Command',\$taskNamespaces).InnerText -ne \$PythonExe" "$win"; ! grep -Fq "New-ScheduledTaskAction -Execute 'python.exe'" "$win"; ! grep -q 'task.Principal.UserId' "$win"; ! grep -q 'Get-CimInstance Win32_ComputerSystem' "$win"; grep -q -- '--silent-install' "$win"; grep -q -- '--config \$ServerConfig' "$win"; grep -q 'monitor --interval 0.1' "$win"; grep -q NoAutoRebootWithLoggedOnUsers "$win"; ! grep -q RelayKey "$win"; ! grep -Eqi 'Restart-Computer|shutdown.exe|Stop-Computer' "$win"
 fi
 # Static seam: the LocalService application-config store is a file handoff, never a service identity or scheduled-task workaround.
 grep -Fq 'ProfileList\$($ConsoleOperatorIdentity.Sid)' "$win"
@@ -100,6 +100,27 @@ grep -Fq 'New-RustDeskHardenedAcl -IsDirectory $IsDirectory' "$win"
 ! grep -Fq "@('S-1-5-18','S-1-5-32-544','S-1-5-19')" "$win"
 ! grep -Eq "New-ScheduledTask(Principal|Action|Trigger).*LocalService|Register-ScheduledTask.*LocalService" "$win"
 ! grep -E "Write-(Host|Output).*\$(ServerConfig|plain)|Write-(Host|Output).*Hash" "$win"
+# The interactive task must pin the application resolved in the canonical
+# Administrator context; a bare python.exe cannot depend on scheduler PATH.
+grep -Fq 'function Resolve-ValidatedPythonApplication' "$win"
+grep -Fq 'Get-Command python.exe -CommandType Application -All -ErrorAction Stop' "$win"
+grep -Fq 'foreach($application in $applications)' "$win"
+! grep -Fq '$applications.Count -ne 1' "$win"
+grep -Fq "Get-NonReparseRegularFile -Path \$absolutePath -Description 'resolved python.exe application'" "$win"
+grep -Fq '$PythonExe=Resolve-ValidatedPythonApplication -ExpectedOperatorSid $ConsoleOperatorIdentity.Sid' "$win"
+grep -Fq '$action=New-ScheduledTaskAction -Execute $PythonExe -Argument $expectedArguments' "$win"
+grep -Fq "task:Command',\$taskNamespaces).InnerText -ne \$PythonExe" "$win"
+! grep -Fq "New-ScheduledTaskAction -Execute 'python.exe'" "$win"
+python3 - "$win" <<'PY'
+import pathlib
+import sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+resolution = text.index("$PythonExe=Resolve-ValidatedPythonApplication -ExpectedOperatorSid $ConsoleOperatorIdentity.Sid")
+action = text.index("$action=New-ScheduledTaskAction -Execute $PythonExe -Argument $expectedArguments")
+registration = text.index("Register-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'")
+assert resolution < action < registration
+assert "New-ScheduledTaskAction -Execute 'python.exe'" not in text
+PY
 # Static recovery seam: pre-replacement failures restart only the unchanged config; post-replacement failures require verified rollback.
 python3 - "$win" "$repo" <<'PY'
 import pathlib

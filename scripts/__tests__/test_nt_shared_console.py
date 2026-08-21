@@ -220,15 +220,15 @@ def test_windows_installer_reconciles_partial_vps_power_before_registering_task(
 def test_windows_installer_accepts_and_verifies_canonical_windows_server_interactive_task_xml():
  root=pathlib.Path(__file__).parents[2]
  script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
- sid="S-1-5-21-973052549-841589505-625096330-500"; account="NINJATRADER-JDR\\Administrator"
- observed=ET.fromstring(f'''<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Principals><Principal><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Triggers><LogonTrigger><UserId>{account}</UserId></LogonTrigger></Triggers><Actions><Exec><Command>python.exe</Command><Arguments>"C:\\ProgramData\\RalphSharedConsole\\nt_ui_lease.py" --root "C:\\ProgramData\\RalphSharedConsole" monitor --interval 0.1</Arguments></Exec></Actions></Task>''')
+ sid="S-1-5-21-973052549-841589505-625096330-500"; account="NINJATRADER-JDR\\Administrator"; python_executable=r"C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe"
+ observed=ET.fromstring(f'''<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Principals><Principal><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Triggers><LogonTrigger><UserId>{account}</UserId></LogonTrigger></Triggers><Actions><Exec><Command>{python_executable}</Command><Arguments>"C:\\ProgramData\\RalphSharedConsole\\nt_ui_lease.py" --root "C:\\ProgramData\\RalphSharedConsole" monitor --interval 0.1</Arguments></Exec></Actions></Task>''')
  ns={"task":"http://schemas.microsoft.com/windows/2004/02/mit/task"}
  principal=observed.find("task:Principals/task:Principal",ns); trigger=observed.find("task:Triggers/task:LogonTrigger",ns); action=observed.find("task:Actions/task:Exec",ns)
  assert principal.findtext("task:UserId",namespaces=ns)==sid
  assert principal.findtext("task:LogonType",namespaces=ns)=="InteractiveToken"
  assert principal.findtext("task:RunLevel",namespaces=ns)=="HighestAvailable"
  assert trigger.findtext("task:UserId",namespaces=ns)==account
- assert action.findtext("task:Command",namespaces=ns)=="python.exe" and action.findtext("task:Arguments",namespaces=ns).endswith("monitor --interval 0.1")
+ assert action.findtext("task:Command",namespaces=ns)==python_executable and action.findtext("task:Arguments",namespaces=ns).endswith("monitor --interval 0.1")
  assert "$principal=New-ScheduledTaskPrincipal -UserId $ConsoleOperatorIdentity.Account -LogonType Interactive -RunLevel Highest" in script
  assert "$trigger=New-ScheduledTaskTrigger -AtLogOn -User $ConsoleOperatorIdentity.Account" in script
  assert "$taskXml=[xml](Export-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor')" in script
@@ -237,8 +237,43 @@ def test_windows_installer_accepts_and_verifies_canonical_windows_server_interac
  assert "$principalNodes[0].SelectSingleNode('task:LogonType',$taskNamespaces).InnerText -ne 'InteractiveToken'" in script
  assert "$principalNodes[0].SelectSingleNode('task:RunLevel',$taskNamespaces).InnerText -ne 'HighestAvailable'" in script
  assert "$logonTriggerNodes[0].SelectSingleNode('task:UserId',$taskNamespaces).InnerText -ne $ConsoleOperatorIdentity.Account" in script
- assert "$execNodes[0].SelectSingleNode('task:Command',$taskNamespaces).InnerText -ne 'python.exe'" in script
+ assert "$execNodes[0].SelectSingleNode('task:Command',$taskNamespaces).InnerText -ne $PythonExe" in script
  assert "$execNodes[0].SelectSingleNode('task:Arguments',$taskNamespaces).InnerText -ne $expectedArguments" in script
+
+def test_windows_installer_pins_a_validated_absolute_python_application_before_task_registration():
+ root=pathlib.Path(__file__).parents[2]
+ script=(root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1").read_text(encoding="utf-8")
+ resolver_start=script.index("function Resolve-ValidatedPythonApplication")
+ resolver_end=script.index("if([string]::IsNullOrWhiteSpace($ServerConfig))",resolver_start)
+ resolver=script[resolver_start:resolver_end]
+ assert "Get-Command python.exe -CommandType Application -All -ErrorAction Stop" in resolver
+ assert "$PSBoundParameters.ContainsKey('ApplicationCandidates')" in resolver
+ assert "foreach($application in $applications)" in resolver
+ assert "$application -isnot [System.Management.Automation.ApplicationInfo]" in resolver
+ assert "[System.IO.Path]::IsPathRooted($candidatePath)" in resolver
+ assert "Get-NonReparseRegularFile -Path $absolutePath -Description 'resolved python.exe application'" in resolver
+ assert "$pythonFile.Extension -ine '.exe'" in resolver
+ assert "$safeApplications.Count -eq 0" in resolver
+ assert "$safeApplications.Count -gt 1" in resolver
+ assert "python.exe application is unavailable after safe candidate validation" in resolver
+ assert "python.exe application resolution is ambiguous after safe candidate validation" in resolver
+ assert "$applications.Count -ne 1" not in resolver
+ assert "WindowsIdentity]::GetCurrent().User.Value" in resolver
+ resolution=script.index("$PythonExe=Resolve-ValidatedPythonApplication -ExpectedOperatorSid $ConsoleOperatorIdentity.Sid")
+ action=script.index("$action=New-ScheduledTaskAction -Execute $PythonExe -Argument $expectedArguments")
+ registration=script.index("Register-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'")
+ assert resolution < action < registration
+ assert "New-ScheduledTaskAction -Execute 'python.exe'" not in script
+ assert "$execNodes[0].SelectSingleNode('task:Command',$taskNamespaces).InnerText -ne $PythonExe" in script
+ # A bare action command cannot match the resolved absolute executable contract.
+ assert "python.exe" != r"C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe"
+ regression=(root/"scripts/__tests__/nt_shared_console_acl_regression.ps1").read_text(encoding="utf-8")
+ for case in ("PythonResolverDidNotSelectOnlySafeCandidate","PythonResolverAcceptedMultipleSafeCandidates","PythonResolverAcceptedOnlyZeroLengthAlias"):
+  assert case in regression
+ assert "ApplicationCandidates @($realPython,$aliasPython)" in regression
+ assert "ApplicationCandidates @($realPython,$secondPython)" in regression
+ assert "python.exe application resolution is ambiguous after safe candidate validation" in regression
+ assert "python.exe application is unavailable after safe candidate validation" in regression
 
 def test_windows_installer_polls_rustdesk_id_readiness_before_power_reconciliation():
  root=pathlib.Path(__file__).parents[2]

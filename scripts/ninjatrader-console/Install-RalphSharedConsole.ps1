@@ -264,6 +264,41 @@ function Resolve-ConsoleOperator([string]$Operator) {
   if($sid.Value -cne $canonicalSid.Value -or -not [string]::Equals($account,$canonicalAccount,[System.StringComparison]::OrdinalIgnoreCase)){ throw 'ConsoleOperator must be the canonical NINJATRADER-JDR\Administrator account' }
   [PSCustomObject]@{ Account=$canonicalAccount; Sid=$canonicalSid.Value }
 }
+function Resolve-ValidatedPythonApplication([string]$ExpectedOperatorSid,[object[]]$ApplicationCandidates=$null) {
+  $currentIdentity=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  if(-not [string]::Equals($currentIdentity,$ExpectedOperatorSid,[System.StringComparison]::OrdinalIgnoreCase)){ throw 'current installer identity must equal the canonical ConsoleOperator SID before scheduled-task Python resolution' }
+  if($PSBoundParameters.ContainsKey('ApplicationCandidates')) {
+    $applications=@($ApplicationCandidates)
+  } else {
+    try {
+      $applications=@(Get-Command python.exe -CommandType Application -All -ErrorAction Stop)
+    } catch {
+      throw 'python.exe application resolution failed in the canonical ConsoleOperator context'
+    }
+  }
+  $safeApplications=@()
+  foreach($application in $applications) {
+    if($application -isnot [System.Management.Automation.ApplicationInfo]){ continue }
+    $candidatePath=[string]$application.Path
+    if([string]::IsNullOrWhiteSpace($candidatePath) -or -not [System.IO.Path]::IsPathRooted($candidatePath)){ continue }
+    try {
+      $absolutePath=[System.IO.Path]::GetFullPath($candidatePath)
+    } catch {
+      continue
+    }
+    if(-not [string]::Equals($absolutePath,$candidatePath,[System.StringComparison]::OrdinalIgnoreCase)){ continue }
+    try {
+      $pythonFile=Get-NonReparseRegularFile -Path $absolutePath -Description 'resolved python.exe application'
+    } catch {
+      continue
+    }
+    if($pythonFile.Extension -ine '.exe'){ continue }
+    $safeApplications+=@($pythonFile.FullName)
+  }
+  if($safeApplications.Count -eq 0){ throw 'python.exe application is unavailable after safe candidate validation' }
+  if($safeApplications.Count -gt 1){ throw 'python.exe application resolution is ambiguous after safe candidate validation' }
+  return $safeApplications[0]
+}
 if([string]::IsNullOrWhiteSpace($ServerConfig)){ throw 'encrypted ServerConfig is required and is never printed' }
 if(($null -eq $UnattendedPassword) -eq [string]::IsNullOrWhiteSpace($UnattendedPasswordFile)){ throw 'provide exactly one permanent unattended password SecureString or protected file' }
 $ConsoleOperatorIdentity=Resolve-ConsoleOperator $ConsoleOperator
@@ -458,7 +493,8 @@ Invoke-Checked { New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windo
 $Lease=Join-Path $PSScriptRoot 'nt_ui_lease.py'
 Invoke-Checked {
   $expectedArguments="`"$Lease`" --root `"$Root`" monitor --interval 0.1"
-  $action=New-ScheduledTaskAction -Execute 'python.exe' -Argument $expectedArguments
+  $PythonExe=Resolve-ValidatedPythonApplication -ExpectedOperatorSid $ConsoleOperatorIdentity.Sid
+  $action=New-ScheduledTaskAction -Execute $PythonExe -Argument $expectedArguments
   $trigger=New-ScheduledTaskTrigger -AtLogOn -User $ConsoleOperatorIdentity.Account
   $principal=New-ScheduledTaskPrincipal -UserId $ConsoleOperatorIdentity.Account -LogonType Interactive -RunLevel Highest
   $settings=New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
@@ -472,7 +508,7 @@ Invoke-Checked {
   $logonTriggerNodes=$taskXml.SelectNodes('/task:Task/task:Triggers/task:LogonTrigger',$taskNamespaces)
   $actionNodes=$taskXml.SelectNodes('/task:Task/task:Actions/*',$taskNamespaces)
   $execNodes=$taskXml.SelectNodes('/task:Task/task:Actions/task:Exec',$taskNamespaces)
-  if($principalNodes.Count -ne 1 -or $principalNodes[0].SelectSingleNode('task:UserId',$taskNamespaces).InnerText -ne $ConsoleOperatorIdentity.Sid -or $principalNodes[0].SelectSingleNode('task:LogonType',$taskNamespaces).InnerText -ne 'InteractiveToken' -or $principalNodes[0].SelectSingleNode('task:RunLevel',$taskNamespaces).InnerText -ne 'HighestAvailable' -or $triggerNodes.Count -ne 1 -or $logonTriggerNodes.Count -ne 1 -or $logonTriggerNodes[0].SelectSingleNode('task:UserId',$taskNamespaces).InnerText -ne $ConsoleOperatorIdentity.Account -or $actionNodes.Count -ne 1 -or $execNodes.Count -ne 1 -or $execNodes[0].SelectSingleNode('task:Command',$taskNamespaces).InnerText -ne 'python.exe' -or $execNodes[0].SelectSingleNode('task:Arguments',$taskNamespaces).InnerText -ne $expectedArguments){ throw 'lease monitor is not interactive console scoped' }
+  if($principalNodes.Count -ne 1 -or $principalNodes[0].SelectSingleNode('task:UserId',$taskNamespaces).InnerText -ne $ConsoleOperatorIdentity.Sid -or $principalNodes[0].SelectSingleNode('task:LogonType',$taskNamespaces).InnerText -ne 'InteractiveToken' -or $principalNodes[0].SelectSingleNode('task:RunLevel',$taskNamespaces).InnerText -ne 'HighestAvailable' -or $triggerNodes.Count -ne 1 -or $logonTriggerNodes.Count -ne 1 -or $logonTriggerNodes[0].SelectSingleNode('task:UserId',$taskNamespaces).InnerText -ne $ConsoleOperatorIdentity.Account -or $actionNodes.Count -ne 1 -or $execNodes.Count -ne 1 -or $execNodes[0].SelectSingleNode('task:Command',$taskNamespaces).InnerText -ne $PythonExe -or $execNodes[0].SelectSingleNode('task:Arguments',$taskNamespaces).InnerText -ne $expectedArguments){ throw 'lease monitor is not interactive console scoped' }
   Start-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor' -ErrorAction Stop
   $monitorDeadline=(Get-Date).AddSeconds(30)
   do {
