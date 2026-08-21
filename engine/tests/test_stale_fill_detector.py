@@ -251,7 +251,14 @@ def _gc_243_strategy():
 
 def _close_mock_db(pos, rowcount=1):
     db = MagicMock()
-    db.execute.return_value.fetchone.return_value = pos
+    fetch_count = 0
+
+    def _fetchone():
+        nonlocal fetch_count
+        fetch_count += 1
+        return pos if fetch_count == 1 else (1,)
+
+    db.execute.return_value.fetchone.side_effect = _fetchone
     db.execute.return_value.rowcount = rowcount
     cm = MagicMock()
     cm.__enter__.return_value = db
@@ -385,7 +392,9 @@ def test_close_position_phantom_completes_close_when_mark_fails(caplog):
         except RuntimeError:
             pass
     assert abs(strat.total_pnl - 4550.0) < 1e-6  # (4124.10 - 4169.60) * -1 * 100
-    save.assert_called_once()
+    # The close now persists position + strategy state in one critical transaction;
+    # a separate helper write is intentionally not part of the durable receipt.
+    save.assert_not_called()
     assert "stale_fill_suspect" in caplog.text
 
 
