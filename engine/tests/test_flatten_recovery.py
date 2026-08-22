@@ -443,8 +443,8 @@ class _HarnessExecutor:
     def _save_strategy_state(self, strategy) -> None:
         pass
 
-    def _close_position(self, strategy, exit_price, exit_kind="flatten") -> None:
-        pass
+    def _close_position(self, strategy, exit_price, exit_kind="flatten") -> bool:
+        return True
 
 
 class _LiveStrategyLike:
@@ -630,8 +630,10 @@ class _DriveExecutor:
     def _save_strategy_state(self, strategy) -> None:
         self.save_state_calls.append(strategy.id)
 
-    def _close_position(self, strategy, exit_price, exit_kind="flatten") -> None:
+    def _close_position(self, strategy, exit_price, exit_kind="flatten") -> bool:
         self.close_position_calls.append((strategy.id, exit_price))
+        strategy.current_position = 0
+        return True
 
     # #831 surface: _run_orphan_recovery now consults these. Defaults keep the
     # legacy behaviour (no siblings → cancel fires); set _sibling_count on the

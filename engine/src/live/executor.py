@@ -10,6 +10,7 @@ No special handling, no interference, no "improvements."
 
 import asyncio
 import logging
+import math
 import os
 import signal
 import time as _time_mod
@@ -9051,11 +9052,8 @@ class StrategyExecutor:
             try:
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                if exit_price > 0:
-                    self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
-                strategy.current_position = 0
-                strategy._last_entry_bar_time = None
-                self._save_strategy_state(strategy)
+                if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                    strategy._last_entry_bar_time = None
 
             except Exception as exc:  # noqa: BLE001 — broker is flat; keep gate closed
                 log.exception(
@@ -9520,27 +9518,27 @@ class StrategyExecutor:
                 break
 
         if recovered:
-            # Close any open live_positions row + zero local state, mirroring
-            # what the post-session sweep does on a successful primary flatten.
+            # The broker flatten is necessary but not sufficient: keep the
+            # quarantine until the ledger close and P&L receipt are durable.
+            close_durable = False
             try:
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                if exit_price > 0:
-                    self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
+                close_durable = self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
+                if close_durable:
+                    strategy._last_entry_bar_time = None
             except Exception as e:
                 log.warning(
                     "orphan_recovery_close_position_failed: strategy_id=%d error=%s",
                     strategy.id, str(e),
                 )
-            strategy.current_position = 0
-            strategy._last_entry_bar_time = None
-            try:
-                self._save_strategy_state(strategy)
-            except Exception as e:  # pragma: no cover - DB rare-path
-                log.warning(
-                    "orphan_recovery_state_save_failed: strategy_id=%d error=%s",
-                    strategy.id, str(e),
+            if not close_durable:
+                log.error(
+                    "orphan_recovery_close_not_durable: strategy_id=%d "
+                    "broker_flat=true — retaining quarantine for ledger retry",
+                    strategy.id,
                 )
+                return
             self._clear_orphan_state(strategy)
             log.warning(
                 "orphan_recovery_succeeded: strategy_id=%d method=%s attempts=%d",
@@ -10429,10 +10427,12 @@ class StrategyExecutor:
                     "tp_sl_exit_detected: strategy_id=%d prev_pos=%d exit_price=%.2f",
                     strategy.id, strategy.current_position, exit_price,
                 )
-                if exit_price > 0:
-                    self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET)
-                strategy.current_position = 0
-                self._save_strategy_state(strategy)
+                if not self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET):
+                    log.error(
+                        "tp_sl_exit_close_not_durable: strategy_id=%d "
+                        "exit_price=%.4f — preserving retryable state",
+                        strategy.id, exit_price,
+                    )
 
         # 3. Update current prices for all open positions
         await self._update_position_prices()
@@ -10598,9 +10598,12 @@ class StrategyExecutor:
                         # detector's target class (stale entry + real exit), so it
                         # is BRACKET, not flatten — the move-vs-bracket invariant
                         # applies and a stale-entry phantom here must not be missed.
-                        self._close_position(order["strategy"], exit_price, _EXIT_KIND_BRACKET)
-                        order["strategy"].current_position = 0
-                        self._save_strategy_state(order["strategy"])
+                        if not self._close_position(order["strategy"], exit_price, _EXIT_KIND_BRACKET):
+                            log.error(
+                                "exit_fill_close_not_durable: order_db_id=%d "
+                                "exit_price=%.4f — preserving retryable state",
+                                order["order_db_id"], exit_price,
+                            )
             else:
                 # No fill found but strategy completed — mark as completed without fill
                 log.warning(
@@ -12248,11 +12251,13 @@ class StrategyExecutor:
             # nt_executions) — exactly the #564 stale-entry/fast-real-exit class.
             # Close as BRACKET so the detector runs; classifying it FLATTEN would
             # silently miss a phantom reconstructed through this funded-money path.
-            self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET)
-            # V4.1.20: nt_recovery opens and closes the position in one shot, so the
-            # in-memory position counter must be explicitly reset to flat (issue #109).
-            strategy.current_position = 0
-            self._save_strategy_state(strategy)
+            if not self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET):
+                log.error(
+                    "nt_recovery_close_not_durable: strategy_id=%d "
+                    "exit_price=%.4f — preserving retryable recovery state",
+                    strategy.id, exit_price,
+                )
+                return False
             # V4.1.20: Directly link the exit NT execution to the recovery position.
             # The reconciler's 60s match window can't cover the gap between NT exec
             # time and when nt_recovery fires (up to 120s later) — link directly here.
@@ -12840,10 +12845,12 @@ class StrategyExecutor:
                     "ct_tp_sl_exit_detected: strategy_id=%d prev_pos=%d fallback_exit=%.4f fallback_source=%s ibkr_close=%.4f",
                     strategy.id, strategy.current_position, exit_price, source, ibkr_close,
                 )
-                if exit_price > 0:
-                    self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET)
-                strategy.current_position = 0
-                self._save_strategy_state(strategy)
+                if not self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET):
+                    log.error(
+                        "ct_tp_sl_exit_close_not_durable: strategy_id=%d "
+                        "exit_price=%.4f — preserving retryable state",
+                        strategy.id, exit_price,
+                    )
 
         # Update prices for all open positions
         await self._update_position_prices()
@@ -13349,8 +13356,12 @@ class StrategyExecutor:
     def _close_position(
         self, strategy: LiveStrategy, exit_price: float,
         exit_kind: str = _EXIT_KIND_FLATTEN,
-    ) -> None:
-        """Close an open position and calculate realized P&L.
+    ) -> bool:
+        """Durably close one open position and its matching strategy state.
+
+        Returns ``True`` only after the position row and strategy P&L/flat state
+        commit together and the committed rows are verified.  Callers must leave
+        their runtime state retryable when this returns ``False``.
 
         #570 (M1): ``exit_kind`` is ``_EXIT_KIND_BRACKET`` only for a TP/SL bracket
         exit (``tp_sl_exit_detected`` / ``ct_tp_sl_exit_detected``); every other
@@ -13394,7 +13405,8 @@ class StrategyExecutor:
             ).fetchone()
 
         if not pos:
-            return
+            log.warning("position_close_no_open_row: strategy_id=%d", strategy.id)
+            return False
 
         entry_price = float(pos.avg_entry_price)
         quantity = pos.quantity  # Signed
@@ -13410,6 +13422,17 @@ class StrategyExecutor:
             opened_at=getattr(pos, "opened_at", None),
             entry_price=entry_price,
         )
+        try:
+            exit_price = float(exit_price)
+        except (TypeError, ValueError):
+            exit_price = 0.0
+        if not math.isfinite(exit_price) or exit_price <= 0:
+            log.error(
+                "position_close_unresolved_exit_price: strategy_id=%d pos_id=%d "
+                "passed_exit=%r resolved_source=%s — preserving retryable state",
+                strategy.id, pos.id, exit_price, exit_source,
+            )
+            return False
 
         # #577: observe-only fabricated-flat diagnostic. If the exit price came from a
         # non-fill source ("passed") AND it landed ~equal to the entry (within half a
@@ -13481,40 +13504,176 @@ class StrategyExecutor:
             abs_move_cap_usd=_abs_cap,
         )
 
-        with get_db() as db:
-            result = db.execute(
-                text("""
-                    UPDATE live_positions
-                    SET closed_at = NOW(), realized_pnl = :rpnl,
-                        current_price = :eprice, unrealized_pnl = 0
-                    WHERE id = :id AND closed_at IS NULL
-                """),
-                {"id": pos.id, "rpnl": round(realized_pnl, 2), "eprice": exit_price},
-            )
+        # Calculate all persisted values before entering the transaction, but do
+        # not publish them to the runtime object until the commit is verified.
+        realized_pnl = round(realized_pnl, 2)
+        next_daily_pnl = strategy.daily_pnl + realized_pnl
+        next_total_pnl = strategy.total_pnl + realized_pnl
+        try:
+            with get_db() as db:
+                position_result = db.execute(
+                    text("""
+                        UPDATE live_positions
+                        SET closed_at = NOW(), realized_pnl = :rpnl,
+                            current_price = :eprice, unrealized_pnl = 0
+                        WHERE id = :id AND closed_at IS NULL
+                    """),
+                    {"id": pos.id, "rpnl": realized_pnl, "eprice": exit_price},
+                )
+                if getattr(position_result, "rowcount", 0) != 1:
+                    raise RuntimeError("open position update affected zero rows")
 
-            # #473 (HIGH-1): only fold P&L into the in-memory accumulators when the
-            # UPDATE actually closed the row. The read/write split means the row
-            # could (in principle) be closed between the read and this write; a
-            # 0-row UPDATE with an unconditional `+=` would silently double-count
-            # real-money P&L into total_pnl — the same class that drives a phantom
-            # drawdown disable (#476). On 0 rows, WARN and skip the mutation.
-            if getattr(result, "rowcount", 1) != 1:
-                log.warning(
-                    "position_close_noop: strategy_id=%d pos_id=%d already closed "
-                    "(0-row UPDATE) — skipping P&L accumulation to avoid double-count",
+                strategy_result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET current_position = 0, daily_pnl = :dpnl,
+                            total_pnl = :tpnl, last_signal_time = :lst,
+                            last_trade_date = :ltd, updated_at = NOW()
+                        WHERE id = :id
+                          AND daily_pnl = :old_dpnl
+                          AND total_pnl = :old_tpnl
+                    """),
+                    {
+                        "id": strategy.id,
+                        "dpnl": next_daily_pnl,
+                        "tpnl": next_total_pnl,
+                        "old_dpnl": strategy.daily_pnl,
+                        "old_tpnl": strategy.total_pnl,
+                        "lst": getattr(strategy, "last_signal_time", None),
+                        "ltd": getattr(strategy, "last_trade_date", None),
+                    },
+                )
+                if getattr(strategy_result, "rowcount", 0) != 1:
+                    raise RuntimeError("strategy state update affected zero rows")
+        except Exception as close_error:  # context manager rolls the paired writes back
+            log.error(
+                "position_close_rolled_back: strategy_id=%d pos_id=%d error=%s "
+                "— preserving retryable runtime state",
+                strategy.id, pos.id, str(close_error), exc_info=True,
+            )
+            return False
+
+        # A separate read occurs only after the write context has committed.  The
+        # predicates verify the exact position and matching strategy values rather
+        # than trusting a successful execute() call as a durable close receipt.
+        try:
+            with get_db() as db:
+                verified = db.execute(
+                    text("""
+                        SELECT 1
+                        FROM live_positions AS lp
+                        JOIN live_strategies AS ls ON ls.id = lp.live_strategy_id
+                        WHERE lp.id = :pos_id
+                          AND lp.live_strategy_id = :strategy_id
+                          AND lp.closed_at IS NOT NULL
+                          AND lp.realized_pnl = :rpnl
+                          AND lp.current_price = :eprice
+                          AND lp.unrealized_pnl = 0
+                          AND ls.current_position = 0
+                          AND ls.daily_pnl = :dpnl
+                          AND ls.total_pnl = :tpnl
+                    """),
+                    {
+                        "pos_id": pos.id,
+                        "strategy_id": strategy.id,
+                        "rpnl": realized_pnl,
+                        "eprice": exit_price,
+                        "dpnl": next_daily_pnl,
+                        "tpnl": next_total_pnl,
+                    },
+                ).fetchone()
+        except Exception as verify_error:
+            log.critical(
+                "position_close_verification_error: strategy_id=%d pos_id=%d error=%s "
+                "— attempting authoritative post-commit recovery",
+                strategy.id, pos.id, str(verify_error), exc_info=True,
+            )
+            verified = None
+        if verified is None:
+            # A different durable close may have updated this strategy's P&L in
+            # the short window after our commit.  Do not strand runtime as
+            # non-flat when the exact position close is durable and the final
+            # strategy row is still flat; publish that authoritative P&L.
+            try:
+                with get_db() as db:
+                    superseded = db.execute(
+                        text("""
+                            SELECT ls.current_position, ls.daily_pnl, ls.total_pnl
+                            FROM live_positions AS lp
+                            JOIN live_strategies AS ls ON ls.id = lp.live_strategy_id
+                            WHERE lp.id = :pos_id
+                              AND lp.live_strategy_id = :strategy_id
+                              AND lp.closed_at IS NOT NULL
+                              AND lp.realized_pnl = :rpnl
+                              AND lp.current_price = :eprice
+                              AND lp.unrealized_pnl = 0
+                              AND ls.current_position = 0
+                        """),
+                        {
+                            "pos_id": pos.id,
+                            "strategy_id": strategy.id,
+                            "rpnl": realized_pnl,
+                            "eprice": exit_price,
+                        },
+                    ).fetchone()
+            except Exception as superseded_error:
+                log.critical(
+                    "position_close_verification_error: strategy_id=%d pos_id=%d "
+                    "error=%s — durable state is unknown; runtime preserved for operator recovery",
+                    strategy.id, pos.id, str(superseded_error), exc_info=True,
+                )
+                return False
+
+            if superseded is None:
+                log.critical(
+                    "position_close_verification_failed: strategy_id=%d pos_id=%d "
+                    "— committed close/state receipt did not match; runtime preserved",
                     strategy.id, pos.id,
                 )
-                return
+                return False
 
-            # Update strategy P&L
-            strategy.daily_pnl += realized_pnl
-            strategy.total_pnl += realized_pnl
-            self._save_strategy_state(strategy)
-
-            log.info(
-                "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f exit_source=%s",
-                strategy.id, entry_price, exit_price, realized_pnl, exit_source,
+            mapping = getattr(superseded, "_mapping", {})
+            settled_position = getattr(
+                superseded, "current_position", mapping.get("current_position")
             )
+            settled_daily = getattr(
+                superseded, "daily_pnl", mapping.get("daily_pnl")
+            )
+            settled_total = getattr(
+                superseded, "total_pnl", mapping.get("total_pnl")
+            )
+            try:
+                settled_position = int(settled_position)
+                settled_daily = float(settled_daily)
+                settled_total = float(settled_total)
+            except (TypeError, ValueError):
+                settled_position = 1
+            if (
+                settled_position != 0
+                or not math.isfinite(settled_daily)
+                or not math.isfinite(settled_total)
+            ):
+                log.critical(
+                    "position_close_verification_failed: strategy_id=%d pos_id=%d "
+                    "— superseded receipt was not flat with finite P&L; runtime preserved",
+                    strategy.id, pos.id,
+                )
+                return False
+            next_daily_pnl = settled_daily
+            next_total_pnl = settled_total
+            log.warning(
+                "position_close_receipt_superseded: strategy_id=%d pos_id=%d "
+                "— later durable P&L update observed; publishing authoritative flat state",
+                strategy.id, pos.id,
+            )
+
+        strategy.daily_pnl = next_daily_pnl
+        strategy.total_pnl = next_total_pnl
+        strategy.current_position = 0
+        log.info(
+            "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f exit_source=%s",
+            strategy.id, entry_price, exit_price, realized_pnl, exit_source,
+        )
 
         # #1337: durable exit attribution, best-effort AFTER the critical close and
         # in its OWN txn + try/except (the #564 _mark_position_suspect precedent) so a
@@ -13562,7 +13721,16 @@ class StrategyExecutor:
                 exit_kind, exit_source, entry_price, exit_price, _fc_move,
                 _raw_move, _bracket_dist, _stale_mult, _abs_cap, realized_pnl,
             )
-            self._mark_position_suspect(strategy.id, pos.id)
+            try:
+                self._mark_position_suspect(strategy.id, pos.id)
+            except Exception as mark_error:  # noqa: BLE001 — close is already durable
+                log.warning(
+                    "stale_fill_suspect_mark_failed: strategy_id=%d pos_id=%d error=%s "
+                    "— alarm already logged (#564)",
+                    strategy.id, pos.id, str(mark_error),
+                )
+
+        return True
 
     def _mark_position_suspect(self, strategy_id: int, pos_id: int) -> None:
         """#564: best-effort suspect MARK on a closed position. Its own txn +
@@ -13866,6 +14034,40 @@ class StrategyExecutor:
 
         from sqlalchemy import text
 
+        # A flat runtime state may hide an open ledger row after a restart-time
+        # phantom close.  Read every potentially affected strategy in one bounded
+        # query; never issue a per-strategy ledger probe in this safety sweep.
+        flat_strategy_ids = [s.id for s in self.strategies if s.current_position == 0]
+        open_ledger_rows: dict[int, list[object]] = {}
+        ledger_probe_failed = False
+        if flat_strategy_ids:
+            try:
+                with get_db() as db:
+                    rows = db.execute(
+                        text("""
+                            SELECT id, live_strategy_id, quantity
+                            FROM live_positions
+                            WHERE closed_at IS NULL
+                              AND live_strategy_id = ANY(:strategy_ids)
+                            ORDER BY live_strategy_id, opened_at DESC
+                        """),
+                        {"strategy_ids": flat_strategy_ids},
+                    ).fetchall()
+                for row in rows:
+                    sid = getattr(row, "live_strategy_id", None)
+                    if sid is None:
+                        mapping = getattr(row, "_mapping", {})
+                        sid = mapping.get("live_strategy_id")
+                    if sid is not None:
+                        open_ledger_rows.setdefault(int(sid), []).append(row)
+            except Exception as ledger_error:
+                log.critical(
+                    "reconcile_open_ledger_query_failed: strategy_ids=%s error=%s "
+                    "— refusing equality-based flat confirmation for this cycle",
+                    flat_strategy_ids, str(ledger_error), exc_info=True,
+                )
+                ledger_probe_failed = True
+
         for strategy in self.strategies:
             instrument = strategy.live_instrument_id or strategy.instrument_id
             base_symbol = instrument.replace(".v.0", "")
@@ -13893,8 +14095,66 @@ class StrategyExecutor:
                     break
 
             db_pos = strategy.current_position
+            restored_from_ledger = False
+            if db_pos == 0 and strategy.id in open_ledger_rows:
+                ledger_rows = open_ledger_rows[strategy.id]
+                if len(ledger_rows) != 1:
+                    log.critical(
+                        "reconcile_ambiguous_open_ledger: strategy_id=%d open_rows=%d "
+                        "nt_pos=%d — refusing to guess or flatten",
+                        strategy.id, len(ledger_rows), nt_pos,
+                    )
+                    asyncio.ensure_future(
+                        self._notify_reconcile_mismatch(strategy, instrument, db_pos, nt_pos)
+                    )
+                    continue
+                ledger_row = ledger_rows[0]
+                ledger_qty = getattr(ledger_row, "quantity", None)
+                if ledger_qty is None:
+                    ledger_qty = getattr(ledger_row, "_mapping", {}).get("quantity")
+                try:
+                    ledger_qty = int(ledger_qty)
+                except (TypeError, ValueError):
+                    ledger_qty = 0
+                if ledger_qty == 0:
+                    log.critical(
+                        "reconcile_invalid_open_ledger_quantity: strategy_id=%d "
+                        "quantity=%r — refusing equality-based flat confirmation",
+                        strategy.id, ledger_qty,
+                    )
+                    asyncio.ensure_future(
+                        self._notify_reconcile_mismatch(strategy, instrument, db_pos, nt_pos)
+                    )
+                    continue
+                strategy.current_position = ledger_qty
+                db_pos = ledger_qty
+                restored_from_ledger = True
+                log.warning(
+                    "reconcile_runtime_state_restored_from_open_ledger: strategy_id=%d "
+                    "quantity=%d nt_pos=%d",
+                    strategy.id, ledger_qty, nt_pos,
+                )
 
             if db_pos == nt_pos:
+                if db_pos == 0 and ledger_probe_failed:
+                    log.warning(
+                        "reconcile_flat_equality_deferred: strategy_id=%d "
+                        "— open-ledger probe failed; retrying next cycle",
+                        strategy.id,
+                    )
+                    continue
+                # A stale flat strategy row has just been repaired from the ledger;
+                # persist that repair before taking the equality fast path.
+                if restored_from_ledger:
+                    try:
+                        self._save_strategy_state(strategy)
+                    except Exception as save_error:
+                        log.critical(
+                            "reconcile_ledger_state_restore_save_failed: strategy_id=%d "
+                            "error=%s — runtime remains non-flat for retry",
+                            strategy.id, str(save_error), exc_info=True,
+                        )
+                        continue
                 # Positions in sync — clear any pending mismatch alert dedup state
                 self._last_mismatch_alert_sent.pop(strategy.id, None)
                 continue  # In sync
@@ -14011,10 +14271,15 @@ class StrategyExecutor:
                 )
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                if exit_price > 0:
-                    self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
-                strategy.current_position = 0
-                self._save_strategy_state(strategy)
+                # With no bar fallback, _close_position may still close from a
+                # uniquely matched broker exit fill.  It alone publishes flat
+                # runtime state after the paired DB commit is verified.
+                if not self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                    log.error(
+                        "reconcile_close_not_durable: strategy_id=%d db_pos=%d "
+                        "exit_price=%.4f — preserving retryable non-flat state",
+                        strategy.id, db_pos, exit_price,
+                    )
 
             elif db_pos == 0 and nt_pos != 0:
                 # NinjaTrader has a position but DB thinks we're flat
@@ -14491,11 +14756,8 @@ class StrategyExecutor:
                             if _flatten_ok:
                                 _bars = self.md_feed.get_bars(_s.instrument_id, limit=1)
                                 _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
-                                if _exit > 0:
-                                    self._close_position(_s, _exit, _EXIT_KIND_FLATTEN)
-                                _s.current_position = 0
-                                _s._last_entry_bar_time = None
-                                self._save_strategy_state(_s)
+                                if self._close_position(_s, _exit, _EXIT_KIND_FLATTEN):
+                                    _s._last_entry_bar_time = None
                             else:
                                 # V4.1.16: DLL-triggered flatten failed at the broker.
                                 # Quarantine — DO NOT zero current_position or write
@@ -14570,18 +14832,14 @@ class StrategyExecutor:
                                 if not _hb_bars.empty
                                 else 0.0
                             )
-                            if _hb_exit > 0:
-                                self._close_position(_hb, _hb_exit, _EXIT_KIND_FLATTEN)
+                            if self._close_position(_hb, _hb_exit, _EXIT_KIND_FLATTEN):
+                                _hb._last_entry_bar_time = None
                             else:
-                                log.warning(
-                                    "heartbeat_time_exit_no_exit_price: strategy_id=%d flattened at "
-                                    "broker but no bar to book the close — live_positions row left "
-                                    "open (no phantom/zero-price close booked)",
+                                log.error(
+                                    "heartbeat_time_exit_close_not_durable: strategy_id=%d "
+                                    "— preserving retryable non-flat state",
                                     _hb.id,
                                 )
-                            _hb.current_position = 0
-                            _hb._last_entry_bar_time = None
-                            self._save_strategy_state(_hb)
                         else:
                             # Flatten failed at the broker. Mirror the DLL path:
                             # do NOT zero current_position or book a phantom close —
@@ -14677,11 +14935,8 @@ class StrategyExecutor:
                                     # Use instrument_id (base) for IBKR lookup, not live_instrument_id (mini)
                                     bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                                     exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                                    if exit_price > 0:
-                                        self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
-                                    strategy.current_position = 0
-                                    strategy._last_entry_bar_time = None  # V4.1.12: Reset dedup on flatten
-                                    self._save_strategy_state(strategy)
+                                    if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                                        strategy._last_entry_bar_time = None  # V4.1.12: Reset dedup on flatten
                                 else:
                                     # V4.1.16: ORPHANED. Do NOT close the DB position.
                                     # Do NOT zero current_position. The broker still has
@@ -15032,19 +15287,16 @@ class StrategyExecutor:
                         if flatten_success:
                             bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                             exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                            if exit_price > 0:
-                                self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
-                            strategy.current_position = 0
-                            strategy._last_entry_bar_time = None
-                            self._save_strategy_state(strategy)
-                            # V4.1.16: Sweep recovered the orphan (broker came back).
-                            # Clear quarantine so the strategy can resume next session.
-                            if strategy.orphan_quarantined_at is not None:
-                                self._clear_orphan_state(strategy)
-                                log.warning(
-                                    "orphan_quarantine_auto_cleared: strategy_id=%d — sweep flatten succeeded",
-                                    strategy.id,
-                                )
+                            if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                                strategy._last_entry_bar_time = None
+                                # V4.1.16: Sweep recovered the orphan (broker came back).
+                                # Clear quarantine so the strategy can resume next session.
+                                if strategy.orphan_quarantined_at is not None:
+                                    self._clear_orphan_state(strategy)
+                                    log.warning(
+                                        "orphan_quarantine_auto_cleared: strategy_id=%d — sweep flatten succeeded",
+                                        strategy.id,
+                                    )
                         else:
                             # V4.1.16: Sweep also failed. Quarantine (idempotent)
                             # and keep retrying with backoff.
