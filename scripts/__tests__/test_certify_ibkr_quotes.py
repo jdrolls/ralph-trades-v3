@@ -176,6 +176,47 @@ def test_missing_nt_snapshot_does_not_add_unavailable_quote_age_reason():
     assert "nt_quote_age_exceeds_policy" not in result.evidence["failure_reasons"]
 
 
+def test_missing_nt_quote_timestamps_fail_closed_for_liquid_contract():
+    samples = [
+        _mod.QuoteSample(
+            "ES 09-26", "IBKR", NOW - timedelta(seconds=(3 - i) * 15),
+            5000.0, 5000.25, None, None, 10, True,
+        )
+        for i in range(4)
+    ]
+    result = _mod.certify_contract(
+        contract="ES 09-26", root="ES", tick_size=0.25,
+        samples=samples, ibkr_quote=_quote(), now_utc=NOW,
+    )
+    assert result.status == "fail"
+    assert result.evidence["freshness_classification"] == "stale"
+    assert "nt_fixed_delay_unproven" in result.evidence["failure_reasons"]
+
+
+def test_thin_unknown_quote_clock_is_not_snapshot_confirmed():
+    old_quote = NOW - timedelta(seconds=61)
+    samples = [
+        _mod.QuoteSample(
+            "UB 09-26", "IBKR", NOW - timedelta(seconds=(3 - i) * 15),
+            120.0, 120.03125,
+            old_quote if i < 3 else None,
+            old_quote if i < 3 else None,
+            10, True,
+        )
+        for i in range(4)
+    ]
+    result = _mod.certify_contract(
+        contract="UB 09-26", root="UB", tick_size=0.03125,
+        samples=samples,
+        ibkr_quote=_mod.IBKRQuote(120.0, 120.03125, NOW, NOW),
+        now_utc=NOW, nt_capture_utc=NOW,
+    )
+    assert result.status == "fail"
+    assert result.evidence["fixed_delay_classification"] == "unknown"
+    assert result.evidence["freshness_classification"] == "stale"
+    assert "nt_fixed_delay_unproven" in result.evidence["failure_reasons"]
+
+
 def test_spread_delta_mismatch_fails_even_when_midpoint_and_sides_match():
     result = _mod.certify_contract(
         contract="ES 09-26", root="ES", tick_size=0.25,

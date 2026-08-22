@@ -495,7 +495,7 @@ def certify_contract(
         and latest is not None and latest.provider == "IBKR" and latest.quote_snapshot_ok
         and heartbeat_age is not None and 0 <= heartbeat_age <= NT_HEARTBEAT_MAX_AGE_SECONDS
         and ib_age is not None and 0 <= ib_age <= IBKR_SNAPSHOT_MAX_AGE_SECONDS
-        and fixed_delay != "delayed" and feed_parity
+        and fixed_delay not in {"delayed", "unknown"} and feed_parity
     )
     freshness = (
         "fresh_nt_ibkr_unavailable" if normal_fresh and not valid_ib
