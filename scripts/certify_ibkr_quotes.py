@@ -32,6 +32,10 @@ IB_PORT = 4001
 SAMPLE_HISTORY_SECONDS = 900
 MIN_RECENT_SAMPLES = 4
 IBKR_SNAPSHOT_MAX_AGE_SECONDS = 10.0
+# A heartbeat is transport evidence, independent from the quote-event clock.  A
+# retained thin-market quote may be old, but the transport carrying it must be
+# current before it can be confirmed against a direct snapshot.
+NT_HEARTBEAT_MAX_AGE_SECONDS = 5.0
 FRESH_SAMPLE_POLL_TIMEOUT_SECONDS = 20.0
 FRESH_SAMPLE_POLL_INTERVAL_SECONDS = 1.0
 IBKR_CONTRACT_CONCURRENCY = 16
@@ -83,7 +87,11 @@ class QuoteSample:
 class IBKRQuote:
     bid: Optional[float]
     ask: Optional[float]
+    # Exchange-provided snapshot clock, used to reject an already stale ticker.
     timestamp: Optional[datetime]
+    # Local observation clock captured immediately after this contract's direct
+    # snapshot returns.  It is deliberately per-contract, not batch-wide.
+    observed_at: Optional[datetime] = None
 
 
 @dataclass(frozen=True)
@@ -347,12 +355,37 @@ def _clock_classification(samples: Sequence[QuoteSample], *, stale_threshold_s: 
 
 def _failure_evidence(contract: str, root: str, reason: str, *, tick_size: Optional[float] = None) -> ContractResult:
     policy = POLICIES.get(root)
+    max_basis = policy.max_basis_ticks if policy else None
+    max_spread = policy.max_spread_ticks if policy else None
     evidence: dict[str, Any] = {
         "contract": contract,
         "root": root,
         "provider": None,
+        "liquidity_class": policy.liquidity_class if policy else None,
         "tick_size": tick_size,
         "nt_quote_max_age_seconds": policy.nt_quote_max_age_seconds if policy else None,
+        "freshness_classification": "unknown",
+        "feed_parity_verdict": False,
+        "market_quality_classification": "unavailable",
+        "temporal_skew_seconds": None,
+        "temporal_skew_basis": "unavailable",
+        "nt": {
+            "bid": None, "ask": None, "bid_utc": None, "ask_utc": None,
+            "received_utc": None, "observed_utc": None,
+            "quote_age_seconds": None, "heartbeat_transport_age_seconds": None,
+            "max_quote_age_seconds": policy.nt_quote_max_age_seconds if policy else None,
+            "quote_count": 0, "quote_snapshot_ok": False, "recent_samples": 0,
+        },
+        "ibkr": {
+            "bid": None, "ask": None, "snapshot_utc": None,
+            "observed_utc": None, "snapshot_age_seconds": None,
+        },
+        "parity_ticks": {
+            "bid_delta": None, "ask_delta": None, "midpoint_delta": None,
+            "spread_delta": None, "max": max_basis,
+        },
+        "spread_ticks": {"nt": None, "ibkr": None, "max": max_spread},
+        "basis_ticks": {"value": None, "max": max_basis},
         "snapshot_verdict": False,
         "fixed_delay_classification": "unknown",
         "failure_reasons": [reason],
@@ -363,8 +396,9 @@ def _failure_evidence(contract: str, root: str, reason: str, *, tick_size: Optio
 def certify_contract(
     *, contract: str, root: str, tick_size: float, samples: Sequence[QuoteSample],
     ibkr_quote: Optional[IBKRQuote], now_utc: datetime,
+    nt_capture_utc: Optional[datetime] = None,
 ) -> ContractResult:
-    """Pure, fail-closed comparison for one exact contract."""
+    """Compare one exact contract at its own direct-IBKR observation time."""
     policy = POLICIES.get(root)
     if policy is None:
         return _failure_evidence(contract, root, "unsupported_root", tick_size=tick_size)
@@ -373,8 +407,24 @@ def certify_contract(
 
     reasons: list[str] = []
     latest = samples[-1] if samples else None
+    ib_bid = ibkr_quote.bid if ibkr_quote else None
+    ib_ask = ibkr_quote.ask if ibkr_quote else None
+    ib_time = _utc(ibkr_quote.timestamp) if ibkr_quote else None
+    # Old callers/tests may not have the local observation field.  The final
+    # certification clock is a safe compatibility fallback, never used by live
+    # snapshots which always carry their own observation time.
+    ib_observed = _utc(ibkr_quote.observed_at) if ibkr_quote else None
+    evaluation_utc = ib_observed or _utc(now_utc)
+    # NT quote freshness is established at the NT evidence capture boundary.
+    # When a direct caller omits that explicit boundary, fall back to the
+    # caller's stated clock—not the later per-contract IBKR observation clock.
+    nt_capture = _utc(nt_capture_utc) or _utc(now_utc)
+    ib_age = (evaluation_utc - ib_time).total_seconds() if ib_time else None
+
     if len(samples) < MIN_RECENT_SAMPLES:
         reasons.append("insufficient_recent_samples")
+    nt_age: Optional[float] = None
+    heartbeat_age: Optional[float] = None
     if latest is None:
         reasons.append("missing_nt_quote_snapshot")
     else:
@@ -386,9 +436,10 @@ def certify_contract(
             reasons.append("nt_bid_ask_invalid")
         elif latest.bid > latest.ask:
             reasons.append("nt_bid_ask_crossed")
-        nt_age = _quote_age(now_utc, (latest.bid_utc, latest.ask_utc))
-        if nt_age is None or nt_age < 0 or nt_age > policy.nt_quote_max_age_seconds:
-            reasons.append("nt_quote_age_exceeds_policy")
+        nt_age = _quote_age(nt_capture, (latest.bid_utc, latest.ask_utc))
+        heartbeat_age = (nt_capture - latest.received_at).total_seconds()
+        if heartbeat_age < 0 or heartbeat_age > NT_HEARTBEAT_MAX_AGE_SECONDS:
+            reasons.append("nt_heartbeat_transport_stale")
 
     fixed_delay = _clock_classification(samples, stale_threshold_s=policy.nt_quote_max_age_seconds)
     if fixed_delay == "delayed":
@@ -396,10 +447,9 @@ def certify_contract(
     elif fixed_delay == "unknown":
         reasons.append("nt_fixed_delay_unproven")
 
-    ib_bid = ibkr_quote.bid if ibkr_quote else None
-    ib_ask = ibkr_quote.ask if ibkr_quote else None
-    ib_time = _utc(ibkr_quote.timestamp) if ibkr_quote else None
-    ib_age = (_utc(now_utc) - ib_time).total_seconds() if ib_time else None
+    valid_nt = bool(latest and _finite_positive(latest.bid) and _finite_positive(latest.ask)
+                    and latest.bid <= latest.ask)
+    valid_ib = bool(_finite_positive(ib_bid) and _finite_positive(ib_ask) and ib_bid <= ib_ask)
     if not (_finite_positive(ib_bid) and _finite_positive(ib_ask)):
         reasons.append("ibkr_bid_ask_invalid")
     elif ib_bid > ib_ask:
@@ -409,22 +459,67 @@ def certify_contract(
 
     nt_spread_ticks: Optional[float] = None
     ib_spread_ticks: Optional[float] = None
-    basis_ticks: Optional[float] = None
-    if latest and _finite_positive(latest.bid) and _finite_positive(latest.ask):
+    bid_delta_ticks: Optional[float] = None
+    ask_delta_ticks: Optional[float] = None
+    midpoint_delta_ticks: Optional[float] = None
+    spread_delta_ticks: Optional[float] = None
+    if valid_nt:
         nt_spread_ticks = (latest.ask - latest.bid) / tick_size
-        if nt_spread_ticks > policy.max_spread_ticks:
-            reasons.append("nt_spread_exceeds_policy")
-    if _finite_positive(ib_bid) and _finite_positive(ib_ask):
+    if valid_ib:
         ib_spread_ticks = (ib_ask - ib_bid) / tick_size
-        if ib_spread_ticks > policy.max_spread_ticks:
-            reasons.append("ibkr_spread_exceeds_policy")
-    if latest and nt_spread_ticks is not None and ib_spread_ticks is not None:
-        nt_mid = (latest.bid + latest.ask) / 2.0
-        ib_mid = (ib_bid + ib_ask) / 2.0
-        basis_ticks = abs(nt_mid - ib_mid) / tick_size
-        if basis_ticks > policy.max_basis_ticks:
+    if valid_nt and valid_ib:
+        bid_delta_ticks = (latest.bid - ib_bid) / tick_size
+        ask_delta_ticks = (latest.ask - ib_ask) / tick_size
+        midpoint_delta_ticks = (((latest.bid + latest.ask) - (ib_bid + ib_ask)) / 2.0) / tick_size
+        spread_delta_ticks = nt_spread_ticks - ib_spread_ticks
+        if abs(bid_delta_ticks) > policy.max_basis_ticks:
+            reasons.append("bid_parity_exceeds_policy")
+        if abs(ask_delta_ticks) > policy.max_basis_ticks:
+            reasons.append("ask_parity_exceeds_policy")
+        if abs(midpoint_delta_ticks) > policy.max_basis_ticks:
+            # Keep the established failure name for operational compatibility.
             reasons.append("midpoint_basis_exceeds_policy")
+        if abs(spread_delta_ticks) > policy.max_basis_ticks:
+            reasons.append("spread_parity_exceeds_policy")
 
+    feed_parity = valid_nt and valid_ib and not any(reason in {
+        "bid_parity_exceeds_policy", "ask_parity_exceeds_policy",
+        "midpoint_basis_exceeds_policy", "spread_parity_exceeds_policy",
+    } for reason in reasons)
+    market_quality = ("unavailable" if nt_spread_ticks is None or ib_spread_ticks is None
+                      else "wide" if max(nt_spread_ticks, ib_spread_ticks) > policy.max_spread_ticks
+                      else "normal")
+    normal_fresh = (nt_age is not None and 0 <= nt_age <= policy.nt_quote_max_age_seconds)
+    snapshot_confirmed = (
+        policy.liquidity_class != "liquid" and not normal_fresh and valid_nt and valid_ib
+        and latest is not None and latest.provider == "IBKR" and latest.quote_snapshot_ok
+        and heartbeat_age is not None and 0 <= heartbeat_age <= NT_HEARTBEAT_MAX_AGE_SECONDS
+        and ib_age is not None and 0 <= ib_age <= IBKR_SNAPSHOT_MAX_AGE_SECONDS
+        and fixed_delay not in {"delayed", "unknown"} and feed_parity
+    )
+    freshness = (
+        "fresh_nt_ibkr_unavailable" if normal_fresh and not valid_ib
+        else "fresh" if normal_fresh
+        else "unchanged_but_snapshot_confirmed" if snapshot_confirmed
+        else "stale"
+    )
+    if nt_age is not None and not normal_fresh and not snapshot_confirmed:
+        reasons.append("nt_quote_age_exceeds_policy")
+
+    nt_observed = (
+        min(value for value in (latest.bid_utc, latest.ask_utc) if value is not None)
+        if latest is not None and latest.bid_utc is not None and latest.ask_utc is not None
+        else None
+    )
+    if nt_observed is not None and ib_time is not None:
+        temporal_skew = abs((nt_observed - ib_time).total_seconds())
+        temporal_skew_basis = "exchange_event_timestamps"
+    elif latest is not None and ib_observed is not None:
+        temporal_skew = abs((latest.received_at - ib_observed).total_seconds())
+        temporal_skew_basis = "local_observation_timestamps"
+    else:
+        temporal_skew = None
+        temporal_skew_basis = "unavailable"
     evidence = {
         "contract": contract,
         "root": root,
@@ -432,12 +527,20 @@ def certify_contract(
         "liquidity_class": policy.liquidity_class,
         "tick_size": tick_size,
         "nt_quote_max_age_seconds": policy.nt_quote_max_age_seconds,
+        "freshness_classification": freshness,
+        "feed_parity_verdict": feed_parity,
+        "market_quality_classification": market_quality,
+        "temporal_skew_seconds": temporal_skew,
+        "temporal_skew_basis": temporal_skew_basis,
         "nt": {
             "bid": latest.bid if latest else None,
             "ask": latest.ask if latest else None,
             "bid_utc": latest.bid_utc.isoformat() if latest and latest.bid_utc else None,
             "ask_utc": latest.ask_utc.isoformat() if latest and latest.ask_utc else None,
-            "quote_age_seconds": _quote_age(now_utc, (latest.bid_utc, latest.ask_utc)) if latest else None,
+            "received_utc": latest.received_at.isoformat() if latest else None,
+            "observed_utc": nt_observed.isoformat() if nt_observed else None,
+            "quote_age_seconds": nt_age,
+            "heartbeat_transport_age_seconds": heartbeat_age,
             "max_quote_age_seconds": policy.nt_quote_max_age_seconds,
             "quote_count": latest.quote_count if latest else 0,
             "quote_snapshot_ok": latest.quote_snapshot_ok if latest else False,
@@ -447,10 +550,17 @@ def certify_contract(
             "bid": ib_bid,
             "ask": ib_ask,
             "snapshot_utc": ib_time.isoformat() if ib_time else None,
+            "observed_utc": ib_observed.isoformat() if ib_observed else None,
             "snapshot_age_seconds": ib_age,
         },
+        "parity_ticks": {
+            "bid_delta": bid_delta_ticks, "ask_delta": ask_delta_ticks,
+            "midpoint_delta": midpoint_delta_ticks, "spread_delta": spread_delta_ticks,
+            "max": policy.max_basis_ticks,
+        },
         "spread_ticks": {"nt": nt_spread_ticks, "ibkr": ib_spread_ticks, "max": policy.max_spread_ticks},
-        "basis_ticks": {"value": basis_ticks, "max": policy.max_basis_ticks},
+        "basis_ticks": {"value": abs(midpoint_delta_ticks) if midpoint_delta_ticks is not None else None,
+                        "max": policy.max_basis_ticks},
         "fixed_delay_classification": fixed_delay,
         "snapshot_verdict": not reasons,
         "failure_reasons": reasons,
@@ -461,6 +571,7 @@ def certify_contract(
 def certify_seats(
     *, seats: Sequence[EnabledSeat], resolver: Callable[[str], str],
     quote_samples: Sequence[QuoteSample], ibkr_quotes: Mapping[str, IBKRQuote], now_utc: datetime,
+    nt_capture_utc: Optional[datetime] = None,
 ) -> list[SeatResult]:
     """Produce exactly one appendable result for every enabled seat."""
     resolved, resolve_failures = resolve_enabled_contracts(seats, resolver)
@@ -480,6 +591,7 @@ def certify_seats(
                     contract=contract, root=seat.root, tick_size=seat.tick_size,
                     samples=samples_by_contract.get(contract, []),
                     ibkr_quote=ibkr_quotes.get(contract), now_utc=now_utc,
+                    nt_capture_utc=nt_capture_utc,
                 )
                 verdicts[contract] = verdict
         evidence = dict(verdict.evidence)
@@ -531,8 +643,10 @@ async def fetch_ibkr_quotes(
     contracts: Iterable[str], *, client_id: int, now_utc: datetime,
     ib_factory: Optional[Callable[[], object]] = None,
     contract_builder: Optional[Callable[[Iterable[str]], dict[str, object]]] = None,
+    before_snapshots: Optional[Callable[[], Any]] = None,
+    clock: Optional[Callable[[], datetime]] = None,
 ) -> dict[str, IBKRQuote]:
-    """Connect once and concurrently snapshot contracts without cross-seat aborts."""
+    """Qualify first, then open the NT evidence window and snapshot per contract."""
     if ib_factory is None:
         from ib_async import IB
         ib_factory = IB
@@ -540,25 +654,36 @@ async def fetch_ibkr_quotes(
     built = (contract_builder or _ib_contracts)(desired)
     missing = IBKRQuote(None, None, None)
     result: dict[str, IBKRQuote] = {contract: missing for contract in desired}
+    qualified_contracts: dict[str, object] = {}
     ib = ib_factory()
     gate = asyncio.Semaphore(IBKR_CONTRACT_CONCURRENCY)
+    observed_clock = clock or (lambda: _utc(now_utc))
 
-    async def fetch_one(contract: str) -> None:
+    async def qualify_one(contract: str) -> None:
         candidate = built.get(contract)
         if candidate is None:
             return
         try:
             async with gate:
                 qualified = await ib.qualifyContractsAsync(candidate)
-                if not qualified or qualified[0] is None:
-                    return
-                tickers = await ib.reqTickersAsync(qualified[0])
-                ticker = tickers[0] if tickers else None
-                result[contract] = IBKRQuote(
-                    bid=getattr(ticker, "bid", None) if ticker else None,
-                    ask=getattr(ticker, "ask", None) if ticker else None,
-                    timestamp=_utc(getattr(ticker, "time", None)) if ticker else None,
-                )
+            if qualified and qualified[0] is not None:
+                qualified_contracts[contract] = qualified[0]
+        except Exception:
+            # An unsupported contract remains a missing quote for just that seat.
+            result[contract] = missing
+
+    async def snapshot_one(contract: str, qualified: object) -> None:
+        try:
+            async with gate:
+                tickers = await ib.reqTickersAsync(qualified)
+                observed_at = _utc(observed_clock())
+            ticker = tickers[0] if tickers else None
+            result[contract] = IBKRQuote(
+                bid=getattr(ticker, "bid", None) if ticker else None,
+                ask=getattr(ticker, "ask", None) if ticker else None,
+                timestamp=_utc(getattr(ticker, "time", None)) if ticker else None,
+                observed_at=observed_at,
+            )
         except Exception:
             # Unsupported/unauthorized contracts become missing quotes and are
             # persisted as seat failures; they cannot abandon the batch.
@@ -566,7 +691,13 @@ async def fetch_ibkr_quotes(
 
     try:
         await ib.connectAsync(IB_HOST, IB_PORT, clientId=client_id, readonly=True, timeout=10)
-        await asyncio.gather(*(fetch_one(contract) for contract in desired))
+        # Qualification can be materially slower than a liquid quote lifetime.
+        # It must finish before the AddOn evidence window begins.
+        await asyncio.gather(*(qualify_one(contract) for contract in desired))
+        if before_snapshots is not None:
+            await before_snapshots()
+        await asyncio.gather(*(snapshot_one(contract, qualified)
+                               for contract, qualified in qualified_contracts.items()))
     finally:
         if ib.isConnected():
             ib.disconnect()
@@ -617,24 +748,36 @@ async def run_certification(
             if (POLICIES.get(seats_by_id[seat_id].root) is not None
                 and POLICIES[seats_by_id[seat_id].root].liquidity_class == "liquid")
         ]
-        samples = await poll_for_fresh_liquid_samples(
-            db, liquid_contracts, load_samples=load_quote_samples, clock=time_source
-        )
-        # Snapshot only known, supported exact contracts. Any resolver/map failure
-        # still becomes a persisted fail below; it is never silently omitted.
+        samples: list[QuoteSample] = []
+        nt_capture_utc: Optional[datetime] = None
+
+        async def capture_nt_evidence() -> None:
+            nonlocal samples, nt_capture_utc
+            samples = await poll_for_fresh_liquid_samples(
+                db, liquid_contracts, load_samples=load_quote_samples, clock=time_source
+            )
+            # The transport-age predicate describes freshness at the NT capture
+            # boundary.  Snapshot latency must not turn a fresh heartbeat into a
+            # thin-contract transport failure.
+            nt_capture_utc = _utc(time_source())
+
+        # Snapshot only known, supported exact contracts.  The fetcher completes
+        # qualification before invoking capture_nt_evidence, so setup latency
+        # cannot consume the five-second liquid evidence window.
         snapshot_contracts = [
             contract for seat_id, contract in resolved.items()
             if POLICIES.get(seats_by_id[seat_id].root) is not None
         ]
         quotes = await fetch_ibkr_quotes(
-            snapshot_contracts, client_id=client_id, now_utc=_utc(time_source())
+            snapshot_contracts, client_id=client_id, now_utc=_utc(time_source()),
+            before_snapshots=capture_nt_evidence, clock=time_source,
         )
         # Quotes returned after an earlier clock read must be judged against this
         # post-snapshot capture, and every persisted row shares this exact value.
         certified_at = _utc(time_source())
         results = certify_seats(
             seats=seats, resolver=_production_resolver, quote_samples=samples,
-            ibkr_quotes=quotes, now_utc=certified_at,
+            ibkr_quotes=quotes, now_utc=certified_at, nt_capture_utc=nt_capture_utc,
         )
         if not dry_run:
             persist_results(db, results, certified_at=certified_at)
