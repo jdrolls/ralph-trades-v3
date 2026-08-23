@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Fail-closed Computer Use capture controller with tamper-evident evidence."""
-import contextlib, hashlib, hmac, json, os, pathlib, re, secrets, socket, tempfile, time
+import contextlib, hashlib, hmac, json, math, os, pathlib, re, secrets, socket, tempfile, threading, time
 from datetime import datetime, timezone
 from nt_ui_lease import AGENT_OWNED, _windows_reparse_point
 RETENTION_DAYS = 90
+_MANDATORY_SESSION = object()
 class RecordingError(RuntimeError):
     def __init__(self, message, evidence=None): super().__init__(message); self.evidence = evidence
 def _utc(ts): return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
@@ -30,8 +31,8 @@ def _compile_secret_patterns(secret_patterns):
 class ComputerUseRecorder:
     """Capture backend ``start(path)`` returns a handle with ``is_alive`` and ``stop``.
 
-    Callers MUST call assert_safe(session) before every UI action and at a short
-    heartbeat interval. This controller cannot stop callers that bypass that contract.
+    ``session()`` is the only supported automation entry point. Direct lifecycle
+    calls fail closed so callers cannot opt out of recording or safety checks.
     """
     def __init__(self, root, lease, capture_backend, secret_patterns=(), clock=time.time):
         self.patterns=_compile_secret_patterns(secret_patterns)
@@ -68,7 +69,11 @@ class ComputerUseRecorder:
         try:
             if handle is not None: handle.stop()
         except Exception: pass
-    def start(self, incident_id, session_id):
+    @staticmethod
+    def _require_broker(capability):
+        if capability is not _MANDATORY_SESSION: raise RecordingError("mandatory Computer Use session broker required")
+    def start(self, incident_id, session_id, *, _capability=None):
+        self._require_broker(_capability)
         status=self.lease.status()
         if status.get("state")!=AGENT_OWNED: raise RecordingError("AGENT_OWNED lease required before recording")
         incident_id,session_id=_safe_name(incident_id),_safe_name(session_id); recording=self._recording_path(session_id)
@@ -77,13 +82,18 @@ class ComputerUseRecorder:
         if not self._alive(handle) or recording.is_symlink() or not recording.is_file():
             self._stop_quietly(handle); raise RecordingError("capture was not alive with a created recording before automation")
         return {"incident_id":incident_id,"session_id":session_id,"host":os.environ.get("COMPUTERNAME",socket.gethostname()),"lease_generation":status["generation"],"started_at":_utc(self.clock()),"recording":recording,"handle":handle}
-    def assert_safe(self, session):
+    def assert_safe(self, session, *, _capability=None):
         """Fail immediately on lease takeover/generation change or dead capture."""
-        try: status=self.lease.status()
-        except Exception as exc: raise RecordingError("lease safety check failed") from exc
-        if status.get("state")!=AGENT_OWNED or status.get("generation")!=session.get("lease_generation"): raise RecordingError("lease changed or human/RDP takeover detected")
-        if not self._alive(session.get("handle")): raise RecordingError("capture exited before automation completed")
-        return status
+        self._require_broker(_capability)
+        try:
+            status=self.lease.status()
+            if status.get("state")!=AGENT_OWNED or status.get("generation")!=session.get("lease_generation"): raise RecordingError("lease changed or human/RDP takeover detected")
+            if not self._alive(session.get("handle")): raise RecordingError("capture exited before automation completed")
+            return status
+        except Exception as exc:
+            session["safety_failed"]=True
+            if isinstance(exc,RecordingError): raise
+            raise RecordingError("lease safety check failed") from exc
     def _write_evidence(self,evidence):
         canonical=json.dumps(evidence,sort_keys=True,separators=(",",":")).encode(); evidence["evidence_hmac_sha256"]=hmac.new(self._key(),canonical,hashlib.sha256).hexdigest()
         out=self.root/(evidence["session_id"]+".evidence.json"); fd,name=tempfile.mkstemp(dir=self.root,prefix=".evidence-")
@@ -92,7 +102,8 @@ class ComputerUseRecorder:
         finally:
             if os.path.exists(name): os.unlink(name)
         return evidence
-    def finalize(self,session,artifacts=None,coverage_supplied=False):
+    def finalize(self,session,artifacts=None,coverage_supplied=False, *, _capability=None):
+        self._require_broker(_capability)
         recording,handle=pathlib.Path(session["recording"]),session["handle"]
         capture_ok=self._alive(handle); stop_ok=True
         try: handle.stop()
@@ -110,18 +121,16 @@ class ComputerUseRecorder:
                     if path.is_symlink() or not path.is_file(): artifacts_ok=False; continue
                     try: text=path.read_text(encoding="utf-8",errors="replace")
                     except OSError: artifacts_ok=False; continue
+                    if not text.strip(): artifacts_ok=False
                     if any(pattern.search(text) for pattern in self.patterns): artifacts_ok=False
-        clean=capture_ok and stop_ok and file_ok and artifacts_ok
-        evidence={key:value for key,value in session.items() if key not in ("recording","handle")}
+        clean=capture_ok and stop_ok and file_ok and artifacts_ok and session.get("safety_failed") is not True
+        evidence={key:value for key,value in session.items() if key not in ("recording","handle","safety_failed")}
         evidence.update(finalized_at=_utc(self.clock()),recording_sha256=_sha(recording) if file_ok else None,scrub_verdict="clean" if clean else "not_clean",scrub_coverage_supplied=coverage_ok,artifact_count=count,capture_verified=capture_ok,recording_nonempty=file_ok)
         evidence=self._write_evidence(evidence)
         if not clean: raise RecordingError("recording or secret-scrub verification failed; evidence is not_clean",evidence)
         return evidence
-    @contextlib.contextmanager
-    def session(self,incident_id,session_id,artifacts=None,coverage_supplied=False):
-        started=self.start(incident_id,session_id)
-        try: yield started
-        finally: self.finalize(started,artifacts,coverage_supplied)
+    def session(self,incident_id,session_id,artifacts=None,coverage_supplied=False,owner="computer-use",heartbeat_interval=2.0):
+        return MandatoryComputerUseSession(self,incident_id,session_id,artifacts,coverage_supplied,owner,heartbeat_interval)
     def prune(self,now=None):
         cutoff=(self.clock() if now is None else now)-RETENTION_DAYS*86400; removed=[]
         for directory in (self.root,self.recordings):
@@ -131,3 +140,77 @@ class ComputerUseRecorder:
                 if entry.name=="evidence-hmac.key" or entry.is_symlink() or not entry.is_file() or entry.resolve().parent!=root: continue
                 if entry.stat().st_mtime<cutoff: entry.unlink(); removed.append(str(entry.relative_to(self.root)))
         return removed
+
+class MandatoryComputerUseSession:
+    """Own the complete lease/capture/scrub lifecycle for one UI automation.
+
+    UI activity is exposed only through ``action``. The same safety assertion
+    also runs on a bounded background heartbeat so takeover or capture death
+    makes the session unfinishable even while an automation is idle.
+    """
+    def __init__(self,recorder,incident_id,session_id,artifacts,coverage_supplied,owner,heartbeat_interval):
+        if not isinstance(heartbeat_interval,(int,float)) or isinstance(heartbeat_interval,bool) or not math.isfinite(heartbeat_interval) or not 0.05<=heartbeat_interval<=5:
+            raise RecordingError("heartbeat interval must be 0.05..5 seconds")
+        self.recorder,self.lease=recorder,recorder.lease
+        self.incident_id,self.session_id,self.artifacts=incident_id,session_id,artifacts
+        self.coverage_supplied,self.owner,self.interval=coverage_supplied,owner,float(heartbeat_interval)
+        self._session=None; self._stop=threading.Event(); self._thread=None; self._failure=None; self._finished=False
+    def _remember_failure(self,exc):
+        if self._failure is None: self._failure=exc
+        if self._session is not None: self._session["safety_failed"]=True
+    def _check(self,renew=True):
+        if self._session is None or self._finished: raise RecordingError("Computer Use session is not active")
+        if self._failure is not None: raise RecordingError("Computer Use heartbeat failed; refusing UI activity") from self._failure
+        try:
+            if renew: self.lease.heartbeat(self._session["lease_generation"])
+            return self.recorder.assert_safe(self._session,_capability=_MANDATORY_SESSION)
+        except Exception as exc:
+            self._remember_failure(exc)
+            if isinstance(exc, RecordingError): raise
+            raise RecordingError("Computer Use lease safety check failed") from exc
+    def _heartbeat(self):
+        while not self._stop.wait(self.interval):
+            try: self._check()
+            except Exception as exc:
+                self._remember_failure(exc); return
+    def __enter__(self):
+        if self._session is not None: raise RecordingError("Computer Use session cannot be reused")
+        lease=self.lease.acquire(self.owner)
+        try: self._session=self.recorder.start(self.incident_id,self.session_id,_capability=_MANDATORY_SESSION)
+        except Exception:
+            with contextlib.suppress(Exception): self.lease.release(lease["generation"])
+            raise
+        self._thread=threading.Thread(target=self._heartbeat,name="computer-use-safety-heartbeat",daemon=True); self._thread.start()
+        return self
+    def action(self,callback,*args,**kwargs):
+        """Assert lease/capture safety immediately before one UI action."""
+        if not callable(callback): raise RecordingError("UI action must be callable")
+        self._check()
+        return callback(*args,**kwargs)
+    def finish(self):
+        if self._finished: raise RecordingError("Computer Use session already finalized")
+        if self._session is None: raise RecordingError("Computer Use session was never started")
+        self._stop.set()
+        if self._thread is not None: self._thread.join(timeout=max(1.0,self.interval*2))
+        if self._thread is not None and self._thread.is_alive(): self._remember_failure(RecordingError("Computer Use heartbeat did not stop"))
+        error=None; evidence=None
+        try: artifacts=self.artifacts() if callable(self.artifacts) else self.artifacts
+        except Exception as exc:
+            artifacts=None; self.coverage_supplied=False
+            error=RecordingError("Computer Use evidence collection failed")
+            error.__cause__=exc
+        try: evidence=self.recorder.finalize(self._session,artifacts,self.coverage_supplied,_capability=_MANDATORY_SESSION)
+        except Exception as exc:
+            if error is None or isinstance(exc,RecordingError) and exc.evidence is not None: error=exc
+        try: self.lease.release(self._session["lease_generation"])
+        except Exception as exc:
+            if error is None: error=RecordingError("Computer Use lease release failed")
+            if error.__cause__ is None: error.__cause__=exc
+        self._finished=True
+        if error is not None: raise error
+        return evidence
+    def __exit__(self,exc_type,exc_value,traceback):
+        try: self.finish()
+        except Exception:
+            if exc_value is None: raise
+        return False
