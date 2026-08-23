@@ -14,7 +14,7 @@ while (($#)); do case "$1" in
 IFS=. read -r a b c d <<<"$TAILSCALE_IP" || true
 for octet in "${a:-}" "${b:-}" "${c:-}" "${d:-}"; do [[ $octet =~ ^[0-9]+$ && $octet -ge 0 && $octet -le 255 ]] || { echo 'ERROR: invalid Tailscale IP octet' >&2; exit 2; }; done
 [[ $a == 100 ]] || { echo 'ERROR: relay must use a Tailscale 100.x address' >&2; exit 2; }
-[[ $IMAGE =~ ^[^[:space:]@]+:1\.1\.16@sha256:[a-f0-9]{64}$ ]] || { echo 'ERROR: image must be server 1.1.16 pinned by lowercase sha256 digest' >&2; exit 2; }
+[[ $IMAGE =~ ^[A-Za-z0-9./_-]+:1\.1\.16@sha256:[a-f0-9]{64}$ ]] || { echo 'ERROR: image must be server 1.1.16 pinned by lowercase sha256 digest' >&2; exit 2; }
 compose(){ docker compose -f "$ROOT/compose.yaml" "$@"; }
 if ((DRY)); then
   echo "DRY-RUN: render persistent hbbs+hbbr compose at $ROOT with mode=$MODE"
