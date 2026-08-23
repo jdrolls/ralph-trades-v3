@@ -5,6 +5,7 @@ import json
 import sys
 import uuid
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -63,6 +64,90 @@ def authority_for(incident_id, proposal, step):
     decision = evaluate_responder_authority(request)
     assert decision.would_authorize is True
     return request, decision
+
+
+def intents_for(scenario):
+    incident_id, proposal = proposal_for(scenario)
+    lease_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "recovery-adapter-lease"))
+    return adapter.project_recovery_intents(
+        lease_disposition=ClaimDisposition.ACQUIRED,
+        incident_id=incident_id,
+        lease_id=lease_id,
+        proposal=proposal,
+    )
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = datetime(2026, 8, 23, 18, 0, tzinfo=timezone.utc)
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += timedelta(seconds=seconds)
+
+
+class RecoveryCapability:
+    simulation_only = True
+
+    def __init__(self, clock, snapshots, *, visible_close=True, forced=True):
+        self.clock = clock
+        self.snapshots = list(snapshots)
+        self.last = self.snapshots[-1]
+        self.visible_close = visible_close
+        self.forced = forced
+        self.calls = []
+        self.dialogs = []
+
+    def probe(self, scope):
+        self.calls.append(("probe", dict(scope)))
+        if self.snapshots:
+            self.last = self.snapshots.pop(0)
+        return self.last
+
+    def contain(self, scope):
+        self.calls.append(("contain", dict(scope)))
+        return True
+
+    def request_visible_close(self, scope, timeout_seconds):
+        self.calls.append(("visible_close", dict(scope), timeout_seconds))
+        return self.visible_close
+
+    def force_terminate(self, scope, timeout_seconds):
+        self.calls.append(("force_terminate", dict(scope), timeout_seconds))
+        return self.forced
+
+    def launch(self, scope):
+        self.calls.append(("launch", dict(scope)))
+        return self.clock()
+
+    def restore_feed(self, scope):
+        self.calls.append(("restore_feed", dict(scope)))
+        return True
+
+    def resume(self, scope):
+        self.calls.append(("resume", dict(scope)))
+        return True
+
+    def surface_blocking_dialogs(self, dialogs):
+        self.calls.append(("surface_dialogs", dialogs))
+        self.dialogs.extend(dialogs)
+
+
+def snapshot(clock, **changes):
+    values = dict(
+        observed_at=clock(), process_running=True,
+        control_center_visible=True, control_center_responsive=True,
+        broker_connected=True, account_connected=True, addon_loaded=True,
+        copier_ready=True, position_integrity_known=True,
+        heartbeat_received_at=clock() + timedelta(seconds=1),
+        heartbeat_contract="MNQ 09-26", heartbeat_feed="primary",
+        heartbeat_provider="IBKR", last_tick_utc=clock() + timedelta(seconds=1),
+        blocking_dialogs=(),
+    )
+    values.update(changes)
+    return adapter.RecoverySnapshot(**values)
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
@@ -239,7 +324,149 @@ def test_intent_is_immutable_and_detached_from_mutable_scope_payload():
         intent.affected_scope += (("unexpected", "value"),)  # type: ignore[misc]
 
 
-def test_production_modules_have_no_operational_capability_and_intents_are_inert():
+def test_unhealthy_nt_recovery_is_visible_close_first_bounded_and_fully_verified():
+    clock = FakeClock()
+    running = snapshot(clock)
+    stopped = snapshot(clock, process_running=False, control_center_visible=False,
+                       control_center_responsive=False, broker_connected=False,
+                       account_connected=False, addon_loaded=False, copier_ready=False,
+                       heartbeat_received_at=None, last_tick_utc=None)
+    green = snapshot(clock)
+    capability = RecoveryCapability(clock, [running, running, stopped, green])
+    config = adapter.RecoveryConfig(
+        claim_deadline_seconds=90, stabilization_seconds=20,
+        poll_interval_seconds=10, max_polls=5,
+    )
+
+    evidence = adapter.execute_recovery(
+        intents=intents_for(SCENARIOS[0]), capability=capability,
+        incident_detected_at=clock() - timedelta(seconds=89), config=config,
+        simulation_drill=True, clock=clock, sleeper=clock.sleep,
+    )
+
+    assert evidence.outcome == "resumed"
+    names = [call[0] for call in capability.calls]
+    assert names.index("visible_close") < names.index("force_terminate") < names.index("launch")
+    assert capability.calls[names.index("visible_close")] == ("visible_close", SCENARIOS[0][2], 20)
+    assert capability.calls[names.index("force_terminate")] == ("force_terminate", SCENARIOS[0][2], 10)
+    assert names[-1] == "resume"
+    assert evidence.claimed_within_seconds == 89
+    assert adapter.windows_reboot_authorized() is False
+    assert evidence.actions[-2].action == "readiness_verified"
+
+
+def test_normal_visible_close_skips_force_but_still_requires_post_launch_heartbeat():
+    clock = FakeClock()
+    stopped = snapshot(clock, process_running=False, control_center_visible=False,
+                       control_center_responsive=False, broker_connected=False,
+                       account_connected=False, addon_loaded=False, copier_ready=False,
+                       heartbeat_received_at=None, last_tick_utc=None)
+    stale_pre_restart = snapshot(
+        clock, heartbeat_received_at=clock() - timedelta(seconds=1),
+        last_tick_utc=clock() - timedelta(seconds=1),
+    )
+    fresh = snapshot(clock)
+    capability = RecoveryCapability(clock, [snapshot(clock), stopped, stale_pre_restart, fresh])
+    config = adapter.RecoveryConfig(
+        claim_deadline_seconds=90, stabilization_seconds=10,
+        poll_interval_seconds=10, max_polls=4,
+    )
+    evidence = adapter.execute_recovery(
+        intents=intents_for(SCENARIOS[0]), capability=capability,
+        incident_detected_at=clock(), config=config, simulation_drill=True,
+        clock=clock, sleeper=clock.sleep,
+    )
+    assert evidence.outcome == "resumed"
+    names = [call[0] for call in capability.calls]
+    assert "force_terminate" not in names
+    # The pre-restart row cannot start stabilization; two fresh probes are required.
+    assert names.count("probe") >= 5
+
+
+def test_blocking_startup_dialog_is_recorded_surfaced_and_never_resumed():
+    clock = FakeClock()
+    stopped = snapshot(clock, process_running=False)
+    dialog = snapshot(clock, blocking_dialogs=("NinjaTrader database migration",))
+    capability = RecoveryCapability(clock, [snapshot(clock), stopped, dialog])
+    evidence = adapter.execute_recovery(
+        intents=intents_for(SCENARIOS[0]), capability=capability,
+        incident_detected_at=clock(),
+        config=adapter.RecoveryConfig(claim_deadline_seconds=90),
+        simulation_drill=True, clock=clock, sleeper=clock.sleep,
+    )
+    assert evidence.outcome == "blocking_dialog"
+    assert evidence.blocking_dialogs == ("NinjaTrader database migration",)
+    assert capability.dialogs == ["NinjaTrader database migration"]
+    assert not any(call[0] == "resume" for call in capability.calls)
+
+
+def test_stale_tick_recovery_contains_and_resumes_exact_contract_after_green_window():
+    clock = FakeClock()
+    capability = RecoveryCapability(clock, [snapshot(clock)])
+    incident_id, proposal = proposal_for(SCENARIOS[1])
+    evidence = adapter.execute_claimed_recovery(
+        lease_disposition=ClaimDisposition.ACQUIRED,
+        incident_id=incident_id,
+        lease_id=str(uuid.uuid5(uuid.NAMESPACE_URL, "claimed-recovery-lease")),
+        proposal=proposal,
+        capability=capability,
+        incident_detected_at=clock() - timedelta(seconds=59),
+        config=adapter.RecoveryConfig(
+            claim_deadline_seconds=60, stabilization_seconds=20,
+            poll_interval_seconds=10, max_polls=4,
+        ),
+        simulation_drill=True, clock=clock, sleeper=clock.sleep,
+    )
+    exact_scope = SCENARIOS[1][2]
+    assert evidence.outcome == "resumed"
+    assert dict(evidence.containment_scope) == exact_scope
+    assert ("contain", exact_scope) in capability.calls
+    assert capability.calls[-1] == ("resume", exact_scope)
+    assert not {"visible_close", "force_terminate", "launch"} & {call[0] for call in capability.calls}
+
+
+def test_position_uncertainty_broadens_only_containment_and_provider_delay_never_passes():
+    clock = FakeClock()
+    uncertain = snapshot(clock, position_integrity_known=False)
+    delayed = snapshot(clock, heartbeat_provider="Rithmic")
+    capability = RecoveryCapability(clock, [uncertain, delayed])
+    evidence = adapter.execute_recovery(
+        intents=intents_for(SCENARIOS[1]), capability=capability,
+        incident_detected_at=clock(),
+        config=adapter.RecoveryConfig(
+            claim_deadline_seconds=60, stabilization_seconds=10,
+            poll_interval_seconds=10, max_polls=3,
+        ),
+        simulation_drill=True, clock=clock, sleeper=clock.sleep,
+    )
+    assert evidence.outcome == "stabilization_timeout"
+    assert dict(evidence.containment_scope) == {
+        "kind": "all_entries", "reason": "position_integrity_uncertain",
+    }
+    assert not any(call[0] == "resume" for call in capability.calls)
+
+
+def test_claim_deadlines_and_simulation_only_drill_boundary_fail_closed():
+    clock = FakeClock()
+    capability = RecoveryCapability(clock, [snapshot(clock)])
+    with pytest.raises(ValueError, match="claim deadline"):
+        adapter.execute_recovery(
+            intents=intents_for(SCENARIOS[1]), capability=capability,
+            incident_detected_at=clock() - timedelta(seconds=61),
+            config=adapter.RecoveryConfig(claim_deadline_seconds=60),
+            simulation_drill=True, clock=clock, sleeper=clock.sleep,
+        )
+    capability.simulation_only = False
+    with pytest.raises(ValueError, match="simulation-only"):
+        adapter.execute_recovery(
+            intents=intents_for(SCENARIOS[1]), capability=capability,
+            incident_detected_at=clock(),
+            config=adapter.RecoveryConfig(claim_deadline_seconds=60),
+            simulation_drill=True, clock=clock, sleeper=clock.sleep,
+        )
+
+
+def test_production_modules_expose_only_narrow_capability_and_projection_stays_inert():
     imports = set()
     calls = []
     for module in MODULES:
@@ -261,4 +488,6 @@ def test_production_modules_have_no_operational_capability_and_intents_are_inert
     source = "\n".join(module.read_text() for module in MODULES)
     assert "def main(" not in source
     assert "__main__" not in source
-    assert "would_execute=True" not in source
+    assert "def request_windows_reboot" not in source
+    assert "def execute_command" not in source
+    assert "def cancel_all" not in source
