@@ -457,7 +457,7 @@ def _fresh_post_boundary(
 ) -> bool:
     received = _utc(snapshot.heartbeat_received_at)
     tick = _utc(snapshot.last_tick_utc)
-    if received is None or tick is None or received <= boundary:
+    if received is None or tick is None or received <= boundary or tick <= boundary:
         return False
     heartbeat_age = (now - received).total_seconds()
     tick_age = (now - tick).total_seconds()
@@ -611,7 +611,11 @@ def execute_recovery(
             launched = _utc(capability.launch(scope_copy()))
         except Exception:
             launched = None
-        record("normal_launch", launched is not None, "Windows reboot deterministically unavailable")
+        record(
+            "normal_launch",
+            launched is not None,
+            "launch succeeded" if launched is not None else "launch failed: Windows reboot deterministically unavailable",
+        )
         if launched is None:
             return finish("launch_failed", containment)
         boundary = launched

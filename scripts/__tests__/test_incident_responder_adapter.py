@@ -393,6 +393,33 @@ def test_unhealthy_nt_recovery_is_visible_close_first_bounded_and_fully_verified
     assert evidence.claimed_within_seconds == 89
     assert adapter.windows_reboot_authorized() is False
     assert evidence.actions[-2].action == "readiness_verified"
+    normal_launch = next(action for action in evidence.actions if action.action == "normal_launch")
+    assert normal_launch.succeeded is True
+    assert normal_launch.detail == "launch succeeded"
+
+
+def test_failed_normal_launch_records_unavailable_reboot_fallback_constraint():
+    clock = FakeClock()
+    stopped = snapshot(clock, process_running=False, control_center_visible=False,
+                       control_center_responsive=False, broker_connected=False,
+                       account_connected=False, addon_loaded=False, copier_ready=False)
+    capability = RecoveryCapability(clock, [snapshot(clock), stopped])
+
+    def failed_launch(scope):
+        capability.calls.append(("launch", dict(scope)))
+        return None
+
+    capability.launch = failed_launch
+    evidence = adapter.execute_recovery(
+        intents=intents_for(SCENARIOS[0]), capability=capability,
+        incident_detected_at=clock(), config=adapter.RecoveryConfig(claim_deadline_seconds=90),
+        simulation_drill=True, clock=clock, sleeper=clock.sleep,
+    )
+
+    assert evidence.outcome == "launch_failed"
+    assert evidence.actions[-1].action == "normal_launch"
+    assert evidence.actions[-1].succeeded is False
+    assert evidence.actions[-1].detail == "launch failed: Windows reboot deterministically unavailable"
 
 
 def test_capability_scope_mutation_cannot_alter_later_operations_or_evidence():
@@ -474,6 +501,31 @@ def test_normal_visible_close_skips_force_but_still_requires_post_launch_heartbe
     assert "force_terminate" not in names
     # The pre-restart row cannot start stabilization; two fresh probes are required.
     assert names.count("probe") >= 5
+
+
+def test_post_boundary_heartbeat_with_pre_boundary_tick_cannot_stabilize():
+    clock = FakeClock()
+    boundary = clock()
+    mixed_boundary_snapshot = snapshot(
+        clock,
+        heartbeat_received_at=boundary + timedelta(seconds=1),
+        last_tick_utc=boundary - timedelta(seconds=1),
+    )
+    capability = RecoveryCapability(clock, [snapshot(clock), mixed_boundary_snapshot])
+    evidence = adapter.execute_recovery(
+        intents=intents_for(SCENARIOS[1]), capability=capability,
+        incident_detected_at=clock(),
+        config=adapter.RecoveryConfig(
+            claim_deadline_seconds=60, stabilization_seconds=10,
+            poll_interval_seconds=10, max_polls=3,
+        ),
+        simulation_drill=True, clock=clock, sleeper=clock.sleep,
+    )
+
+    assert mixed_boundary_snapshot.heartbeat_received_at > boundary
+    assert mixed_boundary_snapshot.last_tick_utc <= boundary
+    assert evidence.outcome == "stabilization_timeout"
+    assert not any(call[0] == "resume" for call in capability.calls)
 
 
 def test_blocking_startup_dialog_is_recorded_surfaced_and_never_resumed():
