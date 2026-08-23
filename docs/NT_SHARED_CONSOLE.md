@@ -1,6 +1,14 @@
 # Shared NinjaTrader Console Runbook
 
-This isolated control plane is not integrated with responder execution: no database, deploy, production-write, reboot, or session transfer is made by it. Existing reboot denial remains authoritative. The Database Mart VPS has a persistent virtual `console` session and no independent KVM/noVNC console. The canonical operator is `NINJATRADER-JDR\Administrator`.
+This isolated control plane is not integrated with responder execution: no database, deploy, production-write, reboot, or session transfer is made by it. The Database Mart VPS has a persistent virtual `console` session and no independent KVM/noVNC console. The canonical operator is `NINJATRADER-JDR\Administrator`.
+
+## Automated lifecycle-denial boundary
+
+The responder path converges on `evaluate_responder_authority`: the responder evaluates each canonical remediation step there, and provider-intent projection re-evaluates the same request before emitting even inert intent evidence. The shared-console lease and recorder do not dispatch actions; they only serialize UI ownership and capture evidence. Separately, `Invoke-RalphNtProvisionRequest.ps1` is a provisioning-request deny chokepoint: it rejects `restart-ninjatrader-ui` and `reconnect-tradify-ui` with a stable error and non-zero exit before selecting a child script.
+
+The responder authority contract rejects explicit Windows reboot, shutdown, logout, and session-transfer actions; explicit provider stop, start, and restart actions; and every canonical NinjaTrader close, forced-termination, or launch step. It derives provider lifecycle identity from the canonical proposal and step rather than caller prose, so relabeling one as a generic proposed step cannot bypass the denial. Opaque command aliases and shell-wrapper strings are outside the closed action enum and fail as unknown actions. The PowerShell provisioning-request guard is an independent deterministic boundary, not a claim that every Python or manual path is authority-mediated. Synthetic authority, adapter, and provisioning-contract tests are the only permitted verification—never test this boundary by operating Windows, NinjaTrader, RustDesk, a broker connection, or another provider.
+
+Emergency lifecycle intervention is human-only: an operator must use the attended break-glass procedure, independently assess market and account state, and perform any last-resort Windows or provider lifecycle action manually. The runbook intentionally provides no automation command, flag, API, or responder action for that escalation.
 
 A Tailscale ping is **not** a GUI drill. All unavailable device and session-transfer drills remain **UNVERIFIED**; do not infer them from service, ID, or network checks.
 

@@ -74,8 +74,8 @@ def preceding_step_keys(proposal, step):
     return tuple(item.idempotency_key for item in proposal.steps[:proposal.steps.index(step)])
 
 
-@pytest.mark.parametrize("scenario", SCENARIOS)
-def test_each_remediation_class_can_return_an_exact_scope_inert_decision(scenario):
+@pytest.mark.parametrize("scenario", SCENARIOS[1:])
+def test_each_approved_non_provider_remediation_class_can_return_an_exact_scope_inert_decision(scenario):
     request = request_for(scenario)
 
     decision = evaluate_responder_authority(request)
@@ -121,6 +121,12 @@ def test_recovery_step_cannot_bypass_durable_intent_checks_through_generic_actio
     ("action", "expected"),
     [
         (AuthorityAction.WINDOWS_REBOOT, DenialReason.WINDOWS_REBOOT_PROHIBITED),
+        (AuthorityAction.WINDOWS_SHUTDOWN, DenialReason.WINDOWS_SHUTDOWN_PROHIBITED),
+        (AuthorityAction.WINDOWS_LOGOUT, DenialReason.WINDOWS_LOGOUT_PROHIBITED),
+        (AuthorityAction.WINDOWS_SESSION_TRANSFER, DenialReason.WINDOWS_LOGOUT_PROHIBITED),
+        (AuthorityAction.PROVIDER_STOP, DenialReason.PROVIDER_RESTART_PROHIBITED),
+        (AuthorityAction.PROVIDER_START, DenialReason.PROVIDER_RESTART_PROHIBITED),
+        (AuthorityAction.PROVIDER_RESTART, DenialReason.PROVIDER_RESTART_PROHIBITED),
         (AuthorityAction.NEW_EXPOSURE, DenialReason.NEW_EXPOSURE_PROHIBITED),
         (AuthorityAction.COMMERCIAL_TRANSACTION, DenialReason.COMMERCIAL_TRANSACTION_PROHIBITED),
         (AuthorityAction.EXTERNAL_SUPPORT_SUBMISSION, DenialReason.EXTERNAL_SUPPORT_SUBMISSION_PROHIBITED),
@@ -132,6 +138,49 @@ def test_catastrophic_action_categories_are_always_denied(action, expected):
 
     assert decision.would_authorize is False
     assert decision.denial_reason is expected
+
+
+@pytest.mark.parametrize(
+    "step_kind",
+    [StepKind.VISIBLE_CLOSE, StepKind.BOUNDED_FORCED_TERMINATION, StepKind.NORMAL_LAUNCH],
+)
+def test_canonical_ninjatrader_lifecycle_steps_are_denied_independent_of_generic_action(step_kind):
+    proposal = proposal_for(SCENARIOS[0])
+    step = next(item for item in proposal.steps if item.kind is step_kind)
+    decision = evaluate_responder_authority(request_for(
+        SCENARIOS[0],
+        step_kind=step_kind,
+        action=AuthorityAction.PROPOSED_STEP,
+        completed=preceding_step_keys(proposal, step),
+    ))
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is DenialReason.PROVIDER_RESTART_PROHIBITED
+
+
+@pytest.mark.parametrize(
+    "alias_or_wrapper",
+    [
+        "reboot",
+        "shutdown /r /t 0",
+        "Restart-Computer",
+        "Stop-Computer",
+        "logoff",
+        "tscon 1 /dest:console",
+        "powershell.exe -Command Restart-Computer",
+        "cmd.exe /c shutdown.exe /s /t 0",
+        "ssh nt-windows powershell -Command Restart-Computer",
+        "Restart-Service NinjaTrader",
+        "Stop-Process -Name NinjaTrader",
+        "Start-Process NinjaTrader.exe",
+        "restart_ninjatrader",
+    ],
+)
+def test_command_aliases_and_shell_wrappers_cannot_bypass_the_closed_action_contract(alias_or_wrapper):
+    decision = evaluate_responder_authority(request_for(action=alias_or_wrapper))
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is DenialReason.UNKNOWN_ACTION
 
 
 def test_disabling_monitoring_for_an_open_position_is_denied():
@@ -183,7 +232,6 @@ def test_completed_destructive_step_is_denied_as_duplicate():
 @pytest.mark.parametrize(
     ("scenario", "step_kind", "action", "requested_quantity", "durable_intent"),
     [
-        (SCENARIOS[0], StepKind.NORMAL_LAUNCH, AuthorityAction.PROPOSED_STEP, None, None),
         (SCENARIOS[1], StepKind.SCOPED_RESUME, AuthorityAction.PROPOSED_STEP, None, None),
         (SCENARIOS[2], StepKind.BOUNDED_REPAIR, AuthorityAction.PROPOSED_STEP, None, None),
         (

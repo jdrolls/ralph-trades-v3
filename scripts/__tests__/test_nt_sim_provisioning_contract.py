@@ -49,6 +49,48 @@ def test_ui_inspector_is_interactive_and_read_only():
     assert "Invoke" not in INSPECTOR
 
 
+def test_request_dispatcher_denies_provider_lifecycle_modes_before_child_dispatch():
+    denied_modes = ("restart-ninjatrader-ui", "reconnect-tradify-ui")
+
+    assert "$deniedLifecycleModes" in TASK_WRAPPER
+    assert "DENIED: automated provider lifecycle requests are not permitted." in TASK_WRAPPER
+    assert "[Console]::Error.WriteLine($denialMessage)" in TASK_WRAPPER
+    assert "exit 2" in TASK_WRAPPER
+    first_child_dispatch = min(
+        TASK_WRAPPER.index(dispatch) for dispatch in ("& powershell.exe", "cmd.exe /c")
+    )
+    assert TASK_WRAPPER.index("$deniedLifecycleModes") < first_child_dispatch
+    for mode in denied_modes:
+        assert TASK_WRAPPER.count(mode) == 1
+    assert "restart_ninjatrader_ui.py" not in TASK_WRAPPER
+    assert "reconnect_tradify_ui.py" not in TASK_WRAPPER
+
+
+def test_request_dispatcher_retains_non_lifecycle_inspection_and_provisioning_modes():
+    preserved_modes = (
+        "inspect",
+        "inspect-context",
+        "inspect-dialog",
+        "recover-dialog",
+        "lookup-account",
+        "enumerate-accounts",
+        "probe-account-grid",
+        "pywinauto-probe",
+        "pywinauto-provision",
+        "ahk-menu-probe",
+        "ahk-select-add-probe",
+        "open-accounts-context",
+        "create-from-open-menu",
+        "complete-open-account-dialog",
+        "dismiss-reconnect-notice",
+        "capture-desktop",
+        "probe-connections-menu",
+    )
+
+    for mode in preserved_modes:
+        assert TASK_WRAPPER.count(f"'{mode}'") == 1
+
+
 def test_defaults_are_deliberately_explicit_and_empty_until_operator_approval():
     assert json.loads((ROOT / "simulation-defaults.json").read_text()) == {"settings": {}}
 

@@ -10,6 +10,13 @@ try {
     if (-not (Test-Path -LiteralPath $requestPath)) { throw "No provisioning request at $requestPath" }
     $request = Get-Content -LiteralPath $requestPath -Raw | ConvertFrom-Json
     $modeProperty = $request.PSObject.Properties['mode']
+    $deniedLifecycleModes = @('restart-ninjatrader-ui', 'reconnect-tradify-ui')
+    if ($modeProperty -and $deniedLifecycleModes -contains $modeProperty.Value) {
+        $denialMessage = 'DENIED: automated provider lifecycle requests are not permitted.'
+        "[$(Get-Date -Format o)] $denialMessage" | Add-Content -LiteralPath $logPath -Encoding UTF8
+        [Console]::Error.WriteLine($denialMessage)
+        exit 2
+    }
     if ($modeProperty -and $modeProperty.Value -eq 'inspect') {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDirectory 'Inspect-NinjaTraderUi.ps1') *>> $logPath
         exit $LASTEXITCODE
@@ -96,11 +103,6 @@ try {
         cmd.exe /c "`"$python`" `"$(Join-Path $InstallDirectory 'dismiss_nt_notice.py')`" >> `"$logPath`" 2>&1"
         exit $LASTEXITCODE
     }
-    if ($modeProperty -and $modeProperty.Value -eq 'restart-ninjatrader-ui') {
-        $python = 'C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe'
-        cmd.exe /c "`"$python`" `"$(Join-Path $InstallDirectory 'restart_ninjatrader_ui.py')`" >> `"$logPath`" 2>&1"
-        exit $LASTEXITCODE
-    }
     if ($modeProperty -and $modeProperty.Value -eq 'capture-desktop') {
         $python = 'C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe'
         cmd.exe /c "`"$python`" `"$(Join-Path $InstallDirectory 'capture_nt_desktop.py')`" >> `"$logPath`" 2>&1"
@@ -110,12 +112,6 @@ try {
         $python = 'C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe'
         $nt = Get-Process NinjaTrader -ErrorAction Stop | Select-Object -First 1
         cmd.exe /c "`"$python`" `"$(Join-Path $InstallDirectory 'probe_nt_connections_menu.py')`" $($nt.Id) >> `"$logPath`" 2>&1"
-        exit $LASTEXITCODE
-    }
-    if ($modeProperty -and $modeProperty.Value -eq 'reconnect-tradify-ui') {
-        $python = 'C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe'
-        $nt = Get-Process NinjaTrader -ErrorAction Stop | Select-Object -First 1
-        cmd.exe /c "`"$python`" `"$(Join-Path $InstallDirectory 'reconnect_tradify_ui.py')`" $($nt.Id) >> `"$logPath`" 2>&1"
         exit $LASTEXITCODE
     }
     foreach ($field in @('from', 'to', 'batch_size', 'dry_run')) {
