@@ -2,6 +2,7 @@ import hashlib,hmac,json,math,os,pathlib,re,subprocess,sys,threading,time,xml.et
 import pytest
 sys.path.insert(0,str(pathlib.Path(__file__).parents[1]/"ninjatrader-console"))
 import nt_ui_lease
+import record_computer_use
 from nt_ui_lease import LeaseStore,LeaseError,FREE,AGENT_OWNED,HUMAN_OWNED
 from record_computer_use import ComputerUseRecorder,RecordingError,RETENTION_DAYS
 class Probe:
@@ -18,14 +19,14 @@ class Handle:
  def is_alive(self): return self.alive
  def stop(self): self.stopped=True; self.alive=False
 class Capture:
- def __init__(self,create=True,alive=True,payload=b"capture"): self.create,self.alive,self.payload,self.calls=create,alive,payload,[]
+ def __init__(self,create=True,alive=True,payload=b"capture"): self.create,self.alive,self.payload,self.calls,self.handles=create,alive,payload,[],[]
  def start(self,path):
   self.calls.append("start")
   if self.create:path.write_bytes(self.payload)
-  return Handle(self.alive)
+  handle=Handle(self.alive);self.handles.append(handle);return handle
 def store(path,p=None,clock=None): return LeaseStore(path,p or Probe(),stale_seconds=10,clock=clock or time.time)
 def active(tmp,c=None):
- p=Probe(); lease=store(tmp/"lease",p); lease.acquire(); return ComputerUseRecorder(tmp/"evidence",lease,c or Capture(),[r"token=",r"password"],clock=lambda:1000),lease,p
+ p=Probe(); lease=store(tmp/"lease",p); return ComputerUseRecorder(tmp/"evidence",lease,c or Capture(),[r"token=",r"password"],clock=lambda:1000),lease,p
 def artifacts(tmp,bad=False):
  tmp.mkdir(parents=True,exist_ok=True); out={}
  for key in ("metadata","logs","ocr_text"):
@@ -188,7 +189,7 @@ def test_runbook_uses_client_side_normal_and_forced_relay_same_session_drills():
  assert "Install-RalphRustDeskRelay.sh --mode forced-relay" not in required_drills
  assert "do not mutate or restart the relay server for this drill" in required_drills
 
-def test_runbook_current_state_records_passed_1615_gates_and_unverified_followups():
+def test_runbook_current_state_records_passed_1615_gates_and_1632_synthetic_coverage():
  root=pathlib.Path(__file__).parents[2]
  text=(root/"docs/NT_SHARED_CONSOLE.md").read_text(encoding="utf-8")
  current=text[text.index("Current state:"):text.index("## Rollback")]
@@ -204,8 +205,9 @@ def test_runbook_current_state_records_passed_1615_gates_and_unverified_followup
   "passed #1615 transport gates",
  ):
   assert evidence in current
- for remaining in ("iPhone direct (#1630)","human-takeover/lease behavior","RDP recovery (#1631)","recording/scrub drills (#1632)"):
+ for remaining in ("iPhone direct (#1630)","human-takeover/lease behavior","RDP recovery (#1631)"):
   assert remaining in current
+ assert "The #1632 integration is covered by a synthetic, non-secret session drill" in current
  assert "remain explicitly **UNVERIFIED**" in current
 
 def test_windows_installer_reconciles_partial_vps_power_before_registering_task():
@@ -760,30 +762,103 @@ def test_recorder_requires_valid_compiled_secret_detectors(tmp_path):
   with pytest.raises(RecordingError):ComputerUseRecorder(tmp_path/str(len(str(patterns))),lease,Capture(),patterns)
  recorder=ComputerUseRecorder(tmp_path/"valid",lease,Capture(),[r"token=abc"])
  assert len(recorder.patterns)==1 and recorder.patterns[0].search("TOKEN=ABC")
-def test_capture_negative_start_health_empty_and_assert_safe(tmp_path):
- lease=store(tmp_path/"none",Probe())
- with pytest.raises(RecordingError):ComputerUseRecorder(tmp_path/"x",lease,Capture()).start("i","s")
+def test_mandatory_session_blocks_lifecycle_bypass_and_unsafe_actions(tmp_path):
+ source=pathlib.Path(nt_ui_lease.__file__).read_text()
+ cli_choices=source[source.index('parser.add_argument("command"'):source.index('parser.add_argument("--interval"')]
+ assert "agent-acquire" not in cli_choices and '"heartbeat"' not in cli_choices and '"release"' not in cli_choices
+ r,_,_=active(tmp_path/"bypass")
+ for operation in (lambda:r.start("i","s"),lambda:r.assert_safe({}),lambda:r.finalize({})):
+  with pytest.raises(RecordingError,match="mandatory Computer Use session broker required"):operation()
+ actions=[];r,_,p=active(tmp_path/"action")
+ with pytest.raises(RecordingError):
+  with r.session("i","action",artifacts(tmp_path/"action-artifacts"),True,heartbeat_interval=.05) as session:
+   assert r.capture_backend.calls==["start"]
+   session.action(lambda:actions.append("safe"))
+   p.human=True
+   session.action(lambda:actions.append("unsafe"))
+ assert actions==["safe"]
+ evidence=json.loads((r.root/"action.evidence.json").read_text())
+ assert evidence["scrub_verdict"]=="not_clean"
+
+def test_capture_negative_start_health_empty_and_bounded_heartbeat(tmp_path):
  for c in (Capture(False),Capture(alive=False)):
   r,_,_=active(tmp_path/str(id(c)),c)
-  with pytest.raises(RecordingError):r.start("i","s")
- r,_,_=active(tmp_path/"empty",Capture(payload=b"")); session=r.start("i","s")
- with pytest.raises(RecordingError):r.finalize(session,artifacts(tmp_path/"empty"),True)
- r,lease,p=active(tmp_path/"safe"); session=r.start("i","s"); assert r.assert_safe(session)["state"]==AGENT_OWNED
- p.human=True
- with pytest.raises(RecordingError):r.assert_safe(session)
- r,lease,_=active(tmp_path/"generation");session=r.start("i","s"); lease.release(session["lease_generation"]); lease.acquire()
- with pytest.raises(RecordingError):r.assert_safe(session)
- r,_,_=active(tmp_path/"dead");session=r.start("i","s");session["handle"].alive=False
- with pytest.raises(RecordingError):r.assert_safe(session)
+  with pytest.raises(RecordingError):
+   with r.session("i","s",artifacts(tmp_path/("artifacts-"+str(id(c)))),True,heartbeat_interval=.05):pass
+ r,_,_=active(tmp_path/"empty",Capture(payload=b""))
+ with pytest.raises(RecordingError):
+  with r.session("i","empty",artifacts(tmp_path/"empty-artifacts"),True,heartbeat_interval=.05):pass
+ r,lease,_=active(tmp_path/"heartbeat");calls=[];heartbeat=lease.heartbeat
+ def counted(generation):calls.append(generation);return heartbeat(generation)
+ lease.heartbeat=counted
+ with r.session("i","heartbeat",artifacts(tmp_path/"heartbeat-artifacts"),True,heartbeat_interval=.05):time.sleep(.13)
+ assert len(calls)>=2
+ r,_,_=active(tmp_path/"dead");capture=r.capture_backend
+ with pytest.raises(RecordingError):
+  with r.session("i","dead",artifacts(tmp_path/"dead-artifacts"),True,heartbeat_interval=.05) as session:
+   capture.handles[-1].alive=False
+   session.action(lambda:pytest.fail("dead capture allowed UI action"))
 def test_recording_scrub_evidence_and_retention_recordings(tmp_path):
- r,_,_=active(tmp_path); session=r.start("incident","session"); assert r.capture_backend.calls==["start"]
- clean=r.finalize(session,artifacts(tmp_path),True); assert clean["scrub_verdict"]=="clean" and len(clean["recording_sha256"])==64
+ r,_,_=active(tmp_path); session=r.session("incident","session",artifacts(tmp_path),True,heartbeat_interval=.05);session.__enter__();assert session.action(lambda:"synthetic-ui-action")=="synthetic-ui-action"
+ clean=session.finish(); assert clean["scrub_verdict"]=="clean" and len(clean["recording_sha256"])==64
  key=(r.root/"evidence-hmac.key").read_bytes(); changed=dict(clean); sig=changed.pop("evidence_hmac_sha256");changed["host"]="changed";assert not hmac.compare_digest(sig,hmac.new(key,json.dumps(changed,sort_keys=True,separators=(",",":")).encode(),hashlib.sha256).hexdigest())
  r,_,_=active(tmp_path/"bad")
- with pytest.raises(RecordingError) as error:r.finalize(r.start("i","bad"),artifacts(tmp_path/"bad",True),True)
+ with pytest.raises(RecordingError) as error:
+  with r.session("i","bad",artifacts(tmp_path/"bad-artifacts",True),True,heartbeat_interval=.05):pass
  assert error.value.evidence["scrub_verdict"]=="not_clean" and (r.root/"bad.evidence.json").exists()
  r,_,_=active(tmp_path/"missing")
- with pytest.raises(RecordingError):r.finalize(r.start("i","m"),{},False)
+ with pytest.raises(RecordingError):
+  with r.session("i","m",{},False,heartbeat_interval=.05):pass
+ r,_,_=active(tmp_path/"empty-coverage");empty=artifacts(tmp_path/"empty-coverage-artifacts");empty["ocr_text"][0].write_text("")
+ with pytest.raises(RecordingError) as empty_error:
+  with r.session("i","empty-coverage",empty,True,heartbeat_interval=.05):pass
+ assert empty_error.value.evidence["scrub_verdict"]=="not_clean"
  old=r.recordings/"old.capture";old.write_text("x");os.utime(old,(0,0)); boundary=r.recordings/"boundary.capture";boundary.write_text("x");os.utime(boundary,(1,1))
  outside=tmp_path/"outside";outside.write_text("keep");link=r.recordings/"link";link.symlink_to(outside)
  removed=r.prune(now=RETENTION_DAYS*86400+1);assert "recordings/old.capture" in removed and boundary.exists() and outside.exists() and link.exists()
+
+def test_with_session_exposes_written_clean_and_not_clean_evidence(tmp_path):
+ r,_,_=active(tmp_path/"clean")
+ with r.session("incident","clean",artifacts(tmp_path/"clean-artifacts"),True,heartbeat_interval=.05) as session:
+  assert session.action(lambda:"synthetic-ui-action")=="synthetic-ui-action"
+ assert session.evidence["scrub_verdict"]=="clean" and len(session.evidence["recording_sha256"])==64
+ assert len(session.evidence["evidence_hmac_sha256"])==64 and "evidence-hmac.key" not in session.evidence
+ r,_,_=active(tmp_path/"not-clean")
+ session=r.session("incident","not-clean",artifacts(tmp_path/"not-clean-artifacts",True),True,heartbeat_interval=.05)
+ with pytest.raises(RecordingError) as error:
+  with session: pass
+ assert session.evidence is error.value.evidence and session.evidence["scrub_verdict"]=="not_clean"
+ assert len(session.evidence["recording_sha256"])==64 and len(session.evidence["evidence_hmac_sha256"])==64 and "evidence-hmac.key" not in session.evidence
+
+def test_heartbeat_start_failure_stops_capture_and_releases_lease(tmp_path,monkeypatch):
+ class StartFailsThread:
+  def __init__(self,*args,**kwargs): pass
+  def start(self): raise RuntimeError("synthetic thread start failure")
+ monkeypatch.setattr(record_computer_use.threading,"Thread",StartFailsThread)
+ r,lease,_=active(tmp_path)
+ session=r.session("incident","thread-start",artifacts(tmp_path/"artifacts"),True,heartbeat_interval=.05)
+ with pytest.raises(RuntimeError,match="synthetic thread start failure"): session.__enter__()
+ assert r.capture_backend.handles[-1].stopped and lease.status()["state"]==FREE
+
+def test_finish_skips_unstarted_join_and_finalizes_after_join_failure(tmp_path,monkeypatch):
+ class SyntheticThread:
+  def __init__(self,*args,**kwargs): self.started=False; self.join_calls=0
+  def start(self): self.started=True
+  def join(self,timeout):
+   self.join_calls+=1
+   if self.started: raise RuntimeError("synthetic join failure")
+   pytest.fail("finish joined an unstarted heartbeat")
+  def is_alive(self): return False
+ monkeypatch.setattr(record_computer_use.threading,"Thread",SyntheticThread)
+ r,lease,_=active(tmp_path)
+ session=r.session("incident","join-failure",artifacts(tmp_path/"artifacts"),True,heartbeat_interval=.05)
+ with pytest.raises(RecordingError) as error:
+  with session: pass
+ assert session._thread.join_calls==1 and session.evidence is error.value.evidence
+ assert session.evidence["scrub_verdict"]=="not_clean" and lease.status()["state"]==FREE
+ # A session with a constructed-but-unstarted heartbeat must finalize without
+ # calling join, preserving the same cleanup guarantee.
+ r,lease,_=active(tmp_path/"unstarted")
+ session=r.session("incident","unstarted",artifacts(tmp_path/"unstarted-artifacts"),True,heartbeat_interval=.05)
+ session.__enter__(); session._thread_started=False
+ assert session.finish()["scrub_verdict"]=="clean" and session._thread.join_calls==0 and lease.status()["state"]==FREE

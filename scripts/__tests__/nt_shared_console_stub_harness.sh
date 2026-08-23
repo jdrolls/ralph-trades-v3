@@ -392,4 +392,5 @@ PY
   if [ -e "$installer_log" ]; then echo "invalid READY fixture $fixture_name invoked the installer stub" >&2; exit 1; fi
  done
 fi
+python3 -m pytest "$repo/scripts/__tests__/test_nt_shared_console.py" -q
 echo 'stub harness passed: dry/non-dry relay render, failure stubs, and recovery static/behavioral seams caused no live actions'

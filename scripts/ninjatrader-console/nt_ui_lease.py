@@ -204,14 +204,17 @@ class LeaseStore:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(); parser.add_argument("--root", default=str(DEFAULT_ROOT))
-    parser.add_argument("command", choices=["status", "agent-acquire", "heartbeat", "release", "monitor-once", "monitor", "rdp-suspend", "recover-ready"])
-    parser.add_argument("--generation", type=int); parser.add_argument("--owner", default="agent"); parser.add_argument("--interval", type=float, default=0.1)
+    # Agent ownership is intentionally unavailable over this standalone CLI.
+    # The mandatory recording broker acquires, heartbeats, and releases in one
+    # process so a caller cannot obtain an automation lease without capture.
+    parser.add_argument("command", choices=["status", "monitor-once", "monitor", "rdp-suspend", "recover-ready"])
+    parser.add_argument("--interval", type=float, default=0.1)
     args = parser.parse_args(argv); store = LeaseStore(args.root)
     try:
         if args.command == "monitor":
             if not math.isfinite(args.interval) or not 0.05 <= args.interval <= 60: raise LeaseError("monitor interval must be 0.05..60 seconds")
             while True: store.status(); time.sleep(args.interval)
-        methods = {"status": store.status, "monitor-once": store.status, "agent-acquire": lambda: store.acquire(args.owner), "heartbeat": lambda: store.heartbeat(args.generation), "release": lambda: store.release(args.generation), "rdp-suspend": store.rdp_suspend, "recover-ready": store.recover_ready}
+        methods = {"status": store.status, "monitor-once": store.status, "rdp-suspend": store.rdp_suspend, "recover-ready": store.recover_ready}
         print(json.dumps(methods[args.command](), sort_keys=True)); return 0
     except (LeaseError, TypeError, ValueError) as exc:
         print("ERROR: " + str(exc), file=sys.stderr); return 2
