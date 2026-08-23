@@ -116,6 +116,21 @@ with LeaseStore(root)._locked():
  assert all(process.returncode == 0 for process in processes),results
  assert marker.read_text(encoding="utf-8").splitlines()==["start","end","start","end"]
 
+@pytest.mark.skipif(os.name != "nt",reason="Windows junction attributes are required")
+def test_windows_reparse_roots_are_rejected_without_target_mutation(tmp_path):
+ def junction(link,target):
+  result=subprocess.run(["cmd.exe","/d","/c",f'mklink /J "{link}" "{target}"'],capture_output=True,text=True)
+  assert result.returncode==0,result.stderr
+ lease_target=tmp_path/"lease-target"; lease_target.mkdir(); lease_root=tmp_path/"lease-root"; junction(lease_root,lease_target)
+ with pytest.raises(LeaseError): store(lease_root,Probe()).status()
+ assert not (lease_target/"ui-lease.lock").exists() and not (lease_target/"ui-lease.json").exists()
+ evidence_target=tmp_path/"evidence-target"; evidence_target.mkdir(); evidence_root=tmp_path/"evidence-root"; junction(evidence_root,evidence_target)
+ with pytest.raises(RecordingError): ComputerUseRecorder(evidence_root,object(),Capture(),[r"token="])
+ assert not (evidence_target/"recordings").exists() and not (evidence_target/"evidence-hmac.key").exists()
+ recordings_target=tmp_path/"recordings-target"; recordings_target.mkdir(); evidence_root=tmp_path/"evidence-real"; evidence_root.mkdir(); junction(evidence_root/"recordings",recordings_target)
+ with pytest.raises(RecordingError): ComputerUseRecorder(evidence_root,object(),Capture(),[r"token="])
+ assert not any(recordings_target.iterdir())
+
 def test_vps_virtual_console_topology_is_explicit_and_has_no_legacy_wording():
  root=pathlib.Path(__file__).parents[2]
  artifacts=[root/"docs/NT_SHARED_CONSOLE.md",root/"scripts/ninjatrader-console/nt_ui_lease.py",root/"scripts/ninjatrader-console/Install-RalphSharedConsole.ps1"]

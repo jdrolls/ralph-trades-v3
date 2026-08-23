@@ -2,7 +2,7 @@
 """Fail-closed Computer Use capture controller with tamper-evident evidence."""
 import contextlib, hashlib, hmac, json, os, pathlib, re, secrets, socket, tempfile, time
 from datetime import datetime, timezone
-from nt_ui_lease import AGENT_OWNED
+from nt_ui_lease import AGENT_OWNED, _windows_reparse_point
 RETENTION_DAYS = 90
 class RecordingError(RuntimeError):
     def __init__(self, message, evidence=None): super().__init__(message); self.evidence = evidence
@@ -36,10 +36,13 @@ class ComputerUseRecorder:
     def __init__(self, root, lease, capture_backend, secret_patterns=(), clock=time.time):
         self.patterns=_compile_secret_patterns(secret_patterns)
         self.root,self.lease,self.capture_backend=pathlib.Path(root),lease,capture_backend; self.clock=clock
+        if _windows_reparse_point(self.root): raise RecordingError("evidence root must not be a Windows reparse point")
         self.root.mkdir(parents=True,exist_ok=True)
-        if self.root.is_symlink() or not self.root.is_dir(): raise RecordingError("evidence root must be a real directory")
-        self.recordings=self.root/"recordings"; self.recordings.mkdir(exist_ok=True)
-        if self.recordings.is_symlink() or not self.recordings.is_dir(): raise RecordingError("recordings root must be a real directory")
+        if _windows_reparse_point(self.root) or self.root.is_symlink() or not self.root.is_dir(): raise RecordingError("evidence root must be a real directory")
+        self.recordings=self.root/"recordings"
+        if _windows_reparse_point(self.recordings): raise RecordingError("recordings root must not be a Windows reparse point")
+        self.recordings.mkdir(exist_ok=True)
+        if _windows_reparse_point(self.recordings) or self.recordings.is_symlink() or not self.recordings.is_dir(): raise RecordingError("recordings root must be a real directory")
     def _key(self):
         path=self.root/"evidence-hmac.key"
         if path.exists():

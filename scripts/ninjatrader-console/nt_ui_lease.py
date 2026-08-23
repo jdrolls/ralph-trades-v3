@@ -20,6 +20,16 @@ OWNER_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 class ProbeError(RuntimeError): pass
 class LeaseError(RuntimeError): pass
 
+
+def _windows_reparse_point(path):
+    """Return whether an existing Windows path is a reparse point without following it."""
+    if os.name != "nt": return False
+    try: attributes = os.lstat(path).st_file_attributes
+    except FileNotFoundError: return False
+    except OSError as exc: raise LeaseError("cannot inspect Windows lease root") from exc
+    return bool(attributes & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+
+
 class WindowsProbe:
     """Win32/WTS boundary; this monitor must run in the active VPS virtual console session."""
     def human_input_fresh(self, seconds=2):
@@ -94,9 +104,14 @@ class LeaseStore:
         fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         return os.fdopen(fd, "r+b")
 
+    def _assert_real_root(self):
+        if _windows_reparse_point(self.root): raise LeaseError("lease root must not be a Windows reparse point")
+
     @contextlib.contextmanager
     def _locked(self):
+        self._assert_real_root()
         self.root.mkdir(parents=True, exist_ok=True)
+        self._assert_real_root()
         with self._open_lock_file() as handle:
             if os.name == "nt":
                 import msvcrt

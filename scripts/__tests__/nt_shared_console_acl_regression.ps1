@@ -104,6 +104,10 @@ try {
   if($aclSource -notmatch 'Get-ChildItem -LiteralPath \$Directory -Force -ErrorAction Stop' -or $aclSource -notmatch '\[System\.IO\.FileAttributes\]::ReparsePoint' -or $aclSource -notmatch 'Set-RustDeskHardenedAcl -Path \$file\.FullName -IsDirectory \$false') { throw 'installer does not enumerate and harden every safe direct configuration child' }
   Invoke-Expression $directorySource
   Invoke-Expression $aclSource
+  $sharedConsoleStart=$source.IndexOf('function Test-RustDeskHardenedFileAcl')
+  $sharedConsoleEnd=$source.IndexOf('function Restore-RustDeskConfig')
+  if($sharedConsoleStart -lt 0 -or $sharedConsoleEnd -le $sharedConsoleStart) { throw 'could not locate the hardened shared-console ACL seam' }
+  Invoke-Expression ($source.Substring($sharedConsoleStart,$sharedConsoleEnd-$sharedConsoleStart))
 
   $system=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
   $administrators=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
@@ -143,7 +147,65 @@ try {
   } finally {
     if(Test-Path -LiteralPath $fixtureDirectory){ Remove-Item -LiteralPath $fixtureDirectory -Recurse -Force -ErrorAction SilentlyContinue }
   }
-  [Console]::Out.WriteLine('PASS: hardened RustDesk ACL is SYSTEM-owned, protected, canonical, and two-principal')
+  # The ProgramData lease/evidence root is consumed by the elevated monitor.
+  # These fixtures prove that it is normalized without losing regular runtime
+  # data, while junctions are rejected before their targets are touched.
+  function Assert-SharedConsoleDirectoryAcl([string]$Path,[string]$Description) {
+    if(-not (Test-RalphSharedConsoleHardenedDirectoryAcl -Path $Path -Description $Description)) { throw "SharedConsoleDirectoryAclInvalid:$Description" }
+  }
+  function New-TestJunction([string]$Path,[string]$Target) {
+    $output=@(& cmd.exe /d /c "mklink /J `"$Path`" `"$Target`"" 2>&1)
+    if($LASTEXITCODE -ne 0) { throw 'JunctionFixtureCreateFailed' }
+  }
+  $sharedFixture=Join-Path ([System.IO.Path]::GetTempPath()) ('ralph-shared-console-acl-' + [guid]::NewGuid().ToString('N'))
+  try {
+    [System.IO.Directory]::CreateDirectory($sharedFixture) | Out-Null
+    $sharedRoot=Join-Path $sharedFixture 'RalphSharedConsole'
+    Initialize-RalphSharedConsoleDirectory -Path $sharedRoot -Description 'shared console fresh root' -AllowedDirectoryName 'recordings'
+    $sharedRecordings=Join-Path $sharedRoot 'recordings'
+    Initialize-RalphSharedConsoleDirectory -Path $sharedRecordings -Description 'shared console fresh recordings'
+    Assert-SharedConsoleDirectoryAcl -Path $sharedRoot -Description 'shared console fresh root'
+    Assert-SharedConsoleDirectoryAcl -Path $sharedRecordings -Description 'shared console fresh recordings'
+
+    $leaseFile=Join-Path $sharedRoot 'ui-lease.json'; $captureFile=Join-Path $sharedRecordings 'existing.capture'
+    [System.IO.File]::WriteAllText($leaseFile,'lease-data'); [System.IO.File]::WriteAllText($captureFile,'recording-data')
+    $weakAcl=[System.Security.AccessControl.DirectorySecurity]::new()
+    $currentSid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $weakAcl.SetOwner($currentSid); $weakAcl.SetAccessRuleProtection($true,$false)
+    $weakAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($currentSid,[System.Security.AccessControl.FileSystemRights]::FullControl,[System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow))
+    Set-Acl -LiteralPath $sharedRoot -AclObject $weakAcl -ErrorAction Stop
+    Initialize-RalphSharedConsoleDirectory -Path $sharedRoot -Description 'shared console normalized root' -AllowedDirectoryName 'recordings'
+    Initialize-RalphSharedConsoleDirectory -Path $sharedRecordings -Description 'shared console normalized recordings'
+    Assert-SharedConsoleDirectoryAcl -Path $sharedRoot -Description 'shared console normalized root'
+    Assert-SharedConsoleDirectoryAcl -Path $sharedRecordings -Description 'shared console normalized recordings'
+    if([System.IO.File]::ReadAllText($leaseFile) -cne 'lease-data' -or [System.IO.File]::ReadAllText($captureFile) -cne 'recording-data'){ throw 'SharedConsoleExistingDataWasNotPreserved' }
+    if(-not (Test-RustDeskHardenedFileAcl -Path $leaseFile) -or -not (Test-RustDeskHardenedFileAcl -Path $captureFile)){ throw 'SharedConsoleExistingFileAclWasNotNormalized' }
+
+    $rootTarget=Join-Path $sharedFixture 'root-target'; [System.IO.Directory]::CreateDirectory($rootTarget) | Out-Null
+    $rootTargetMarker=Join-Path $rootTarget 'marker'; [System.IO.File]::WriteAllText($rootTargetMarker,'unchanged')
+    $rootTargetSddl=(Get-Acl -LiteralPath $rootTarget).Sddl; $rootJunction=Join-Path $sharedFixture 'root-junction'; New-TestJunction -Path $rootJunction -Target $rootTarget
+    $rootRejected=$false
+    try { Initialize-RalphSharedConsoleDirectory -Path $rootJunction -Description 'shared console junction root' -AllowedDirectoryName 'recordings' } catch { $rootRejected=$true }
+    if(-not $rootRejected){ throw 'SharedConsoleRootJunctionWasAccepted' }
+    if((Get-Acl -LiteralPath $rootTarget).Sddl -cne $rootTargetSddl -or [System.IO.File]::ReadAllText($rootTargetMarker) -cne 'unchanged'){ throw 'SharedConsoleRootJunctionTargetMutated' }
+
+    $recordingRoot=Join-Path $sharedFixture 'recording-root'; [System.IO.Directory]::CreateDirectory($recordingRoot) | Out-Null
+    $recordingTarget=Join-Path $sharedFixture 'recording-target'; [System.IO.Directory]::CreateDirectory($recordingTarget) | Out-Null
+    $recordingTargetMarker=Join-Path $recordingTarget 'marker'; [System.IO.File]::WriteAllText($recordingTargetMarker,'unchanged')
+    $recordingTargetSddl=(Get-Acl -LiteralPath $recordingTarget).Sddl; New-TestJunction -Path (Join-Path $recordingRoot 'recordings') -Target $recordingTarget
+    $recordingRejected=$false
+    try { Initialize-RalphSharedConsoleDirectory -Path $recordingRoot -Description 'shared console recording junction root' -AllowedDirectoryName 'recordings' } catch { $recordingRejected=$true }
+    if(-not $recordingRejected){ throw 'SharedConsoleRecordingsJunctionWasAccepted' }
+    if((Get-Acl -LiteralPath $recordingTarget).Sddl -cne $recordingTargetSddl -or [System.IO.File]::ReadAllText($recordingTargetMarker) -cne 'unchanged'){ throw 'SharedConsoleRecordingsJunctionTargetMutated' }
+
+    $rootSetup=$source.IndexOf("Initialize-RalphSharedConsoleDirectory -Path `$Root -Description 'RalphSharedConsole root'")
+    $recordingsSetup=$source.IndexOf("Initialize-RalphSharedConsoleDirectory -Path `$recordingsRoot -Description 'RalphSharedConsole recordings directory'")
+    $taskRegistration=$source.IndexOf("Register-ScheduledTask -TaskName 'RalphSharedConsoleLeaseMonitor'")
+    if($rootSetup -lt 0 -or $recordingsSetup -le $rootSetup -or $taskRegistration -le $recordingsSetup -or $source -match 'icacls\s+\$Root'){ throw 'SharedConsoleRootRecordingsOrderingOrLegacyAclInvalid' }
+  } finally {
+    if(Test-Path -LiteralPath $sharedFixture){ Remove-Item -LiteralPath $sharedFixture -Recurse -Force -ErrorAction SilentlyContinue }
+  }
+  [Console]::Out.WriteLine('PASS: hardened RustDesk and shared-console ACLs are SYSTEM-owned, protected, canonical, and two-principal')
 } catch {
   if(Test-AclSupportException $_.Exception) { Skip-AclRegression $_.Exception.GetType().Name }
   throw

@@ -235,6 +235,54 @@ function Test-RustDeskHardenedFileAcl([string]$Path) {
   }
   return $seen.Count -eq 2
 }
+function Test-RalphSharedConsoleHardenedDirectoryAcl([string]$Path,[string]$Description) {
+  Assert-NonReparseDirectory -Path $Path -Description $Description
+  $acl=Get-Acl -LiteralPath $Path -ErrorAction Stop
+  $system=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+  if($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -cne $system.Value -or -not $acl.AreAccessRulesProtected -or -not $acl.AreAccessRulesCanonical){ return $false }
+  $rules=@($acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]))
+  if($rules.Count -ne 2){ return $false }
+  $expectedInheritance=[System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+  $seen=@{}
+  foreach($rule in $rules){
+    if($rule.IsInherited -or $rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or $rule.FileSystemRights -ne [System.Security.AccessControl.FileSystemRights]::FullControl -or $rule.InheritanceFlags -ne $expectedInheritance -or $rule.PropagationFlags -ne [System.Security.AccessControl.PropagationFlags]::None -or $rule.IdentityReference -isnot [System.Security.Principal.SecurityIdentifier] -or $rule.IdentityReference.Value -notin @('S-1-5-18','S-1-5-32-544') -or $seen.ContainsKey($rule.IdentityReference.Value)){ return $false }
+    $seen[$rule.IdentityReference.Value]=$true
+  }
+  return $seen.Count -eq 2
+}
+function Get-RalphSharedConsoleDirectChildren([string]$Directory,[string]$Description,[string]$AllowedDirectoryName=$null) {
+  Assert-NonReparseDirectory -Path $Directory -Description $Description
+  $children=@(Get-ChildItem -LiteralPath $Directory -Force -ErrorAction Stop)
+  foreach($child in $children){
+    if((($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)){ throw "$Description contains a reparse-point child" }
+    if($child -is [System.IO.DirectoryInfo]){
+      if($null -eq $AllowedDirectoryName -or -not [string]::Equals($child.Name,$AllowedDirectoryName,[System.StringComparison]::OrdinalIgnoreCase)){ throw "$Description contains an unexpected directory child" }
+      continue
+    }
+    if($child -isnot [System.IO.FileInfo]){ throw "$Description contains an unsafe direct child" }
+  }
+  return $children
+}
+function Initialize-RalphSharedConsoleDirectory([string]$Path,[string]$Description,[string]$AllowedDirectoryName=$null) {
+  # Never traverse a pre-existing root or child until its object type and
+  # reparse status have been checked. Existing regular runtime files are kept,
+  # but their inherited/weak ACLs are replaced rather than trusted.
+  try {
+    $item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+  } catch [System.Management.Automation.ItemNotFoundException] {
+    $item=$null
+  }
+  if($null -eq $item){ New-Item -ItemType Directory -Path $Path -ErrorAction Stop | Out-Null }
+  Assert-NonReparseDirectory -Path $Path -Description $Description
+  Set-RustDeskHardenedAcl -Path $Path -IsDirectory $true
+  if(-not (Test-RalphSharedConsoleHardenedDirectoryAcl -Path $Path -Description $Description)){ throw "$Description ACL verification failed" }
+  foreach($child in (Get-RalphSharedConsoleDirectChildren -Directory $Path -Description $Description -AllowedDirectoryName $AllowedDirectoryName)){
+    if($child -is [System.IO.FileInfo]){
+      Set-RustDeskHardenedAcl -Path $child.FullName -IsDirectory $false
+      if(-not (Test-RustDeskHardenedFileAcl -Path $child.FullName)){ throw "$Description direct file ACL verification failed" }
+    }
+  }
+}
 function Restore-RustDeskConfig([string]$RollbackPath,[string]$ExpectedHash,[string]$DestinationPath,[string]$DestinationDirectory) {
   if((Get-RequiredFileHash -Path $RollbackPath -Description 'RustDesk rollback configuration') -ne $ExpectedHash){ throw 'RustDesk rollback configuration hash verification failed' }
   $restoreStage=Join-Path $DestinationDirectory ('.RustDesk2.toml.restore-' + [guid]::NewGuid().ToString('N'))
@@ -303,7 +351,13 @@ if([string]::IsNullOrWhiteSpace($ServerConfig)){ throw 'encrypted ServerConfig i
 if(($null -eq $UnattendedPassword) -eq [string]::IsNullOrWhiteSpace($UnattendedPasswordFile)){ throw 'provide exactly one permanent unattended password SecureString or protected file' }
 $ConsoleOperatorIdentity=Resolve-ConsoleOperator $ConsoleOperator
 if($DryRun){ Write-Host "DRY-RUN: validated ConsoleOperator '$($ConsoleOperatorIdentity.Account)' (SID $($ConsoleOperatorIdentity.Sid)); logon trigger and Interactive principal will bind to this operator's VPS virtual-console session" } else { Write-Host "Validated ConsoleOperator '$($ConsoleOperatorIdentity.Account)' (SID $($ConsoleOperatorIdentity.Sid)) for the VPS virtual-console lease monitor" }
-Invoke-Checked { New-Item -ItemType Directory -Force -Path $Root, "$Root\recordings" | Out-Null; icacls $Root /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' | Out-Null } 'create restrictive ProgramData recording and lease directories'
+Invoke-Checked {
+  # Root first: do not inspect or create recordings until the LocalSystem-
+  # consumed lease root is a real, verified directory with a fresh DACL.
+  Initialize-RalphSharedConsoleDirectory -Path $Root -Description 'RalphSharedConsole root' -AllowedDirectoryName 'recordings'
+  $recordingsRoot=Join-Path $Root 'recordings'
+  Initialize-RalphSharedConsoleDirectory -Path $recordingsRoot -Description 'RalphSharedConsole recordings directory'
+} 'create and verify hardened ProgramData recording and lease directories'
 $Installer=Join-Path $env:TEMP "rustdesk-$Version.exe"; $RustDeskExe=Join-Path ${env:ProgramFiles} 'RustDesk\RustDesk.exe'
 Invoke-Checked {
   $RustDeskService=Get-Service -Name RustDesk -ErrorAction SilentlyContinue
