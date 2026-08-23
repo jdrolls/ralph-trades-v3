@@ -146,7 +146,9 @@ class MandatoryComputerUseSession:
 
     UI activity is exposed only through ``action``. The same safety assertion
     also runs on a bounded background heartbeat so takeover or capture death
-    makes the session unfinishable even while an automation is idle.
+    makes the session unfinishable even while an automation is idle. After
+    ``finish`` writes evidence, ``evidence`` exposes its signed public verdict
+    and digests, including a ``not_clean`` verdict, without exposing the HMAC key.
     """
     def __init__(self,recorder,incident_id,session_id,artifacts,coverage_supplied,owner,heartbeat_interval):
         if not isinstance(heartbeat_interval,(int,float)) or isinstance(heartbeat_interval,bool) or not math.isfinite(heartbeat_interval) or not 0.05<=heartbeat_interval<=5:
@@ -154,7 +156,10 @@ class MandatoryComputerUseSession:
         self.recorder,self.lease=recorder,recorder.lease
         self.incident_id,self.session_id,self.artifacts=incident_id,session_id,artifacts
         self.coverage_supplied,self.owner,self.interval=coverage_supplied,owner,float(heartbeat_interval)
-        self._session=None; self._stop=threading.Event(); self._thread=None; self._failure=None; self._finished=False
+        # Public only after finalize has written evidence.  It contains the
+        # signed verdict/digests but never the local HMAC key.
+        self.evidence=None
+        self._session=None; self._stop=threading.Event(); self._thread=None; self._thread_started=False; self._failure=None; self._finished=False
     def _remember_failure(self,exc):
         if self._failure is None: self._failure=exc
         if self._session is not None: self._session["safety_failed"]=True
@@ -180,7 +185,15 @@ class MandatoryComputerUseSession:
         except Exception:
             with contextlib.suppress(Exception): self.lease.release(lease["generation"])
             raise
-        self._thread=threading.Thread(target=self._heartbeat,name="computer-use-safety-heartbeat",daemon=True); self._thread.start()
+        self._thread=threading.Thread(target=self._heartbeat,name="computer-use-safety-heartbeat",daemon=True)
+        try:
+            self._thread.start(); self._thread_started=True
+        except Exception:
+            # Thread startup is after both ownership and capture startup.  Do
+            # not strand either resource when the heartbeat cannot begin.
+            self._stop.set(); self.recorder._stop_quietly(self._session["handle"])
+            with contextlib.suppress(Exception): self.lease.release(lease["generation"])
+            raise
         return self
     def action(self,callback,*args,**kwargs):
         """Assert lease/capture safety immediately before one UI action."""
@@ -191,16 +204,27 @@ class MandatoryComputerUseSession:
         if self._finished: raise RecordingError("Computer Use session already finalized")
         if self._session is None: raise RecordingError("Computer Use session was never started")
         self._stop.set()
-        if self._thread is not None: self._thread.join(timeout=max(1.0,self.interval*2))
-        if self._thread is not None and self._thread.is_alive(): self._remember_failure(RecordingError("Computer Use heartbeat did not stop"))
+        if self._thread is not None and self._thread_started:
+            try: self._thread.join(timeout=max(1.0,self.interval*2))
+            except Exception as exc:
+                failure=RecordingError("Computer Use heartbeat join failed")
+                failure.__cause__=exc; self._remember_failure(failure)
+            try:
+                if self._thread.is_alive(): self._remember_failure(RecordingError("Computer Use heartbeat did not stop"))
+            except Exception as exc:
+                failure=RecordingError("Computer Use heartbeat status probe failed")
+                failure.__cause__=exc; self._remember_failure(failure)
         error=None; evidence=None
         try: artifacts=self.artifacts() if callable(self.artifacts) else self.artifacts
         except Exception as exc:
             artifacts=None; self.coverage_supplied=False
             error=RecordingError("Computer Use evidence collection failed")
             error.__cause__=exc
-        try: evidence=self.recorder.finalize(self._session,artifacts,self.coverage_supplied,_capability=_MANDATORY_SESSION)
+        try:
+            evidence=self.recorder.finalize(self._session,artifacts,self.coverage_supplied,_capability=_MANDATORY_SESSION)
+            self.evidence=evidence
         except Exception as exc:
+            if isinstance(exc,RecordingError) and exc.evidence is not None: self.evidence=exc.evidence
             if error is None or isinstance(exc,RecordingError) and exc.evidence is not None: error=exc
         try: self.lease.release(self._session["lease_generation"])
         except Exception as exc:
