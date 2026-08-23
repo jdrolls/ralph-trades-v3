@@ -166,6 +166,16 @@ def windows_reboot_authorized() -> bool:
     return False
 
 
+def _sanitized_exception_type_name(error: Exception) -> str:
+    """Return a bounded type label without incorporating exception payload text."""
+    name = type(error).__name__
+    sanitized = "".join(
+        character if character.isascii() and (character.isalnum() or character == "_") else "_"
+        for character in name
+    )
+    return sanitized[:128] or "Exception"
+
+
 def _canonical_uuid(value: Any) -> str | None:
     if type(value) is not str:
         return None
@@ -607,14 +617,20 @@ def execute_recovery(
             after_force = capability.probe(scope_copy())
             if not _valid_snapshot(after_force) or after_force.process_running:
                 return finish("forced_termination_unverified", containment)
+        launch_exception_type: str | None = None
         try:
             launched = _utc(capability.launch(scope_copy()))
-        except Exception:
+        except Exception as error:
             launched = None
+            launch_exception_type = _sanitized_exception_type_name(error)
         record(
             "normal_launch",
             launched is not None,
-            "launch succeeded" if launched is not None else "launch failed: Windows reboot deterministically unavailable",
+            "launch succeeded" if launched is not None else (
+                f"launch failed: {launch_exception_type}; Windows reboot deterministically unavailable"
+                if launch_exception_type is not None
+                else "launch failed: Windows reboot deterministically unavailable"
+            ),
         )
         if launched is None:
             return finish("launch_failed", containment)

@@ -135,6 +135,18 @@ class RecoveryCapability:
         self.dialogs.extend(dialogs)
 
 
+class SyntheticLaunchFailure(Exception):
+    pass
+
+
+class LaunchRaisingRecoveryCapability(RecoveryCapability):
+    def launch(self, scope):
+        self.calls.append(("launch", dict(scope)))
+        raise SyntheticLaunchFailure(
+            "credential=super-secret https://example.invalid/private /tmp/private-payload",
+        )
+
+
 class ScopeMutatingRecoveryCapability(RecoveryCapability):
     """Hostile fake proving a capability cannot poison another scope invocation."""
 
@@ -420,6 +432,30 @@ def test_failed_normal_launch_records_unavailable_reboot_fallback_constraint():
     assert evidence.actions[-1].action == "normal_launch"
     assert evidence.actions[-1].succeeded is False
     assert evidence.actions[-1].detail == "launch failed: Windows reboot deterministically unavailable"
+
+
+def test_raised_normal_launch_records_only_sanitized_exception_type():
+    clock = FakeClock()
+    stopped = snapshot(clock, process_running=False, control_center_visible=False,
+                       control_center_responsive=False, broker_connected=False,
+                       account_connected=False, addon_loaded=False, copier_ready=False)
+    capability = LaunchRaisingRecoveryCapability(clock, [snapshot(clock), stopped])
+
+    evidence = adapter.execute_recovery(
+        intents=intents_for(SCENARIOS[0]), capability=capability,
+        incident_detected_at=clock(), config=adapter.RecoveryConfig(claim_deadline_seconds=90),
+        simulation_drill=True, clock=clock, sleeper=clock.sleep,
+    )
+
+    normal_launch = evidence.actions[-1]
+    assert evidence.outcome == "launch_failed"
+    assert normal_launch.action == "normal_launch"
+    assert normal_launch.succeeded is False
+    assert "SyntheticLaunchFailure" in normal_launch.detail
+    assert "credential=super-secret" not in normal_launch.detail
+    assert "https://example.invalid/private" not in normal_launch.detail
+    assert "/tmp/private-payload" not in normal_launch.detail
+    assert normal_launch.detail.endswith("Windows reboot deterministically unavailable")
 
 
 def test_capability_scope_mutation_cannot_alter_later_operations_or_evidence():
