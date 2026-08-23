@@ -61,6 +61,7 @@ class DenialReason(str, Enum):
     WINDOWS_REBOOT_PROHIBITED = "windows_reboot_prohibited"
     WINDOWS_SHUTDOWN_PROHIBITED = "windows_shutdown_prohibited"
     WINDOWS_LOGOUT_PROHIBITED = "windows_logout_prohibited"
+    WINDOWS_SESSION_TRANSFER_PROHIBITED = "windows_session_transfer_prohibited"
     PROVIDER_RESTART_PROHIBITED = "provider_restart_prohibited"
     NEW_EXPOSURE_PROHIBITED = "new_exposure_prohibited"
     INTENT_REQUIRED = "intent_required"
@@ -339,7 +340,13 @@ def evaluate_responder_authority(request: Any) -> AuthorityDecision:
     if request.action is AuthorityAction.WINDOWS_LOGOUT:
         return _denied(request, DenialReason.WINDOWS_LOGOUT_PROHIBITED, proposal.remediation_class, step.kind, scope)
     if request.action is AuthorityAction.WINDOWS_SESSION_TRANSFER:
-        return _denied(request, DenialReason.WINDOWS_LOGOUT_PROHIBITED, proposal.remediation_class, step.kind, scope)
+        return _denied(
+            request,
+            DenialReason.WINDOWS_SESSION_TRANSFER_PROHIBITED,
+            proposal.remediation_class,
+            step.kind,
+            scope,
+        )
     if request.action in {
         AuthorityAction.PROVIDER_STOP,
         AuthorityAction.PROVIDER_START,

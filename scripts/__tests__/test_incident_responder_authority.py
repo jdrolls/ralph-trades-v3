@@ -123,7 +123,7 @@ def test_recovery_step_cannot_bypass_durable_intent_checks_through_generic_actio
         (AuthorityAction.WINDOWS_REBOOT, DenialReason.WINDOWS_REBOOT_PROHIBITED),
         (AuthorityAction.WINDOWS_SHUTDOWN, DenialReason.WINDOWS_SHUTDOWN_PROHIBITED),
         (AuthorityAction.WINDOWS_LOGOUT, DenialReason.WINDOWS_LOGOUT_PROHIBITED),
-        (AuthorityAction.WINDOWS_SESSION_TRANSFER, DenialReason.WINDOWS_LOGOUT_PROHIBITED),
+        (AuthorityAction.WINDOWS_SESSION_TRANSFER, DenialReason.WINDOWS_SESSION_TRANSFER_PROHIBITED),
         (AuthorityAction.PROVIDER_STOP, DenialReason.PROVIDER_RESTART_PROHIBITED),
         (AuthorityAction.PROVIDER_START, DenialReason.PROVIDER_RESTART_PROHIBITED),
         (AuthorityAction.PROVIDER_RESTART, DenialReason.PROVIDER_RESTART_PROHIBITED),
