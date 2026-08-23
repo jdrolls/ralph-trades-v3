@@ -135,6 +135,47 @@ class RecoveryCapability:
         self.dialogs.extend(dialogs)
 
 
+class ScopeMutatingRecoveryCapability(RecoveryCapability):
+    """Hostile fake proving a capability cannot poison another scope invocation."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.received_scopes = []
+
+    def _mutate(self, scope):
+        self.received_scopes.append(dict(scope))
+        scope.clear()
+        scope["kind"] = "capability-mutated"
+
+    def probe(self, scope):
+        self._mutate(scope)
+        return super().probe(scope)
+
+    def contain(self, scope):
+        self._mutate(scope)
+        return super().contain(scope)
+
+    def request_visible_close(self, scope, timeout_seconds):
+        self._mutate(scope)
+        return super().request_visible_close(scope, timeout_seconds)
+
+    def force_terminate(self, scope, timeout_seconds):
+        self._mutate(scope)
+        return super().force_terminate(scope, timeout_seconds)
+
+    def launch(self, scope):
+        self._mutate(scope)
+        return super().launch(scope)
+
+    def restore_feed(self, scope):
+        self._mutate(scope)
+        return super().restore_feed(scope)
+
+    def resume(self, scope):
+        self._mutate(scope)
+        return super().resume(scope)
+
+
 def snapshot(clock, **changes):
     values = dict(
         observed_at=clock(), process_running=True,
@@ -329,8 +370,7 @@ def test_unhealthy_nt_recovery_is_visible_close_first_bounded_and_fully_verified
     running = snapshot(clock)
     stopped = snapshot(clock, process_running=False, control_center_visible=False,
                        control_center_responsive=False, broker_connected=False,
-                       account_connected=False, addon_loaded=False, copier_ready=False,
-                       heartbeat_received_at=None, last_tick_utc=None)
+                       account_connected=False, addon_loaded=False, copier_ready=False)
     green = snapshot(clock)
     capability = RecoveryCapability(clock, [running, running, stopped, green])
     config = adapter.RecoveryConfig(
@@ -355,12 +395,65 @@ def test_unhealthy_nt_recovery_is_visible_close_first_bounded_and_fully_verified
     assert evidence.actions[-2].action == "readiness_verified"
 
 
+def test_capability_scope_mutation_cannot_alter_later_operations_or_evidence():
+    clock = FakeClock()
+    running = snapshot(clock)
+    stopped = snapshot(clock, process_running=False, control_center_visible=False,
+                       control_center_responsive=False, broker_connected=False,
+                       account_connected=False, addon_loaded=False, copier_ready=False)
+    capability = ScopeMutatingRecoveryCapability(
+        clock, [running, running, stopped, snapshot(clock)],
+    )
+    intents = intents_for(SCENARIOS[0])
+    evidence = adapter.execute_recovery(
+        intents=intents, capability=capability, incident_detected_at=clock(),
+        config=adapter.RecoveryConfig(
+            claim_deadline_seconds=90, stabilization_seconds=10,
+            poll_interval_seconds=10, max_polls=4,
+        ),
+        simulation_drill=True, clock=clock, sleeper=clock.sleep,
+    )
+
+    authorized_scope = SCENARIOS[0][2]
+    assert evidence.outcome == "resumed"
+    assert all(scope == authorized_scope for scope in capability.received_scopes)
+    assert {
+        "probe", "contain", "visible_close", "force_terminate", "launch", "restore_feed", "resume",
+    } <= {call[0] for call in capability.calls}
+    assert dict(intents[0].affected_scope) == authorized_scope
+    assert evidence.as_dict()["affected_scope"] == authorized_scope
+    assert evidence.as_dict()["containment_scope"] == authorized_scope
+
+
+@pytest.mark.parametrize("field, malformed", [
+    ("heartbeat_received_at", "not-a-datetime"),
+    ("last_tick_utc", object()),
+])
+def test_malformed_liveness_timestamp_fails_immediately_instead_of_timing_out(field, malformed):
+    clock = FakeClock()
+    malformed_snapshot = snapshot(clock, **{field: malformed})
+    capability = RecoveryCapability(clock, [snapshot(clock), malformed_snapshot])
+    evidence = adapter.execute_recovery(
+        intents=intents_for(SCENARIOS[1]), capability=capability,
+        incident_detected_at=clock(),
+        config=adapter.RecoveryConfig(
+            claim_deadline_seconds=60, stabilization_seconds=10,
+            poll_interval_seconds=10, max_polls=3,
+        ),
+        simulation_drill=True, clock=clock, sleeper=clock.sleep,
+    )
+
+    assert adapter._valid_snapshot(malformed_snapshot) is False
+    assert evidence.outcome == "readiness_probe_failed"
+    assert clock.now == datetime(2026, 8, 23, 18, 0, tzinfo=timezone.utc)
+    assert [call[0] for call in capability.calls].count("probe") == 2
+
+
 def test_normal_visible_close_skips_force_but_still_requires_post_launch_heartbeat():
     clock = FakeClock()
     stopped = snapshot(clock, process_running=False, control_center_visible=False,
                        control_center_responsive=False, broker_connected=False,
-                       account_connected=False, addon_loaded=False, copier_ready=False,
-                       heartbeat_received_at=None, last_tick_utc=None)
+                       account_connected=False, addon_loaded=False, copier_ready=False)
     stale_pre_restart = snapshot(
         clock, heartbeat_received_at=clock() - timedelta(seconds=1),
         last_tick_utc=clock() - timedelta(seconds=1),

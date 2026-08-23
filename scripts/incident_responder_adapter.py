@@ -440,6 +440,8 @@ def _valid_snapshot(snapshot: Any) -> bool:
     )
     return (
         all(type(value) is bool for value in boolean_fields)
+        and _utc(snapshot.heartbeat_received_at) is not None
+        and _utc(snapshot.last_tick_utc) is not None
         and type(snapshot.blocking_dialogs) is tuple
         and all(type(dialog) is str and dialog.strip() for dialog in snapshot.blocking_dialogs)
     )
@@ -535,8 +537,12 @@ def execute_recovery(
     if simulation_drill and getattr(capability, "simulation_only", None) is not True:
         raise ValueError("simulation drill capability is not simulation-only")
 
-    scope = dict(first.affected_scope)
+    authorized_scope = first.affected_scope
     actions: list[RecoveryActionEvidence] = []
+
+    def scope_copy(scope: tuple[tuple[str, str], ...] = authorized_scope) -> dict[str, str]:
+        """Return a detached capability input from immutable authorized evidence."""
+        return dict(scope)
 
     def record(action: str, succeeded: bool, detail: str) -> None:
         at = _utc(now_fn())
@@ -544,13 +550,17 @@ def execute_recovery(
             raise ValueError("recovery clock became invalid")
         actions.append(RecoveryActionEvidence(action, succeeded, at.isoformat(), detail))
 
-    def finish(outcome: str, containment: dict[str, str], dialogs: tuple[str, ...] = ()) -> RecoveryEvidence:
+    def finish(
+        outcome: str,
+        containment: tuple[tuple[str, str], ...],
+        dialogs: tuple[str, ...] = (),
+    ) -> RecoveryEvidence:
         return RecoveryEvidence(
             RECOVERY_ACTIVATION_MODE,
             first.incident_id,
             first.remediation_class,
-            first.affected_scope,
-            tuple(sorted(containment.items())),
+            authorized_scope,
+            containment,
             claim_age,
             outcome,
             True,
@@ -558,15 +568,19 @@ def execute_recovery(
             dialogs,
         )
 
-    initial = capability.probe(scope)
+    initial = capability.probe(scope_copy())
     if not _valid_snapshot(initial):
-        return finish("probe_failed", scope)
-    containment = scope if initial.position_integrity_known else {
-        "kind": "all_entries",
-        "reason": "position_integrity_uncertain",
-    }
-    contained = capability.contain(dict(containment)) is True
-    record("scoped_containment", contained, "exact affected scope" if containment == scope else "broadened: position integrity uncertain")
+        return finish("probe_failed", authorized_scope)
+    containment = authorized_scope if initial.position_integrity_known else (
+        ("kind", "all_entries"),
+        ("reason", "position_integrity_uncertain"),
+    )
+    contained = capability.contain(scope_copy(containment)) is True
+    record(
+        "scoped_containment",
+        contained,
+        "exact affected scope" if containment == authorized_scope else "broadened: position integrity uncertain",
+    )
     if not contained:
         return finish("containment_failed", containment)
     if initial.blocking_dialogs:
@@ -576,42 +590,46 @@ def execute_recovery(
 
     boundary = claimed
     if first.remediation_class == RemediationClass.NINJATRADER_RECOVERY.value:
-        visible_closed = capability.request_visible_close(scope, config.visible_close_timeout_seconds) is True
+        visible_closed = capability.request_visible_close(
+            scope_copy(), config.visible_close_timeout_seconds,
+        ) is True
         record("visible_close", visible_closed, f"timeout={config.visible_close_timeout_seconds}s")
-        after_close = capability.probe(scope)
+        after_close = capability.probe(scope_copy())
         if not _valid_snapshot(after_close):
             return finish("post_close_probe_failed", containment)
         if after_close.process_running:
-            forced = capability.force_terminate(scope, config.forced_termination_timeout_seconds) is True
+            forced = capability.force_terminate(
+                scope_copy(), config.forced_termination_timeout_seconds,
+            ) is True
             record("bounded_forced_termination", forced, f"timeout={config.forced_termination_timeout_seconds}s")
             if not forced:
                 return finish("forced_termination_failed", containment)
-            after_force = capability.probe(scope)
+            after_force = capability.probe(scope_copy())
             if not _valid_snapshot(after_force) or after_force.process_running:
                 return finish("forced_termination_unverified", containment)
         try:
-            launched = _utc(capability.launch(scope))
+            launched = _utc(capability.launch(scope_copy()))
         except Exception:
             launched = None
         record("normal_launch", launched is not None, "Windows reboot deterministically unavailable")
         if launched is None:
             return finish("launch_failed", containment)
         boundary = launched
-        restored = capability.restore_feed(scope) is True
+        restored = capability.restore_feed(scope_copy()) is True
         record("feed_restoration", restored, "post-launch exact feed restoration")
         if not restored:
             return finish("feed_restoration_failed", containment)
     else:
-        restored = capability.restore_feed(scope) is True
+        restored = capability.restore_feed(scope_copy()) is True
         record("feed_restoration", restored, "exact contract/feed only")
         if not restored:
             return finish("feed_restoration_failed", containment)
 
     healthy_since: datetime | None = None
     for _poll in range(config.max_polls):
-        snapshot = capability.probe(scope)
+        snapshot = capability.probe(scope_copy())
         if not _valid_snapshot(snapshot):
-            healthy_since = None
+            return finish("readiness_probe_failed", containment)
         else:
             now = _utc(now_fn())
             if now is None:
@@ -626,7 +644,7 @@ def execute_recovery(
                 now=now,
                 boundary=boundary,
                 config=config,
-                scope=scope,
+                scope=scope_copy(),
             ):
                 if healthy_since is None:
                     healthy_since = now
@@ -637,7 +655,7 @@ def execute_recovery(
                         else "process/UI/broker/account/addon/feed/heartbeat/copier predicates green"
                     )
                     record("readiness_verified", True, detail)
-                    resumed = capability.resume(scope) is True
+                    resumed = capability.resume(scope_copy()) is True
                     record("scoped_resume", resumed, "exact affected scope only")
                     return finish("resumed" if resumed else "resume_failed", containment)
             else:
