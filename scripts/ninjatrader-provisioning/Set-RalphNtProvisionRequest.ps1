@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 if ($From -gt $To) { throw '--From must not exceed --To.' }
 if (($To - $From + 1) -gt $BatchSize) { throw 'Requested range width must not exceed --BatchSize.' }
 New-Item -ItemType Directory -Force -Path $InstallDirectory | Out-Null
-$request = @{ schema_version = 1; requested_at = (Get-Date).ToString('o'); from = $From; to = $To; batch_size = $BatchSize; dry_run = [bool]$DryRun }
+$request = @{ schema_version = 1; mode = 'provision'; requested_at = (Get-Date).ToString('o'); from = $From; to = $To; batch_size = $BatchSize; dry_run = [bool]$DryRun }
 $request | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $InstallDirectory 'request.json') -Encoding UTF8
 Write-Output "Wrote bounded request SimRalph-$From through SimRalph-$To."
 if ($Start) {

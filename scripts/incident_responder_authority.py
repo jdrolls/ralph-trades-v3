@@ -158,6 +158,14 @@ _PROVIDER_LIFECYCLE_STEP_KINDS = frozenset({
     StepKind.NORMAL_LAUNCH,
 })
 
+# The canonical stale-tick feed-restoration step uses the existing provider
+# disconnect/reconnect path.  Deny that exact semantic operation even when an
+# adapter labels it as the generic proposed step; other stale-tick steps remain
+# independently evaluated.
+_STALE_TICK_PROVIDER_LIFECYCLE_STEP_KINDS = frozenset({
+    StepKind.FEED_RESTORATION,
+})
+
 
 def _integer_identity(value: int) -> list[Any]:
     """Return a bounded, exact-value-derived identity without decimal conversion."""
@@ -356,6 +364,9 @@ def evaluate_responder_authority(request: Any) -> AuthorityDecision:
     if (
         proposal.remediation_class is RemediationClass.NINJATRADER_RECOVERY
         and step.kind in _PROVIDER_LIFECYCLE_STEP_KINDS
+    ) or (
+        proposal.remediation_class is RemediationClass.STALE_TICK_RECOVERY
+        and step.kind in _STALE_TICK_PROVIDER_LIFECYCLE_STEP_KINDS
     ):
         return _denied(request, DenialReason.PROVIDER_RESTART_PROHIBITED, proposal.remediation_class, step.kind, scope)
     if request.action is AuthorityAction.NEW_EXPOSURE:
