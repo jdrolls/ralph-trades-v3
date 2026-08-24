@@ -1,5 +1,11 @@
 from pathlib import Path
 import json
+import os
+import re
+import shutil
+import subprocess
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1] / "ninjatrader-provisioning"
 PROVISION = (ROOT / "Provision-SimRalphAccounts.ps1").read_text()
@@ -42,6 +48,16 @@ def test_remote_launcher_only_stages_a_bounded_request_then_starts_interactive_t
     assert "($To - $From + 1) -gt $BatchSize" in PROVISION
 
 
+def test_default_provisioning_request_emits_an_explicit_allowlisted_provision_mode():
+    producer_mode = re.search(r"\bmode\s*=\s*'([^']+)'", REQUEST)
+    allowed_modes = re.search(r"\$allowedModes\s*=\s*@\((.*?)\n    \)", TASK_WRAPPER, re.DOTALL)
+
+    assert producer_mode is not None
+    assert allowed_modes is not None
+    assert producer_mode.group(1) == "provision"
+    assert producer_mode.group(1) in re.findall(r"'([^']+)'", allowed_modes.group(1))
+
+
 def test_ui_inspector_is_interactive_and_read_only():
     assert "UserInteractive" in INSPECTOR
     assert "Condition]::TrueCondition" in INSPECTOR
@@ -66,6 +82,98 @@ def test_request_dispatcher_denies_provider_lifecycle_modes_before_child_dispatc
     assert "reconnect_tradify_ui.py" not in TASK_WRAPPER
 
 
+_MISSING_MODE = object()
+
+
+def _run_dispatcher_with_child_command_shims(tmp_path: Path, request: dict[str, object]) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run the dispatcher against marker-writing child-command shims only."""
+    powershell = shutil.which("pwsh") or shutil.which("powershell.exe") or shutil.which("powershell")
+    if powershell is None:
+        pytest.skip("PowerShell runtime is unavailable for dispatcher behavior test")
+
+    install_directory = tmp_path / "install"
+    install_directory.mkdir()
+    dispatcher = install_directory / "Invoke-RalphNtProvisionRequest.ps1"
+    dispatcher.write_text(TASK_WRAPPER)
+    (install_directory / "request.json").write_text(json.dumps(request))
+    marker = tmp_path / "child-dispatch.marker"
+    shim_directory = tmp_path / "child-command-shims"
+    shim_directory.mkdir()
+    for command in ("powershell.exe", "cmd.exe"):
+        shim = shim_directory / command
+        shim.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$(basename \"$0\")\" >> \"$RALPH_TEST_CHILD_DISPATCH_MARKER\"\n"
+        )
+        shim.chmod(0o700)
+    environment = os.environ.copy()
+    environment.update({
+        "RALPH_TEST_DISPATCHER": str(dispatcher),
+        "RALPH_TEST_INSTALL_DIRECTORY": str(install_directory),
+        "RALPH_TEST_CHILD_DISPATCH_MARKER": str(marker),
+        "PATH": f"{shim_directory}{os.pathsep}{environment.get('PATH', '')}",
+    })
+    windows_shims = """
+function global:powershell.exe {
+    Add-Content -LiteralPath $env:RALPH_TEST_CHILD_DISPATCH_MARKER -Value 'powershell.exe'
+    $global:LASTEXITCODE = 0
+}
+function global:cmd.exe {
+    Add-Content -LiteralPath $env:RALPH_TEST_CHILD_DISPATCH_MARKER -Value 'cmd.exe'
+    $global:LASTEXITCODE = 0
+}
+""" if os.name == "nt" else ""
+    harness = windows_shims + """
+& $env:RALPH_TEST_DISPATCHER -InstallDirectory $env:RALPH_TEST_INSTALL_DIRECTORY
+exit $LASTEXITCODE
+"""
+    result = subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-Command", harness],
+        capture_output=True,
+        check=False,
+        env=environment,
+        text=True,
+        timeout=20,
+    )
+    return result, marker
+
+
+@pytest.mark.parametrize(
+    ("mode", "case"),
+    [
+        (["inspect"], "array"),
+        ({"value": "inspect"}, "object"),
+        (1, "number"),
+        (True, "boolean"),
+        (None, "null"),
+        (_MISSING_MODE, "missing"),
+        ("unrecognized-mode", "unknown"),
+        ("restart-ninjatrader-ui ", "denied_lifecycle_with_trailing_whitespace"),
+        ("reconnect-tradify-ui", "denied_lifecycle"),
+    ],
+)
+def test_request_dispatcher_rejects_non_allowlisted_modes_before_any_child_dispatch(tmp_path, mode, case):
+    request = {} if mode is _MISSING_MODE else {"mode": mode}
+
+    result, marker = _run_dispatcher_with_child_command_shims(tmp_path, request)
+
+    assert result.returncode == 2, (case, result.stdout, result.stderr)
+    assert not marker.exists(), (case, marker.read_text() if marker.exists() else "")
+
+
+@pytest.mark.parametrize(
+    "request_payload",
+    (
+        {"mode": "inspect"},
+        {"mode": "provision", "from": 1, "to": 1, "batch_size": 1, "dry_run": True},
+    ),
+)
+def test_request_dispatcher_dispatches_an_explicit_allowlisted_mode_only_to_a_child_command_shim(tmp_path, request_payload):
+    result, marker = _run_dispatcher_with_child_command_shims(tmp_path, request_payload)
+
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert marker.read_text().splitlines() == ["powershell.exe"]
+
+
 def test_request_dispatcher_retains_non_lifecycle_inspection_and_provisioning_modes():
     preserved_modes = (
         "inspect",
@@ -88,7 +196,8 @@ def test_request_dispatcher_retains_non_lifecycle_inspection_and_provisioning_mo
     )
 
     for mode in preserved_modes:
-        assert TASK_WRAPPER.count(f"'{mode}'") == 1
+        assert TASK_WRAPPER.count(f"'{mode}'") == 2
+    assert TASK_WRAPPER.count("'provision'") == 2
 
 
 def test_defaults_are_deliberately_explicit_and_empty_until_operator_approval():

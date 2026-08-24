@@ -158,6 +158,40 @@ def test_canonical_ninjatrader_lifecycle_steps_are_denied_independent_of_generic
     assert decision.denial_reason is DenialReason.PROVIDER_RESTART_PROHIBITED
 
 
+def test_canonical_stale_tick_feed_restoration_is_denied_independent_of_generic_action():
+    proposal = proposal_for(SCENARIOS[1])
+    step = next(item for item in proposal.steps if item.kind is StepKind.FEED_RESTORATION)
+
+    decision = evaluate_responder_authority(request_for(
+        SCENARIOS[1],
+        step_kind=StepKind.FEED_RESTORATION,
+        action=AuthorityAction.PROPOSED_STEP,
+        completed=preceding_step_keys(proposal, step),
+    ))
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is DenialReason.PROVIDER_RESTART_PROHIBITED
+
+
+@pytest.mark.parametrize(
+    "step_kind",
+    (StepKind.SCOPED_CONTAINMENT, StepKind.STABILITY_WINDOW, StepKind.SCOPED_RESUME),
+)
+def test_other_canonical_stale_tick_steps_remain_independently_authorizable(step_kind):
+    proposal = proposal_for(SCENARIOS[1])
+    step = next(item for item in proposal.steps if item.kind is step_kind)
+
+    decision = evaluate_responder_authority(request_for(
+        SCENARIOS[1],
+        step_kind=step_kind,
+        action=AuthorityAction.PROPOSED_STEP,
+        completed=preceding_step_keys(proposal, step),
+    ))
+
+    assert decision.would_authorize is True
+    assert decision.denial_reason is None
+
+
 @pytest.mark.parametrize(
     "alias_or_wrapper",
     [
