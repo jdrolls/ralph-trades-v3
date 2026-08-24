@@ -30,6 +30,11 @@ SCENARIOS = (
     ("copier_follower_unarmed", "copier_repair", {"kind": "copier", "copier_id": "sim-topology-a"}),
     ("failed_order", "failed_order_close_recovery", {"kind": "order", "account_id": "SIM101", "order_id": "order-44", "durable_intent_id": "intent-44"}),
 )
+PROVIDER_LIFECYCLE_STEP_KINDS = {
+    StepKind.VISIBLE_CLOSE,
+    StepKind.BOUNDED_FORCED_TERMINATION,
+    StepKind.NORMAL_LAUNCH,
+}
 
 
 def proposal_for(scenario):
@@ -122,12 +127,17 @@ def test_all_classes_record_authority_evidence_after_acquired_or_renewed_lease(s
     assert evidence.lease_id is not None
     assert evidence.would_execute is False
     assert len(evidence.steps) == 1
-    assert evidence.steps[0].would_authorize is True
+    lifecycle_denied = proposal.steps[0].kind in PROVIDER_LIFECYCLE_STEP_KINDS
+    assert evidence.steps[0].would_authorize is not lifecycle_denied
     assert evidence.steps[0].would_execute is False
     assert evidence.steps[0].affected_scope == tuple(sorted(scenario[2].items()))
-    assert evidence.steps[0].adapter_intent is not None
-    assert evidence.steps[0].adapter_intent.would_execute is False
-    assert evidence.steps[0].adapter_intent.step_kind == proposal.steps[0].kind.value
+    if lifecycle_denied:
+        assert evidence.steps[0].denial_reason == DenialReason.PROVIDER_RESTART_PROHIBITED.value
+        assert evidence.steps[0].adapter_intent is None
+    else:
+        assert evidence.steps[0].adapter_intent is not None
+        assert evidence.steps[0].adapter_intent.would_execute is False
+        assert evidence.steps[0].adapter_intent.step_kind == proposal.steps[0].kind.value
 
 
 def test_canonical_step_cases_cover_all_thirteen_steps():
@@ -135,7 +145,7 @@ def test_canonical_step_cases_cover_all_thirteen_steps():
 
 
 @pytest.mark.parametrize("scenario, ordinal", CANONICAL_STEP_CASES)
-def test_every_canonical_step_projects_an_inert_adapter_intent_with_valid_prerequisites(scenario, ordinal):
+def test_every_canonical_step_is_either_lifecycle_denied_or_projects_with_valid_prerequisites(scenario, ordinal):
     _, proposal = proposal_for(scenario)
     step = proposal.steps[ordinal - 1]
     completed = [item.idempotency_key for item in proposal.steps[:step.ordinal - 1]]
@@ -151,10 +161,15 @@ def test_every_canonical_step_projects_an_inert_adapter_intent_with_valid_prereq
     evidence = coordinate_at_test_time(RecordingLeaseCapability(), request)
 
     assert len(evidence.steps) == 1
-    assert evidence.steps[0].would_authorize is True
-    assert evidence.steps[0].denial_reason is None
-    assert evidence.steps[0].adapter_intent is not None
-    assert evidence.steps[0].adapter_intent.would_execute is False
+    if step.kind in PROVIDER_LIFECYCLE_STEP_KINDS:
+        assert evidence.steps[0].would_authorize is False
+        assert evidence.steps[0].denial_reason == DenialReason.PROVIDER_RESTART_PROHIBITED.value
+        assert evidence.steps[0].adapter_intent is None
+    else:
+        assert evidence.steps[0].would_authorize is True
+        assert evidence.steps[0].denial_reason is None
+        assert evidence.steps[0].adapter_intent is not None
+        assert evidence.steps[0].adapter_intent.would_execute is False
 
 
 @pytest.mark.parametrize("disposition", [ClaimDisposition.BUSY, ClaimDisposition.INELIGIBLE])
@@ -191,9 +206,14 @@ def test_later_steps_are_canonically_ordered_and_require_completed_predecessors(
         **(recovery_evidence(proposal) if step.kind is StepKind.REUSE_EXISTING_RECOVERY else {}),
     ))
 
-    assert missing.steps[0].denial_reason == DenialReason.PREREQUISITE_STEP_INCOMPLETE.value
-    assert complete.steps[0].would_authorize is True
-    assert complete.steps[0].denial_reason is None
+    if step.kind in PROVIDER_LIFECYCLE_STEP_KINDS:
+        assert missing.steps[0].denial_reason == DenialReason.PROVIDER_RESTART_PROHIBITED.value
+        assert complete.steps[0].would_authorize is False
+        assert complete.steps[0].denial_reason == DenialReason.PROVIDER_RESTART_PROHIBITED.value
+    else:
+        assert missing.steps[0].denial_reason == DenialReason.PREREQUISITE_STEP_INCOMPLETE.value
+        assert complete.steps[0].would_authorize is True
+        assert complete.steps[0].denial_reason is None
 
 
 def test_approved_projection_failure_fails_closed_without_projecting_later_steps(monkeypatch):

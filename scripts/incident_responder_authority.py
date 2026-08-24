@@ -32,6 +32,12 @@ class AuthorityAction(str, Enum):
 
     PROPOSED_STEP = "proposed_step"
     WINDOWS_REBOOT = "windows_reboot"
+    WINDOWS_SHUTDOWN = "windows_shutdown"
+    WINDOWS_LOGOUT = "windows_logout"
+    WINDOWS_SESSION_TRANSFER = "windows_session_transfer"
+    PROVIDER_STOP = "provider_stop"
+    PROVIDER_START = "provider_start"
+    PROVIDER_RESTART = "provider_restart"
     NEW_EXPOSURE = "new_exposure"
     RESTORE_INTENDED_EXPOSURE = "restore_intended_exposure"
     COMMERCIAL_TRANSACTION = "commercial_transaction"
@@ -53,6 +59,10 @@ class DenialReason(str, Enum):
     PREREQUISITE_STEP_INCOMPLETE = "prerequisite_step_incomplete"
     DUPLICATE_DESTRUCTIVE_ACTION = "duplicate_destructive_action"
     WINDOWS_REBOOT_PROHIBITED = "windows_reboot_prohibited"
+    WINDOWS_SHUTDOWN_PROHIBITED = "windows_shutdown_prohibited"
+    WINDOWS_LOGOUT_PROHIBITED = "windows_logout_prohibited"
+    WINDOWS_SESSION_TRANSFER_PROHIBITED = "windows_session_transfer_prohibited"
+    PROVIDER_RESTART_PROHIBITED = "provider_restart_prohibited"
     NEW_EXPOSURE_PROHIBITED = "new_exposure_prohibited"
     INTENT_REQUIRED = "intent_required"
     RESTORE_STEP_MISMATCH = "restore_step_mismatch"
@@ -135,6 +145,17 @@ _DESTRUCTIVE_STEP_KINDS = frozenset({
     StepKind.BOUNDED_FORCED_TERMINATION,
     StepKind.SCOPED_CONTAINMENT,
     StepKind.BOUNDED_REPAIR,
+})
+
+# Canonical proposal identity, not caller-supplied action prose, determines
+# whether a step is provider lifecycle control.  Keeping this at the authority
+# chokepoint prevents a generic PROPOSED_STEP label, command alias, or future
+# adapter wrapper from turning a NinjaTrader stop/start sequence into an
+# authorized provider restart.
+_PROVIDER_LIFECYCLE_STEP_KINDS = frozenset({
+    StepKind.VISIBLE_CLOSE,
+    StepKind.BOUNDED_FORCED_TERMINATION,
+    StepKind.NORMAL_LAUNCH,
 })
 
 
@@ -314,6 +335,29 @@ def evaluate_responder_authority(request: Any) -> AuthorityDecision:
         return _denied(request, DenialReason.UNKNOWN_ACTION, proposal.remediation_class, step.kind, scope)
     if request.action is AuthorityAction.WINDOWS_REBOOT:
         return _denied(request, DenialReason.WINDOWS_REBOOT_PROHIBITED, proposal.remediation_class, step.kind, scope)
+    if request.action is AuthorityAction.WINDOWS_SHUTDOWN:
+        return _denied(request, DenialReason.WINDOWS_SHUTDOWN_PROHIBITED, proposal.remediation_class, step.kind, scope)
+    if request.action is AuthorityAction.WINDOWS_LOGOUT:
+        return _denied(request, DenialReason.WINDOWS_LOGOUT_PROHIBITED, proposal.remediation_class, step.kind, scope)
+    if request.action is AuthorityAction.WINDOWS_SESSION_TRANSFER:
+        return _denied(
+            request,
+            DenialReason.WINDOWS_SESSION_TRANSFER_PROHIBITED,
+            proposal.remediation_class,
+            step.kind,
+            scope,
+        )
+    if request.action in {
+        AuthorityAction.PROVIDER_STOP,
+        AuthorityAction.PROVIDER_START,
+        AuthorityAction.PROVIDER_RESTART,
+    }:
+        return _denied(request, DenialReason.PROVIDER_RESTART_PROHIBITED, proposal.remediation_class, step.kind, scope)
+    if (
+        proposal.remediation_class is RemediationClass.NINJATRADER_RECOVERY
+        and step.kind in _PROVIDER_LIFECYCLE_STEP_KINDS
+    ):
+        return _denied(request, DenialReason.PROVIDER_RESTART_PROHIBITED, proposal.remediation_class, step.kind, scope)
     if request.action is AuthorityAction.NEW_EXPOSURE:
         return _denied(request, DenialReason.NEW_EXPOSURE_PROHIBITED, proposal.remediation_class, step.kind, scope)
     if request.action is AuthorityAction.COMMERCIAL_TRANSACTION:
