@@ -1831,7 +1831,12 @@ the later reconciler classification. A late leader row becomes
 a real Layer-1 alarm. After every entry attempt, flatten verification settle-polls
 CrossTrade positions and independently accepts `nt_executions` netting only when
 the window is non-empty and all sides are recognized. Failure of both surfaces is
-SYSTEM-CRITICAL. `orders_placed` includes both entry and flatten orders.
+SYSTEM-CRITICAL. Final flatness is not a successful receipt by itself: after the
+exit, the canary also requires quantity-complete source and follower entry/exit
+legs, no direct follower fallback flatten, and realized-P&L divergence within the
+instrument's pessimistic round-trip slippage budget. A partial/missing mirror exit
+is `FAIL_MIRROR_PARITY` even if both accounts are later flat. `orders_placed`
+includes both entry and flatten orders.
 
 Follower rows from the canary are reclassified as `copy_path_canary_mirror` so
 the post-market copy-parity audit excludes them. Tagging refuses ambiguous routes,

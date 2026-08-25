@@ -28,7 +28,7 @@ canary._text = lambda sql: sql
 
 
 def _pair(leader: str, follower: str, sim_account_id: int = 1, instrument: str = "MES") -> object:
-    return canary.Pair(leader, follower, "goat", sim_account_id, instrument)
+    return canary.Pair(leader, follower, "goat", sim_account_id, instrument, 5.0, 1.25, 2.0)
 
 
 _PAIRS = [
@@ -63,6 +63,8 @@ class FillDb:
         self, leader_fills: int, mirror_fills: int, *, net: int = 1,
         unknown_sides: int = 0, netting_fills: int = 2,
         leader_fill_sequence: list[int] | None = None,
+        leader_receipt: tuple[float, float, float] = (1, 1, 1.0),
+        mirror_receipt: tuple[float, float, float] = (1, 1, 1.0),
     ) -> None:
         self.leader_fills = leader_fills
         self.mirror_fills = mirror_fills
@@ -75,6 +77,7 @@ class FillDb:
         self.queries: list[str] = []
         self.leader = _PAIRS[1].leader
         self.follower = _PAIRS[1].follower
+        self.receipts = {self.leader: leader_receipt, self.follower: mirror_receipt}
 
     def execute(self, statement: object, params: dict[str, object]) -> FakeResult:
         sql = str(statement)
@@ -86,6 +89,12 @@ class FillDb:
                 net=self.net, fills=self.netting_fills, unknown_sides=self.unknown_sides,
             )])
         account = params["account"]
+        if "cash_flow_points" in sql:
+            entry, exit_qty, cash_flow = self.receipts[account]
+            return FakeResult([FakeRow(
+                entry_quantity=entry, exit_quantity=exit_qty,
+                cash_flow_points=cash_flow, fills=2, invalid_fills=0,
+            )])
         if account == self.leader:
             fills = (
                 self.leader_fill_sequence.pop(0)
@@ -381,6 +390,35 @@ class VerdictTests(unittest.TestCase):
     def test_leader_and_mirror_is_pass(self) -> None:
         self.assertEqual(canary.classify_verdict(leader_fills=1, mirror_fills=1), canary.VERDICT_PASS)
 
+    def test_1502_two_contract_source_with_one_mirror_exit_fails_parity(self) -> None:
+        """Exact 2026-08-24 recurrence: flat later, but one of two exits is absent."""
+        leader = canary.RoundTripReceipt(2, 2, -590.0, 3)
+        mirror = canary.RoundTripReceipt(2, 1, -280.0, 2)
+        ok, reason = canary.assess_roundtrip_parity(leader, mirror, 2, 40.0)
+        self.assertFalse(ok)
+        self.assertIn("mirror entry/exit=2/1", reason)
+
+    def test_complete_roundtrip_within_configured_slippage_is_parity(self) -> None:
+        leader = canary.RoundTripReceipt(1, 1, -30.0, 2)
+        mirror = canary.RoundTripReceipt(1, 1, -40.0, 2)
+        ok, _ = canary.assess_roundtrip_parity(leader, mirror, 1, 20.0)
+        self.assertTrue(ok)
+
+    def test_complete_quantities_with_excess_pnl_divergence_fail_parity(self) -> None:
+        leader = canary.RoundTripReceipt(1, 1, -590.0, 2)
+        mirror = canary.RoundTripReceipt(1, 1, -280.0, 2)
+        ok, reason = canary.assess_roundtrip_parity(leader, mirror, 1, 80.0)
+        self.assertFalse(ok)
+        self.assertIn("$310.00 exceeds", reason)
+
+    def test_direct_follower_flatten_cannot_prove_copier_exit(self) -> None:
+        receipt = canary.RoundTripReceipt(1, 1, -30.0, 2)
+        ok, reason = canary.assess_roundtrip_parity(
+            receipt, receipt, 1, 20.0, direct_follower_flatten=True,
+        )
+        self.assertFalse(ok)
+        self.assertIn("flatten the follower directly", reason)
+
 
 class DatabaseFillTests(unittest.TestCase):
     def test_leader_count_is_null_safe_and_subtractive_for_incident_classes(self) -> None:
@@ -460,6 +498,24 @@ class ExecutionTests(unittest.TestCase):
         outcome = self._execute(FillDb(leader_fills=1, mirror_fills=1), FakeTrader())
         self.assertEqual(outcome.verdict, canary.VERDICT_PASS)
         self.assertTrue(outcome.flat_verified)
+        self.assertTrue(outcome.parity_verified)
+        self.assertEqual(outcome.mirror_exit_quantity, 1)
+
+    def test_1502_incomplete_mirror_exit_fails_real_execution_path(self) -> None:
+        """The canary must reject the recurrence even when both brokers read flat."""
+        receipts = (
+            canary.RoundTripReceipt(2, 2, -590.0, 3),
+            canary.RoundTripReceipt(2, 1, -280.0, 2),
+        )
+        with patch.object(
+            canary, "_poll_for_roundtrip_receipts",
+            new=AsyncMock(return_value=receipts),
+        ):
+            outcome = self._execute(FillDb(1, 1), FakeTrader())
+        self.assertEqual(outcome.verdict, canary.VERDICT_FAIL_PARITY)
+        self.assertTrue(outcome.flat_verified)
+        self.assertFalse(outcome.parity_verified)
+        self.assertIn("mirror entry/exit=2/1", outcome.reason)
 
     def test_no_leader_fill_reports_layer1_not_copier_failure(self) -> None:
         outcome = self._execute(FillDb(leader_fills=0, mirror_fills=0), FakeTrader())
@@ -607,8 +663,8 @@ class PairAndRunTests(unittest.TestCase):
             def execute(self, statement: object) -> FakeResult:
                 self.sql = str(statement)
                 return FakeResult([
-                    FakeRow(leader="SimCT-Bulenox-1", follower="BX-M103090070163", firm="Bulenox", sim_account_id=1, instrument="MYM"),
-                    FakeRow(leader="SimCT-Bulenox-1", follower="BX-M103090070163", firm="Bulenox", sim_account_id=1, instrument="MYM.v.0"),
+                    FakeRow(leader="SimCT-Bulenox-1", follower="BX-M103090070163", firm="Bulenox", sim_account_id=1, instrument="MYM", point_value=0.5, tick_value=0.5, slippage_pessimistic_ticks=2),
+                    FakeRow(leader="SimCT-Bulenox-1", follower="BX-M103090070163", firm="Bulenox", sim_account_id=1, instrument="MYM.v.0", point_value=0.5, tick_value=0.5, slippage_pessimistic_ticks=2),
                 ])
         db = Db()
         pairs = canary.load_pairs(db)
