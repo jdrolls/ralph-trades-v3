@@ -300,6 +300,9 @@ class _ReevalFakeDB:
         if "INSERT INTO winner_performance" in s:
             self.insert_params = params
             return _FakeResult()
+        # #1401: retroactive sl_floor check — return a passing floor (below test's 20 ticks)
+        if "FROM instrument_sl_floor" in s:
+            return _FakeResult(one=(5,))
         return _FakeResult()
 
     def commit(self):
