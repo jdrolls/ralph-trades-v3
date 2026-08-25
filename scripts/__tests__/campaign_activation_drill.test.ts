@@ -3,7 +3,7 @@ import { CAMPAIGN_ACTIVATION_MODES, type ActivationState } from '../campaign_act
 import {
   activationStatesMatch, backfillAbortedSteps, drillOutcome, evaluateArmed, evaluateAuthorityGranted, evaluateAuthorityRevoked, evaluateBaseline,
   evaluateCanaryBlastRadius, evaluateRollback, expectedRefusalMessage, probeActivationCapability, type DrillStep,
-  pageBeforePersistingReceipt, validateActualCanaryEvidence,
+  assertWarningPageDelivered, pageBeforePersistingReceipt, validateActualCanaryEvidence, waitForIndependentCanary,
 } from '../campaign_activation_drill.ts';
 
 function states(enabled: readonly string[] = ['catalog_report_only', 'controller_observe_only']): ActivationState[] {
@@ -91,6 +91,16 @@ describe('#1100 campaign activation drill proof', () => {
       .toMatchObject({ ok: false, reason: 'canary_execution_not_proven' });
   });
 
+  test('waits for an independently acknowledged canary and fails closed on timeout', async () => {
+    let attempts = 0;
+    await expect(waitForIndependentCanary(async () => (++attempts === 2 ? { id: 42 } : null), {
+      timeoutMs: 100, pollMs: 1, sleep: async () => {},
+    })).resolves.toEqual({ id: 42 });
+    await expect(waitForIndependentCanary(async () => null, {
+      timeoutMs: 0, pollMs: 1, sleep: async () => {},
+    })).rejects.toThrow('independent drill canary acknowledgement timed out');
+  });
+
   test('fails accurately when the drilled mode has no higher planner capability to probe', () => {
     const baseline = states(['catalog_report_only', 'controller_observe_only', 'controller_bounded_write']);
     const armed = states(['catalog_report_only', 'controller_observe_only', 'controller_bounded_write', 'controller_full_campaign']);
@@ -168,6 +178,39 @@ describe('#1100 campaign activation drill proof', () => {
     ]);
     expect(steps.map((entry) => entry.reason)).not.toContain('state_not_restored');
     expect(steps[4].evidence).toMatchObject({ error: 'reverse-check table unavailable', unrestored_modes: [] });
+  });
+
+  test('pages a restored-baseline failed drill before failed receipt persistence', async () => {
+    const events: string[] = [];
+    const outcome = { outcome: 'failed' as const, failure_reason: 'canary_blast_radius_verified:independent drill canary acknowledgement timed out' };
+    await expect(pageBeforePersistingReceipt(outcome, 'controller_bounded_write', { outcome: outcome.outcome }, async () => {
+      events.push('page');
+    }, async () => {
+      events.push('persist');
+      throw new Error('failed receipt database unavailable');
+    })).rejects.toThrow('failed receipt database unavailable');
+    expect(events).toEqual(['page', 'persist']);
+  });
+
+  test('emits recovery evidence and skips persistence when warning delivery rejects', async () => {
+    const writes: string[] = []; const originalWrite = process.stderr.write;
+    (process.stderr as any).write = (chunk: string) => { writes.push(chunk); return true; };
+    const events: string[] = [];
+    try {
+      await expect(pageBeforePersistingReceipt(
+        { outcome: 'failed' as const, failure_reason: 'timeout' }, 'controller_bounded_write', { outcome: 'failed' },
+        async () => { events.push('page'); throw new Error('notifier unavailable'); },
+        async () => { events.push('persist'); return { fabricated: true }; },
+      )).rejects.toThrow('notifier unavailable');
+    } finally { (process.stderr as any).write = originalWrite; }
+    expect(events).toEqual(['page']);
+    expect(writes.join('')).toContain('"page_error":"notifier unavailable"');
+    expect(writes.join('')).toContain('"receipt_unpersisted":{"outcome":"failed"}');
+  });
+
+  test('treats a nonzero notifier exit as undelivered warning', () => {
+    expect(() => assertWarningPageDelivered(1)).toThrow('warning page failed with exit 1');
+    expect(() => assertWarningPageDelivered(0)).not.toThrow();
   });
 
   test('pages an unreverted drill before a failed receipt write and preserves that write failure', async () => {

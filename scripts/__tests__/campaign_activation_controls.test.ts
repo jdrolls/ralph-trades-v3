@@ -110,6 +110,19 @@ describe('#1240 campaign activation controls', () => {
     expect(calls.some((query) => query.includes("set_config('campaign.activation_pause_token',''"))).toBe(true);
     expect(calls.some((query) => query.includes('resume_campaign_activation_controller'))).toBe(false);
   });
+
+  test('keeps the controller pause when a restored failed-drill receipt cannot persist', async () => {
+    const calls: string[] = [];
+    const sql = ((parts: TemplateStringsArray) => {
+      const query = parts.join('?'); calls.push(query);
+      if (query.includes('pause_campaign_activation_controller')) return Promise.resolve([{ pause_token: 'held-token' }]);
+      return Promise.resolve([]);
+    }) as any;
+    await expect(withCampaignControllerPaused(sql, 'operator', 'failed drill receipt unavailable', async () => {
+      throw new Error('failed receipt database unavailable');
+    }, { canResume: async () => false })).rejects.toThrow('failed receipt database unavailable');
+    expect(calls.some((query) => query.includes('resume_campaign_activation_controller'))).toBe(false);
+  });
 });
 
 test('armedStage reports the contiguous enabled prefix, never the highest enabled stage', () => {

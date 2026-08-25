@@ -33,6 +33,7 @@ one that admits a gap:
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -668,6 +669,28 @@ def canonical_json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+def database_connection(kind: str) -> tuple[dict[str, str], list[str]]:
+    """Return an explicit read or append-writer connection, never a shared fallback.
+
+    The process may read as the ordinary runtime role, but receipt insertion must
+    use the separately provisioned independent producer credential. Missing writer
+    material is an operational failure, not a fallback to `ralph`.
+    """
+    prefix = f"CAMPAIGN_REVERSE_CHECK_{kind}_"
+    required = ("HOST", "PORT", "DB", "USER", "PASSWORD")
+    values = {key: os.environ.get(prefix + key, "").strip() for key in required}
+    missing = [prefix + key for key, value in values.items() if not value]
+    if missing:
+        raise RuntimeError(f"campaign reverse-check {kind.lower()} database configuration missing: {', '.join(missing)}")
+    if kind == "WRITER" and values["USER"] in {"ralph", os.environ.get("CAMPAIGN_REVERSE_CHECK_READER_USER", "").strip()}:
+        raise RuntimeError("campaign reverse-check writer identity must be distinct from the runtime/read role")
+    env = os.environ.copy()
+    env["PGPASSWORD"] = values["PASSWORD"]
+    command = [env.get("RALPH_PSQL_BIN", "psql"), "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
+               "-h", values["HOST"], "-p", values["PORT"], "-U", values["USER"], "-d", values["DB"]]
+    return env, command
+
+
 def read_database_payload() -> dict[str, Any]:
     query = r"""
 WITH latest_plan AS (
@@ -797,12 +820,8 @@ SELECT jsonb_build_object(
   )
 )::text;
 """
-    env = os.environ.copy()
-    if not env.get("PGPASSWORD") and env.get("POSTGRES_PASSWORD"):
-        env["PGPASSWORD"] = env["POSTGRES_PASSWORD"]
-    command = [env.get("RALPH_PSQL_BIN", "psql"), "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
-               "-h", env.get("POSTGRES_HOST", "127.0.0.1"), "-p", env.get("POSTGRES_PORT", "5432"),
-               "-U", env.get("POSTGRES_USER", "ralph"), "-d", env.get("POSTGRES_DB", "ralph"), "-c", query]
+    env, command = database_connection("READER")
+    command.extend(["-c", query])
     completed = subprocess.run(command, env=env, text=True, capture_output=True, check=False)
     if completed.returncode != 0:
         raise RuntimeError(f"database reverse-check query failed: {completed.stderr.strip()}")
@@ -834,26 +853,46 @@ def fetch_crosstrade_names() -> list[str]:
     return [row.get("name") for row in accounts if isinstance(row, dict) and isinstance(row.get("name"), str)]
 
 
-def append_receipt(status: str, plan_id: object, checks: list[dict[str, Any]], payload: dict[str, Any]) -> str:
+def pending_drill_canary_requests() -> list[str]:
+    """Read pending drill requests through the read-only connection.
+
+    Starting this independent service while a request is open is the explicit
+    handshake: the drill only waits; this producer alone runs checks and signs
+    the receipt with its append-only writer credential.
+    """
+    env, command = database_connection("READER")
+    query = """SELECT session_token FROM campaign_activation_drill_canary_requests
+      WHERE expires_at > clock_timestamp() ORDER BY requested_at ASC"""
+    completed = subprocess.run([*command, "-c", query], env=env, text=True, capture_output=True, check=False)
+    if completed.returncode != 0:
+        raise RuntimeError(f"reverse-check drill request read failed: {completed.stderr.strip()}")
+    tokens = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    if len(tokens) != len(set(tokens)):
+        raise RuntimeError("reverse-check drill request read returned duplicate session tokens")
+    return tokens
+
+
+def append_receipt(
+    status: str, plan_id: object, checks: list[dict[str, Any]], payload: dict[str, Any], drill_session_token: str | None = None,
+) -> str:
     # One receipt per scheduler day makes a stalled controller observable on
     # every subsequent run while keeping same-day retries idempotent.
     run_day = utc_now().date().isoformat()
+    receipt_payload = {**payload, **({"activation_drill_session_token": drill_session_token} if drill_session_token else {})}
     receipt = {"run_day": run_day, "status": status, "plan_id": plan_id, "checks": checks,
-               "payload": payload, "producer_version": PRODUCER_VERSION}
+               "payload": receipt_payload, "producer_version": PRODUCER_VERSION}
     receipt_hash = "sha256:" + hashlib.sha256(canonical_json(receipt).encode()).hexdigest()
-    env = os.environ.copy()
-    if not env.get("PGPASSWORD") and env.get("POSTGRES_PASSWORD"):
-        env["PGPASSWORD"] = env["POSTGRES_PASSWORD"]
+    env, command = database_connection("WRITER")
     query = """INSERT INTO evidence_velocity_campaign_reverse_check_results
       (receipt_hash,status,plan_id,checks,payload,producer_version)
       VALUES (:'receipt_hash',:'status',NULLIF(:'plan_id','')::bigint,:'checks'::jsonb,:'payload'::jsonb,:'producer_version')
       ON CONFLICT (receipt_hash) DO NOTHING;"""
-    command = [env.get("RALPH_PSQL_BIN", "psql"), "-X", "-q", "-v", "ON_ERROR_STOP=1",
-               "-v", f"receipt_hash={receipt_hash}", "-v", f"status={status}", "-v", f"plan_id={plan_id or ''}",
-               "-v", f"checks={canonical_json(checks)}", "-v", f"payload={canonical_json(payload)}",
-               "-v", f"producer_version={PRODUCER_VERSION}", "-h", env.get("POSTGRES_HOST", "127.0.0.1"),
-               "-p", env.get("POSTGRES_PORT", "5432"), "-U", env.get("POSTGRES_USER", "ralph"),
-               "-d", env.get("POSTGRES_DB", "ralph")]
+    command[2:2] = ["-q"]
+    command.extend([
+        "-v", f"receipt_hash={receipt_hash}", "-v", f"status={status}", "-v", f"plan_id={plan_id or ''}",
+        "-v", f"checks={canonical_json(checks)}", "-v", f"payload={canonical_json(receipt_payload)}",
+        "-v", f"producer_version={PRODUCER_VERSION}",
+    ])
     # psql does NOT apply :'var' interpolation to -c command strings; feed the
     # statement on stdin (script context) so the -v variables are substituted.
     completed = subprocess.run(command, env=env, input=query, text=True, capture_output=True, check=False)
@@ -892,8 +931,16 @@ def telegram_failure(message: str) -> bool:
     return True
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Independent campaign reverse-check producer")
+    parser.add_argument("--consume-drill-requests", action="store_true",
+                        help="run checks only when an active server-issued drill request is pending")
+    args = parser.parse_args(argv)
     try:
+        drill_requests = pending_drill_canary_requests()
+        if args.consume_drill_requests and not drill_requests:
+            print(canonical_json({"status": "idle", "drill_requests_acknowledged": []}))
+            return 0
         database = read_database_payload()
         crosstrade_names = fetch_crosstrade_names()
         deploy_verification = run_canary_deploy_verification()
@@ -901,11 +948,22 @@ def main() -> int:
         checks = evaluate_checks(database, crosstrade_names, utc_now(), deploy_verification, scheduler)
         status = "healthy" if all(check["ok"] for check in checks) else "degraded"
         payload = receipt_payload(database, crosstrade_names, checks, deploy_verification, scheduler)
-        receipt_hash = append_receipt(status, database.get("plan", {}).get("id"), checks, payload)
-        print(canonical_json({"status": status, "receipt_hash": receipt_hash, "checks": checks}))
+        # Recheck immediately before append. Final acceptance also joins the
+        # request and receipt timestamps in the database, so expiry cannot be
+        # raced into a valid drill by a slow producer run.
+        if drill_requests:
+            active_requests = set(pending_drill_canary_requests())
+            drill_requests = [token for token in drill_requests if token in active_requests]
+            if args.consume_drill_requests and not drill_requests:
+                print(canonical_json({"status": "expired", "drill_requests_acknowledged": []}))
+                return 0
+        receipt_hashes = [append_receipt(status, database.get("plan", {}).get("id"), checks, payload, token)
+                          for token in (drill_requests or [None])]
+        print(canonical_json({"status": status, "receipt_hashes": receipt_hashes,
+                              "drill_requests_acknowledged": drill_requests, "checks": checks}))
         if status == "degraded":
             failed = ", ".join(check["id"] for check in checks if not check["ok"])
-            telegram_failure(f"🚨 <b>Campaign reverse check DEGRADED</b>\nFailed: <code>{failed}</code>\nReceipt: <code>{receipt_hash}</code>")
+            telegram_failure(f"🚨 <b>Campaign reverse check DEGRADED</b>\nFailed: <code>{failed}</code>\nReceipts: <code>{', '.join(receipt_hashes)}</code>")
             return 2
         return 0
     except Exception as error:

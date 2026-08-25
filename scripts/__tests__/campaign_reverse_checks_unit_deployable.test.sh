@@ -8,6 +8,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SYSTEMD_DIR="$REPO_ROOT/scripts/systemd"
 SERVICE="$SYSTEMD_DIR/ralph-campaign-reverse-checks.service"
 TIMER="$SYSTEMD_DIR/ralph-campaign-reverse-checks.timer"
+REQUEST_SERVICE="$SYSTEMD_DIR/ralph-campaign-reverse-check-request-poll.service"
+REQUEST_TIMER="$SYSTEMD_DIR/ralph-campaign-reverse-check-request-poll.timer"
 MANIFEST="$SYSTEMD_DIR/UNITS_MANIFEST.tsv"
 SMOKE_AUDIT="$REPO_ROOT/scripts/smoke-audit-timers.sh"
 DEPLOY_CONSEQUENCE="unregistered → installed with enable_mode=none on discovery → the independent reverse-check producer stays inert and its missing receipt is misattributed to #1097 canary evidence"
@@ -20,6 +22,16 @@ die() { echo "✗ FAIL: $*" >&2; exit 1; }
 [[ -f "$SERVICE" && -f "$TIMER" ]] \
     || die "campaign reverse-check units absent from scripts/systemd/ → autodeploy will never install them → $DEPLOY_CONSEQUENCE"
 ok "campaign reverse-check units live in scripts/systemd/"
+
+[[ -f "$REQUEST_SERVICE" && -f "$REQUEST_TIMER" ]] \
+    || die "independent drill request-poll units absent → a 120-second drill wait has no independent producer trigger"
+if ! grep -q -- '--consume-drill-requests' "$REQUEST_SERVICE" || ! grep -q 'OnUnitActiveSec=15s' "$REQUEST_TIMER"; then
+    die "request-poll units do not consume pending requests on a safe short cadence"
+fi
+if ! grep -q 'campaign-reverse-check-db.env' "$REQUEST_SERVICE"; then
+    die "request-poll service lacks the separate writer credential precondition"
+fi
+ok "request-poll timer independently consumes drill requests within the bounded wait"
 
 [[ ! -e "$REPO_ROOT/scripts/ralph-campaign-reverse-checks.service" && ! -e "$REPO_ROOT/scripts/ralph-campaign-reverse-checks.timer" ]] \
     || die "stale top-level campaign reverse-check unit copy exists → an editor can update the undeployed copy → autodeploy keeps installing stale producer configuration"
@@ -71,6 +83,17 @@ EXEC_START="$(grep -E '^[[:space:]]*ExecStart=' "$SERVICE" || true)"
 [[ "$EXEC_START" == *"engine/.venv/"* && "$EXEC_START" == *"scripts/campaign_reverse_checks.py"* ]] \
     || die "service ExecStart does not use the engine venv and campaign_reverse_checks.py → #1158 sqlalchemy regression returns → the producer exits before writing its receipt"
 ok "ExecStart uses the engine venv and campaign reverse-check producer"
+
+if ! grep -q 'campaign-reverse-check-db.env' "$SERVICE"; then
+    die "service lacks the separate reverse-check DB credential file → writer identity cannot be provisioned independently"
+fi
+if ! grep -q 'CAMPAIGN_REVERSE_CHECK_WRITER_' "$SERVICE" || ! grep -q 'CAMPAIGN_REVERSE_CHECK_READER_' "$SERVICE"; then
+    die "service does not document separate reader/writer credential contracts → receipt writes can regress to runtime identity"
+fi
+if grep -q 'CAMPAIGN_REVERSE_CHECK_WRITER_USER=ralph' "$SERVICE"; then
+    die "service hardcodes ralph as the receipt writer → independent producer boundary is void"
+fi
+ok "service requires separately provisioned reader and writer DB identities"
 
 if offending_lines="$(grep -n -E '/root/|/home/administrator/' "$SERVICE" "$TIMER")"; then
     die "unit hardcodes a host home path at $offending_lines → it cannot follow the deploy account → use %h so the producer deploys on discovery"

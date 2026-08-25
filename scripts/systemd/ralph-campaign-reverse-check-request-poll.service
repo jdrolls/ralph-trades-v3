@@ -1,0 +1,17 @@
+[Unit]
+Description=Ralph independent campaign drill-canary request producer (#1511)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
+# Same separately provisioned reader/writer credential contract as the daily
+# producer. Missing credentials fail loud in campaign_reverse_checks.py.
+EnvironmentFile=-%h/.config/ralph/campaign-reverse-check-db.env
+ExecStart=%h/live/ralph-trades-v3/engine/.venv/bin/python %h/live/ralph-trades-v3/scripts/campaign_reverse_checks.py --consume-drill-requests
+SuccessExitStatus=2
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

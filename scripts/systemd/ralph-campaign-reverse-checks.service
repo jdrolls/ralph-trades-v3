@@ -10,6 +10,12 @@ Type=oneshot
 # reads all campaign and account evidence, then appends only its own receipt.
 WorkingDirectory=%h/live/ralph-trades-v3
 EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
+# Credential provisioning precondition: this untracked 0600 file must define
+# CAMPAIGN_REVERSE_CHECK_READER_{HOST,PORT,DB,USER,PASSWORD} and the distinct
+# CAMPAIGN_REVERSE_CHECK_WRITER_{HOST,PORT,DB,USER,PASSWORD}. Its absence is
+# intentional fail-loud behavior in campaign_reverse_checks.py; never fall back
+# to POSTGRES_USER/POSTGRES_PASSWORD for receipt insertion.
+EnvironmentFile=-%h/.config/ralph/campaign-reverse-check-db.env
 # Must run under the engine venv: campaign_reverse_checks.py imports
 # canary_deploy_verify, which imports `from sqlalchemy import text`. Bare
 # `python3` lacks sqlalchemy on ralph-discovery, so the run crashes with
