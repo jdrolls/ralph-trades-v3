@@ -363,7 +363,7 @@ export type CampaignControllerRunLease = {
  * remains authoritative; this helper only binds its opaque token to this session. */
 export async function withCampaignControllerPaused<T>(
   sql: postgres.Sql, actor: string, reason: string, operation: () => Promise<T>,
-  options: { recoverAbandoned?: boolean } = {},
+  options: { recoverAbandoned?: boolean; canResume?: () => Promise<boolean> } = {},
 ): Promise<T> {
   let pauses: ActivationPause[];
   try {
@@ -380,8 +380,16 @@ export async function withCampaignControllerPaused<T>(
     await sql`SELECT set_config('campaign.activation_pause_token',${token},false)`;
     return await operation();
   } finally {
-    try { await sql`SELECT set_config('campaign.activation_pause_token','',false)`; }
-    finally { await sql`SELECT resume_campaign_activation_controller(${token},${actor})`; }
+    // A drill may have committed an enable but lost its rollback or receipt. In that
+    // state resuming turns an incomplete proof into a live controller race. Clear the
+    // session-local token either way, but resume only after its authoritative verifier
+    // proves the exact baseline has returned.
+    let mayResume = false;
+    try { mayResume = options.canResume === undefined || await options.canResume(); }
+    finally {
+      await sql`SELECT set_config('campaign.activation_pause_token','',false)`;
+      if (mayResume) await sql`SELECT resume_campaign_activation_controller(${token},${actor})`;
+    }
   }
 }
 

@@ -93,6 +93,23 @@ describe('#1240 campaign activation controls', () => {
     expect(calls[3]).toContain("set_config('campaign.activation_pause_token',''");
     expect(calls[4]).toContain('resume_campaign_activation_controller');
   });
+
+  test('fault injection retains the persisted pause when drill completion cannot prove restoration', async () => {
+    const calls: string[] = [];
+    const sql = ((parts: TemplateStringsArray) => {
+      const query = parts.join('?'); calls.push(query);
+      if (query.includes('pause_campaign_activation_controller')) return Promise.resolve([{ pause_token: 'held-token' }]);
+      return Promise.resolve([]);
+    }) as any;
+
+    const result = await withCampaignControllerPaused(sql, 'operator', 'rollback receipt failure', async () => 'unreverted', {
+      canResume: async () => false,
+    });
+
+    expect(result).toBe('unreverted');
+    expect(calls.some((query) => query.includes("set_config('campaign.activation_pause_token',''"))).toBe(true);
+    expect(calls.some((query) => query.includes('resume_campaign_activation_controller'))).toBe(false);
+  });
 });
 
 test('armedStage reports the contiguous enabled prefix, never the highest enabled stage', () => {

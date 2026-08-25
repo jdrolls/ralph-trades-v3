@@ -22,6 +22,9 @@ const positiveInteger = (value: unknown): number | null => {
 };
 const stageFor = (mode: string) => CAMPAIGN_ACTIVATION_MODES.find((entry) => entry.mode === mode)?.stage;
 const modeMap = (states: readonly ActivationState[]) => [...activationStateMap(states).entries()].sort(([left], [right]) => left.localeCompare(right));
+export function activationStatesMatch(baseline: readonly ActivationState[], current: readonly ActivationState[]): boolean {
+  try { return JSON.stringify(modeMap(baseline)) === JSON.stringify(modeMap(current)); } catch { return false; }
+}
 const stateEvidence = (states: readonly ActivationState[]) => {
   try { return Object.fromEntries(modeMap(states)); } catch { return { registry_incomplete: true }; }
 };
@@ -249,6 +252,13 @@ async function setActivationMode(
   if (rows.length !== 1 || !rows[0] || typeof rows[0] !== 'object') throw new Error('invalid activation transition receipt');
   return rows[0];
 }
+async function beginDrillSession(sql: postgres.Sql, actor: string, mode: CampaignActivationMode): Promise<string> {
+  const rows = await sql<{ session_token: unknown }[]>`SELECT * FROM begin_campaign_activation_drill(${actor},${mode})`;
+  const token = rows.length === 1 && typeof rows[0]?.session_token === 'string' ? rows[0].session_token : null;
+  if (!token) throw new Error('invalid server-owned activation drill session receipt');
+  await sql`SELECT set_config('campaign.activation_drill_session_token',${token},false)`;
+  return token;
+}
 /** The persisted transition row is the only place `rolled_back_from` lives. */
 async function transitionRow(sql: postgres.Sql, id: number | null): Promise<TransitionReceipt | null> {
   if (id === null) return null;
@@ -293,22 +303,25 @@ async function run(sql: postgres.Sql): Promise<number> {
     process.stdout.write(JSON.stringify({ mode, dry_run: true, step: baselineStep, plan: STEP_IDS }, null, 2) + '\n');
     return baselineStep.ok ? 0 : 1;
   }
+  let baseline: ActivationState[] | null = null;
+  let receiptPersisted = false;
   return withCampaignControllerPaused(sql, actor, `activation drill: ${reason}`, async () => {
-    const baseline = await loadActivationStates(sql); const baselineStep = evaluateBaseline(baseline, mode);
+    baseline = await loadActivationStates(sql); const baselineStep = evaluateBaseline(baseline, mode);
     if (!baselineStep.ok) {
       process.stdout.write(JSON.stringify({ step: baselineStep }, null, 2) + '\n');
       console.error(`campaign_activation_drill: ${baselineStep.reason}`);
       return 1;
     }
     const drilledStage = stageFor(mode)!; const steps: DrillStep[] = [baselineStep];
-    const startedAt = new Date(); let enableTransition: TransitionReceipt | null = null; let rollbackTransition: TransitionReceipt | null = null;
+    const startedAt = new Date(); let drillSessionToken: string | null = null; let enableTransition: TransitionReceipt | null = null; let rollbackTransition: TransitionReceipt | null = null;
     let canaryEvidence: Record<string, unknown> | null = null; let finalStates: ActivationState[] | null = null; let error: Error | null = null;
     let rollbackStepCompleted = false;
     try {
       const countBefore = await transitionCount(sql);
+      drillSessionToken = await beginDrillSession(sql, actor, mode);
       enableTransition = await setActivationMode(sql, mode, true, actor, `activation drill: ${reason}`,
         `DATABASE_URL="$DATABASE_URL" bun scripts/campaign_activation_controls.ts revoke --mode ${mode} --actor ${actor} --reason "recover activation drill"`,
-        { drill: true, captured_at: startedAt.toISOString(), git_head: gitHead(), states_before: baseline }, null);
+        { drill: true, drill_session_token: drillSessionToken, captured_at: startedAt.toISOString(), git_head: gitHead(), states_before: baseline }, null);
       const armedStates = await loadActivationStates(sql); const countAfter = await transitionCount(sql);
       steps.push(evaluateArmed(baseline, armedStates, mode, enableTransition));
       const plannerMode = plannerModeFor(mode);
@@ -320,7 +333,7 @@ async function run(sql: postgres.Sql): Promise<number> {
         higherPlannerMode === null ? { granted: false, error: null } : probeActivationCapability(armedStates, higherPlannerMode.planner_mode), actualCanary));
       const enableId = positiveInteger(enableTransition.transition_id);
       rollbackTransition = await setActivationMode(sql, mode, false, actor, `activation drill rollback: ${reason}`,
-        `restore activation transition ${enableId ?? 'unknown'} for ${mode}`, { drill: true, captured_at: new Date().toISOString(), git_head: gitHead() }, enableId);
+        `restore activation transition ${enableId ?? 'unknown'} for ${mode}`, { drill: true, drill_session_token: drillSessionToken, captured_at: new Date().toISOString(), git_head: gitHead() }, enableId);
       finalStates = await loadActivationStates(sql);
       steps.push(evaluateRollback(baseline, finalStates, await transitionRow(sql, positiveInteger(rollbackTransition.transition_id)), enableId));
       rollbackStepCompleted = steps[steps.length - 1].ok;
@@ -337,7 +350,7 @@ async function run(sql: postgres.Sql): Promise<number> {
             if (positiveInteger(enableTransition?.transition_id) === null) enableTransition = await latestCommittedEnable(sql, mode, actor, startedAt);
             const enableId = positiveInteger(enableTransition?.transition_id);
             rollbackTransition = await setActivationMode(sql, mode, false, actor, `activation drill finally rollback: ${reason}`,
-              `restore activation transition ${enableId ?? 'unknown'} for ${mode}`, { drill: true, captured_at: new Date().toISOString(), git_head: gitHead() }, enableId);
+              `restore activation transition ${enableId ?? 'unknown'} for ${mode}`, { drill: true, drill_session_token: drillSessionToken, captured_at: new Date().toISOString(), git_head: gitHead() }, enableId);
           }
         } catch (caught) { error ??= caught instanceof Error ? caught : new Error(String(caught)); }
       }
@@ -356,16 +369,24 @@ async function run(sql: postgres.Sql): Promise<number> {
       canary_evidence: canaryEvidence, failure_reason: outcome.failure_reason,
     };
     const rows = await pageBeforePersistingReceipt(outcome, mode, receiptPayload, pageUnreverted, async () => {
+      if (drillSessionToken === null || receiptPayload.canary_evidence === null) {
+        throw new Error('cannot persist drill receipt without a server-owned session and canary receipt');
+      }
       const persisted = await sql<Record<string, unknown>[]>`SELECT * FROM record_campaign_activation_drill_run(
-        ${receiptPayload.started_at},${receiptPayload.actor},${receiptPayload.git_head},${receiptPayload.drilled_mode},${receiptPayload.drilled_stage},
-        ${receiptPayload.outcome},${sql.json(receiptPayload.baseline_states)},${receiptPayload.final_states === null ? null : sql.json(receiptPayload.final_states)},
-        ${sql.json(receiptPayload.steps)},${receiptPayload.enable_transition_id},${receiptPayload.rollback_transition_id},
-        ${receiptPayload.canary_evidence === null ? null : sql.json(receiptPayload.canary_evidence)},${receiptPayload.failure_reason})`;
+        ${drillSessionToken},${sql.json(receiptPayload.steps)},${receiptPayload.enable_transition_id},
+        ${receiptPayload.rollback_transition_id},${positiveInteger(receiptPayload.canary_evidence.id)})`;
       if (persisted.length !== 1) throw new Error('invalid activation drill receipt');
       return persisted;
     });
+    receiptPersisted = true;
     process.stdout.write(JSON.stringify({ receipt: rows[0] }, null, 2) + '\n');
     return outcome.outcome === 'passed' ? 0 : 1;
+  }, {
+    // A failed receipt write is unresolved authority, even when rollback appeared to
+    // succeed. Only an authoritative post-write read of the exact original map may
+    // release the persisted controller pause.
+    canResume: async () => receiptPersisted && baseline !== null
+      && activationStatesMatch(baseline, await loadActivationStates(sql)),
   });
 }
 
