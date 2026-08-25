@@ -5,6 +5,12 @@ After=network.target postgresql.service
 [Service]
 Type=oneshot
 WorkingDirectory=%h/live/ralph-trades-v3
+# Persist poll-only alert backoff across each oneshot invocation. CacheDirectory
+# is an independent fallback when StateDirectory cannot be read or written.
+StateDirectory=ralph-campaign-reverse-check-request-poll
+CacheDirectory=ralph-campaign-reverse-check-request-poll
+Environment=CAMPAIGN_REVERSE_CHECK_REQUEST_POLL_STATE_FILE=%S/ralph-campaign-reverse-check-request-poll/failure-alert.json
+Environment=CAMPAIGN_REVERSE_CHECK_REQUEST_POLL_FALLBACK_STATE_FILE=%C/ralph-campaign-reverse-check-request-poll/failure-alert.json
 EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
 # Same separately provisioned reader/writer credential contract as the daily
 # producer. Missing credentials fail loud in campaign_reverse_checks.py.
