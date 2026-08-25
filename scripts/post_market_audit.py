@@ -21,6 +21,7 @@ import re
 import math
 import argparse
 import json
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, date, timedelta, time as dtime
 from collections import defaultdict, Counter
 
@@ -133,6 +134,10 @@ COMPOUND_COINCIDENCE_MAX_SECS = 180
 NT_PHANTOM_MATCH_TOLERANCE_SECS = 30
 NT_RACE_MATCH_TOLERANCE_SECS = 60
 NT_EXIT_CLOSE_TOLERANCE_SECS = 60
+# The Grid export formats timestamps only to whole seconds while the webhook
+# persists NT's sub-second timestamp.  A physical-persistence match therefore
+# uses the source second as a half-open [second, second+1s) bucket.
+NT_PERSISTENCE_MATCH_TOLERANCE_SECS = 1
 
 # C_FLAT_GATE / grid signature: a seat whose signal-only BT count exceeds live's by this
 # factor is a grid/HFT strategy where live holds one position and can't re-enter at every
@@ -2929,6 +2934,7 @@ def run_nt_csv_recheck(target_date: date, nt_csv_override: str | None = None) ->
         db = SyncSessionLocal()
         try:
             strats, positions, orders, _bench = load_live_data(db, target_date)
+            persisted_nt_execs = load_persisted_nt_executions(db, target_date)
         finally:
             db.close()
 
@@ -2940,10 +2946,15 @@ def run_nt_csv_recheck(target_date: date, nt_csv_override: str | None = None) ->
         findings = cross_check_nt(
             strats, orders, positions, nt_execs,
             nt_csv_coverage_max_ts=nt_coverage_max_ts,
+            persisted_nt_execs=persisted_nt_execs,
         )
         phantom = [f for f in findings if f["kind"] == "F_BUG_PHANTOM_DB_FILL"]
         race = [f for f in findings if f["kind"] == "F_BUG_RACE_FILL_MISS"]
         collisions = [f for f in findings if f["kind"] == "F_BUG_ACCOUNT_COLLISION"]
+        degraded = [
+            f for f in findings
+            if f["kind"] == "G_NT_PERSISTENCE_RECONCILIATION_DEGRADED"
+        ]
 
         print(f"  Source: {nt_csv_path}")
         print(f"  NT executions for {target_date}: {len(nt_execs)}")
@@ -2955,6 +2966,20 @@ def run_nt_csv_recheck(target_date: date, nt_csv_override: str | None = None) ->
             print(f"    [RACE]    sid={f['strategy_id']} {f['account']} {f['instrument']} @ {f['nt_time']}: {f['detail']}")
         if collisions:
             print(f"  ⚠ Account collisions: {len(collisions)}")
+
+        if degraded:
+            print(
+                f"  ⚠ NT persistence reconciliation degraded: {len(degraded)} "
+                "ambiguous CSV execution(s)"
+            )
+            for f in degraded[:10]:
+                print(f"    [DEGRADED] {f['detail']}")
+            print(f"AUDIT_NT_PERSISTENCE_DEGRADED=true count={len(degraded)}")
+            # The CSV exists, but ambiguous physical matching cannot upgrade a
+            # PARTIAL audit to present/attested.  Keep the established recheck
+            # contract fail-closed while the loud marker preserves the cause.
+            print("AUDIT_CSV_RECHECK=absent")
+            return 0
 
         print(
             f"AUDIT_CSV_RECHECK=present phantom={len(phantom)} "
@@ -3015,6 +3040,114 @@ def parse_nt_executions(csv_path: str, target_date: date) -> list:
         print(f"  ⚠ NT CSV parse failed: {e}", file=sys.stderr)
         return []
     return out
+
+
+def load_persisted_nt_executions(db, target_date: date) -> list[dict]:
+    """Read the target UTC day's physical NT fills from Ralph's persistence SSOT."""
+    start_dt = pytz.utc.localize(datetime.combine(target_date, dtime.min))
+    end_dt = start_dt + timedelta(days=1)
+    rows = db.execute(text("""
+        SELECT id, execution_id, order_id, account, instrument, side,
+               price, quantity, nt_time, received_at
+        FROM nt_executions
+        WHERE nt_time >= :start
+          AND nt_time < :end_dt
+        ORDER BY nt_time, id
+    """), {"start": start_dt, "end_dt": end_dt}).fetchall()
+    return [
+        {
+            "id": row[0],
+            "execution_id": row[1],
+            "order_id": row[2],
+            "account": row[3],
+            "instrument": row[4],
+            "side": row[5],
+            "price": row[6],
+            "quantity": row[7],
+            "nt_time": row[8],
+            "received_at": row[9],
+        }
+        for row in rows
+    ]
+
+
+def _numeric_identity_equal(left, right) -> bool:
+    """Compare DB numerics and CSV floats without adding a price tolerance."""
+    try:
+        return Decimal(str(left)) == Decimal(str(right))
+    except (InvalidOperation, TypeError, ValueError):
+        return False
+
+
+def _csv_exec_matches_persisted(csv_exec: dict, persisted: dict) -> bool:
+    """True when both records can be the same physical NinjaTrader fill."""
+    if str(csv_exec.get("account") or "") != str(persisted.get("account") or ""):
+        return False
+    if str(csv_exec.get("instrument") or "") != str(persisted.get("instrument") or ""):
+        return False
+    if str(csv_exec.get("mkt_pos") or "").lower() != str(persisted.get("side") or "").lower():
+        return False
+    if str(csv_exec.get("order_id") or "").strip() != str(persisted.get("order_id") or "").strip():
+        return False
+    if not _numeric_identity_equal(csv_exec.get("quantity"), persisted.get("quantity")):
+        return False
+    if not _numeric_identity_equal(csv_exec.get("price"), persisted.get("price")):
+        return False
+    try:
+        delta = (_ts_naive(persisted.get("nt_time")) - _ts_naive(csv_exec.get("ts_utc"))).total_seconds()
+    except (TypeError, ValueError):
+        return False
+    return 0 <= delta < NT_PERSISTENCE_MATCH_TOLERANCE_SECS
+
+
+def reconcile_nt_csv_persistence(
+    nt_execs: list[dict], persisted_nt_execs: list[dict]
+) -> tuple[list[dict], list[dict]]:
+    """Split Grid rows into true source-only fills and loud ambiguous evidence.
+
+    A match is accepted only when it is one-to-one in both directions.  This
+    suppresses attribution-only false positives for physically persisted fills
+    without guessing when same-second partial fills share the same physical
+    fields after the Grid export truncates sub-second timestamps.
+    """
+    candidates_by_csv: dict[int, list[int]] = {}
+    csvs_by_persisted: dict[int, list[int]] = defaultdict(list)
+    for csv_idx, csv_exec in enumerate(nt_execs):
+        matches = [
+            persisted_idx
+            for persisted_idx, persisted in enumerate(persisted_nt_execs)
+            if _csv_exec_matches_persisted(csv_exec, persisted)
+        ]
+        candidates_by_csv[csv_idx] = matches
+        for persisted_idx in matches:
+            csvs_by_persisted[persisted_idx].append(csv_idx)
+
+    source_only = []
+    degraded = []
+    for csv_idx, csv_exec in enumerate(nt_execs):
+        candidates = candidates_by_csv[csv_idx]
+        if not candidates:
+            source_only.append(csv_exec)
+            continue
+        if len(candidates) == 1 and len(csvs_by_persisted[candidates[0]]) == 1:
+            continue
+        degraded.append({
+            "kind": "G_NT_PERSISTENCE_RECONCILIATION_DEGRADED",
+            "account": csv_exec.get("account"),
+            "instrument": csv_exec.get("instrument"),
+            "nt_time": csv_exec.get("ts_utc"),
+            "unattributed": True,
+            "candidate_persisted_ids": [
+                persisted_nt_execs[idx].get("id") for idx in candidates
+            ],
+            "detail": (
+                f"Grid execution {csv_exec.get('exec_id') or '?'} at "
+                f"{csv_exec.get('ts_utc')} has {len(candidates)} persisted candidate(s); "
+                "same-second/partial-fill identity is ambiguous, so no strategy or "
+                "F_BUG_RACE_FILL_MISS attribution was guessed"
+            ),
+        })
+    return source_only, degraded
 
 
 def _append_unique(mapping: dict, key: tuple, value) -> None:
@@ -3090,7 +3223,17 @@ def _side_matches(expected_side: str | None, nt_exec) -> bool:
     return str(nt_side).lower() == expected_side.lower()
 
 
-def cross_check_nt(strats, orders, positions, nt_execs, nt_csv_coverage_max_ts=None) -> list:
+_PERSISTENCE_RECONCILIATION_NOT_REQUESTED = object()
+
+
+def cross_check_nt(
+    strats,
+    orders,
+    positions,
+    nt_execs,
+    nt_csv_coverage_max_ts=None,
+    persisted_nt_execs=_PERSISTENCE_RECONCILIATION_NOT_REQUESTED,
+) -> list:
     """V4.1.16: Reconcile Ralph DB against NinjaTrader executions.
 
     Emits findings:
@@ -3115,11 +3258,40 @@ def cross_check_nt(strats, orders, positions, nt_execs, nt_csv_coverage_max_ts=N
             return None
         return account, base
 
-    # Build NT exec index by (account, base_instrument) → list[ts]
+    # The Grid layer answers whether NT emitted a fill; nt_executions answers
+    # whether Ralph physically persisted it.  Prove physical absence before
+    # attempting the weaker order/position attribution below (#1398).
+    race_candidates = nt_execs
+    if persisted_nt_execs is not _PERSISTENCE_RECONCILIATION_NOT_REQUESTED:
+        if persisted_nt_execs is None:
+            race_candidates = []
+            findings.append({
+                "kind": "G_NT_PERSISTENCE_RECONCILIATION_DEGRADED",
+                "unattributed": True,
+                "detail": (
+                    "persisted nt_executions could not be loaded; "
+                    "F_BUG_RACE_FILL_MISS classification was suppressed rather than guessed"
+                ),
+            })
+        else:
+            race_candidates, persistence_degraded = reconcile_nt_csv_persistence(
+                nt_execs, persisted_nt_execs
+            )
+            findings.extend(persistence_degraded)
+
+    # Build the complete Grid index for phantom-DB-fill checks.
     by_acct_instr = defaultdict(list)
     for e in nt_execs:
         base = _instrument_contract_root(e["instrument"])
         by_acct_instr[(e["account"], base)].append(e)
+
+    # Only source-only Grid rows are eligible for RACE_FILL_MISS.  A physically
+    # persisted row may still lack an attribution object, but that is not a
+    # webhook/poll-loss incident.
+    race_by_acct_instr = defaultdict(list)
+    for e in race_candidates:
+        base = _instrument_contract_root(e["instrument"])
+        race_by_acct_instr[(e["account"], base)].append(e)
 
     # sid → effective broker account (field [4] is already COALESCE(broker_account_name,
     # name); see load_live_data). NT execs report under the broker account, so this
@@ -3239,7 +3411,7 @@ def cross_check_nt(strats, orders, positions, nt_execs, nt_csv_coverage_max_ts=N
                 (_ts_naive(ct), _position_exit_expected_side(p))
             )
 
-    for (acct, base), execs in by_acct_instr.items():
+    for (acct, base), execs in race_by_acct_instr.items():
         if not acct.startswith(SIM_PREFIX) or acct.startswith(FIRM_PREFIX):
             continue
         # Which strategies plausibly map to this account+instrument? Use current
@@ -7381,6 +7553,19 @@ def main() -> int:
             print(f"  Source: {nt_csv_path}")
             nt_execs = parse_nt_executions(nt_csv_path, target_date)
             print(f"  NT executions for {target_date}: {len(nt_execs)}")
+            persisted_nt_execs = None
+            persistence_load_error = None
+            persistence_db = None
+            try:
+                persistence_db = SyncSessionLocal()
+                persisted_nt_execs = load_persisted_nt_executions(
+                    persistence_db, target_date
+                )
+            except Exception as exc:  # fail closed: no physical proof, no race verdict
+                persistence_load_error = repr(exc)
+            finally:
+                if persistence_db is not None:
+                    persistence_db.close()
             nt_coverage_max_ts = parse_nt_grid_export_ts_from_filename(nt_csv_path) or max(
                 (e.get("ts_utc") for e in nt_execs if e.get("ts_utc") is not None),
                 default=None,
@@ -7388,6 +7573,7 @@ def main() -> int:
             nt_findings = cross_check_nt(
                 strats, orders, positions, nt_execs,
                 nt_csv_coverage_max_ts=nt_coverage_max_ts,
+                persisted_nt_execs=persisted_nt_execs,
             )
             phantom_fills = [f for f in nt_findings if f["kind"] == "F_BUG_PHANTOM_DB_FILL"]
             race_misses = [f for f in nt_findings if f["kind"] == "F_BUG_RACE_FILL_MISS"]
@@ -7402,6 +7588,22 @@ def main() -> int:
                 print(f"  ⚠ Account collisions (duplicate effective-account+base): {len(acct_collisions)}")
                 for f in acct_collisions:
                     print(f"    [COLLISION] account={f['account']} base={f['instrument']} sids={f['strategy_ids']}: {f['detail']}")
+            persistence_degraded = [
+                f for f in nt_findings
+                if f["kind"] == "G_NT_PERSISTENCE_RECONCILIATION_DEGRADED"
+            ]
+            if persistence_degraded:
+                reason = persistence_load_error or persistence_degraded[0]["detail"]
+                print(
+                    f"  ⚠ NT persistence reconciliation degraded: "
+                    f"{len(persistence_degraded)} ambiguous/unavailable case(s)"
+                )
+                for f in persistence_degraded[:10]:
+                    print(f"    [DEGRADED] {f['detail']}")
+                print(
+                    f"AUDIT_NT_PERSISTENCE_DEGRADED=true "
+                    f"count={len(persistence_degraded)} reason={reason}"
+                )
         else:
             print(f"\nNT EXECUTION CROSS-REFERENCE: no CSV for {target_date} found; pass --nt-csv PATH or place export in ~/live/ninjatrader/backtests/")
             csv_skipped = True

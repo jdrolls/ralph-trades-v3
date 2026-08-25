@@ -50,6 +50,7 @@ def test_recheck_present_with_findings(capsys, monkeypatch):
     monkeypatch.setattr(audit.os.path, "exists", lambda p: True)
     monkeypatch.setattr(audit, "SyncSessionLocal", lambda: _FakeDB())
     monkeypatch.setattr(audit, "load_live_data", lambda db, d: ([], [], [], set()))
+    monkeypatch.setattr(audit, "load_persisted_nt_executions", lambda db, d: [])
     monkeypatch.setattr(audit, "parse_nt_executions", lambda p, d: [{"x": 1}] * 5)
     findings = [
         {"kind": "F_BUG_PHANTOM_DB_FILL", "strategy_id": 1, "account": "A", "instrument": "ES", "ralph_time": "t"},
@@ -70,6 +71,7 @@ def test_recheck_present_clean(capsys, monkeypatch):
     monkeypatch.setattr(audit.os.path, "exists", lambda p: True)
     monkeypatch.setattr(audit, "SyncSessionLocal", lambda: _FakeDB())
     monkeypatch.setattr(audit, "load_live_data", lambda db, d: ([], [], [], set()))
+    monkeypatch.setattr(audit, "load_persisted_nt_executions", lambda db, d: [])
     monkeypatch.setattr(audit, "parse_nt_executions", lambda p, d: [])
     monkeypatch.setattr(audit, "cross_check_nt", lambda s, o, p, n, **kwargs: [])
     rc = audit.run_nt_csv_recheck(date(2026, 6, 24))
@@ -103,6 +105,7 @@ def test_recheck_uses_override_path(capsys, monkeypatch):
     monkeypatch.setattr(audit.os.path, "exists", lambda p: True)
     monkeypatch.setattr(audit, "SyncSessionLocal", lambda: _FakeDB())
     monkeypatch.setattr(audit, "load_live_data", lambda db, d: ([], [], [], set()))
+    monkeypatch.setattr(audit, "load_persisted_nt_executions", lambda db, d: [])
     monkeypatch.setattr(audit, "parse_nt_executions", lambda p, d: [])
     monkeypatch.setattr(audit, "cross_check_nt", lambda s, o, p, n, **kwargs: [])
     rc = audit.run_nt_csv_recheck(date(2026, 6, 24), nt_csv_override="/tmp/override.csv")
@@ -162,6 +165,30 @@ def _nt_exec(
         "mkt_pos": mkt_pos,
         "operation": operation,
         "order_id": "o1",
+    }
+
+
+def _persisted(
+    row_id: int,
+    account: str,
+    ts: datetime,
+    instr: str = "NQ 09-26",
+    side: str = "Long",
+    order_id: str = "o1",
+    price: float = 22000.0,
+    quantity: int = 1,
+):
+    return {
+        "id": row_id,
+        "execution_id": f"persisted-{row_id}",
+        "order_id": order_id,
+        "account": account,
+        "instrument": instr,
+        "side": side,
+        "price": price,
+        "quantity": quantity,
+        "nt_time": ts,
+        "received_at": ts + timedelta(milliseconds=598),
     }
 
 
@@ -237,6 +264,7 @@ def test_recheck_uses_filename_export_time_not_last_execution_for_coverage(capsy
             set(),
         ),
     )
+    monkeypatch.setattr(audit, "load_persisted_nt_executions", lambda db, d: [])
     monkeypatch.setattr(
         audit,
         "parse_nt_executions",
@@ -307,6 +335,145 @@ def test_genuine_unmatched_nt_exec_still_flags_race():
     misses = _race_misses(findings)
     assert len(misses) == 1, misses
     assert misses[0]["strategy_id"] == 374
+
+
+def test_physically_persisted_exec_suppresses_attribution_race():
+    """#1398: persistence, not a nearby order/position, disproves fill loss."""
+    audit = load_post_market_audit_module()
+    csv_ts = datetime(2026, 7, 31, 14, 45, 0)
+    findings = audit.cross_check_nt(
+        strats=[_strat(374, "SimRalph-16", "NQ.v.0")],
+        orders=[],
+        positions=[],
+        nt_execs=[_nt_exec("SimRalph-16", csv_ts, "NQ 09-26")],
+        persisted_nt_execs=[
+            _persisted(
+                818,
+                "SimRalph-16",
+                csv_ts + timedelta(milliseconds=417),
+                "NQ 09-26",
+            )
+        ],
+    )
+    assert _race_misses(findings) == [], findings
+    assert not [
+        f for f in findings
+        if f["kind"] == "G_NT_PERSISTENCE_RECONCILIATION_DEGRADED"
+    ]
+
+
+def test_source_only_exec_still_flags_race_after_persistence_reconciliation():
+    audit = load_post_market_audit_module()
+    csv_ts = datetime(2026, 7, 31, 14, 45, 0)
+    findings = audit.cross_check_nt(
+        strats=[_strat(374, "SimRalph-16", "NQ.v.0")],
+        orders=[],
+        positions=[],
+        nt_execs=[_nt_exec("SimRalph-16", csv_ts, "NQ 09-26")],
+        persisted_nt_execs=[],
+    )
+    misses = _race_misses(findings)
+    assert len(misses) == 1, findings
+    assert misses[0]["strategy_id"] == 374
+
+
+def test_unavailable_persistence_query_degrades_instead_of_guessing_race():
+    audit = load_post_market_audit_module()
+    csv_ts = datetime(2026, 7, 31, 14, 45, 0)
+    findings = audit.cross_check_nt(
+        strats=[_strat(374, "SimRalph-16", "NQ.v.0")],
+        orders=[],
+        positions=[],
+        nt_execs=[_nt_exec("SimRalph-16", csv_ts, "NQ 09-26")],
+        persisted_nt_execs=None,
+    )
+    degraded = [
+        f for f in findings
+        if f["kind"] == "G_NT_PERSISTENCE_RECONCILIATION_DEGRADED"
+    ]
+    assert len(degraded) == 1, findings
+    assert degraded[0]["unattributed"] is True
+    assert _race_misses(findings) == [], findings
+
+
+def test_same_second_partial_fills_remain_loud_and_unattributed():
+    """Truncated Grid timestamps cannot silently pair indistinguishable partials."""
+    audit = load_post_market_audit_module()
+    csv_ts = datetime(2026, 7, 31, 14, 45, 0)
+    csv_execs = [
+        _nt_exec("SimRalph-16", csv_ts, "NQ 09-26"),
+        {**_nt_exec("SimRalph-16", csv_ts, "NQ 09-26"), "exec_id": "x2"},
+    ]
+    persisted = [
+        _persisted(817, "SimRalph-16", csv_ts + timedelta(milliseconds=123)),
+        _persisted(818, "SimRalph-16", csv_ts + timedelta(milliseconds=598)),
+    ]
+    findings = audit.cross_check_nt(
+        strats=[_strat(374, "SimRalph-16", "NQ.v.0")],
+        orders=[],
+        positions=[],
+        nt_execs=csv_execs,
+        persisted_nt_execs=persisted,
+    )
+    degraded = [
+        f for f in findings
+        if f["kind"] == "G_NT_PERSISTENCE_RECONCILIATION_DEGRADED"
+    ]
+    assert len(degraded) == 2, findings
+    assert all(f["unattributed"] for f in degraded)
+    assert all(f["candidate_persisted_ids"] == [817, 818] for f in degraded)
+    assert _race_misses(findings) == [], findings
+
+
+def test_archived_grid_csv_shape_matches_unique_persisted_fill(tmp_path):
+    """Exercise the real 2026 Grid CSV parser through physical reconciliation."""
+    audit = load_post_market_audit_module()
+    csv_path = tmp_path / "NinjaTrader Grid 2026-07-31 04-05 PM.csv"
+    csv_path.write_text(
+        "Time,Category,Message,\n"
+        "7/31/2026 2:45:00 PM,Execution,"
+        "Execution='880001' Instrument='NQ 09-26' Account='SimRalph-16' "
+        "Exchange=Default Price=22000 Quantity=1 Market position=Long "
+        "Operation=Operation_Add Order='o1' Time='7/31/2026 2:45 PM',\n"
+    )
+    csv_execs = audit.parse_nt_executions(str(csv_path), date(2026, 7, 31))
+    assert len(csv_execs) == 1
+    source_only, degraded = audit.reconcile_nt_csv_persistence(
+        csv_execs,
+        [
+            _persisted(
+                818,
+                "SimRalph-16",
+                datetime(2026, 7, 31, 14, 45, 0, 417000),
+            )
+        ],
+    )
+    assert source_only == []
+    assert degraded == []
+
+
+def test_recheck_ambiguous_persistence_stays_partial(capsys, monkeypatch):
+    audit = load_post_market_audit_module()
+    monkeypatch.setattr(audit, "find_nt_csv_for_date", lambda d: "/tmp/fake.csv")
+    monkeypatch.setattr(audit.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(audit, "SyncSessionLocal", lambda: _FakeDB())
+    monkeypatch.setattr(audit, "load_live_data", lambda db, d: ([], [], [], set()))
+    monkeypatch.setattr(audit, "load_persisted_nt_executions", lambda db, d: [])
+    monkeypatch.setattr(audit, "parse_nt_executions", lambda p, d: [{"x": 1}])
+    monkeypatch.setattr(
+        audit,
+        "cross_check_nt",
+        lambda *args, **kwargs: [{
+            "kind": "G_NT_PERSISTENCE_RECONCILIATION_DEGRADED",
+            "detail": "same-second partial-fill ambiguity",
+        }],
+    )
+    rc = audit.run_nt_csv_recheck(date(2026, 7, 31))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "AUDIT_NT_PERSISTENCE_DEGRADED=true count=1" in out
+    assert "AUDIT_CSV_RECHECK=absent" in out
+    assert "AUDIT_CSV_RECHECK=present" not in out
 
 
 def test_opposite_direction_nearby_order_does_not_suppress_race():
