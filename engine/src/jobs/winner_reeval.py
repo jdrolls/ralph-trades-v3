@@ -571,6 +571,33 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
     if not winner:
         return {"error": f"Winner {winner_id} not found"}
 
+    # ── Retroactive sl_floor check (#1401) ──
+    # Existing winners discovered before instrument_sl_floor existed may have
+    # sub-floor sl_ticks (structural safety violation, not data degradation).
+    sl_floor_violation = False
+    sl_floor_min = None
+    params = winner.parameters or {}
+    raw_sl = params.get("sl_ticks")
+    if raw_sl is not None:
+        try:
+            sl_ticks_val = int(raw_sl)
+            floor_row = db.execute(
+                text(
+                    "SELECT min_sl_ticks FROM instrument_sl_floor"
+                    " WHERE instrument_id = :id"
+                ),
+                {"id": winner.instrument_id},
+            ).fetchone()
+            if floor_row is not None:
+                floor_min = int(floor_row[0])
+                sl_floor_violation = sl_ticks_val < floor_min
+                sl_floor_min = floor_min
+            else:
+                sl_floor_violation = True
+                sl_floor_min = None
+        except (ValueError, TypeError):
+            pass
+
     # Re-backtest on current data + evaluate Apex phases (real entry points —
     # #865). run_reeval_backtest returns {"error": ...} on any failure and never
     # raises, so a single bad winner cannot sink the nightly run.
@@ -719,6 +746,8 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
     )
 
     return {
+        "sl_floor_violation": sl_floor_violation,
+        "sl_floor_min": sl_floor_min,
         "winner_id": winner_id,
         "current": current,
         "original": original,
@@ -778,6 +807,7 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
     kill_candidates = []
     eval_errors = []   # winners that produced NO winner_performance row this run
     insufficient = []  # #878: window too short vs original — verdict suppressed
+    sl_floor_violators = []     # #1401: sub-floor sl_ticks (structural, not degradation)
 
     for wid in winner_ids:
         # Per-winner isolation: a raise here (or an {"error": ...} return) must not
@@ -822,6 +852,13 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
         ):
             kill_candidates.append((wid, hard.get("reasons", [])))
 
+        # #1401: retroactive sl_floor check. A sub-floor winner is a structural
+        # safety violation distinct from data-driven degradation. Not added to
+        # kill_candidates (which gates behind ralph_degradation_auto_disable);
+        # processed independently in its own enforcement block below.
+        if result.get("sl_floor_violation"):
+            sl_floor_violators.append((wid, result.get("sl_floor_min")))
+
     # A run where EVERY winner errored is the #865 signature — alert on it so the
     # dead-pipeline state is never silent again.
     if winner_ids and len(eval_errors) == len(winner_ids):
@@ -854,6 +891,89 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
             "ralph-discovery. See #878.",
             len(insufficient), len(winner_ids) - len(eval_errors),
         )
+
+    # ── Retroactive sl_floor enforcement (#1401) ──
+    # Independent of ralph_degradation_auto_disable because sub-floor sl_ticks is a
+    # structural safety violation, not a performance judgment.
+    #
+    # _auto_disable_winner handles role='live' seats with the #1325 money-seat guard.
+    # Bench seats (role='bench') are NOT covered by _auto_disable_winner — handle
+    # them in a separate step using demote_live_strategy directly.
+    sl_floor_disabled_seats = []
+    sl_floor_deferred_seats = []
+    sl_floor_blocked_winners = []
+    if sl_floor_violators:
+        with _get_db() as db:
+            for wid, floor_min in sl_floor_violators:
+                reason = f"sub_floor_sl_ticks (instrument_sl_floor={floor_min} ticks)"
+                # Handle role='live' seats (with #1325 money-seat protection)
+                outcome = _auto_disable_winner(db, wid, reason)
+                sl_floor_disabled_seats.extend(
+                    (sid, wid) for sid in outcome.get("disabled", [])
+                )
+                for sid, defer_reason in outcome.get("deferred", []):
+                    sl_floor_deferred_seats.append((sid, wid, defer_reason))
+                for sid, err in outcome.get("errors", []):
+                    log.error(
+                        "sl_floor_disable_error: seat=%s winner=%s err=%s",
+                        sid, wid, err,
+                    )
+                # Also handle bench seats (_auto_disable_winner only targets live)
+                bench_seats = db.execute(
+                    text(
+                        "SELECT id FROM live_strategies"
+                        " WHERE winner_id = :wid"
+                        "   AND role = 'bench'"
+                        "   AND is_enabled = TRUE"
+                    ),
+                    {"wid": wid},
+                ).fetchall()
+                for bs in bench_seats:
+                    bid = bs[0] if not hasattr(bs, "id") else bs.id
+                    try:
+                        row = db.execute(
+                            text(
+                                "SELECT id, demoted, reason FROM demote_live_strategy("
+                                ":id, :ts, :vd, :rs, NULL, NULL, NULL, NULL, NULL, :actor)"
+                            ),
+                            {
+                                "id": bid,
+                                "ts": "quarantined",
+                                "vd": "hard_degradation",
+                                "rs": f"{reason} (bench)",
+                                "actor": "winner_reeval",
+                            },
+                        ).fetchone()
+                        db.commit()
+                        if row is not None and row[1]:
+                            sl_floor_disabled_seats.append((bid, wid))
+                            log.warning(
+                                "sl_floor_bench_disable: seat=%s winner=%s %s",
+                                bid, wid, row[2],
+                            )
+                        else:
+                            defer_reason = row[2] if row is not None else "no-op"
+                            sl_floor_deferred_seats.append((bid, wid, defer_reason))
+                    except Exception as exc:
+                        log.error(
+                            "sl_floor_bench_disable_error: seat=%s winner=%s err=%s",
+                            bid, wid, exc,
+                        )
+        if sl_floor_deferred_seats:
+            for sid, wid, defer_reason in sl_floor_deferred_seats:
+                log.warning(
+                    "sl_floor_disable_deferred: seat=%s winner=%s reason=%s",
+                    sid, wid, defer_reason,
+                )
+        if sl_floor_disabled_seats:
+            send_telegram(
+                "🔧 Ralph retroactive sl_floor enforcement: disabled seat(s) on "
+                "sub-floor sl_ticks (instrument_sl_floor violation)\n"
+                + "\n".join(
+                    f"seat={s} winner={w}" for (s, w) in sl_floor_disabled_seats
+                ),
+                no_telegram,
+            )
 
     # Telegram on degradation transitions (observe surface — no mutation).
     for wid, reasons in transitions:
@@ -963,6 +1083,10 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
         "auto_deferred_open_position": len(deferred_total),
         "auto_kill_errors": len(errors_total),
         # #1325 — money seats left running, and winners barred from new assignment.
+        "sl_floor_violators": len(sl_floor_violators),
+        "sl_floor_violator_ids": [w for (w, _m) in sl_floor_violators],
+        "sl_floor_disabled_seats": len(sl_floor_disabled_seats),
+        "sl_floor_disabled_seat_ids": [s for (s, _w) in sl_floor_disabled_seats],
         "money_seats_kept": len(kept_total),
         "money_seats_kept_ids": [s for (_w, s, _r) in kept_total],
         "assignment_blocked": len(blocked_total),
