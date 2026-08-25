@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import subprocess
 import sys
@@ -52,6 +53,7 @@ from copier_coverage_reconcile import (
 # stops being trusted (#1268).
 VERDICT_PASS = "PASS"
 VERDICT_FAIL_NO_MIRROR = "FAIL_NO_MIRROR"
+VERDICT_FAIL_PARITY = "FAIL_MIRROR_PARITY"
 VERDICT_LAYER1 = "LAYER1_NO_LEADER_FILL"
 VERDICT_LAYER1_UNOBSERVED = "LAYER1_NO_LEADER_FILL_OBSERVED"
 VERDICT_SKIP = "SKIP"
@@ -135,6 +137,19 @@ class Pair:
     firm: str
     sim_account_id: int
     instrument_root: str
+    point_value: float
+    tick_value: float
+    slippage_pessimistic_ticks: float
+
+
+@dataclass(frozen=True)
+class RoundTripReceipt:
+    """Execution-window cash flow for the canary's known Buy-then-flatten route."""
+
+    entry_quantity: float
+    exit_quantity: float
+    realized_pnl: float
+    fills: int
 
 
 @dataclass(frozen=True)
@@ -160,6 +175,15 @@ class CanaryOutcome:
     broker_exposure_seconds: Optional[float] = None
     exposure_note: str = ""
     lease_run_id: str = ""
+    leader_entry_quantity: Optional[float] = None
+    leader_exit_quantity: Optional[float] = None
+    mirror_entry_quantity: Optional[float] = None
+    mirror_exit_quantity: Optional[float] = None
+    leader_realized_pnl: Optional[float] = None
+    mirror_realized_pnl: Optional[float] = None
+    pnl_divergence: Optional[float] = None
+    pnl_tolerance: Optional[float] = None
+    parity_verified: bool = False
 
 
 def _to_aware_utc(value: datetime) -> datetime:
@@ -328,6 +352,47 @@ def classify_verdict(leader_fills: int, mirror_fills: int) -> str:
     return VERDICT_PASS if mirror_fills > 0 else VERDICT_FAIL_NO_MIRROR
 
 
+def assess_roundtrip_parity(
+    leader: RoundTripReceipt,
+    mirror: RoundTripReceipt,
+    expected_quantity: float,
+    pnl_tolerance: float,
+    direct_follower_flatten: bool = False,
+) -> tuple[bool, str]:
+    """Prove every source/follower leg and bounded final realized-P&L parity.
+
+    Final flatness alone is insufficient: on 2026-08-24 the follower entered two
+    GC contracts, recorded only one copier exit, and was later flat.  Requiring
+    exact entry/exit quantities catches that shape.  The P&L comparison allows
+    only the instrument's configured round-trip slippage budget.
+    """
+    quantities = (
+        leader.entry_quantity, leader.exit_quantity,
+        mirror.entry_quantity, mirror.exit_quantity,
+    )
+    if any(not math.isfinite(value) or value < 0 for value in quantities):
+        return False, "round-trip receipt contains invalid quantities"
+    if any(abs(value - expected_quantity) > 1e-9 for value in quantities):
+        return False, (
+            "round-trip quantity mismatch: "
+            f"leader entry/exit={leader.entry_quantity:g}/{leader.exit_quantity:g}, "
+            f"mirror entry/exit={mirror.entry_quantity:g}/{mirror.exit_quantity:g}, "
+            f"expected={expected_quantity:g}"
+        )
+    if direct_follower_flatten:
+        return False, "copier exit unproven: canary had to flatten the follower directly"
+    divergence = abs(leader.realized_pnl - mirror.realized_pnl)
+    if not math.isfinite(divergence) or divergence > pnl_tolerance + 1e-9:
+        return False, (
+            f"realized P&L divergence ${divergence:.2f} exceeds "
+            f"round-trip tolerance ${pnl_tolerance:.2f}"
+        )
+    return True, (
+        f"all entry/exit quantities matched and realized P&L divergence "
+        f"${divergence:.2f} <= ${pnl_tolerance:.2f}"
+    )
+
+
 # --- Database layer (lazily imported so the pure half tests bare) ---------
 
 def _text(sql: str) -> object:
@@ -363,7 +428,10 @@ def load_pairs(db: object) -> list[Pair]:
                pfa.account_name AS follower,
                COALESCE(pfa.firm, 'unknown') AS firm,
                pfa.sim_account_id AS sim_account_id,
-               i.symbol AS instrument
+               i.symbol AS instrument,
+               i.point_value AS point_value,
+               i.tick_value AS tick_value,
+               i.slippage_pessimistic_ticks AS slippage_pessimistic_ticks
           FROM live_strategies ls
           JOIN sim_accounts sa ON sa.id = ls.sim_account_id
           JOIN prop_farm_accounts pfa ON pfa.sim_account_id = sa.id
@@ -383,6 +451,12 @@ def load_pairs(db: object) -> list[Pair]:
         firm = _row_value(row, "firm")
         sim_account_id = _row_value(row, "sim_account_id")
         instrument = _row_value(row, "instrument")
+        try:
+            point_value = float(_row_value(row, "point_value"))
+            tick_value = float(_row_value(row, "tick_value"))
+            slippage_ticks = float(_row_value(row, "slippage_pessimistic_ticks"))
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("copy-path-canary read invalid instrument P&L config") from exc
         if not isinstance(leader, str) or not leader:
             raise RuntimeError("copy-path-canary read a blank leader name")
         if not isinstance(follower, str) or not follower:
@@ -391,9 +465,12 @@ def load_pairs(db: object) -> list[Pair]:
             raise RuntimeError("copy-path-canary read an invalid sim_account_id")
         if not isinstance(instrument, str) or not instrument.strip():
             raise RuntimeError("copy-path-canary read a blank instrument symbol")
+        if not all(math.isfinite(v) and v > 0 for v in (point_value, tick_value, slippage_ticks)):
+            raise RuntimeError("copy-path-canary requires positive finite instrument P&L config")
         pairs.append(Pair(
             leader, follower, str(firm), sim_account_id,
             base_symbol(instrument).split(".", 1)[0].upper(),
+            point_value, tick_value, slippage_ticks,
         ))
     return pairs
 
@@ -555,6 +632,68 @@ def count_fills(
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise RuntimeError("copy-path-canary returned an invalid fill count")
     return value
+
+
+def roundtrip_receipt(
+    db: object, account: str, symbol: str, since: datetime, point_value: float,
+) -> RoundTripReceipt:
+    """Reconstruct the canary's Buy/flatten quantities and realized cash flow."""
+    row = db.execute(_text("""
+        SELECT COALESCE(SUM(CASE WHEN LOWER(side) IN ('long','buy')
+                                 THEN quantity ELSE 0 END), 0) AS entry_quantity,
+               COALESCE(SUM(CASE WHEN LOWER(side) IN ('short','sell')
+                                 THEN quantity ELSE 0 END), 0) AS exit_quantity,
+               COALESCE(SUM(CASE WHEN LOWER(side) IN ('long','buy')
+                                 THEN -quantity * price
+                                 WHEN LOWER(side) IN ('short','sell')
+                                 THEN quantity * price ELSE 0 END), 0) AS cash_flow_points,
+               COUNT(*)::integer AS fills,
+               COUNT(*) FILTER (
+                 WHERE LOWER(side) NOT IN ('long','buy','short','sell')
+                    OR quantity IS NULL OR quantity <= 0 OR price IS NULL
+               )::integer AS invalid_fills
+          FROM nt_executions
+         WHERE account = :account
+           AND UPPER(SPLIT_PART(instrument, ' ', 1)) = :symbol
+           AND nt_time >= :since
+    """), {"account": account, "symbol": symbol.upper(), "since": since}).fetchone()
+    if row is None:
+        raise RuntimeError("copy-path-canary round-trip receipt query returned no row")
+    try:
+        entry = float(_row_value(row, "entry_quantity"))
+        exit_qty = float(_row_value(row, "exit_quantity"))
+        cash_flow = float(_row_value(row, "cash_flow_points"))
+        fills = int(_row_value(row, "fills"))
+        invalid = int(_row_value(row, "invalid_fills"))
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("copy-path-canary round-trip receipt was malformed") from exc
+    if invalid or fills <= 0 or not all(math.isfinite(v) for v in (entry, exit_qty, cash_flow)):
+        raise RuntimeError(
+            f"copy-path-canary round-trip receipt unusable: fills={fills} invalid={invalid}"
+        )
+    return RoundTripReceipt(entry, exit_qty, cash_flow * point_value, fills)
+
+
+async def _poll_for_roundtrip_receipts(
+    db: object, pair: Pair, symbol: str, since: datetime,
+    timeout_seconds: int = _DEFAULT_EXPOSURE_SETTLE_SECONDS,
+) -> tuple[RoundTripReceipt, RoundTripReceipt]:
+    """Wait for both exit webhooks; return the final receipts even if incomplete."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    while True:
+        leader = roundtrip_receipt(db, pair.leader, symbol, since, pair.point_value)
+        mirror = roundtrip_receipt(db, pair.follower, symbol, since, pair.point_value)
+        complete = all(
+            abs(value - 1.0) <= 1e-9
+            for value in (
+                leader.entry_quantity, leader.exit_quantity,
+                mirror.entry_quantity, mirror.exit_quantity,
+            )
+        )
+        if complete or loop.time() >= deadline:
+            return leader, mirror
+        await asyncio.sleep(min(_POLL_INTERVAL_SECONDS, max(deadline - loop.time(), 0.1)))
 
 
 def tag_canary_mirror_fills(
@@ -942,11 +1081,45 @@ async def execute_canary(
                 f"{mirror_wait_seconds}s — copy path is broken"
             ),
         }.get(verdict, verdict)
+        leader_receipt = mirror_receipt = None
+        # Each source/follower fill may land on opposite edges of the configured
+        # pessimistic slippage allowance. Two legs therefore permit at most
+        # four fill-budgets of source-vs-follower realized-P&L separation.
+        pnl_tolerance = 4 * pair.slippage_pessimistic_ticks * pair.tick_value
+        if verdict == VERDICT_PASS:
+            leader_receipt, mirror_receipt = await _poll_for_roundtrip_receipts(
+                db, pair, symbol, started,
+            )
+            parity, parity_reason = assess_roundtrip_parity(
+                leader_receipt, mirror_receipt, 1.0, pnl_tolerance,
+                direct_follower_flatten=flatten_orders > 1,
+            )
+            if not parity:
+                verdict = VERDICT_FAIL_PARITY
+            reason = parity_reason
         if note:
             reason = f"{reason}; {note}"
-        return await _finalize_outcome(db, pair, symbol, started, tag_guard=tag_guard, outcome=CanaryOutcome(
+        outcome = CanaryOutcome(
             verdict, reason, pair, symbol, leader_fills, mirror_fills, held, flat, orders_placed,
-        ))
+        )
+        if leader_receipt is not None and mirror_receipt is not None:
+            outcome = replace(
+                outcome,
+                leader_entry_quantity=leader_receipt.entry_quantity,
+                leader_exit_quantity=leader_receipt.exit_quantity,
+                mirror_entry_quantity=mirror_receipt.entry_quantity,
+                mirror_exit_quantity=mirror_receipt.exit_quantity,
+                leader_realized_pnl=round(leader_receipt.realized_pnl, 2),
+                mirror_realized_pnl=round(mirror_receipt.realized_pnl, 2),
+                pnl_divergence=round(abs(
+                    leader_receipt.realized_pnl - mirror_receipt.realized_pnl
+                ), 2),
+                pnl_tolerance=round(pnl_tolerance, 2),
+                parity_verified=verdict == VERDICT_PASS,
+            )
+        return await _finalize_outcome(
+            db, pair, symbol, started, tag_guard=tag_guard, outcome=outcome,
+        )
     except Exception as exc:
         # Fail closed, but never leave a real position open behind an exception.
         flat, note, flatten_orders = await _flatten_and_verify(
@@ -1139,6 +1312,8 @@ def _output_lines(outcome: CanaryOutcome, include_json: bool) -> list[str]:
         )
     if outcome.verdict == VERDICT_FAIL_NO_MIRROR:
         lines.append(f"🚨 ALARM: copy-path-canary FAIL_NO_MIRROR — {outcome.reason}")
+    elif outcome.verdict == VERDICT_FAIL_PARITY:
+        lines.append(f"🚨 ALARM: copy-path-canary FAIL_MIRROR_PARITY — {outcome.reason}")
     elif outcome.verdict == VERDICT_LAYER1:
         lines.append(f"🚨 ALARM: copy-path-canary LAYER-1 FAILURE (not a copier verdict) — {outcome.reason}")
     elif outcome.verdict == VERDICT_LAYER1_UNOBSERVED:
@@ -1171,6 +1346,15 @@ def _output_lines(outcome: CanaryOutcome, include_json: bool) -> list[str]:
         f"instrument={outcome.instrument or 'none'}",
         f"leader_fills={outcome.leader_fills}",
         f"mirror_fills={outcome.mirror_fills}",
+        f"leader_entry_quantity={outcome.leader_entry_quantity}",
+        f"leader_exit_quantity={outcome.leader_exit_quantity}",
+        f"mirror_entry_quantity={outcome.mirror_entry_quantity}",
+        f"mirror_exit_quantity={outcome.mirror_exit_quantity}",
+        f"leader_realized_pnl={outcome.leader_realized_pnl}",
+        f"mirror_realized_pnl={outcome.mirror_realized_pnl}",
+        f"pnl_divergence={outcome.pnl_divergence}",
+        f"pnl_tolerance={outcome.pnl_tolerance}",
+        f"parity_verified={outcome.parity_verified}",
         # #1538: broker_* first — the exposure that actually happened. The
         # 2026-08-10 run reported held_seconds=150 for 53s of real exposure, so
         # the script's wall clock stays only as a secondary, explicitly-labelled
