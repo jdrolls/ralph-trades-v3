@@ -9,6 +9,8 @@ import {
 export const DRILL_MAX_AGE_DAYS = 90;
 export const DRILL_CANARY_MAX_AGE_HOURS = 26;
 const MAX_CLOCK_SKEW_MS = 5 * 60_000;
+export const DRILL_INDEPENDENT_CANARY_WAIT_MS = 120_000;
+export const DRILL_INDEPENDENT_CANARY_POLL_MS = 1_000;
 export type DrillStepId = 'observe_only_baseline' | 'bounded_write_armed' | 'bounded_write_authority_granted' | 'canary_blast_radius_verified' | 'rolled_back_to_baseline' | 'bounded_write_authority_revoked';
 export type DrillStep = { id: DrillStepId; ok: boolean; reason: string; evidence: Record<string, unknown> };
 export type CapabilityProbe = { granted: boolean; error: string | null };
@@ -132,6 +134,23 @@ export function validateActualCanaryEvidence(receipt: Record<string, unknown> | 
     : { ok: false, reason: 'canary_execution_not_proven', evidence: normalized };
 }
 
+/** Wait only for a receipt the independent producer explicitly acknowledges for
+ * this server-issued session. The drill cannot invoke or manufacture that receipt. */
+export async function waitForIndependentCanary<T>(
+  lookup: () => Promise<T | null>, options: { timeoutMs?: number; pollMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? DRILL_INDEPENDENT_CANARY_WAIT_MS;
+  const pollMs = options.pollMs ?? DRILL_INDEPENDENT_CANARY_POLL_MS;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const receipt = await lookup();
+    if (receipt !== null) return receipt;
+    if (Date.now() >= deadline) throw new Error('independent drill canary acknowledgement timed out');
+    await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())));
+  }
+}
+
 export function evaluateCanaryBlastRadius(
   baselineStates: readonly ActivationState[], armedStates: readonly ActivationState[], drilledMode: string, newTransitionCount: number,
   higherStageProbe: CapabilityProbe, actualCanary: CanaryValidation,
@@ -205,12 +224,19 @@ export function backfillAbortedSteps(steps: DrillStep[], error: Error | null): v
 }
 
 /** Page before persistence because the receipt database can be the failed dependency.
- * The receipt payload is deliberately emitted to stderr if that persistence fails. */
+ * A failed page is also a recovery event: emit the structured receipt payload before
+ * rethrowing, never claim delivery, and leave the pause-resume gate unsatisfied. */
 export async function pageBeforePersistingReceipt<T>(
   outcome: ReturnType<typeof drillOutcome>, mode: string, receiptPayload: Record<string, unknown>,
   page: (outcome: ReturnType<typeof drillOutcome>, mode: string) => Promise<void>, persist: () => Promise<T>,
 ): Promise<T> {
-  await page(outcome, mode);
+  try {
+    await page(outcome, mode);
+  } catch (caught) {
+    const error = caught instanceof Error ? caught : new Error(String(caught));
+    process.stderr.write(`${JSON.stringify({ receipt_unpersisted: receiptPayload, page_error: error.message })}\n`);
+    throw caught;
+  }
   try {
     return await persist();
   } catch (caught) {
@@ -267,19 +293,34 @@ async function transitionRow(sql: postgres.Sql, id: number | null): Promise<Tran
   if (rows.length > 1) throw new Error('invalid activation transition lookup');
   return rows[0] ?? null;
 }
-async function latestCanaryEvidence(sql: postgres.Sql): Promise<Record<string, unknown> | null> {
-  const rows = await sql<Record<string, unknown>[]>`SELECT id,run_at::text,status,checks FROM evidence_velocity_campaign_reverse_check_results ORDER BY run_at DESC,id DESC LIMIT 1`;
+async function requestedIndependentCanary(sql: postgres.Sql, sessionToken: string): Promise<Record<string, unknown> | null> {
+  const rows = await sql<Record<string, unknown>[]>`SELECT id,run_at::text,status,checks
+    FROM evidence_velocity_campaign_reverse_check_results
+    WHERE payload->>'activation_drill_session_token'=${sessionToken}
+    ORDER BY run_at DESC,id DESC LIMIT 1`;
   if (rows.length > 1 || (rows[0] !== undefined && (!rows[0] || typeof rows[0] !== 'object'))) throw new Error('invalid reverse-check receipt');
   return rows[0] ?? null;
 }
+async function requestIndependentCanary(sql: postgres.Sql, sessionToken: string, enableTransitionId: number): Promise<void> {
+  await sql`SELECT request_campaign_activation_drill_canary(${sessionToken},${enableTransitionId},${Math.floor(DRILL_INDEPENDENT_CANARY_WAIT_MS / 1000)})`;
+}
+async function persistRecoveredFailure(sql: postgres.Sql, sessionToken: string, steps: DrillStep[], enableId: number | null, rollbackId: number | null, reason: string): Promise<Record<string, unknown>[]> {
+  if (enableId === null || rollbackId === null) throw new Error('cannot persist recovered drill failure without linked transitions');
+  return await sql<Record<string, unknown>[]>`SELECT * FROM record_campaign_activation_drill_failure(
+    ${sessionToken},${sql.json(steps)},${enableId},${rollbackId},${reason})`;
+}
+export function assertWarningPageDelivered(exitCode: number): void {
+  if (exitCode !== 0) throw new Error(`campaign activation drill warning page failed with exit ${exitCode}`);
+}
+
 /** Pages on WARNING (INFO/DIGEST map to a batch that is never drained — gotcha #104/#105),
  *  through the notify chokepoint resolved from THIS file's directory: a drill invoked from
  *  any cwd must still be able to page. */
 async function pageUnreverted(outcome: ReturnType<typeof drillOutcome>, mode: string): Promise<void> {
-  if (outcome.outcome !== 'failed_unreverted') return;
-  const notifier = Bun.spawn(['bash', `${import.meta.dir}/notify.sh`, '--type', 'campaign_activation_drill', '--subject', 'Activation drill unreverted',
-    '--severity', 'WARNING', '--source', 'campaign_activation_drill', '--message', `Activation drill for ${mode} failed unreverted: ${outcome.failure_reason}`], { stdout: 'inherit', stderr: 'inherit' });
-  if (await notifier.exited !== 0) console.error('campaign_activation_drill: failed to page unreverted drill');
+  if (outcome.outcome === 'passed') return;
+  const notifier = Bun.spawn(['bash', `${import.meta.dir}/notify.sh`, '--type', 'campaign_activation_drill', '--subject', 'Activation drill failed',
+    '--severity', 'WARNING', '--source', 'campaign_activation_drill', '--message', `Activation drill for ${mode} ${outcome.outcome}: ${outcome.failure_reason}`], { stdout: 'inherit', stderr: 'inherit' });
+  assertWarningPageDelivered(await notifier.exited);
 }
 
 async function latestCommittedEnable(
@@ -305,6 +346,8 @@ async function run(sql: postgres.Sql): Promise<number> {
   }
   let baseline: ActivationState[] | null = null;
   let receiptPersisted = false;
+  let warningPageDelivered = false;
+  let failureRequiresWarning = false;
   return withCampaignControllerPaused(sql, actor, `activation drill: ${reason}`, async () => {
     baseline = await loadActivationStates(sql); const baselineStep = evaluateBaseline(baseline, mode);
     if (!baselineStep.ok) {
@@ -326,12 +369,15 @@ async function run(sql: postgres.Sql): Promise<number> {
       steps.push(evaluateArmed(baseline, armedStates, mode, enableTransition));
       const plannerMode = plannerModeFor(mode);
       steps.push(evaluateAuthorityGranted(armedStates, mode, plannerMode === null ? { granted: false, error: null } : probeActivationCapability(armedStates, plannerMode)));
-      canaryEvidence = await latestCanaryEvidence(sql);
+      const enableId = positiveInteger(enableTransition.transition_id);
+      if (drillSessionToken === null || enableId === null) throw new Error('cannot request independent canary without a persisted drill enable transition');
+      await requestIndependentCanary(sql, drillSessionToken, enableId);
+      console.error(`campaign_activation_drill: waiting up to ${DRILL_INDEPENDENT_CANARY_WAIT_MS / 1000}s for the independent reverse-check producer to acknowledge session ${drillSessionToken}`);
+      canaryEvidence = await waitForIndependentCanary(() => requestedIndependentCanary(sql, drillSessionToken));
       const actualCanary = validateActualCanaryEvidence(canaryEvidence);
       const higherPlannerMode = higherPlannerModeFor(mode);
       steps.push(evaluateCanaryBlastRadius(baseline, armedStates, mode, countAfter - countBefore,
         higherPlannerMode === null ? { granted: false, error: null } : probeActivationCapability(armedStates, higherPlannerMode.planner_mode), actualCanary));
-      const enableId = positiveInteger(enableTransition.transition_id);
       rollbackTransition = await setActivationMode(sql, mode, false, actor, `activation drill rollback: ${reason}`,
         `restore activation transition ${enableId ?? 'unknown'} for ${mode}`, { drill: true, drill_session_token: drillSessionToken, captured_at: new Date().toISOString(), git_head: gitHead() }, enableId);
       finalStates = await loadActivationStates(sql);
@@ -362,22 +408,36 @@ async function run(sql: postgres.Sql): Promise<number> {
       try { reverted = JSON.stringify(modeMap(finalStates)) === JSON.stringify(modeMap(baseline)) && activationStateMap(finalStates).get(mode) === false; } catch { reverted = false; }
     }
     const outcome = drillOutcome(steps, reverted);
+    failureRequiresWarning = outcome.outcome !== 'passed';
     const receiptPayload = {
       started_at: startedAt.toISOString(), actor, git_head: gitHead(), drilled_mode: mode, drilled_stage: drilledStage,
       outcome: outcome.outcome, baseline_states: baseline, final_states: finalStates, steps,
       enable_transition_id: positiveInteger(enableTransition?.transition_id), rollback_transition_id: positiveInteger(rollbackTransition?.transition_id),
       canary_evidence: canaryEvidence, failure_reason: outcome.failure_reason,
     };
-    const rows = await pageBeforePersistingReceipt(outcome, mode, receiptPayload, pageUnreverted, async () => {
-      if (drillSessionToken === null || receiptPayload.canary_evidence === null) {
-        throw new Error('cannot persist drill receipt without a server-owned session and canary receipt');
+    const persistReceipt = async () => {
+      if (drillSessionToken === null) throw new Error('cannot persist drill receipt without a server-owned session');
+      if (outcome.outcome !== 'passed') {
+        const persisted = await persistRecoveredFailure(sql, drillSessionToken, receiptPayload.steps,
+          receiptPayload.enable_transition_id, receiptPayload.rollback_transition_id, outcome.failure_reason ?? 'drill_failed');
+        if (persisted.length !== 1) throw new Error('invalid recovered failed drill receipt');
+        return persisted;
       }
+      if (receiptPayload.canary_evidence === null) throw new Error('cannot persist passed drill receipt without independent canary evidence');
       const persisted = await sql<Record<string, unknown>[]>`SELECT * FROM record_campaign_activation_drill_run(
         ${drillSessionToken},${sql.json(receiptPayload.steps)},${receiptPayload.enable_transition_id},
         ${receiptPayload.rollback_transition_id},${positiveInteger(receiptPayload.canary_evidence.id)})`;
       if (persisted.length !== 1) throw new Error('invalid activation drill receipt');
       return persisted;
-    });
+    };
+    // Every failed drill pages before persistence. If the failed-receipt write
+    // itself is unavailable, the alert is still durable evidence and
+    // `receiptPersisted` remains false, so the controller pause cannot resume.
+    // A restored baseline resumes only after the receipt then persists.
+    const rows = await pageBeforePersistingReceipt(outcome, mode, receiptPayload, async (pageOutcome, pageMode) => {
+      await pageUnreverted(pageOutcome, pageMode);
+      if (pageOutcome.outcome !== 'passed') warningPageDelivered = true;
+    }, persistReceipt);
     receiptPersisted = true;
     process.stdout.write(JSON.stringify({ receipt: rows[0] }, null, 2) + '\n');
     return outcome.outcome === 'passed' ? 0 : 1;
@@ -385,7 +445,7 @@ async function run(sql: postgres.Sql): Promise<number> {
     // A failed receipt write is unresolved authority, even when rollback appeared to
     // succeed. Only an authoritative post-write read of the exact original map may
     // release the persisted controller pause.
-    canResume: async () => receiptPersisted && baseline !== null
+    canResume: async () => receiptPersisted && (!failureRequiresWarning || warningPageDelivered) && baseline !== null
       && activationStatesMatch(baseline, await loadActivationStates(sql)),
   });
 }

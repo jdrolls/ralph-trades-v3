@@ -464,6 +464,41 @@ def test_producer_has_no_money_path_write_statement():
         assert f"DELETE FROM {table}" not in source
 
 
+def test_database_connections_require_explicit_separate_reader_and_writer_config(monkeypatch):
+    module = load_module()
+    for key in list(module.os.environ):
+        if key.startswith("CAMPAIGN_REVERSE_CHECK_"):
+            monkeypatch.delenv(key, raising=False)
+    try:
+        module.database_connection("WRITER")
+        assert False, "missing writer identity must fail loud"
+    except RuntimeError as error:
+        assert "CAMPAIGN_REVERSE_CHECK_WRITER_USER" in str(error)
+    for kind, user in (("READER", "ralph"), ("WRITER", "fixture-independent-producer")):
+        for key, value in {"HOST": "127.0.0.1", "PORT": "5432", "DB": "fixture", "USER": user, "PASSWORD": "secret"}.items():
+            monkeypatch.setenv(f"CAMPAIGN_REVERSE_CHECK_{kind}_{key}", value)
+    writer_env, writer_command = module.database_connection("WRITER")
+    reader_env, reader_command = module.database_connection("READER")
+    assert writer_env["PGPASSWORD"] == "secret"
+    assert "fixture-independent-producer" in writer_command
+    assert "ralph" in reader_command
+    monkeypatch.setenv("CAMPAIGN_REVERSE_CHECK_WRITER_USER", "ralph")
+    try:
+        module.database_connection("WRITER")
+        assert False, "writer must not use the runtime/read role"
+    except RuntimeError as error:
+        assert "distinct" in str(error)
+
+
+def test_drill_receipt_payload_carries_only_explicit_independent_handshake_token(monkeypatch):
+    module = load_module()
+    captured = {}
+    monkeypatch.setattr(module, "database_connection", lambda _: ({}, ["psql"]))
+    monkeypatch.setattr(module.subprocess, "run", lambda command, **kwargs: captured.update(kwargs, command=command) or type("Result", (), {"returncode": 0, "stderr": ""})())
+    module.append_receipt("healthy", 1, [], {"base": True}, "server-session-token")
+    assert '"activation_drill_session_token":"server-session-token"' in " ".join(captured["command"])
+
+
 # ── #1100 AC-7: activation transitions must carry the evidence/SLO snapshot ──────────
 # The DB constrains `evidence` only to `jsonb_typeof(evidence) = 'object'`, so '{}' is a
 # legal authority-change receipt. This is the independent half of the contract: it grades

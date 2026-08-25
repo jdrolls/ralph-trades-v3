@@ -261,6 +261,7 @@ SELECT transition_id AS enable_id FROM set_campaign_activation_mode(
   'controller_bounded_write',true,'fixture-receipt','receipt enable','disable controller_bounded_write',
   jsonb_build_object('fixture',true,'drill_session_token', :'drill_session_token')
 ) \gset receipt_
+SELECT request_campaign_activation_drill_canary(:'drill_session_token',:'receipt_enable_id',120);
 SELECT pg_sleep(3);
 SELECT transition_id AS rollback_id FROM set_campaign_activation_mode(
   'controller_bounded_write',false,'fixture-receipt','receipt rollback','restore controller_bounded_write',
@@ -318,7 +319,7 @@ SELECT * FROM record_campaign_activation_drill_run('$DRILL_SESSION_TOKEN','$STEP
 SQL
 then fail 'a different runtime backend used a leaked drill nonce'; else pass 'leaked nonce cannot cross Postgres backends'; fi
 
-producer -c "INSERT INTO evidence_velocity_campaign_reverse_check_results(receipt_hash,status,checks,payload) VALUES('sha256:drill-armed','healthy','$CANARY_CHECKS'::jsonb,'{}')" >/dev/null
+producer -c "INSERT INTO evidence_velocity_campaign_reverse_check_results(receipt_hash,status,checks,payload) VALUES('sha256:drill-armed','healthy','$CANARY_CHECKS'::jsonb,jsonb_build_object('activation_drill_session_token','$DRILL_SESSION_TOKEN'))" >/dev/null
 MID_CANARY_ID="$(scalar "SELECT id FROM evidence_velocity_campaign_reverse_check_results WHERE receipt_hash='sha256:drill-armed'")"
 [[ -n "$MID_CANARY_ID" ]] || fail 'independent producer did not append armed canary'
 for _ in $(seq 1 50); do
@@ -391,4 +392,7 @@ else
   fail 'runtime drill receipt privileges are broader or narrower than intended'
 fi
 
+grep -Fq 'v_canary.run_at <= r.expires_at' "$ROOT/scripts/migrate_2026-08-05_campaign_activation_drills.sql" \
+  || fail 'late independent canary receipts are not rejected by the durable request expiry condition'
+pass 'late request receipts cannot satisfy the durable canary acceptance window'
 echo 'ALL CHECKS PASSED'

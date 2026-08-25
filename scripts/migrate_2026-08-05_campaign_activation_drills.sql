@@ -305,6 +305,19 @@ ALTER TABLE campaign_activation_drill_sessions
 ALTER TABLE campaign_activation_drill_sessions
   ADD CONSTRAINT campaign_activation_drill_sessions_baseline_states_array_check CHECK (jsonb_typeof(baseline_states) = 'array');
 
+-- The drill asks; it never writes a canary. An independently credentialed
+-- producer reads this short-lived request, runs its normal reverse checks, and
+-- appends a receipt carrying this exact server-issued session token.
+CREATE TABLE IF NOT EXISTS campaign_activation_drill_canary_requests (
+  session_token text PRIMARY KEY REFERENCES campaign_activation_drill_sessions(session_token),
+  enable_transition_id bigint NOT NULL REFERENCES campaign_activation_transitions(id),
+  requested_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  expires_at timestamptz NOT NULL,
+  CHECK (expires_at > requested_at)
+);
+CREATE INDEX IF NOT EXISTS campaign_activation_drill_canary_requests_pending_idx
+  ON campaign_activation_drill_canary_requests (expires_at, requested_at);
+
 CREATE OR REPLACE FUNCTION begin_campaign_activation_drill(p_actor text,p_drilled_mode text)
 RETURNS TABLE(session_token text,opened_at timestamptz) LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
 DECLARE
@@ -335,6 +348,35 @@ BEGIN
     pg_backend_pid(),v_pause.pause_token,v_pause.paused_backend_pid
   );
   RETURN QUERY SELECT v_token,now();
+END $$;
+
+CREATE OR REPLACE FUNCTION request_campaign_activation_drill_canary(
+  p_session_token text,p_enable_transition_id bigint,p_timeout_seconds integer DEFAULT 120
+) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE v_session public.campaign_activation_drill_sessions%ROWTYPE;
+BEGIN
+  IF p_timeout_seconds < 1 OR p_timeout_seconds > 300 THEN
+    RAISE EXCEPTION 'drill canary wait must be between 1 and 300 seconds';
+  END IF;
+  SELECT * INTO v_session FROM public.campaign_activation_drill_sessions WHERE session_token=p_session_token FOR UPDATE;
+  IF NOT FOUND OR v_session.finalized_at IS NOT NULL
+     OR current_setting('campaign.activation_drill_session_token',true) IS DISTINCT FROM v_session.session_token
+     OR pg_backend_pid() IS DISTINCT FROM v_session.origin_backend_pid
+     OR NOT EXISTS (
+       SELECT 1 FROM public.campaign_activation_controller_state
+       WHERE singleton AND paused AND pause_token=v_session.pause_token
+         AND paused_backend_pid=v_session.pause_backend_pid AND paused_backend_pid=pg_backend_pid()
+     ) OR NOT EXISTS (
+       SELECT 1 FROM public.campaign_activation_transitions
+       WHERE id=p_enable_transition_id AND mode=v_session.drilled_mode AND actor=v_session.actor
+         AND NOT previous_enabled AND new_enabled AND evidence->>'drill_session_token'=v_session.session_token
+     ) THEN
+    RAISE EXCEPTION 'drill canary request is not bound to its originating active pause session';
+  END IF;
+  INSERT INTO public.campaign_activation_drill_canary_requests(session_token,enable_transition_id,expires_at)
+    VALUES (v_session.session_token,p_enable_transition_id,clock_timestamp()+make_interval(secs=>p_timeout_seconds));
+EXCEPTION WHEN unique_violation THEN
+  RAISE EXCEPTION 'drill canary request already exists for this session';
 END $$;
 
 DROP FUNCTION IF EXISTS record_campaign_activation_drill_run(timestamptz,text,text,text,integer,text,jsonb,jsonb,jsonb,bigint,bigint,jsonb,text);
@@ -403,6 +445,14 @@ BEGIN
       AND run_at>=v_enable.transitioned_at
       AND run_at<=v_rollback.transitioned_at;
   IF NOT FOUND THEN RAISE EXCEPTION 'drill canary is absent, unhealthy, or outside the enable-to-rollback transition interval'; END IF;
+  IF v_canary.payload->>'activation_drill_session_token' IS DISTINCT FROM v_session.session_token THEN
+    RAISE EXCEPTION 'drill canary is not the independently acknowledged request for this session';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM public.campaign_activation_drill_canary_requests r
+    WHERE r.session_token=v_session.session_token AND r.enable_transition_id=v_enable.id
+      AND v_canary.run_at >= r.requested_at AND v_canary.run_at <= r.expires_at
+  ) THEN RAISE EXCEPTION 'drill canary was not recorded within its durable request acceptance window'; END IF;
   SELECT count(*), (jsonb_agg(check_row)->0) INTO v_canary_matches,v_canary_check
     FROM jsonb_array_elements(v_canary.checks) check_row
     WHERE check_row->>'id'='canary_expected_commit_and_canary_first_verified';
@@ -441,7 +491,43 @@ BEGIN
   ) RETURNING *;
 END $$;
 
-REVOKE ALL ON TABLE campaign_activation_drill_runs,campaign_activation_drill_sessions,campaign_activation_controller_state,campaign_activation_controller_runs FROM PUBLIC;
+CREATE OR REPLACE FUNCTION record_campaign_activation_drill_failure(
+  p_session_token text,p_steps jsonb,p_enable_transition_id bigint,p_rollback_transition_id bigint,p_failure_reason text
+) RETURNS SETOF public.campaign_activation_drill_runs
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE v_session public.campaign_activation_drill_sessions%ROWTYPE; v_final_states jsonb;
+BEGIN
+  IF NULLIF(btrim(p_failure_reason),'') IS NULL OR jsonb_typeof(p_steps) IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION 'failed drill receipt requires a non-blank reason and JSON step array';
+  END IF;
+  SELECT * INTO v_session FROM public.campaign_activation_drill_sessions WHERE session_token=p_session_token FOR UPDATE;
+  IF NOT FOUND OR v_session.finalized_at IS NOT NULL
+     OR current_setting('campaign.activation_drill_session_token',true) IS DISTINCT FROM v_session.session_token
+     OR pg_backend_pid() IS DISTINCT FROM v_session.origin_backend_pid
+     OR NOT EXISTS (SELECT 1 FROM public.campaign_activation_controller_state WHERE singleton AND paused
+       AND pause_token=v_session.pause_token AND paused_backend_pid=v_session.pause_backend_pid AND paused_backend_pid=pg_backend_pid()) THEN
+    RAISE EXCEPTION 'failed drill receipt writer is not bound to its originating active pause session';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.campaign_activation_transitions WHERE id=p_enable_transition_id
+      AND mode=v_session.drilled_mode AND actor=v_session.actor AND NOT previous_enabled AND new_enabled
+      AND evidence->>'drill_session_token'=v_session.session_token)
+     OR NOT EXISTS (SELECT 1 FROM public.campaign_activation_transitions WHERE id=p_rollback_transition_id
+      AND previous_enabled AND NOT new_enabled AND rolled_back_from=p_enable_transition_id
+      AND evidence->>'drill_session_token'=v_session.session_token) THEN
+    RAISE EXCEPTION 'failed drill receipt transitions are not bound to this session';
+  END IF;
+  SELECT jsonb_agg(jsonb_build_object('mode',mode,'enabled',enabled) ORDER BY stage) INTO v_final_states FROM public.campaign_activation_modes;
+  IF v_final_states IS DISTINCT FROM v_session.baseline_states THEN RAISE EXCEPTION 'failed drill receipt cannot claim a restored baseline'; END IF;
+  UPDATE public.campaign_activation_drill_sessions SET finalized_at=now() WHERE session_token=v_session.session_token;
+  RETURN QUERY INSERT INTO public.campaign_activation_drill_runs(
+    started_at,finished_at,actor,git_head,drilled_mode,drilled_stage,outcome,baseline_states,final_states,steps,
+    enable_transition_id,rollback_transition_id,canary_evidence,failure_reason
+  ) VALUES (v_session.opened_at,now(),v_session.actor,NULL,v_session.drilled_mode,v_session.drilled_stage,'failed',
+    v_session.baseline_states,v_final_states,p_steps,p_enable_transition_id,p_rollback_transition_id,NULL,p_failure_reason)
+  RETURNING *;
+END $$;
+
+REVOKE ALL ON TABLE campaign_activation_drill_runs,campaign_activation_drill_sessions,campaign_activation_drill_canary_requests,campaign_activation_controller_state,campaign_activation_controller_runs FROM PUBLIC;
 -- Canary receipts are independent evidence. The regular application role must not be
 -- able to manufacture a fresh healthy receipt that its own drill can immediately cite.
 REVOKE ALL PRIVILEGES ON TABLE evidence_velocity_campaign_reverse_check_results FROM PUBLIC;
@@ -453,11 +539,13 @@ REVOKE ALL ON FUNCTION acquire_campaign_activation_controller_run(text,text,text
 REVOKE ALL ON FUNCTION bind_campaign_activation_controller_run(text,bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION release_campaign_activation_controller_run(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION begin_campaign_activation_drill(text,text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION request_campaign_activation_drill_canary(text,bigint,integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION record_campaign_activation_drill_run(text,jsonb,bigint,bigint,bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION record_campaign_activation_drill_failure(text,jsonb,bigint,bigint,text) FROM PUBLIC;
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ralph') THEN
-    REVOKE ALL ON TABLE campaign_activation_drill_runs,campaign_activation_drill_sessions,campaign_activation_controller_state,campaign_activation_controller_runs FROM ralph;
+    REVOKE ALL ON TABLE campaign_activation_drill_runs,campaign_activation_drill_sessions,campaign_activation_drill_canary_requests,campaign_activation_controller_state,campaign_activation_controller_runs FROM ralph;
     REVOKE ALL PRIVILEGES ON TABLE evidence_velocity_campaign_reverse_check_results FROM ralph;
     GRANT SELECT ON TABLE evidence_velocity_campaign_reverse_check_results TO ralph;
     REVOKE ALL ON SEQUENCE campaign_activation_drill_runs_id_seq FROM ralph;
@@ -468,8 +556,10 @@ BEGIN
     REVOKE ALL ON FUNCTION bind_campaign_activation_controller_run(text,bigint) FROM ralph;
     REVOKE ALL ON FUNCTION release_campaign_activation_controller_run(text) FROM ralph;
     REVOKE ALL ON FUNCTION begin_campaign_activation_drill(text,text) FROM ralph;
+    REVOKE ALL ON FUNCTION request_campaign_activation_drill_canary(text,bigint,integer) FROM ralph;
     REVOKE ALL ON FUNCTION record_campaign_activation_drill_run(text,jsonb,bigint,bigint,bigint) FROM ralph;
-    GRANT SELECT ON TABLE campaign_activation_drill_runs TO ralph;
+    REVOKE ALL ON FUNCTION record_campaign_activation_drill_failure(text,jsonb,bigint,bigint,text) FROM ralph;
+    GRANT SELECT ON TABLE campaign_activation_drill_runs,campaign_activation_drill_canary_requests TO ralph;
     GRANT EXECUTE ON FUNCTION pause_campaign_activation_controller(text,text) TO ralph;
     GRANT EXECUTE ON FUNCTION recover_abandoned_campaign_activation_pause(text,text) TO ralph;
     GRANT EXECUTE ON FUNCTION resume_campaign_activation_controller(text,text) TO ralph;
@@ -477,7 +567,9 @@ BEGIN
     GRANT EXECUTE ON FUNCTION bind_campaign_activation_controller_run(text,bigint) TO ralph;
     GRANT EXECUTE ON FUNCTION release_campaign_activation_controller_run(text) TO ralph;
     GRANT EXECUTE ON FUNCTION begin_campaign_activation_drill(text,text) TO ralph;
+    GRANT EXECUTE ON FUNCTION request_campaign_activation_drill_canary(text,bigint,integer) TO ralph;
     GRANT EXECUTE ON FUNCTION record_campaign_activation_drill_run(text,jsonb,bigint,bigint,bigint) TO ralph;
+    GRANT EXECUTE ON FUNCTION record_campaign_activation_drill_failure(text,jsonb,bigint,bigint,text) TO ralph;
   END IF;
 END;
 $$;
@@ -518,6 +610,7 @@ BEGIN
       'public.campaign_activation_transitions'::regclass,
       'public.campaign_activation_drill_runs'::regclass,
       'public.campaign_activation_drill_sessions'::regclass,
+      'public.campaign_activation_drill_canary_requests'::regclass,
       'public.campaign_activation_controller_state'::regclass,
       'public.campaign_activation_controller_runs'::regclass,
       'public.evidence_velocity_applied_actions'::regclass
@@ -533,6 +626,13 @@ BEGIN
     LEFT JOIN pg_catalog.pg_proc AS p ON p.oid=expected.tgfoid
     WHERE t.oid IS NULL OR t.tgfoid IS DISTINCT FROM expected.tgfoid OR p.proowner IS DISTINCT FROM v_owner
   ) THEN RAISE EXCEPTION 'campaign activation trigger ownership proof failed'; END IF;
+  -- Immutable append-only receipts do not need elevated execution; their table
+  -- trigger binds them to the migration owner while they remain SECURITY INVOKER.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc
+    WHERE oid='public.campaign_activation_drill_runs_immutable()'::regprocedure
+      AND proowner=v_owner AND NOT prosecdef
+  ) THEN RAISE EXCEPTION 'campaign activation drill immutability trigger function ownership proof failed'; END IF;
   IF EXISTS (
     SELECT 1 FROM (VALUES
       ('pause_campaign_activation_controller(text,text)'::regprocedure),
@@ -542,7 +642,9 @@ BEGIN
       ('bind_campaign_activation_controller_run(text,bigint)'::regprocedure),
       ('release_campaign_activation_controller_run(text)'::regprocedure),
       ('begin_campaign_activation_drill(text,text)'::regprocedure),
+      ('request_campaign_activation_drill_canary(text,bigint,integer)'::regprocedure),
       ('record_campaign_activation_drill_run(text,jsonb,bigint,bigint,bigint)'::regprocedure),
+      ('record_campaign_activation_drill_failure(text,jsonb,bigint,bigint,text)'::regprocedure),
       ('campaign_activation_transition_pause_guard()'::regprocedure),
       ('campaign_activation_applied_action_lease_guard()'::regprocedure)
     ) AS expected(procedure_oid)
