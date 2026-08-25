@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { CAMPAIGN_ACTIVATION_MODES, type ActivationState } from '../campaign_activation_controls.ts';
 import {
-  backfillAbortedSteps, drillOutcome, evaluateArmed, evaluateAuthorityGranted, evaluateAuthorityRevoked, evaluateBaseline,
+  activationStatesMatch, backfillAbortedSteps, drillOutcome, evaluateArmed, evaluateAuthorityGranted, evaluateAuthorityRevoked, evaluateBaseline,
   evaluateCanaryBlastRadius, evaluateRollback, expectedRefusalMessage, probeActivationCapability, type DrillStep,
   pageBeforePersistingReceipt, validateActualCanaryEvidence,
 } from '../campaign_activation_drill.ts';
@@ -118,6 +118,12 @@ describe('#1100 campaign activation drill proof', () => {
     expect(probeActivationCapability(armed, 'bounded_write')).toEqual({ granted: true, error: null });
     expect(probeActivationCapability(states(), 'bounded_write')).toEqual({ granted: false, error: expectedRefusalMessage('controller_bounded_write') });
     expect(probeActivationCapability(states().slice(1), 'bounded_write')).toEqual({ granted: false, error: 'missing activation mode catalog_report_only' });
+  });
+
+  test('requires an exact authoritative baseline map before releasing the controller pause', () => {
+    expect(activationStatesMatch(states(), states())).toBe(true);
+    expect(activationStatesMatch(states(), states(['catalog_report_only', 'controller_observe_only', 'controller_bounded_write']))).toBe(false);
+    expect(activationStatesMatch(states(), states().slice(1))).toBe(false);
   });
 
   test('requires a linked persisted rollback row and restores every registry mode', () => {
