@@ -31,6 +31,12 @@ fi
 if ! grep -q 'campaign-reverse-check-db.env' "$REQUEST_SERVICE"; then
     die "request-poll service lacks the separate writer credential precondition"
 fi
+if ! grep -q '^StateDirectory=ralph-campaign-reverse-check-request-poll$' "$REQUEST_SERVICE" \
+    || ! grep -q '^CacheDirectory=ralph-campaign-reverse-check-request-poll$' "$REQUEST_SERVICE" \
+    || ! grep -q '^Environment=CAMPAIGN_REVERSE_CHECK_REQUEST_POLL_STATE_FILE=' "$REQUEST_SERVICE" \
+    || ! grep -q '^Environment=CAMPAIGN_REVERSE_CHECK_REQUEST_POLL_FALLBACK_STATE_FILE=' "$REQUEST_SERVICE"; then
+    die "request-poll service lacks independent persistent failure-alert backoff state → a missing reader credential pages every 15 seconds"
+fi
 ok "request-poll timer independently consumes drill requests within the bounded wait"
 
 [[ ! -e "$REPO_ROOT/scripts/ralph-campaign-reverse-checks.service" && ! -e "$REPO_ROOT/scripts/ralph-campaign-reverse-checks.timer" ]] \
