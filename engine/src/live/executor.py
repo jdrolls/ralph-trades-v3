@@ -43,7 +43,7 @@ from src.live.session import (
     session_date,
 )
 from src.config import MINI_INSTRUMENT_MAP
-from src.tradovate.ibkr_feed import IBKRFeed
+from src.tradovate.ibkr_feed import IBKRFeed, canonical_ibkr_instrument_id
 
 # Tradovate imports (kept for fallback)
 from src.tradovate.auth import TradovateAuth
@@ -1809,7 +1809,11 @@ class StrategyExecutor:
                 winner_id=str(row.winner_id),
                 winner_name=row.winner_name or "",
                 strategy_type_id=row.strategy_type_id,
-                instrument_id=row.instrument_id,
+                # Winners retain their DB identity (for example bare ``ZS``), while
+                # the executor uses the map-supported IBKR feed key everywhere it
+                # reads or subscribes to bars (``ZS.v.0``). Unknown IDs stay raw so
+                # IBKRFeed keeps its existing loud unsupported-instrument failure.
+                instrument_id=canonical_ibkr_instrument_id(row.instrument_id),
                 parameters=row.parameters or {},
                 sim_account_id=row.sim_account_id,
                 tradovate_account_id=str(row.tradovate_account_id or "0"),

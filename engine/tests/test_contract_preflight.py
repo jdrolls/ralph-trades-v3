@@ -25,6 +25,8 @@ NOW = datetime(2026, 8, 5, tzinfo=timezone.utc)
 def test_delivery_month_assertion_only_rejects_physical_current_month() -> None:
     assert not preflight.delivery_month_is_safe("GC", "GC 08-26", NOW)
     assert preflight.delivery_month_is_safe("GC", "GC 12-26", NOW)
+    assert not preflight.delivery_month_is_safe("ZS", "ZS 08-26", NOW)
+    assert preflight.delivery_month_is_safe("ZS", "ZS 11-26", NOW)
     # Financially settled index futures are deliberately outside this assertion.
     assert preflight.delivery_month_is_safe("ES", "ES 08-26", NOW)
 
