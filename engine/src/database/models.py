@@ -567,6 +567,13 @@ class LiveOrder(Base):
     # the order is created. NULL identifies a legacy pre-migration row.
     effective_account: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
+    # v5.2.11 / issue #1653: exact link to the immutable candidate receipt.
+    # NULL remains legal for legacy rows and candidates whose evidence build
+    # failed; observability must never block an entry order.
+    decision_fingerprint: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True
+    )
+
 
 class LivePosition(Base):
     """Active or historical position from live trading."""

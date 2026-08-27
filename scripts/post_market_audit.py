@@ -24,6 +24,7 @@ import json
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, date, timedelta, time as dtime
 from collections import defaultdict, Counter
+from collections.abc import Mapping
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -655,7 +656,8 @@ def load_live_data(db, target_date):
                    SPLIT_PART(COALESCE(NULLIF(BTRIM(lo.contract_symbol), ''), w.instrument_id), ' ', 1),
                    '(\\..*|[FGHJKMNQUVXZ][0-9]{1,2})$', '', 'i'
                )) AS instrument_base,
-               lo.avg_fill_price
+               lo.avg_fill_price,
+               lo.decision_fingerprint
         FROM live_orders lo
         LEFT JOIN live_strategies ls ON lo.live_strategy_id = ls.id
         LEFT JOIN winners w ON ls.winner_id = w.id
@@ -667,17 +669,29 @@ def load_live_data(db, target_date):
     return strats, positions, orders, bench_strategy_ids
 
 
-def load_candidate_decision_evidence(db, target_date: date) -> tuple[dict[int, list[dict]], str | None]:
-    """Load #1653 bounded receipts without making an unmigrated DB look clean."""
+def load_candidate_decision_evidence(
+    db, target_date: date, linked_fingerprints=None,
+) -> tuple[dict[int, list[dict]], str | None]:
+    """Load day receipts plus exact order-linked receipts across day boundaries."""
     start, end = _mt_business_day_utc_range(target_date)
+    fingerprints = sorted({
+        str(value) for value in (linked_fingerprints or []) if value
+    })
+    where_clause = "candidate_time >= :start AND candidate_time < :end_dt"
+    statement = text(f"""
+        SELECT live_strategy_id, candidate_time, action, decision_fingerprint,
+               source_bars, source_window, strategy_snapshot, candidate
+        FROM live_signal_decisions
+        WHERE ({where_clause})
+          OR decision_fingerprint IN :linked_fingerprints
+        ORDER BY live_strategy_id, candidate_time, id
+    """).bindparams(bindparam("linked_fingerprints", expanding=True))
     try:
-        rows = db.execute(text("""
-            SELECT live_strategy_id, candidate_time, action, decision_fingerprint,
-                   source_bars, source_window, strategy_snapshot, candidate
-            FROM live_signal_decisions
-            WHERE candidate_time >= :start AND candidate_time < :end_dt
-            ORDER BY live_strategy_id, candidate_time, id
-        """), {"start": start.replace(tzinfo=None), "end_dt": end.replace(tzinfo=None)}).fetchall()
+        rows = db.execute(statement, {
+            "start": start.replace(tzinfo=None),
+            "end_dt": end.replace(tzinfo=None),
+            "linked_fingerprints": fingerprints,
+        }).fetchall()
     except Exception as exc:  # migration/reader failure must remain visible to outcome findings
         return {}, f"candidate decision evidence unavailable: {type(exc).__name__}: {exc}"
     by_strategy = defaultdict(list)
@@ -704,7 +718,15 @@ def assess_candidate_decision_replay(
     records = candidate_records or []
     if not records:
         return "historical_reconstruction_gap", "no candidate decision receipt exists"
-    inputs = reconstructed_inputs or []
+    if isinstance(reconstructed_inputs, Mapping):
+        inputs = [
+            reconstructed_inputs.get(
+                str((receipt or {}).get("decision_fingerprint") or "")
+            )
+            for receipt in records
+        ]
+    else:
+        inputs = reconstructed_inputs or []
     if len(inputs) != len(records):
         return "historical_reconstruction_gap", "receipt exists but exact input reconstruction is unavailable"
 
@@ -746,16 +768,202 @@ def assess_candidate_decision_replay(
     return "historical_reconstruction_gap", "no valid candidate receipt could be assessed"
 
 
-def reconstruct_candidate_decision_inputs(candidate_records, source_bars, parameters, base_timeframe):
+def assess_terminal_order_receipts(
+    terminal_orders, candidate_records, reconstructed_inputs=None,
+) -> tuple[str, str]:
+    """Assess every terminal attempt against only its exact receipt fingerprint."""
+    outcomes = terminal_orders or []
+    if not outcomes:
+        return "historical_reconstruction_gap", "no terminal order outcome exists"
+
+    records = candidate_records or []
+    reconstructed_by_fingerprint = reconstructed_inputs or {}
+    receipts_by_fingerprint = {}
+    for receipt in records:
+        fingerprint = str((receipt or {}).get("decision_fingerprint") or "")
+        if not fingerprint:
+            continue
+        receipts_by_fingerprint[fingerprint] = receipt
+
+    assessed = []
+    for index, outcome in enumerate(outcomes, start=1):
+        order_status = str((outcome or {}).get("status") or "unknown")
+        fingerprint = str((outcome or {}).get("decision_fingerprint") or "")
+        if not fingerprint:
+            status = "historical_reconstruction_gap"
+            detail = "terminal order has no candidate decision fingerprint"
+        else:
+            receipt = receipts_by_fingerprint.get(fingerprint)
+            if receipt is None:
+                status = "historical_reconstruction_gap"
+                detail = (
+                    "no candidate decision receipt exists for exact fingerprint "
+                    f"{fingerprint[:12]}"
+                )
+            else:
+                candidate = receipt.get("candidate") or {}
+                normalized_receipt = dict(receipt)
+                normalized_receipt.setdefault(
+                    "candidate_time", candidate.get("candidate_time")
+                )
+                normalized_receipt.setdefault("action", candidate.get("action"))
+                reconstructed = reconstructed_by_fingerprint.get(fingerprint)
+                if reconstructed is None:
+                    status = "historical_reconstruction_gap"
+                    detail = "exact bounded source-frame reconstruction is unavailable"
+                else:
+                    exact_entries = reconstructed.get("exact_replayed_entries")
+                    if exact_entries is None:
+                        # Preserve input-drift classification before reporting a
+                        # replay capability gap on an otherwise-identical frame.
+                        probe_status, probe_detail = assess_candidate_decision_replay(
+                            [normalized_receipt], [], [reconstructed]
+                        )
+                        if probe_status in {
+                            "decision_input_drift",
+                            "historical_reconstruction_gap",
+                        }:
+                            status, detail = probe_status, probe_detail
+                        else:
+                            status = "historical_reconstruction_gap"
+                            detail = (
+                                reconstructed.get("exact_replay_error")
+                                or "exact bounded-frame replay is unavailable"
+                            )
+                    else:
+                        status, detail = assess_candidate_decision_replay(
+                            [normalized_receipt], exact_entries, [reconstructed]
+                        )
+        assessed.append((status, (
+            f"outcome {index} status={order_status} fingerprint="
+            f"{fingerprint[:12] or 'missing'}: {status}: {detail}"
+        )))
+
+    # Any unlinked outcome makes the day's terminal-attempt evidence incomplete.
+    # Otherwise preserve the most diagnostic non-match across all outcomes.
+    precedence = (
+        "historical_reconstruction_gap",
+        "decision_input_drift",
+        "decision_replay_mismatch",
+        "decision_replay_match",
+    )
+    overall = next(
+        status for status in precedence
+        if any(result_status == status for result_status, _ in assessed)
+    )
+    return overall, "; ".join(detail for _, detail in assessed)
+
+
+def _load_strategy_for_exact_candidate_replay(strategy_type_id):
+    """Lazy strategy loader seam for exact receipt replay tests."""
+    from src.strategies import get_strategy
+
+    return get_strategy(strategy_type_id)
+
+
+def replay_candidate_on_exact_source_frame(
+    strategy_type_id, source_bars, strategy_snapshot, candidate,
+):
+    """Replay one receipt's bounded raw frame with executor resampling semantics."""
+    try:
+        from src.live.executor import (
+            StrategyExecutor,
+            _TF_MINUTES,
+            _drop_incomplete_trailing_bucket,
+        )
+
+        strategy = _load_strategy_for_exact_candidate_replay(strategy_type_id)
+        parameters = dict((strategy_snapshot or {}).get("parameters") or {})
+        base_tf = str((strategy_snapshot or {}).get("base_timeframe") or "")
+        if not base_tf:
+            return None, "receipt strategy snapshot has no base timeframe"
+
+        rows = []
+        timestamps = []
+        for bar in source_bars or []:
+            timestamps.append(_ts_naive(bar["timestamp"]))
+            rows.append({
+                "Open": bar.get("Open", bar.get("open")),
+                "High": bar.get("High", bar.get("high")),
+                "Low": bar.get("Low", bar.get("low")),
+                "Close": bar.get("Close", bar.get("close")),
+                "Volume": bar.get("Volume", bar.get("volume")),
+            })
+        df = pd.DataFrame(rows, index=pd.DatetimeIndex(timestamps)).sort_index()
+        if df.empty or len(df) < 50:
+            return None, "exact bounded source frame has fewer than 50 bars"
+        if not df.index.is_unique or df.isna().any().any():
+            return None, "exact bounded source frame is malformed"
+
+        is_mtf = (
+            hasattr(strategy, "required_timeframes")
+            and len(strategy.required_timeframes) > 1
+        )
+        data = df
+        if is_mtf:
+            data = {"1m": df}
+            for tf in strategy.required_timeframes:
+                if tf == "1m":
+                    continue
+                offset = StrategyExecutor._TF_TO_OFFSET.get(tf)
+                if not offset:
+                    return None, f"unsupported required timeframe {tf}"
+                resampled = df.resample(offset).agg(
+                    StrategyExecutor._RESAMPLE_AGG
+                ).dropna()
+                resampled = _drop_incomplete_trailing_bucket(
+                    resampled, df.index, _TF_MINUTES.get(tf, 1)
+                )
+                if resampled.empty:
+                    return None, f"required timeframe {tf} has no completed bars"
+                data[tf] = resampled
+        elif base_tf != "1m":
+            offset = StrategyExecutor._TF_TO_OFFSET.get(base_tf)
+            if not offset:
+                return None, f"unsupported base timeframe {base_tf}"
+            data = df.resample(offset).agg(
+                StrategyExecutor._RESAMPLE_AGG
+            ).dropna()
+            data = _drop_incomplete_trailing_bucket(
+                data, df.index, _TF_MINUTES.get(base_tf, 1)
+            )
+            if data.empty or len(data) < 50:
+                return None, "exact bounded frame has insufficient completed base bars"
+
+        signals = strategy.generate_signals(data, parameters)
+        if signals is None or signals.empty:
+            return [], None
+
+        candidate_time = _ts_naive((candidate or {})["candidate_time"])
+        for signal_time, row in signals.iterrows():
+            if _ts_naive(signal_time) != candidate_time:
+                continue
+            if row.get("entry_long", False):
+                return [{"time": signal_time, "action": "Buy"}], None
+            if row.get("entry_short", False):
+                return [{"time": signal_time, "action": "Sell"}], None
+            return [], None
+        return [], None
+    except Exception as exc:
+        return None, f"exact bounded-frame replay failed: {type(exc).__name__}: {exc}"
+
+
+def reconstruct_candidate_decision_inputs(
+    candidate_records, source_bars, parameters, base_timeframe,
+    strategy_type_id=None,
+):
     """Rebuild receipt inputs from the audit's current raw bar source.
 
     The caller supplies the raw bars that the audit used before resampling.  A
-    receipt's exact start/end/count bounds are applied before hashing; an absent
-    or incomplete interval is intentionally returned as unavailable, never
-    treated as matching input.
+    receipt's exact start/end/count bounds are applied before hashing. Results
+    are keyed by immutable decision_fingerprint, so receipt ordering cannot
+    change correlation. An absent or incomplete interval maps to unavailable.
     """
-    reconstructed = []
+    reconstructed_by_fingerprint = {}
     for receipt in candidate_records or []:
+        fingerprint = str((receipt or {}).get("decision_fingerprint") or "")
+        if not fingerprint:
+            continue
         window = receipt.get("source_window") or {}
         try:
             start, end, expected_count = window["start"], window["end"], int(window["count"])
@@ -768,13 +976,37 @@ def reconstruct_candidate_decision_inputs(candidate_records, source_bars, parame
             if rebuilt_window["count"] != expected_count:
                 rebuilt_window["count"] = len(selected)  # make count drift explicit
             rebuilt_params = build_strategy_snapshot(parameters, base_timeframe)
-            reconstructed.append({
+            reconstructed = {
                 "source_window": rebuilt_window,
                 "strategy_snapshot": rebuilt_params,
-            })
+                "exact_replayed_entries": None,
+                "exact_replay_error": None,
+            }
+            expected_window = receipt.get("source_window") or {}
+            expected_snapshot = receipt.get("strategy_snapshot") or {}
+            input_matches = (
+                rebuilt_window.get("fingerprint") == expected_window.get("fingerprint")
+                and rebuilt_window.get("count") == expected_window.get("count")
+                and rebuilt_params.get("fingerprint") == expected_snapshot.get("fingerprint")
+            )
+            if input_matches:
+                if strategy_type_id:
+                    replayed, replay_error = replay_candidate_on_exact_source_frame(
+                        strategy_type_id,
+                        selected,
+                        expected_snapshot,
+                        receipt.get("candidate") or {},
+                    )
+                    reconstructed["exact_replayed_entries"] = replayed
+                    reconstructed["exact_replay_error"] = replay_error
+                else:
+                    reconstructed["exact_replay_error"] = (
+                        "strategy type unavailable for exact bounded-frame replay"
+                    )
+            reconstructed_by_fingerprint[fingerprint] = reconstructed
         except (KeyError, TypeError, ValueError):
-            reconstructed.append(None)
-    return reconstructed
+            reconstructed_by_fingerprint[fingerprint] = None
+    return reconstructed_by_fingerprint
 
 
 def _raw_source_bars_from_dataframe(frame) -> list[dict]:
@@ -7044,8 +7276,18 @@ def main() -> int:
     db = SyncSessionLocal()
     try:
         strats, positions, orders, bench_strategy_ids = load_live_data(db, target_date)
+        terminal_order_fingerprints = sorted({
+            str(order[9])
+            for order in orders
+            if len(order) > 9
+            and order[9]
+            and str(order[1] or "").strip().lower() in {"unknown", "discarded"}
+            and order[8] is None
+        })
         candidate_decisions_by_strategy, candidate_decision_read_error = (
-            load_candidate_decision_evidence(db, target_date)
+            load_candidate_decision_evidence(
+                db, target_date, terminal_order_fingerprints
+            )
         )
     finally:
         db.close()
@@ -7164,6 +7406,7 @@ def main() -> int:
     # to the query row so legacy positional consumers retain their contracts.
     rej_map = defaultdict(list)
     persisted_order_outcomes_by_strategy = defaultdict(list)
+    terminal_orders_by_strategy = defaultdict(list)
     for o in orders:
         if o[1] == "Rejected":
             rej_map[o[0]].append(o[2])
@@ -7171,6 +7414,12 @@ def main() -> int:
         avg_fill_price = o[8] if len(o) > 8 else None
         if status in {"unknown", "discarded"} and avg_fill_price is None:
             persisted_order_outcomes_by_strategy[int(o[0])].append(status)
+            terminal_orders_by_strategy[int(o[0])].append({
+                "status": status,
+                # Appended to the query tuple: old positional consumers retain
+                # their contracts while terminal receipt matching is exact.
+                "decision_fingerprint": o[9] if len(o) > 9 else None,
+            })
 
     # Parse executor logs
     # Issue #322 MEDIUM 1: pass `target_date` so the MT-bounded UTC range
@@ -7403,14 +7652,17 @@ def main() -> int:
                     _raw_source_bars_from_dataframe(current_raw_frame),
                     params,
                     params.get("base_timeframe", "1m"),
+                    strategy_type_id=stype,
                 )
             except Exception as exc:  # a failed reconstruction is a visible gap
                 reconstructed_inputs = None
                 logger_detail = f" current-source reconstruction unavailable: {type(exc).__name__}: {exc}."
             else:
                 logger_detail = ""
-            replay_status, replay_detail = assess_candidate_decision_replay(
-                candidate_receipts, entries, reconstructed_inputs
+            replay_status, replay_detail = assess_terminal_order_receipts(
+                terminal_orders_by_strategy.get(sid),
+                candidate_receipts,
+                reconstructed_inputs,
             )
             evidence_reader_detail = (
                 f" Evidence reader degraded: {candidate_decision_read_error}."

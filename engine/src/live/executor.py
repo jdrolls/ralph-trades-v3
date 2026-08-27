@@ -85,6 +85,7 @@ log = logging.getLogger(__name__)
 # session and must never share the order transaction. Tests monkeypatch this
 # factory to prove a failed receipt cannot affect dispatch.
 candidate_evidence_session_factory = get_db
+CANDIDATE_EVIDENCE_MAX_IN_FLIGHT = 2
 
 ET = ZoneInfo("America/New_York")
 MT = ZoneInfo("America/Denver")  # Jonathan's local time for Telegram notifications
@@ -1338,6 +1339,10 @@ class StrategyExecutor:
 
         # V4.1.3: Track strategies being session-flattened to prevent _check_fills race
         self._flatten_pending: set[int] = set()
+        # #1653: bounded strong references for off-loop receipt writes. Evidence
+        # persistence is observational; saturation drops evidence loudly rather
+        # than delaying any broker dispatch.
+        self._candidate_evidence_tasks: set["asyncio.Task[bool]"] = set()
         # Issue #658: strong references to in-flight emergency flatten tasks so
         # asyncio.create_task results are not GC'd mid-execution.
         self._sl_reject_tasks: set["asyncio.Task[None]"] = set()
@@ -4421,6 +4426,66 @@ class StrategyExecutor:
             return f"{strategy.id}:{quarantined_at.isoformat()}"
         return f"{strategy.id}:unknown"
 
+    def _candidate_evidence_write_done(self, task: "asyncio.Task[bool]") -> None:
+        """Release one writer slot and surface failures without touching dispatch."""
+        tasks = getattr(self, "_candidate_evidence_tasks", None)
+        if tasks is not None:
+            tasks.discard(task)
+        try:
+            persisted = task.result()
+        except asyncio.CancelledError:
+            log.warning("candidate_decision_evidence_write_task_cancelled")
+        except Exception as exc:
+            log.error(
+                "candidate_decision_evidence_write_task_failed: error=%s",
+                exc,
+                exc_info=exc,
+            )
+        else:
+            if not persisted:
+                log.error("candidate_decision_evidence_write_reported_failure")
+
+    def _schedule_candidate_evidence_write(self, evidence: dict) -> None:
+        """Schedule one independent sync writer without ever awaiting it."""
+        tasks = getattr(self, "_candidate_evidence_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._candidate_evidence_tasks = tasks
+
+        # A done callback normally removes completed tasks. Clean first as a
+        # capacity backstop when this tick runs before callbacks are serviced.
+        for completed in tuple(task for task in tasks if task.done()):
+            tasks.discard(completed)
+
+        fingerprint = str(evidence.get("decision_fingerprint") or "")
+        if len(tasks) >= CANDIDATE_EVIDENCE_MAX_IN_FLIGHT:
+            log.error(
+                "candidate_decision_evidence_dropped_inflight_full: "
+                "strategy_id=%s fingerprint=%s in_flight=%d limit=%d",
+                evidence.get("live_strategy_id", "?"),
+                fingerprint[:12] or "missing",
+                len(tasks),
+                CANDIDATE_EVIDENCE_MAX_IN_FLIGHT,
+            )
+            return None
+
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                persist_candidate_decision_evidence,
+                candidate_evidence_session_factory,
+                evidence,
+                logger=log,
+            ),
+            name=(
+                "candidate-evidence-"
+                f"{evidence.get('live_strategy_id', 'unknown')}-"
+                f"{fingerprint[:12] or 'missing'}"
+            ),
+        )
+        tasks.add(task)
+        task.add_done_callback(self._candidate_evidence_write_done)
+        return None
+
     async def _send_order_now(
         self,
         strategy: "LiveStrategy",
@@ -4458,25 +4523,37 @@ class StrategyExecutor:
             return
 
         candidate_evidence = signal.pop("_candidate_decision_evidence", None)
+        decision_fingerprint: Optional[str] = None
         if candidate_evidence is None:
             log.warning(
                 "candidate_decision_evidence_missing_source_frame: strategy_id=%s",
                 getattr(strategy, "id", "?"),
             )
         else:
-            try:
-                persist_candidate_decision_evidence(
-                    candidate_evidence_session_factory,
-                    candidate_evidence,
-                    logger=log,
+            candidate_fingerprint = candidate_evidence.get("decision_fingerprint")
+            if (
+                isinstance(candidate_fingerprint, str)
+                and len(candidate_fingerprint) == 64
+                and all(char in "0123456789abcdef" for char in candidate_fingerprint)
+            ):
+                decision_fingerprint = candidate_fingerprint
+            else:
+                log.error(
+                    "candidate_decision_evidence_invalid_fingerprint: strategy_id=%s",
+                    getattr(strategy, "id", "?"),
                 )
+            try:
+                self._schedule_candidate_evidence_write(candidate_evidence)
             except Exception as exc:
-                # The persistence helper is already fail-isolated. Keep this outer
-                # boundary so even a regressed or monkeypatched seam cannot block dispatch.
-                log.warning(
-                    "candidate_decision_evidence_persist_unexpected_failure: "
-                    "strategy_id=%s error=%s",
-                    getattr(strategy, "id", "?"), exc,
+                # Scheduling is observability-only. Even event-loop/task creation
+                # failure cannot interfere with a real-money broker dispatch.
+                log.error(
+                    "candidate_decision_evidence_schedule_failed: strategy_id=%s "
+                    "fingerprint=%s error=%s",
+                    getattr(strategy, "id", "?"),
+                    (decision_fingerprint or "missing")[:12],
+                    exc,
+                    exc_info=exc,
                 )
 
         action = signal["action"]
@@ -4664,7 +4741,13 @@ class StrategyExecutor:
 
             try:
                 # Preserve the rejected pre-placement attempt in the audit trail.
-                self._record_order(strategy, signal, result, entry_timing_mode=mode)
+                self._record_order(
+                    strategy,
+                    signal,
+                    result,
+                    entry_timing_mode=mode,
+                    decision_fingerprint=decision_fingerprint,
+                )
             except Exception as e:
                 log.error("record_order_failed: strategy_id=%d error=%s", strategy.id, str(e))
             self._record_rejection_event(
@@ -4749,7 +4832,13 @@ class StrategyExecutor:
                 # dispatched under (the parameter `mode`), NOT the current live
                 # value on `strategy`. The latter is mutable and would defeat
                 # the whole point of the per-fill snapshot.
-                self._record_order(strategy, signal, result, entry_timing_mode=mode)
+                self._record_order(
+                    strategy,
+                    signal,
+                    result,
+                    entry_timing_mode=mode,
+                    decision_fingerprint=decision_fingerprint,
+                )
             except Exception as e:
                 log.error("record_order_failed: strategy_id=%d error=%s", strategy.id, str(e))
             return
@@ -4801,7 +4890,13 @@ class StrategyExecutor:
         # dispatched under (the parameter `mode`), NOT the current live value
         # on `strategy`. The latter is mutable and would defeat the per-fill
         # snapshot the A/B report depends on.
-        order_db_id = self._record_order(strategy, signal, result, entry_timing_mode=mode)
+        order_db_id = self._record_order(
+            strategy,
+            signal,
+            result,
+            entry_timing_mode=mode,
+            decision_fingerprint=decision_fingerprint,
+        )
 
         # Track pending order for fill checking
         order_id = getattr(result, "order_id", 0) or getattr(result, "entry_order_id", 0)
@@ -10361,6 +10456,7 @@ class StrategyExecutor:
         signal: dict,
         result,
         entry_timing_mode: Optional[str] = None,
+        decision_fingerprint: Optional[str] = None,
     ) -> Optional[int]:
         """Record an order in the live_orders table. Returns the DB row id.
 
@@ -10391,9 +10487,11 @@ class StrategyExecutor:
                     INSERT INTO live_orders
                     (live_strategy_id, tradovate_order_id, contract_symbol,
                      action, order_type, quantity, status, signal_reason,
-                     error_message, entry_timing_mode, effective_account)
+                     error_message, entry_timing_mode, effective_account,
+                     decision_fingerprint)
                     VALUES (:sid, :oid, :sym, :act, :otype, :qty, :status,
-                            :reason, :err, :etm, :effective_account)
+                            :reason, :err, :etm, :effective_account,
+                            :decision_fingerprint)
                     RETURNING id
                 """),
                 {
@@ -10408,6 +10506,7 @@ class StrategyExecutor:
                     "err": error_msg[:500] if error_msg else None,
                     "etm": entry_timing_mode,
                     "effective_account": strategy.broker_account_name or None,
+                    "decision_fingerprint": decision_fingerprint,
                 },
             ).fetchone()
             return row[0] if row else None
