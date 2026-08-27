@@ -1133,4 +1133,48 @@ describe('Scenario 9: #798 — graduation keyed to execution fidelity, not perfo
       throw new Error('intentional rollback');
     }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
   });
+
+  test('#1099: fails a graduated FTB row when its exact disabled bench seat is quarantined', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      const { benchId } = await seed1216(tx as unknown as ReturnType<typeof postgres>, {
+        benchStatus: 'graduated', liveRole: 'bench', liveEnabled: false, liveExecStatus: 'quarantined',
+      });
+      const failed = await mod.predicateFailQuarantine(tx as never, { firm: 'apex' } as never);
+      expect(failed.map((r) => r.bench_row_id)).toContain(benchId);
+      const row = await tx<{ status: string; retire_reason: string | null }[]>`
+        SELECT status, retire_reason FROM forward_test_bench WHERE id = ${benchId}
+      `;
+      expect(row[0]).toEqual({ status: 'failed', retire_reason: 'quarantine' });
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
+
+  test('#1099: does not fail a graduated FTB row for a quarantined seat on another account', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      const { benchId, saId } = await seed1216(tx as unknown as ReturnType<typeof postgres>, {
+        benchStatus: 'graduated', liveRole: 'bench', liveEnabled: false, liveExecStatus: 'verifying',
+      });
+      const otherAccount = (await tx<{ id: number }[]>`
+        INSERT INTO sim_accounts (name, tradovate_account_id, environment, is_active, balance, role)
+        VALUES ('test_sa_1099_' || gen_random_uuid()::text, 'TST-1099-' || substr(gen_random_uuid()::text,1,8),
+                'demo', true, 50000, 'bench')
+        RETURNING id
+      `)[0].id;
+      const winner = (await tx<{ winner_id: string }[]>`
+        SELECT winner_id FROM forward_test_bench WHERE id = ${benchId}
+      `)[0].winner_id;
+      expect(otherAccount).not.toBe(saId);
+      await tx`
+        INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, role, execution_status)
+        VALUES (${winner}, ${otherAccount}, false, 'bench', 'quarantined')
+      `;
+      const failed = await mod.predicateFailQuarantine(tx as never, { firm: 'apex' } as never);
+      expect(failed.map((r) => r.bench_row_id)).not.toContain(benchId);
+      const row = await tx<{ status: string }[]>`SELECT status FROM forward_test_bench WHERE id = ${benchId}`;
+      expect(row[0].status).toBe('graduated');
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
 });
