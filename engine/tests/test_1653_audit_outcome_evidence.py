@@ -517,6 +517,13 @@ def test_v5211_migration_links_orders_to_receipts_without_blocking_legacy_rows()
     assert "CHECK (" in migration and "NOT VALID" in migration
     assert "VALIDATE CONSTRAINT live_orders_decision_fingerprint_hex" in migration
     assert migration.count("CREATE INDEX CONCURRENTLY IF NOT EXISTS") == 2
+    assert "\\set ON_ERROR_STOP on" in migration
+    assert migration.count("\\gexec") == 2
+    assert migration.count("DROP INDEX CONCURRENTLY %I.%I") == 2
+    assert migration.count("AND NOT index_state.indisvalid") == 2
+    assert migration.count("AND index_state.indisvalid") == 2
+    assert migration.count("AND index_state.indisready") == 2
+    assert "absent, invalid, or not ready" in migration
 
 
 def test_order_writer_and_audit_query_carry_exact_decision_fingerprint():
