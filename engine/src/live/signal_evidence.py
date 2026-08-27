@@ -15,10 +15,11 @@ from typing import Any, Callable, Mapping, Sequence
 
 from sqlalchemy import text
 
-# 64 bars is enough to inspect the 33-bar slow EMA used by micro_scalp while
-# remaining a hard, small retention bound.  The complete evaluated input is
-# represented only by its SHA-256 digest.
+# 64 bars bounds each receipt's human-inspection payload. Aggregate storage is
+# bounded separately by time, with a small purge batch on every off-loop write.
 MAX_SOURCE_BARS = 64
+EVIDENCE_RETENTION_DAYS = 90
+EVIDENCE_RETENTION_PURGE_BATCH = 1000
 
 
 def _canonical_json(value: Any) -> str:
@@ -218,6 +219,28 @@ def persist_candidate_decision_evidence(
                 "strategy_snapshot": _canonical_json(evidence["strategy_snapshot"]),
                 "candidate": _canonical_json(evidence["candidate"]),
             })
+            try:
+                # SAVEPOINT isolation matters: a lock timeout or other purge
+                # failure must not abort the receipt INSERT's outer transaction.
+                with session.begin_nested():
+                    session.execute(text("""
+                        DELETE FROM live_signal_decisions
+                        WHERE id IN (
+                            SELECT id
+                            FROM live_signal_decisions
+                            WHERE captured_at < CURRENT_TIMESTAMP
+                                - (:retention_days * INTERVAL '1 day')
+                            ORDER BY captured_at, id
+                            LIMIT :purge_batch_size
+                        )
+                    """), {
+                        "retention_days": EVIDENCE_RETENTION_DAYS,
+                        "purge_batch_size": EVIDENCE_RETENTION_PURGE_BATCH,
+                    })
+            except Exception as exc:
+                logger.warning(
+                    "candidate_decision_evidence_retention_purge_failed: %s", exc
+                )
             session.commit()
         return True
     except Exception as exc:  # evidence is non-blocking by contract

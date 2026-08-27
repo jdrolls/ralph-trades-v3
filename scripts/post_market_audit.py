@@ -24,6 +24,7 @@ import json
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, date, timedelta, time as dtime
 from collections import defaultdict, Counter
+from collections.abc import Mapping
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -655,7 +656,8 @@ def load_live_data(db, target_date):
                    SPLIT_PART(COALESCE(NULLIF(BTRIM(lo.contract_symbol), ''), w.instrument_id), ' ', 1),
                    '(\\..*|[FGHJKMNQUVXZ][0-9]{1,2})$', '', 'i'
                )) AS instrument_base,
-               lo.avg_fill_price
+               lo.avg_fill_price,
+               lo.decision_fingerprint
         FROM live_orders lo
         LEFT JOIN live_strategies ls ON lo.live_strategy_id = ls.id
         LEFT JOIN winners w ON ls.winner_id = w.id
@@ -704,7 +706,15 @@ def assess_candidate_decision_replay(
     records = candidate_records or []
     if not records:
         return "historical_reconstruction_gap", "no candidate decision receipt exists"
-    inputs = reconstructed_inputs or []
+    if isinstance(reconstructed_inputs, Mapping):
+        inputs = [
+            reconstructed_inputs.get(
+                str((receipt or {}).get("decision_fingerprint") or "")
+            )
+            for receipt in records
+        ]
+    else:
+        inputs = reconstructed_inputs or []
     if len(inputs) != len(records):
         return "historical_reconstruction_gap", "receipt exists but exact input reconstruction is unavailable"
 
@@ -746,16 +756,87 @@ def assess_candidate_decision_replay(
     return "historical_reconstruction_gap", "no valid candidate receipt could be assessed"
 
 
+def assess_terminal_order_receipts(
+    terminal_orders, candidate_records, replayed_entries, reconstructed_inputs=None,
+) -> tuple[str, str]:
+    """Assess every terminal attempt against only its exact receipt fingerprint."""
+    outcomes = terminal_orders or []
+    if not outcomes:
+        return "historical_reconstruction_gap", "no terminal order outcome exists"
+
+    records = candidate_records or []
+    reconstructed_by_fingerprint = reconstructed_inputs or {}
+    receipts_by_fingerprint = {}
+    for receipt in records:
+        fingerprint = str((receipt or {}).get("decision_fingerprint") or "")
+        if not fingerprint:
+            continue
+        receipts_by_fingerprint[fingerprint] = receipt
+
+    assessed = []
+    for index, outcome in enumerate(outcomes, start=1):
+        order_status = str((outcome or {}).get("status") or "unknown")
+        fingerprint = str((outcome or {}).get("decision_fingerprint") or "")
+        if not fingerprint:
+            status = "historical_reconstruction_gap"
+            detail = "terminal order has no candidate decision fingerprint"
+        else:
+            receipt = receipts_by_fingerprint.get(fingerprint)
+            if receipt is None:
+                status = "historical_reconstruction_gap"
+                detail = (
+                    "no candidate decision receipt exists for exact fingerprint "
+                    f"{fingerprint[:12]}"
+                )
+            elif replayed_entries is None:
+                status = "historical_reconstruction_gap"
+                detail = "candidate replay was not run for this audit"
+            else:
+                candidate = receipt.get("candidate") or {}
+                normalized_receipt = dict(receipt)
+                normalized_receipt.setdefault(
+                    "candidate_time", candidate.get("candidate_time")
+                )
+                normalized_receipt.setdefault("action", candidate.get("action"))
+                reconstructed = reconstructed_by_fingerprint.get(fingerprint)
+                status, detail = assess_candidate_decision_replay(
+                    [normalized_receipt],
+                    replayed_entries,
+                    [reconstructed] if reconstructed is not None else [],
+                )
+        assessed.append((status, (
+            f"outcome {index} status={order_status} fingerprint="
+            f"{fingerprint[:12] or 'missing'}: {status}: {detail}"
+        )))
+
+    # Any unlinked outcome makes the day's terminal-attempt evidence incomplete.
+    # Otherwise preserve the most diagnostic non-match across all outcomes.
+    precedence = (
+        "historical_reconstruction_gap",
+        "decision_input_drift",
+        "decision_replay_mismatch",
+        "decision_replay_match",
+    )
+    overall = next(
+        status for status in precedence
+        if any(result_status == status for result_status, _ in assessed)
+    )
+    return overall, "; ".join(detail for _, detail in assessed)
+
+
 def reconstruct_candidate_decision_inputs(candidate_records, source_bars, parameters, base_timeframe):
     """Rebuild receipt inputs from the audit's current raw bar source.
 
     The caller supplies the raw bars that the audit used before resampling.  A
-    receipt's exact start/end/count bounds are applied before hashing; an absent
-    or incomplete interval is intentionally returned as unavailable, never
-    treated as matching input.
+    receipt's exact start/end/count bounds are applied before hashing. Results
+    are keyed by immutable decision_fingerprint, so receipt ordering cannot
+    change correlation. An absent or incomplete interval maps to unavailable.
     """
-    reconstructed = []
+    reconstructed_by_fingerprint = {}
     for receipt in candidate_records or []:
+        fingerprint = str((receipt or {}).get("decision_fingerprint") or "")
+        if not fingerprint:
+            continue
         window = receipt.get("source_window") or {}
         try:
             start, end, expected_count = window["start"], window["end"], int(window["count"])
@@ -768,13 +849,13 @@ def reconstruct_candidate_decision_inputs(candidate_records, source_bars, parame
             if rebuilt_window["count"] != expected_count:
                 rebuilt_window["count"] = len(selected)  # make count drift explicit
             rebuilt_params = build_strategy_snapshot(parameters, base_timeframe)
-            reconstructed.append({
+            reconstructed_by_fingerprint[fingerprint] = {
                 "source_window": rebuilt_window,
                 "strategy_snapshot": rebuilt_params,
-            })
+            }
         except (KeyError, TypeError, ValueError):
-            reconstructed.append(None)
-    return reconstructed
+            reconstructed_by_fingerprint[fingerprint] = None
+    return reconstructed_by_fingerprint
 
 
 def _raw_source_bars_from_dataframe(frame) -> list[dict]:
@@ -7164,6 +7245,7 @@ def main() -> int:
     # to the query row so legacy positional consumers retain their contracts.
     rej_map = defaultdict(list)
     persisted_order_outcomes_by_strategy = defaultdict(list)
+    terminal_orders_by_strategy = defaultdict(list)
     for o in orders:
         if o[1] == "Rejected":
             rej_map[o[0]].append(o[2])
@@ -7171,6 +7253,12 @@ def main() -> int:
         avg_fill_price = o[8] if len(o) > 8 else None
         if status in {"unknown", "discarded"} and avg_fill_price is None:
             persisted_order_outcomes_by_strategy[int(o[0])].append(status)
+            terminal_orders_by_strategy[int(o[0])].append({
+                "status": status,
+                # Appended to the query tuple: old positional consumers retain
+                # their contracts while terminal receipt matching is exact.
+                "decision_fingerprint": o[9] if len(o) > 9 else None,
+            })
 
     # Parse executor logs
     # Issue #322 MEDIUM 1: pass `target_date` so the MT-bounded UTC range
@@ -7409,8 +7497,11 @@ def main() -> int:
                 logger_detail = f" current-source reconstruction unavailable: {type(exc).__name__}: {exc}."
             else:
                 logger_detail = ""
-            replay_status, replay_detail = assess_candidate_decision_replay(
-                candidate_receipts, entries, reconstructed_inputs
+            replay_status, replay_detail = assess_terminal_order_receipts(
+                terminal_orders_by_strategy.get(sid),
+                candidate_receipts,
+                entries,
+                reconstructed_inputs,
             )
             evidence_reader_detail = (
                 f" Evidence reader degraded: {candidate_decision_read_error}."
