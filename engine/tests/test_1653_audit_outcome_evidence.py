@@ -69,6 +69,35 @@ def _receipt():
     )
 
 
+def _bounded_replay_receipt():
+    bars = _bars(60)
+    return build_candidate_decision_evidence(
+        live_strategy_id=913,
+        candidate_time=bars[-1]["timestamp"],
+        action="Sell", reason="entry_short", source_bars=bars,
+        strategy_parameters={"fast_ema": 9, "slow_ema": 33}, base_timeframe="1m",
+    )
+
+
+def _exact_replay_strategy(candidate_time, action=None):
+    target = pd.Timestamp(candidate_time)
+    if target.tzinfo is not None:
+        target = target.tz_convert(None)
+
+    def generate_signals(data, _parameters):
+        frame = data["1m"] if isinstance(data, dict) else data
+        signals = pd.DataFrame(
+            {"entry_long": False, "entry_short": False}, index=frame.index
+        )
+        if action == "Buy":
+            signals.loc[target, "entry_long"] = True
+        elif action == "Sell":
+            signals.loc[target, "entry_short"] = True
+        return signals
+
+    return SimpleNamespace(required_timeframes=["1m"], generate_signals=generate_signals)
+
+
 def test_discarded_zero_position_is_not_clean_no_trade():
     audit = _load_targeted_audit()
     report = audit.compare_trades(
@@ -198,10 +227,14 @@ def test_evidence_retention_purge_is_bounded_and_failure_isolated(caplog):
     assert persist_candidate_decision_evidence(lambda: session, _receipt())
     assert session.commits == 1
     assert session.nested_transactions == 1
-    assert len(session.calls) == 2
-    purge_sql, purge_params = session.calls[1]
+    assert len(session.calls) == 3
+    lock_sql, lock_params = session.calls[1]
+    assert "SET LOCAL lock_timeout" in lock_sql
+    assert lock_params == {}
+    purge_sql, purge_params = session.calls[2]
     assert "captured_at" in purge_sql
     assert "LIMIT :purge_batch_size" in purge_sql
+    assert "FOR UPDATE SKIP LOCKED" in purge_sql
     assert purge_params == {"retention_days": 90, "purge_batch_size": 1000}
     assert "candidate_decision_evidence_retention_purge_failed" in caplog.text
     assert "candidate_decision_evidence_persist_failed" not in caplog.text
@@ -301,16 +334,19 @@ def test_terminal_order_receipt_matching_never_cross_associates_same_day_candida
         second["decision_fingerprint"]: {
             "source_window": second["source_window"],
             "strategy_snapshot": second["strategy_snapshot"],
+            "exact_replayed_entries": [],
         },
         first["decision_fingerprint"]: {
             "source_window": first["source_window"],
             "strategy_snapshot": first["strategy_snapshot"],
+            "exact_replayed_entries": [{
+                "time": first["candidate"]["candidate_time"], "action": "Sell",
+            }],
         },
     }
     status, detail = post_market.assess_terminal_order_receipts(
         [{"status": "Discarded", "decision_fingerprint": second["decision_fingerprint"]}],
         [first, second],
-        [{"time": first["candidate"]["candidate_time"], "action": "Sell"}],
         reconstructed,
     )
     assert status == "decision_replay_mismatch"
@@ -320,7 +356,7 @@ def test_terminal_order_receipt_matching_never_cross_associates_same_day_candida
 def test_terminal_order_without_fingerprint_is_historical_reconstruction_gap():
     post_market = _load_post_market()
     status, detail = post_market.assess_terminal_order_receipts(
-        [{"status": "Unknown", "decision_fingerprint": None}], [_receipt()], [], None,
+        [{"status": "Unknown", "decision_fingerprint": None}], [_receipt()], None,
     )
     assert status == "historical_reconstruction_gap"
     assert "no candidate decision fingerprint" in detail
@@ -332,6 +368,9 @@ def test_terminal_order_receipt_matching_assesses_every_outcome():
     reconstructed = {receipt["decision_fingerprint"]: {
         "source_window": receipt["source_window"],
         "strategy_snapshot": receipt["strategy_snapshot"],
+        "exact_replayed_entries": [{
+            "time": receipt["candidate"]["candidate_time"], "action": "Sell",
+        }],
     }}
 
     status, detail = post_market.assess_terminal_order_receipts(
@@ -340,13 +379,123 @@ def test_terminal_order_receipt_matching_assesses_every_outcome():
             {"status": "Unknown", "decision_fingerprint": None},
         ],
         [receipt],
-        [{"time": receipt["candidate"]["candidate_time"], "action": "Sell"}],
         reconstructed,
     )
 
     assert status == "historical_reconstruction_gap"
     assert "outcome 1" in detail and "decision_replay_match" in detail
     assert "outcome 2" in detail and "no candidate decision fingerprint" in detail
+
+
+def test_terminal_replay_ignores_full_history_false_match(monkeypatch):
+    post_market = _load_post_market()
+    receipt = _bounded_replay_receipt()
+    monkeypatch.setattr(
+        post_market,
+        "_load_strategy_for_exact_candidate_replay",
+        lambda _strategy_type_id: _exact_replay_strategy(
+            receipt["candidate"]["candidate_time"], action=None
+        ),
+    )
+    reconstructed = post_market.reconstruct_candidate_decision_inputs(
+        [receipt],
+        _bars(60),
+        receipt["strategy_snapshot"]["parameters"],
+        "1m",
+        strategy_type_id="synthetic",
+    )
+    broad_entries = [{
+        "time": receipt["candidate"]["candidate_time"], "action": "Sell",
+    }]
+    broad_status, _ = post_market.assess_candidate_decision_replay(
+        [{
+            **receipt,
+            "candidate_time": receipt["candidate"]["candidate_time"],
+            "action": "Sell",
+        }],
+        broad_entries,
+        reconstructed,
+    )
+    assert broad_status == "decision_replay_match"
+
+    status, _detail = post_market.assess_terminal_order_receipts(
+        [{"status": "Discarded", "decision_fingerprint": receipt["decision_fingerprint"]}],
+        [receipt],
+        reconstructed,
+    )
+    assert status == "decision_replay_mismatch"
+
+
+def test_terminal_replay_matches_true_exact_bounded_frame(monkeypatch):
+    post_market = _load_post_market()
+    receipt = _bounded_replay_receipt()
+    monkeypatch.setattr(
+        post_market,
+        "_load_strategy_for_exact_candidate_replay",
+        lambda _strategy_type_id: _exact_replay_strategy(
+            receipt["candidate"]["candidate_time"], action="Sell"
+        ),
+    )
+    reconstructed = post_market.reconstruct_candidate_decision_inputs(
+        [receipt],
+        _bars(60),
+        receipt["strategy_snapshot"]["parameters"],
+        "1m",
+        strategy_type_id="synthetic",
+    )
+
+    status, _detail = post_market.assess_terminal_order_receipts(
+        [{"status": "Unknown", "decision_fingerprint": receipt["decision_fingerprint"]}],
+        [receipt],
+        reconstructed,
+    )
+    assert status == "decision_replay_match"
+
+
+def test_exact_replay_reuses_executor_resampling_and_completed_bucket_contract():
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "scripts" / "post_market_audit.py").read_text()
+
+    assert "StrategyExecutor._RESAMPLE_AGG" in source
+    assert "StrategyExecutor._TF_TO_OFFSET" in source
+    assert "_drop_incomplete_trailing_bucket(" in source
+    assert "_TF_MINUTES.get(" in source
+
+
+def test_receipt_loader_follows_order_fingerprint_across_mt_day_boundary():
+    post_market = _load_post_market()
+    receipt = _receipt()
+    previous_day_time = datetime(2026, 8, 26, 23, 59, tzinfo=timezone.utc)
+
+    class Result:
+        @staticmethod
+        def fetchall():
+            return [(
+                913,
+                previous_day_time,
+                "Sell",
+                receipt["decision_fingerprint"],
+                receipt["source_bars"],
+                receipt["source_window"],
+                receipt["strategy_snapshot"],
+                receipt["candidate"],
+            )]
+
+    class DB:
+        def execute(self, statement, params):
+            assert "decision_fingerprint IN" in str(statement)
+            assert params["linked_fingerprints"] == [receipt["decision_fingerprint"]]
+            return Result()
+
+    by_strategy, error = post_market.load_candidate_decision_evidence(
+        DB(),
+        datetime(2026, 8, 27).date(),
+        [receipt["decision_fingerprint"]],
+    )
+
+    assert error is None
+    assert by_strategy[913][0]["candidate_time"] == previous_day_time
+    assert by_strategy[913][0]["decision_fingerprint"] == receipt["decision_fingerprint"]
 
 
 def test_v5211_migration_links_orders_to_receipts_without_blocking_legacy_rows():
@@ -362,6 +511,12 @@ def test_v5211_migration_links_orders_to_receipts_without_blocking_legacy_rows()
     assert "live_strategy_id, decision_fingerprint" in migration
     assert "idx_live_signal_decisions_captured_at" in migration
     assert "live_signal_decisions (captured_at, id)" in migration
+    assert "BEGIN;" not in migration and "COMMIT;" not in migration
+    assert "SET lock_timeout = '3s'" in migration
+    assert "RESET lock_timeout" in migration
+    assert "CHECK (" in migration and "NOT VALID" in migration
+    assert "VALIDATE CONSTRAINT live_orders_decision_fingerprint_hex" in migration
+    assert migration.count("CREATE INDEX CONCURRENTLY IF NOT EXISTS") == 2
 
 
 def test_order_writer_and_audit_query_carry_exact_decision_fingerprint():
@@ -547,6 +702,7 @@ async def test_send_order_now_hands_receipt_to_background_writer_without_waiting
     monkeypatch,
 ):
     executor = _executor_module()
+    assert executor.CANDIDATE_EVIDENCE_MAX_IN_FLIGHT <= 2
     subject = executor.StrategyExecutor.__new__(executor.StrategyExecutor)
     subject._in_cme_maintenance_halt = lambda: False
     subject._candidate_evidence_tasks = set()

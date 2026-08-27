@@ -85,7 +85,7 @@ log = logging.getLogger(__name__)
 # session and must never share the order transaction. Tests monkeypatch this
 # factory to prove a failed receipt cannot affect dispatch.
 candidate_evidence_session_factory = get_db
-CANDIDATE_EVIDENCE_MAX_IN_FLIGHT = 8
+CANDIDATE_EVIDENCE_MAX_IN_FLIGHT = 2
 
 ET = ZoneInfo("America/New_York")
 MT = ZoneInfo("America/Denver")  # Jonathan's local time for Telegram notifications

@@ -223,16 +223,22 @@ def persist_candidate_decision_evidence(
                 # SAVEPOINT isolation matters: a lock timeout or other purge
                 # failure must not abort the receipt INSERT's outer transaction.
                 with session.begin_nested():
+                    session.execute(
+                        text("SET LOCAL lock_timeout = '250ms'"), {}
+                    )
                     session.execute(text("""
-                        DELETE FROM live_signal_decisions
-                        WHERE id IN (
+                        WITH expired AS (
                             SELECT id
                             FROM live_signal_decisions
                             WHERE captured_at < CURRENT_TIMESTAMP
                                 - (:retention_days * INTERVAL '1 day')
                             ORDER BY captured_at, id
                             LIMIT :purge_batch_size
+                            FOR UPDATE SKIP LOCKED
                         )
+                        DELETE FROM live_signal_decisions AS decisions
+                        USING expired
+                        WHERE decisions.id = expired.id
                     """), {
                         "retention_days": EVIDENCE_RETENTION_DAYS,
                         "purge_batch_size": EVIDENCE_RETENTION_PURGE_BATCH,
