@@ -37,7 +37,7 @@ EXIT_FLAT_UNVERIFIED = 3
 # physical merely because its monthly listing cycle resembles one.
 PHYSICALLY_DELIVERED = frozenset({
     "GC", "MGC", "SI", "SIL", "HG", "MHG", "PL", "PA",
-    "CL", "MCL", "NG", "HE", "LE", "GF",
+    "CL", "MCL", "NG", "HE", "LE", "GF", "ZS",
 })
 
 

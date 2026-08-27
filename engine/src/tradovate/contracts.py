@@ -48,9 +48,8 @@ QUARTERLY_INSTRUMENTS = {
     "ZN", "ZB", "ZF", "ZT", "UB",
     # SOFR (CME): Mar/Jun/Sep/Dec
     "SR3",
-    # Grains (CBOT): Mar/May/Jul/Sep/Dec (varies by grain)
-    # Note: ZC=Mar/May/Jul/Sep/Dec, ZS=Jan/Mar/May/Jul/Aug/Sep/Nov
-    "ZC", "ZS",
+    # Corn fallback cadence: Mar/Jun/Sep/Dec
+    "ZC",
     # Palladium (NYMEX): Mar/Jun/Sep/Dec
     "PA",
 }
@@ -110,6 +109,17 @@ def get_front_month_symbol(
     now = reference_date or datetime.utcnow()
     year = now.year
     month = now.month
+
+    if base_symbol == "ZS":
+        # Soybeans are physically delivered. CrossTrade owns the production
+        # pre-delivery rule, so fallback must resolve the identical contract
+        # instead of retaining the generic delivery-month-through-day-13 rule.
+        from src.crosstrade.trading import _get_front_month_mmyy
+
+        delivery_month, delivery_year = map(
+            int, _get_front_month_mmyy(base_symbol, ref_date=now).split("-")
+        )
+        return f"{base_symbol}{MONTH_CODES[delivery_month]}{delivery_year % 10}"
 
     if base_symbol in QUARTERLY_INSTRUMENTS:
         months = QUARTERLY_MONTHS

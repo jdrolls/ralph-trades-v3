@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta
 
 import pytest
 
-from src.crosstrade.trading import _get_front_month_mmyy, _third_friday
+from src.crosstrade.trading import _get_front_month_mmyy, _instrument_for_nt, _third_friday
 
 
 # ---------------------------------------------------------------------------
@@ -112,7 +112,7 @@ def test_issue_1453_preserves_equity_index_futures(base, ref, expected):
 
 
 _PHYSICALLY_DELIVERED_SYMBOLS = (
-    "GC", "MGC", "SI", "SIL", "HG", "MHG", "PL", "CL", "MCL", "NG",
+    "GC", "MGC", "SI", "SIL", "HG", "MHG", "PL", "CL", "MCL", "NG", "ZS",
     "ZN", "ZB", "ZF", "ZT", "UB",
 )
 
@@ -426,3 +426,43 @@ def test_issue_1451_gold_never_resolves_to_october(base):
             f"{base} on {ref:%Y-%m-%d} resolved to month {month}"
         )
         ref += timedelta(days=1)
+
+
+# ---------------------------------------------------------------------------
+# Soybeans — CBOT ZS lists Jan/Mar/May/Jul/Aug/Sep/Nov. Falling through to
+# the all-month resolver generated the nonexistent ZS 10-26 contract.
+# ---------------------------------------------------------------------------
+
+_ZS_LISTED_MONTHS = {1, 3, 5, 7, 8, 9, 11}
+
+
+@pytest.mark.parametrize(
+    "ref, expected",
+    [
+        (datetime(2026, 1, 5), "03-26"),
+        (datetime(2026, 6, 25), "07-26"),
+        (datetime(2026, 6, 26), "08-26"),
+        (datetime(2026, 8, 25), "09-26"),
+        (datetime(2026, 8, 26), "11-26"),
+        (datetime(2026, 10, 25), "11-26"),
+        (datetime(2026, 10, 26), "01-27"),
+    ],
+)
+def test_zs_listed_months_roll_before_delivery(ref, expected):
+    assert _get_front_month_mmyy("ZS", ref_date=ref) == expected
+
+
+def test_zs_never_resolves_to_unlisted_month():
+    ref = datetime(2026, 1, 1)
+    end = datetime(2028, 1, 1)
+    while ref < end:
+        resolved = _get_front_month_mmyy("ZS", ref_date=ref)
+        month = int(resolved.split("-")[0])
+        assert month in _ZS_LISTED_MONTHS, (
+            f"ZS on {ref:%Y-%m-%d} resolved to unlisted month {month}"
+        )
+        ref += timedelta(days=1)
+
+
+def test_zs_wrapper_emits_exact_nt_contract():
+    assert _instrument_for_nt("ZS.v.0", ref_date=datetime(2026, 8, 26)) == "ZS 11-26"

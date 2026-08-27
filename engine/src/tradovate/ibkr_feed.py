@@ -150,6 +150,18 @@ INSTRUMENT_MAP: dict[str, tuple[str, str]] = {
 }
 
 
+def canonical_ibkr_instrument_id(instrument_id: str) -> str:
+    """Resolve a Ralph ID to a supported IBKR feed key without masking unknowns."""
+    if instrument_id in INSTRUMENT_MAP:
+        return instrument_id
+
+    continuous_candidate = f"{instrument_id}.v.0"
+    if continuous_candidate in INSTRUMENT_MAP:
+        return continuous_candidate
+
+    return instrument_id
+
+
 class IBKRFeed:
     """IBKR market data feed via IB Gateway.
 
