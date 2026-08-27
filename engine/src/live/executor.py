@@ -24,6 +24,11 @@ import pandas as pd
 from src.database.connection import get_db
 from src.database.models import Winner, Instrument
 from src.live.feature_router import FeatureRouter, feature_enabled
+from src.live.signal_evidence import (
+    build_candidate_decision_evidence,
+    persist_candidate_decision_evidence,
+    source_bars_from_dataframe,
+)
 from src.live.risk import RiskManager, RiskLimits
 from src.live._alert_audit import (
     ACTION_DROP,
@@ -75,6 +80,11 @@ from src.live._flatten_recovery import (
 )
 
 log = logging.getLogger(__name__)
+
+# Deliberately a module seam: evidence uses its own short-lived SQLAlchemy
+# session and must never share the order transaction. Tests monkeypatch this
+# factory to prove a failed receipt cannot affect dispatch.
+candidate_evidence_session_factory = get_db
 
 ET = ZoneInfo("America/New_York")
 MT = ZoneInfo("America/Denver")  # Jonathan's local time for Telegram notifications
@@ -4028,7 +4038,26 @@ class StrategyExecutor:
                         strategy.id, strategy.strategy_type_id,
                         strategy.instrument_id, bar_time, bars_ago, lookback,
                     )
-                    return {"action": "Buy", "reason": reason, "_bar_time": bar_time}
+                    candidate = {"action": "Buy", "reason": reason, "_bar_time": bar_time}
+                    try:
+                        candidate["_candidate_decision_evidence"] = (
+                            build_candidate_decision_evidence(
+                                live_strategy_id=int(strategy.id),
+                                candidate_time=bar_time,
+                                action="Buy",
+                                reason=reason,
+                                source_bars=source_bars_from_dataframe(df),
+                                strategy_parameters=dict(strategy.parameters),
+                                base_timeframe=base_tf,
+                            )
+                        )
+                    except Exception as exc:
+                        log.warning(
+                            "candidate_decision_evidence_build_failed: strategy_id=%s "
+                            "candidate_time=%s action=Buy error=%s",
+                            getattr(strategy, "id", "?"), bar_time, exc,
+                        )
+                    return candidate
                 elif bar.get("entry_short", False):
                     reason = f"entry_short (bars_ago={bars_ago})" if bars_ago > 0 else "entry_short"
                     log.info(
@@ -4037,7 +4066,26 @@ class StrategyExecutor:
                         strategy.id, strategy.strategy_type_id,
                         strategy.instrument_id, bar_time, bars_ago, lookback,
                     )
-                    return {"action": "Sell", "reason": reason, "_bar_time": bar_time}
+                    candidate = {"action": "Sell", "reason": reason, "_bar_time": bar_time}
+                    try:
+                        candidate["_candidate_decision_evidence"] = (
+                            build_candidate_decision_evidence(
+                                live_strategy_id=int(strategy.id),
+                                candidate_time=bar_time,
+                                action="Sell",
+                                reason=reason,
+                                source_bars=source_bars_from_dataframe(df),
+                                strategy_parameters=dict(strategy.parameters),
+                                base_timeframe=base_tf,
+                            )
+                        )
+                    except Exception as exc:
+                        log.warning(
+                            "candidate_decision_evidence_build_failed: strategy_id=%s "
+                            "candidate_time=%s action=Sell error=%s",
+                            getattr(strategy, "id", "?"), bar_time, exc,
+                        )
+                    return candidate
 
         return None
 
@@ -4408,6 +4456,28 @@ class StrategyExecutor:
                 strategy.id, mode, signal.get("action", "<unknown>"),
             )
             return
+
+        candidate_evidence = signal.pop("_candidate_decision_evidence", None)
+        if candidate_evidence is None:
+            log.warning(
+                "candidate_decision_evidence_missing_source_frame: strategy_id=%s",
+                getattr(strategy, "id", "?"),
+            )
+        else:
+            try:
+                persist_candidate_decision_evidence(
+                    candidate_evidence_session_factory,
+                    candidate_evidence,
+                    logger=log,
+                )
+            except Exception as exc:
+                # The persistence helper is already fail-isolated. Keep this outer
+                # boundary so even a regressed or monkeypatched seam cannot block dispatch.
+                log.warning(
+                    "candidate_decision_evidence_persist_unexpected_failure: "
+                    "strategy_id=%s error=%s",
+                    getattr(strategy, "id", "?"), exc,
+                )
 
         action = signal["action"]
 

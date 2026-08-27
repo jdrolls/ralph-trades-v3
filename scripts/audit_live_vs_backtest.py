@@ -218,8 +218,34 @@ def run_backtest_for_strategy(strategy_info: dict, target_date: date):
     return trades_df, None
 
 
+def classify_attempted_order_outcomes(live_orders):
+    """Classify persisted entry attempts without mistaking them for fills.
+
+    A broker timeout is not evidence of a fill, and a later ``Discarded`` row
+    is evidence of an attempted order whose reconciliation found no fill.  In
+    either case a zero-position day cannot establish no-trade parity.  A
+    persisted fill price is the durable fill evidence available to this narrow
+    audit; it deliberately wins over a stale status transition.
+    """
+    outcomes = []
+    for order in live_orders:
+        status = str(order.get("status") or "").strip().lower()
+        if order.get("avg_fill_price") is not None or status == "filled":
+            outcomes.append("verified_broker_fill")
+        elif status == "unknown":
+            outcomes.append("attempted_unverified")
+        elif status == "discarded":
+            outcomes.append("attempted_confirmed_no_fill")
+    return outcomes
+
+
 def compare_trades(strategy_info, bt_trades, live_positions, live_orders):
     """Compare backtest trades with actual live positions."""
+    attempted_outcomes = classify_attempted_order_outcomes(live_orders)
+    unverified_attempts = sum(
+        outcome in {"attempted_unverified", "attempted_confirmed_no_fill"}
+        for outcome in attempted_outcomes
+    )
     report = {
         "strategy_id": strategy_info["id"],
         "strategy_name": strategy_info["strategy_name"],
@@ -229,6 +255,8 @@ def compare_trades(strategy_info, bt_trades, live_positions, live_orders):
         "bt_trade_count": len(bt_trades) if bt_trades is not None and not bt_trades.empty else 0,
         "live_trade_count": len(live_positions),
         "live_order_count": len(live_orders),
+        "attempted_order_outcomes": attempted_outcomes,
+        "unverified_attempt_count": unverified_attempts,
         "rejected_orders": sum(1 for o in live_orders if o.get("status") == "Rejected"),
         "live_pnl": sum(float(p.get("realized_pnl") or 0) for p in live_positions),
         "bt_pnl": 0,
@@ -244,11 +272,23 @@ def compare_trades(strategy_info, bt_trades, live_positions, live_orders):
     if rejected:
         report["notes"].append(f"{len(rejected)} rejected orders")
 
-    # Compare trade counts
+    # Compare trade counts. An entry attempt with an Unknown/Discarded outcome
+    # is not a position, but it is material execution evidence. Never let it
+    # collapse into a clean no-trade result merely because reconciliation found
+    # no persisted position.
     bt_count = report["bt_trade_count"]
     live_count = report["live_trade_count"]
 
-    if bt_count == 0 and live_count == 0:
+    if unverified_attempts:
+        unknown_count = attempted_outcomes.count("attempted_unverified")
+        confirmed_no_fill_count = attempted_outcomes.count("attempted_confirmed_no_fill")
+        report["discrepancies"].append(
+            "ATTEMPTED EXECUTION NOT CLEAN: "
+            f"{unknown_count} unverified outcome(s), "
+            f"{confirmed_no_fill_count} confirmed-flat/no-fill attempt(s); "
+            "inspect broker reconciliation and candidate signal evidence"
+        )
+    elif bt_count == 0 and live_count == 0:
         report["notes"].append("No trades in backtest or live — consistent")
     elif bt_count > 0 and live_count == 0:
         report["discrepancies"].append(f"MISSED ALL: Backtest had {bt_count} trades, live had 0")
@@ -434,7 +474,12 @@ def main():
                         print(f"    → {d}")
 
         # Strategies with no trades at all
-        no_trades = [r for r in all_reports if r.get("bt_trade_count", 0) == 0 and r.get("live_trade_count", 0) == 0]
+        no_trades = [
+            r for r in all_reports
+            if r.get("bt_trade_count", 0) == 0
+            and r.get("live_trade_count", 0) == 0
+            and r.get("unverified_attempt_count", 0) == 0
+        ]
         if no_trades:
             print(f"\n{'─' * 60}")
             print(f"NO TRADES (both BT and live):")

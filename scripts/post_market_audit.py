@@ -37,6 +37,11 @@ from sqlalchemy import bindparam, text
 from src.config import MINI_INSTRUMENT_MAP
 from src.database.connection import SyncSessionLocal
 import execution_fidelity_evidence as fidelity_evidence
+from src.live.signal_evidence import (
+    build_source_window_receipt,
+    build_strategy_snapshot,
+    source_bars_from_dataframe,
+)
 from single_frame_price_sanity import (
     assess_frozen_tick_frames,
     assess_single_frame_prices,
@@ -192,6 +197,7 @@ FINDING_CATS = frozenset({
 })
 NEEDS_REVIEW_CATS = frozenset({
     "G_DATA_QUALITY_DEGRADED",
+    "G_EXECUTION_OUTCOME_DEGRADED",
     "H_PARAMETER_RACE",
     "UNKNOWN",
     "ERROR",
@@ -211,6 +217,7 @@ CATEGORY_ROSTER = (
     "F_BUG_EXTRA_TRADES",
     "G_DATA_QUALITY",
     "G_DATA_QUALITY_DEGRADED",
+    "G_EXECUTION_OUTCOME_DEGRADED",
     "H_PARAMETER_RACE",
     "I_SUPPRESSION_DIVERGENCE",
     "J_SEAT_NO_LIVE_ACCOUNT",
@@ -647,7 +654,8 @@ def load_live_data(db, target_date):
                UPPER(REGEXP_REPLACE(
                    SPLIT_PART(COALESCE(NULLIF(BTRIM(lo.contract_symbol), ''), w.instrument_id), ' ', 1),
                    '(\\..*|[FGHJKMNQUVXZ][0-9]{1,2})$', '', 'i'
-               )) AS instrument_base
+               )) AS instrument_base,
+               lo.avg_fill_price
         FROM live_orders lo
         LEFT JOIN live_strategies ls ON lo.live_strategy_id = ls.id
         LEFT JOIN winners w ON ls.winner_id = w.id
@@ -657,6 +665,121 @@ def load_live_data(db, target_date):
     """), {"start": start_dt, "end_dt": end_dt}).fetchall()
 
     return strats, positions, orders, bench_strategy_ids
+
+
+def load_candidate_decision_evidence(db, target_date: date) -> tuple[dict[int, list[dict]], str | None]:
+    """Load #1653 bounded receipts without making an unmigrated DB look clean."""
+    start, end = _mt_business_day_utc_range(target_date)
+    try:
+        rows = db.execute(text("""
+            SELECT live_strategy_id, candidate_time, action, decision_fingerprint,
+                   source_bars, source_window, strategy_snapshot, candidate
+            FROM live_signal_decisions
+            WHERE candidate_time >= :start AND candidate_time < :end_dt
+            ORDER BY live_strategy_id, candidate_time, id
+        """), {"start": start.replace(tzinfo=None), "end_dt": end.replace(tzinfo=None)}).fetchall()
+    except Exception as exc:  # migration/reader failure must remain visible to outcome findings
+        return {}, f"candidate decision evidence unavailable: {type(exc).__name__}: {exc}"
+    by_strategy = defaultdict(list)
+    for row in rows:
+        by_strategy[int(row[0])].append({
+            "candidate_time": row[1], "action": row[2],
+            "decision_fingerprint": row[3], "source_bars": row[4],
+            "source_window": row[5], "strategy_snapshot": row[6], "candidate": row[7],
+        })
+    return dict(by_strategy), None
+
+
+def assess_candidate_decision_replay(
+    candidate_records, replayed_entries, reconstructed_inputs=None,
+) -> tuple[str, str]:
+    """Assess an attempted candidate without allowing a false clean result.
+
+    A candidate only reproduces when the audit rebuilt both the immutable input
+    digest and strategy snapshot *and* generated the recorded action/time.  A
+    changed source frame or parameters is named ``decision_input_drift`` rather
+    than misattributed to strategy behavior.  Legacy/no receipt cases are a
+    ``historical_reconstruction_gap``.
+    """
+    records = candidate_records or []
+    if not records:
+        return "historical_reconstruction_gap", "no candidate decision receipt exists"
+    inputs = reconstructed_inputs or []
+    if len(inputs) != len(records):
+        return "historical_reconstruction_gap", "receipt exists but exact input reconstruction is unavailable"
+
+    entries = replayed_entries or []
+    for receipt, reconstructed in zip(records, inputs):
+        expected_window = receipt.get("source_window") or {}
+        expected_params = receipt.get("strategy_snapshot") or {}
+        current_window = (reconstructed or {}).get("source_window") or {}
+        current_params = (reconstructed or {}).get("strategy_snapshot") or {}
+        if not expected_window or not expected_params:
+            return "historical_reconstruction_gap", "legacy receipt lacks source-window or parameter fingerprint"
+        if (
+            current_window.get("fingerprint") != expected_window.get("fingerprint")
+            or current_window.get("count") != expected_window.get("count")
+            or current_params.get("fingerprint") != expected_params.get("fingerprint")
+        ):
+            return (
+                "decision_input_drift",
+                "reconstruction mismatch: source-window or effective-parameter fingerprint differs",
+            )
+        try:
+            receipt_time = _ts_naive(receipt["candidate_time"])
+            receipt_action = receipt["action"]
+        except (KeyError, TypeError, ValueError):
+            return "historical_reconstruction_gap", "receipt candidate identity is malformed"
+        for entry in entries:
+            try:
+                if _ts_naive(entry["time"]) == receipt_time and entry["action"] == receipt_action:
+                    return (
+                        "decision_replay_match",
+                        f"replay matched candidate with identical input fingerprint {expected_window['fingerprint'][:12]}",
+                    )
+            except (KeyError, TypeError, ValueError):
+                continue
+        return (
+            "decision_replay_mismatch",
+            f"identical reconstructed input did not reproduce candidate {receipt.get('decision_fingerprint', '?')[:12]}",
+        )
+    return "historical_reconstruction_gap", "no valid candidate receipt could be assessed"
+
+
+def reconstruct_candidate_decision_inputs(candidate_records, source_bars, parameters, base_timeframe):
+    """Rebuild receipt inputs from the audit's current raw bar source.
+
+    The caller supplies the raw bars that the audit used before resampling.  A
+    receipt's exact start/end/count bounds are applied before hashing; an absent
+    or incomplete interval is intentionally returned as unavailable, never
+    treated as matching input.
+    """
+    reconstructed = []
+    for receipt in candidate_records or []:
+        window = receipt.get("source_window") or {}
+        try:
+            start, end, expected_count = window["start"], window["end"], int(window["count"])
+            selected = [
+                bar for bar in source_bars
+                if _ts_naive(bar["timestamp"]) >= _ts_naive(start)
+                and _ts_naive(bar["timestamp"]) <= _ts_naive(end)
+            ]
+            rebuilt_window = build_source_window_receipt(selected)
+            if rebuilt_window["count"] != expected_count:
+                rebuilt_window["count"] = len(selected)  # make count drift explicit
+            rebuilt_params = build_strategy_snapshot(parameters, base_timeframe)
+            reconstructed.append({
+                "source_window": rebuilt_window,
+                "strategy_snapshot": rebuilt_params,
+            })
+        except (KeyError, TypeError, ValueError):
+            reconstructed.append(None)
+    return reconstructed
+
+
+def _raw_source_bars_from_dataframe(frame) -> list[dict]:
+    """Use the exact executor receipt shape for the pre-resample raw frame."""
+    return source_bars_from_dataframe(frame)
 
 
 def _ts_naive(value):
@@ -1359,6 +1482,57 @@ def _pair_unknown_outcome_discards(
             paired += 1
             break
     return paired
+
+
+def classify_order_outcome_evidence(
+    strategy_id: int, log_info: dict | None, persisted_outcomes=None
+) -> tuple[str | None, str | None]:
+    """Classify terminal evidence for timeout-originated entry attempts.
+
+    This intentionally does not infer an outcome from a later position: without
+    an order-level linkage, that position could be a different candidate.  A
+    paired discard is positive evidence that this attempt was flat/no-fill;
+    an unpaired UNKNOWN remains unverified.  Both are audit-degraded, never a
+    clean no-trade result.
+    """
+    log_info = log_info or {}
+    unknowns = list(
+        (log_info.get("order_outcome_unknown_events_by_strategy") or {}).get(
+            strategy_id, []
+        ) or []
+    )
+    persisted = [str(status).lower() for status in (persisted_outcomes or [])]
+    # A durable Discarded row is itself an attempted, confirmed-flat/no-fill
+    # execution even if the journal rotated before its UNKNOWN marker can be
+    # parsed. It must not be collapsed into a quiet no-trade day.
+    if not unknowns:
+        if "discarded" in persisted:
+            return (
+                "attempted_confirmed_no_fill",
+                f"{persisted.count('discarded')} persisted Discarded order(s) have no fill price",
+            )
+        if "unknown" in persisted:
+            return (
+                "attempted_unverified",
+                f"{persisted.count('unknown')} persisted Unknown order(s) have no fill price",
+            )
+        return None, None
+    discarded = _pair_unknown_outcome_discards(
+        unknowns,
+        (log_info.get("ct_fill_discarded_events_by_strategy") or {}).get(
+            strategy_id, []) or [],
+    )
+    unresolved = len(unknowns) - discarded
+    if unresolved:
+        return (
+            "attempted_unverified",
+            f"{unresolved} UNKNOWN broker outcome(s) remain unverified; "
+            f"{discarded} attempt(s) were confirmed flat/no-fill",
+        )
+    return (
+        "attempted_confirmed_no_fill",
+        f"{discarded} attempted order(s) were confirmed flat/no-fill by reconciliation",
+    )
 
 
 def _count_position_cap_declines(entries, live_trades, base_tf: str, max_positions) -> int:
@@ -6870,6 +7044,9 @@ def main() -> int:
     db = SyncSessionLocal()
     try:
         strats, positions, orders, bench_strategy_ids = load_live_data(db, target_date)
+        candidate_decisions_by_strategy, candidate_decision_read_error = (
+            load_candidate_decision_evidence(db, target_date)
+        )
     finally:
         db.close()
 
@@ -6983,11 +7160,17 @@ def main() -> int:
         r for r in copy_trade_records if r.get("kind") == "F_COPY_TRADE_PNL_DIVERGENCE"
     ]
 
-    # Build rejection map
+    # Build rejection and terminal-attempt maps. ``avg_fill_price`` is appended
+    # to the query row so legacy positional consumers retain their contracts.
     rej_map = defaultdict(list)
+    persisted_order_outcomes_by_strategy = defaultdict(list)
     for o in orders:
         if o[1] == "Rejected":
             rej_map[o[0]].append(o[2])
+        status = str(o[1] or "").strip().lower()
+        avg_fill_price = o[8] if len(o) > 8 else None
+        if status in {"unknown", "discarded"} and avg_fill_price is None:
+            persisted_order_outcomes_by_strategy[int(o[0])].append(status)
 
     # Parse executor logs
     # Issue #322 MEDIUM 1: pass `target_date` so the MT-bounded UTC range
@@ -7198,6 +7381,46 @@ def main() -> int:
                 cat, explanation, live_trades, s, target_date,
                 params.get("base_timeframe", "1m"),
                 lambda: _raw_actionable_signal_index(stype, instr, params, target_date),
+            )
+
+        # A timeout-originated candidate is material even when the broker was
+        # later proven flat.  Keep it out of all clean/pass categories: absent
+        # order-level candidate evidence means a replay cannot distinguish a
+        # data reconstruction gap from a signal mismatch.
+        outcome_kind, outcome_detail = classify_order_outcome_evidence(
+            sid, log_info, persisted_order_outcomes_by_strategy.get(sid)
+        )
+        if outcome_kind:
+            candidate_receipts = candidate_decisions_by_strategy.get(sid)
+            reconstructed_inputs = None
+            try:
+                # Rebuild from the audit's own current raw 1m source before any
+                # strategy resample. Exact receipt bounds make a changed source
+                # frame visible as decision_input_drift rather than a false pass.
+                current_raw_frame = load_combined_data(instr.split(".")[0], target_date)
+                reconstructed_inputs = reconstruct_candidate_decision_inputs(
+                    candidate_receipts,
+                    _raw_source_bars_from_dataframe(current_raw_frame),
+                    params,
+                    params.get("base_timeframe", "1m"),
+                )
+            except Exception as exc:  # a failed reconstruction is a visible gap
+                reconstructed_inputs = None
+                logger_detail = f" current-source reconstruction unavailable: {type(exc).__name__}: {exc}."
+            else:
+                logger_detail = ""
+            replay_status, replay_detail = assess_candidate_decision_replay(
+                candidate_receipts, entries, reconstructed_inputs
+            )
+            evidence_reader_detail = (
+                f" Evidence reader degraded: {candidate_decision_read_error}."
+                if candidate_decision_read_error else ""
+            ) + logger_detail
+            cat = "G_EXECUTION_OUTCOME_DEGRADED"
+            explanation = (
+                f"[{outcome_kind}; {replay_status}] {outcome_detail}. {replay_detail}."
+                f"{evidence_reader_detail} Do not claim no-trade parity; inspect broker "
+                "reconciliation and candidate decision evidence."
             )
 
         categories[cat].append({
@@ -7437,6 +7660,7 @@ def main() -> int:
                 "⚠" if cat.startswith("F_")
                 or cat in {
                     "G_DATA_QUALITY_DEGRADED",
+                    "G_EXECUTION_OUTCOME_DEGRADED",
                     "UNKNOWN",
                     "I_SUPPRESSION_DIVERGENCE",
                     "J_SEAT_NO_LIVE_ACCOUNT",
@@ -7478,6 +7702,13 @@ def main() -> int:
         run_backtests=args.run_backtests,
     )
     print_audit_degradation(audit_degradation)
+    if categories.get("G_EXECUTION_OUTCOME_DEGRADED"):
+        outcome_ids = sorted({item["id"] for item in categories["G_EXECUTION_OUTCOME_DEGRADED"]})
+        print(
+            "AUDIT_EXECUTION_OUTCOME_DEGRADED=true "
+            f"strategies={outcome_ids}"
+        )
+        print("AUDIT_VERDICT=PARTIAL")
 
     if not args.run_backtests and categories.get("LIVE_NO_BT"):
         print(f"\n  ℹ {len(categories['LIVE_NO_BT'])} strategies classified as LIVE_NO_BT.")
@@ -7751,6 +7982,14 @@ def main() -> int:
             f"SYSTEM: {acct_collision_n} duplicate effective-account+base mapping(s) — "
             f"two strategies share the same broker routing slot; fix by adding a uniqueness "
             f"constraint on sim_accounts.broker_account_name or rebalancing accounts (#569)"
+        )
+    outcome_degraded = categories.get("G_EXECUTION_OUTCOME_DEGRADED", [])
+    if outcome_degraded:
+        recs.append(
+            f"EXECUTION OUTCOME: {len(outcome_degraded)} strategy/strategies had "
+            "an attempted UNKNOWN/Discarded order with no auditable fill linkage — "
+            "do not claim no-trade parity; inspect broker reconciliation and the "
+            "bounded candidate-decision evidence."
         )
     degraded_rec = audit_degradation_recommendation(audit_degradation)
     if degraded_rec:
