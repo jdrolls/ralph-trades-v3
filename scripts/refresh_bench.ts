@@ -2864,8 +2864,11 @@ async function predicateRetireTimeout(sql: Sql, opts: CliOptions): Promise<Retir
   `;
 }
 
-async function predicateFailQuarantine(sql: Sql, opts: CliOptions): Promise<RetirePredicateRow[]> {
-  // PRD §9 FAIL_QUARANTINE — verbatim. Any non-zero quarantine event terminally fails the row.
+export async function predicateFailQuarantine(sql: Sql, opts: CliOptions): Promise<RetirePredicateRow[]> {
+  // PRD §9 FAIL_QUARANTINE — verbatim. A bench quarantine is terminal whether it
+  // was recorded on the FTB row or on the matching disabled bench strategy. The
+  // latter is the execution-verifier path: it quarantines and disables the seat,
+  // but historically left its fully graduated FTB record active forever.
   return sql<RetirePredicateRow[]>`
     UPDATE forward_test_bench
        SET status = 'failed',
@@ -2874,7 +2877,18 @@ async function predicateFailQuarantine(sql: Sql, opts: CliOptions): Promise<Reti
      WHERE status IN ('testing', 'graduated')
        -- Verification-pinned rows are operator-managed and inert to daily retire predicates.
        AND verification_pin = false
-       AND quarantine_events > 0
+       AND (
+             quarantine_events > 0
+             OR EXISTS (
+               SELECT 1
+                 FROM live_strategies ls
+                WHERE ls.winner_id = forward_test_bench.winner_id
+                  AND ls.sim_account_id = forward_test_bench.sim_account_id
+                  AND ls.role = 'bench'
+                  AND ls.is_enabled = false
+                  AND ls.execution_status = 'quarantined'
+             )
+           )
        AND NOT EXISTS (
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
