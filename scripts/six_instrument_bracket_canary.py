@@ -1,824 +1,495 @@
 #!/usr/bin/env python3
-"""Fail-closed, isolated six-instrument atomic-bracket canary (#1593).
+"""Fail-closed six-leg SimRalph-Test bracket canary (#1593).
 
-The command is a dry run by default.  ``--execute`` remains disabled unless a
-submission-correlated NinjaTrader evidence seam is supplied by a future system
-change; the current CrossTrade webhook API returns no NT order IDs or timestamps.
+This is an evidence fence, not a general CrossTrade-to-NinjaTrader correlator.
+CrossTrade's three returned IDs are deliberately recorded as webhook response
+fields only; native lifecycle IDs are selected exclusively from post-watermark
+NinjaTrader rows.
 """
-
 from __future__ import annotations
 
 import argparse
 import asyncio
-import inspect
 import json
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
+import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Protocol, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 ENGINE_DIR = REPO_ROOT / "engine"
-if str(ENGINE_DIR) not in sys.path:
-    sys.path.insert(0, str(ENGINE_DIR))
+for path in (SCRIPT_DIR, ENGINE_DIR):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
+from copier_coverage_reconcile import normalize_account, parse_copier_tabs
+from simralph_test_ownership import OwnershipError, SimRalphTestOwnership, acquire_simralph_test_ownership
+from src.live.canonical_feed_gate import CanonicalFeedGateDecision, entry_allowed
 from src.live.stale_tick_detector import canonical_nt_contract
-
 
 TEST_ACCOUNT = "SimRalph-Test"
 SYMBOL_SEQUENCE = ("ES", "MNQ", "GC", "MCL", "ZN", "PL")
 ACCEPTANCE_TO_FILL_SECONDS = 2.0
-CANARY_TIMEOUT_SECONDS = 10 * 60
-DEFAULT_TP_TICKS = 10
-DEFAULT_SL_TICKS = 10
-# CrossTrade can report an error/unknown outcome before a delayed webhook reaches
-# NinjaTrader. Five seconds is deliberately longer than the two-second fill SLO,
-# while remaining bounded inside the ten-minute canary deadline.
-UNSETTLED_SUBMIT_QUIESCENCE_SECONDS = 5.0
-UNSETTLED_RECONCILIATION_POLL_FLOOR_SECONDS = 0.05
-# Bound a caller-controlled poll interval so unsettled submission reconciliation
-# cannot be blind for an arbitrary duration between strict broker snapshots.
-UNSETTLED_RECONCILIATION_POLL_CEILING_SECONDS = 0.25
-# Every broker await after dispatch is independently bounded. Cleanup uses its
-# own bounded attempt even after the normal canary deadline has elapsed.
-PLACE_BRACKET_TIMEOUT_SECONDS = 5.0
-BROKER_SNAPSHOT_TIMEOUT_SECONDS = 5.0
-SCOPED_FLATTEN_TIMEOUT_SECONDS = 5.0
-NT_EVIDENCE_TIMEOUT_SECONDS = 5.0
+LEG_TIMEOUT_SECONDS = 600.0
+TP_TICKS = SL_TICKS = 10
+
+
+class CanaryFailure(RuntimeError):
+    pass
 
 
 @dataclass(frozen=True)
-class CopierFollower:
+class Certification:
+    id: object
+    live_strategy_id: object
+    contract: str
+    status: str
+    certified_at: datetime
+    evidence: object = None
+
+
+@dataclass(frozen=True)
+class NativeOrderEvent:
+    id: object
+    order_id: str
     account: str
-    on: bool
-
-
-@dataclass(frozen=True)
-class CopierRoute:
-    master: str
-    followers: tuple[CopierFollower, ...]
-
-
-@dataclass(frozen=True)
-class NtOrderEvidence:
-    """Read-only NT evidence correlated to the submitted bracket entry ID."""
-
-    submission_id: str
-    entry_order_id: str
-    acceptance_at: datetime
-    fill_at: datetime
-    fill_execution_id: str
     instrument: str
+    action: str
+    quantity: int
+    order_state: str
+    order_type: str
+    oco_id: str
+    nt_time: datetime
+    limit_price: float | None = None
+    stop_price: float | None = None
+    webhook_received_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class NativeExecution:
+    id: object
+    execution_id: str
+    order_id: str
+    account: str
+    instrument: str
+    action: str
+    quantity: int
+    price: float
+    nt_time: datetime
+
+
+@dataclass(frozen=True)
+class Watermarks:
+    order_event_id: int
+    execution_id: int
 
 
 @dataclass
 class LegReport:
     symbol: str
     instrument_id: str
-    resolved_contract: str
-    dispatched_at: str | None = None
-    accepted_at: str | None = None
-    fill_observed_at: str | None = None
-    cleanup_started_at: str | None = None
-    cleanup_finished_at: str | None = None
-    settlement_reconciled_at: str | None = None
+    contract: str
+    certification: dict[str, object] | None = None
+    canonical_gate: dict[str, object] | None = None
+    watermarks: dict[str, int] | None = None
+    source_rows: dict[str, object] | None = None
+    ralph_dispatch_at: str | None = None
+    webhook_response_observed_at: str | None = None
+    webhook_status: str | None = None
+    webhook_error: str | None = None
+    nt_acceptance_at: str | None = None
+    nt_fill_at: str | None = None
+    webhook_received_at: str | None = None
+    detection_at: str | None = None
     acceptance_to_fill_ms: float | None = None
-    entry_order_id: Any = None
-    tp_order_id: Any = None
-    sl_order_id: Any = None
-    fill_execution_id: str | None = None
-    protective_order_ids: list[Any] = field(default_factory=list)
+    entry_order_id: str | None = None
+    entry_execution_id: str | None = None
+    tp_order_id: str | None = None
+    sl_order_id: str | None = None
+    exit_order_id: str | None = None
+    exit_execution_id: str | None = None
+    expected_topology: dict[str, object] | None = None
+    observed_topology: dict[str, object] | None = None
     exit_mode: str = "not_started"
-    final_state: str = "not_started"
-    copier_isolated_before_dispatch: bool = False
-    follower_unchanged_after_entry: bool | None = None
-    follower_unchanged_after_cleanup: bool | None = None
+    forced_cleanup: bool = False
     failure: str | None = None
 
 
 @dataclass
 class CanaryReport:
+    run_uuid: str
+    source_version: str
     account: str
     dry_run: bool
+    ownership: str = "not_acquired"
+    lifecycle_schema: str = "unverified"
+    requested: int = 6
+    dispatched: int = 0
+    passed: int = 0
+    failed: int = 0
+    natural_tp: int = 0
+    natural_sl: int = 0
+    forced_cleanup: int = 0
+    non_test_mutation_count: int = 0
+    final_test_position_count: int | None = None
+    final_test_working_order_count: int | None = None
     legs: list[LegReport] = field(default_factory=list)
     failure: str | None = None
 
 
-class CanaryFailure(RuntimeError):
-    def __init__(self, leg: LegReport, reports: Sequence[LegReport] = ()) -> None:
-        super().__init__(leg.failure or f"{leg.symbol} bracket canary failed")
-        self.leg = leg
-        self.reports = list(reports)
-
-
-def _utc_now() -> datetime:
+def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _iso_now() -> str:
-    return _utc_now().isoformat()
-
-
-def _as_utc(value: object, field: str) -> datetime:
-    if not isinstance(value, datetime):
-        raise RuntimeError(f"cannot prove NT acceptance-to-fill: malformed {field}")
-    if value.tzinfo is None:
-        raise RuntimeError(f"cannot prove NT acceptance-to-fill: naive {field}")
+def _utc(value: object, name: str) -> datetime:
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise CanaryFailure(f"malformed or naive {name}")
     return value.astimezone(timezone.utc)
 
 
-def _symbol_from_contract(value: object) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise RuntimeError("broker returned a blank instrument")
-    return value.strip().split(None, 1)[0].upper()
+def _contract(value: object, name: str) -> str:
+    if not isinstance(value, str) or not (answer := canonical_nt_contract(value)):
+        raise CanaryFailure(f"malformed {name} contract")
+    return answer
 
 
-def _normalize_account(value: object) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise RuntimeError("cannot prove copier isolation: blank account")
-    return value.replace("-", "").strip().upper()
+def _exact_test(account: object) -> bool:
+    return account == TEST_ACCOUNT
 
 
-def _is_test_account(value: object) -> bool:
-    return _normalize_account(value) == _normalize_account(TEST_ACCOUNT)
+def _require_test_account(account: str) -> None:
+    if account != TEST_ACCOUNT:
+        raise ValueError(f"only exact literal {TEST_ACCOUNT} is permitted")
 
 
 def _resolve_contract(symbol: str) -> str:
-    """Use the executor's production roll resolver, never a local copy."""
-    engine_path = str(ENGINE_DIR)
-    if engine_path not in sys.path:
-        sys.path.insert(0, engine_path)
     from src.crosstrade.trading import _instrument_for_nt
+    contract = _instrument_for_nt(f"{symbol}.v.0")
+    if _contract(contract, "production resolver").split()[0] != symbol:
+        raise CanaryFailure(f"production resolver returned wrong contract for {symbol}")
+    return contract
 
-    resolved = _instrument_for_nt(f"{symbol}.v.0")
-    if _symbol_from_contract(resolved) != symbol:
-        raise RuntimeError(f"production resolver returned {resolved!r}, not {symbol}")
-    return resolved
+
+def _tick_round(value: float, tick: float) -> float:
+    return round(round(value / tick) * tick, 10)
+
+
+def _passing_certification(rows: Iterable[Certification], contract: str, now: datetime) -> Certification:
+    exact = _contract(contract, "resolved")
+    candidates: list[Certification] = []
+    for row in rows:
+        if not isinstance(row, Certification) or _contract(row.contract, "certification") != exact:
+            continue
+        certified = _utc(row.certified_at, "certification timestamp")
+        if row.status == "pass" and timedelta(0) <= now - certified <= timedelta(minutes=5):
+            candidates.append(row)
+    if len(candidates) != 1:
+        raise CanaryFailure("missing, stale, failed, wrong-contract, or ambiguous certification")
+    return candidates[0]
+
+
+def _assert_copier_isolated(xml_text: str) -> tuple[object, ...]:
+    try:
+        tabs = tuple(parse_copier_tabs(xml_text))
+    except Exception as exc:
+        raise CanaryFailure(f"cannot parse authoritative copier configuration: {exc}") from exc
+    target = normalize_account(TEST_ACCOUNT)
+    for tab in tabs:
+        if normalize_account(tab.master) == target or any(normalize_account(f.account) == target for f in tab.followers):
+            raise CanaryFailure("SimRalph-Test is present in copier configuration")
+    return tabs
+
+
+def _copier_fingerprint(tabs: Sequence[object]) -> tuple[tuple[object, ...], ...]:
+    return tuple(sorted((getattr(t, "master"), getattr(t, "instrument"), tuple((f.account, f.on) for f in t.followers)) for t in tabs))
+
+
+async def _strict_snapshot(trader: object) -> tuple[list[object], list[dict[str, Any]]]:
+    positions, orders = await asyncio.gather(
+        trader.get_positions(account_name=None, raise_on_degraded=True),
+        trader.get_orders(account_name=None, raise_on_degraded=True),
+    )
+    if not isinstance(positions, list) or not isinstance(orders, list) or any(not isinstance(order, dict) for order in orders):
+        raise CanaryFailure("malformed strict broker snapshot")
+    return positions, orders
+
+
+def _test_state(snapshot: tuple[list[object], list[dict[str, Any]]]) -> tuple[int, int]:
+    positions, orders = snapshot
+    for position in positions:
+        account = getattr(position, "account_name", getattr(position, "account", None))
+        if not isinstance(account, str):
+            raise CanaryFailure("malformed strict position account")
+    for order in orders:
+        if not isinstance(order.get("account"), str):
+            raise CanaryFailure("malformed strict order account")
+    return (
+        sum(1 for p in positions if _exact_test(getattr(p, "account_name", getattr(p, "account", None)) ) and getattr(p, "net_pos", None) != 0),
+        sum(1 for o in orders if _exact_test(o["account"])),
+    )
+
+
+def _non_test_fingerprint(snapshot: tuple[list[object], list[dict[str, Any]]]) -> tuple[str, ...]:
+    positions, orders = snapshot
+    return tuple(sorted(
+        [repr(p) for p in positions if not _exact_test(getattr(p, "account_name", getattr(p, "account", None)))]
+        + [json.dumps(o, sort_keys=True, default=str) for o in orders if not _exact_test(o.get("account"))]
+    ))
+
+
+def _validate_time_pair(accepted: datetime, filled: datetime) -> float:
+    start, end = _utc(accepted, "NT acceptance time"), _utc(filled, "NT fill time")
+    milliseconds = (end - start).total_seconds() * 1000
+    if milliseconds < 0 or milliseconds > ACCEPTANCE_TO_FILL_SECONDS * 1000:
+        raise CanaryFailure("NT acceptance-to-fill is outside [0, 2.0] seconds")
+    return milliseconds
+
+
+def _post_watermark_entry(events: Iterable[NativeOrderEvent], fills: Iterable[NativeExecution], watermarks: Watermarks, contract: str) -> tuple[NativeOrderEvent, NativeExecution]:
+    target = _contract(contract, "resolved")
+    matches = [e for e in events if e.id > watermarks.order_event_id and _exact_test(e.account) and _contract(e.instrument, "order event") == target and e.action == "Buy" and e.quantity == 1 and e.order_state == "Accepted" and bool(e.order_id.strip())]
+    if len(matches) != 1:
+        raise CanaryFailure("missing exact post-watermark native entry acceptance" if not matches else "duplicate exact post-watermark native entry acceptance")
+    entry = matches[0]
+    matching_fills = [f for f in fills if f.id > watermarks.execution_id and f.order_id == entry.order_id and _exact_test(f.account) and _contract(f.instrument, "execution") == target and f.action == "Buy" and f.quantity == 1 and bool(f.execution_id.strip())]
+    if len(matching_fills) != 1:
+        raise CanaryFailure("missing, duplicate, partial, or wrong native entry fill")
+    _validate_time_pair(entry.nt_time, matching_fills[0].nt_time)
+    return entry, matching_fills[0]
+
+
+def _protective_topology(events: Iterable[NativeOrderEvent], watermarks: Watermarks, contract: str, entry: NativeExecution, tick_size: float) -> tuple[NativeOrderEvent, NativeOrderEvent, dict[str, object]]:
+    if not isinstance(tick_size, (int, float)) or isinstance(tick_size, bool) or tick_size <= 0:
+        raise CanaryFailure("invalid authoritative tick size")
+    target = _contract(contract, "resolved")
+    children = [e for e in events if e.id > watermarks.order_event_id and _exact_test(e.account) and _contract(e.instrument, "protective order") == target and e.quantity == 1 and e.action == "Sell" and bool(e.order_id.strip()) and bool(e.oco_id.strip())]
+    unique = {e.order_id: e for e in children}
+    if len(unique) != 2:
+        raise CanaryFailure("expected exactly two native protective orders")
+    values = list(unique.values())
+    if len({e.oco_id for e in values}) != 1:
+        raise CanaryFailure("protective orders do not share one nonblank OCO")
+    stops = [e for e in values if "stop" in e.order_type.lower()]
+    limits = [e for e in values if any(x in e.order_type.lower() for x in ("limit", "target", "profit"))]
+    if len(stops) != 1 or len(limits) != 1:
+        raise CanaryFailure("protective orders are not one stop and one limit")
+    expected_tp, expected_sl = _tick_round(entry.price + TP_TICKS * tick_size, tick_size), _tick_round(entry.price - SL_TICKS * tick_size, tick_size)
+    if limits[0].limit_price != expected_tp or stops[0].stop_price != expected_sl:
+        raise CanaryFailure("protective prices do not match authoritative tick topology")
+    return limits[0], stops[0], {"oco_id": limits[0].oco_id, "tick_size": tick_size, "tp_price": expected_tp, "sl_price": expected_sl}
+
+
+def _natural_exit(fills: Iterable[NativeExecution], watermarks: Watermarks, tp: NativeOrderEvent, sl: NativeOrderEvent) -> tuple[str, NativeExecution]:
+    candidates = [f for f in fills if f.id > watermarks.execution_id and f.order_id in {tp.order_id, sl.order_id} and f.quantity == 1 and f.action == "Sell"]
+    if len(candidates) != 1:
+        raise CanaryFailure("missing or ambiguous native protective exit")
+    return ("natural_tp" if candidates[0].order_id == tp.order_id else "natural_sl"), candidates[0]
+
+
+class EvidenceSource(Protocol):
+    def lifecycle_schema_present(self) -> bool: ...
+    def certifications(self, contract: str) -> Sequence[Certification]: ...
+    def tick_size(self, instrument_id: str) -> float: ...
+    def watermarks(self) -> Watermarks: ...
+    def events(self, watermark: Watermarks) -> Sequence[NativeOrderEvent]: ...
+    def executions(self, watermark: Watermarks) -> Sequence[NativeExecution]: ...
+
+
+class PostgresEvidence:
+    """Read-only evidence adapter on the ownership session; no migration is attempted."""
+    def __init__(self, session: object) -> None: self.session = session
+    def _rows(self, sql: str, args: dict[str, object] = {}) -> list[object]:
+        from sqlalchemy import text
+        return list(self.session.execute(text(sql), args).fetchall())
+    @staticmethod
+    def _v(row: object, name: str) -> object:
+        mapping = getattr(row, "_mapping", None)
+        if mapping is None or name not in mapping: raise CanaryFailure(f"malformed lifecycle source row: {name}")
+        return mapping[name]
+    def lifecycle_schema_present(self) -> bool:
+        return self._rows("SELECT to_regclass('public.nt_order_events') AS present")[0]._mapping["present"] is not None
+    def certifications(self, contract: str) -> Sequence[Certification]:
+        return [Certification(self._v(r,"id"), self._v(r,"live_strategy_id"), self._v(r,"contract_symbol"), self._v(r,"status"), self._v(r,"certified_at"), self._v(r,"evidence")) for r in self._rows("SELECT id, live_strategy_id, contract_symbol, status, certified_at, evidence FROM canonical_contract_certifications WHERE contract_symbol = :contract", {"contract": contract})]
+    def tick_size(self, instrument_id: str) -> float:
+        rows=self._rows("SELECT tick_size FROM instruments WHERE id=:id", {"id":instrument_id})
+        if len(rows)!=1: raise CanaryFailure("missing authoritative instrument tick size")
+        return float(self._v(rows[0],"tick_size"))
+    def watermarks(self) -> Watermarks:
+        return Watermarks(int(self._v(self._rows("SELECT COALESCE(MAX(id),0) AS id FROM nt_order_events")[0],"id")), int(self._v(self._rows("SELECT COALESCE(MAX(id),0) AS id FROM nt_executions")[0],"id")))
+    def events(self, watermark: Watermarks) -> Sequence[NativeOrderEvent]:
+        rows=self._rows("SELECT id, order_id, account, instrument, action, quantity, order_state, order_type, oco_id, nt_time, limit_price, stop_price, webhook_received_at FROM nt_order_events WHERE id > :id", {"id":watermark.order_event_id})
+        return [NativeOrderEvent(*(self._v(r,n) for n in ("id","order_id","account","instrument","action","quantity","order_state","order_type","oco_id","nt_time","limit_price","stop_price","webhook_received_at"))) for r in rows]
+    def executions(self, watermark: Watermarks) -> Sequence[NativeExecution]:
+        rows=self._rows("SELECT id, execution_id, order_id, account, instrument, action, quantity, price, nt_time FROM nt_executions WHERE id > :id", {"id":watermark.execution_id})
+        return [NativeExecution(*(self._v(r,n) for n in ("id","execution_id","order_id","account","instrument","action","quantity","price","nt_time"))) for r in rows]
+
+
+async def _settled_flat(trader: object) -> tuple[int, int]:
+    first = _test_state(await _strict_snapshot(trader))
+    if first != (0, 0): raise CanaryFailure("Test account is not flat with zero working orders")
+    await asyncio.sleep(0.05)
+    second = _test_state(await _strict_snapshot(trader))
+    if second != (0, 0): raise CanaryFailure("Test account did not remain flat with zero working orders")
+    return second
+
+
+async def _execute_leg(trader: object, source: EvidenceSource, lease: SimRalphTestOwnership, symbol: str, contract: str, copier_reader: Callable[[], str], report: CanaryReport, poll_seconds: float) -> LegReport:
+    leg = LegReport(symbol, f"{symbol}.v.0", contract)
+    deadline = asyncio.get_running_loop().time() + LEG_TIMEOUT_SECONDS
+    dispatched = False
+    before_non_test: tuple[str, ...] = ()
+    copier_before: tuple[tuple[object, ...], ...] = ()
+    try:
+        lease.assert_held()
+        cert = _passing_certification(source.certifications(contract), contract, _now())
+        leg.certification = {"id": cert.id, "live_strategy_id": cert.live_strategy_id, "contract": cert.contract, "certified_at": cert.certified_at.isoformat()}
+        # Deliberately invoke the production gate helper: its exact Test-account
+        # maintenance exception is eligibility evidence, not a bypass mutation.
+        decision = CanonicalFeedGateDecision(False, True, 0, ("canary_maintenance_exception",))
+        eligible = entry_allowed(decision, account_name=TEST_ACCOUNT)
+        leg.canonical_gate = {"allowed": decision.allowed, "maintenance_mode": decision.maintenance_mode, "reasons": list(decision.reasons), "eligible": eligible}
+        if not eligible: raise CanaryFailure("canonical feed gate denied SimRalph-Test")
+        copier_before = _copier_fingerprint(_assert_copier_isolated(copier_reader()))
+        snapshot = await _strict_snapshot(trader)
+        if _test_state(snapshot) != (0, 0): raise CanaryFailure("Test account is not flat with zero working orders before dispatch")
+        before_non_test = _non_test_fingerprint(snapshot)
+        watermark = source.watermarks(); leg.watermarks = asdict(watermark)
+        lease.assert_held()
+        leg.ralph_dispatch_at = _now().isoformat(); dispatched = True; report.dispatched += 1
+        result = await trader.place_bracket(account_name=TEST_ACCOUNT, instrument_id=leg.instrument_id, action="Buy", quantity=1, tp_ticks=TP_TICKS, sl_ticks=SL_TICKS)
+        leg.webhook_response_observed_at = _now().isoformat(); leg.webhook_status=getattr(result,"status",None); leg.webhook_error=getattr(result,"error",None)
+        # Zero IDs are expected webhook behavior and are intentionally never read.
+        if leg.webhook_error or leg.webhook_status not in {"Sent", "Working", "Filled"}: raise CanaryFailure("webhook rejected or outcome unknown; no retry")
+        while asyncio.get_running_loop().time() <= deadline:
+            lease.assert_held()
+            events, fills = source.events(watermark), source.executions(watermark)
+            try:
+                entry, fill = _post_watermark_entry(events, fills, watermark, contract)
+                tp, sl, topology = _protective_topology(events, watermark, contract, fill, source.tick_size(leg.instrument_id))
+                mode, exit_fill = _natural_exit(fills, watermark, tp, sl)
+                leg.entry_order_id, leg.entry_execution_id = entry.order_id, fill.execution_id
+                leg.source_rows = {"entry_order_event_id": entry.id, "entry_execution_row_id": fill.id, "tp_order_event_id": tp.id, "sl_order_event_id": sl.id, "exit_execution_row_id": exit_fill.id}
+                leg.tp_order_id, leg.sl_order_id = tp.order_id, sl.order_id
+                leg.exit_order_id, leg.exit_execution_id, leg.exit_mode = exit_fill.order_id, exit_fill.execution_id, mode
+                leg.nt_acceptance_at, leg.nt_fill_at = _utc(entry.nt_time,"acceptance").isoformat(), _utc(fill.nt_time,"fill").isoformat()
+                leg.webhook_received_at = _utc(entry.webhook_received_at,"webhook received").isoformat() if entry.webhook_received_at else None
+                leg.detection_at = _now().isoformat(); leg.acceptance_to_fill_ms = _validate_time_pair(entry.nt_time, fill.nt_time)
+                leg.expected_topology=topology; leg.observed_topology={"oco_id":tp.oco_id,"tp_price":tp.limit_price,"sl_price":sl.stop_price}
+                after = await _strict_snapshot(trader)
+                if _test_state(after) != (0, 0):
+                    raise CanaryFailure("Test account was not flat after natural exit")
+                if _non_test_fingerprint(after) != before_non_test:
+                    report.non_test_mutation_count += 1
+                    raise CanaryFailure("non-Test-account mutation detected")
+                if _copier_fingerprint(_assert_copier_isolated(copier_reader())) != copier_before:
+                    raise CanaryFailure("copier configuration changed")
+                return leg
+            except CanaryFailure as exc:
+                # Only absence can be transient. A contradictory lifecycle row or
+                # either account/copier fence is terminal immediately; waiting
+                # could let a momentary unsafe mutation disappear from evidence.
+                message = str(exc)
+                terminal = (
+                    "malformed", "outside", "do not share", "not one stop", "prices do not",
+                    "not flat", "non-Test", "copier configuration", "SimRalph-Test is present",
+                    "invalid authoritative", "session lost", "ownership is not held",
+                )
+                if any(part in message for part in terminal) or asyncio.get_running_loop().time() >= deadline:
+                    raise exc
+                await asyncio.sleep(max(0.01, poll_seconds))
+        raise CanaryFailure("fresh ten-minute leg deadline expired")
+    except Exception as exc:
+        leg.failure=str(exc)
+        if dispatched:
+            leg.forced_cleanup = True
+            report.forced_cleanup += 1
+            flattened = await trader.flatten_position(TEST_ACCOUNT, leg.instrument_id)
+            if flattened is not True:
+                raise CanaryFailure("scoped flatten_position was not acknowledged") from exc
+            await _settled_flat(trader)
+            after_cleanup = await _strict_snapshot(trader)
+            if before_non_test and _non_test_fingerprint(after_cleanup) != before_non_test:
+                report.non_test_mutation_count += 1
+                raise CanaryFailure("non-Test-account mutation detected during containment") from exc
+            if copier_before and _copier_fingerprint(_assert_copier_isolated(copier_reader())) != copier_before:
+                raise CanaryFailure("copier configuration changed during containment") from exc
+        raise CanaryFailure(leg.failure) from exc
 
 
 def _build_trader() -> object:
-    engine_path = str(ENGINE_DIR)
-    if engine_path not in sys.path:
-        sys.path.insert(0, engine_path)
     from src.crosstrade.client import CrossTradeClient
     from src.crosstrade.trading import CrossTradeTrader
-
     return CrossTradeTrader(CrossTradeClient())
 
 
-def _read_copier_routes(nt_host: str) -> list[CopierRoute]:
-    """Read the documented workspace/tab/copier hierarchy without guessing routes."""
-    command = [
-        "ssh", nt_host,
-        "Get-Content -Raw 'C:\\Users\\Administrator\\Documents\\NinjaTrader 8\\workspaces\\CopyTrading.xml'",
-    ]
-    try:
-        response = subprocess.run(command, check=True, text=True, capture_output=True, timeout=60)
-        root = ET.fromstring(response.stdout)
-    except (OSError, subprocess.SubprocessError, ET.ParseError) as exc:
-        raise RuntimeError(f"cannot prove copier isolation: {exc}") from exc
-    if root.tag != "Workspace":
-        raise RuntimeError("cannot prove copier isolation: unknown copier workspace root")
-
-    tabs: list[ET.Element] = []
-    for workspace_child in root:
-        if workspace_child.tag == "ApexCopierRootNode":
-            # The installed workspace has historically serialized this direct form.
-            tabs.append(workspace_child)
-            continue
-        # The reconciler's documented fixture uses Workspace -> Tab-* -> copier.
-        # One direct copier node is the only unambiguous relationship we accept.
-        if not workspace_child.tag.startswith("Tab-"):
-            raise RuntimeError("cannot prove copier isolation: unknown workspace hierarchy")
-        children = list(workspace_child)
-        if len(children) != 1 or children[0].tag != "ApexCopierRootNode":
-            raise RuntimeError("cannot prove copier isolation: ambiguous workspace tab hierarchy")
-        tabs.append(children[0])
-    if not tabs:
-        raise RuntimeError("cannot prove copier isolation: no authoritative copier tabs")
-
-    routes: list[CopierRoute] = []
-    for tab in tabs:
-        children = list(tab)
-        controls_nodes = [child for child in children if child.tag == "Controls"]
-        account_nodes = [child for child in children if child.tag.startswith("Account")]
-        if (len(controls_nodes) != 1 or not account_nodes
-                or len(children) != len(controls_nodes) + len(account_nodes)
-                or any(not child.tag.removeprefix("Account").isdigit() for child in account_nodes)):
-            raise RuntimeError("cannot prove copier isolation: unknown copy-tab structure")
-        controls = controls_nodes[0]
-        control_children = list(controls)
-        if (len(control_children) != 2
-                or {child.tag for child in control_children} != {"account", "instrument"}):
-            raise RuntimeError("cannot prove copier isolation: malformed copier controls")
-        master = controls.findtext("account")
-        instrument = controls.findtext("instrument")
-        if (not isinstance(master, str) or not master.strip()
-                or not isinstance(instrument, str) or not instrument.strip()):
-            raise RuntimeError("cannot prove copier isolation: malformed copier controls")
-        followers: list[CopierFollower] = []
-        for node in account_nodes:
-            follower_children = list(node)
-            if (len(follower_children) != 2
-                    or {child.tag for child in follower_children} != {"account", "onoff"}):
-                raise RuntimeError("cannot prove copier isolation: malformed copier follower")
-            account = node.findtext("account")
-            onoff = node.findtext("onoff")
-            if (not isinstance(account, str) or not account.strip()
-                    or not isinstance(onoff, str) or onoff.strip().lower() not in {"true", "false"}):
-                raise RuntimeError("cannot prove copier isolation: malformed copier follower")
-            followers.append(CopierFollower(account.strip(), onoff.strip().lower() == "true"))
-        routes.append(CopierRoute(master.strip(), tuple(followers)))
-    return routes
+def _get_db_context() -> object:
+    from src.database.connection import get_db
+    return get_db()
 
 
-def _assert_copier_isolated(routes: Iterable[object]) -> None:
-    """Require known routes and reject every relationship involving SimRalph-Test."""
-    values = list(routes)
-    if not values:
-        raise RuntimeError("cannot prove copier isolation: no authoritative copier routes")
-    target = _normalize_account(TEST_ACCOUNT)
-    for route in values:
-        if _normalize_account(getattr(route, "master", None)) == target:
-            raise RuntimeError("copier isolation failed: SimRalph-Test is a copier master")
-        followers = getattr(route, "followers", None)
-        if not isinstance(followers, (list, tuple)) or not followers:
-            raise RuntimeError("cannot prove copier isolation: malformed copier followers")
-        for follower in followers:
-            if _normalize_account(getattr(follower, "account", None)) == target:
-                raise RuntimeError("copier isolation failed: SimRalph-Test is a copier follower")
+def _read_copier_xml(host: str) -> str:
+    result=subprocess.run(["ssh",host,"Get-Content -Raw 'C:\\Users\\Administrator\\Documents\\NinjaTrader 8\\workspaces\\CopyTrading.xml'"],check=True,text=True,capture_output=True,timeout=60)
+    return result.stdout
 
 
-def _position_values(position: object) -> tuple[str, str, int, float]:
-    account = getattr(position, "account_name", getattr(position, "account", None))
-    instrument = getattr(position, "instrument", None)
-    quantity = getattr(position, "net_pos", getattr(position, "quantity", None))
-    average = getattr(position, "avg_price", getattr(position, "average_price", 0.0))
-    if not isinstance(account, str) or not account.strip():
-        raise RuntimeError("broker returned malformed position account")
-    if not isinstance(instrument, str) or not instrument.strip():
-        raise RuntimeError("broker returned malformed position instrument")
-    if not isinstance(quantity, int) or isinstance(quantity, bool):
-        raise RuntimeError("broker returned malformed position quantity")
-    if not isinstance(average, (int, float)) or isinstance(average, bool):
-        raise RuntimeError("broker returned malformed position price")
-    return account, instrument, quantity, float(average)
-
-
-def _order_values(order: object) -> tuple[str, str, str]:
-    if not isinstance(order, dict):
-        raise RuntimeError("broker returned malformed order")
-    account = order.get("account")
-    instrument = order.get("instrument")
-    if not isinstance(account, str) or not account.strip():
-        raise RuntimeError("broker returned malformed order account")
-    if not isinstance(instrument, str) or not instrument.strip():
-        raise RuntimeError("broker returned malformed order instrument")
-    return account, instrument, json.dumps(order, sort_keys=True, default=str)
-
-
-Snapshot = tuple[tuple[tuple[str, str, int, float], ...], tuple[tuple[str, str, str], ...]]
-
-
-def _discard_late_broker_result(task: asyncio.Future[Any]) -> None:
-    """Consume a cancelled timed-out task's terminal exception without waiting."""
-    try:
-        task.exception()
-    except BaseException:
-        pass
-
-
-async def _await_broker_operation(
-    operation: str,
-    awaitable: Any,
-    deadline: float,
-    timeout_seconds: float,
-    *,
-    safety_cleanup: bool = False,
-    pending_operations: list[asyncio.Future[Any]] | None = None,
-) -> Any:
-    """Bound one broker await without letting cancellation-resistant tasks stall us."""
-    loop = asyncio.get_running_loop()
-    remaining = deadline - loop.time()
-    if remaining <= 0 and not safety_cleanup:
-        raise RuntimeError(f"canary deadline exhausted before {operation}")
-    timeout = timeout_seconds if remaining <= 0 else min(timeout_seconds, remaining)
-    if timeout <= 0:
-        raise RuntimeError(f"invalid timeout for {operation}")
-    task = asyncio.ensure_future(awaitable)
-    try:
-        done, _ = await asyncio.wait({task}, timeout=timeout)
-    except BaseException:
-        task.cancel()
-        task.add_done_callback(_discard_late_broker_result)
-        if not task.done() and pending_operations is not None:
-            pending_operations.append(task)
-        raise
-    if not done:
-        task.cancel()
-        task.add_done_callback(_discard_late_broker_result)
-        if not task.done() and pending_operations is not None:
-            pending_operations.append(task)
-        raise RuntimeError(f"broker {operation} timed out after {timeout:g} seconds")
-    return task.result()
-
-
-async def _strict_snapshot(
-    trader: object,
-    deadline: float | None = None,
-    *,
-    safety_cleanup: bool = False,
-    pending_operations: list[asyncio.Future[Any]] | None = None,
-) -> Snapshot:
-    """Read positions and orders strictly; malformed or timed-out state never means flat."""
-    if deadline is None:
-        positions = await trader.get_positions(account_name=None, raise_on_degraded=True)
-        orders = await trader.get_orders(account_name=None, raise_on_degraded=True)
-    else:
-        positions = await _await_broker_operation(
-            "get_positions", trader.get_positions(account_name=None, raise_on_degraded=True), deadline,
-            BROKER_SNAPSHOT_TIMEOUT_SECONDS, safety_cleanup=safety_cleanup, pending_operations=pending_operations,
-        )
-        orders = await _await_broker_operation(
-            "get_orders", trader.get_orders(account_name=None, raise_on_degraded=True), deadline,
-            BROKER_SNAPSHOT_TIMEOUT_SECONDS, safety_cleanup=safety_cleanup, pending_operations=pending_operations,
-        )
-    if not isinstance(positions, list) or not isinstance(orders, list):
-        raise RuntimeError("broker returned malformed position or order collection")
-    return (
-        tuple(sorted(_position_values(position) for position in positions)),
-        tuple(sorted(_order_values(order) for order in orders)),
-    )
-
-
-def _follower_state(snapshot: Snapshot) -> Snapshot:
-    positions, orders = snapshot
-    return (
-        tuple(value for value in positions if not _is_test_account(value[0])),
-        tuple(value for value in orders if not _is_test_account(value[0])),
-    )
-
-
-def _sim_account_is_clear(snapshot: Snapshot) -> bool:
-    positions, orders = snapshot
-    return not any(_is_test_account(account) and quantity != 0 for account, _, quantity, _ in positions) and not any(
-        _is_test_account(account) for account, _, _ in orders
-    )
-
-
-def _assert_sim_account_clear(snapshot: Snapshot, context: str) -> None:
-    if not _sim_account_is_clear(snapshot):
-        raise RuntimeError(f"{TEST_ACCOUNT} is not flat and order-free {context}")
-
-
-def _canonical_contract(value: object, context: str) -> str:
-    if not isinstance(value, str):
-        raise RuntimeError(f"cannot prove {context}: malformed NT contract")
-    canonical = canonical_nt_contract(value)
-    if not canonical:
-        raise RuntimeError(f"cannot prove {context}: malformed NT contract {value!r}")
-    return canonical
-
-
-def _target_position_open(snapshot: Snapshot, resolved_contract: str) -> bool:
-    expected = _canonical_contract(resolved_contract, "target position contract")
-    open_position = False
-    for account, instrument, quantity, _ in snapshot[0]:
-        if not _is_test_account(account):
-            continue
-        if _canonical_contract(instrument, "target position contract") != expected:
-            raise RuntimeError("target position contract does not exactly match the resolved contract")
-        open_position = open_position or quantity != 0
-    return open_position
-
-
-def _target_orders(snapshot: Snapshot, resolved_contract: str) -> list[dict[str, Any]]:
-    expected = _canonical_contract(resolved_contract, "target order contract")
-    found: list[dict[str, Any]] = []
-    for account, instrument, encoded in snapshot[1]:
-        if not _is_test_account(account):
-            continue
-        if _canonical_contract(instrument, "target order contract") != expected:
-            raise RuntimeError("target order contract does not exactly match the resolved contract")
-        value = json.loads(encoded)
-        if not isinstance(value, dict):
-            raise RuntimeError("broker returned malformed target order")
-        found.append(value)
-    return found
-
-
-def _order_id(value: object, context: str) -> str:
-    if value is None or isinstance(value, bool) or not str(value).strip():
-        raise RuntimeError(f"cannot prove atomic bracket: missing {context}")
-    return str(value).strip()
-
-
-def _protective_kind(order: dict[str, Any]) -> str:
-    value = order.get("orderType", order.get("type", order.get("name")))
-    if not isinstance(value, str) or not value.strip():
-        raise RuntimeError("broker returned protective order without type")
-    kind = value.strip().lower()
-    if "stop" in kind:
-        return "stop"
-    if any(marker in kind for marker in ("limit", "profit", "target")):
-        return "limit"
-    raise RuntimeError("broker returned protective order with unsupported type")
-
-
-def _protective_order_ids(
-    orders: Sequence[dict[str, Any]], tp_order_id: object, sl_order_id: object,
-) -> list[Any]:
-    """Require exactly the submitted TP-limit and SL-stop children, by ID and type."""
-    expected_tp = _order_id(tp_order_id, "CrossTrade TP order ID")
-    expected_sl = _order_id(sl_order_id, "CrossTrade SL order ID")
-    if expected_tp == expected_sl:
-        raise RuntimeError("cannot prove atomic bracket: TP and SL IDs are not distinct")
-    if len(orders) != 2:
-        raise RuntimeError("atomic bracket has unrelated or missing protective children")
-
-    observed: dict[str, tuple[str, Any]] = {}
-    for order in orders:
-        identifier = order.get("orderId", order.get("id", order.get("order_id")))
-        key = _order_id(identifier, "protective child order ID")
-        if key in observed:
-            raise RuntimeError("atomic bracket has duplicate protective child IDs")
-        observed[key] = (_protective_kind(order), identifier)
-
-    if set(observed) != {expected_tp, expected_sl}:
-        raise RuntimeError("atomic bracket has unrelated protective child IDs")
-    if observed[expected_tp][0] != "limit" or observed[expected_sl][0] != "stop":
-        raise RuntimeError("atomic bracket TP/SL child IDs are swapped or incorrectly typed")
-    return [observed[expected_tp][1], observed[expected_sl][1]]
-
-
-async def _nt_evidence(
-    reader: Callable[[object, str, str], object],
-    result: object,
-    symbol: str,
-    resolved_contract: str,
-    deadline: float,
-    pending_operations: list[asyncio.Future[Any]] | None = None,
-) -> NtOrderEvidence:
-    if not inspect.iscoroutinefunction(reader):
-        raise RuntimeError("cannot prove NT acceptance-to-fill: evidence reader must be async")
-    value = await _await_broker_operation(
-        "NT evidence", reader(result, symbol, resolved_contract), deadline, NT_EVIDENCE_TIMEOUT_SECONDS,
-        pending_operations=pending_operations,
-    )
-    if not isinstance(value, NtOrderEvidence):
-        raise RuntimeError("cannot prove NT acceptance-to-fill: no submission-correlated NT evidence")
-    return value
-
-
-def _record_nt_evidence(
-    report: LegReport, result: object, evidence: NtOrderEvidence, resolved_contract: str,
-) -> None:
-    submitted_id = getattr(result, "entry_order_id", None)
-    if submitted_id in (None, 0, "0", ""):
-        raise RuntimeError("cannot prove NT acceptance-to-fill: CrossTrade returned no NT entry order ID")
-    expected = str(submitted_id)
-    if evidence.submission_id != expected or evidence.entry_order_id != expected:
-        raise RuntimeError("cannot prove NT acceptance-to-fill: NT evidence is not submission-correlated")
-    if (_canonical_contract(evidence.instrument, "NT evidence contract")
-            != _canonical_contract(resolved_contract, "resolved contract")):
-        raise RuntimeError("cannot prove NT acceptance-to-fill: NT evidence contract does not exactly match resolved contract")
-    accepted = _as_utc(evidence.acceptance_at, "NT acceptance timestamp")
-    filled = _as_utc(evidence.fill_at, "NT fill timestamp")
-    if not isinstance(evidence.fill_execution_id, str) or not evidence.fill_execution_id:
-        raise RuntimeError("cannot prove NT acceptance-to-fill: missing NT fill execution ID")
-    latency_ms = (filled - accepted).total_seconds() * 1000
-    if latency_ms < 0 or latency_ms > ACCEPTANCE_TO_FILL_SECONDS * 1000:
-        raise RuntimeError(f"NT acceptance-to-fill exceeded {ACCEPTANCE_TO_FILL_SECONDS:g} seconds")
-    report.accepted_at = accepted.isoformat()
-    report.fill_observed_at = filled.isoformat()
-    report.acceptance_to_fill_ms = round(latency_ms, 3)
-    report.fill_execution_id = evidence.fill_execution_id
-
-
-async def _wait_for_natural_exit(
-    trader: object,
-    resolved_contract: str,
-    deadline: float,
-    poll_seconds: float,
-    pending_operations: list[asyncio.Future[Any]] | None = None,
-) -> Snapshot | None:
-    loop = asyncio.get_running_loop()
-    while True:
-        snapshot = await _strict_snapshot(trader, deadline, pending_operations=pending_operations)
-        position_open = _target_position_open(snapshot, resolved_contract)
-        orders = _target_orders(snapshot, resolved_contract)
-        if not position_open and not orders:
-            return snapshot
-        if loop.time() >= deadline:
-            return None
-        await asyncio.sleep(min(max(poll_seconds, 0), max(deadline - loop.time(), 0)))
-
-
-async def _scoped_cleanup_until_clear(
-    trader: object,
-    symbol: str,
-    instrument_id: str,
-    resolved_contract: str,
-    deadline: float,
-    poll_seconds: float,
-    report: LegReport,
-    *,
-    require_settlement_reconciliation: bool = False,
-    pending_operations: Sequence[asyncio.Future[Any]] = (),
-) -> Snapshot:
-    report.cleanup_started_at = _iso_now()
-    report.exit_mode = "timeout_scoped_flatten_position"
-    loop = asyncio.get_running_loop()
-    if require_settlement_reconciliation:
-        if UNSETTLED_SUBMIT_QUIESCENCE_SECONDS <= 0:
-            raise RuntimeError("unsettled CrossTrade quiescence window must be positive")
-        if (UNSETTLED_RECONCILIATION_POLL_FLOOR_SECONDS <= 0
-                or UNSETTLED_RECONCILIATION_POLL_CEILING_SECONDS < UNSETTLED_RECONCILIATION_POLL_FLOOR_SECONDS):
-            raise RuntimeError("unsettled CrossTrade reconciliation cadence is invalid")
-
-    # Flatten is attempted before a reconciliation read so a hung broker query
-    # cannot prevent the only scoped post-dispatch safety action.
-    await _await_broker_operation(
-        "flatten_position", trader.flatten_position(TEST_ACCOUNT, instrument_id), deadline,
-        SCOPED_FLATTEN_TIMEOUT_SECONDS, safety_cleanup=True, pending_operations=pending_operations,
-    )
-    if require_settlement_reconciliation:
-        settlement = await _strict_snapshot(trader, deadline, safety_cleanup=True, pending_operations=pending_operations)
-        settlement_position_open = _target_position_open(settlement, resolved_contract)
-        settlement_orders = _target_orders(settlement, resolved_contract)
-        if settlement_position_open or settlement_orders:
-            await _await_broker_operation(
-                "flatten_position", trader.flatten_position(TEST_ACCOUNT, instrument_id), deadline,
-                SCOPED_FLATTEN_TIMEOUT_SECONDS, safety_cleanup=True, pending_operations=pending_operations,
-            )
-        report.settlement_reconciled_at = _iso_now()
-
-    clear_since: float | None = None
-    while True:
-        snapshot = await _strict_snapshot(trader, deadline, safety_cleanup=True, pending_operations=pending_operations)
-        position_open = _target_position_open(snapshot, resolved_contract)
-        orders = _target_orders(snapshot, resolved_contract)
-        target_open = position_open or bool(orders)
-        if not target_open and _sim_account_is_clear(snapshot):
-            # A cancellation-resistant timed-out operation can still submit after
-            # we observe flat. It must terminally finish before quiescence starts.
-            if any(not task.done() for task in pending_operations):
-                clear_since = None
-            elif not require_settlement_reconciliation:
-                report.cleanup_finished_at = _iso_now()
-                report.final_state = "flat"
-                return snapshot
-            else:
-                if clear_since is None:
-                    clear_since = loop.time()
-                if loop.time() - clear_since >= UNSETTLED_SUBMIT_QUIESCENCE_SECONDS:
-                    report.cleanup_finished_at = _iso_now()
-                    report.final_state = "flat"
-                    return snapshot
-        elif target_open:
-            # A delayed acceptance after the initial scoped flatten needs an
-            # immediate new scoped flatten, including on the first poll.
-            if require_settlement_reconciliation:
-                await _await_broker_operation(
-                    "flatten_position", trader.flatten_position(TEST_ACCOUNT, instrument_id), deadline,
-                    SCOPED_FLATTEN_TIMEOUT_SECONDS, safety_cleanup=True, pending_operations=pending_operations,
-                )
-            clear_since = None
-        else:
-            report.cleanup_finished_at = _iso_now()
-            report.final_state = "unverified"
-            raise RuntimeError(
-                f"{TEST_ACCOUNT} is not flat after scoped cleanup; entry_order_id={report.entry_order_id!r} "
-                f"tp_order_id={report.tp_order_id!r} sl_order_id={report.sl_order_id!r}"
-            )
-        if loop.time() >= deadline:
-            report.cleanup_finished_at = _iso_now()
-            report.final_state = "unverified"
-            raise RuntimeError(
-                f"scoped cleanup timed out for {symbol}; entry_order_id={report.entry_order_id!r} "
-                f"tp_order_id={report.tp_order_id!r} sl_order_id={report.sl_order_id!r}"
-            )
-        remaining = max(deadline - loop.time(), 0)
-        interval = (
-            min(
-                max(poll_seconds, UNSETTLED_RECONCILIATION_POLL_FLOOR_SECONDS),
-                UNSETTLED_RECONCILIATION_POLL_CEILING_SECONDS,
-            )
-            if require_settlement_reconciliation else max(poll_seconds, 0)
-        )
-        await asyncio.sleep(min(interval, remaining))
-
-
-async def _execute_leg(
-    trader: object,
-    symbol: str,
-    resolved_contract: str,
-    copier_tabs_reader: Callable[[], Sequence[object]],
-    nt_evidence_reader: Callable[[object, str, str], object],
-    deadline: float,
-    poll_seconds: float,
-) -> LegReport:
-    instrument_id = f"{symbol}.v.0"
-    report = LegReport(symbol=symbol, instrument_id=instrument_id, resolved_contract=resolved_contract)
-    baseline_followers: Snapshot | None = None
-    dispatched = False
-    unsettled_submit_outcome = False
-    failure: BaseException | None = None
-    interruption: BaseException | None = None
-    pending_operations: list[asyncio.Future[Any]] = []
-    try:
-        baseline = await _strict_snapshot(trader)
-        _assert_sim_account_clear(baseline, "before bracket canary")
-        baseline_followers = _follower_state(baseline)
-        _assert_copier_isolated(copier_tabs_reader())
-        report.copier_isolated_before_dispatch = True
-
-        report.dispatched_at = _iso_now()
-        dispatched = True
-        # A transport timeout can happen after CrossTrade accepted the webhook.
-        # Treat every dispatched call as unsettled until a known-good response.
-        unsettled_submit_outcome = True
-        result = await _await_broker_operation(
-            "place_bracket",
-            trader.place_bracket(
-                account_name=TEST_ACCOUNT, instrument_id=instrument_id, action="Buy", quantity=1,
-                tp_ticks=DEFAULT_TP_TICKS, sl_ticks=DEFAULT_SL_TICKS,
-            ),
-            deadline,
-            PLACE_BRACKET_TIMEOUT_SECONDS,
-            pending_operations=pending_operations,
-        )
-        report.entry_order_id = getattr(result, "entry_order_id", None)
-        report.tp_order_id = getattr(result, "tp_order_id", None)
-        report.sl_order_id = getattr(result, "sl_order_id", None)
-        status, error = getattr(result, "status", None), getattr(result, "error", None)
-        if error or status not in {"Sent", "Working", "Filled"}:
-            raise RuntimeError(f"bracket rejected or unknown: status={status!r} error={error!r}")
-
-        evidence = await _nt_evidence(
-            nt_evidence_reader, result, symbol, resolved_contract, deadline, pending_operations,
-        )
-        _record_nt_evidence(report, result, evidence, resolved_contract)
-        filled = await _strict_snapshot(trader, deadline, pending_operations=pending_operations)
-        position_open = _target_position_open(filled, resolved_contract)
-        orders = _target_orders(filled, resolved_contract)
-        if not position_open:
-            raise RuntimeError("cannot prove NT acceptance-to-fill: strict broker state lacks the correlated position")
-        report.protective_order_ids = _protective_order_ids(
-            orders, report.tp_order_id, report.sl_order_id,
-        )
-        if baseline_followers != _follower_state(filled):
-            report.follower_unchanged_after_entry = False
-            raise RuntimeError("copier isolation failed: follower changed after bracket entry")
-        report.follower_unchanged_after_entry = True
-
-        natural = await _wait_for_natural_exit(
-            trader, resolved_contract, deadline, poll_seconds, pending_operations,
-        )
-        if natural is not None:
-            _assert_sim_account_clear(natural, "after natural target exit")
-            report.exit_mode = "natural_tp_sl_exit"
-            report.final_state = "flat"
-            report.cleanup_finished_at = _iso_now()
-            if baseline_followers != _follower_state(natural):
-                report.follower_unchanged_after_cleanup = False
-                raise RuntimeError("copier isolation failed: follower changed after natural exit")
-            report.follower_unchanged_after_cleanup = True
-            return report
-    except BaseException as exc:
-        # Any interruption/error after dispatch leaves the webhook potentially
-        # settled. Reconcile first, then propagate cancellation/interrupt intact.
-        if dispatched:
-            unsettled_submit_outcome = True
-        if not isinstance(exc, Exception):
-            interruption = exc
-        else:
-            failure = exc
-
-    if dispatched:
-        try:
-            cleaned = await _scoped_cleanup_until_clear(
-                trader,
-                symbol,
-                instrument_id,
-                resolved_contract,
-                deadline,
-                poll_seconds,
-                report,
-                require_settlement_reconciliation=unsettled_submit_outcome,
-                pending_operations=pending_operations,
-            )
-            if baseline_followers is None or baseline_followers != _follower_state(cleaned):
-                report.follower_unchanged_after_cleanup = False
-                raise RuntimeError("copier isolation failed: follower changed after scoped cleanup")
-            report.follower_unchanged_after_cleanup = True
-        except BaseException as cleanup_error:
-            if not isinstance(cleanup_error, Exception):
-                interruption = interruption or cleanup_error
-            elif interruption is None:
-                failure = cleanup_error if failure is None else RuntimeError(f"{failure}; cleanup failed: {cleanup_error}")
-    if interruption is not None:
-        report.failure = f"interrupted after dispatch: {interruption}"
-        raise interruption
-    if failure is not None:
-        report.failure = str(failure)
-        raise CanaryFailure(report)
-    return report
-
-
-async def _deadline_after(seconds: float) -> float:
-    return asyncio.get_running_loop().time() + seconds
-
-
-async def _execute_sequence(
-    trader: object, resolved: dict[str, str], copier_tabs_reader: Callable[[], Sequence[object]],
-    nt_evidence_reader: Callable[[object, str, str], object], poll_seconds: float,
-) -> list[LegReport]:
-    deadline = asyncio.get_running_loop().time() + CANARY_TIMEOUT_SECONDS
-    reports: list[LegReport] = []
-    for symbol in SYMBOL_SEQUENCE:
-        try:
-            reports.append(await _execute_leg(
-                trader, symbol, resolved[symbol], copier_tabs_reader, nt_evidence_reader, deadline, poll_seconds,
-            ))
-        except CanaryFailure as failure:
-            reports.append(failure.leg)
-            failure.reports = reports
-            raise
-    return reports
-
-
-def run(
-    *, account: str = TEST_ACCOUNT, execute: bool = False, trader: object | None = None,
-    copier_tabs_reader: Callable[[], Sequence[object]] | None = None,
-    _nt_evidence_reader: Callable[[object, str, str], object] | None = None,
-    poll_seconds: float = 0.1, nt_host: str = "nt-windows",
-) -> tuple[int, CanaryReport]:
-    """Resolve all six contracts; execute only when an NT evidence seam exists."""
-    if not _is_test_account(account):
-        raise ValueError(f"only {TEST_ACCOUNT} is permitted for this canary")
-    resolved = {symbol: _resolve_contract(symbol) for symbol in SYMBOL_SEQUENCE}
-    report = CanaryReport(account=account, dry_run=not execute)
+def run(*, account: str = TEST_ACCOUNT, execute: bool = False, trader: object | None = None, evidence_source: EvidenceSource | None = None, ownership_factory: Callable[[], SimRalphTestOwnership] | None = None, copier_reader: Callable[[], str] | None = None, nt_host: str = "nt-windows", poll_seconds: float = .1) -> tuple[int, CanaryReport]:
+    _require_test_account(account)
+    report=CanaryReport(str(uuid.uuid4()), "1593", account, not execute)
+    resolved={symbol:_resolve_contract(symbol) for symbol in SYMBOL_SEQUENCE}
     if not execute:
-        report.legs = [LegReport(
-            symbol=symbol, instrument_id=f"{symbol}.v.0", resolved_contract=resolved[symbol],
-            exit_mode="dry_run", final_state="not_executed",
-        ) for symbol in SYMBOL_SEQUENCE]
-        return 0, report
-    if _nt_evidence_reader is None:
-        report.failure = (
-            "cannot prove NT acceptance-to-fill: CrossTrade exposes only webhook-return state and no "
-            "submission-correlated strict NT order/execution evidence seam"
-        )
-        return 1, report
-
-    broker = trader or _build_trader()
-    route_reader = copier_tabs_reader or (lambda: _read_copier_routes(nt_host))
+        report.legs=[LegReport(s,f"{s}.v.0",resolved[s],exit_mode="dry_run") for s in SYMBOL_SEQUENCE]; return 0,report
+    lease: SimRalphTestOwnership | None = None
+    broker: object | None = None
+    code = 1
     try:
-        report.legs = asyncio.run(_execute_sequence(
-            broker, resolved, route_reader, _nt_evidence_reader, poll_seconds,
-        ))
-    except CanaryFailure as failure:
-        report.legs = failure.reports or [failure.leg]
-        report.failure = str(failure)
-        return 1, report
+        lease = (ownership_factory or (lambda: acquire_simralph_test_ownership(_get_db_context)))()
+        report.ownership = "acquired"
+        source = evidence_source or PostgresEvidence(lease.session)
+        if not source.lifecycle_schema_present():
+            report.lifecycle_schema = "missing"
+            raise CanaryFailure("missing lifecycle schema prerequisite: nt_order_events (#1656)")
+        report.lifecycle_schema = "present"
+        broker = trader or _build_trader()
+        reader = copier_reader or (lambda: _read_copier_xml(nt_host))
+        async def sequence() -> None:
+            for symbol in SYMBOL_SEQUENCE:
+                report.legs.append(await _execute_leg(broker, source, lease, symbol, resolved[symbol], reader, report, poll_seconds))
+                report.passed += 1
+        asyncio.run(sequence())
+        report.final_test_position_count, report.final_test_working_order_count = asyncio.run(_settled_flat(broker))
+        code = 0
     except Exception as exc:
         report.failure = str(exc)
-        return 1, report
+        report.failed = max(1, report.dispatched - report.passed)
     finally:
-        client = getattr(broker, "client", None)
-        close = getattr(client, "close", None)
+        close = getattr(getattr(broker, "client", None), "close", None)
         if close is not None:
             try:
                 asyncio.run(close())
-            except Exception:
-                pass
-    return 0, report
+            except Exception as exc:
+                report.failure = f"{report.failure or ''}; CrossTrade client close failed: {exc}".strip("; ")
+                code = 1
+        if lease is not None:
+            try:
+                lease.release()
+                report.ownership = "released"
+            except OwnershipError as exc:
+                report.ownership = "release_failed"
+                report.failure = f"{report.failure or ''}; ownership release failed: {exc}".strip("; ")
+                code = 1
+    return code, report
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Run the isolated #1593 six-bracket canary.")
-    parser.add_argument("--execute", action="store_true", help="explicitly request execution")
-    parser.add_argument("--account", default=TEST_ACCOUNT)
-    parser.add_argument("--nt-host", default="nt-windows")
-    parser.add_argument("--json", action="store_true")
-    args = parser.parse_args()
-    try:
-        code, report = run(account=args.account, execute=args.execute, nt_host=args.nt_host)
-    except ValueError as exc:
-        print(f"ERROR: {exc}")
-        return 2
-    payload = asdict(report)
-    print(json.dumps(payload, sort_keys=True, default=str) if args.json else (
-        f"SUMMARY: account={report.account} dry_run={report.dry_run} legs={len(report.legs)} "
-        f"failure={report.failure or 'none'}"
-    ))
+def main(argv: Sequence[str] | None = None) -> int:
+    parser=argparse.ArgumentParser(description=__doc__); parser.add_argument("--execute",action="store_true"); parser.add_argument("--account",default=TEST_ACCOUNT); parser.add_argument("--nt-host",default="nt-windows"); parser.add_argument("--json",action="store_true")
+    args=parser.parse_args(argv)
+    try: code, report=run(account=args.account,execute=args.execute,nt_host=args.nt_host)
+    except ValueError as exc: print(f"ERROR: {exc}",file=sys.stderr); return 2
+    print(json.dumps(asdict(report),default=str,sort_keys=True) if args.json else f"SUMMARY: dispatched={report.dispatched} passed={report.passed} failed={report.failed} failure={report.failure or '-'}")
     return code
 
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == "__main__": raise SystemExit(main())

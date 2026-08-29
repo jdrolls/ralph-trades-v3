@@ -18,6 +18,14 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from simralph_test_ownership import (
+    OwnershipError,
+    SimRalphTestOwnership,
+    acquire_simralph_test_ownership,
+)
+
 REPO_ROOT = SCRIPT_DIR.parent
 ENGINE_DIR = REPO_ROOT / "engine"
 TEST_ACCOUNT = "SimRalph-Test"
@@ -291,7 +299,8 @@ def _resolve_contract(symbol: str) -> str:
 
 
 async def _probe_all(
-    db: object, pending: Sequence[PreflightResult], *, delay_seconds: int = PROBE_DELAY_SECONDS,
+    db: object, pending: Sequence[PreflightResult], ownership: SimRalphTestOwnership,
+    *, delay_seconds: int = PROBE_DELAY_SECONDS,
 ) -> list[PreflightResult]:
     from src.crosstrade.client import CrossTradeClient
     from src.crosstrade.trading import CrossTradeTrader
@@ -300,6 +309,9 @@ async def _probe_all(
     results: list[PreflightResult] = []
     try:
         for index, result in enumerate(pending):
+            # A lost dedicated session is an ownership loss, not a reason to
+            # continue probing a reserved account.
+            ownership.assert_held()
             outcome = await probe_contract(trader, result.instrument, result.resolved_contract)
             results.append(outcome)
             if outcome.status == "passed" and outcome.flat_verified:
@@ -347,7 +359,20 @@ def run_preflight(
                     symbol, resolved, "skipped", detail="unchanged successful validation is under 7 days old",
                 ))
         if pending:
-            results.extend(asyncio.run(_probe_all(db, pending)))
+            # Use the same session advisory-lock boundary as the bracket canary.
+            # Contention is an explicit failed probe and deliberately constructs
+            # no CrossTrade client, hence makes zero broker order calls.
+            try:
+                ownership = acquire_simralph_test_ownership(_get_db)
+            except OwnershipError as exc:
+                results.extend(PreflightResult(
+                    item.instrument, item.resolved_contract, "failed", "ownership", str(exc), False, None,
+                ) for item in pending)
+            else:
+                try:
+                    results.extend(asyncio.run(_probe_all(db, pending, ownership)))
+                finally:
+                    ownership.release()
     return sorted(results, key=lambda result: result.instrument)
 
 
