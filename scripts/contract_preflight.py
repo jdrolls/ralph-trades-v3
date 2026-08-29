@@ -15,7 +15,7 @@ import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -235,17 +235,31 @@ async def _flatten_and_verify(trader: object) -> tuple[bool, str]:
         await asyncio.sleep(POLL_SECONDS)
 
 
-async def probe_contract(trader: object, instrument: str, resolved_contract: str) -> PreflightResult:
-    """Round-trip one contract and prove SimRalph-Test is flat on every exit."""
-    entry_attempted = False
+async def probe_contract(
+    trader: object, instrument: str, resolved_contract: str,
+    *, ownership_checker: Callable[[], None] | None = None,
+) -> PreflightResult:
+    """Round-trip one contract and prove SimRalph-Test is flat on every exit.
+
+    When supplied, ``ownership_checker`` is called before each probe broker
+    action and position-poll step.  Cleanup intentionally remains unguarded:
+    losing ownership must not strand an account-specific probe position.
+    """
     failure: Optional[str] = None
+    ownership_failure: OwnershipError | None = None
+
+    def assert_ownership() -> None:
+        if ownership_checker is not None:
+            ownership_checker()
+
     try:
+        assert_ownership()
         initial = await _open_positions(trader)
         if initial:
             names = sorted({_position_root(position) for position in initial})
             failure = f"{TEST_ACCOUNT} was not flat before probe: {names}"
         else:
-            entry_attempted = True
+            assert_ownership()
             placed = await _bounded(trader.place_order(
                 account_name=TEST_ACCOUNT,
                 instrument_id=f"{instrument}.v.0",
@@ -261,6 +275,7 @@ async def probe_contract(trader: object, instrument: str, resolved_contract: str
                 deadline = asyncio.get_running_loop().time() + BROKER_TIMEOUT_SECONDS
                 confirmed = False
                 while asyncio.get_running_loop().time() < deadline:
+                    assert_ownership()
                     positions = await _open_positions(trader)
                     if any(_position_root(position) == instrument for position in positions):
                         confirmed = True
@@ -268,6 +283,9 @@ async def probe_contract(trader: object, instrument: str, resolved_contract: str
                     await asyncio.sleep(POLL_SECONDS)
                 if not confirmed:
                     failure = "market order was sent but no broker position was confirmed"
+    except OwnershipError as exc:
+        ownership_failure = exc
+        failure = str(exc)
     except Exception as exc:
         failure = f"broker probe error: {exc}"
     finally:
@@ -275,6 +293,9 @@ async def probe_contract(trader: object, instrument: str, resolved_contract: str
         # per-position closeposition commands. It never calls cancel_all_orders.
         flat, cleanup_note = await _flatten_and_verify(trader)
 
+    if ownership_failure is not None:
+        detail = "; ".join(part for part in (failure, cleanup_note) if part)
+        return PreflightResult(instrument, resolved_contract, "failed", "ownership", detail, True, flat)
     if not flat:
         detail = "; ".join(part for part in (failure, cleanup_note) if part)
         return PreflightResult(instrument, resolved_contract, "failed", "flat_verification", detail, True, False)
@@ -309,11 +330,19 @@ async def _probe_all(
     results: list[PreflightResult] = []
     try:
         for index, result in enumerate(pending):
-            # A lost dedicated session is an ownership loss, not a reason to
-            # continue probing a reserved account.
-            ownership.assert_held()
-            outcome = await probe_contract(trader, result.instrument, result.resolved_contract)
+            outcome = await probe_contract(
+                trader, result.instrument, result.resolved_contract,
+                ownership_checker=ownership.assert_held,
+            )
             results.append(outcome)
+            if outcome.assertion == "ownership":
+                # The ownership failure applies to this complete reserved-account
+                # lifecycle.  Do not start another broker probe after it.
+                results.extend(PreflightResult(
+                    item.instrument, item.resolved_contract, "failed", "ownership",
+                    outcome.detail, False, None,
+                ) for item in pending[index + 1:])
+                break
             if outcome.status == "passed" and outcome.flat_verified:
                 record_validation(db, outcome.instrument, outcome.resolved_contract)
             if index < len(pending) - 1:

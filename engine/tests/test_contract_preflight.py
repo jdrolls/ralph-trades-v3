@@ -6,7 +6,7 @@ import importlib.util
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -76,6 +76,54 @@ def test_fake_broker_rejection_is_acceptance_failure_and_still_flattens() -> Non
     result = asyncio.run(preflight.probe_contract(trader, "GC", "GC 12-26"))
     assert result.status == "failed" and result.assertion == "broker_acceptance"
     assert "Instrument not found" in result.detail and result.flat_verified is True and trader.flatten_calls == 1
+
+
+def test_ownership_loss_before_placement_cleans_up_and_stops_pending_probes() -> None:
+    class OwnershipLostBeforePlacement:
+        def __init__(self) -> None:
+            self.checks = 0
+        def assert_held(self) -> None:
+            self.checks += 1
+            if self.checks == 2:
+                raise preflight.OwnershipError("ownership session lost")
+
+    class OwnershipTrader:
+        def __init__(self) -> None:
+            self.place_calls = 0
+            self.flatten_calls = 0
+            self.client = SimpleNamespace(close=self.close)
+        async def close(self) -> None:
+            return None
+        async def get_positions(self, *, account_name: str, raise_on_degraded: bool):
+            assert account_name == preflight.TEST_ACCOUNT and raise_on_degraded
+            return []
+        async def place_order(self, **kwargs):
+            self.place_calls += 1
+            raise AssertionError("entry must not be placed after ownership loss")
+        async def flatten_account(self, account_name: str):
+            assert account_name == preflight.TEST_ACCOUNT
+            self.flatten_calls += 1
+            return {"ok": True}
+
+    trader = OwnershipTrader()
+    client_module = ModuleType("src.crosstrade.client")
+    client_module.CrossTradeClient = lambda: object()
+    trading_module = ModuleType("src.crosstrade.trading")
+    trading_module.CrossTradeTrader = lambda client: trader
+    pending = [
+        preflight.PreflightResult("GC", "GC 12-26", "pending"),
+        preflight.PreflightResult("ES", "ES 09-26", "pending"),
+    ]
+    with patch.dict(sys.modules, {
+        "src.crosstrade.client": client_module,
+        "src.crosstrade.trading": trading_module,
+    }):
+        results = asyncio.run(preflight._probe_all(object(), pending, OwnershipLostBeforePlacement(), delay_seconds=0))
+    assert trader.place_calls == 0 and trader.flatten_calls == 1
+    assert [(result.instrument, result.assertion, result.probed, result.flat_verified) for result in results] == [
+        ("GC", "ownership", True, True),
+        ("ES", "ownership", False, None),
+    ]
 
 
 def test_ownership_conflict_skips_preflight_without_constructing_broker() -> None:
