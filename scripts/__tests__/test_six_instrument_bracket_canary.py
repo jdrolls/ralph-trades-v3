@@ -27,8 +27,9 @@ NOW = datetime(2026, 8, 29, tzinfo=timezone.utc)
 
 
 def event(id, order_id, *, instrument="ES 09-26", kind="Market", action="Buy", qty=1,
-          price=None, stop=None, oco="oco", account=canary.TEST_ACCOUNT, state="Accepted", at=NOW):
-    return canary.NativeOrderEvent(id, order_id, account, instrument, action, qty, state, kind, oco, at, price, stop, at)
+          price=None, stop=None, oco="oco", account=canary.TEST_ACCOUNT, state="Accepted", at=NOW,
+          order_name=None):
+    return canary.NativeOrderEvent(id, order_id, account, instrument, action, qty, state, kind, oco, at, price, stop, at, order_name)
 
 
 def fill(id, execution_id, order_id, *, instrument="ES 09-26", action="Buy", qty=1,
@@ -56,7 +57,7 @@ class AdapterSession:
     def execute(self, statement, parameters):
         sql = str(statement); self.queries.append((sql, parameters))
         if "SELECT id, order_id" in sql:
-            return Result([Row(id=2, order_id="entry", account=canary.TEST_ACCOUNT, instrument="ES 09-26", order_action="Buy", quantity=1, order_state="Accepted", order_type="Market", oco_id="", nt_time=NOW, limit_price=self.limit_price, stop_price=self.stop_price, received_at=NOW)])
+            return Result([Row(id=2, order_id="entry", account=canary.TEST_ACCOUNT, instrument="ES 09-26", order_action="Buy", quantity=1, order_state="Accepted", order_type="Market", oco_id="", nt_time=NOW, limit_price=self.limit_price, stop_price=self.stop_price, received_at=NOW, order_name="marker")])
         if "SELECT id, execution_id" in sql:
             return Result([Row(id=3, execution_id="fill", order_id="entry", account=canary.TEST_ACCOUNT, instrument="ES 09-26", side="Long", quantity=1, price=self.execution_price, nt_time=NOW)])
         if "to_regclass" in sql: return Result([Row(present=None)])
@@ -102,7 +103,8 @@ class FakeLease:
 
 class FakeSource:
     def __init__(self, *, events=None, fills=None):
-        self._events = events if events is not None else [event(2, "entry"), event(3, "tp", kind="Limit", action="Sell", price=5002.5), event(4, "sl", kind="Stop Market", action="Sell", stop=4997.5)]
+        self.marker = "simralph-canary-run-ES"
+        self._events = events if events is not None else [event(2, "entry", order_name=self.marker), event(3, "tp", kind="Limit", action="Sell", price=5002.5), event(4, "sl", kind="Stop Market", action="Sell", stop=4997.5)]
         self._fills = fills if fills is not None else [fill(2, "entry-fill", "entry"), fill(5, "tp-fill", "tp", action="Sell")]
     def lifecycle_schema_present(self): return True
     def certifications(self, contract): return [canary.Certification(1, 9, contract, "pass", canary._now())]
@@ -116,15 +118,22 @@ class FakeTrader:
     def __init__(self, *, result=None, positions=None, orders=None, hang=False):
         self.result = result or SimpleNamespace(status="Sent", error=None)
         self.positions, self.orders, self.hang = positions or [], orders or [], hang
-        self.flatten_calls = 0; self.place_calls = 0
+        self.flatten_calls = 0; self.flatten_strict_reads = []; self.place_calls = 0; self.bracket_requests = []
     async def get_positions(self, **kwargs): return self.positions
     async def get_orders(self, **kwargs): return self.orders
     async def place_bracket(self, **kwargs):
-        self.place_calls += 1
+        self.place_calls += 1; self.bracket_requests.append(kwargs)
         if self.hang: await asyncio.Future()
         return self.result
-    async def flatten_position(self, account, instrument):
-        self.flatten_calls += 1; self.positions = []; self.orders = []; return True
+    async def flatten_account(self, account, *, before_each_flatten=None, raise_on_degraded=False):
+        assert account == canary.TEST_ACCOUNT
+        if before_each_flatten is not None:
+            before_each_flatten()
+        self.flatten_strict_reads.append(raise_on_degraded)
+        self.flatten_calls += 1; self.positions = []; self.orders = []
+        return {"ok": True}
+    async def cancel_all_orders(self, *args, **kwargs):
+        raise AssertionError("global cancel API must never be used")
 
 
 class CanaryTests(unittest.TestCase):
@@ -149,7 +158,7 @@ class CanaryTests(unittest.TestCase):
             root = "ES"
             def events(self, watermark):
                 contract = f"{self.root} 09-26"
-                return [event(2, "entry", instrument=contract), event(3, "tp", instrument=contract, kind="Limit", action="Sell", price=5002.5), event(4, "sl", instrument=contract, kind="Stop Market", action="Sell", stop=4997.5)]
+                return [event(2, "entry", instrument=contract, order_name=self.marker), event(3, "tp", instrument=contract, kind="Limit", action="Sell", price=5002.5), event(4, "sl", instrument=contract, kind="Stop Market", action="Sell", stop=4997.5)]
             def executions(self, watermark):
                 contract = f"{self.root} 09-26"
                 return [fill(2, "entry-fill", "entry", instrument=contract), fill(5, "tp-fill", "tp", instrument=contract, action="Sell")]
@@ -157,7 +166,7 @@ class CanaryTests(unittest.TestCase):
         class FullTrader(FakeTrader):
             def __init__(self): super().__init__(); self.calls = []
             async def place_bracket(self, **kwargs):
-                self.calls.append(kwargs); source.root = kwargs["instrument_id"].split(".", 1)[0]
+                self.calls.append(kwargs); source.root = kwargs["instrument_id"].split(".", 1)[0]; source.marker = kwargs["order_id"]
                 return await super().place_bracket(**kwargs)
         trader = FullTrader()
         with patch.object(canary, "_resolve_contract", side_effect=lambda s: f"{s} 09-26"), patch.object(canary, "_now", return_value=NOW):
@@ -165,6 +174,7 @@ class CanaryTests(unittest.TestCase):
         self.assertEqual((code, report.passed, report.natural_tp, report.final_test_position_count, report.final_test_working_order_count), (0, 6, 6, 0, 0))
         self.assertEqual([call["instrument_id"] for call in trader.calls], [f"{symbol}.v.0" for symbol in canary.SYMBOL_SEQUENCE])
         self.assertTrue(all(call["account_name"] == canary.TEST_ACCOUNT and call["action"] == "Buy" and call["quantity"] == 1 and call["tp_ticks"] == call["sl_ticks"] == 10 for call in trader.calls))
+        self.assertEqual([call["order_id"] for call in trader.calls], [f"simralph-canary-{report.run_uuid}-{symbol}" for symbol in canary.SYMBOL_SEQUENCE])
 
     def test_04_maintenance_predicate_is_explicit_not_normal_gate(self):
         self.assertTrue(canary._maintenance_canary_eligible(canary.TEST_ACCOUNT)); self.assertFalse(canary._maintenance_canary_eligible("simralph-test"))
@@ -177,15 +187,25 @@ class CanaryTests(unittest.TestCase):
 
     # 2. Exact lifecycle contracts and receipts.
     def test_06_entry_requires_dispatch_watermark(self):
-        with self.assertRaises(canary.CanaryFailure): canary._post_watermark_entry([event(2, "e", at=NOW-timedelta(seconds=1))], [fill(2, "x", "e")], canary.Watermarks(1, 1), "ES 09-26", NOW)
+        with self.assertRaises(canary.CanaryFailure): canary._post_watermark_entry([event(2, "e", at=NOW-timedelta(seconds=1))], [fill(2, "x", "e")], canary.Watermarks(1, 1), "ES 09-26", NOW, "marker")
     def test_07_entry_requires_one_accepted_market_buy(self):
         for rows in ([], [event(2, "e"), event(3, "f")], [event(2, "e", action="Sell")]):
-            with self.subTest(rows=rows), self.assertRaises(canary.CanaryFailure): canary._post_watermark_entry(rows, [], canary.Watermarks(1, 1), "ES 09-26", NOW)
+            with self.subTest(rows=rows), self.assertRaises(canary.CanaryFailure): canary._post_watermark_entry(rows, [], canary.Watermarks(1, 1), "ES 09-26", NOW, "marker")
+    def test_07b_entry_requires_exact_native_order_name_marker(self):
+        accepted = event(2, "entry", order_name="marker")
+        self.assertEqual(
+            canary._post_watermark_entry([accepted], [fill(2, "fill", "entry")], canary.Watermarks(1, 1), "ES 09-26", NOW, "marker")[0],
+            accepted,
+        )
+        for name in (None, "external-marker"):
+            with self.subTest(name=name), self.assertRaises(canary.CanaryFailure):
+                canary._post_watermark_entry([event(2, "entry", order_name=name)], [fill(2, "fill", "entry")], canary.Watermarks(1, 1), "ES 09-26", NOW, "marker")
+
     def test_08_entry_fill_requires_exact_long_one_lot(self):
-        with self.assertRaises(canary.CanaryFailure): canary._post_watermark_entry([event(2, "e")], [fill(2, "x", "e", qty=2)], canary.Watermarks(1, 1), "ES 09-26", NOW)
+        with self.assertRaises(canary.CanaryFailure): canary._post_watermark_entry([event(2, "e", order_name="marker")], [fill(2, "x", "e", qty=2)], canary.Watermarks(1, 1), "ES 09-26", NOW, "marker")
     def test_09_entry_fill_rejects_blank_identity_and_early_time(self):
         for row in (fill(2, "", "e"), fill(2, "x", "e", at=NOW-timedelta(microseconds=1))):
-            with self.subTest(row=row), self.assertRaises(canary.CanaryFailure): canary._post_watermark_entry([event(2, "e")], [row], canary.Watermarks(1, 1), "ES 09-26", NOW)
+            with self.subTest(row=row), self.assertRaises(canary.CanaryFailure): canary._post_watermark_entry([event(2, "e", order_name="marker")], [row], canary.Watermarks(1, 1), "ES 09-26", NOW, "marker")
     def test_10_acceptance_to_fill_is_bounded(self):
         self.assertEqual(canary._validate_time_pair(NOW, NOW + timedelta(seconds=2)), 2000)
         with self.assertRaises(canary.CanaryFailure): canary._validate_time_pair(NOW, NOW + timedelta(seconds=2.001))
@@ -274,6 +294,7 @@ class CanaryTests(unittest.TestCase):
         report = canary.CanaryReport("r", "v", canary.TEST_ACCOUNT, False); trader = FakeTrader(result=SimpleNamespace(status="Rejected", error="no"))
         with patch.object(canary, "QUIESCENCE_SECONDS", 0), self.assertRaises(canary.CanaryFailure): asyncio.run(canary._execute_leg(trader, FakeSource(), FakeLease(), "ES", "ES 09-26", copier_xml, report, .001))
         self.assertEqual(trader.place_calls, 1); self.assertEqual((report.forced_cleanup, len(report.legs)), (1, 1))
+        self.assertEqual(trader.flatten_strict_reads, [True])
     def test_27_unknown_submission_is_contained(self):
         report = canary.CanaryReport("r", "v", canary.TEST_ACCOUNT, False)
         with patch.object(canary, "QUIESCENCE_SECONDS", 0), self.assertRaises(canary.CanaryFailure): asyncio.run(canary._execute_leg(FakeTrader(result=SimpleNamespace(status="Mystery", error=None)), FakeSource(), FakeLease(), "ES", "ES 09-26", copier_xml, report, .001))
@@ -306,6 +327,18 @@ class CanaryTests(unittest.TestCase):
         report = canary.CanaryReport("r", "v", canary.TEST_ACCOUNT, False)
         with patch.object(canary, "QUIESCENCE_SECONDS", .01), self.assertRaises(canary.CanaryFailure): asyncio.run(canary._execute_leg(trader, Delayed(), FakeLease(), "ES", "ES 09-26", copier_xml, report, .001))
         self.assertGreaterEqual(trader.flatten_calls, 2)
+    def test_30b_containment_sweeps_off_target_test_exposure_without_global_cancel(self):
+        trader = FakeTrader(result=SimpleNamespace(status="Rejected", error="no"))
+        class OffTargetExposure(FakeSource):
+            def events(self, watermark):
+                trader.positions = [SimpleNamespace(account_name=canary.TEST_ACCOUNT, net_pos=1, instrument="MNQ 09-26")]
+                return [event(2, "entry", order_name="wrong-marker")]
+        report = canary.CanaryReport("r", "v", canary.TEST_ACCOUNT, False)
+        with patch.object(canary, "QUIESCENCE_SECONDS", .01), self.assertRaises(canary.CanaryFailure):
+            asyncio.run(canary._execute_leg(trader, OffTargetExposure(), FakeLease(), "ES", "ES 09-26", copier_xml, report, .001))
+        self.assertGreaterEqual(trader.flatten_calls, 2)
+        self.assertEqual((trader.positions, trader.orders), ([], []))
+
     def test_31_final_cleanup_receipts_numeric_counts(self):
         report = canary.CanaryReport("r", "v", canary.TEST_ACCOUNT, False)
         with patch.object(canary, "QUIESCENCE_SECONDS", 0), self.assertRaises(canary.CanaryFailure): asyncio.run(canary._execute_leg(FakeTrader(result=SimpleNamespace(status="Rejected", error="x")), FakeSource(), FakeLease(), "ES", "ES 09-26", copier_xml, report, .001))

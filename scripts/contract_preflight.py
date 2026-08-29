@@ -211,20 +211,38 @@ async def _open_positions(trader: object) -> list[object]:
     return [position for position in positions if getattr(position, "net_pos", 0) != 0]
 
 
-async def _flatten_and_verify(trader: object) -> tuple[bool, str]:
-    """Flatten only SimRalph-Test, then prove the entire account is flat."""
+async def _flatten_and_verify(
+    trader: object, instrument: str, *, ownership_checker: Callable[[], None] | None = None,
+) -> tuple[bool, str]:
+    """Flatten this probe's instrument, then prove the entire account is flat."""
     notes: list[str] = []
+
+    def assert_ownership() -> None:
+        if ownership_checker is not None:
+            ownership_checker()
+
+    # This probe only ever creates one current-instrument position. Do not sweep
+    # unrelated Test-account exposure, and never send a cleanup mutation after
+    # the shared ownership lease has been lost.
     try:
-        flattened = await _bounded(trader.flatten_account(TEST_ACCOUNT), BROKER_TIMEOUT_SECONDS)
-        if not isinstance(flattened, dict) or not flattened.get("ok"):
+        assert_ownership()
+        flattened = await _bounded(
+            trader.flatten_position(TEST_ACCOUNT, f"{instrument}.v.0"), BROKER_TIMEOUT_SECONDS,
+        )
+        if flattened is not True:
             notes.append(f"flatten returned {flattened!r}")
+    except OwnershipError as exc:
+        return False, "; ".join(notes + [f"cleanup skipped after ownership loss: {exc}"])
     except Exception as exc:
         notes.append(f"flatten raised: {exc}")
 
     deadline = asyncio.get_running_loop().time() + FLAT_TIMEOUT_SECONDS
     while True:
         try:
+            assert_ownership()
             positions = await _open_positions(trader)
+        except OwnershipError as exc:
+            return False, "; ".join(notes + [f"flat verification unavailable after ownership loss: {exc}"])
         except Exception as exc:
             return False, "; ".join(notes + [f"flat verification read failed: {exc}"])
         if not positions:
@@ -239,14 +257,13 @@ async def probe_contract(
     trader: object, instrument: str, resolved_contract: str,
     *, ownership_checker: Callable[[], None] | None = None,
 ) -> PreflightResult:
-    """Round-trip one contract and prove SimRalph-Test is flat on every exit.
-
-    When supplied, ``ownership_checker`` is called before each probe broker
-    action and position-poll step.  Cleanup intentionally remains unguarded:
-    losing ownership must not strand an account-specific probe position.
-    """
+    """Round-trip one contract while retaining exclusive Test-account ownership."""
     failure: Optional[str] = None
     ownership_failure: OwnershipError | None = None
+    dispatched = False
+    initial_flat: bool | None = None
+    flat: bool = False
+    cleanup_note = ""
 
     def assert_ownership() -> None:
         if ownership_checker is not None:
@@ -258,8 +275,13 @@ async def probe_contract(
         if initial:
             names = sorted({_position_root(position) for position in initial})
             failure = f"{TEST_ACCOUNT} was not flat before probe: {names}"
+            initial_flat = False
         else:
+            initial_flat = True
+            # Mark dispatched before awaiting the broker: a timeout can have
+            # reached CrossTrade and must be cleaned up if ownership remains.
             assert_ownership()
+            dispatched = True
             placed = await _bounded(trader.place_order(
                 account_name=TEST_ACCOUNT,
                 instrument_id=f"{instrument}.v.0",
@@ -289,16 +311,23 @@ async def probe_contract(
     except Exception as exc:
         failure = f"broker probe error: {exc}"
     finally:
-        # This deliberately uses CrossTradeTrader.flatten_account(), which emits
-        # per-position closeposition commands. It never calls cancel_all_orders.
-        flat, cleanup_note = await _flatten_and_verify(trader)
+        if dispatched:
+            flat, cleanup_note = await _flatten_and_verify(
+                trader, instrument, ownership_checker=ownership_checker,
+            )
+        elif initial_flat is True:
+            # A pre-placement ownership failure follows a confirmed flat read;
+            # no broker operation was issued and therefore no cleanup is safe or needed.
+            flat, cleanup_note = True, "no cleanup: probe was not dispatched"
+        else:
+            flat, cleanup_note = False, "no cleanup: account flatness was not established"
 
-    if ownership_failure is not None:
-        detail = "; ".join(part for part in (failure, cleanup_note) if part)
-        return PreflightResult(instrument, resolved_contract, "failed", "ownership", detail, True, flat)
+    detail = "; ".join(part for part in (failure, cleanup_note) if part)
+    # A flatness failure is CRITICAL even when losing ownership was its cause.
     if not flat:
-        detail = "; ".join(part for part in (failure, cleanup_note) if part)
         return PreflightResult(instrument, resolved_contract, "failed", "flat_verification", detail, True, False)
+    if ownership_failure is not None:
+        return PreflightResult(instrument, resolved_contract, "failed", "ownership", detail, True, True)
     if failure:
         return PreflightResult(instrument, resolved_contract, "failed", "broker_acceptance", failure, True, True)
     return PreflightResult(instrument, resolved_contract, "passed", probed=True, flat_verified=True)
@@ -335,12 +364,12 @@ async def _probe_all(
                 ownership_checker=ownership.assert_held,
             )
             results.append(outcome)
-            if outcome.assertion == "ownership":
-                # The ownership failure applies to this complete reserved-account
-                # lifecycle.  Do not start another broker probe after it.
+            if outcome.assertion in {"ownership", "flat_verification"}:
+                # Lost ownership or an unprovably flat account ends this shared
+                # account lifecycle. Do not start another broker probe.
                 results.extend(PreflightResult(
-                    item.instrument, item.resolved_contract, "failed", "ownership",
-                    outcome.detail, False, None,
+                    item.instrument, item.resolved_contract, "failed", outcome.assertion,
+                    outcome.detail, False, False if outcome.assertion == "flat_verification" else None,
                 ) for item in pending[index + 1:])
                 break
             if outcome.status == "passed" and outcome.flat_verified:

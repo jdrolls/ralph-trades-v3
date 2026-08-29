@@ -74,6 +74,8 @@ class NativeOrderEvent:
     limit_price: float | None = None
     stop_price: float | None = None
     received_at: datetime | None = None
+    # CrossTrade caller marker as exported by NinjaTrader; never a native ID.
+    order_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +102,7 @@ class LegReport:
     symbol: str
     instrument_id: str
     contract: str
+    order_id_marker: str | None = None
     certification: dict[str, object] | None = None
     maintenance_predicate: dict[str, object] | None = None
     watermarks: dict[str, int] | None = None
@@ -347,9 +350,11 @@ def _validate_time_pair(accepted: datetime, filled: datetime) -> float:
     return milliseconds
 
 
-def _post_watermark_entry(events: Iterable[NativeOrderEvent], fills: Iterable[NativeExecution], watermarks: Watermarks, contract: str, ralph_dispatch_at: datetime) -> tuple[NativeOrderEvent, NativeExecution]:
+def _post_watermark_entry(events: Iterable[NativeOrderEvent], fills: Iterable[NativeExecution], watermarks: Watermarks, contract: str, ralph_dispatch_at: datetime, order_id_marker: str) -> tuple[NativeOrderEvent, NativeExecution]:
     target, dispatched = _contract(contract, "resolved"), _utc(ralph_dispatch_at, "Ralph dispatch time")
-    matches = [
+    if not isinstance(order_id_marker, str) or not order_id_marker:
+        raise CanaryFailure("missing native correlation marker")
+    candidates = [
         e for e in events
         if e.id > watermarks.order_event_id and _exact_test(e.account)
         and _contract(e.instrument, "order event") == target and e.action == "Buy"
@@ -357,6 +362,9 @@ def _post_watermark_entry(events: Iterable[NativeOrderEvent], fills: Iterable[Na
         and isinstance(e.order_id, str) and bool(e.order_id.strip())
         and _utc(e.nt_time, "NT acceptance time") >= dispatched
     ]
+    matches = [e for e in candidates if e.order_name == order_id_marker]
+    if not matches and candidates:
+        raise CanaryFailure("missing exact native correlation marker")
     if len(matches) != 1:
         raise CanaryFailure("missing exact post-dispatch native entry acceptance" if not matches else "duplicate exact post-dispatch native entry acceptance")
     entry = matches[0]
@@ -555,7 +563,7 @@ class PostgresEvidence:
         rows = self._rows("""
             SELECT id, order_id, account, instrument, order_action, quantity,
                    order_state, order_type, oco_id, nt_time, limit_price,
-                   stop_price, received_at
+                   stop_price, received_at, order_name
               FROM nt_order_events
              WHERE id > :id
         """, {"id": watermark.order_event_id})
@@ -567,6 +575,7 @@ class PostgresEvidence:
             self._price(self._v(r, "limit_price"), "limit price"),
             self._price(self._v(r, "stop_price"), "stop price"),
             self._v(r, "received_at"),
+            self._v(r, "order_name"),
         ) for r in rows]
 
     def executions(self, watermark: Watermarks) -> Sequence[NativeExecution]:
@@ -635,19 +644,29 @@ async def _read_lifecycle(source: EvidenceSource, watermark: Watermarks) -> tupl
     return events, executions
 
 
-async def _contain_after_dispatch(trader: object, source: EvidenceSource, watermark: Watermarks, leg: LegReport, report: CanaryReport, before_non_test: tuple[str, ...], copier_before: tuple[tuple[object, ...], ...], copier_reader: Callable[[], str]) -> None:
-    """Bounded, account-wide containment for every unsettled dispatch outcome."""
+async def _contain_after_dispatch(trader: object, source: EvidenceSource, lease: SimRalphTestOwnership, watermark: Watermarks, leg: LegReport, report: CanaryReport, before_non_test: tuple[str, ...], copier_before: tuple[tuple[object, ...], ...], copier_reader: Callable[[], str]) -> None:
+    """Bounded, Test-account-wide containment for every unsettled dispatch outcome."""
     leg.forced_cleanup = True
     report.forced_cleanup += 1
     cleanup_notes: list[str] = []
 
     async def flatten(reason: str) -> None:
-        flattened = await _bounded(trader.flatten_position(TEST_ACCOUNT, leg.instrument_id), "scoped flatten_position")
-        if flattened is not True:
-            raise CanaryFailure("scoped flatten_position was not acknowledged")
+        # Never sweep after losing the advisory lock: a successor may own this
+        # shared Test account and its positions must not be touched.
+        lease.assert_held()
+        flattened = await _bounded(
+            trader.flatten_account(
+                TEST_ACCOUNT,
+                before_each_flatten=lease.assert_held,
+                raise_on_degraded=True,
+            ),
+            "account-wide flatten_account",
+        )
+        if not isinstance(flattened, dict) or flattened.get("ok") is not True:
+            raise CanaryFailure("account-wide flatten_account was not acknowledged")
         cleanup_notes.append(reason)
 
-    await flatten("initial scoped flatten acknowledged")
+    await flatten("initial account-wide flatten acknowledged")
     quiescent_until = asyncio.get_running_loop().time() + QUIESCENCE_SECONDS
     while asyncio.get_running_loop().time() < quiescent_until:
         events, fills = await _read_lifecycle(source, watermark)
@@ -694,7 +713,8 @@ async def _contain_after_dispatch(trader: object, source: EvidenceSource, waterm
 
 
 async def _execute_leg(trader: object, source: EvidenceSource, lease: SimRalphTestOwnership, symbol: str, contract: str, copier_reader: Callable[[], str], report: CanaryReport, poll_seconds: float) -> LegReport:
-    leg = LegReport(symbol, f"{symbol}.v.0", contract)
+    marker = f"simralph-canary-{report.run_uuid}-{symbol}"
+    leg = LegReport(symbol, f"{symbol}.v.0", contract, order_id_marker=marker)
     deadline = asyncio.get_running_loop().time() + LEG_TIMEOUT_SECONDS
     dispatched = False
     watermark: Watermarks | None = None
@@ -724,7 +744,7 @@ async def _execute_leg(trader: object, source: EvidenceSource, lease: SimRalphTe
         leg.ralph_dispatch_at = dispatch_at.isoformat()
         dispatched = True
         report.dispatched += 1
-        result = await _bounded(trader.place_bracket(account_name=TEST_ACCOUNT, instrument_id=leg.instrument_id, action="Buy", quantity=1, tp_ticks=TP_TICKS, sl_ticks=SL_TICKS), "place_bracket")
+        result = await _bounded(trader.place_bracket(account_name=TEST_ACCOUNT, instrument_id=leg.instrument_id, action="Buy", quantity=1, tp_ticks=TP_TICKS, sl_ticks=SL_TICKS, order_id=marker), "place_bracket")
         leg.webhook_response_observed_at = _now().isoformat()
         leg.webhook_status, leg.webhook_error = getattr(result, "status", None), getattr(result, "error", None)
         if leg.webhook_error or leg.webhook_status not in {"Sent", "Working", "Filled"}:
@@ -735,6 +755,7 @@ async def _execute_leg(trader: object, source: EvidenceSource, lease: SimRalphTe
             leg.source_rows = {
                 "observed_order_event_ids": [row.id for row in events],
                 "observed_order_ids": [row.order_id for row in events],
+                "observed_order_names": [row.order_name for row in events],
                 "observed_execution_row_ids": [row.id for row in fills],
                 "observed_execution_ids": [row.execution_id for row in fills],
             }
@@ -748,7 +769,7 @@ async def _execute_leg(trader: object, source: EvidenceSource, lease: SimRalphTe
                 report.non_test_mutation_count += 1
                 raise
             try:
-                entry, fill = _post_watermark_entry(events, fills, watermark, contract, dispatch_at)
+                entry, fill = _post_watermark_entry(events, fills, watermark, contract, dispatch_at, marker)
                 tick_size = await _source_read(source.tick_size, leg.instrument_id)
                 tp, sl, topology = _protective_topology(events, watermark, contract, fill, tick_size)  # type: ignore[arg-type]
                 mode, exit_fill = _natural_exit(fills, watermark, tp, sl, contract, fill)
@@ -785,7 +806,7 @@ async def _execute_leg(trader: object, source: EvidenceSource, lease: SimRalphTe
         leg.failure = str(exc) or exc.__class__.__name__
         if dispatched and watermark is not None:
             try:
-                await _contain_after_dispatch(trader, source, watermark, leg, report, before_non_test, copier_before, copier_reader)
+                await _contain_after_dispatch(trader, source, lease, watermark, leg, report, before_non_test, copier_before, copier_reader)
             except BaseException as cleanup_exc:
                 leg.cleanup_detail = f"containment failed: {cleanup_exc}"
                 if isinstance(cleanup_exc, CanaryFailure) and "non-Test" in str(cleanup_exc):
