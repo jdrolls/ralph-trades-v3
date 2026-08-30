@@ -39,7 +39,7 @@ Tags that are malformed, not ancestors of the just-fetched `origin/main`, or mor
 
 OpenAI Codex cloud tasks (chatgpt.com/codex + the ChatGPT mobile app) run this repo in an isolated container: the **setup script runs with internet ON**, then the **agent phase runs with internet OFF by default** (configurable allowlist) and secrets stripped. Codex auto-reads `AGENTS.md` (root + nested, 32 KiB combined cap, nearest-file-wins) and its GitHub code-review feature applies the root `## Review guidelines` section — which is why that section is pinned near the top of `AGENTS.md` (this file is over 32 KiB).
 
-**This is additive review capacity, never a replacement.** The human review chain (`/security-review` → `/code-review` → post-merge audit) stays mandatory. Codex has no tailnet/SSH from the agent phase — never write tasks that expect VPS access.
+**This is additive review capacity, never a replacement.** Merge eligibility comes from deterministic acceptance checks plus dora's complete-diff independent cross-vendor review gate; Ralph money-path and other high-blast changes additionally require the dedicated security review. Codex comments/reviews and post-merge audits are optional presentation and defense-in-depth. Codex has no tailnet/SSH from the agent phase — never write tasks that expect VPS access.
 
 ### Operator setup (Codex UI, one-time)
 
