@@ -33,7 +33,7 @@
 - Any **new unattended write path to the production DB** (a cron/job/script that writes prod without a human in the loop).
 - Any change to a **deploy trigger** (deploy tags, `autodeploy.sh`, deploy workflows/scripts, launchd/systemd deploy units).
 
-Codex review is **additive** — it never replaces the human review chain (`/security-review` → `/code-review` → post-merge audit), which stays mandatory on every non-trivial PR.
+Codex review is **additive** — it never replaces the pre-merge gates. Every non-trivial PR needs a complete-diff, independent cross-vendor review; Ralph money-path, credential, auth, SQL, execution, webhook, and deploy changes additionally require the dedicated security review. GitHub inline comments and post-merge audits are optional presentation and defense-in-depth, never merge eligibility.
 
 ---
 

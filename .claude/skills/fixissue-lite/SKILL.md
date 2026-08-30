@@ -47,15 +47,12 @@ _Source: `CLAUDE.md` ("Critical Gotchas (Inline)" #12, #81; "Documentation Index
 
 Run these **in order** on every non-trivial PR (Ralph is real-money code, so this is nearly all PRs):
 
-1. **`/security-review` FIRST** on anything touching credentials, auth/bearer middleware,
-   SQL/DB queries, order-execution or risk paths, or webhook/CrossTrade payloads. It is the
-   dedicated security-only pass and ships with the harness (no plugin install).
-2. **`/code-review high --comment`** to catch bugs + quality issues and post them as inline PR
-   comments before merge.
-3. **Never merge with failing checks.** Put `Closes #N` in the PR body so the issue auto-closes.
+1. **Independent review gate:** run dora's fail-closed `ReviewGate` with the actual builder vendor family. It supplies the complete `ReviewBundle` diff to Cato outside the builder's family; inline GitHub comments are optional presentation, not the gate.
+2. **`/security-review` additionally** for credentials, auth/bearer middleware, SQL/DB queries, order-execution or risk paths, webhook/CrossTrade payloads, deploy/hook changes, or untrusted-input parsing.
+3. **Never merge with failing checks or an unverified review artifact.** Put `Closes #N` in the PR body only when it is the issue's owning repository.
 4. **Open the PR early** so work survives, then iterate review findings on the branch.
 
-_Source: `CLAUDE.md` ("PR Review Routing" — security guidance, inline scan) + this repo's FixIssue entry contract (open PR early, `Closes #N`)._
+_Source: `CLAUDE.md` ("PR Review Routing" — independent audit and separate security gate) + this repo's FixIssue entry contract (open PR early, issue linkage)._
 
 ---
 
