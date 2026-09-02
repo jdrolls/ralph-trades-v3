@@ -18,6 +18,13 @@ Usage:
     python -m src.live.clear_orphan --strategy-id 58
     python -m src.live.clear_orphan --strategy-id 58 --confirm
 
+    # For a broker-flat stale state with no live_positions row, run ON ralph-live
+    # only after `sudo -n /usr/bin/systemctl stop ralph-live` and direct NinjaTrader confirms
+    # the original entry was canceled without a fill:
+    python -m src.live.clear_orphan --strategy-id N --repair-missing-ledger --confirm \
+        --broker-order-canceled-without-fill
+    sudo -n /usr/bin/systemctl start ralph-live
+
     # For unmatched/mirror accounts (e.g. TDFYSL*, downstream CrossTrade mirrors
     # not in sim_accounts — Ralph's post-session sweep never manages these):
     python -m src.live.clear_orphan --account TDFYSL50386091176 --instrument QM
@@ -28,6 +35,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import subprocess
 import sys
 from datetime import datetime
 
@@ -37,6 +45,7 @@ from src.database.connection import get_db
 from src.crosstrade.auth import CrossTradeAuth
 from src.crosstrade.client import CrossTradeClient
 from src.crosstrade.trading import CrossTradeTrader, _get_front_month_mmyy
+from src.live._flatten_recovery import instrument_matches, working_orders_with_remaining_qty
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -89,10 +98,49 @@ async def broker_position_for(broker_account: str, instrument_id: str):
         await client.close()
     base = instrument_id.split(".")[0]  # "MES.v.0" -> "MES"
     for p in positions:
-        instr = (p.instrument or "").split(" ")[0]  # "MES JUN26" -> "MES"
-        if instr.startswith(base) or base.startswith(instr):
+        if instrument_matches(p.instrument or "", base):
             return p
     return None
+
+
+async def broker_working_orders_for(broker_account: str, instrument_id: str) -> list[str]:
+    """Return matching working-order identifiers from a strict CrossTrade read."""
+    auth = CrossTradeAuth()
+    client = CrossTradeClient(auth)
+    trader = CrossTradeTrader(client)
+    try:
+        orders = await trader.get_orders(
+            account_name=broker_account,
+            raise_on_degraded=True,
+        )
+    finally:
+        await client.close()
+    return working_orders_with_remaining_qty(orders, instrument_id.split(".")[0])
+
+
+def executor_is_stopped() -> tuple[bool, str]:
+    """Verify the local money-path executor is stopped before state-only repair."""
+    try:
+        result = subprocess.run(
+            [
+                "/usr/bin/systemctl", "show", "ralph-live",
+                "--property=LoadState,ActiveState", "--value",
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, f"could not inspect ralph-live.service: {error}"
+
+    states = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if result.returncode != 0 or len(states) != 2 or states[0] != "loaded":
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit={result.returncode}"
+        return False, f"could not verify ralph-live.service state: {detail}"
+    if states[1] not in {"inactive", "failed"}:
+        return False, f"ralph-live.service is {states[1]}"
+    return True, states[1]
 
 
 def clear_in_db(strategy_id: int) -> tuple[int, int]:
@@ -131,6 +179,46 @@ def clear_in_db(strategy_id: int) -> tuple[int, int]:
             # alert bookkeeping (including a pre-alert_dedup installation).
             log.warning("clear_orphan_alert_dedup_ack_failed: strategy_id=%d error=%s", strategy_id, exc)
         return (ls_res.rowcount or 0, lp_res.rowcount or 0)
+
+
+def has_open_position_ledger(strategy_id: int) -> bool:
+    """Return whether the strategy has an open local position ledger row."""
+    with get_db() as db:
+        return db.execute(text("""
+            SELECT 1
+            FROM live_positions
+            WHERE live_strategy_id = :id AND closed_at IS NULL
+            LIMIT 1
+        """), {"id": strategy_id}).fetchone() is not None
+
+
+def clear_confirmed_missing_ledger_state(
+    strategy_id: int, expected_position: int,
+) -> int:
+    """Clear a finalized broker-flat stale state without changing historical P&L.
+
+    This command runs only while the executor is stopped. It clears an uncertainty
+    quarantine as well as the stale runtime field; the subsequent service start
+    loads the repaired state from the database.
+    """
+    with get_db() as db:
+        result = db.execute(text("""
+            UPDATE live_strategies
+            SET current_position = 0,
+                orphan_quarantined_at = NULL,
+                updated_at = NOW()
+            WHERE id = :id
+              AND current_position = :expected_position
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM live_positions
+                  WHERE live_strategy_id = :id AND closed_at IS NULL
+              )
+        """), {
+            "id": strategy_id,
+            "expected_position": expected_position,
+        })
+        return result.rowcount or 0
 
 
 async def flatten_unmatched(account: str, instrument_base: str, confirm: bool) -> int:
@@ -216,6 +304,16 @@ async def main() -> int:
     )
     ap.add_argument("--list", action="store_true", help="List currently quarantined strategies and exit.")
     ap.add_argument("--strategy-id", type=int, help="Strategy id to clear (DB-tracked strategies only).")
+    ap.add_argument(
+        "--repair-missing-ledger",
+        action="store_true",
+        help="Repair a finalized broker-flat stale position with no local ledger while executor is stopped.",
+    )
+    ap.add_argument(
+        "--broker-order-canceled-without-fill",
+        action="store_true",
+        help="Attest that NinjaTrader shows the original entry was canceled without a fill (required for missing-ledger repair).",
+    )
     ap.add_argument("--account", help="Account name for direct flatten of an unmatched/mirror account.")
     ap.add_argument("--instrument", help="Instrument base symbol (e.g. QM, MCL) for --account mode.")
     ap.add_argument("--confirm", action="store_true", help="Actually execute (otherwise dry-run).")
@@ -246,16 +344,40 @@ async def main() -> int:
     if not strat:
         print(f"ERROR: strategy {args.strategy_id} not found", file=sys.stderr)
         return 2
-    if strat["orphan_quarantined_at"] is None:
+    if not args.repair_missing_ledger and strat["orphan_quarantined_at"] is None:
         print(f"strategy {args.strategy_id} is not quarantined (nothing to do)")
         return 0
 
     print(f"Strategy {args.strategy_id}: {strat['winner_name']} on {strat['instrument_id']} "
           f"@ {strat['broker_account']}")
-    print(f"  Quarantined since: {strat['orphan_quarantined_at']}")
     print(f"  DB current_position: {strat['current_position']}")
-    print(f"  Checking broker (CrossTrade) for any open position on this account+instrument...")
 
+    expected_position: int | None = None
+    if args.repair_missing_ledger:
+        try:
+            expected_position = int(strat["current_position"])
+        except (TypeError, ValueError):
+            print("REFUSING TO REPAIR — DB current_position is not an integer.", file=sys.stderr)
+            return 2
+        if expected_position == 0:
+            print("Nothing to repair — DB already records this strategy as flat.")
+            return 0
+        if has_open_position_ledger(args.strategy_id):
+            print("REFUSING TO REPAIR — an open live_positions ledger row exists.")
+            print("Use the normal durable-close path; this command never infers or erases P&L.")
+            return 3
+        executor_stopped, executor_state = executor_is_stopped()
+        if not executor_stopped:
+            print(f"REFUSING TO REPAIR — {executor_state}.", file=sys.stderr)
+            print("Stop ralph-live.service, verify the broker order was canceled without a fill in NinjaTrader, then retry.",
+                  file=sys.stderr)
+            return 3
+        print(f"  Executor state: {executor_state} (safe for an offline state repair).")
+        print("  Mode: missing-ledger state repair (no P&L or order history will be changed).")
+    else:
+        print(f"  Quarantined since: {strat['orphan_quarantined_at']}")
+
+    print("  Checking broker (CrossTrade) for any open position on this account+instrument...")
     open_pos = await broker_position_for(strat["broker_account"], strat["instrument_id"])
     if open_pos:
         print()
@@ -266,6 +388,43 @@ async def main() -> int:
         return 3
 
     print("  Broker confirms FLAT for this account+instrument.")
+    if args.repair_missing_ledger:
+        try:
+            working_order_ids = await broker_working_orders_for(
+                strat["broker_account"], strat["instrument_id"],
+            )
+        except Exception as error:
+            print(f"REFUSING TO REPAIR — could not strictly read CrossTrade working orders: {error}",
+                  file=sys.stderr)
+            return 3
+        if working_order_ids:
+            print("REFUSING TO REPAIR — matching CrossTrade working order(s) remain:")
+            print(f"  {', '.join(working_order_ids)}")
+            print("Cancel or finalize them in NinjaTrader, then verify the account again.")
+            return 3
+        print("  CrossTrade reports no matching working orders.")
+        if not args.confirm:
+            print()
+            print("Dry-run only. After confirming in NinjaTrader that the original entry is")
+            print("canceled without a fill, re-run with --repair-missing-ledger --confirm")
+            print("--broker-order-canceled-without-fill to repair the state before restarting ralph-live.service.")
+            return 0
+        if not args.broker_order_canceled_without_fill:
+            print("REFUSING TO REPAIR — --broker-order-canceled-without-fill is required with --confirm.",
+                  file=sys.stderr)
+            print("CrossTrade REST cannot prove an accepted webhook will never fill; confirm in")
+            print("NinjaTrader that the original order was canceled without an execution first.", file=sys.stderr)
+            return 3
+        updated = clear_confirmed_missing_ledger_state(
+            args.strategy_id, expected_position,
+        )
+        if updated != 1:
+            print("REFUSING TO REPAIR — strategy state changed or an open ledger appeared.")
+            return 4
+        print("Cleared stale current_position and uncertainty quarantine. Order history and P&L ledger were preserved.")
+        print("Restart ralph-live.service now; it will load the repaired state before accepting entries.")
+        return 0
+
     if not args.confirm:
         print()
         print("Dry-run only. Re-run with --confirm to clear the quarantine.")

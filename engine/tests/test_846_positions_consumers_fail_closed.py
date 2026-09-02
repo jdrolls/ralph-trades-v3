@@ -136,6 +136,7 @@ class _PendingHarness:
         self._consecutive_failures = {}
         self._post_session_flatten_failures: dict[int, int] = {}
         self.discarded_ids: list = []
+        self.quarantined_ids: list = []
         # recovery hooks — return False so a genuinely-flat late recheck
         # falls through to the real discard (exercised by the positive test).
         self._entry_only_calls = 0
@@ -155,6 +156,11 @@ class _PendingHarness:
 
     def _mark_order_discarded(self, order_db_id):
         self.discarded_ids.append(order_db_id)
+
+    def _quarantine_unconfirmed_entry(self, strategy, instrument, order_db_id):
+        self.quarantined_ids.append(order_db_id)
+        strategy.orphan_quarantined_at = datetime.utcnow()
+        return True
 
     async def _update_position_prices(self):
         return None
@@ -254,17 +260,23 @@ def test_entry_recheck_degraded_leaves_pending(monkeypatch):
     assert ct.calls == [False, True], "regular read non-strict; the >60s recheck strict"
 
 
-def test_entry_recheck_genuine_flat_still_discards(monkeypatch):
-    """Genuine path preserved: >60s elapsed, first read empty, recheck VALID empty
-    (no nt recovery) → the real V4.1.16 phantom-guard discard still fires."""
+def test_entry_recheck_genuine_flat_quarantines_unresolved_webhook(monkeypatch):
+    """>60s elapsed with no recoverable fill must quarantine, not declare finality.
+
+    Valid-but-eventually-consistent REST snapshots cannot prove the accepted webhook
+    will never fill. The pending record remains the entry gate until an operator
+    confirms terminal broker state or a late fill is reconciled.
+    """
     strategy = _Strategy(session=None)
-    ct = _ScriptedCT([[], []])  # both reads valid-empty → genuinely no position
+    ct = _ScriptedCT([[], []])
     pending = _pending(strategy, placed_seconds_ago=120, order_db_id=999)
     harness = _PendingHarness(ct, pending)
     _run_check(harness, monkeypatch)
 
-    assert harness.discarded_ids == [999], "a genuinely-flat recheck must still discard"
-    assert pending not in harness._pending_orders
+    assert harness.discarded_ids == []
+    assert harness.quarantined_ids == [999]
+    assert pending in harness._pending_orders
+    assert pending["_unconfirmed_entry_quarantined"] is True
     assert ct.calls == [False, True]
 
 

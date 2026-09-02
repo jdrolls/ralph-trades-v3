@@ -313,6 +313,10 @@ def working_orders_with_remaining_qty(ct_orders: list, base_symbol: str) -> list
         except AttributeError:
             continue
         if not o_id:
+            # A matching row on a working-orders endpoint is itself a live-order
+            # signal. Preserve the fail-open contract even when CrossTrade omits
+            # the identifier needed for logging or cancellation.
+            ids.append("<unknown-working-order>")
             continue
         remaining_qty = None
         for key in quantity_keys:

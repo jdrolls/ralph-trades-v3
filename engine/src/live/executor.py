@@ -3566,6 +3566,15 @@ class StrategyExecutor:
         if strategy.current_position != 0:
             return None
 
+        # A webhook acknowledgement is not a broker fill. Keep the durable position
+        # flat until the fill reconciler books it, but suppress another signal while
+        # the first entry's outcome remains unresolved.
+        if any(
+            pending.get("strategy") is strategy
+            for pending in getattr(self, "_pending_orders", [])
+        ):
+            return None
+
         # V4.1.7: Warmup position suppression — if signal replay determined
         # we "should" be in a position, suppress new entries. Check if the
         # simulated position would have exited (TP/SL hit) on recent bars.
@@ -4671,6 +4680,15 @@ class StrategyExecutor:
         for attempt in range(1, 3):
             _order_format_used = None
             if self.broker == "crosstrade":
+                # Persist the entry gate BEFORE the fire-and-forget webhook.
+                # A process crash after an accepted send must restart into a
+                # quarantined seat rather than treat the broker outcome as flat.
+                if not self._quarantine_unconfirmed_entry(strategy, instrument, 0):
+                    log.critical(
+                        "ct_entry_dispatch_blocked_unpersisted_gate: strategy_id=%d instrument=%s",
+                        strategy.id, instrument,
+                    )
+                    return
                 _order_format_used = self._resolve_crosstrade_order_format(strategy)
                 if _order_format_used == "limit" and not self._crosstrade_limit_eligible(
                     tp_ticks, sl_ticks, entry_price, getattr(strategy, "tick_size", None),
@@ -4766,6 +4784,12 @@ class StrategyExecutor:
             # Rebuild a marketable limit bracket from the post-delay quote.
             entry_price = fresh_price
 
+        # A synchronous rejection is terminal at the broker, so it releases the
+        # pre-dispatch outcome gate. Unknown and successful acknowledgements remain
+        # quarantined until actual fill evidence resolves them.
+        if self.broker == "crosstrade" and getattr(result, "status", "") == "Rejected":
+            self._clear_orphan_state(strategy)
+
         # Check for rejection
         if getattr(result, "status", "") == "Rejected":
             instrument = strategy.live_instrument_id or strategy.instrument_id
@@ -4850,9 +4874,9 @@ class StrategyExecutor:
         # created, and a funded Apex account held an unmanaged NQ short for 8 minutes.
         # We do NOT retry (blind resend = double-fill risk). We fall through into the
         # normal pending-order path so the existing fast-poll / 60s CT recheck /
-        # nt_executions recovery ladder reconciles the true outcome and either adopts
-        # the real fill (with the broker fill price + bracket capture) or discards the
-        # order as never-executed.
+        # nt_executions recovery ladder can adopt a real fill with its broker price
+        # and bracket capture. An unresolved outcome stays quarantined; eventual-
+        # consistency reads never declare the broker entry impossible.
         outcome_unknown = getattr(result, "status", "") == "Unknown"
         if outcome_unknown:
             log.critical(
@@ -4870,19 +4894,14 @@ class StrategyExecutor:
                 action_taken="pending_reconcile",
             )
 
-        # Update state
-        if action == "Buy":
-            strategy.current_position += quantity
-        else:
-            strategy.current_position -= quantity
-
+        # A CrossTrade webhook acknowledgement is not a fill confirmation. Persist
+        # dispatch metadata now, but leave current_position flat until the fill
+        # reconciler creates the live_positions row from broker evidence.
         strategy.last_signal_time = datetime.utcnow()
         strategy.last_trade_date = datetime.now(ET).date()
 
-        # V4.1.9: Increment daily entry counter
+        # V4.1.9: Increment daily entry counter.
         strategy.entries_today += 1
-
-        # Persist state to DB
         self._save_strategy_state(strategy)
 
         # Record order in live_orders table.
@@ -4922,6 +4941,7 @@ class StrategyExecutor:
                 "strategy": strategy,
                 "action": action,
                 "quantity": quantity,
+                "_unconfirmed_entry_quarantined": self.broker == "crosstrade",
                 "placed_at": _placed_at,
                 "broker": self.broker,
                 "instrument": instrument,
@@ -4935,6 +4955,16 @@ class StrategyExecutor:
             # T+5, leaving Ralph with no record of the fill.
             if self.broker == "crosstrade":
                 asyncio.create_task(self._fast_poll_after_send(self._pending_orders[-1]))
+        elif self.broker == "crosstrade":
+            # A successful webhook with no durable live_orders row cannot be
+            # reconciled after a restart. Quarantine immediately rather than
+            # accepting another signal against an entry Ralph cannot prove absent.
+            log.critical(
+                "ct_entry_untracked_order_quarantined: strategy_id=%d instrument=%s "
+                "— live_orders persistence failed after webhook acknowledgement",
+                strategy.id, instrument,
+            )
+            self._quarantine_unconfirmed_entry(strategy, instrument, 0)
 
         # Send Telegram notification
         order_status = getattr(result, "status", "Unknown")
@@ -9341,6 +9371,56 @@ class StrategyExecutor:
             )
             self._spawn_orphan_recovery(s, ct_instrument)
 
+    def _quarantine_unconfirmed_entry(
+        self, strategy: LiveStrategy, ct_instrument: str, order_db_id: int,
+    ) -> bool:
+        """Persist the entry gate while a CrossTrade outcome is unresolved.
+
+        Called before the fire-and-forget webhook and retained through the pending
+        reconciliation window. CrossTrade REST and ``nt_executions`` are eventually
+        consistent reads, not a broker-correlated cancellation receipt. This
+        deliberately does not start orphan flatten recovery: Ralph has no confirmed
+        broker position to flatten.
+        """
+        if strategy.orphan_quarantined_at is not None:
+            return True
+
+        from sqlalchemy import text
+
+        now = datetime.utcnow()
+        try:
+            with get_db() as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET orphan_quarantined_at = :ts, updated_at = NOW()
+                        WHERE id = :id AND orphan_quarantined_at IS NULL
+                    """),
+                    {"id": strategy.id, "ts": now},
+                )
+            if getattr(result, "rowcount", 0) != 1:
+                log.warning(
+                    "unconfirmed_entry_quarantine_not_applied: strategy_id=%d order_id=%d "
+                    "— preserving pending order for retry",
+                    strategy.id, order_db_id,
+                )
+                return False
+        except Exception as error:
+            log.critical(
+                "unconfirmed_entry_quarantine_persist_failed: strategy_id=%d order_id=%d error=%s",
+                strategy.id, order_db_id, str(error), exc_info=True,
+            )
+            return False
+
+        strategy.orphan_quarantined_at = now
+        log.critical(
+            "unconfirmed_entry_quarantined: strategy_id=%d instrument=%s order_id=%d "
+            "— entry outcome unresolved; no new entries until broker fill evidence "
+            "or operator-confirmed cancellation clears the quarantine",
+            strategy.id, ct_instrument, order_db_id,
+        )
+        return True
+
     def _quarantine_orphan(self, strategy: LiveStrategy, ct_instrument: str) -> None:
         """V4.1.16: Mark a strategy orphaned after a failed flatten.
 
@@ -11278,13 +11358,7 @@ class StrategyExecutor:
             )
 
     def _mark_order_discarded(self, order_db_id: int) -> None:
-        """V4.1.16: Mark a live_order as discarded after CT confirms no fill within 60s.
-
-        Replaces the old ct_fill_assumed → fake-position path. Status='Discarded'
-        is distinct from 'Rejected' (broker actively rejected) and 'Failed'
-        (Ralph couldn't send) — it means we sent successfully but no broker
-        execution occurred.
-        """
+        """Mark a confirmed non-fill without creating a phantom position row."""
         from sqlalchemy import text
 
         with get_db() as db:
@@ -11445,7 +11519,7 @@ class StrategyExecutor:
             # Avoid duplicate positions (held under the same row-lock).
             existing = db.execute(
                 text("""
-                    SELECT id FROM live_positions
+                    SELECT id, quantity FROM live_positions
                     WHERE live_strategy_id = :sid AND closed_at IS NULL
                     LIMIT 1
                 """),
@@ -11453,24 +11527,53 @@ class StrategyExecutor:
             ).fetchone()
 
             if existing:
-                return  # Position already exists
+                position_quantity = int(existing.quantity)
+            else:
+                db.execute(
+                    text("""
+                        INSERT INTO live_positions
+                        (live_strategy_id, contract_symbol, quantity, avg_entry_price,
+                         entry_v0_mark, opened_at, effective_account)
+                        VALUES (:sid, :sym, :qty, :price, :ev0, NOW(), :effective_account)
+                    """),
+                    {
+                        "sid": strategy.id,
+                        "sym": strategy.contract_symbol or strategy.instrument_id,
+                        "qty": quantity,
+                        "price": fill_price,
+                        "ev0": entry_v0_mark,
+                        "effective_account": strategy.broker_account_name or None,
+                    },
+                )
+                position_quantity = quantity
 
+            # Publish the durable position state in the same transaction as the
+            # ledger row. A webhook acknowledgement never changes this field.
             db.execute(
                 text("""
-                    INSERT INTO live_positions
-                    (live_strategy_id, contract_symbol, quantity, avg_entry_price,
-                     entry_v0_mark, opened_at, effective_account)
-                    VALUES (:sid, :sym, :qty, :price, :ev0, NOW(), :effective_account)
+                    UPDATE live_strategies
+                    SET current_position = :position, updated_at = NOW()
+                    WHERE id = :sid
                 """),
-                {
-                    "sid": strategy.id,
-                    "sym": strategy.contract_symbol or strategy.instrument_id,
-                    "qty": quantity,
-                    "price": fill_price,
-                    "ev0": entry_v0_mark,
-                    "effective_account": strategy.broker_account_name or None,
-                },
+                {"position": position_quantity, "sid": strategy.id},
             )
+
+        # The transaction is committed before the in-memory state becomes non-flat.
+        # A 60-second hot reload may have replaced the object retained by a pending
+        # webhook with a fresh strategy object. Keep the active object in sync so a
+        # late fill is exit-managed in this loop, not after another reload interval.
+        strategy.current_position = position_quantity
+        active_strategy = next(
+            (candidate for candidate in self.strategies if candidate.id == strategy.id),
+            strategy,
+        )
+        active_strategy.current_position = position_quantity
+        if order_info.get("_unconfirmed_entry_quarantined"):
+            # The previously ambiguous webhook is now a managed position. Its
+            # uncertainty quarantine has served its purpose and must not strand
+            # the seat after this real position later closes.
+            self._clear_orphan_state(active_strategy)
+            strategy.orphan_quarantined_at = active_strategy.orphan_quarantined_at
 
         # #521: the walk won the advisory lock and disabled the seat before we booked the
         # (real) fill. The position IS recorded above; surface it loudly so the operator
@@ -12904,16 +13007,16 @@ class StrategyExecutor:
                                 self._consecutive_failures[strategy.id] = 0
                                 resolved.append(pending)
                             else:
-                                # V4.1.16 phantom-position guard preserved:
-                                # nt_executions has NO entry row → CT acked
-                                # but NT silently refused (April 22 episode).
-                                # Real discard — no broker fill, no phantom row.
-                                log.info(
-                                    "ct_fill_discarded: strategy_id=%d instrument=%s — no CT position after 60s",
-                                    strategy.id, instrument,
-                                )
-                                self._mark_order_discarded(pending["order_db_id"])
-                                resolved.append(pending)
+                                # No combination of eventually-consistent CrossTrade
+                                # snapshots and NT execution polling proves that an
+                                # accepted webhook can no longer fill. Preserve the
+                                # pending order and quarantine the seat rather than
+                                # freeing it into a possible delayed broker entry.
+                                if not pending.get("_unconfirmed_entry_quarantined"):
+                                    if self._quarantine_unconfirmed_entry(
+                                        strategy, instrument, pending["order_db_id"],
+                                    ):
+                                        pending["_unconfirmed_entry_quarantined"] = True
 
         for p in resolved:
             if p in self._pending_orders:
@@ -13858,8 +13961,8 @@ class StrategyExecutor:
         self._stamp_position_close_reason(strategy, exit_kind, pos_id=pos.id)
 
         # Issue #975: a follower can partially fill a source-position exit after
-        # the source has already closed. Check at T+5/T+15 without changing the
-        # default alert-only (no auto-flatten) divergence behavior.
+        # the source has already closed. Check at T+5/T+15 through the tracked
+        # divergence workflow, which owns its alert and guarded remediation paths.
         self._schedule_post_close_follower_check(strategy)
 
         # #564: loud alarm + best-effort suspect MARK, AFTER the critical close
