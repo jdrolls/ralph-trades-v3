@@ -74,6 +74,7 @@ class _ScriptedCT:
     def __init__(self, outcomes, flatten_result=True):
         self.outcomes = list(outcomes)
         self.calls: list[bool] = []
+        self.order_calls: list[bool] = []
         self.flatten_calls: list[tuple[str, str]] = []
         # Real CrossTradeTrader.flatten_position returns True on success / False on
         # failure (#906). Default True mirrors the success path the executor's
@@ -88,6 +89,10 @@ class _ScriptedCT:
                 raise _DegradedError("malformed /positions response (test)")
             return []
         return out
+
+    async def get_orders(self, account=None, raise_on_degraded=False):
+        self.order_calls.append(raise_on_degraded)
+        return []
 
     async def flatten_position(self, account, instrument):
         self.flatten_calls.append((account, instrument))
@@ -153,8 +158,10 @@ class _PendingHarness:
         self._entry_only_calls += 1
         return False
 
-    def _mark_order_discarded(self, order_db_id):
-        self.discarded_ids.append(order_db_id)
+    def _discard_unfilled_order_and_repair_position(self, pending):
+        self.discarded_ids.append(pending["order_db_id"])
+        pending["strategy"].current_position = 0
+        return True
 
     async def _update_position_prices(self):
         return None
@@ -171,6 +178,7 @@ def _pending(strategy, *, placed_seconds_ago=1, order_db_id=777, instrument="MES
         "order_db_id": order_db_id,
         "quantity": 1,
         "action": "buy",
+        "optimistic_position": strategy.current_position,
         "placed_at": datetime.utcnow() - timedelta(seconds=placed_seconds_ago),
     }
 
@@ -265,7 +273,8 @@ def test_entry_recheck_genuine_flat_still_discards(monkeypatch):
 
     assert harness.discarded_ids == [999], "a genuinely-flat recheck must still discard"
     assert pending not in harness._pending_orders
-    assert ct.calls == [False, True]
+    assert ct.calls == [False, True, True]
+    assert ct.order_calls == [True]
 
 
 def test_entry_recheck_late_real_position_books(monkeypatch):

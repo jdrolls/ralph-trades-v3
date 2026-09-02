@@ -133,6 +133,43 @@ def clear_in_db(strategy_id: int) -> tuple[int, int]:
         return (ls_res.rowcount or 0, lp_res.rowcount or 0)
 
 
+def has_open_position_ledger(strategy_id: int) -> bool:
+    """Return whether the strategy has an open local position ledger row."""
+    with get_db() as db:
+        return db.execute(text("""
+            SELECT 1
+            FROM live_positions
+            WHERE live_strategy_id = :id AND closed_at IS NULL
+            LIMIT 1
+        """), {"id": strategy_id}).fetchone() is not None
+
+
+def clear_confirmed_missing_ledger_state(
+    strategy_id: int, expected_position: int,
+) -> int:
+    """Clear a broker-flat stale state without creating or closing a ledger row.
+
+    The operator must have confirmed that no real round trip needs P&L recovery.
+    The conditional update refuses a concurrent state change or any open ledger.
+    """
+    with get_db() as db:
+        result = db.execute(text("""
+            UPDATE live_strategies
+            SET current_position = 0, updated_at = NOW()
+            WHERE id = :id
+              AND current_position = :expected_position
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM live_positions
+                  WHERE live_strategy_id = :id AND closed_at IS NULL
+              )
+        """), {
+            "id": strategy_id,
+            "expected_position": expected_position,
+        })
+        return result.rowcount or 0
+
+
 async def flatten_unmatched(account: str, instrument_base: str, confirm: bool) -> int:
     """Flatten a position on any CrossTrade account, bypassing DB strategy lookup.
 
@@ -216,6 +253,11 @@ async def main() -> int:
     )
     ap.add_argument("--list", action="store_true", help="List currently quarantined strategies and exit.")
     ap.add_argument("--strategy-id", type=int, help="Strategy id to clear (DB-tracked strategies only).")
+    ap.add_argument(
+        "--repair-missing-ledger",
+        action="store_true",
+        help="Clear an operator-confirmed broker-flat stale position with no local ledger.",
+    )
     ap.add_argument("--account", help="Account name for direct flatten of an unmatched/mirror account.")
     ap.add_argument("--instrument", help="Instrument base symbol (e.g. QM, MCL) for --account mode.")
     ap.add_argument("--confirm", action="store_true", help="Actually execute (otherwise dry-run).")
@@ -246,16 +288,33 @@ async def main() -> int:
     if not strat:
         print(f"ERROR: strategy {args.strategy_id} not found", file=sys.stderr)
         return 2
-    if strat["orphan_quarantined_at"] is None:
+    if not args.repair_missing_ledger and strat["orphan_quarantined_at"] is None:
         print(f"strategy {args.strategy_id} is not quarantined (nothing to do)")
         return 0
 
     print(f"Strategy {args.strategy_id}: {strat['winner_name']} on {strat['instrument_id']} "
           f"@ {strat['broker_account']}")
-    print(f"  Quarantined since: {strat['orphan_quarantined_at']}")
     print(f"  DB current_position: {strat['current_position']}")
-    print(f"  Checking broker (CrossTrade) for any open position on this account+instrument...")
 
+    expected_position: int | None = None
+    if args.repair_missing_ledger:
+        try:
+            expected_position = int(strat["current_position"])
+        except (TypeError, ValueError):
+            print("REFUSING TO REPAIR — DB current_position is not an integer.", file=sys.stderr)
+            return 2
+        if expected_position == 0:
+            print("Nothing to repair — DB already records this strategy as flat.")
+            return 0
+        if has_open_position_ledger(args.strategy_id):
+            print("REFUSING TO REPAIR — an open live_positions ledger row exists.")
+            print("Use the normal durable-close path; this command never infers or erases P&L.")
+            return 3
+        print("  Mode: missing-ledger state repair (no P&L or order history will be changed).")
+    else:
+        print(f"  Quarantined since: {strat['orphan_quarantined_at']}")
+
+    print("  Checking broker (CrossTrade) for any open position on this account+instrument...")
     open_pos = await broker_position_for(strat["broker_account"], strat["instrument_id"])
     if open_pos:
         print()
@@ -266,6 +325,22 @@ async def main() -> int:
         return 3
 
     print("  Broker confirms FLAT for this account+instrument.")
+    if args.repair_missing_ledger:
+        if not args.confirm:
+            print()
+            print("Dry-run only. After reviewing the order/execution evidence, re-run with")
+            print("--repair-missing-ledger --confirm to clear only current_position.")
+            return 0
+        updated = clear_confirmed_missing_ledger_state(
+            args.strategy_id, expected_position,
+        )
+        if updated != 1:
+            print("REFUSING TO REPAIR — strategy state changed or an open ledger appeared.")
+            return 4
+        print("Cleared stale current_position. Order history and P&L ledger were preserved.")
+        print("The executor will pick up the change on its next strategy reload (within ~60s).")
+        return 0
+
     if not args.confirm:
         print()
         print("Dry-run only. Re-run with --confirm to clear the quarantine.")

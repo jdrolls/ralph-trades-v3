@@ -4922,6 +4922,7 @@ class StrategyExecutor:
                 "strategy": strategy,
                 "action": action,
                 "quantity": quantity,
+                "optimistic_position": strategy.current_position,
                 "placed_at": _placed_at,
                 "broker": self.broker,
                 "instrument": instrument,
@@ -11277,26 +11278,99 @@ class StrategyExecutor:
                 {"id": order_db_id, "status": status},
             )
 
-    def _mark_order_discarded(self, order_db_id: int) -> None:
-        """V4.1.16: Mark a live_order as discarded after CT confirms no fill within 60s.
+    def _discard_unfilled_order_and_repair_position(self, pending: dict) -> bool:
+        """Atomically discard a proven-unfilled entry and clear its optimistic state.
 
-        Replaces the old ct_fill_assumed → fake-position path. Status='Discarded'
-        is distinct from 'Rejected' (broker actively rejected) and 'Failed'
-        (Ralph couldn't send) — it means we sent successfully but no broker
-        execution occurred.
+        The caller has already completed strict CrossTrade position and working-order
+        checks plus both ``nt_executions`` recovery paths.  The paired conditional
+        updates keep a late fill, a booked position, or a concurrent state change
+        from freeing the seat.
         """
         from sqlalchemy import text
 
-        with get_db() as db:
-            db.execute(
-                text("""
-                    UPDATE live_orders
-                    SET status = 'Discarded',
-                        error_message = COALESCE(error_message, 'no_ct_fill_within_60s')
-                    WHERE id = :id AND status NOT IN ('Filled', 'Rejected')
-                """),
-                {"id": order_db_id},
+        strategy = pending["strategy"]
+        order_db_id = pending.get("order_db_id")
+        expected_position = pending.get("optimistic_position")
+        if not order_db_id or expected_position is None:
+            log.critical(
+                "ct_fill_discard_repair_missing_context: strategy_id=%d order_id=%r "
+                "expected_position=%r — preserving retryable state",
+                strategy.id, order_db_id, expected_position,
             )
+            return False
+
+        try:
+            expected_position = int(expected_position)
+        except (TypeError, ValueError):
+            log.critical(
+                "ct_fill_discard_repair_invalid_position: strategy_id=%d order_id=%d "
+                "expected_position=%r — preserving retryable state",
+                strategy.id, order_db_id, expected_position,
+            )
+            return False
+
+        position_repaired = False
+        try:
+            with get_db() as db:
+                # Lock/update the order before its owning strategy, matching the
+                # pending-order recovery path's lock order on every retry.
+                order_result = db.execute(
+                    text("""
+                        UPDATE live_orders
+                        SET status = 'Discarded',
+                            error_message = COALESCE(error_message, 'no_ct_fill_within_60s')
+                        WHERE id = :order_id
+                          AND status NOT IN ('Filled', 'Rejected', 'Discarded')
+                    """),
+                    {"order_id": order_db_id},
+                )
+                if getattr(order_result, "rowcount", 0) != 1:
+                    raise RuntimeError("discarded-order update affected zero rows")
+
+                strategy_result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET current_position = 0, updated_at = NOW()
+                        WHERE id = :strategy_id
+                          AND current_position = :expected_position
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM live_positions
+                              WHERE live_strategy_id = :strategy_id
+                                AND closed_at IS NULL
+                          )
+                    """),
+                    {
+                        "strategy_id": strategy.id,
+                        "expected_position": expected_position,
+                    },
+                )
+                position_repaired = getattr(strategy_result, "rowcount", 0) == 1
+        except Exception as repair_error:
+            log.error(
+                "ct_fill_discard_repair_rolled_back: strategy_id=%d order_id=%d error=%s "
+                "— preserving retryable state",
+                strategy.id, order_db_id, str(repair_error), exc_info=True,
+            )
+            return False
+
+        # Reaching this point means the order discard committed. Only publish flat
+        # runtime state when its optimistic value is still the durable strategy
+        # value; a different current position belongs to another state transition.
+        if position_repaired:
+            strategy.current_position = 0
+            log.warning(
+                "ct_fill_discarded_state_repaired: strategy_id=%d order_id=%d "
+                "optimistic_position=%d — broker, order, and execution checks confirmed no fill",
+                strategy.id, order_db_id, expected_position,
+            )
+        else:
+            log.warning(
+                "ct_fill_discarded_position_changed: strategy_id=%d order_id=%d "
+                "expected_position=%d runtime_position=%d — order resolved without clearing newer state",
+                strategy.id, order_db_id, expected_position, strategy.current_position,
+            )
+        return True
 
     def _record_fill(self, order_db_id: int, price: float, quantity: int) -> None:
         """Record a fill in the live_fills table."""
@@ -12635,6 +12709,12 @@ class StrategyExecutor:
         # Check pending orders — did entries fill?
         resolved = []
         for pending in self._pending_orders:
+            # If a later pending-order iteration raised after this entry's
+            # discard transaction committed, defer cleanup to this tick instead
+            # of retrying an already-Discarded row forever.
+            if pending.get("_discard_committed"):
+                resolved.append(pending)
+                continue
             strategy = pending["strategy"]
             if not strategy:
                 resolved.append(pending)
@@ -12904,16 +12984,91 @@ class StrategyExecutor:
                                 self._consecutive_failures[strategy.id] = 0
                                 resolved.append(pending)
                             else:
-                                # V4.1.16 phantom-position guard preserved:
-                                # nt_executions has NO entry row → CT acked
-                                # but NT silently refused (April 22 episode).
-                                # Real discard — no broker fill, no phantom row.
+                                # A successful CrossTrade webhook may leave a DAY
+                                # entry order working after 60 seconds. A flat
+                                # positions read does not prove that it cannot fill
+                                # later, so /orders must also strictly confirm no
+                                # remaining order before Ralph frees this seat.
+                                try:
+                                    ct_orders = await self.ct_trader.get_orders(
+                                        strategy.broker_account_name,
+                                        raise_on_degraded=True,
+                                    )
+                                except Exception as order_error:
+                                    log.warning(
+                                        "ct_fill_discard_orders_unreadable: strategy_id=%d "
+                                        "instrument=%s error=%s — retaining pending order",
+                                        strategy.id, instrument, str(order_error),
+                                    )
+                                    continue
+                                working_order_ids = working_orders_with_remaining_qty(
+                                    ct_orders, base_symbol,
+                                )
+                                if working_order_ids:
+                                    log.warning(
+                                        "ct_fill_discard_working_order_present: strategy_id=%d "
+                                        "instrument=%s orders=%s — retaining pending order",
+                                        strategy.id, instrument, working_order_ids,
+                                    )
+                                    continue
+
+                                # The orders response can race a just-filled entry.
+                                # Reconfirm positions after the terminal-order read,
+                                # then rerun execution recovery so a rapid entry/exit
+                                # has one final chance to arrive before discard.
+                                await asyncio.sleep(0.5)
+                                try:
+                                    final_ct_positions = await self.ct_trader.get_positions(
+                                        strategy.broker_account_name,
+                                        raise_on_degraded=True,
+                                    )
+                                except Exception as final_position_error:
+                                    log.warning(
+                                        "ct_fill_discard_final_position_unreadable: strategy_id=%d "
+                                        "instrument=%s error=%s — retaining pending order",
+                                        strategy.id, instrument, str(final_position_error),
+                                    )
+                                    continue
+                                final_position_open = any(
+                                    p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
+                                    or base_symbol.startswith(
+                                        p.instrument.replace(" ", "").split(" ")[0]
+                                    )
+                                    for p in final_ct_positions
+                                )
+                                if final_position_open:
+                                    log.info(
+                                        "ct_fill_discard_retracted_final_position: strategy_id=%d "
+                                        "instrument=%s — retaining pending order",
+                                        strategy.id, instrument,
+                                    )
+                                    continue
+                                if self._try_nt_execution_recovery(pending):
+                                    self._consecutive_failures[strategy.id] = 0
+                                    resolved.append(pending)
+                                    continue
+                                if self._try_nt_entry_only_recovery(pending):
+                                    self._consecutive_failures[strategy.id] = 0
+                                    resolved.append(pending)
+                                    continue
+
+                                # V4.1.16 phantom-position guard: CT is flat, no
+                                # source execution is recoverable, and no broker
+                                # entry remains working. Discard without creating a
+                                # phantom position row.
                                 log.info(
-                                    "ct_fill_discarded: strategy_id=%d instrument=%s — no CT position after 60s",
+                                    "ct_fill_discarded: strategy_id=%d instrument=%s — no fill after 60s",
                                     strategy.id, instrument,
                                 )
-                                self._mark_order_discarded(pending["order_db_id"])
-                                resolved.append(pending)
+                                if self._discard_unfilled_order_and_repair_position(pending):
+                                    pending["_discard_committed"] = True
+                                    resolved.append(pending)
+                                else:
+                                    log.error(
+                                        "ct_fill_discard_repair_deferred: strategy_id=%d "
+                                        "order_id=%d — retaining pending order for retry",
+                                        strategy.id, pending["order_db_id"],
+                                    )
 
         for p in resolved:
             if p in self._pending_orders:
@@ -13858,8 +14013,8 @@ class StrategyExecutor:
         self._stamp_position_close_reason(strategy, exit_kind, pos_id=pos.id)
 
         # Issue #975: a follower can partially fill a source-position exit after
-        # the source has already closed. Check at T+5/T+15 without changing the
-        # default alert-only (no auto-flatten) divergence behavior.
+        # the source has already closed. Check at T+5/T+15 through the tracked
+        # divergence workflow, which owns its alert and guarded remediation paths.
         self._schedule_post_close_follower_check(strategy)
 
         # #564: loud alarm + best-effort suspect MARK, AFTER the critical close
