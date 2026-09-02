@@ -3566,6 +3566,15 @@ class StrategyExecutor:
         if strategy.current_position != 0:
             return None
 
+        # A webhook acknowledgement is not a broker fill. Keep the durable position
+        # flat until the fill reconciler books it, but suppress another signal while
+        # the first entry's outcome remains unresolved.
+        if any(
+            pending.get("strategy") is strategy
+            for pending in getattr(self, "_pending_orders", [])
+        ):
+            return None
+
         # V4.1.7: Warmup position suppression — if signal replay determined
         # we "should" be in a position, suppress new entries. Check if the
         # simulated position would have exited (TP/SL hit) on recent bars.
@@ -4671,6 +4680,15 @@ class StrategyExecutor:
         for attempt in range(1, 3):
             _order_format_used = None
             if self.broker == "crosstrade":
+                # Persist the entry gate BEFORE the fire-and-forget webhook.
+                # A process crash after an accepted send must restart into a
+                # quarantined seat rather than treat the broker outcome as flat.
+                if not self._quarantine_unconfirmed_entry(strategy, instrument, 0):
+                    log.critical(
+                        "ct_entry_dispatch_blocked_unpersisted_gate: strategy_id=%d instrument=%s",
+                        strategy.id, instrument,
+                    )
+                    return
                 _order_format_used = self._resolve_crosstrade_order_format(strategy)
                 if _order_format_used == "limit" and not self._crosstrade_limit_eligible(
                     tp_ticks, sl_ticks, entry_price, getattr(strategy, "tick_size", None),
@@ -4766,6 +4784,12 @@ class StrategyExecutor:
             # Rebuild a marketable limit bracket from the post-delay quote.
             entry_price = fresh_price
 
+        # A synchronous rejection is terminal at the broker, so it releases the
+        # pre-dispatch outcome gate. Unknown and successful acknowledgements remain
+        # quarantined until actual fill evidence resolves them.
+        if self.broker == "crosstrade" and getattr(result, "status", "") == "Rejected":
+            self._clear_orphan_state(strategy)
+
         # Check for rejection
         if getattr(result, "status", "") == "Rejected":
             instrument = strategy.live_instrument_id or strategy.instrument_id
@@ -4850,9 +4874,9 @@ class StrategyExecutor:
         # created, and a funded Apex account held an unmanaged NQ short for 8 minutes.
         # We do NOT retry (blind resend = double-fill risk). We fall through into the
         # normal pending-order path so the existing fast-poll / 60s CT recheck /
-        # nt_executions recovery ladder reconciles the true outcome and either adopts
-        # the real fill (with the broker fill price + bracket capture) or discards the
-        # order as never-executed.
+        # nt_executions recovery ladder can adopt a real fill with its broker price
+        # and bracket capture. An unresolved outcome stays quarantined; eventual-
+        # consistency reads never declare the broker entry impossible.
         outcome_unknown = getattr(result, "status", "") == "Unknown"
         if outcome_unknown:
             log.critical(
@@ -4870,19 +4894,14 @@ class StrategyExecutor:
                 action_taken="pending_reconcile",
             )
 
-        # Update state
-        if action == "Buy":
-            strategy.current_position += quantity
-        else:
-            strategy.current_position -= quantity
-
+        # A CrossTrade webhook acknowledgement is not a fill confirmation. Persist
+        # dispatch metadata now, but leave current_position flat until the fill
+        # reconciler creates the live_positions row from broker evidence.
         strategy.last_signal_time = datetime.utcnow()
         strategy.last_trade_date = datetime.now(ET).date()
 
-        # V4.1.9: Increment daily entry counter
+        # V4.1.9: Increment daily entry counter.
         strategy.entries_today += 1
-
-        # Persist state to DB
         self._save_strategy_state(strategy)
 
         # Record order in live_orders table.
@@ -4922,7 +4941,7 @@ class StrategyExecutor:
                 "strategy": strategy,
                 "action": action,
                 "quantity": quantity,
-                "optimistic_position": strategy.current_position,
+                "_unconfirmed_entry_quarantined": self.broker == "crosstrade",
                 "placed_at": _placed_at,
                 "broker": self.broker,
                 "instrument": instrument,
@@ -4936,6 +4955,16 @@ class StrategyExecutor:
             # T+5, leaving Ralph with no record of the fill.
             if self.broker == "crosstrade":
                 asyncio.create_task(self._fast_poll_after_send(self._pending_orders[-1]))
+        elif self.broker == "crosstrade":
+            # A successful webhook with no durable live_orders row cannot be
+            # reconciled after a restart. Quarantine immediately rather than
+            # accepting another signal against an entry Ralph cannot prove absent.
+            log.critical(
+                "ct_entry_untracked_order_quarantined: strategy_id=%d instrument=%s "
+                "— live_orders persistence failed after webhook acknowledgement",
+                strategy.id, instrument,
+            )
+            self._quarantine_unconfirmed_entry(strategy, instrument, 0)
 
         # Send Telegram notification
         order_status = getattr(result, "status", "Unknown")
@@ -9342,6 +9371,56 @@ class StrategyExecutor:
             )
             self._spawn_orphan_recovery(s, ct_instrument)
 
+    def _quarantine_unconfirmed_entry(
+        self, strategy: LiveStrategy, ct_instrument: str, order_db_id: int,
+    ) -> bool:
+        """Persist the entry gate while a CrossTrade outcome is unresolved.
+
+        Called before the fire-and-forget webhook and retained through the pending
+        reconciliation window. CrossTrade REST and ``nt_executions`` are eventually
+        consistent reads, not a broker-correlated cancellation receipt. This
+        deliberately does not start orphan flatten recovery: Ralph has no confirmed
+        broker position to flatten.
+        """
+        if strategy.orphan_quarantined_at is not None:
+            return True
+
+        from sqlalchemy import text
+
+        now = datetime.utcnow()
+        try:
+            with get_db() as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET orphan_quarantined_at = :ts, updated_at = NOW()
+                        WHERE id = :id AND orphan_quarantined_at IS NULL
+                    """),
+                    {"id": strategy.id, "ts": now},
+                )
+            if getattr(result, "rowcount", 0) != 1:
+                log.warning(
+                    "unconfirmed_entry_quarantine_not_applied: strategy_id=%d order_id=%d "
+                    "— preserving pending order for retry",
+                    strategy.id, order_db_id,
+                )
+                return False
+        except Exception as error:
+            log.critical(
+                "unconfirmed_entry_quarantine_persist_failed: strategy_id=%d order_id=%d error=%s",
+                strategy.id, order_db_id, str(error), exc_info=True,
+            )
+            return False
+
+        strategy.orphan_quarantined_at = now
+        log.critical(
+            "unconfirmed_entry_quarantined: strategy_id=%d instrument=%s order_id=%d "
+            "— entry outcome unresolved; no new entries until broker fill evidence "
+            "or operator-confirmed cancellation clears the quarantine",
+            strategy.id, ct_instrument, order_db_id,
+        )
+        return True
+
     def _quarantine_orphan(self, strategy: LiveStrategy, ct_instrument: str) -> None:
         """V4.1.16: Mark a strategy orphaned after a failed flatten.
 
@@ -11278,99 +11357,20 @@ class StrategyExecutor:
                 {"id": order_db_id, "status": status},
             )
 
-    def _discard_unfilled_order_and_repair_position(self, pending: dict) -> bool:
-        """Atomically discard a proven-unfilled entry and clear its optimistic state.
-
-        The caller has already completed strict CrossTrade position and working-order
-        checks plus both ``nt_executions`` recovery paths.  The paired conditional
-        updates keep a late fill, a booked position, or a concurrent state change
-        from freeing the seat.
-        """
+    def _mark_order_discarded(self, order_db_id: int) -> None:
+        """Mark a confirmed non-fill without creating a phantom position row."""
         from sqlalchemy import text
 
-        strategy = pending["strategy"]
-        order_db_id = pending.get("order_db_id")
-        expected_position = pending.get("optimistic_position")
-        if not order_db_id or expected_position is None:
-            log.critical(
-                "ct_fill_discard_repair_missing_context: strategy_id=%d order_id=%r "
-                "expected_position=%r — preserving retryable state",
-                strategy.id, order_db_id, expected_position,
+        with get_db() as db:
+            db.execute(
+                text("""
+                    UPDATE live_orders
+                    SET status = 'Discarded',
+                        error_message = COALESCE(error_message, 'no_ct_fill_within_60s')
+                    WHERE id = :id AND status NOT IN ('Filled', 'Rejected')
+                """),
+                {"id": order_db_id},
             )
-            return False
-
-        try:
-            expected_position = int(expected_position)
-        except (TypeError, ValueError):
-            log.critical(
-                "ct_fill_discard_repair_invalid_position: strategy_id=%d order_id=%d "
-                "expected_position=%r — preserving retryable state",
-                strategy.id, order_db_id, expected_position,
-            )
-            return False
-
-        position_repaired = False
-        try:
-            with get_db() as db:
-                # Lock/update the order before its owning strategy, matching the
-                # pending-order recovery path's lock order on every retry.
-                order_result = db.execute(
-                    text("""
-                        UPDATE live_orders
-                        SET status = 'Discarded',
-                            error_message = COALESCE(error_message, 'no_ct_fill_within_60s')
-                        WHERE id = :order_id
-                          AND status NOT IN ('Filled', 'Rejected', 'Discarded')
-                    """),
-                    {"order_id": order_db_id},
-                )
-                if getattr(order_result, "rowcount", 0) != 1:
-                    raise RuntimeError("discarded-order update affected zero rows")
-
-                strategy_result = db.execute(
-                    text("""
-                        UPDATE live_strategies
-                        SET current_position = 0, updated_at = NOW()
-                        WHERE id = :strategy_id
-                          AND current_position = :expected_position
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM live_positions
-                              WHERE live_strategy_id = :strategy_id
-                                AND closed_at IS NULL
-                          )
-                    """),
-                    {
-                        "strategy_id": strategy.id,
-                        "expected_position": expected_position,
-                    },
-                )
-                position_repaired = getattr(strategy_result, "rowcount", 0) == 1
-        except Exception as repair_error:
-            log.error(
-                "ct_fill_discard_repair_rolled_back: strategy_id=%d order_id=%d error=%s "
-                "— preserving retryable state",
-                strategy.id, order_db_id, str(repair_error), exc_info=True,
-            )
-            return False
-
-        # Reaching this point means the order discard committed. Only publish flat
-        # runtime state when its optimistic value is still the durable strategy
-        # value; a different current position belongs to another state transition.
-        if position_repaired:
-            strategy.current_position = 0
-            log.warning(
-                "ct_fill_discarded_state_repaired: strategy_id=%d order_id=%d "
-                "optimistic_position=%d — broker, order, and execution checks confirmed no fill",
-                strategy.id, order_db_id, expected_position,
-            )
-        else:
-            log.warning(
-                "ct_fill_discarded_position_changed: strategy_id=%d order_id=%d "
-                "expected_position=%d runtime_position=%d — order resolved without clearing newer state",
-                strategy.id, order_db_id, expected_position, strategy.current_position,
-            )
-        return True
 
     def _record_fill(self, order_db_id: int, price: float, quantity: int) -> None:
         """Record a fill in the live_fills table."""
@@ -11519,7 +11519,7 @@ class StrategyExecutor:
             # Avoid duplicate positions (held under the same row-lock).
             existing = db.execute(
                 text("""
-                    SELECT id FROM live_positions
+                    SELECT id, quantity FROM live_positions
                     WHERE live_strategy_id = :sid AND closed_at IS NULL
                     LIMIT 1
                 """),
@@ -11527,24 +11527,53 @@ class StrategyExecutor:
             ).fetchone()
 
             if existing:
-                return  # Position already exists
+                position_quantity = int(existing.quantity)
+            else:
+                db.execute(
+                    text("""
+                        INSERT INTO live_positions
+                        (live_strategy_id, contract_symbol, quantity, avg_entry_price,
+                         entry_v0_mark, opened_at, effective_account)
+                        VALUES (:sid, :sym, :qty, :price, :ev0, NOW(), :effective_account)
+                    """),
+                    {
+                        "sid": strategy.id,
+                        "sym": strategy.contract_symbol or strategy.instrument_id,
+                        "qty": quantity,
+                        "price": fill_price,
+                        "ev0": entry_v0_mark,
+                        "effective_account": strategy.broker_account_name or None,
+                    },
+                )
+                position_quantity = quantity
 
+            # Publish the durable position state in the same transaction as the
+            # ledger row. A webhook acknowledgement never changes this field.
             db.execute(
                 text("""
-                    INSERT INTO live_positions
-                    (live_strategy_id, contract_symbol, quantity, avg_entry_price,
-                     entry_v0_mark, opened_at, effective_account)
-                    VALUES (:sid, :sym, :qty, :price, :ev0, NOW(), :effective_account)
+                    UPDATE live_strategies
+                    SET current_position = :position, updated_at = NOW()
+                    WHERE id = :sid
                 """),
-                {
-                    "sid": strategy.id,
-                    "sym": strategy.contract_symbol or strategy.instrument_id,
-                    "qty": quantity,
-                    "price": fill_price,
-                    "ev0": entry_v0_mark,
-                    "effective_account": strategy.broker_account_name or None,
-                },
+                {"position": position_quantity, "sid": strategy.id},
             )
+
+        # The transaction is committed before the in-memory state becomes non-flat.
+        # A 60-second hot reload may have replaced the object retained by a pending
+        # webhook with a fresh strategy object. Keep the active object in sync so a
+        # late fill is exit-managed in this loop, not after another reload interval.
+        strategy.current_position = position_quantity
+        active_strategy = next(
+            (candidate for candidate in self.strategies if candidate.id == strategy.id),
+            strategy,
+        )
+        active_strategy.current_position = position_quantity
+        if order_info.get("_unconfirmed_entry_quarantined"):
+            # The previously ambiguous webhook is now a managed position. Its
+            # uncertainty quarantine has served its purpose and must not strand
+            # the seat after this real position later closes.
+            self._clear_orphan_state(active_strategy)
+            strategy.orphan_quarantined_at = active_strategy.orphan_quarantined_at
 
         # #521: the walk won the advisory lock and disabled the seat before we booked the
         # (real) fill. The position IS recorded above; surface it loudly so the operator
@@ -12709,12 +12738,6 @@ class StrategyExecutor:
         # Check pending orders — did entries fill?
         resolved = []
         for pending in self._pending_orders:
-            # If a later pending-order iteration raised after this entry's
-            # discard transaction committed, defer cleanup to this tick instead
-            # of retrying an already-Discarded row forever.
-            if pending.get("_discard_committed"):
-                resolved.append(pending)
-                continue
             strategy = pending["strategy"]
             if not strategy:
                 resolved.append(pending)
@@ -12984,91 +13007,16 @@ class StrategyExecutor:
                                 self._consecutive_failures[strategy.id] = 0
                                 resolved.append(pending)
                             else:
-                                # A successful CrossTrade webhook may leave a DAY
-                                # entry order working after 60 seconds. A flat
-                                # positions read does not prove that it cannot fill
-                                # later, so /orders must also strictly confirm no
-                                # remaining order before Ralph frees this seat.
-                                try:
-                                    ct_orders = await self.ct_trader.get_orders(
-                                        strategy.broker_account_name,
-                                        raise_on_degraded=True,
-                                    )
-                                except Exception as order_error:
-                                    log.warning(
-                                        "ct_fill_discard_orders_unreadable: strategy_id=%d "
-                                        "instrument=%s error=%s — retaining pending order",
-                                        strategy.id, instrument, str(order_error),
-                                    )
-                                    continue
-                                working_order_ids = working_orders_with_remaining_qty(
-                                    ct_orders, base_symbol,
-                                )
-                                if working_order_ids:
-                                    log.warning(
-                                        "ct_fill_discard_working_order_present: strategy_id=%d "
-                                        "instrument=%s orders=%s — retaining pending order",
-                                        strategy.id, instrument, working_order_ids,
-                                    )
-                                    continue
-
-                                # The orders response can race a just-filled entry.
-                                # Reconfirm positions after the terminal-order read,
-                                # then rerun execution recovery so a rapid entry/exit
-                                # has one final chance to arrive before discard.
-                                await asyncio.sleep(0.5)
-                                try:
-                                    final_ct_positions = await self.ct_trader.get_positions(
-                                        strategy.broker_account_name,
-                                        raise_on_degraded=True,
-                                    )
-                                except Exception as final_position_error:
-                                    log.warning(
-                                        "ct_fill_discard_final_position_unreadable: strategy_id=%d "
-                                        "instrument=%s error=%s — retaining pending order",
-                                        strategy.id, instrument, str(final_position_error),
-                                    )
-                                    continue
-                                final_position_open = any(
-                                    p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
-                                    or base_symbol.startswith(
-                                        p.instrument.replace(" ", "").split(" ")[0]
-                                    )
-                                    for p in final_ct_positions
-                                )
-                                if final_position_open:
-                                    log.info(
-                                        "ct_fill_discard_retracted_final_position: strategy_id=%d "
-                                        "instrument=%s — retaining pending order",
-                                        strategy.id, instrument,
-                                    )
-                                    continue
-                                if self._try_nt_execution_recovery(pending):
-                                    self._consecutive_failures[strategy.id] = 0
-                                    resolved.append(pending)
-                                    continue
-                                if self._try_nt_entry_only_recovery(pending):
-                                    self._consecutive_failures[strategy.id] = 0
-                                    resolved.append(pending)
-                                    continue
-
-                                # V4.1.16 phantom-position guard: CT is flat, no
-                                # source execution is recoverable, and no broker
-                                # entry remains working. Discard without creating a
-                                # phantom position row.
-                                log.info(
-                                    "ct_fill_discarded: strategy_id=%d instrument=%s — no fill after 60s",
-                                    strategy.id, instrument,
-                                )
-                                if self._discard_unfilled_order_and_repair_position(pending):
-                                    pending["_discard_committed"] = True
-                                    resolved.append(pending)
-                                else:
-                                    log.error(
-                                        "ct_fill_discard_repair_deferred: strategy_id=%d "
-                                        "order_id=%d — retaining pending order for retry",
-                                        strategy.id, pending["order_db_id"],
-                                    )
+                                # No combination of eventually-consistent CrossTrade
+                                # snapshots and NT execution polling proves that an
+                                # accepted webhook can no longer fill. Preserve the
+                                # pending order and quarantine the seat rather than
+                                # freeing it into a possible delayed broker entry.
+                                if not pending.get("_unconfirmed_entry_quarantined"):
+                                    if self._quarantine_unconfirmed_entry(
+                                        strategy, instrument, pending["order_db_id"],
+                                    ):
+                                        pending["_unconfirmed_entry_quarantined"] = True
 
         for p in resolved:
             if p in self._pending_orders:
