@@ -161,13 +161,83 @@ SNAPSHOT_REQUIRED_FIELDS = ("account", "cash_value", "net_liquidation", "observe
 ORDER_INSERT_SQL = """
 INSERT INTO nt_order_events
     (order_id, account, instrument, order_name, order_type, order_action,
+     order_state, oco_id, quantity, limit_price, stop_price, nt_time, raw_json,
+     native_reason, decision_fingerprint)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+ON CONFLICT (account, order_id, order_state, nt_time) DO NOTHING
+RETURNING id
+"""
+# Source deploy can precede the #1660 schema migration. This legacy insert still
+# durably preserves the full order payload in raw_json; it never pretends the
+# explicit finality columns were written. Once both columns exist, only the full
+# insert above is used. A partially applied schema is an error, not a downgrade.
+ORDER_INSERT_LEGACY_SQL = """
+INSERT INTO nt_order_events
+    (order_id, account, instrument, order_name, order_type, order_action,
      order_state, oco_id, quantity, limit_price, stop_price, nt_time, raw_json)
 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 ON CONFLICT (account, order_id, order_state, nt_time) DO NOTHING
 RETURNING id
 """
+ORDER_FINALITY_COLUMNS = frozenset({"native_reason", "decision_fingerprint"})
+ORDER_FINALITY_COLUMN_SQL = """
+SELECT column_name
+  FROM information_schema.columns
+ WHERE table_schema = 'public' AND table_name = 'nt_order_events'
+   AND column_name IN ('native_reason', 'decision_fingerprint')
+"""
 
 ORDER_REQUIRED_FIELDS = ("order_id", "account", "instrument", "order_state", "timestamp")
+
+
+def normalized_native_reason(payload):
+    """Extract bounded native rejection text without treating it as execution proof."""
+    for key in ("native_reason", "reason", "error", "error_message", "message", "reject_reason"):
+        value = payload.get(key)
+        if value is not None:
+            text = " ".join(str(value).split())
+            return text[:512] or None
+    return None
+
+
+def order_decision_fingerprint(payload):
+    """Accept only a canonical optional source fingerprint for fail-closed matching."""
+    value = payload.get("decision_fingerprint")
+    if value is None:
+        return None
+    value = str(value).strip().lower()
+    return value if len(value) == 64 and all(ch in "0123456789abcdef" for ch in value) else None
+
+
+def order_insert_plan(available_columns, payload, quantity, limit_price, stop_price):
+    """Choose a schema-safe order-event insert without discarding evidence.
+
+    Before #1660, raw_json is the durable receipt and callers receive an explicit
+    migration-required warning. After #1660, both indexed finality fields are
+    written. Seeing exactly one column means the database contract is altered or
+    partially migrated, so raise rather than silently losing correlation data.
+    """
+    available = frozenset(available_columns)
+    core = (
+        payload["order_id"], payload["account"], payload["instrument"],
+        payload.get("order_name"), payload.get("order_type"), payload.get("order_action"),
+        payload["order_state"], payload.get("oco_id"), quantity, limit_price,
+        stop_price, payload["timestamp"], Json(payload),
+    )
+    finality_columns = available & ORDER_FINALITY_COLUMNS
+    if not finality_columns:
+        return ORDER_INSERT_LEGACY_SQL, core, True
+    if finality_columns != ORDER_FINALITY_COLUMNS:
+        raise RuntimeError("nt_order_events finality schema is incomplete; refusing partial evidence insert")
+    return ORDER_INSERT_SQL, core + (
+        normalized_native_reason(payload), order_decision_fingerprint(payload),
+    ), False
+
+
+def order_finality_columns(cur):
+    """Read the authoritative local schema; DB errors propagate to the webhook."""
+    cur.execute(ORDER_FINALITY_COLUMN_SQL)
+    return {row[0] for row in cur.fetchall()}
 
 # /tick_heartbeat — issue #571 Ask #2 (stale-fill PREVENTION). Persists a
 # per-instrument market-data liveness heartbeat from the NT sim-master so the
@@ -395,6 +465,16 @@ class Handler(BaseHTTPRequestHandler):
         if missing:
             self._send(400, {"error": f"missing fields: {missing}"})
             return
+        if payload.get("decision_fingerprint") is not None and order_decision_fingerprint(payload) is None:
+            # Preserve the authenticated native receipt in raw_json even when a
+            # purported source link is malformed. The untrusted link is omitted
+            # from the indexed column, so finality can only remain uncertain; a
+            # malformed optional field must not discard a native rejection.
+            log.warning(
+                "order_event_invalid_decision_fingerprint_preserved_raw: "
+                "order_id=%s account=%s state=%s",
+                payload["order_id"], payload["account"], payload["order_state"],
+            )
 
         # Numeric casts — quantity is INTEGER, the prices are DOUBLE PRECISION,
         # all nullable. Reject non-numeric outright so a bad payload fails fast
@@ -407,33 +487,29 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": f"bad numeric field: {e}"})
             return
 
+        migration_required = False
         try:
             with psycopg2.connect(DB_DSN) as conn:
                 with conn.cursor() as cur:
-                    cur.execute(
-                        ORDER_INSERT_SQL,
-                        (
-                            payload["order_id"],
-                            payload["account"],
-                            payload["instrument"],
-                            payload.get("order_name"),
-                            payload.get("order_type"),
-                            payload.get("order_action"),
-                            payload["order_state"],
-                            payload.get("oco_id"),
-                            quantity,
-                            limit_price,
-                            stop_price,
-                            payload["timestamp"],
-                            Json(payload),
-                        ),
+                    sql, params, migration_required = order_insert_plan(
+                        order_finality_columns(cur), payload, quantity, limit_price, stop_price,
                     )
+                    cur.execute(sql, params)
                     row = cur.fetchone()
                 conn.commit()
         except Exception:
             log.exception("order_event_insert_failed")
             self._send(500, {"error": "order event insert failed"})
             return
+
+        if migration_required:
+            # Fail loudly without dropping the webhook receipt: raw_json retained
+            # this event, but terminal rejection reconciliation remains unavailable
+            # until scripts/migrate_2026-09-03_1660_nt_entry_finality.sql is applied.
+            log.error(
+                "FINALITY_MIGRATION_REQUIRED: nt_order_events lacks #1660 columns; "
+                "order event retained only in raw_json; apply migration before relying on rejection finality"
+            )
 
         if row is not None:
             inserted_id = row[0]
@@ -446,14 +522,20 @@ class Handler(BaseHTTPRequestHandler):
                 payload.get("order_type"),
                 payload["order_state"],
             )
-            self._send(200, {"status": "stored", "id": inserted_id})
+            body = {"status": "stored", "id": inserted_id}
+            if migration_required:
+                body["warning"] = "finality_migration_required"
+            self._send(200, body)
         else:
             log.info(
                 "order_event_duplicate: order_id=%s state=%s",
                 payload["order_id"],
                 payload["order_state"],
             )
-            self._send(200, {"status": "duplicate"})
+            body = {"status": "duplicate"}
+            if migration_required:
+                body["warning"] = "finality_migration_required"
+            self._send(200, body)
 
     def _handle_tick_heartbeat(self):
         """Issue #571 Ask #2 — accept an NT per-instrument market-data liveness

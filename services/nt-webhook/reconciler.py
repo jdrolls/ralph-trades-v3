@@ -620,5 +620,27 @@ def _notify_orphan_alert(
         )
 
 
+def reconcile_entry_finality_observe() -> None:
+    """Run #1660's local finalizer without changing fill reconciliation availability.
+
+    The finalizer has no broker/order side effect.  A missing forward migration or
+    other finalizer failure is isolated so the established execution reconciler and
+    its orphan alert semantics remain unchanged during rollout.
+    """
+    try:
+        from finality import reconcile_entry_finality
+        reconcile_entry_finality()
+    except Exception:
+        # Keep this failure observable at the existing reconciliation log surface.
+        # Missing or incompatible #1660 schema is intentionally fail-closed in
+        # finality.py, but must not prevent the established fill reconciler from
+        # completing before this observer runs.
+        log.exception(
+            "entry_finality_reconcile_failed: finality unavailable; schema may be "
+            "missing or incompatible; established reconciliation was not interrupted"
+        )
+
+
 if __name__ == "__main__":
     reconcile_once()
+    reconcile_entry_finality_observe()
