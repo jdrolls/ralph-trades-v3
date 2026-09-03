@@ -6199,6 +6199,8 @@ class StrategyExecutor:
             return sim_net, by_follower
 
         first_read = await _read_nets()
+        if not getattr(self, "running", True):
+            return []
         if first_read is None:
             self._last_follower_check_ok = False  # CT read failed; never disarm a halt.
             self._last_follower_check_sim_net = None
@@ -6217,6 +6219,8 @@ class StrategyExecutor:
         # BOTH the sim master and the followers (broker-to-broker, both live) so
         # an in-flight replication that settles during the sleep clears.
         await asyncio.sleep(3.0)
+        if not getattr(self, "running", True):
+            return []
         second_read = await _read_nets()
         if second_read is None:
             # Couldn't reconfirm — be conservative, do not report. Next
@@ -6530,6 +6534,13 @@ class StrategyExecutor:
         self, strategy: LiveStrategy, instrument: str, reason: str,
     ) -> None:
         """Schedule #1379 copy-aware reconciliation without blocking a master flatten."""
+        if not getattr(self, "running", True):
+            log.info(
+                "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
+                strategy.id,
+            )
+            return
+
         try:
             reconcile = self._reconcile_followers_after_master_flatten
             # Lightweight test stubs may not provide this real async seam.
@@ -6573,15 +6584,40 @@ class StrategyExecutor:
         if self.broker != "crosstrade" or not strategy.follower_accounts:
             return
 
+        if not getattr(self, "running", True):
+            log.info(
+                "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
+                strategy.id,
+            )
+            return
+
         try:
             from src.config import get_settings
             settings = get_settings()
             settle_s = self._flatten_settle_seconds()
             await asyncio.sleep(settle_s)
+            if not getattr(self, "running", True):
+                log.info(
+                    "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
+                    strategy.id,
+                )
+                return
             divergences = await self._check_follower_divergence(strategy)
+            if not getattr(self, "running", True):
+                log.info(
+                    "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
+                    strategy.id,
+                )
+                return
             base_symbol = instrument.replace(".v.0", "")
 
             for follower, sim_pos, follower_pos in divergences:
+                if not getattr(self, "running", True):
+                    log.info(
+                        "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
+                        strategy.id,
+                    )
+                    return
                 if sim_pos != 0 or follower_pos == 0:
                     continue
                 log.critical(
@@ -6601,10 +6637,23 @@ class StrategyExecutor:
                         strategy.id, follower, str(e), exc_info=True,
                     )
 
+                if not getattr(self, "running", True):
+                    log.info(
+                        "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
+                        strategy.id,
+                    )
+                    return
+
                 action_taken = "copy_aware_flatten_disabled"
                 if getattr(settings, "ralph_copy_aware_emergency_flatten", True):
                     try:
                         ok = await self.ct_trader.flatten_position(follower, instrument)
+                        if not getattr(self, "running", True):
+                            log.info(
+                                "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
+                                strategy.id,
+                            )
+                            return
                         if not ok:
                             action_taken = "ct_closeposition_failed"
                         else:
@@ -12294,6 +12343,13 @@ class StrategyExecutor:
         if not bool(getattr(strategy, "follower_accounts", []) or []):
             return
 
+        if not getattr(self, "running", True):
+            log.info(
+                "post_close_follower_check_skipped_shutdown: strategy_id=%d",
+                strategy.id,
+            )
+            return
+
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -14367,6 +14423,9 @@ class StrategyExecutor:
         """
         if self.broker != "crosstrade":
             return
+        if not getattr(self, "running", True):
+            log.info("position_reconciliation_shutdown_interrupted: phase=before_start")
+            return
 
         from sqlalchemy import text
 
@@ -14405,6 +14464,9 @@ class StrategyExecutor:
                 ledger_probe_failed = True
 
         for strategy in self.strategies:
+            if not getattr(self, "running", True):
+                log.info("position_reconciliation_shutdown_interrupted: phase=before_next_strategy")
+                return
             instrument = strategy.live_instrument_id or strategy.instrument_id
             base_symbol = instrument.replace(".v.0", "")
 
@@ -14416,6 +14478,13 @@ class StrategyExecutor:
                 ct_positions = await self.ct_trader.get_positions(
                     strategy.broker_account_name, raise_on_degraded=True,
                 )
+                if not getattr(self, "running", True):
+                    log.info(
+                        "position_reconciliation_shutdown_interrupted: "
+                        "phase=after_position_read strategy_id=%d",
+                        strategy.id,
+                    )
+                    return
             except Exception as e:
                 log.warning("reconcile_error: strategy_id=%d error=%s", strategy.id, str(e))
                 continue
@@ -14570,6 +14639,13 @@ class StrategyExecutor:
                     strategy.id, db_pos,
                 )
                 await asyncio.sleep(0.5)
+                if not getattr(self, "running", True):
+                    log.info(
+                        "position_reconciliation_shutdown_interrupted: "
+                        "phase=before_flat_reconfirm strategy_id=%d",
+                        strategy.id,
+                    )
+                    return
                 try:
                     # #832 (H1): degraded confirm read must preserve the position,
                     # not fall through to the phantom close. raise_on_degraded so
@@ -14578,6 +14654,13 @@ class StrategyExecutor:
                     ct_reconfirm = await self.ct_trader.get_positions(
                         strategy.broker_account_name, raise_on_degraded=True,
                     )
+                    if not getattr(self, "running", True):
+                        log.info(
+                            "position_reconciliation_shutdown_interrupted: "
+                            "phase=after_flat_reconfirm strategy_id=%d",
+                            strategy.id,
+                        )
+                        return
                 except Exception as _e:
                     log.warning(
                         "reconcile_confirm_failed: strategy_id=%d error=%s — preserving position",
@@ -14672,6 +14755,9 @@ class StrategyExecutor:
         # (strategy, follower) inside the 30-min window is not silently
         # suppressed.
         for strategy in self.strategies:
+            if not getattr(self, "running", True):
+                log.info("position_reconciliation_shutdown_interrupted: phase=before_follower_strategy")
+                return
             if not strategy.follower_accounts:
                 continue
             try:
@@ -14928,6 +15014,9 @@ class StrategyExecutor:
 
         # V4.1: Reconcile DB position state with actual NinjaTrader positions
         await self._reconcile_positions()
+        if not self.running:
+            log.info("executor_shutdown_after_position_reconciliation")
+            return
 
         # V4.1.7: Replay today's signal history to set warmup position state
         await self._warmup_position_state()
@@ -16269,6 +16358,12 @@ class StrategyExecutor:
             self._feed_recovery_task.cancel()
         if self._md_feed_task:
             self._md_feed_task.cancel()
+        for task in list(getattr(self, "_copy_reconcile_tasks", set())):
+            task.cancel()
+
+        for task in list(getattr(self, "_post_close_follower_check_tasks", set())):
+            task.cancel()
+
         for task in getattr(self, "_eval_settlement_tasks", {}).values():
             task.cancel()
         if self.ct_client:
