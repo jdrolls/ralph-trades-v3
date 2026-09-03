@@ -201,20 +201,36 @@ async def test_missing_strategy_ids_with_distinct_sources_do_not_share_identity_
 
 
 @pytest.mark.asyncio
-async def test_duplicate_follower_divergences_log_and_refuse_ambiguous_observation(caplog):
+async def test_same_position_duplicate_follower_divergences_collapse_to_one_observation():
     executor, strategy = _executor(), _strategy()
     strategy.current_execution_intent_id = "duplicate-safe-intent"
     executor._last_follower_check_sim_net = 1
     executor._observe_copy_episode = AsyncMock()
 
-    with caplog.at_level("WARNING"):
+    await executor._observe_copy_episodes_from_divergences(
+        strategy,
+        [(strategy.follower_accounts[0], 1, 0), (strategy.follower_accounts[0], 1, 0)],
+    )
+
+    executor._observe_copy_episode.assert_awaited_once()
+    assert executor._observe_copy_episode.await_args.kwargs["follower_position"] == 0
+
+
+@pytest.mark.asyncio
+async def test_conflicting_duplicate_follower_divergences_log_and_refuse_observation(caplog):
+    executor, strategy = _executor(), _strategy()
+    strategy.current_execution_intent_id = "duplicate-safe-intent"
+    executor._last_follower_check_sim_net = 1
+    executor._observe_copy_episode = AsyncMock()
+
+    with caplog.at_level("ERROR"):
         await executor._observe_copy_episodes_from_divergences(
             strategy,
-            [(strategy.follower_accounts[0], 1, 0), (strategy.follower_accounts[0], 1, 0)],
+            [(strategy.follower_accounts[0], 1, 0), (strategy.follower_accounts[0], 1, 1)],
         )
 
     executor._observe_copy_episode.assert_not_awaited()
-    assert "copy_episode_duplicate_follower_divergence" in caplog.text
+    assert "copy_episode_conflicting_follower_divergences" in caplog.text
 
 
 def test_failed_armed_halt_write_blocks_only_its_exact_route_after_hydration():
@@ -230,6 +246,25 @@ def test_failed_armed_halt_write_blocks_only_its_exact_route_after_hydration():
     unrelated = _strategy(source="SimCT-Apex-2")
     assert executor._copy_episode_entry_block_reason(unrelated, "NQ SEP26") is None
     assert executor._hydrate_copy_episode_halts.call_args.kwargs == {"force": True}
+
+
+def test_failed_terminal_episode_write_blocks_only_its_exact_route_after_hydration():
+    executor, strategy = _executor(), _strategy()
+    route = CopyRoute(strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26", "failed-episode-write")
+    tracker = CopyEpisodeTracker(
+        exit_debounce=timedelta(0),
+        persist=lambda episode: episode.state != "follower_missed_roundtrip",
+        persist_halt=lambda *_: True,
+    )
+    tracker.observe(route, source_position=1, follower_position=0, observed_at=T0, halt_enabled=True)
+    tracker.observe(route, source_position=0, follower_position=0, observed_at=T0, halt_enabled=True)
+    executor._copy_episode_tracker = tracker
+    executor._hydrate_copy_episode_halts = MagicMock(return_value=True)
+
+    assert executor._copy_episode_entry_block_reason(strategy, "NQ SEP26") == "copy_episode_halt_persistence_unavailable"
+    assert executor._copy_episode_entry_block_reason(_strategy(source="SimCT-Apex-2"), "NQ SEP26") is None
+    assert executor._hydrate_copy_episode_halts.call_args.kwargs == {"force": True}
+
 
 
 def test_failed_halt_write_blocks_all_routes_when_strict_durable_reload_is_unavailable():
@@ -277,6 +312,10 @@ async def test_missed_roundtrip_notifier_escapes_html_controlled_identifiers():
     episode = CopyEpisode(route=route, source_entry_at=T0, state="follower_missed_roundtrip")
     captured = {}
 
+    class SuccessfulResponse:
+        def raise_for_status(self):
+            return None
+
     class Client:
         def __init__(self, *, timeout):
             assert timeout == 10
@@ -289,6 +328,7 @@ async def test_missed_roundtrip_notifier_escapes_html_controlled_identifiers():
 
         async def post(self, _url, *, json):
             captured.update(json)
+            return SuccessfulResponse()
 
     executor_module = __import__(StrategyExecutor.__module__, fromlist=["record_fire"])
     settings = SimpleNamespace(telegram_bot_token="token", telegram_chat_id="chat")
@@ -304,6 +344,44 @@ async def test_missed_roundtrip_notifier_escapes_html_controlled_identifiers():
     assert "Follower&gt;&amp;" in captured["text"]
     assert "NQ&lt;&amp; SEP26" in captured["text"]
     assert "intent&lt;&amp;" in captured["text"]
+
+
+@pytest.mark.asyncio
+async def test_missed_roundtrip_notifier_records_http_error_as_undelivered():
+    executor, strategy = _executor(), _strategy()
+    route = CopyRoute(strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26", "local-apex")
+    episode = CopyEpisode(route=route, source_entry_at=T0, state="follower_missed_roundtrip")
+
+    class HttpErrorResponse:
+        def raise_for_status(self):
+            raise RuntimeError("HTTP 500")
+
+    class Client:
+        def __init__(self, *, timeout):
+            assert timeout == 10
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def post(self, _url, *, json):
+            return HttpErrorResponse()
+
+    executor_module = __import__(StrategyExecutor.__module__, fromlist=["record_fire"])
+    settings = SimpleNamespace(telegram_bot_token="token", telegram_chat_id="chat")
+    with (
+        patch.object(executor_module, "_should_alert_for_strategy", return_value=True),
+        patch("src.config.get_settings", return_value=settings),
+        patch.dict(sys.modules, {"httpx": SimpleNamespace(AsyncClient=Client)}),
+        patch.object(executor_module, "record_fire") as record_fire,
+    ):
+        await executor._notify_copy_episode_missed_roundtrip(strategy, episode)
+
+    record_fire.assert_called_once()
+    assert record_fire.call_args.args[:2] == ("follower_missed_roundtrip", route.alert_subject)
+    assert record_fire.call_args.kwargs["delivered"] is False
 
 
 @pytest.mark.asyncio

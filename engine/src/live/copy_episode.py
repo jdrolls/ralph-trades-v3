@@ -132,8 +132,8 @@ def _call_writer(writer: Callable[..., Any], *args: Any) -> bool:
 class CopyEpisodeTracker:
     """Settled-observation transition engine with durable exact-route halt state.
 
-    It opens only from source-open/follower-flat.  A terminal missed round trip
-    is immutable: later flat reads and alert dedup acknowledgement are not a
+    It opens only from source-open/follower-flat.  Terminal episode evidence is
+    immutable: later observations and alert dedup acknowledgement are not a
     rearm mechanism.  ``restore_halts`` is called at executor startup; only
     ``rearm`` with operator verification is allowed to clear a route halt.
     """
@@ -153,11 +153,12 @@ class CopyEpisodeTracker:
         self._episodes: dict[CopyRoute, CopyEpisode] = {}
         self._halted_routes: set[CopyRouteKey] = set()
         # A terminal incident is allowed to halt locally before its bounded DB
-        # write completes. A failed write must block that exact route because a
-        # restart could otherwise reopen it. This is intentionally route-local:
-        # an unreadable durable halt store remains a global entry failure at the
-        # executor hydration gate, but one failed route write does not fabricate
-        # containment failures for unrelated, successfully hydrated routes.
+        # writes complete. A failed terminal-episode or route-halt write must
+        # block that exact route because a restart could otherwise reopen it.
+        # This is intentionally route-local: an unreadable durable halt store
+        # remains a global entry failure at the executor hydration gate, but one
+        # failed route write does not fabricate containment failures for
+        # unrelated, successfully hydrated routes.
         self._halt_persistence_failed_routes: set[CopyRouteKey] = set()
 
     @property
@@ -166,11 +167,11 @@ class CopyEpisodeTracker:
 
     @property
     def halt_persistence_failed(self) -> bool:
-        """Whether any armed terminal halt could not be made durable."""
+        """Whether any armed terminal episode or route halt is not durable."""
         return bool(self._halt_persistence_failed_routes)
 
     def halt_persistence_failed_for(self, route: CopyRoute | CopyRouteKey) -> bool:
-        """Return whether this exact route's armed halt write failed."""
+        """Return whether this exact route's armed terminal persistence failed."""
         key = route.halt_key if isinstance(route, CopyRoute) else route
         return key in self._halt_persistence_failed_routes
 
@@ -238,8 +239,9 @@ class CopyEpisodeTracker:
             self._save(episode)
             return episode
 
-        # Terminal incident evidence is never generically resolved.
-        if episode.state == "follower_missed_roundtrip":
+        # A duplicate observation of a terminal source trade must not reopen,
+        # backdate, or otherwise rewrite its proven outcome.
+        if episode.state in ("follower_missed_roundtrip", "copy_pass"):
             return episode
 
         self._record(episode, at, source_position, follower_position)
@@ -292,13 +294,25 @@ class CopyEpisodeTracker:
         episode.follower_window_end = at
         episode.state = "follower_missed_roundtrip"
         episode.causal_classification = "source_open_follower_flat_then_source_exit_without_follower_entry"
-        self._save(episode)
         if halt_enabled:
-            # Safety is local immediately and is only consumed by the normal
-            # entry gate.  A failed/zero-row durable write is also remembered:
-            # otherwise this process would be safely halted while its restart
-            # silently forgot the incident.
+            # Preserve local containment before either best-effort audit writer.
+            # Only the normal-entry gate consumes this state; exits, protection,
+            # flattening, and reconciliation remain independent.
             self._halted_routes.add(route.halt_key)
+        episode_persisted = self._save(episode)
+        if halt_enabled:
+            # A terminal episode that cannot be retained would be forgotten on
+            # restart unless the normal-entry gate treats this exact route as
+            # unavailable. Do not let successful route-halt persistence hide a
+            # failed episode-audit write.
+            if not episode_persisted:
+                self._halt_persistence_failed_routes.add(route.halt_key)
+                log.error(
+                    "copy_episode_terminal_persistence_unavailable: source=%s follower=%s contract=%s",
+                    route.source_account,
+                    route.follower_account,
+                    route.canonical_contract,
+                )
             if not _call_writer(self._persist_halt, route, episode):
                 self._halt_persistence_failed_routes.add(route.halt_key)
         return episode
@@ -311,8 +325,9 @@ class CopyEpisodeTracker:
         if len(episode.observations) > 32:
             del episode.observations[:-32]
 
-    def _save(self, episode: CopyEpisode) -> None:
-        _call_writer(self._persist, episode)
+    def _save(self, episode: CopyEpisode) -> bool:
+        """Return whether this episode snapshot reached durable storage."""
+        return _call_writer(self._persist, episode)
 
 
 async def notify_missed_roundtrip(
@@ -462,14 +477,17 @@ def persist_copy_route_halt(session_factory: Callable[[], Any], route: CopyRoute
                 "reason": episode.causal_classification,
                 "evidence": json.dumps(episode.evidence(), sort_keys=True, separators=(",", ":")),
             })
-            # SQLAlchemy reports zero when an unexpected RLS/WHERE condition
-            # accepted the statement but persisted no active incident.  Never
-            # report that as durable containment.
-            if getattr(result, "rowcount", None) == 0:
+            # A durable containment write is confirmed only by exactly one
+            # affected row.  SQLAlchemy uses an unknown rowcount when a driver
+            # cannot verify it; that is not proof an active halt persisted.
+            if getattr(result, "rowcount", None) != 1:
                 rollback = getattr(session, "rollback", None)
                 if callable(rollback):
                     rollback()
-                logger.warning("copy_route_halt_persist_zero_rows")
+                logger.warning(
+                    "copy_route_halt_persist_unconfirmed_rows: rowcount=%r",
+                    getattr(result, "rowcount", None),
+                )
                 return False
             session.commit()
         return True

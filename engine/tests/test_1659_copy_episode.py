@@ -59,6 +59,31 @@ def test_bulenox_mym_copy_pass_allows_one_tick_lag_and_never_halts():
     assert not tracker.is_halted(BULENOX_MYM)
 
 
+def test_copy_pass_is_immutable_on_duplicate_source_trade_observation():
+    """A stale duplicate cannot reopen or backdate a terminal copy pass."""
+    tracker = CopyEpisodeTracker(exit_debounce=timedelta(0))
+    tracker.observe(BULENOX_MYM, source_position=1, follower_position=0, observed_at=T0)
+    tracker.observe(
+        BULENOX_MYM, source_position=1, follower_position=1,
+        observed_at=T0 + timedelta(seconds=1), follower_order_id="follower-entry",
+    )
+    passed = tracker.observe(
+        BULENOX_MYM, source_position=0, follower_position=0,
+        observed_at=T0 + timedelta(seconds=2), source_order_id="source-exit",
+    )
+    assert passed and passed.state == "copy_pass"
+    evidence_before_duplicate = passed.evidence()
+
+    stale = tracker.observe(
+        BULENOX_MYM, source_position=1, follower_position=0,
+        observed_at=T0 + timedelta(hours=1), source_order_id="stale-reopen",
+    )
+
+    assert stale is passed
+    assert stale.state == "copy_pass"
+    assert stale.evidence() == evidence_before_duplicate
+
+
 def test_exit_debounce_avoids_false_miss_then_accepts_late_follower_entry():
     tracker = CopyEpisodeTracker(exit_debounce=timedelta(seconds=3))
     tracker.observe(APEX_NQ, source_position=1, follower_position=0, observed_at=T0)
@@ -121,18 +146,31 @@ def test_halt_gate_off_preserves_observation_but_never_halts():
     assert not tracker.is_halted(APEX_NQ)
 
 
-def test_writer_failure_isolated_from_state_and_halt_decision():
+def test_armed_terminal_episode_persistence_failure_preserves_local_containment(caplog):
     calls = []
+
     def broken_writer(episode):
         calls.append(episode.state)
         raise RuntimeError("database unavailable")
 
-    tracker = CopyEpisodeTracker(exit_debounce=timedelta(0), persist=broken_writer)
-    tracker.observe(APEX_NQ, source_position=1, follower_position=0, observed_at=T0)
-    result = tracker.observe(APEX_NQ, source_position=0, follower_position=0, observed_at=T0 + timedelta(seconds=1), halt_enabled=True)
+    tracker = CopyEpisodeTracker(
+        exit_debounce=timedelta(0),
+        persist=broken_writer,
+        persist_halt=lambda *_: True,
+    )
+    with caplog.at_level("ERROR"):
+        tracker.observe(APEX_NQ, source_position=1, follower_position=0, observed_at=T0)
+        result = tracker.observe(
+            APEX_NQ, source_position=0, follower_position=0,
+            observed_at=T0 + timedelta(seconds=1), halt_enabled=True,
+        )
+
     assert calls == ["open", "follower_missed_roundtrip"]
     assert result and result.state == "follower_missed_roundtrip"
     assert tracker.is_halted(APEX_NQ)
+    assert tracker.halt_persistence_failed_for(APEX_NQ)
+    assert not tracker.halt_persistence_failed_for(BULENOX_MYM)
+    assert "copy_episode_terminal_persistence_unavailable" in caplog.text
 
 
 def test_persistence_contract_contains_exact_route_and_separate_leg_evidence():
@@ -391,3 +429,25 @@ def test_zero_row_halt_persistence_remains_fail_closed_in_memory():
     tracker.observe(APEX_NQ, source_position=0, follower_position=0, observed_at=T0 + timedelta(seconds=1), halt_enabled=True)
     assert tracker.is_halted(APEX_NQ)
     assert tracker.halt_persistence_failed
+
+
+def test_halt_persistence_fails_closed_on_unknown_rowcount():
+    """A driver without rowcount cannot prove durable containment."""
+    calls = []
+
+    class Result:
+        pass
+
+    class Session:
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def execute(self, *_): return Result()
+        def rollback(self): calls.append("rollback")
+        def commit(self): raise AssertionError("unknown-rowcount upsert must not commit")
+
+    episode = CopyEpisodeTracker(exit_debounce=timedelta(0)).observe(
+        APEX_NQ, source_position=1, follower_position=0, observed_at=T0,
+    )
+    assert episode is not None
+    assert not persist_copy_route_halt(lambda: Session(), APEX_NQ, episode)
+    assert calls == ["rollback"]

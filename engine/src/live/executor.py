@@ -1366,23 +1366,34 @@ class StrategyExecutor:
             # cache key; no substitute identity is safe here.
             log.warning("copy_episode_source_account_unavailable")
             return
-        matches = [
+        matching_divergences = [
             item for item in divergences
-            if isinstance(item, (tuple, list)) and len(item) >= 3 and item[0] == follower
+            if isinstance(item, (tuple, list)) and len(item) >= 1 and item[0] == follower
         ]
-        if len(matches) > 1:
-            # Do not select one of several conflicting settled observations.
+        follower_positions: list[int] = []
+        for item in matching_divergences:
+            if len(item) < 3 or not isinstance(item[2], int):
+                # A malformed record for this follower is not evidence of
+                # equality. Keep #1659 observation fail-closed and leave the
+                # existing divergence handler to process its full response.
+                log.warning(
+                    "copy_episode_invalid_follower_divergence: source=%s follower=%s",
+                    source_account, follower,
+                )
+                return
+            follower_positions.append(item[2])
+        if len(set(follower_positions)) > 1:
+            # Different settled follower positions cannot be safely collapsed.
             # The existing divergence handler still receives the full list.
-            log.warning(
-                "copy_episode_duplicate_follower_divergence: source=%s follower=%s count=%s",
-                source_account, follower, len(matches),
+            log.error(
+                "copy_episode_conflicting_follower_divergences: source=%s follower=%s positions=%s",
+                source_account, follower, sorted(set(follower_positions)),
             )
             return
-        # A clean full comparison means equality.  A single divergence carries
-        # the actually observed follower net.  No other response shape is used.
-        follower_position = source_position if not matches else matches[0][2]
-        if not isinstance(follower_position, int):
-            return
+        # Duplicate tuples are one settled observation only when every valid
+        # tuple reports the same follower position. A clean full comparison is
+        # evidence of equality; otherwise use that agreed observed net.
+        follower_position = source_position if not follower_positions else follower_positions[0]
         canonical_contract = self._copy_episode_canonical_contract(strategy)
         if not canonical_contract:
             return
@@ -7284,10 +7295,11 @@ class StrategyExecutor:
             import httpx
             url = f"https://api.telegram.org/bot{token}/sendMessage"
             async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(
+                response = await client.post(
                     url,
                     json={"chat_id": chat_id, "text": message, "parse_mode": "HTML"},
                 )
+                response.raise_for_status()
                 delivered = True
         except Exception as exc:
             log.warning("telegram_follower_missed_roundtrip_alert_failed: %s", exc)
