@@ -602,13 +602,29 @@ def _persist_outcome(cur, intent: Intent, outcome: Outcome) -> bool:
 
 
 def _purge(cur) -> None:
+    """Delete one deterministic, retention-expired batch without audit-table UPDATE.
+
+    A DELETE acquires its own row locks. Concurrent passes may select an overlapping
+    bounded candidate batch, but a row deleted by the other pass is skipped
+    idempotently; neither pass can delete a non-expired row. Do not add
+    ``FOR UPDATE`` here: PostgreSQL requires UPDATE privilege for it, while this
+    append-only audit table intentionally grants the runtime role only SELECT,
+    INSERT, and DELETE.
+    """
     cur.execute(
-        """DELETE FROM execution_finality_events WHERE id IN (
-             SELECT id FROM execution_finality_events
-              WHERE created_at < NOW() - make_interval(days => %s)
-              ORDER BY id LIMIT %s FOR UPDATE SKIP LOCKED
-           )""",
-        (RETENTION_DAYS, PURGE_BATCH_SIZE),
+        """WITH expired AS (
+               SELECT id
+                 FROM execution_finality_events
+                WHERE created_at < NOW() - make_interval(days => %s)
+                ORDER BY id
+                LIMIT %s
+           )
+           DELETE FROM execution_finality_events AS event
+            USING expired
+            WHERE event.id = expired.id
+              -- Recheck retention on the target row before deleting it.
+              AND event.created_at < NOW() - make_interval(days => %s)""",
+        (RETENTION_DAYS, PURGE_BATCH_SIZE, RETENTION_DAYS),
     )
 
 
