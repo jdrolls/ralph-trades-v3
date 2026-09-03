@@ -462,6 +462,7 @@ systemctl --user restart ralph-api
 | [INFRASTRUCTURE.md](INFRASTRUCTURE.md) | VPS setup, Cloudflare tunnel, services |
 | [CLOUDFLARE_RATE_LIMITING.md](CLOUDFLARE_RATE_LIMITING.md) | CF rate-limit + Bot Fight Mode runbook for `ralph.rhds.dev` (issue #28) |
 | [NT_ADDON_DEPLOY.md](NT_ADDON_DEPLOY.md) | NinjaTrader AddOn deploy — the one money-path component git does not reach; procedure + `nt_addon_loaded_check.sh` (issues #1360, #1534) |
+| [NT_ENTRY_FINALITY.md](NT_ENTRY_FINALITY.md) | #1660 persisted-evidence entry finality, correlation limits, and additive migration rollout |
 | [KNOWN_ISSUES.md](KNOWN_ISSUES.md) | Bug tracker with fixes and workarounds |
 
 ### Development

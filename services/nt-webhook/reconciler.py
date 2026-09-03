@@ -620,5 +620,20 @@ def _notify_orphan_alert(
         )
 
 
+def reconcile_entry_finality_observe() -> None:
+    """Run #1660's local finalizer without changing fill reconciliation availability.
+
+    The finalizer has no broker/order side effect.  A missing forward migration or
+    other finalizer failure is isolated so the established execution reconciler and
+    its orphan alert semantics remain unchanged during rollout.
+    """
+    try:
+        from finality import reconcile_entry_finality
+        reconcile_entry_finality()
+    except Exception:
+        log.exception("entry_finality_reconcile_failed")
+
+
 if __name__ == "__main__":
     reconcile_once()
+    reconcile_entry_finality_observe()
