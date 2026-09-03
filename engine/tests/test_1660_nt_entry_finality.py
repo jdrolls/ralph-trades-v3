@@ -340,6 +340,23 @@ def test_candidate_reads_are_per_intent_bounded_and_overflow_is_explicit(monkeyp
     assert all("LIMIT %s" in call[0] and "NOW()" not in call[0] for call in cur.calls)
 
 
+def test_purge_uses_bounded_delete_locking_without_audit_table_update_privilege():
+    cur = _EvidenceCursor([])
+    finality._purge(cur)
+    assert len(cur.calls) == 1
+    sql, params = cur.calls[0]
+    assert params == (
+        finality.RETENTION_DAYS, finality.PURGE_BATCH_SIZE, finality.RETENTION_DAYS,
+    )
+    assert "WITH expired AS" in sql
+    assert "ORDER BY id" in sql and "LIMIT %s" in sql
+    assert "DELETE FROM execution_finality_events AS event" in sql
+    assert "USING expired" in sql and "event.id = expired.id" in sql
+    assert sql.count("event.created_at < NOW() - make_interval(days => %s)") == 1
+    assert "FOR UPDATE" not in sql.upper()
+    assert "SKIP LOCKED" not in sql.upper()
+
+
 class _PersistCursor:
     def __init__(self, current):
         self.current = current

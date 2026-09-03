@@ -73,7 +73,31 @@ if p -c "INSERT INTO nt_order_events(id, account, nt_time, order_state, decision
 fi
 p -c "INSERT INTO nt_order_events(id, account, nt_time, order_state, decision_fingerprint) VALUES (2, 'a', now(), 'Rejected', repeat('a',64))" >/dev/null
 p -c "INSERT INTO execution_finality_events(execution_intent_id, finality_state, evidence_fingerprint) VALUES ('00000000-0000-0000-0000-000000001660', 'filled', repeat('b',64))" >/dev/null
+# Retention cleanup is deliberately DELETE-lock based: ralph retains no UPDATE
+# privilege on the append-only audit table, yet can remove only a bounded expired
+# batch. This is the production ACL contract for finality._purge.
+p >/dev/null <<'SQL'
+INSERT INTO execution_finality_events(execution_intent_id, finality_state, evidence_fingerprint, created_at)
+VALUES
+  ('00000000-0000-0000-0000-000000001660', 'uncertain', repeat('c', 64), NOW() - INTERVAL '91 days'),
+  ('00000000-0000-0000-0000-000000001660', 'uncertain', repeat('d', 64), NOW() - INTERVAL '91 days');
+SET ROLE ralph;
+WITH expired AS (
+    SELECT id
+      FROM execution_finality_events
+     WHERE created_at < NOW() - make_interval(days => 90)
+     ORDER BY id
+     LIMIT 1
+)
+DELETE FROM execution_finality_events AS event
+ USING expired
+ WHERE event.id = expired.id
+   AND event.created_at < NOW() - make_interval(days => 90);
+RESET ROLE;
+SQL
 expect "$(q "SELECT has_table_privilege('ralph','public.execution_finality_events','INSERT') AND has_table_privilege('ralph','public.execution_intents','UPDATE') AND has_table_privilege('ralph','public.nt_executions','SELECT');")" 't'
+expect "$(q "SELECT has_table_privilege('ralph','public.execution_finality_events','UPDATE');")" 'f'
+expect "$(q "SELECT count(*) FROM execution_finality_events WHERE created_at < NOW() - INTERVAL '90 days';")" '1'
 expect "$(q "SELECT data_type FROM information_schema.columns WHERE table_schema='public' AND table_name='execution_intents' AND column_name='native_order_id';")" 'text'
 expect "$(q "SELECT data_type FROM information_schema.columns WHERE table_schema='public' AND table_name='nt_order_events' AND column_name='native_reason';")" 'text'
 expect "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid IN ('public.execution_intents'::regclass, 'public.nt_order_events'::regclass, 'public.execution_finality_events'::regclass) AND conname IN ('execution_intents_finality_state_known', 'execution_intents_finality_timestamp_invariant', 'nt_order_events_decision_fingerprint_hex', 'execution_finality_events_state_known', 'execution_finality_events_evidence_ids_array', 'execution_finality_events_fingerprint_hex', 'execution_finality_events_idempotent');")" '7'

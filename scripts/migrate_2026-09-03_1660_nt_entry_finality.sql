@@ -107,11 +107,17 @@ CREATE INDEX IF NOT EXISTS idx_nt_order_events_rejections_finality
     WHERE order_state IN ('Rejected', 'Reject');
 
 -- The nt-webhook reconciler is the local runtime writer/reader. These grants are
--- explicit so the new tables never depend on default privileges.
+-- explicit so the new tables never depend on default privileges. Retention cleanup
+-- intentionally relies on DELETE's row locking rather than SELECT FOR UPDATE, so
+-- this append-only audit table must not grant ralph UPDATE privilege.
 GRANT SELECT, UPDATE ON TABLE public.execution_intents, public.live_orders TO ralph;
 GRANT SELECT ON TABLE public.nt_executions, public.nt_order_events,
     public.live_strategies, public.sim_accounts TO ralph;
 GRANT SELECT, INSERT, DELETE ON TABLE public.execution_finality_events TO ralph;
+-- Make the no-UPDATE contract rerunnable even if an earlier attempted remediation
+-- granted it directly to ralph. (Privileges inherited through another role remain
+-- an operator-owned role-membership concern.)
+REVOKE UPDATE ON TABLE public.execution_finality_events FROM ralph;
 GRANT USAGE, SELECT ON SEQUENCE public.execution_finality_events_id_seq TO ralph;
 GRANT EXECUTE ON FUNCTION public.execution_intents_finality_transition_guard() TO ralph;
 
