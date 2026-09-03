@@ -29,6 +29,7 @@ from src.live.signal_evidence import (
     persist_candidate_decision_evidence,
     source_bars_from_dataframe,
 )
+from src.live.execution_ledger import ShadowExecutionLedger
 from src.live.risk import RiskManager, RiskLimits
 from src.live._alert_audit import (
     ACTION_DROP,
@@ -4495,6 +4496,14 @@ class StrategyExecutor:
         task.add_done_callback(self._candidate_evidence_write_done)
         return None
 
+    def _shadow_execution_ledger(self) -> ShadowExecutionLedger:
+        """Return this executor's bounded, observational CrossTrade ledger."""
+        ledger = getattr(self, "_execution_shadow_ledger", None)
+        if ledger is None:
+            ledger = ShadowExecutionLedger()
+            self._execution_shadow_ledger = ledger
+        return ledger
+
     async def _send_order_now(
         self,
         strategy: "LiveStrategy",
@@ -4677,6 +4686,8 @@ class StrategyExecutor:
         # honestly (Verifier-Fidelity: tag what actually ran).
         original_entry_price = entry_price
         _order_format_used: Optional[str] = None
+        execution_ledger = None
+        shadow_intent = None
         for attempt in range(1, 3):
             _order_format_used = None
             if self.broker == "crosstrade":
@@ -4694,10 +4705,44 @@ class StrategyExecutor:
                     tp_ticks, sl_ticks, entry_price, getattr(strategy, "tick_size", None),
                 ):
                     _order_format_used = "atomic"
-                result = await self._execute_crosstrade(
-                    strategy, action, quantity, tp_ticks, sl_ticks, instrument,
-                    entry_price=entry_price, order_format=_order_format_used,
-                )
+
+                # #1660 Phase 1 shadow-only evidence. This schedules a bounded
+                # writer immediately before normal ENTRY dispatch, but never awaits
+                # it or treats it as durable-before-send. The Phase 0 FK anchors the
+                # actual DB insert to existing post-dispatch live_orders persistence.
+                if shadow_intent is None:
+                    try:
+                        execution_ledger = self._shadow_execution_ledger()
+                        shadow_intent = execution_ledger.begin_intent(
+                            source_account=str(getattr(strategy, "broker_account_name", "") or ""),
+                            canonical_contract=instrument,
+                            requested_action=action,
+                            requested_quantity=quantity,
+                        )
+                    except Exception as exc:
+                        log.warning(
+                            "execution_ledger_intent_schedule_isolated: strategy_id=%s error=%s",
+                            getattr(strategy, "id", "?"), type(exc).__name__,
+                        )
+
+                try:
+                    result = await self._execute_crosstrade(
+                        strategy, action, quantity, tp_ticks, sl_ticks, instrument,
+                        entry_price=entry_price, order_format=_order_format_used,
+                    )
+                except Exception as exc:
+                    if execution_ledger is not None and shadow_intent is not None:
+                        execution_ledger.record_transport(
+                            shadow_intent, outcome="Exception", error=exc
+                        )
+                        execution_ledger.resolve_live_order(shadow_intent, None)
+                    raise
+                if execution_ledger is not None and shadow_intent is not None:
+                    execution_ledger.record_transport(
+                        shadow_intent,
+                        outcome=getattr(result, "status", "Unknown"),
+                        error=getattr(result, "error", None),
+                    )
             else:
                 result = await self._execute_tradovate(strategy, action, quantity, tp_ticks, sl_ticks)
 
@@ -4757,9 +4802,10 @@ class StrategyExecutor:
                 )
                 break
 
+            retry_order_db_id = None
             try:
                 # Preserve the rejected pre-placement attempt in the audit trail.
-                self._record_order(
+                retry_order_db_id = self._record_order(
                     strategy,
                     signal,
                     result,
@@ -4768,6 +4814,9 @@ class StrategyExecutor:
                 )
             except Exception as e:
                 log.error("record_order_failed: strategy_id=%d error=%s", strategy.id, str(e))
+            finally:
+                if execution_ledger is not None and shadow_intent is not None:
+                    execution_ledger.resolve_live_order(shadow_intent, retry_order_db_id)
             self._record_rejection_event(
                 event_type="entry_rejection_retry",
                 strategy_id=strategy.id,
@@ -4851,12 +4900,13 @@ class StrategyExecutor:
                 )
                 self._sl_reject_tasks.add(_task)
                 _task.add_done_callback(self._sl_reject_tasks.discard)
+            rejected_order_db_id = None
             try:
                 # v5.2.3 / issue #320: pass the entry_timing_mode the order was
                 # dispatched under (the parameter `mode`), NOT the current live
                 # value on `strategy`. The latter is mutable and would defeat
                 # the whole point of the per-fill snapshot.
-                self._record_order(
+                rejected_order_db_id = self._record_order(
                     strategy,
                     signal,
                     result,
@@ -4865,6 +4915,9 @@ class StrategyExecutor:
                 )
             except Exception as e:
                 log.error("record_order_failed: strategy_id=%d error=%s", strategy.id, str(e))
+            finally:
+                if execution_ledger is not None and shadow_intent is not None:
+                    execution_ledger.resolve_live_order(shadow_intent, rejected_order_db_id)
             return
 
         # #1379: a webhook TIMEOUT is an UNKNOWN outcome, not a rejection. The order
@@ -4909,13 +4962,20 @@ class StrategyExecutor:
         # dispatched under (the parameter `mode`), NOT the current live value
         # on `strategy`. The latter is mutable and would defeat the per-fill
         # snapshot the A/B report depends on.
-        order_db_id = self._record_order(
-            strategy,
-            signal,
-            result,
-            entry_timing_mode=mode,
-            decision_fingerprint=decision_fingerprint,
-        )
+        try:
+            order_db_id = self._record_order(
+                strategy,
+                signal,
+                result,
+                entry_timing_mode=mode,
+                decision_fingerprint=decision_fingerprint,
+            )
+        except Exception:
+            if execution_ledger is not None and shadow_intent is not None:
+                execution_ledger.resolve_live_order(shadow_intent, None)
+            raise
+        if execution_ledger is not None and shadow_intent is not None:
+            execution_ledger.resolve_live_order(shadow_intent, order_db_id)
 
         # Track pending order for fill checking
         order_id = getattr(result, "order_id", 0) or getattr(result, "entry_order_id", 0)
