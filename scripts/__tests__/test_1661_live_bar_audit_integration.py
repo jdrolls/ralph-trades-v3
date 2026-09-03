@@ -59,6 +59,14 @@ class _FailingDB:
         raise RuntimeError("live_bars unavailable")
 
 
+class _ControlCharacterFailingDB:
+    def execute(self, _statement, _params):
+        raise RuntimeError(
+            "database offline\r\nAUDIT_LIVE_BAR_DEGRADED=true strategies=[spoofed]"
+            "\x00\tstill-useful-detail " + "x" * 400
+        )
+
+
 def test_live_reader_queries_exact_id_1m_and_session_window_and_maps_schema_losslessly():
     db = _DB(_live_rows())
     query = type("Q", (), {"instrument_id": "NQ.v.0", "timeframe": "1m", "session_start_utc": START, "session_end_utc": START + timedelta(minutes=3)})()
@@ -136,6 +144,61 @@ def test_missing_daily_with_incomplete_or_reader_failed_live_is_explicitly_degra
     assert "reader failed" in error
     assert metadata["live_bar_source_degraded"] is True
     assert metadata["live_bar_source_error"] == error
+
+
+def test_reader_errors_are_bounded_and_single_line_in_audit_markers(monkeypatch):
+    monkeypatch.setattr(pma, "_load_cache_and_daily_frames", lambda *_: (pd.DataFrame(), pd.DataFrame()))
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        _ControlCharacterFailingDB(), STRATEGY, TARGET, as_of_utc=START + timedelta(hours=1)
+    )
+
+    assert frame is None
+    assert "RuntimeError" in error
+    assert len(error) <= pma._READER_ERROR_MAX_CHARS
+    assert metadata["live_bar_source_error"] == error
+    assert metadata["reader_error"].startswith("reader failure:")
+    assert "RuntimeError" in metadata["reader_error"]
+    assert len(metadata["live_attestation"]["detail"]) <= pma._READER_ERROR_MAX_CHARS
+
+    marker = pma._format_live_bar_degraded_marker([{
+        "id": 1661, "live_bar_source_error": error,
+    }])
+    provenance = pma._format_raw_bar_source_provenance({
+        "id": 1661, "source_metadata": metadata,
+    })
+    for value in (error, metadata["reader_error"], metadata["live_attestation"]["detail"], marker, provenance):
+        assert "\r" not in value and "\n" not in value and "\x00" not in value
+    assert marker.startswith("AUDIT_LIVE_BAR_DEGRADED=true strategies=[1661] reason=")
+    assert provenance.startswith("  strategy_id=1661 selected=none ")
+
+
+def test_unsafe_instrument_symbol_cannot_escape_audit_parquet_roots():
+    for symbol in ("NQ", "6E", "M2K", "SR3"):
+        cache_path, daily_path = pma._audit_parquet_paths(symbol, TARGET)
+        assert cache_path.endswith(f"/{symbol}_stitched.parquet")
+        assert daily_path.endswith(f"_{symbol}.parquet")
+
+    for unsafe_symbol in ("NQ/../../outside", r"NQ\\..\\outside"):
+        try:
+            pma._audit_parquet_paths(unsafe_symbol, TARGET)
+        except ValueError as exc:
+            assert str(exc) == "unsafe instrument symbol for audit parquet path"
+        else:  # pragma: no cover - unsafe path construction must fail closed
+            raise AssertionError(f"unsafe symbol accepted: {unsafe_symbol!r}")
+
+    unsafe = list(STRATEGY)
+    unsafe[2] = "NQ/../../outside.v.0"
+    db = _DB([])
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        db, tuple(unsafe), TARGET, as_of_utc=START + timedelta(hours=1)
+    )
+
+    assert frame is None
+    assert error == "audit live/cache/daily reader failed: ValueError: unsafe instrument symbol for audit parquet path"
+    assert metadata["live_bar_source_degraded"] is True
+    assert metadata["live_bar_source_error"] == error
+    assert db.calls == []
 
 
 def test_unattested_live_bar_source_survives_unknown_discarded_category_override(monkeypatch):

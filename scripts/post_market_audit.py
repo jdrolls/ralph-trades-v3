@@ -68,6 +68,43 @@ RESAMPLE_AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "
 TF_OFFSET = {"1m": "1min", "2m": "2min", "5m": "5min", "10m": "10min", "15m": "15min", "30m": "30min", "60m": "60min"}
 TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
 
+# Audit parquet files are named from an instrument root (for example, ``NQ``
+# from ``NQ.v.0``). Restrict that root to the repository's established ASCII
+# futures-symbol form before it reaches a filesystem path.
+_AUDIT_PARQUET_SYMBOL_RE = re.compile(r"^[A-Za-z0-9]+$")
+_READER_ERROR_MAX_CHARS = 240
+
+
+def _sanitize_line_text(value, *, limit: int = _READER_ERROR_MAX_CHARS) -> str:
+    """Return bounded, single-line text safe for machine-readable audit output."""
+    text = str(value)
+    # Include CR/LF, tabs, ASCII controls, C1 controls, and Unicode line
+    # separators. Collapse runs so an exception cannot inject a second marker.
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", text)
+    text = " ".join(text.split())
+    if len(text) > limit:
+        return f"{text[:max(0, limit - 3)]}..."
+    return text
+
+
+def _format_reader_error(prefix: str, exc_or_detail) -> str:
+    """Preserve error type/detail without allowing line-oriented output injection."""
+    if isinstance(exc_or_detail, BaseException):
+        detail = f"{type(exc_or_detail).__name__}: {exc_or_detail}"
+    else:
+        detail = str(exc_or_detail)
+    return _sanitize_line_text(f"{prefix}: {detail}")
+
+
+def _audit_parquet_paths(symbol: str, target_date: date) -> tuple[str, str]:
+    """Build audit parquet paths only for a single safe symbol path component."""
+    if not isinstance(symbol, str) or not _AUDIT_PARQUET_SYMBOL_RE.fullmatch(symbol):
+        raise ValueError("unsafe instrument symbol for audit parquet path")
+    return (
+        f"data/nt_exports/cache/{symbol}_stitched.parquet",
+        f"data/daily_bars/{target_date.strftime('%Y%m%d')}_{symbol}.parquet",
+    )
+
 
 def strategy_execution_base(strategy) -> str:
     """Return the broker instrument root this current strategy actually trades.
@@ -377,8 +414,7 @@ def load_combined_data(symbol: str, target_date: date) -> pd.DataFrame:
     BT_DATA_STALE for every strategy on 2026-04-22 even though 6 daily files
     were present.
     """
-    cache_path = f"data/nt_exports/cache/{symbol}_stitched.parquet"
-    daily_path = f"data/daily_bars/{target_date.strftime('%Y%m%d')}_{symbol}.parquet"
+    cache_path, daily_path = _audit_parquet_paths(symbol, target_date)
 
     cache = pd.read_parquet(cache_path) if os.path.exists(cache_path) else pd.DataFrame()
     daily = pd.read_parquet(daily_path) if os.path.exists(daily_path) else pd.DataFrame()
@@ -404,8 +440,7 @@ def load_combined_data(symbol: str, target_date: date) -> pd.DataFrame:
 
 def _load_cache_and_daily_frames(symbol: str, target_date: date) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Load the two parquet inputs separately so reconciliation precedes selection."""
-    cache_path = f"data/nt_exports/cache/{symbol}_stitched.parquet"
-    daily_path = f"data/daily_bars/{target_date.strftime('%Y%m%d')}_{symbol}.parquet"
+    cache_path, daily_path = _audit_parquet_paths(symbol, target_date)
     cache = pd.read_parquet(cache_path) if os.path.exists(cache_path) else pd.DataFrame()
     daily = pd.read_parquet(daily_path) if os.path.exists(daily_path) else pd.DataFrame()
     return _normalize_to_utc(cache), _normalize_to_utc(daily)
@@ -506,20 +541,51 @@ def _combine_cache_daily(cache: pd.DataFrame, daily: pd.DataFrame) -> pd.DataFra
     return pd.concat([cache, tail]).sort_index()
 
 
-def _mark_live_bar_source_degraded(metadata: dict, source_error: str) -> None:
-    """Retain a live-bar source failure beyond category selection.
-
-    A later terminal-order classification may correctly replace the strategy's
-    primary category. This source fact is independent evidence and must remain
-    available to the audit-level verdict collector. Daily/cache may remain the
-    selected source when it is valid, but an invalid, stale, missing, or
-    conflicting exact live source still makes the audit PARTIAL rather than a
-    silent PASS.
-    """
+def _mark_live_bar_source_degraded(metadata: dict, source_error: str) -> str:
+    """Retain a single-line live-bar source failure beyond category selection."""
+    safe_error = _sanitize_line_text(source_error)
     metadata["live_bar_source_degraded"] = True
-    metadata["live_bar_source_error"] = source_error
+    metadata["live_bar_source_error"] = safe_error
     attestation = metadata.get("live_attestation") or {}
     metadata["live_bar_source_reason"] = attestation.get("reason", "unavailable")
+    return safe_error
+
+
+def _format_live_bar_degraded_marker(items: list[dict]) -> str:
+    """Render the parser-facing live-bar degradation marker as exactly one line."""
+    ids = sorted({item["id"] for item in items})
+    reasons = sorted({
+        _sanitize_line_text(item.get("live_bar_source_error") or "unavailable")
+        for item in items
+    })
+    return (
+        "AUDIT_LIVE_BAR_DEGRADED=true "
+        f"strategies={ids} reason={'; '.join(reasons)}"
+    )
+
+
+def _format_raw_bar_source_provenance(item: Mapping[str, object]) -> str | None:
+    """Render source provenance without allowing reader text to add audit lines."""
+    source = item.get("source_metadata")
+    if not isinstance(source, Mapping):
+        return None
+    attestation = source.get("live_attestation")
+    if not isinstance(attestation, Mapping):
+        attestation = {}
+    selected = _sanitize_line_text(source.get("selected_source") or "none")
+    reason = _sanitize_line_text(
+        attestation.get("reason", source.get("reader_error", "not_checked"))
+    )
+    source_error = source.get("live_bar_source_error")
+    source_error_part = (
+        f" source_error={_sanitize_line_text(source_error)}"
+        if source_error else ""
+    )
+    return (
+        f"  strategy_id={item['id']} selected={selected} "
+        f"live_attestation={_sanitize_line_text(attestation.get('status', 'not_checked'))} "
+        f"reason={reason}{source_error_part}"
+    )
 
 
 def prepare_audit_bar_source(db, strategy, target_date: date, *, as_of_utc=None) -> tuple[pd.DataFrame | None, dict, str | None]:
@@ -565,7 +631,7 @@ def prepare_audit_bar_source(db, strategy, target_date: date, *, as_of_utc=None)
         metadata["live_attestation"] = {
             "status": evidence.status.value,
             "reason": evidence.reason.value,
-            "detail": evidence.detail,
+            "detail": _sanitize_line_text(evidence.detail),
             "exact_live_instrument_id": evidence.exact_live_instrument_id,
             "capture_provenance": {
                 "bar_count": evidence.capture_provenance.bar_count,
@@ -580,8 +646,13 @@ def prepare_audit_bar_source(db, strategy, target_date: date, *, as_of_utc=None)
         # source should have participated. Do not silently proceed on cache or
         # daily parquet as though the read never happened.
         if evidence.reason.value == "reader_failed":
-            source_error = f"exact live-bar reader failed: {evidence.detail}"
-            _mark_live_bar_source_degraded(metadata, source_error)
+            metadata["reader_error"] = _format_reader_error(
+                "reader failure", evidence.detail
+            )
+            source_error = _mark_live_bar_source_degraded(
+                metadata,
+                _format_reader_error("exact live-bar reader failed", evidence.detail),
+            )
             return None, metadata, source_error
         cache_bars = _frame_to_audit_bars(cache, source="cache")
         daily_bars = _frame_to_audit_bars(daily, source="daily")
@@ -589,8 +660,10 @@ def prepare_audit_bar_source(db, strategy, target_date: date, *, as_of_utc=None)
         reconciliation = reconcile_cache_daily_live(cache_bars, daily_bars, live_bars)
         metadata["reconciliation"] = _source_receipt_metadata(reconciliation)
         if metadata["reconciliation"]["conflicts"]:
-            source_error = "cache/daily/live OHLCV disagreement; no source was merged or selected"
-            _mark_live_bar_source_degraded(metadata, source_error)
+            source_error = _mark_live_bar_source_degraded(
+                metadata,
+                "cache/daily/live OHLCV disagreement; no source was merged or selected",
+            )
             return None, metadata, source_error
 
         if not daily.empty:
@@ -600,18 +673,22 @@ def prepare_audit_bar_source(db, strategy, target_date: date, *, as_of_utc=None)
             if evidence.fresh_exact_live_attested is not FreshExactLiveAttestation.ATTESTED:
                 _mark_live_bar_source_degraded(
                     metadata,
-                    "exact live-bar source unattested while daily/cache was selected: "
-                    f"{evidence.reason.value}: {evidence.detail}",
+                    _sanitize_line_text(
+                        "exact live-bar source unattested while daily/cache was selected: "
+                        f"{evidence.reason.value}: {evidence.detail}"
+                    ),
                 )
             metadata["selected_source"] = "cache_daily_preferred"
             return _combine_cache_daily(cache, daily), metadata, None
 
         if evidence.fresh_exact_live_attested is not FreshExactLiveAttestation.ATTESTED:
-            source_error = (
-                "daily parquet absent and exact live fallback is unattested: "
-                f"{evidence.reason.value}: {evidence.detail}"
+            source_error = _mark_live_bar_source_degraded(
+                metadata,
+                _sanitize_line_text(
+                    "daily parquet absent and exact live fallback is unattested: "
+                    f"{evidence.reason.value}: {evidence.detail}"
+                ),
             )
-            _mark_live_bar_source_degraded(metadata, source_error)
             return None, metadata, source_error
         live_frame = _live_bars_dataframe(evidence.bars)
         # Cache is context only; target-session truth is the exact attested
@@ -625,9 +702,10 @@ def prepare_audit_bar_source(db, strategy, target_date: date, *, as_of_utc=None)
         metadata["live_attested_fallback"] = True
         return pd.concat([context, live_frame]).sort_index(), metadata, None
     except Exception as exc:
-        metadata["reader_error"] = f"{type(exc).__name__}: {exc}"
-        source_error = f"audit live/cache/daily reader failed: {type(exc).__name__}: {exc}"
-        _mark_live_bar_source_degraded(metadata, source_error)
+        metadata["reader_error"] = _format_reader_error("reader failure", exc)
+        source_error = _mark_live_bar_source_degraded(
+            metadata, _format_reader_error("audit live/cache/daily reader failed", exc)
+        )
         return None, metadata, source_error
 
 
@@ -5835,7 +5913,7 @@ def _daily_bar_present_for_strategy(strategy_tuple, target_date) -> tuple[bool, 
     freshness probe returns 'fresh' -> the #1156 stale-downgrade never fires, yet the backtest
     (which needs the daily bar) still got BT=0. Returns (present, reason)."""
     symbol = strategy_tuple[2].split(".")[0]
-    daily_path = f"data/daily_bars/{target_date.strftime('%Y%m%d')}_{symbol}.parquet"
+    _, daily_path = _audit_parquet_paths(symbol, target_date)
     if os.path.exists(daily_path):
         return True, "ok"
     return False, f"no daily-bar export for {symbol} on {target_date.strftime('%Y%m%d')}"
@@ -7798,18 +7876,24 @@ def main() -> int:
                     source_db, s, target_date
                 )
             except Exception as exc:  # defensive: source reader failures must stay degraded
-                raw_frame, source_error = None, f"audit raw-source setup failed: {type(exc).__name__}: {exc}"
+                raw_frame = None
+                source_error = _format_reader_error("audit raw-source setup failed", exc)
                 source_metadata = {"selected_source": None, "reader_error": source_error}
                 # The normal preparation path records this itself. Keep the
                 # outer defensive boundary fail-closed too: if setup aborted
                 # before it could return metadata and no daily parquet exists,
                 # the exact live fallback was unavailable for this strategy.
-                daily_path = (
-                    f"data/daily_bars/{target_date.strftime('%Y%m%d')}_"
-                    f"{instr.split('.')[0]}.parquet"
-                )
-                if not os.path.exists(daily_path):
-                    _mark_live_bar_source_degraded(source_metadata, source_error)
+                try:
+                    _, daily_path = _audit_parquet_paths(instr.split(".")[0], target_date)
+                except ValueError:
+                    source_error = _mark_live_bar_source_degraded(
+                        source_metadata, source_error
+                    )
+                else:
+                    if not os.path.exists(daily_path):
+                        source_error = _mark_live_bar_source_degraded(
+                            source_metadata, source_error
+                        )
             finally:
                 if source_db is not None:
                     source_db.close()
@@ -8297,15 +8381,7 @@ def main() -> int:
     print_audit_degradation(audit_degradation)
     live_bar_degraded = collect_live_bar_source_degradation(categories)
     if live_bar_degraded:
-        ids = sorted({item["id"] for item in live_bar_degraded})
-        reasons = sorted({
-            str(item.get("live_bar_source_error") or "unavailable")
-            for item in live_bar_degraded
-        })
-        print(
-            "AUDIT_LIVE_BAR_DEGRADED=true "
-            f"strategies={ids} reason={'; '.join(reasons)}"
-        )
+        print(_format_live_bar_degraded_marker(live_bar_degraded))
         print("AUDIT_VERDICT=PARTIAL")
     if categories.get("G_EXECUTION_OUTCOME_DEGRADED"):
         outcome_ids = sorted({item["id"] for item in categories["G_EXECUTION_OUTCOME_DEGRADED"]})
@@ -8484,19 +8560,9 @@ def main() -> int:
     print("\nRAW BAR SOURCE PROVENANCE")
     for cat_list in categories.values():
         for item in sorted(cat_list, key=lambda row: row["id"]):
-            source = item.get("source_metadata")
-            if not source:
-                continue
-            attestation = source.get("live_attestation") or {}
-            selected = source.get("selected_source") or "none"
-            reason = attestation.get("reason", source.get("reader_error", "not_checked"))
-            source_error = source.get("live_bar_source_error")
-            source_error_part = f" source_error={source_error}" if source_error else ""
-            print(
-                f"  strategy_id={item['id']} selected={selected} "
-                f"live_attestation={attestation.get('status', 'not_checked')} reason={reason}"
-                f"{source_error_part}"
-            )
+            provenance_line = _format_raw_bar_source_provenance(item)
+            if provenance_line:
+                print(provenance_line)
 
     # Per-strategy P&L table
     print(f"\nPER-STRATEGY SUMMARY")
