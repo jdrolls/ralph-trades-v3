@@ -1,0 +1,277 @@
+"""Hermetic #1661 integration regressions for attested live_bars audit fallback."""
+from __future__ import annotations
+
+import importlib.util
+import sys
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[2]
+for path in (ROOT / "scripts", ROOT / "engine"):
+    sys.path.insert(0, str(path))
+
+spec = importlib.util.spec_from_file_location("post_market_audit_1661", ROOT / "scripts" / "post_market_audit.py")
+pma = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(pma)
+
+UTC = timezone.utc
+TARGET = date(2026, 9, 1)
+START = datetime(2026, 9, 1, 13, 30, tzinfo=UTC)
+STRATEGY = (1661, "orb", "NQ.v.0", '{"base_timeframe":"1m"}', "Sim-1", 1, None, None, time(9, 30), time(9, 33), "Mon,Tue,Wed,Thu,Fri")
+
+
+def _frame(start: datetime, count: int, *, close_bump: float = 0.0) -> pd.DataFrame:
+    index = pd.DatetimeIndex([start + timedelta(minutes=i) for i in range(count)])
+    return pd.DataFrame({
+        "Open": [100.0 + i for i in range(count)],
+        "High": [101.0 + i for i in range(count)],
+        "Low": [99.0 + i for i in range(count)],
+        "Close": [100.5 + i + close_bump for i in range(count)],
+        "Volume": [10 + i for i in range(count)],
+    }, index=index)
+
+
+def _live_rows(*, close_bump: float = 0.0, count: int = 3, instrument="NQ.v.0"):
+    return [
+        (instrument, "1m", START + timedelta(minutes=i), 100.0 + i, 101.0 + i,
+         99.0 + i, 100.5 + i + close_bump, 10 + i,
+         START + timedelta(minutes=i, seconds=61), "executor-test")
+        for i in range(count)
+    ]
+
+
+class _Result:
+    def __init__(self, rows): self.rows = rows
+    def fetchall(self): return self.rows
+
+
+class _DB:
+    def __init__(self, rows): self.rows, self.calls = rows, []
+    def execute(self, statement, params):
+        self.calls.append((str(statement), params))
+        return _Result(self.rows)
+
+
+class _FailingDB:
+    def execute(self, _statement, _params):
+        raise RuntimeError("live_bars unavailable")
+
+
+def test_live_reader_queries_exact_id_1m_and_session_window_and_maps_schema_losslessly():
+    db = _DB(_live_rows())
+    query = type("Q", (), {"instrument_id": "NQ.v.0", "timeframe": "1m", "session_start_utc": START, "session_end_utc": START + timedelta(minutes=3)})()
+    rows = pma.read_exact_live_bars(db, query)
+    statement, params = db.calls[0]
+    assert "instrument_id = :instrument_id" in statement
+    assert "timeframe = :timeframe" in statement
+    assert "bar_start_utc >= :session_start_utc" in statement
+    assert "bar_start_utc < :session_end_utc" in statement
+    assert params == {"instrument_id": "NQ.v.0", "timeframe": "1m", "session_start_utc": START, "session_end_utc": START + timedelta(minutes=3)}
+    assert rows[0] == {
+        "instrument_id": "NQ.v.0", "timeframe": "1m", "bar_start_utc": START,
+        "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5,
+        "volume": 10, "captured_at": START + timedelta(seconds=61),
+        "executor_version": "executor-test",
+    }
+
+
+def test_20260901_four_parquet_fresh_live_bars_fixture_selects_live_fallback(monkeypatch):
+    """Four affected parquet consumers, no daily export: fresh exact live data enables parity."""
+    # Historical cache context models the four-parquet incident without creating files.
+    cache = _frame(START - timedelta(minutes=60), 60)
+    db = _DB(_live_rows())
+    monkeypatch.setattr(pma, "_load_cache_and_daily_frames", lambda *_: (cache, pd.DataFrame()))
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        db, STRATEGY, TARGET, as_of_utc=START + timedelta(hours=1)
+    )
+
+    assert error is None
+    assert metadata["selected_source"] == "live_bars_attested_with_cache_context"
+    assert metadata["live_attested_fallback"] is True
+    assert metadata["live_attestation"]["status"] == "selected"
+    assert len(frame) == 63
+    assert frame.loc[pd.Timestamp(START), "Close"] == 100.5
+
+
+def test_daily_and_live_disagreement_is_never_merged_or_selected(monkeypatch):
+    db = _DB(_live_rows())
+    monkeypatch.setattr(pma, "_load_cache_and_daily_frames", lambda *_: (pd.DataFrame(), _frame(START, 3, close_bump=1.0)))
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        db, STRATEGY, TARGET, as_of_utc=START + timedelta(hours=1)
+    )
+
+    assert frame is None
+    assert "disagreement" in error
+    assert metadata["reconciliation"]["conflicts"][0]["fields"] == ["close"]
+
+
+def test_missing_daily_with_incomplete_or_reader_failed_live_is_explicitly_degraded(monkeypatch):
+    monkeypatch.setattr(pma, "_load_cache_and_daily_frames", lambda *_: (pd.DataFrame(), pd.DataFrame()))
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        _DB(_live_rows(count=2)), STRATEGY, TARGET, as_of_utc=START + timedelta(hours=1)
+    )
+    assert frame is None
+    assert "unattested" in error
+    assert metadata["live_attestation"]["reason"] == "session_coverage_incomplete"
+    assert metadata["live_bar_source_degraded"] is True
+    assert metadata["live_bar_source_error"] == error
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        _DB([]), STRATEGY, TARGET, as_of_utc=START + timedelta(hours=1)
+    )
+    assert frame is None
+    assert metadata["live_attestation"]["reason"] == "empty_source"
+    assert metadata["live_bar_source_degraded"] is True
+    assert metadata["live_bar_source_error"] == error
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        _FailingDB(), STRATEGY, TARGET, as_of_utc=START + timedelta(hours=1)
+    )
+    assert frame is None
+    assert "reader failed" in error
+    assert metadata["live_bar_source_degraded"] is True
+    assert metadata["live_bar_source_error"] == error
+
+
+def test_unattested_live_bar_source_survives_unknown_discarded_category_override(monkeypatch):
+    """#1661: the outer PARTIAL marker cannot depend on the final category."""
+    monkeypatch.setattr(pma, "_load_cache_and_daily_frames", lambda *_: (pd.DataFrame(), pd.DataFrame()))
+    _frame_value, metadata, source_error = pma.prepare_audit_bar_source(
+        _DB(_live_rows(count=2)), STRATEGY, TARGET, as_of_utc=START + timedelta(hours=1)
+    )
+    assert source_error is not None
+    outcome_kind, _outcome_detail = pma.classify_order_outcome_evidence(
+        1661, {}, ["Discarded"]
+    )
+    assert outcome_kind == "attempted_confirmed_no_fill"
+
+    # This mirrors main(): terminal evidence selects the final category, while
+    # raw-source provenance remains attached to the same strategy record.
+    categories = {
+        "G_EXECUTION_OUTCOME_DEGRADED": [{
+            "id": 1661,
+            "source_metadata": metadata,
+            "live_bar_source_degraded": metadata["live_bar_source_degraded"],
+            "live_bar_source_error": metadata["live_bar_source_error"],
+        }]
+    }
+    degraded = pma.collect_live_bar_source_degradation(categories)
+    assert [item["id"] for item in degraded] == [1661]
+    assert degraded[0]["live_bar_source_error"] == source_error
+
+
+def test_daily_present_keeps_legacy_source_when_live_is_unattested(monkeypatch):
+    """An unavailable optional live source cannot discard an available daily export."""
+    monkeypatch.setattr(
+        pma,
+        "_load_cache_and_daily_frames",
+        lambda *_: (pd.DataFrame(), _frame(START, 3)),
+    )
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        _DB([]), STRATEGY, TARGET, as_of_utc=START + timedelta(hours=1)
+    )
+
+    assert error is None
+    assert frame is not None
+    assert metadata["selected_source"] == "cache_daily_preferred"
+    assert metadata["live_attestation"]["reason"] == "empty_source"
+    assert metadata["reconciliation"]["missing_source_receipt_count"] == 3
+    assert metadata["live_bar_source_degraded"] is True
+    assert "unattested" in metadata["live_bar_source_error"]
+
+
+def test_daily_present_reader_failure_blocks_selection_when_live_proof_is_impossible(monkeypatch):
+    monkeypatch.setattr(
+        pma,
+        "_load_cache_and_daily_frames",
+        lambda *_: (pd.DataFrame(), _frame(START, 3)),
+    )
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        _FailingDB(), STRATEGY, TARGET, as_of_utc=START + timedelta(hours=1)
+    )
+
+    assert frame is None
+    assert "reader failed" in error
+    assert metadata["live_attestation"]["reason"] == "reader_failed"
+    assert metadata["live_bar_source_degraded"] is True
+
+
+def test_daily_live_conflict_is_collected_for_partial_verdict(monkeypatch):
+    monkeypatch.setattr(
+        pma,
+        "_load_cache_and_daily_frames",
+        lambda *_: (pd.DataFrame(), _frame(START, 3, close_bump=1.0)),
+    )
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        _DB(_live_rows()), STRATEGY, TARGET, as_of_utc=START + timedelta(hours=1)
+    )
+
+    assert frame is None
+    assert "disagreement" in error
+    assert metadata["live_bar_source_degraded"] is True
+    categories = {"G_DATA_QUALITY": [{"id": 1661, **metadata}]}
+    assert [item["id"] for item in pma.collect_live_bar_source_degradation(categories)] == [1661]
+
+
+def test_live_attested_fallback_predicate_only_accepts_literal_attestation():
+    cases = (
+        ({"live_attested_fallback": True}, True),
+        (None, False),  # source metadata absent
+        ({}, False),  # source metadata empty
+        ({"live_attested_fallback": False}, False),
+        ({"live_attested_fallback": "true"}, False),  # malformed value
+        (["live_attested_fallback"], False),  # malformed metadata boundary
+    )
+
+    for metadata, expected in cases:
+        assert pma.has_live_attested_fallback(metadata) is expected
+
+
+def test_live_fallback_skips_legacy_downgrades_only_when_attested():
+    cases = (
+        ({"live_attested_fallback": True}, "F_BUG_PHANTOM_TRADES"),
+        (None, "G_DATA_QUALITY_DEGRADED"),
+        ({}, "G_DATA_QUALITY_DEGRADED"),
+        ({"live_attested_fallback": False}, "G_DATA_QUALITY_DEGRADED"),
+        ({"live_attested_fallback": "true"}, "G_DATA_QUALITY_DEGRADED"),
+    )
+
+    for metadata, expected_category in cases:
+        stale_category = missing_daily_category = "F_BUG_PHANTOM_TRADES"
+        if not pma.has_live_attested_fallback(metadata):
+            stale_category, _ = pma.downgrade_signal_divergence_on_stale_bars(
+                stale_category, "x", STRATEGY, TARGET,
+                freshness_fn=lambda *_: ("stale", "stale"),
+            )
+            missing_daily_category, _ = pma.downgrade_signal_divergence_on_missing_daily_bar(
+                missing_daily_category, "x", STRATEGY, TARGET,
+                presence_fn=lambda *_: (False, "missing"),
+            )
+        assert stale_category == expected_category
+        assert missing_daily_category == expected_category
+
+
+def test_custom_session_bounds_are_used_without_fixed_close_assumption(monkeypatch):
+    custom = list(STRATEGY)
+    custom[8], custom[9] = time(18, 0), time(18, 3)
+    start = datetime(2026, 9, 1, 22, 0, tzinfo=UTC)
+    rows = [
+        ("NQ.v.0", "1m", start + timedelta(minutes=i), 1, 2, 0, 1.5, 1,
+         start + timedelta(minutes=i, seconds=61), "executor-test") for i in range(3)
+    ]
+    monkeypatch.setattr(pma, "_load_cache_and_daily_frames", lambda *_: (pd.DataFrame(), pd.DataFrame()))
+    db = _DB(rows)
+    frame, metadata, error = pma.prepare_audit_bar_source(db, tuple(custom), TARGET, as_of_utc=start + timedelta(hours=1))
+    assert error is None and frame is not None
+    assert isinstance(frame.index, pd.DatetimeIndex)
+    assert all(isinstance(timestamp, pd.Timestamp) for timestamp in frame.index)
+    assert db.calls[0][1]["session_start_utc"] == start
+    assert metadata["selected_source"] == "live_bars_attested_with_cache_context"
