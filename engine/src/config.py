@@ -516,6 +516,14 @@ class Settings(BaseSettings):
     # #1432: quiet dwell before an unproven flat read can release a halt; 0 is sticky.
     ralph_follower_divergence_halt_clear_minutes: int = Field(default=60)
 
+    # #1659: durable source/follower copy-episode detector. Observe-only by
+    # default: the episode/audit path records a source-only round trip but cannot
+    # block any route until this explicit gate is armed. The implementation must
+    # scope an armed halt to the exact source/follower/contract/trade route;
+    # exits, flattening, protection, and reconciliation are never gated.
+    ralph_copy_episode_route_halt_enabled: bool = Field(default=False)
+    ralph_copy_episode_exit_debounce_seconds: float = Field(default=5.0, ge=0)
+
     # #575: Auto-flatten a naked position when a bracket entry FILLS but the
     # protective TP/SL never become trackable Working orders (CrossTrade
     # returned success but a 3x500ms CT REST poll found no matching orders).

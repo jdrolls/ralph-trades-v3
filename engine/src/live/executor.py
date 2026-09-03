@@ -9,6 +9,7 @@ No special handling, no interference, no "improvements."
 """
 
 import asyncio
+import html
 import logging
 import math
 import os
@@ -30,6 +31,17 @@ from src.live.signal_evidence import (
     source_bars_from_dataframe,
 )
 from src.live.execution_ledger import ShadowExecutionLedger
+from src.live.copy_episode import (
+    CopyEpisode,
+    CopyEpisodeTracker,
+    CopyRoute,
+    CopyRouteKey,
+    load_active_copy_route_halts,
+    notify_missed_roundtrip,
+    persist_copy_episode,
+    persist_copy_route_halt,
+    rearm_copy_route_halt,
+)
 from src.live.risk import RiskManager, RiskLimits
 from src.live._alert_audit import (
     ACTION_DROP,
@@ -1059,6 +1071,9 @@ class LiveStrategy:
 
     # Runtime state
     current_position: int = 0
+    # #1659: local execution-intent UUID for the currently observed source round.
+    # It is never presented as a NinjaTrader-native order or execution identifier.
+    current_execution_intent_id: Optional[str] = None
     daily_pnl: float = 0.0
     total_pnl: float = 0.0
     unrealized_pnl: float = 0.0  # V4.1.14: refreshed each tick by _update_position_prices; used for daily_loss_limit check
@@ -1182,6 +1197,334 @@ class LiveStrategy:
 
 
 class StrategyExecutor:
+    """Live strategy executor."""
+
+    def _copy_episode_state(self) -> CopyEpisodeTracker:
+        """Return the #1659 tracker, including for logic-only ``__new__`` tests.
+
+        The tracker is intentionally local until a complete position observation
+        is available.  This avoids treating a missing/degraded follower read as
+        proof that a copy occurred.
+        """
+        tracker = getattr(self, "_copy_episode_tracker", None)
+        if tracker is None:
+            try:
+                from src.config import get_settings
+                exit_debounce_seconds = float(
+                    get_settings().ralph_copy_episode_exit_debounce_seconds
+                )
+            except Exception:
+                exit_debounce_seconds = 5.0
+            tracker = CopyEpisodeTracker(
+                exit_debounce=timedelta(seconds=max(0.0, exit_debounce_seconds)),
+                persist=lambda episode: persist_copy_episode(get_db, episode, logger=log),
+                persist_halt=lambda route, episode: persist_copy_route_halt(get_db, route, episode, logger=log),
+            )
+            self._copy_episode_tracker = tracker
+            self._copy_episode_halts_hydrated = False
+            self._copy_episode_halt_load_failed = False
+        return tracker
+
+    def _hydrate_copy_episode_halts(self, *, force: bool = False) -> bool:
+        """Load durable halts before normal-entry dispatch; DB uncertainty blocks.
+
+        ``load_active_copy_route_halts`` historically returns an empty set for a
+        read failure, so use its strict mode here rather than mistaking failure
+        for a verified absence of active route halts.
+        """
+        tracker = self._copy_episode_state()
+        if getattr(self, "_copy_episode_halts_hydrated", False) and not force:
+            return True
+        try:
+            tracker.restore_halts(load_active_copy_route_halts(get_db, logger=log, strict=True))
+        except Exception as exc:
+            self._copy_episode_halt_load_failed = True
+            log.error("copy_episode_halt_hydration_failed: %s", type(exc).__name__)
+            return False
+        self._copy_episode_halts_hydrated = True
+        self._copy_episode_halt_load_failed = False
+        return True
+
+    @staticmethod
+    def _copy_episode_canonical_contract(strategy) -> str:
+        """Resolve the exact durable contract key used by #1659 route state."""
+        for attribute in ("canonical_contract", "live_instrument_id", "instrument_id"):
+            value = getattr(strategy, attribute, None)
+            if isinstance(value, str) and value.strip():
+                return value
+        return ""
+
+    @staticmethod
+    def _copy_episode_route_is_exact(strategy, follower_account: str) -> bool:
+        """Prove the currently-supported one-source/one-follower topology."""
+        followers = getattr(strategy, "follower_accounts", None)
+        source = getattr(strategy, "broker_account_name", None)
+        return (
+            isinstance(source, str) and bool(source.strip())
+            and isinstance(followers, (list, tuple))
+            and len(followers) == 1
+            and isinstance(followers[0], str) and followers[0].strip() == follower_account
+        )
+
+    def _lookup_copy_episode_source_identity(
+        self, source_account: str, canonical_contract: str
+    ) -> str | None:
+        """Recover one durable local source identity after an executor restart."""
+        try:
+            from sqlalchemy import text
+            with get_db() as db:
+                rows = db.execute(text("""
+                    SELECT ei.id::text
+                      FROM execution_intents ei
+                      JOIN live_orders lo ON lo.id = ei.live_order_id
+                     WHERE ei.source_account = :source_account
+                       AND ei.canonical_contract = :canonical_contract
+                       AND lo.status IN ('Sent', 'Pending', 'PartiallyFilled', 'Filled', 'Unknown', 'Uncertain')
+                     ORDER BY ei.created_at DESC
+                     LIMIT 2
+                """), {
+                    "source_account": source_account,
+                    "canonical_contract": canonical_contract,
+                }).fetchall()
+        except Exception as exc:
+            log.warning("copy_episode_source_identity_lookup_failed: %s", type(exc).__name__)
+            return None
+        if len(rows) != 1:
+            return None
+        value = rows[0][0]
+        return value if isinstance(value, str) and value.strip() else None
+
+    def _copy_episode_halts_enabled(self) -> bool:
+        """Return whether #1659 containment, rather than observation, is armed."""
+        override = getattr(self, "_copy_episode_halt_enabled", None)
+        if isinstance(override, bool):
+            return override
+        try:
+            from src.config import get_settings
+            return bool(get_settings().ralph_copy_episode_route_halt_enabled)
+        except Exception:
+            return False
+
+    def _copy_episode_entry_permitted(self, strategy, canonical_contract: str) -> tuple[bool, str | None]:
+        """Gate only a *new normal source entry* on exact durable route state."""
+        if not self._copy_episode_halts_enabled():
+            return True, None
+        followers = getattr(strategy, "follower_accounts", None)
+        source = getattr(strategy, "broker_account_name", None)
+        if not isinstance(source, str) or not source.strip() or not isinstance(followers, (list, tuple)):
+            return False, "copy_episode_topology_unverified"
+        if len(followers) != 1 or not isinstance(followers[0], str) or not followers[0].strip():
+            return False, f"copy_episode_topology_not_one_to_one: fanout={len(followers)}"
+        if not isinstance(canonical_contract, str) or not canonical_contract.strip():
+            return False, "copy_episode_contract_unverified"
+        if not self._hydrate_copy_episode_halts():
+            # A durable-state read failure is global: no route can prove that it
+            # is safe while active halts are unavailable.
+            return False, "copy_episode_halt_state_unavailable"
+        route = CopyRouteKey(source, followers[0], canonical_contract)
+        tracker = self._copy_episode_state()
+        # A failed armed halt write is route-local only after a strict reload
+        # proves durable halt state is still readable. If that reload fails,
+        # containment must fail closed for every route rather than silently
+        # treating a global durable-state outage as one route's write failure.
+        if tracker.halt_persistence_failed:
+            if not self._hydrate_copy_episode_halts(force=True):
+                return False, "copy_episode_halt_state_unavailable"
+            if tracker.halt_persistence_failed_for(route):
+                return False, "copy_episode_halt_persistence_unavailable"
+        if tracker.is_halted(route):
+            return False, "copy_episode_route_halted"
+        return True, None
+
+    def _copy_episode_entry_block_reason(self, strategy, canonical_contract: str) -> str | None:
+        """Return an auditable normal-entry block reason, if containment applies."""
+        permitted, reason = self._copy_episode_entry_permitted(strategy, canonical_contract)
+        return None if permitted else reason
+
+    async def _observe_copy_episodes_from_divergences(self, strategy, divergences) -> None:
+        """Bridge the complete follower check to #1659 before its handler.
+
+        `_check_follower_divergence` sets both fields only after its settled
+        CrossTrade read and reconfirmation.  An empty divergence set is evidence
+        of equality only when that read succeeded; otherwise this method does
+        nothing rather than manufacturing a follower fill/pass.
+        """
+        if getattr(self, "_last_follower_check_ok", False) is not True:
+            return
+        source_position = getattr(self, "_last_follower_check_sim_net", None)
+        if not isinstance(source_position, int):
+            return
+        followers = getattr(strategy, "follower_accounts", None)
+        if not isinstance(followers, (list, tuple)) or len(followers) != 1:
+            return
+        follower = followers[0]
+        if not isinstance(follower, str) or not follower.strip():
+            return
+        source_account = getattr(strategy, "broker_account_name", None)
+        if not isinstance(source_account, str) or not source_account.strip():
+            # A source account is part of both the durable route and transient
+            # cache key; no substitute identity is safe here.
+            log.warning("copy_episode_source_account_unavailable")
+            return
+        matching_divergences = [
+            item for item in divergences
+            if isinstance(item, (tuple, list)) and len(item) >= 1 and item[0] == follower
+        ]
+        follower_positions: list[int] = []
+        for item in matching_divergences:
+            if len(item) < 3 or not isinstance(item[2], int):
+                # A malformed record for this follower is not evidence of
+                # equality. Keep #1659 observation fail-closed and leave the
+                # existing divergence handler to process its full response.
+                log.warning(
+                    "copy_episode_invalid_follower_divergence: source=%s follower=%s",
+                    source_account, follower,
+                )
+                return
+            follower_positions.append(item[2])
+        if len(set(follower_positions)) > 1:
+            # Different settled follower positions cannot be safely collapsed.
+            # The existing divergence handler still receives the full list.
+            log.error(
+                "copy_episode_conflicting_follower_divergences: source=%s follower=%s positions=%s",
+                source_account, follower, sorted(set(follower_positions)),
+            )
+            return
+        # Duplicate tuples are one settled observation only when every valid
+        # tuple reports the same follower position. A clean full comparison is
+        # evidence of equality; otherwise use that agreed observed net.
+        follower_position = source_position if not follower_positions else follower_positions[0]
+        canonical_contract = self._copy_episode_canonical_contract(strategy)
+        if not canonical_contract:
+            return
+        identities = getattr(self, "_copy_episode_source_identities", None)
+        if identities is None:
+            identities = {}
+            self._copy_episode_source_identities = identities
+        # Source account prevents absent strategy IDs from merging state from
+        # distinct source routes.  Never invent a missing source identity.
+        identity_key = (getattr(strategy, "id", None), source_account, follower, canonical_contract)
+        source_trade_id = identities.get(identity_key)
+        if source_position != 0 and source_trade_id is None:
+            candidate = getattr(strategy, "current_execution_intent_id", None)
+            if isinstance(candidate, str) and candidate.strip():
+                # Set immediately after the source execution intent is created.
+                # It is a durable Ralph identity, never an invented NT identity.
+                source_trade_id = candidate
+            else:
+                source_trade_id = self._lookup_copy_episode_source_identity(
+                    source_account, canonical_contract,
+                )
+            if source_trade_id is not None:
+                identities[identity_key] = source_trade_id
+        if source_trade_id is None:
+            # Never invent an observation-time UUID as source trade evidence.
+            # Existing divergence/position-integrity controls still own the
+            # unsafe state until a durable local identity can be recovered.
+            log.warning(
+                "copy_episode_source_identity_unavailable: strategy_id=%s source=%s contract=%s",
+                getattr(strategy, "id", "unknown"),
+                getattr(strategy, "broker_account_name", "unknown"),
+                canonical_contract,
+            )
+            return
+        await self._observe_copy_episode(
+            strategy, follower_account=follower, canonical_contract=canonical_contract,
+            source_position=source_position, follower_position=follower_position,
+            observed_at=datetime.now(timezone.utc), source_trade_id=source_trade_id,
+            complete=True,
+        )
+        if source_position == 0:
+            # Leave the route halt in the durable tracker; only this transient
+            # local identity expires after its source round has reached flat.
+            identities.pop(identity_key, None)
+
+    async def _observe_copy_episode(
+        self,
+        strategy,
+        *,
+        follower_account: str,
+        canonical_contract: str,
+        source_position: int,
+        follower_position: int,
+        observed_at,
+        source_trade_id: str,
+        source_order_id: str | None = None,
+        follower_order_id: str | None = None,
+        complete: bool,
+    ) -> None:
+        """Record one complete settled observation before divergence handling.
+
+        Callers must provide exact canonical contract and a local durable source
+        order identity (or the current matching execution-intent UUID).  No
+        inference is attempted from divergence tuples or failed reads.
+        """
+        if not complete or not self._copy_episode_route_is_exact(strategy, follower_account):
+            return
+        try:
+            route = CopyRoute(
+                str(strategy.broker_account_name), follower_account,
+                canonical_contract, source_trade_id,
+            )
+            tracker = self._copy_episode_state()
+            was_missed = (tracker.episode(route) is not None and tracker.episode(route).state == "follower_missed_roundtrip")
+            halt_enabled = self._copy_episode_halts_enabled()
+            episode = tracker.observe(
+                route, source_position=source_position, follower_position=follower_position,
+                observed_at=observed_at, source_order_id=source_order_id,
+                follower_order_id=follower_order_id, halt_enabled=halt_enabled,
+            )
+            if (
+                halt_enabled
+                and not was_missed
+                and episode is not None
+                and episode.state == "follower_missed_roundtrip"
+            ):
+                # The chokepoint is deliberately best-effort and can never undo
+                # the already-applied in-memory/durable route containment.
+                await notify_missed_roundtrip(
+                    episode,
+                    lambda item: self._notify_copy_episode_missed_roundtrip(strategy, item),
+                    record_drop=lambda alert_type, subject, reason: record_fire(
+                        alert_type,
+                        subject,
+                        severity=SEVERITY_CRITICAL,
+                        delivery_action=ACTION_DROP,
+                        delivered=False,
+                        message=reason,
+                    ),
+                )
+        except Exception as exc:
+            log.warning("copy_episode_observation_failed: %s", type(exc).__name__)
+
+    def rearm_copy_episode_route(
+        self, strategy, *, follower_account: str, canonical_contract: str,
+        verified_by: str, verification_evidence: str, observation_complete: bool,
+        source_position: int | None, follower_position: int | None,
+    ) -> bool:
+        """Explicit local operator seam; it never mutates a copier.
+
+        A rearm is not triggered by polling, alert acknowledgement, restart, or
+        a missing response.  The caller must deliberately supply a complete,
+        non-divergent observation plus durable operator evidence.
+        """
+        if (
+            observation_complete is not True
+            or not isinstance(source_position, int)
+            or not isinstance(follower_position, int)
+            or source_position != follower_position
+        ):
+            return False
+        if not self._copy_episode_route_is_exact(strategy, follower_account):
+            return False
+        key = CopyRouteKey(str(strategy.broker_account_name), follower_account, canonical_contract)
+        return self._copy_episode_state().rearm(
+            key, verified_by=verified_by, verification_evidence=verification_evidence,
+            persist_rearm=lambda route, operator, evidence: rearm_copy_route_halt(
+                get_db, route, operator, evidence, logger=log
+            ),
+        )
+
     # #1591: no entry may rely on an unrefreshed health verdict.
     from src.live.canonical_feed_gate import CanonicalFeedGateDecision as _CanonicalFeedGateDecision
     _canonical_feed_gate_decision = _CanonicalFeedGateDecision(
@@ -4719,6 +5062,10 @@ class StrategyExecutor:
                             requested_action=action,
                             requested_quantity=quantity,
                         )
+                        # #1659 uses this immutable local ID to join settled
+                        # source/follower observations without claiming it is a
+                        # NinjaTrader-native order identifier.
+                        strategy.current_execution_intent_id = str(shadow_intent.id)
                     except Exception as exc:
                         log.warning(
                             "execution_ledger_intent_schedule_isolated: strategy_id=%s error=%s",
@@ -6895,6 +7242,71 @@ class StrategyExecutor:
             log.warning("telegram_auto_flatten_alert_failed: %s", str(e))
         record_fire(
             "auto_flatten", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
+
+    async def _notify_copy_episode_missed_roundtrip(
+        self,
+        strategy: "LiveStrategy",
+        episode: CopyEpisode,
+    ) -> None:
+        """Page a durable #1659 miss through the audited money-path chokepoint."""
+        subject = episode.route.alert_subject
+        instrument = (
+            getattr(strategy, "live_instrument_id", None)
+            or getattr(strategy, "instrument_id", "unknown")
+        )
+        escaped_strategy_id = html.escape(str(strategy.id))
+        escaped_source = html.escape(episode.route.source_account)
+        escaped_follower = html.escape(episode.route.follower_account)
+        escaped_contract = html.escape(episode.route.canonical_contract)
+        escaped_instrument = html.escape(str(instrument))
+        escaped_trade_id = html.escape(episode.route.source_trade_id)
+        if not _should_alert_for_strategy(strategy):
+            record_fire(
+                "follower_missed_roundtrip", subject,
+                severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            record_fire(
+                "follower_missed_roundtrip", subject,
+                severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
+            return
+        message = (
+            "🚨 <b>CRITICAL — Follower Missed Source Round Trip</b>\n\n"
+            f"Strategy id: {escaped_strategy_id}\n"
+            f"Source account: {escaped_source}\n"
+            f"Follower account: {escaped_follower}\n"
+            f"Contract: {escaped_contract}\n"
+            f"Instrument: {escaped_instrument}\n"
+            f"Source trade: {escaped_trade_id}\n"
+            f"Source entry: {episode.source_entry_at.isoformat()}\n"
+            f"Source exit: {episode.source_exit_at.isoformat() if episode.source_exit_at else 'unobserved'}\n\n"
+            "New source entries for this exact route are halted. Exits and protection remain available. "
+            "A documented verified rearm is required."
+        )
+        delivered = False
+        try:
+            import httpx
+            url = f"https://api.telegram.org/bot{token}/sendMessage"
+            async with httpx.AsyncClient(timeout=10) as client:
+                response = await client.post(
+                    url,
+                    json={"chat_id": chat_id, "text": message, "parse_mode": "HTML"},
+                )
+                response.raise_for_status()
+                delivered = True
+        except Exception as exc:
+            log.warning("telegram_follower_missed_roundtrip_alert_failed: %s", exc)
+        record_fire(
+            "follower_missed_roundtrip", subject,
+            severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE,
+            delivered=delivered, message=message,
         )
 
     async def _notify_copy_leg_halt(
@@ -12527,6 +12939,8 @@ class StrategyExecutor:
         for follower in now_divergent_followers:
             self._follower_divergence_active.add((strategy.id, follower))
 
+        if read_ok:
+            await self._observe_copy_episodes_from_divergences(strategy, divergences)
         if divergences:
             await self._handle_follower_divergences(strategy, divergences)
 
@@ -15572,7 +15986,13 @@ class StrategyExecutor:
                     # divergent across N consecutive dedup-surviving alerts with no resolve, so
                     # stop opening NEW positions. Exits, reconcile and flatten are unaffected;
                     # the halt clears itself the moment the divergence resolves.
-                    _halt_reason = self._copy_leg_halted.get(strategy.id)
+                    _halt_reason = (
+                        self._copy_leg_halted.get(strategy.id)
+                        or self._copy_episode_entry_block_reason(
+                            strategy,
+                            self._copy_episode_canonical_contract(strategy),
+                        )
+                    )
                     if _halt_reason:
                         _dbg_copy_leg_halt_blocked += 1
                         continue
