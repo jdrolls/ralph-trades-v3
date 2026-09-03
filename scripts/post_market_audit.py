@@ -22,7 +22,7 @@ import math
 import argparse
 import json
 from decimal import Decimal, InvalidOperation
-from datetime import datetime, date, timedelta, time as dtime
+from datetime import datetime, date, timedelta, time as dtime, timezone
 from collections import defaultdict, Counter
 from collections.abc import Mapping
 
@@ -43,6 +43,13 @@ from src.live.signal_evidence import (
     build_strategy_snapshot,
     source_bars_from_dataframe,
 )
+from live_bar_source_contract import (
+    AuditBar,
+    FreshExactLiveAttestation,
+    SourceSelectionRequest,
+    reconcile_cache_daily_live,
+    select_exact_live_bars,
+)
 from single_frame_price_sanity import (
     assess_frozen_tick_frames,
     assess_single_frame_prices,
@@ -60,6 +67,43 @@ MT = pytz.timezone("America/Denver")  # Issue #312 — MT-local civil-day window
 RESAMPLE_AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
 TF_OFFSET = {"1m": "1min", "2m": "2min", "5m": "5min", "10m": "10min", "15m": "15min", "30m": "30min", "60m": "60min"}
 TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
+
+# Audit parquet files are named from an instrument root (for example, ``NQ``
+# from ``NQ.v.0``). Restrict that root to the repository's established ASCII
+# futures-symbol form before it reaches a filesystem path.
+_AUDIT_PARQUET_SYMBOL_RE = re.compile(r"^[A-Za-z0-9]+$")
+_READER_ERROR_MAX_CHARS = 240
+
+
+def _sanitize_line_text(value, *, limit: int = _READER_ERROR_MAX_CHARS) -> str:
+    """Return bounded, single-line text safe for machine-readable audit output."""
+    text = str(value)
+    # Include CR/LF, tabs, ASCII controls, C1 controls, and Unicode line
+    # separators. Collapse runs so an exception cannot inject a second marker.
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", text)
+    text = " ".join(text.split())
+    if len(text) > limit:
+        return f"{text[:max(0, limit - 3)]}..."
+    return text
+
+
+def _format_reader_error(prefix: str, exc_or_detail) -> str:
+    """Preserve error type/detail without allowing line-oriented output injection."""
+    if isinstance(exc_or_detail, BaseException):
+        detail = f"{type(exc_or_detail).__name__}: {exc_or_detail}"
+    else:
+        detail = str(exc_or_detail)
+    return _sanitize_line_text(f"{prefix}: {detail}")
+
+
+def _audit_parquet_paths(symbol: str, target_date: date) -> tuple[str, str]:
+    """Build audit parquet paths only for a single safe symbol path component."""
+    if not isinstance(symbol, str) or not _AUDIT_PARQUET_SYMBOL_RE.fullmatch(symbol):
+        raise ValueError("unsafe instrument symbol for audit parquet path")
+    return (
+        f"data/nt_exports/cache/{symbol}_stitched.parquet",
+        f"data/daily_bars/{target_date.strftime('%Y%m%d')}_{symbol}.parquet",
+    )
 
 
 def strategy_execution_base(strategy) -> str:
@@ -339,11 +383,21 @@ def summarize_category_rollup(categories: dict) -> dict:
 
 
 def _normalize_to_utc(df: pd.DataFrame) -> pd.DataFrame:
-    """Force a DataFrame's index to tz-aware UTC. tz-naive is assumed UTC."""
-    if df.empty:
-        return df
+    """Force a bar frame's scalar timestamp index to tz-aware UTC.
+
+    Parquet readers may represent an empty frame with ``RangeIndex``.  Normalize
+    that case to an empty ``DatetimeIndex`` too: later session-bound comparisons
+    must remain timestamp comparisons rather than invoking NumPy's unsupported
+    integer-array-versus-``Timestamp`` ordering.
+    """
     idx = df.index
-    if getattr(idx, "tz", None) is None:
+    if not isinstance(idx, pd.DatetimeIndex):
+        if df.empty:
+            df = df.copy()
+            df.index = pd.DatetimeIndex([], tz="UTC")
+            return df
+        raise ValueError("bar frame index must be a DatetimeIndex")
+    if idx.tz is None:
         df.index = idx.tz_localize("UTC")
     else:
         df.index = idx.tz_convert("UTC")
@@ -360,8 +414,7 @@ def load_combined_data(symbol: str, target_date: date) -> pd.DataFrame:
     BT_DATA_STALE for every strategy on 2026-04-22 even though 6 daily files
     were present.
     """
-    cache_path = f"data/nt_exports/cache/{symbol}_stitched.parquet"
-    daily_path = f"data/daily_bars/{target_date.strftime('%Y%m%d')}_{symbol}.parquet"
+    cache_path, daily_path = _audit_parquet_paths(symbol, target_date)
 
     cache = pd.read_parquet(cache_path) if os.path.exists(cache_path) else pd.DataFrame()
     daily = pd.read_parquet(daily_path) if os.path.exists(daily_path) else pd.DataFrame()
@@ -380,6 +433,280 @@ def load_combined_data(symbol: str, target_date: date) -> pd.DataFrame:
         return cache
     common = [c for c in cache.columns if c in daily.columns]
     return pd.concat([cache[common], daily[common]])
+
+
+""" #1661 intentionally lives entirely in this audit module: it reads the executor ledger but never changes execution. """
+
+
+def _load_cache_and_daily_frames(symbol: str, target_date: date) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load the two parquet inputs separately so reconciliation precedes selection."""
+    cache_path, daily_path = _audit_parquet_paths(symbol, target_date)
+    cache = pd.read_parquet(cache_path) if os.path.exists(cache_path) else pd.DataFrame()
+    daily = pd.read_parquet(daily_path) if os.path.exists(daily_path) else pd.DataFrame()
+    return _normalize_to_utc(cache), _normalize_to_utc(daily)
+
+
+def _frame_to_audit_bars(frame: pd.DataFrame, *, source: str) -> list[AuditBar]:
+    """Losslessly map a normalized parquet frame into the contract's comparison shape."""
+    if frame is None or frame.empty:
+        return []
+    required = ("Open", "High", "Low", "Close", "Volume")
+    missing = [name for name in required if name not in frame.columns]
+    if missing:
+        raise ValueError(f"{source} missing OHLCV columns: {', '.join(missing)}")
+    bars = []
+    for timestamp, row in frame.iterrows():
+        ts = _to_utc_timestamp(timestamp).to_pydatetime()
+        bars.append(AuditBar(
+            bar_start_utc=ts,
+            open=float(row["Open"]), high=float(row["High"]), low=float(row["Low"]),
+            close=float(row["Close"]), volume=int(row["Volume"]),
+        ))
+    return bars
+
+
+def _live_bars_dataframe(live_bars) -> pd.DataFrame:
+    """Map attested contract bars back to the exact pre-resample dataframe shape."""
+    rows = [
+        {"Open": bar.bar.open, "High": bar.bar.high, "Low": bar.bar.low,
+         "Close": bar.bar.close, "Volume": bar.bar.volume}
+        for bar in live_bars
+    ]
+    index = pd.DatetimeIndex([bar.bar.bar_start_utc for bar in live_bars])
+    return pd.DataFrame(rows, index=index)
+
+
+def read_exact_live_bars(db, query):
+    """Read only exact, bounded live_bars rows; no identity expansion or writes.
+
+    The explicit aliases are the persisted schema contract.  Keeping the mapping
+    here prevents a positional row or driver-specific type from becoming a
+    silent last-write-wins conversion at the audit boundary.
+    """
+    rows = db.execute(text("""
+        SELECT instrument_id, timeframe, bar_start_utc, open, high, low, close,
+               volume, captured_at, executor_version
+        FROM live_bars
+        WHERE instrument_id = :instrument_id
+          AND timeframe = :timeframe
+          AND bar_start_utc >= :session_start_utc
+          AND bar_start_utc < :session_end_utc
+        ORDER BY bar_start_utc ASC
+    """), {
+        "instrument_id": query.instrument_id,
+        "timeframe": query.timeframe,
+        "session_start_utc": query.session_start_utc,
+        "session_end_utc": query.session_end_utc,
+    }).fetchall()
+    mapped = []
+    names = (
+        "instrument_id", "timeframe", "bar_start_utc", "open", "high", "low",
+        "close", "volume", "captured_at", "executor_version",
+    )
+    for row in rows:
+        values = getattr(row, "_mapping", None)
+        mapped.append(dict(values) if values is not None else dict(zip(names, row)))
+    return mapped
+
+
+def _source_receipt_metadata(reconciliation) -> dict:
+    """Expose every source gap and value conflict without choosing a winner."""
+    conflicts = [receipt for receipt in reconciliation.receipts if receipt.disagreement_fields]
+    missing = [receipt for receipt in reconciliation.receipts if receipt.missing_sources]
+
+    def _receipt(receipt) -> dict:
+        return {
+            "bar_start_utc": receipt.bar_start_utc.isoformat(),
+            "fields": list(receipt.disagreement_fields),
+            "missing_sources": list(receipt.missing_sources),
+        }
+
+    return {
+        "status": reconciliation.status.value,
+        "receipt_count": len(reconciliation.receipts),
+        "missing_source_receipt_count": len(missing),
+        "missing_source_receipts": [_receipt(receipt) for receipt in missing],
+        "conflicts": [_receipt(receipt) for receipt in conflicts],
+    }
+
+
+def _combine_cache_daily(cache: pd.DataFrame, daily: pd.DataFrame) -> pd.DataFrame:
+    """Keep the established cache-first selection after explicit equality proof."""
+    if cache.empty:
+        return daily.copy()
+    if daily.empty:
+        return cache.copy()
+    # Identical overlap remains cache-owned; only non-overlapping daily tail is appended.
+    tail = daily[~daily.index.isin(cache.index)]
+    return pd.concat([cache, tail]).sort_index()
+
+
+def _mark_live_bar_source_degraded(metadata: dict, source_error: str) -> str:
+    """Retain a single-line live-bar source failure beyond category selection."""
+    safe_error = _sanitize_line_text(source_error)
+    metadata["live_bar_source_degraded"] = True
+    metadata["live_bar_source_error"] = safe_error
+    attestation = metadata.get("live_attestation") or {}
+    metadata["live_bar_source_reason"] = attestation.get("reason", "unavailable")
+    return safe_error
+
+
+def _format_live_bar_degraded_marker(items: list[dict]) -> str:
+    """Render the parser-facing live-bar degradation marker as exactly one line."""
+    ids = sorted({item["id"] for item in items})
+    reasons = sorted({
+        _sanitize_line_text(item.get("live_bar_source_error") or "unavailable")
+        for item in items
+    })
+    return (
+        "AUDIT_LIVE_BAR_DEGRADED=true "
+        f"strategies={ids} reason={'; '.join(reasons)}"
+    )
+
+
+def _format_raw_bar_source_provenance(item: Mapping[str, object]) -> str | None:
+    """Render source provenance without allowing reader text to add audit lines."""
+    source = item.get("source_metadata")
+    if not isinstance(source, Mapping):
+        return None
+    attestation = source.get("live_attestation")
+    if not isinstance(attestation, Mapping):
+        attestation = {}
+    selected = _sanitize_line_text(source.get("selected_source") or "none")
+    reason = _sanitize_line_text(
+        attestation.get("reason", source.get("reader_error", "not_checked"))
+    )
+    source_error = source.get("live_bar_source_error")
+    source_error_part = (
+        f" source_error={_sanitize_line_text(source_error)}"
+        if source_error else ""
+    )
+    return (
+        f"  strategy_id={item['id']} selected={selected} "
+        f"live_attestation={_sanitize_line_text(attestation.get('status', 'not_checked'))} "
+        f"reason={reason}{source_error_part}"
+    )
+
+
+def prepare_audit_bar_source(db, strategy, target_date: date, *, as_of_utc=None) -> tuple[pd.DataFrame | None, dict, str | None]:
+    """Reconcile cache/daily/live and select an audit-only raw source.
+
+    Daily/cache remain preferred.  An attested exact live sequence replaces the
+    target-session segment only when the daily export is absent. Any conflicting
+    overlapping OHLCV stays visible and blocks selection. Daily/cache retains
+    source precedence when it is valid, but any unavailable or unattested exact
+    live evidence is retained as explicit audit degradation.
+    """
+    instrument_id = str(strategy[2])
+    symbol = instrument_id.split(".")[0]
+    metadata = {"selected_source": None, "instrument_id": instrument_id}
+    try:
+        cache, daily = _load_cache_and_daily_frames(symbol, target_date)
+        # Keep the source-selection boundary typed even when a caller/test
+        # injects a raw frame rather than using the parquet loader.
+        cache = _normalize_to_utc(cache)
+        daily = _normalize_to_utc(daily)
+        from src.live.session import get_session_config
+        session = get_session_config(
+            strategy[8] if len(strategy) > 8 else None,
+            strategy[9] if len(strategy) > 9 else None,
+            strategy[10] if len(strategy) > 10 else None,
+        )
+        request = SourceSelectionRequest(
+            strategy_instrument_id=instrument_id,
+            requested_live_instrument_id=instrument_id,
+            target_session_date=target_date,
+            timeframe="1m",
+            session=session,
+        )
+        evidence = select_exact_live_bars(
+            request,
+            lambda query: read_exact_live_bars(db, query),
+            as_of_utc=as_of_utc or datetime.now(timezone.utc),
+            # Use this module's established session semantics directly.  The
+            # contract default imports by module name, which is unsafe when the
+            # audit is loaded through an importlib test/worker alias.
+            session_bounds_resolver=_session_bounds_utc,
+        )
+        metadata["live_attestation"] = {
+            "status": evidence.status.value,
+            "reason": evidence.reason.value,
+            "detail": _sanitize_line_text(evidence.detail),
+            "exact_live_instrument_id": evidence.exact_live_instrument_id,
+            "capture_provenance": {
+                "bar_count": evidence.capture_provenance.bar_count,
+                "first_bar_start_utc": str(evidence.capture_provenance.first_bar_start_utc),
+                "last_bar_start_utc": str(evidence.capture_provenance.last_bar_start_utc),
+                "earliest_captured_at": str(evidence.capture_provenance.earliest_captured_at),
+                "latest_captured_at": str(evidence.capture_provenance.latest_captured_at),
+                "executor_versions": list(evidence.capture_provenance.executor_versions),
+            },
+        }
+        # A reader/DB failure means this audit cannot establish whether a live
+        # source should have participated. Do not silently proceed on cache or
+        # daily parquet as though the read never happened.
+        if evidence.reason.value == "reader_failed":
+            metadata["reader_error"] = _format_reader_error(
+                "reader failure", evidence.detail
+            )
+            source_error = _mark_live_bar_source_degraded(
+                metadata,
+                _format_reader_error("exact live-bar reader failed", evidence.detail),
+            )
+            return None, metadata, source_error
+        cache_bars = _frame_to_audit_bars(cache, source="cache")
+        daily_bars = _frame_to_audit_bars(daily, source="daily")
+        live_bars = [row.bar for row in evidence.bars]
+        reconciliation = reconcile_cache_daily_live(cache_bars, daily_bars, live_bars)
+        metadata["reconciliation"] = _source_receipt_metadata(reconciliation)
+        if metadata["reconciliation"]["conflicts"]:
+            source_error = _mark_live_bar_source_degraded(
+                metadata,
+                "cache/daily/live OHLCV disagreement; no source was merged or selected",
+            )
+            return None, metadata, source_error
+
+        if not daily.empty:
+            # Daily/cache retains precedence, but a failed live attestation is
+            # still material audit evidence. Keep the valid legacy frame while
+            # making the overall verdict PARTIAL rather than silently passing.
+            if evidence.fresh_exact_live_attested is not FreshExactLiveAttestation.ATTESTED:
+                _mark_live_bar_source_degraded(
+                    metadata,
+                    _sanitize_line_text(
+                        "exact live-bar source unattested while daily/cache was selected: "
+                        f"{evidence.reason.value}: {evidence.detail}"
+                    ),
+                )
+            metadata["selected_source"] = "cache_daily_preferred"
+            return _combine_cache_daily(cache, daily), metadata, None
+
+        if evidence.fresh_exact_live_attested is not FreshExactLiveAttestation.ATTESTED:
+            source_error = _mark_live_bar_source_degraded(
+                metadata,
+                _sanitize_line_text(
+                    "daily parquet absent and exact live fallback is unattested: "
+                    f"{evidence.reason.value}: {evidence.detail}"
+                ),
+            )
+            return None, metadata, source_error
+        live_frame = _live_bars_dataframe(evidence.bars)
+        # Cache is context only; target-session truth is the exact attested
+        # ledger.  Empty injected/read frames can carry RangeIndex, so avoid
+        # comparing an integer index with a Timestamp before source selection.
+        if cache.empty:
+            context = cache.copy()
+        else:
+            context = cache[cache.index < pd.Timestamp(evidence.session_start_utc)]
+        metadata["selected_source"] = "live_bars_attested_with_cache_context"
+        metadata["live_attested_fallback"] = True
+        return pd.concat([context, live_frame]).sort_index(), metadata, None
+    except Exception as exc:
+        metadata["reader_error"] = _format_reader_error("reader failure", exc)
+        source_error = _mark_live_bar_source_degraded(
+            metadata, _format_reader_error("audit live/cache/daily reader failed", exc)
+        )
+        return None, metadata, source_error
 
 
 def _current_session_close(target_date: date) -> datetime:
@@ -464,6 +791,8 @@ def generate_signals_for_strategy(
     session_start: dtime | None = None,
     session_end: dtime | None = None,
     trading_days: str | None = None,
+    raw_frame: pd.DataFrame | None = None,
+    source_is_fresh_attested: bool = False,
 ):
     """Run strategy.generate_signals() on combined data, return live-entryable session entries.
 
@@ -478,11 +807,19 @@ def generate_signals_for_strategy(
     params.pop("contract_size", None)
     base_tf = params.get("base_timeframe", "1m")
 
-    df_1m = load_combined_data(symbol, target_date)
+    df_1m = raw_frame.copy() if raw_frame is not None else load_combined_data(symbol, target_date)
     if df_1m.empty:
         return None, f"No data for {symbol}"
+    df_1m = _normalize_to_utc(df_1m).sort_index()
+    if not df_1m.index.is_unique:
+        return None, "BT_DATA_STALE: selected raw source has duplicate timestamps"
 
-    freshness_status, freshness_reason = _check_bar_freshness(df_1m, target_date)
+    # The live fallback is independently attested by exact session coverage and
+    # row-aligned capture provenance; do not reclassify it with the legacy fixed
+    # RTH-close freshness probe (which cannot represent custom sessions).
+    freshness_status, freshness_reason = (
+        ("OK", None) if source_is_fresh_attested else _check_bar_freshness(df_1m, target_date)
+    )
     if freshness_status == "STALE":
         return None, f"BT_DATA_STALE: {freshness_reason}"
     if freshness_status not in {"OK", "DEGRADED"}:
@@ -5537,6 +5874,33 @@ def downgrade_signal_divergence_on_stale_bars(
     return cat, explanation
 
 
+def has_live_attested_fallback(source_metadata: Mapping[str, object] | None) -> bool:
+    """Return whether source metadata proves the selected live-bar fallback.
+
+    Only the literal boolean ``True`` is an attestation. Missing, empty, false,
+    or malformed metadata must retain legacy stale/missing-daily safeguards.
+    """
+    return (
+        isinstance(source_metadata, Mapping)
+        and source_metadata.get("live_attested_fallback") is True
+    )
+
+
+def collect_live_bar_source_degradation(categories: Mapping[str, list[dict]]) -> list[dict]:
+    """Collect no-daily live-bar degradation independently of final category.
+
+    A strategy can carry a source failure and a stronger/different terminal
+    execution-outcome classification at the same time.  Search every final
+    category so the latter cannot erase the former from the audit verdict.
+    """
+    degraded = []
+    for items in (categories or {}).values():
+        for item in items or []:
+            if item.get("live_bar_source_degraded") is True:
+                degraded.append(item)
+    return degraded
+
+
 def _daily_bar_present_for_strategy(strategy_tuple, target_date) -> tuple[bool, str]:
     """#1155: does the day-of daily-bar parquet exist for this strategy's instrument?
 
@@ -5549,7 +5913,7 @@ def _daily_bar_present_for_strategy(strategy_tuple, target_date) -> tuple[bool, 
     freshness probe returns 'fresh' -> the #1156 stale-downgrade never fires, yet the backtest
     (which needs the daily bar) still got BT=0. Returns (present, reason)."""
     symbol = strategy_tuple[2].split(".")[0]
-    daily_path = f"data/daily_bars/{target_date.strftime('%Y%m%d')}_{symbol}.parquet"
+    _, daily_path = _audit_parquet_paths(symbol, target_date)
     if os.path.exists(daily_path):
         return True, "ok"
     return False, f"no daily-bar export for {symbol} on {target_date.strftime('%Y%m%d')}"
@@ -7501,21 +7865,58 @@ def main() -> int:
         live_trades = pos_map.get(sid, [])
         rejections = rej_map.get(sid, [])
 
+        source_metadata = None
+        source_error = None
         if args.run_backtests:
-            # Full mode: generate backtest signals and compare
+            # Full mode: reconcile raw sources before any resample or strategy code.
+            source_db = None
             try:
-                entries, error = generate_signals_for_strategy(
-                    stype,
-                    instr,
-                    params,
-                    target_date,
-                    session_start=s[8],
-                    session_end=s[9],
-                    trading_days=s[10],
+                source_db = SyncSessionLocal()
+                raw_frame, source_metadata, source_error = prepare_audit_bar_source(
+                    source_db, s, target_date
                 )
-            except Exception as e:
-                error = str(e)[:60]
-                entries = None
+            except Exception as exc:  # defensive: source reader failures must stay degraded
+                raw_frame = None
+                source_error = _format_reader_error("audit raw-source setup failed", exc)
+                source_metadata = {"selected_source": None, "reader_error": source_error}
+                # The normal preparation path records this itself. Keep the
+                # outer defensive boundary fail-closed too: if setup aborted
+                # before it could return metadata and no daily parquet exists,
+                # the exact live fallback was unavailable for this strategy.
+                try:
+                    _, daily_path = _audit_parquet_paths(instr.split(".")[0], target_date)
+                except ValueError:
+                    source_error = _mark_live_bar_source_degraded(
+                        source_metadata, source_error
+                    )
+                else:
+                    if not os.path.exists(daily_path):
+                        source_error = _mark_live_bar_source_degraded(
+                            source_metadata, source_error
+                        )
+            finally:
+                if source_db is not None:
+                    source_db.close()
+            if source_error:
+                entries, error = None, f"BT_DATA_DEGRADED: {source_error}"
+            else:
+                try:
+                    entries, error = generate_signals_for_strategy(
+                        stype,
+                        instr,
+                        params,
+                        target_date,
+                        session_start=s[8],
+                        session_end=s[9],
+                        trading_days=s[10],
+                        raw_frame=raw_frame,
+                        source_is_fresh_attested=has_live_attested_fallback(
+                            source_metadata
+                        ),
+                    )
+                except Exception as e:
+                    error = str(e)[:160]
+                    entries = None
 
             # #761 A2 — mirror live's risk gate into the BT counterfactual BEFORE
             # classification: drop BT entries after live's OWN logged risk-gate event for
@@ -7602,9 +8003,13 @@ def main() -> int:
         # the backtest signal comparison — downgrade those (and only those) to
         # G_DATA_QUALITY_DEGRADED so cat_f is not inflated by data artifacts. Fresh bars
         # unaffected: a real bar-derived bug on fresh bars still surfaces as F_BUG.
-        cat, explanation = downgrade_signal_divergence_on_stale_bars(
-            cat, explanation, s, target_date
-        )
+        # A selected exact live fallback is already session/freshness-attested.
+        # Applying legacy cache/daily freshness predicates would manufacture a
+        # false downgrade solely because the daily parquet is intentionally absent.
+        if not has_live_attested_fallback(source_metadata):
+            cat, explanation = downgrade_signal_divergence_on_stale_bars(
+                cat, explanation, s, target_date
+            )
 
         # #1155: a MISSING day-of daily-bar parquet for the instrument makes the --run-backtests
         # counterfactual invalid (synthetic BT=0), so a faithful live trade reads as a
@@ -7615,7 +8020,7 @@ def main() -> int:
         # G_DATA_QUALITY_DEGRADED so an absent-instrument-bar day is not misattributed as N
         # independent execution bugs. Scoped to run-backtests mode (entries is not None): a
         # log-based phantom does not consume the daily bar, so it must stay F_BUG.
-        if entries is not None:
+        if entries is not None and not has_live_attested_fallback(source_metadata):
             cat, explanation = downgrade_signal_divergence_on_missing_daily_bar(
                 cat, explanation, s, target_date
             )
@@ -7684,6 +8089,26 @@ def main() -> int:
             "explanation": explanation,
             "bt_entries": entries,
             "live_trades": live_trades,
+            # Audit-only source provenance: retained with the strategy verdict
+            # rather than hidden in a process-local reader decision.
+            "source_metadata": source_metadata,
+            # Preserve the raw-source degradation independently of this row's
+            # primary category. Terminal UNKNOWN/Discarded evidence can
+            # correctly select G_EXECUTION_OUTCOME_DEGRADED later in the loop.
+            "live_bar_source_degraded": bool(
+                isinstance(source_metadata, Mapping)
+                and source_metadata.get("live_bar_source_degraded") is True
+            ),
+            "live_bar_source_error": (
+                source_metadata.get("live_bar_source_error")
+                if isinstance(source_metadata, Mapping) else None
+            ),
+            "degraded_cause": (
+                source_metadata.get("live_bar_source_reason")
+                if isinstance(source_metadata, Mapping)
+                and source_metadata.get("live_bar_source_degraded") is True
+                else None
+            ),
         })
 
     sid_to_strat_for_copy = {int(s[0]): s for s in strats}
@@ -7954,6 +8379,10 @@ def main() -> int:
         run_backtests=args.run_backtests,
     )
     print_audit_degradation(audit_degradation)
+    live_bar_degraded = collect_live_bar_source_degradation(categories)
+    if live_bar_degraded:
+        print(_format_live_bar_degraded_marker(live_bar_degraded))
+        print("AUDIT_VERDICT=PARTIAL")
     if categories.get("G_EXECUTION_OUTCOME_DEGRADED"):
         outcome_ids = sorted({item["id"] for item in categories["G_EXECUTION_OUTCOME_DEGRADED"]})
         print(
@@ -8126,6 +8555,15 @@ def main() -> int:
         inserted = sum(1 for _bundle_hash, was_inserted in evidence_receipts if was_inserted)
         print(f"EXECUTION_FIDELITY_EVIDENCE_BUNDLES={len(evidence_receipts)} inserted={inserted}")
 
+    # Audit-local source receipts are emitted with verdicts so a clean-looking
+    # strategy row cannot hide whether it was evaluated on parquet or attested live bars.
+    print("\nRAW BAR SOURCE PROVENANCE")
+    for cat_list in categories.values():
+        for item in sorted(cat_list, key=lambda row: row["id"]):
+            provenance_line = _format_raw_bar_source_provenance(item)
+            if provenance_line:
+                print(provenance_line)
+
     # Per-strategy P&L table
     print(f"\nPER-STRATEGY SUMMARY")
     print(f"  {'ID':>4}  {'Type':<16}  {'Instrument':<12}  {'Trades':>6}  {'P&L':>10}  {'Rejections':>10}  Category")
@@ -8236,6 +8674,12 @@ def main() -> int:
             f"constraint on sim_accounts.broker_account_name or rebalancing accounts (#569)"
         )
     outcome_degraded = categories.get("G_EXECUTION_OUTCOME_DEGRADED", [])
+    if live_bar_degraded:
+        recs.append(
+            f"DATA: {len(live_bar_degraded)} strategy/strategies had unavailable, "
+            "unattested, or conflicting exact live_bars evidence; do not claim "
+            "signal/fill parity until the live-bar reader/attestation is restored."
+        )
     if outcome_degraded:
         recs.append(
             f"EXECUTION OUTCOME: {len(outcome_degraded)} strategy/strategies had "
