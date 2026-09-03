@@ -124,8 +124,6 @@ def test_recovery_step_cannot_bypass_durable_intent_checks_through_generic_actio
         (AuthorityAction.WINDOWS_SHUTDOWN, DenialReason.WINDOWS_SHUTDOWN_PROHIBITED),
         (AuthorityAction.WINDOWS_LOGOUT, DenialReason.WINDOWS_LOGOUT_PROHIBITED),
         (AuthorityAction.WINDOWS_SESSION_TRANSFER, DenialReason.WINDOWS_SESSION_TRANSFER_PROHIBITED),
-        (AuthorityAction.PROVIDER_STOP, DenialReason.PROVIDER_RESTART_PROHIBITED),
-        (AuthorityAction.PROVIDER_START, DenialReason.PROVIDER_RESTART_PROHIBITED),
         (AuthorityAction.PROVIDER_RESTART, DenialReason.PROVIDER_RESTART_PROHIBITED),
         (AuthorityAction.NEW_EXPOSURE, DenialReason.NEW_EXPOSURE_PROHIBITED),
         (AuthorityAction.COMMERCIAL_TRANSACTION, DenialReason.COMMERCIAL_TRANSACTION_PROHIBITED),
@@ -155,7 +153,38 @@ def test_canonical_ninjatrader_lifecycle_steps_are_denied_independent_of_generic
     ))
 
     assert decision.would_authorize is False
-    assert decision.denial_reason is DenialReason.PROVIDER_RESTART_PROHIBITED
+    assert decision.denial_reason is DenialReason.OPERATION_STEP_MISMATCH
+
+
+def test_typed_lifecycle_operations_are_authorized_only_for_their_canonical_step():
+    proposal = proposal_for(SCENARIOS[0])
+    cases = (
+        (StepKind.VISIBLE_CLOSE, AuthorityAction.NINJATRADER_CLOSE),
+        (StepKind.BOUNDED_FORCED_TERMINATION, AuthorityAction.NINJATRADER_TERMINATE),
+        (StepKind.NORMAL_LAUNCH, AuthorityAction.NINJATRADER_LAUNCH),
+    )
+    for kind, action in cases:
+        step = next(item for item in proposal.steps if item.kind is kind)
+        decision = evaluate_responder_authority(request_for(
+            SCENARIOS[0], step_kind=kind, action=action, completed=preceding_step_keys(proposal, step),
+        ))
+        assert decision.would_authorize is True
+        assert decision.denial_reason is None
+
+
+def test_typed_lifecycle_actions_require_no_open_position():
+    proposal = proposal_for(SCENARIOS[0])
+    step = next(item for item in proposal.steps if item.kind is StepKind.VISIBLE_CLOSE)
+    decision = evaluate_responder_authority(request_for(
+        SCENARIOS[0],
+        step_kind=StepKind.VISIBLE_CLOSE,
+        action=AuthorityAction.NINJATRADER_CLOSE,
+        completed=preceding_step_keys(proposal, step),
+        position_is_open=True,
+    ))
+
+    assert decision.would_authorize is False
+    assert decision.denial_reason is DenialReason.OPEN_POSITION_MONITORING_REQUIRED
 
 
 def test_canonical_stale_tick_feed_restoration_is_denied_independent_of_generic_action():
@@ -170,7 +199,7 @@ def test_canonical_stale_tick_feed_restoration_is_denied_independent_of_generic_
     ))
 
     assert decision.would_authorize is False
-    assert decision.denial_reason is DenialReason.PROVIDER_RESTART_PROHIBITED
+    assert decision.denial_reason is DenialReason.OPERATION_STEP_MISMATCH
 
 
 @pytest.mark.parametrize(
@@ -353,8 +382,10 @@ def test_duplicate_or_noncanonical_completion_history_is_malformed(completed):
         (None, 1, DenialReason.INTENT_REQUIRED),
         (RecordedDurableIntent("other", 2), 1, DenialReason.INTENT_MISMATCH),
         (RecordedDurableIntent("intent-44", -1), 1, DenialReason.INVALID_QUANTITY),
+        (RecordedDurableIntent("intent-44", 0), 1, DenialReason.INVALID_QUANTITY),
         (RecordedDurableIntent("intent-44", True), 1, DenialReason.INVALID_QUANTITY),
         (RecordedDurableIntent("intent-44", 2), -1, DenialReason.INVALID_QUANTITY),
+        (RecordedDurableIntent("intent-44", 2), 0, DenialReason.INVALID_QUANTITY),
         (RecordedDurableIntent("intent-44", 2), True, DenialReason.INVALID_QUANTITY),
         (RecordedDurableIntent("intent-44", 2), 3, DenialReason.QUANTITY_INCREASE_PROHIBITED),
     ],
@@ -607,6 +638,30 @@ def test_constructor_detaches_nested_scope_and_completion_inputs_before_evaluati
 
     assert decision.would_authorize is True
     assert dict(decision.affected_scope or ()) == {"kind": "contract", "contract": "MNQ 09-26", "feed": "primary"}
+
+
+def test_subclassed_or_forged_boundary_objects_cannot_receive_authority():
+    base = request_for()
+
+    class RequestSubclass(ResponderActionRequest):
+        pass
+
+    class IntentSubclass(RecordedDurableIntent):
+        pass
+
+    subclassed_request = RequestSubclass(**base.__dict__)
+    subclassed_intent = request_for(
+        SCENARIOS[3], step_kind=StepKind.REUSE_EXISTING_RECOVERY,
+        action=AuthorityAction.RESTORE_INTENDED_EXPOSURE, requested_quantity=1,
+        durable_intent=IntentSubclass("intent-44", 1),
+        completed=(proposal_for(SCENARIOS[3]).steps[0].idempotency_key,),
+    )
+    forged = request_for()
+    object.__setattr__(forged, "proposal", object())
+
+    assert evaluate_responder_authority(subclassed_request).denial_reason is DenialReason.INVALID_REQUEST
+    assert evaluate_responder_authority(subclassed_intent).denial_reason is DenialReason.INTENT_REQUIRED
+    assert evaluate_responder_authority(forged).denial_reason is DenialReason.INVALID_PROPOSAL
 
 
 def test_decision_and_request_are_immutable():

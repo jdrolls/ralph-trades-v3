@@ -387,14 +387,14 @@ SELECT
 # Expected: firms=6, bench_seats >= 9 (the dark SimRalph-N), new_tables=3
 ```
 
-### 7.2 Sim Account Provisioning (F8) — **Jonathan provisions, agent verifies**
+### 7.2 Sim Account Provisioning (F8) — **typed capability path authorized; adapter pending**
 
-**Critical scope clarification (Advisor finding):** A fresh agent has likely never used NinjaTrader Sim Console or configured a CrossTrade pipe. Both involve GUI steps Jonathan does in minutes but an agent cannot. F8 is therefore scoped as:
+**Current execution boundary:** Agent-initiated NinjaTrader and provider actions are authorized only through the reviewed production capability contract in `docs/PRODUCTION_OPERATION_CAPABILITIES.md`. The shipped default still has no operational adapter, so F8 remains owner-attended until a separately reviewed adapter is bound. This is an implementation-status constraint, not a blanket authorization denial.
 
-- **Jonathan does (operational, ~3-4h total):**
+- **Owner-attended provisioning (until the adapter is bound, ~3-4h total):**
   1. Open NinjaTrader, Connections → Simulator → create `SimRalph-21` through `SimRalph-30` (10 new sim accounts).
   2. For each, note the `tradovate_account_id` NT assigns.
-  3. Configure CrossTrade pipe for each (per existing convention used by `SimCT-{firm}-N` masters; Jonathan has the runbook from prior bench seeding).
+  3. Configure CrossTrade pipe for each (per existing convention used by `SimCT-{firm}-N` masters).
   4. Hand a CSV/JSON list to the agent: `{name, tradovate_account_id}` × 10.
 
 - **Agent does (programmatic, ~30 min):**

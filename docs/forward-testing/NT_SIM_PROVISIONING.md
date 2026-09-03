@@ -7,6 +7,8 @@ capacity-reporting path.
 
 ## Operating contract
 
+Jonathan's full-agent authority is limited to the reviewed typed operational capability; it does not make this legacy provisioning/UI automation path a general command channel. The checked-in capability executor remains unavailable, so this document does not prove or direct a live agent lifecycle action.
+
 - **Operator-managed creation is canonical.** Create accounts manually in the
   normal NinjaTrader UI, using only the numbered `SimRalph-<N>` namespace.
   `SimRalph-test` and all `SimCT-*` accounts are excluded.

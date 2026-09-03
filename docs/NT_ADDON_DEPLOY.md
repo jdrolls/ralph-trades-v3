@@ -52,8 +52,7 @@ bumping `ADDON_VERSION` cannot stale the checker.
 
 ## Deploy procedure
 
-**Market-closed window, human at the console.** Restarting NinjaTrader interrupts the Apex
-Copier, which is the money path. Steps 3 and 4 are GUI-only; NinjaScript has no compile CLI.
+**Market-closed window with an explicit approved request.** Jonathan has authorized full agent operation only through the reviewed typed capability boundary; this document does not authorize a shell, SSH, or arbitrary UI command. Restarting NinjaTrader interrupts the Apex Copier, so a typed NinjaTrader lifecycle request still requires exact host/account scope, lease, risk/copy/slippage gates, and durable receipts. The checked-in capability executor is unavailable, and this document is not evidence of a live agent drill. Steps 3 and 4 are GUI-only; NinjaScript has no compile CLI.
 
 1. **Confirm the drift.** `scripts/nt_addon_loaded_check.sh` — note which assertions fail.
 2. **Stage** the repo file to `C:\ralph-deploy\RalphFillsExporter.cs` and verify sha256

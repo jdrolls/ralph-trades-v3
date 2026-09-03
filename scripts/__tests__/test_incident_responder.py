@@ -142,7 +142,7 @@ def test_all_classes_record_authority_evidence_after_acquired_or_renewed_lease(s
     assert evidence.steps[0].would_execute is False
     assert evidence.steps[0].affected_scope == tuple(sorted(scenario[2].items()))
     if lifecycle_denied:
-        assert evidence.steps[0].denial_reason == DenialReason.PROVIDER_RESTART_PROHIBITED.value
+        assert evidence.steps[0].denial_reason == DenialReason.OPERATION_STEP_MISMATCH.value
         assert evidence.steps[0].adapter_intent is None
     else:
         assert evidence.steps[0].adapter_intent is not None
@@ -173,7 +173,7 @@ def test_every_canonical_step_is_either_lifecycle_denied_or_projects_with_valid_
     assert len(evidence.steps) == 1
     if is_provider_lifecycle_step(proposal, step):
         assert evidence.steps[0].would_authorize is False
-        assert evidence.steps[0].denial_reason == DenialReason.PROVIDER_RESTART_PROHIBITED.value
+        assert evidence.steps[0].denial_reason == DenialReason.OPERATION_STEP_MISMATCH.value
         assert evidence.steps[0].adapter_intent is None
     else:
         assert evidence.steps[0].would_authorize is True
@@ -217,9 +217,9 @@ def test_later_steps_are_canonically_ordered_and_require_completed_predecessors(
     ))
 
     if is_provider_lifecycle_step(proposal, step):
-        assert missing.steps[0].denial_reason == DenialReason.PROVIDER_RESTART_PROHIBITED.value
+        assert missing.steps[0].denial_reason == DenialReason.OPERATION_STEP_MISMATCH.value
         assert complete.steps[0].would_authorize is False
-        assert complete.steps[0].denial_reason == DenialReason.PROVIDER_RESTART_PROHIBITED.value
+        assert complete.steps[0].denial_reason == DenialReason.OPERATION_STEP_MISMATCH.value
     else:
         assert missing.steps[0].denial_reason == DenialReason.PREREQUISITE_STEP_INCOMPLETE.value
         assert complete.steps[0].would_authorize is True
@@ -442,7 +442,7 @@ def test_production_module_has_no_operational_capability_or_cli_surface():
         elif isinstance(node, ast.ImportFrom):
             imports.add((node.module or "").split(".")[0])
     assert imports <= {
-        "__future__", "dataclasses", "datetime", "typing", "uuid", "incident_lease", "incident_remediation", "incident_responder_adapter", "incident_responder_authority",
+        "__future__", "dataclasses", "datetime", "typing", "uuid", "incident_lease", "incident_remediation", "incident_responder_adapter", "incident_responder_authority", "incident_operational_capability",
     }
     forbidden = {
         "subprocess", "socket", "os", "shutil", "pathlib", "requests", "http", "urllib", "paramiko",

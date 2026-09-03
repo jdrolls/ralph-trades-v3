@@ -42,20 +42,21 @@ def test_remote_launcher_only_stages_a_bounded_request_then_starts_interactive_t
     assert "request.json" in REQUEST
     assert "schtasks.exe /Run" in REQUEST
     assert "task-last-run.log" in TASK_WRAPPER
-    assert "-DefaultsPath" in TASK_WRAPPER
+    assert "-DefaultsPath" not in TASK_WRAPPER
     assert "($To - $From + 1) -gt $BatchSize" in REQUEST
-    assert "($request.to - $request.from + 1) -gt $request.batch_size" in TASK_WRAPPER
+    assert "Provision-SimRalphAccounts.ps1" not in TASK_WRAPPER
     assert "($To - $From + 1) -gt $BatchSize" in PROVISION
 
 
-def test_default_provisioning_request_emits_an_explicit_allowlisted_provision_mode():
+def test_default_provisioning_request_is_not_a_dispatchable_capability():
     producer_mode = re.search(r"\bmode\s*=\s*'([^']+)'", REQUEST)
     allowed_modes = re.search(r"\$allowedModes\s*=\s*@\((.*?)\n    \)", TASK_WRAPPER, re.DOTALL)
 
     assert producer_mode is not None
     assert allowed_modes is not None
     assert producer_mode.group(1) == "provision"
-    assert producer_mode.group(1) in re.findall(r"'([^']+)'", allowed_modes.group(1))
+    assert producer_mode.group(1) not in re.findall(r"'([^']+)'", allowed_modes.group(1))
+    assert "Provision-SimRalphAccounts.ps1" not in TASK_WRAPPER
 
 
 def test_ui_inspector_is_interactive_and_read_only():
@@ -65,18 +66,15 @@ def test_ui_inspector_is_interactive_and_read_only():
     assert "Invoke" not in INSPECTOR
 
 
-def test_request_dispatcher_denies_provider_lifecycle_modes_before_child_dispatch():
-    denied_modes = ("restart-ninjatrader-ui", "reconnect-tradify-ui")
+def test_request_dispatcher_accepts_only_typed_lifecycle_shape_then_fails_closed_without_executor():
+    lifecycle_modes = ("restart-ninjatrader-ui", "reconnect-tradify-ui")
 
-    assert "$deniedLifecycleModes" in TASK_WRAPPER
-    assert "DENIED: automated provider lifecycle requests are not permitted." in TASK_WRAPPER
-    assert "[Console]::Error.WriteLine($denialMessage)" in TASK_WRAPPER
-    assert "exit 2" in TASK_WRAPPER
-    first_child_dispatch = min(
-        TASK_WRAPPER.index(dispatch) for dispatch in ("& powershell.exe", "cmd.exe /c")
-    )
-    assert TASK_WRAPPER.index("$deniedLifecycleModes") < first_child_dispatch
-    for mode in denied_modes:
+    assert "$typedLifecycleModes" in TASK_WRAPPER
+    assert "authenticated typed capability field" in TASK_WRAPPER
+    assert "CAPABILITY_UNAVAILABLE: no reviewed Windows typed-capability executor is installed." in TASK_WRAPPER
+    first_child_dispatch = min(TASK_WRAPPER.index(dispatch) for dispatch in ("& powershell.exe", "cmd.exe /c"))
+    assert TASK_WRAPPER.index("$typedLifecycleModes") < first_child_dispatch
+    for mode in lifecycle_modes:
         assert TASK_WRAPPER.count(mode) == 1
     assert "restart_ninjatrader_ui.py" not in TASK_WRAPPER
     assert "reconnect_tradify_ui.py" not in TASK_WRAPPER
@@ -160,21 +158,24 @@ def test_request_dispatcher_rejects_non_allowlisted_modes_before_any_child_dispa
     assert not marker.exists(), (case, marker.read_text() if marker.exists() else "")
 
 
-@pytest.mark.parametrize(
-    "request_payload",
-    (
-        {"mode": "inspect"},
-        {"mode": "provision", "from": 1, "to": 1, "batch_size": 1, "dry_run": True},
-    ),
-)
-def test_request_dispatcher_dispatches_an_explicit_allowlisted_mode_only_to_a_child_command_shim(tmp_path, request_payload):
-    result, marker = _run_dispatcher_with_child_command_shims(tmp_path, request_payload)
+def test_request_dispatcher_dispatches_an_explicit_read_only_mode_only_to_a_child_command_shim(tmp_path):
+    result, marker = _run_dispatcher_with_child_command_shims(tmp_path, {"mode": "inspect"})
 
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert marker.read_text().splitlines() == ["powershell.exe"]
 
 
-def test_request_dispatcher_retains_non_lifecycle_inspection_and_provisioning_modes():
+def test_request_dispatcher_rejects_legacy_mutating_provisioning_mode(tmp_path):
+    result, marker = _run_dispatcher_with_child_command_shims(
+        tmp_path,
+        {"mode": "provision", "from": 1, "to": 1, "batch_size": 1, "dry_run": True},
+    )
+
+    assert result.returncode == 2, (result.stdout, result.stderr)
+    assert not marker.exists()
+
+
+def test_request_dispatcher_retains_only_non_mutating_inspection_modes():
     preserved_modes = (
         "inspect",
         "inspect-context",
@@ -184,12 +185,9 @@ def test_request_dispatcher_retains_non_lifecycle_inspection_and_provisioning_mo
         "enumerate-accounts",
         "probe-account-grid",
         "pywinauto-probe",
-        "pywinauto-provision",
         "ahk-menu-probe",
         "ahk-select-add-probe",
         "open-accounts-context",
-        "create-from-open-menu",
-        "complete-open-account-dialog",
         "dismiss-reconnect-notice",
         "capture-desktop",
         "probe-connections-menu",
@@ -197,7 +195,7 @@ def test_request_dispatcher_retains_non_lifecycle_inspection_and_provisioning_mo
 
     for mode in preserved_modes:
         assert TASK_WRAPPER.count(f"'{mode}'") == 2
-    assert TASK_WRAPPER.count("'provision'") == 2
+    assert "'provision'" not in TASK_WRAPPER
 
 
 def test_defaults_are_deliberately_explicit_and_empty_until_operator_approval():
