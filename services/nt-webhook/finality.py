@@ -58,7 +58,13 @@ notify = _notify_module.notify
 _MONTHS = {name: number for number, name in enumerate(
     ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"), 1
 )}
-_CONTRACT_RE = re.compile(r"^\s*([A-Za-z0-9]+)\s+(?:(\d{1,2})[-/]?(\d{2,4})|([A-Za-z]{3,9})[-\s]?(\d{2,4}))\s*$")
+_CONTRACT_RE = re.compile(
+    r"^\s*(?P<root>[A-Za-z0-9]+)\s+(?:"
+    r"(?P<canonical_year>\d{4})-(?P<canonical_month>\d{2})|"
+    r"(?P<numeric_month>\d{1,2})[-/]?(?P<numeric_year>\d{2,4})|"
+    r"(?P<named_month>[A-Za-z]{3,9})[-\s]?(?P<named_year>\d{2,4})"
+    r")\s*$"
+)
 _REASON_KEYS = ("native_reason", "reason", "error", "error_message", "message", "reject_reason")
 
 
@@ -122,13 +128,21 @@ def resolved_contract(value: str | None) -> str | None:
     match = _CONTRACT_RE.match(value or "")
     if not match:
         return None
-    root, numeric_month, numeric_year, named_month, named_year = match.groups()
-    if numeric_month:
-        month = int(numeric_month)
-        year_raw = numeric_year
+    groups = match.groupdict()
+    root = groups["root"]
+    canonical_year = groups["canonical_year"]
+    if canonical_year:
+        # Canonical contracts are deliberately exact YYYY-MM.  In particular,
+        # accepting YYYY/MM or a one-digit month here would make malformed
+        # source identities look equivalent to a persisted canonical identity.
+        month = int(groups["canonical_month"])
+        year_raw = canonical_year
+    elif groups["numeric_month"]:
+        month = int(groups["numeric_month"])
+        year_raw = groups["numeric_year"]
     else:
-        month = _MONTHS.get((named_month or "")[:3].upper())
-        year_raw = named_year
+        month = _MONTHS.get((groups["named_month"] or "")[:3].upper())
+        year_raw = groups["named_year"]
     if month is None or month < 1 or month > 12 or not year_raw:
         return None
     year = int(year_raw)

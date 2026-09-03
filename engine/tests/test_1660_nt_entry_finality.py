@@ -4,8 +4,10 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import logging
 import os
 import sys
+import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -16,6 +18,13 @@ finality = importlib.util.module_from_spec(_spec)
 assert _spec and _spec.loader
 sys.modules["_t1660_finality"] = finality
 _spec.loader.exec_module(finality)
+
+_RECONCILER_PATH = Path(__file__).resolve().parents[2] / "services" / "nt-webhook" / "reconciler.py"
+_reconciler_spec = importlib.util.spec_from_file_location("_t1660_reconciler", _RECONCILER_PATH)
+reconciler = importlib.util.module_from_spec(_reconciler_spec)
+assert _reconciler_spec and _reconciler_spec.loader
+sys.modules["_t1660_reconciler"] = reconciler
+_reconciler_spec.loader.exec_module(reconciler)
 
 # The webhook requires its Bearer secret at import time. These tests exercise
 # only its pure insert-plan seam and never bind or send a request.
@@ -54,6 +63,24 @@ def test_accepted_transport_is_not_input_to_fill_finality():
     # can yield Filled, while a normal native lag stays Sent/pending.
     outcome = finality.finality_for_intent(intent(), [], now=T0 + timedelta(seconds=10))
     assert outcome.state == "pending" and outcome.status is None
+
+
+def test_resolved_contract_accepts_only_canonical_yyyy_mm_without_root_aliases():
+    assert finality.resolved_contract("M2K 2026-09") == "M2K 2026-09"
+    # Existing month-year representations retain their identical canonical form.
+    assert finality.resolved_contract("M2K SEP26") == "M2K 2026-09"
+    assert finality.resolved_contract("M2K 09-26") == "M2K 2026-09"
+    # The new canonical form does not make near-miss spellings valid and never
+    # translates a root (M2K and RTY remain separate contract identities).
+    for malformed in ("M2K 2026/09", "M2K 2026-9", "M2K 2026-00", "M2K 2026-13", "M2K 202609"):
+        assert finality.resolved_contract(malformed) is None
+    assert finality.resolved_contract("RTY 2026-09") == "RTY 2026-09"
+    assert finality.resolved_contract("RTY 2026-09") != finality.resolved_contract("M2K 2026-09")
+
+    # The representation is accepted through the actual source-order match, not
+    # merely as an isolated parser result.
+    canonical_intent = intent(contract="M2K 2026-09", native_order_id="NT-1")
+    assert finality.evidence_matches(canonical_intent, evidence(native_order_id="NT-1"))
 
 
 def test_native_fill_and_normal_lag():
@@ -378,6 +405,22 @@ def test_finalizer_has_no_order_transport_calls_and_alerts_are_isolated():
         finality._notify(finality.Outcome("uncertain", "Uncertain", "bounded", alert=True), intent())
     finally:
         finality.notify = original
+
+
+def test_finality_observer_logs_schema_or_runtime_failure_without_propagating(monkeypatch, caplog):
+    def unavailable_finalizer():
+        raise RuntimeError("relation execution_finality_events does not exist")
+
+    fake_finality = types.ModuleType("finality")
+    fake_finality.reconcile_entry_finality = unavailable_finalizer
+    monkeypatch.setitem(sys.modules, "finality", fake_finality)
+
+    with caplog.at_level(logging.ERROR, logger="nt-reconciler"):
+        assert reconciler.reconcile_entry_finality_observe() is None
+
+    assert "entry_finality_reconcile_failed" in caplog.text
+    assert "schema may be missing or incompatible" in caplog.text
+    assert "established reconciliation was not interrupted" in caplog.text
 
 
 def test_existing_reconciler_schedule_invokes_isolated_finalizer():

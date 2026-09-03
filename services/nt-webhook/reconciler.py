@@ -631,7 +631,14 @@ def reconcile_entry_finality_observe() -> None:
         from finality import reconcile_entry_finality
         reconcile_entry_finality()
     except Exception:
-        log.exception("entry_finality_reconcile_failed")
+        # Keep this failure observable at the existing reconciliation log surface.
+        # Missing or incompatible #1660 schema is intentionally fail-closed in
+        # finality.py, but must not prevent the established fill reconciler from
+        # completing before this observer runs.
+        log.exception(
+            "entry_finality_reconcile_failed: finality unavailable; schema may be "
+            "missing or incompatible; established reconciliation was not interrupted"
+        )
 
 
 if __name__ == "__main__":
