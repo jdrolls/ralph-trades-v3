@@ -15582,6 +15582,10 @@ class StrategyExecutor:
                 # been flattened but were missed (e.g., entered during flatten loop,
                 # or clock raced past window). Runs every tick — cheap when nothing to do.
                 for strategy in self.strategies:
+                    if not self.running:
+                        log.info("post_session_sweep_shutdown_interrupted: before_next_strategy")
+                        break
+
                     if not (
                         strategy.session
                         and not strategy.session.is_active()
@@ -15620,6 +15624,14 @@ class StrategyExecutor:
                             )
                             flatten_success = True
 
+                        if not self.running:
+                            log.info(
+                                "post_session_sweep_shutdown_interrupted: "
+                                "after_flatten_attempt strategy_id=%d",
+                                strategy.id,
+                            )
+                            break
+
                         if flatten_success:
                             bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                             exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
@@ -15644,6 +15656,10 @@ class StrategyExecutor:
                             await self._notify_flatten_failure(strategy, ct_instrument)
                     finally:
                         self._flatten_pending.discard(strategy.id)
+
+                if not self.running:
+                    log.info("executor_shutdown_breaking_after_post_session_sweep")
+                    break
 
                 # V4.1.9 / V4.1.16: Export daily bars per-instrument after session close.
                 # Per-instrument so an orphaned strategy on one symbol does NOT
