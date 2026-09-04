@@ -137,7 +137,7 @@ def test_provider_intent_projection_rechecks_and_rejects_every_provider_lifecycl
     forged_authorization = replace(denied, would_authorize=True, denial_reason=None)
 
     assert denied.would_authorize is False
-    assert denied.denial_reason is DenialReason.PROVIDER_RESTART_PROHIBITED
+    assert denied.denial_reason is DenialReason.OPERATION_STEP_MISMATCH
     assert adapter.project_monitoring_intent(
         lease_disposition=ClaimDisposition.ACQUIRED,
         incident_id=incident_id,

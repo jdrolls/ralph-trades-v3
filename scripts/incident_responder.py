@@ -36,6 +36,41 @@ from incident_responder_authority import (
     ResponderActionRequest,
     evaluate_responder_authority,
 )
+from incident_operational_capability import (
+    CapabilityRequest,
+    DurableIntentStore,
+    ExecutionReceipt,
+    RiskGate,
+    TypedOperationalExecutor,
+    execute_typed_capability,
+)
+
+
+def handoff_authorized_capability(
+    request: CapabilityRequest,
+    *,
+    issuer_secret: bytes | None,
+    kill_switch_active: bool,
+    intent_store: DurableIntentStore,
+    risk_gate: RiskGate | None = None,
+    executor: TypedOperationalExecutor | None = None,
+    now: datetime | None = None,
+) -> ExecutionReceipt:
+    """Route the sole operational handoff through the complete validator.
+
+    Monitoring coordination never calls this helper. The operational service
+    supplies trusted registry dependencies; the capability validator rechecks
+    authority, grants, lease, risk gates, replay state, and receipts.
+    """
+    return execute_typed_capability(
+        request,
+        issuer_secret=issuer_secret,
+        kill_switch_active=kill_switch_active,
+        intent_store=intent_store,
+        risk_gate=risk_gate,
+        executor=executor,
+        now=now,
+    )
 
 ACTIVATION_MODE = "monitoring_only"
 _MALFORMED_DURABLE_INTENT = object()
@@ -151,7 +186,17 @@ def _detached_durable_intent(value: Any) -> Any:
     if not isinstance(value, RecordedDurableIntent):
         return _MALFORMED_DURABLE_INTENT
     try:
-        return RecordedDurableIntent(value.durable_intent_id, value.intended_quantity)
+        return RecordedDurableIntent(
+            value.durable_intent_id,
+            value.intended_quantity,
+            value.account_id,
+            value.instrument,
+            value.order_id,
+            value.side,
+            value.canonical_contract,
+            value.source_account,
+            value.requested_action,
+        )
     except (AttributeError, TypeError, ValueError):
         return _MALFORMED_DURABLE_INTENT
 

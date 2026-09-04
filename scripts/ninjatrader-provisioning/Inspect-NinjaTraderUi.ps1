@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$OutputPath = "$env:ProgramData\Ralph\NtProvisioning\nt-ui-inspection.json", [switch]$OpenAccountContext, [switch]$DesktopRoot, [string]$LookupAccountName, [switch]$EnumerateAccounts, [switch]$ProbeAccountGrid)
+param([string]$OutputPath = "$env:ProgramData\Ralph\NtProvisioning\nt-ui-inspection.json", [switch]$DesktopRoot, [string]$LookupAccountName, [switch]$EnumerateAccounts, [switch]$ProbeAccountGrid)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not [Environment]::UserInteractive) { throw 'UI inspection requires the logged-on interactive desktop session.' }
@@ -17,20 +17,6 @@ $process = Get-Process NinjaTrader -ErrorAction Stop | Where-Object { $_.MainWin
 if (-not $process) { throw 'NinjaTrader Control Center is not visible.' }
 $root = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
 if ($DesktopRoot) { $root = [System.Windows.Automation.AutomationElement]::RootElement }
-if ($OpenAccountContext) {
-    $gridCondition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'AccountsGrid')
-    $grid = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $gridCondition)
-    if (-not $grid) { throw 'AccountsGrid was not found.' }
-    $cellCondition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'RecordRow47_Display name')
-    $target = $grid.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cellCondition)
-    if (-not $target) { $target = $grid }
-    $rect = $target.Current.BoundingRectangle
-    if ($rect.Width -le 0 -or $rect.Height -le 0) { throw 'AccountsGrid has no visible bounds.' }
-    [RalphMouse]::SetCursorPos([int]($rect.Left + ($rect.Width / 2)), [int]($rect.Top + ($rect.Height / 2))) | Out-Null
-        [RalphMouse]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)
-        [RalphMouse]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 750
-}
 if ($LookupAccountName) {
     $gridCondition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'AccountsGrid')
     $grid = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $gridCondition)

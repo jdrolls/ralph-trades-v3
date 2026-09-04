@@ -63,6 +63,8 @@ V4.1 replaces Tradovate with CrossTrade for multi-account order execution via cl
 
 **Key files:** `engine/src/crosstrade/` (auth, client, trading), `engine/src/live/executor.py`
 
+**Operational capability boundary:** [PRODUCTION_OPERATION_CAPABILITIES.md](PRODUCTION_OPERATION_CAPABILITIES.md) — typed, audited agent-operation handoff; the shipped executor remains unavailable until a separately reviewed adapter is installed.
+
 **Safety doctrine:** [#860 retry-amplification cross-check](forward-testing/860-retry-amplification-cross-check.md) — named failure class + propose/validate/approve/enforce map for the live executor path.
 
 ---
