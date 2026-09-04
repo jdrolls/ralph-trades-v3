@@ -40,7 +40,17 @@ scalar() {
 # Deliberately install pgcrypto outside public before applying the migration,
 # and preserve the existing application's explicit public-schema capability.
 psql_db "$DB" -c "CREATE SCHEMA extensions; CREATE EXTENSION pgcrypto WITH SCHEMA extensions; CREATE ROLE ralph_app NOLOGIN; GRANT USAGE, CREATE ON SCHEMA public TO ralph_app;" >/dev/null
+# Reproduce the production boundary failure: default privileges grant SELECT to
+# the runtime role on newly-created tables. The migration must remove only the
+# capability-table ACLs, leaving unrelated application access and the default
+# privilege policy intact.
+psql_db "$DB" -c "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO ralph; CREATE TABLE public.application_acl_probe(id integer); GRANT INSERT ON public.application_acl_probe TO ralph;" >/dev/null
 psql_migration "$DB" -v expected_database="$DB" -v capability_owner_role=postgres -v runtime_role=ralph < "$MIGRATION" >/dev/null
+
+CAPABILITY_ACL_COUNTS="$(scalar "$DB" "WITH expected(relname) AS (VALUES ('production_capability_kill_switch'), ('production_capability_issuer_config'), ('production_capability_execution_sources'), ('production_capability_risk_attestations'), ('production_capability_authorizations'), ('production_capability_preconditions'), ('production_capability_grants'), ('production_capability_leases'), ('production_capability_intents'), ('production_capability_receipt_outbox'), ('production_capability_receipts'), ('production_capability_audit')), relations AS (SELECT c.oid, c.relacl, c.relowner FROM expected e JOIN pg_class c ON c.relname = e.relname JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public') SELECT (SELECT count(*) FROM relations) || '|' || (SELECT count(*) FROM relations r CROSS JOIN LATERAL aclexplode(COALESCE(r.relacl, acldefault('r'::\"char\", r.relowner))) acl WHERE acl.grantee = 'ralph'::regrole) || '|' || (SELECT count(*) FROM relations r WHERE has_table_privilege('ralph', r.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')) || '|' || (SELECT count(*) FROM relations r CROSS JOIN LATERAL aclexplode(COALESCE(r.relacl, acldefault('r'::\"char\", r.relowner))) acl WHERE acl.grantee = 0::oid) || '|' || (SELECT count(*) FROM relations r CROSS JOIN LATERAL aclexplode(COALESCE(r.relacl, acldefault('r'::\"char\", r.relowner))) acl WHERE acl.grantee = 'ralph_production_capability'::regrole) || '|' || (SELECT count(*) FROM relations r CROSS JOIN LATERAL aclexplode(COALESCE(r.relacl, acldefault('r'::\"char\", r.relowner))) acl WHERE acl.grantee = 'ralph_production_executor'::regrole)")"
+[[ "$CAPABILITY_ACL_COUNTS" == "12|0|0|0|0|0" ]] || { printf 'capability table ACL contract failed: %s\n' "$CAPABILITY_ACL_COUNTS" >&2; exit 1; }
+[[ "$(scalar "$DB" "SELECT has_table_privilege('ralph', 'public.application_acl_probe', 'SELECT,INSERT')")" == "t" ]] || { printf 'migration revoked unrelated ralph application privileges\n' >&2; exit 1; }
+[[ "$(scalar "$DB" "SELECT EXISTS (SELECT 1 FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) acl WHERE d.defaclnamespace = 'public'::regnamespace AND acl.grantee = 'ralph'::regrole AND acl.privilege_type = 'SELECT')")" == "t" ]] || { printf 'migration revoked unrelated ralph default privileges\n' >&2; exit 1; }
 
 # Omitting the explicit target must fail before any DDL is attempted.
 if docker exec -i "$CONTAINER" psql -X -U postgres -d "$DB" -v ON_ERROR_STOP=1 -v capability_owner_role=postgres -v runtime_role=ralph < "$MIGRATION" >/dev/null 2>&1; then
