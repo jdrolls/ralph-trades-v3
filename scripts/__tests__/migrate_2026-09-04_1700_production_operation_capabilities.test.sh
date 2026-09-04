@@ -37,13 +37,17 @@ for token in \
   "REVOKE ALL ON TABLE" \
   "GRANT EXECUTE ON FUNCTION" \
   "UNIQUE(replay_key)" \
-  "UNIQUE(grant_id, operation, scope_digest)"; do
+  "UNIQUE(grant_id, operation, scope_digest)" \
+  "'source_intent', CASE" \
+  "'durable_intent_id'"; do
   grep -Fq "$token" "$MIGRATION"
 done
 # SECURITY DEFINER is the table owner; FORCE RLS would deny its guarded reads.
 ! grep -Fq "FORCE ROW LEVEL SECURITY" "$MIGRATION"
-# Keep SECURITY DEFINER resolution on trusted system/extension schemas only.
-grep -Fq 'SET search_path = pg_catalog AS $$' "$MIGRATION"
+# Keep every SECURITY DEFINER routine on trusted system/extension schemas only.
+definer_count="$(grep -Ec 'LANGUAGE plpgsql SECURITY DEFINER' "$MIGRATION")"
+secured_definer_count="$(grep -Ec 'SECURITY DEFINER SET search_path = pg_catalog AS \$\$' "$MIGRATION")"
+[[ "$definer_count" -gt 0 && "$definer_count" -eq "$secured_definer_count" ]]
 # Capability role gets routines, never direct table privileges or a permissive policy.
 ! grep -Eq '^GRANT (SELECT|INSERT|UPDATE|DELETE|ALL).+production_capability' "$MIGRATION"
 ! grep -Eiq 'CREATE POLICY.+production_capability' "$MIGRATION"

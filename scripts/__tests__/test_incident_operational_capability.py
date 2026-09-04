@@ -19,6 +19,7 @@ from incident_operational_capability import (  # noqa: E402
     RiskAttestation, execute_typed_capability, scope_digest, sign_grant,
 )
 from incident_remediation import RemediationRequest, StepKind, dispatch_remediation  # noqa: E402
+from incident_responder import handoff_authorized_capability  # noqa: E402
 from incident_responder_authority import (  # noqa: E402
     AuthorityAction,
     RecordedDurableIntent,
@@ -184,6 +185,21 @@ def test_exact_bound_typed_request_consumes_once_executes_and_appends_receipt():
     assert len(store.intents) == len(store.receipts) == len(executor.calls) == 1
 
 
+def test_authorized_handoff_wrapper_reuses_the_same_validated_boundary():
+    store, executor = Store(), Executor()
+    result = handoff_authorized_capability(
+        request_for(),
+        issuer_secret=SECRET,
+        kill_switch_active=False,
+        risk_gate=RiskGate(),
+        intent_store=store,
+        executor=executor,
+        now=NOW,
+    )
+    assert result.result is CapabilityResult.SUCCESS
+    assert len(store.intents) == len(store.receipts) == len(executor.calls) == 1
+
+
 def test_broker_placement_is_reduction_only_and_close_quantities_cannot_reverse():
     placement = broker_request(operation=AuthorityAction.BROKER_PLACE_ORDER, side="sell")
     store, executor = Store(), Executor()
@@ -249,6 +265,21 @@ def test_scope_owner_grant_lease_risk_replay_and_authority_forgery_fail_before_e
         risk_gate=RiskGate(),
         intent_store=Store(consumed=False), executor=Executor(), now=NOW)
     assert replay.denial is CapabilityDenial.REPLAYED
+
+
+def test_successful_reduction_requires_an_observed_flat_postcondition():
+    base = broker_request(operation=AuthorityAction.BROKER_FLATTEN)
+    execution = OperationalOutcome(
+        CapabilityResult.SUCCESS,
+        base.operation,
+        scope_digest(base.scope),
+        flat_after_action=False,
+        observed_scope=base.scope,
+        observation_id="observation-0001",
+        observed_at=NOW - timedelta(seconds=1),
+        postcondition="target_state_confirmed",
+    )
+    assert capability._valid_execution(execution, base, NOW) is False
 
 
 def test_kill_switch_unknown_and_receipt_failure_are_not_success_or_shell_fallbacks():
@@ -361,6 +392,24 @@ def test_proposal_target_and_operation_scope_must_match():
     assert result.denial is CapabilityDenial.SCOPE_MISMATCH
 
 
+@pytest.mark.parametrize("operation,scope", [
+    (CapabilityOperation.PROVIDER_STOP, OperationScope(host="nt-01", provider="ninjatrader")),
+    (CapabilityOperation.PROVIDER_START, OperationScope(host="nt-01", provider="ninjatrader")),
+    (CapabilityOperation.PROVIDER_RECONNECT, OperationScope(instrument="MNQ 09-26", feed="primary")),
+    (CapabilityOperation.NINJATRADER_CLOSE, OperationScope(host="nt-01")),
+    (CapabilityOperation.NINJATRADER_LAUNCH, OperationScope(host="nt-01")),
+    (CapabilityOperation.NINJATRADER_TERMINATE, OperationScope(host="nt-01")),
+    (CapabilityOperation.BROKER_PLACE_ORDER, OperationScope(account_id="SIM101", instrument="ES 12-26", quantity=1, side="sell")),
+    (CapabilityOperation.BROKER_CLOSE_ORDER, OperationScope(account_id="SIM101", instrument="ES 12-26", order_id="order-44", quantity=1)),
+    (CapabilityOperation.BROKER_FLATTEN, OperationScope(account_id="SIM101", instrument="ES 12-26", quantity=1)),
+    (CapabilityOperation.COPIER_CONTAIN, OperationScope(instrument="MNQ 09-26", feed="primary")),
+    (CapabilityOperation.COPIER_RESUME, OperationScope(instrument="MNQ 09-26", feed="primary")),
+    (CapabilityOperation.COPIER_REPAIR, OperationScope(copier_id="sim-topology-a")),
+])
+def test_every_closed_operation_has_an_exact_scope_shape(operation, scope):
+    assert capability._valid_scope(operation, scope) is True
+
+
 @pytest.mark.parametrize("operation", [
     CapabilityOperation.PROVIDER_RECONNECT,
     CapabilityOperation.COPIER_CONTAIN,
@@ -369,6 +418,16 @@ def test_proposal_target_and_operation_scope_must_match():
 def test_scoped_feed_operations_cannot_select_an_unbound_provider(operation):
     scope = OperationScope(instrument="MNQ 09-26", feed="primary", provider="other-provider")
     assert capability._valid_scope(operation, scope) is False
+
+
+@pytest.mark.parametrize("operation", list(CapabilityOperation))
+def test_risk_gate_accepts_fresh_positive_evidence_for_each_operation(operation):
+    risk = RiskAttestation(
+        True, True, True, True, True, True,
+        "a" * 64, "risk-evidence-0001", NOW - timedelta(seconds=1),
+        None, None, 0, None,
+    )
+    assert capability._risk_ok(operation, risk) is True
 
 
 def test_lease_is_bounded_by_both_its_ttl_and_grant_expiry():

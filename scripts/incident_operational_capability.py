@@ -25,7 +25,7 @@ from incident_responder_authority import (
     ResponderActionRequest,
     evaluate_responder_authority,
 )
-from incident_remediation import RemediationClass, RemediationProposal, StepKind
+from incident_remediation import CONTRACT_VERSION, RemediationClass, RemediationProposal, StepKind
 
 _CAPABILITY_NAMESPACE = "ralph:production-capability:v1"
 _OWNER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -519,7 +519,7 @@ def _proposal_incident_id(request: CapabilityRequest) -> str | None:
         return None
     try:
         suffix = (
-            f":remediation-contract-v1:{proposal.remediation_class.value}:"
+            f":{CONTRACT_VERSION}:{proposal.remediation_class.value}:"
             f"{proposal.affected_scope.digest}:0:proposal"
         )
         key = proposal.idempotency_key
@@ -864,6 +864,9 @@ def _valid_execution(execution: Any, request: CapabilityRequest, now: datetime) 
         and type(execution.flat_after_action) is bool
     ):
         return False
+    # Failure, unknown, and unavailable are not claims of a completed action;
+    # post-action evidence is required only before recording success. Unknown
+    # outcomes remain terminal until a fresh owner-authorized reconciliation.
     if execution.result is not CapabilityResult.SUCCESS:
         return True
     return (

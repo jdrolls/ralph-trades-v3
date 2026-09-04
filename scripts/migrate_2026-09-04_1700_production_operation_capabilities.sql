@@ -133,7 +133,7 @@ END $$;
 CREATE TRIGGER production_capability_receipts_no_mutation BEFORE UPDATE OR DELETE ON public.production_capability_receipts FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
 CREATE TRIGGER production_capability_intents_no_mutation BEFORE UPDATE OR DELETE ON public.production_capability_intents FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
 CREATE TRIGGER production_capability_audit_no_mutation BEFORE UPDATE OR DELETE ON public.production_capability_audit FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
-CREATE TRIGGER production_capability_issuer_no_delete BEFORE DELETE ON public.production_capability_issuer_config FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
+CREATE TRIGGER production_capability_issuer_no_mutation BEFORE UPDATE OR DELETE ON public.production_capability_issuer_config FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
 CREATE TRIGGER production_capability_authorizations_no_mutation BEFORE UPDATE OR DELETE ON public.production_capability_authorizations FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
 CREATE TRIGGER production_capability_preconditions_no_mutation BEFORE UPDATE OR DELETE ON public.production_capability_preconditions FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
 CREATE TRIGGER production_capability_grants_no_delete BEFORE DELETE ON public.production_capability_grants FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
@@ -226,12 +226,17 @@ BEGIN
     'completed_step_idempotency_keys', evidence.completed_step_idempotency_keys,
     'evidence_id', evidence.evidence_id,
     'verified_at', evidence.verified_at,
-    'source_intent_id', evidence.source_intent_id,
-    'source_intended_quantity', evidence.source_intended_quantity,
-    'source_account_id', evidence.source_account_id,
-    'source_instrument', evidence.source_instrument,
-    'source_order_id', evidence.source_order_id,
-    'source_side', evidence.source_side
+    'source_intent', CASE
+      WHEN evidence.source_intent_id IS NULL THEN NULL::jsonb
+      ELSE jsonb_build_object(
+        'durable_intent_id', evidence.source_intent_id,
+        'intended_quantity', evidence.source_intended_quantity,
+        'account_id', evidence.source_account_id,
+        'instrument', evidence.source_instrument,
+        'order_id', evidence.source_order_id,
+        'side', evidence.source_side
+      )
+    END
   );
 END $$;
 
