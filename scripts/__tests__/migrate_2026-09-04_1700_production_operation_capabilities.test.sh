@@ -92,6 +92,7 @@ for token in \
   "ralph_production_executor" \
   "REVOKE ALL ON TABLE" \
   "GRANT EXECUTE ON FUNCTION" \
+  "FROM PUBLIC, ralph, ralph_production_capability, ralph_production_executor;" \
   "UNIQUE(replay_key)" \
   "UNIQUE(proposal_idempotency_key, step_idempotency_key)" \
   "UNIQUE(grant_id, operation, scope_digest)" \
@@ -127,6 +128,16 @@ for token in \
   "register_execution_source(text,text,text,text,bigint,text,text)" \
   "record_preconditions(text,text,text,text[],text,timestamptz,text,bigint,text,text,text,text)"; do
   grep -Fq -- "$token" "$MIGRATION"
+done
+# The canonical runtime role must be revoked in the same explicit table ACL
+# statement as PUBLIC and both capability roles. Keep this list complete so a
+# newly-added capability table cannot accidentally inherit ralph's defaults.
+CAPABILITY_REVOKE_LINE="$(grep -F "REVOKE ALL ON TABLE public.production_capability_kill_switch" "$MIGRATION")"
+[[ "$CAPABILITY_REVOKE_LINE" == *"FROM PUBLIC, ralph, ralph_production_capability, ralph_production_executor;" ]]
+for table in \
+  kill_switch issuer_config execution_sources risk_attestations authorizations \
+  preconditions grants leases intents receipt_outbox receipts audit; do
+  [[ "$CAPABILITY_REVOKE_LINE" == *"public.production_capability_${table}"* ]]
 done
 # SECURITY DEFINER is the table owner; FORCE RLS would deny its guarded reads.
 ! grep -Fq "FORCE ROW LEVEL SECURITY" "$MIGRATION"
