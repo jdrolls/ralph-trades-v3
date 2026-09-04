@@ -105,6 +105,12 @@ class RecordedDurableIntent:
     instrument: str | None = None
     order_id: str | None = None
     side: str | None = None
+    # These fields are the authoritative execution-intents/live-orders routing
+    # facts. Legacy callers may omit them, but broker capability validation does
+    # not accept an omitted canonical routing record.
+    canonical_contract: str | None = None
+    source_account: str | None = None
+    requested_action: str | None = None
 
 
 @dataclass(frozen=True)

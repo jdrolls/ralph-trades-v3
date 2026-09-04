@@ -10,21 +10,16 @@ try {
     if (-not (Test-Path -LiteralPath $requestPath)) { throw "No provisioning request at $requestPath" }
     $request = Get-Content -LiteralPath $requestPath -Raw | ConvertFrom-Json
     $modeProperty = $request.PSObject.Properties['mode']
+    # Only read-only inspection paths remain reachable from this historical
+    # wrapper. UI context-menu/dialog/recovery actions are not capabilities;
+    # typed lifecycle requests still stop at CAPABILITY_UNAVAILABLE.
     $allowedModes = @(
         'inspect',
-        'inspect-context',
         'inspect-dialog',
-        'recover-dialog',
         'lookup-account',
         'enumerate-accounts',
         'probe-account-grid',
-        'pywinauto-probe',
-        'ahk-menu-probe',
-        'ahk-select-add-probe',
-        'open-accounts-context',
-        'dismiss-reconnect-notice',
-        'capture-desktop',
-        'probe-connections-menu'
+        'pywinauto-probe'
     )
     $typedLifecycleModes = @{
         'restart-ninjatrader-ui' = 'ninjatrader_launch'
@@ -82,16 +77,8 @@ try {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDirectory 'Inspect-NinjaTraderUi.ps1') *>> $logPath
         exit $LASTEXITCODE
     }
-    if ($mode -eq 'inspect-context') {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDirectory 'Inspect-NinjaTraderUi.ps1') -OpenAccountContext *>> $logPath
-        exit $LASTEXITCODE
-    }
     if ($mode -eq 'inspect-dialog') {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDirectory 'Inspect-NinjaTraderUi.ps1') -DesktopRoot *>> $logPath
-        exit $LASTEXITCODE
-    }
-    if ($mode -eq 'recover-dialog') {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDirectory 'Recover-RalphNtProvisionDialog.ps1') *>> $logPath
         exit $LASTEXITCODE
     }
     if ($mode -eq 'lookup-account') {
@@ -114,43 +101,6 @@ try {
         if (-not $nt) { throw 'NinjaTrader has no visible Control Center window.' }
         $probe = Join-Path $InstallDirectory 'probe_nt_pywinauto.py'
         cmd.exe /c "`"$python`" `"$probe`" $($nt.Id) >> `"$logPath`" 2>&1"
-        exit $LASTEXITCODE
-    }
-    if ($mode -eq 'ahk-menu-probe') {
-        $python = 'C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe'
-        $nt = Get-Process NinjaTrader -ErrorAction Stop | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-        if (-not $nt) { throw 'NinjaTrader has no visible Control Center window.' }
-        $script = Join-Path $InstallDirectory 'probe_nt_ahk_menu.py'
-        cmd.exe /c "`"$python`" `"$script`" $($nt.Id) >> `"$logPath`" 2>&1"
-        exit $LASTEXITCODE
-    }
-    if ($mode -eq 'ahk-select-add-probe') {
-        $python = 'C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe'
-        $nt = Get-Process NinjaTrader -ErrorAction Stop | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-        if (-not $nt) { throw 'NinjaTrader has no visible Control Center window.' }
-        cmd.exe /c "`"$python`" `"$(Join-Path $InstallDirectory 'probe_nt_ahk_select.py')`" $($nt.Id) >> `"$logPath`" 2>&1"
-        exit $LASTEXITCODE
-    }
-    if ($mode -eq 'open-accounts-context') {
-        $python = 'C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe'
-        $nt = Get-Process NinjaTrader -ErrorAction Stop | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-        cmd.exe /c "`"$python`" `"$(Join-Path $InstallDirectory 'open_nt_accounts_context.py')`" $($nt.Id) >> `"$logPath`" 2>&1"
-        exit $LASTEXITCODE
-    }
-    if ($mode -eq 'dismiss-reconnect-notice') {
-        $python = 'C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe'
-        cmd.exe /c "`"$python`" `"$(Join-Path $InstallDirectory 'dismiss_nt_notice.py')`" >> `"$logPath`" 2>&1"
-        exit $LASTEXITCODE
-    }
-    if ($mode -eq 'capture-desktop') {
-        $python = 'C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe'
-        cmd.exe /c "`"$python`" `"$(Join-Path $InstallDirectory 'capture_nt_desktop.py')`" >> `"$logPath`" 2>&1"
-        exit $LASTEXITCODE
-    }
-    if ($mode -eq 'probe-connections-menu') {
-        $python = 'C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe'
-        $nt = Get-Process NinjaTrader -ErrorAction Stop | Select-Object -First 1
-        cmd.exe /c "`"$python`" `"$(Join-Path $InstallDirectory 'probe_nt_connections_menu.py')`" $($nt.Id) >> `"$logPath`" 2>&1"
         exit $LASTEXITCODE
     }
     throw 'Allowlisted mode has no child dispatch.'

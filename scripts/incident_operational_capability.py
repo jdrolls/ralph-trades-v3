@@ -15,7 +15,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol
 
 from incident_responder_authority import (
     AuthorityAction,
@@ -30,6 +30,8 @@ from incident_remediation import CONTRACT_VERSION, RemediationClass, Remediation
 _CAPABILITY_NAMESPACE = "ralph:production-capability:v1"
 _OWNER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _HEX_DIGEST = re.compile(r"^[0-9a-f]{64}$")
+_OBSERVATION_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
+_MAX_PG_INT = 2_147_483_647
 
 
 class CapabilityOperation(str, Enum):
@@ -45,6 +47,22 @@ class CapabilityOperation(str, Enum):
     COPIER_CONTAIN = "copier_contain"
     COPIER_RESUME = "copier_resume"
     COPIER_REPAIR = "copier_repair"
+
+
+_EXPECTED_POSTCONDITION = {
+    CapabilityOperation.PROVIDER_STOP: "provider_stopped",
+    CapabilityOperation.PROVIDER_START: "provider_started",
+    CapabilityOperation.PROVIDER_RECONNECT: "provider_reconnected",
+    CapabilityOperation.NINJATRADER_CLOSE: "ninjatrader_closed",
+    CapabilityOperation.NINJATRADER_LAUNCH: "ninjatrader_launched",
+    CapabilityOperation.NINJATRADER_TERMINATE: "ninjatrader_terminated",
+    CapabilityOperation.BROKER_PLACE_ORDER: "broker_order_placed",
+    CapabilityOperation.BROKER_CLOSE_ORDER: "broker_order_closed",
+    CapabilityOperation.BROKER_FLATTEN: "broker_position_flat",
+    CapabilityOperation.COPIER_CONTAIN: "copier_contained",
+    CapabilityOperation.COPIER_RESUME: "copier_resumed",
+    CapabilityOperation.COPIER_REPAIR: "copier_repaired",
+}
 
 
 class CapabilityResult(str, Enum):
@@ -78,6 +96,7 @@ class CapabilityDenial(str, Enum):
     INTENT_CONSUME_UNKNOWN = "intent_consume_unknown"
     RECEIPT_PERSISTENCE_FAILED = "receipt_persistence_failed"
     EXECUTOR_RESPONSE_INVALID = "executor_response_invalid"
+    EXECUTION_FENCE_FAILED = "execution_fence_failed"
 
 
 @dataclass(frozen=True)
@@ -124,6 +143,38 @@ class PreconditionEvidence:
     evidence_id: str
     verified_at: datetime
     source_intent: RecordedDurableIntent | None = None
+
+
+@dataclass(frozen=True)
+class ObservationEvidence:
+    """Structured, exact-scope evidence observed after a successful action."""
+
+    scope_digest: str
+    observed_scope: OperationScope
+    observation_id: str
+    observed_at: datetime
+    flat_after_action: bool
+    postcondition: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "scope_digest": self.scope_digest,
+            "observed_scope": {
+                "host": self.observed_scope.host,
+                "account_id": self.observed_scope.account_id,
+                "instrument": self.observed_scope.instrument,
+                "order_id": self.observed_scope.order_id,
+                "copier_id": self.observed_scope.copier_id,
+                "quantity": self.observed_scope.quantity,
+                "feed": self.observed_scope.feed,
+                "side": self.observed_scope.side,
+                "provider": self.observed_scope.provider,
+            },
+            "observation_id": self.observation_id,
+            "observed_at": (_utc(self.observed_at) or self.observed_at).isoformat(),
+            "flat_after_action": self.flat_after_action,
+            "postcondition": self.postcondition,
+        }
 
 
 @dataclass(frozen=True)
@@ -199,8 +250,23 @@ class ExecutionReceipt:
     operation: CapabilityOperation | None
     incident_id: str | None
     replay_key: str | None
+    execution_claim_id: uuid.UUID | None = None
     denial: CapabilityDenial | None = None
     detail: str | None = None
+    observation: ObservationEvidence | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "receipt_id": self.receipt_id,
+            "result": self.result.value,
+            "operation": self.operation.value if self.operation is not None else None,
+            "incident_id": self.incident_id,
+            "replay_key": self.replay_key,
+            "execution_claim_id": str(self.execution_claim_id) if self.execution_claim_id is not None else None,
+            "denial": self.denial.value if self.denial is not None else None,
+            "detail": self.detail,
+            "observation": self.observation.as_dict() if self.observation is not None else None,
+        }
 
 
 @dataclass(frozen=True)
@@ -223,11 +289,37 @@ class DurableIntentStore(Protocol):
     def verify_preconditions(self, request: CapabilityRequest) -> PreconditionEvidence | None:
         """Return fresh durable predecessor evidence for this exact request."""
 
-    def consume_once(self, intent: DurableOperationIntent, lease: CapabilityLease) -> bool:
-        """Atomically consume the exact grant/lease-bound intent."""
+    def consume_once(
+        self,
+        intent: DurableOperationIntent,
+        lease: CapabilityLease,
+        request: CapabilityRequest,
+    ) -> bool:
+        """Atomically consume and enqueue a pending receipt for this exact request."""
 
-    def append_receipt(self, intent: DurableOperationIntent, receipt: ExecutionReceipt) -> bool:
-        """Return True only after an immutable receipt is durably appended."""
+    def execution_fence(
+        self,
+        intent: DurableOperationIntent,
+        lease: CapabilityLease,
+        request: CapabilityRequest,
+    ) -> uuid.UUID | None:
+        """Claim the exact intent and return its unique execution claim ID."""
+
+    def abort_pending(
+        self,
+        intent: DurableOperationIntent,
+        request: CapabilityRequest,
+        detail: CapabilityDenial,
+    ) -> uuid.UUID | None:
+        """Atomically terminalize a still-pending consumed intent as UNKNOWN."""
+
+    def append_receipt(
+        self,
+        intent: DurableOperationIntent,
+        claim_id: uuid.UUID,
+        receipt: ExecutionReceipt,
+    ) -> bool:
+        """Append a receipt only for the exact durable execution claim."""
 
 
 class RiskGate(Protocol):
@@ -237,17 +329,39 @@ class RiskGate(Protocol):
         """Return fresh, exact-scope authoritative evidence or None."""
 
 
-class TypedOperationalExecutor(Protocol):
-    """A reviewed adapter receives typed data only, never a command string."""
+class OperationalExecutorError(Exception):
+    """Documented adapter failure whose external outcome must be reconciled."""
 
-    def execute(self, operation: CapabilityOperation, scope: OperationScope, replay_key: str) -> OperationalOutcome:
-        """Perform exactly the bound action and reconcile its exact target."""
+
+class TypedOperationalExecutor(Protocol):
+    """A synchronous, bounded adapter receiving typed data only.
+
+    The adapter owns transport/UI timeouts and cancellation. It MUST NOT detach
+    work after returning or raise a timeout while its action can still run. The
+    capability boundary invokes it synchronously so there is no orphan thread
+    that can perform a late side effect after an UNKNOWN receipt is returned.
+    """
+
+    def execute(
+        self,
+        operation: CapabilityOperation,
+        scope: OperationScope,
+        replay_key: str,
+        execution_claim_id: uuid.UUID,
+    ) -> OperationalOutcome:
+        """Perform exactly the bound action for this unique claim ID."""
 
 
 class UnavailableOperationalExecutor:
     """Shipped default: no repository adapter is safe to bind here yet."""
 
-    def execute(self, operation: CapabilityOperation, scope: OperationScope, replay_key: str) -> OperationalOutcome:
+    def execute(
+        self,
+        operation: CapabilityOperation,
+        scope: OperationScope,
+        replay_key: str,
+        execution_claim_id: uuid.UUID,
+    ) -> OperationalOutcome:
         return OperationalOutcome(CapabilityResult.UNAVAILABLE, operation, scope_digest(scope))
 
 
@@ -258,7 +372,9 @@ def scope_digest(scope: OperationScope) -> str:
     payload = {"account_id": scope.account_id, "copier_id": scope.copier_id, "feed": scope.feed,
                "host": scope.host, "instrument": scope.instrument, "order_id": scope.order_id,
                "provider": scope.provider, "quantity": scope.quantity, "side": scope.side}
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
 
 
 def sign_grant(grant: CapabilityGrant, secret: bytes) -> bytes:
@@ -302,8 +418,20 @@ def execute_typed_capability(
     executor: TypedOperationalExecutor | None = None,
     now: datetime | None = None,
 ) -> ExecutionReceipt:
-    """Validate one action and return a typed receipt; exceptions remain unknown."""
-    trusted_now = now if now is not None else datetime.now(timezone.utc)
+    """Validate one action and return a typed receipt.
+
+    Documented adapter failures become UNKNOWN; unexpected programming errors
+    propagate to the service-level incident handler. ``now`` is the deterministic test seam. In production it is omitted and a
+    fresh trusted clock sample is taken after each evidence-producing call.
+    """
+    fixed_now = _utc(now) if now is not None else None
+
+    def trusted_clock() -> datetime | None:
+        return fixed_now if now is not None else _utc(datetime.now(timezone.utc))
+
+    trusted_now = trusted_clock()
+    if trusted_now is None:
+        return _generic(CapabilityResult.DENIED, CapabilityDenial.INVALID_REQUEST)
     try:
         receipt = _validate(
             request,
@@ -312,6 +440,7 @@ def execute_typed_capability(
             intent_store,
             risk_gate,
             trusted_now,
+            trusted_clock,
         )
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         # Known malformed-input failures become typed denial. Unexpected
@@ -320,36 +449,163 @@ def execute_typed_capability(
     if receipt is not None:
         return receipt
     assert type(request) is CapabilityRequest
-    # An unavailable adapter must not burn a durable intent. Unknown or failed
-    # outcomes still consume it, so a later attempt requires reconciliation and
-    # a fresh owner-issued grant.
-    if executor is None:
+    # The shipped default and an explicitly instantiated unavailable adapter do
+    # not consume an intent. A reviewed adapter must be installed first.
+    if executor is None or isinstance(executor, UnavailableOperationalExecutor):
         return _receipt(request, CapabilityResult.UNAVAILABLE)
+
+    # Re-read trusted risk and durable predecessor evidence immediately before
+    # consuming the one-shot intent. The store's guarded routine repeats the
+    # durable check atomically; this second read closes the local stale window.
+    final_now = trusted_clock()
+    if final_now is None:
+        return _receipt(request, CapabilityResult.UNKNOWN, CapabilityDenial.RISK_EVIDENCE_INVALID)
     try:
-        consumed = intent_store.consume_once(request.durable_intent, request.lease)
+        final_check = _validate(
+            request,
+            issuer_secret,
+            kill_switch_active,
+            intent_store,
+            risk_gate,
+            final_now,
+            trusted_clock,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        return _receipt(request, CapabilityResult.UNKNOWN, CapabilityDenial.RISK_EVIDENCE_INVALID)
+    if final_check is not None:
+        return final_check
+
+    try:
+        consumed = intent_store.consume_once(request.durable_intent, request.lease, request)
     except Exception:
         return _receipt(request, CapabilityResult.UNKNOWN, CapabilityDenial.INTENT_CONSUME_UNKNOWN)
     if consumed is not True:
         return _receipt(request, CapabilityResult.DENIED, CapabilityDenial.REPLAYED)
+
+    # Final typed-executor preflight: consumption is durable, so a race after
+    # the guarded consume must produce UNKNOWN and reconciliation, never action.
+    preflight_now = trusted_clock()
+    if preflight_now is None:
+        return _abort_consumed_intent(
+            intent_store, request, CapabilityDenial.RISK_EVIDENCE_INVALID,
+        )
     try:
-        execution = executor.execute(
-            request.operation, request.scope, request.durable_intent.replay_key,
+        preflight_check = _validate(
+            request,
+            issuer_secret,
+            kill_switch_active,
+            intent_store,
+            risk_gate,
+            preflight_now,
+            trusted_clock,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        preflight_check = _generic(CapabilityResult.DENIED, CapabilityDenial.RISK_EVIDENCE_INVALID)
+    if preflight_check is not None:
+        return _abort_consumed_intent(
+            intent_store, request, CapabilityDenial.RISK_EVIDENCE_INVALID,
+        )
+
+    # The authoritative SQL fence rechecks kill switch, grant state, lease,
+    # exact request binding, durable risk evidence, and durable outbox immediately
+    # before side effect. It returns the unique claim ID, not a caller boolean.
+    try:
+        execution_claim_id = intent_store.execution_fence(
+            request.durable_intent, request.lease, request,
         )
     except Exception:
-        execution = None
-    if not _valid_execution(execution, request, _utc(trusted_now) or datetime.now(timezone.utc)):
-        outcome = _receipt(request, CapabilityResult.UNKNOWN, CapabilityDenial.EXECUTOR_RESPONSE_INVALID)
+        execution_claim_id = None
+    if type(execution_claim_id) is not uuid.UUID:
+        return _abort_consumed_intent(
+            intent_store, request, CapabilityDenial.EXECUTION_FENCE_FAILED,
+        )
+
+    # The reviewed executor contract is synchronous and cancellation-safe. Its
+    # own transport/UI deadline must complete before returning; detached work is
+    # forbidden because it could perform a late side effect after UNKNOWN.
+    execution = _run_executor(executor, request, execution_claim_id)
+    completion_now = trusted_clock()
+    if completion_now is None or not _valid_execution(execution, request, completion_now):
+        outcome = _receipt(
+            request, CapabilityResult.UNKNOWN,
+            CapabilityDenial.EXECUTOR_RESPONSE_INVALID,
+            execution_claim_id=execution_claim_id,
+        )
     else:
         assert type(execution) is OperationalOutcome
-        outcome = _receipt(request, execution.result)
+        if execution.result is CapabilityResult.SUCCESS:
+            observation = _observation_from_execution(execution, request)
+            outcome = _receipt(
+                request, execution.result, observation=observation,
+                execution_claim_id=execution_claim_id,
+            )
+        else:
+            # After consumption, FAILURE, UNKNOWN, and UNAVAILABLE are all
+            # reconciliation states. None proves that no external side effect
+            # occurred, so the durable terminal result is always UNKNOWN.
+            outcome = _receipt(
+                request, CapabilityResult.UNKNOWN,
+                CapabilityDenial.EXECUTOR_RESPONSE_INVALID,
+                execution_claim_id=execution_claim_id,
+            )
     try:
-        recorded = intent_store.append_receipt(request.durable_intent, outcome)
+        recorded = intent_store.append_receipt(
+            request.durable_intent, execution_claim_id, outcome,
+        )
     except Exception:
         recorded = False
     if recorded is not True:
         # A success without a durable receipt is final unknown, never success.
-        return _receipt(request, CapabilityResult.UNKNOWN, CapabilityDenial.RECEIPT_PERSISTENCE_FAILED)
+        return _receipt(
+            request, CapabilityResult.UNKNOWN,
+            CapabilityDenial.RECEIPT_PERSISTENCE_FAILED,
+            execution_claim_id=execution_claim_id,
+        )
     return outcome
+
+
+def _abort_consumed_intent(
+    intent_store: DurableIntentStore,
+    request: CapabilityRequest,
+    denial: CapabilityDenial,
+) -> ExecutionReceipt:
+    """Atomically terminalize a pending consumed intent before returning UNKNOWN."""
+    try:
+        claim_id = intent_store.abort_pending(request.durable_intent, request, denial)
+    except Exception:
+        claim_id = None
+    if type(claim_id) is not uuid.UUID:
+        return _receipt(
+            request, CapabilityResult.UNKNOWN,
+            CapabilityDenial.RECEIPT_PERSISTENCE_FAILED,
+        )
+    return _receipt(
+        request, CapabilityResult.UNKNOWN, denial,
+        execution_claim_id=claim_id,
+    )
+
+
+def _run_executor(
+    executor: TypedOperationalExecutor,
+    request: CapabilityRequest,
+    execution_claim_id: uuid.UUID,
+) -> OperationalOutcome | None:
+    """Invoke only a bounded, cancellation-safe adapter.
+
+    ``OperationalExecutorError`` is the adapter's documented failure channel:
+    the external result is unknown and must be reconciled before retrying. All
+    other exceptions are programming or infrastructure failures and propagate
+    to the service-level incident handler instead of being silently converted.
+    """
+    try:
+        return executor.execute(
+            request.operation,
+            request.scope,
+            request.durable_intent.replay_key,
+            execution_claim_id,
+        )
+    except OperationalExecutorError:
+        return None
 
 
 def _validate(
@@ -359,6 +615,7 @@ def _validate(
     intent_store: DurableIntentStore,
     risk_gate: RiskGate | None,
     now: Any,
+    clock: Callable[[], datetime | None],
 ) -> ExecutionReceipt | None:
     now_utc = _utc(now)
     if type(request) is not CapabilityRequest or type(kill_switch) is not bool or now_utc is None:
@@ -392,7 +649,8 @@ def _validate(
         risk_verified = risk_gate.verify(request)
     except Exception:
         return _receipt(request, CapabilityResult.UNKNOWN, CapabilityDenial.RISK_EVIDENCE_INVALID)
-    if type(risk_verified) is not RiskAttestation or not _risk_evidence_matches(request, risk_verified, now_utc):
+    risk_now = clock()
+    if risk_now is None or type(risk_verified) is not RiskAttestation or not _risk_evidence_matches(request, risk_verified, risk_now):
         return _receipt(request, CapabilityResult.DENIED, CapabilityDenial.RISK_EVIDENCE_INVALID)
     if not _risk_ok(request.operation, risk_verified):
         return _receipt(request, CapabilityResult.DENIED, CapabilityDenial.MARKET_OR_RISK_GATE)
@@ -400,7 +658,8 @@ def _validate(
         preconditions_verified = intent_store.verify_preconditions(request)
     except Exception:
         return _receipt(request, CapabilityResult.UNKNOWN, CapabilityDenial.PRECONDITION_EVIDENCE_INVALID)
-    if not _precondition_evidence_matches(request, preconditions_verified, now_utc):
+    precondition_now = clock()
+    if precondition_now is None or not _precondition_evidence_matches(request, preconditions_verified, precondition_now):
         return _receipt(request, CapabilityResult.DENIED, CapabilityDenial.PREREQUISITE_INCOMPLETE)
     if not _quantity_ok(request):
         return _receipt(request, CapabilityResult.DENIED, CapabilityDenial.QUANTITY_INCREASE)
@@ -422,7 +681,7 @@ def _request_shape_valid(request: CapabilityRequest) -> bool:
         and type(request.risk) is RiskAttestation
         and type(request.completed_step_idempotency_keys) is tuple
         and all(type(key) is str and key for key in request.completed_step_idempotency_keys)
-        and (request.prior_position_quantity is None or (type(request.prior_position_quantity) is int and request.prior_position_quantity >= 0))
+        and (request.prior_position_quantity is None or (type(request.prior_position_quantity) is int and 0 <= request.prior_position_quantity <= _MAX_PG_INT))
         and (request.prior_position_side is None or request.prior_position_side in {"long", "short"})
     )
 
@@ -579,13 +838,31 @@ def _source_intent_scope_matches(request: CapabilityRequest) -> bool:
         return False
     if any(
         type(value) is not str or not value
-        for value in (source.account_id, source.instrument, source.order_id, source.side)
+        for value in (
+            source.account_id,
+            source.instrument,
+            source.order_id,
+            source.side,
+            source.canonical_contract,
+            source.source_account,
+            source.requested_action,
+        )
     ):
         return False
+    expected_action = {
+        CapabilityOperation.BROKER_PLACE_ORDER: "broker_place_order",
+        CapabilityOperation.BROKER_CLOSE_ORDER: "broker_close_order",
+        CapabilityOperation.BROKER_FLATTEN: "broker_flatten",
+    }[request.operation]
     if (
-        source.account_id != request.scope.account_id
+        type(source.intended_quantity) is not int
+        or not 1 <= source.intended_quantity <= _MAX_PG_INT
+        or source.account_id != request.scope.account_id
+        or source.source_account != request.scope.account_id
         or source.instrument != request.scope.instrument
+        or source.canonical_contract != request.scope.instrument
         or source.side != request.prior_position_side
+        or source.requested_action != expected_action
         or source.order_id != request.authority_request.affected_scope.get("order_id")
         or request.scope.host is not None
         or request.scope.provider is not None
@@ -657,7 +934,7 @@ def _risk_evidence_matches(request: CapabilityRequest, risk: RiskAttestation, no
         or len(risk.evidence_id) > 256
         or "|" in risk.evidence_id
         or type(risk.working_order_count) is not int
-        or risk.working_order_count < 0
+        or not 0 <= risk.working_order_count <= _MAX_PG_INT
         or risk.working_orders_clear is not (risk.working_order_count == 0)
     ):
         return False
@@ -721,7 +998,13 @@ def _risk_ok(operation: CapabilityOperation, risk: RiskAttestation) -> bool:
     lifecycle_safe = not (operation in lifecycle_operations) or (
         risk.flatness_confirmed and risk.working_orders_clear
     )
-    return risk.firm_risk_approved and risk.copier_coverage_confirmed and risk.slippage_within_limit and lifecycle_safe and (
+    broker_operations = {
+        CapabilityOperation.BROKER_PLACE_ORDER,
+        CapabilityOperation.BROKER_CLOSE_ORDER,
+        CapabilityOperation.BROKER_FLATTEN,
+    }
+    broker_orders_safe = operation not in broker_operations or risk.working_orders_clear
+    return risk.firm_risk_approved and risk.copier_coverage_confirmed and risk.slippage_within_limit and lifecycle_safe and broker_orders_safe and (
         risk.market_window_open or operation in {CapabilityOperation.BROKER_CLOSE_ORDER, CapabilityOperation.BROKER_FLATTEN}
     )
 
@@ -778,6 +1061,11 @@ def _valid_scope(operation: CapabilityOperation, scope: Any) -> bool:
         for value in strings
     ):
         return False
+    if scope.quantity is not None and (
+        type(scope.quantity) is not int
+        or not 1 <= scope.quantity <= _MAX_PG_INT
+    ):
+        return False
     broker_operations = {
         CapabilityOperation.BROKER_PLACE_ORDER,
         CapabilityOperation.BROKER_CLOSE_ORDER,
@@ -806,7 +1094,10 @@ def _valid_scope(operation: CapabilityOperation, scope: Any) -> bool:
             and scope.feed is None
             and scope.copier_id is None
             and scope.quantity is not None
-            and (operation is CapabilityOperation.BROKER_PLACE_ORDER or scope.side is None)
+            and (
+                (operation is CapabilityOperation.BROKER_PLACE_ORDER and scope.side in {"buy", "sell"})
+                or (operation is not CapabilityOperation.BROKER_PLACE_ORDER and scope.side is None)
+            )
             and (operation is not CapabilityOperation.BROKER_CLOSE_ORDER or scope.order_id is not None)
             and (operation is CapabilityOperation.BROKER_CLOSE_ORDER or scope.order_id is None)
         )
@@ -849,6 +1140,7 @@ def _valid_scope(operation: CapabilityOperation, scope: Any) -> bool:
             and scope.feed is None
             and scope.quantity is None
             and scope.side is None
+            and scope.provider is None
         )
     return False
 
@@ -864,25 +1156,46 @@ def _valid_execution(execution: Any, request: CapabilityRequest, now: datetime) 
         and type(execution.flat_after_action) is bool
     ):
         return False
-    # Failure, unknown, and unavailable are not claims of a completed action;
-    # post-action evidence is required only before recording success. Unknown
-    # outcomes remain terminal until a fresh owner-authorized reconciliation.
+    # A bare FAILURE is not safe evidence that no external side effect landed.
+    # It is therefore invalid at this boundary and converted to UNKNOWN by the
+    # caller. UNKNOWN/UNAVAILABLE carry no claim that a side effect completed.
+    if execution.result is CapabilityResult.FAILURE:
+        return False
     if execution.result is not CapabilityResult.SUCCESS:
         return True
-    return (
+    if not (
         type(execution.observed_scope) is OperationScope
         and execution.observed_scope == request.scope
         and type(execution.observation_id) is str
-        and bool(execution.observation_id)
-        and len(execution.observation_id) <= 256
-        and "|" not in execution.observation_id
+        and _OBSERVATION_TOKEN.fullmatch(execution.observation_id) is not None
         and _fresh_observation(execution.observed_at, now)
         and type(execution.postcondition) is str
-        and bool(execution.postcondition)
+        and _OBSERVATION_TOKEN.fullmatch(execution.postcondition) is not None
+        and execution.postcondition == _EXPECTED_POSTCONDITION.get(request.operation)
         and (
             request.operation not in {CapabilityOperation.BROKER_CLOSE_ORDER, CapabilityOperation.BROKER_FLATTEN}
             or execution.flat_after_action is True
         )
+    ):
+        return False
+    return True
+
+
+def _observation_from_execution(
+    execution: OperationalOutcome,
+    request: CapabilityRequest,
+) -> ObservationEvidence:
+    """Build the immutable receipt evidence only after execution validation."""
+    assert type(execution) is OperationalOutcome
+    assert type(execution.observed_scope) is OperationScope
+    assert type(execution.observed_at) is datetime
+    return ObservationEvidence(
+        scope_digest=execution.reconciled_scope_digest,
+        observed_scope=execution.observed_scope,
+        observation_id=execution.observation_id,
+        observed_at=execution.observed_at,
+        flat_after_action=execution.flat_after_action,
+        postcondition=execution.postcondition,
     )
 
 
@@ -901,26 +1214,68 @@ def _utc(value: Any) -> datetime | None:
         return None
 
 
-def _receipt(request: Any, result: CapabilityResult, denial: CapabilityDenial | None = None) -> ExecutionReceipt:
+def _receipt_id(
+    incident_id: str | None,
+    replay_key: str | None,
+    result: CapabilityResult,
+    detail_code: str,
+    observation_id: str | None = None,
+) -> str:
+    """Derive the cross-layer receipt identity from the canonical vector."""
+    vector_parts = [
+        _CAPABILITY_NAMESPACE,
+        incident_id or "",
+        replay_key or "",
+        result.value,
+        detail_code,
+    ]
+    if observation_id is not None:
+        vector_parts.append(observation_id)
+    return f"{_CAPABILITY_NAMESPACE}:{hashlib.sha256('|'.join(vector_parts).encode()).hexdigest()}"
+
+
+def _receipt(
+    request: Any,
+    result: CapabilityResult,
+    denial: CapabilityDenial | None = None,
+    *,
+    observation: ObservationEvidence | None = None,
+    execution_claim_id: uuid.UUID | None = None,
+) -> ExecutionReceipt:
     operation = request.operation if type(request) is CapabilityRequest and type(request.operation) is CapabilityOperation else None
     incident_id = request.incident_id if type(request) is CapabilityRequest and type(request.incident_id) is str else None
     intent = request.durable_intent if type(request) is CapabilityRequest else None
     key = intent.replay_key if type(intent) is DurableOperationIntent and type(intent.replay_key) is str else None
     detail_code = denial.value if denial is not None else ""
-    raw = f"{_CAPABILITY_NAMESPACE}|{incident_id or ''}|{key or ''}|{result.value}|{detail_code}".encode()
+    if result is CapabilityResult.UNKNOWN and detail_code:
+        # SQL accepts only an explicit reconciliation reason after consume.
+        detail_code = f"reconciliation_{detail_code}"
+    # Unknown receipts retain the established deterministic vector. Successful
+    # receipts bind their exact observation ID so evidence cannot be swapped
+    # under an already-derived receipt identity.
+    observation_id = (
+        observation.observation_id
+        if result is CapabilityResult.SUCCESS and observation is not None
+        else None
+    )
     return ExecutionReceipt(
-        f"{_CAPABILITY_NAMESPACE}:{hashlib.sha256(raw).hexdigest()}",
+        _receipt_id(incident_id, key, result, detail_code, observation_id),
         result,
         operation,
         incident_id,
         key,
+        execution_claim_id,
         denial,
         detail_code or None,
+        observation,
     )
 
 
 def _generic(result: CapabilityResult, denial: CapabilityDenial) -> ExecutionReceipt:
-    return ExecutionReceipt(f"{_CAPABILITY_NAMESPACE}:invalid", result, None, None, None, denial)
+    return ExecutionReceipt(
+        f"{_CAPABILITY_NAMESPACE}:invalid", result, None, None, None,
+        denial=denial,
+    )
 
 
 _ACTION_BY_OPERATION = {

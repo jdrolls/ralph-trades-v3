@@ -193,6 +193,9 @@ def _detached_durable_intent(value: Any) -> Any:
             value.instrument,
             value.order_id,
             value.side,
+            value.canonical_contract,
+            value.source_account,
+            value.requested_action,
         )
     except (AttributeError, TypeError, ValueError):
         return _MALFORMED_DURABLE_INTENT
