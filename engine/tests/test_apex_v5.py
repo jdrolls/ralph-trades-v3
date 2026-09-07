@@ -621,7 +621,9 @@ class TestApexEodDllIntegration:
     silently never reaches scoring. These tests fail in exactly that case.
     """
 
-    def _capture_eval_sim_args(self, monkeypatch, account_size, drawdown_type):
+    def _capture_eval_sim_args(
+        self, monkeypatch, account_size, drawdown_type, evaluated_session_labels=None
+    ):
         """Drive evaluate_strategy_v5 to the eval sim and capture the dd_type +
         daily_loss_limit it actually passes into run_eval_sim_batch."""
         captured = {}
@@ -638,25 +640,48 @@ class TestApexEodDllIntegration:
 
         # Force viability so evaluate_strategy_v5 does not early-exit before the
         # eval sim (sharpe>=0.5 and profit_factor>=1.0 are the gate).
-        monkeypatch.setattr(apex, "calculate_market_edge", lambda df: {
-            "sharpe": 2.0, "sortino": 2.0, "max_drawdown_pct": 0.1,
-            "profit_factor": 2.0, "trades_per_day": 1.0,
-        })
+        def fake_market_edge(
+            df,
+            evaluated_bars=None,
+            capital_denominator=None,
+            session_metrics=None,
+            *,
+            evaluated_session_labels=None,
+        ):
+            captured["market_edge_capital_denominator"] = capital_denominator
+            captured["market_edge_session_labels"] = evaluated_session_labels
+            return {
+                "sharpe": 2.0,
+                "sortino": 2.0,
+                "max_drawdown": 0.0,
+                "max_drawdown_pct": 0.1,
+                "profit_factor": 2.0,
+                "trades_per_day": 1.0,
+            }
+
+        monkeypatch.setattr(apex, "calculate_market_edge", fake_market_edge)
         monkeypatch.setattr(apex, "run_eval_sim_batch", fake_eval_batch)
 
         trades = make_trades([100.0] * 60)
         evaluate_strategy_v5(
-            trades, "NQ.v.0", account_size=account_size, drawdown_type=drawdown_type
+            trades,
+            "NQ.v.0",
+            account_size=account_size,
+            drawdown_type=drawdown_type,
+            evaluated_session_labels=evaluated_session_labels,
         )
         return captured
 
     def test_eod_50k_resolves_1000_into_eval_sim(self, monkeypatch):
         """50K EOD-Trail: the $1,000 daily stop is built into identification —
         run_eval_sim_batch receives dd_type=1 (EOD) and daily_loss_limit=1000."""
-        cap = self._capture_eval_sim_args(monkeypatch, 50000, "eod")
+        labels = ["2025-01-01", "2025-01-02"]
+        cap = self._capture_eval_sim_args(monkeypatch, 50000, "eod", labels)
         assert cap, "eval sim was never reached — viability gate not cleared"
         assert cap["dd_type"] == 1
         assert cap["daily_loss_limit"] == 1000.0
+        assert cap["market_edge_capital_denominator"] == 50000.0
+        assert cap["market_edge_session_labels"] == labels
 
     def test_intraday_50k_resolves_zero_into_eval_sim(self, monkeypatch):
         """50K Intraday-Trail: no daily stop — run_eval_sim_batch receives

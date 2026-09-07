@@ -28,6 +28,11 @@ from src.utils.trading_calendar import (
     get_trading_days,
     estimate_calendar_days_for_trading_days,
 )
+from src.core.session_metrics import (
+    DEFAULT_CAPITAL_DENOMINATOR,
+    calculate_session_metrics,
+    metric_contract,
+)
 
 log = structlog.get_logger()
 
@@ -1893,76 +1898,54 @@ def run_pa_sim_batch(
     return survived, payout_cycles, total_extracted, consistency_violations
 
 
-def calculate_market_edge(trades_df: pd.DataFrame) -> dict:
-    """
-    Calculate market edge metrics from trade results.
-
-    Returns:
-        Dict with sharpe, sortino, max_drawdown_pct, profit_factor, trades_per_day
-    """
+def calculate_market_edge(
+    trades_df: pd.DataFrame,
+    evaluated_bars: Optional[pd.DataFrame] = None,
+    capital_denominator: float = DEFAULT_CAPITAL_DENOMINATOR,
+    session_metrics: Optional[dict] = None,
+    *,
+    evaluated_session_labels: Optional[list[str]] = None,
+) -> dict:
+    """Calculate market-edge metrics by recomputing the canonical session sample."""
+    canonical = calculate_session_metrics(
+        trades_df,
+        evaluated_bars=evaluated_bars,
+        capital_denominator=capital_denominator,
+        evaluated_session_labels=evaluated_session_labels,
+    )
     if trades_df is None or trades_df.empty or "Profit" not in trades_df.columns:
         return {
             "sharpe": 0.0,
             "sortino": 0.0,
-            "max_drawdown_pct": 1.0,
+            "max_drawdown": 0.0,
+            "max_drawdown_pct": 0.0,
             "profit_factor": 0.0,
             "trades_per_day": 0.0,
+            "session_metrics": canonical,
+            "metric_contract": metric_contract(),
         }
 
-    profits = trades_df["Profit"].values
-    n = len(profits)
-
-    # Sharpe ratio (annualized, assuming ~252 trading days)
-    mean_pnl = np.mean(profits)
-    std_pnl = np.std(profits)
-
-    if std_pnl > 0:
-        daily_sharpe = mean_pnl / std_pnl
-        sharpe = daily_sharpe * np.sqrt(252)
-    else:
-        sharpe = 0.0
-
-    # Sortino (only downside deviation)
-    downside = profits[profits < 0]
-    if len(downside) > 0:
-        downside_std = np.std(downside)
-        if downside_std > 0:
-            sortino = (mean_pnl / downside_std) * np.sqrt(252)
-        else:
-            sortino = sharpe * 2.0  # No downside = great
-    else:
-        sortino = sharpe * 2.0
-
-    # Max drawdown percentage
-    cumulative = np.cumsum(profits)
-    running_max = np.maximum.accumulate(cumulative)
-    drawdowns = running_max - cumulative
-    max_dd = np.max(drawdowns) if len(drawdowns) > 0 else 0.0
-    peak = np.max(running_max) if len(running_max) > 0 else 1.0
-    max_dd_pct = max_dd / peak if peak > 0 else 1.0
-
-    # Profit factor
+    profits = pd.to_numeric(trades_df["Profit"], errors="coerce").to_numpy(dtype=float)
+    if not np.all(np.isfinite(profits)):
+        return {
+            "sharpe": 0.0, "sortino": 0.0, "max_drawdown": 0.0,
+            "max_drawdown_pct": 0.0, "profit_factor": 0.0, "trades_per_day": 0.0,
+            "session_metrics": canonical, "metric_contract": metric_contract(),
+        }
     wins = profits[profits > 0].sum()
     losses = abs(profits[profits < 0].sum())
     profit_factor = wins / losses if losses > 0 else (10.0 if wins > 0 else 0.0)
-
-    # Trades per day
-    if "CloseTime" in trades_df.columns:
-        try:
-            close_times = pd.to_datetime(trades_df["CloseTime"])
-            date_range = (close_times.max() - close_times.min()).days
-            trades_per_day = n / max(1, date_range)
-        except Exception:
-            trades_per_day = n / 252.0
-    else:
-        trades_per_day = n / 252.0
+    trading_sessions = max(1, int(canonical.get("observation_count", 0)))
 
     return {
-        "sharpe": float(sharpe),
-        "sortino": float(sortino),
-        "max_drawdown_pct": float(max_dd_pct),
+        "sharpe": float(canonical["sharpe"]),
+        "sortino": float(canonical["sortino"]),
+        "max_drawdown": float(canonical["max_drawdown"]),
+        "max_drawdown_pct": float(canonical["max_drawdown_pct"]),
         "profit_factor": float(min(profit_factor, 10.0)),
-        "trades_per_day": float(trades_per_day),
+        "trades_per_day": float(len(profits) / trading_sessions),
+        "session_metrics": canonical,
+        "metric_contract": metric_contract(),
     }
 
 
@@ -2272,6 +2255,10 @@ def evaluate_strategy_v5(
     base_contracts: float = 1.0,
     account_size: int = 100000,
     drawdown_type: str = "eod",
+    evaluated_bars: Optional[pd.DataFrame] = None,
+    session_metrics: Optional[dict] = None,
+    *,
+    evaluated_session_labels: Optional[list[str]] = None,
 ) -> dict:
     """
     Ralph 5.0 strategy evaluation.
@@ -2296,7 +2283,13 @@ def evaluate_strategy_v5(
             },
             "pa": {"survival_rate_90d": 0, "survival_rate_365d": 0, "avg_payout_cycles": 0,
                    "avg_total_extracted": 0, "consistency_violation_rate": 0, "pa_score": 0},
-            "market_edge": {"sharpe": 0, "sortino": 0, "max_drawdown_pct": 1, "profit_factor": 0, "trades_per_day": 0},
+            "market_edge": calculate_market_edge(
+                trades_df,
+                evaluated_bars=evaluated_bars,
+                capital_denominator=float(account_size),
+                session_metrics=session_metrics,
+                evaluated_session_labels=evaluated_session_labels,
+            ),
             "v5_score": 0.0,
         }
 
@@ -2322,8 +2315,13 @@ def evaluate_strategy_v5(
         payout_min_day_profit=config.payout_min_day_profit,
     )
 
-    # 1. Market edge metrics (fast, no simulation)
-    market_edge = calculate_market_edge(trades_df)
+    market_edge = calculate_market_edge(
+        trades_df,
+        evaluated_bars=evaluated_bars,
+        capital_denominator=float(config.account_size),
+        session_metrics=session_metrics,
+        evaluated_session_labels=evaluated_session_labels,
+    )
 
     # 2. Quick viability check — skip expensive sims for clearly bad strategies
     if market_edge["sharpe"] < 0.5 or market_edge["profit_factor"] < 1.0:
