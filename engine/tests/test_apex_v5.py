@@ -19,6 +19,7 @@ from src.core.apex import (
     ApexAccountConfig,
     APEX_V4_ACCOUNTS,
     run_eval_sim_batch as _run_eval_sim_batch,
+    run_equity_path_eval_batch,
     run_pa_sim_batch,
     calculate_market_edge,
     calculate_v5_score,
@@ -32,13 +33,22 @@ def run_eval_sim_batch(*simulation_args):
     return _run_eval_sim_batch(*simulation_args, transaction_costs)
 
 
-def make_trades(profits, days_between=1, start_date="2025-01-01"):
-    """Helper to create a trades DataFrame from a list of profits."""
-    dates = pd.date_range(start=start_date, periods=len(profits), freq=f"{days_between}D")
+def make_trades(profits, days_between=1, start_date="2025-01-01", dates=None):
+    """Helper to create a trades DataFrame from profits and optional explicit dates."""
+    if dates is None:
+        dates = pd.date_range(start=start_date, periods=len(profits), freq=f"{days_between}D")
+    else:
+        dates = pd.to_datetime(dates)
+        if len(dates) != len(profits):
+            raise ValueError("dates must align with profits")
     df = pd.DataFrame({
         "CloseTime": dates,
         "Profit": profits,
         "MAE": [abs(p) if p < 0 else 0.0 for p in profits],
+        "EquityPath": [np.array([float(profit)], dtype=np.float64) for profit in profits],
+        "EquityPathVersion": np.ones(len(profits), dtype=np.int64),
+        "EquityPathAmbiguous": np.zeros(len(profits), dtype=bool),
+        "TransactionCost": np.zeros(len(profits), dtype=np.float64),
     })
     return df
 
@@ -586,6 +596,16 @@ class TestEvaluateStrategyV5:
 
         assert result["v5_score"] == 0.0
 
+    def test_eval_eligibility_does_not_require_unperformed_pa(self):
+        trades = make_trades([100.0 + index * 10.0 for index in range(12)])
+
+        result = evaluate_strategy_v5(trades, "NQ.v.0", account_size=50000)
+
+        assert result["eval_equity_path_verified"] is True
+        assert result["pa"]["simulated"] is False
+        assert result["pa_equity_path_verified"] is False
+        assert result["equity_path_verified"] is True
+
     def test_result_structure(self):
         """Verify the full result structure is present."""
         profits = [100.0] * 50
@@ -626,15 +646,14 @@ class TestApexEodDllIntegration:
         daily_loss_limit it actually passes into run_eval_sim_batch."""
         captured = {}
 
-        def fake_eval_batch(profits, dates, mae, start_indices, start_balance,
-                            target_profit, trailing_dist, dd_type, daily_loss_limit,
-                            transaction_costs=None):
+        def fake_path_eval_batch(profits, dates, mae, start_indices, start_balance,
+                                 target_profit, trailing_dist, dd_type, daily_loss_limit,
+                                 transaction_costs, path_values, path_offsets):
             captured["dd_type"] = dd_type
             captured["daily_loss_limit"] = daily_loss_limit
             captured["transaction_costs"] = transaction_costs
-            n = len(start_indices)
-            # successes=0 → pass_rate 0 → passes_eval False → PA sim skipped.
-            return np.zeros(n), np.zeros(n), np.zeros(n)
+            count = len(start_indices)
+            return np.zeros(count), np.zeros(count), np.zeros(count)
 
         # Force viability so evaluate_strategy_v5 does not early-exit before the
         # eval sim (sharpe>=0.5 and profit_factor>=1.0 are the gate).
@@ -642,7 +661,7 @@ class TestApexEodDllIntegration:
             "sharpe": 2.0, "sortino": 2.0, "max_drawdown_pct": 0.1,
             "profit_factor": 2.0, "trades_per_day": 1.0,
         })
-        monkeypatch.setattr(apex, "run_eval_sim_batch", fake_eval_batch)
+        monkeypatch.setattr(apex, "run_equity_path_eval_batch", fake_path_eval_batch)
 
         trades = make_trades([100.0] * 60)
         evaluate_strategy_v5(
@@ -691,14 +710,15 @@ class TestApexEodDllIntegration:
         ).run(data, signals, tp_ticks=4, sl_ticks=40)
         captured = {}
 
-        def fake_eval_batch(profits, dates, mae, start_indices, start_balance,
-                            target_profit, trailing_dist, dd_type, daily_loss_limit,
-                            transaction_costs=None):
+        def fake_path_eval_batch(profits, dates, mae, start_indices, start_balance,
+                                target_profit, trailing_dist, dd_type, daily_loss_limit,
+                                transaction_costs, path_values, path_offsets):
             captured["transaction_costs"] = transaction_costs.copy()
+            captured["path_offsets"] = path_offsets.copy()
             count = len(start_indices)
             return np.zeros(count), np.zeros(count), np.zeros(count)
 
-        monkeypatch.setattr(apex, "run_eval_sim_batch", fake_eval_batch)
+        monkeypatch.setattr(apex, "run_equity_path_eval_batch", fake_path_eval_batch)
         account_config = ApexAccountConfig(
             account_size=50000,
             profit_target=2000,
@@ -719,3 +739,33 @@ class TestApexEodDllIntegration:
         assert len(trades) >= 10
         assert result["transaction_costs_verified"] is True
         np.testing.assert_array_equal(captured["transaction_costs"], trades["TransactionCost"].to_numpy())
+
+
+class TestContractScalingExactCosts:
+    def test_identity_preserves_explicit_full_round_trip_cost_and_paths(self):
+        trades = make_trades([96.9])
+        trades["TransactionCost"] = [3.1]
+        trades["MAE"] = [8.0]
+        trades["EquityPath"] = [np.array([-4.0, 96.9], dtype=np.float64)]
+        original = trades.copy(deep=True)
+
+        scaled = apex.scale_trades_for_contract_size(trades, 1.0, "NQ.v.0")
+
+        np.testing.assert_allclose(scaled["Profit"], original["Profit"])
+        np.testing.assert_allclose(scaled["TransactionCost"], original["TransactionCost"])
+        np.testing.assert_allclose(scaled["EquityPath"].iloc[0], original["EquityPath"].iloc[0])
+        np.testing.assert_allclose(trades["Profit"], original["Profit"])
+
+    def test_mini_micro_fee_ratio_preserves_cost_multiplier_and_path_terminal(self):
+        trades = make_trades([96.9])
+        trades["TransactionCost"] = [3.1]
+        trades["MAE"] = [8.0]
+        trades["EquityPath"] = [np.array([-4.0, 96.9], dtype=np.float64)]
+
+        micro = apex.scale_trades_for_contract_size(trades, 0.1, "NQ.v.0")
+        mini = apex.scale_trades_for_contract_size(trades, 2.0, "NQ.v.0")
+
+        assert micro["TransactionCost"].iloc[0] == pytest.approx(1.04)
+        assert mini["TransactionCost"].iloc[0] == pytest.approx(6.2)
+        for scaled in (micro, mini):
+            assert scaled["EquityPath"].iloc[0][-1] == pytest.approx(scaled["Profit"].iloc[0])

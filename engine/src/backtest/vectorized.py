@@ -137,6 +137,26 @@ def session_close_mask(data: "pd.DataFrame") -> np.ndarray:
     return is_session_close_arr
 
 
+def _utc_datetime_index(times) -> pd.DatetimeIndex:
+    """Normalize mappable timestamps to the backtest's UTC timestamp contract."""
+    try:
+        index = pd.DatetimeIndex(times)
+    except (TypeError, ValueError) as error:
+        raise ValueError("backtest timestamps must be datetime-coercible") from error
+    if index.hasnans:
+        raise ValueError("backtest timestamps must not contain NaT")
+    if index.tz is None:
+        return index.tz_localize("UTC")
+    return index.tz_convert("UTC")
+
+
+def apex_session_dates(times) -> pd.DatetimeIndex:
+    """Return Apex session dates, where the 18:00 ET reopen starts the next session."""
+    eastern = _utc_datetime_index(times).tz_convert(EASTERN_TZ)
+    session_dates = eastern.normalize()
+    return session_dates + pd.to_timedelta((eastern.hour >= SESSION_REOPEN_HOUR).astype(np.int64), unit="D")
+
+
 def _eastern_hour_and_weekday(data: "pd.DataFrame") -> Tuple[np.ndarray, np.ndarray]:
     """ET hour-of-day and weekday per bar. Needed to locate the 18:00 ET Globex reopen.
 
@@ -210,7 +230,7 @@ EXIT_DATA_END = 4
 
 
 @njit(cache=True)
-def run_backtest_numba(
+def run_backtest_equity_path_numba(
     opens: np.ndarray,
     highs: np.ndarray,
     lows: np.ndarray,
@@ -240,6 +260,9 @@ def run_backtest_numba(
     np.ndarray,  # profits
     np.ndarray,  # maes
     int,  # num_trades
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
 ]:
     """
     Numba JIT-compiled backtest loop with signal pre-filtering.
@@ -298,11 +321,17 @@ def run_backtest_numba(
     exit_reasons = np.zeros(max_trades, dtype=np.int64)
     profits = np.zeros(max_trades, dtype=np.float64)
     maes = np.zeros(max_trades, dtype=np.float64)
+    path_values = np.zeros(max(1, n * 4), dtype=np.float64)
+    path_offsets = np.zeros(max_trades + 1, dtype=np.int64)
+    path_ambiguous = np.zeros(max_trades, dtype=np.bool_)
 
     # State
     position = 0  # 1=Long, -1=Short, 0=Flat
     entry_price = 0.0
     entry_idx = 0
+    max_mae = 0.0
+    path_count = 0
+    trade_path_start = 0
     trade_count = 0
 
     # Signal pre-filtering: track which signal we're looking at
@@ -351,6 +380,8 @@ def run_backtest_numba(
                 impact = eta * eta_mult[i] * vol
                 entry_price = opens[next_entry_idx] * (1.0 + impact)
                 entry_idx = next_entry_idx
+                max_mae = 0.0
+                trade_path_start = path_count
                 # Resume ON the entry bar, not after it: the entry bar's own
                 # high/low must still be tested for TP/SL. With offset=1 this is
                 # identical to `i += 1` (next_entry_idx == i + 1); with offset=0
@@ -364,6 +395,8 @@ def run_backtest_numba(
                 impact = eta * eta_mult[i] * vol
                 entry_price = opens[next_entry_idx] * (1.0 - impact)
                 entry_idx = next_entry_idx
+                max_mae = 0.0
+                trade_path_start = path_count
                 i = next_entry_idx
                 continue
             else:
@@ -377,30 +410,30 @@ def run_backtest_numba(
 
         exit_price = 0.0
         exit_reason = EXIT_NONE
-        mae = 0.0
+        bar_adverse = 0.0
+        exit_at_open = False
+        ambiguous_exit = False
 
-        if position == 1:  # Long
+        if position == 1:
             stop_price = entry_price - sl_dist
             target_price = entry_price + tp_dist
-
             if current_low <= stop_price:
+                exit_at_open = opens[i] <= stop_price
+                ambiguous_exit = (
+                    not exit_at_open
+                    and current_high >= target_price
+                )
                 vol = volatility[i]
                 impact = eta * eta_mult[i] * vol
-                # #834 (H8): gap-through. If the bar OPENED below the stop, the
-                # fill is the gapped open (worse), not the resting stop.
                 if realistic_fill and opens[i] < stop_price:
                     fill_ref = opens[i]
                 else:
                     fill_ref = stop_price
                 exit_price = fill_ref * (1.0 - impact)
                 exit_reason = EXIT_SL
-                # #834: under realistic_fill the true adverse excursion reaches
-                # the bar low (≥ sl_dist on any gap-through), so MAE tracks it.
-                if realistic_fill:
-                    mae = entry_price - current_low
-                else:
-                    mae = sl_dist
+                bar_adverse = max(0.0, entry_price - fill_ref)
             elif current_high >= target_price:
+                exit_at_open = opens[i] >= target_price
                 if conservative_tp_fill:
                     vol = volatility[i]
                     impact = eta * eta_mult[i] * vol
@@ -408,36 +441,35 @@ def run_backtest_numba(
                 else:
                     exit_price = target_price
                 exit_reason = EXIT_TP
-                mae = max(0.0, entry_price - current_low)
-            elif is_session_close:
-                vol = volatility[i]
-                impact = eta * eta_mult[i] * vol
-                exit_price = current_close * (1.0 - impact)
-                exit_reason = EXIT_SESSION_CLOSE
-                mae = max(0.0, entry_price - current_low)
-
-        else:  # Short (position == -1)
+                if not exit_at_open:
+                    bar_adverse = max(0.0, entry_price - current_low)
+            else:
+                bar_adverse = max(0.0, entry_price - current_low)
+                if is_session_close:
+                    vol = volatility[i]
+                    impact = eta * eta_mult[i] * vol
+                    exit_price = current_close * (1.0 - impact)
+                    exit_reason = EXIT_SESSION_CLOSE
+        else:
             stop_price = entry_price + sl_dist
             target_price = entry_price - tp_dist
-
             if current_high >= stop_price:
+                exit_at_open = opens[i] >= stop_price
+                ambiguous_exit = (
+                    not exit_at_open
+                    and current_low <= target_price
+                )
                 vol = volatility[i]
                 impact = eta * eta_mult[i] * vol
-                # #834 (H8): gap-through. If the bar OPENED above the stop, the
-                # fill is the gapped open (worse), not the resting stop.
                 if realistic_fill and opens[i] > stop_price:
                     fill_ref = opens[i]
                 else:
                     fill_ref = stop_price
                 exit_price = fill_ref * (1.0 + impact)
                 exit_reason = EXIT_SL
-                # #834: under realistic_fill the true adverse excursion reaches
-                # the bar high (≥ sl_dist on any gap-through), so MAE tracks it.
-                if realistic_fill:
-                    mae = current_high - entry_price
-                else:
-                    mae = sl_dist
+                bar_adverse = max(0.0, fill_ref - entry_price)
             elif current_low <= target_price:
+                exit_at_open = opens[i] <= target_price
                 if conservative_tp_fill:
                     vol = volatility[i]
                     impact = eta * eta_mult[i] * vol
@@ -445,24 +477,53 @@ def run_backtest_numba(
                 else:
                     exit_price = target_price
                 exit_reason = EXIT_TP
-                mae = max(0.0, current_high - entry_price)
-            elif is_session_close:
-                vol = volatility[i]
-                impact = eta * eta_mult[i] * vol
-                exit_price = current_close * (1.0 + impact)
-                exit_reason = EXIT_SESSION_CLOSE
-                mae = max(0.0, current_high - entry_price)
+                if not exit_at_open:
+                    bar_adverse = max(0.0, current_high - entry_price)
+            else:
+                bar_adverse = max(0.0, current_high - entry_price)
+                if is_session_close:
+                    vol = volatility[i]
+                    impact = eta * eta_mult[i] * vol
+                    exit_price = current_close * (1.0 + impact)
+                    exit_reason = EXIT_SESSION_CLOSE
 
-        # Process exit
+        if bar_adverse > max_mae:
+            max_mae = bar_adverse
+
+        if position == 1:
+            open_pnl = (opens[i] - entry_price) * point_value - fee
+            favorable_pnl = (current_high - entry_price) * point_value - fee
+            adverse_pnl = (current_low - entry_price) * point_value - fee
+            close_pnl = (current_close - entry_price) * point_value - fee
+        else:
+            open_pnl = (entry_price - opens[i]) * point_value - fee
+            favorable_pnl = (entry_price - current_low) * point_value - fee
+            adverse_pnl = (entry_price - current_high) * point_value - fee
+            close_pnl = (entry_price - current_close) * point_value - fee
+
+        path_values[path_count] = open_pnl
+        path_count += 1
+        if exit_reason == EXIT_SL:
+            if not exit_at_open and not ambiguous_exit:
+                path_values[path_count] = favorable_pnl
+                path_count += 1
+        elif exit_reason == EXIT_TP:
+            if not exit_at_open:
+                path_values[path_count] = adverse_pnl
+                path_count += 1
+        else:
+            path_values[path_count] = favorable_pnl
+            path_values[path_count + 1] = adverse_pnl
+            path_count += 2
+
         if exit_reason != EXIT_NONE:
             if position == 1:
                 pnl_points = exit_price - entry_price
             else:
                 pnl_points = entry_price - exit_price
-
             pnl_dollar = (pnl_points * point_value) - fee
-
-            # Record trade
+            path_values[path_count] = pnl_dollar
+            path_count += 1
             if trade_count < max_trades:
                 entry_indices[trade_count] = entry_idx
                 exit_indices[trade_count] = i
@@ -471,11 +532,18 @@ def run_backtest_numba(
                 exit_prices[trade_count] = exit_price
                 exit_reasons[trade_count] = exit_reason
                 profits[trade_count] = pnl_dollar
-                maes[trade_count] = mae * point_value
+                maes[trade_count] = max_mae * point_value
+                path_offsets[trade_count] = trade_path_start
+                path_offsets[trade_count + 1] = path_count
+                path_ambiguous[trade_count] = ambiguous_exit
                 trade_count += 1
-
             position = 0
             entry_price = 0.0
+            if trade_count == max_trades:
+                break
+        else:
+            path_values[path_count] = close_pnl
+            path_count += 1
 
         i += 1
 
@@ -488,14 +556,25 @@ def run_backtest_numba(
 
         if position == 1:
             exit_price = current_close * (1.0 - impact)
-            mae = max(0.0, entry_price - lows[i])
             pnl_points = exit_price - entry_price
+            final_adverse = max(0.0, entry_price - lows[i])
+            open_pnl = (opens[i] - entry_price) * point_value - fee
+            favorable_pnl = (highs[i] - entry_price) * point_value - fee
+            adverse_pnl = (lows[i] - entry_price) * point_value - fee
         else:
             exit_price = current_close * (1.0 + impact)
-            mae = max(0.0, highs[i] - entry_price)
             pnl_points = entry_price - exit_price
-
+            final_adverse = max(0.0, highs[i] - entry_price)
+            open_pnl = (entry_price - opens[i]) * point_value - fee
+            favorable_pnl = (entry_price - lows[i]) * point_value - fee
+            adverse_pnl = (entry_price - highs[i]) * point_value - fee
         pnl_dollar = (pnl_points * point_value) - fee
+        max_mae = max(max_mae, final_adverse)
+        path_values[path_count] = open_pnl
+        path_values[path_count + 1] = favorable_pnl
+        path_values[path_count + 2] = adverse_pnl
+        path_values[path_count + 3] = pnl_dollar
+        path_count += 4
 
         if trade_count < max_trades:
             entry_indices[trade_count] = entry_idx
@@ -505,7 +584,9 @@ def run_backtest_numba(
             exit_prices[trade_count] = exit_price
             exit_reasons[trade_count] = EXIT_DATA_END
             profits[trade_count] = pnl_dollar
-            maes[trade_count] = mae * point_value
+            maes[trade_count] = max_mae * point_value
+            path_offsets[trade_count] = trade_path_start
+            path_offsets[trade_count + 1] = path_count
             trade_count += 1
 
     return (
@@ -518,6 +599,44 @@ def run_backtest_numba(
         profits,
         maes,
         trade_count,
+        path_values[:path_count],
+        path_offsets[:trade_count + 1],
+        path_ambiguous[:trade_count],
+    )
+
+
+@njit(cache=True)
+def run_backtest_numba(
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    entry_long: np.ndarray,
+    entry_short: np.ndarray,
+    is_session_close_arr: np.ndarray,
+    entry_block_arr: np.ndarray,
+    volatility: np.ndarray,
+    signal_indices: np.ndarray,
+    tp_dist: float,
+    sl_dist: float,
+    point_value: float,
+    fee: float,
+    eta: float,
+    eta_mult: np.ndarray,
+    conservative_tp_fill: bool,
+    realistic_fill: bool = False,
+    entry_offset_bars: int = 1,
+):
+    """Run the stable nine-item compiled backtest ABI."""
+    result = run_backtest_equity_path_numba(
+        opens, highs, lows, closes, entry_long, entry_short,
+        is_session_close_arr, entry_block_arr, volatility, signal_indices,
+        tp_dist, sl_dist, point_value, fee, eta, eta_mult,
+        conservative_tp_fill, realistic_fill, entry_offset_bars,
+    )
+    return (
+        result[0], result[1], result[2], result[3], result[4], result[5],
+        result[6], result[7], result[8],
     )
 
 
@@ -761,11 +880,12 @@ class VectorizedBacktester:
             raise ValueError("entry_offset_bars must be non-negative")
 
         # Prepare arrays for speed
+        time_index = _utc_datetime_index(data.index)
         opens = data["Open"].values.astype(np.float64)
         highs = data["High"].values.astype(np.float64)
         lows = data["Low"].values.astype(np.float64)
         closes = data["Close"].values.astype(np.float64)
-        times = data.index.values
+        times = time_index.values
 
         # Pre-calc volatility for slippage model (Simple 14-period ATR proxy)
         # TR = max(H-L, |H-Cp|, |L-Cp|)
@@ -817,7 +937,10 @@ class VectorizedBacktester:
             profits,
             maes,
             trade_count,
-        ) = run_backtest_numba(
+            path_values,
+            path_offsets,
+            path_ambiguous,
+        ) = run_backtest_equity_path_numba(
             opens,
             highs,
             lows,
@@ -854,6 +977,10 @@ class VectorizedBacktester:
                     "Profit",
                     "MAE",
                     "TransactionCost",
+                    "EquityPath",
+                    "EquityPathVersion",
+                    "EquityPathAmbiguous",
+                    "SessionDate",
                     "Duration",
                     "CloseTime",
                 ]
@@ -867,12 +994,13 @@ class VectorizedBacktester:
                 EXIT_DATA_END: "DATA_END",
             }
 
+            session_dates = apex_session_dates(time_index)
             trades_data = {
                 "EntryTime": [
-                    pd.Timestamp(times[idx]) for idx in entry_indices[:trade_count]
+                    time_index[idx] for idx in entry_indices[:trade_count]
                 ],
                 "ExitTime": [
-                    pd.Timestamp(times[idx]) for idx in exit_indices[:trade_count]
+                    time_index[idx] for idx in exit_indices[:trade_count]
                 ],
                 "Direction": [
                     "Long" if d == 1 else "Short" for d in directions[:trade_count]
@@ -885,6 +1013,15 @@ class VectorizedBacktester:
                 "Profit": profits[:trade_count],
                 "MAE": maes[:trade_count],
                 "TransactionCost": np.full(trade_count, float(self.fee)),
+                "EquityPath": [
+                    path_values[path_offsets[trade_index]:path_offsets[trade_index + 1]].copy()
+                    for trade_index in range(trade_count)
+                ],
+                "EquityPathVersion": np.full(trade_count, 1, dtype=np.int64),
+                "EquityPathAmbiguous": path_ambiguous,
+                "SessionDate": [
+                    session_dates[idx] for idx in exit_indices[:trade_count]
+                ],
                 "Duration": exit_indices[:trade_count] - entry_indices[:trade_count],
             }
 
@@ -906,6 +1043,69 @@ class VectorizedBacktester:
         }
 
         return df
+
+
+def _legacy_equity_paths(
+    data: pd.DataFrame,
+    trades: pd.DataFrame,
+    point_value: float,
+    fee: float,
+    tp_dist: float,
+    sl_dist: float,
+) -> list[np.ndarray]:
+    """Build conservative, exit-truncated paths matching the compiled contract."""
+    time_index = _utc_datetime_index(data.index)
+    index_positions = {timestamp: position for position, timestamp in enumerate(time_index)}
+    paths = []
+    for _, trade in trades.iterrows():
+        entry_time = _utc_datetime_index([trade["EntryTime"]])[0]
+        exit_time = _utc_datetime_index([trade["ExitTime"]])[0]
+        try:
+            entry_index = index_positions[entry_time]
+            exit_index = index_positions[exit_time]
+        except KeyError as error:
+            raise ValueError("trade timestamps must map to backtest bars") from error
+        entry_price = float(trade["EntryPrice"])
+        is_long = trade["Direction"] == "Long"
+        path = []
+        for bar_index in range(entry_index, exit_index + 1):
+            row = data.iloc[bar_index]
+            if is_long:
+                open_pnl = (float(row["Open"]) - entry_price) * point_value - fee
+                favorable_pnl = (float(row["High"]) - entry_price) * point_value - fee
+                adverse_pnl = (float(row["Low"]) - entry_price) * point_value - fee
+                close_pnl = (float(row["Close"]) - entry_price) * point_value - fee
+            else:
+                open_pnl = (entry_price - float(row["Open"])) * point_value - fee
+                favorable_pnl = (entry_price - float(row["Low"])) * point_value - fee
+                adverse_pnl = (entry_price - float(row["High"])) * point_value - fee
+                close_pnl = (entry_price - float(row["Close"])) * point_value - fee
+            if bar_index != exit_index:
+                path.extend((open_pnl, favorable_pnl, adverse_pnl, close_pnl))
+            elif trade["ExitReason"] == "SL":
+                stop_price = entry_price - sl_dist if is_long else entry_price + sl_dist
+                exit_at_open = (
+                    float(row["Open"]) <= stop_price if is_long
+                    else float(row["Open"]) >= stop_price
+                )
+                if exit_at_open or bool(trade.get("EquityPathAmbiguous", False)):
+                    path.extend((open_pnl, float(trade["Profit"])))
+                else:
+                    path.extend((open_pnl, favorable_pnl, float(trade["Profit"])))
+            elif trade["ExitReason"] == "TP":
+                target_price = entry_price + tp_dist if is_long else entry_price - tp_dist
+                exit_at_open = (
+                    float(row["Open"]) >= target_price if is_long
+                    else float(row["Open"]) <= target_price
+                )
+                if exit_at_open:
+                    path.extend((open_pnl, float(trade["Profit"])))
+                else:
+                    path.extend((open_pnl, adverse_pnl, float(trade["Profit"])))
+            else:
+                path.extend((open_pnl, favorable_pnl, adverse_pnl, float(trade["Profit"])))
+        paths.append(np.asarray(path, dtype=np.float64))
+    return paths
 
 
 # ==============================================================================
@@ -967,11 +1167,12 @@ class VectorizedBacktesterLegacy:
             raise ValueError("entry_offset_bars must be non-negative")
 
         # Prepare arrays for speed
+        time_index = _utc_datetime_index(data.index)
         opens = data["Open"].values
         highs = data["High"].values
         lows = data["Low"].values
         closes = data["Close"].values
-        times = data.index.values
+        times = time_index.values
 
         h_l = highs - lows
         h_cp = np.abs(highs - np.roll(closes, 1))
@@ -995,6 +1196,7 @@ class VectorizedBacktesterLegacy:
         position = 0
         entry_price = 0.0
         entry_idx = 0
+        max_mae = 0.0
 
         times_idx = pd.DatetimeIndex(times)
         if times_idx.tzinfo is None:
@@ -1048,6 +1250,7 @@ class VectorizedBacktesterLegacy:
                     impact = self.eta * vol
                     entry_price = opens[next_entry_idx] * (1 + impact)
                     entry_idx = next_entry_idx
+                    max_mae = 0.0
                     # See the njit kernel: resume ON the entry bar so its own
                     # high/low is tested for TP/SL (#1323).
                     i = next_entry_idx
@@ -1058,6 +1261,7 @@ class VectorizedBacktesterLegacy:
                     impact = self.eta * vol
                     entry_price = opens[next_entry_idx] * (1 - impact)
                     entry_idx = next_entry_idx
+                    max_mae = 0.0
                     i = next_entry_idx
                     continue
                 else:
@@ -1070,12 +1274,18 @@ class VectorizedBacktesterLegacy:
 
             exit_price = 0.0
             exit_reason = ""
-            mae = 0.0
+            ambiguous_exit = False
+            prior_max_mae = max_mae
 
             if position == 1:
                 stop_price = entry_price - sl_dist
                 target_price = entry_price + tp_dist
 
+                ambiguous_exit = (
+                    opens[i] > stop_price
+                    and current_low <= stop_price
+                    and current_high >= target_price
+                )
                 if current_low <= stop_price:
                     vol = volatility[i]
                     impact = self.eta * vol
@@ -1108,6 +1318,11 @@ class VectorizedBacktesterLegacy:
                 stop_price = entry_price + sl_dist
                 target_price = entry_price - tp_dist
 
+                ambiguous_exit = (
+                    opens[i] < stop_price
+                    and current_high >= stop_price
+                    and current_low <= target_price
+                )
                 if current_high >= stop_price:
                     vol = volatility[i]
                     impact = self.eta * vol
@@ -1136,6 +1351,24 @@ class VectorizedBacktesterLegacy:
                     exit_reason = "SESSION_CLOSE"
                     mae = max(0.0, current_high - entry_price)
 
+            if exit_reason == "SL":
+                if position == 1:
+                    max_mae = max(prior_max_mae, max(0.0, entry_price - fill_ref))
+                else:
+                    max_mae = max(prior_max_mae, max(0.0, fill_ref - entry_price))
+            elif exit_reason == "TP":
+                if position == 1:
+                    target_at_open = opens[i] >= target_price
+                    bar_mae = 0.0 if target_at_open else max(0.0, entry_price - current_low)
+                else:
+                    target_at_open = opens[i] <= target_price
+                    bar_mae = 0.0 if target_at_open else max(0.0, current_high - entry_price)
+                max_mae = max(prior_max_mae, bar_mae)
+            elif position == 1:
+                max_mae = max(prior_max_mae, max(0.0, entry_price - current_low))
+            else:
+                max_mae = max(prior_max_mae, max(0.0, current_high - entry_price))
+
             if exit_price != 0.0:
                 pnl_points = (
                     (exit_price - entry_price)
@@ -1146,15 +1379,16 @@ class VectorizedBacktesterLegacy:
 
                 trades.append(
                     {
-                        "EntryTime": pd.Timestamp(times[entry_idx]),
-                        "ExitTime": pd.Timestamp(times[i]),
+                        "EntryTime": time_index[entry_idx],
+                        "ExitTime": time_index[i],
                         "Direction": "Long" if position == 1 else "Short",
                         "EntryPrice": entry_price,
                         "ExitPrice": exit_price,
                         "ExitReason": exit_reason,
                         "Profit": pnl_dollar,
-                        "MAE": mae * self.point_value,
+                        "MAE": max_mae * self.point_value,
                         "TransactionCost": float(self.fee),
+                        "EquityPathAmbiguous": ambiguous_exit,
                         "Duration": i - entry_idx,
                     }
                 )
@@ -1172,10 +1406,10 @@ class VectorizedBacktesterLegacy:
 
             if position == 1:
                 exit_price = current_close * (1 - impact)
-                mae = max(0.0, entry_price - lows[i])
+                max_mae = max(max_mae, max(0.0, entry_price - lows[i]))
             else:
                 exit_price = current_close * (1 + impact)
-                mae = max(0.0, highs[i] - entry_price)
+                max_mae = max(max_mae, max(0.0, highs[i] - entry_price))
 
             pnl_points = (
                 (exit_price - entry_price)
@@ -1186,15 +1420,16 @@ class VectorizedBacktesterLegacy:
 
             trades.append(
                 {
-                    "EntryTime": pd.Timestamp(times[entry_idx]),
-                    "ExitTime": pd.Timestamp(times[i]),
+                    "EntryTime": time_index[entry_idx],
+                    "ExitTime": time_index[i],
                     "Direction": "Long" if position == 1 else "Short",
                     "EntryPrice": entry_price,
                     "ExitPrice": exit_price,
                     "ExitReason": "DATA_END",
                     "Profit": pnl_dollar,
-                    "MAE": mae * self.point_value,
+                    "MAE": max_mae * self.point_value,
                     "TransactionCost": float(self.fee),
+                    "EquityPathAmbiguous": False,
                     "Duration": i - entry_idx,
                 }
             )
@@ -1203,5 +1438,15 @@ class VectorizedBacktesterLegacy:
 
         if not df.empty and "ExitTime" in df.columns:
             df["CloseTime"] = df["ExitTime"]
+            df["EquityPath"] = _legacy_equity_paths(
+                data,
+                df,
+                float(self.point_value),
+                float(self.fee),
+                float(tp_dist),
+                float(sl_dist),
+            )
+            df["EquityPathVersion"] = 1
+            df["SessionDate"] = apex_session_dates(df["ExitTime"])
 
         return df
