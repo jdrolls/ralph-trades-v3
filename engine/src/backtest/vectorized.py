@@ -748,7 +748,10 @@ class VectorizedBacktester:
                 Defaults to 1 for byte-identical native-1m behavior.
 
         Returns:
-            DataFrame of trades with CloseTime, Profit, MAE
+            DataFrame of trades with CloseTime, Profit, MAE, and TransactionCost.
+            Profit is net of TransactionCost; MAE is the gross price excursion.
+            TransactionCost is the known full round-trip amount deducted from
+            each Profit and is required to model cost-adjusted DLL liquidation.
         """
         t_start = time.perf_counter()
 
@@ -850,6 +853,7 @@ class VectorizedBacktester:
                     "ExitReason",
                     "Profit",
                     "MAE",
+                    "TransactionCost",
                     "Duration",
                     "CloseTime",
                 ]
@@ -880,6 +884,7 @@ class VectorizedBacktester:
                 ],
                 "Profit": profits[:trade_count],
                 "MAE": maes[:trade_count],
+                "TransactionCost": np.full(trade_count, float(self.fee)),
                 "Duration": exit_indices[:trade_count] - entry_indices[:trade_count],
             }
 
@@ -1149,6 +1154,7 @@ class VectorizedBacktesterLegacy:
                         "ExitReason": exit_reason,
                         "Profit": pnl_dollar,
                         "MAE": mae * self.point_value,
+                        "TransactionCost": float(self.fee),
                         "Duration": i - entry_idx,
                     }
                 )
@@ -1188,6 +1194,7 @@ class VectorizedBacktesterLegacy:
                     "ExitReason": "DATA_END",
                     "Profit": pnl_dollar,
                     "MAE": mae * self.point_value,
+                    "TransactionCost": float(self.fee),
                     "Duration": i - entry_idx,
                 }
             )
