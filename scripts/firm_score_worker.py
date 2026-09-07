@@ -62,6 +62,7 @@ from src.core.honest_floor import (
 DEFAULT_ACCOUNT_SIZES = [50000, 100000]
 STALE_DATA_THRESHOLD_DAYS = 1  # Re-score if data_end older than latest - N days
 DEFAULT_MAX_HOURS = 4.0
+UNSCORED_SCORE_VERSION = 0
 
 
 def latest_data_date() -> datetime | None:
@@ -265,8 +266,7 @@ def upsert_score(
     result: dict, data_end_ts, duration_ms: int,
 ):
     """Upsert one (winner, firm, size) row with full metadata."""
-    if result.get("error") and "contract_compatible" not in result:
-        # Pure error — preserve any existing score row; record the error only
+    if result.get("error"):
         db.execute(text("""
             INSERT INTO winner_firm_scores
                 (winner_id, firm, account_size, contract_compatible,
@@ -276,13 +276,12 @@ def upsert_score(
             ON CONFLICT (winner_id, firm, account_size)
             DO UPDATE SET
                 error_message = EXCLUDED.error_message,
-                score_version = EXCLUDED.score_version,
                 scoring_duration_ms = EXCLUDED.scoring_duration_ms,
                 scored_at = NOW()
         """), {
             "wid": winner_id, "firm": firm, "acct": account_size,
             "err": str(result["error"])[:500],
-            "ver": CURRENT_SCORE_VERSION, "dur": duration_ms,
+            "ver": UNSCORED_SCORE_VERSION, "dur": duration_ms,
         })
         return
 

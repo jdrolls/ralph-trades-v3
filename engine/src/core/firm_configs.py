@@ -1272,7 +1272,11 @@ def score_winner_for_firm(
         }
 
     # Compute market edge for eval scoring
-    market_edge = calculate_market_edge(trades_df)
+    market_edge = calculate_market_edge(
+        trades_df,
+        evaluated_bars=df_1m,
+        capital_denominator=float(firm_config.account_size),
+    )
     news_exposure = compute_news_exposure(trades_df, firm) if firm == "bulenox" else None
 
     # Compute scores using the standard scoring functions
@@ -1477,7 +1481,7 @@ def score_winner_all_firms_batched(
                 results[pair] = {"error": f"Contract scaling: {error}"}
             return results
 
-    market_edge = calculate_market_edge(trades_df)
+    market_edges_by_account_size = {}
     bulenox_exposure = compute_news_exposure(trades_df, "bulenox")
 
     # Per (firm, size): check compatibility, then run eval + PA sims
@@ -1510,6 +1514,14 @@ def score_winner_all_firms_batched(
             continue
 
         try:
+            market_edge = market_edges_by_account_size.get(firm_config.account_size)
+            if market_edge is None:
+                market_edge = calculate_market_edge(
+                    trades_df,
+                    evaluated_bars=df_1m,
+                    capital_denominator=float(firm_config.account_size),
+                )
+                market_edges_by_account_size[firm_config.account_size] = market_edge
             eval_result = run_eval_sim_firm(trades_df, instrument_id, firm_config, lookback_days=90)
             pa_result = run_pa_sim_firm(
                 trades_df, instrument_id, firm_config,

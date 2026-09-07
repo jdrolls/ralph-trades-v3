@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from src.backtest.vectorized import run_backtest_equity_path_numba
-from src.core import apex
+from src.core import apex, firm_configs
 from src.core.apex import ApexAccountConfig, run_equity_path_eval_batch
 from src.core.firm_configs import TRADEIFY_SELECT_ACCOUNTS, run_eval_sim_firm, run_pa_sim_firm
 
@@ -205,3 +205,101 @@ def test_path_kernels_match_their_real_numba_python_fallbacks():
     ):
         for compiled_values, fallback_values in zip(compiled, fallback):
             np.testing.assert_allclose(compiled_values, fallback_values)
+
+
+def test_firm_scoring_uses_actual_calendar_and_account_denominator(monkeypatch):
+    bar_index = pd.date_range("2025-01-01 20:00", periods=13, freq="D", tz="UTC")
+    evaluated_bars = pd.DataFrame(
+        {
+            "Open": np.full(13, 100.0),
+            "High": np.full(13, 101.0),
+            "Low": np.full(13, 99.0),
+            "Close": np.full(13, 100.0),
+        },
+        index=bar_index,
+    )
+    verified_trades = make_verified_trades([250.0] * 12)
+    verified_trades["CloseTime"] = bar_index[:12]
+    market_edge_calls = []
+
+    class DeterministicLoader:
+        def get_data(self, base_symbol):
+            return evaluated_bars
+
+    class DeterministicStrategy:
+        required_timeframes = ["1m"]
+
+        def generate_signals(self, data, parameters):
+            return pd.DataFrame(index=data.index)
+
+    class DeterministicBacktester:
+        def __init__(self, instrument_config):
+            self.instrument_config = instrument_config
+
+        def run(self, data, signals, tp_ticks, sl_ticks, entry_offset_bars):
+            return verified_trades.copy()
+
+    class QueryResult:
+        def fetchone(self):
+            return ("orb", "NQ.v.0", {}, 1.0, "eval")
+
+    class DatabaseSession:
+        def execute(self, statement, parameters):
+            return QueryResult()
+
+    def fake_market_edge(
+        trades,
+        evaluated_bars=None,
+        capital_denominator=50000.0,
+        session_metrics=None,
+        *,
+        evaluated_session_labels=None,
+    ):
+        market_edge_calls.append((evaluated_bars, capital_denominator))
+        return {
+            "sharpe": 2.0,
+            "sortino": 2.0,
+            "max_drawdown": 0.0,
+            "max_drawdown_pct": 0.0,
+            "profit_factor": 2.0,
+            "trades_per_day": 1.0,
+        }
+
+    def fake_eval_simulation(trades, instrument_id, firm_config, lookback_days):
+        return {"pass_rate": 0.75, "avg_days_to_pass": 3.0, "equity_path_verified": True}
+
+    def fake_pa_simulation(trades, instrument_id, firm_config, strategy_contracts, lookback_days):
+        return {
+            "survival_rate": 0.8,
+            "avg_payout_cycles": 1.0,
+            "avg_total_extracted": 500.0,
+            "consistency_violation_rate": 0.0,
+            "equity_path_verified": firm_config.account_size == 50000,
+        }
+
+    monkeypatch.setattr("src.data.loader.DataLoader", DeterministicLoader)
+    monkeypatch.setattr("src.strategies.get_strategy", lambda strategy_type: DeterministicStrategy())
+    monkeypatch.setattr("src.backtest.vectorized.VectorizedBacktester", DeterministicBacktester)
+    monkeypatch.setattr(
+        firm_configs,
+        "align_signals_to_1m",
+        lambda signals, bar_times, base_timeframe: (signals, 0),
+    )
+    monkeypatch.setattr(firm_configs, "calculate_market_edge", fake_market_edge)
+    monkeypatch.setattr(firm_configs, "run_eval_sim_firm", fake_eval_simulation)
+    monkeypatch.setattr(firm_configs, "run_pa_sim_firm", fake_pa_simulation)
+
+    single_result = firm_configs.score_winner_for_firm(
+        "winner-id", "tradeify", 50000, DatabaseSession()
+    )
+    batched_result = firm_configs.score_winner_all_firms_batched(
+        "winner-id",
+        [("tradeify", 50000), ("tradeify", 100000)],
+        ("orb", "NQ.v.0", {}, 1.0, "eval"),
+    )
+
+    assert single_result["error"] is None
+    assert batched_result[("tradeify", 50000)]["error"] is None
+    assert batched_result[("tradeify", 100000)]["error"] == "Ineligible equity-path data"
+    assert [denominator for _, denominator in market_edge_calls] == [50000.0, 50000.0, 100000.0]
+    assert all(calendar is evaluated_bars for calendar, _ in market_edge_calls)

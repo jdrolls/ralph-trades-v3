@@ -45,6 +45,8 @@ from src.learning import (
     RefinementResult,
 )
 from src.learning.realism import check_sl_floor, compute_bar_range_realism_score, load_instrument_sl_floors  # Issues #314, #657, #1336
+from src.core.session_metrics import calculate_session_metrics, metric_contract
+from src.core.statistics import dsr_inputs_from_session_metrics, serializable_dsr_inputs
 from src.core.apex import (
     evaluate_strategy_for_apex,
     evaluate_strategy_for_apex_v310,
@@ -818,29 +820,24 @@ class RalphEngine:
             if trades_df.empty:
                 return {}
 
-            # 5. Calculate Metrics
             total_profit = trades_df["Profit"].sum()
-            win_rate = (trades_df["Profit"] > 0).mean() if not trades_df.empty else 0
-
-            # Sharpe (simplified)
-            returns = trades_df["Profit"]
-            sharpe = (
-                (returns.mean() / returns.std()) * np.sqrt(252 * 23)
-                if returns.std() != 0
-                else 0
-            )  # Approx annualized
-
-            # Max DD
-            cum = trades_df["Profit"].cumsum()
-            dd = cum - cum.cummax()
-            max_dd = dd.min()
+            win_rate = (trades_df["Profit"] > 0).mean()
+            session_metrics = calculate_session_metrics(
+                trades_df,
+                evaluated_bars=df,
+                capital_denominator=float(self.settings.ralph_apex_account_size),
+            )
 
             return {
                 "net_profit": float(total_profit),
-                "sharpe_ratio": float(sharpe),
-                "sortino_ratio": float(sharpe),  # Approx
-                "max_drawdown": abs(float(max_dd)),
-                "max_drawdown_pct": 0.0,  # Need balance context
+                "sharpe_ratio": float(session_metrics["sharpe"]),
+                "sortino_ratio": float(session_metrics["sortino"]),
+                "max_drawdown": float(session_metrics["max_drawdown"]),
+                "max_drawdown_pct": float(session_metrics["max_drawdown_pct"]),
+                "session_metrics": session_metrics,
+                "evaluated_session_labels": session_metrics["session_dates"],
+                "metric_contract": metric_contract(),
+                "dsr_inputs": serializable_dsr_inputs(session_metrics),
                 "total_trades": int(len(trades_df)),
                 "win_rate": float(win_rate),
                 "avg_trade_value": float(trades_df["Profit"].mean()),
@@ -940,8 +937,8 @@ class RalphEngine:
             return base_result
 
         # 2. Jitter Runs
-        p_up = params.copy()
-        p_down = params.copy()
+        jitter_params_up = params.copy()
+        jitter_params_down = params.copy()
 
         has_jitter = False
         for k, v in params.items():
@@ -951,20 +948,20 @@ class RalphEngine:
                     has_jitter = True
                     if isinstance(v, int):
                         delta = max(1, int(abs(v) * 0.05))
-                        p_up[k] = v + delta
-                        p_down[k] = v - delta
+                        jitter_params_up[k] = v + delta
+                        jitter_params_down[k] = v - delta
                     else:
-                        p_up[k] = v * 1.05
-                        p_down[k] = v * 0.95
+                        jitter_params_up[k] = v * 1.05
+                        jitter_params_down[k] = v * 0.95
 
         if not has_jitter:
             return base_result
 
         res_up = self.run_backtest(
-            strategy_type, instrument, p_up, holdout_boundary=holdout_boundary
+            strategy_type, instrument, jitter_params_up, holdout_boundary=holdout_boundary
         )
         res_down = self.run_backtest(
-            strategy_type, instrument, p_down, holdout_boundary=holdout_boundary
+            strategy_type, instrument, jitter_params_down, holdout_boundary=holdout_boundary
         )
 
         # 3. Average Metrics
@@ -975,24 +972,30 @@ class RalphEngine:
         robust_sharpe = (s_base + s_up + s_down) / 3.0
 
         # Also average profit to avoid "stable loser" bias
-        p_base = base_result.get("net_profit", 0)
-        p_up = res_up.get("net_profit", 0) if res_up else 0
-        p_down = res_down.get("net_profit", 0) if res_down else 0
-        robust_profit = (p_base + p_up + p_down) / 3.0
+        profit_base = base_result.get("net_profit", 0)
+        profit_up = res_up.get("net_profit", 0) if res_up else 0
+        profit_down = res_down.get("net_profit", 0) if res_down else 0
+        robust_profit = (profit_base + profit_up + profit_down) / 3.0
 
         # V5.0: Robust V5 Score
         # Evaluate V5 on all 3 jittered results and average
         def get_v5_score(res, inst_id, score_params):
             if res and "trades" in res and not res["trades"].empty:
                 try:
-                    scaled_trades = scale_trades_for_contract_size(
-                        res["trades"], float(score_params.get("contract_size", 1.0)), inst_id,
-                        base_contract_size=1.0,
-                    )
+                    contract_size = float(score_params.get("contract_size", 1.0))
+                    scaled_trades = res["trades"]
+                    if contract_size != 1.0:
+                        scaled_trades = scale_trades_for_contract_size(
+                            scaled_trades, contract_size, inst_id,
+                            base_contract_size=1.0,
+                        )
                     v5_res = evaluate_strategy_v5(
-                        scaled_trades, inst_id,
+                        scaled_trades,
+                        inst_id,
+                        base_contracts=contract_size,
                         account_size=self.settings.ralph_apex_account_size,
                         drawdown_type=self.settings.ralph_apex_drawdown_type,
+                        evaluated_session_labels=res.get("evaluated_session_labels"),
                     )
                     return v5_res.get("v5_score", 0.0)
                 except Exception:
@@ -1000,8 +1003,8 @@ class RalphEngine:
             return 0.0
 
         score_base = get_v5_score(base_result, instrument["id"], params)
-        score_up = get_v5_score(res_up, instrument["id"], p_up)
-        score_down = get_v5_score(res_down, instrument["id"], p_down)
+        score_up = get_v5_score(res_up, instrument["id"], jitter_params_up)
+        score_down = get_v5_score(res_down, instrument["id"], jitter_params_down)
 
         robust_v5_score = (score_base + score_up + score_down) / 3.0
 
@@ -1627,11 +1630,30 @@ class RalphEngine:
             )
             return False
 
-        # Stored DSR — GLOBAL-scoped, semantics unchanged (backward-compatible
-        # with historical winners and the refresh_bench forward-score denominator).
+        dsr_inputs = dsr_inputs_from_session_metrics(result.get("session_metrics", {}))
+        if not dsr_inputs.eligible:
+            log.info(
+                "winner_rejected_ineligible_dsr_sample",
+                strategy=strategy_type["id"],
+                instrument=instrument["id"],
+                metric_version=result.get("metric_contract", {}).get("metric_version"),
+            )
+            return False
+        dsr_observed_sharpe = dsr_inputs.observed_sharpe
         dsr_result = deflated_sharpe_ratio(
-            observed_sharpe=result["sharpe_ratio"], n_trials=n_trials
+            observed_sharpe=dsr_observed_sharpe,
+            n_trials=n_trials,
+            skewness=dsr_inputs.skewness,
+            kurtosis=dsr_inputs.kurtosis,
+            n_observations=dsr_inputs.n_observations,
         )
+        if not dsr_result.eligible:
+            log.info(
+                "winner_rejected_invalid_dsr_inputs",
+                strategy=strategy_type["id"],
+                instrument=instrument["id"],
+            )
+            return False
 
         # Issue #833 (H7): real multiplicity REJECTION gate, staged behind a
         # flag (default OFF). The old DSR was decorative — a 0.3-floored
@@ -1645,15 +1667,19 @@ class RalphEngine:
         # cell-scoped; nothing cell-scoped is persisted.
         gate_dsr = dsr_gate_verdict(
             self.settings.ralph_dsr_gate_enabled,
-            result["sharpe_ratio"],
+            dsr_observed_sharpe,
             cell_trials,
+            skewness=dsr_inputs.skewness,
+            kurtosis=dsr_inputs.kurtosis,
+            n_observations=dsr_inputs.n_observations,
+            eligible=dsr_inputs.eligible,
         )
         if gate_dsr is not None:
             log.info(
                 "winner_rejected_dsr",
                 strategy=strategy_type["id"],
                 instrument=instrument["id"],
-                observed_sharpe=round(float(result["sharpe_ratio"]), 3),
+                observed_sharpe_per_session=round(dsr_observed_sharpe, 6),
                 cell_deflated_sharpe=round(float(gate_dsr.deflated_sharpe), 3),
                 cell_minimum_required=round(float(gate_dsr.minimum_required), 3),
                 cell_trials=int(cell_trials),
@@ -2181,8 +2207,17 @@ class RalphEngine:
                             "phase2_score": 0.0,
                             "phase3_score": 0.0,
                             "optimization_score": 0.0,
-                            "dsr_confidence": 1.0,
+                            "dsr_confidence": 0.0,
                             "phase_weights": None,
+                            "metric_contract": metric_contract(),
+                            "session_metrics": calculate_session_metrics(
+                                pd.DataFrame(), capital_denominator=float(self.settings.ralph_apex_account_size)
+                            ),
+                            "dsr_inputs": serializable_dsr_inputs(
+                                calculate_session_metrics(
+                                    pd.DataFrame(), capital_denominator=float(self.settings.ralph_apex_account_size)
+                                )
+                            ),
                         }
                         log.debug("empty_result_saved", strategy=strategy_type["id"])
                         self.save_run(
@@ -2209,6 +2244,7 @@ class RalphEngine:
 
                     quick_sharpe = result.get("sharpe_ratio", 0)
                     quick_profit = result.get("net_profit", 0)
+                    retained_session_labels = result.get("evaluated_session_labels")
 
                     # STAGE 2: Only run robust backtest if promising
                     # V3.4.3: Tiered evaluation - saves ~50% compute on failures
@@ -2245,8 +2281,21 @@ class RalphEngine:
                                     "phase2_score": 0.0,
                                     "phase3_score": 0.0,
                                     "optimization_score": 0.0,
-                                    "dsr_confidence": 1.0,
+                                    "dsr_confidence": 0.0,
                                     "phase_weights": None,
+                                    "metric_contract": metric_contract(),
+                                    "session_metrics": calculate_session_metrics(
+                                        pd.DataFrame(),
+                                        capital_denominator=float(self.settings.ralph_apex_account_size),
+                                        evaluated_session_labels=retained_session_labels,
+                                    ),
+                                    "dsr_inputs": serializable_dsr_inputs(
+                                        calculate_session_metrics(
+                                            pd.DataFrame(),
+                                            capital_denominator=float(self.settings.ralph_apex_account_size),
+                                            evaluated_session_labels=retained_session_labels,
+                                        )
+                                    ),
                                 }
                                 log.debug(
                                     "robust_empty_result_saved",
@@ -2315,8 +2364,21 @@ class RalphEngine:
                                 "phase2_score": 0.0,
                                 "phase3_score": 0.0,
                                 "optimization_score": 0.0,
-                                "dsr_confidence": 1.0,
+                                "dsr_confidence": 0.0,
                                 "phase_weights": None,
+                                "metric_contract": metric_contract(),
+                                "session_metrics": calculate_session_metrics(
+                                    pd.DataFrame(),
+                                    capital_denominator=float(self.settings.ralph_apex_account_size),
+                                    evaluated_session_labels=retained_session_labels,
+                                ),
+                                "dsr_inputs": serializable_dsr_inputs(
+                                    calculate_session_metrics(
+                                        pd.DataFrame(),
+                                        capital_denominator=float(self.settings.ralph_apex_account_size),
+                                        evaluated_session_labels=retained_session_labels,
+                                    )
+                                ),
                             }
                             log.debug(
                                 "empty_result_saved", strategy=strategy_type["id"]
@@ -2363,22 +2425,35 @@ class RalphEngine:
                                 base_contract_size=1.0,
                             )
 
-                        # V5.1: Run evaluation based on worker mode
+                        evaluated_session_labels = result.get("evaluated_session_labels")
+                        session_metrics = calculate_session_metrics(
+                            trades_df,
+                            capital_denominator=float(self.settings.ralph_apex_account_size),
+                            evaluated_session_labels=evaluated_session_labels,
+                        )
                         v5_results = evaluate_strategy_v5(
                             trades_df=trades_df,
                             instrument=instrument["id"],
                             base_contracts=contract_size,
                             account_size=self.settings.ralph_apex_account_size,
                             drawdown_type=self.settings.ralph_apex_drawdown_type,
+                            evaluated_session_labels=evaluated_session_labels,
                         )
 
-                        # Store V5 results
                         result["v5"] = v5_results
                         result["market_edge"] = v5_results["market_edge"]
                         result["equity_path_metrics_version"] = v5_results.get("equity_path_metrics_version")
                         result["equity_path_verified"] = bool(v5_results.get("equity_path_verified", False))
                         result["eval_equity_path_verified"] = bool(v5_results.get("eval_equity_path_verified", False))
                         result["pa_equity_path_verified"] = bool(v5_results.get("pa_equity_path_verified", False))
+                        result["session_metrics"] = session_metrics
+                        result["evaluated_session_labels"] = session_metrics["session_dates"]
+                        result["metric_contract"] = metric_contract()
+                        result["dsr_inputs"] = serializable_dsr_inputs(session_metrics)
+                        result["sharpe_ratio"] = v5_results["market_edge"]["sharpe"]
+                        result["sortino_ratio"] = v5_results["market_edge"]["sortino"]
+                        result["max_drawdown"] = v5_results["market_edge"]["max_drawdown"]
+                        result["max_drawdown_pct"] = v5_results["market_edge"]["max_drawdown_pct"]
 
                         # V5.1: Mode-specific scoring
                         if self.mode == "eval":
@@ -2451,12 +2526,19 @@ class RalphEngine:
                             result["tradeable_days_in_backtest"] = None
                             result["trades_per_tradeable_day"] = None
 
-                        # DSR confidence (still useful for multiple testing correction)
                         n_global_trials = self.get_global_trials()
-                        sharpe_for_dsr = v5_results["market_edge"].get("sharpe", 0)
-                        dsr_conf = get_dsr_confidence(n_global_trials, sharpe_for_dsr)
+                        dsr_inputs = dsr_inputs_from_session_metrics(session_metrics)
+                        if dsr_inputs.eligible:
+                            dsr_conf = get_dsr_confidence(
+                                n_global_trials,
+                                dsr_inputs.observed_sharpe,
+                                skewness=dsr_inputs.skewness,
+                                kurtosis=dsr_inputs.kurtosis,
+                                n_observations=dsr_inputs.n_observations,
+                            )
+                        else:
+                            dsr_conf = 0.0
                         result["dsr_confidence"] = dsr_conf
-                        # Apply DSR to v5_score
                         result["optimization_score"] *= dsr_conf
 
                         result["phase_weights"] = None  # No longer used in V5
@@ -2974,9 +3056,12 @@ class RalphEngine:
                                 base_contract_size=1.0,
                             )
                             v5_ref = evaluate_strategy_v5(
-                                scaled_trades, instrument["id"],
+                                scaled_trades,
+                                instrument["id"],
+                                base_contracts=float(params.get("contract_size", 1.0)),
                                 account_size=self.settings.ralph_apex_account_size,
                                 drawdown_type=self.settings.ralph_apex_drawdown_type,
+                                evaluated_session_labels=result.get("evaluated_session_labels"),
                             )
                             score = v5_ref["v5_score"]
                             result["optimization_score"] = score

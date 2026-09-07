@@ -6,10 +6,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import inspect
 import json
 import math
 import sys
-import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,6 +27,7 @@ from src.core.apex import (
     EQUITY_PATH_METRICS_VERSION,
     _session_date_ordinals,
     apex_daily_loss_limit,
+    calculate_market_edge,
     run_equity_path_eval_batch,
     run_equity_path_pa_batch,
     score_for_eval,
@@ -38,6 +39,8 @@ ROOT_FIELDS = {
     "instruments", "bars", "candidates",
 }
 EPSILON = 1e-8
+TRADE_BASIS_CONTRACT_SIZE = 1.0
+_BASELINE_MODULES: dict[tuple[str, str, str], Any] = {}
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,7 @@ class TradePath:
     mae: float
     exit_bar_mae: float
     date: int
+    close_time: datetime
     values: list[float]
 
 
@@ -100,10 +104,6 @@ def _is_gap_stop(bar: dict[str, Any], stop: float, direction: str) -> bool:
     return opening <= stop + EPSILON if direction == "Long" else opening >= stop - EPSILON
 
 
-def _approximate(left: float, right: float, tick_size: float) -> bool:
-    return abs(left - right) <= max(EPSILON, tick_size / 2.0)
-
-
 def _append_price(values: list[float], price: float, entry: float, direction: str, point_value: float, cost: float) -> None:
     value = _money_value(price, entry, direction, point_value, cost)
     if not values or not math.isclose(values[-1], value, rel_tol=0.0, abs_tol=EPSILON):
@@ -114,11 +114,13 @@ def _candidate_reason(exit_reason: Any) -> str:
     if not isinstance(exit_reason, str):
         raise ValueError("trade.ExitReason must be a string")
     upper_reason = exit_reason.upper()
-    if "TP" in upper_reason or "TARGET" in upper_reason:
+    if upper_reason in {"TP", "TARGET", "TAKE_PROFIT", "TAKEPROFIT"}:
         return "target"
-    if "SL" in upper_reason or "STOP" in upper_reason:
+    if upper_reason in {"SL", "STOP", "STOP_LOSS", "STOPLOSS"}:
         return "stop"
-    return "other"
+    if upper_reason in {"SESSION_CLOSE", "DATA_END"}:
+        return "terminal"
+    raise ValueError("trade.ExitReason must be TP, SL, SESSION_CLOSE, or DATA_END")
 
 
 def _validate_bars(raw_bars: Any, window_start: datetime, window_end: datetime) -> list[tuple[datetime, dict[str, Any]]]:
@@ -132,14 +134,15 @@ def _validate_bars(raw_bars: Any, window_start: datetime, window_end: datetime) 
         if timestamp < window_start or timestamp > window_end:
             raise ValueError("bar timestamp is outside the declared window")
         opening, high, low, close = (_bar_value(bar, key) for key in ("open", "high", "low", "close"))
-        _finite_number(bar.get("volume"), "bar.volume")
+        volume = _finite_number(bar.get("volume"), "bar.volume")
+        if opening <= 0.0 or high <= 0.0 or low <= 0.0 or close <= 0.0:
+            raise ValueError("bar OHLC values must be positive")
+        if volume < 0.0:
+            raise ValueError("bar.volume must be non-negative")
         if low > min(opening, close) + EPSILON or high < max(opening, close) - EPSILON or low > high:
             raise ValueError("bar OHLC values are inconsistent")
-        if previous is not None:
-            if timestamp <= previous:
-                raise ValueError("bar timestamps must be strictly increasing and unique")
-            if timestamp - previous != timedelta(minutes=1):
-                raise ValueError("bar coverage must be complete one-minute coverage")
+        if previous is not None and timestamp <= previous:
+            raise ValueError("bar timestamps must be strictly increasing and unique")
         parsed.append((timestamp, bar))
         previous = timestamp
     return parsed
@@ -150,6 +153,18 @@ def _bar_index_for_time(bars: list[tuple[datetime, dict[str, Any]]], value: date
         if timestamp <= value < timestamp + timedelta(minutes=1):
             return index
     raise ValueError(f"{name} is not covered by observed one-minute bars")
+
+
+def _require_held_bar_coverage(
+    bars: list[tuple[datetime, dict[str, Any]]], entry_index: int, exit_index: int,
+) -> None:
+    for index in range(entry_index + 1, exit_index + 1):
+        if bars[index][0] - bars[index - 1][0] != timedelta(minutes=1):
+            raise ValueError("observed one-minute coverage is missing during a held trade")
+
+
+def _is_adverse_or_equal_fill(exit_price: float, trigger: float, direction: str) -> bool:
+    return exit_price <= trigger + EPSILON if direction == "Long" else exit_price >= trigger - EPSILON
 
 
 def _trade_path(
@@ -175,6 +190,7 @@ def _trade_path(
     exit_index = _bar_index_for_time(bars, exit_time, "ExitTime")
     if exit_index < entry_index:
         raise ValueError("trade exit occurs before its entry bar")
+    _require_held_bar_coverage(bars, entry_index, exit_index)
     parameters = _require_mapping(trade.get("_parameters"), "candidate.parameters")
     stop_ticks = _finite_number(parameters.get("sl_ticks"), "parameters.sl_ticks")
     target_ticks = _finite_number(parameters.get("tp_ticks"), "parameters.tp_ticks")
@@ -201,8 +217,8 @@ def _trade_path(
     if stop_touch and target_touch:
         raise ValueError("ambiguous terminal bar touches both modeled stop and target")
     if reason == "target":
-        if not target_touch or stop_touch or not _approximate(exit_price, target, tick_size):
-            raise ValueError("recorded target exit is inconsistent with the terminal bar or target level")
+        if not target_touch or stop_touch or not _is_adverse_or_equal_fill(exit_price, target, direction):
+            raise ValueError("recorded target exit is inconsistent with the terminal bar or adverse-fill contract")
         if entry_index != exit_index:
             _append_price(values, _bar_value(terminal, "open"), entry_price, direction, point_value, cost)
         adverse = _bar_value(terminal, "low") if direction == "Long" else _bar_value(terminal, "high")
@@ -212,33 +228,41 @@ def _trade_path(
     elif reason == "stop":
         if not stop_touch or target_touch:
             raise ValueError("recorded stop exit is inconsistent with the terminal bar")
+        terminal_open = _bar_value(terminal, "open")
         if _is_gap_stop(terminal, stop, direction):
-            if not _approximate(exit_price, _bar_value(terminal, "open"), tick_size):
-                raise ValueError("gap stop exit must match the terminal bar open")
-            _append_price(values, _bar_value(terminal, "open"), entry_price, direction, point_value, cost)
+            if not _is_adverse_or_equal_fill(exit_price, terminal_open, direction):
+                raise ValueError("gap stop exit must be no better than the terminal bar open")
+            _append_price(values, terminal_open, entry_price, direction, point_value, cost)
             _append_price(values, exit_price, entry_price, direction, point_value, cost)
         else:
-            if not _approximate(exit_price, stop, tick_size):
-                raise ValueError("recorded stop exit must match the modeled stop level")
+            if not _is_adverse_or_equal_fill(exit_price, stop, direction):
+                raise ValueError("recorded stop exit must be no better than the modeled stop level")
             if entry_index != exit_index:
-                _append_price(values, _bar_value(terminal, "open"), entry_price, direction, point_value, cost)
+                _append_price(values, terminal_open, entry_price, direction, point_value, cost)
             favorable = _bar_value(terminal, "high") if direction == "Long" else _bar_value(terminal, "low")
             _append_price(values, favorable, entry_price, direction, point_value, cost)
             _append_price(values, stop, entry_price, direction, point_value, cost)
             _append_price(values, exit_price, entry_price, direction, point_value, cost)
     else:
+        if stop_touch or target_touch:
+            raise ValueError("terminal SESSION_CLOSE or DATA_END bar touches a modeled bracket")
         if entry_index != exit_index:
             _append_price(values, _bar_value(terminal, "open"), entry_price, direction, point_value, cost)
+        favorable = _bar_value(terminal, "high") if direction == "Long" else _bar_value(terminal, "low")
+        adverse = _bar_value(terminal, "low") if direction == "Long" else _bar_value(terminal, "high")
+        _append_price(values, favorable, entry_price, direction, point_value, cost)
+        _append_price(values, adverse, entry_price, direction, point_value, cost)
         _append_price(values, exit_price, entry_price, direction, point_value, cost)
     if not math.isclose(values[-1], recorded_profit, rel_tol=0.0, abs_tol=EPSILON):
         raise ValueError("terminal reconstructed net equity does not equal recorded Profit")
     terminal_adverse = _bar_value(terminal, "low") if direction == "Long" else _bar_value(terminal, "high")
     exit_bar_mae = max(0.0, -_money_value(terminal_adverse, entry_price, direction, point_value, 0.0))
+    gross_mae = max(0.0, -min(value + cost for value in values))
     date = int(_session_date_ordinals(pd.Series([close_time]))[0])
-    return TradePath(recorded_profit, cost, max(0.0, -min(values)), exit_bar_mae, date, values)
+    return TradePath(recorded_profit, cost, gross_mae, exit_bar_mae, date, close_time, values)
 
 
-def _metric_eval(paths: list[TradePath], config: Any) -> tuple[dict[str, Any], float]:
+def _path_arrays(paths: list[TradePath]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     profits = np.asarray([path.profit for path in paths], dtype=np.float64)
     dates = np.asarray([path.date for path in paths], dtype=np.int64)
     mae = np.asarray([path.mae for path in paths], dtype=np.float64)
@@ -249,39 +273,52 @@ def _metric_eval(paths: list[TradePath], config: Any) -> tuple[dict[str, Any], f
         values.extend(path.values)
         offsets[index + 1] = len(values)
     starts = np.asarray([np.searchsorted(dates, date) for date in np.unique(dates)], dtype=np.int64)
+    return profits, dates, mae, costs, starts, np.asarray(values, dtype=np.float64), offsets
+
+
+def _market_edge_basis(
+    paths: list[TradePath], bars: list[tuple[datetime, dict[str, Any]]], capital_denominator: float,
+) -> dict[str, Any]:
+    trades = pd.DataFrame({"Profit": [path.profit for path in paths], "CloseTime": [path.close_time for path in paths]})
+    evaluated_bars = pd.DataFrame({"CloseTime": [timestamp for timestamp, _ in bars]})
+    return calculate_market_edge(trades, evaluated_bars=evaluated_bars, capital_denominator=capital_denominator)
+
+
+def _drawdown_inputs(config: Any, drawdown_type: str) -> tuple[int, float]:
+    drawdown_code = 0 if drawdown_type == "intraday" else 1
+    return drawdown_code, float(apex_daily_loss_limit(config.account_size, drawdown_type))
+
+
+def _metric_eval(
+    paths: list[TradePath], config: Any, drawdown_type: str, market_edge: dict[str, Any],
+) -> tuple[dict[str, Any], float]:
+    profits, dates, mae, costs, starts, values, offsets = _path_arrays(paths)
+    drawdown_code, daily_loss_limit = _drawdown_inputs(config, drawdown_type)
     success, duration, terminal = run_equity_path_eval_batch(
         profits, dates, mae, starts, float(config.account_size), float(config.profit_target),
-        float(config.trailing_drawdown), 1, float(apex_daily_loss_limit(config.account_size, "eod")), costs,
-        np.asarray(values, dtype=np.float64), offsets,
+        float(config.trailing_drawdown), drawdown_code, daily_loss_limit, costs, values, offsets,
     )
     pass_rate = float(np.mean(success))
     metrics = {
         "start_count": int(len(starts)), "pass_rate": pass_rate,
         "avg_days_to_pass": float(np.mean(duration[success > 0])) if np.any(success > 0) else 0.0,
         "passes_eval": bool(pass_rate >= 0.5), "terminal_profit_mean": float(np.mean(terminal)),
-        "drawdown_type": "eod", "daily_loss_limit": float(apex_daily_loss_limit(config.account_size, "eod")),
+        "drawdown_type": drawdown_type, "daily_loss_limit": daily_loss_limit,
     }
-    return metrics, float(score_for_eval({"pass_rate_90d": pass_rate, "avg_days_to_pass": metrics["avg_days_to_pass"]}))
+    score_input = {"pass_rate_90d": pass_rate, "avg_days_to_pass": metrics["avg_days_to_pass"]}
+    return metrics, float(score_for_eval(score_input, market_edge))
 
 
-def _metric_pa(paths: list[TradePath], config: Any, contract_size: float) -> tuple[dict[str, Any], float]:
-    profits = np.asarray([path.profit for path in paths], dtype=np.float64)
-    dates = np.asarray([path.date for path in paths], dtype=np.int64)
-    mae = np.asarray([path.mae for path in paths], dtype=np.float64)
-    costs = np.asarray([path.cost for path in paths], dtype=np.float64)
-    offsets = np.zeros(len(paths) + 1, dtype=np.int64)
-    values: list[float] = []
-    for index, path in enumerate(paths):
-        values.extend(path.values)
-        offsets[index + 1] = len(values)
-    starts = np.asarray([np.searchsorted(dates, date) for date in np.unique(dates)], dtype=np.int64)
-    maximum_ratio = min(1.0, float(config.pa_max_contracts) / contract_size)
-    start_ratio = min(maximum_ratio, float(config.pa_scaling_start_contracts) / contract_size)
+def _metric_pa(paths: list[TradePath], config: Any, drawdown_type: str) -> tuple[dict[str, Any], float]:
+    profits, dates, mae, costs, starts, values, offsets = _path_arrays(paths)
+    drawdown_code, daily_loss_limit = _drawdown_inputs(config, drawdown_type)
+    maximum_ratio = min(1.0, float(config.pa_max_contracts) / TRADE_BASIS_CONTRACT_SIZE)
+    start_ratio = min(maximum_ratio, float(config.pa_scaling_start_contracts) / TRADE_BASIS_CONTRACT_SIZE)
     safety_net = float(config.account_size - config.trailing_drawdown + config.safety_net_buffer)
     survived, cycles, extracted, violations = run_equity_path_pa_batch(
         profits, dates, mae, starts, float(config.account_size), float(config.trailing_drawdown), safety_net,
         maximum_ratio, start_ratio, float(config.consistency_threshold), int(config.payout_qualifying_days),
-        float(config.payout_min_day_profit), 0, 0.0, costs, np.asarray(values, dtype=np.float64), offsets,
+        float(config.payout_min_day_profit), drawdown_code, daily_loss_limit, costs, values, offsets,
     )
     survival_rate = float(np.mean(survived))
     average_cycles = float(np.mean(cycles))
@@ -291,7 +328,8 @@ def _metric_pa(paths: list[TradePath], config: Any, contract_size: float) -> tup
     metrics = {
         "start_count": int(len(starts)), "survival_rate": survival_rate,
         "avg_payout_cycles": average_cycles, "avg_total_extracted": average_extracted,
-        "consistency_violation_rate": violation_rate, "drawdown_type": "intraday", "daily_loss_limit": 0.0,
+        "consistency_violation_rate": violation_rate, "drawdown_type": drawdown_type,
+        "daily_loss_limit": daily_loss_limit, "trade_basis_contract_size": TRADE_BASIS_CONTRACT_SIZE,
     }
     score = score_for_pa({"survival_rate_90d": survival_rate, "avg_total_extracted": average_extracted,
                           "avg_payout_cycles": average_cycles, "consistency_violation_rate": violation_rate})
@@ -307,51 +345,77 @@ def _load_baseline(path_text: str | None, revision: str | None) -> tuple[Any | N
     if not path.is_file() or path.suffix != ".py":
         raise ValueError("--baseline-source must name a readable local Python source file")
     source = path.read_bytes()
-    module_name = f"audit_baseline_{uuid.uuid4().hex}"
+    source_sha256 = hashlib.sha256(source).hexdigest()
+    cache_key = (str(path), revision, source_sha256)
+    cached_module = _BASELINE_MODULES.get(cache_key)
+    if cached_module is not None:
+        return cached_module, {"revision": revision, "source_sha256": source_sha256}
+    module_name = f"audit_baseline_{source_sha256[:16]}"
     specification = importlib.util.spec_from_file_location(module_name, path)
     if specification is None or specification.loader is None:
         raise ValueError("could not load --baseline-source")
     module = importlib.util.module_from_spec(specification)
-    specification.loader.exec_module(module)
-    if not callable(getattr(module, "run_eval_sim_batch", None)) or not callable(getattr(module, "run_pa_sim_batch", None)):
-        raise ValueError("baseline source lacks run_eval_sim_batch and run_pa_sim_batch")
-    return module, {"revision": revision, "source_sha256": hashlib.sha256(source).hexdigest()}
-
-
-def _call_baseline(function: Any, arguments: list[Any]) -> Any:
+    sys.modules[module_name] = module
     try:
-        return function(*arguments)
-    except TypeError as first_error:
-        try:
-            return function(*arguments, np.zeros(len(arguments[0]), dtype=np.float64))
-        except TypeError:
-            raise first_error
+        specification.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
+    required = ("run_eval_sim_batch", "run_pa_sim_batch", "score_for_eval", "score_for_pa")
+    if not all(callable(getattr(module, name, None)) for name in required):
+        sys.modules.pop(module_name, None)
+        raise ValueError("baseline source lacks required simulation or scoring helpers")
+    _BASELINE_MODULES[cache_key] = module
+    return module, {"revision": revision, "source_sha256": source_sha256}
 
 
-def _legacy_metrics(paths: list[TradePath], config: Any, contract_size: float, mode: str, baseline: Any) -> tuple[dict[str, Any], float]:
+def _call_baseline(function: Any, arguments: list[Any], transaction_costs: np.ndarray) -> Any:
+    signature = inspect.signature(function)
+    if "transaction_costs" in signature.parameters:
+        return function(*arguments, transaction_costs=transaction_costs)
+    return function(*arguments)
+
+
+def _baseline_metric_contract(baseline: Any) -> dict[str, Any] | None:
+    helper = getattr(baseline, "metric_contract", None)
+    if not callable(helper):
+        return None
+    contract = helper()
+    if not isinstance(contract, dict):
+        raise ValueError("baseline metric_contract must return an object")
+    return contract
+
+
+def _legacy_metrics(
+    paths: list[TradePath], config: Any, mode: str, baseline: Any, drawdown_type: str, market_edge: dict[str, Any],
+) -> tuple[dict[str, Any], float]:
     profits = np.asarray([path.profit for path in paths], dtype=np.float64)
     dates = np.asarray([path.date for path in paths], dtype=np.int64)
     exit_bar_mae = np.asarray([path.exit_bar_mae for path in paths], dtype=np.float64)
+    costs = np.asarray([path.cost for path in paths], dtype=np.float64)
     starts = np.asarray([np.searchsorted(dates, date) for date in np.unique(dates)], dtype=np.int64)
+    drawdown_code, daily_loss_limit = _drawdown_inputs(config, drawdown_type)
     if mode == "eval":
         success, duration, terminal = _call_baseline(baseline.run_eval_sim_batch, [
             profits, dates, exit_bar_mae, starts, float(config.account_size), float(config.profit_target),
-            float(config.trailing_drawdown), 1, float(apex_daily_loss_limit(config.account_size, "eod")),
-        ])
+            float(config.trailing_drawdown), drawdown_code, daily_loss_limit,
+        ], costs)
         pass_rate = float(np.mean(success))
         metrics = {"start_count": int(len(starts)), "pass_rate": pass_rate,
                    "avg_days_to_pass": float(np.mean(duration[success > 0])) if np.any(success > 0) else 0.0,
                    "passes_eval": bool(pass_rate >= 0.5), "terminal_profit_mean": float(np.mean(terminal)),
-                   "mae_provenance": "reconstructed_exit_bar_ohlc_net", "mae_limitations": "not observed legacy MAE; terminal-bar-only reconstruction"}
-        return metrics, float(score_for_eval({"pass_rate_90d": pass_rate, "avg_days_to_pass": metrics["avg_days_to_pass"]}))
-    maximum_ratio = min(1.0, float(config.pa_max_contracts) / contract_size)
-    start_ratio = min(maximum_ratio, float(config.pa_scaling_start_contracts) / contract_size)
+                   "drawdown_type": drawdown_type, "daily_loss_limit": daily_loss_limit,
+                   "mae_provenance": "reconstructed_exit_bar_ohlc_gross", "mae_limitations": "not observed legacy MAE; terminal-bar-only reconstruction"}
+        score_input = {"pass_rate_90d": pass_rate, "avg_days_to_pass": metrics["avg_days_to_pass"]}
+        return metrics, float(baseline.score_for_eval(score_input, market_edge))
+    maximum_ratio = min(1.0, float(config.pa_max_contracts) / TRADE_BASIS_CONTRACT_SIZE)
+    start_ratio = min(maximum_ratio, float(config.pa_scaling_start_contracts) / TRADE_BASIS_CONTRACT_SIZE)
     safety_net = float(config.account_size - config.trailing_drawdown + config.safety_net_buffer)
     survived, cycles, extracted, violations = _call_baseline(baseline.run_pa_sim_batch, [
         profits, dates, exit_bar_mae, starts, float(config.account_size), float(config.trailing_drawdown), safety_net,
         maximum_ratio, start_ratio, float(config.consistency_threshold), int(config.payout_qualifying_days),
-        float(config.payout_min_day_profit), 0, 0.0,
-    ])
+        float(config.payout_min_day_profit), drawdown_code, daily_loss_limit,
+    ], costs)
     survival_rate = float(np.mean(survived))
     average_cycles = float(np.mean(cycles))
     average_extracted = float(np.mean(extracted))
@@ -359,12 +423,20 @@ def _legacy_metrics(paths: list[TradePath], config: Any, contract_size: float, m
     violation_rate = float(np.sum(violations) / attempted) if attempted else 0.0
     metrics = {"start_count": int(len(starts)), "survival_rate": survival_rate, "avg_payout_cycles": average_cycles,
                "avg_total_extracted": average_extracted, "consistency_violation_rate": violation_rate,
-               "mae_provenance": "reconstructed_exit_bar_ohlc_net", "mae_limitations": "not observed legacy MAE; terminal-bar-only reconstruction"}
-    return metrics, float(score_for_pa({"survival_rate_90d": survival_rate, "avg_total_extracted": average_extracted,
-                                        "avg_payout_cycles": average_cycles, "consistency_violation_rate": violation_rate}))
+               "drawdown_type": drawdown_type, "daily_loss_limit": daily_loss_limit,
+               "trade_basis_contract_size": TRADE_BASIS_CONTRACT_SIZE,
+               "mae_provenance": "reconstructed_exit_bar_ohlc_gross", "mae_limitations": "not observed legacy MAE; terminal-bar-only reconstruction"}
+    score_input = {"survival_rate_90d": survival_rate, "avg_total_extracted": average_extracted,
+                   "avg_payout_cycles": average_cycles, "consistency_violation_rate": violation_rate}
+    return metrics, float(baseline.score_for_pa(score_input))
 
 
-def audit_export(payload: dict[str, Any], input_sha256: str, baseline: Any | None = None, baseline_info: dict[str, Any] | None = None) -> dict[str, Any]:
+def audit_export(
+    payload: dict[str, Any], input_sha256: str, baseline: Any | None = None,
+    baseline_info: dict[str, Any] | None = None, drawdown_type: str = "eod",
+) -> dict[str, Any]:
+    if drawdown_type not in {"eod", "intraday"}:
+        raise ValueError("drawdown_type must be eod or intraday")
     if set(payload) != ROOT_FIELDS or payload.get("schema_version") != 1 or payload.get("source") != "read-only historical export":
         raise ValueError("input must match the schema_version 1 read-only historical export contract")
     capital = _finite_number(payload.get("capital_denominator"), "capital_denominator")
@@ -446,20 +518,32 @@ def audit_export(payload: dict[str, Any], input_sha256: str, baseline: Any | Non
                 paths.append(path)
                 last_entry, last_exit = entry_time, exit_time
             result["source_counts"] = {"trades": len(paths), "bars": len(parsed_bars[instrument_id]), "inferred_cost_trades": len(paths)}
-            corrected_metrics, corrected_score = _metric_eval(paths, config) if mode == "eval" else _metric_pa(paths, config, contract_size)
-            result["corrected"] = {"account_metrics": corrected_metrics}
+            market_edge = _market_edge_basis(paths, parsed_bars[instrument_id], float(config.account_size))
+            if mode == "eval":
+                corrected_metrics, corrected_score = _metric_eval(paths, config, drawdown_type, market_edge)
+            else:
+                corrected_metrics, corrected_score = _metric_pa(paths, config, drawdown_type)
+            result["corrected"] = {"account_metrics": corrected_metrics,
+                                   "market_edge": market_edge if mode == "eval" else None,
+                                   "score_contract": "current_score_helper"}
             result["eligible"] = True
             if baseline is None:
                 result["legacy_comparison"] = {"available": False, "reason": "no --baseline-source was supplied"}
             else:
                 try:
-                    legacy_metrics, legacy_score = _legacy_metrics(paths, config, contract_size, mode, baseline)
+                    legacy_metrics, legacy_score = _legacy_metrics(paths, config, mode, baseline, drawdown_type, market_edge)
                 except Exception as error:
                     result["legacy_comparison"] = {"available": False,
                                                    "reason": f"baseline execution failed: {type(error).__name__}: {error}"}
                 else:
-                    result["legacy_comparison"] = {"available": True, "legacy_account_metrics": legacy_metrics,
-                                                   "legacy_score": legacy_score, "corrected_score": corrected_score}
+                    result["legacy_comparison"] = {
+                        "available": True, "legacy_account_metrics": legacy_metrics,
+                        "legacy_score": legacy_score, "corrected_score": corrected_score,
+                        "score_basis": "common reconstructed Profit/CloseTime and observed evaluated-bar session calendar",
+                        "path_only_counterfactual": True,
+                        "current_metric_contract": market_edge.get("metric_contract"),
+                        "baseline_metric_contract": _baseline_metric_contract(baseline),
+                    }
         except ValueError as error:
             message = str(error)
             result["failure_reasons"].append(message)
@@ -470,7 +554,8 @@ def audit_export(payload: dict[str, Any], input_sha256: str, baseline: Any | Non
         results.append(result)
     comparable = [result for result in results if result["eligible"] and result.get("legacy_comparison", {}).get("available")]
     complete_comparison = baseline is not None and len(comparable) == len(results)
-    changed: list[dict[str, Any]] = []
+    numerical_changes: list[dict[str, Any]] = []
+    rank_changes: list[dict[str, Any]] = []
     for mode in ("eval", "PA"):
         group = [result for result in comparable if result["mode"] == mode]
         old_order = sorted(group, key=lambda result: -result["legacy_comparison"]["legacy_score"])
@@ -486,17 +571,25 @@ def audit_export(payload: dict[str, Any], input_sha256: str, baseline: Any | Non
                 previous_score = score
         for result in group:
             comparison = result["legacy_comparison"]
-            if comparison["legacy_score"] != comparison["corrected_score"] or comparison["old_rank"] != comparison["new_rank"]:
-                changed.append({"candidate_id": result["candidate_id"], "mode": mode,
-                                "old_rank": comparison["old_rank"], "new_rank": comparison["new_rank"]})
+            if not math.isclose(comparison["legacy_score"], comparison["corrected_score"], rel_tol=0.0, abs_tol=EPSILON):
+                numerical_changes.append({
+                    "candidate_id": result["candidate_id"], "mode": mode,
+                    "legacy_score": comparison["legacy_score"], "corrected_score": comparison["corrected_score"],
+                })
+            if comparison["old_rank"] != comparison["new_rank"]:
+                rank_changes.append({"candidate_id": result["candidate_id"], "mode": mode,
+                                     "old_rank": comparison["old_rank"], "new_rank": comparison["new_rank"]})
     return {
         "schema_version": 1, "audit_version": EQUITY_PATH_METRICS_VERSION, "input_sha256": input_sha256,
         "read_only": True, "baseline": baseline_info or {"available": False},
-        "path_contract": "Costs are charged at entry; full held bars use open→favorable→adverse→close; terminal bars stop at the recorded exit. Both-touch OHLC bars are ineligible.",
-        "legacy_mae_provenance": "Legacy comparison uses terminal-bar-only reconstructed MAE, never corrected accumulated MAE.",
+        "path_contract": "Costs are charged once in net paths; held bars use open→favorable→adverse→close; SESSION_CLOSE/DATA_END terminals include feasible extrema before the recorded exit. Both-touch OHLC bars are ineligible.",
+        "legacy_mae_provenance": "Legacy MAE is a terminal-bar-only gross reconstruction, not observed historical MAE and never corrected accumulated MAE.",
         "candidates": results, "comparison_complete": complete_comparison,
-        "ranking_changed": bool(changed) if complete_comparison else None,
-        "changed_comparable_outcomes": changed if complete_comparison else [],
+        "ranking_changed": bool(rank_changes) if complete_comparison else None,
+        "ranking_changes": rank_changes,
+        "changed_comparable_outcomes": numerical_changes,
+        "drawdown_type": drawdown_type,
+        "trade_basis_contract_size": TRADE_BASIS_CONTRACT_SIZE,
         "limitations": ["OHLC cannot establish intrabar high/low order; both modeled stop/target touches are excluded.",
                         "No baseline source means no old-version score, rank, or ranking-change claim.",
                         "This tool reads only the supplied JSON and optional trusted local baseline source."],
@@ -509,6 +602,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", help="explicit local output JSON path; stdout is the default")
     parser.add_argument("--baseline-source", help="trusted local old apex.py source path")
     parser.add_argument("--baseline-revision", help="trusted source revision as lowercase 40-hex")
+    parser.add_argument("--drawdown-type", choices=("eod", "intraday"), default="eod",
+                        help="account drawdown contract for both eval and PA; default: eod")
     arguments = parser.parse_args(argv)
     try:
         input_path = Path(arguments.input).resolve()
@@ -517,7 +612,7 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(payload, dict):
             raise ValueError("input root must be an object")
         baseline, baseline_info = _load_baseline(arguments.baseline_source, arguments.baseline_revision)
-        report = audit_export(payload, hashlib.sha256(raw_input).hexdigest(), baseline, baseline_info)
+        report = audit_export(payload, hashlib.sha256(raw_input).hexdigest(), baseline, baseline_info, arguments.drawdown_type)
         rendered = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
         if arguments.output:
             output_path = Path(arguments.output).resolve()

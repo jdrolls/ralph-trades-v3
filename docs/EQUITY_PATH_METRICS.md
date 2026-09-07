@@ -1,35 +1,38 @@
 # Equity-path historical audit
 
-`engine/scripts/audit_equity_path_scores.py` is a pure offline, read-only comparison tool for one caller-supplied historical JSON export. It has no database, network, broker, allocation, rescore, or production-data write path.
+`engine/scripts/audit_equity_path_scores.py` is an offline, read-only comparison tool for one caller-supplied historical JSON export. It has no database, network, broker, allocation, rescore, or production-data write path.
 
 ## Run
 
 ```bash
 python3 engine/scripts/audit_equity_path_scores.py export.json > comparison.json
 python3 engine/scripts/audit_equity_path_scores.py export.json --output comparison.json
+python3 engine/scripts/audit_equity_path_scores.py export.json --drawdown-type intraday
 ```
 
-The input is schema version `1` with source exactly `read-only historical export`, a capital denominator, ISO window bounds, instrument metadata and one-minute OHLCV bars, plus `eval` or `PA` candidates and their recorded trades. The tool digests the exact input bytes with SHA-256 and returns that digest in `input_sha256`. It accepts only configured Apex account sizes. The 50K evaluation is explicitly EOD: target `$3,000`, trailing distance `$2,000`, and the confirmed EOD daily-loss limit `$1,000`. PA uses the existing Apex configuration and intraday path simulator.
+The input is schema version `1` with source exactly `read-only historical export`, a capital denominator, ISO window bounds, instrument metadata, observed one-minute OHLCV bars, and `eval` or `PA` candidates. The exact input bytes are SHA-256 digested into `input_sha256`. Only configured Apex account sizes are accepted.
 
-No production data is embedded. Provide exports outside the repository; do not add them to fixtures or documentation.
+`--drawdown-type` applies to both eval and PA simulations. Its default is `eod`, matching the confirmed deployed 50K reconstruction binding: `$50,000` account, `$3,000` eval target, `$2,000` trailing distance, and `$1,000` EOD daily-loss limit. The bound reconstruction settings are `realistic_fill=false`, `conservative_tp_fill=false`, `tod_slippage=false`, and a one-time numeric per-side legacy fee table value. `intraday` is an explicit counterfactual option; it is not a claim about the deployed PA configuration.
+
+No production data is embedded. Keep exports outside the repository.
 
 ## Corrected `equity-path-v1` contract
 
-Each trade is reconstructed from its entry/exit fills and the observed one-minute bars. `Profit` is treated as one-contract net P&L even if `parameters.contract_size` differs. The auditor infers only this known round-trip net cost:
+`Profit` is one-contract net P&L. The auditor infers the one known round-trip cost as:
 
 `directional(entry-to-exit price delta) × point_value − Profit`
 
-The inferred cost must be finite and non-negative. The contract-size metadata is used only for PA scaling, never to multiply recorded P&L.
+It must be finite and non-negative. `parameters.contract_size` is validated metadata only. PA simulation ratios use the explicit known trade basis of one contract and never rescale the recorded `Profit`.
 
-Bars must be strictly increasing, unique, continuous one-minute coverage, and cover every entry and exit. Trade times must be unique and increasing; `ExitTime` must equal `CloseTime`. Terminal reconstructed P&L must equal recorded `Profit`. Invalid OHLC, costs, time coverage, brackets, or fill consistency make the entire candidate explicitly ineligible with a reason; the tool never drops inconvenient trades.
+Observed bars must have strictly increasing unique timestamps, finite positive OHLC values, internally consistent OHLC, and finite non-negative volume. Exchange closures and other timestamp gaps outside held trades are allowed. Every minute from a trade's observed entry bar through its observed exit bar must be present; a missing held minute makes that candidate ineligible. The auditor never synthesizes an unobserved bar. Trade times must be non-overlapping, ordered, and satisfy `ExitTime == CloseTime`.
 
-For a held bar, the conservative chronology is `open → favorable extreme → adverse extreme → close`. Costs are charged at entry. The terminal bar is truncated at the recorded exit. A target exit permits adverse-before-target only; a stop exit permits favorable-before-stop only. A true gap stop exits at the terminal open without later extrema. Positive finite `sl_ticks`, `tp_ticks`, and instrument `tick_size` define the modeled levels. If one terminal OHLC bar touches both stop and target, its order cannot be established from OHLC and the candidate is ambiguous/ineligible rather than assigned invented exact ticks.
+Held bars follow the conservative chronology `open → favorable extreme → adverse extreme → close`; entry costs are reflected once in net path values. Gross MAE is derived without adding that transaction cost again. `TP`, `SL`, `SESSION_CLOSE`, and `DATA_END` are the only accepted exit reasons. A terminal session/data-end exit includes terminal open, favorable, and adverse extrema before the known fill when neither bracket touched. It is rejected if either modeled bracket touched first. A target or stop accepts a recorded adverse fill worse than its trigger; it does not require invented half-tick equality. A gap stop may be no better than the terminal open. A terminal bar touching both modeled stop and target remains explicitly ambiguous/ineligible because OHLC cannot establish execution order.
 
-The corrected arrays are passed directly to `run_equity_path_eval_batch` or `run_equity_path_pa_batch`, with session dates from `_session_date_ordinals`. Output account metrics are versioned `equity-path-v1`.
+The corrected arrays are passed directly to the selected equity-path simulator. Evaluation scoring calls the production `score_for_eval(eval_result, market_edge)` with a market edge computed from reconstructed `Profit`/`CloseTime`, the complete observed evaluated-bar session calendar, and the configured account denominator.
 
 ## Optional legitimate legacy comparison
 
-Current `run_eval_sim_batch` is not a legacy baseline. To compare, supply a reviewed local old `apex.py` and its known lowercase 40-hex revision:
+Supply a reviewed local old `apex.py` and its known lowercase 40-hex revision:
 
 ```bash
 python3 engine/scripts/audit_equity_path_scores.py export.json \
@@ -37,12 +40,14 @@ python3 engine/scripts/audit_equity_path_scores.py export.json \
   --baseline-revision 0123456789abcdef0123456789abcdef01234567
 ```
 
-The source is loaded only as an explicit trusted local code input, under a unique module name. The report records SHA-256 of its exact source bytes and invokes its actual legacy simulation functions. It never accepts executable source from the JSON and never uses a subprocess.
+The source is loaded as a cached, hash-named dynamic module and registered in `sys.modules` before execution. Failed loads are removed from `sys.modules`. The report records the exact source SHA-256. The trusted baseline's own simulation and score helpers calculate legacy outputs.
 
-The original historical MAE was not exported. For an available legacy source, the report labels its comparison MAE as `reconstructed_exit_bar_ohlc_net`: an observed terminal-bar-only adverse price reconstruction. It is not observed old MAE and is never the corrected accumulated MAE. This limitation, missing baseline availability, and all ineligible candidates make `ranking_changed` `null`; no strong historical-ranking claim is made. With a complete comparable set, eval and PA rankings are separate and tied scores receive the same rank with stable input order.
+If the trusted baseline signature supports `transaction_costs`, it receives the inferred, finite, row-aligned costs. Costs are never replaced with zeros. This avoids fabricating an EOD baseline result when an optional-cost API would otherwise accept `None` and fail closed.
+
+Legacy MAE is prominently labeled `reconstructed_exit_bar_ohlc_gross`: a terminal-bar-only reconstruction, not observed legacy MAE and not corrected accumulated MAE. Eval old/new scores share the same reconstructed trade/session market-edge basis for the path-only counterfactual. This does not relabel a historical statistical-contract difference as a path effect.
 
 ## Output and limits
 
-Each candidate includes mode, instrument, source counts, eligibility, ambiguity count, failure reasons, and corrected metrics. Old/new metrics, scores, and ranks appear only for candidates with an explicit working baseline. `changed_comparable_outcomes` is populated only when the complete comparison is legitimate.
+Each candidate records eligibility, failure reasons, corrected account metrics, and an optional baseline comparison. Eval and PA rank partitions are separate; ties receive stable shared ranks. `changed_comparable_outcomes` reports numerical old/new score changes for every comparable candidate, including partial comparison sets. `ranking_changes` reports rank changes among comparable candidates. `ranking_changed` is only a complete-history aggregate and is `null` whenever any candidate is ineligible or lacks a working baseline.
 
-This is an audit artifact, not a backtester or an automatic scoring workflow. It cannot prove intrabar ordering beyond the documented conservative contract, cannot recover an unexported legacy MAE series, and does not change allocations or downstream rankings.
+This audit cannot recover unexported legacy MAE or prove intrabar order beyond its conservative/ambiguous contract. It does not modify allocations or downstream rankings.

@@ -142,6 +142,99 @@ class ScoreVersionRolloutTests(unittest.TestCase):
         self.assertIn("CURRENT_SCORE_VERSION", source)
         self.assertIn('"ver": CURRENT_SCORE_VERSION', source)
 
+    def test_error_upsert_preserves_existing_score_version_for_pure_error(self):
+        worker = import_firm_worker()
+        captured_calls = []
+
+        class CapturingDatabase:
+            def execute(self, statement, parameters):
+                captured_calls.append((str(statement), parameters))
+
+        worker.upsert_score(
+            CapturingDatabase(), "winner-id", "apex", 50000,
+            {"error": "recomputation failed"}, None, 17,
+        )
+
+        self.assertEqual(len(captured_calls), 1)
+        statement, parameters = captured_calls[0]
+        insert_columns = statement.split("VALUES", 1)[0]
+        conflict_clause = statement.split("ON CONFLICT", 1)[1]
+        self.assertNotIn("eval_pass_rate", insert_columns)
+        self.assertIn("score_version", insert_columns)
+        self.assertNotIn("score_version = EXCLUDED.score_version", conflict_clause)
+        self.assertEqual(parameters["ver"], worker.UNSCORED_SCORE_VERSION)
+        self.assertNotEqual(parameters["ver"], worker.CURRENT_SCORE_VERSION)
+        self.assertNotIn("epr", parameters)
+
+    def test_error_upsert_rejects_path_ineligible_metadata_without_score_fields(self):
+        worker = import_firm_worker()
+        captured_calls = []
+
+        class CapturingDatabase:
+            def execute(self, statement, parameters):
+                captured_calls.append((str(statement), parameters))
+
+        worker.upsert_score(
+            CapturingDatabase(), "winner-id", "apex", 50000,
+            {"error": "Ineligible equity-path data", "contract_compatible": True},
+            None,
+            19,
+        )
+
+        self.assertEqual(len(captured_calls), 1)
+        statement, parameters = captured_calls[0]
+        insert_columns = statement.split("VALUES", 1)[0]
+        conflict_clause = statement.split("ON CONFLICT", 1)[1]
+        self.assertNotIn("eval_pass_rate", insert_columns)
+        self.assertIn("score_version", insert_columns)
+        self.assertNotIn("score_version = EXCLUDED.score_version", conflict_clause)
+        self.assertEqual(parameters["ver"], worker.UNSCORED_SCORE_VERSION)
+        self.assertNotIn("epr", parameters)
+        self.assertNotIn("cc", parameters)
+
+    def test_successful_upsert_advances_version_with_all_score_fields(self):
+        worker = import_firm_worker()
+        captured_calls = []
+
+        class CapturingDatabase:
+            def execute(self, statement, parameters):
+                captured_calls.append((str(statement), parameters))
+
+        successful_result = {
+            "eval_pass_rate": 0.75,
+            "eval_avg_days": 12.0,
+            "eval_score": 64.0,
+            "pa_survival_rate": 0.5,
+            "pa_avg_cycles": 1.0,
+            "pa_avg_extracted": 300.0,
+            "pa_score": 150.0,
+            "pa_violation_rate": 0.2,
+            "contract_compatible": True,
+            "news_safe": True,
+            "news_pct_pnl": 0.1,
+            "news_n_trades_in_lockout": 2,
+        }
+        worker.upsert_score(
+            CapturingDatabase(), "winner-id", "apex", 50000,
+            successful_result, "2026-01-06T00:00:00Z", 23,
+        )
+
+        self.assertEqual(len(captured_calls), 1)
+        statement, parameters = captured_calls[0]
+        insert_columns = statement.split("VALUES", 1)[0]
+        conflict_clause = statement.split("ON CONFLICT", 1)[1]
+        expected_parameters = {
+            "epr", "ead", "es", "psr", "pac", "pae", "ps", "pvr", "cc",
+            "det", "ver", "dur", "news_safe", "news_pct_pnl", "news_n",
+        }
+        self.assertTrue(expected_parameters.issubset(parameters))
+        self.assertEqual(parameters["ver"], worker.CURRENT_SCORE_VERSION)
+        self.assertTrue(parameters["cc"])
+        self.assertIn("eval_pass_rate", insert_columns)
+        self.assertIn("score_version", insert_columns)
+        self.assertIn("score_version = EXCLUDED.score_version", conflict_clause)
+        self.assertIn("eval_pass_rate = EXCLUDED.eval_pass_rate", conflict_clause)
+
     def test_revalidation_supports_python_39_annotation_evaluation(self):
         source = (SCRIPTS_DIR / "revalidate_winners.py").read_text()
         self.assertIn("from __future__ import annotations", source)
