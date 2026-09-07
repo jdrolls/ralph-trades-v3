@@ -702,6 +702,9 @@ def scale_trades_for_contract_size(
     if "MAE" in df.columns:
         df["MAE"] = df["MAE"] * scale
 
+    if "TransactionCost" in df.columns:
+        df["TransactionCost"] = new_fee
+
     return df
 
 
@@ -1603,17 +1606,25 @@ def run_eval_sim_batch(
     start_balance,
     target_profit,
     trailing_dist,
-    drawdown_type,     # 0 = intraday, 1 = eod
-    daily_loss_limit,  # Only for EOD mode
+    drawdown_type,
+    daily_loss_limit,
+    transaction_costs=None,
 ):
-    """
-    Apex 4.0 Eval simulation (batched).
+    """Run batched Apex 4.0 eval simulations.
 
-    Key differences from V3 legacy:
-    - No consistency rule during eval
-    - No minimum days
-    - EOD mode: threshold only updates at session boundary (date change)
-    - EOD mode: DLL breach = session pause (not failure)
+    ``profits`` are terminal net P&L. ``mae`` is the gross price excursion and
+    ``transaction_costs`` is the known, non-negative full round-trip cost already
+    deducted from each matching terminal P&L. EOD DLL liquidation evaluates the
+    cost-adjusted adverse equity as ``-(mae + transaction_cost)`` and chooses the
+    worse of that value and terminal net P&L, so a terminal loss is never charged
+    twice. Arrays must have identical trade ordering and length.
+
+    EOD evaluation with a positive DLL fails closed when transaction costs are
+    absent, malformed, or non-finite; an old Profit/MAE array cannot establish
+    whether gross MAE includes costs. A deliberately zero-cost array is supported
+    only by supplying an explicit zero-valued ``transaction_costs`` array. Intraday
+    evaluation does not consume this metadata because its DLL invariant is zero.
+    The aggregate inputs still do not represent chronological equity or fills.
     """
     n_starts = len(start_indices)
     n_trades = len(profits)
@@ -1622,98 +1633,96 @@ def run_eval_sim_batch(
     durations = np.zeros(n_starts, dtype=np.float64)
     total_profits = np.zeros(n_starts, dtype=np.float64)
 
-    for s in range(n_starts):
-        start_idx = start_indices[s]
+    if transaction_costs is None:
+        transaction_costs = np.empty(0, dtype=np.float64)
+    costs_available = len(transaction_costs) == n_trades
+
+    for simulation_index in range(n_starts):
+        start_idx = start_indices[simulation_index]
 
         if start_idx >= n_trades:
+            continue
+        if drawdown_type == 1 and daily_loss_limit > 0 and not costs_available:
             continue
 
         current_balance = start_balance
         max_balance = start_balance
         threshold = start_balance - trailing_dist
         start_date = dates[start_idx]
-
-        # EOD tracking
         session_date = dates[start_idx]
-        session_start_balance = start_balance
-        session_loss = 0.0
+        session_pnl = 0.0
+        session_paused = False
 
-        for i in range(start_idx, n_trades):
-            pnl = profits[i]
-            d = dates[i]
-            m = mae[i]
+        for trade_index in range(start_idx, n_trades):
+            pnl = profits[trade_index]
+            trade_date = dates[trade_index]
+            adverse_excursion = mae[trade_index]
 
-            # Session boundary detection (date changed)
-            if d != session_date:
-                # EOD mode: update threshold at session boundary
-                if drawdown_type == 1:  # EOD
-                    if current_balance > max_balance:
-                        max_balance = current_balance
-                        new_threshold = max_balance - trailing_dist
-                        if new_threshold > threshold:
-                            threshold = new_threshold
-                # Reset session tracking
-                session_date = d
-                session_start_balance = current_balance
-                session_loss = 0.0
+            if trade_date != session_date:
+                if drawdown_type == 1 and current_balance > max_balance:
+                    max_balance = current_balance
+                    new_threshold = max_balance - trailing_dist
+                    if new_threshold > threshold:
+                        threshold = new_threshold
+                session_date = trade_date
+                session_pnl = 0.0
+                session_paused = False
 
-            # EOD mode: check daily loss limit
-            if drawdown_type == 1 and daily_loss_limit > 0:
-                # Simulate DLL check before trade
-                potential_loss = session_loss + (m if pnl < 0 else 0.0)
-                if potential_loss >= daily_loss_limit:
-                    # DLL breach — pause this session (skip remaining trades today)
-                    continue
+            if drawdown_type == 1 and daily_loss_limit > 0 and session_paused:
+                continue
 
-            # Intraday mode: check MAE against threshold
             if drawdown_type == 0:
-                if (current_balance - m) < threshold:
-                    total_profits[s] = current_balance - m - start_balance
-                    durations[s] = float(d - start_date + 1)
+                if (current_balance - adverse_excursion) < threshold:
+                    total_profits[simulation_index] = (
+                        current_balance - adverse_excursion - start_balance
+                    )
+                    durations[simulation_index] = float(trade_date - start_date + 1)
                     break
 
-            # Apply trade
-            current_balance += pnl
+            if drawdown_type == 1 and daily_loss_limit > 0:
+                transaction_cost = transaction_costs[trade_index]
+                if not np.isfinite(transaction_cost) or transaction_cost < 0.0:
+                    break
+                liquidation_pnl = -(adverse_excursion + transaction_cost)
+                if pnl < liquidation_pnl:
+                    liquidation_pnl = pnl
 
-            # Track session loss for DLL
-            if pnl < 0:
-                session_loss += abs(pnl)
+                if session_pnl + liquidation_pnl <= -daily_loss_limit:
+                    current_balance += liquidation_pnl
+                    session_pnl += liquidation_pnl
+                    session_paused = True
+                else:
+                    current_balance += pnl
+                    session_pnl += pnl
+            else:
+                current_balance += pnl
 
-            # Intraday mode: check post-trade balance
             if drawdown_type == 0:
                 if current_balance < threshold:
-                    total_profits[s] = current_balance - start_balance
-                    durations[s] = float(d - start_date + 1)
+                    total_profits[simulation_index] = current_balance - start_balance
+                    durations[simulation_index] = float(trade_date - start_date + 1)
                     break
-
-                # Intraday: update threshold after every trade
                 if current_balance > max_balance:
                     max_balance = current_balance
                     new_threshold = max_balance - trailing_dist
                     if new_threshold > threshold:
                         threshold = new_threshold
 
-            # EOD mode: check if balance dropped below threshold (at trade level)
-            # EOD threshold only moves at session boundary (handled above),
-            # but we still fail if balance goes below current threshold
-            if drawdown_type == 1:
-                if current_balance < threshold:
-                    total_profits[s] = current_balance - start_balance
-                    durations[s] = float(d - start_date + 1)
-                    break
+            if drawdown_type == 1 and current_balance < threshold:
+                total_profits[simulation_index] = current_balance - start_balance
+                durations[simulation_index] = float(trade_date - start_date + 1)
+                break
 
-            # Check if we hit target
             profit_so_far = current_balance - start_balance
             if profit_so_far >= target_profit:
-                durations[s] = float(d - start_date + 1)
-                total_profits[s] = profit_so_far
-                successes[s] = 1.0
+                durations[simulation_index] = float(trade_date - start_date + 1)
+                total_profits[simulation_index] = profit_so_far
+                successes[simulation_index] = 1.0
                 break
         else:
-            # Loop completed without break — didn't hit target or fail
-            total_profits[s] = current_balance - start_balance
+            total_profits[simulation_index] = current_balance - start_balance
             if n_trades > 0:
-                durations[s] = float(dates[n_trades - 1] - start_date + 1)
+                durations[simulation_index] = float(dates[n_trades - 1] - start_date + 1)
 
     return successes, durations, total_profits
 
@@ -2042,6 +2051,27 @@ def score_for_pa(pa_result: dict) -> float:
     return survival_rate * avg_extracted * consistency_factor * cycle_factor
 
 
+def _transaction_costs_for_eval(trades_df: pd.DataFrame) -> Optional[np.ndarray]:
+    """Return verified, row-aligned per-trade costs or ``None``.
+
+    ``TransactionCost`` is a full round-trip cost already deducted from ``Profit``.
+    It must be finite, non-negative, and aligned to the sorted/filtered trade rows.
+    Missing metadata is intentionally not interpreted as zero because legacy
+    Profit/MAE inputs cannot establish whether MAE is gross or cost-adjusted.
+    """
+    if "TransactionCost" not in trades_df.columns:
+        return None
+    try:
+        transaction_costs = trades_df["TransactionCost"].to_numpy(dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if len(transaction_costs) != len(trades_df):
+        return None
+    if not np.all(np.isfinite(transaction_costs)) or np.any(transaction_costs < 0.0):
+        return None
+    return transaction_costs
+
+
 def _run_eval_simulation(
     trades_df: pd.DataFrame,
     instrument: str,
@@ -2051,14 +2081,21 @@ def _run_eval_simulation(
     """
     Run Apex 4.0 Eval simulation on trade data.
 
-    Returns dict with pass_rate, avg_days_to_pass, passes_eval flag.
+    Returns dict with pass_rate, avg_days_to_pass, passes_eval, and
+    transaction_costs_verified. Sorted and lookback-filtered arrays retain one
+    shared row order for Profit, MAE, and TransactionCost.
     """
     if trades_df.empty or len(trades_df) < 10:
-        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+        return {
+            "pass_rate": 0.0,
+            "avg_days_to_pass": 0.0,
+            "passes_eval": False,
+            "transaction_costs_verified": False,
+        }
 
     df = trades_df.copy()
     df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
-    df = df.sort_values("CloseTime")
+    df = df.sort_values("CloseTime", kind="stable")
     df["DateInt"] = df["CloseTime"].dt.date.apply(lambda x: x.toordinal())
 
     if "MAE" not in df.columns:
@@ -2070,16 +2107,27 @@ def _run_eval_simulation(
     sim_data = df[df["CloseTime"] >= (start_limit - timedelta(days=30))]
 
     if sim_data.empty:
-        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+        return {
+            "pass_rate": 0.0,
+            "avg_days_to_pass": 0.0,
+            "passes_eval": False,
+            "transaction_costs_verified": False,
+        }
 
     # Get unique starting dates
     unique_dates = sim_data[sim_data["CloseTime"] >= start_limit]["DateInt"].unique()
     if len(unique_dates) == 0:
-        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+        return {
+            "pass_rate": 0.0,
+            "avg_days_to_pass": 0.0,
+            "passes_eval": False,
+            "transaction_costs_verified": False,
+        }
 
     profits_arr = sim_data["Profit"].values.astype(np.float64)
     dates_arr = sim_data["DateInt"].values.astype(np.int64)
     mae_arr = sim_data["MAE"].values.astype(np.float64)
+    transaction_costs = _transaction_costs_for_eval(sim_data)
 
     start_indices = np.array(
         [np.searchsorted(dates_arr, d) for d in unique_dates], dtype=np.int64
@@ -2094,6 +2142,7 @@ def _run_eval_simulation(
         account_config.trailing_drawdown,
         dd_type,
         account_config.daily_loss_limit,
+        transaction_costs,
     )
 
     passes = int(np.sum(successes))
@@ -2109,6 +2158,7 @@ def _run_eval_simulation(
         "pass_rate": pass_rate,
         "avg_days_to_pass": avg_days,
         "passes_eval": pass_rate >= 0.50,
+        "transaction_costs_verified": transaction_costs is not None,
     }
 
 
@@ -2228,7 +2278,8 @@ def evaluate_strategy_v5(
 
     Returns:
         {
-            'eval': {pass_rate_90d, pass_rate_365d, avg_days_to_pass, passes_eval},
+            'eval': {pass_rate_90d, pass_rate_365d, avg_days_to_pass, passes_eval,
+                     transaction_costs_verified},
             'pa': {survival_rate_90d, survival_rate_365d, avg_payout_cycles, ...},
             'market_edge': {sharpe, sortino, max_drawdown_pct, profit_factor, ...},
             'v5_score': float (0-100 composite),
@@ -2236,7 +2287,13 @@ def evaluate_strategy_v5(
     """
     if trades_df is None or trades_df.empty:
         return {
-            "eval": {"pass_rate_90d": 0, "pass_rate_365d": 0, "avg_days_to_pass": 0, "passes_eval": False},
+            "eval": {
+                "pass_rate_90d": 0,
+                "pass_rate_365d": 0,
+                "avg_days_to_pass": 0,
+                "passes_eval": False,
+                "transaction_costs_verified": False,
+            },
             "pa": {"survival_rate_90d": 0, "survival_rate_365d": 0, "avg_payout_cycles": 0,
                    "avg_total_extracted": 0, "consistency_violation_rate": 0, "pa_score": 0},
             "market_edge": {"sharpe": 0, "sortino": 0, "max_drawdown_pct": 1, "profit_factor": 0, "trades_per_day": 0},
@@ -2271,7 +2328,13 @@ def evaluate_strategy_v5(
     # 2. Quick viability check — skip expensive sims for clearly bad strategies
     if market_edge["sharpe"] < 0.5 or market_edge["profit_factor"] < 1.0:
         return {
-            "eval": {"pass_rate_90d": 0, "pass_rate_365d": 0, "avg_days_to_pass": 0, "passes_eval": False},
+            "eval": {
+                "pass_rate_90d": 0,
+                "pass_rate_365d": 0,
+                "avg_days_to_pass": 0,
+                "passes_eval": False,
+                "transaction_costs_verified": False,
+            },
             "pa": {"survival_rate_90d": 0, "survival_rate_365d": 0, "avg_payout_cycles": 0,
                    "avg_total_extracted": 0, "consistency_violation_rate": 0, "pa_score": 0},
             "market_edge": market_edge,
@@ -2287,6 +2350,10 @@ def evaluate_strategy_v5(
         "pass_rate_365d": eval_365["pass_rate"],
         "avg_days_to_pass": eval_90["avg_days_to_pass"],
         "passes_eval": eval_90["passes_eval"] or eval_365["passes_eval"],
+        "transaction_costs_verified": (
+            eval_90["transaction_costs_verified"]
+            and eval_365["transaction_costs_verified"]
+        ),
     }
 
     # 4. PA simulation (only if eval passes — early exit saves compute)

@@ -14,15 +14,22 @@ import pytest
 from datetime import datetime, timedelta
 
 from src.core import apex  # module handle for monkeypatch.setattr (#455 integration test)
+from src.backtest.vectorized import VectorizedBacktester
 from src.core.apex import (
     ApexAccountConfig,
     APEX_V4_ACCOUNTS,
-    run_eval_sim_batch,
+    run_eval_sim_batch as _run_eval_sim_batch,
     run_pa_sim_batch,
     calculate_market_edge,
     calculate_v5_score,
     evaluate_strategy_v5,
 )
+
+
+def run_eval_sim_batch(*simulation_args):
+    """Run synthetic pure-zero-cost inputs with explicit cost metadata."""
+    transaction_costs = np.zeros(len(simulation_args[0]), dtype=np.float64)
+    return _run_eval_sim_batch(*simulation_args, transaction_costs)
 
 
 def make_trades(profits, days_between=1, start_date="2025-01-01"):
@@ -184,6 +191,195 @@ class TestEvalSimEOD:
         )
         # Should still be able to pass (DLL pauses but doesn't fail)
         assert successes[0] == 1.0
+
+    def test_eod_dll_books_triggering_loss_and_latches_session_pause(self):
+        """The DLL-consuming loss remains booked; later same-session trades do not."""
+        p, d, m, si = make_arrays([-1200.0, 3000.0])
+        d[1] = d[0]
+
+        successes, _, total_profits = run_eval_sim_batch(
+            p, d, m, si, 50000.0, 2000.0, 5000.0, 1, 1000.0,
+        )
+
+        assert successes[0] == 0.0
+        assert total_profits[0] == -1200.0
+
+    def test_eod_dll_earlier_admission_is_independent_of_later_outcome(self):
+        """Changing a post-pause trade cannot change the first trade's result."""
+        outcomes = []
+        for later_pnl in (3000.0, -3000.0):
+            p, d, m, si = make_arrays([-1200.0, later_pnl])
+            d[1] = d[0]
+            outcomes.append(run_eval_sim_batch(
+                p, d, m, si, 50000.0, 2000.0, 5000.0, 1, 1000.0,
+            ))
+
+        assert outcomes[0][0][0] == outcomes[1][0][0] == 0.0
+        assert outcomes[0][2][0] == outcomes[1][2][0] == -1200.0
+
+    def test_eod_dll_profitable_trade_preserves_transaction_cost(self):
+        """A winning terminal P&L liquidates at gross MAE plus its known cost."""
+        profits, dates, mae, start_indices = make_arrays([2500.0, 3000.0])
+        dates[1] = dates[0]
+        mae[0] = 1100.0
+        transaction_costs = np.array([7.0, 7.0], dtype=np.float64)
+
+        successes, _, total_profits = _run_eval_sim_batch(
+            profits,
+            dates,
+            mae,
+            start_indices,
+            50000.0,
+            2000.0,
+            5000.0,
+            1,
+            1000.0,
+            transaction_costs,
+        )
+
+        assert successes[0] == 0.0
+        assert total_profits[0] == -1107.0
+
+    def test_eod_dll_uses_net_session_pnl_not_sum_of_losing_trades(self):
+        """Earlier realized gains offset a later loss for the session DLL."""
+        p, d, m, si = make_arrays([500.0, -1200.0, 3000.0])
+        d[1] = d[0]
+        d[2] = d[0]
+
+        successes, _, total_profits = run_eval_sim_batch(
+            p, d, m, si, 50000.0, 2000.0, 5000.0, 1, 1000.0,
+        )
+
+        assert successes[0] == 1.0
+        assert total_profits[0] == 2300.0
+
+    def test_eod_dll_exact_equality_pauses_session(self):
+        """Reaching, rather than exceeding, DLL pauses the session."""
+        p, d, m, si = make_arrays([-1000.0, 3000.0])
+        d[1] = d[0]
+
+        successes, _, total_profits = run_eval_sim_batch(
+            p, d, m, si, 50000.0, 2000.0, 5000.0, 1, 1000.0,
+        )
+
+        assert successes[0] == 0.0
+        assert total_profits[0] == -1000.0
+
+    def test_eod_dll_fee_only_boundary_touch_pauses_session(self):
+        """Gross MAE below DLL still pauses when the known fee reaches the limit."""
+        profits, dates, mae, start_indices = make_arrays([2500.0, 3000.0])
+        dates[1] = dates[0]
+        mae[0] = 993.0
+        transaction_costs = np.array([7.0, 7.0], dtype=np.float64)
+
+        successes, _, total_profits = _run_eval_sim_batch(
+            profits,
+            dates,
+            mae,
+            start_indices,
+            50000.0,
+            2000.0,
+            5000.0,
+            1,
+            1000.0,
+            transaction_costs,
+        )
+
+        assert successes[0] == 0.0
+        assert total_profits[0] == -1000.0
+
+    def test_eod_dll_without_cost_metadata_fails_closed(self):
+        """Both Numba paths reject legacy Profit/MAE arrays without costs."""
+        profits, dates, mae, start_indices = make_arrays([2500.0, 3000.0])
+        dates[1] = dates[0]
+        mae[0] = 1100.0
+        simulation_args = (
+            profits, dates, mae, start_indices, 50000.0, 2000.0, 5000.0, 1, 1000.0,
+        )
+
+        compiled = _run_eval_sim_batch(*simulation_args)
+        fallback = _run_eval_sim_batch.py_func(*simulation_args, None)
+
+        for successes, durations, total_profits in (compiled, fallback):
+            assert successes[0] == 0.0
+            assert durations[0] == 0.0
+            assert total_profits[0] == 0.0
+
+    def test_intraday_without_cost_metadata_compiles_and_matches_fallback(self):
+        """Intraday's no-DLL path accepts absent EOD-only cost metadata."""
+        simulation_args = (*make_arrays([1000.0, 1000.0]), 50000.0, 2000.0, 5000.0, 0, 0.0)
+
+        compiled = _run_eval_sim_batch(*simulation_args)
+        fallback = _run_eval_sim_batch.py_func(*simulation_args, None)
+
+        for compiled_values, fallback_values in zip(compiled, fallback):
+            np.testing.assert_array_equal(compiled_values, fallback_values)
+        assert compiled[0][0] == 1.0
+
+    @pytest.mark.parametrize(
+        "transaction_costs",
+        [np.array([7.0]), np.array([np.nan, 7.0])],
+    )
+    def test_eod_dll_malformed_cost_metadata_fails_closed(self, transaction_costs):
+        """Wrong-length or non-finite cost arrays never become zero-cost EOD input."""
+        simulation_args = (*make_arrays([2500.0, 3000.0]), 50000.0, 2000.0, 5000.0, 1, 1000.0)
+
+        successes, durations, total_profits = _run_eval_sim_batch(
+            *simulation_args, transaction_costs
+        )
+
+        assert successes[0] == 0.0
+        assert durations[0] == 0.0
+        assert total_profits[0] == 0.0
+
+    def test_eod_dll_does_not_double_charge_terminal_net_loss(self):
+        """A terminal loss already net of cost remains unchanged at liquidation."""
+        profits, dates, mae, start_indices = make_arrays([-1207.0, 3000.0])
+        dates[1] = dates[0]
+        mae[0] = 1000.0
+        transaction_costs = np.array([7.0, 7.0], dtype=np.float64)
+
+        successes, _, total_profits = _run_eval_sim_batch(
+            profits,
+            dates,
+            mae,
+            start_indices,
+            50000.0,
+            2000.0,
+            5000.0,
+            1,
+            1000.0,
+            transaction_costs,
+        )
+
+        assert successes[0] == 0.0
+        assert total_profits[0] == -1207.0
+
+    def test_eod_dll_pause_resets_on_next_session(self):
+        """A new session admits trades after the prior session's DLL pause."""
+        p, d, m, si = make_arrays([-1200.0, 3000.0])
+
+        successes, _, total_profits = run_eval_sim_batch(
+            p, d, m, si, 50000.0, 1800.0, 5000.0, 1, 1000.0,
+        )
+
+        assert successes[0] == 1.0
+        assert total_profits[0] == 1800.0
+
+    def test_eod_dll_numba_and_python_fallback_match(self):
+        """The compiled kernel and Numba's Python fallback share DLL behavior."""
+        p, d, m, si = make_arrays([2500.0, -1207.0, 3000.0])
+        d[1] = d[0]
+        d[2] = d[0]
+        m[0] = 1100.0
+        simulation_args = (p, d, m, si, 50000.0, 2000.0, 5000.0, 1, 1000.0)
+        transaction_costs = np.array([7.0, 7.0, 7.0], dtype=np.float64)
+
+        compiled = _run_eval_sim_batch(*simulation_args, transaction_costs)
+        fallback = _run_eval_sim_batch.py_func(*simulation_args, transaction_costs)
+
+        for compiled_values, fallback_values in zip(compiled, fallback):
+            np.testing.assert_array_equal(compiled_values, fallback_values)
 
 
 class TestPASimulation:
@@ -431,9 +627,11 @@ class TestApexEodDllIntegration:
         captured = {}
 
         def fake_eval_batch(profits, dates, mae, start_indices, start_balance,
-                            target_profit, trailing_dist, dd_type, daily_loss_limit):
+                            target_profit, trailing_dist, dd_type, daily_loss_limit,
+                            transaction_costs=None):
             captured["dd_type"] = dd_type
             captured["daily_loss_limit"] = daily_loss_limit
+            captured["transaction_costs"] = transaction_costs
             n = len(start_indices)
             # successes=0 → pass_rate 0 → passes_eval False → PA sim skipped.
             return np.zeros(n), np.zeros(n), np.zeros(n)
@@ -467,3 +665,57 @@ class TestApexEodDllIntegration:
         assert cap
         assert cap["dd_type"] == 0
         assert cap["daily_loss_limit"] == 0.0
+
+    def test_backtest_transaction_cost_metadata_reaches_eval_kernel(self, monkeypatch):
+        """Vectorized output retains its per-trade costs through eval array filtering."""
+        timestamps = pd.date_range("2025-01-02 14:00", periods=40, freq="min", tz="UTC")
+        prices = np.full(len(timestamps), 100.0)
+        data = pd.DataFrame(
+            {
+                "Open": prices,
+                "High": prices + 2.0,
+                "Low": prices,
+                "Close": prices,
+            },
+            index=timestamps,
+        )
+        signals = pd.DataFrame(
+            {
+                "entry_long": [index % 2 == 0 for index in range(len(data))],
+                "entry_short": np.zeros(len(data), dtype=bool),
+            },
+            index=data.index,
+        )
+        trades = VectorizedBacktester(
+            {"tick_size": 0.25, "point_value": 1.0, "fee": 7.0, "slippage_eta": 0.0}
+        ).run(data, signals, tp_ticks=4, sl_ticks=40)
+        captured = {}
+
+        def fake_eval_batch(profits, dates, mae, start_indices, start_balance,
+                            target_profit, trailing_dist, dd_type, daily_loss_limit,
+                            transaction_costs=None):
+            captured["transaction_costs"] = transaction_costs.copy()
+            count = len(start_indices)
+            return np.zeros(count), np.zeros(count), np.zeros(count)
+
+        monkeypatch.setattr(apex, "run_eval_sim_batch", fake_eval_batch)
+        account_config = ApexAccountConfig(
+            account_size=50000,
+            profit_target=2000,
+            trailing_drawdown=5000,
+            drawdown_type="eod",
+            daily_loss_limit=1000,
+            eval_max_contracts=6,
+            pa_max_contracts=4,
+            pa_scaling_start_contracts=2,
+            safety_net_buffer=100,
+            consistency_threshold=0.50,
+            payout_qualifying_days=5,
+            payout_min_day_profit=150,
+        )
+
+        result = apex._run_eval_simulation(trades, "NQ.v.0", account_config)
+
+        assert len(trades) >= 10
+        assert result["transaction_costs_verified"] is True
+        np.testing.assert_array_equal(captured["transaction_costs"], trades["TransactionCost"].to_numpy())
