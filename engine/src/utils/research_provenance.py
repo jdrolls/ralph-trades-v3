@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 PROVENANCE_SCHEMA_VERSION = "research-provenance/v1"
-SOURCE_CONTRACT_POLICY = "nt-export-or-stitched-parquet-v1"
+SOURCE_CONTRACT_POLICY = "nt-history-roll-v1"
 OBJECTIVE_VERSION = "dual-mode-objective-v1"
 FILL_MODEL_VERSION = "atr-slippage-tier-v1"
 CALENDAR_VERSION = "cme-calendar-v1"

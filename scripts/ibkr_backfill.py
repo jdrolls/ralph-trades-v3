@@ -40,6 +40,15 @@ import pandas as pd
 # Add engine to path
 sys.path.insert(0, str(Path(__file__).parent.parent / "engine"))
 from notify import notify
+from src.data.loader import (
+    _no_source_cache_is_valid,
+    _read_complete_cache,
+    _validate_market_frame,
+    atomic_write_parquet,
+    cache_file_lock,
+    compute_session_close_flags,
+    stitch_manifest_path,
+)
 
 try:
     from ib_async import IB, ContFuture, Future
@@ -577,24 +586,57 @@ async def fetch_historical_bars(
 
 
 def save_to_cache(symbol: str, df: pd.DataFrame) -> Path:
-    """Save DataFrame to parquet cache in engine-expected format."""
+    """Merge and atomically publish a DataFrame in engine-expected format.
+
+    The per-cache lock covers the read/merge/write transaction, including a
+    concurrent DataLoader rebuild or the other backfill timer. An unreadable
+    existing cache is a hard failure: replacing years of history with one short
+    fetch window would be silent data loss.
+    """
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cache_path = CACHE_DIR / f"{symbol}_stitched.parquet"
+    _validate_market_frame(df, f"IBKR fetch for {symbol}")
 
-    # If existing cache exists, merge (keep old data, append new)
-    if cache_path.exists():
-        try:
-            existing = pd.read_parquet(cache_path)
+    with cache_file_lock(cache_path):
+        # If existing cache exists, merge (keep old data, append new).
+        if cache_path.exists():
+            try:
+                existing = _read_complete_cache(cache_path, symbol)
+                # A structurally valid parquet can still have been changed
+                # behind its embedded/sidecar provenance. Never canonize that
+                # tampering by clearing the manifest during an IBKR merge.
+                if not _no_source_cache_is_valid(cache_path, existing, symbol):
+                    raise RuntimeError("existing cache provenance is invalid")
+            except Exception as exc:
+                raise RuntimeError(
+                    f"refusing to overwrite unreadable existing cache for {symbol}: {exc}"
+                ) from exc
             combined = pd.concat([existing, df])
             combined = combined[~combined.index.duplicated(keep="last")]
             combined.sort_index(inplace=True)
             df = combined
-            log.info(f"Merged with existing cache: {len(existing)} + {len(df) - len(existing)} new bars")
-        except Exception as e:
-            log.warning(f"Could not read existing cache for {symbol}, overwriting: {e}")
+            log.info(
+                f"Merged with existing cache: {len(existing)} + "
+                f"{len(df) - len(existing)} new bars"
+            )
 
-    df.to_parquet(cache_path)
-    log.info(f"Saved {symbol}: {len(df)} bars -> {cache_path}")
+        # Recompute this derived column across the complete merged index. If it
+        # survived only on the historical half, new nulls would cast to False in
+        # the vectorized backtester and could permit post-close entries.
+        df = df.drop(columns=["is_session_close"], errors="ignore").copy()
+        df["is_session_close"] = compute_session_close_flags(df)
+        _validate_market_frame(df, f"merged IBKR cache for {symbol}")
+
+        # pandas may propagate attrs through concat. An IBKR-written cache must
+        # not carry the superseded NT manifest embedded in the prior parquet.
+        df = df.copy()
+        df.attrs.clear()
+        # An IBKR refresh supersedes any NT-source provenance for the prior file.
+        # Removing the stale sidecar also preserves the loader's safe legacy
+        # mtime fast path instead of triggering a rebuild from old NT exports.
+        stitch_manifest_path(cache_path).unlink(missing_ok=True)
+        atomic_write_parquet(df, cache_path)
+        log.info(f"Saved {symbol}: {len(df)} bars -> {cache_path}")
     return cache_path
 
 
