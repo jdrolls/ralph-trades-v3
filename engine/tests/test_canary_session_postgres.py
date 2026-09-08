@@ -137,3 +137,44 @@ def test_runtime_needs_no_feature_flag_update_privilege(database):
             audit_source_commit=data['audit']['source_commit'],now=data['now'])
         assert result=={'inserted':1,'blocked':[]}
         db.commit()
+
+
+def test_two_sql_sessions_reach_slo_then_attributable_fault_fails(database):
+    """Controlled virtual time, local SQL only: no forward market evidence."""
+    from datetime import datetime, timezone
+    engine, first = database
+    second = inputs(9)
+    second['orders'][0]['id'] = 2
+    second['fills'][0].update(id=6, execution_id='export-6', order_id='nt-order-2', matched_order_id=2)
+    with engine.begin() as conn:
+        conn.execute(text('''INSERT INTO live_orders VALUES (:id,:live_strategy_id,:effective_account,:contract_symbol,
+            :action,:quantity,:status,:decision_fingerprint,:created_at)'''), second['orders'][0])
+        conn.execute(text('''INSERT INTO nt_executions VALUES (:id,:execution_id,:order_id,:account,:price,:instrument,:side,
+            :quantity,:nt_time,:classification,:reconciled_at,:matched_order_id)'''), second['fills'][0])
+        insert_executor_event(conn, second['signals'][0])
+        conn.execute(text('UPDATE executor_canary_events SET created_at=:stamp WHERE event_hash=:hash'),
+                     {'stamp':second['signals'][0]['created_at'], 'hash':second['signals'][0]['event_hash']})
+    assert emit(engine, first)['inserted'] == 1
+    assert emit(engine, second)['inserted'] == 1
+    with engine.connect() as conn:
+        events = [dict(r) for r in conn.execute(text('SELECT * FROM executor_canary_events')).mappings()]
+    snapshot = {'feature':first['feature'], 'canary_seats':[
+        {'live_strategy_id':1, 'role':'bench', 'executor_revision':'canary'}],
+        'events':events, 'defects':[]}
+    now = datetime(2026, 9, 9, 23, tzinfo=timezone.utc)
+    passed = evaluate_slo(snapshot, now=now)
+    assert passed['result'] == 'pass', passed
+    assert passed['metrics']['green_session_count'] == 2
+    assert passed['metrics']['real_fills_by_seat'] == {'1':2}
+    snapshot['defects'] = [{'bundle_hash':'sha256:'+'d'*64,
+        'category':'F_BUG_EXTRA_TRADES', 'live_strategy_id':1,
+        'audit_date':'2026-09-09', 'source_versions':{'executor_git_sha':first['feature']['target_commit']}}]
+    failed = evaluate_slo(snapshot, now=now)
+    assert failed['result'] == 'fail'
+    assert failed['reasons'] == ['new_attributable_fidelity_defect']
+    # A later incomplete audit invalidates the successful SQL observation too.
+    assert emit(engine, second, complete=False)['blocked']
+    with engine.connect() as conn:
+        snapshot['events'] = [dict(r) for r in conn.execute(text('SELECT * FROM executor_canary_events')).mappings()]
+    snapshot['defects'] = []
+    assert evaluate_slo(snapshot, now=now)['result'] == 'inconclusive'

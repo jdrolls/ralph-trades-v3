@@ -61,14 +61,13 @@ A quiet seat, missing proof or any adverse audit remains inconclusive. Restore
 the seat through the same guarded CLI. Promotion/rollback policy and two-green
 closure remain governed by their existing controllers.
 
-This implementation is a prerequisite fix, **not completion of #1097**. Full
-acceptance still requires calibrated independent model validity review, actual
-isolated fill canary evidence, witnessed failure/automatic rollback and the
-issue's remaining autonomous workflow criteria. Production's older
-`execution_verify@...` calibration reports describe a different evaluator and
-cannot certify the model validity evaluator. Its operator-labeling input remains
-`scripts/fixtures/fidelity_eval_labeled_corpus.json`; labels must be independent
-human ground truth rather than generated evaluator answers.
+The September 8 operator-authorized [replay acceptance](1097-replay-acceptance-2026-09-08.md)
+completes #1097 as delivery of the repaired evidence pipeline and its verified
+controls. The attended two-session procedure above remains the requirement for
+an actual production canary promotion; it is not a wait condition for this
+revised delivery milestone. Historical replay and local simulations do not
+backfill production receipts or certify the model evaluator. No human labels,
+real green sessions, or unattended artifact rollback are claimed by closeout.
 
 ## Verification
 

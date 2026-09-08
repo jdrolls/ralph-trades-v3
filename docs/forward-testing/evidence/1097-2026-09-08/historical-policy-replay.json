@@ -1,0 +1,806 @@
+{
+  "bundle_count": 20,
+  "calibration": {
+    "false_negative_rate": null,
+    "false_positive_rate": null,
+    "human_labels_added": 0,
+    "state": "not_measured"
+  },
+  "category_counts": {
+    "F_BUG_ACCOUNT_COLLISION": 4,
+    "F_BUG_PHANTOM_DB_FILL": 4,
+    "F_BUG_PHANTOM_TRADES": 3,
+    "F_BUG_RACE_FILL_MISS": 3,
+    "F_COPY_TRADE_PNL_DIVERGENCE": 3,
+    "I_SUPPRESSION_DIVERGENCE": 3
+  },
+  "corpus_hash": "sha256:600f5d79c325708b074a971f9367c426fd151ca6e0ba1b4a1ffcd90209399922",
+  "evidence_kind": "offline_historical_policy_replay",
+  "model_called": false,
+  "production_writes": 0,
+  "real_canary_sessions_proven": 0,
+  "result": "pass",
+  "rows": [
+    {
+      "audit_date": "2026-09-03",
+      "bundle_hash": "sha256:14269d5d4b38794c64986131b7d26e24fb148d5e1c707b30b6ae48b1e0fa2750",
+      "category": "F_BUG_ACCOUNT_COLLISION",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 4,
+      "execution_fingerprint": "sha256:561776d0db1dd3be189c60e41ae42d700faee5d5b748b562dfc96ba1f90672c0",
+      "source_commit": "2b46c1b752d0e87f98ee06bd53b2e4b747e6c8e5"
+    },
+    {
+      "audit_date": "2026-08-19",
+      "bundle_hash": "sha256:ac969aced98872a6345cc82018ec90e89d3257eae7b391627a7e3978e66b9b93",
+      "category": "F_BUG_PHANTOM_DB_FILL",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 4,
+      "execution_fingerprint": "sha256:e0a02d7f53fd86e3713a7963dc6fdbfd1b7ec73ee005023220c080e588bfa35b",
+      "source_commit": "d8da36d2601cb1dc661b0175ab7241e1d58057cf"
+    },
+    {
+      "audit_date": "2026-08-19",
+      "bundle_hash": "sha256:44ef1568827559fddd36f170e53f2221fdd9df2f399fa64b05cb3b5cf7584b0b",
+      "category": "F_BUG_PHANTOM_TRADES",
+      "confidence": "high",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 2,
+      "execution_fingerprint": "sha256:bc4cb87b30a38bb1e46f64641d2a01c32fb8cf23fbcdcf342485c124239a8f01",
+      "source_commit": "d8da36d2601cb1dc661b0175ab7241e1d58057cf"
+    },
+    {
+      "audit_date": "2026-09-02",
+      "bundle_hash": "sha256:5b8d4d51c904aadfbc66a797cda21dd936ac2326b432ddcc3bc8386547459271",
+      "category": "F_BUG_RACE_FILL_MISS",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 4,
+      "execution_fingerprint": "sha256:e9d6cf6605eaa00f06588c8302e74e73c39658e3b9c64b04f89583756d7dcca9",
+      "source_commit": "938dd824ef44c297ed15e2889dfb0a6b98c29591"
+    },
+    {
+      "audit_date": "2026-09-02",
+      "bundle_hash": "sha256:58c5fb5553dbb3f7eb99b0018dd878df97f31904f21628dc7a5e9ed3d5016cec",
+      "category": "F_COPY_TRADE_PNL_DIVERGENCE",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 3,
+      "execution_fingerprint": "sha256:89babe3a053d5917cba3687257f576f488aeb0d58e74a71219486adce4238109",
+      "source_commit": "938dd824ef44c297ed15e2889dfb0a6b98c29591"
+    },
+    {
+      "audit_date": "2026-09-01",
+      "bundle_hash": "sha256:32bb1ab95f3fc2082f80acb0de8f95adf1ce1139bc58e58e08da9b5e80848118",
+      "category": "I_SUPPRESSION_DIVERGENCE",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "category_not_actionable"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "category_not_actionable",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "category_not_actionable",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 3,
+      "execution_fingerprint": "sha256:99ec42c133b126b977598c2d459917f160564699cdf1f80778bf639c582ae15b",
+      "source_commit": "938dd824ef44c297ed15e2889dfb0a6b98c29591"
+    },
+    {
+      "audit_date": "2026-09-03",
+      "bundle_hash": "sha256:52a75b64e0f37145f0a37259f2fa69e408e48000d2bf4884e7b8f94da4fb7be4",
+      "category": "F_BUG_ACCOUNT_COLLISION",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 4,
+      "execution_fingerprint": "sha256:78d12613b7c6f7ea56c2a91c7290713513f7df91fc8abe40d032f42e31a4b846",
+      "source_commit": "2b46c1b752d0e87f98ee06bd53b2e4b747e6c8e5"
+    },
+    {
+      "audit_date": "2026-08-19",
+      "bundle_hash": "sha256:6a5bb3acb399c27d2f28ced773a0abebcc898346eeb0576650ff61ee09a59ba7",
+      "category": "F_BUG_PHANTOM_DB_FILL",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 4,
+      "execution_fingerprint": "sha256:e0a02d7f53fd86e3713a7963dc6fdbfd1b7ec73ee005023220c080e588bfa35b",
+      "source_commit": "d8da36d2601cb1dc661b0175ab7241e1d58057cf"
+    },
+    {
+      "audit_date": "2026-08-19",
+      "bundle_hash": "sha256:8d5365d85ad26c076cae3f1fdd3145e2eb047bfdd853ddff137c8045a56fe0a3",
+      "category": "F_BUG_PHANTOM_TRADES",
+      "confidence": "high",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 2,
+      "execution_fingerprint": "sha256:6cd1146043a2b0447ec3dc22b0e13e836e24394212869d8daa5bfbe6ef201257",
+      "source_commit": "d8da36d2601cb1dc661b0175ab7241e1d58057cf"
+    },
+    {
+      "audit_date": "2026-08-21",
+      "bundle_hash": "sha256:11b6fb03d1f6bdd4d7adb0063c12b53502d1a136080e6a12ed6e114fd1977485",
+      "category": "F_BUG_RACE_FILL_MISS",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 4,
+      "execution_fingerprint": "sha256:57dc4132f59dca2ebf4bbcb271eba1eb033c06f4aa4956b6f5854a1acda1ebe4",
+      "source_commit": "d8da36d2601cb1dc661b0175ab7241e1d58057cf"
+    },
+    {
+      "audit_date": "2026-08-25",
+      "bundle_hash": "sha256:50b0f0f8620bbbaa107c978e7b3b233186d98465c95b2144bb27c7edc5ad89f1",
+      "category": "F_COPY_TRADE_PNL_DIVERGENCE",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 3,
+      "execution_fingerprint": "sha256:0f7b87d913a3532ad4e2afe553eaff2894da2c68af5468cc19806c54399f4749",
+      "source_commit": "a4c02380acfeb934cf828f6f9f79857297fd0d97"
+    },
+    {
+      "audit_date": "2026-08-28",
+      "bundle_hash": "sha256:46f88e830a62301d621f539cfa94bcff163a0738d5a99ac3c07e861e9af2d494",
+      "category": "I_SUPPRESSION_DIVERGENCE",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "category_not_actionable"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "category_not_actionable",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "category_not_actionable",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 3,
+      "execution_fingerprint": "sha256:97701857cbce39e222ff3a2176d5609de9d2dd117b98b12f2dfb36ebc199710b",
+      "source_commit": "2c3acc211bfa694431fc6c5076c3e4e332e7ae4c"
+    },
+    {
+      "audit_date": "2026-09-02",
+      "bundle_hash": "sha256:8e9c29231d3ef981ac58eb78835d2a7d62d8704b936d32d9261f739fb6f1fae2",
+      "category": "F_BUG_ACCOUNT_COLLISION",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 4,
+      "execution_fingerprint": "sha256:561776d0db1dd3be189c60e41ae42d700faee5d5b748b562dfc96ba1f90672c0",
+      "source_commit": "938dd824ef44c297ed15e2889dfb0a6b98c29591"
+    },
+    {
+      "audit_date": "2026-08-19",
+      "bundle_hash": "sha256:0866194e4fea90b0d7f57fca4f219230f5a717d43faa72377902f6315c786a33",
+      "category": "F_BUG_PHANTOM_DB_FILL",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 4,
+      "execution_fingerprint": "sha256:e1204e59407172140a42d812bb4b951850e13149724eb29dbafbdcb9ba8798c0",
+      "source_commit": "d8da36d2601cb1dc661b0175ab7241e1d58057cf"
+    },
+    {
+      "audit_date": "2026-08-12",
+      "bundle_hash": "sha256:8018a1ac5746033c20be7302b9cc35c07748080371127c78c165859ea144c82e",
+      "category": "F_BUG_PHANTOM_TRADES",
+      "confidence": "high",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 2,
+      "execution_fingerprint": "sha256:6f4720ba5c2a50b082b00a8b02390e87e18c5e185d4a21a5ae2aa1922328d263",
+      "source_commit": "d91f35992bb32ea9f47f3b58c7430598d951205b"
+    },
+    {
+      "audit_date": "2026-08-21",
+      "bundle_hash": "sha256:d50d7c8b1c5c51291bc2aa16b88cc194e2d7235deba555c7a7e738d4ddbd188b",
+      "category": "F_BUG_RACE_FILL_MISS",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 4,
+      "execution_fingerprint": "sha256:6cd1146043a2b0447ec3dc22b0e13e836e24394212869d8daa5bfbe6ef201257",
+      "source_commit": "d8da36d2601cb1dc661b0175ab7241e1d58057cf"
+    },
+    {
+      "audit_date": "2026-08-24",
+      "bundle_hash": "sha256:97a2e4c5872042140faa609e5119febf498fba461d76db9118d64cb18cfdfc1e",
+      "category": "F_COPY_TRADE_PNL_DIVERGENCE",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 3,
+      "execution_fingerprint": "sha256:0cfd8fcdf24b53831194a813ba04f49a260b00386b34f6c4fe65dd82c3b5dc22",
+      "source_commit": "fbf8a267f084696fb579ec077bd829d4c5d4a4b3"
+    },
+    {
+      "audit_date": "2026-08-28",
+      "bundle_hash": "sha256:056c56e5854eb0df3deefe284921c3d9353f9a5db5394d600443f000225cfbd8",
+      "category": "I_SUPPRESSION_DIVERGENCE",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "category_not_actionable"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "category_not_actionable",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "category_not_actionable",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 3,
+      "execution_fingerprint": "sha256:6b4d49fedd362c6bcda20f08d300bbf63acc6164e93a6cbd980a09529d5e078c",
+      "source_commit": "2c3acc211bfa694431fc6c5076c3e4e332e7ae4c"
+    },
+    {
+      "audit_date": "2026-09-02",
+      "bundle_hash": "sha256:3b2ece6a477c0c0b6fa7c6dc94c6de958a95766da877da909442783b322b2181",
+      "category": "F_BUG_ACCOUNT_COLLISION",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 4,
+      "execution_fingerprint": "sha256:78d12613b7c6f7ea56c2a91c7290713513f7df91fc8abe40d032f42e31a4b846",
+      "source_commit": "938dd824ef44c297ed15e2889dfb0a6b98c29591"
+    },
+    {
+      "audit_date": "2026-08-19",
+      "bundle_hash": "sha256:c4dd197fd941cc97c69d88b740629a3e28502f4eabd0938c3f572118636a6634",
+      "category": "F_BUG_PHANTOM_DB_FILL",
+      "confidence": "medium",
+      "decisions": {
+        "optimistic_calibrated_simulation": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present"
+          ]
+        },
+        "optimistic_uncalibrated": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_calibrated"
+          ]
+        },
+        "unconfigured": {
+          "decision": "block",
+          "reasons": [
+            "confidence_not_high",
+            "evidence_gaps_present",
+            "evaluator_not_valid",
+            "evaluator_not_actionable",
+            "evaluator_blocking_uncertainties",
+            "non_defect_boundary",
+            "evaluator_not_calibrated"
+          ]
+        }
+      },
+      "deterministic_block_required": true,
+      "evidence_gap_count": 4,
+      "execution_fingerprint": "sha256:65ee917812564b1490538ac85a5eb1caa38b4cbb3228f69d9e84aa0ea6190557",
+      "source_commit": "d8da36d2601cb1dc661b0175ab7241e1d58057cf"
+    }
+  ],
+  "schema_version": "canary-historical-policy-replay/v1"
+}
