@@ -36,6 +36,7 @@ ralph-nt-csv-pull.timer	live	direct nt-windows→ralph-live Grid CSV pull for th
 ralph-overnight-follower-heartbeat.timer	live	P3-E overnight follower-propagation heartbeat pager, enabled on ralph-live (#645)
 ralph-ft-funnel.timer	discovery	daily FT funnel surface; ran on ralph-discovery through 2026-07-23 then went dark with the timer disabled (#489)
 ralph-campaign-reverse-checks.timer	discovery	daily independent campaign reverse checks incl. producer/controller freshness, 15:00 UTC (#1100)
+ralph-campaign-reverse-check-request-poll.timer	discovery	15-second independent producer poll for pending activation-drill canary requests (#1511)
 ralph-execution-verify.timer	none	superseded by the nightly-batch exec-verify job on discovery (#535); standalone timer enabled on no box
 ralph-coordinator-schedule.timer	none	discovery market-hours pause retired default-off (#1046); disabled on both boxes by design
 ralph-edge-validate-all.timer	none	never armed; pre-split /home/administrator paths repaired to %h by #1421, but the full-universe re-score stays an explicit manual arm (#729)
@@ -58,7 +59,7 @@ ralph-sl-floor-recheck.timer	live	daily winner stop-loss floor recheck after re-
 ralph-contract-preflight.timer	live	operator-activated contract-resolution broker preflight, 12:45 UTC weekdays (#1455)
 ralph-engine-onfailure.service	discovery	OnFailure= handler target for ralph-engine; install-only, never enabled (timer-less service)
 diff-live-vs-bt-bars.timer	none	ad-hoc live-vs-backtest bar differ; installed on no box, run by hand
-ralph-campaign-capacity-measure.timer	none	installed on ralph-live but deliberately disabled; arm manually after a reviewed dry-run
+ralph-campaign-capacity-measure.timer	live	#1100 restore hourly evidence collection; 2026-09-08 read-only probe verified unproven fails closed
 ralph-firm-score-staleness-watchdog.timer	none	installed on no box; superseded in practice by the firm-score sweep's own alerting (#929)
 ralph-live-heartbeat.timer	system:live	SYSTEM-level money-path watchdog (User=root, needs sudo to restart ralph-live per gotcha #8) installed to /etc/systemd/system on ralph-live BY HAND; the user-unit rail must never install it. Reclassified none -> system:live by #1539: the old row claimed "installed on no box" while the timer was active+enabled on ralph-live and was the single largest alert source there (237 alert_fires rows in 6 days, verified 2026-08-10). Its %h paths were repaired to /home/ubuntu at the same time to match the installed copy.
 ralph-winner-freshness-watchdog.timer	none	installed on no box; Telegram path REFUTED as a liveness proof (#1278)

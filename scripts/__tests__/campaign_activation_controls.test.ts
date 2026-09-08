@@ -3,7 +3,7 @@ import {
   CAMPAIGN_ACTIVATION_MODES, PLANNER_MODE_ACTIVATION, activationStateMap, armedStage, assertActivationEnabled,
   assertKnownActivationMode, assertPlannerModeActivated, evaluateActivationTransition, type ActivationState,
   activationEvidenceGaps, assertActivationEvidenceComplete, buildSloSnapshot, evaluateEvidenceGate,
-  sloSnapshotBlockers, transitionDirection,
+  sloSnapshotBlockers, transitionDirection, withCampaignControllerPaused,
 } from '../campaign_activation_controls.ts';
 
 function states(enabled: readonly string[] = ['catalog_report_only', 'controller_observe_only']): ActivationState[] {
@@ -74,6 +74,54 @@ describe('#1240 campaign activation controls', () => {
 
   test('rejects unknown activation keys', () => {
     expect(() => assertKnownActivationMode('unknown_mode')).toThrow('unknown activation mode unknown_mode');
+  });
+
+  test('recovery is opt-in and rotates an abandoned pause before revocation work', async () => {
+    const calls: string[] = [];
+    const sql = ((parts: TemplateStringsArray) => {
+      const query = parts.join('?'); calls.push(query);
+      if (query.includes('pause_campaign_activation_controller')) return Promise.reject(new Error('campaign controller is already paused for activation'));
+      if (query.includes('recover_abandoned_campaign_activation_pause')) return Promise.resolve([{ pause_token: 'recovered-token' }]);
+      return Promise.resolve([]);
+    }) as any;
+    const result = await withCampaignControllerPaused(sql, 'operator', 'ambiguous enable recovery', async () => 'revoked',
+      { recoverAbandoned: true });
+    expect(result).toBe('revoked');
+    expect(calls[0]).toContain('pause_campaign_activation_controller');
+    expect(calls[1]).toContain('recover_abandoned_campaign_activation_pause');
+    expect(calls[2]).toContain("set_config('campaign.activation_pause_token'");
+    expect(calls[3]).toContain("set_config('campaign.activation_pause_token',''");
+    expect(calls[4]).toContain('resume_campaign_activation_controller');
+  });
+
+  test('fault injection retains the persisted pause when drill completion cannot prove restoration', async () => {
+    const calls: string[] = [];
+    const sql = ((parts: TemplateStringsArray) => {
+      const query = parts.join('?'); calls.push(query);
+      if (query.includes('pause_campaign_activation_controller')) return Promise.resolve([{ pause_token: 'held-token' }]);
+      return Promise.resolve([]);
+    }) as any;
+
+    const result = await withCampaignControllerPaused(sql, 'operator', 'rollback receipt failure', async () => 'unreverted', {
+      canResume: async () => false,
+    });
+
+    expect(result).toBe('unreverted');
+    expect(calls.some((query) => query.includes("set_config('campaign.activation_pause_token',''"))).toBe(true);
+    expect(calls.some((query) => query.includes('resume_campaign_activation_controller'))).toBe(false);
+  });
+
+  test('keeps the controller pause when a restored failed-drill receipt cannot persist', async () => {
+    const calls: string[] = [];
+    const sql = ((parts: TemplateStringsArray) => {
+      const query = parts.join('?'); calls.push(query);
+      if (query.includes('pause_campaign_activation_controller')) return Promise.resolve([{ pause_token: 'held-token' }]);
+      return Promise.resolve([]);
+    }) as any;
+    await expect(withCampaignControllerPaused(sql, 'operator', 'failed drill receipt unavailable', async () => {
+      throw new Error('failed receipt database unavailable');
+    }, { canResume: async () => false })).rejects.toThrow('failed receipt database unavailable');
+    expect(calls.some((query) => query.includes('resume_campaign_activation_controller'))).toBe(false);
   });
 });
 

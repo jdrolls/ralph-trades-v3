@@ -1,6 +1,8 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import importlib.util
 from pathlib import Path
+
+import pytest
 
 
 def load_module():
@@ -462,6 +464,251 @@ def test_producer_has_no_money_path_write_statement():
         assert f"INSERT INTO {table}" not in source
         assert f"UPDATE {table}" not in source
         assert f"DELETE FROM {table}" not in source
+
+
+def test_database_connections_require_explicit_separate_reader_and_writer_config(monkeypatch):
+    module = load_module()
+    for key in list(module.os.environ):
+        if key.startswith("CAMPAIGN_REVERSE_CHECK_"):
+            monkeypatch.delenv(key, raising=False)
+    try:
+        module.database_connection("WRITER")
+        assert False, "missing writer identity must fail loud"
+    except RuntimeError as error:
+        assert "CAMPAIGN_REVERSE_CHECK_WRITER_USER" in str(error)
+    for kind, user in (("READER", "ralph"), ("WRITER", "fixture-independent-producer")):
+        for key, value in {"HOST": "127.0.0.1", "PORT": "5432", "DB": "fixture", "USER": user, "PASSWORD": "secret"}.items():
+            monkeypatch.setenv(f"CAMPAIGN_REVERSE_CHECK_{kind}_{key}", value)
+    writer_env, writer_command = module.database_connection("WRITER")
+    reader_env, reader_command = module.database_connection("READER")
+    assert writer_env["PGPASSWORD"] == "secret"
+    assert "fixture-independent-producer" in writer_command
+    assert "ralph" in reader_command
+    monkeypatch.setenv("CAMPAIGN_REVERSE_CHECK_WRITER_USER", "ralph")
+    try:
+        module.database_connection("WRITER")
+        assert False, "writer must not use the runtime/read role"
+    except RuntimeError as error:
+        assert "distinct" in str(error)
+
+
+def test_daily_run_does_not_query_the_unmigrated_drill_request_queue(monkeypatch):
+    """The ordinary daily producer must run before the #1511 request-table migration."""
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    appended = []
+    monkeypatch.setattr(module, "utc_now", lambda: now)
+    monkeypatch.setattr(
+        module,
+        "pending_drill_canary_requests",
+        lambda: (_ for _ in ()).throw(AssertionError("daily run queried drill request queue")),
+    )
+    monkeypatch.setattr(module, "read_database_payload", lambda: healthy_payload(now.isoformat()))
+    monkeypatch.setattr(module, "fetch_crosstrade_names", lambda: ["SimRalph-1", "SimRalph-2"])
+    monkeypatch.setattr(module, "run_canary_deploy_verification", no_promotion)
+    monkeypatch.setattr(module, "probe_scheduler_enablement", healthy_scheduler)
+    monkeypatch.setattr(
+        module,
+        "append_receipt",
+        lambda status, plan_id, checks, payload, token=None: appended.append(token) or "receipt-hash",
+    )
+    monkeypatch.setattr(module, "telegram_failure", lambda message: (_ for _ in ()).throw(AssertionError(message)))
+
+    assert module.main([]) == 0
+    assert appended == [None]
+
+
+def test_request_poll_missing_reader_credentials_pages_once_then_exits_nonzero(tmp_path, monkeypatch):
+    module = load_module()
+    for key in list(module.os.environ):
+        if key.startswith("CAMPAIGN_REVERSE_CHECK_READER_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(module.REQUEST_POLL_ALERT_STATE_FILE_ENV, str(tmp_path / "poll-alert.json"))
+    monkeypatch.setenv(module.REQUEST_POLL_ALERT_FALLBACK_STATE_FILE_ENV, str(tmp_path / "poll-alert-fallback.json"))
+    alerts = []
+    monkeypatch.setattr(module, "telegram_failure", lambda message: alerts.append(message) or True)
+
+    assert module.main(["--consume-drill-requests"]) == 1
+    assert module.main(["--consume-drill-requests"]) == 1
+    assert len(alerts) == 1
+    assert "FAILED" in alerts[0]
+
+
+@pytest.mark.parametrize("state_failure", ("read", "write", "replace"))
+def test_request_poll_primary_state_failure_uses_fallback_across_poll_invocations(
+    tmp_path, monkeypatch, state_failure,
+):
+    module = load_module()
+    state_path = tmp_path / "poll-alert.json"
+    fallback_path = tmp_path / "poll-alert-fallback.json"
+    monkeypatch.setenv(module.REQUEST_POLL_ALERT_STATE_FILE_ENV, str(state_path))
+    monkeypatch.setenv(module.REQUEST_POLL_ALERT_FALLBACK_STATE_FILE_ENV, str(fallback_path))
+    for key in list(module.os.environ):
+        if key.startswith("CAMPAIGN_REVERSE_CHECK_READER_"):
+            monkeypatch.delenv(key, raising=False)
+    if state_failure == "read":
+        original_read_text = module.Path.read_text
+
+        def primary_read_fails(path, *args, **kwargs):
+            if path == state_path:
+                raise OSError("primary state read denied")
+            return original_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(module.Path, "read_text", primary_read_fails)
+    elif state_failure == "write":
+        original_write = module._write_request_poll_alert_state
+
+        def primary_write_fails(path, state):
+            if path == state_path:
+                raise OSError("primary state write denied")
+            return original_write(path, state)
+
+        monkeypatch.setattr(module, "_write_request_poll_alert_state", primary_write_fails)
+    else:
+        original_replace = module.os.replace
+
+        def primary_replace_fails(source, destination):
+            if Path(destination) == state_path:
+                raise OSError("primary state replace denied")
+            return original_replace(source, destination)
+
+        monkeypatch.setattr(module.os, "replace", primary_replace_fails)
+    alerts = []
+    monkeypatch.setattr(module, "telegram_failure", lambda message: alerts.append(message) or True)
+
+    assert module.main(["--consume-drill-requests"]) == 1
+    assert module.main(["--consume-drill-requests"]) == 1
+    assert len(alerts) == 1
+    assert "FAILED" in alerts[0]
+    assert module.json.loads(fallback_path.read_text())["backoff_seconds"] == 300
+
+
+def test_request_poll_recovered_empty_primary_honors_active_fallback_claim(tmp_path, monkeypatch):
+    module = load_module()
+    primary_path = tmp_path / "poll-alert.json"
+    fallback_path = tmp_path / "poll-alert-fallback.json"
+    monkeypatch.setenv(module.REQUEST_POLL_ALERT_STATE_FILE_ENV, str(primary_path))
+    monkeypatch.setenv(module.REQUEST_POLL_ALERT_FALLBACK_STATE_FILE_ENV, str(fallback_path))
+    for key in list(module.os.environ):
+        if key.startswith("CAMPAIGN_REVERSE_CHECK_READER_"):
+            monkeypatch.delenv(key, raising=False)
+    original_write = module._write_request_poll_alert_state
+
+    def primary_write_fails(path, state):
+        if path == primary_path:
+            raise OSError("transient primary state outage")
+        return original_write(path, state)
+
+    monkeypatch.setattr(module, "_write_request_poll_alert_state", primary_write_fails)
+    alerts = []
+    monkeypatch.setattr(module, "telegram_failure", lambda message: alerts.append(message) or True)
+
+    assert module.main(["--consume-drill-requests"]) == 1
+    assert len(alerts) == 1
+    assert fallback_path.is_file()
+    monkeypatch.setattr(module, "_write_request_poll_alert_state", original_write)
+
+    assert module.main(["--consume-drill-requests"]) == 1
+    assert len(alerts) == 1
+    assert module.json.loads(primary_path.read_text()) == module.json.loads(fallback_path.read_text())
+
+
+def test_request_poll_recovered_empty_primary_preserves_expired_capped_fallback_progression(tmp_path, monkeypatch):
+    module = load_module()
+    primary_path = tmp_path / "poll-alert.json"
+    fallback_path = tmp_path / "poll-alert-fallback.json"
+    now = datetime(2026, 8, 25, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setenv(module.REQUEST_POLL_ALERT_STATE_FILE_ENV, str(primary_path))
+    monkeypatch.setenv(module.REQUEST_POLL_ALERT_FALLBACK_STATE_FILE_ENV, str(fallback_path))
+    monkeypatch.setattr(module, "utc_now", lambda: now)
+    for key in list(module.os.environ):
+        if key.startswith("CAMPAIGN_REVERSE_CHECK_READER_"):
+            monkeypatch.delenv(key, raising=False)
+    failure_key = module.hashlib.sha256("reader_credentials_missing".encode()).hexdigest()
+    fallback_path.write_text(module.canonical_json({
+        "version": 1,
+        "failure_key": failure_key,
+        "notified_at": (now - timedelta(seconds=3600)).isoformat(),
+        "backoff_seconds": 3600,
+    }))
+    alerts = []
+    monkeypatch.setattr(module, "telegram_failure", lambda message: alerts.append(message) or True)
+
+    assert module.main(["--consume-drill-requests"]) == 1
+    assert module.main(["--consume-drill-requests"]) == 1
+    assert len(alerts) == 1
+    expected = {
+        "version": 1,
+        "failure_key": failure_key,
+        "notified_at": now.isoformat(),
+        "backoff_seconds": 3600,
+    }
+    assert module.json.loads(primary_path.read_text()) == expected
+    assert module.json.loads(fallback_path.read_text()) == expected
+
+
+def test_request_poll_all_state_paths_unavailable_still_attempts_first_alert(tmp_path, monkeypatch):
+    module = load_module()
+    monkeypatch.setenv(module.REQUEST_POLL_ALERT_STATE_FILE_ENV, str(tmp_path / "poll-alert.json"))
+    monkeypatch.setenv(module.REQUEST_POLL_ALERT_FALLBACK_STATE_FILE_ENV, str(tmp_path / "poll-alert-fallback.json"))
+    for key in list(module.os.environ):
+        if key.startswith("CAMPAIGN_REVERSE_CHECK_READER_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(
+        module,
+        "_write_request_poll_alert_state",
+        lambda *args: (_ for _ in ()).throw(OSError("all state paths unavailable")),
+    )
+    alerts = []
+    monkeypatch.setattr(module, "telegram_failure", lambda message: alerts.append(message) or True)
+
+    assert module.main(["--consume-drill-requests"]) == 1
+    assert len(alerts) == 1
+    assert "FAILED" in alerts[0]
+
+
+def test_request_poll_failure_alert_backoff_grows_and_caps(tmp_path, monkeypatch):
+    module = load_module()
+    state_path = tmp_path / "poll-alert.json"
+    monkeypatch.setenv(module.REQUEST_POLL_ALERT_STATE_FILE_ENV, str(state_path))
+    monkeypatch.setenv(module.REQUEST_POLL_ALERT_FALLBACK_STATE_FILE_ENV, str(tmp_path / "poll-alert-fallback.json"))
+    error = RuntimeError("reverse-check drill request read failed: transient database detail")
+    now = datetime(2026, 8, 25, 12, 0, tzinfo=timezone.utc)
+
+    for expected_backoff in (300, 600, 1200, 2400, 3600, 3600):
+        assert module.claim_request_poll_failure_notification(error, now)
+        assert module.json.loads(state_path.read_text())["backoff_seconds"] == expected_backoff
+        now += timedelta(seconds=expected_backoff)
+
+
+def test_request_poll_reader_db_failure_pages_once_then_exits_nonzero(tmp_path, monkeypatch):
+    module = load_module()
+    for key, value in {"HOST": "127.0.0.1", "PORT": "5432", "DB": "fixture", "USER": "reader", "PASSWORD": "secret"}.items():
+        monkeypatch.setenv(f"CAMPAIGN_REVERSE_CHECK_READER_{key}", value)
+    monkeypatch.setenv(module.REQUEST_POLL_ALERT_STATE_FILE_ENV, str(tmp_path / "poll-alert.json"))
+    monkeypatch.setenv(module.REQUEST_POLL_ALERT_FALLBACK_STATE_FILE_ENV, str(tmp_path / "poll-alert-fallback.json"))
+    failures = iter(("connection refused attempt=1", "connection refused attempt=2"))
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        lambda *args, **kwargs: type("Result", (), {"returncode": 1, "stderr": next(failures), "stdout": ""})(),
+    )
+    alerts = []
+    monkeypatch.setattr(module, "telegram_failure", lambda message: alerts.append(message) or True)
+
+    assert module.main(["--consume-drill-requests"]) == 1
+    assert module.main(["--consume-drill-requests"]) == 1
+    assert len(alerts) == 1
+    assert "connection refused" in alerts[0]
+
+
+def test_drill_receipt_payload_carries_only_explicit_independent_handshake_token(monkeypatch):
+    module = load_module()
+    captured = {}
+    monkeypatch.setattr(module, "database_connection", lambda _: ({}, ["psql"]))
+    monkeypatch.setattr(module.subprocess, "run", lambda command, **kwargs: captured.update(kwargs, command=command) or type("Result", (), {"returncode": 0, "stderr": ""})())
+    module.append_receipt("healthy", 1, [], {"base": True}, "server-session-token")
+    assert '"activation_drill_session_token":"server-session-token"' in " ".join(captured["command"])
 
 
 # ── #1100 AC-7: activation transitions must carry the evidence/SLO snapshot ──────────
