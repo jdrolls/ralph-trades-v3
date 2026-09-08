@@ -105,3 +105,17 @@ account-and-ID scoped cancellation. Acceptance of that cancel was not treated as
 terminal evidence. The atomic alternative avoids resetting an account or stopping
 other trading to satisfy an unrelated full-rollout gate. This is bounded SQL writer
 acceptance for #1099; live executor-order rollout remains owned by #1100.
+
+## Late executor restoration
+
+Apply `migrate_2026-09-08_release_drill_recovery.sql` after the receipt migration.
+A restored database with a late executor reload is not a passed canary. After a
+watcher timeout, `--recover-plan <id> --finalize-restored` verifies exact guarded
+rollback/authority ledgers, baseline inventory, the actual completed added-seat
+reload since rollback (up to 600 seconds), and current broker flat/zero-working
+state. Its owner-validated receipt is `scope=restored-only`,
+`outcome=recovered_not_passed`. This removes a resolved attempt from daily-cycle
+accounting without inventing its missing historical broker or removal evidence.
+The failed canary remains inspectable; run a fresh atomic drill for acceptance.
+The runner pins `NODE_PATH` to the installed API dependencies for its Bun shadow
+subprocess, so it does not depend on an incidental root node_modules symlink.
