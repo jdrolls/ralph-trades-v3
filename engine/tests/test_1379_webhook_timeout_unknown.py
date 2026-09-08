@@ -60,7 +60,7 @@ async def test_send_webhook_timeout_is_unknown_and_generic_error_is_diagnosable(
 
 
 @pytest.mark.asyncio
-async def test_place_bracket_timeout_is_unknown_and_other_error_is_rejected():
+async def test_place_bracket_timeout_and_transport_error_are_unknown():
     client = SimpleNamespace(
         auth=SimpleNamespace(secret_key="key"),
         send_webhook=AsyncMock(side_effect=CrossTradeTimeoutError("ReadTimeout")),
@@ -71,8 +71,72 @@ async def test_place_bracket_timeout_is_unknown_and_other_error_is_rejected():
     assert unknown.status != "Rejected"
 
     client.send_webhook.side_effect = ValueError("bad request")
-    rejected = await trader.place_bracket("acct", "NQ.v.0", "Buy", 1)
-    assert rejected.status == "Rejected"
+    unknown_error = await trader.place_bracket("acct", "NQ.v.0", "Buy", 1)
+    assert unknown_error.status == "Unknown"
+
+
+class _AdmissionGate:
+    def __init__(self, *, denied=False):
+        self.denied = denied
+        self.acquired = 0
+        self.finished = []
+
+    def acquire(self):
+        self.acquired += 1
+        if self.denied:
+            from src.live.maintenance_admission import MaintenanceAdmissionDenied
+            raise MaintenanceAdmissionDenied("nt-windows")
+        return SimpleNamespace(dispatch_id="dispatch-1")
+
+    def finish(self, admission, outcome):
+        self.finished.append((admission.dispatch_id, outcome))
+        return True
+
+
+@pytest.mark.asyncio
+async def test_direct_entry_methods_admit_and_finish_only_authoritative_results():
+    client = SimpleNamespace(
+        auth=SimpleNamespace(secret_key="key"),
+        send_webhook=AsyncMock(return_value={"ok": True}),
+    )
+    gate = _AdmissionGate()
+    trader = CrossTradeTrader(client, gate)
+
+    bracket = await trader.place_bracket("acct", "NQ.v.0", "Buy", 1, admit_entry=True)
+    limit = await trader.place_limit_bracket(
+        "acct", "NQ.v.0", "Buy", 1, entry_price=100.0, tick_size=0.25,
+        admit_entry=True,
+    )
+    order = await trader.place_order("acct", "NQ.v.0", "Buy", admit_entry=True)
+    assert [r.status for r in (bracket, limit, order)] == ["Sent", "Sent", "Sent"]
+    assert gate.acquired == 3
+    assert gate.finished == [("dispatch-1", "confirmed")] * 3
+
+    client.send_webhook.side_effect = ValueError("transport disconnected")
+    unknown = await trader.place_order("acct", "NQ.v.0", "Buy", admit_entry=True)
+    assert unknown.status == "Unknown"
+    assert len(gate.finished) == 3, "transport uncertainty must remain open"
+
+
+@pytest.mark.asyncio
+async def test_direct_entry_denial_suppresses_webhook_and_exit_path_is_ungated():
+    client = SimpleNamespace(
+        auth=SimpleNamespace(secret_key="key"),
+        send_webhook=AsyncMock(return_value={"ok": True}),
+    )
+    gate = _AdmissionGate(denied=True)
+    trader = CrossTradeTrader(client, gate)
+    from src.live.maintenance_admission import MaintenanceAdmissionDenied
+
+    with pytest.raises(MaintenanceAdmissionDenied):
+        await trader.place_bracket("acct", "NQ.v.0", "Buy", 1, admit_entry=True)
+    assert client.send_webhook.await_count == 0
+
+    # place_order is also the typed emergency/protective path; it remains
+    # ungated unless the caller explicitly marks it as an entry.
+    exit_result = await trader.place_order("acct", "NQ.v.0", "Sell")
+    assert exit_result.status == "Sent"
+    assert client.send_webhook.await_count == 1
 
 
 def _bar(price=100.0):

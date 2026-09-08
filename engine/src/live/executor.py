@@ -1651,7 +1651,7 @@ class StrategyExecutor:
         if self.broker == "crosstrade":
             self.ct_auth = CrossTradeAuth()
             self.ct_client = CrossTradeClient(self.ct_auth)
-            self.ct_trader = CrossTradeTrader(self.ct_client)
+            self.ct_trader = CrossTradeTrader(self.ct_client, self._entry_admission_gate)
             log.info("broker_selected: crosstrade (webhook + REST)")
             # Tradovate still needed for contract resolution (contract IDs)
             # and as a fallback — but not for order execution
@@ -5111,14 +5111,6 @@ class StrategyExecutor:
             _order_format_used = None
             if self.broker == "crosstrade":
                 from src.live.maintenance_admission import MaintenanceAdmissionDenied
-                try:
-                    entry_admission = await asyncio.to_thread(self._entry_admission_gate.acquire)
-                except MaintenanceAdmissionDenied:
-                    log.warning("nt_maintenance_hold_entry_denied: strategy_id=%s instrument=%s", strategy.id, instrument)
-                    return
-                except Exception as exc:
-                    log.critical("nt_entry_admission_unavailable: strategy_id=%s instrument=%s error=%s", strategy.id, instrument, type(exc).__name__)
-                    return
                 # Persist the entry gate BEFORE the fire-and-forget webhook.
                 # A process crash after an accepted send must restart into a
                 # quarantined seat rather than treat the broker outcome as flat.
@@ -5162,6 +5154,37 @@ class StrategyExecutor:
                         strategy, action, quantity, tp_ticks, sl_ticks, instrument,
                         entry_price=entry_price, order_format=_order_format_used,
                     )
+                except MaintenanceAdmissionDenied:
+                    # The intent was scheduled before the provider gate.  A
+                    # maintenance denial must close that observational intent
+                    # as never dispatched, otherwise it becomes an orphan.
+                    log.warning(
+                        "nt_maintenance_hold_entry_denied: strategy_id=%s instrument=%s",
+                        strategy.id, instrument,
+                    )
+                    if execution_ledger is not None and shadow_intent is not None:
+                        execution_ledger.record_transport(
+                            shadow_intent, outcome="Rejected", error="maintenance_admission_denied"
+                        )
+                        execution_ledger.resolve_live_order(shadow_intent, None)
+                    return
+                except RuntimeError as exc:
+                    # Missing/malformed admission infrastructure is fail-closed
+                    # before the webhook.  Provider transport failures are
+                    # returned as Unknown by CrossTradeTrader and do not reach
+                    # this branch.
+                    if "entry admission" not in str(exc).lower() and "maintenance admission" not in str(exc).lower():
+                        raise
+                    log.critical(
+                        "nt_entry_admission_unavailable: strategy_id=%s instrument=%s error=%s",
+                        strategy.id, instrument, type(exc).__name__,
+                    )
+                    if execution_ledger is not None and shadow_intent is not None:
+                        execution_ledger.record_transport(
+                            shadow_intent, outcome="Rejected", error="maintenance_admission_unavailable"
+                        )
+                        execution_ledger.resolve_live_order(shadow_intent, None)
+                    return
                 except Exception as exc:
                     if execution_ledger is not None and shadow_intent is not None:
                         execution_ledger.record_transport(
@@ -5169,18 +5192,6 @@ class StrategyExecutor:
                         )
                         execution_ledger.resolve_live_order(shadow_intent, None)
                     raise
-                if getattr(result, "status", "") in ("Sent", "Rejected"):
-                    try:
-                        await asyncio.to_thread(
-                            self._entry_admission_gate.finish,
-                            entry_admission,
-                            "confirmed" if getattr(result, "status", "") == "Sent" else "rejected",
-                        )
-                    except Exception as exc:
-                        log.critical(
-                            "nt_entry_admission_completion_failed: strategy_id=%s error=%s",
-                            strategy.id, type(exc).__name__,
-                        )
                 if execution_ledger is not None and shadow_intent is not None:
                     execution_ledger.record_transport(
                         shadow_intent,
@@ -5192,16 +5203,20 @@ class StrategyExecutor:
                 try:
                     entry_admission = await asyncio.to_thread(self._entry_admission_gate.acquire)
                 except MaintenanceAdmissionDenied:
-                    log.warning(
-                        "nt_maintenance_hold_entry_denied: strategy_id=%s instrument=%s",
-                        strategy.id, instrument,
-                    )
+                    log.warning("nt_maintenance_hold_entry_denied: strategy_id=%s instrument=%s", strategy.id, instrument)
+                    if execution_ledger is not None and shadow_intent is not None:
+                        execution_ledger.record_transport(
+                            shadow_intent, outcome="Rejected", error="maintenance_admission_denied"
+                        )
+                        execution_ledger.resolve_live_order(shadow_intent, None)
                     return
                 except Exception as exc:
-                    log.critical(
-                        "nt_entry_admission_unavailable: strategy_id=%s instrument=%s error=%s",
-                        strategy.id, instrument, type(exc).__name__,
-                    )
+                    log.critical("nt_entry_admission_unavailable: strategy_id=%s instrument=%s error=%s", strategy.id, instrument, type(exc).__name__)
+                    if execution_ledger is not None and shadow_intent is not None:
+                        execution_ledger.record_transport(
+                            shadow_intent, outcome="Rejected", error="maintenance_admission_unavailable"
+                        )
+                        execution_ledger.resolve_live_order(shadow_intent, None)
                     return
                 result = await self._execute_tradovate(strategy, action, quantity, tp_ticks, sl_ticks)
                 if getattr(result, "status", "") in ("Sent", "Rejected"):
@@ -11011,6 +11026,7 @@ class StrategyExecutor:
                     tp_ticks=tp_ticks,
                     sl_ticks=sl_ticks,
                     buffer_ticks=buffer_ticks,
+                    admit_entry=True,
                 )
             return await self.ct_trader.place_bracket(
                 account_name=strategy.broker_account_name,
@@ -11019,6 +11035,7 @@ class StrategyExecutor:
                 quantity=quantity,
                 tp_ticks=tp_ticks,
                 sl_ticks=sl_ticks,
+                admit_entry=True,
             )
         else:
             return await self.ct_trader.place_order(
@@ -11027,6 +11044,7 @@ class StrategyExecutor:
                 action=action,
                 order_type="MARKET",
                 quantity=quantity,
+                admit_entry=True,
             )
 
     async def _execute_tradovate(
