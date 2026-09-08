@@ -173,6 +173,18 @@ def persist_report(path, report):
     temporary.write_text(json.dumps(report, indent=2, default=str) + '\n')
     temporary.replace(path)
 
+async def cancel_probe_orders(trader, account, contract):
+    # cancel_all_orders is GLOBAL despite its misleading arguments. Never call it.
+    # CrossTrade cancelorders supports both account and instrument scoping:
+    # https://crosstrade.io/docs/webhooks/examples-and-use-cases
+    require(ACCOUNT.fullmatch(account) is not None and re.fullmatch(r'MES \d{2}-\d{2}', contract),
+            'refusing cancellation outside exact numbered simulation MES scope')
+    signal = trader._build_signal(command='cancelorders', account=account, instrument=contract)
+    result = await trader.client.send_webhook(signal, throttle=False)
+    require(isinstance(result,dict) and not result.get('error') and result.get('success') is not False,
+            'scoped cancellation rejected or unreadable')
+    return True
+
 async def exercise(conn, client, trader, cohort, contract, report, output):
     accounts = [r['account'] for r in cohort]
     require(all(ACCOUNT.fullmatch(a) for a in accounts), 'non-simulation account')
@@ -262,7 +274,7 @@ async def exercise(conn, client, trader, cohort, contract, report, output):
                 # Exact instrument only; never flatten_account or any copier master.
                 try:
                     require(await asyncio.wait_for(trader.flatten_position(account,'MES.v.0'),15), 'position close rejected')
-                    require(await asyncio.wait_for(trader.cancel_all_orders(account,'MES.v.0'),15), 'order cancellation rejected')
+                    require(await asyncio.wait_for(cancel_probe_orders(trader,account,contract),15), 'order cancellation rejected')
                 except Exception as error:
                     cleanup_errors.append({'account': account, 'error': str(error)})
         cleanup_tasks = [asyncio.create_task(close(a)) for a in sent]

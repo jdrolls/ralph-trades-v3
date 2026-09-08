@@ -141,8 +141,13 @@ def test_exercise_faults_are_bounded_and_cannot_claim_success(monkeypatch,tmp_pa
             longs=[f for f in fills if f['account']==a and f['side']=='Long']
             if longs: fills.append({**longs[0],'id':len(fills)+1,'side':'Short','nt_time':longs[0]['nt_time']+timedelta(seconds=1)})
             return fault!='cleanup'
-        async def cancel_all_orders(self,a,instrument):
-            assert instrument=='MES.v.0';cancelled.append(a);return True
+        def _build_signal(self,**kw):
+            assert kw['command']=='cancelorders' and kw['instrument']=='MES 09-26'
+            return kw
+        @property
+        def client(self): return self
+        async def send_webhook(self,signal,**kw):
+            cancelled.append(signal['account']);return {'success':True}
     report=dict(run_id='fixture',result='pending')
     async def task():
         await probe.exercise(Conn(),Client(),Trader(),cohort,'MES 09-26',report,tmp_path/'result.json')
@@ -166,3 +171,17 @@ def test_postgres_numeric_entry_price_is_supported_and_nonfinite_is_rejected():
     assert probe.entry_evidence('SimRalph-2','marker','MES 09-26',[event],[{**fill,'price':Decimal('6500.25')}])['price']==6500.25
     for price in [True,'6500',None,Decimal('NaN'),float('inf'),-1]:
         with pytest.raises(probe.Refusal): probe.entry_evidence('SimRalph-2','marker','MES 09-26',[event],[{**fill,'price':price}])
+
+
+def test_scoped_cancel_payload_cannot_use_global_or_account_only_command():
+    import asyncio
+    class Trader:
+        def __init__(self):self.calls=[];self.client=self
+        def _build_signal(self,**kw):return kw
+        async def send_webhook(self,payload,**kw):self.calls.append(payload);return {'success':True}
+    trader=Trader()
+    assert asyncio.run(probe.cancel_probe_orders(trader,'SimRalph-2','MES 09-26'))
+    assert trader.calls==[dict(command='cancelorders',account='SimRalph-2',instrument='MES 09-26')]
+    for account,contract in [('SimCT-Master','MES 09-26'),('SimRalph-2',''),('SimRalph-2','GC 12-26'),('SimRalph-2','MES 09-26;command=cancelallorders')]:
+        with pytest.raises(probe.Refusal):asyncio.run(probe.cancel_probe_orders(trader,account,contract))
+    assert len(trader.calls)==1
