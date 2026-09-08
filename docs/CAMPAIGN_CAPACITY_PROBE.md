@@ -82,3 +82,9 @@ closed through an attended, exact-account/exact-instrument, long-only one-contra
 recovery order. Native exit row 40373 and two empty broker-book reads confirmed
 recovery. No larger stage was attempted with the defective reader. Always verify
 both the named/numeric contract aliases and native exit proof before advancing.
+
+Protective chronology uses the entry's native `Filled` order event from the same
+OrderUpdate stream. The separate execution callback can be timestamped after
+protective initialization; the second attended run demonstrated this ordering.
+A missing or malformed native `Filled` event, or a protective event preceding it,
+still fails. Acceptance-to-execution latency remains capped at two seconds.
