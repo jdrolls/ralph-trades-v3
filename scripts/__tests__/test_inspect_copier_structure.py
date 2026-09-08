@@ -93,6 +93,19 @@ def test_child_timeout_and_output_cap_kill_and_reap(monkeypatch):
     assert children[-1].poll() is not None
 
 
+@pytest.mark.parametrize('exit_code,classification', [
+    (10, 'child_identity'), (20, 'child_window'), (30, 'child_bounds'),
+    (40, 'child_walk_bound'), (50, 'child_output_bound'), (1, 'child_failure'),
+])
+def test_fixed_child_exit_codes_are_sanitized(monkeypatch,exit_code,classification):
+    original=subprocess.Popen
+    def launch(argv, **kwargs):
+        return original([sys.executable, '-c', f'import sys;sys.exit({exit_code})'], **kwargs)
+    monkeypatch.setattr(inspector.subprocess, 'Popen', launch)
+    with pytest.raises(inspector.PassiveInspectionError, match=classification):
+        inspector.read_child(*IDENTITY)
+
+
 def test_powershell_has_only_passive_uia_method_allowlist():
     import re
     source = inspector.CHILD.read_text()

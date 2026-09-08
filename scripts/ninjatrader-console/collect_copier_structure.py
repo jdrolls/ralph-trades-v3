@@ -57,12 +57,17 @@ def source_digests():
 
 
 def _inspect(identity):
+    raw = inspector.read_child(*identity)  # Fixed child, private anonymous pipe.
     try:
-        raw = inspector.read_child(*identity)  # Fixed child, private anonymous pipe.
         data = inspector.validate(raw, *identity)
     except inspector.PassiveInspectionError:
         raise
-    when = datetime.fromisoformat(data['captured_at'].replace('Z', '+00:00'))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise inspector.PassiveInspectionError('validation_schema') from None
+    try:
+        when = datetime.fromisoformat(data['captured_at'].replace('Z', '+00:00'))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise inspector.PassiveInspectionError('validation_date') from None
     if when.tzinfo is None or not 0 <= (datetime.now(timezone.utc)-when).total_seconds() <= 5:
         raise inspector.PassiveInspectionError('stale_observation')
     return json.dumps(data, sort_keys=True, separators=(',', ':')).encode()

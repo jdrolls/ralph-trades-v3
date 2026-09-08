@@ -110,11 +110,16 @@ try {
 } catch {
     # Never print exception strings or partial UI data.
     [Console]::Error.Write('passive_inspection_failed')
+    $failureMessage = $_.Exception.Message
     $code = switch ($stage) {
         'identity' { 10 }
         'window' { 20 }
-        'walk' { if ($_.Exception.Message -match 'bound|depth|pattern') { 40 } else { 30 } }
-        'output' { 50 }
+        'walk' {
+            if ($failureMessage -in @('invalid_screen_bounds', 'text_bound_exceeded')) { 30 }
+            elseif ($failureMessage -in @('inspection_bound_exceeded', 'depth_bound_exceeded', 'pattern_bound_exceeded')) { 40 }
+            else { 50 }
+        }
+        'output' { if ($failureMessage -eq 'output_bound_exceeded') { 50 } else { 50 } }
         default { 50 }
     }
     exit $code

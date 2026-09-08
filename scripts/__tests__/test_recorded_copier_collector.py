@@ -108,8 +108,15 @@ def test_sanitized_child_failure_code_is_signed_without_private_error(harness,mo
 
 
 def test_validation_failure_is_classified_without_raw_payload():
-    with pytest.raises(collector.inspector.PassiveInspectionError, match='validation_schema'):
+    with pytest.raises(collector.inspector.PassiveInspectionError, match='validation_identity'):
         collector.inspector.validate(b'{"private":"ui text"}', *IDENTITY)
+
+
+def test_malformed_observation_date_is_classified_without_raw_value(monkeypatch):
+    monkeypatch.setattr(collector.inspector, 'read_child', lambda *args: b'bounded')
+    monkeypatch.setattr(collector.inspector, 'validate', lambda *args: {'captured_at': 'not-a-date'})
+    with pytest.raises(collector.inspector.PassiveInspectionError, match='validation_date'):
+        collector._inspect(IDENTITY)
 
 
 def test_takeover_during_child_prevents_structure_publication(harness,monkeypatch):

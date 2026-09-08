@@ -24,7 +24,9 @@ class PassiveInspectionError(ValueError):
         if code not in {
             'child_timeout', 'child_output_bound', 'child_identity',
             'child_window', 'child_bounds', 'child_walk_bound',
-            'child_failure', 'validation_schema', 'stale_observation',
+            'child_failure', 'validation_identity', 'validation_structure',
+            'validation_redaction', 'validation_bounds', 'validation_patterns',
+            'validation_schema', 'validation_date', 'stale_observation',
         }:
             code = 'child_failure'
         self.code = code
@@ -87,7 +89,7 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
             or data.get('authoritative_topology') is not False or data.get('complete') is not True
             or data.get('process_id') != process_id or data.get('session_id') != session_id
             or data.get('process_start_ticks') != start_ticks or data.get('window_handle') != window_handle):
-        raise PassiveInspectionError('validation_schema')
+        raise PassiveInspectionError('validation_identity')
     if set(data) != {'version', 'status', 'authoritative_topology', 'complete', 'process_id',
                      'session_id', 'process_start_ticks', 'window_handle', 'captured_at', 'nodes'}:
         raise PassiveInspectionError('validation_schema')
@@ -101,11 +103,11 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
                 or (index == 0 and (node['parent'] != -1 or node['depth'] != 0))
                 or (index > 0 and (not 0 <= node['parent'] < index
                     or node['depth'] != nodes[node['parent']]['depth'] + 1))):
-            raise PassiveInspectionError('validation_schema')
+            raise PassiveInspectionError('validation_structure')
         if set(node) != {'index', 'parent', 'depth', 'process_id', 'control_type', 'known_label',
                          'name_token', 'automation_id_token', 'class_token', 'automation_id',
                          'class_name', 'bounds', 'password', 'enabled', 'offscreen', 'patterns'}:
-            raise ValueError('unexpected node fields')
+            raise PassiveInspectionError('validation_schema')
         if node['known_label'] not in (None, 'Apex Copier', 'Apex Trade Copier', 'Control Center', 'ON', 'OFF'):
             raise PassiveInspectionError('validation_schema')
         for key in ('password', 'enabled', 'offscreen'):
@@ -115,16 +117,16 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
             value = node[key]
             if node['password']:
                 if value is not None or node['known_label'] is not None:
-                    raise PassiveInspectionError('validation_schema')
+                    raise PassiveInspectionError('validation_redaction')
             elif not isinstance(value, str) or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
-                raise PassiveInspectionError('validation_schema')
+                raise PassiveInspectionError('validation_redaction')
         for key in ('automation_id', 'class_name'):
             value = node[key]
             if node['password']:
                 if value is not None:
-                    raise PassiveInspectionError('validation_schema')
+                    raise PassiveInspectionError('validation_redaction')
             elif value is not None and (not isinstance(value, str) or not SAFE_IDENTIFIER.fullmatch(value)):
-                raise PassiveInspectionError('validation_schema')
+                raise PassiveInspectionError('validation_redaction')
         bounds = node['bounds']
         if (bounds is not None and
                 (type(bounds) is not dict or set(bounds) != {'x', 'y', 'width', 'height'}
@@ -132,13 +134,13 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
                        for key in bounds)
                 or not -10000 <= bounds['x'] <= 10000 or not -10000 <= bounds['y'] <= 10000
                 or not 1 <= bounds['width'] <= 10000 or not 1 <= bounds['height'] <= 10000)):
-            raise PassiveInspectionError('validation_schema')
+            raise PassiveInspectionError('validation_bounds')
         if not isinstance(node['control_type'], str) or not re.fullmatch(r'ControlType\.[A-Za-z]{1,40}', node['control_type']):
-            raise PassiveInspectionError('validation_schema')
+            raise PassiveInspectionError('validation_patterns')
         if (type(node['patterns']) is not list or len(node['patterns']) > 32 or
                 any(not isinstance(p, str) or not re.fullmatch(r'[A-Za-z]{1,40}PatternIdentifiers\.Pattern', p)
                     for p in node['patterns'])):
-            raise PassiveInspectionError('validation_schema')
+            raise PassiveInspectionError('validation_patterns')
     return data
 
 
