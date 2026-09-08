@@ -522,6 +522,10 @@ class Settings(BaseSettings):
     # scope an armed halt to the exact source/follower/contract/trade route;
     # exits, flattening, protection, and reconciliation are never gated.
     ralph_copy_episode_route_halt_enabled: bool = Field(default=False)
+    # Explicit source-account allowlist for staged containment. Comma-separated
+    # exact account names let operators arm one known incident without enabling
+    # every route globally; exact follower/contract gating still applies.
+    ralph_copy_episode_route_halt_source_allowlist: str = Field(default="")
     ralph_copy_episode_exit_debounce_seconds: float = Field(default=5.0, ge=0)
 
     # #575: Auto-flatten a naked position when a bracket entry FILLS but the

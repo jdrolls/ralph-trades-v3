@@ -94,6 +94,47 @@ def test_exit_debounce_avoids_false_miss_then_accepts_late_follower_entry():
     assert copied and copied.follower_entry_at == T0 + timedelta(seconds=4)
 
 
+def test_sep2_follower_exit_while_source_open_then_reverse_is_early_exit():
+    """A copied follower TP followed by a source-close reverse cannot pass."""
+    tracker = CopyEpisodeTracker(exit_debounce=timedelta(seconds=5))
+    tracker.observe(BULENOX_MYM, source_position=1, follower_position=1, observed_at=T0)
+    tracker.observe(BULENOX_MYM, source_position=1, follower_position=0,
+                    observed_at=T0 + timedelta(minutes=1))
+    early = tracker.observe(BULENOX_MYM, source_position=0, follower_position=-1,
+                            observed_at=T0 + timedelta(minutes=38), halt_enabled=True)
+
+    assert early and early.state == "follower_early_exit"
+    assert early.causal_classification == "follower_exited_while_source_open_then_reversed"
+    assert early.follower_entry_position == 1
+    assert tracker.is_halted(BULENOX_MYM)
+
+
+def test_small_follower_lead_before_source_exit_remains_copy_pass():
+    tracker = CopyEpisodeTracker(exit_debounce=timedelta(seconds=5))
+    tracker.observe(BULENOX_MYM, source_position=1, follower_position=1, observed_at=T0)
+    tracker.observe(BULENOX_MYM, source_position=1, follower_position=0,
+                    observed_at=T0 + timedelta(seconds=1))
+    passed = tracker.observe(BULENOX_MYM, source_position=0, follower_position=0,
+                             observed_at=T0 + timedelta(seconds=3))
+
+    assert passed and passed.state == "copy_pass"
+    assert not tracker.is_halted(BULENOX_MYM)
+
+
+def test_source_identity_episode_survives_flat_debounce():
+    tracker = CopyEpisodeTracker(exit_debounce=timedelta(seconds=5))
+    tracker.observe(APEX_NQ, source_position=1, follower_position=0, observed_at=T0)
+    tracker.observe(APEX_NQ, source_position=0, follower_position=0,
+                    observed_at=T0 + timedelta(seconds=1))
+    pending = tracker.episode(APEX_NQ)
+    assert pending and pending.route.source_trade_id == APEX_NQ.source_trade_id
+    assert pending.state == "open"
+    terminal = tracker.observe(APEX_NQ, source_position=0, follower_position=0,
+                               observed_at=T0 + timedelta(seconds=7), halt_enabled=True)
+    assert terminal and terminal.route.source_trade_id == APEX_NQ.source_trade_id
+    assert terminal.state == "follower_missed_roundtrip"
+
+
 def test_source_reopen_replaces_provisional_exit_audit_evidence_with_terminal_exit():
     persisted = []
 
