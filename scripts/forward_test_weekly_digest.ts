@@ -650,7 +650,7 @@ function renderDigest(args: {
 // TELEGRAM POST
 // ============================================================================
 
-async function postTelegram(html: string): Promise<{ ok: boolean; reason?: string }> {
+export async function postTelegram(html: string): Promise<{ ok: boolean; reason?: string }> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
   if (!token && !chatId) {
@@ -685,7 +685,7 @@ async function postTelegram(html: string): Promise<{ ok: boolean; reason?: strin
       '--timeout', '10',
     ], {
       env: process.env,
-      stdin: html,
+      stdin: new TextEncoder().encode(html),
       stdout: 'ignore',
       stderr: 'inherit',
     });
@@ -805,7 +805,7 @@ async function main(): Promise<number> {
   return 0;
 }
 
-main()
+if (import.meta.main) main()
   .then((code) => process.exit(code))
   .catch((e) => {
     process.stderr.write(`forward_test_weekly_digest: fatal: ${(e as Error).stack || (e as Error).message}\n`);
