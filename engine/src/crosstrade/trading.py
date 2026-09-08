@@ -212,6 +212,8 @@ class CrossTradeTrader:
         if entry_admission_gate is _DEFAULT_ENTRY_GATE:
             from src.live.maintenance_admission import EntryAdmissionGate
             entry_admission_gate = EntryAdmissionGate()
+        if entry_admission_gate is None:
+            raise ValueError("entry_admission_gate is required; use a typed exit method for exits")
         self._entry_admission_gate = entry_admission_gate
 
     async def _acquire_entry(self, enabled: bool):
@@ -403,7 +405,6 @@ class CrossTradeTrader:
         quantity: int = 1,
         price: Optional[float] = None,
         admit_entry: bool = True,
-        reduce_only: bool = False,
     ) -> OrderResult:
         """Place a single order (no bracket) via CrossTrade webhook."""
         instrument = self._instrument_for_nt(instrument_id)
@@ -417,9 +418,6 @@ class CrossTradeTrader:
             "order_type": order_type.lower(),
             "tif": "day",
         }
-        if reduce_only:
-            signal_params["reduce_only"] = "true"
-
         if price is not None:
             if order_type.upper() == "LIMIT":
                 signal_params["limit_price"] = price
@@ -496,16 +494,13 @@ class CrossTradeTrader:
         expected_action = "Sell" if position > 0 else "Buy"
         if action != expected_action or quantity <= 0 or quantity > abs(position):
             return OrderResult(order_id=0, status="Rejected", error="reduction is not bound to current position")
-        return await self._place_order(
-            account_name=account_name,
-            instrument_id=instrument_id,
-            action=action,
-            order_type=order_type,
-            quantity=quantity,
-            price=price,
-            admit_entry=False,
-            reduce_only=True,
-        )
+        # CrossTrade documents CLOSEPOSITION, but does not document a
+        # reduce_only flag on PLACE.  Use the native full-close command only;
+        # this cannot reverse if the position changes between the read and send.
+        if quantity != abs(position):
+            return OrderResult(order_id=0, status="Rejected", error="only full position close is supported")
+        closed = await self.flatten_position(account_name, instrument_id)
+        return OrderResult(order_id=0, status="Sent" if closed else "Rejected")
 
     async def flatten_position(self, account_name: str, instrument_id: str) -> bool:
         """Close all positions for an instrument."""

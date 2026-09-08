@@ -39,6 +39,14 @@ def _client():
     return CrossTradeClient(SimpleNamespace(webhook_url="https://example.invalid/webhook", secret_key="key"))
 
 
+class _NoopGate:
+    def acquire(self):
+        return SimpleNamespace(dispatch_id="test-dispatch")
+
+    def finish(self, admission, outcome):
+        return True
+
+
 @pytest.mark.asyncio
 async def test_send_webhook_timeout_is_unknown_and_generic_error_is_diagnosable(monkeypatch):
     monkeypatch.setattr(config_module, "get_settings", lambda: _settings())
@@ -65,7 +73,7 @@ async def test_place_bracket_timeout_and_transport_error_are_unknown():
         auth=SimpleNamespace(secret_key="key"),
         send_webhook=AsyncMock(side_effect=CrossTradeTimeoutError("ReadTimeout")),
     )
-    trader = CrossTradeTrader(client, None)
+    trader = CrossTradeTrader(client, _NoopGate())
     unknown = await trader.place_bracket("acct", "NQ.v.0", "Buy", 1)
     assert unknown.status == "Unknown"
     assert unknown.status != "Rejected"
