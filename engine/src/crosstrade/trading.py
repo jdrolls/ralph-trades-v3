@@ -16,6 +16,7 @@ Key difference from Tradovate:
 
 import asyncio
 import logging
+import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Callable, Literal, Optional
@@ -178,6 +179,7 @@ class OrderResult:
     order_id: int  # 0 for webhook (no ID returned)
     status: str  # "Sent", "Working", "Filled", "Rejected"
     error: Optional[str] = None
+    admission_dispatch_id: Optional[str] = None
 
 
 @dataclass
@@ -188,6 +190,7 @@ class BracketOrderResult:
     sl_order_id: int
     status: str
     error: Optional[str] = None
+    admission_dispatch_id: Optional[str] = None
 
 
 @dataclass
@@ -216,10 +219,10 @@ class CrossTradeTrader:
             raise ValueError("entry_admission_gate is required; use a typed exit method for exits")
         self._entry_admission_gate = entry_admission_gate
 
-    async def _acquire_entry(self, enabled: bool):
+    async def _acquire_entry(self, enabled: bool, **context):
         if not enabled or self._entry_admission_gate is None:
             return None
-        return await asyncio.to_thread(self._entry_admission_gate.acquire)
+        return await asyncio.to_thread(self._entry_admission_gate.acquire, **context)
 
     async def _finish_entry(self, admission, outcome: str) -> None:
         if admission is not None:
@@ -266,6 +269,10 @@ class CrossTradeTrader:
                     or any(delimiter in order_id for delimiter in (";", "=", "\r", "\n"))):
                 raise ValueError("order_id must be a nonblank protocol-safe string")
         instrument = self._instrument_for_nt(instrument_id)
+        order_id = order_id or f"ralph-{uuid.uuid4()}"
+        if (not isinstance(order_id, str) or not order_id.strip()
+                or any(delimiter in order_id for delimiter in (";", "=", "\r", "\n"))):
+            raise ValueError("order_id must be a nonblank protocol-safe string")
 
         signal_params = {
             "command": "place",
@@ -294,7 +301,11 @@ class CrossTradeTrader:
         )
         log.debug("webhook_signal: %s", signal[:120])
 
-        admission = await self._acquire_entry(True)
+        admission = await self._acquire_entry(
+            True, account=account_name, canonical_contract=instrument,
+            requested_action=action, requested_quantity=quantity,
+            custom_order_id=order_id,
+        )
         try:
             result = await self.client.send_webhook(signal)
             # Check for CrossTrade error response
@@ -304,6 +315,7 @@ class CrossTradeTrader:
                 response = BracketOrderResult(
                     entry_order_id=0, tp_order_id=0, sl_order_id=0,
                     status="Rejected", error=error_msg,
+                    admission_dispatch_id=admission.dispatch_id,
                 )
                 await self._finish_entry(admission, "rejected")
                 return response
@@ -314,7 +326,7 @@ class CrossTradeTrader:
             )
             response = BracketOrderResult(
                 entry_order_id=0, tp_order_id=0, sl_order_id=0,
-                status="Sent",
+                status="Sent", admission_dispatch_id=admission.dispatch_id,
             )
             return response
         except CrossTradeTimeoutError as e:
@@ -324,7 +336,7 @@ class CrossTradeTrader:
             )
             return BracketOrderResult(
                 entry_order_id=0, tp_order_id=0, sl_order_id=0,
-                status="Unknown", error=str(e),
+                status="Unknown", error=str(e), admission_dispatch_id=admission.dispatch_id,
             )
         except Exception as e:
             # A transport exception cannot prove that NT rejected the request.
@@ -332,7 +344,7 @@ class CrossTradeTrader:
             log.error("bracket_order_outcome_unknown: error=%s", str(e))
             return BracketOrderResult(
                 entry_order_id=0, tp_order_id=0, sl_order_id=0,
-                status="Unknown", error=str(e),
+                status="Unknown", error=str(e), admission_dispatch_id=admission.dispatch_id,
             )
 
     async def place_limit_bracket(
@@ -346,6 +358,7 @@ class CrossTradeTrader:
         tp_ticks: int = 0,
         sl_ticks: int = 0,
         buffer_ticks: int = 4,
+        order_id: Optional[str] = None,
     ) -> BracketOrderResult:
         """Second CrossTrade order FORMAT (issue #750, AC-4 follow-up): a
         MARKETABLE-LIMIT-entry bracket, as the A/B counterpart to the atomic
@@ -394,6 +407,7 @@ class CrossTradeTrader:
             tp_ticks=tp_ticks,
             sl_ticks=sl_ticks,
             entry_price=limit_price,
+            order_id=order_id,
         )
 
     async def _place_order(
@@ -405,9 +419,14 @@ class CrossTradeTrader:
         quantity: int = 1,
         price: Optional[float] = None,
         admit_entry: bool = True,
+        order_id: Optional[str] = None,
     ) -> OrderResult:
         """Place a single order (no bracket) via CrossTrade webhook."""
         instrument = self._instrument_for_nt(instrument_id)
+        order_id = order_id or f"ralph-{uuid.uuid4()}"
+        if (not isinstance(order_id, str) or not order_id.strip()
+                or any(delimiter in order_id for delimiter in (";", "=", "\r", "\n"))):
+            raise ValueError("order_id must be a nonblank protocol-safe string")
 
         signal_params = {
             "command": "place",
@@ -417,6 +436,7 @@ class CrossTradeTrader:
             "qty": quantity,
             "order_type": order_type.lower(),
             "tif": "day",
+            "order_id": order_id,
         }
         if price is not None:
             if order_type.upper() == "LIMIT":
@@ -431,26 +451,34 @@ class CrossTradeTrader:
             account_name, instrument, action, order_type, quantity,
         )
 
-        admission = await self._acquire_entry(admit_entry)
+        admission = await self._acquire_entry(
+            admit_entry, account=account_name, canonical_contract=instrument,
+            requested_action=action, requested_quantity=quantity,
+            custom_order_id=order_id,
+        )
         try:
             result = await self.client.send_webhook(signal)
             if isinstance(result, dict) and result.get("error"):
-                response = OrderResult(order_id=0, status="Rejected", error=result["error"])
+                response = OrderResult(order_id=0, status="Rejected", error=result["error"],
+                                       admission_dispatch_id=admission.dispatch_id if admission else None)
                 await self._finish_entry(admission, "rejected")
                 return response
-            response = OrderResult(order_id=0, status="Sent")
+            response = OrderResult(order_id=0, status="Sent",
+                                   admission_dispatch_id=admission.dispatch_id if admission else None)
             return response
         except CrossTradeTimeoutError as e:
             log.critical(
                 "order_outcome_unknown: account=%s instrument=%s action=%s qty=%d error=%s",
                 account_name, instrument, action, quantity, str(e),
             )
-            return OrderResult(order_id=0, status="Unknown", error=str(e))
+            return OrderResult(order_id=0, status="Unknown", error=str(e),
+                               admission_dispatch_id=admission.dispatch_id if admission else None)
         except Exception as e:
             # Rejected is reserved for an authoritative provider response;
             # exceptions remain unresolved until reconciliation.
             log.error("order_outcome_unknown: error=%s", str(e))
-            return OrderResult(order_id=0, status="Unknown", error=str(e))
+            return OrderResult(order_id=0, status="Unknown", error=str(e),
+                               admission_dispatch_id=admission.dispatch_id if admission else None)
 
     async def place_order(
         self,
@@ -460,6 +488,7 @@ class CrossTradeTrader:
         order_type: str = "MARKET",
         quantity: int = 1,
         price: Optional[float] = None,
+        order_id: Optional[str] = None,
     ) -> OrderResult:
         """Place a new entry order; durable admission is mandatory."""
         return await self._place_order(
@@ -470,6 +499,7 @@ class CrossTradeTrader:
             quantity=quantity,
             price=price,
             admit_entry=True,
+            order_id=order_id,
         )
 
     async def place_exit_order(

@@ -35,11 +35,17 @@ class Connection:
 def test_acquire_uses_fixed_identity_and_denial_is_typed():
     conn = Connection(False)
     with pytest.raises(MaintenanceAdmissionDenied):
-        EntryAdmissionGate(lambda: conn).acquire()
+        EntryAdmissionGate(lambda: conn).acquire(
+            account="Sim-1", canonical_contract="ES 09-26",
+            requested_action="Buy", requested_quantity=1,
+        )
     assert conn.commits == 1
 
     conn = Connection(True)
-    admission = EntryAdmissionGate(lambda: conn).acquire()
+    admission = EntryAdmissionGate(lambda: conn).acquire(
+        account="Sim-1", canonical_contract="ES 09-26",
+        requested_action="Buy", requested_quantity=1,
+    )
     assert admission.dispatch_id
     assert conn.cursor_obj.args[0] == AUTHORITATIVE_HOST
     assert conn.cursor_obj.args[1] == AUTHORITATIVE_PRODUCER

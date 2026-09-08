@@ -5153,6 +5153,7 @@ class StrategyExecutor:
                     result = await self._execute_crosstrade(
                         strategy, action, quantity, tp_ticks, sl_ticks, instrument,
                         entry_price=entry_price, order_format=_order_format_used,
+                        order_id=str(shadow_intent.id) if shadow_intent is not None else None,
                     )
                 except MaintenanceAdmissionDenied:
                     # The intent was scheduled before the provider gate.  A
@@ -10997,6 +10998,7 @@ class StrategyExecutor:
         tp_ticks: int, sl_ticks: int, instrument: str,
         entry_price: Optional[float] = None,
         order_format: str = "atomic",
+        order_id: Optional[str] = None,
     ):
         """Execute via CrossTrade webhook. TP/SL in ticks — no conversion needed.
 
@@ -11026,6 +11028,7 @@ class StrategyExecutor:
                     tp_ticks=tp_ticks,
                     sl_ticks=sl_ticks,
                     buffer_ticks=buffer_ticks,
+                    order_id=order_id,
                 )
             return await self.ct_trader.place_bracket(
                 account_name=strategy.broker_account_name,
@@ -11034,6 +11037,7 @@ class StrategyExecutor:
                 quantity=quantity,
                 tp_ticks=tp_ticks,
                 sl_ticks=sl_ticks,
+                order_id=order_id,
             )
         else:
             return await self.ct_trader.place_order(
@@ -11042,6 +11046,7 @@ class StrategyExecutor:
                 action=action,
                 order_type="MARKET",
                 quantity=quantity,
+                order_id=order_id,
             )
 
     async def _execute_tradovate(

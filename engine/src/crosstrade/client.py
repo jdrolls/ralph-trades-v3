@@ -12,6 +12,7 @@ import asyncio
 import logging
 import random
 import time
+from urllib.parse import quote
 from typing import Any, Optional
 
 import httpx
@@ -388,6 +389,32 @@ class CrossTradeClient:
     async def get_order_status(self, order_id: str) -> dict:
         """Get status of a specific order."""
         return await self.get(f"/orders/{order_id}/status")
+
+    async def get_order_lifecycle(
+        self, account: str, order_id: str, *, include_fills: bool = True,
+        limit: int = 200,
+    ) -> dict:
+        """Read CrossTrade's durable NT8 lifecycle receipt for one order.
+
+        ``order_id`` may be the caller marker (``AutomatedTradingOrderId``)
+        or the native NT order id.  The account is retained in the URL for
+        operator scoping, while the lifecycle API itself resolves the marker
+        exactly.  This method only reads; it never treats an HTTP success or
+        ``api_received`` event as a terminal broker outcome.
+        """
+        if not isinstance(account, str) or not account or any(c in account for c in "/?#\r\n"):
+            raise ValueError("account must be a non-empty path-safe string")
+        if not isinstance(order_id, str) or not order_id or any(c in order_id for c in "/?#\r\n"):
+            raise ValueError("order_id must be a non-empty path-safe string")
+        if type(limit) is not int or not 1 <= limit <= 2000:
+            raise ValueError("limit must be an integer between 1 and 2000")
+        result = await self.get(
+            f"/accounts/{quote(account, safe='')}/orders/{quote(order_id, safe='')}/lifecycle"
+            f"?includeFills={'true' if include_fills else 'false'}&limit={limit}"
+        )
+        if not isinstance(result, dict) or not isinstance(result.get("events"), list):
+            raise CrossTradeAPIError("malformed CrossTrade lifecycle response")
+        return result
 
     async def get_executions(self, account: Optional[str] = None) -> list[dict]:
         """Get recent executions (fills)."""

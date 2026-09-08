@@ -40,7 +40,7 @@ def _client():
 
 
 class _NoopGate:
-    def acquire(self):
+    def acquire(self, **kwargs):
         return SimpleNamespace(dispatch_id="test-dispatch")
 
     def finish(self, admission, outcome):
@@ -89,7 +89,7 @@ class _AdmissionGate:
         self.acquired = 0
         self.finished = []
 
-    def acquire(self):
+    def acquire(self, **kwargs):
         self.acquired += 1
         if self.denied:
             from src.live.maintenance_admission import MaintenanceAdmissionDenied
