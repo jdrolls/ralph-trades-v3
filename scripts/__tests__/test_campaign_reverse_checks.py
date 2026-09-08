@@ -729,11 +729,29 @@ def test_request_poll_reader_db_failure_pages_once_then_exits_nonzero(tmp_path, 
 
 def test_drill_receipt_payload_carries_only_explicit_independent_handshake_token(monkeypatch):
     module = load_module()
-    captured = {}
-    monkeypatch.setattr(module, "database_connection", lambda _: ({}, ["psql"]))
-    monkeypatch.setattr(module.subprocess, "run", lambda command, **kwargs: captured.update(kwargs, command=command) or type("Result", (), {"returncode": 0, "stderr": ""})())
+    captured = []
+    monkeypatch.setattr(module, "database_connection", lambda kind: ({"connection": kind}, ["psql"]))
+    def run(command, **kwargs):
+        captured.append({**kwargs, "command": command})
+        receipt_hash = next(arg.split("=", 1)[1] for arg in command if arg.startswith("receipt_hash="))
+        return type("Result", (), {"returncode": 0, "stderr": "", "stdout": receipt_hash + "\n"})()
+    monkeypatch.setattr(module.subprocess, "run", run)
     module.append_receipt("healthy", 1, [], {"base": True}, "server-session-token")
-    assert '"activation_drill_session_token":"server-session-token"' in " ".join(captured["command"])
+    assert '"activation_drill_session_token":"server-session-token"' in " ".join(captured[0]["command"])
+    assert [call["env"]["connection"] for call in captured] == ["WRITER", "READER"]
+
+
+@pytest.mark.parametrize("returncode,stdout", [(0, ""), (0, "wrong-hash"), (1, "")])
+def test_receipt_append_requires_reader_confirmation(monkeypatch, returncode, stdout):
+    module = load_module()
+    monkeypatch.setattr(module, "database_connection", lambda kind: ({"connection": kind}, ["psql"]))
+    def run(command, **kwargs):
+        reading = kwargs["env"]["connection"] == "READER"
+        return type("Result", (), {"returncode": returncode if reading else 0,
+                                    "stdout": stdout, "stderr": "fixture failure"})()
+    monkeypatch.setattr(module.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="receipt verification failed"):
+        module.append_receipt("healthy", None, [], {})
 
 
 # ── #1100 AC-7: activation transitions must carry the evidence/SLO snapshot ──────────
