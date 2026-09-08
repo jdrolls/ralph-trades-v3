@@ -17,12 +17,13 @@ import subprocess
 import sys
 import uuid
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'engine'), str(ROOT / 'scripts')]
+from src.live.stale_tick_detector import canonical_nt_contract
 ACCOUNT = re.compile(r'SimRalph-[1-9][0-9]*\Z')
 SYMBOL = 'MES'
 FAMILY = {'ES', 'MES'}
@@ -53,7 +54,9 @@ def broker_scope(rows, accounts, contract):
     for row in rows:
         require(isinstance(row, dict) and isinstance(row.get('account'), str)
                 and isinstance(row.get('instrument'), str), 'malformed broker book row')
-        if row['account'] in accounts and row['instrument'].strip() == contract:
+        if row['account'] in accounts:
+            require(bool(canonical_nt_contract(row['instrument'])), 'unparseable contract in cohort broker book')
+        if row['account'] in accounts and canonical_nt_contract(row['instrument']) == contract:
             selected.append(row)
     return selected
 
@@ -102,14 +105,22 @@ def choose_cohort(roster, provider, size):
     require(len({r['account'] for r in result}) == size, 'duplicate database broker account identity')
     return result
 
-def entry_evidence(account, marker, contract, events, fills):
-    accepted = [e for e in events if e['account'] == account and e['instrument'] == contract
-                and e['order_name'] == marker and e['order_state'] == 'Accepted'
+def entry_evidence(account, dispatch, contract, events, fills):
+    # This installed NT/CrossTrade build does not preserve webhook order_id in
+    # Order.Name/UserData. Identity comes from exclusive account+contract ownership,
+    # pre-dispatch native watermarks, a bounded dispatch interval, and exactly one
+    # matching native entry. A second entry is ambiguity, never silently ignored.
+    started, completed = dispatch['started_at'], dispatch['completed_at']
+    require(isinstance(started,datetime) and isinstance(completed,datetime)
+            and started <= completed, 'invalid dispatch interval')
+    accepted = [e for e in events if e['account'] == account and canonical_nt_contract(e['instrument']) == contract
+                and e['order_state'] == 'Accepted'
                 and e['order_action'] == 'Buy' and e['order_type'] == 'Market' and e['quantity'] == 1]
     ids = {e['order_id'] for e in accepted}
     require(len(ids) == 1 and all(ids), 'missing or ambiguous native entry acceptance')
     entry = min(accepted, key=lambda e: e['nt_time'])
-    native = [f for f in fills if f['account'] == account and f['instrument'] == contract
+    require(started <= entry['nt_time'] <= completed + timedelta(seconds=2), 'native acceptance outside dispatch interval')
+    native = [f for f in fills if f['account'] == account and canonical_nt_contract(f['instrument']) == contract
               and f['order_id'] == entry['order_id']]
     require(len(native) == 1 and native[0]['quantity'] == 1 and native[0]['side'] == 'Long',
             'missing, partial, or ambiguous native entry fill')
@@ -117,11 +128,11 @@ def entry_evidence(account, marker, contract, events, fills):
     require(0 <= latency <= MAX_FILL_SECONDS, 'native acceptance-to-fill latency exceeds two seconds')
     price = native[0].get('price')
     require(isinstance(price, (int, float, Decimal)) and not isinstance(price, bool) and math.isfinite(price) and price > 0, 'invalid native entry price')
-    return {'account': account, 'price': float(price), 'order_id': entry['order_id'], 'execution_id': native[0]['execution_id'],
+    return {'account': account, 'identity_basis':'exclusive_account_contract_native_dispatch_window', 'price': float(price), 'order_id': entry['order_id'], 'execution_id': native[0]['execution_id'],
             'execution_row_id': native[0]['id'], 'filled_at': native[0]['nt_time'], 'fill_latency_ms': latency * 1000}
 
 def protective_evidence(entry, contract, events):
-    relevant = [e for e in events if e['account'] == entry['account'] and e['instrument'] == contract]
+    relevant = [e for e in events if e['account'] == entry['account'] and canonical_nt_contract(e['instrument']) == contract]
     require(not any(e['order_state'] == 'Rejected' for e in relevant), 'native order rejection')
     children = [e for e in relevant if e['order_action'] == 'Sell']
     require(all(e['quantity'] == 1 and e.get('order_id') and e.get('oco_id')
@@ -174,18 +185,6 @@ def persist_report(path, report):
     temporary.write_text(json.dumps(report, indent=2, default=str) + '\n')
     temporary.replace(path)
 
-async def cancel_probe_orders(trader, account, contract):
-    # cancel_all_orders is GLOBAL despite its misleading arguments. Never call it.
-    # CrossTrade cancelorders supports both account and instrument scoping:
-    # https://crosstrade.io/docs/webhooks/examples-and-use-cases
-    require(ACCOUNT.fullmatch(account) is not None and re.fullmatch(r'MES \d{2}-\d{2}', contract),
-            'refusing cancellation outside exact numbered simulation MES scope')
-    signal = trader._build_signal(command='cancelorders', account=account, instrument=contract)
-    result = await trader.client.send_webhook(signal, throttle=False)
-    require(isinstance(result,dict) and not result.get('error') and result.get('success') is not False,
-            'scoped cancellation rejected or unreadable')
-    return True
-
 async def exercise(conn, client, trader, cohort, contract, report, output):
     accounts = [r['account'] for r in cohort]
     require(all(ACCOUNT.fullmatch(a) for a in accounts), 'non-simulation account')
@@ -232,6 +231,7 @@ async def exercise(conn, client, trader, cohort, contract, report, output):
                 result = await asyncio.wait_for(trader.place_bracket(account_name=account,
                     instrument_id='MES.v.0', action='Buy', quantity=1, tp_ticks=10, sl_ticks=10, order_id=marker), 15)
                 record['status'] = result.status
+                record['completed_at'] = now()
                 require(not result.error and result.status in {'Sent','Working','Filled'}, 'bracket rejected or outcome unknown')
             except BaseException:
                 failed.set()
@@ -251,12 +251,12 @@ async def exercise(conn, client, trader, cohort, contract, report, output):
         deadline = asyncio.get_running_loop().time() + 20
         last_error = None
         while asyncio.get_running_loop().time() < deadline:
-            events = query(conn, 'SELECT * FROM nt_order_events WHERE id>:id AND account=ANY(:accounts) AND instrument=:contract',
+            events = query(conn, 'SELECT * FROM nt_order_events WHERE id>:id AND account=ANY(:accounts)',
                            {'id': watermark['event_id'], 'accounts': accounts, 'contract': contract})
-            fills = query(conn, 'SELECT * FROM nt_executions WHERE id>:id AND account=ANY(:accounts) AND instrument=:contract',
+            fills = query(conn, 'SELECT * FROM nt_executions WHERE id>:id AND account=ANY(:accounts)',
                           {'id': watermark['fill_id'], 'accounts': accounts, 'contract': contract})
             try:
-                report['entries'] = [entry_evidence(d['account'],d['marker'],contract,events,fills) for d in report['dispatches']]
+                report['entries'] = [entry_evidence(d['account'],d,contract,events,fills) for d in report['dispatches']]
                 report['protective_orders'] = [protective_evidence(e,contract,events) for e in report['entries']]
                 break
             except Refusal as error:
@@ -275,7 +275,9 @@ async def exercise(conn, client, trader, cohort, contract, report, output):
                 # Exact instrument only; never flatten_account or any copier master.
                 try:
                     require(await asyncio.wait_for(trader.flatten_position(account,'MES.v.0'),15), 'position close rejected')
-                    require(await asyncio.wait_for(cancel_probe_orders(trader,account,contract),15), 'order cancellation rejected')
+                    # Do not cancel after closeposition: that cancels the closing
+                    # market order itself. Native OCO teardown + the strict empty
+                    # book check must finish before success; leftovers fail loud.
                 except Exception as error:
                     cleanup_errors.append({'account': account, 'error': str(error)})
         cleanup_tasks = [asyncio.create_task(close(a)) for a in sent]
@@ -317,11 +319,11 @@ async def exercise(conn, client, trader, cohort, contract, report, output):
     require(report['entry_settlement_proven'], 'native entry settlement is not proven; leases remain bounded until expiry')
     deadline = asyncio.get_running_loop().time() + 20
     while True:
-        fills = query(conn, 'SELECT * FROM nt_executions WHERE id>:id AND account=ANY(:accounts) AND instrument=:contract',
+        fills = query(conn, 'SELECT * FROM nt_executions WHERE id>:id AND account=ANY(:accounts)',
                       {'id': watermark['fill_id'], 'accounts': accounts, 'contract': contract})
         round_trips = []
         for account in accounts:
-            native = [f for f in fills if f['account']==account]
+            native = [f for f in fills if f['account']==account and canonical_nt_contract(f['instrument'])==contract]
             longs = [f for f in native if f['side']=='Long' and f['quantity']==1]
             shorts = [f for f in native if f['side']=='Short' and f['quantity']==1]
             if len(native)==2 and len(longs)==len(shorts)==1 and shorts[0]['nt_time']>=longs[0]['nt_time']:
