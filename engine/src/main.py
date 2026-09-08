@@ -1165,6 +1165,7 @@ class RalphEngine:
         params: dict,
         holdout_boundary: Optional[pd.Timestamp] = None,
         regime_id: int = 0,
+        base_result: Optional[dict] = None,
     ) -> dict:
         """
         Run a robust backtest using Noise Injection (Plateau Selection).
@@ -1174,55 +1175,66 @@ class RalphEngine:
         robust (optimizer-objective) score is also computed train-only.
         """
         # 1. Base Run
-        base_result = self.run_backtest(
-            strategy_type, instrument, params, holdout_boundary=holdout_boundary,
-            regime_id=regime_id,
-        )
+        if not (base_result and isinstance(base_result, dict) and "sharpe_ratio" in base_result):
+            base_result = self.run_backtest(
+                strategy_type, instrument, params, holdout_boundary=holdout_boundary,
+                regime_id=regime_id,
+            )
         if not base_result or "sharpe_ratio" not in base_result:
             return base_result
 
         # 2. Jitter Runs
-        jitter_params_up = params.copy()
-        jitter_params_down = params.copy()
+        try:
+            schema = self.optimizer.parameter_schema
+        except AttributeError:
+            schema = strategy_type.get("parameter_schema", {})
 
-        has_jitter = False
-        for k, v in params.items():
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                # Don't jitter categorical/fixed params if defined in schema (simplified check here)
-                if v != 0:
-                    has_jitter = True
-                    if isinstance(v, int):
-                        delta = max(1, int(abs(v) * 0.05))
-                        jitter_params_up[k] = v + delta
-                        jitter_params_down[k] = v - delta
-                    else:
-                        jitter_params_up[k] = v * 1.05
-                        jitter_params_down[k] = v * 0.95
+        # The optimizer space contains the effective per-instrument bounds,
+        # which may differ from the strategy schema.
+        try:
+            from skopt.space import Categorical as _SkCategorical, Real as _SkReal
 
-        if not has_jitter:
+            for dim in (self.optimizer.space or []):
+                name = getattr(dim, "name", None)
+                if name is None or isinstance(dim, _SkCategorical):
+                    continue
+                entry = schema.setdefault(name, {})
+                entry["min"], entry["max"] = dim.low, dim.high
+                if entry.get("type") != "categorical":
+                    entry["type"] = "float" if isinstance(dim, _SkReal) else "int"
+        except AttributeError:
+            pass
+
+        jitter_params_up, jitter_params_down, jittered_keys = self._jitter_params(
+            params, schema
+        )
+
+        if not jittered_keys:
             return base_result
 
-        res_up = self.run_backtest(
-            strategy_type, instrument, jitter_params_up, holdout_boundary=holdout_boundary,
-            regime_id=regime_id,
-        )
-        res_down = self.run_backtest(
-            strategy_type, instrument, jitter_params_down, holdout_boundary=holdout_boundary,
-            regime_id=regime_id,
-        )
+        variant_results = []
+        variants_failed = 0
+        for side, jittered_params in (("up", jitter_params_up), ("down", jitter_params_down)):
+            try:
+                variant = self.run_backtest(
+                    strategy_type, instrument, jittered_params,
+                    holdout_boundary=holdout_boundary,
+                    regime_id=regime_id,
+                )
+                if not variant or "sharpe_ratio" not in variant:
+                    raise ValueError("missing valid sharpe_ratio result")
+                variant_results.append((side, variant, jittered_params))
+            except Exception as exc:
+                variants_failed += 1
+                log.warning("robust_variant_failed", side=side, error=str(exc))
 
         # 3. Average Metrics
         s_base = base_result.get("sharpe_ratio", 0)
-        s_up = res_up.get("sharpe_ratio", 0) if res_up else 0
-        s_down = res_down.get("sharpe_ratio", 0) if res_down else 0
-
-        robust_sharpe = (s_base + s_up + s_down) / 3.0
+        included_results = [base_result] + [variant for _, variant, _ in variant_results]
+        robust_sharpe = sum(res.get("sharpe_ratio", 0) for res in included_results) / len(included_results)
 
         # Also average profit to avoid "stable loser" bias
-        profit_base = base_result.get("net_profit", 0)
-        profit_up = res_up.get("net_profit", 0) if res_up else 0
-        profit_down = res_down.get("net_profit", 0) if res_down else 0
-        robust_profit = (profit_base + profit_up + profit_down) / 3.0
+        robust_profit = sum(res.get("net_profit", 0) for res in included_results) / len(included_results)
 
         # V5.0: Robust V5 Score
         # Evaluate V5 on all 3 jittered results and average
@@ -1255,21 +1267,109 @@ class RalphEngine:
             return 0.0
 
         score_base = get_v5_score(base_result, instrument["id"], params)
-        score_up = get_v5_score(res_up, instrument["id"], jitter_params_up)
-        score_down = get_v5_score(res_down, instrument["id"], jitter_params_down)
+        scores = [score_base]
+        for _, variant, variant_params in variant_results:
+            scores.append(get_v5_score(variant, instrument["id"], variant_params))
 
-        robust_v5_score = (score_base + score_up + score_down) / 3.0
+        robust_v5_score = sum(scores) / len(scores) if variant_results else None
 
         # Update base result
-        base_result["sharpe_ratio"] = robust_sharpe
-        base_result["net_profit"] = robust_profit
         base_result["robustness_penalty_sharpe"] = s_base - robust_sharpe
 
         # Store robust scores for main loop
         base_result["robust_apex_score"] = robust_v5_score
         base_result["robust_v5_score"] = robust_v5_score
+        base_result["robust"] = {
+            "sharpe": robust_sharpe,
+            "net_profit": robust_profit,
+            "v5_score": robust_v5_score,
+            "base_v5_score": score_base,
+            "variants_evaluated": len(variant_results),
+            "variants_failed": variants_failed,
+            "jittered_params": jittered_keys,
+        }
+        if not variant_results:
+            log.warning(
+                "robust_all_variants_failed",
+                variants_failed=variants_failed,
+                jittered_params=jittered_keys,
+            )
 
         return base_result
+
+    def _jitter_params(
+        self, params: dict, schema: dict
+    ) -> tuple[dict, dict, list[str]]:
+        """Create bounded +/-5% parameter variants for robustness testing."""
+        jitter_params_up = params.copy()
+        jitter_params_down = params.copy()
+        jittered_keys = []
+
+        for key, value in params.items():
+            if (
+                key == "contract_size"
+                or value is None
+                or isinstance(value, (bool, str, list, dict))
+                or value == 0
+                or not isinstance(value, (int, float))
+            ):
+                continue
+
+            entry = (schema.get(key, {}) if isinstance(schema, dict) else {}) or {}
+            if entry.get("fixed") is True or entry.get("type") == "categorical":
+                continue
+
+            lower = entry.get("min", entry.get("low"))
+            upper = entry.get("max", entry.get("high"))
+            is_int = isinstance(value, int) and not isinstance(value, bool)
+            if is_int:
+                delta = (
+                    max(1, int(round(abs(value) * 0.05)))
+                    if lower is not None or upper is not None
+                    else max(1, int(abs(value) * 0.05))
+                )
+                up = value + delta
+                down = value - delta
+                if lower is not None:
+                    down = max(down, int(lower))
+                    up = max(up, int(lower))
+                if upper is not None:
+                    up = min(up, int(upper))
+                    down = min(down, int(upper))
+            else:
+                up = value * 1.05
+                down = value * 0.95
+                if lower is not None:
+                    up = max(up, lower)
+                    down = max(down, lower)
+                if upper is not None:
+                    up = min(up, upper)
+                    down = min(down, upper)
+
+            if up == value and down == value:
+                continue
+            jitter_params_up[key] = up
+            jitter_params_down[key] = down
+            jittered_keys.append(key)
+
+        return jitter_params_up, jitter_params_down, jittered_keys
+
+    def _apply_robustness_discount(self, result: dict) -> None:
+        """Apply the declared #1687 plateau discount to the final objective."""
+        robust = result.get("robust") or {}
+        base_v5 = robust.get("base_v5_score") or 0.0
+        if robust.get("variants_evaluated", 0) > 0 and base_v5 > 0:
+            plateau_ratio = min(
+                1.0,
+                max(0.0, (robust.get("v5_score") or 0.0) / base_v5),
+            )
+            result["optimization_score"] *= plateau_ratio
+            result["robustness_discount_applied"] = plateau_ratio
+            if plateau_ratio < 0.5:
+                log.info(
+                    "robust_point_sensitive_candidate",
+                    plateau_ratio=round(plateau_ratio, 3),
+                )
 
     @staticmethod
     def _align_signals_to_index(signals, index, base_timeframe=None, return_offset=False):
@@ -2585,6 +2685,7 @@ class RalphEngine:
                             result = self.run_robust_backtest(
                                 strategy_type, instrument, params,
                                 holdout_boundary=holdout_boundary, regime_id=regime_id,
+                                base_result=result,
                             )
                             if not result or "sharpe_ratio" not in result:
                                 # V3.4.3 FIX: Save failed robust run
@@ -2672,6 +2773,7 @@ class RalphEngine:
                         result = self.run_robust_backtest(
                             strategy_type, instrument, params,
                             holdout_boundary=holdout_boundary, regime_id=regime_id,
+                            base_result=result,
                         )
                         if not result or "sharpe_ratio" not in result:
                             # V3.4.3 FIX: Save failed run
@@ -2884,6 +2986,9 @@ class RalphEngine:
                             dsr_conf = 0.0
                         result["dsr_confidence"] = dsr_conf
                         result["optimization_score"] *= dsr_conf
+
+                        # #1687: declared robustness rule — plateau discount on the final objective.
+                        self._apply_robustness_discount(result)
 
                         result["phase_weights"] = None  # No longer used in V5
 

@@ -458,7 +458,7 @@ def test_robust_backtest_preserves_base_metadata_and_forwards_configured_capital
     assert v5_calls[0][2]["evaluated_session_labels"] == labels
 
 
-def test_robust_backtest_scales_each_jittered_contract_and_retains_calendar(monkeypatch):
+def test_robust_backtest_keeps_contract_fixed_and_retains_calendar(monkeypatch):
     eng = _engine(_make_1m(10), ralph_apex_account_size=75_000)
     base_trades = pd.DataFrame([
         {"CloseTime": "2026-01-05T20:00:00Z", "Profit": 100.0},
@@ -502,12 +502,14 @@ def test_robust_backtest_scales_each_jittered_contract_and_retains_calendar(monk
         },
     )
 
+    # #1687: contract_size is a fixed position-sizing param — it must NOT be
+    # jittered; every variant scales trades by the same 2.0 contracts.
     assert [call[2]["base_contracts"] for call in v5_calls] == pytest.approx(
-        [2.0, 2.1, 1.9]
+        [2.0, 2.0, 2.0]
     )
     np.testing.assert_allclose(
         [call[0]["Profit"].to_numpy() for call in v5_calls],
-        [[200.0, -100.0], [210.0, -105.0], [190.0, -95.0]],
+        [[200.0, -100.0], [200.0, -100.0], [200.0, -100.0]],
     )
     assert all(
         call[2]["evaluated_session_labels"] == labels for call in v5_calls
