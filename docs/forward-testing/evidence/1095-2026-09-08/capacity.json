@@ -1,1 +1,34 @@
-{"kind" : "observed_capacity_lower_bound", "window_start" : "2026-09-08T13:30:00Z", "window_end" : "2026-09-08T16:27:42.725409+00:00", "enabled_numbered_sim_bench_accounts" : 90, "total_native_fills" : 229, "distinct_accounts" : 54, "peak_bucket" : {"bucket":"2026-09-08T14:12:00+00:00","seats":12,"fills":14}, "peak_accounts" : ["SimRalph-101", "SimRalph-15", "SimRalph-20", "SimRalph-27", "SimRalph-28", "SimRalph-32", "SimRalph-33", "SimRalph-36", "SimRalph-37", "SimRalph-43", "SimRalph-45", "SimRalph-73"], "native_delivery_p95_ms" : 73.6412, "negative_delivery_lags" : 0, "scope" : "observed workload only; not a fleet ceiling or scale authorization"}
+{
+  "kind": "observed_capacity_lower_bound",
+  "window_start": "2026-09-08T13:30:00Z",
+  "window_end": "2026-09-08T16:27:42.725409+00:00",
+  "enabled_numbered_sim_bench_accounts": 90,
+  "total_native_fills": 229,
+  "distinct_accounts": 54,
+  "peak_bucket": {
+    "bucket": "2026-09-08T14:12:00+00:00",
+    "seats": 12,
+    "fills": 14
+  },
+  "peak_accounts": [
+    "SimRalph-101",
+    "SimRalph-15",
+    "SimRalph-20",
+    "SimRalph-27",
+    "SimRalph-28",
+    "SimRalph-32",
+    "SimRalph-33",
+    "SimRalph-36",
+    "SimRalph-37",
+    "SimRalph-43",
+    "SimRalph-45",
+    "SimRalph-73"
+  ],
+  "native_delivery_p95_ms": 73.6412,
+  "negative_delivery_lags": 0,
+  "scope": "observed workload only; not a fleet ceiling or scale authorization",
+  "classification_filter": [
+    "matched_order",
+    "matched_position"
+  ]
+}

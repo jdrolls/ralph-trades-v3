@@ -9,7 +9,7 @@ WITH active AS (
  SELECT ne.*, date_bin(interval '4 minutes',ne.nt_time,timestamptz '2000-01-01') bucket
  FROM nt_executions ne JOIN active a USING(account)
  WHERE ne.nt_time BETWEEN '2026-09-08 13:30:00+00' AND '2026-09-08 16:27:42.725409+00'
-   AND COALESCE(ne.classification,'') NOT IN ('pre_session_test','synthetic','test_fill','plumbing')
+   AND ne.classification IN ('matched_order','matched_position')
 ), buckets AS (
  SELECT bucket,count(DISTINCT account) seats,count(*) fills FROM fills GROUP BY bucket
 ), peak AS (SELECT * FROM buckets ORDER BY seats DESC,bucket LIMIT 1)

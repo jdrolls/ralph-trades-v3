@@ -1,0 +1,76 @@
+{
+  "captured_at": "2026-09-08T17:06:04.094162+00:00",
+  "seats": [
+    {
+      "id": 1072,
+      "role": "bench",
+      "is_enabled": true,
+      "executor_revision": "stable",
+      "sim_account_id": 115,
+      "open_position": false
+    },
+    {
+      "id": 1257,
+      "role": "bench",
+      "is_enabled": true,
+      "executor_revision": "stable",
+      "sim_account_id": 62,
+      "open_position": false
+    }
+  ],
+  "global_canary_count": 0,
+  "enabled_strategies": 129,
+  "enabled_bench_strategies": 90,
+  "activation_modes": [
+    {
+      "mode": "catalog_report_only",
+      "stage": 1,
+      "enabled": true
+    },
+    {
+      "mode": "controller_observe_only",
+      "stage": 2,
+      "enabled": true
+    },
+    {
+      "mode": "controller_bounded_write",
+      "stage": 3,
+      "enabled": false
+    },
+    {
+      "mode": "controller_full_campaign",
+      "stage": 4,
+      "enabled": false
+    },
+    {
+      "mode": "remediation_judge_observe_only",
+      "stage": 5,
+      "enabled": false
+    },
+    {
+      "mode": "auto_file",
+      "stage": 6,
+      "enabled": false
+    },
+    {
+      "mode": "auto_patch_draft_pr",
+      "stage": 7,
+      "enabled": false
+    },
+    {
+      "mode": "auto_merge_classifier_infra",
+      "stage": 8,
+      "enabled": false
+    },
+    {
+      "mode": "auto_merge_sim_canary_executor",
+      "stage": 9,
+      "enabled": false
+    },
+    {
+      "mode": "full_automatic_rollout",
+      "stage": 10,
+      "enabled": false
+    }
+  ]
+}

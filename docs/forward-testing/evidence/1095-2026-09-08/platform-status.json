@@ -1,0 +1,185 @@
+{
+  "captured_at": "2026-09-08T17:00:16.678Z",
+  "catalog": {
+    "snapshot_hash": "sha256:e5ae08a13597eeb650832068c153bd24d7b147a7e5103d9207e29b553150252c",
+    "baseline": 136,
+    "current": 990,
+    "delta": 854,
+    "unique_keys": 990,
+    "exact_targets": 1485,
+    "certified_unique_keys": 4,
+    "catalog_certified_count": 4,
+    "completion_percentage": 0.40404040404040403,
+    "candidate_backed_keys": 429,
+    "candidate_backed_certified_keys": 4,
+    "candidate_backed_completion_percentage": 0.9324009324009324
+  },
+  "completion": {
+    "claimable": false,
+    "candidate_backed_keys": 429,
+    "certified_candidate_backed_keys": 4,
+    "externally_blocked_keys": 126,
+    "unresolved_keys": 299
+  },
+  "checks": [
+    {
+      "id": "producer_freshness_max_age_26h",
+      "blocking": true,
+      "ok": true,
+      "evidence": {
+        "producers": [
+          {
+            "plan_id": "50",
+            "producer": "archetype_verifier",
+            "observed_at": "2026-09-08T00:04:28.000Z",
+            "is_fresh": true,
+            "blockers": []
+          },
+          {
+            "plan_id": "50",
+            "producer": "catalog",
+            "observed_at": "2026-09-08T00:04:28.000Z",
+            "is_fresh": true,
+            "blockers": []
+          },
+          {
+            "plan_id": "50",
+            "producer": "seat_evidence",
+            "observed_at": "2026-09-08T00:04:28.000Z",
+            "is_fresh": true,
+            "blockers": []
+          }
+        ],
+        "max_age_hours": 26
+      }
+    },
+    {
+      "id": "campaign_reverse_check_producer_fresh",
+      "blocking": true,
+      "ok": true,
+      "evidence": {
+        "receipt_id": "43",
+        "run_at": "Tue Sep 08 2026 16:52:15 GMT+0000 (Coordinated Universal Time)",
+        "producer_status": "degraded",
+        "check_count": 9,
+        "age_hours": 0.1,
+        "max_age_hours": 26,
+        "reason": "ok"
+      }
+    },
+    {
+      "id": "controller_exactly_one_plan_per_mountain_cycle",
+      "blocking": true,
+      "ok": true,
+      "evidence": {
+        "cycle_runs": {
+          "2026-09-07": 1,
+          "2026-09-04": 1,
+          "2026-09-03": 1,
+          "2026-09-02": 1,
+          "2026-09-01": 1,
+          "2026-08-31": 1,
+          "2026-08-28": 1,
+          "2026-08-27": 1,
+          "2026-08-26": 1,
+          "2026-08-25": 1,
+          "2026-08-24": 1,
+          "2026-08-21": 1,
+          "2026-08-20": 1
+        },
+        "duplicate_cycle": false,
+        "weekend_observe_plan_ids": [
+          49,
+          48,
+          42,
+          41,
+          40,
+          34,
+          33
+        ],
+        "invalid_cycle_plan_ids": []
+      }
+    },
+    {
+      "id": "ledger_counters_zero",
+      "blocking": true,
+      "ok": true,
+      "evidence": {
+        "counters": {
+          "duplicate_bench_winners": "0",
+          "bench_multi_occupancy": "0",
+          "duplicate_live_winners": "0",
+          "live_multi_occupancy": "0",
+          "bench_without_live": "0",
+          "live_without_bench": "0",
+          "ledger_divergence": "0"
+        },
+        "total": 0
+      }
+    },
+    {
+      "id": "planned_applied_agreement",
+      "blocking": true,
+      "ok": true,
+      "evidence": {
+        "plan_id": "50",
+        "mode": "observe",
+        "planned_count": 2,
+        "expected_applied_count": 0,
+        "applied_count": 0,
+        "valid_counts": true
+      }
+    },
+    {
+      "id": "certified_numerator_reconciles_with_catalog",
+      "blocking": true,
+      "ok": true,
+      "evidence": {
+        "projected_certified_keys": 4,
+        "catalog_certified_keys": 4,
+        "only_in_projection": [],
+        "only_in_catalog": [],
+        "reason": "ok"
+      }
+    }
+  ],
+  "remaining": [
+    {
+      "id": "simultaneous_safe_capacity_required",
+      "evidence": {
+        "safe_capacity_ceiling": 0,
+        "measured_at": null,
+        "reason": "ceiling_unmeasured",
+        "evidence_fresh": false,
+        "max_age_hours": 26
+      }
+    },
+    {
+      "id": "safe_capacity_ceiling_exceeded",
+      "evidence": {
+        "active_bench_accounts": 160,
+        "occupied_active_bench_seats": 90,
+        "demand_basis": "enabled_bench_seats",
+        "safe_capacity_ceiling": null,
+        "measured_at": null,
+        "reason": "ceiling_unmeasured",
+        "evidence_fresh": false,
+        "max_age_hours": 26
+      }
+    },
+    {
+      "id": "activation_reversibility_drill_proven",
+      "evidence": {
+        "reason": "drill_canary_execution_unproven",
+        "present": true,
+        "outcome": "passed",
+        "finished_at": "2026-08-09 14:39:47.911836+00",
+        "age_days": 30.097554895833333,
+        "proven_stage": 3,
+        "armed_stage": 2,
+        "max_age_days": 90
+      }
+    }
+  ],
+  "armed_stage": 2
+}
