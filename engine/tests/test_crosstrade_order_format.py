@@ -20,6 +20,7 @@ import sys as _sys
 from contextlib import ExitStack
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
 
 import pytest
 
@@ -52,10 +53,18 @@ def test_place_bracket_includes_protocol_safe_caller_marker_only_when_provided()
 
 
 # ── A. place_limit_bracket — marketable-limit pricing + delegation ────────────────────────────
+class _NoopGate:
+    def acquire(self):
+        return SimpleNamespace(dispatch_id="test-dispatch")
+
+    def finish(self, admission, outcome):
+        return True
+
+
 def _trader():
     client = MagicMock()
     client.auth.secret_key = "SEKRIT"
-    return CrossTradeTrader(client)
+    return CrossTradeTrader(client, _NoopGate())
 
 
 def test_flatten_account_strict_degraded_positions_fails_closed_without_close_signals():

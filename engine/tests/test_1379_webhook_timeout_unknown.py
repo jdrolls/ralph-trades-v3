@@ -39,6 +39,14 @@ def _client():
     return CrossTradeClient(SimpleNamespace(webhook_url="https://example.invalid/webhook", secret_key="key"))
 
 
+class _NoopGate:
+    def acquire(self):
+        return SimpleNamespace(dispatch_id="test-dispatch")
+
+    def finish(self, admission, outcome):
+        return True
+
+
 @pytest.mark.asyncio
 async def test_send_webhook_timeout_is_unknown_and_generic_error_is_diagnosable(monkeypatch):
     monkeypatch.setattr(config_module, "get_settings", lambda: _settings())
@@ -60,19 +68,119 @@ async def test_send_webhook_timeout_is_unknown_and_generic_error_is_diagnosable(
 
 
 @pytest.mark.asyncio
-async def test_place_bracket_timeout_is_unknown_and_other_error_is_rejected():
+async def test_place_bracket_timeout_and_transport_error_are_unknown():
     client = SimpleNamespace(
         auth=SimpleNamespace(secret_key="key"),
         send_webhook=AsyncMock(side_effect=CrossTradeTimeoutError("ReadTimeout")),
     )
-    trader = CrossTradeTrader(client)
+    trader = CrossTradeTrader(client, _NoopGate())
     unknown = await trader.place_bracket("acct", "NQ.v.0", "Buy", 1)
     assert unknown.status == "Unknown"
     assert unknown.status != "Rejected"
 
     client.send_webhook.side_effect = ValueError("bad request")
-    rejected = await trader.place_bracket("acct", "NQ.v.0", "Buy", 1)
-    assert rejected.status == "Rejected"
+    unknown_error = await trader.place_bracket("acct", "NQ.v.0", "Buy", 1)
+    assert unknown_error.status == "Unknown"
+
+
+class _AdmissionGate:
+    def __init__(self, *, denied=False):
+        self.denied = denied
+        self.acquired = 0
+        self.finished = []
+
+    def acquire(self):
+        self.acquired += 1
+        if self.denied:
+            from src.live.maintenance_admission import MaintenanceAdmissionDenied
+            raise MaintenanceAdmissionDenied("nt-windows")
+        return SimpleNamespace(dispatch_id="dispatch-1")
+
+    def finish(self, admission, outcome):
+        self.finished.append((admission.dispatch_id, outcome))
+        return True
+
+
+@pytest.mark.asyncio
+async def test_direct_entry_methods_admit_and_finish_only_authoritative_results():
+    client = SimpleNamespace(
+        auth=SimpleNamespace(secret_key="key"),
+        send_webhook=AsyncMock(return_value={"ok": True}),
+    )
+    gate = _AdmissionGate()
+    trader = CrossTradeTrader(client, gate)
+
+    bracket = await trader.place_bracket("acct", "NQ.v.0", "Buy", 1)
+    limit = await trader.place_limit_bracket(
+        "acct", "NQ.v.0", "Buy", 1, entry_price=100.0, tick_size=0.25,
+    )
+    order = await trader.place_order("acct", "NQ.v.0", "Buy")
+    assert [r.status for r in (bracket, limit, order)] == ["Sent", "Sent", "Sent"]
+    assert gate.acquired == 3
+    assert gate.finished == [], "webhook acceptance is not terminal broker evidence"
+
+    client.send_webhook.side_effect = ValueError("transport disconnected")
+    unknown = await trader.place_order("acct", "NQ.v.0", "Buy")
+    assert unknown.status == "Unknown"
+    assert len(gate.finished) == 0, "transport uncertainty must remain open"
+
+
+@pytest.mark.asyncio
+async def test_direct_entry_denial_suppresses_webhook_and_exit_path_is_ungated():
+    client = SimpleNamespace(
+        auth=SimpleNamespace(secret_key="key"),
+        send_webhook=AsyncMock(return_value={"ok": True}),
+        get_positions=AsyncMock(return_value=[{
+            "account": "acct", "instrument": "NQ 09-26", "marketPosition": "Long",
+            "quantity": 1, "averagePrice": 100.0, "unrealizedProfitLoss": 0.0,
+        }]),
+    )
+    gate = _AdmissionGate(denied=True)
+    trader = CrossTradeTrader(client, gate)
+    from src.live.maintenance_admission import MaintenanceAdmissionDenied
+
+    with pytest.raises(MaintenanceAdmissionDenied):
+        await trader.place_bracket("acct", "NQ.v.0", "Buy", 1)
+    assert client.send_webhook.await_count == 0
+
+    with pytest.raises(TypeError):
+        await trader.place_order("acct", "NQ.v.0", "Buy", admit_entry=False)
+
+    # place_order is also the typed emergency/protective path; it remains
+    # position-bound and emits a reduce-only order after fresh validation.
+    exit_result = await trader.place_exit_order("acct", "NQ.v.0", "Sell")
+    assert exit_result.status == "Sent"
+    assert client.send_webhook.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_real_executor_dispatcher_suppresses_webhook_on_default_gate_denial():
+    executor = _unknown_executor()
+    strategy = _strategy()
+    client = SimpleNamespace(
+        auth=SimpleNamespace(secret_key="key"),
+        send_webhook=AsyncMock(return_value={"ok": True}),
+    )
+    from src.crosstrade.trading import CrossTradeTrader
+    executor.ct_trader = CrossTradeTrader(client, _AdmissionGate(denied=True))
+    executor._execute_crosstrade = StrategyExecutor._execute_crosstrade.__get__(executor)
+
+    await executor._send_order_now(strategy, {"action": "Buy", "reason": "hold-test"})
+
+    assert client.send_webhook.await_count == 0
+    assert executor._record_order.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_default_constructor_cannot_dispatch_without_admission_config():
+    client = SimpleNamespace(
+        auth=SimpleNamespace(secret_key="key"),
+        send_webhook=AsyncMock(return_value={"ok": True}),
+    )
+    trader = CrossTradeTrader(client)
+    with pytest.raises(RuntimeError, match="entry admission unavailable"):
+        await trader.place_order("acct", "NQ.v.0", "Buy")
+    assert client.send_webhook.await_count == 0
 
 
 def _bar(price=100.0):
@@ -102,6 +210,8 @@ def _unknown_executor():
     executor._daily_rejection_date = None
     executor._sl_reject_tasks = set()
     executor._pending_orders = []
+    executor._entry_admission_gate = _AdmissionGate()
+    executor._quarantine_unconfirmed_entry = MagicMock(return_value=True)
     return executor
 
 
@@ -120,6 +230,8 @@ def _strategy():
         entries_today=0,
         winner_name="webhook-timeout-test",
         follower_accounts=[],
+        orphan_quarantined_at=None,
+        broker_account_name="acct",
     )
 
 

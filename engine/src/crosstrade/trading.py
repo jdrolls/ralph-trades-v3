@@ -14,6 +14,7 @@ Key difference from Tradovate:
 - Instrument format: "MES 06-26" (NinjaTrader month-year format)
 """
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -22,6 +23,7 @@ from typing import Callable, Literal, Optional
 from src.crosstrade.client import CrossTradeClient, CrossTradeTimeoutError
 
 log = logging.getLogger(__name__)
+_DEFAULT_ENTRY_GATE = object()
 
 # NinjaTrader front-month resolution: month code to 2-digit month
 _MONTH_CODES = {
@@ -205,8 +207,23 @@ class CrossTradeTrader:
     REST API: JSON for querying positions, orders, accounts.
     """
 
-    def __init__(self, client: CrossTradeClient):
+    def __init__(self, client: CrossTradeClient, entry_admission_gate=_DEFAULT_ENTRY_GATE):
         self.client = client
+        if entry_admission_gate is _DEFAULT_ENTRY_GATE:
+            from src.live.maintenance_admission import EntryAdmissionGate
+            entry_admission_gate = EntryAdmissionGate()
+        if entry_admission_gate is None:
+            raise ValueError("entry_admission_gate is required; use a typed exit method for exits")
+        self._entry_admission_gate = entry_admission_gate
+
+    async def _acquire_entry(self, enabled: bool):
+        if not enabled or self._entry_admission_gate is None:
+            return None
+        return await asyncio.to_thread(self._entry_admission_gate.acquire)
+
+    async def _finish_entry(self, admission, outcome: str) -> None:
+        if admission is not None:
+            await asyncio.to_thread(self._entry_admission_gate.finish, admission, outcome)
 
     def _instrument_for_nt(self, instrument_id: str) -> str:
         """Convert a Ralph instrument ID to a NinjaTrader contract string."""
@@ -277,25 +294,29 @@ class CrossTradeTrader:
         )
         log.debug("webhook_signal: %s", signal[:120])
 
+        admission = await self._acquire_entry(True)
         try:
             result = await self.client.send_webhook(signal)
             # Check for CrossTrade error response
             if isinstance(result, dict) and result.get("error"):
                 error_msg = result["error"]
                 log.error("bracket_order_error: %s", error_msg)
-                return BracketOrderResult(
+                response = BracketOrderResult(
                     entry_order_id=0, tp_order_id=0, sl_order_id=0,
                     status="Rejected", error=error_msg,
                 )
+                await self._finish_entry(admission, "rejected")
+                return response
 
             log.info(
                 "bracket_order_sent: account=%s instrument=%s action=%s qty=%d response=%s",
                 account_name, instrument, action, quantity, str(result)[:200],
             )
-            return BracketOrderResult(
+            response = BracketOrderResult(
                 entry_order_id=0, tp_order_id=0, sl_order_id=0,
                 status="Sent",
             )
+            return response
         except CrossTradeTimeoutError as e:
             log.critical(
                 "bracket_order_outcome_unknown: account=%s instrument=%s action=%s qty=%d error=%s",
@@ -306,10 +327,12 @@ class CrossTradeTrader:
                 status="Unknown", error=str(e),
             )
         except Exception as e:
-            log.error("bracket_order_failed: error=%s", str(e))
+            # A transport exception cannot prove that NT rejected the request.
+            # Leave the durable admission open for trusted reconciliation.
+            log.error("bracket_order_outcome_unknown: error=%s", str(e))
             return BracketOrderResult(
                 entry_order_id=0, tp_order_id=0, sl_order_id=0,
-                status="Rejected", error=str(e),
+                status="Unknown", error=str(e),
             )
 
     async def place_limit_bracket(
@@ -373,7 +396,7 @@ class CrossTradeTrader:
             entry_price=limit_price,
         )
 
-    async def place_order(
+    async def _place_order(
         self,
         account_name: str,
         instrument_id: str,
@@ -381,6 +404,7 @@ class CrossTradeTrader:
         order_type: str = "MARKET",
         quantity: int = 1,
         price: Optional[float] = None,
+        admit_entry: bool = True,
     ) -> OrderResult:
         """Place a single order (no bracket) via CrossTrade webhook."""
         instrument = self._instrument_for_nt(instrument_id)
@@ -394,7 +418,6 @@ class CrossTradeTrader:
             "order_type": order_type.lower(),
             "tif": "day",
         }
-
         if price is not None:
             if order_type.upper() == "LIMIT":
                 signal_params["limit_price"] = price
@@ -408,11 +431,15 @@ class CrossTradeTrader:
             account_name, instrument, action, order_type, quantity,
         )
 
+        admission = await self._acquire_entry(admit_entry)
         try:
             result = await self.client.send_webhook(signal)
             if isinstance(result, dict) and result.get("error"):
-                return OrderResult(order_id=0, status="Rejected", error=result["error"])
-            return OrderResult(order_id=0, status="Sent")
+                response = OrderResult(order_id=0, status="Rejected", error=result["error"])
+                await self._finish_entry(admission, "rejected")
+                return response
+            response = OrderResult(order_id=0, status="Sent")
+            return response
         except CrossTradeTimeoutError as e:
             log.critical(
                 "order_outcome_unknown: account=%s instrument=%s action=%s qty=%d error=%s",
@@ -420,8 +447,60 @@ class CrossTradeTrader:
             )
             return OrderResult(order_id=0, status="Unknown", error=str(e))
         except Exception as e:
-            log.error("order_placement_failed: error=%s", str(e))
-            return OrderResult(order_id=0, status="Rejected", error=str(e))
+            # Rejected is reserved for an authoritative provider response;
+            # exceptions remain unresolved until reconciliation.
+            log.error("order_outcome_unknown: error=%s", str(e))
+            return OrderResult(order_id=0, status="Unknown", error=str(e))
+
+    async def place_order(
+        self,
+        account_name: str,
+        instrument_id: str,
+        action: Literal["Buy", "Sell"],
+        order_type: str = "MARKET",
+        quantity: int = 1,
+        price: Optional[float] = None,
+    ) -> OrderResult:
+        """Place a new entry order; durable admission is mandatory."""
+        return await self._place_order(
+            account_name=account_name,
+            instrument_id=instrument_id,
+            action=action,
+            order_type=order_type,
+            quantity=quantity,
+            price=price,
+            admit_entry=True,
+        )
+
+    async def place_exit_order(
+        self,
+        account_name: str,
+        instrument_id: str,
+        action: Literal["Buy", "Sell"],
+        order_type: str = "MARKET",
+        quantity: int = 1,
+        price: Optional[float] = None,
+    ) -> OrderResult:
+        """Place a position-bound reduce-only order outside entry admission."""
+        try:
+            positions = await self.get_positions(account_name=account_name, raise_on_degraded=True)
+        except Exception as exc:
+            return OrderResult(order_id=0, status="Unknown", error=f"position validation failed: {exc}")
+        instrument = self._instrument_for_nt(instrument_id)
+        matching = [p for p in positions if p.instrument == instrument]
+        if len(matching) != 1 or matching[0].net_pos == 0:
+            return OrderResult(order_id=0, status="Rejected", error="no unique live position to reduce")
+        position = matching[0].net_pos
+        expected_action = "Sell" if position > 0 else "Buy"
+        if action != expected_action or quantity <= 0 or quantity > abs(position):
+            return OrderResult(order_id=0, status="Rejected", error="reduction is not bound to current position")
+        # CrossTrade documents CLOSEPOSITION, but does not document a
+        # reduce_only flag on PLACE.  Use the native full-close command only;
+        # this cannot reverse if the position changes between the read and send.
+        if quantity != abs(position):
+            return OrderResult(order_id=0, status="Rejected", error="only full position close is supported")
+        closed = await self.flatten_position(account_name, instrument_id)
+        return OrderResult(order_id=0, status="Sent" if closed else "Rejected")
 
     async def flatten_position(self, account_name: str, instrument_id: str) -> bool:
         """Close all positions for an instrument."""

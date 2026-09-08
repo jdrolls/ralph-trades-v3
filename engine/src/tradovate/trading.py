@@ -116,7 +116,9 @@ class TradovateTrader:
 
         except Exception as e:
             log.error("order_placement_failed: error=%s action=%s", str(e), action)
-            return OrderResult(order_id=0, status="Rejected", error=str(e))
+            # An exception means the provider outcome is unresolved; a
+            # rejection requires an authoritative response body/status.
+            return OrderResult(order_id=0, status="Unknown", error=str(e))
 
     async def place_bracket(
         self,
@@ -215,7 +217,7 @@ class TradovateTrader:
                 entry_order_id=0,
                 tp_order_id=0,
                 sl_order_id=0,
-                status="Rejected",
+                status="Unknown",
                 error=str(e),
             )
 
