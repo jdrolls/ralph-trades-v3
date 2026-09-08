@@ -1,0 +1,76 @@
+import pathlib
+import sys
+from itertools import repeat
+from types import SimpleNamespace
+import time
+
+import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "ninjatrader-console"))
+from nt_recovery_drill import assert_reacquisition_refused, wait_for_human_takeover
+from nt_ui_lease import HUMAN_OWNED, LeaseError
+import nt_recovery_drill
+
+
+class FakeLease:
+    def __init__(self, states):
+        self.states = iter(states)
+
+    def status(self):
+        return next(self.states)
+
+
+
+class RefusingRecorder:
+    def session(self, *_args, **_kwargs):
+        class Session:
+            def __enter__(self):
+                raise LeaseError("human owned")
+            def __exit__(self, *_args):
+                return False
+        return Session()
+
+
+def test_wait_requires_persisted_human_state():
+    lease = FakeLease([{"state": "AGENT_OWNED"}, {"state": HUMAN_OWNED}, {"state": HUMAN_OWNED}])
+    assert wait_for_human_takeover(lease, 1, sleep=lambda _: None)["state"] == HUMAN_OWNED
+
+
+def test_wait_times_out_without_human_state():
+    lease = FakeLease(repeat({"state": "AGENT_OWNED"}))
+    with pytest.raises(LeaseError, match="timed out"):
+        wait_for_human_takeover(lease, 1, sleep=lambda _: None)
+
+
+def test_reacquisition_is_required_to_fail():
+    assert_reacquisition_refused(RefusingRecorder(), "incident", "retry")
+
+
+def test_capture_is_continuous_and_liveness_tracks_capture_thread(tmp_path, monkeypatch):
+    class Image:
+        def save(self, path, format=None):
+            pathlib.Path(path).write_bytes(b"real-frame")
+    class Window:
+        def is_visible(self): return True
+        def window_text(self): return "NinjaTrader Control Center"
+        def descendants(self): return []
+    monkeypatch.setattr(nt_recovery_drill, "ImageGrab", SimpleNamespace(grab=lambda **_: Image()))
+    monkeypatch.setitem(sys.modules, "pywinauto", SimpleNamespace(Desktop=lambda backend: SimpleNamespace(windows=lambda: [Window()])))
+    handle = nt_recovery_drill.ScreenshotCapture(interval=.1).start(tmp_path / "capture.capture")
+    time.sleep(.18)
+    assert handle.is_alive() and len(handle.frames) >= 2
+    handle.stop()
+    assert not handle.is_alive()
+
+
+def test_capture_fails_closed_on_raw_sensitive_ui_text(tmp_path, monkeypatch):
+    class Image:
+        def save(self, path, format=None): pathlib.Path(path).write_bytes(b"real-frame")
+    class Window:
+        def is_visible(self): return True
+        def window_text(self): return "password: leaked"
+        def descendants(self): return []
+    monkeypatch.setattr(nt_recovery_drill, "ImageGrab", SimpleNamespace(grab=lambda **_: Image()))
+    monkeypatch.setitem(sys.modules, "pywinauto", SimpleNamespace(Desktop=lambda backend: SimpleNamespace(windows=lambda: [Window()])))
+    with pytest.raises(Exception, match="desktop screenshot capture failed"):
+        nt_recovery_drill.ScreenshotCapture(interval=.1).start(tmp_path / "capture.capture")
