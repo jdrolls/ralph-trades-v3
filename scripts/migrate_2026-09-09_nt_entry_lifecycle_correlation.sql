@@ -73,10 +73,29 @@ CREATE OR REPLACE FUNCTION public.nt_record_entry_lifecycle_receipt(
   p_observed_at timestamptz, p_payload jsonb
 ) RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE rid uuid;
+DECLARE admission_host text;
 BEGIN
   PERFORM public.nt_require_role('ralph_nt_evidence_reconciler');
-  PERFORM public.nt_host_lock((SELECT host FROM public.nt_entry_admissions WHERE dispatch_id = p_dispatch_id));
-  IF p_payload IS NULL OR jsonb_typeof(p_payload) <> 'object'
+  SELECT host INTO admission_host FROM public.nt_entry_admissions WHERE dispatch_id = p_dispatch_id;
+  IF admission_host IS NULL THEN
+    RAISE EXCEPTION 'admission does not exist' USING ERRCODE = '22023';
+  END IF;
+  PERFORM public.nt_host_lock(admission_host);
+  IF p_account IS NULL OR p_account = '' OR p_custom_order_id IS NULL OR p_custom_order_id = ''
+     OR p_native_order_id IS NULL OR p_native_order_id = '' OR p_native_order_id = p_custom_order_id
+     OR p_contract IS NULL OR p_contract = '' OR p_action IS NULL OR p_action NOT IN ('Buy', 'Sell')
+     OR p_quantity IS NULL OR p_quantity <= 0 OR p_payload IS NULL OR jsonb_typeof(p_payload) <> 'object'
+     OR p_payload->>'success' <> 'true' OR p_payload->>'account' IS DISTINCT FROM p_account
+     OR p_payload->>'originalOrderId' IS DISTINCT FROM p_custom_order_id
+     OR p_payload->>'orderId' IS DISTINCT FROM p_native_order_id
+     OR jsonb_typeof(p_payload->'events') <> 'array'
+     OR jsonb_array_length(p_payload->'events') = 0
+     OR (p_payload->'events'->-1)->>'account' IS DISTINCT FROM p_account
+     OR (p_payload->'events'->-1)->>'originalOrderId' IS DISTINCT FROM p_custom_order_id
+     OR (p_payload->'events'->-1)->>'orderId' IS DISTINCT FROM p_native_order_id
+     OR (p_payload->'events'->-1)->>'instrument' IS DISTINCT FROM p_contract
+     OR (p_payload->'events'->-1)->>'orderAction' IS DISTINCT FROM p_action
+     OR (p_payload->'events'->-1)->>'quantity' IS DISTINCT FROM p_quantity::text
      OR p_terminal_state NOT IN ('Filled', 'Cancelled', 'Canceled', 'Rejected', 'Expired')
      OR p_observed_at IS NULL OR p_observed_at > clock_timestamp()
      OR p_observed_at < clock_timestamp() - interval '10 seconds' THEN

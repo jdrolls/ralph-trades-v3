@@ -13,6 +13,7 @@ import os
 import sys
 
 import psycopg2
+from psycopg2.extras import Json
 
 from src.crosstrade.auth import CrossTradeAuth
 from src.crosstrade.client import CrossTradeClient
@@ -58,7 +59,7 @@ def main() -> int:
                 (receipt.dispatch_id, receipt.account, receipt.custom_order_id,
                  receipt.native_order_id, receipt.canonical_contract, receipt.action,
                  receipt.quantity, receipt.terminal_state, receipt.observed_at,
-                 payload),
+                 Json(payload)),
             )
             receipt_id = cur.fetchone()[0]
         db.commit()

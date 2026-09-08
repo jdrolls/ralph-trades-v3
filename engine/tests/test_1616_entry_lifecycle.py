@@ -12,15 +12,15 @@ def _context():
 def _payload(**event):
     return {
         "success": True, "account": "Sim-1", "originalOrderId": "ralph-marker-1",
-        "orderId": "native-7", "events": [{"source": "order_update", "state": "Filled",
-            "orderId": "native-7", "instrument": "ES 09-26", "action": "buy",
+        "orderId": "native-7", "events": [{"source": "order_update", "orderState": "Filled", "account": "Sim-1",
+            "originalOrderId": "ralph-marker-1", "orderId": "native-7", "instrument": "ES 09-26", "orderAction": "buy",
             "quantity": 2, **event}],
     }
 
 
 def test_api_received_and_sent_are_unresolved():
     payload = {"success": True, "account": "Sim-1", "originalOrderId": "ralph-marker-1",
-               "events": [{"source": "api_received", "state": "Sent"}]}
+               "events": [{"source": "api_received", "orderState": "Sent"}]}
     with pytest.raises(LifecycleUnresolved):
         verify_lifecycle(_context(), payload)
 
@@ -33,7 +33,7 @@ def test_terminal_event_is_typed_and_digest_bound():
 
 
 @pytest.mark.parametrize("field,value", [("account", "Other"), ("instrument", "NQ 09-26"),
-                                          ("action", "sell"), ("quantity", 1)])
+                                          ("orderAction", "sell"), ("quantity", 1)])
 def test_terminal_context_mismatch_stays_open(field, value):
     payload = _payload(**({field: value} if field != "account" else {}))
     if field == "account":
@@ -45,5 +45,30 @@ def test_terminal_context_mismatch_stays_open(field, value):
 def test_marker_mismatch_stays_open():
     payload = _payload()
     payload["originalOrderId"] = "different-marker"
+    with pytest.raises(LifecycleUnresolved):
+        verify_lifecycle(_context(), payload)
+
+
+def test_missing_marker_or_native_identity_stays_open():
+    for field in ("originalOrderId", "orderId"):
+        payload = _payload()
+        payload.pop(field)
+        with pytest.raises(LifecycleUnresolved):
+            verify_lifecycle(_context(), payload)
+
+
+def test_partial_execution_stays_open():
+    payload = _payload(source="execution", quantity=1)
+    with pytest.raises(LifecycleUnresolved):
+        verify_lifecycle(_context(), payload)
+
+
+def test_later_nonterminal_event_stays_open():
+    payload = _payload()
+    payload["events"].append({
+        "source": "order_update", "orderState": "Working", "account": "Sim-1",
+        "originalOrderId": "ralph-marker-1", "orderId": "native-7",
+        "instrument": "ES 09-26", "orderAction": "buy", "quantity": 2,
+    })
     with pytest.raises(LifecycleUnresolved):
         verify_lifecycle(_context(), payload)
