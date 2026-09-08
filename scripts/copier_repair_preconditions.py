@@ -11,6 +11,7 @@ store; callers must persist it before requesting ``copier_repair``.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 from dataclasses import dataclass
@@ -30,7 +31,7 @@ from copier_coverage_reconcile import (
 
 _HEX = re.compile(r"^[0-9a-f]{64}$")
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
-_MAX_OBSERVATION_AGE_SECONDS = 60
+_MAX_OBSERVATION_AGE_SECONDS = 10
 _MAX_EXCLUSION_AGE_SECONDS = 300
 
 
@@ -206,6 +207,13 @@ class CopierObservationProvenance:
     observed_at: datetime
     topology_digest: str
     xml_sha256: str | None = None
+    key_id: str | None = None
+    observer_id: str | None = None
+    host: str | None = None
+    session_id: str | None = None
+    replay_key: str | None = None
+    claim_id: str | None = None
+    signature: str | None = None
 
 
 class CopierObservationVerifier(Protocol):
@@ -217,9 +225,85 @@ class CopierObservationVerifier(Protocol):
         copier_id: str,
         observation: CopierObservationProvenance,
         tabs: Sequence[CopierTab],
+        durable_intent_id: str,
     ) -> bool:
         """Validate signed/durable provenance; labels and XML are not auth."""
         ...
+
+
+@dataclass(frozen=True)
+class ObserverKeyBinding:
+    """Pinned observer key and the host/session scope it may attest."""
+
+    key_id: str
+    secret: bytes
+    observer_id: str
+    host: str
+    session_id: str
+
+
+class HmacObserverReceiptVerifier:
+    """Verify signed observer receipts and reject replayed claims in-process.
+
+    Production must construct this registry from the separately provisioned
+    observer-key store.  It deliberately has no fallback key or source-label
+    trust.  Durable replay persistence belongs to the capability store; the
+    in-process set closes duplicate use within one verifier lifetime.
+    """
+
+    def __init__(self, keys: Sequence[ObserverKeyBinding]) -> None:
+        self._keys = {item.key_id: item for item in keys}
+        if len(self._keys) != len(tuple(keys)) or any(
+            type(item) is not ObserverKeyBinding or len(item.secret) < 32
+            for item in keys
+        ):
+            raise ValueError("observer key registry is malformed")
+        self._used_replays: set[tuple[str, str]] = set()
+
+    def verify(self, *, copier_id: str, observation: CopierObservationProvenance,
+               tabs: Sequence[CopierTab], durable_intent_id: str) -> bool:
+        key = self._keys.get(observation.key_id)
+        if key is None or not isinstance(observation.signature, str):
+            return False
+        if (observation.observer_id, observation.host, observation.session_id) != (
+            key.observer_id, key.host, key.session_id
+        ):
+            return False
+        if observation.replay_key is None or observation.claim_id is None:
+            return False
+        replay = (observation.observer_id, observation.replay_key)
+        if replay in self._used_replays:
+            return False
+        if observation.topology_digest != observed_topology_digest(tabs):
+            return False
+        payload = _observer_payload(copier_id, durable_intent_id, observation)
+        expected = hmac.new(key.secret, payload, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, observation.signature):
+            return False
+        self._used_replays.add(replay)
+        return True
+
+
+def _observer_payload(copier_id: str, durable_intent_id: str,
+                      observation: CopierObservationProvenance) -> bytes:
+    value = {
+        "version": "copier-observer-receipt-v1", "copier_id": copier_id,
+        "durable_intent_id": durable_intent_id, "key_id": observation.key_id,
+        "observer_id": observation.observer_id, "host": observation.host,
+        "session_id": observation.session_id, "replay_key": observation.replay_key,
+        "claim_id": observation.claim_id, "observation_id": observation.observation_id,
+        "observed_at": _utc(observation.observed_at).isoformat(),
+        "topology_digest": observation.topology_digest, "xml_sha256": observation.xml_sha256,
+    }
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def sign_observer_receipt(copier_id: str, durable_intent_id: str,
+                          observation: CopierObservationProvenance, secret: bytes) -> str:
+    """Create the canonical HMAC for tests or the reviewed observer producer."""
+    if type(secret) is not bytes or len(secret) < 32 or _utc(observation.observed_at) is None:
+        raise ValueError("observer signing inputs are malformed")
+    return hmac.new(secret, _observer_payload(copier_id, durable_intent_id, observation), hashlib.sha256).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -237,6 +321,13 @@ class CopierRepairPrecondition:
     observed_at: datetime
     xml_sha256: str | None
     evidence_id: str
+    observer_key_id: str | None = None
+    observer_id: str | None = None
+    observer_host: str | None = None
+    observer_session_id: str | None = None
+    observer_replay_key: str | None = None
+    observer_claim_id: str | None = None
+    observer_signature: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -251,6 +342,13 @@ class CopierRepairPrecondition:
             "observed_at": self.observed_at.astimezone(timezone.utc).isoformat(),
             "xml_sha256": self.xml_sha256,
             "evidence_id": self.evidence_id,
+            "observer_key_id": self.observer_key_id,
+            "observer_id": self.observer_id,
+            "observer_host": self.observer_host,
+            "observer_session_id": self.observer_session_id,
+            "observer_replay_key": self.observer_replay_key,
+            "observer_claim_id": self.observer_claim_id,
+            "observer_signature": self.observer_signature,
         }
 
 
@@ -306,6 +404,7 @@ def bind_copier_repair_precondition(
     try:
         verified = observer_verifier.verify(
             copier_id=copier_id.strip(), observation=observation, tabs=tuple(tabs),
+            durable_intent_id=durable_intent_id.strip(),
         )
     except Exception as exc:
         raise ValueError("authenticated observer receipt verification failed") from exc
@@ -329,7 +428,9 @@ def bind_copier_repair_precondition(
     return CopierRepairPrecondition(
         copier_id.strip(), durable_intent_id.strip(), desired_digest, exclusion_digest, repair_digest,
         observed_digest, observation.source.strip(), observation.observation_id.strip(),
-        observed_at, observation.xml_sha256, evidence_id.strip(),
+        observed_at, observation.xml_sha256, evidence_id.strip(), observation.key_id,
+        observation.observer_id, observation.host, observation.session_id,
+        observation.replay_key, observation.claim_id, observation.signature,
     )
 
 
@@ -355,6 +456,9 @@ def validate_copier_repair_precondition(
             observation=CopierObservationProvenance(
                 binding.observation_source, binding.observation_id, binding.observed_at,
                 binding.observed_topology_digest, binding.xml_sha256,
+                binding.observer_key_id, binding.observer_id, binding.observer_host,
+                binding.observer_session_id, binding.observer_replay_key,
+                binding.observer_claim_id, binding.observer_signature,
             ), observer_verifier=observer_verifier, evidence_id=binding.evidence_id, now=now,
         )
     except (TypeError, ValueError):
