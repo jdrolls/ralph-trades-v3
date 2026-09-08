@@ -73,7 +73,7 @@ def test_store_calls_only_guarded_routines_and_rejects_bad_fence_uuid():
     assert store.execution_fence(intent, lease, request) is None
     assert connection.commits == 1
     sql, params = connection.cursor_obj.calls[-1]
-    assert "production_capability_execution_fence" in sql
+    assert "production_capability_terminate_fence" in sql
     assert "production_capability_intents" not in sql
     assert params[0] == str(intent.intent_id)
 
@@ -116,19 +116,14 @@ def test_recover_claim_uses_guarded_capability_routine_and_owner():
     assert params == (str(intent.intent_id), "owner")
 
 
-def test_lifecycle_fallback_passes_observed_gates_without_fabricating_them():
+def test_lifecycle_fallback_calls_guarded_transition_only():
     connection = Connection(True)
     store = PostgresDurableIntentStore(connection, executor_connection=Connection(None))
     close_id, terminate_id = uuid.uuid4(), uuid.uuid4()
-    observed = datetime.now(timezone.utc)
-    assert store.record_lifecycle_fallback(
-        close_id, terminate_id, "owner", 1860, observed, "gate-1", observed,
-        True, True, True, True,
-    ) is True
+    assert store.record_lifecycle_fallback(close_id, terminate_id) is True
     sql, params = connection.cursor_obj.calls[-1]
     assert "production_capability_record_lifecycle_fallback" in sql
-    assert params[0:4] == (str(close_id), str(terminate_id), "owner", "nt-windows")
-    assert params[-4:] == (True, True, True, True)
+    assert params == (str(close_id), str(terminate_id))
 
 
 class Broker:

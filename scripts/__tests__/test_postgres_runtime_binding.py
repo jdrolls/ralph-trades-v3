@@ -16,6 +16,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 MIGRATION = ROOT / "scripts/migrate_2026-09-04_1700_production_operation_capabilities.sql"
+FORWARD_MIGRATION = ROOT / "scripts/migrate_2026-09-08_terminate_fallback.sql"
 
 
 def _docker(*args, input_text=None):
@@ -59,8 +60,10 @@ def pg_runtime():
         _docker("exec", "-i", container, "psql", "-X", "-U", "postgres", "-d", "ralph",
                 "-v", "expected_database=ralph", "-v", "capability_owner_role=postgres", "-v", "runtime_role=ralph",
                 input_text=MIGRATION.read_text())
+        _docker("exec", "-i", container, "psql", "-X", "-U", "postgres", "-d", "ralph",
+                input_text=FORWARD_MIGRATION.read_text())
         _docker("exec", container, "psql", "-X", "-U", "postgres", "-d", "ralph", "-c",
-                "ALTER ROLE ralph_production_capability LOGIN PASSWORD 'cap'; ALTER ROLE ralph_production_executor LOGIN PASSWORD 'exec';")
+                "ALTER ROLE ralph_production_capability LOGIN PASSWORD 'cap'; ALTER ROLE ralph_production_executor LOGIN PASSWORD 'exec'; ALTER ROLE ralph_production_observer LOGIN PASSWORD 'observer';")
         _docker("exec", container, "psql", "-X", "-U", "postgres", "-d", "ralph", "-v", "ON_ERROR_STOP=1", "-c", """
             SELECT production_capability_set_kill_switch(false);
             SELECT production_capability_register_issuer('issuer1', repeat('x', 32)::bytea);
