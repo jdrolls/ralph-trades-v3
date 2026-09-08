@@ -37,16 +37,171 @@ historical backtests still resolve and any forward projection up to five
 years out (apex phase planning, etc.) is correct.
 """
 
+from __future__ import annotations
+
 import logging
 import warnings
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
-from typing import List, Set, Optional, Union, Any, TYPE_CHECKING
 from functools import lru_cache
+from typing import Any, List, Optional, Set
 
-if TYPE_CHECKING:
-    import pandas as pd
+import numpy as np
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Versioned simulation session contract (#1683)
+# ---------------------------------------------------------------------------
+# Session IDs are deliberately separate from:
+#   * entry windows (backtest/vectorized.py),
+#   * calendar-day evaluation expiry (apex.py), and
+#   * payout qualifying-day rules (the selected firm configuration).
+# This contract only answers which trading session owns a timestamp. Keeping
+# it here gives simulation, market-edge metrics, and backtest output one source
+# for the DST-aware session boundary.
+DEFAULT_TRADING_SESSION_CALENDAR_ID = "cme-globex"
+TRADING_SESSION_CALENDAR_VERSION = "cme-globex-session-v1"
+TRADING_SESSION_TIMEZONE = "America/New_York"
+TRADING_SESSION_REOPEN_HOUR = 18
+APEX_ENTRY_WINDOW_VERSION = "apex-entry-window-v1"
+APEX_EARLY_CLOSES_VERSION = "apex-early-closes-v1"
+APEX_SESSION_CLOSE_HOUR = 16
+APEX_SESSION_CLOSE_MINUTE = 59
+
+# Entry-window overrides are part of the same explicit contract as the session
+# ID, but remain a separate rule from session ownership and expiry. This table
+# is the shared source used by the vectorized backtester and its persisted
+# simulation contract. Product-specific export completeness continues to use
+# ``get_early_close`` below, which is intentionally a separate contract.
+APEX_HOLIDAY_EARLY_CLOSES: dict[str, tuple[int, int]] = {
+    "2025-01-20": (13, 0),
+    "2025-05-23": (13, 0),
+    "2025-07-03": (13, 0),
+    "2025-11-28": (13, 0),
+    "2025-12-24": (13, 0),
+    "2025-12-31": (13, 0),
+    "2026-01-19": (13, 0),
+    "2026-05-22": (13, 0),
+    "2026-07-02": (13, 0),
+    "2026-11-27": (13, 0),
+    "2026-12-24": (13, 0),
+    "2026-12-31": (13, 0),
+}
+
+
+@dataclass(frozen=True)
+class TradingSessionCalendar:
+    """Immutable identity and boundary contract for a trading-session calendar."""
+
+    calendar_id: str
+    version: str
+    timezone: str
+    reopen_hour: int
+
+
+CME_GLOBEX_SESSION_CALENDAR = TradingSessionCalendar(
+    calendar_id=DEFAULT_TRADING_SESSION_CALENDAR_ID,
+    version=TRADING_SESSION_CALENDAR_VERSION,
+    timezone=TRADING_SESSION_TIMEZONE,
+    reopen_hour=TRADING_SESSION_REOPEN_HOUR,
+)
+
+# The registry is intentionally explicit. A caller cannot silently fall back
+# to UTC dates when a firm/product calendar is unknown.
+TRADING_SESSION_CALENDARS = {
+    DEFAULT_TRADING_SESSION_CALENDAR_ID: CME_GLOBEX_SESSION_CALENDAR,
+}
+
+
+def get_trading_session_calendar(
+    calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
+) -> TradingSessionCalendar:
+    """Resolve a supported firm/product session calendar or fail closed."""
+    try:
+        calendar = TRADING_SESSION_CALENDARS[calendar_id]
+    except (KeyError, TypeError):
+        raise ValueError(f"unsupported trading session calendar: {calendar_id!r}") from None
+    return calendar
+
+
+def trading_session_dates(
+    times: Any,
+    calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
+):
+    """Return timezone-aware local-midnight session IDs for timestamp values.
+
+    Naive timestamps follow the engine-wide input contract and are interpreted
+    as UTC. The 18:00 ET reopen starts the following session. Conversion is
+    performed before extracting the local date, so both DST transitions and
+    UTC-midnight crossings retain the correct session identity.
+    """
+    import pandas as _pd
+
+    calendar = get_trading_session_calendar(calendar_id)
+    try:
+        timestamps = _pd.DatetimeIndex(_pd.to_datetime(times, utc=True, errors="raise"))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("trading session timestamps must be datetime-coercible") from error
+    if timestamps.hasnans:
+        raise ValueError("trading session timestamps must not contain NaT")
+
+    local = timestamps.tz_convert(calendar.timezone)
+    # Build the date labels while naive, then localize them at midnight. Adding
+    # a 24-hour timedelta to a tz-aware midnight is not a calendar-day add: on
+    # the fall DST transition it lands at 23:00 of the prior local date.
+    local_dates = _pd.DatetimeIndex(local.date)
+    session_dates = local_dates + _pd.to_timedelta(
+        (local.hour >= calendar.reopen_hour).astype(np.int64), unit="D"
+    )
+    return session_dates.tz_localize(calendar.timezone)
+
+
+def trading_session_date(
+    value: Any,
+    calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
+):
+    """Return one session ID as a naive midnight ``pandas.Timestamp``."""
+    return trading_session_dates([value], calendar_id=calendar_id)[0].tz_localize(None)
+
+
+def trading_session_ordinals(
+    times: Any,
+    calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
+) -> np.ndarray:
+    """Return integer session IDs suitable for the Numba simulation kernels."""
+    sessions = trading_session_dates(times, calendar_id=calendar_id)
+    return np.fromiter(
+        (session.date().toordinal() for session in sessions),
+        dtype=np.int64,
+        count=len(sessions),
+    )
+
+
+def trading_session_contract(
+    calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
+) -> dict[str, Any]:
+    """Return serializable version metadata for persisted simulation results."""
+    calendar = get_trading_session_calendar(calendar_id)
+    contract = asdict(calendar)
+    contract.update(
+        session_id_semantics="local_date_after_reopen",
+        boundary=f"{calendar.reopen_hour:02d}:00 local time",
+    )
+    return contract
+
+
+def apex_entry_window_contract() -> dict[str, Any]:
+    """Return the versioned Apex entry/close-window contract."""
+    return {
+        "version": APEX_ENTRY_WINDOW_VERSION,
+        "timezone": TRADING_SESSION_TIMEZONE,
+        "session_close": f"{APEX_SESSION_CLOSE_HOUR:02d}:{APEX_SESSION_CLOSE_MINUTE:02d}",
+        "overnight_holds_allowed": False,
+        "early_closes_version": APEX_EARLY_CLOSES_VERSION,
+        "early_close_count": len(APEX_HOLIDAY_EARLY_CLOSES),
+    }
 
 
 # Hardcoded seed used ONLY as a fallback when ``pandas_market_calendars`` is

@@ -30,12 +30,12 @@ import pandas as pd
 from src.core.apex import (
     ApexAccountConfig,
     APEX_V4_ACCOUNTS,
+    APEX_EVAL_ACCESS_DAYS,
     run_eval_sim_batch,
     run_pa_sim_batch,
     run_equity_path_eval_batch,
     run_equity_path_pa_batch,
     _equity_paths_for_simulation,
-    _session_date_ordinals,
     _transaction_costs_for_eval,
     scale_trades_for_contract_size,
     calculate_market_edge,
@@ -45,6 +45,12 @@ from src.core.apex import (
 )
 from src.core.news_exposure import compute_news_exposure
 from src.backtest.signal_align import align_signals_to_1m
+from src.utils.trading_calendar import (
+    get_trading_session_calendar,
+    apex_entry_window_contract,
+    trading_session_contract,
+    trading_session_ordinals,
+)
 
 
 # ==============================================================================
@@ -53,7 +59,28 @@ from src.backtest.signal_align import align_signals_to_1m
 # Bump CURRENT_SCORE_VERSION when any FirmConfig field changes or when the
 # scoring math changes. The nightly sweep re-scores rows where
 # score_version < CURRENT_SCORE_VERSION.
-CURRENT_SCORE_VERSION = 7
+CURRENT_SCORE_VERSION = 8
+FIRM_SIMULATION_CONTRACT_VERSION = "firm-simulation-v1"
+
+
+def firm_simulation_contract(firm_config: "FirmConfig") -> dict:
+    """Return the versioned rule contract persisted with a firm score."""
+    return {
+        "simulation_contract_version": FIRM_SIMULATION_CONTRACT_VERSION,
+        "session_calendar": trading_session_contract(firm_config.session_calendar_id),
+        "entry_window": apex_entry_window_contract(),
+        "evaluation_expiry": {
+            "version": "apex-eval-expiry-v1",
+            "days": APEX_EVAL_ACCESS_DAYS,
+            "counting": "calendar_days_inclusive",
+        },
+        "payout_qualifying_rule": {
+            "version": "apex-pa-qualifying-day-v1",
+            "days": int(firm_config.payout_qualifying_days),
+            "identity": "trading_session_id",
+            "minimum_profit": float(firm_config.payout_min_day_profit),
+        },
+    }
 
 
 # ==============================================================================
@@ -89,6 +116,7 @@ class FirmConfig(ApexAccountConfig):
     mandatory_flat_time: Optional[str] = None  # "HH:MM" ET; None = unverified
 
     def __post_init__(self) -> None:
+        get_trading_session_calendar(self.session_calendar_id)
         # #635 carry-over: validate mandatory_flat_time at CONSTRUCTION so a typo when
         # per-firm values are populated raises loudly here instead of silently degrading
         # to a fail-closed deploy-gate block. None stays permitted (unverified). Lazy
@@ -840,7 +868,9 @@ def run_eval_sim_firm(
     df = trades_df.copy()
     df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
     df = df.sort_values("CloseTime", kind="stable")
-    df["DateInt"] = _session_date_ordinals(df["CloseTime"])
+    df["DateInt"] = trading_session_ordinals(
+        df["CloseTime"], calendar_id=firm_config.session_calendar_id
+    )
 
     if "MAE" not in df.columns:
         df["MAE"] = df["Profit"].apply(lambda x: abs(x) if x < 0 else 0.0)
@@ -936,7 +966,9 @@ def run_pa_sim_firm(
     df = trades_df.copy()
     df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
     df = df.sort_values("CloseTime", kind="stable")
-    df["DateInt"] = _session_date_ordinals(df["CloseTime"])
+    df["DateInt"] = trading_session_ordinals(
+        df["CloseTime"], calendar_id=firm_config.session_calendar_id
+    )
 
     if "MAE" not in df.columns:
         df["MAE"] = df["Profit"].apply(lambda x: abs(x) if x < 0 else 0.0)
@@ -1143,6 +1175,8 @@ def score_winner_for_firm(
             "news_safe": None,
             "news_pct_pnl": None,
             "news_n_trades_in_lockout": None,
+            "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
+            "simulation_contract": firm_simulation_contract(firm_config),
         }
 
     # Get instrument config for backtesting
@@ -1243,6 +1277,8 @@ def score_winner_for_firm(
                 int(news_exposure["n_trades_in_lockout"])
                 if news_exposure is not None else None
             ),
+            "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
+            "simulation_contract": firm_simulation_contract(firm_config),
         }
 
     if contract_size != 1.0:
@@ -1269,6 +1305,8 @@ def score_winner_for_firm(
             "apex_score": apex_score,
             "winner_mode": winner_mode,
             "data_end_timestamp": data_end_timestamp,
+            "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
+            "simulation_contract": firm_simulation_contract(firm_config),
         }
 
     # Compute market edge for eval scoring
@@ -1276,6 +1314,7 @@ def score_winner_for_firm(
         trades_df,
         evaluated_bars=df_1m,
         capital_denominator=float(firm_config.account_size),
+        session_calendar_id=firm_config.session_calendar_id,
     )
     news_exposure = compute_news_exposure(trades_df, firm) if firm == "bulenox" else None
 
@@ -1318,6 +1357,8 @@ def score_winner_for_firm(
             int(news_exposure["n_trades_in_lockout"])
             if news_exposure is not None else None
         ),
+        "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
+        "simulation_contract": firm_simulation_contract(firm_config),
     }
 
 
@@ -1416,6 +1457,15 @@ def score_winner_all_firms_batched(
         return results
 
     data_end_timestamp = df_1m.index.max()
+    calendar_contracts = {
+        f"{firm}:{size}": trading_session_contract(
+            configs[(firm, size)].session_calendar_id
+        )
+        for firm, size in valid_pairs
+    }
+    calendar_ids = {
+        contract["calendar_id"] for contract in calendar_contracts.values()
+    }
 
     try:
         signals = strategy.generate_signals(data, params_copy)
@@ -1456,6 +1506,10 @@ def score_winner_all_firms_batched(
             exposure = compute_news_exposure(trades_df, firm) if firm == "bulenox" else None
             results[p] = {
                 **empty,
+                "session_calendar_contract": trading_session_contract(
+                    configs[p].session_calendar_id
+                ),
+                "simulation_contract": firm_simulation_contract(configs[p]),
                 "news_safe": (
                     bool(exposure["news_safe"]) if exposure is not None else None
                 ),
@@ -1469,7 +1523,14 @@ def score_winner_all_firms_batched(
                 ),
             }
         results["__meta__"] = {
-            "data_end_timestamp": data_end_timestamp, "trade_count": 0,
+            "data_end_timestamp": data_end_timestamp,
+            "trade_count": 0,
+            "session_calendar_contract": (
+                next(iter(calendar_contracts.values()))
+                if len(calendar_ids) == 1 and calendar_contracts
+                else None
+            ),
+            "session_calendar_contracts": calendar_contracts,
         }
         return results
 
@@ -1481,12 +1542,19 @@ def score_winner_all_firms_batched(
                 results[pair] = {"error": f"Contract scaling: {error}"}
             return results
 
+    # Market-edge metrics are calendar-dependent. Keep the selected session
+    # calendar in the cache key so future firm/product calendars cannot reuse
+    # a result computed under a different session boundary.
     market_edges_by_account_size = {}
     bulenox_exposure = compute_news_exposure(trades_df, "bulenox")
 
     # Per (firm, size): check compatibility, then run eval + PA sims
     for (firm, size) in valid_pairs:
         firm_config = configs[(firm, size)]
+        session_calendar_contract = trading_session_contract(
+            firm_config.session_calendar_id
+        )
+        simulation_contract = firm_simulation_contract(firm_config)
         compatible = check_contract_compatibility(instrument_id, contract_size, firm_config)
         news_safe = None
         news_pct_pnl = None
@@ -1510,18 +1578,25 @@ def score_winner_all_firms_batched(
                 "news_safe": news_safe,
                 "news_pct_pnl": news_pct_pnl,
                 "news_n_trades_in_lockout": news_n_trades_in_lockout,
+                "session_calendar_contract": session_calendar_contract,
+                "simulation_contract": simulation_contract,
             }
             continue
 
         try:
-            market_edge = market_edges_by_account_size.get(firm_config.account_size)
+            market_edge_key = (
+                firm_config.account_size,
+                firm_config.session_calendar_id,
+            )
+            market_edge = market_edges_by_account_size.get(market_edge_key)
             if market_edge is None:
                 market_edge = calculate_market_edge(
                     trades_df,
                     evaluated_bars=df_1m,
                     capital_denominator=float(firm_config.account_size),
+                    session_calendar_id=firm_config.session_calendar_id,
                 )
-                market_edges_by_account_size[firm_config.account_size] = market_edge
+                market_edges_by_account_size[market_edge_key] = market_edge
             eval_result = run_eval_sim_firm(trades_df, instrument_id, firm_config, lookback_days=90)
             pa_result = run_pa_sim_firm(
                 trades_df, instrument_id, firm_config,
@@ -1533,6 +1608,8 @@ def score_winner_all_firms_batched(
                     "contract_compatible": True,
                     "apex_score": apex_score,
                     "winner_mode": winner_mode,
+                    "session_calendar_contract": session_calendar_contract,
+                    "simulation_contract": simulation_contract,
                 }
                 continue
             eval_score = score_for_eval(
@@ -1564,6 +1641,8 @@ def score_winner_all_firms_batched(
                 "news_safe": news_safe,
                 "news_pct_pnl": news_pct_pnl,
                 "news_n_trades_in_lockout": news_n_trades_in_lockout,
+                "session_calendar_contract": session_calendar_contract,
+                "simulation_contract": simulation_contract,
             }
         except Exception as e:
             results[(firm, size)] = {"error": f"Sim: {e}"}
@@ -1571,5 +1650,13 @@ def score_winner_all_firms_batched(
     results["__meta__"] = {
         "data_end_timestamp": data_end_timestamp,
         "trade_count": int(len(trades_df)),
+        # A scalar is retained for homogeneous callers. Mixed-calendar batches
+        # must consume the per-pair map instead of silently trusting pair[0].
+        "session_calendar_contract": (
+            next(iter(calendar_contracts.values()))
+            if len(calendar_ids) == 1 and calendar_contracts
+            else None
+        ),
+        "session_calendar_contracts": calendar_contracts,
     }
     return results

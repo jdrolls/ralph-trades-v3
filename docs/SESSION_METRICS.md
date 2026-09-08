@@ -1,10 +1,10 @@
 # Session-return metrics contract
 
-`session-return-v1` is the canonical metric contract for discovery, market-edge scoring, and DSR inputs. Each `runs.raw_results` payload stores `metric_contract`, `session_metrics`, and `dsr_inputs`; a winner links to its run. Results without this metadata are legacy results and must not be silently mixed with this contract.
+`session-return-v2` is the canonical metric contract for discovery, market-edge scoring, and DSR inputs. Each `runs.raw_results` payload stores `metric_contract`, `session_metrics`, and `dsr_inputs`; a winner links to its run. Results without this metadata are legacy results and must not be silently mixed with this contract.
 
 ## Contract
 
-- A session uses `America/New_York`; a timestamp at or after 18:00 belongs to the next session-ending date. Inputs are parsed as UTC before conversion, including DST transitions.
+- A session uses the versioned `cme-globex` trading-session calendar in `America/New_York`; a timestamp at or after 18:00 belongs to the next session-ending date. Inputs are parsed as UTC before conversion, including DST transitions.
 - Net `Profit` is summed per session and divided by a fixed, persisted capital denominator: the configured Apex account size for that evaluation. Equity starts at that same amount.
 - Evaluated bars are the primary calendar evidence. Each observed session gets a return, including observed flat sessions. No weekend, holiday, or absent-market-data session is fabricated. Trades outside the evidenced calendar invalidate the metrics.
 - A caller retaining already validated session-ending labels may supply those labels instead of bars. Without either calendar source, only trade-evidenced sessions are measured, and the sample is not DSR-eligible.

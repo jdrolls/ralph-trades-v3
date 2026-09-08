@@ -822,10 +822,15 @@ class RalphEngine:
 
             total_profit = trades_df["Profit"].sum()
             win_rate = (trades_df["Profit"] > 0).mean()
+            session_calendar_id = APEX_V4_ACCOUNTS.get(
+                self.settings.ralph_apex_account_size,
+                APEX_V4_ACCOUNTS[100000],
+            ).session_calendar_id
             session_metrics = calculate_session_metrics(
                 trades_df,
                 evaluated_bars=df,
                 capital_denominator=float(self.settings.ralph_apex_account_size),
+                session_calendar_id=session_calendar_id,
             )
 
             return {
@@ -836,7 +841,7 @@ class RalphEngine:
                 "max_drawdown_pct": float(session_metrics["max_drawdown_pct"]),
                 "session_metrics": session_metrics,
                 "evaluated_session_labels": session_metrics["session_dates"],
-                "metric_contract": metric_contract(),
+                "metric_contract": metric_contract(session_calendar_id),
                 "dsr_inputs": serializable_dsr_inputs(session_metrics),
                 "total_trades": int(len(trades_df)),
                 "win_rate": float(win_rate),
@@ -989,6 +994,10 @@ class RalphEngine:
                             scaled_trades, contract_size, inst_id,
                             base_contract_size=1.0,
                         )
+                    session_calendar_id = APEX_V4_ACCOUNTS.get(
+                        self.settings.ralph_apex_account_size,
+                        APEX_V4_ACCOUNTS[100000],
+                    ).session_calendar_id
                     v5_res = evaluate_strategy_v5(
                         scaled_trades,
                         inst_id,
@@ -996,6 +1005,7 @@ class RalphEngine:
                         account_size=self.settings.ralph_apex_account_size,
                         drawdown_type=self.settings.ralph_apex_drawdown_type,
                         evaluated_session_labels=res.get("evaluated_session_labels"),
+                        session_calendar_id=session_calendar_id,
                     )
                     return v5_res.get("v5_score", 0.0)
                 except Exception:
@@ -2428,10 +2438,15 @@ class RalphEngine:
                             )
 
                         evaluated_session_labels = result.get("evaluated_session_labels")
+                        session_calendar_id = APEX_V4_ACCOUNTS.get(
+                            self.settings.ralph_apex_account_size,
+                            APEX_V4_ACCOUNTS[100000],
+                        ).session_calendar_id
                         session_metrics = calculate_session_metrics(
                             trades_df,
                             capital_denominator=float(self.settings.ralph_apex_account_size),
                             evaluated_session_labels=evaluated_session_labels,
+                            session_calendar_id=session_calendar_id,
                         )
                         v5_results = evaluate_strategy_v5(
                             trades_df=trades_df,
@@ -2440,6 +2455,7 @@ class RalphEngine:
                             account_size=self.settings.ralph_apex_account_size,
                             drawdown_type=self.settings.ralph_apex_drawdown_type,
                             evaluated_session_labels=evaluated_session_labels,
+                            session_calendar_id=session_calendar_id,
                         )
 
                         result["v5"] = v5_results
@@ -2450,7 +2466,7 @@ class RalphEngine:
                         result["pa_equity_path_verified"] = bool(v5_results.get("pa_equity_path_verified", False))
                         result["session_metrics"] = session_metrics
                         result["evaluated_session_labels"] = session_metrics["session_dates"]
-                        result["metric_contract"] = metric_contract()
+                        result["metric_contract"] = metric_contract(session_calendar_id)
                         result["dsr_inputs"] = serializable_dsr_inputs(session_metrics)
                         result["sharpe_ratio"] = v5_results["market_edge"]["sharpe"]
                         result["sortino_ratio"] = v5_results["market_edge"]["sortino"]
@@ -3064,6 +3080,10 @@ class RalphEngine:
                                 account_size=self.settings.ralph_apex_account_size,
                                 drawdown_type=self.settings.ralph_apex_drawdown_type,
                                 evaluated_session_labels=result.get("evaluated_session_labels"),
+                                session_calendar_id=APEX_V4_ACCOUNTS.get(
+                                    self.settings.ralph_apex_account_size,
+                                    APEX_V4_ACCOUNTS[100000],
+                                ).session_calendar_id,
                             )
                             score = v5_ref["v5_score"]
                             result["optimization_score"] = score

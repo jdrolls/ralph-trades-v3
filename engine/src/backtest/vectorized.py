@@ -26,6 +26,14 @@ import pytz
 from numba import njit
 import time
 
+from src.utils.trading_calendar import (
+    APEX_HOLIDAY_EARLY_CLOSES,
+    APEX_SESSION_CLOSE_HOUR,
+    APEX_SESSION_CLOSE_MINUTE,
+    TRADING_SESSION_REOPEN_HOUR,
+    trading_session_dates,
+)
+
 log = structlog.get_logger()
 
 # Eastern timezone for session close checks
@@ -33,11 +41,11 @@ EASTERN_TZ = pytz.timezone("America/New_York")
 
 # Apex Trader Funding session close time
 # All trades must be closed by 4:59 PM ET
-SESSION_CLOSE_HOUR = 16  # 4 PM
-SESSION_CLOSE_MINUTE = 59  # :59
+SESSION_CLOSE_HOUR = APEX_SESSION_CLOSE_HOUR  # 4 PM
+SESSION_CLOSE_MINUTE = APEX_SESSION_CLOSE_MINUTE  # :59
 # CME Globex reopen — the futures trading day runs 18:00 ET -> 17:00 ET the next day.
 # A bar at 18:00 ET is the START of the next trading day, not "after today's close".
-SESSION_REOPEN_HOUR = 18  # 6 PM ET
+SESSION_REOPEN_HOUR = TRADING_SESSION_REOPEN_HOUR  # 6 PM ET
 
 
 def _env_trading_day_entries() -> bool:
@@ -54,23 +62,9 @@ def _env_trading_day_entries() -> bool:
 
 # Holiday early close times (hour, minute) - ET
 # These are CME early closes where markets close before 4:59 PM
-HOLIDAY_EARLY_CLOSES: Dict[str, Tuple[int, int]] = {
-    # Format: "YYYY-MM-DD": (hour, minute)
-    # 2025 Early Closes
-    "2025-01-20": (13, 0),  # MLK Day Eve (if applicable)
-    "2025-05-23": (13, 0),  # Friday before Memorial Day
-    "2025-07-03": (13, 0),  # July 3rd
-    "2025-11-28": (13, 0),  # Friday after Thanksgiving (half-day; Wed 11-26 is a full session)
-    "2025-12-24": (13, 0),  # Christmas Eve
-    "2025-12-31": (13, 0),  # New Year's Eve
-    # 2026 Early Closes
-    "2026-01-19": (13, 0),  # MLK Day Eve
-    "2026-05-22": (13, 0),  # Friday before Memorial Day
-    "2026-07-02": (13, 0),  # Day before July 4th (observed)
-    "2026-11-27": (13, 0),  # Friday after Thanksgiving (half-day; Wed 11-25 is a full session)
-    "2026-12-24": (13, 0),  # Christmas Eve
-    "2026-12-31": (13, 0),  # New Year's Eve
-}
+# Backward-compatible export for callers that import the old table from this
+# module. The shared source of truth lives in utils.trading_calendar.
+HOLIDAY_EARLY_CLOSES = APEX_HOLIDAY_EARLY_CLOSES
 
 
 def get_session_close_time(bar_date: str) -> Tuple[int, int]:
@@ -151,10 +145,8 @@ def _utc_datetime_index(times) -> pd.DatetimeIndex:
 
 
 def apex_session_dates(times) -> pd.DatetimeIndex:
-    """Return Apex session dates, where the 18:00 ET reopen starts the next session."""
-    eastern = _utc_datetime_index(times).tz_convert(EASTERN_TZ)
-    session_dates = eastern.normalize()
-    return session_dates + pd.to_timedelta((eastern.hour >= SESSION_REOPEN_HOUR).astype(np.int64), unit="D")
+    """Return shared CME session IDs for backtest output and entry accounting."""
+    return trading_session_dates(times)
 
 
 def _eastern_hour_and_weekday(data: "pd.DataFrame") -> Tuple[np.ndarray, np.ndarray]:

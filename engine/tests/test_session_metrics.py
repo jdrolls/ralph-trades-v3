@@ -92,7 +92,7 @@ def test_market_edge_uses_the_canonical_initial_equity_drawdown():
         evaluated_session_labels=["2026-01-05", "2026-01-06"],
     )
 
-    assert edge["metric_contract"]["metric_version"] == "session-return-v1"
+    assert edge["metric_contract"]["metric_version"] == "session-return-v2"
     assert edge["session_metrics"]["calendar_verified"] is True
     assert edge["max_drawdown_pct"] == 0.1
 
