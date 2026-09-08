@@ -257,7 +257,43 @@ build: all three candidates on the 43-seat corpus are unchanged (`linear` 3.94 /
 `blocks` 2.70, exit 1 in each case), and every fully-dated `score` input returns bit-identical
 p-values, `pairs_scored` and `sessions_scored`. Test count 22 → 26.
 
-## 9. Limits
+## 9. Policy resolution (2026-09-08)
+
+The issue remains relevant as a policy record, but its measurement and fail-closed input checks
+are already on main. This review checked base `877c874`. Rerunning the July 27 historical
+1,160-row corpus (not a September fleet capture) reproduces the published guardrail result:
+`linear` would lose 23 `GENUINE_SLIPPAGE` detections (18 intended fixes; collateral ratio 3.94),
+`blocks` would lose 8 (10; 2.70), and `local` would lose 4 (2; 48.50). The current absolute
+certificate gate is therefore retained. None of the tested basis models may change the gate
+without a fresh full-corpus FP/FN review. `execution_verify.py` remains untouched.
+
+The three open decisions are resolved as follows:
+
+1. **Diagnostic drift metadata: retain the existing certificate schema and offline diagnostics.**
+   As with the instrument strictness question resolved in #1552, this study does not justify
+   changing the schema. Drift may continue to be investigated in read-only reports; any future
+   informational field must be designed together with instrument strictness metadata.
+2. **High-drift sessions: score them under the existing rule.** Excluding sessions based on their
+   fitted drift selects evidence using the structure under test and withdraws substantial labeled
+   evidence. The 461/1,160 withdrawn pairs and 245 withdrawn `GENUINE_SLIPPAGE` rows are from
+   the historical August 11 issue-comment analysis, not this September review
+   ([comment](https://github.com/jdrolls/ralph-trades-v3/issues/1574#issuecomment-5248816775)).
+   That is not a defensible certification rule. A drift filter is not shipped.
+3. **Tail explanation: partial finding only.** The timestamp null establishes within-session time
+   structure, but it does not distinguish frame movement from entry lateness or strategy behavior.
+   Lateness remains the next research probe; no causal explanation or execution change is claimed.
+
+The reported minimum-session concern remains a tool limitation with an explicit policy disposition.
+`blocks --block-size 8` has only two eligible sessions and is correctly described as uninformative.
+Its exploratory p-value does not establish fleet adequacy or authorize deployment, so no arbitrary
+floor is added. The scorer selects sessions by arrangement-invariant size and timestamp counts and
+refuses untimed populations by default (an operator may explicitly use `--allow-undated`, which
+marks the artifact as acknowledged). A future floor requires a specified estimand and
+corpus-backed adequacy threshold.
+
+Validation: `python3 -m pytest -q scripts/__tests__/test_score_basis_drift_null.py` — **26 passed**.
+
+## 10. Limits
 
 - Time structure is established; **mechanism is not**. The drift could be a market-frame walk, a
   session-long trend in entry lateness, or the strategies' own intra-session behaviour. This
