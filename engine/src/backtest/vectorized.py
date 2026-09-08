@@ -26,6 +26,11 @@ import pytz
 from numba import njit
 import time
 
+from src.utils.trading_calendar import (
+    TRADING_SESSION_REOPEN_HOUR,
+    trading_session_dates,
+)
+
 log = structlog.get_logger()
 
 # Eastern timezone for session close checks
@@ -37,7 +42,7 @@ SESSION_CLOSE_HOUR = 16  # 4 PM
 SESSION_CLOSE_MINUTE = 59  # :59
 # CME Globex reopen — the futures trading day runs 18:00 ET -> 17:00 ET the next day.
 # A bar at 18:00 ET is the START of the next trading day, not "after today's close".
-SESSION_REOPEN_HOUR = 18  # 6 PM ET
+SESSION_REOPEN_HOUR = TRADING_SESSION_REOPEN_HOUR  # 6 PM ET
 
 
 def _env_trading_day_entries() -> bool:
@@ -151,10 +156,8 @@ def _utc_datetime_index(times) -> pd.DatetimeIndex:
 
 
 def apex_session_dates(times) -> pd.DatetimeIndex:
-    """Return Apex session dates, where the 18:00 ET reopen starts the next session."""
-    eastern = _utc_datetime_index(times).tz_convert(EASTERN_TZ)
-    session_dates = eastern.normalize()
-    return session_dates + pd.to_timedelta((eastern.hour >= SESSION_REOPEN_HOUR).astype(np.int64), unit="D")
+    """Return shared CME session IDs for backtest output and entry accounting."""
+    return trading_session_dates(times)
 
 
 def _eastern_hour_and_weekday(data: "pd.DataFrame") -> Tuple[np.ndarray, np.ndarray]:

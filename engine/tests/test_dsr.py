@@ -302,4 +302,4 @@ def test_save_run_persists_canonical_raw_results_without_database_access():
     assert run_id == "recorded-run"
     assert len(persisted) == 1
     assert persisted[0].raw_results["session_metrics"] == session_metrics
-    assert persisted[0].raw_results["metric_contract"]["metric_version"] == "session-return-v1"
+    assert persisted[0].raw_results["metric_contract"]["metric_version"] == "session-return-v2"

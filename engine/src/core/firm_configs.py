@@ -35,7 +35,6 @@ from src.core.apex import (
     run_equity_path_eval_batch,
     run_equity_path_pa_batch,
     _equity_paths_for_simulation,
-    _session_date_ordinals,
     _transaction_costs_for_eval,
     scale_trades_for_contract_size,
     calculate_market_edge,
@@ -45,6 +44,11 @@ from src.core.apex import (
 )
 from src.core.news_exposure import compute_news_exposure
 from src.backtest.signal_align import align_signals_to_1m
+from src.utils.trading_calendar import (
+    get_trading_session_calendar,
+    trading_session_contract,
+    trading_session_ordinals,
+)
 
 
 # ==============================================================================
@@ -53,7 +57,7 @@ from src.backtest.signal_align import align_signals_to_1m
 # Bump CURRENT_SCORE_VERSION when any FirmConfig field changes or when the
 # scoring math changes. The nightly sweep re-scores rows where
 # score_version < CURRENT_SCORE_VERSION.
-CURRENT_SCORE_VERSION = 7
+CURRENT_SCORE_VERSION = 8
 
 
 # ==============================================================================
@@ -89,6 +93,7 @@ class FirmConfig(ApexAccountConfig):
     mandatory_flat_time: Optional[str] = None  # "HH:MM" ET; None = unverified
 
     def __post_init__(self) -> None:
+        get_trading_session_calendar(self.session_calendar_id)
         # #635 carry-over: validate mandatory_flat_time at CONSTRUCTION so a typo when
         # per-firm values are populated raises loudly here instead of silently degrading
         # to a fail-closed deploy-gate block. None stays permitted (unverified). Lazy
@@ -840,7 +845,9 @@ def run_eval_sim_firm(
     df = trades_df.copy()
     df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
     df = df.sort_values("CloseTime", kind="stable")
-    df["DateInt"] = _session_date_ordinals(df["CloseTime"])
+    df["DateInt"] = trading_session_ordinals(
+        df["CloseTime"], calendar_id=firm_config.session_calendar_id
+    )
 
     if "MAE" not in df.columns:
         df["MAE"] = df["Profit"].apply(lambda x: abs(x) if x < 0 else 0.0)
@@ -936,7 +943,9 @@ def run_pa_sim_firm(
     df = trades_df.copy()
     df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
     df = df.sort_values("CloseTime", kind="stable")
-    df["DateInt"] = _session_date_ordinals(df["CloseTime"])
+    df["DateInt"] = trading_session_ordinals(
+        df["CloseTime"], calendar_id=firm_config.session_calendar_id
+    )
 
     if "MAE" not in df.columns:
         df["MAE"] = df["Profit"].apply(lambda x: abs(x) if x < 0 else 0.0)
@@ -1143,6 +1152,7 @@ def score_winner_for_firm(
             "news_safe": None,
             "news_pct_pnl": None,
             "news_n_trades_in_lockout": None,
+            "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
         }
 
     # Get instrument config for backtesting
@@ -1243,6 +1253,7 @@ def score_winner_for_firm(
                 int(news_exposure["n_trades_in_lockout"])
                 if news_exposure is not None else None
             ),
+            "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
         }
 
     if contract_size != 1.0:
@@ -1269,6 +1280,7 @@ def score_winner_for_firm(
             "apex_score": apex_score,
             "winner_mode": winner_mode,
             "data_end_timestamp": data_end_timestamp,
+            "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
         }
 
     # Compute market edge for eval scoring
@@ -1276,6 +1288,7 @@ def score_winner_for_firm(
         trades_df,
         evaluated_bars=df_1m,
         capital_denominator=float(firm_config.account_size),
+        session_calendar_id=firm_config.session_calendar_id,
     )
     news_exposure = compute_news_exposure(trades_df, firm) if firm == "bulenox" else None
 
@@ -1318,6 +1331,7 @@ def score_winner_for_firm(
             int(news_exposure["n_trades_in_lockout"])
             if news_exposure is not None else None
         ),
+        "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
     }
 
 
@@ -1481,6 +1495,9 @@ def score_winner_all_firms_batched(
                 results[pair] = {"error": f"Contract scaling: {error}"}
             return results
 
+    # Market-edge metrics are calendar-dependent. Keep the selected session
+    # calendar in the cache key so future firm/product calendars cannot reuse
+    # a result computed under a different session boundary.
     market_edges_by_account_size = {}
     bulenox_exposure = compute_news_exposure(trades_df, "bulenox")
 
@@ -1514,14 +1531,19 @@ def score_winner_all_firms_batched(
             continue
 
         try:
-            market_edge = market_edges_by_account_size.get(firm_config.account_size)
+            market_edge_key = (
+                firm_config.account_size,
+                firm_config.session_calendar_id,
+            )
+            market_edge = market_edges_by_account_size.get(market_edge_key)
             if market_edge is None:
                 market_edge = calculate_market_edge(
                     trades_df,
                     evaluated_bars=df_1m,
                     capital_denominator=float(firm_config.account_size),
+                    session_calendar_id=firm_config.session_calendar_id,
                 )
-                market_edges_by_account_size[firm_config.account_size] = market_edge
+                market_edges_by_account_size[market_edge_key] = market_edge
             eval_result = run_eval_sim_firm(trades_df, instrument_id, firm_config, lookback_days=90)
             pa_result = run_pa_sim_firm(
                 trades_df, instrument_id, firm_config,
@@ -1571,5 +1593,8 @@ def score_winner_all_firms_batched(
     results["__meta__"] = {
         "data_end_timestamp": data_end_timestamp,
         "trade_count": int(len(trades_df)),
+        "session_calendar_contract": trading_session_contract(
+            get_firm_config(*firm_size_pairs[0]).session_calendar_id
+        ) if firm_size_pairs else None,
     }
     return results
