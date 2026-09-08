@@ -15,14 +15,17 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Protocol, Sequence
 
 from copier_coverage_reconcile import (
     CopierExclusion,
+    CopierFollower,
     CopierRoute,
     CopierStatePlan,
+    CopierTab,
     DesiredCopierState,
     ExclusionEvidence,
+    canonical_nt_contract,
 )
 
 _HEX = re.compile(r"^[0-9a-f]{64}$")
@@ -95,9 +98,12 @@ def _exclusion_values(evidence: ExclusionEvidence) -> list[dict[str, str]]:
             for value in (item.master, item.instrument_root, item.resolved_contract, item.follower, item.reason)
         ):
             raise ValueError("exclusion attestation entry is malformed")
+        contract = canonical_nt_contract(item.resolved_contract)
+        if not contract or not contract.startswith(f"{item.instrument_root.strip().upper()} "):
+            raise ValueError("exclusion attestation contract is malformed")
         entries.append({
             "master": item.master.strip(), "instrument_root": item.instrument_root.strip().upper(),
-            "resolved_contract": item.resolved_contract.strip(), "follower": item.follower.strip(),
+            "resolved_contract": contract, "follower": item.follower.strip(),
             "reason": item.reason.strip(),
         })
     entries.sort(key=lambda item: (item["master"], item["instrument_root"], item["resolved_contract"], item["follower"]))
@@ -114,9 +120,12 @@ def _desired_exclusion_values(desired: DesiredCopierState) -> list[dict[str, str
             for value in (item.master, item.instrument_root, item.resolved_contract, item.follower, item.reason)
         ):
             raise ValueError("desired exclusion is malformed")
+        contract = canonical_nt_contract(item.resolved_contract)
+        if not contract or not contract.startswith(f"{item.instrument_root.strip().upper()} "):
+            raise ValueError("desired exclusion contract is malformed")
         entries.append({
             "master": item.master.strip(), "instrument_root": item.instrument_root.strip().upper(),
-            "resolved_contract": item.resolved_contract.strip(), "follower": item.follower.strip(),
+            "resolved_contract": contract, "follower": item.follower.strip(),
             "reason": item.reason.strip(),
         })
     entries.sort(key=lambda item: (item["master"], item["instrument_root"], item["resolved_contract"], item["follower"]))
@@ -131,7 +140,18 @@ def plan_digest(plan: CopierStatePlan) -> str:
     for diff in plan.diffs:
         if type(diff.route) is not CopierRoute or not all(type(value) is str for value in (diff.status, diff.detail, diff.action)):
             raise ValueError("copier state plan contains a malformed diff")
-        route = _route_value(diff.route)
+        if diff.status == "excluded_route_armed" and diff.action == "disarm_follower":
+            route = {
+                "master": diff.route.master.strip(),
+                "instrument_root": diff.route.instrument_root.strip().upper(),
+                "resolved_contract": diff.route.resolved_contract.strip(),
+                "follower": diff.route.follower.strip(),
+                "kind": "excluded_route",
+            }
+            if not all(isinstance(route[key], str) and route[key] for key in route):
+                raise ValueError("excluded disarm route identity is malformed")
+        else:
+            route = _route_value(diff.route)
         diffs.append({"route": route, "status": diff.status, "detail": diff.detail, "action": diff.action})
     diffs.sort(key=lambda item: (item["route"]["master"], item["route"]["instrument_root"], item["route"]["follower"], item["status"], item["action"]))
     excluded = []
@@ -150,6 +170,33 @@ def plan_digest(plan: CopierStatePlan) -> str:
     return _digest({"version": "copier-plan-v1", "diffs": diffs, "excluded": excluded})
 
 
+def observed_topology_digest(tabs: Sequence[CopierTab]) -> str:
+    """Hash the exact typed observed copier topology, including on/off state."""
+    if type(tabs) not in (tuple, list) or not tabs:
+        raise ValueError("observed copier topology is empty or malformed")
+    values: list[dict[str, Any]] = []
+    for tab in tabs:
+        if type(tab) is not CopierTab or not isinstance(tab.master, str) or not tab.master.strip() \
+                or not isinstance(tab.instrument, str) or not tab.instrument.strip():
+            raise ValueError("observed copier tab is malformed")
+        followers: list[dict[str, Any]] = []
+        for follower in tab.followers:
+            if type(follower) is not CopierFollower or not isinstance(follower.account, str) \
+                    or not follower.account.strip() or type(follower.on) is not bool:
+                raise ValueError("observed copier follower is malformed")
+            followers.append({"account": follower.account.strip(), "on": follower.on})
+        values.append({"master": tab.master.strip(), "instrument": tab.instrument.strip(), "followers": followers})
+    values.sort(key=lambda item: (item["master"], item["instrument"], str(item["followers"])))
+    return _digest({"version": "copier-observation-v1", "tabs": values})
+
+
+def _recompute_plan(desired: DesiredCopierState, tabs: Sequence[CopierTab]) -> CopierStatePlan:
+    """Recompute actions from the reviewed planner; caller plans are untrusted."""
+    from copier_coverage_reconcile import plan_copier_state
+
+    return plan_copier_state(desired, tabs)
+
+
 @dataclass(frozen=True)
 class CopierObservationProvenance:
     """A trusted live-state observation independent of any XML corroboration."""
@@ -159,6 +206,20 @@ class CopierObservationProvenance:
     observed_at: datetime
     topology_digest: str
     xml_sha256: str | None = None
+
+
+class CopierObservationVerifier(Protocol):
+    """Verify an authenticated observer receipt bound to exact typed tabs."""
+
+    def verify(
+        self,
+        *,
+        copier_id: str,
+        observation: CopierObservationProvenance,
+        tabs: Sequence[CopierTab],
+    ) -> bool:
+        """Validate signed/durable provenance; labels and XML are not auth."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -200,7 +261,9 @@ def bind_copier_repair_precondition(
     desired: DesiredCopierState,
     exclusions: ExclusionEvidence,
     plan: CopierStatePlan,
+    tabs: Sequence[CopierTab],
     observation: CopierObservationProvenance,
+    observer_verifier: CopierObservationVerifier,
     evidence_id: str,
     now: datetime,
 ) -> CopierRepairPrecondition:
@@ -220,12 +283,13 @@ def bind_copier_repair_precondition(
         raise ValueError("durable intent identity is malformed")
     if not isinstance(evidence_id, str) or not _TOKEN.fullmatch(evidence_id.strip()):
         raise ValueError("copier evidence identity is malformed")
-    if not isinstance(observation.source, str) or not observation.source.strip() or observation.source.strip().casefold() == "xml":
+    if not isinstance(observation.source, str) or not observation.source.strip() or observation.source.strip().casefold().startswith("xml"):
         raise ValueError("XML is corroboration only; trusted observation source is required")
     if not isinstance(observation.observation_id, str) or not _TOKEN.fullmatch(observation.observation_id.strip()):
         raise ValueError("observation identity is malformed")
-    if not isinstance(observation.topology_digest, str) or not _HEX.fullmatch(observation.topology_digest):
-        raise ValueError("observed topology digest is malformed")
+    observed_digest = observed_topology_digest(tabs)
+    if observation.topology_digest != observed_digest:
+        raise ValueError("observed topology digest does not match typed observation")
     if observation.xml_sha256 is not None and (not isinstance(observation.xml_sha256, str) or not _HEX.fullmatch(observation.xml_sha256)):
         raise ValueError("XML corroboration digest is malformed")
     observation_age = (now_utc - observed_at).total_seconds()
@@ -237,6 +301,19 @@ def bind_copier_repair_precondition(
     exclusion_age = (now_utc - attested_at).total_seconds()
     if exclusion_age < 0 or exclusion_age > _MAX_EXCLUSION_AGE_SECONDS:
         raise ValueError("exclusion attestation is stale")
+    if not hasattr(observer_verifier, "verify"):
+        raise ValueError("authenticated observer verifier is required")
+    try:
+        verified = observer_verifier.verify(
+            copier_id=copier_id.strip(), observation=observation, tabs=tuple(tabs),
+        )
+    except Exception as exc:
+        raise ValueError("authenticated observer receipt verification failed") from exc
+    if type(verified) is not bool or verified is not True:
+        raise ValueError("authenticated observer receipt verification failed")
+    recomputed_plan = _recompute_plan(desired, tabs)
+    if plan_digest(plan) != plan_digest(recomputed_plan):
+        raise ValueError("repair plan does not match observed topology")
     desired_digest = desired_topology_digest(desired)
     exclusion_digest = exclusion_attestation_digest(exclusions)
     repair_digest = plan_digest(plan)
@@ -251,7 +328,7 @@ def bind_copier_repair_precondition(
             raise ValueError("computed copier evidence digest is malformed")
     return CopierRepairPrecondition(
         copier_id.strip(), durable_intent_id.strip(), desired_digest, exclusion_digest, repair_digest,
-        observation.topology_digest, observation.source.strip(), observation.observation_id.strip(),
+        observed_digest, observation.source.strip(), observation.observation_id.strip(),
         observed_at, observation.xml_sha256, evidence_id.strip(),
     )
 
@@ -264,6 +341,8 @@ def validate_copier_repair_precondition(
     desired: DesiredCopierState,
     exclusions: ExclusionEvidence,
     plan: CopierStatePlan,
+    tabs: Sequence[CopierTab],
+    observer_verifier: CopierObservationVerifier,
     now: datetime,
 ) -> bool:
     """Recompute every binding digest and freshness check before capability use."""
@@ -272,11 +351,11 @@ def validate_copier_repair_precondition(
     try:
         expected = bind_copier_repair_precondition(
             copier_id=copier_id, durable_intent_id=durable_intent_id, desired=desired,
-            exclusions=exclusions, plan=plan,
+            exclusions=exclusions, plan=plan, tabs=tabs,
             observation=CopierObservationProvenance(
                 binding.observation_source, binding.observation_id, binding.observed_at,
                 binding.observed_topology_digest, binding.xml_sha256,
-            ), evidence_id=binding.evidence_id, now=now,
+            ), observer_verifier=observer_verifier, evidence_id=binding.evidence_id, now=now,
         )
     except (TypeError, ValueError):
         return False

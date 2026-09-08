@@ -8,6 +8,8 @@ import pytest
 from copier_coverage_reconcile import (
     CopierExclusion,
     CopierFollower,
+    CopierRoute,
+    CopierRouteDiff,
     CopierTab,
     ExclusionEvidence,
     Seat,
@@ -18,6 +20,7 @@ from copier_repair_preconditions import (
     CopierObservationProvenance,
     bind_copier_repair_precondition,
     desired_topology_digest,
+    observed_topology_digest,
     validate_copier_repair_precondition,
 )
 
@@ -46,6 +49,15 @@ def desired_and_plan(entries: tuple[CopierExclusion, ...] = ()):
     return desired, plan
 
 
+def tabs() -> tuple[CopierTab, ...]:
+    return (CopierTab("SimCT-Tradeify-2", "GC AUG26", (CopierFollower("TDFY-1", True),)),)
+
+
+class ObserverVerifier:
+    def verify(self, *, copier_id, observation, tabs):
+        return copier_id == "sim-topology-a" and observation.observation_id == "obs-1"
+
+
 def valid_binding():
     desired, plan = desired_and_plan()
     binding = bind_copier_repair_precondition(
@@ -54,9 +66,11 @@ def valid_binding():
         desired=desired,
         exclusions=evidence(),
         plan=plan,
+        tabs=tabs(),
         observation=CopierObservationProvenance(
-            "cross_trade_snapshot", "obs-1", NOW - timedelta(seconds=5), "a" * 64, "b" * 64,
+            "cross_trade_snapshot", "obs-1", NOW - timedelta(seconds=5), observed_topology_digest(tabs()), "b" * 64,
         ),
+        observer_verifier=ObserverVerifier(),
         evidence_id="copier-evidence-1",
         now=NOW,
     )
@@ -73,7 +87,7 @@ def test_binding_carries_exact_digests_and_identities() -> None:
     assert binding.as_dict()["xml_sha256"] == "b" * 64
     assert validate_copier_repair_precondition(
         binding, copier_id="sim-topology-a", durable_intent_id="intent-1617-1",
-        desired=desired, exclusions=evidence(), plan=plan, now=NOW,
+        desired=desired, exclusions=evidence(), plan=plan, tabs=tabs(), observer_verifier=ObserverVerifier(), now=NOW,
     )
 
 
@@ -83,7 +97,8 @@ def test_xml_only_observation_is_rejected() -> None:
         bind_copier_repair_precondition(
             copier_id="sim-topology-a", durable_intent_id="intent-1", desired=desired,
             exclusions=evidence(), plan=plan,
-            observation=CopierObservationProvenance("xml", "obs-1", NOW, "a" * 64),
+            tabs=tabs(), observer_verifier=ObserverVerifier(),
+            observation=CopierObservationProvenance("xml", "obs-1", NOW, observed_topology_digest(tabs())),
             evidence_id="evidence-1", now=NOW,
         )
 
@@ -94,7 +109,7 @@ def test_forged_binding_digest_is_rejected(field: str) -> None:
     forged = replace(binding, **{field: "f" * 64})
     assert not validate_copier_repair_precondition(
         forged, copier_id="sim-topology-a", durable_intent_id="intent-1617-1",
-        desired=desired, exclusions=evidence(), plan=plan, now=NOW,
+        desired=desired, exclusions=evidence(), plan=plan, tabs=tabs(), observer_verifier=ObserverVerifier(), now=NOW,
     )
 
 
@@ -103,7 +118,7 @@ def test_changed_desired_route_is_rejected_even_with_original_binding() -> None:
     altered = replace(desired, routes=())
     assert not validate_copier_repair_precondition(
         binding, copier_id="sim-topology-a", durable_intent_id="intent-1617-1",
-        desired=altered, exclusions=evidence(), plan=plan, now=NOW,
+        desired=altered, exclusions=evidence(), plan=plan, tabs=tabs(), observer_verifier=ObserverVerifier(), now=NOW,
     )
 
 
@@ -111,12 +126,43 @@ def test_changed_durable_intent_or_copier_scope_is_rejected() -> None:
     desired, plan, binding = valid_binding()
     assert not validate_copier_repair_precondition(
         binding, copier_id="sim-topology-b", durable_intent_id="intent-1617-1",
-        desired=desired, exclusions=evidence(), plan=plan, now=NOW,
+        desired=desired, exclusions=evidence(), plan=plan, tabs=tabs(), observer_verifier=ObserverVerifier(), now=NOW,
     )
     assert not validate_copier_repair_precondition(
         binding, copier_id="sim-topology-a", durable_intent_id="intent-1617-2",
-        desired=desired, exclusions=evidence(), plan=plan, now=NOW,
+        desired=desired, exclusions=evidence(), plan=plan, tabs=tabs(), observer_verifier=ObserverVerifier(), now=NOW,
     )
+
+
+def test_forged_unrelated_plan_does_not_bind_to_observed_tabs() -> None:
+    desired, plan, binding = valid_binding()
+    forged_diff = CopierRouteDiff(
+        CopierRoute("Other-Master", "GC", "GC AUG26", "TDFY-1", "tradeify", "9", "99"),
+        "missing_tab", "forged unrelated route", "create_tab",
+    )
+    forged_plan = replace(plan, diffs=(forged_diff,))
+    assert not validate_copier_repair_precondition(
+        binding, copier_id="sim-topology-a", durable_intent_id="intent-1617-1",
+        desired=desired, exclusions=evidence(), plan=forged_plan,
+        tabs=tabs(), observer_verifier=ObserverVerifier(), now=NOW,
+    )
+
+
+def test_legitimate_excluded_disarm_plan_binds_without_fabricated_route_metadata() -> None:
+    exclusion = CopierExclusion(
+        "SimCT-Tradeify-2", "GC", "GC AUG26", "TDFY-1", "temporary isolation",
+    )
+    desired, _ = desired_and_plan((exclusion,))
+    observed_tabs = tabs()
+    plan = plan_copier_state(desired, observed_tabs)
+    observed = observed_topology_digest(observed_tabs)
+    binding = bind_copier_repair_precondition(
+        copier_id="sim-topology-a", durable_intent_id="intent-1617-1", desired=desired,
+        exclusions=evidence((exclusion,)), plan=plan, tabs=observed_tabs,
+        observation=CopierObservationProvenance("cross_trade_snapshot", "obs-1", NOW, observed),
+        observer_verifier=ObserverVerifier(), evidence_id="evidence-disarm", now=NOW,
+    )
+    assert binding.repair_plan_digest
 
 
 def test_desired_exclusions_must_match_attestation_and_plan() -> None:
@@ -128,13 +174,14 @@ def test_desired_exclusions_must_match_attestation_and_plan() -> None:
         bind_copier_repair_precondition(
             copier_id="sim-topology-a", durable_intent_id="intent-1617-1", desired=desired,
             exclusions=evidence((other_exclusion,)), plan=plan,
-            observation=CopierObservationProvenance("cross_trade_snapshot", "obs-1", NOW, "a" * 64),
+            tabs=tabs(), observer_verifier=ObserverVerifier(),
+            observation=CopierObservationProvenance("cross_trade_snapshot", "obs-1", NOW, observed_topology_digest(tabs())),
             evidence_id="evidence-1", now=NOW,
         )
     forged_plan = replace(plan, excluded=(other_exclusion,))
     assert not validate_copier_repair_precondition(
         binding, copier_id="sim-topology-a", durable_intent_id="intent-1617-1",
-        desired=desired, exclusions=evidence(), plan=forged_plan, now=NOW,
+        desired=desired, exclusions=evidence(), plan=forged_plan, tabs=tabs(), observer_verifier=ObserverVerifier(), now=NOW,
     )
 
 
@@ -145,7 +192,8 @@ def test_stale_or_future_observation_is_rejected() -> None:
             bind_copier_repair_precondition(
                 copier_id="sim-topology-a", durable_intent_id="intent-1", desired=desired,
                 exclusions=evidence(), plan=plan,
-                observation=CopierObservationProvenance("cross_trade_snapshot", "obs-1", observed_at, "a" * 64),
+                tabs=tabs(), observer_verifier=ObserverVerifier(),
+                observation=CopierObservationProvenance("cross_trade_snapshot", "obs-1", observed_at, observed_topology_digest(tabs())),
                 evidence_id="evidence-1", now=NOW,
             )
 
@@ -158,6 +206,7 @@ def test_stale_or_future_exclusion_attestation_is_rejected() -> None:
             bind_copier_repair_precondition(
                 copier_id="sim-topology-a", durable_intent_id="intent-1", desired=desired,
                 exclusions=stale, plan=plan,
-                observation=CopierObservationProvenance("cross_trade_snapshot", "obs-1", NOW, "a" * 64),
+                tabs=tabs(), observer_verifier=ObserverVerifier(),
+                observation=CopierObservationProvenance("cross_trade_snapshot", "obs-1", NOW, observed_topology_digest(tabs())),
                 evidence_id="evidence-1", now=NOW,
             )
