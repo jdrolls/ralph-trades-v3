@@ -79,6 +79,13 @@ if ! declare -F render_timer_health_alerts >/dev/null; then
     exit 1
 fi
 
+TIMERS_SRC="$(awk '/^CRITICAL_TIMERS=\(/{c=1} c{print} c && /^\)/{exit}' "$TARGET")"
+if [[ -z "$TIMERS_SRC" ]]; then
+    echo "FATAL: CRITICAL_TIMERS list not found in $TARGET"
+    exit 1
+fi
+eval "$TIMERS_SRC"
+
 # ---------------------------------------------------------------------------
 # Test 1 — verdict truth table over the real function.
 # ---------------------------------------------------------------------------
@@ -119,14 +126,6 @@ user_systemctl() {
 run_loop() {
     local TIMER_NOTENABLED_DETAIL="" TIMER_NOTENABLED_BAD=0
     local TIMER_DEAD_DETAIL="" TIMER_DEAD_BAD=0 ALERTS="" ALL_OK=true T
-    local CRITICAL_TIMERS=(
-        "ralph-daily-ibkr-backfill.timer"
-        "ralph-sunday-ibkr-backfill.timer"
-        "ralph-live-eval.timer"
-        "ralph-winner-reeval.timer"
-        "ralph-nt-reconciler.timer"
-        "ralph-fill-parity-check.timer"
-    )
     for T in "${CRITICAL_TIMERS[@]}"; do
         local T_ENABLED T_ACTIVE
         T_ENABLED=$(user_systemctl is-enabled "$T" 2>/dev/null || echo "missing")
@@ -205,7 +204,30 @@ assert_not_contains "not-enabled frag has no start remedy"  "user start"        
 EMPTY_OUT="$(render_timer_health_alerts 0 "" 0 "")"
 assert_eq "all-healthy renders empty fragment"             ""                                    "$EMPTY_OUT"
 
-# ---------------------------------------------------------------------------
+printf '\nTest 6 — #1676: missing ralph-nt-csv-pull.timer alerts NOT_ENABLED\n'
+user_systemctl() {
+    local verb="$1" unit="$2"
+    if [[ "$unit" == "ralph-nt-csv-pull.timer" ]]; then
+        case "$verb" in
+            is-enabled) echo "missing" ;;
+            is-active)  echo "inactive" ;;
+        esac
+        return 0
+    fi
+    case "$verb" in
+        is-enabled) echo "enabled" ;;
+        is-active)  echo "active" ;;
+    esac
+    return 0
+}
+assert_contains     "production list includes the pull timer" "ralph-nt-csv-pull.timer" "${CRITICAL_TIMERS[*]}"
+OUT="$(run_loop)"
+assert_contains     "names the missing pull timer"          "ralph-nt-csv-pull.timer: missing" "$OUT"
+assert_contains     "not-enabled remedy is enable --now"     "systemctl --user enable --now"    "$OUT"
+assert_not_contains "no spurious enabled-inactive alert"     "ENABLED BUT INACTIVE"             "$OUT"
+assert_contains     "count is exactly 1 not-enabled timer"   "timers not enabled (1)"           "$OUT"
+assert_contains     "ALL_OK flipped false"                   "ALLOK=false"                       "$OUT"
+
 printf '\n=========================================\n'
 printf 'RESULTS: %d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]] && { echo "ALL TESTS PASSED"; exit 0; } || { echo "TESTS FAILED"; exit 1; }

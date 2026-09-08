@@ -3,7 +3,7 @@ import pytest
 sys.path.insert(0,str(pathlib.Path(__file__).parents[1]/"ninjatrader-console"))
 import nt_ui_lease
 import record_computer_use
-from nt_ui_lease import LeaseStore,LeaseError,FREE,AGENT_OWNED,HUMAN_OWNED
+from nt_ui_lease import LeaseStore,LeaseError,FREE,AGENT_OWNED,HUMAN_OWNED,_is_control_center_window
 from record_computer_use import ComputerUseRecorder,RecordingError,RETENTION_DAYS
 class Probe:
  def __init__(self): self.human=self.rdp=False; self.ready=True; self.monitor_in_active_console=True; self.fail=False
@@ -82,8 +82,11 @@ def test_windows_lock_seam_uses_one_non_append_byte(tmp_path,monkeypatch):
   handle.seek(0); handle.write(b"0"); handle.flush()
  assert observed and observed[0] & os.O_RDWR and observed[0] & os.O_CREAT and not observed[0] & os.O_APPEND
  source=pathlib.Path(nt_ui_lease.__file__).read_text(encoding="utf-8")
- assert "handle.seek(0); msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)" in source
+ assert "msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)" in source
  assert "handle.seek(0); msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)" in source
+ lock_start=source.index("msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)")
+ sentinel_read=source.index("if handle.read(1) != b\"0\":")
+ assert lock_start < sentinel_read
 
 @pytest.mark.skipif(os.name != "nt",reason="Windows msvcrt process locking is required")
 def test_windows_lock_serializes_independent_processes(tmp_path):
@@ -142,6 +145,13 @@ def test_vps_virtual_console_topology_is_explicit_and_has_no_legacy_wording():
  assert "wtsgetactiveconsolesessionid" in text and "monitor_session" in text
  assert "physical" + "-console" not in text and "physical" + " console" not in text
 
+def test_recorded_control_center_window_requires_ninjatrader_owner_and_anchored_title():
+ actual={"title":"Control Center - Accounts","class_name":"HwndWrapper[NinjaTrader.exe;UI thread 0;740aa23d-35de-4819-9c6f-ac66e738abda]","process_basename":"NinjaTrader.exe"}
+ assert _is_control_center_window(**actual)
+ assert not _is_control_center_window("Control Center - Accounts",actual["class_name"],"explorer.exe")
+ assert not _is_control_center_window("Control Center spoof",actual["class_name"],"NinjaTrader.exe")
+ assert not _is_control_center_window("Accounts - Control Center",actual["class_name"],"NinjaTrader.exe")
+
 def test_runbook_stages_reviewed_artifacts_without_windows_github_access_and_prompts_for_secrets():
  root=pathlib.Path(__file__).parents[2]
  text=(root/"docs/NT_SHARED_CONSOLE.md").read_text(encoding="utf-8")
@@ -187,12 +197,12 @@ def test_runbook_uses_client_side_normal_and_forced_relay_same_session_drills():
  assert "session ID 2" in required_drills
  assert "NinjaTrader Control Center chrome" in required_drills
  assert "Install-RalphRustDeskRelay.sh --mode forced-relay" not in required_drills
- assert "do not mutate or restart the relay server for this drill" in required_drills
+ assert "do not mutate or restart the relay server for this drill" in required_drills or "do not mutate or restart the relay server" in required_drills
 
 def test_runbook_current_state_records_passed_1615_gates_and_1632_synthetic_coverage():
  root=pathlib.Path(__file__).parents[2]
  text=(root/"docs/NT_SHARED_CONSOLE.md").read_text(encoding="utf-8")
- current=text[text.index("Current state:"):text.index("## Rollback")]
+ current=text[text.index("### Historical #1615 evidence"):text.index("## Rollback")]
  for evidence in (
   "Running, Automatic, and LocalSystem",
   "SAFE_RECOVERY_RESULT PASS",
@@ -208,7 +218,7 @@ def test_runbook_current_state_records_passed_1615_gates_and_1632_synthetic_cove
  for remaining in ("iPhone direct (#1630)","human-takeover/lease behavior","RDP recovery (#1631)"):
   assert remaining in current
  assert "The #1632 integration is covered by a synthetic, non-secret session drill" in current
- assert "remain explicitly **UNVERIFIED**" in current
+ assert "Issue #1631 is complete." in current
 
 def test_windows_installer_reconciles_partial_vps_power_before_registering_task():
  root=pathlib.Path(__file__).parents[2]

@@ -1473,6 +1473,7 @@ class RalphEngine:
                 dsr_confidence=float(clean_result.get("dsr_confidence"))
                 if clean_result.get("dsr_confidence") is not None
                 else None,
+                metric_version=(clean_result.get("metric_contract") or {}).get("metric_version"),
                 phase_weights=clean_result.get("phase_weights"),
                 passed_filter=passed,
                 failure_reason=failure_reason,
@@ -1636,7 +1637,7 @@ class RalphEngine:
                 "winner_rejected_ineligible_dsr_sample",
                 strategy=strategy_type["id"],
                 instrument=instrument["id"],
-                metric_version=result.get("metric_contract", {}).get("metric_version"),
+                metric_version=(result.get("metric_contract") or {}).get("metric_version"),
             )
             return False
         dsr_observed_sharpe = dsr_inputs.observed_sharpe
@@ -1786,6 +1787,7 @@ class RalphEngine:
                 net_profit=float(result["net_profit"]),
                 sharpe_ratio=float(result["sharpe_ratio"]),
                 deflated_sharpe=float(dsr_result.deflated_sharpe),
+                metric_version=(result.get("metric_contract") or {}).get("metric_version"),
                 trials_at_discovery=int(n_trials),
                 # Apex metrics
                 apex_phase=int(apex_best_phase) if apex_best_phase else None,
@@ -2566,7 +2568,7 @@ class RalphEngine:
                         result["phase2_score"] = 0.0
                         result["phase3_score"] = 0.0
                         result["optimization_score"] = 0.0
-                        result["dsr_confidence"] = 1.0
+                        result["dsr_confidence"] = 0.0
                         result["phase_weights"] = None
                         if "tradeable_days_in_backtest" not in result:
                             result["tradeable_days_in_backtest"] = 0
@@ -2582,7 +2584,7 @@ class RalphEngine:
                     result["phase2_score"] = 0.0
                     result["phase3_score"] = 0.0
                     result["optimization_score"] = 0.0
-                    result["dsr_confidence"] = 1.0
+                    result["dsr_confidence"] = 0.0
                     result["phase_weights"] = None
                     result["tradeable_days_in_backtest"] = 0
                     result["trades_per_tradeable_day"] = 0.0
