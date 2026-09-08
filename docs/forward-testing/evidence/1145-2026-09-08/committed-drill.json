@@ -1,0 +1,2417 @@
+{
+  "plan_id": 52,
+  "recorded_at": "2026-09-08T18:01:33.141534+00:00",
+  "evidence": {
+    "seat": 1252,
+    "scope": "one-seat-release-restore",
+    "run_id": "1ed7820a-f1df-495d-a1fa-7d5323a61a77",
+    "shadow": {
+      "gate_met": true,
+      "clean_sessions": [
+        "2026-08-31",
+        "2026-09-01",
+        "2026-09-02",
+        "2026-09-03",
+        "2026-09-04",
+        "2026-09-07"
+      ],
+      "required_sessions": 3
+    },
+    "account": "SimRalph-19",
+    "plan_id": 52,
+    "restored": {
+      "audit": {
+        "ledger_divergence": 0,
+        "bench_without_live": 0,
+        "live_without_bench": 0,
+        "live_multi_occupancy": 0,
+        "bench_multi_occupancy": 0,
+        "duplicate_live_winners": 0,
+        "duplicate_bench_winners": 0
+      },
+      "result": {
+        "detail": "rolled back",
+        "rolled_back": true
+      },
+      "inventory": [
+        {
+          "id": 253,
+          "role": "bench",
+          "winner_id": "da11855d-7ce2-46a7-94d2-40b1d09acb70",
+          "sim_account_id": 8
+        },
+        {
+          "id": 255,
+          "role": "bench",
+          "winner_id": "bb594db9-d680-4c8d-b3f3-a16cd1452c85",
+          "sim_account_id": 13
+        },
+        {
+          "id": 257,
+          "role": "bench",
+          "winner_id": "637dc20d-6252-478d-b9eb-0f3b59b87d29",
+          "sim_account_id": 18
+        },
+        {
+          "id": 294,
+          "role": "live",
+          "winner_id": "1796c4a8-8662-4f04-9225-8d3b6b59b2a4",
+          "sim_account_id": 58
+        },
+        {
+          "id": 321,
+          "role": "live",
+          "winner_id": "bdb3d773-5a5f-47b3-a5c9-5a48b588b4ea",
+          "sim_account_id": 41
+        },
+        {
+          "id": 323,
+          "role": "live",
+          "winner_id": "cc2feb33-6ed6-49c2-a600-8585cfc063b8",
+          "sim_account_id": 45
+        },
+        {
+          "id": 365,
+          "role": "bench",
+          "winner_id": "6492c9b3-145b-4013-90ed-212a84c9dbdc",
+          "sim_account_id": 11
+        },
+        {
+          "id": 400,
+          "role": "bench",
+          "winner_id": "436bdb09-eacd-4395-9847-2e816146940f",
+          "sim_account_id": 40
+        },
+        {
+          "id": 407,
+          "role": "live",
+          "winner_id": "4464da8c-dd6c-43c0-ac4f-255ea107de00",
+          "sim_account_id": 24
+        },
+        {
+          "id": 416,
+          "role": "live",
+          "winner_id": "0bbda3dd-ed7a-48cc-8064-1681ac7f7d4f",
+          "sim_account_id": 61
+        },
+        {
+          "id": 462,
+          "role": "live",
+          "winner_id": "451a9fca-7917-4c9f-bd5b-a5dc40033f65",
+          "sim_account_id": 92
+        },
+        {
+          "id": 489,
+          "role": "live",
+          "winner_id": "46fda6c1-19f6-45a9-b9ad-b73d9f09aded",
+          "sim_account_id": 119
+        },
+        {
+          "id": 491,
+          "role": "live",
+          "winner_id": "0e5fb3c7-df93-4593-834c-b6c4b80b52d9",
+          "sim_account_id": 121
+        },
+        {
+          "id": 543,
+          "role": "live",
+          "winner_id": "61f230f0-9d21-4705-89e7-4d8f04e413c1",
+          "sim_account_id": 173
+        },
+        {
+          "id": 548,
+          "role": "live",
+          "winner_id": "de6f4f5f-4389-410c-9ff6-d233a4ae76e3",
+          "sim_account_id": 178
+        },
+        {
+          "id": 549,
+          "role": "live",
+          "winner_id": "8497c2df-c559-4ec5-a113-2f519cc620f3",
+          "sim_account_id": 179
+        },
+        {
+          "id": 561,
+          "role": "live",
+          "winner_id": "12b1f95a-38ab-4003-bc27-bb6b1dda1cf1",
+          "sim_account_id": 72
+        },
+        {
+          "id": 620,
+          "role": "live",
+          "winner_id": "54b3ae21-db9f-4daa-a3b4-5fa954e397fa",
+          "sim_account_id": 169
+        },
+        {
+          "id": 623,
+          "role": "live",
+          "winner_id": "1344b4db-cac8-4e45-a8d8-fb90c82cd666",
+          "sim_account_id": 104
+        },
+        {
+          "id": 629,
+          "role": "live",
+          "winner_id": "a170bb16-9753-4e24-b110-d20d20a27125",
+          "sim_account_id": 138
+        },
+        {
+          "id": 641,
+          "role": "live",
+          "winner_id": "14db1b43-dfe9-4623-97dd-6400c4f1079a",
+          "sim_account_id": 60
+        },
+        {
+          "id": 756,
+          "role": "live",
+          "winner_id": "d4af94fb-8dd4-42fd-b0ff-32133df8e71d",
+          "sim_account_id": 26
+        },
+        {
+          "id": 770,
+          "role": "live",
+          "winner_id": "df8afc53-03d2-4a76-91bf-9226ed83a4c5",
+          "sim_account_id": 148
+        },
+        {
+          "id": 784,
+          "role": "live",
+          "winner_id": "151901d0-2659-43dd-bc20-9dac200f8fd7",
+          "sim_account_id": 169
+        },
+        {
+          "id": 803,
+          "role": "live",
+          "winner_id": "3ddf6b16-ecc1-4bb0-8a21-9031802d7516",
+          "sim_account_id": 32
+        },
+        {
+          "id": 841,
+          "role": "bench",
+          "winner_id": "716dad37-c904-42a8-bd1a-4944be2e0b62",
+          "sim_account_id": 5
+        },
+        {
+          "id": 842,
+          "role": "bench",
+          "winner_id": "a79ec419-1748-4073-9e11-a4b4dd3e285a",
+          "sim_account_id": 55
+        },
+        {
+          "id": 843,
+          "role": "bench",
+          "winner_id": "cdbf4924-8dae-4240-99a7-7c707d5a8388",
+          "sim_account_id": 60
+        },
+        {
+          "id": 844,
+          "role": "bench",
+          "winner_id": "a1dd043d-02af-478f-844a-f59e97c22f54",
+          "sim_account_id": 61
+        },
+        {
+          "id": 845,
+          "role": "bench",
+          "winner_id": "99dcafe4-1464-4822-a781-b2af85020531",
+          "sim_account_id": 77
+        },
+        {
+          "id": 895,
+          "role": "live",
+          "winner_id": "d36f60e6-4cee-4031-bd3e-f3d5b4407e66",
+          "sim_account_id": 42
+        },
+        {
+          "id": 907,
+          "role": "live",
+          "winner_id": "5c6d94cb-0666-4958-af4d-c582e9f8cab0",
+          "sim_account_id": 161
+        },
+        {
+          "id": 912,
+          "role": "bench",
+          "winner_id": "e552aa6a-16f5-4df8-97c5-12b14cd40e4b",
+          "sim_account_id": 89
+        },
+        {
+          "id": 913,
+          "role": "live",
+          "winner_id": "a196f98c-392f-46c9-8e0a-6b6ef5dcd800",
+          "sim_account_id": 34
+        },
+        {
+          "id": 916,
+          "role": "bench",
+          "winner_id": "7ce4084d-678b-48a1-9ce6-3a527cbe84a4",
+          "sim_account_id": 92
+        },
+        {
+          "id": 919,
+          "role": "bench",
+          "winner_id": "8b1d414f-3887-4025-ab0e-008b7a2ef7a2",
+          "sim_account_id": 110
+        },
+        {
+          "id": 920,
+          "role": "bench",
+          "winner_id": "10fbaad2-7528-47e7-8eed-30093f32332b",
+          "sim_account_id": 113
+        },
+        {
+          "id": 921,
+          "role": "live",
+          "winner_id": "4a6ccdfe-b4ba-42c4-8829-20425d46928e",
+          "sim_account_id": 140
+        },
+        {
+          "id": 923,
+          "role": "live",
+          "winner_id": "e96a1e7b-a667-4362-9293-310022ce4aac",
+          "sim_account_id": 177
+        },
+        {
+          "id": 925,
+          "role": "bench",
+          "winner_id": "45a83442-3c71-4858-b9f6-65d42aad1774",
+          "sim_account_id": 9
+        },
+        {
+          "id": 927,
+          "role": "bench",
+          "winner_id": "11767513-0a78-41c7-8847-3da74aff4c0b",
+          "sim_account_id": 79
+        },
+        {
+          "id": 929,
+          "role": "live",
+          "winner_id": "17c1c31a-8b8c-4c4a-ba4b-d0d3d01ab9ab",
+          "sim_account_id": 94
+        },
+        {
+          "id": 930,
+          "role": "live",
+          "winner_id": "be3f2e93-d6ba-46c4-bc05-f73baede95ec",
+          "sim_account_id": 99
+        },
+        {
+          "id": 931,
+          "role": "bench",
+          "winner_id": "bd865fe1-c118-43bb-be65-7a2318e49f31",
+          "sim_account_id": 104
+        },
+        {
+          "id": 933,
+          "role": "live",
+          "winner_id": "e3a6a7be-0067-490c-8c0c-545a5823fce5",
+          "sim_account_id": 153
+        },
+        {
+          "id": 934,
+          "role": "bench",
+          "winner_id": "8e185a25-ac87-4f83-b018-a3ba1ee02fbd",
+          "sim_account_id": 156
+        },
+        {
+          "id": 936,
+          "role": "live",
+          "winner_id": "3710fdee-f5b2-48b5-9626-7b5517b9a7b2",
+          "sim_account_id": 39
+        },
+        {
+          "id": 937,
+          "role": "live",
+          "winner_id": "64e1f5bf-a587-44c3-a92c-af94ac96572b",
+          "sim_account_id": 44
+        },
+        {
+          "id": 939,
+          "role": "live",
+          "winner_id": "1dafd213-77ef-46b4-b8ff-2084b223f335",
+          "sim_account_id": 68
+        },
+        {
+          "id": 950,
+          "role": "live",
+          "winner_id": "55ebf890-bb92-4415-89c5-c6cd2b7a3301",
+          "sim_account_id": 15
+        },
+        {
+          "id": 951,
+          "role": "live",
+          "winner_id": "839d7ee7-96c4-44f0-bc59-4eb9e88f145b",
+          "sim_account_id": 86
+        },
+        {
+          "id": 952,
+          "role": "bench",
+          "winner_id": "c0b00bb3-0aec-4a76-a795-d904163709c3",
+          "sim_account_id": 95
+        },
+        {
+          "id": 958,
+          "role": "bench",
+          "winner_id": "f2dddf67-243c-4e11-bead-1eafecfcb12b",
+          "sim_account_id": 48
+        },
+        {
+          "id": 959,
+          "role": "live",
+          "winner_id": "9a9bd4b6-87d1-4e27-8283-c0c91b828161",
+          "sim_account_id": 88
+        },
+        {
+          "id": 960,
+          "role": "bench",
+          "winner_id": "071acb85-06e0-423e-a05d-741c0bb084ff",
+          "sim_account_id": 100
+        },
+        {
+          "id": 965,
+          "role": "live",
+          "winner_id": "14ff0cda-585f-4695-b6dc-fc18c7aeb781",
+          "sim_account_id": 46
+        },
+        {
+          "id": 966,
+          "role": "bench",
+          "winner_id": "594c62f8-a4bc-446f-a04e-96c90e72c249",
+          "sim_account_id": 47
+        },
+        {
+          "id": 975,
+          "role": "live",
+          "winner_id": "4c03d7b3-9073-4fcc-919c-80bd6273860b",
+          "sim_account_id": 49
+        },
+        {
+          "id": 986,
+          "role": "bench",
+          "winner_id": "adb47016-5d5e-4f9e-bb02-16e21322bfdd",
+          "sim_account_id": 43
+        },
+        {
+          "id": 1019,
+          "role": "bench",
+          "winner_id": "560c3afb-e81a-4292-84c2-c1302724646a",
+          "sim_account_id": 10
+        },
+        {
+          "id": 1020,
+          "role": "bench",
+          "winner_id": "6d47c3fc-8866-4ade-ae3e-abd64d54bcd8",
+          "sim_account_id": 81
+        },
+        {
+          "id": 1021,
+          "role": "bench",
+          "winner_id": "10b2c442-aa0a-48af-ac2b-931612306e18",
+          "sim_account_id": 82
+        },
+        {
+          "id": 1024,
+          "role": "bench",
+          "winner_id": "e5da217f-8a7a-4b7f-b261-13cf898674f8",
+          "sim_account_id": 85
+        },
+        {
+          "id": 1025,
+          "role": "bench",
+          "winner_id": "d0fac26d-6d2f-43b9-8128-a20c793945cd",
+          "sim_account_id": 87
+        },
+        {
+          "id": 1027,
+          "role": "bench",
+          "winner_id": "70b034d6-7755-4cfd-ab3f-de977c1be04a",
+          "sim_account_id": 103
+        },
+        {
+          "id": 1028,
+          "role": "bench",
+          "winner_id": "cd8f238f-5d6c-41a8-8e59-a7dded1795ad",
+          "sim_account_id": 105
+        },
+        {
+          "id": 1029,
+          "role": "bench",
+          "winner_id": "00246946-a32e-4ac5-9ac1-fc229133478e",
+          "sim_account_id": 116
+        },
+        {
+          "id": 1041,
+          "role": "bench",
+          "winner_id": "7b44d1ca-2f75-4bcb-aaa0-10324f4e7432",
+          "sim_account_id": 17
+        },
+        {
+          "id": 1043,
+          "role": "bench",
+          "winner_id": "f9e5d6fe-08d1-4d3e-9d17-10a49fa6a1e9",
+          "sim_account_id": 107
+        },
+        {
+          "id": 1054,
+          "role": "bench",
+          "winner_id": "9145346a-a243-4ce7-b556-76dea61e1f01",
+          "sim_account_id": 2
+        },
+        {
+          "id": 1057,
+          "role": "bench",
+          "winner_id": "c3437ce0-6c74-453f-b26f-b9a598969289",
+          "sim_account_id": 98
+        },
+        {
+          "id": 1058,
+          "role": "bench",
+          "winner_id": "682391e0-4f38-49f4-bae8-49635a8b75c8",
+          "sim_account_id": 101
+        },
+        {
+          "id": 1059,
+          "role": "bench",
+          "winner_id": "e11f14d6-c2c9-44b1-83eb-fd08fcc875bb",
+          "sim_account_id": 119
+        },
+        {
+          "id": 1060,
+          "role": "bench",
+          "winner_id": "cd078d4b-9b84-4c3f-b09f-521b798fc5a1",
+          "sim_account_id": 126
+        },
+        {
+          "id": 1061,
+          "role": "bench",
+          "winner_id": "d195b1ce-0406-4d6b-9bfb-c89257fc9131",
+          "sim_account_id": 129
+        },
+        {
+          "id": 1072,
+          "role": "bench",
+          "winner_id": "4b3675ae-a8db-4fa0-b6cc-74962b0befc8",
+          "sim_account_id": 115
+        },
+        {
+          "id": 1083,
+          "role": "bench",
+          "winner_id": "4c8a0101-7933-414b-b9a0-4553d62cc685",
+          "sim_account_id": 3
+        },
+        {
+          "id": 1084,
+          "role": "live",
+          "winner_id": "d1480043-89e3-4ed2-9e9c-debefe0c2413",
+          "sim_account_id": 45
+        },
+        {
+          "id": 1085,
+          "role": "bench",
+          "winner_id": "563216c2-5000-49a2-8bfa-2e7a1bf67f60",
+          "sim_account_id": 117
+        },
+        {
+          "id": 1089,
+          "role": "bench",
+          "winner_id": "8e31742a-e121-4e17-9d5f-74a28db28719",
+          "sim_account_id": 132
+        },
+        {
+          "id": 1090,
+          "role": "bench",
+          "winner_id": "f3f9c306-2000-46b2-b007-ca05fbffec5b",
+          "sim_account_id": 133
+        },
+        {
+          "id": 1103,
+          "role": "bench",
+          "winner_id": "bbaa047b-c756-4ae0-884f-bfd6da559d78",
+          "sim_account_id": 6
+        },
+        {
+          "id": 1104,
+          "role": "bench",
+          "winner_id": "cd9b3deb-353f-42d3-83c6-cc4107de86f2",
+          "sim_account_id": 16
+        },
+        {
+          "id": 1105,
+          "role": "live",
+          "winner_id": "3c6fc807-db61-435b-b733-05a2e0345d49",
+          "sim_account_id": 41
+        },
+        {
+          "id": 1106,
+          "role": "bench",
+          "winner_id": "24188cc4-b39b-4077-848c-111fb5a31ea1",
+          "sim_account_id": 59
+        },
+        {
+          "id": 1108,
+          "role": "bench",
+          "winner_id": "20ce55e8-d9dc-4346-8dc6-84069c57dbb2",
+          "sim_account_id": 118
+        },
+        {
+          "id": 1109,
+          "role": "bench",
+          "winner_id": "b819cec1-4248-40ac-9caa-69622b7c8956",
+          "sim_account_id": 146
+        },
+        {
+          "id": 1110,
+          "role": "bench",
+          "winner_id": "48b36d2d-6200-4c8b-a47b-e5181401f9bd",
+          "sim_account_id": 151
+        },
+        {
+          "id": 1124,
+          "role": "bench",
+          "winner_id": "6b14773f-1c67-40d2-9729-488bc8e35bb5",
+          "sim_account_id": 57
+        },
+        {
+          "id": 1125,
+          "role": "bench",
+          "winner_id": "022a8521-ff89-49a8-b1fc-ca3977f47c09",
+          "sim_account_id": 123
+        },
+        {
+          "id": 1126,
+          "role": "bench",
+          "winner_id": "0d910e83-1310-495f-8d29-72ad8b8ce080",
+          "sim_account_id": 124
+        },
+        {
+          "id": 1128,
+          "role": "bench",
+          "winner_id": "d92305a6-7df1-4108-b1aa-641a2ab122d1",
+          "sim_account_id": 127
+        },
+        {
+          "id": 1138,
+          "role": "bench",
+          "winner_id": "6a9b594a-da84-4e43-8f2b-126bf501252c",
+          "sim_account_id": 52
+        },
+        {
+          "id": 1139,
+          "role": "bench",
+          "winner_id": "8dd56d40-b289-49fd-8058-099036556f85",
+          "sim_account_id": 56
+        },
+        {
+          "id": 1140,
+          "role": "bench",
+          "winner_id": "28ebe588-6f7f-4ce7-967d-1b97b784ba2f",
+          "sim_account_id": 122
+        },
+        {
+          "id": 1148,
+          "role": "bench",
+          "winner_id": "6f9a7ab9-7531-4554-a319-312d6f144070",
+          "sim_account_id": 4
+        },
+        {
+          "id": 1149,
+          "role": "bench",
+          "winner_id": "fea08f9c-b74b-4c52-98a7-9eb893dcba22",
+          "sim_account_id": 63
+        },
+        {
+          "id": 1150,
+          "role": "bench",
+          "winner_id": "07116328-2953-4257-95a1-1886809d1e00",
+          "sim_account_id": 94
+        },
+        {
+          "id": 1151,
+          "role": "bench",
+          "winner_id": "5e700216-a559-4e5b-8964-0d8cc86af8b2",
+          "sim_account_id": 99
+        },
+        {
+          "id": 1152,
+          "role": "bench",
+          "winner_id": "1a53678f-75db-4efa-bac7-19a39c23747b",
+          "sim_account_id": 130
+        },
+        {
+          "id": 1161,
+          "role": "bench",
+          "winner_id": "0deb1039-e7e2-4f79-8c92-f52b2396ccc7",
+          "sim_account_id": 65
+        },
+        {
+          "id": 1172,
+          "role": "bench",
+          "winner_id": "77ff487c-3a0a-4c75-9a5f-ddca0f734cc6",
+          "sim_account_id": 12
+        },
+        {
+          "id": 1173,
+          "role": "bench",
+          "winner_id": "ee28dbed-1ae5-44c4-a4e7-c6b7d707e350",
+          "sim_account_id": 15
+        },
+        {
+          "id": 1174,
+          "role": "bench",
+          "winner_id": "b9f70c86-845f-4396-abf2-52a4f3f8c6fa",
+          "sim_account_id": 19
+        },
+        {
+          "id": 1175,
+          "role": "bench",
+          "winner_id": "111c3d62-46f4-4cd6-b813-15a286d15f62",
+          "sim_account_id": 38
+        },
+        {
+          "id": 1177,
+          "role": "bench",
+          "winner_id": "b7a47bcd-bd29-4cbc-b150-b054b97d3aa6",
+          "sim_account_id": 76
+        },
+        {
+          "id": 1184,
+          "role": "bench",
+          "winner_id": "d1006d38-dad9-43a2-8316-668a4a90a5eb",
+          "sim_account_id": 44
+        },
+        {
+          "id": 1185,
+          "role": "bench",
+          "winner_id": "13004567-8e04-4bd4-89b6-77c69f8788ea",
+          "sim_account_id": 46
+        },
+        {
+          "id": 1187,
+          "role": "bench",
+          "winner_id": "a3ba7060-3d79-4321-a5bf-4f90e9abffd6",
+          "sim_account_id": 51
+        },
+        {
+          "id": 1204,
+          "role": "bench",
+          "winner_id": "6d8e9acb-281b-41bf-88a6-749ece1df07e",
+          "sim_account_id": 41
+        },
+        {
+          "id": 1205,
+          "role": "bench",
+          "winner_id": "d812288c-b0d0-4246-a409-cc7f767e9100",
+          "sim_account_id": 75
+        },
+        {
+          "id": 1211,
+          "role": "bench",
+          "winner_id": "e3c4b9d4-e8d6-4ef5-a9bc-d5afb4600ea0",
+          "sim_account_id": 7
+        },
+        {
+          "id": 1212,
+          "role": "bench",
+          "winner_id": "9afa1d28-e752-4ce2-86f5-bfcbfa31913f",
+          "sim_account_id": 39
+        },
+        {
+          "id": 1218,
+          "role": "bench",
+          "winner_id": "2d7ecc66-1137-4d43-bdf6-ef1fed07510e",
+          "sim_account_id": 58
+        },
+        {
+          "id": 1219,
+          "role": "live",
+          "winner_id": "433caa39-0fc3-4bbf-9f7a-69f86e347e50",
+          "sim_account_id": 64
+        },
+        {
+          "id": 1220,
+          "role": "bench",
+          "winner_id": "fcf35a41-15f4-44b5-8d55-abd76bdd48f9",
+          "sim_account_id": 74
+        },
+        {
+          "id": 1221,
+          "role": "bench",
+          "winner_id": "4a90a44e-e3f0-4022-b82f-9d7dd34a3f64",
+          "sim_account_id": 97
+        },
+        {
+          "id": 1226,
+          "role": "bench",
+          "winner_id": "10e7c9cd-cc0a-478e-9071-3c02c416f80b",
+          "sim_account_id": 49
+        },
+        {
+          "id": 1233,
+          "role": "bench",
+          "winner_id": "d2b63710-9caf-4649-8f85-826d2fb82584",
+          "sim_account_id": 54
+        },
+        {
+          "id": 1241,
+          "role": "bench",
+          "winner_id": "536a231d-131a-4a8d-82f3-8b0fee469178",
+          "sim_account_id": 42
+        },
+        {
+          "id": 1242,
+          "role": "bench",
+          "winner_id": "cdce1c57-90d6-4df9-9147-514c15d2c541",
+          "sim_account_id": 84
+        },
+        {
+          "id": 1243,
+          "role": "bench",
+          "winner_id": "31ba9652-2b24-4b72-a421-156d66189e64",
+          "sim_account_id": 91
+        },
+        {
+          "id": 1251,
+          "role": "bench",
+          "winner_id": "dbee96d0-eab3-48dc-9c2f-ce44a19ee03c",
+          "sim_account_id": 14
+        },
+        {
+          "id": 1252,
+          "role": "bench",
+          "winner_id": "1e533a45-ea38-42e0-bc99-deffaef7c08e",
+          "sim_account_id": 20
+        },
+        {
+          "id": 1253,
+          "role": "bench",
+          "winner_id": "22a5ddb2-d591-4569-b091-87645a82b7a6",
+          "sim_account_id": 21
+        },
+        {
+          "id": 1254,
+          "role": "bench",
+          "winner_id": "b745cb97-903e-45c6-91de-a324af56089f",
+          "sim_account_id": 45
+        },
+        {
+          "id": 1255,
+          "role": "bench",
+          "winner_id": "0d30c824-9aaf-4185-91bf-511de174351a",
+          "sim_account_id": 50
+        },
+        {
+          "id": 1256,
+          "role": "bench",
+          "winner_id": "1413a13d-6fd4-49f4-a91b-08c1d217c7e6",
+          "sim_account_id": 53
+        },
+        {
+          "id": 1257,
+          "role": "bench",
+          "winner_id": "181e39a0-8aba-4006-9bd7-656609b67e97",
+          "sim_account_id": 62
+        }
+      ]
+    },
+    "action_key": "release_certified:1252:1e533a45-ea38-42e0-bc99-deffaef7c08e:sha256:82ef9f04518d4315102ac4ad1163bda03892ce2c082e58a6e11546f40261726a",
+    "new_orders": 0,
+    "baseline_audit": {
+      "ledger_divergence": 0,
+      "bench_without_live": 0,
+      "live_without_bench": 0,
+      "live_multi_occupancy": 0,
+      "bench_multi_occupancy": 0,
+      "duplicate_live_winners": 0,
+      "duplicate_bench_winners": 0
+    },
+    "released_audit": {
+      "ledger_divergence": 0,
+      "bench_without_live": 0,
+      "live_without_bench": 0,
+      "live_multi_occupancy": 0,
+      "bench_multi_occupancy": 0,
+      "duplicate_live_winners": 0,
+      "duplicate_bench_winners": 0
+    },
+    "source_plan_id": 50,
+    "broker_restored": {
+      "account": "SimRalph-19",
+      "pending": [],
+      "positions": 0,
+      "checked_at": "2026-09-08T18:01:33.138919+00:00",
+      "working_orders": 0
+    },
+    "executor_removed": [
+      "2026-09-08 17:58:07,898 INFO src.live.executor: strategy_change_detected: added=none removed=[1252]",
+      "2026-09-08 17:58:08,135 INFO src.live.executor: strategies_reloaded: total=128 added_instruments=none removed_instruments=none"
+    ],
+    "enable_transition": {
+      "mode": "controller_bounded_write",
+      "changed": true,
+      "new_enabled": true,
+      "transition_id": 13,
+      "previous_enabled": false
+    },
+    "executor_restored": [
+      "2026-09-08 18:01:30,522 INFO src.live.executor: strategy_change_detected: added=[1252] removed=none",
+      "2026-09-08 18:01:30,665 INFO src.live.executor: strategies_reloaded: total=129 added_instruments=none removed_instruments=none"
+    ],
+    "baseline_inventory": [
+      {
+        "id": 253,
+        "role": "bench",
+        "winner_id": "da11855d-7ce2-46a7-94d2-40b1d09acb70",
+        "sim_account_id": 8
+      },
+      {
+        "id": 255,
+        "role": "bench",
+        "winner_id": "bb594db9-d680-4c8d-b3f3-a16cd1452c85",
+        "sim_account_id": 13
+      },
+      {
+        "id": 257,
+        "role": "bench",
+        "winner_id": "637dc20d-6252-478d-b9eb-0f3b59b87d29",
+        "sim_account_id": 18
+      },
+      {
+        "id": 294,
+        "role": "live",
+        "winner_id": "1796c4a8-8662-4f04-9225-8d3b6b59b2a4",
+        "sim_account_id": 58
+      },
+      {
+        "id": 321,
+        "role": "live",
+        "winner_id": "bdb3d773-5a5f-47b3-a5c9-5a48b588b4ea",
+        "sim_account_id": 41
+      },
+      {
+        "id": 323,
+        "role": "live",
+        "winner_id": "cc2feb33-6ed6-49c2-a600-8585cfc063b8",
+        "sim_account_id": 45
+      },
+      {
+        "id": 365,
+        "role": "bench",
+        "winner_id": "6492c9b3-145b-4013-90ed-212a84c9dbdc",
+        "sim_account_id": 11
+      },
+      {
+        "id": 400,
+        "role": "bench",
+        "winner_id": "436bdb09-eacd-4395-9847-2e816146940f",
+        "sim_account_id": 40
+      },
+      {
+        "id": 407,
+        "role": "live",
+        "winner_id": "4464da8c-dd6c-43c0-ac4f-255ea107de00",
+        "sim_account_id": 24
+      },
+      {
+        "id": 416,
+        "role": "live",
+        "winner_id": "0bbda3dd-ed7a-48cc-8064-1681ac7f7d4f",
+        "sim_account_id": 61
+      },
+      {
+        "id": 462,
+        "role": "live",
+        "winner_id": "451a9fca-7917-4c9f-bd5b-a5dc40033f65",
+        "sim_account_id": 92
+      },
+      {
+        "id": 489,
+        "role": "live",
+        "winner_id": "46fda6c1-19f6-45a9-b9ad-b73d9f09aded",
+        "sim_account_id": 119
+      },
+      {
+        "id": 491,
+        "role": "live",
+        "winner_id": "0e5fb3c7-df93-4593-834c-b6c4b80b52d9",
+        "sim_account_id": 121
+      },
+      {
+        "id": 543,
+        "role": "live",
+        "winner_id": "61f230f0-9d21-4705-89e7-4d8f04e413c1",
+        "sim_account_id": 173
+      },
+      {
+        "id": 548,
+        "role": "live",
+        "winner_id": "de6f4f5f-4389-410c-9ff6-d233a4ae76e3",
+        "sim_account_id": 178
+      },
+      {
+        "id": 549,
+        "role": "live",
+        "winner_id": "8497c2df-c559-4ec5-a113-2f519cc620f3",
+        "sim_account_id": 179
+      },
+      {
+        "id": 561,
+        "role": "live",
+        "winner_id": "12b1f95a-38ab-4003-bc27-bb6b1dda1cf1",
+        "sim_account_id": 72
+      },
+      {
+        "id": 620,
+        "role": "live",
+        "winner_id": "54b3ae21-db9f-4daa-a3b4-5fa954e397fa",
+        "sim_account_id": 169
+      },
+      {
+        "id": 623,
+        "role": "live",
+        "winner_id": "1344b4db-cac8-4e45-a8d8-fb90c82cd666",
+        "sim_account_id": 104
+      },
+      {
+        "id": 629,
+        "role": "live",
+        "winner_id": "a170bb16-9753-4e24-b110-d20d20a27125",
+        "sim_account_id": 138
+      },
+      {
+        "id": 641,
+        "role": "live",
+        "winner_id": "14db1b43-dfe9-4623-97dd-6400c4f1079a",
+        "sim_account_id": 60
+      },
+      {
+        "id": 756,
+        "role": "live",
+        "winner_id": "d4af94fb-8dd4-42fd-b0ff-32133df8e71d",
+        "sim_account_id": 26
+      },
+      {
+        "id": 770,
+        "role": "live",
+        "winner_id": "df8afc53-03d2-4a76-91bf-9226ed83a4c5",
+        "sim_account_id": 148
+      },
+      {
+        "id": 784,
+        "role": "live",
+        "winner_id": "151901d0-2659-43dd-bc20-9dac200f8fd7",
+        "sim_account_id": 169
+      },
+      {
+        "id": 803,
+        "role": "live",
+        "winner_id": "3ddf6b16-ecc1-4bb0-8a21-9031802d7516",
+        "sim_account_id": 32
+      },
+      {
+        "id": 841,
+        "role": "bench",
+        "winner_id": "716dad37-c904-42a8-bd1a-4944be2e0b62",
+        "sim_account_id": 5
+      },
+      {
+        "id": 842,
+        "role": "bench",
+        "winner_id": "a79ec419-1748-4073-9e11-a4b4dd3e285a",
+        "sim_account_id": 55
+      },
+      {
+        "id": 843,
+        "role": "bench",
+        "winner_id": "cdbf4924-8dae-4240-99a7-7c707d5a8388",
+        "sim_account_id": 60
+      },
+      {
+        "id": 844,
+        "role": "bench",
+        "winner_id": "a1dd043d-02af-478f-844a-f59e97c22f54",
+        "sim_account_id": 61
+      },
+      {
+        "id": 845,
+        "role": "bench",
+        "winner_id": "99dcafe4-1464-4822-a781-b2af85020531",
+        "sim_account_id": 77
+      },
+      {
+        "id": 895,
+        "role": "live",
+        "winner_id": "d36f60e6-4cee-4031-bd3e-f3d5b4407e66",
+        "sim_account_id": 42
+      },
+      {
+        "id": 907,
+        "role": "live",
+        "winner_id": "5c6d94cb-0666-4958-af4d-c582e9f8cab0",
+        "sim_account_id": 161
+      },
+      {
+        "id": 912,
+        "role": "bench",
+        "winner_id": "e552aa6a-16f5-4df8-97c5-12b14cd40e4b",
+        "sim_account_id": 89
+      },
+      {
+        "id": 913,
+        "role": "live",
+        "winner_id": "a196f98c-392f-46c9-8e0a-6b6ef5dcd800",
+        "sim_account_id": 34
+      },
+      {
+        "id": 916,
+        "role": "bench",
+        "winner_id": "7ce4084d-678b-48a1-9ce6-3a527cbe84a4",
+        "sim_account_id": 92
+      },
+      {
+        "id": 919,
+        "role": "bench",
+        "winner_id": "8b1d414f-3887-4025-ab0e-008b7a2ef7a2",
+        "sim_account_id": 110
+      },
+      {
+        "id": 920,
+        "role": "bench",
+        "winner_id": "10fbaad2-7528-47e7-8eed-30093f32332b",
+        "sim_account_id": 113
+      },
+      {
+        "id": 921,
+        "role": "live",
+        "winner_id": "4a6ccdfe-b4ba-42c4-8829-20425d46928e",
+        "sim_account_id": 140
+      },
+      {
+        "id": 923,
+        "role": "live",
+        "winner_id": "e96a1e7b-a667-4362-9293-310022ce4aac",
+        "sim_account_id": 177
+      },
+      {
+        "id": 925,
+        "role": "bench",
+        "winner_id": "45a83442-3c71-4858-b9f6-65d42aad1774",
+        "sim_account_id": 9
+      },
+      {
+        "id": 927,
+        "role": "bench",
+        "winner_id": "11767513-0a78-41c7-8847-3da74aff4c0b",
+        "sim_account_id": 79
+      },
+      {
+        "id": 929,
+        "role": "live",
+        "winner_id": "17c1c31a-8b8c-4c4a-ba4b-d0d3d01ab9ab",
+        "sim_account_id": 94
+      },
+      {
+        "id": 930,
+        "role": "live",
+        "winner_id": "be3f2e93-d6ba-46c4-bc05-f73baede95ec",
+        "sim_account_id": 99
+      },
+      {
+        "id": 931,
+        "role": "bench",
+        "winner_id": "bd865fe1-c118-43bb-be65-7a2318e49f31",
+        "sim_account_id": 104
+      },
+      {
+        "id": 933,
+        "role": "live",
+        "winner_id": "e3a6a7be-0067-490c-8c0c-545a5823fce5",
+        "sim_account_id": 153
+      },
+      {
+        "id": 934,
+        "role": "bench",
+        "winner_id": "8e185a25-ac87-4f83-b018-a3ba1ee02fbd",
+        "sim_account_id": 156
+      },
+      {
+        "id": 936,
+        "role": "live",
+        "winner_id": "3710fdee-f5b2-48b5-9626-7b5517b9a7b2",
+        "sim_account_id": 39
+      },
+      {
+        "id": 937,
+        "role": "live",
+        "winner_id": "64e1f5bf-a587-44c3-a92c-af94ac96572b",
+        "sim_account_id": 44
+      },
+      {
+        "id": 939,
+        "role": "live",
+        "winner_id": "1dafd213-77ef-46b4-b8ff-2084b223f335",
+        "sim_account_id": 68
+      },
+      {
+        "id": 950,
+        "role": "live",
+        "winner_id": "55ebf890-bb92-4415-89c5-c6cd2b7a3301",
+        "sim_account_id": 15
+      },
+      {
+        "id": 951,
+        "role": "live",
+        "winner_id": "839d7ee7-96c4-44f0-bc59-4eb9e88f145b",
+        "sim_account_id": 86
+      },
+      {
+        "id": 952,
+        "role": "bench",
+        "winner_id": "c0b00bb3-0aec-4a76-a795-d904163709c3",
+        "sim_account_id": 95
+      },
+      {
+        "id": 958,
+        "role": "bench",
+        "winner_id": "f2dddf67-243c-4e11-bead-1eafecfcb12b",
+        "sim_account_id": 48
+      },
+      {
+        "id": 959,
+        "role": "live",
+        "winner_id": "9a9bd4b6-87d1-4e27-8283-c0c91b828161",
+        "sim_account_id": 88
+      },
+      {
+        "id": 960,
+        "role": "bench",
+        "winner_id": "071acb85-06e0-423e-a05d-741c0bb084ff",
+        "sim_account_id": 100
+      },
+      {
+        "id": 965,
+        "role": "live",
+        "winner_id": "14ff0cda-585f-4695-b6dc-fc18c7aeb781",
+        "sim_account_id": 46
+      },
+      {
+        "id": 966,
+        "role": "bench",
+        "winner_id": "594c62f8-a4bc-446f-a04e-96c90e72c249",
+        "sim_account_id": 47
+      },
+      {
+        "id": 975,
+        "role": "live",
+        "winner_id": "4c03d7b3-9073-4fcc-919c-80bd6273860b",
+        "sim_account_id": 49
+      },
+      {
+        "id": 986,
+        "role": "bench",
+        "winner_id": "adb47016-5d5e-4f9e-bb02-16e21322bfdd",
+        "sim_account_id": 43
+      },
+      {
+        "id": 1019,
+        "role": "bench",
+        "winner_id": "560c3afb-e81a-4292-84c2-c1302724646a",
+        "sim_account_id": 10
+      },
+      {
+        "id": 1020,
+        "role": "bench",
+        "winner_id": "6d47c3fc-8866-4ade-ae3e-abd64d54bcd8",
+        "sim_account_id": 81
+      },
+      {
+        "id": 1021,
+        "role": "bench",
+        "winner_id": "10b2c442-aa0a-48af-ac2b-931612306e18",
+        "sim_account_id": 82
+      },
+      {
+        "id": 1024,
+        "role": "bench",
+        "winner_id": "e5da217f-8a7a-4b7f-b261-13cf898674f8",
+        "sim_account_id": 85
+      },
+      {
+        "id": 1025,
+        "role": "bench",
+        "winner_id": "d0fac26d-6d2f-43b9-8128-a20c793945cd",
+        "sim_account_id": 87
+      },
+      {
+        "id": 1027,
+        "role": "bench",
+        "winner_id": "70b034d6-7755-4cfd-ab3f-de977c1be04a",
+        "sim_account_id": 103
+      },
+      {
+        "id": 1028,
+        "role": "bench",
+        "winner_id": "cd8f238f-5d6c-41a8-8e59-a7dded1795ad",
+        "sim_account_id": 105
+      },
+      {
+        "id": 1029,
+        "role": "bench",
+        "winner_id": "00246946-a32e-4ac5-9ac1-fc229133478e",
+        "sim_account_id": 116
+      },
+      {
+        "id": 1041,
+        "role": "bench",
+        "winner_id": "7b44d1ca-2f75-4bcb-aaa0-10324f4e7432",
+        "sim_account_id": 17
+      },
+      {
+        "id": 1043,
+        "role": "bench",
+        "winner_id": "f9e5d6fe-08d1-4d3e-9d17-10a49fa6a1e9",
+        "sim_account_id": 107
+      },
+      {
+        "id": 1054,
+        "role": "bench",
+        "winner_id": "9145346a-a243-4ce7-b556-76dea61e1f01",
+        "sim_account_id": 2
+      },
+      {
+        "id": 1057,
+        "role": "bench",
+        "winner_id": "c3437ce0-6c74-453f-b26f-b9a598969289",
+        "sim_account_id": 98
+      },
+      {
+        "id": 1058,
+        "role": "bench",
+        "winner_id": "682391e0-4f38-49f4-bae8-49635a8b75c8",
+        "sim_account_id": 101
+      },
+      {
+        "id": 1059,
+        "role": "bench",
+        "winner_id": "e11f14d6-c2c9-44b1-83eb-fd08fcc875bb",
+        "sim_account_id": 119
+      },
+      {
+        "id": 1060,
+        "role": "bench",
+        "winner_id": "cd078d4b-9b84-4c3f-b09f-521b798fc5a1",
+        "sim_account_id": 126
+      },
+      {
+        "id": 1061,
+        "role": "bench",
+        "winner_id": "d195b1ce-0406-4d6b-9bfb-c89257fc9131",
+        "sim_account_id": 129
+      },
+      {
+        "id": 1072,
+        "role": "bench",
+        "winner_id": "4b3675ae-a8db-4fa0-b6cc-74962b0befc8",
+        "sim_account_id": 115
+      },
+      {
+        "id": 1083,
+        "role": "bench",
+        "winner_id": "4c8a0101-7933-414b-b9a0-4553d62cc685",
+        "sim_account_id": 3
+      },
+      {
+        "id": 1084,
+        "role": "live",
+        "winner_id": "d1480043-89e3-4ed2-9e9c-debefe0c2413",
+        "sim_account_id": 45
+      },
+      {
+        "id": 1085,
+        "role": "bench",
+        "winner_id": "563216c2-5000-49a2-8bfa-2e7a1bf67f60",
+        "sim_account_id": 117
+      },
+      {
+        "id": 1089,
+        "role": "bench",
+        "winner_id": "8e31742a-e121-4e17-9d5f-74a28db28719",
+        "sim_account_id": 132
+      },
+      {
+        "id": 1090,
+        "role": "bench",
+        "winner_id": "f3f9c306-2000-46b2-b007-ca05fbffec5b",
+        "sim_account_id": 133
+      },
+      {
+        "id": 1103,
+        "role": "bench",
+        "winner_id": "bbaa047b-c756-4ae0-884f-bfd6da559d78",
+        "sim_account_id": 6
+      },
+      {
+        "id": 1104,
+        "role": "bench",
+        "winner_id": "cd9b3deb-353f-42d3-83c6-cc4107de86f2",
+        "sim_account_id": 16
+      },
+      {
+        "id": 1105,
+        "role": "live",
+        "winner_id": "3c6fc807-db61-435b-b733-05a2e0345d49",
+        "sim_account_id": 41
+      },
+      {
+        "id": 1106,
+        "role": "bench",
+        "winner_id": "24188cc4-b39b-4077-848c-111fb5a31ea1",
+        "sim_account_id": 59
+      },
+      {
+        "id": 1108,
+        "role": "bench",
+        "winner_id": "20ce55e8-d9dc-4346-8dc6-84069c57dbb2",
+        "sim_account_id": 118
+      },
+      {
+        "id": 1109,
+        "role": "bench",
+        "winner_id": "b819cec1-4248-40ac-9caa-69622b7c8956",
+        "sim_account_id": 146
+      },
+      {
+        "id": 1110,
+        "role": "bench",
+        "winner_id": "48b36d2d-6200-4c8b-a47b-e5181401f9bd",
+        "sim_account_id": 151
+      },
+      {
+        "id": 1124,
+        "role": "bench",
+        "winner_id": "6b14773f-1c67-40d2-9729-488bc8e35bb5",
+        "sim_account_id": 57
+      },
+      {
+        "id": 1125,
+        "role": "bench",
+        "winner_id": "022a8521-ff89-49a8-b1fc-ca3977f47c09",
+        "sim_account_id": 123
+      },
+      {
+        "id": 1126,
+        "role": "bench",
+        "winner_id": "0d910e83-1310-495f-8d29-72ad8b8ce080",
+        "sim_account_id": 124
+      },
+      {
+        "id": 1128,
+        "role": "bench",
+        "winner_id": "d92305a6-7df1-4108-b1aa-641a2ab122d1",
+        "sim_account_id": 127
+      },
+      {
+        "id": 1138,
+        "role": "bench",
+        "winner_id": "6a9b594a-da84-4e43-8f2b-126bf501252c",
+        "sim_account_id": 52
+      },
+      {
+        "id": 1139,
+        "role": "bench",
+        "winner_id": "8dd56d40-b289-49fd-8058-099036556f85",
+        "sim_account_id": 56
+      },
+      {
+        "id": 1140,
+        "role": "bench",
+        "winner_id": "28ebe588-6f7f-4ce7-967d-1b97b784ba2f",
+        "sim_account_id": 122
+      },
+      {
+        "id": 1148,
+        "role": "bench",
+        "winner_id": "6f9a7ab9-7531-4554-a319-312d6f144070",
+        "sim_account_id": 4
+      },
+      {
+        "id": 1149,
+        "role": "bench",
+        "winner_id": "fea08f9c-b74b-4c52-98a7-9eb893dcba22",
+        "sim_account_id": 63
+      },
+      {
+        "id": 1150,
+        "role": "bench",
+        "winner_id": "07116328-2953-4257-95a1-1886809d1e00",
+        "sim_account_id": 94
+      },
+      {
+        "id": 1151,
+        "role": "bench",
+        "winner_id": "5e700216-a559-4e5b-8964-0d8cc86af8b2",
+        "sim_account_id": 99
+      },
+      {
+        "id": 1152,
+        "role": "bench",
+        "winner_id": "1a53678f-75db-4efa-bac7-19a39c23747b",
+        "sim_account_id": 130
+      },
+      {
+        "id": 1161,
+        "role": "bench",
+        "winner_id": "0deb1039-e7e2-4f79-8c92-f52b2396ccc7",
+        "sim_account_id": 65
+      },
+      {
+        "id": 1172,
+        "role": "bench",
+        "winner_id": "77ff487c-3a0a-4c75-9a5f-ddca0f734cc6",
+        "sim_account_id": 12
+      },
+      {
+        "id": 1173,
+        "role": "bench",
+        "winner_id": "ee28dbed-1ae5-44c4-a4e7-c6b7d707e350",
+        "sim_account_id": 15
+      },
+      {
+        "id": 1174,
+        "role": "bench",
+        "winner_id": "b9f70c86-845f-4396-abf2-52a4f3f8c6fa",
+        "sim_account_id": 19
+      },
+      {
+        "id": 1175,
+        "role": "bench",
+        "winner_id": "111c3d62-46f4-4cd6-b813-15a286d15f62",
+        "sim_account_id": 38
+      },
+      {
+        "id": 1177,
+        "role": "bench",
+        "winner_id": "b7a47bcd-bd29-4cbc-b150-b054b97d3aa6",
+        "sim_account_id": 76
+      },
+      {
+        "id": 1184,
+        "role": "bench",
+        "winner_id": "d1006d38-dad9-43a2-8316-668a4a90a5eb",
+        "sim_account_id": 44
+      },
+      {
+        "id": 1185,
+        "role": "bench",
+        "winner_id": "13004567-8e04-4bd4-89b6-77c69f8788ea",
+        "sim_account_id": 46
+      },
+      {
+        "id": 1187,
+        "role": "bench",
+        "winner_id": "a3ba7060-3d79-4321-a5bf-4f90e9abffd6",
+        "sim_account_id": 51
+      },
+      {
+        "id": 1204,
+        "role": "bench",
+        "winner_id": "6d8e9acb-281b-41bf-88a6-749ece1df07e",
+        "sim_account_id": 41
+      },
+      {
+        "id": 1205,
+        "role": "bench",
+        "winner_id": "d812288c-b0d0-4246-a409-cc7f767e9100",
+        "sim_account_id": 75
+      },
+      {
+        "id": 1211,
+        "role": "bench",
+        "winner_id": "e3c4b9d4-e8d6-4ef5-a9bc-d5afb4600ea0",
+        "sim_account_id": 7
+      },
+      {
+        "id": 1212,
+        "role": "bench",
+        "winner_id": "9afa1d28-e752-4ce2-86f5-bfcbfa31913f",
+        "sim_account_id": 39
+      },
+      {
+        "id": 1218,
+        "role": "bench",
+        "winner_id": "2d7ecc66-1137-4d43-bdf6-ef1fed07510e",
+        "sim_account_id": 58
+      },
+      {
+        "id": 1219,
+        "role": "live",
+        "winner_id": "433caa39-0fc3-4bbf-9f7a-69f86e347e50",
+        "sim_account_id": 64
+      },
+      {
+        "id": 1220,
+        "role": "bench",
+        "winner_id": "fcf35a41-15f4-44b5-8d55-abd76bdd48f9",
+        "sim_account_id": 74
+      },
+      {
+        "id": 1221,
+        "role": "bench",
+        "winner_id": "4a90a44e-e3f0-4022-b82f-9d7dd34a3f64",
+        "sim_account_id": 97
+      },
+      {
+        "id": 1226,
+        "role": "bench",
+        "winner_id": "10e7c9cd-cc0a-478e-9071-3c02c416f80b",
+        "sim_account_id": 49
+      },
+      {
+        "id": 1233,
+        "role": "bench",
+        "winner_id": "d2b63710-9caf-4649-8f85-826d2fb82584",
+        "sim_account_id": 54
+      },
+      {
+        "id": 1241,
+        "role": "bench",
+        "winner_id": "536a231d-131a-4a8d-82f3-8b0fee469178",
+        "sim_account_id": 42
+      },
+      {
+        "id": 1242,
+        "role": "bench",
+        "winner_id": "cdce1c57-90d6-4df9-9147-514c15d2c541",
+        "sim_account_id": 84
+      },
+      {
+        "id": 1243,
+        "role": "bench",
+        "winner_id": "31ba9652-2b24-4b72-a421-156d66189e64",
+        "sim_account_id": 91
+      },
+      {
+        "id": 1251,
+        "role": "bench",
+        "winner_id": "dbee96d0-eab3-48dc-9c2f-ce44a19ee03c",
+        "sim_account_id": 14
+      },
+      {
+        "id": 1252,
+        "role": "bench",
+        "winner_id": "1e533a45-ea38-42e0-bc99-deffaef7c08e",
+        "sim_account_id": 20
+      },
+      {
+        "id": 1253,
+        "role": "bench",
+        "winner_id": "22a5ddb2-d591-4569-b091-87645a82b7a6",
+        "sim_account_id": 21
+      },
+      {
+        "id": 1254,
+        "role": "bench",
+        "winner_id": "b745cb97-903e-45c6-91de-a324af56089f",
+        "sim_account_id": 45
+      },
+      {
+        "id": 1255,
+        "role": "bench",
+        "winner_id": "0d30c824-9aaf-4185-91bf-511de174351a",
+        "sim_account_id": 50
+      },
+      {
+        "id": 1256,
+        "role": "bench",
+        "winner_id": "1413a13d-6fd4-49f4-a91b-08c1d217c7e6",
+        "sim_account_id": 53
+      },
+      {
+        "id": 1257,
+        "role": "bench",
+        "winner_id": "181e39a0-8aba-4006-9bd7-656609b67e97",
+        "sim_account_id": 62
+      }
+    ],
+    "disable_transition": {
+      "mode": "controller_bounded_write",
+      "changed": true,
+      "new_enabled": false,
+      "transition_id": 14,
+      "previous_enabled": true
+    },
+    "released_inventory": [
+      {
+        "id": 253,
+        "role": "bench",
+        "winner_id": "da11855d-7ce2-46a7-94d2-40b1d09acb70",
+        "sim_account_id": 8
+      },
+      {
+        "id": 255,
+        "role": "bench",
+        "winner_id": "bb594db9-d680-4c8d-b3f3-a16cd1452c85",
+        "sim_account_id": 13
+      },
+      {
+        "id": 257,
+        "role": "bench",
+        "winner_id": "637dc20d-6252-478d-b9eb-0f3b59b87d29",
+        "sim_account_id": 18
+      },
+      {
+        "id": 294,
+        "role": "live",
+        "winner_id": "1796c4a8-8662-4f04-9225-8d3b6b59b2a4",
+        "sim_account_id": 58
+      },
+      {
+        "id": 321,
+        "role": "live",
+        "winner_id": "bdb3d773-5a5f-47b3-a5c9-5a48b588b4ea",
+        "sim_account_id": 41
+      },
+      {
+        "id": 323,
+        "role": "live",
+        "winner_id": "cc2feb33-6ed6-49c2-a600-8585cfc063b8",
+        "sim_account_id": 45
+      },
+      {
+        "id": 365,
+        "role": "bench",
+        "winner_id": "6492c9b3-145b-4013-90ed-212a84c9dbdc",
+        "sim_account_id": 11
+      },
+      {
+        "id": 400,
+        "role": "bench",
+        "winner_id": "436bdb09-eacd-4395-9847-2e816146940f",
+        "sim_account_id": 40
+      },
+      {
+        "id": 407,
+        "role": "live",
+        "winner_id": "4464da8c-dd6c-43c0-ac4f-255ea107de00",
+        "sim_account_id": 24
+      },
+      {
+        "id": 416,
+        "role": "live",
+        "winner_id": "0bbda3dd-ed7a-48cc-8064-1681ac7f7d4f",
+        "sim_account_id": 61
+      },
+      {
+        "id": 462,
+        "role": "live",
+        "winner_id": "451a9fca-7917-4c9f-bd5b-a5dc40033f65",
+        "sim_account_id": 92
+      },
+      {
+        "id": 489,
+        "role": "live",
+        "winner_id": "46fda6c1-19f6-45a9-b9ad-b73d9f09aded",
+        "sim_account_id": 119
+      },
+      {
+        "id": 491,
+        "role": "live",
+        "winner_id": "0e5fb3c7-df93-4593-834c-b6c4b80b52d9",
+        "sim_account_id": 121
+      },
+      {
+        "id": 543,
+        "role": "live",
+        "winner_id": "61f230f0-9d21-4705-89e7-4d8f04e413c1",
+        "sim_account_id": 173
+      },
+      {
+        "id": 548,
+        "role": "live",
+        "winner_id": "de6f4f5f-4389-410c-9ff6-d233a4ae76e3",
+        "sim_account_id": 178
+      },
+      {
+        "id": 549,
+        "role": "live",
+        "winner_id": "8497c2df-c559-4ec5-a113-2f519cc620f3",
+        "sim_account_id": 179
+      },
+      {
+        "id": 561,
+        "role": "live",
+        "winner_id": "12b1f95a-38ab-4003-bc27-bb6b1dda1cf1",
+        "sim_account_id": 72
+      },
+      {
+        "id": 620,
+        "role": "live",
+        "winner_id": "54b3ae21-db9f-4daa-a3b4-5fa954e397fa",
+        "sim_account_id": 169
+      },
+      {
+        "id": 623,
+        "role": "live",
+        "winner_id": "1344b4db-cac8-4e45-a8d8-fb90c82cd666",
+        "sim_account_id": 104
+      },
+      {
+        "id": 629,
+        "role": "live",
+        "winner_id": "a170bb16-9753-4e24-b110-d20d20a27125",
+        "sim_account_id": 138
+      },
+      {
+        "id": 641,
+        "role": "live",
+        "winner_id": "14db1b43-dfe9-4623-97dd-6400c4f1079a",
+        "sim_account_id": 60
+      },
+      {
+        "id": 756,
+        "role": "live",
+        "winner_id": "d4af94fb-8dd4-42fd-b0ff-32133df8e71d",
+        "sim_account_id": 26
+      },
+      {
+        "id": 770,
+        "role": "live",
+        "winner_id": "df8afc53-03d2-4a76-91bf-9226ed83a4c5",
+        "sim_account_id": 148
+      },
+      {
+        "id": 784,
+        "role": "live",
+        "winner_id": "151901d0-2659-43dd-bc20-9dac200f8fd7",
+        "sim_account_id": 169
+      },
+      {
+        "id": 803,
+        "role": "live",
+        "winner_id": "3ddf6b16-ecc1-4bb0-8a21-9031802d7516",
+        "sim_account_id": 32
+      },
+      {
+        "id": 841,
+        "role": "bench",
+        "winner_id": "716dad37-c904-42a8-bd1a-4944be2e0b62",
+        "sim_account_id": 5
+      },
+      {
+        "id": 842,
+        "role": "bench",
+        "winner_id": "a79ec419-1748-4073-9e11-a4b4dd3e285a",
+        "sim_account_id": 55
+      },
+      {
+        "id": 843,
+        "role": "bench",
+        "winner_id": "cdbf4924-8dae-4240-99a7-7c707d5a8388",
+        "sim_account_id": 60
+      },
+      {
+        "id": 844,
+        "role": "bench",
+        "winner_id": "a1dd043d-02af-478f-844a-f59e97c22f54",
+        "sim_account_id": 61
+      },
+      {
+        "id": 845,
+        "role": "bench",
+        "winner_id": "99dcafe4-1464-4822-a781-b2af85020531",
+        "sim_account_id": 77
+      },
+      {
+        "id": 895,
+        "role": "live",
+        "winner_id": "d36f60e6-4cee-4031-bd3e-f3d5b4407e66",
+        "sim_account_id": 42
+      },
+      {
+        "id": 907,
+        "role": "live",
+        "winner_id": "5c6d94cb-0666-4958-af4d-c582e9f8cab0",
+        "sim_account_id": 161
+      },
+      {
+        "id": 912,
+        "role": "bench",
+        "winner_id": "e552aa6a-16f5-4df8-97c5-12b14cd40e4b",
+        "sim_account_id": 89
+      },
+      {
+        "id": 913,
+        "role": "live",
+        "winner_id": "a196f98c-392f-46c9-8e0a-6b6ef5dcd800",
+        "sim_account_id": 34
+      },
+      {
+        "id": 916,
+        "role": "bench",
+        "winner_id": "7ce4084d-678b-48a1-9ce6-3a527cbe84a4",
+        "sim_account_id": 92
+      },
+      {
+        "id": 919,
+        "role": "bench",
+        "winner_id": "8b1d414f-3887-4025-ab0e-008b7a2ef7a2",
+        "sim_account_id": 110
+      },
+      {
+        "id": 920,
+        "role": "bench",
+        "winner_id": "10fbaad2-7528-47e7-8eed-30093f32332b",
+        "sim_account_id": 113
+      },
+      {
+        "id": 921,
+        "role": "live",
+        "winner_id": "4a6ccdfe-b4ba-42c4-8829-20425d46928e",
+        "sim_account_id": 140
+      },
+      {
+        "id": 923,
+        "role": "live",
+        "winner_id": "e96a1e7b-a667-4362-9293-310022ce4aac",
+        "sim_account_id": 177
+      },
+      {
+        "id": 925,
+        "role": "bench",
+        "winner_id": "45a83442-3c71-4858-b9f6-65d42aad1774",
+        "sim_account_id": 9
+      },
+      {
+        "id": 927,
+        "role": "bench",
+        "winner_id": "11767513-0a78-41c7-8847-3da74aff4c0b",
+        "sim_account_id": 79
+      },
+      {
+        "id": 929,
+        "role": "live",
+        "winner_id": "17c1c31a-8b8c-4c4a-ba4b-d0d3d01ab9ab",
+        "sim_account_id": 94
+      },
+      {
+        "id": 930,
+        "role": "live",
+        "winner_id": "be3f2e93-d6ba-46c4-bc05-f73baede95ec",
+        "sim_account_id": 99
+      },
+      {
+        "id": 931,
+        "role": "bench",
+        "winner_id": "bd865fe1-c118-43bb-be65-7a2318e49f31",
+        "sim_account_id": 104
+      },
+      {
+        "id": 933,
+        "role": "live",
+        "winner_id": "e3a6a7be-0067-490c-8c0c-545a5823fce5",
+        "sim_account_id": 153
+      },
+      {
+        "id": 934,
+        "role": "bench",
+        "winner_id": "8e185a25-ac87-4f83-b018-a3ba1ee02fbd",
+        "sim_account_id": 156
+      },
+      {
+        "id": 936,
+        "role": "live",
+        "winner_id": "3710fdee-f5b2-48b5-9626-7b5517b9a7b2",
+        "sim_account_id": 39
+      },
+      {
+        "id": 937,
+        "role": "live",
+        "winner_id": "64e1f5bf-a587-44c3-a92c-af94ac96572b",
+        "sim_account_id": 44
+      },
+      {
+        "id": 939,
+        "role": "live",
+        "winner_id": "1dafd213-77ef-46b4-b8ff-2084b223f335",
+        "sim_account_id": 68
+      },
+      {
+        "id": 950,
+        "role": "live",
+        "winner_id": "55ebf890-bb92-4415-89c5-c6cd2b7a3301",
+        "sim_account_id": 15
+      },
+      {
+        "id": 951,
+        "role": "live",
+        "winner_id": "839d7ee7-96c4-44f0-bc59-4eb9e88f145b",
+        "sim_account_id": 86
+      },
+      {
+        "id": 952,
+        "role": "bench",
+        "winner_id": "c0b00bb3-0aec-4a76-a795-d904163709c3",
+        "sim_account_id": 95
+      },
+      {
+        "id": 958,
+        "role": "bench",
+        "winner_id": "f2dddf67-243c-4e11-bead-1eafecfcb12b",
+        "sim_account_id": 48
+      },
+      {
+        "id": 959,
+        "role": "live",
+        "winner_id": "9a9bd4b6-87d1-4e27-8283-c0c91b828161",
+        "sim_account_id": 88
+      },
+      {
+        "id": 960,
+        "role": "bench",
+        "winner_id": "071acb85-06e0-423e-a05d-741c0bb084ff",
+        "sim_account_id": 100
+      },
+      {
+        "id": 965,
+        "role": "live",
+        "winner_id": "14ff0cda-585f-4695-b6dc-fc18c7aeb781",
+        "sim_account_id": 46
+      },
+      {
+        "id": 966,
+        "role": "bench",
+        "winner_id": "594c62f8-a4bc-446f-a04e-96c90e72c249",
+        "sim_account_id": 47
+      },
+      {
+        "id": 975,
+        "role": "live",
+        "winner_id": "4c03d7b3-9073-4fcc-919c-80bd6273860b",
+        "sim_account_id": 49
+      },
+      {
+        "id": 986,
+        "role": "bench",
+        "winner_id": "adb47016-5d5e-4f9e-bb02-16e21322bfdd",
+        "sim_account_id": 43
+      },
+      {
+        "id": 1019,
+        "role": "bench",
+        "winner_id": "560c3afb-e81a-4292-84c2-c1302724646a",
+        "sim_account_id": 10
+      },
+      {
+        "id": 1020,
+        "role": "bench",
+        "winner_id": "6d47c3fc-8866-4ade-ae3e-abd64d54bcd8",
+        "sim_account_id": 81
+      },
+      {
+        "id": 1021,
+        "role": "bench",
+        "winner_id": "10b2c442-aa0a-48af-ac2b-931612306e18",
+        "sim_account_id": 82
+      },
+      {
+        "id": 1024,
+        "role": "bench",
+        "winner_id": "e5da217f-8a7a-4b7f-b261-13cf898674f8",
+        "sim_account_id": 85
+      },
+      {
+        "id": 1025,
+        "role": "bench",
+        "winner_id": "d0fac26d-6d2f-43b9-8128-a20c793945cd",
+        "sim_account_id": 87
+      },
+      {
+        "id": 1027,
+        "role": "bench",
+        "winner_id": "70b034d6-7755-4cfd-ab3f-de977c1be04a",
+        "sim_account_id": 103
+      },
+      {
+        "id": 1028,
+        "role": "bench",
+        "winner_id": "cd8f238f-5d6c-41a8-8e59-a7dded1795ad",
+        "sim_account_id": 105
+      },
+      {
+        "id": 1029,
+        "role": "bench",
+        "winner_id": "00246946-a32e-4ac5-9ac1-fc229133478e",
+        "sim_account_id": 116
+      },
+      {
+        "id": 1041,
+        "role": "bench",
+        "winner_id": "7b44d1ca-2f75-4bcb-aaa0-10324f4e7432",
+        "sim_account_id": 17
+      },
+      {
+        "id": 1043,
+        "role": "bench",
+        "winner_id": "f9e5d6fe-08d1-4d3e-9d17-10a49fa6a1e9",
+        "sim_account_id": 107
+      },
+      {
+        "id": 1054,
+        "role": "bench",
+        "winner_id": "9145346a-a243-4ce7-b556-76dea61e1f01",
+        "sim_account_id": 2
+      },
+      {
+        "id": 1057,
+        "role": "bench",
+        "winner_id": "c3437ce0-6c74-453f-b26f-b9a598969289",
+        "sim_account_id": 98
+      },
+      {
+        "id": 1058,
+        "role": "bench",
+        "winner_id": "682391e0-4f38-49f4-bae8-49635a8b75c8",
+        "sim_account_id": 101
+      },
+      {
+        "id": 1059,
+        "role": "bench",
+        "winner_id": "e11f14d6-c2c9-44b1-83eb-fd08fcc875bb",
+        "sim_account_id": 119
+      },
+      {
+        "id": 1060,
+        "role": "bench",
+        "winner_id": "cd078d4b-9b84-4c3f-b09f-521b798fc5a1",
+        "sim_account_id": 126
+      },
+      {
+        "id": 1061,
+        "role": "bench",
+        "winner_id": "d195b1ce-0406-4d6b-9bfb-c89257fc9131",
+        "sim_account_id": 129
+      },
+      {
+        "id": 1072,
+        "role": "bench",
+        "winner_id": "4b3675ae-a8db-4fa0-b6cc-74962b0befc8",
+        "sim_account_id": 115
+      },
+      {
+        "id": 1083,
+        "role": "bench",
+        "winner_id": "4c8a0101-7933-414b-b9a0-4553d62cc685",
+        "sim_account_id": 3
+      },
+      {
+        "id": 1084,
+        "role": "live",
+        "winner_id": "d1480043-89e3-4ed2-9e9c-debefe0c2413",
+        "sim_account_id": 45
+      },
+      {
+        "id": 1085,
+        "role": "bench",
+        "winner_id": "563216c2-5000-49a2-8bfa-2e7a1bf67f60",
+        "sim_account_id": 117
+      },
+      {
+        "id": 1089,
+        "role": "bench",
+        "winner_id": "8e31742a-e121-4e17-9d5f-74a28db28719",
+        "sim_account_id": 132
+      },
+      {
+        "id": 1090,
+        "role": "bench",
+        "winner_id": "f3f9c306-2000-46b2-b007-ca05fbffec5b",
+        "sim_account_id": 133
+      },
+      {
+        "id": 1103,
+        "role": "bench",
+        "winner_id": "bbaa047b-c756-4ae0-884f-bfd6da559d78",
+        "sim_account_id": 6
+      },
+      {
+        "id": 1104,
+        "role": "bench",
+        "winner_id": "cd9b3deb-353f-42d3-83c6-cc4107de86f2",
+        "sim_account_id": 16
+      },
+      {
+        "id": 1105,
+        "role": "live",
+        "winner_id": "3c6fc807-db61-435b-b733-05a2e0345d49",
+        "sim_account_id": 41
+      },
+      {
+        "id": 1106,
+        "role": "bench",
+        "winner_id": "24188cc4-b39b-4077-848c-111fb5a31ea1",
+        "sim_account_id": 59
+      },
+      {
+        "id": 1108,
+        "role": "bench",
+        "winner_id": "20ce55e8-d9dc-4346-8dc6-84069c57dbb2",
+        "sim_account_id": 118
+      },
+      {
+        "id": 1109,
+        "role": "bench",
+        "winner_id": "b819cec1-4248-40ac-9caa-69622b7c8956",
+        "sim_account_id": 146
+      },
+      {
+        "id": 1110,
+        "role": "bench",
+        "winner_id": "48b36d2d-6200-4c8b-a47b-e5181401f9bd",
+        "sim_account_id": 151
+      },
+      {
+        "id": 1124,
+        "role": "bench",
+        "winner_id": "6b14773f-1c67-40d2-9729-488bc8e35bb5",
+        "sim_account_id": 57
+      },
+      {
+        "id": 1125,
+        "role": "bench",
+        "winner_id": "022a8521-ff89-49a8-b1fc-ca3977f47c09",
+        "sim_account_id": 123
+      },
+      {
+        "id": 1126,
+        "role": "bench",
+        "winner_id": "0d910e83-1310-495f-8d29-72ad8b8ce080",
+        "sim_account_id": 124
+      },
+      {
+        "id": 1128,
+        "role": "bench",
+        "winner_id": "d92305a6-7df1-4108-b1aa-641a2ab122d1",
+        "sim_account_id": 127
+      },
+      {
+        "id": 1138,
+        "role": "bench",
+        "winner_id": "6a9b594a-da84-4e43-8f2b-126bf501252c",
+        "sim_account_id": 52
+      },
+      {
+        "id": 1139,
+        "role": "bench",
+        "winner_id": "8dd56d40-b289-49fd-8058-099036556f85",
+        "sim_account_id": 56
+      },
+      {
+        "id": 1140,
+        "role": "bench",
+        "winner_id": "28ebe588-6f7f-4ce7-967d-1b97b784ba2f",
+        "sim_account_id": 122
+      },
+      {
+        "id": 1148,
+        "role": "bench",
+        "winner_id": "6f9a7ab9-7531-4554-a319-312d6f144070",
+        "sim_account_id": 4
+      },
+      {
+        "id": 1149,
+        "role": "bench",
+        "winner_id": "fea08f9c-b74b-4c52-98a7-9eb893dcba22",
+        "sim_account_id": 63
+      },
+      {
+        "id": 1150,
+        "role": "bench",
+        "winner_id": "07116328-2953-4257-95a1-1886809d1e00",
+        "sim_account_id": 94
+      },
+      {
+        "id": 1151,
+        "role": "bench",
+        "winner_id": "5e700216-a559-4e5b-8964-0d8cc86af8b2",
+        "sim_account_id": 99
+      },
+      {
+        "id": 1152,
+        "role": "bench",
+        "winner_id": "1a53678f-75db-4efa-bac7-19a39c23747b",
+        "sim_account_id": 130
+      },
+      {
+        "id": 1161,
+        "role": "bench",
+        "winner_id": "0deb1039-e7e2-4f79-8c92-f52b2396ccc7",
+        "sim_account_id": 65
+      },
+      {
+        "id": 1172,
+        "role": "bench",
+        "winner_id": "77ff487c-3a0a-4c75-9a5f-ddca0f734cc6",
+        "sim_account_id": 12
+      },
+      {
+        "id": 1173,
+        "role": "bench",
+        "winner_id": "ee28dbed-1ae5-44c4-a4e7-c6b7d707e350",
+        "sim_account_id": 15
+      },
+      {
+        "id": 1174,
+        "role": "bench",
+        "winner_id": "b9f70c86-845f-4396-abf2-52a4f3f8c6fa",
+        "sim_account_id": 19
+      },
+      {
+        "id": 1175,
+        "role": "bench",
+        "winner_id": "111c3d62-46f4-4cd6-b813-15a286d15f62",
+        "sim_account_id": 38
+      },
+      {
+        "id": 1177,
+        "role": "bench",
+        "winner_id": "b7a47bcd-bd29-4cbc-b150-b054b97d3aa6",
+        "sim_account_id": 76
+      },
+      {
+        "id": 1184,
+        "role": "bench",
+        "winner_id": "d1006d38-dad9-43a2-8316-668a4a90a5eb",
+        "sim_account_id": 44
+      },
+      {
+        "id": 1185,
+        "role": "bench",
+        "winner_id": "13004567-8e04-4bd4-89b6-77c69f8788ea",
+        "sim_account_id": 46
+      },
+      {
+        "id": 1187,
+        "role": "bench",
+        "winner_id": "a3ba7060-3d79-4321-a5bf-4f90e9abffd6",
+        "sim_account_id": 51
+      },
+      {
+        "id": 1204,
+        "role": "bench",
+        "winner_id": "6d8e9acb-281b-41bf-88a6-749ece1df07e",
+        "sim_account_id": 41
+      },
+      {
+        "id": 1205,
+        "role": "bench",
+        "winner_id": "d812288c-b0d0-4246-a409-cc7f767e9100",
+        "sim_account_id": 75
+      },
+      {
+        "id": 1211,
+        "role": "bench",
+        "winner_id": "e3c4b9d4-e8d6-4ef5-a9bc-d5afb4600ea0",
+        "sim_account_id": 7
+      },
+      {
+        "id": 1212,
+        "role": "bench",
+        "winner_id": "9afa1d28-e752-4ce2-86f5-bfcbfa31913f",
+        "sim_account_id": 39
+      },
+      {
+        "id": 1218,
+        "role": "bench",
+        "winner_id": "2d7ecc66-1137-4d43-bdf6-ef1fed07510e",
+        "sim_account_id": 58
+      },
+      {
+        "id": 1219,
+        "role": "live",
+        "winner_id": "433caa39-0fc3-4bbf-9f7a-69f86e347e50",
+        "sim_account_id": 64
+      },
+      {
+        "id": 1220,
+        "role": "bench",
+        "winner_id": "fcf35a41-15f4-44b5-8d55-abd76bdd48f9",
+        "sim_account_id": 74
+      },
+      {
+        "id": 1221,
+        "role": "bench",
+        "winner_id": "4a90a44e-e3f0-4022-b82f-9d7dd34a3f64",
+        "sim_account_id": 97
+      },
+      {
+        "id": 1226,
+        "role": "bench",
+        "winner_id": "10e7c9cd-cc0a-478e-9071-3c02c416f80b",
+        "sim_account_id": 49
+      },
+      {
+        "id": 1233,
+        "role": "bench",
+        "winner_id": "d2b63710-9caf-4649-8f85-826d2fb82584",
+        "sim_account_id": 54
+      },
+      {
+        "id": 1241,
+        "role": "bench",
+        "winner_id": "536a231d-131a-4a8d-82f3-8b0fee469178",
+        "sim_account_id": 42
+      },
+      {
+        "id": 1242,
+        "role": "bench",
+        "winner_id": "cdce1c57-90d6-4df9-9147-514c15d2c541",
+        "sim_account_id": 84
+      },
+      {
+        "id": 1243,
+        "role": "bench",
+        "winner_id": "31ba9652-2b24-4b72-a421-156d66189e64",
+        "sim_account_id": 91
+      },
+      {
+        "id": 1251,
+        "role": "bench",
+        "winner_id": "dbee96d0-eab3-48dc-9c2f-ce44a19ee03c",
+        "sim_account_id": 14
+      },
+      {
+        "id": 1253,
+        "role": "bench",
+        "winner_id": "22a5ddb2-d591-4569-b091-87645a82b7a6",
+        "sim_account_id": 21
+      },
+      {
+        "id": 1254,
+        "role": "bench",
+        "winner_id": "b745cb97-903e-45c6-91de-a324af56089f",
+        "sim_account_id": 45
+      },
+      {
+        "id": 1255,
+        "role": "bench",
+        "winner_id": "0d30c824-9aaf-4185-91bf-511de174351a",
+        "sim_account_id": 50
+      },
+      {
+        "id": 1256,
+        "role": "bench",
+        "winner_id": "1413a13d-6fd4-49f4-a91b-08c1d217c7e6",
+        "sim_account_id": 53
+      },
+      {
+        "id": 1257,
+        "role": "bench",
+        "winner_id": "181e39a0-8aba-4006-9bd7-656609b67e97",
+        "sim_account_id": 62
+      }
+    ],
+    "broker_after_release": {
+      "account": "SimRalph-19",
+      "pending": [],
+      "positions": 0,
+      "checked_at": "2026-09-08T17:58:10.462619+00:00",
+      "working_orders": 0
+    }
+  }
+}
