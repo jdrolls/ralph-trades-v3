@@ -30,12 +30,15 @@ CREATE TABLE IF NOT EXISTS public.nt_entry_lifecycle_receipts (
   terminal_state text NOT NULL CHECK (terminal_state IN ('Filled', 'Cancelled', 'Canceled', 'Rejected', 'Expired')),
   observed_at timestamptz NOT NULL,
   payload_digest text NOT NULL CHECK (payload_digest LIKE 'sha256:%'),
+  payload jsonb NOT NULL,
   recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (dispatch_id, payload_digest)
 );
 
-REVOKE ALL ON public.nt_entry_lifecycle_receipts FROM PUBLIC, ralph, ralph_nt_entry_producer;
-GRANT SELECT, INSERT ON public.nt_entry_lifecycle_receipts TO ralph_nt_evidence_reconciler;
+ALTER TABLE public.nt_entry_lifecycle_receipts
+  ADD COLUMN IF NOT EXISTS payload jsonb;
+
+REVOKE ALL ON public.nt_entry_lifecycle_receipts FROM PUBLIC, ralph, ralph_nt_entry_producer, ralph_nt_evidence_reconciler;
 
 CREATE OR REPLACE FUNCTION public.nt_acquire_entry_admission(
   p_host text, p_producer_id text, p_dispatch_id text, p_account text,
@@ -46,7 +49,7 @@ BEGIN
   PERFORM public.nt_require_role('ralph_nt_entry_producer');
   IF p_host IS NULL OR p_host = '' OR p_producer_id IS NULL OR p_producer_id = ''
      OR p_dispatch_id IS NULL OR p_dispatch_id = '' OR p_account IS NULL OR p_account = ''
-     OR p_contract IS NULL OR p_contract = '' OR p_action NOT IN ('Buy', 'Sell')
+     OR p_contract IS NULL OR p_contract = '' OR p_action IS NULL OR p_action NOT IN ('Buy', 'Sell')
      OR p_quantity IS NULL OR p_quantity <= 0 OR p_custom_order_id IS NULL
      OR p_custom_order_id = '' OR p_custom_order_id ~ '[;=[:space:]]' THEN
     RAISE EXCEPTION 'malformed entry admission context' USING ERRCODE = '22023';
@@ -67,33 +70,45 @@ END $$;
 CREATE OR REPLACE FUNCTION public.nt_record_entry_lifecycle_receipt(
   p_dispatch_id text, p_account text, p_custom_order_id text, p_native_order_id text,
   p_contract text, p_action text, p_quantity integer, p_terminal_state text,
-  p_observed_at timestamptz, p_payload_digest text
+  p_observed_at timestamptz, p_payload jsonb
 ) RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE rid uuid;
 BEGIN
   PERFORM public.nt_require_role('ralph_nt_evidence_reconciler');
-  IF p_payload_digest IS NULL OR p_payload_digest !~ '^sha256:[0-9a-f]{64}$'
+  PERFORM public.nt_host_lock((SELECT host FROM public.nt_entry_admissions WHERE dispatch_id = p_dispatch_id));
+  IF p_payload IS NULL OR jsonb_typeof(p_payload) <> 'object'
      OR p_terminal_state NOT IN ('Filled', 'Cancelled', 'Canceled', 'Rejected', 'Expired')
-     OR p_observed_at IS NULL OR p_observed_at > clock_timestamp() + interval '30 seconds'
-     OR p_observed_at < clock_timestamp() - interval '10 minutes' THEN
+     OR p_observed_at IS NULL OR p_observed_at > clock_timestamp()
+     OR p_observed_at < clock_timestamp() - interval '10 seconds' THEN
     RAISE EXCEPTION 'stale or malformed lifecycle receipt' USING ERRCODE = '22023';
   END IF;
   INSERT INTO public.nt_entry_lifecycle_receipts(dispatch_id, account, custom_order_id, native_order_id,
-      canonical_contract, action, quantity, terminal_state, observed_at, payload_digest)
+      canonical_contract, action, quantity, terminal_state, observed_at, payload_digest, payload)
     SELECT p_dispatch_id, p_account, p_custom_order_id, p_native_order_id, p_contract, p_action,
-      p_quantity, p_terminal_state, p_observed_at, p_payload_digest
+      p_quantity, p_terminal_state, p_observed_at,
+      'sha256:' || encode(public.digest(convert_to(p_payload::text, 'UTF8'), 'sha256'), 'hex'), p_payload
     WHERE EXISTS (SELECT 1 FROM public.nt_entry_admissions a WHERE a.dispatch_id = p_dispatch_id
       AND a.state = 'open' AND a.account = p_account AND a.custom_order_id = p_custom_order_id
       AND a.canonical_contract = p_contract AND a.requested_action = p_action
       AND a.requested_quantity = p_quantity)
-    ON CONFLICT (dispatch_id, payload_digest) DO UPDATE SET recorded_at = clock_timestamp()
+    ON CONFLICT (dispatch_id, payload_digest) DO NOTHING
     RETURNING receipt_id INTO rid;
-  IF rid IS NULL THEN RAISE EXCEPTION 'lifecycle receipt does not match open admission' USING ERRCODE = '22023'; END IF;
+  IF rid IS NULL THEN
+    SELECT receipt_id INTO rid FROM public.nt_entry_lifecycle_receipts
+      WHERE dispatch_id = p_dispatch_id
+        AND payload_digest = 'sha256:' || encode(public.digest(convert_to(p_payload::text, 'UTF8'), 'sha256'), 'hex');
+    IF rid IS NULL THEN RAISE EXCEPTION 'lifecycle receipt does not match open admission' USING ERRCODE = '22023'; END IF;
+  END IF;
   UPDATE public.nt_entry_admissions SET state='resolved', outcome = CASE WHEN p_terminal_state = 'Filled' THEN 'confirmed' ELSE 'cancelled' END,
-      resolved_at = clock_timestamp(), evidence_id = 'lifecycle:' || rid::text, lifecycle_evidence_digest = p_payload_digest
+      resolved_at = clock_timestamp(), evidence_id = 'lifecycle:' || rid::text,
+      lifecycle_evidence_digest = 'sha256:' || encode(public.digest(convert_to(p_payload::text, 'UTF8'), 'sha256'), 'hex')
     WHERE dispatch_id = p_dispatch_id AND state = 'open';
   RETURN rid;
 END $$;
 
+REVOKE EXECUTE ON FUNCTION public.nt_acquire_entry_admission(text,text,text) FROM PUBLIC, ralph_nt_entry_producer;
+REVOKE EXECUTE ON FUNCTION public.nt_reconcile_entry_admission(text,text,text) FROM PUBLIC, ralph_nt_evidence_reconciler;
+REVOKE EXECUTE ON FUNCTION public.nt_acquire_entry_admission(text,text,text,text,text,text,integer,text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.nt_record_entry_lifecycle_receipt(text,text,text,text,text,text,integer,text,timestamptz,jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.nt_acquire_entry_admission(text,text,text,text,text,text,integer,text) TO ralph_nt_entry_producer;
-GRANT EXECUTE ON FUNCTION public.nt_record_entry_lifecycle_receipt(text,text,text,text,text,text,integer,text,timestamptz,text) TO ralph_nt_evidence_reconciler;
+GRANT EXECUTE ON FUNCTION public.nt_record_entry_lifecycle_receipt(text,text,text,text,text,text,integer,text,timestamptz,jsonb) TO ralph_nt_evidence_reconciler;

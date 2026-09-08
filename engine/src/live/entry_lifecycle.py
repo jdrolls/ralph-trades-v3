@@ -102,9 +102,11 @@ def verify_lifecycle(
     if response_account is not None and str(response_account) != context.account:
         raise LifecycleUnresolved("lifecycle account mismatch")
     response_marker = payload.get("originalOrderId")
-    if response_marker is not None and str(response_marker) != context.custom_order_id:
-        if not any(str(_first(e, "customOrderId", "originalOrderId")) == context.custom_order_id for e in events if isinstance(e, Mapping)):
-            raise LifecycleUnresolved("lifecycle caller marker mismatch")
+    if response_marker is None or str(response_marker) != context.custom_order_id:
+        raise LifecycleUnresolved("lifecycle caller marker missing or mismatched")
+    response_native = payload.get("orderId")
+    if response_native is None or str(response_native) == context.custom_order_id:
+        raise LifecycleUnresolved("lifecycle native order id missing or conflated with caller marker")
 
     candidates: list[Mapping[str, Any]] = []
     for event in events:
@@ -112,7 +114,7 @@ def verify_lifecycle(
             continue
         source = str(event.get("source", "")).lower()
         state = str(_first(event, "state", "orderState", "status") or "")
-        if source == "execution" or state in TERMINAL_STATES:
+        if source in {"execution", "order_update"} and (source == "execution" or state in TERMINAL_STATES):
             candidates.append(event)
     if not candidates:
         raise LifecycleUnresolved("lifecycle has no terminal broker event")
@@ -122,10 +124,8 @@ def verify_lifecycle(
     quantity = _event_quantity(event)
     if contract != context.canonical_contract or action != context.requested_action or quantity != context.requested_quantity:
         raise LifecycleUnresolved("terminal lifecycle event does not match admission")
-    native = _first(event, "nativeOrderId", "orderId", "id")
-    if native is None:
-        native = _first(payload, "orderId")
-    if native is None:
+    native = _first(event, "nativeOrderId", "orderId") or response_native
+    if native is None or str(native) == context.custom_order_id:
         raise LifecycleUnresolved("terminal lifecycle event has no native order id")
     state = str(_first(event, "state", "orderState", "status") or "")
     now = observed_at or datetime.now(timezone.utc)

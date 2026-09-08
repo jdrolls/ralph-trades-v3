@@ -58,7 +58,7 @@ def main() -> int:
                 (receipt.dispatch_id, receipt.account, receipt.custom_order_id,
                  receipt.native_order_id, receipt.canonical_contract, receipt.action,
                  receipt.quantity, receipt.terminal_state, receipt.observed_at,
-                 receipt.payload_digest),
+                 payload),
             )
             receipt_id = cur.fetchone()[0]
         db.commit()
