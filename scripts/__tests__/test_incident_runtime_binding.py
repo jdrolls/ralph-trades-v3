@@ -116,6 +116,21 @@ def test_recover_claim_uses_guarded_capability_routine_and_owner():
     assert params == (str(intent.intent_id), "owner")
 
 
+def test_lifecycle_fallback_passes_observed_gates_without_fabricating_them():
+    connection = Connection(True)
+    store = PostgresDurableIntentStore(connection, executor_connection=Connection(None))
+    close_id, terminate_id = uuid.uuid4(), uuid.uuid4()
+    observed = datetime.now(timezone.utc)
+    assert store.record_lifecycle_fallback(
+        close_id, terminate_id, "owner", 1860, observed, "gate-1", observed,
+        True, True, True, True,
+    ) is True
+    sql, params = connection.cursor_obj.calls[-1]
+    assert "production_capability_record_lifecycle_fallback" in sql
+    assert params[0:4] == (str(close_id), str(terminate_id), "owner", "nt-windows")
+    assert params[-4:] == (True, True, True, True)
+
+
 class Broker:
     def __init__(self, positions=None, orders=None, error=None):
         self.positions = [] if positions is None else positions

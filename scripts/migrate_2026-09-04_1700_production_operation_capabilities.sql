@@ -469,9 +469,29 @@ CREATE TABLE public.production_capability_receipts (
       OR (result = 'unknown' AND observation IS NULL AND detail_code IS NOT NULL AND detail_code ~ '^reconciliation_[a-z0-9_:-]+$')),
   CHECK (observation IS NULL OR jsonb_typeof(observation) = 'object')
 );
+-- A failed/unknown close may authorize one narrowly bound terminate attempt.
+-- The identity and fresh custody gates are persisted separately so this path
+-- cannot relabel the close receipt as success or be replayed for another PID.
+CREATE TABLE public.production_capability_lifecycle_fallbacks (
+  fallback_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  close_intent_id uuid NOT NULL UNIQUE REFERENCES public.production_capability_intents(intent_id),
+  terminate_intent_id uuid NOT NULL UNIQUE REFERENCES public.production_capability_intents(intent_id),
+  incident_id uuid NOT NULL,
+  owner_id text NOT NULL CHECK (owner_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'),
+  host text NOT NULL CHECK (host = 'nt-windows'),
+  process_id bigint NOT NULL CHECK (process_id > 0),
+  process_started_at timestamptz NOT NULL,
+  gate_evidence_id text NOT NULL CHECK (gate_evidence_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'),
+  observed_at timestamptz NOT NULL,
+  maintenance_clear boolean NOT NULL,
+  global_flat boolean NOT NULL,
+  working_orders_clear boolean NOT NULL,
+  custody_confirmed boolean NOT NULL,
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
 CREATE TABLE public.production_capability_audit (
   audit_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  entity_kind text NOT NULL CHECK (entity_kind IN ('kill_switch','issuer','authorization','precondition','grant','lease','intent','receipt')),
+  entity_kind text NOT NULL CHECK (entity_kind IN ('kill_switch','issuer','authorization','precondition','grant','lease','intent','receipt','fallback')),
   entity_id uuid,
   actor_id text NOT NULL DEFAULT session_user,
   event text NOT NULL CHECK (length(event) BETWEEN 1 AND 128),
@@ -517,6 +537,7 @@ BEGIN
   VALUES (p_kind, p_entity_id, p_event, p_state);
 END $$;
 CREATE TRIGGER production_capability_receipts_no_mutation BEFORE UPDATE OR DELETE ON public.production_capability_receipts FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
+CREATE TRIGGER production_capability_lifecycle_fallbacks_no_mutation BEFORE UPDATE OR DELETE ON public.production_capability_lifecycle_fallbacks FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
 CREATE TRIGGER production_capability_receipt_outbox_no_mutation BEFORE UPDATE OR DELETE ON public.production_capability_receipt_outbox FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
 CREATE TRIGGER production_capability_intents_no_transition BEFORE UPDATE OR DELETE ON public.production_capability_intents FOR EACH ROW EXECUTE FUNCTION public.production_capability_intent_transition_guard();
 CREATE TRIGGER production_capability_audit_no_mutation BEFORE UPDATE OR DELETE ON public.production_capability_audit FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
@@ -545,6 +566,7 @@ ALTER TABLE public.production_capability_leases ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.production_capability_intents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.production_capability_receipt_outbox ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.production_capability_receipts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.production_capability_lifecycle_fallbacks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.production_capability_audit ENABLE ROW LEVEL SECURITY;
 
 DROP FUNCTION IF EXISTS public.production_capability_register_execution_source(text,text,text,text,integer,text,text);
@@ -1151,6 +1173,15 @@ BEGIN
      OR i.risk_attestation_id <> p_risk_attestation_id
      OR i.required_predecessor_keys <> p_required_predecessor_keys
      OR i.execution_state <> 'pending'
+     OR (i.operation = 'ninjatrader_terminate' AND NOT EXISTS (
+          SELECT 1 FROM public.production_capability_lifecycle_fallbacks f
+          WHERE f.terminate_intent_id = i.intent_id
+            AND f.incident_id = i.incident_id AND f.owner_id = i.owner_id
+            AND f.host = i.scope->>'host'
+            AND f.observed_at >= clock_timestamp() - interval '60 seconds'
+            AND f.maintenance_clear AND f.global_flat
+            AND f.working_orders_clear AND f.custody_confirmed
+        ))
      OR EXISTS (SELECT 1 FROM public.production_capability_receipts WHERE intent_id = p_intent_id)
      OR NOT EXISTS (SELECT 1 FROM public.production_capability_receipt_outbox WHERE intent_id = p_intent_id) THEN RETURN NULL; END IF;
   claim_id := md5(concat_ws('|', p_intent_id::text, p_owner_id, clock_timestamp()::text, txid_current()::text))::uuid;
@@ -1319,6 +1350,62 @@ BEGIN
   RETURN true;
 END $$;
 
+-- Permit exactly one terminate intent after a close ended UNKNOWN. The
+-- terminate grant remains separately issuer-authorized; this record only
+-- proves the close outcome, exact host/process identity, fresh safety gates,
+-- and observer custody before the terminate fence can run.
+CREATE OR REPLACE FUNCTION public.production_capability_record_lifecycle_fallback(
+  p_close_intent_id uuid, p_terminate_intent_id uuid, p_owner_id text,
+  p_host text, p_process_id bigint, p_process_started_at timestamptz,
+  p_gate_evidence_id text, p_observed_at timestamptz,
+  p_maintenance_clear boolean, p_global_flat boolean,
+  p_working_orders_clear boolean, p_custody_confirmed boolean
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE c public.production_capability_intents%ROWTYPE;
+DECLARE t public.production_capability_intents%ROWTYPE;
+BEGIN
+  IF p_close_intent_id IS NULL OR p_terminate_intent_id IS NULL
+     OR p_close_intent_id = p_terminate_intent_id
+     OR p_owner_id IS NULL OR p_owner_id !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
+     OR p_host <> 'nt-windows' OR p_process_id IS NULL OR p_process_id <= 0
+     OR p_process_started_at IS NULL OR p_gate_evidence_id IS NULL
+     OR p_gate_evidence_id !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
+     OR p_observed_at IS NULL OR p_observed_at > clock_timestamp()
+     OR p_observed_at < clock_timestamp() - interval '60 seconds'
+     OR p_process_started_at > clock_timestamp()
+     OR p_process_started_at > p_observed_at
+     OR NOT p_maintenance_clear OR NOT p_global_flat
+     OR NOT p_working_orders_clear OR NOT p_custody_confirmed THEN RETURN false; END IF;
+  SELECT * INTO c FROM public.production_capability_intents WHERE intent_id = p_close_intent_id FOR UPDATE;
+  SELECT * INTO t FROM public.production_capability_intents WHERE intent_id = p_terminate_intent_id FOR UPDATE;
+  IF c.intent_id IS NULL OR t.intent_id IS NULL OR c.operation <> 'ninjatrader_close' OR c.execution_state <> 'completed'
+     OR t.operation <> 'ninjatrader_terminate' OR t.execution_state <> 'pending'
+     OR c.incident_id <> t.incident_id OR c.owner_id <> p_owner_id OR t.owner_id <> p_owner_id
+     OR c.scope->>'host' <> p_host OR t.scope->>'host' <> p_host
+     OR NOT EXISTS (
+       SELECT 1 FROM public.production_capability_receipts r
+       WHERE r.intent_id = c.intent_id AND r.result = 'unknown'
+         AND r.detail_code LIKE 'reconciliation_%'
+     ) THEN RETURN false; END IF;
+  INSERT INTO public.production_capability_lifecycle_fallbacks(
+    close_intent_id, terminate_intent_id, incident_id, owner_id, host,
+    process_id, process_started_at, gate_evidence_id, observed_at,
+    maintenance_clear, global_flat, working_orders_clear, custody_confirmed
+  ) VALUES (
+    c.intent_id, t.intent_id, c.incident_id, p_owner_id, p_host,
+    p_process_id, p_process_started_at, p_gate_evidence_id, p_observed_at,
+    p_maintenance_clear, p_global_flat, p_working_orders_clear, p_custody_confirmed
+  ) ON CONFLICT DO NOTHING;
+  IF NOT FOUND THEN RETURN false; END IF;
+  PERFORM public.production_capability_audit_event(
+    'fallback', p_terminate_intent_id, 'lifecycle_terminate_authorized',
+    jsonb_build_object('close_intent_id', p_close_intent_id, 'host', p_host,
+      'process_id', p_process_id, 'process_started_at', p_process_started_at,
+      'gate_evidence_id', p_gate_evidence_id)
+  );
+  RETURN true;
+END $$;
+
 INSERT INTO public.production_capability_kill_switch(singleton,is_active) VALUES (true,true) ON CONFLICT DO NOTHING;
 SELECT public.production_capability_audit_event('kill_switch', NULL, 'initialized', jsonb_build_object('is_active', true));
 
@@ -1334,10 +1421,10 @@ END $$;
 -- above; this migration never silently demotes or rewrites role security.
 -- Do not change CREATE on public: the existing API role legitimately runs
 -- CREATE TABLE IF NOT EXISTS for push_subscriptions and other app-owned tables.
-REVOKE ALL ON TABLE public.production_capability_kill_switch, public.production_capability_issuer_config, public.production_capability_execution_sources, public.production_capability_risk_attestations, public.production_capability_authorizations, public.production_capability_preconditions, public.production_capability_grants, public.production_capability_leases, public.production_capability_intents, public.production_capability_receipt_outbox, public.production_capability_receipts, public.production_capability_audit FROM PUBLIC, ralph, ralph_production_capability, ralph_production_executor;
-REVOKE ALL ON FUNCTION public.production_capability_append_only(), public.production_capability_audit_event(text,uuid,text,jsonb), public.production_capability_scope_string_is_safe(text), public.production_capability_scope_is_canonical(jsonb), public.production_capability_scope_digest(jsonb), public.production_capability_scope_matches_operation(text,jsonb), public.production_capability_expected_postcondition(text), public.production_capability_crypto_hmac(bytea,bytea), public.production_capability_crypto_digest(bytea), public.production_capability_register_execution_source(text,text,text,text,bigint,text,text), public.production_capability_source_matches_operation(text,text,jsonb), public.production_capability_register_risk_attestation(text,uuid,uuid,uuid,text,text,text,boolean,boolean,boolean,boolean,boolean,boolean,integer,text,integer,timestamptz,text,bytea), public.production_capability_risk_is_current(text,uuid,uuid,uuid,text,text,text,text,jsonb), public.production_capability_register_issuer(text,bytea), public.production_capability_set_kill_switch(boolean), public.production_capability_record_preconditions(text,text,text,text[],text,timestamptz,text,bigint,text,text,text,text), public.production_capability_verify_preconditions(text,text,text,text), public.production_capability_register_authorization(text,uuid,text,text,text,text,text,text,jsonb), public.production_capability_issue_grant(uuid,uuid,text,text,text,text,text,timestamptz,timestamptz,text,bytea,text,text), public.production_capability_revoke_grant(uuid,text), public.production_capability_acquire_or_takeover_lease(uuid,uuid,text,timestamptz), public.production_capability_release_lease(uuid,text), public.production_capability_expire_lease(uuid,text), public.production_capability_consume_intent(uuid,uuid,uuid,text,text,text,text,text,text,text[]), public.production_capability_execution_fence(uuid,uuid,uuid,text,text,text,text,text,text,text[]), public.production_capability_abort_pending_intent(uuid,text,text), public.production_capability_recover_execution_claim(uuid,text), public.production_capability_record_receipt(text,uuid,uuid,text,text,text,jsonb) FROM PUBLIC;
+REVOKE ALL ON TABLE public.production_capability_kill_switch, public.production_capability_issuer_config, public.production_capability_execution_sources, public.production_capability_risk_attestations, public.production_capability_authorizations, public.production_capability_preconditions, public.production_capability_grants, public.production_capability_leases, public.production_capability_intents, public.production_capability_receipt_outbox, public.production_capability_receipts, public.production_capability_lifecycle_fallbacks, public.production_capability_audit FROM PUBLIC, ralph, ralph_production_capability, ralph_production_executor;
+REVOKE ALL ON FUNCTION public.production_capability_append_only(), public.production_capability_audit_event(text,uuid,text,jsonb), public.production_capability_scope_string_is_safe(text), public.production_capability_scope_is_canonical(jsonb), public.production_capability_scope_digest(jsonb), public.production_capability_scope_matches_operation(text,jsonb), public.production_capability_expected_postcondition(text), public.production_capability_crypto_hmac(bytea,bytea), public.production_capability_crypto_digest(bytea), public.production_capability_register_execution_source(text,text,text,text,bigint,text,text), public.production_capability_source_matches_operation(text,text,jsonb), public.production_capability_register_risk_attestation(text,uuid,uuid,uuid,text,text,text,boolean,boolean,boolean,boolean,boolean,boolean,integer,text,integer,timestamptz,text,bytea), public.production_capability_risk_is_current(text,uuid,uuid,uuid,text,text,text,text,jsonb), public.production_capability_register_issuer(text,bytea), public.production_capability_set_kill_switch(boolean), public.production_capability_record_preconditions(text,text,text,text[],text,timestamptz,text,bigint,text,text,text,text), public.production_capability_verify_preconditions(text,text,text,text), public.production_capability_register_authorization(text,uuid,text,text,text,text,text,text,jsonb), public.production_capability_issue_grant(uuid,uuid,text,text,text,text,text,timestamptz,timestamptz,text,bytea,text,text), public.production_capability_revoke_grant(uuid,text), public.production_capability_acquire_or_takeover_lease(uuid,uuid,text,timestamptz), public.production_capability_release_lease(uuid,text), public.production_capability_expire_lease(uuid,text), public.production_capability_consume_intent(uuid,uuid,uuid,text,text,text,text,text,text,text[]), public.production_capability_execution_fence(uuid,uuid,uuid,text,text,text,text,text,text,text[]), public.production_capability_abort_pending_intent(uuid,text,text), public.production_capability_recover_execution_claim(uuid,text), public.production_capability_record_lifecycle_fallback(uuid,uuid,text,text,bigint,timestamptz,text,timestamptz,boolean,boolean,boolean,boolean), public.production_capability_record_receipt(text,uuid,uuid,text,text,text,jsonb) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.production_capability_revoke_grant(uuid,text), public.production_capability_release_lease(uuid,text), public.production_capability_expire_lease(uuid,text) FROM ralph_production_capability;
 GRANT USAGE ON SCHEMA public TO ralph_production_capability, ralph_production_executor;
-GRANT EXECUTE ON FUNCTION public.production_capability_verify_preconditions(text,text,text,text), public.production_capability_issue_grant(uuid,uuid,text,text,text,text,text,timestamptz,timestamptz,text,bytea,text,text), public.production_capability_acquire_or_takeover_lease(uuid,uuid,text,timestamptz), public.production_capability_consume_intent(uuid,uuid,uuid,text,text,text,text,text,text,text[]), public.production_capability_execution_fence(uuid,uuid,uuid,text,text,text,text,text,text,text[]), public.production_capability_abort_pending_intent(uuid,text,text), public.production_capability_recover_execution_claim(uuid,text) TO ralph_production_capability;
+GRANT EXECUTE ON FUNCTION public.production_capability_verify_preconditions(text,text,text,text), public.production_capability_issue_grant(uuid,uuid,text,text,text,text,text,timestamptz,timestamptz,text,bytea,text,text), public.production_capability_acquire_or_takeover_lease(uuid,uuid,text,timestamptz), public.production_capability_consume_intent(uuid,uuid,uuid,text,text,text,text,text,text,text[]), public.production_capability_execution_fence(uuid,uuid,uuid,text,text,text,text,text,text,text[]), public.production_capability_abort_pending_intent(uuid,text,text), public.production_capability_recover_execution_claim(uuid,text), public.production_capability_record_lifecycle_fallback(uuid,uuid,text,text,bigint,timestamptz,text,timestamptz,boolean,boolean,boolean,boolean) TO ralph_production_capability;
 GRANT EXECUTE ON FUNCTION public.production_capability_record_receipt(text,uuid,uuid,text,text,text,jsonb) TO ralph_production_executor;
 COMMIT;

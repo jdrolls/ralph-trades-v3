@@ -324,6 +324,14 @@ class DurableIntentStore(Protocol):
     def recover_execution_claim(self, intent: DurableOperationIntent) -> bool:
         """Close an expired claim as UNKNOWN through the guarded recovery routine."""
 
+    def record_lifecycle_fallback(
+        self, close_intent_id: uuid.UUID, terminate_intent_id: uuid.UUID,
+        owner_id: str, process_id: int, process_started_at: datetime,
+        gate_evidence_id: str, observed_at: datetime, maintenance_clear: bool,
+        global_flat: bool, working_orders_clear: bool, custody_confirmed: bool,
+    ) -> bool:
+        """Persist exact process/custody gates before a terminate fence."""
+
 
 class PostgresDurableIntentStore:
     """Production adapter for the guarded capability SQL routines.
@@ -494,6 +502,26 @@ class PostgresDurableIntentStore:
         result = self._call(
             "SELECT public.production_capability_recover_execution_claim(%s,%s)",
             (str(intent.intent_id), intent.owner_id),
+        )
+        return type(result) is bool and result
+
+    def record_lifecycle_fallback(
+        self, close_intent_id: uuid.UUID, terminate_intent_id: uuid.UUID,
+        owner_id: str, process_id: int, process_started_at: datetime,
+        gate_evidence_id: str, observed_at: datetime, maintenance_clear: bool,
+        global_flat: bool, working_orders_clear: bool, custody_confirmed: bool,
+    ) -> bool:
+        if (type(close_intent_id) is not uuid.UUID or type(terminate_intent_id) is not uuid.UUID
+                or type(process_id) is not int or process_id <= 0
+                or type(process_started_at) is not datetime or type(observed_at) is not datetime
+                or not all(type(value) is bool for value in (
+                    maintenance_clear, global_flat, working_orders_clear, custody_confirmed))):
+            return False
+        result = self._call(
+            "SELECT public.production_capability_record_lifecycle_fallback(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (str(close_intent_id), str(terminate_intent_id), owner_id, "nt-windows", process_id,
+             process_started_at, gate_evidence_id, observed_at, maintenance_clear,
+             global_flat, working_orders_clear, custody_confirmed),
         )
         return type(result) is bool and result
 
