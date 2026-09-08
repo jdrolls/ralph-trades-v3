@@ -131,3 +131,37 @@ def test_blocked_first_frame_times_out_and_cannot_write_late(tmp_path, monkeypat
     time.sleep(.1)
     assert not path.exists() or path.stat().st_size == 0
     assert not list((tmp_path / "recordings" / "blocked.frames").glob("*.png"))
+
+
+def test_requested_stop_during_next_frame_is_not_capture_failure(tmp_path, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    class Image:
+        def save(self, path, format=None): pathlib.Path(path).write_bytes(b"frame")
+    def grab(**_):
+        calls.append(True)
+        if len(calls) > 1:
+            entered.set()
+            release.wait(2)
+        return Image()
+    class Window:
+        def is_visible(self): return True
+        def window_text(self): return "Control Center - Accounts"
+        def descendants(self): return []
+    monkeypatch.setattr(nt_recovery_drill, "ImageGrab", SimpleNamespace(grab=grab))
+    monkeypatch.setitem(sys.modules, "pywinauto", SimpleNamespace(Desktop=lambda backend: SimpleNamespace(windows=lambda: [Window()])))
+    monkeypatch.setitem(sys.modules, "comtypes", SimpleNamespace(CoInitialize=lambda: None, CoUninitialize=lambda: None))
+    (tmp_path / "recordings").mkdir()
+    handle = nt_recovery_drill.ScreenshotCapture(interval=.1).start(tmp_path / "recordings" / "stop.capture")
+    try:
+        assert entered.wait(1)
+        # Exercise stop while the worker is inside the next grab call.
+        handle._stop.set()
+        release.set()
+        handle.stop()
+        assert handle._error is None
+        assert len(handle.frames) == 1
+        assert not handle.is_alive()
+    finally:
+        release.set()
+        handle.stop()

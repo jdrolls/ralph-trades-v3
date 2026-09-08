@@ -167,8 +167,13 @@ class _ScreenshotHandle:
             while not self._stop.wait(self.interval):
                 self._write()
         except Exception as exc:
-            self._error = exc
-            self._alive = False
+            # A requested stop may interrupt capture before a frame is
+            # committed. It is normal shutdown, not a failed capture.
+            cancelled = (self._stop.is_set() and isinstance(exc, RecordingError)
+                         and str(exc) == "desktop capture cancelled")
+            if not cancelled:
+                self._error = exc
+                self._alive = False
             self._ready.set()
         finally:
             self._desktop = None
@@ -234,7 +239,7 @@ def wait_for_human_takeover(
             if persisted.get("state") == HUMAN_OWNED and second_valid:
                 return persisted
         sleep(poll_interval)
-    raise LeaseError("timed out waiting for authenticated RustDesk input takeover")
+    raise LeaseError("timed out waiting for the expected takeover stimulus")
 
 
 def _artifacts(_root: pathlib.Path, capture: _ScreenshotHandle, _session_id: str):
