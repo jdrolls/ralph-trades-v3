@@ -1,0 +1,264 @@
+"""Real disposable PostgreSQL tests for the #1616 admission gate."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from uuid import UUID
+
+import psycopg2
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+MIGRATION = ROOT / "scripts/migrate_2026-09-08_nt_maintenance_admission.sql"
+sys.path.insert(0, str(ROOT / "scripts"))
+
+
+def docker(*args, input_text=None):
+    result = subprocess.run(["docker", *args], input=input_text, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if result.returncode:
+        raise RuntimeError(result.stderr[-2000:])
+    return result
+
+
+@pytest.fixture(scope="module")
+def pg_runtime():
+    name = f"ralph-nt-maintenance-{os.getpid()}"
+    try:
+        docker("run", "--rm", "-d", "--name", name, "-p", "127.0.0.1::5432",
+               "-e", "POSTGRES_PASSWORD=postgres", "-e", "POSTGRES_DB=postgres",
+               "postgres:16-alpine")
+    except (OSError, RuntimeError) as exc:
+        pytest.skip(f"docker unavailable: {exc}")
+    try:
+        for _ in range(120):
+            if subprocess.run(["docker", "exec", name, "pg_isready", "-U", "postgres"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                break
+            time.sleep(0.2)
+        else:
+            pytest.skip("temporary PostgreSQL did not become ready")
+        port = int(docker("port", name, "5432/tcp").stdout.rsplit(":", 1)[1].strip())
+        for _ in range(30):
+            try:
+                docker("exec", name, "psql", "-X", "-U", "postgres", "-d", "postgres",
+                       "-v", "ON_ERROR_STOP=1", "-c", "CREATE DATABASE ralph")
+                break
+            except RuntimeError:
+                time.sleep(0.2)
+        else:
+            raise RuntimeError("temporary PostgreSQL did not accept CREATE DATABASE")
+        docker("exec", "-i", name, "psql", "-X", "-U", "postgres", "-d", "ralph",
+               "-v", "ON_ERROR_STOP=1", input_text=MIGRATION.read_text())
+        docker("exec", name, "psql", "-X", "-U", "postgres", "-d", "ralph", "-v", "ON_ERROR_STOP=1", "-c", """
+          ALTER ROLE ralph_nt_maintenance_owner LOGIN PASSWORD 'owner';
+          ALTER ROLE ralph_nt_entry_producer LOGIN PASSWORD 'producer';
+          ALTER ROLE ralph_nt_evidence_reconciler LOGIN PASSWORD 'reconciler';
+        """)
+        yield port
+    finally:
+        docker("rm", "-f", name)
+
+
+def conn(port, role, password, dbname="ralph"):
+    return psycopg2.connect(host="127.0.0.1", port=port, dbname=dbname, user=role, password=password)
+
+
+def test_hold_and_admission_are_serialized(pg_runtime):
+    producer = conn(pg_runtime, "ralph_nt_entry_producer", "producer")
+    owner = conn(pg_runtime, "ralph_nt_maintenance_owner", "owner")
+    with owner.cursor() as cur:
+        cur.execute("SELECT nt_register_producer('nt-test','producer-a','ralph_nt_entry_producer')")
+    owner.commit()
+    producer.autocommit = False
+    with producer.cursor() as cur:
+        cur.execute("BEGIN")
+        cur.execute("SELECT nt_acquire_entry_admission('nt-test','producer-a','dispatch-serial')")
+        assert cur.fetchone()[0] is True
+        started = threading.Event()
+        done = threading.Event()
+        result = {}
+
+        def request():
+            started.set()
+            try:
+                with owner.cursor() as held:
+                    held.execute("SELECT nt_request_maintenance_hold('nt-test','operator')")
+                    result["hold"] = held.fetchone()[0]
+                owner.commit()
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=request)
+        thread.start()
+        assert started.wait(2)
+        time.sleep(0.25)
+        assert not done.is_set(), "hold acquisition must wait on the admission host lock"
+        producer.commit()
+    thread.join(timeout=5)
+    assert done.is_set()
+    assert UUID(str(result["hold"]))
+    with producer.cursor() as cur:
+        cur.execute("SELECT nt_acquire_entry_admission('nt-test','producer-a','dispatch-blocked')")
+        assert cur.fetchone()[0] is False
+    producer.rollback()
+    producer.close(); owner.close()
+
+
+def test_unknown_stays_open_and_blocks_drain_without_timeout_release(pg_runtime):
+    from nt_maintenance_admission import finish_entry_admission
+
+    producer = conn(pg_runtime, "ralph_nt_entry_producer", "producer")
+    owner = conn(pg_runtime, "ralph_nt_maintenance_owner", "owner")
+    reconciler = conn(pg_runtime, "ralph_nt_evidence_reconciler", "reconciler")
+    admin = conn(pg_runtime, "postgres", "postgres")
+    admin.autocommit = True
+    with owner.cursor() as cur:
+        cur.execute("SELECT nt_register_producer('nt-unknown','producer-a','ralph_nt_entry_producer')")
+    owner.commit()
+    with producer.cursor() as cur:
+        cur.execute("SELECT nt_acquire_entry_admission('nt-unknown','producer-a','dispatch-unknown')")
+        assert cur.fetchone()[0] is True
+    producer.commit()
+    with owner.cursor() as cur:
+        cur.execute("SELECT nt_request_maintenance_hold('nt-unknown','operator')")
+        hold_id = cur.fetchone()[0]
+        cur.execute("SELECT nt_activate_after_drain('nt-unknown', %s)", (hold_id,))
+        assert cur.fetchone()[0] is False
+    owner.commit()
+    assert finish_entry_admission(producer, "dispatch-unknown", "timeout") is False
+    producer.commit()
+    with admin.cursor() as cur:
+        cur.execute("SELECT state FROM nt_entry_admissions WHERE dispatch_id='dispatch-unknown'")
+        assert cur.fetchone()[0] == "open"
+    with admin.cursor() as cur:
+        cur.execute("SELECT state FROM nt_maintenance_holds WHERE hold_id=%s", (hold_id,))
+        assert cur.fetchone()[0] == "requested"
+    with reconciler.cursor() as cur:
+        cur.execute("SELECT nt_reconcile_entry_admission('dispatch-unknown','confirmed','evidence-1')")
+        assert cur.fetchone()[0] is True
+    reconciler.commit()
+    with owner.cursor() as cur:
+        cur.execute("SELECT nt_activate_after_drain('nt-unknown', %s)", (hold_id,))
+        assert cur.fetchone()[0] is True
+    owner.commit()
+    producer.close(); owner.close(); reconciler.close(); admin.close()
+
+
+def test_roles_and_release_readiness_are_separate(pg_runtime):
+    producer = conn(pg_runtime, "ralph_nt_entry_producer", "producer")
+    owner = conn(pg_runtime, "ralph_nt_maintenance_owner", "owner")
+    reconciler = conn(pg_runtime, "ralph_nt_evidence_reconciler", "reconciler")
+    with owner.cursor() as cur:
+        cur.execute("SELECT nt_request_maintenance_hold('nt-release','operator')")
+        hold_id = cur.fetchone()[0]
+        cur.execute("SELECT nt_activate_after_drain('nt-release', %s)", (hold_id,))
+        assert cur.fetchone()[0] is True
+    owner.commit()
+    with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+        with producer.cursor() as cur:
+            cur.execute("SELECT nt_explicit_release('nt-release', %s, 'proof')", (hold_id,))
+    producer.rollback()
+    with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+        with owner.cursor() as cur:
+            cur.execute("SELECT nt_record_release_readiness('nt-release', %s, 'proof', clock_timestamp())", (hold_id,))
+    owner.rollback()
+    with reconciler.cursor() as cur:
+        cur.execute("SELECT nt_record_release_readiness('nt-release', %s, 'proof', clock_timestamp())", (hold_id,))
+        assert cur.fetchone()[0] is True
+    reconciler.commit()
+    with owner.cursor() as cur:
+        cur.execute("SELECT nt_explicit_release('nt-release', %s, 'proof')", (hold_id,))
+        assert cur.fetchone()[0] is True
+    owner.commit()
+    producer.close(); owner.close(); reconciler.close()
+
+
+def test_registration_replay_and_readiness_freshness_fail_closed(pg_runtime):
+    owner = conn(pg_runtime, "ralph_nt_maintenance_owner", "owner")
+    producer = conn(pg_runtime, "ralph_nt_entry_producer", "producer")
+    reconciler = conn(pg_runtime, "ralph_nt_evidence_reconciler", "reconciler")
+    with owner.cursor() as cur:
+        cur.execute("SELECT nt_register_producer('nt-adversarial','producer-a','ralph_nt_entry_producer')")
+    owner.commit()
+    with producer.cursor() as cur:
+        cur.execute("CREATE TEMP TABLE nt_entry_admissions(dispatch_id text)")
+        cur.execute("SELECT nt_acquire_entry_admission('nt-adversarial','producer-a','dispatch-replay')")
+        assert cur.fetchone()[0] is True
+    producer.commit()
+    with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+        with producer.cursor() as cur:
+            cur.execute("SELECT nt_acquire_entry_admission('wrong-host','producer-a','dispatch-other')")
+    producer.rollback()
+    with pytest.raises(psycopg2.errors.UniqueViolation):
+        with producer.cursor() as cur:
+            cur.execute("SELECT nt_acquire_entry_admission('nt-adversarial','producer-a','dispatch-replay')")
+    producer.rollback()
+    with owner.cursor() as cur:
+        cur.execute("SELECT nt_request_maintenance_hold('nt-fresh','operator')")
+        hold_id = cur.fetchone()[0]
+        cur.execute("SELECT nt_activate_after_drain('nt-fresh', %s)", (hold_id,))
+        assert cur.fetchone()[0] is True
+    owner.commit()
+    with pytest.raises(psycopg2.errors.InvalidParameterValue):
+        with reconciler.cursor() as cur:
+            cur.execute("SELECT nt_record_release_readiness('nt-fresh', %s, 'stale', clock_timestamp() - interval '6 minutes')", (hold_id,))
+    reconciler.rollback()
+    with pytest.raises(psycopg2.errors.InvalidParameterValue):
+        with reconciler.cursor() as cur:
+            cur.execute("SELECT nt_record_release_readiness('nt-fresh', %s, 'future', clock_timestamp() + interval '1 hour')", (hold_id,))
+    reconciler.rollback()
+    owner.close(); producer.close(); reconciler.close()
+
+
+def test_readiness_expires_at_release(pg_runtime):
+    owner = conn(pg_runtime, "ralph_nt_maintenance_owner", "owner")
+    reconciler = conn(pg_runtime, "ralph_nt_evidence_reconciler", "reconciler")
+    admin = conn(pg_runtime, "postgres", "postgres")
+    with owner.cursor() as cur:
+        cur.execute("SELECT nt_request_maintenance_hold('nt-expiry','operator')")
+        hold_id = cur.fetchone()[0]
+        cur.execute("SELECT nt_activate_after_drain('nt-expiry', %s)", (hold_id,))
+    owner.commit()
+    with reconciler.cursor() as cur:
+        cur.execute("SELECT nt_record_release_readiness('nt-expiry', %s, 'proof-expiry', clock_timestamp())", (hold_id,))
+        assert cur.fetchone()[0] is True
+    reconciler.commit()
+    with admin.cursor() as cur:
+        cur.execute("UPDATE nt_maintenance_readiness SET recorded_at = clock_timestamp() - interval '11 seconds' WHERE evidence_id='proof-expiry'")
+    admin.commit()
+    with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+        with owner.cursor() as cur:
+            cur.execute("SELECT nt_explicit_release('nt-expiry', %s, 'proof-expiry')", (hold_id,))
+    owner.rollback()
+    owner.close(); reconciler.close(); admin.close()
+
+
+def test_migration_rejects_preexisting_public_table(pg_runtime):
+    admin = conn(pg_runtime, "postgres", "postgres")
+    admin.autocommit = True
+    dbname = "ralph_nt_preexisting"
+    with admin.cursor() as cur:
+        cur.execute(f"CREATE DATABASE {dbname}")
+    admin.commit()
+    target = conn(pg_runtime, "postgres", "postgres", dbname)
+    # psycopg2 does not process psql's meta-command; the SQL itself must fail
+    # during the explicit preflight before adopting the pre-created table.
+    pre = conn(pg_runtime, "postgres", "postgres", dbname)
+    with pre.cursor() as cur:
+        cur.execute("CREATE TABLE public.nt_maintenance_holds (sentinel integer)")
+    pre.commit(); pre.close()
+    try:
+        with pytest.raises(psycopg2.errors.RaiseException):
+            with target.cursor() as cur:
+                cur.execute(MIGRATION.read_text().replace("\\set ON_ERROR_STOP on", ""))
+        target.rollback()
+    finally:
+        target.close()
+        with admin.cursor() as cur:
+            cur.execute(f"DROP DATABASE {dbname}")
+        admin.close()
