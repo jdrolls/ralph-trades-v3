@@ -19,7 +19,7 @@ from sqlalchemy import text
 
 log = logging.getLogger(__name__)
 
-EpisodeState = Literal["open", "copy_pass", "follower_missed_roundtrip"]
+EpisodeState = Literal["open", "copy_pass", "follower_missed_roundtrip", "follower_early_exit"]
 
 
 @dataclass(frozen=True)
@@ -79,9 +79,11 @@ class CopyRoute:
 class CopyEpisode:
     route: CopyRoute
     source_entry_at: datetime
+    source_entry_position: int | None = None
     source_entry_id: str | None = None
     follower_entry_at: datetime | None = None
     follower_entry_id: str | None = None
+    follower_entry_position: int | None = None
     source_exit_at: datetime | None = None
     source_exit_id: str | None = None
     follower_exit_at: datetime | None = None
@@ -89,6 +91,7 @@ class CopyEpisode:
     follower_window_start: datetime | None = None
     follower_window_end: datetime | None = None
     pending_source_exit_at: datetime | None = None
+    pending_follower_exit_at: datetime | None = None
     state: EpisodeState = "open"
     causal_classification: str | None = None
     observations: list[dict[str, Any]] = field(default_factory=list)
@@ -179,6 +182,12 @@ class CopyEpisodeTracker:
         """Reload active route halts after restart; no current observation clears them."""
         self._halted_routes.update(routes)
 
+    def restore_episodes(self, episodes: list[CopyEpisode] | tuple[CopyEpisode, ...]) -> None:
+        """Reload open episodes before the next settled broker observation."""
+        for episode in episodes:
+            if episode.state == "open":
+                self._episodes[episode.route] = episode
+
     def is_halted(self, route: CopyRoute | CopyRouteKey) -> bool:
         return (route.halt_key if isinstance(route, CopyRoute) else route) in self._halted_routes
 
@@ -226,22 +235,27 @@ class CopyEpisodeTracker:
         at = _utc(observed_at)
         episode = self._episodes.get(route)
         if episode is None:
-            if source_position == 0 or follower_position != 0:
+            if source_position == 0:
                 return None
             episode = CopyEpisode(
                 route=route,
                 source_entry_at=at,
+                source_entry_position=source_position,
                 source_entry_id=source_order_id,
                 follower_window_start=at,
             )
             self._episodes[route] = episode
             self._record(episode, at, source_position, follower_position)
+            if follower_position != 0:
+                episode.follower_entry_at = at
+                episode.follower_entry_id = follower_order_id
+                episode.follower_entry_position = follower_position
             self._save(episode)
             return episode
 
         # A duplicate observation of a terminal source trade must not reopen,
         # backdate, or otherwise rewrite its proven outcome.
-        if episode.state in ("follower_missed_roundtrip", "copy_pass"):
+        if episode.state in ("follower_missed_roundtrip", "follower_early_exit", "copy_pass"):
             return episode
 
         self._record(episode, at, source_position, follower_position)
@@ -257,6 +271,26 @@ class CopyEpisodeTracker:
             if follower_position != 0 and episode.follower_entry_at is None:
                 episode.follower_entry_at = at
                 episode.follower_entry_id = follower_order_id
+                episode.follower_entry_position = follower_position
+            elif follower_position != 0 and episode.pending_follower_exit_at is not None:
+                if at - episode.pending_follower_exit_at < self.exit_debounce:
+                    # A brief flat read followed by the same leg is copier
+                    # timing noise, not a proven early exit.
+                    episode.pending_follower_exit_at = None
+                elif episode.follower_exit_at is None:
+                    episode.follower_exit_at = episode.pending_follower_exit_at
+                    episode.follower_exit_id = follower_order_id
+            elif episode.follower_entry_at is not None and follower_position == 0 and episode.pending_follower_exit_at is None:
+                # A follower that goes flat while the source remains open is
+                # an early exit candidate. Keep it provisional until the
+                # source closes so a short copier lead does not halt a route.
+                episode.pending_follower_exit_at = at
+                self._save(episode)
+                return episode
+            elif episode.pending_follower_exit_at is not None and follower_position == 0:
+                if at - episode.pending_follower_exit_at >= self.exit_debounce:
+                    episode.follower_exit_at = episode.pending_follower_exit_at
+                    episode.follower_exit_id = follower_order_id
             episode.follower_window_end = at
             self._save(episode)
             return episode
@@ -265,15 +299,58 @@ class CopyEpisodeTracker:
             episode.source_exit_at = at
             episode.source_exit_id = source_order_id
         if follower_position != 0:
+            # A position first observed after the source has closed cannot
+            # prove that this source trade was copied. In particular, an
+            # opposite-side position is a later/reverse follower trade.
             if episode.follower_entry_at is None:
-                episode.follower_entry_at = at
-                episode.follower_entry_id = follower_order_id
+                if (
+                    episode.pending_source_exit_at is not None
+                    and at - episode.pending_source_exit_at <= self.exit_debounce
+                    and (
+                        episode.source_entry_position is None
+                        or follower_position * episode.source_entry_position > 0
+                    )
+                ):
+                    episode.follower_entry_at = at
+                    episode.follower_entry_id = follower_order_id
+                    episode.follower_entry_position = follower_position
+                    episode.follower_window_end = at
+                    self._save(episode)
+                    return episode
+                episode.follower_window_end = at
+                self._save(episode)
+                if episode.pending_source_exit_at is None:
+                    episode.pending_source_exit_at = at
+                return episode
+            if (
+                episode.follower_entry_position is not None
+                and follower_position * episode.follower_entry_position < 0
+            ):
+                if episode.pending_follower_exit_at is not None and episode.follower_exit_at is None:
+                    episode.follower_exit_at = episode.pending_follower_exit_at
+                    episode.follower_exit_id = follower_order_id
+                episode.follower_window_end = at
+                episode.state = "follower_early_exit"
+                episode.causal_classification = "follower_exited_while_source_open_then_reversed"
+                self._arm_halt(episode, route, halt_enabled)
+                return episode
             episode.follower_window_end = at
             self._save(episode)
             return episode
         if episode.follower_entry_at is not None:
-            episode.follower_exit_at = at
-            episode.follower_exit_id = follower_order_id
+            if episode.pending_follower_exit_at is not None:
+                episode.follower_exit_at = episode.pending_follower_exit_at
+                episode.follower_exit_id = follower_order_id
+                gap = at - episode.follower_exit_at
+                if gap > self.exit_debounce:
+                    episode.follower_window_end = at
+                    episode.state = "follower_early_exit"
+                    episode.causal_classification = "follower_exited_while_source_open"
+                    self._arm_halt(episode, route, halt_enabled)
+                    return episode
+            else:
+                episode.follower_exit_at = at
+                episode.follower_exit_id = follower_order_id
             episode.follower_window_end = at
             episode.state = "copy_pass"
             episode.causal_classification = "follower_entry_observed"
@@ -317,6 +394,17 @@ class CopyEpisodeTracker:
                 self._halt_persistence_failed_routes.add(route.halt_key)
         return episode
 
+    def _arm_halt(self, episode: CopyEpisode, route: CopyRoute, halt_enabled: bool) -> None:
+        """Terminalize containment while keeping audit/alert failures isolated."""
+        if halt_enabled:
+            self._halted_routes.add(route.halt_key)
+        episode_persisted = self._save(episode)
+        if halt_enabled:
+            if not episode_persisted:
+                self._halt_persistence_failed_routes.add(route.halt_key)
+            if not _call_writer(self._persist_halt, route, episode):
+                self._halt_persistence_failed_routes.add(route.halt_key)
+
     @staticmethod
     def _record(episode: CopyEpisode, at: datetime, source_position: int, follower_position: int) -> None:
         episode.observations.append({
@@ -346,10 +434,10 @@ async def notify_missed_roundtrip(
     to the supplied money-path audit seams.  Audit/notification failures never
     change the already-local containment state.
     """
-    if episode.state != "follower_missed_roundtrip":
+    if episode.state not in ("follower_missed_roundtrip", "follower_early_exit"):
         return False
 
-    alert_type = "follower_missed_roundtrip"
+    alert_type = episode.state
     subject = episode.route.alert_subject
 
     async def audit_drop(reason: str) -> None:
@@ -406,19 +494,22 @@ def persist_copy_episode(session_factory: Callable[[], Any], episode: CopyEpisod
             session.execute(text("""
                 INSERT INTO follower_copy_episodes (
                     source_account, follower_account, canonical_contract, source_trade_id,
-                    source_entry_at, source_entry_id, source_exit_at, source_exit_id,
-                    follower_entry_at, follower_entry_id, follower_exit_at, follower_exit_id,
+                    source_entry_at, source_entry_position, source_entry_id, source_exit_at, source_exit_id,
+                    follower_entry_at, follower_entry_id, follower_entry_position, follower_exit_at, follower_exit_id,
                     follower_window_start, follower_window_end, state, causal_classification, evidence
                 ) VALUES (
                     :source_account, :follower_account, :canonical_contract, :source_trade_id,
-                    :source_entry_at, :source_entry_id, :source_exit_at, :source_exit_id,
-                    :follower_entry_at, :follower_entry_id, :follower_exit_at, :follower_exit_id,
+                    :source_entry_at, :source_entry_position, :source_entry_id, :source_exit_at, :source_exit_id,
+                    :follower_entry_at, :follower_entry_id, :follower_entry_position,
+                    :follower_exit_at, :follower_exit_id,
                     :follower_window_start, :follower_window_end, :state, :causal_classification,
                     CAST(:evidence AS jsonb)
                 ) ON CONFLICT (source_account, follower_account, canonical_contract, source_trade_id, source_entry_at)
                 DO UPDATE SET
+                    source_entry_position = EXCLUDED.source_entry_position,
                     source_entry_id = EXCLUDED.source_entry_id, source_exit_at = EXCLUDED.source_exit_at,
                     source_exit_id = EXCLUDED.source_exit_id, follower_entry_at = EXCLUDED.follower_entry_at,
+                    follower_entry_position = EXCLUDED.follower_entry_position,
                     follower_entry_id = EXCLUDED.follower_entry_id, follower_exit_at = EXCLUDED.follower_exit_at,
                     follower_exit_id = EXCLUDED.follower_exit_id, follower_window_start = EXCLUDED.follower_window_start,
                     follower_window_end = EXCLUDED.follower_window_end, state = EXCLUDED.state,
@@ -427,9 +518,11 @@ def persist_copy_episode(session_factory: Callable[[], Any], episode: CopyEpisod
             """), {
                 "source_account": episode.route.source_account, "follower_account": episode.route.follower_account,
                 "canonical_contract": episode.route.canonical_contract, "source_trade_id": episode.route.source_trade_id,
-                "source_entry_at": episode.source_entry_at, "source_entry_id": episode.source_entry_id,
+                "source_entry_at": episode.source_entry_at, "source_entry_position": episode.source_entry_position,
+                "source_entry_id": episode.source_entry_id,
                 "source_exit_at": episode.source_exit_at, "source_exit_id": episode.source_exit_id,
                 "follower_entry_at": episode.follower_entry_at, "follower_entry_id": episode.follower_entry_id,
+                "follower_entry_position": episode.follower_entry_position,
                 "follower_exit_at": episode.follower_exit_at, "follower_exit_id": episode.follower_exit_id,
                 "follower_window_start": episode.follower_window_start, "follower_window_end": episode.follower_window_end,
                 "state": episode.state, "causal_classification": episode.causal_classification,
@@ -521,6 +614,45 @@ def load_active_copy_route_halts(
         if strict:
             raise RuntimeError("copy route halt state unavailable") from exc
         return set()
+
+
+def load_open_copy_episodes(
+    session_factory: Callable[[], Any], *, logger=None, strict: bool = False,
+) -> list[CopyEpisode]:
+    """Load open durable episodes; strict mode fails closed at entry hydration."""
+    logger = logger or log
+    try:
+        with session_factory() as session:
+            session.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            session.execute(text("SET LOCAL statement_timeout = '250ms'"))
+            rows = session.execute(text("""
+                SELECT source_account, follower_account, canonical_contract, source_trade_id,
+                       source_entry_at, source_entry_position, source_entry_id,
+                       source_exit_at, source_exit_id, follower_entry_at, follower_entry_id,
+                       follower_entry_position, follower_exit_at, follower_exit_id,
+                       follower_window_start, follower_window_end, state,
+                       causal_classification, evidence
+                  FROM follower_copy_episodes
+                 WHERE state = 'open'
+            """)).fetchall()
+        episodes = []
+        for row in rows:
+            route = CopyRoute(str(row[0]), str(row[1]), str(row[2]), str(row[3]))
+            evidence = row[18] if isinstance(row[18], dict) else {}
+            observations = evidence.get("observations", []) if isinstance(evidence, dict) else []
+            episodes.append(CopyEpisode(
+                route=route, source_entry_at=row[4], source_entry_position=row[5], source_entry_id=row[6],
+                source_exit_at=row[7], source_exit_id=row[8], follower_entry_at=row[9], follower_entry_id=row[10],
+                follower_entry_position=row[11], follower_exit_at=row[12], follower_exit_id=row[13],
+                follower_window_start=row[14], follower_window_end=row[15], state=row[16],
+                causal_classification=row[17], observations=observations,
+            ))
+        return episodes
+    except Exception as exc:
+        logger.warning("copy_episode_load_failed: %s", exc)
+        if strict:
+            raise RuntimeError("copy episode state unavailable") from exc
+        return []
 
 
 def rearm_copy_route_halt(
