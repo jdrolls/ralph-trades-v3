@@ -44,8 +44,14 @@ class ScreenshotCapture:
     def __init__(self, interval: float = 1.0, stimulus: str = "rustdesk", startup_timeout: float = 10.0):
         if ImageGrab is None:
             raise RecordingError("Pillow is required for the Windows screenshot backend")
-        required = ("winrt.windows.media.ocr", "winrt.windows.graphics.imaging", "winrt.windows.storage")
-        if any(importlib.util.find_spec(name) is None for name in required):
+        required = ("winrt.windows.foundation", "winrt.windows.foundation.collections",
+                    "winrt.windows.globalization", "winrt.windows.media.ocr",
+                    "winrt.windows.graphics.imaging")
+        try:
+            missing = [name for name in required if importlib.util.find_spec(name) is None]
+        except (ImportError, ModuleNotFoundError, ValueError) as exc:
+            raise RecordingError("Windows OCR projection packages are unavailable") from exc
+        if missing:
             raise RecordingError("Windows OCR projection packages are required for text coverage")
         if not 0.1 <= interval <= 5:
             raise RecordingError("capture interval must be 0.1..5 seconds")
@@ -91,7 +97,6 @@ class _ScreenshotHandle:
         self._last_success = time.monotonic()
         self._stop = threading.Event()
         self._ready = threading.Event()
-        self._desktop = None
         self._ocr_engine = None
         self._ocr_loop = None
         self._thread: threading.Thread | None = None
@@ -115,20 +120,15 @@ class _ScreenshotHandle:
             raise RecordingError("desktop capture cancelled")
         with self._frame_lock:
             frame_number = self._frame_count
+        text = self._capture_ui_text(image)
+        if SENSITIVE.search(text):
+            raise RecordingError("UI text secret detector matched raw desktop text")
+        if self._stop.is_set():
+            raise RecordingError("desktop capture cancelled")
         frame = self.frames_dir / (f"{frame_number:06d}.png")
         temporary = self.frames_dir / (f".{frame_number:06d}.tmp")
         image.save(temporary, format="PNG")
         os.replace(temporary, frame)
-        try:
-            text = self._capture_ui_text(image)
-            if SENSITIVE.search(text):
-                raise RecordingError("UI text secret detector matched raw desktop text")
-        except Exception:
-            frame.unlink(missing_ok=True)
-            raise
-        if self._stop.is_set():
-            frame.unlink(missing_ok=True)
-            raise RecordingError("desktop capture cancelled")
         # The .capture file is a bounded, append-only frame archive.  Each
         # record is length-prefixed so the evidence consumer can enumerate
         # every genuine frame without treating a concatenated PNG as one file.
@@ -146,8 +146,11 @@ class _ScreenshotHandle:
 
     async def _ocr_frame(self, image) -> str:
         from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
+        max_dimension = getattr(self._ocr_engine, "max_image_dimension", 0)
         if image.width <= 0 or image.height <= 0 or image.width * image.height > 40_000_000:
             raise RecordingError("desktop frame dimensions are unsafe")
+        if max_dimension and max(image.width, image.height) > max_dimension:
+            raise RecordingError("desktop frame exceeds Windows OCR dimension limit")
         bitmap = SoftwareBitmap.create_copy_from_buffer(
             image.convert("RGBA").tobytes(), BitmapPixelFormat.RGBA8, image.width, image.height
         )
@@ -160,9 +163,16 @@ class _ScreenshotHandle:
     def _capture_ui_text(self, image) -> str:
         # Windows OCR runs on the exact pixels committed for this sample.
         # The projection and OCR engine are created only in the capture worker.
-        text = self._ocr_loop.run_until_complete(
-            asyncio.wait_for(self._ocr_frame(image), timeout=self.startup_timeout)
-        )
+        try:
+            text = self._ocr_loop.run_until_complete(
+                asyncio.wait_for(self._ocr_frame(image), timeout=self.startup_timeout)
+            )
+        except asyncio.TimeoutError as exc:
+            raise RecordingError("Windows OCR timed out") from exc
+        except RecordingError:
+            raise
+        except Exception as exc:
+            raise RecordingError("Windows OCR failed") from exc
         if not isinstance(text, str) or not text.strip():
             raise RecordingError("Windows OCR coverage is empty")
         return text.strip() + "\n"

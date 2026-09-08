@@ -118,6 +118,27 @@ def test_capture_fails_closed_on_raw_sensitive_ui_text(tmp_path, monkeypatch):
         nt_recovery_drill.ScreenshotCapture(interval=.1).start(tmp_path / "recordings" / "capture.capture")
 
 
+def test_native_ocr_empty_output_fails_closed(monkeypatch):
+    handle = nt_recovery_drill._ScreenshotHandle.__new__(nt_recovery_drill._ScreenshotHandle)
+    handle._ocr_loop = SimpleNamespace(run_until_complete=lambda _awaitable: "")
+    handle.startup_timeout = 1
+    handle._ocr_frame = lambda _image: None
+    monkeypatch.setattr(nt_recovery_drill.asyncio, "wait_for", lambda *_args, **_kwargs: None)
+    with pytest.raises(nt_recovery_drill.RecordingError, match="empty"):
+        handle._capture_ui_text(object())
+
+
+def test_native_ocr_timeout_and_backend_errors_are_controlled(monkeypatch):
+    for failure, message in ((nt_recovery_drill.asyncio.TimeoutError(), "timed out"), (RuntimeError("boom"), "failed")):
+        handle = nt_recovery_drill._ScreenshotHandle.__new__(nt_recovery_drill._ScreenshotHandle)
+        handle._ocr_loop = SimpleNamespace(run_until_complete=lambda _awaitable, failure=failure: (_ for _ in ()).throw(failure))
+        handle.startup_timeout = 1
+        handle._ocr_frame = lambda _image: None
+        monkeypatch.setattr(nt_recovery_drill.asyncio, "wait_for", lambda *_args, **_kwargs: None)
+        with pytest.raises(nt_recovery_drill.RecordingError, match=message):
+            handle._capture_ui_text(object())
+
+
 def test_blocked_first_frame_times_out_and_cannot_write_late(tmp_path, monkeypatch):
     native_capture_test_stubs(monkeypatch)
     entered = threading.Event()
