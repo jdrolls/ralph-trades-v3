@@ -1,0 +1,116 @@
+[
+  {
+    "id": 1,
+    "event_hash": "sha256:679573e7f61a05ae1621d7f2c75bebdcf307c8da0691982836770ebe8c182a46",
+    "feature_name": "executor_revision_assignment",
+    "phase": "canary",
+    "live_strategy_id": 1257,
+    "executor_revision": "canary",
+    "detail": {
+      "role": "bench",
+      "action": "designate",
+      "updated_by": "jdrolls:1095-attended-pilot",
+      "receipt_nonce": "3ea05bcc-e352-413f-9552-ccc6a8ff13bd",
+      "schema_version": "executor-canary-seat-event/v1",
+      "live_strategy_id": 1257,
+      "executor_revision": "canary",
+      "previous_executor_revision": "stable"
+    },
+    "created_at": "2026-09-08T16:27:12.340692+00:00"
+  },
+  {
+    "id": 2,
+    "event_hash": "sha256:bc3738fdf19182632c4993a4bf4b382c44a1b58965de66d7b876db5c4c90582a",
+    "feature_name": "executor_revision_assignment",
+    "phase": "stable",
+    "live_strategy_id": 1257,
+    "executor_revision": "stable",
+    "detail": {
+      "role": "bench",
+      "action": "undesignate",
+      "updated_by": "jdrolls:1095-attended-pilot",
+      "receipt_nonce": "9bfc5cbb-1466-434f-9ba5-66a97586ac7e",
+      "schema_version": "executor-canary-seat-event/v1",
+      "live_strategy_id": 1257,
+      "executor_revision": "stable",
+      "previous_executor_revision": "canary"
+    },
+    "created_at": "2026-09-08T16:36:41.984088+00:00"
+  },
+  {
+    "id": 3,
+    "event_hash": "sha256:88c256fb6e4e2a69acc936adbb7a7718f80d52230e50fd2d0597ac6fd157b082",
+    "feature_name": "executor_revision_assignment",
+    "phase": "canary",
+    "live_strategy_id": 1072,
+    "executor_revision": "canary",
+    "detail": {
+      "role": "bench",
+      "action": "designate",
+      "updated_by": "jdrolls:1095-attended-pilot",
+      "receipt_nonce": "0df30f49-5f2d-4a6d-99d7-1e77c049a4f4",
+      "schema_version": "executor-canary-seat-event/v1",
+      "live_strategy_id": 1072,
+      "executor_revision": "canary",
+      "previous_executor_revision": "stable"
+    },
+    "created_at": "2026-09-08T16:37:47.82668+00:00"
+  },
+  {
+    "id": 4,
+    "event_hash": "sha256:e7797b297f4c472a8efa5c364d6ce48bbd1d0483de047e18c089770fe47bd6ee",
+    "feature_name": "executor_revision_assignment",
+    "phase": "stable",
+    "live_strategy_id": 1072,
+    "executor_revision": "stable",
+    "detail": {
+      "role": "bench",
+      "action": "undesignate",
+      "updated_by": "jdrolls:1095-attended-pilot",
+      "receipt_nonce": "54b0894d-0f78-4ee8-8ad7-7dda49ca1d03",
+      "schema_version": "executor-canary-seat-event/v1",
+      "live_strategy_id": 1072,
+      "executor_revision": "stable",
+      "previous_executor_revision": "canary"
+    },
+    "created_at": "2026-09-08T16:54:04.726085+00:00"
+  },
+  {
+    "id": 5,
+    "event_hash": "sha256:99b5d02e25c43163eecc9d9d8e98296c662c61ef3ada4dd4746e4760a44e1c40",
+    "feature_name": "executor_revision_assignment",
+    "phase": "canary",
+    "live_strategy_id": 1257,
+    "executor_revision": "canary",
+    "detail": {
+      "role": "bench",
+      "action": "designate",
+      "updated_by": "jdrolls:1095-evaluation-pilot",
+      "receipt_nonce": "428734bb-8550-47ab-94f6-25b467f9905a",
+      "schema_version": "executor-canary-seat-event/v1",
+      "live_strategy_id": 1257,
+      "executor_revision": "canary",
+      "previous_executor_revision": "stable"
+    },
+    "created_at": "2026-09-08T16:59:35.949748+00:00"
+  },
+  {
+    "id": 6,
+    "event_hash": "sha256:83e41e4f9866478e89805641e287a16d3e36e25d727359609739a4962e208062",
+    "feature_name": "executor_revision_assignment",
+    "phase": "stable",
+    "live_strategy_id": 1257,
+    "executor_revision": "stable",
+    "detail": {
+      "role": "bench",
+      "action": "undesignate",
+      "updated_by": "jdrolls:1095-evaluation-pilot",
+      "receipt_nonce": "699775e9-3530-4bd7-aaf5-ee569c1d1c59",
+      "schema_version": "executor-canary-seat-event/v1",
+      "live_strategy_id": 1257,
+      "executor_revision": "stable",
+      "previous_executor_revision": "canary"
+    },
+    "created_at": "2026-09-08T17:05:26.629105+00:00"
+  }
+]

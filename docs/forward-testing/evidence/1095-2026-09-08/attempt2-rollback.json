@@ -1,0 +1,1 @@
+{"action": "undesignate", "allowed": true, "current_revision": "canary", "dry_run": false, "event_hash": "sha256:e7797b297f4c472a8efa5c364d6ce48bbd1d0483de047e18c089770fe47bd6ee", "has_open_position": false, "live_strategy_id": 1072, "reason": "safe row-scoped transition", "role": "bench", "target_revision": "stable", "would_change": true}

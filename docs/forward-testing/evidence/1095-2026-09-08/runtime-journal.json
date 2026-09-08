@@ -1,0 +1,86 @@
+[
+  {
+    "__REALTIME_TIMESTAMP": "1788884942096848",
+    "_PID": "919300",
+    "_SYSTEMD_UNIT": "ralph-live.service",
+    "MESSAGE": "2026-09-08 16:29:02,096 INFO src.live.executor: strategies_diverged: strategy_ids=[1257] \u2014 reloading"
+  },
+  {
+    "__REALTIME_TIMESTAMP": "1788884942206593",
+    "_PID": "919300",
+    "_SYSTEMD_UNIT": "ralph-live.service",
+    "MESSAGE": "2026-09-08 16:29:02,206 INFO src.live.executor: strategies_loaded: count=129"
+  },
+  {
+    "__REALTIME_TIMESTAMP": "1788885452461111",
+    "_PID": "919300",
+    "_SYSTEMD_UNIT": "ralph-live.service",
+    "MESSAGE": "2026-09-08 16:37:32,460 INFO src.live.executor: strategies_diverged: strategy_ids=[1257] \u2014 reloading"
+  },
+  {
+    "__REALTIME_TIMESTAMP": "1788885452553744",
+    "_PID": "919300",
+    "_SYSTEMD_UNIT": "ralph-live.service",
+    "MESSAGE": "2026-09-08 16:37:32,553 INFO src.live.executor: strategies_loaded: count=129"
+  },
+  {
+    "__REALTIME_TIMESTAMP": "1788885813386303",
+    "_PID": "919300",
+    "_SYSTEMD_UNIT": "ralph-live.service",
+    "MESSAGE": "2026-09-08 16:43:33,386 INFO src.live.executor: strategies_diverged: strategy_ids=[1072] \u2014 reloading"
+  },
+  {
+    "__REALTIME_TIMESTAMP": "1788885813473104",
+    "_PID": "919300",
+    "_SYSTEMD_UNIT": "ralph-live.service",
+    "MESSAGE": "2026-09-08 16:43:33,472 INFO src.live.executor: strategies_loaded: count=129"
+  },
+  {
+    "__REALTIME_TIMESTAMP": "1788886507576368",
+    "_PID": "919300",
+    "_SYSTEMD_UNIT": "ralph-live.service",
+    "MESSAGE": "2026-09-08 16:55:07,576 INFO src.live.executor: strategies_diverged: strategy_ids=[1072] \u2014 reloading"
+  },
+  {
+    "__REALTIME_TIMESTAMP": "1788886507753869",
+    "_PID": "919300",
+    "_SYSTEMD_UNIT": "ralph-live.service",
+    "MESSAGE": "2026-09-08 16:55:07,753 INFO src.live.executor: strategies_loaded: count=129"
+  },
+  {
+    "__REALTIME_TIMESTAMP": "1788886656951587",
+    "_PID": "1086765",
+    "_SYSTEMD_UNIT": "ralph-live.service",
+    "MESSAGE": "2026-09-08 16:57:36,951 INFO src.live.executor: strategies_loaded: count=129"
+  },
+  {
+    "__REALTIME_TIMESTAMP": "1788886939318161",
+    "_PID": "1086765",
+    "_SYSTEMD_UNIT": "ralph-live.service",
+    "MESSAGE": "2026-09-08 17:02:19,318 INFO src.live.executor: strategies_diverged: strategy_ids=[1257] \u2014 reloading"
+  },
+  {
+    "__REALTIME_TIMESTAMP": "1788886939392195",
+    "_PID": "1086765",
+    "_SYSTEMD_UNIT": "ralph-live.service",
+    "MESSAGE": "2026-09-08 17:02:19,392 INFO src.live.executor: strategies_loaded: count=129"
+  },
+  {
+    "__REALTIME_TIMESTAMP": "1788887083487553",
+    "_PID": "1086765",
+    "_SYSTEMD_UNIT": "ralph-live.service",
+    "MESSAGE": "2026-09-08 17:04:43,487 INFO src.live.executor: executor_canary_evaluation: strategy_id=1257 role=bench executor_revision=canary bar_time=2026-09-08 17:03:00 signal_rows=3000 evidence_kind=evaluation_only"
+  },
+  {
+    "__REALTIME_TIMESTAMP": "1788887138437720",
+    "_PID": "1086765",
+    "_SYSTEMD_UNIT": "ralph-live.service",
+    "MESSAGE": "2026-09-08 17:05:38,437 INFO src.live.executor: strategies_diverged: strategy_ids=[1257] \u2014 reloading"
+  },
+  {
+    "__REALTIME_TIMESTAMP": "1788887138524873",
+    "_PID": "1086765",
+    "_SYSTEMD_UNIT": "ralph-live.service",
+    "MESSAGE": "2026-09-08 17:05:38,524 INFO src.live.executor: strategies_loaded: count=129"
+  }
+]
