@@ -53,6 +53,9 @@ const CAMPAIGN_ACTIVATION_DRILL_COLUMNS = [
   ['campaign_activation_drill_sessions', 'drilled_stage', 'smallint'],
   ['campaign_activation_drill_sessions', 'finalized_at', 'timestamp with time zone'],
   ['campaign_activation_drill_sessions', 'opened_at', 'timestamp with time zone'],
+  ['campaign_activation_drill_sessions', 'origin_backend_pid', 'integer'],
+  ['campaign_activation_drill_sessions', 'pause_backend_pid', 'integer'],
+  ['campaign_activation_drill_sessions', 'pause_token', 'text'],
   ['campaign_activation_drill_sessions', 'session_token', 'text'],
   ['campaign_activation_drill_sessions', 'transition_floor_id', 'bigint'],
 ] as const;

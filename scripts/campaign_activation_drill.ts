@@ -3,6 +3,7 @@ import postgres from 'postgres';
 import {
   CAMPAIGN_ACTIVATION_MODES, PLANNER_MODE_ACTIVATION, activationStateMap, armedStage, assertKnownActivationMode,
   activationDisabledMessage, assertPlannerModeActivated, loadActivationStates, withCampaignControllerPaused,
+  mutateActivationMode,
   type ActivationState, type CampaignActivationMode,
 } from './campaign_activation_controls.ts';
 
@@ -270,13 +271,12 @@ async function transitionCount(sql: postgres.Sql): Promise<number> {
   if (count === null) throw new Error('invalid campaign activation transition count');
   return count;
 }
-async function setActivationMode(
+export async function setActivationMode(
   sql: postgres.Sql, mode: string, enabled: boolean, actor: string, reason: string, rollbackProcedure: string,
   evidence: Record<string, unknown>, rolledBackFrom: number | null,
 ): Promise<TransitionReceipt> {
-  const rows = await sql<Record<string, unknown>[]>`SELECT * FROM set_campaign_activation_mode(${mode},${enabled},${actor},${reason},${rollbackProcedure},${sql.json(evidence)},${rolledBackFrom})`;
-  if (rows.length !== 1 || !rows[0] || typeof rows[0] !== 'object') throw new Error('invalid activation transition receipt');
-  return rows[0];
+  return mutateActivationMode(sql, mode, enabled, actor, reason, rollbackProcedure,
+    rolledBackFrom, null, evidence);
 }
 async function beginDrillSession(sql: postgres.Sql, actor: string, mode: CampaignActivationMode): Promise<string> {
   const rows = await sql<{ session_token: unknown }[]>`SELECT * FROM begin_campaign_activation_drill(${actor},${mode})`;

@@ -1,9 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { CAMPAIGN_ACTIVATION_MODES, type ActivationState } from '../campaign_activation_controls.ts';
+import { CAMPAIGN_ACTIVATION_MODES, activationEvidenceGaps, type ActivationState } from '../campaign_activation_controls.ts';
 import {
   activationStatesMatch, backfillAbortedSteps, drillOutcome, evaluateArmed, evaluateAuthorityGranted, evaluateAuthorityRevoked, evaluateBaseline,
   evaluateCanaryBlastRadius, evaluateRollback, expectedRefusalMessage, probeActivationCapability, type DrillStep,
   assertWarningPageDelivered, pageBeforePersistingReceipt, validateActualCanaryEvidence, waitForIndependentCanary,
+  setActivationMode,
 } from '../campaign_activation_drill.ts';
 
 function states(enabled: readonly string[] = ['catalog_report_only', 'controller_observe_only']): ActivationState[] {
@@ -13,6 +14,64 @@ function states(enabled: readonly string[] = ['catalog_report_only', 'controller
   }));
 }
 const enableReceipt = { transition_id: 10, previous_enabled: false, new_enabled: true, changed: true };
+
+describe('drill transitions preserve the activation evidence contract', () => {
+  function fixture(enabled = false, unhealthy = false, brokenReads = false) {
+    const before = states(enabled ? ['catalog_report_only', 'controller_observe_only', 'controller_bounded_write'] : undefined);
+    const written: unknown[][] = [];
+    const sql = (async (parts: TemplateStringsArray, ...values: unknown[]) => {
+      const query = parts.join('?');
+      if (query.includes('FROM campaign_activation_modes')) return before;
+      if (query.includes('FROM evidence_velocity_campaign_reverse_check_results')) {
+        if (brokenReads) throw new Error('receipt source unavailable');
+        return [{ id: 42, run_at: new Date().toISOString(), status: unhealthy ? 'degraded' : 'healthy',
+          checks: [{ id: 'capacity', blocking: true, ok: !unhealthy }] }];
+      }
+      if (query.includes('FROM evidence_velocity_plans')) {
+        if (brokenReads) throw new Error('plan source unavailable');
+        return [];
+      }
+      if (query.includes('set_campaign_activation_mode')) {
+        written.push(values);
+        return [{ ...enableReceipt, mode: 'controller_bounded_write', previous_enabled: enabled, new_enabled: !enabled }];
+      }
+      throw new Error(`unexpected query: ${query}`);
+    }) as any;
+    sql.json = (value: unknown) => value;
+    return { sql, before, written };
+  }
+
+  test('records fresh complete evidence plus the session nonce for arm and rollback', async () => {
+    for (const enabled of [false, true]) {
+      const { sql, before, written } = fixture(enabled);
+      await setActivationMode(sql, 'controller_bounded_write', !enabled, 'operator', 'drill', 'revoke',
+        { drill: true, drill_session_token: 'server-nonce', states_before: [], slo_snapshot: { forged: true } }, enabled ? 10 : null);
+      const evidence = written[0][5] as any;
+      expect(activationEvidenceGaps(evidence)).toEqual([]);
+      expect(evidence.states_before).toEqual(before);
+      expect(evidence.slo_snapshot.receipt_id).toBe(42);
+      expect(evidence.drill_session_token).toBe('server-nonce');
+      expect(written[0][6]).toBe(enabled ? 10 : null);
+    }
+  });
+
+  test('refuses to arm the drill on degraded SLO evidence', async () => {
+    const { sql, written } = fixture(false, true);
+    await expect(setActivationMode(sql, 'controller_bounded_write', true, 'operator', 'drill', 'revoke',
+      { drill_session_token: 'server-nonce' }, null)).rejects.toThrow('activation arm refused');
+    expect(written).toHaveLength(0);
+  });
+
+  test('rollback remains possible when receipt and plan evidence reads fail', async () => {
+    const { sql, written } = fixture(true, false, true);
+    await setActivationMode(sql, 'controller_bounded_write', false, 'operator', 'rollback', 'restore',
+      { drill_session_token: 'server-nonce' }, 10);
+    const evidence = written[0][5] as any;
+    expect(activationEvidenceGaps(evidence)).toEqual([]);
+    expect(evidence.slo_snapshot).toMatchObject({ available: false, reason: 'reverse_check_receipt_read_failed' });
+    expect(evidence.campaign_health).toBeNull();
+  });
+});
 // The PERSISTED campaign_activation_transitions row. set_campaign_activation_mode's
 // receipt is deliberately NOT this shape — see the receipt-vs-row test below.
 const rollbackRow = { id: 11, mode: 'controller_bounded_write', previous_enabled: true, new_enabled: false, rolled_back_from: 10 };

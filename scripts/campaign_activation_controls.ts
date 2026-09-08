@@ -343,11 +343,14 @@ async function campaignHealth(sql: postgres.Sql): Promise<Record<string, unknown
   return { id: row.id, plan_hash: row.plan_hash, mode: row.mode, input_as_of: row.input_as_of, applied_at: row.applied_at };
 }
 async function evidenceSnapshot(
-  sql: postgres.Sql, states: ActivationState[], slo: SloSnapshot,
+  sql: postgres.Sql, states: ActivationState[], slo: SloSnapshot, disarming = false,
 ): Promise<Record<string, unknown>> {
+  let health: Record<string, unknown> | null;
+  try { health = await campaignHealth(sql); }
+  catch (error) { if (!disarming) throw error; health = null; }
   return {
     captured_at: new Date().toISOString(), git_head: gitHead(), states_before: states,
-    campaign_health: await campaignHealth(sql), slo_snapshot: slo,
+    campaign_health: health, slo_snapshot: slo,
   };
 }
 
@@ -421,16 +424,23 @@ export async function acquireCampaignControllerRun(
   };
 }
 
-async function mutate(
+export async function mutateActivationMode(
   sql: postgres.Sql, mode: string, enabled: boolean, actor: string, reason: string, rollbackProcedure: string,
   rolledBackFrom: number | null = null, acknowledgeSlo: string | null = null,
+  additionalEvidence: Record<string, unknown> = {},
 ): Promise<TransitionResult> {
   const states = await loadActivationStates(sql);
   const evaluation = evaluateActivationTransition(states, mode, enabled);
   if (!evaluation.allowed) throw new Error(`activation transition refused: ${evaluation.blockers.join(',')}`);
   const direction = transitionDirection(evaluation.changed, enabled);
+  let snapshot: SloSnapshot;
+  try { snapshot = await loadSloSnapshot(sql); }
+  catch (error) {
+    if (direction !== 'disarm') throw error;
+    snapshot = unavailableSnapshot('reverse_check_receipt_read_failed');
+  }
   const gate = evaluateEvidenceGate(
-    direction, await loadSloSnapshot(sql), acknowledgeSlo ? { actor, reason: acknowledgeSlo } : null,
+    direction, snapshot, acknowledgeSlo ? { actor, reason: acknowledgeSlo } : null,
   );
   if (!gate.allowed) {
     throw new Error(
@@ -438,7 +448,9 @@ async function mutate(
       ' — re-run with --acknowledge-slo "<why arming anyway is correct>" to record the override',
     );
   }
-  const evidence = await evidenceSnapshot(sql, states, gate.snapshot);
+  // Caller metadata (such as the server-issued drill nonce) cannot override
+  // the freshly read state or independent SLO provenance.
+  const evidence = { ...additionalEvidence, ...await evidenceSnapshot(sql, states, gate.snapshot, direction === 'disarm') };
   assertActivationEvidenceComplete(evidence);
   const rows = await sql<TransitionResult[]>`SELECT * FROM set_campaign_activation_mode(${evaluation.mode},${enabled},${actor},${reason},${rollbackProcedure},${sql.json(evidence)},${rolledBackFrom})`;
   if (rows.length !== 1 || typeof rows[0].mode !== 'string' || typeof rows[0].previous_enabled !== 'boolean' ||
@@ -501,7 +513,7 @@ async function main(): Promise<void> {
       // recovery path after an enable call commits but its response is lost.
       const receipt = await withCampaignControllerPaused(sql, actor, reason, async () => {
         const rolledBackFrom = verb === 'revoke' ? await latestUnrevertedEnableTransition(sql, mode) : null;
-        return mutate(sql, mode, enabled, actor, reason,
+        return mutateActivationMode(sql, mode, enabled, actor, reason,
           verb === 'revoke' ? `emergency revoke ${mode}; inspect campaign activation transition history` : requiredOption('--rollback-procedure'),
           rolledBackFrom, verb === 'revoke' ? null : option('--acknowledge-slo') ?? null);
       }, { recoverAbandoned: verb === 'revoke' });
@@ -515,7 +527,7 @@ async function main(): Promise<void> {
       const prior = await sql<{ mode: unknown; previous_enabled: unknown }[]>`SELECT mode,previous_enabled FROM campaign_activation_transitions WHERE id=${transitionId}`;
       if (prior.length !== 1 || typeof prior[0].mode !== 'string' || typeof prior[0].previous_enabled !== 'boolean') throw new Error(`unknown activation transition ${transitionId}`);
       const actor = requiredOption('--actor'); const reason = requiredOption('--reason');
-      const receipt = await withCampaignControllerPaused(sql, actor, reason, () => mutate(sql, assertKnownActivationMode(prior[0].mode), prior[0].previous_enabled,
+      const receipt = await withCampaignControllerPaused(sql, actor, reason, () => mutateActivationMode(sql, assertKnownActivationMode(prior[0].mode), prior[0].previous_enabled,
         actor, reason, `restore transition ${transitionId} by applying its previous_enabled state`, transitionId,
         option('--acknowledge-slo') ?? null));
       process.stdout.write(JSON.stringify({ rolled_back_transition: transitionId, receipt }, null, 2) + '\n');
