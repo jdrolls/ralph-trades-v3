@@ -123,8 +123,18 @@ if (Test-Path \$dll) {
   \$d = Get-Item \$dll
   Write-Output ("DLL_MTIME|" + (Epoch \$d.LastWriteTime))
   Write-Output ("DLL_SIZE|" + \$d.Length)
-  \$text = [System.Text.Encoding]::Unicode.GetString([System.IO.File]::ReadAllBytes(\$dll))
-  foreach (\$n in @($needles)) { Write-Output ("DLLSTR|" + \$n + "|" + \$text.Contains(\$n)) }
+  # ECMA-335 #US entries are UTF-16, but an entry may begin at either byte
+  # parity in the PE file. Decode from both offsets; decoding only from byte 0
+  # can produce a false negative for a real compiled marker.
+  \$bytes = [System.IO.File]::ReadAllBytes(\$dll)
+  \$textEven = [System.Text.Encoding]::Unicode.GetString(\$bytes)
+  \$textOdd = if (\$bytes.Length -gt 1) {
+    [System.Text.Encoding]::Unicode.GetString(\$bytes, 1, \$bytes.Length - 1)
+  } else { '' }
+  foreach (\$n in @($needles)) {
+    \$found = \$textEven.Contains(\$n) -or \$textOdd.Contains(\$n)
+    Write-Output ("DLLSTR|" + \$n + "|" + \$found)
+  }
 } else { Write-Output "DLL_MTIME|MISSING" }
 \$procs = @(Get-Process NinjaTrader -ErrorAction SilentlyContinue)
 if (\$procs.Count -eq 0) { Write-Output "NTPROC|none" }

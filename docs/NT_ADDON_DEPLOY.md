@@ -43,7 +43,10 @@ probe itself failed (never a silent pass). It asserts three things, one per depl
 | A3 | every running `NinjaTrader` process started **after** that DLL was written | NT was never restarted |
 
 A2 reads string literals straight out of the assembly's UTF-16 user-string heap, so it sees
-what was *compiled*, not what is sitting on disk. A3 exists because AddOns are instantiated
+what was *compiled*, not what is sitting on disk. The checker decodes the DLL from both byte
+offsets: ECMA-335 `#US` entries are UTF-16 but can begin at either byte parity in the PE
+file, and decoding only from offset zero can falsely report a real marker as absent. A3 exists
+because AddOns are instantiated
 from the compiled DLL at startup only: on 2026-08-07 the DLL was rebuilt at 18:13 while the
 running process had started at 09:10, so even the hand-applied #1500 work was never live.
 
