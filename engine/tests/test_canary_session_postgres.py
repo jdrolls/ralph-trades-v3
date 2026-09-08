@@ -114,3 +114,26 @@ def test_canary_insert_failure_preserves_existing_candidate_receipt(database, ca
     with engine.connect() as conn:
         assert conn.execute(text('SELECT count(*) FROM live_signal_decisions')).scalar()==1
     assert 'canary_signal_evidence_persist_failed' in caplog.text
+
+
+def test_runtime_needs_no_feature_flag_update_privilege(database):
+    engine,data=database
+    with engine.begin() as conn:
+        conn.execute(text("""DO $$ BEGIN
+            IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='canary_1097_reader') THEN
+                CREATE ROLE canary_1097_reader;
+            END IF;
+        END $$;
+        GRANT SELECT ON ALL TABLES IN SCHEMA public TO canary_1097_reader;
+        GRANT UPDATE ON live_strategies, sim_accounts TO canary_1097_reader;
+        GRANT INSERT ON executor_canary_events TO canary_1097_reader;
+        GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO canary_1097_reader;
+        """))
+    with Session(engine) as db:
+        db.execute(text('SET LOCAL ROLE canary_1097_reader'))
+        assert not db.execute(text("SELECT has_table_privilege(current_user,'executor_feature_flags','UPDATE')")).scalar()
+        result=producer.emit_observations(db,target_date=data['session_date'],categories={'A_MATCH':[{'id':1}]},
+            strategies={1:data['strategy']},audit_complete=True,audit_run_id='restricted-role',
+            audit_source_commit=data['audit']['source_commit'],now=data['now'])
+        assert result=={'inserted':1,'blocked':[]}
+        db.commit()

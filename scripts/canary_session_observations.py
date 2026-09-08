@@ -126,6 +126,7 @@ def build_observation(*, feature, seat, strategy, signals, orders, fills,
     detail = {
         'schema_version': 'executor-canary-session/v1', 'action': 'canary_session_observation',
         'target_commit': commit, 'session_date': session_date.isoformat(),
+        'canary_started_at': utc(feature['updated_at']).isoformat(),
         'detector_layer': 'DB/fidelity', 'feature_exercised': True,
         'expected_fills': expected, 'matched_real_fills': matched,
         'fill_unit': 'entry_contracts', 'synthetic_fill_count': 0,
@@ -150,7 +151,6 @@ def emit_observations(db, *, target_date, categories, strategies, audit_complete
     features = db.execute(text("""
         SELECT feature_name, phase, target_commit, updated_at FROM executor_feature_flags
         WHERE phase = 'canary'
-        FOR SHARE
     """)).mappings().all()
     if not features:
         return {'inserted': 0, 'blocked': []}

@@ -33,7 +33,9 @@ The collector requires:
 
 Evidence retains source signal snapshots/bars, source orders/fills, the audit
 identity and the canonical archetype execution fingerprint. Serializable source
-transactions protect the consistent snapshot. Retries preserve one observation
+transactions protect the consistent snapshot. Observations pin `canary_started_at`;
+the SLO verifier refuses an absent or different rollout epoch, even on the same
+commit. Feature flags remain SELECT-only for the collector. Retries preserve one observation
 per feature/commit/seat/session, irrespective of audit run ID. Changed evidence
 or a later degraded audit appends an invalidation that makes the unchanged SLO
 verifier inconclusive; it cannot silently retain an earlier green.

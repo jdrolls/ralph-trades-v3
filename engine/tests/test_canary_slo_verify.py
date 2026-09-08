@@ -20,6 +20,7 @@ def observation(event_id: int, seat_id: int, session_date: str, **detail_overrid
         "schema_version": "executor-canary-session/v1",
         "action": "canary_session_observation",
         "target_commit": COMMIT,
+        "canary_started_at": "2026-07-15T12:00:00+00:00",
         "session_date": session_date,
         "detector_layer": "DB/fidelity",
         "feature_exercised": True,
@@ -180,3 +181,11 @@ def test_thresholds_cannot_allow_even_one_new_fidelity_defect():
     )
     assert verdict["result"] == "inconclusive"
     assert verdict["reasons"][0].startswith("invalid_slo_thresholds:")
+
+
+def test_same_commit_different_rollout_epoch_cannot_reuse_observation():
+    events=two_clean_sessions()
+    events[0]['detail']['canary_started_at']='2026-07-14T12:00:00+00:00'
+    result=slo.evaluate_slo(snapshot(events), now=datetime(2026,7,18,18,tzinfo=timezone.utc))
+    assert result['result']=='inconclusive'
+    assert 'malformed_canary_observation' in result['reasons']
