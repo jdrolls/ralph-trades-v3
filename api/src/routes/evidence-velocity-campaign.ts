@@ -92,15 +92,15 @@ router.get('/api/forward-test/campaign', async (c) => {
       sql`SELECT p.id,p.plan_hash,p.mode,p.generated_at,p.input_as_of,((input_as_of AT TIME ZONE 'America/Denver')::date)::text AS cycle_date,p.body,p.applied_at,
         ((SELECT count(*) FROM evidence_velocity_actions a WHERE a.plan_id=p.id AND a.applied_at IS NOT NULL)
           + (SELECT count(*) FROM evidence_velocity_applied_actions a WHERE a.plan_id=p.id))::int AS recorded_write_count
-        FROM evidence_velocity_plans p ORDER BY p.generated_at DESC,p.id DESC LIMIT 20`,
+        FROM evidence_velocity_daily_plans p ORDER BY p.generated_at DESC,p.id DESC LIMIT 20`,
       sql`SELECT a.plan_id,a.disposition,count(*)::int AS count,count(a.applied_at)::int AS applied_count
-        FROM evidence_velocity_actions a JOIN (SELECT id FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 20) p ON p.id=a.plan_id
+        FROM evidence_velocity_actions a JOIN (SELECT id FROM evidence_velocity_daily_plans ORDER BY generated_at DESC,id DESC LIMIT 20) p ON p.id=a.plan_id
         GROUP BY a.plan_id,a.disposition ORDER BY a.plan_id,a.disposition`,
       sql`SELECT trading_date,count(*)::int AS mutations FROM evidence_velocity_applied_actions
         WHERE seat_changed AND rolled_back_at IS NULL GROUP BY trading_date ORDER BY trading_date DESC LIMIT 20`,
       sql`SELECT f.plan_id,f.producer,f.observed_at,f.is_fresh,f.blockers FROM evidence_velocity_producer_freshness f
-        WHERE f.plan_id=(SELECT id FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 1) ORDER BY f.producer`,
-      sql`WITH latest_plan AS (SELECT id FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 1)
+        WHERE f.plan_id=(SELECT id FROM evidence_velocity_daily_plans ORDER BY generated_at DESC,id DESC LIMIT 1) ORDER BY f.producer`,
+      sql`WITH latest_plan AS (SELECT id FROM evidence_velocity_daily_plans ORDER BY generated_at DESC,id DESC LIMIT 1)
         SELECT b.target_id,array_agg(b.blocker ORDER BY b.blocker) AS blockers FROM evidence_velocity_target_blockers b
         JOIN latest_plan p ON p.id=b.plan_id GROUP BY b.target_id ORDER BY b.target_id`,
       sql`SELECT

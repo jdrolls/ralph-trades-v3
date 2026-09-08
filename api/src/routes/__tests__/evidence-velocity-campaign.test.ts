@@ -548,7 +548,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(queries[1]).toContain('FROM archetype_catalog_targets');
     expect(queries[1]).toContain('t.candidate_supply,t.edge_validated_supply');
     expect(queries[2]).toContain('FROM archetype_certificate_events');
-    expect(queries[3]).toContain('FROM evidence_velocity_plans');
+    expect(queries[3]).toContain('FROM evidence_velocity_daily_plans');
     expect(queries[4]).toContain('FROM evidence_velocity_actions');
     expect(queries[5]).toContain('FROM evidence_velocity_applied_actions');
     expect(queries[6]).toContain('FROM evidence_velocity_producer_freshness');
