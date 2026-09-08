@@ -197,8 +197,8 @@ else # live
         ralph-incident-observer # (#1584) monitoring-only, idempotent alert_fires-to-lifecycle DB projection; no broker, orders, services, UI, leases, or escalations
         ralph-timer-smoke-audit # (#1421) THIS audit — see the discovery block for the bounded-recursion note
     )
-    DENY_UNIT=(  ralph-eval-threshold-monitor   ralph-daily-ibkr-backfill        ralph-sunday-ibkr-backfill      ralph-link-roundtrip ralph-archetype-verify )
-    DENY_REASON=("auto-flattens live accounts (#336)" "IBKR gateway contention w/ live executor (#813)" "IBKR gateway contention w/ live executor (#813)" "runs --apply --live: scoped UPDATEs against funded-seat rows (#508, #546)" "publishes live archetype verdicts and may change guarded bench execution states (#524, #1099)")
+    DENY_UNIT=(  ralph-eval-threshold-monitor   ralph-daily-ibkr-backfill        ralph-sunday-ibkr-backfill      ralph-link-roundtrip ralph-archetype-verify ralph-repeat-alert-killer )
+    DENY_REASON=("auto-flattens live accounts (#336)" "IBKR gateway contention w/ live executor (#813)" "IBKR gateway contention w/ live executor (#813)" "runs --apply --live: scoped UPDATEs against funded-seat rows (#508, #546)" "publishes live archetype verdicts and may change guarded bench execution states (#524, #1099)" "files GitHub issues; attest scheduled runs without draining more backlog (#1312)")
 fi
 
 # Pure ownership query for autodeploy's systemd-units rail: no systemctl, ssh,
