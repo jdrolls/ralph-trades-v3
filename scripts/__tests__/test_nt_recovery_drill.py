@@ -13,6 +13,16 @@ from nt_ui_lease import HUMAN_OWNED, LeaseError
 import nt_recovery_drill
 
 
+def native_capture_test_stubs(monkeypatch, text="NinjaTrader Control Center"):
+    monkeypatch.setattr(nt_recovery_drill.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(nt_recovery_drill._ScreenshotHandle, "_capture_ui_text", lambda _self, _image: text + "\n")
+    ocr = SimpleNamespace(try_create_from_user_profile_languages=lambda: object())
+    for name, module in (("winrt", SimpleNamespace()), ("winrt.windows", SimpleNamespace()),
+                         ("winrt.windows.media", SimpleNamespace()),
+                         ("winrt.windows.media.ocr", SimpleNamespace(OcrEngine=ocr))):
+        monkeypatch.setitem(sys.modules, name, module)
+
+
 class FakeLease:
     def __init__(self, states):
         self.states = iter(states)
@@ -73,6 +83,7 @@ def test_reacquisition_probe_error_is_not_ownership_refusal():
 
 
 def test_capture_is_continuous_and_liveness_tracks_capture_thread(tmp_path, monkeypatch):
+    native_capture_test_stubs(monkeypatch)
     class Image:
         def save(self, path, format=None):
             pathlib.Path(path).write_bytes(b"real-frame")
@@ -92,6 +103,7 @@ def test_capture_is_continuous_and_liveness_tracks_capture_thread(tmp_path, monk
 
 
 def test_capture_fails_closed_on_raw_sensitive_ui_text(tmp_path, monkeypatch):
+    native_capture_test_stubs(monkeypatch, "password: leaked")
     class Image:
         def save(self, path, format=None): pathlib.Path(path).write_bytes(b"real-frame")
     class Window:
@@ -106,7 +118,29 @@ def test_capture_fails_closed_on_raw_sensitive_ui_text(tmp_path, monkeypatch):
         nt_recovery_drill.ScreenshotCapture(interval=.1).start(tmp_path / "recordings" / "capture.capture")
 
 
+def test_native_ocr_empty_output_fails_closed(monkeypatch):
+    handle = nt_recovery_drill._ScreenshotHandle.__new__(nt_recovery_drill._ScreenshotHandle)
+    handle._ocr_loop = SimpleNamespace(run_until_complete=lambda _awaitable: "")
+    handle.startup_timeout = 1
+    handle._ocr_frame = lambda _image: None
+    monkeypatch.setattr(nt_recovery_drill.asyncio, "wait_for", lambda *_args, **_kwargs: None)
+    with pytest.raises(nt_recovery_drill.RecordingError, match="empty"):
+        handle._capture_ui_text(object())
+
+
+def test_native_ocr_timeout_and_backend_errors_are_controlled(monkeypatch):
+    for failure, message in ((nt_recovery_drill.asyncio.TimeoutError(), "timed out"), (RuntimeError("boom"), "failed")):
+        handle = nt_recovery_drill._ScreenshotHandle.__new__(nt_recovery_drill._ScreenshotHandle)
+        handle._ocr_loop = SimpleNamespace(run_until_complete=lambda _awaitable, failure=failure: (_ for _ in ()).throw(failure))
+        handle.startup_timeout = 1
+        handle._ocr_frame = lambda _image: None
+        monkeypatch.setattr(nt_recovery_drill.asyncio, "wait_for", lambda *_args, **_kwargs: None)
+        with pytest.raises(nt_recovery_drill.RecordingError, match=message):
+            handle._capture_ui_text(object())
+
+
 def test_blocked_first_frame_times_out_and_cannot_write_late(tmp_path, monkeypatch):
+    native_capture_test_stubs(monkeypatch)
     entered = threading.Event()
     release = threading.Event()
     class Image:
@@ -134,6 +168,7 @@ def test_blocked_first_frame_times_out_and_cannot_write_late(tmp_path, monkeypat
 
 
 def test_requested_stop_during_next_frame_is_not_capture_failure(tmp_path, monkeypatch):
+    native_capture_test_stubs(monkeypatch)
     entered, release = threading.Event(), threading.Event()
     calls = []
     class Image:
