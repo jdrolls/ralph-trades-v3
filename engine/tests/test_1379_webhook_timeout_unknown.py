@@ -102,18 +102,17 @@ async def test_direct_entry_methods_admit_and_finish_only_authoritative_results(
     gate = _AdmissionGate()
     trader = CrossTradeTrader(client, gate)
 
-    bracket = await trader.place_bracket("acct", "NQ.v.0", "Buy", 1, admit_entry=True)
+    bracket = await trader.place_bracket("acct", "NQ.v.0", "Buy", 1)
     limit = await trader.place_limit_bracket(
         "acct", "NQ.v.0", "Buy", 1, entry_price=100.0, tick_size=0.25,
-        admit_entry=True,
     )
-    order = await trader.place_order("acct", "NQ.v.0", "Buy", admit_entry=True)
+    order = await trader.place_order("acct", "NQ.v.0", "Buy")
     assert [r.status for r in (bracket, limit, order)] == ["Sent", "Sent", "Sent"]
     assert gate.acquired == 3
     assert gate.finished == [("dispatch-1", "confirmed")] * 3
 
     client.send_webhook.side_effect = ValueError("transport disconnected")
-    unknown = await trader.place_order("acct", "NQ.v.0", "Buy", admit_entry=True)
+    unknown = await trader.place_order("acct", "NQ.v.0", "Buy")
     assert unknown.status == "Unknown"
     assert len(gate.finished) == 3, "transport uncertainty must remain open"
 
@@ -129,12 +128,15 @@ async def test_direct_entry_denial_suppresses_webhook_and_exit_path_is_ungated()
     from src.live.maintenance_admission import MaintenanceAdmissionDenied
 
     with pytest.raises(MaintenanceAdmissionDenied):
-        await trader.place_bracket("acct", "NQ.v.0", "Buy", 1, admit_entry=True)
+        await trader.place_bracket("acct", "NQ.v.0", "Buy", 1)
     assert client.send_webhook.await_count == 0
+
+    with pytest.raises(TypeError):
+        await trader.place_order("acct", "NQ.v.0", "Buy", admit_entry=False)
 
     # place_order is also the typed emergency/protective path; it remains
     # ungated unless the caller explicitly marks it as an entry.
-    exit_result = await trader.place_order("acct", "NQ.v.0", "Sell")
+    exit_result = await trader.place_exit_order("acct", "NQ.v.0", "Sell")
     assert exit_result.status == "Sent"
     assert client.send_webhook.await_count == 1
 
@@ -166,6 +168,8 @@ def _unknown_executor():
     executor._daily_rejection_date = None
     executor._sl_reject_tasks = set()
     executor._pending_orders = []
+    executor._entry_admission_gate = _AdmissionGate()
+    executor._quarantine_unconfirmed_entry = MagicMock(return_value=True)
     return executor
 
 
@@ -184,6 +188,7 @@ def _strategy():
         entries_today=0,
         winner_name="webhook-timeout-test",
         follower_accounts=[],
+        orphan_quarantined_at=None,
     )
 
 

@@ -750,7 +750,7 @@ async def attempt_second_path_flatten(
     t1 = _time_mod.monotonic()
     detail["counter_attempted"] = True
     try:
-        result = await ct_trader.place_order(
+        result = await ct_trader.place_exit_order(
             account_name=strategy.broker_account_name,
             instrument_id=ct_instrument,
             action=counter_action,  # "Buy" or "Sell"

@@ -11026,7 +11026,6 @@ class StrategyExecutor:
                     tp_ticks=tp_ticks,
                     sl_ticks=sl_ticks,
                     buffer_ticks=buffer_ticks,
-                    admit_entry=True,
                 )
             return await self.ct_trader.place_bracket(
                 account_name=strategy.broker_account_name,
@@ -11035,7 +11034,6 @@ class StrategyExecutor:
                 quantity=quantity,
                 tp_ticks=tp_ticks,
                 sl_ticks=sl_ticks,
-                admit_entry=True,
             )
         else:
             return await self.ct_trader.place_order(
@@ -11044,7 +11042,6 @@ class StrategyExecutor:
                 action=action,
                 order_type="MARKET",
                 quantity=quantity,
-                admit_entry=True,
             )
 
     async def _execute_tradovate(

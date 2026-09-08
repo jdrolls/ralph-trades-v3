@@ -250,7 +250,6 @@ class CrossTradeTrader:
         sl_ticks: int = 0,
         entry_price: Optional[float] = None,
         order_id: Optional[str] = None,
-        admit_entry: bool = True,
     ) -> BracketOrderResult:
         """Place a bracket order (entry + TP + SL) via CrossTrade webhook.
 
@@ -291,7 +290,7 @@ class CrossTradeTrader:
         )
         log.debug("webhook_signal: %s", signal[:120])
 
-        admission = await self._acquire_entry(admit_entry)
+        admission = await self._acquire_entry(True)
         try:
             result = await self.client.send_webhook(signal)
             # Check for CrossTrade error response
@@ -344,7 +343,6 @@ class CrossTradeTrader:
         tp_ticks: int = 0,
         sl_ticks: int = 0,
         buffer_ticks: int = 4,
-        admit_entry: bool = True,
     ) -> BracketOrderResult:
         """Second CrossTrade order FORMAT (issue #750, AC-4 follow-up): a
         MARKETABLE-LIMIT-entry bracket, as the A/B counterpart to the atomic
@@ -393,10 +391,9 @@ class CrossTradeTrader:
             tp_ticks=tp_ticks,
             sl_ticks=sl_ticks,
             entry_price=limit_price,
-            admit_entry=admit_entry,
         )
 
-    async def place_order(
+    async def _place_order(
         self,
         account_name: str,
         instrument_id: str,
@@ -404,7 +401,7 @@ class CrossTradeTrader:
         order_type: str = "MARKET",
         quantity: int = 1,
         price: Optional[float] = None,
-        admit_entry: bool = False,
+        admit_entry: bool = True,
     ) -> OrderResult:
         """Place a single order (no bracket) via CrossTrade webhook."""
         instrument = self._instrument_for_nt(instrument_id)
@@ -453,6 +450,46 @@ class CrossTradeTrader:
             # exceptions remain unresolved until reconciliation.
             log.error("order_outcome_unknown: error=%s", str(e))
             return OrderResult(order_id=0, status="Unknown", error=str(e))
+
+    async def place_order(
+        self,
+        account_name: str,
+        instrument_id: str,
+        action: Literal["Buy", "Sell"],
+        order_type: str = "MARKET",
+        quantity: int = 1,
+        price: Optional[float] = None,
+    ) -> OrderResult:
+        """Place a new entry order; durable admission is mandatory."""
+        return await self._place_order(
+            account_name=account_name,
+            instrument_id=instrument_id,
+            action=action,
+            order_type=order_type,
+            quantity=quantity,
+            price=price,
+            admit_entry=True,
+        )
+
+    async def place_exit_order(
+        self,
+        account_name: str,
+        instrument_id: str,
+        action: Literal["Buy", "Sell"],
+        order_type: str = "MARKET",
+        quantity: int = 1,
+        price: Optional[float] = None,
+    ) -> OrderResult:
+        """Place a typed reduction/flatten order outside new-entry admission."""
+        return await self._place_order(
+            account_name=account_name,
+            instrument_id=instrument_id,
+            action=action,
+            order_type=order_type,
+            quantity=quantity,
+            price=price,
+            admit_entry=False,
+        )
 
     async def flatten_position(self, account_name: str, instrument_id: str) -> bool:
         """Close all positions for an instrument."""
