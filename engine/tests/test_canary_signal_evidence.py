@@ -21,6 +21,8 @@ def test_only_current_process_restart_can_attest_signal(tmp_path, monkeypatch):
     receipt=evidence.exercised_signal_context(seat(), marker_path=marker)
     assert receipt['target_commit']==sha
     assert receipt['process_id']==os.getpid()
+    raw=evidence.exercised_signal_context(seat(winner_instrument_id='ZS', instrument_id='ZS.v.0'), marker_path=marker)
+    assert raw['instrument_id']=='ZS' and raw['feed_instrument_id']=='ZS.v.0'
     for changes in ({'role':'live'}, {'executor_revision':'stable'}, {'broker_account_name':'Real-1'}):
         assert evidence.exercised_signal_context(seat(**changes), marker_path=marker) is None
     write(pid=os.getpid()+1)

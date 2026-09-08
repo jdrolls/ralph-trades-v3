@@ -1088,6 +1088,7 @@ class LiveStrategy:
     # #1097: per-seat executor cohort. Existing and defensively-constructed
     # strategies stay on stable unless explicitly designated by the guarded CLI.
     executor_revision: str = "stable"
+    winner_instrument_id: str = ""  # Preserve DB identity alongside the canonical feed key.
     contract_size: float = 1.0
     max_positions: Optional[int] = None
     daily_loss_limit: Optional[float] = None
@@ -2198,6 +2199,7 @@ class StrategyExecutor:
                 # reads or subscribes to bars (``ZS.v.0``). Unknown IDs stay raw so
                 # IBKRFeed keeps its existing loud unsupported-instrument failure.
                 instrument_id=canonical_ibkr_instrument_id(row.instrument_id),
+                winner_instrument_id=row.instrument_id,
                 parameters=row.parameters or {},
                 sim_account_id=row.sim_account_id,
                 tradovate_account_id=str(row.tradovate_account_id or "0"),
