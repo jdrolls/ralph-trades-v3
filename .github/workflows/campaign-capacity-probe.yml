@@ -6,6 +6,9 @@ on:
       - 'scripts/copier_coverage_reconcile.py'
       - 'scripts/copier_repair_preconditions.py'
       - 'scripts/__tests__/test_copier_repair_preconditions.py'
+      - 'scripts/inspect_copier_structure.py'
+      - 'scripts/ninjatrader-provisioning/Inspect-RalphCopierStructure.ps1'
+      - 'scripts/__tests__/test_inspect_copier_structure.py'
       - 'engine/tests/test_copier_coverage_reconcile.py'
       - 'engine/src/crosstrade/trading.py'
       - 'engine/src/crosstrade/client.py'
@@ -21,6 +24,9 @@ on:
       - 'scripts/copier_coverage_reconcile.py'
       - 'scripts/copier_repair_preconditions.py'
       - 'scripts/__tests__/test_copier_repair_preconditions.py'
+      - 'scripts/inspect_copier_structure.py'
+      - 'scripts/ninjatrader-provisioning/Inspect-RalphCopierStructure.ps1'
+      - 'scripts/__tests__/test_inspect_copier_structure.py'
       - 'engine/tests/test_copier_coverage_reconcile.py'
       - 'engine/src/crosstrade/trading.py'
       - 'engine/src/crosstrade/client.py'
@@ -46,4 +52,4 @@ jobs:
       - name: Verify database assignment guard and concurrent lease acquisition
         run: bash scripts/__tests__/migrate_campaign_capacity_probe_guards.test.sh
       - name: Verify copier topology and signed repair preconditions
-        run: PYTHONPATH=engine:scripts python -m pytest -q scripts/__tests__/test_copier_repair_preconditions.py engine/tests/test_copier_coverage_reconcile.py
+        run: PYTHONPATH=engine:scripts python -m pytest -q scripts/__tests__/test_copier_repair_preconditions.py engine/tests/test_copier_coverage_reconcile.py scripts/__tests__/test_inspect_copier_structure.py
