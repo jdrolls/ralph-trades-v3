@@ -1,0 +1,30 @@
+name: Campaign receipt contract
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/campaign_reverse_checks.py'
+      - 'scripts/migrate_2026-07-18_campaign_reverse_check_results.sql'
+      - 'scripts/__tests__/migrate_campaign_reverse_check_results.test.sh'
+      - '.github/workflows/campaign-receipts.yml'
+  push:
+    branches: [main, deploy/research-worker-recovery]
+    paths:
+      - 'scripts/campaign_reverse_checks.py'
+      - 'scripts/migrate_2026-07-18_campaign_reverse_check_results.sql'
+      - 'scripts/__tests__/migrate_campaign_reverse_check_results.test.sh'
+      - '.github/workflows/campaign-receipts.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  receipt-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Verify migration and restricted producer retries
+        run: bash scripts/__tests__/migrate_campaign_reverse_check_results.test.sh
