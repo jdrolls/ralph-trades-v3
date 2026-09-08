@@ -1,0 +1,16 @@
+{
+  "schema_version": "issue-1145-delivery-verification/v1",
+  "source_commit": "318bbbda234317337c421b9e7863427e29d52c68",
+  "tests": {
+    "tests": 130,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "postgres_integration_tests": 6,
+  "test_database": "disposable local PostgreSQL; removed after verification",
+  "historical_replay_matches_1097_report": true,
+  "production_drill52_matches_committed_receipt": true,
+  "production_mutations_for_closeout": false,
+  "simulated_sessions_count_as_production": false
+}

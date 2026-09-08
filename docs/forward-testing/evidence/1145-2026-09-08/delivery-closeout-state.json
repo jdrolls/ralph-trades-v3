@@ -1,0 +1,83 @@
+{
+  "captured_at": "2026-09-08T19:47:05.480112+00:00",
+  "rollout_event_count": 0,
+  "session_observation_count": 0,
+  "drill52": {
+    "recorded_at": "2026-09-08T18:01:33.141534+00:00",
+    "scope": "one-seat-release-restore",
+    "source_plan_id": "50",
+    "restored_inventory_matches": true
+  },
+  "activation_modes": [
+    {
+      "mode": "catalog_report_only",
+      "stage": 1,
+      "enabled": true
+    },
+    {
+      "mode": "controller_observe_only",
+      "stage": 2,
+      "enabled": true
+    },
+    {
+      "mode": "controller_bounded_write",
+      "stage": 3,
+      "enabled": false
+    },
+    {
+      "mode": "controller_full_campaign",
+      "stage": 4,
+      "enabled": false
+    },
+    {
+      "mode": "remediation_judge_observe_only",
+      "stage": 5,
+      "enabled": false
+    },
+    {
+      "mode": "auto_file",
+      "stage": 6,
+      "enabled": false
+    },
+    {
+      "mode": "auto_patch_draft_pr",
+      "stage": 7,
+      "enabled": false
+    },
+    {
+      "mode": "auto_merge_classifier_infra",
+      "stage": 8,
+      "enabled": false
+    },
+    {
+      "mode": "auto_merge_sim_canary_executor",
+      "stage": 9,
+      "enabled": false
+    },
+    {
+      "mode": "full_automatic_rollout",
+      "stage": 10,
+      "enabled": false
+    }
+  ],
+  "allocator_audit": {
+    "duplicate_bench_winners": 0,
+    "bench_multi_occupancy": 0,
+    "duplicate_live_winners": 0,
+    "live_multi_occupancy": 0,
+    "bench_without_live": 0,
+    "live_without_bench": 0,
+    "ledger_divergence": 0
+  },
+  "canary_seats": 0,
+  "deployment": {
+    "checkout_sha": "318bbbda234317337c421b9e7863427e29d52c68",
+    "producer_artifact_sha": "f825d1955bedc4726a73d31a9b669bad3b240d3e",
+    "main_pid": 1191466,
+    "active_state": "active",
+    "sub_state": "running",
+    "nrestarts": 0,
+    "marker_pid_matches": true,
+    "marker_activation": "restart"
+  }
+}
