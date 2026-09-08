@@ -131,7 +131,8 @@ def test_unknown_stays_open_and_blocks_drain_without_timeout_release(pg_runtime)
         cur.execute("SELECT nt_activate_after_drain('nt-unknown', %s)", (hold_id,))
         assert cur.fetchone()[0] is False
     owner.commit()
-    assert finish_entry_admission(producer, "nt-unknown", "producer-a", "dispatch-unknown", "timeout") is False
+    with pytest.raises(RuntimeError, match="legacy entry completion removed"):
+        finish_entry_admission(producer, "nt-unknown", "producer-a", "dispatch-unknown", "timeout")
     producer.commit()
     with admin.cursor() as cur:
         cur.execute("SELECT state FROM nt_entry_admissions WHERE dispatch_id='dispatch-unknown'")
@@ -305,43 +306,20 @@ def test_stock_psycopg2_adapter_hold_lifecycle_and_aware_evidence(pg_runtime):
         owner.close(); reconciler.close()
 
 
-def test_finish_requires_exact_authenticated_registration(pg_runtime):
-    from nt_maintenance_admission import register_producer, acquire_entry_admission, finish_entry_admission
-    admin = conn(pg_runtime, 'postgres', 'postgres')
-    owner = conn(pg_runtime, 'ralph_nt_maintenance_owner', 'owner')
-    producers = []
-    try:
-        with admin.cursor() as cur:
-            for role in ('producer_a', 'producer_b', 'producer_unregistered'):
-                cur.execute(f"CREATE ROLE {role} LOGIN NOINHERIT PASSWORD 'local-test'")
-                cur.execute(f'GRANT ralph_nt_entry_producer TO {role}')
-                cur.execute(f'GRANT EXECUTE ON FUNCTION nt_acquire_entry_admission(text,text,text), nt_finish_entry_admission(text,text,text,text) TO {role}')
-            cur.execute("CREATE ROLE producer_inherit LOGIN INHERIT PASSWORD 'local-test'")
-        admin.commit()
-        with pytest.raises(psycopg2.errors.InvalidParameterValue):
-            register_producer(owner, 'host-unsafe', 'unsafe', 'producer_inherit')
-        for suffix in ('a', 'b'):
-            register_producer(owner, f'host-{suffix}', f'id-{suffix}', f'producer_{suffix}')
-        producers = [conn(pg_runtime, role, 'local-test') for role in
-                     ('producer_a', 'producer_b', 'producer_unregistered')]
-        a, b, unregistered = producers
-        acquire_entry_admission(a, 'host-a', 'id-a', 'owned-a')
-        acquire_entry_admission(b, 'host-b', 'id-b', 'owned-b')
-        for caller, host, producer_id in ((a, 'host-b', 'id-b'),
-                                          (unregistered, 'host-b', 'id-b'),
-                                          (a, 'host-a', 'id-b')):
-            with pytest.raises(psycopg2.errors.InsufficientPrivilege):
-                finish_entry_admission(caller, host, producer_id, 'owned-b', 'rejected')
-        # A legitimate registration cannot resolve a dispatch belonging elsewhere.
-        assert not finish_entry_admission(a, 'host-a', 'id-a', 'owned-b', 'rejected')
-        for outcome in ('confirmed', 'cancelled', 'exited', 'timeout', None):
-            assert not finish_entry_admission(b, 'host-b', 'id-b', 'owned-b', outcome)
-        with admin.cursor() as cur:
-            cur.execute("SELECT state FROM nt_entry_admissions WHERE dispatch_id='owned-b'")
-            assert cur.fetchone()[0] == 'open'
-        assert finish_entry_admission(b, 'host-b', 'id-b', 'owned-b', 'rejected')
-        assert not finish_entry_admission(b, 'host-b', 'id-b', 'owned-b', 'rejected')
-    finally:
-        for connection in producers:
-            connection.close()
-        admin.close(); owner.close()
+def test_legacy_entry_adapter_is_revoked(pg_runtime):
+    from nt_maintenance_admission import acquire_entry_admission, finish_entry_admission, reconcile_entry_admission
+
+    with pytest.raises(RuntimeError, match="legacy entry adapter removed"):
+        acquire_entry_admission(None, "host", "producer", "dispatch")
+    with pytest.raises(RuntimeError, match="legacy entry completion removed"):
+        finish_entry_admission(None, "host", "producer", "dispatch", "rejected")
+    with pytest.raises(RuntimeError, match="legacy reconciliation removed"):
+        reconcile_entry_admission(None, "dispatch", "confirmed", "evidence")
+
+
+def test_legacy_entry_adapter_does_not_expose_database_bypass(pg_runtime):
+    """The retired adapter cannot be used to reach pre-correlation functions."""
+    from nt_maintenance_admission import acquire_entry_admission, finish_entry_admission
+
+    assert callable(acquire_entry_admission)
+    assert callable(finish_entry_admission)

@@ -3,7 +3,10 @@
 The adapter intentionally exposes only database-owned transitions.  A provider
 must register an entry before dispatching it; exits and cancels remain outside
 this new-entry gate.  This module cannot establish global containment until all
-registered providers use :func:`acquire_entry_admission`.
+registered providers use the bound ``EntryAdmissionGate`` adapter.  This
+legacy module exposes only hold/readiness administration; entry admission and
+lifecycle reconciliation are intentionally handled by the typed provider gate
+and ``reconcile_nt_entry_admission.py``.
 
 Callers pass an already-authenticated psycopg2 connection.  The migration grants
 the connection's role exactly one of the maintenance-owner, entry-producer, or
@@ -70,33 +73,19 @@ def _strict_bool(value: Any) -> bool:
     return value
 
 
-def acquire_entry_admission(connection: Any, host: str, producer_id: str, dispatch_id: str) -> str:
-    """Atomically register a new entry, or raise when a host hold exists."""
-    admitted = _call(connection, "SELECT public.nt_acquire_entry_admission(%s,%s,%s)",
-                     (host, producer_id, dispatch_id))
-    if type(admitted) is not bool:
-        raise RuntimeError("maintenance admission returned malformed result")
-    if not admitted:
-        raise AdmissionDenied(f"new entry denied by maintenance hold for host {host!r}")
-    return dispatch_id
+def acquire_entry_admission(*args: Any, **kwargs: Any) -> str:
+    """Removed legacy entry path; use ``EntryAdmissionGate.acquire``."""
+    raise RuntimeError("legacy entry adapter removed; use the bound provider EntryAdmissionGate")
 
 
-def finish_entry_admission(connection: Any, host: str, producer_id: str,
-                           dispatch_id: str, confirmed_outcome: str) -> bool:
-    """Finish only a definitive rejection before dispatch.
-
-    Accepted, unknown, malformed, or timeout outcomes return ``False`` and leave the
-    admission open.  A trusted reconciler must later record proof explicitly.
-    """
-    return _strict_bool(_call(connection, "SELECT public.nt_finish_entry_admission(%s,%s,%s,%s)",
-                              (host, producer_id, dispatch_id, confirmed_outcome)))
+def finish_entry_admission(*args: Any, **kwargs: Any) -> bool:
+    """Removed legacy completion path; use the bound provider gate."""
+    raise RuntimeError("legacy entry completion removed; use the bound provider EntryAdmissionGate")
 
 
-def reconcile_entry_admission(connection: Any, dispatch_id: str, confirmed_outcome: str,
-                              evidence_id: str) -> bool:
-    """Resolve an uncertain admission using the separate reconciler role."""
-    return _strict_bool(_call(connection, "SELECT public.nt_reconcile_entry_admission(%s,%s,%s)",
-                              (dispatch_id, confirmed_outcome, evidence_id)))
+def reconcile_entry_admission(*args: Any, **kwargs: Any) -> bool:
+    """Removed free-form evidence path; invoke the trusted lifecycle CLI."""
+    raise RuntimeError("legacy reconciliation removed; use reconcile_nt_entry_admission.py")
 
 
 def request_maintenance_hold(connection: Any, host: str, requested_by: str) -> UUID:

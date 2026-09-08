@@ -99,6 +99,7 @@ def _make_strategy(sid=1307):
         winner_name="quote-retry-test",
         follower_accounts=[],
         follower_firms=[],
+        orphan_quarantined_at=None,
     )
 
 
@@ -126,6 +127,9 @@ def _make_executor(broker="crosstrade", prices=(100.0,)):
     executor._daily_rejection_date = None
     executor._sl_reject_tasks = set()
     executor._pending_orders = []
+    executor._quarantine_unconfirmed_entry = MagicMock(return_value=True)
+    executor._clear_orphan_state = MagicMock()
+    executor._entry_admission_gate = MagicMock()
     return executor
 
 
@@ -154,7 +158,9 @@ async def test_transient_quote_rejection_then_fill_retries_without_failure_accou
     assert executor._execute_crosstrade.await_count == 2
     # The rejected pre-placement attempt and final accepted order are both recorded.
     assert executor._record_order.call_count == 2
-    assert strategy.current_position == 1
+    # A Sent acknowledgement is not a fill; position state remains flat until
+    # independent broker evidence arrives.
+    assert strategy.current_position == 0
     assert executor._consecutive_failures.get(strategy.id, 0) == 0
     executor._notify_rejection_alert.assert_not_called()
     executor._record_rejection_event.assert_called_once_with(
@@ -329,3 +335,50 @@ async def test_retry_rebuilds_order_with_fresh_price(monkeypatch):
 
     assert executor._execute_crosstrade.await_args_list[0].kwargs["entry_price"] == 100.0
     assert executor._execute_crosstrade.await_args_list[1].kwargs["entry_price"] == 100.25
+
+
+@pytest.mark.asyncio
+async def test_transient_retry_uses_new_shadow_intent_and_unknown_does_not_retry(monkeypatch):
+    """Each CrossTrade marker is unique; an Unknown outcome remains one-shot."""
+    _skip_retry_delay(monkeypatch)
+
+    class Intent:
+        def __init__(self, identifier):
+            self.id = identifier
+
+    class Ledger:
+        def __init__(self):
+            self.intents = []
+            self.records = []
+
+        def begin_intent(self, **_kwargs):
+            intent = Intent(f"intent-{len(self.intents) + 1}")
+            self.intents.append(intent)
+            return intent
+
+        def record_transport(self, intent, **kwargs):
+            self.records.append((intent.id, kwargs["outcome"]))
+
+        def resolve_live_order(self, *_args):
+            return None
+
+    ledger = Ledger()
+    executor = _make_executor(prices=(100.0, 100.25))
+    executor._shadow_execution_ledger = MagicMock(return_value=ledger)
+    strategy = _make_strategy()
+    executor._execute_crosstrade.side_effect = [
+        _result("Rejected", "Failed to quote instrument MNQ SEP26"),
+        _result("Sent"),
+    ]
+
+    await _send(executor, strategy)
+    assert [call.kwargs["order_id"] for call in executor._execute_crosstrade.await_args_list] == [
+        "intent-1", "intent-2",
+    ]
+    assert [item[0] for item in ledger.records] == ["intent-1", "intent-2"]
+
+    unknown_executor = _make_executor(prices=(100.0, 100.25))
+    unknown_executor._shadow_execution_ledger = MagicMock(return_value=Ledger())
+    unknown_executor._execute_crosstrade.return_value = _result("Unknown", "timeout")
+    await _send(unknown_executor, _make_strategy())
+    unknown_executor._execute_crosstrade.assert_awaited_once()

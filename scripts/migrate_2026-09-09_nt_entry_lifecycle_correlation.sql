@@ -35,8 +35,27 @@ ALTER TABLE public.nt_entry_admissions
   ADD COLUMN custom_order_id text,
   ADD COLUMN lifecycle_evidence_digest text;
 
--- Existing open rows from the previous adapter may predate correlation fields;
--- leave them auditable but never admit a new unbound row through the overload.
+-- This is a forward-only migration. An open row created by the retired
+-- adapter has no trustworthy request identity and cannot be reconciled safely.
+-- Refuse installation so an operator can disposition it before any producer
+-- starts; never purge it or fabricate lifecycle proof.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+      FROM public.nt_entry_admissions
+     WHERE state = 'open'
+       AND (NULLIF(btrim(account), '') IS NULL
+            OR NULLIF(btrim(canonical_contract), '') IS NULL
+            OR NULLIF(btrim(requested_action), '') IS NULL
+            OR requested_quantity IS NULL OR requested_quantity <= 0
+            OR NULLIF(btrim(custom_order_id), '') IS NULL)
+  ) THEN
+    RAISE EXCEPTION
+      'open legacy NT admissions require operator disposition before lifecycle migration'
+      USING ERRCODE = '55000';
+  END IF;
+END $$;
 
 CREATE UNIQUE INDEX nt_entry_admissions_custom_order_id
   ON public.nt_entry_admissions(host, custom_order_id)

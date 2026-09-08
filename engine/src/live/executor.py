@@ -5319,6 +5319,11 @@ class StrategyExecutor:
             )
             # Rebuild a marketable limit bracket from the post-delay quote.
             entry_price = fresh_price
+            # The rejected admission marker is permanently unique.  Start a
+            # fresh #1660 intent for the retry so its marker cannot collide
+            # with the audited first attempt; both attempts remain recorded.
+            shadow_intent = None
+            strategy.current_execution_intent_id = None
 
         # A synchronous rejection is terminal at the broker, so it releases the
         # pre-dispatch outcome gate. Unknown and successful acknowledgements remain

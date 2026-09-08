@@ -16,9 +16,10 @@ It accepts no caller-supplied evidence payload or evidence string.
 Apply `scripts/migrate_2026-09-09_nt_entry_lifecycle_correlation.sql` after the
 maintenance admission migration. The new producer overload must be granted to
 the registered `ralph_nt_entry_producer` login; the receipt function is granted
-only to the dedicated `ralph_nt_evidence_reconciler` login. Existing pre-change
-open admissions remain visible for manual reconciliation but cannot be created
-by the new contextual adapter.
+only to the dedicated `ralph_nt_evidence_reconciler` login. The migration
+refuses to install when an open admission lacks the new request identity fields.
+Operators must disposition those legacy rows before producer startup; the
+migration never purges them or invents lifecycle proof.
 
 The CrossTrade lifecycle endpoint requires Add-On v1.13.2 or later. Its
 `api_received` event is an API receipt, while `order_update` and `execution`

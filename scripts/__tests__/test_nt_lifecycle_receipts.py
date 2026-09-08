@@ -210,3 +210,35 @@ def test_successful_lifecycle_migration_is_not_rerunnable(lifecycle_runtime):
         db.rollback()
         with db.cursor() as cur: cur.execute(query);assert cur.fetchone()[0]==before
     finally: db.close()
+def test_lifecycle_migration_refuses_open_legacy_admission(pg_runtime):
+    """Forward migration must stop before producers can run against unbound rows."""
+    admin = conn(pg_runtime, 'postgres', 'postgres')
+    dbname = 'legacy_guard'
+    try:
+        admin.autocommit = True
+        with admin.cursor() as cur:
+            cur.execute(f'CREATE DATABASE {dbname}')
+        db = conn(pg_runtime, 'postgres', 'postgres', dbname)
+        try:
+            with db.cursor() as cur:
+                cur.execute((ROOT / 'scripts' / 'migrate_2026-09-08_nt_maintenance_admission.sql').read_text()
+                            .replace('\\set ON_ERROR_STOP on', ''))
+                cur.execute(
+                    "INSERT INTO nt_entry_admissions(dispatch_id, host, producer_id) "
+                    "VALUES ('legacy-dispatch', 'nt-legacy', 'old-producer')"
+                )
+            db.commit()
+            with pytest.raises(psycopg2.Error, match='open legacy NT admissions'):
+                with db.cursor() as cur:
+                    cur.execute((ROOT / 'scripts' / 'migrate_2026-09-09_nt_entry_lifecycle_correlation.sql').read_text()
+                                .replace('\\set ON_ERROR_STOP on', ''))
+            db.rollback()
+            with db.cursor() as cur:
+                cur.execute("SELECT state FROM nt_entry_admissions WHERE dispatch_id='legacy-dispatch'")
+                assert cur.fetchone()[0] == 'open'
+        finally:
+            db.close()
+    finally:
+        with admin.cursor() as cur:
+            cur.execute(f'DROP DATABASE IF EXISTS {dbname}')
+        admin.close()
